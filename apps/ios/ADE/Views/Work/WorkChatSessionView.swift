@@ -1053,6 +1053,9 @@ struct WorkChatSessionView: View {
   let onOpenLane: (() -> Void)?
   let onSend: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool
   var onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)? = nil
+  /// Steers one plain line into the chat (the plan card's Refresh options):
+  /// no pending comments, no held model pick. Nil when this screen cannot.
+  var onSteerPlainText: (@MainActor (String) async -> Bool)? = nil
   let onInterrupt: @MainActor (AgentChatStopMode) async -> Void
   let onRestoreCancelledQueue: (@MainActor (String) async -> Void)?
   /// `chat.updateSession { autoContinueAtUsageLimit: }` — false for Don't

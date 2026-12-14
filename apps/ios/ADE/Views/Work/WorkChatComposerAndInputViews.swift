@@ -1445,7 +1445,8 @@ struct WorkStructuredQuestionCard: View {
           onAnswer: { answers in await onSubmitAll(answers, nil) },
           onDecline: { await onDecline() },
           answerError: answerError,
-          onRefresh: onRefreshApplePlan
+          onRefresh: onRefreshApplePlan,
+          requestId: question.id
         )
       } else {
         standardQuestionBody

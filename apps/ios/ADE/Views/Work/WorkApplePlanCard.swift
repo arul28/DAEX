@@ -156,6 +156,8 @@ struct WorkApplePlanCard: View {
   /// Closes this card, then asks the chat for fresh options. Nil when this
   /// screen cannot send.
   var onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil
+  /// Where this card's pick is kept: the request and its plan.
+  private let pickKey: String
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
   @Environment(\.ctoLiveModel) private var scoutLive
@@ -183,7 +185,8 @@ struct WorkApplePlanCard: View {
     onAnswer: @escaping @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool,
     onDecline: @escaping @MainActor () async -> Bool,
     answerError: String? = nil,
-    onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil
+    onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil,
+    requestId: String? = nil
   ) {
     self.card = card
     self.busy = busy
@@ -192,8 +195,9 @@ struct WorkApplePlanCard: View {
     self.onDecline = onDecline
     self.answerError = answerError
     self.onRefresh = onRefresh
+    self.pickKey = WorkApplePlanPicks.key(requestId: requestId, planId: card.planId)
     // Minimizing the card or a refused send remounts it: the pick holds.
-    let kept = WorkApplePlanPicks.kept[card.planId]
+    let kept = WorkApplePlanPicks.kept[pickKey]
     _selectedId = State(initialValue: kept?.optionId)
     _rememberChoice = State(initialValue: kept?.remember)
   }
@@ -424,8 +428,9 @@ struct WorkApplePlanCard: View {
           .padding(.horizontal, 12)
           .padding(.vertical, 8)
           .frame(minHeight: 40)
-          .accessibilityElement(children: .combine)
-          .accessibilityValue(check.ok ? "Done" : "Not done yet")
+          // `.contain` keeps "Fix it for me" reachable as its own button.
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel("\(check.label), \(check.ok ? "done" : "not done yet")")
         }
       }
       .padding(.vertical, 4)
@@ -620,7 +625,7 @@ struct WorkApplePlanCard: View {
           VStack(alignment: .trailing, spacing: 4) { links }
         }
       } else if option.costOutside {
-        if option.outsideReady {
+        if option.outsideReady == true {
           // One run of text, so the check stays with its words when they wrap.
           (Text(Image(systemName: "checkmark")).font(font(11, .bold)) + Text(" Apple account connected"))
           .font(font(13, .semibold))
@@ -844,7 +849,7 @@ struct WorkApplePlanCard: View {
   }
 
   private func keep() {
-    WorkApplePlanPicks.kept[card.planId] = .init(optionId: selectedId, remember: rememberChoice)
+    WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice)
   }
 
   /// The button's words on one line; on a narrow phone a price that does not
@@ -886,7 +891,11 @@ struct WorkApplePlanCard: View {
     if spend { answers[WorkApplePlanAnswerKey.spendConfirm] = .string(WorkApplePlanAnswerKey.spendConfirmValue) }
     Task {
       // A refused answer keeps the card: give the buttons back.
-      if !(await onAnswer(answers)) { sending = nil }
+      if await onAnswer(answers) {
+        WorkApplePlanPicks.kept[pickKey] = nil
+      } else {
+        sending = nil
+      }
     }
   }
 }

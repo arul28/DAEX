@@ -25,8 +25,9 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   var unavailable: String? = nil
   /// Step-by-step setup for an unavailable option, behind "Set it up".
   var setup: [String] = []
-  /// The outside account the badge names is already connected.
-  var outsideReady = false
+  /// Whether the outside account the badge names is connected. Nil when the
+  /// brain did not say (an older brain): nothing claims it is missing.
+  var outsideReady: Bool? = nil
   /// The account machine this option runs on, for its usual icon and color.
   var machineKey: String? = nil
 }
@@ -74,6 +75,12 @@ private func planTrue(_ value: Any?) -> Bool {
   return number.boolValue
 }
 
+/// A JSON boolean, or nil when the field is absent or anything else.
+private func planFlag(_ value: Any?) -> Bool? {
+  guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+  return number.boolValue
+}
+
 private func planSteps(_ value: Any?, limit: Int) -> [String] {
   Array(((value as? [Any]) ?? []).compactMap(planText).prefix(limit))
 }
@@ -110,7 +117,7 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
       requiresSpendConsent: planTrue(entry["requiresSpendConsent"]),
       unavailable: planText(entry["unavailable"]),
       setup: planSteps(entry["setup"], limit: 10),
-      outsideReady: planTrue(entry["outsideReady"]),
+      outsideReady: planFlag(entry["outsideReady"]),
       machineKey: planText(entry["machineKey"])
     )
   }
@@ -138,12 +145,14 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
   )
 }
 
-/// The pick and the "Use this next time" box of each open card, by plan, so
-/// minimizing the card or a refused send never swaps the person's choice.
+/// The pick and the "Use this next time" box of each open card, by request
+/// and plan, so minimizing the card or a refused send never swaps the
+/// person's choice. A sent answer forgets it: a later card asks fresh.
 @MainActor
 enum WorkApplePlanPicks {
   struct Pick { var optionId: String?; var remember: Bool? }
   static var kept: [String: Pick] = [:]
+  static func key(requestId: String?, planId: String) -> String { "\(requestId ?? ""):\(planId)" }
 }
 
 // MARK: - Words (desktop `ApplePlanCard.tsx`)
@@ -156,11 +165,12 @@ enum WorkApplePlanWords {
   static func tileKind(_ option: WorkApplePlanOption) -> WorkApplePlanTileKind {
     let id = option.id
     if id == "appdrop" { return .link }
-    if id.hasPrefix("peer-mac:") || id.hasPrefix("local") || id.hasPrefix("release-local") { return .mac }
-    if id == "cloud-iphone" || id.hasPrefix("cloud-mac:") || id == "release-cloud" { return .cloud }
+    if id == "check-again" || id == "connect-asc" || id.hasPrefix("fix-") { return .setup }
+    if id.hasPrefix("peer-mac:") || id.hasPrefix("local") || id.hasPrefix("release-local") || id.hasPrefix("release-peer-mac:") { return .mac }
+    // `release-cloud:team:<id>` when the account has several Apple teams.
+    if id == "cloud-iphone" || id.hasPrefix("cloud-mac:") || id == "release-cloud" || id.hasPrefix("release-cloud:") { return .cloud }
     if id.contains("testflight") || id.hasPrefix("release-") { return .flight }
     if id.hasPrefix("share-static-proof") { return .shot }
-    if id == "check-again" || id == "connect-asc" || id.hasPrefix("fix-") { return .setup }
     if id.hasPrefix("expo-go") { return .expo }
     return id.hasPrefix("physical-iphone:") ? .phone : .mac
   }
@@ -214,7 +224,8 @@ enum WorkApplePlanWords {
   static func publishes(_ option: WorkApplePlanOption?, intent: String) -> Bool {
     guard let option else { return false }
     let kind = tileKind(option)
-    return intent == "ship" || kind == .flight || kind == .link
+    // The resolver marks Expo Go on a phone as publishing: it puts the app on a public relay.
+    return intent == "ship" || kind == .flight || kind == .link || option.id == "expo-go-phone"
   }
 
   /// The main button: what happens, plus the price when it costs credits.
@@ -228,7 +239,9 @@ enum WorkApplePlanWords {
     let where_ = place(title)
     let verb: String
     switch tileKind(option) {
-    case _ where option.costOutside && !option.outsideReady: verb = "Connect Apple account"
+    // A setup step (connect the Apple account, check again) says what it does.
+    case .setup: verb = option.id == "connect-asc" ? "Connect Apple account" : title
+    case _ where option.costOutside && option.outsideReady == false: verb = "Connect Apple account"
     case _ where intent == "ship": verb = "Send to TestFlight"
     case .link: verb = "Create install link"
     case .flight: verb = "Send to TestFlight"
@@ -338,7 +351,7 @@ enum WorkApplePlanCardFixtures {
                 ["label": "Your app isn’t in App Store Connect yet.", "ok": false, "fixOptionId": "fix-asc-app", "fixLabel": "Set it up for me"],
               ],
               "options": [
-                opt(["id": "release-local:studio", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+                opt(["id": "release-peer-mac:\(studio)", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
                      "needs": ["About 15–30 minutes, then Apple checks it before it shows up."], "eta": "15–30 min", "recommended": true]),
                 opt(["id": "release-cloud", "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud. Nothing needed from your Macs.", "needs": ["Included in your plan."], "eta": "20–40 min", "costBadge": "Included"]),
               ]]

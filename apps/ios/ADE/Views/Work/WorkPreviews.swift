@@ -5299,6 +5299,7 @@ struct WorkApplePlanCardPreview: View {
     let error = expired ? "These options have expired. That choice isn't available any more." : nil
     var chatView = workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: error)
     if error != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
+    chatView.onSteerPlainText = { _ in true }
     return NavigationStack { chatView }
   }
 }
