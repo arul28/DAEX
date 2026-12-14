@@ -41,6 +41,7 @@ function setup(
   }]));
   const deleted = new Set(rows.filter((row) => row.deleted).map((row) => row.id));
   const registry = {
+    synced: vi.fn(async () => true),
     available: () => true,
     get: (id: BotId) => bots.get(id) ?? null,
     isDeleted: (id: BotId) => deleted.has(id),
@@ -78,7 +79,7 @@ function setup(
     stateDir,
     logger: { info: () => {}, warn: () => {} } as never,
   });
-  return { router, bridgeCall, scopesGet, hostScout, stateDir };
+  return { router, bridgeCall, scopesGet, hostScout, stateDir, registry, bots, deleted };
 }
 
 describe("where a scout's calls go", () => {
@@ -118,6 +119,44 @@ describe("where a scout's calls go", () => {
     expect(bridgeCall.mock.calls.map(([input]) => [input.machine, input.params?.botId])).toEqual([["machine-there", SCOUT], ["machine-there", CTO]]);
     expect(scopesGet).not.toHaveBeenCalled();
     expect(hostScout).not.toHaveBeenCalled();
+  });
+
+  it.each(["deleted", "moved"])("refreshes a refused route once when the scout was %s", async (change) => {
+    const { router, bridgeCall, registry, bots, deleted } = setup([{ id: SCOUT, home: machineHome(THERE) }]);
+    const { createMachineConnectionPool } = await import("../account/machineBridge");
+    const pool = createMachineConnectionPool({
+      poolId: "scout-test", pairedStoreFile: "unused", deviceName: () => "Studio",
+      initializeParams: () => ({}), appVersion: "test", projectRoots: () => [],
+      who: "agent", requestNoun: "call", logPrefix: "test",
+    });
+    // Exercise the real bridge wrapper, which carries the wire refusal as cause.
+    bridgeCall.mockImplementationOnce(async () => {
+      const peer = { machineKey: "machine-there", name: "Mac mini" } as Parameters<typeof pool.request>[0];
+      const entry = {
+        hostDeviceId: THERE, machineKey: peer.machineKey, capabilities: null, projects: null,
+        idleTimer: null, inFlight: 0, heartbeat: null,
+        client: {
+          call: async () => { throw Object.assign(new Error("Moved"), { code: "bot_not_hosted_here" }); },
+          isClosed: () => false,
+        } as unknown as Parameters<typeof pool.request>[1]["client"],
+      };
+      try {
+        await pool.request(peer, entry, "bots.call", "bots.call", {}, 5000);
+        throw new Error("Expected a refusal");
+      } finally {
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+      }
+    });
+    registry.synced.mockImplementationOnce(async () => {
+      if (change === "deleted") deleted.add(SCOUT);
+      else bots.get(SCOUT)!.home = cloudHome({ instanceId: "i-1", deviceId: "device-cloud", machineKey: "machine-cloud" });
+      return true;
+    });
+    const result = router.port.call({ botId: SCOUT, method: "getState" });
+    if (change === "deleted") await expect(result).rejects.toMatchObject({ code: "bot_deleted" });
+    else await expect(result).resolves.toEqual({ from: "machine-cloud" });
+    expect(registry.synced).toHaveBeenCalledTimes(1);
+    expect(bridgeCall).toHaveBeenCalledTimes(change === "deleted" ? 1 : 2);
   });
 
   it("sends nothing to an offline home and never falls back to this machine", async () => {
@@ -400,6 +439,7 @@ describe("asks kept for a resting cloud home", () => {
     const { isExpectedOutcome } = await import("../../../../desktop/src/shared/sentry/expectedFailure");
     const err = new BotCallError("This scout has no chat yet. Open it once to start one.", "no_session");
     expect(expectedErrorKind(err)).toBe("user");
+    expect(isExpectedOutcome(new Error(`Remote DAEX service method bots.call failed (code -32000): ${err.message} Details: {"code":"no_session"}`))).toBe(true);
     expect(isExpectedOutcome(new Error("This scout has no chat yet. Open it once to start one."))).toBe(true);
     expect(isExpectedOutcome(new Error("Refusing to access DAEX runtime paths"))).toBe(true);
   });

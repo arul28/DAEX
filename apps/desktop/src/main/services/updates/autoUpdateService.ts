@@ -407,7 +407,7 @@ type CreateAutoUpdateServiceArgs = {
    */
   beforeQuitAndInstall?: (
     resumeChats: boolean,
-    options: { closeAfterInstall: boolean; automaticInstall?: boolean },
+    options: { closeAfterInstall: boolean; automaticInstall?: boolean; requestedRemotely?: boolean },
   ) => void | Promise<UpdateInterruptedChat[] | void>;
   /** Asks this desktop's owned runtime child to shut down before the app quits. */
   stopOwnedRuntimeCooperatively?: (options?: { closeAdmission?: boolean }) => Promise<void>;
@@ -3657,7 +3657,7 @@ export function createAutoUpdateService({
     const lossConfirmedHere = options.unsavedWorkConfirmed === true
       && !automatic
       && options.requestedRemotely !== true;
-    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
+    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(automatic || options.requestedRemotely ? automaticBlockers : criticalBlockersList);
     if (critical) {
       logger.info("autoUpdate.fast_layer_apply_blocked", { version: staged.version, outcome: critical });
       if (options.automaticInstall) {
@@ -3730,7 +3730,7 @@ export function createAutoUpdateService({
         return false;
       }
       // Saving drafts can take seconds. The brain is still reachable until apply.
-      if (automatic) {
+      if (automatic || options.requestedRemotely) {
         const blocker = await findBlockingCriticalSafety();
         if (blocker) {
           captureAutoApplyDeferred(blocker);
@@ -3921,12 +3921,12 @@ export function createAutoUpdateService({
       if (!preflightSpace("install", installTargetPath)) {
         return await abortInstall("install_preflight_failed", installReadySnapshot);
       }
-      if (options.automaticInstall) {
+      if (options.automaticInstall || options.requestedRemotely) {
         // The feed refresh and archive restore above can take several seconds;
         // re-check before any destructive prepare step so work or edits started
         // in the meantime are never silently discarded.
         let deferOutcome: AutoApplyDeferOutcome | null = null;
-        if (autoUpdatePreferences.onlyWhenIdle) {
+        if (options.automaticInstall && autoUpdatePreferences.onlyWhenIdle) {
           const evaluation = await trueIdleGate.evaluate();
           if (evaluation.error !== undefined) {
             logger.warn("autoUpdate.prepare_activity_check_failed", {
@@ -3960,6 +3960,7 @@ export function createAutoUpdateService({
           Promise.resolve(beforeQuitAndInstall?.(resumeChats, {
             closeAfterInstall: options.closeAfterInstall === true,
             ...(options.automaticInstall ? { automaticInstall: true } : {}),
+            ...(options.requestedRemotely ? { requestedRemotely: true } : {}),
           })),
           "install",
           `${BRAND.NAME} could not prepare to quit for the update. Try again.`,
@@ -3991,7 +3992,7 @@ export function createAutoUpdateService({
         return await abortInstall("prepare_failed", installReadySnapshot);
       }
       if (!matchesApprovedVersion()) return await abortInstall("refresh_failed", cloneSnapshot(snapshot));
-      if (options.automaticInstall) {
+      if (options.automaticInstall || options.requestedRemotely) {
         // The service brain has already stopped. main checks it immediately
         // before that stop, so only local blockers can be sampled here.
         const postPrepareBlocker = await findBlockingCriticalSafety(criticalBlockersList);

@@ -2417,8 +2417,8 @@ describe("createAutoUpdateService", () => {
     await vi.waitFor(() => expect(updater.quitAndInstall).toHaveBeenCalledTimes(2));
     expect(rollbackQuitAndInstall).toHaveBeenCalledWith("handoff_stale_archive");
     expect(beforeQuitAndInstall).toHaveBeenCalledTimes(2);
-    // The retry is the same request: continue the chats, from the same machine.
-    expect(beforeQuitAndInstall).toHaveBeenLastCalledWith(true, { closeAfterInstall: false });
+    // The retry must carry remote safety through to the service stop.
+    expect(beforeQuitAndInstall).toHaveBeenLastCalledWith(true, { closeAfterInstall: false, requestedRemotely: true });
     expect(readState(globalStatePath).pendingInstallUpdate).toMatchObject({
       requestedRemotely: true,
       resumedChats: [chatAtWork],
@@ -3083,6 +3083,7 @@ describe("createAutoUpdateService", () => {
     });
     service.setPreferences({ automaticInstall: true, onlyWhenIdle: false });
     await expect(service.quitAndInstall(true, { automaticInstall: true })).resolves.toBe(false);
+    await expect(service.quitAndInstall(true, { requestedRemotely: true })).resolves.toBe(false);
     expect(prepare).not.toHaveBeenCalled();
     expect(service.getSnapshot().status).toBe("ready");
     await expect(service.quitAndInstall(true)).resolves.toBe(true);
@@ -4831,7 +4832,7 @@ describe("autoUpdateService fast signed layers", () => {
     return { service, updater, globalStatePath };
   }
 
-  it("keeps a staged layer ready if a turn starts while drafts are saved", async () => {
+  it.each([{ automaticInstall: true }, { requestedRemotely: true }])("keeps a staged layer ready if a turn starts while drafts are saved (%j)", async (options) => {
     let turns = 0;
     const apply = vi.fn(async () => ({ ok: true }));
     const { service, globalStatePath } = makeService({
@@ -4841,7 +4842,7 @@ describe("autoUpdateService fast signed layers", () => {
     }, { getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns: turns }) });
     service.setPreferences({ automaticInstall: true, onlyWhenIdle: false });
     await service.checkForUpdates({ userInitiated: true });
-    await expect(service.quitAndInstall(true, { automaticInstall: true })).resolves.toBe(false);
+    await expect(service.quitAndInstall(true, options)).resolves.toBe(false);
     expect(turns).toBe(1);
     expect(apply).not.toHaveBeenCalled();
     expect(readState(globalStatePath).pendingInstallUpdate).toBeFalsy();

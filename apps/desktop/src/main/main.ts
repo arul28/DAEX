@@ -4686,7 +4686,7 @@ app.whenReady().then(async () => {
   };
   const prepareAutoUpdateInstall = async (
     resumeRequested: boolean,
-    { closeAfterInstall, automaticInstall }: { closeAfterInstall: boolean; automaticInstall?: boolean },
+    { closeAfterInstall, automaticInstall, requestedRemotely }: { closeAfterInstall: boolean; automaticInstall?: boolean; requestedRemotely?: boolean },
   ): Promise<UpdateInterruptedChat[]> => {
     updateLogger.info("autoUpdate.prepare_quit_and_install_start", {
       serviceManaged: shouldRepairRuntimeServiceOnFallback,
@@ -4737,7 +4737,7 @@ app.whenReady().then(async () => {
       const version = autoUpdateService.getSnapshot().version;
       if (version) await installOnQuit.confirmBeforeServiceStop(version);
     }
-    if (automaticInstall && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
+    if ((automaticInstall || requestedRemotely) && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
       updateLogger.info("autoUpdate.prepare_auto_apply_deferred_for_unsaved_work", {
         unsavedEditors: getTotalDirtyBufferCount(),
         voiceDictationActive: hasActiveVoiceDictation(),
@@ -4749,7 +4749,7 @@ app.whenReady().then(async () => {
       });
     }
     if (!shouldRepairRuntimeServiceOnFallback) {
-      if (automaticInstall || closeAfterInstall) await confirmAutomaticStop();
+      if (automaticInstall || requestedRemotely || closeAfterInstall) await confirmAutomaticStop();
       updateLogger.info("autoUpdate.prepare_quit_and_install_done", {
         serviceManaged: false,
       });
@@ -4768,7 +4768,7 @@ app.whenReady().then(async () => {
     });
     // A turn may have started during draft saves or the device announcement.
     // An aborted install must leave no stop intent on the running brain.
-    if (automaticInstall || closeAfterInstall) await confirmAutomaticStop();
+    if (automaticInstall || requestedRemotely || closeAfterInstall) await confirmAutomaticStop();
     noteBrainStopIntent("accepted_update", brainIntentTarget);
     const result = await uninstallRuntimeService();
     if (!result.ok) {
@@ -5249,8 +5249,14 @@ app.whenReady().then(async () => {
     // The same gate as the update checks themselves: a development or channel
     // build has no feed of its own, so the brain updates its standalone runtime.
     supported: hasUpdateFeed,
-    // Only a service-managed app uninstalls its service before installing.
-    preflightInstall: shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable : undefined,
+    // Tell the peer why we cannot restart before acknowledging the request.
+    // The install transaction checks again in case a turn starts meanwhile.
+    preflightInstall: async () => {
+      const activity = await readUpdateActivity().catch(() => null);
+      if (!activity) return { ok: false, message: "Could not check active chats. Try again." };
+      if (updateHasRunningAgents(activity)) return { ok: false, message: "Agents are working. Retry when they finish." };
+      return shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable() : { ok: true };
+    },
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
     checkTrackSwitch: async (target) => checkTrackSwitch({
       target,
