@@ -81,6 +81,8 @@ export function CreateProjectForm({
   useEffect(() => {
     onBusyChangeRef.current?.(pending);
   }, [pending]);
+  // Removed mid-create (its computer disconnected): the parent must not stay locked.
+  useEffect(() => () => onBusyChangeRef.current?.(false), []);
   const [error, setError] = useState<string | null>(null);
   const [pathExists, setPathExists] = useState(false);
   const [pickerPending, setPickerPending] = useState(false);
@@ -95,10 +97,15 @@ export function CreateProjectForm({
       ? window.ade.project.chooseDirectory
       : chooseDirectory;
   const create = createProject ?? window.ade.project.createLocal;
+  // The form is keyed by its computer, so the default folder is read once per
+  // mount: a parent render (another computer ticked for a copy) passes a new
+  // loader but must not overwrite a folder the person chose.
+  const loadDefaultParentDirRef = useRef(loadDefaultParentDir);
+  loadDefaultParentDirRef.current = loadDefaultParentDir;
 
   useEffect(() => {
     let cancelled = false;
-    void loadDefaultParentDir()
+    void loadDefaultParentDirRef.current()
       .then((value) => {
         if (cancelled) return;
         setParentDir(value);
@@ -113,7 +120,7 @@ export function CreateProjectForm({
     return () => {
       cancelled = true;
     };
-  }, [loadDefaultParentDir]);
+  }, []);
 
   const validation = useMemo(() => validateName(name), [name]);
   const trimmedName = name.trim();

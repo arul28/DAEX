@@ -138,10 +138,11 @@ struct ProjectGitHubRepoPicker: View {
     defer { if request == requestId { loading = false } }
     do {
       let next = try await syncService.listMachineGitHubRepos(search: query, onMachine: machineKey)
-      guard request == requestId else { return }
+      // A newer search may still be in its typing pause (no new request yet): its text wins too.
+      guard request == requestId, query == search, !Task.isCancelled else { return }
       repos = next
     } catch {
-      guard request == requestId, !Task.isCancelled, !(error is CancellationError) else { return }
+      guard request == requestId, query == search, !Task.isCancelled, !(error is CancellationError) else { return }
       errorMessage = SyncUserFacingError.message(for: error)
     }
   }
