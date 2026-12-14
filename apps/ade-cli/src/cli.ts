@@ -1435,6 +1435,7 @@ export type FormatterId =
   | "models-catalog"
   | "models-sheet"
   | "machine-update-status"
+  | "machine-update-track"
   | "notify"
   | "remote-mcp"
   | "passwords"
@@ -6205,9 +6206,24 @@ ${CURSOR_CLOUD_HELP.cloud}`,
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
     $ daex update status                            This machine's version and last update, and the open app's updater
     $ daex update check                             Whether this machine's release is there (changes nothing)
+    $ daex update track                             Which track this computer follows, and the account's
+    $ daex update track beta                        Switch the account to Beta
+    $ daex update track stable                      Switch the account back to Stable
+
+  Stable and Beta are update tracks of the same install; a build's version
+  says which (X.Y.Z-beta.N is Beta). Signed in, one choice covers every
+  signed-in computer and ${BRAND.CLOUD_NAME}: \`daex update track beta\` on any of
+  them switches them all, and no machine keeps the other track by choice. Each
+  computer picks up the choice on its next update check and installs that
+  track's build under its own update settings (or now, with \`daex update\` on
+  it); until then it keeps running its current build. A computer whose local
+  databases are newer than the target track holds safely on its current track
+  until that track's build catches up. Signed out, the choice is this computer
+  only.
 
   To update another machine, run \`daex update\` on it, or press Update &
-  restart for it in the ${BRAND.NAME} app or on the phone.
+  restart for it in the ${BRAND.NAME} app or on the phone. \`daex update track\`
+  is the one command that moves the whole account's track.
 
   If the brain on this machine does not start, run \`daex brain update\`: it
   updates the runtime without the brain.
@@ -42636,6 +42652,67 @@ function formatMachineUpdateStatus(value: unknown): string {
     : `${head}\nNo ${BRAND.NAME} app is open on this machine.`;
 }
 
+/**
+ * `daex update track`: the track this computer follows, and the one account
+ * choice behind every signed-in computer and DAEX Cloud. The result carries the
+ * raw names ("stable", "beta"); a person reads "Stable" and "Beta".
+ */
+function formatMachineUpdateTrack(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const label = (track: string | null): string | null =>
+    track === "beta" ? "Beta" : track === "stable" ? "Stable" : null;
+  const running = label(asString(result.runningTrack));
+  const local = label(asString(result.localTrack));
+  const account = label(asString(result.accountTrack));
+  const accountError = asString(result.accountTrackError);
+  const accountSource = asString(result.accountTrackSource);
+  const message = asString(result.message);
+  const ring = asString(result.ring);
+  const halted = result.halted === true;
+  // A switch just made leads with what it changed; the facts follow it.
+  const lines = message ? [message] : [];
+  const rows: Array<[string, unknown]> = [
+    ["account", account ?? (accountError ? "could not be read just now" : accountSource ? "not set" : "none")],
+    ["this computer", running ? `runs ${running}` : null],
+    ["saved choice", local],
+  ];
+  if (ring) rows.push(["ring", ring]);
+  if (halted) rows.push(["updates", "paused by the server"]);
+  lines.push(renderKeyValues(`${BRAND.NAME} update track`, rows));
+  if (!message) {
+    if (account) {
+      lines.push(
+        `Every signed-in computer and ${BRAND.CLOUD_NAME} follows ${account}. Each picks up the choice on its next update check `
+        + "and installs under its own update settings; `daex update` here installs one now.",
+      );
+    } else if (accountError) {
+      lines.push(
+        "Could not read your account's track just now; this computer's saved choice is the one shown. "
+        + "Check your connection and run it again.",
+      );
+    } else if (accountSource) {
+      lines.push(
+        "Your account has not chosen a track yet, so each computer keeps its own saved choice. "
+        + `\`${BRAND.CLI} update track <stable|beta>\` sets one for every signed-in computer and ${BRAND.CLOUD_NAME}.`,
+      );
+    } else {
+      lines.push(
+        "No account is read here, so this computer keeps its own choice. "
+        + "Signed in, one account-wide choice covers every computer and " + BRAND.CLOUD_NAME + ".",
+      );
+    }
+    if (account && running && running !== account) {
+      lines.push(
+        `This computer still runs ${running}. It picks up ${account} on its next update check and installs under its own `
+        + "update settings; `daex update` here installs one now.",
+      );
+    } else if (!account && local && running && local !== running) {
+      lines.push(`The saved choice is ${local}; \`${BRAND.CLI} update\` installs it on this computer.`);
+    }
+  }
+  return lines.join("\n");
+}
+
 function formatUpdateStatus(value: unknown, title = `${BRAND.NAME} update`): string {
   if (!isRecord(value)) return JSON.stringify(value, null, 2);
   const errorDetails = isRecord(value.errorDetails) ? value.errorDetails : null;
@@ -46929,7 +47006,10 @@ function brainStatusFormatter(rest: string[]): FormatterId | undefined {
   const words = rest.filter((arg) => arg !== "--" && !arg.startsWith("-"));
   const sub = words[0] ?? "status";
   // Any "status" word makes `brain update` the status read (`parseBrainUpdateArgs`).
-  if (sub === "update") return words.includes("status") ? "machine-update-status" : undefined;
+  if (sub === "update") {
+    if (words.includes("track")) return "machine-update-track";
+    return words.includes("status") ? "machine-update-status" : undefined;
+  }
   return sub === "status" || sub === "show" ? "brain-status" : undefined;
 }
 
@@ -47808,6 +47888,11 @@ function formatTextOutput(
       // The argv only guesses (a flag value can read "status"); the result says which ran.
       return isRecord(value) && value.action === "update-status"
         ? formatMachineUpdateStatus(value)
+        : formatTextOutput(value, undefined);
+    case "machine-update-track":
+      // The argv only guesses (a flag value can read "track"); the result says which ran.
+      return isRecord(value) && value.action === "update-track"
+        ? formatMachineUpdateTrack(value)
         : formatTextOutput(value, undefined);
     case "github-app-auth":
       return formatGithubAppUserAuth(value);
