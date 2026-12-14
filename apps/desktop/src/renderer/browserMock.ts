@@ -4372,6 +4372,13 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "eta": "About 1 min",
         "costKind": "free",
         "costBadge": "Free",
+        "onPhone": {
+          "subtitle": "Opens in the Expo Go app on this iPhone. Changes show up instantly.",
+          "needs": [
+            "Install Expo Go from the App Store (free).",
+            "Your Windows PC sends the app to this iPhone, so it works while it’s on. It isn’t installed as its own app."
+          ]
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "publishes": true
@@ -4469,18 +4476,33 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "physical-iphone",
         "label": "Plug in your iPhone",
-        "subtitle": "Installs straight from your Mac. The quickest way to try changes.",
+        "subtitle": "Installs straight from your Mac Studio. The quickest way to try changes.",
         "needs": [
-          "Your Mac installs the app on your iPhone directly, like Xcode does.",
+          "Your Mac Studio installs the app on your iPhone directly, like Xcode does.",
           "Free. With a free Apple ID the app works for 7 days, then I reinstall it."
         ],
         "costKind": "free",
         "costBadge": "Free",
+        "onPhone": {
+          "label": "Install on this iPhone",
+          "subtitle": "Your Mac Studio installs it on this iPhone.",
+          "needs": [
+            "Your Mac Studio installs the app on this iPhone directly, like Xcode does.",
+            "Free. With a free Apple ID the app works for 7 days, then I reinstall it."
+          ],
+          "setup": [
+            "Plug this iPhone into your Mac Studio with a cable. After the first time, being on the same Wi‑Fi is enough.",
+            "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
+            "First time only: open Settings › Privacy & Security on this iPhone, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep it plugged in for a minute, then look again.",
+            "This iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
+            "Keep this iPhone unlocked, then tap Check again."
+          ]
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "unavailable": "Not connected",
         "setup": [
-          "Plug your iPhone into this Mac with a cable. After the first time, being on the same Wi‑Fi is enough.",
+          "Plug your iPhone into your Mac Studio with a cable. After the first time, being on the same Wi‑Fi is enough.",
           "Unlock your iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
           "First time only: on your iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep the phone plugged in for a minute, then look again.",
           "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
@@ -4499,6 +4521,14 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "eta": "5–10 min the first time",
         "costKind": "free",
         "costBadge": "Free",
+        "onPhone": {
+          "subtitle": "Tap to install on this iPhone. It walks you through a one-time setup.",
+          "needs": [
+            "First time only: turn on Developer Mode on this iPhone (needs a restart).",
+            "Install AppDrop’s VPN profile when it asks. It stays on this iPhone and is only used to install the app.",
+            "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days."
+          ]
+        },
         "recommended": true,
         "requiresSpendConsent": false,
         "publishes": true
@@ -4515,6 +4545,13 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "eta": "About 1 min",
         "costKind": "free",
         "costBadge": "Free",
+        "onPhone": {
+          "subtitle": "Opens in the Expo Go app on this iPhone. Changes show up instantly.",
+          "needs": [
+            "Install Expo Go from the App Store (free).",
+            "Your Mac Studio sends the app to this iPhone, so it works while it’s on. It isn’t installed as its own app."
+          ]
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "publishes": true

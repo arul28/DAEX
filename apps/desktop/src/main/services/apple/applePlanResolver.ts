@@ -32,6 +32,7 @@ import {
   type MobilePlanIntent,
   type MobilePlanCheck,
   type MobilePlanOption,
+  type ApplePlanOnPhone,
   type MobilePlanStep,
   applePlanHasBlockers,
   applePlanPriceKey,
@@ -539,9 +540,14 @@ function isLocalMacReady(readiness: AppleHostReadiness): boolean {
 
 /* The card's words, one place: each option's line, its "?" and its setup. */
 
-/** "your Mac Studio", or "this Mac" for the computer the plan runs on. */
-function macPlace(name: string, local: boolean): string {
-  return local ? "this Mac" : `your ${name}`;
+/** "your Mac Studio": a card may be read on another computer or the phone, so never "this Mac". */
+function macPlace(name: string): string {
+  return `your ${name}`;
+}
+
+/** The computer the plan runs on, by its name. */
+function hostPlace(host: MobilePlanFacts["host"]): string {
+  return host.machineName ? macPlace(host.machineName) : host.platform === "darwin" ? "your Mac" : "your computer";
 }
 
 function capitalized(text: string): string {
@@ -626,19 +632,35 @@ function phoneName(device: ApplePlanPhysicalIphone, all: readonly ApplePlanPhysi
   return `${device.name} (${device.model})`;
 }
 
-const PHYSICAL_IPHONE_SUBTITLE = "Installs straight from your Mac. The quickest way to try changes.";
-const PHYSICAL_IPHONE_NEEDS = [
-  "Your Mac installs the app on your iPhone directly, like Xcode does.",
+const physicalIphoneSubtitle = (mac: string) => `Installs straight from ${mac}. The quickest way to try changes.`;
+const physicalIphoneNeeds = (mac: string) => [
+  `${capitalized(mac)} installs the app on your iPhone directly, like Xcode does.`,
   "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
 ];
 /** Getting an iPhone ready for a direct install, the first time, step by step. */
-const PHYSICAL_IPHONE_SETUP = [
-  "Plug your iPhone into this Mac with a cable. After the first time, being on the same Wi‑Fi is enough.",
+const physicalIphoneSetup = (mac: string) => [
+  `Plug your iPhone into ${mac} with a cable. After the first time, being on the same Wi‑Fi is enough.`,
   "Unlock your iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
   "First time only: on your iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep the phone plugged in for a minute, then look again.",
   "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
   "Keep the phone unlocked, then tap Check again.",
 ];
+/** The same, for the person holding the phone the card is read on. */
+const physicalIphoneOnPhone = (mac: string, label: string): ApplePlanOnPhone => ({
+  label,
+  subtitle: `${capitalized(mac)} installs it on this iPhone.`,
+  needs: [
+    `${capitalized(mac)} installs the app on this iPhone directly, like Xcode does.`,
+    "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
+  ],
+  setup: [
+    `Plug this iPhone into ${mac} with a cable. After the first time, being on the same Wi‑Fi is enough.`,
+    "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
+    "First time only: open Settings › Privacy & Security on this iPhone, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep it plugged in for a minute, then look again.",
+    "This iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
+    "Keep this iPhone unlocked, then tap Check again.",
+  ],
+});
 
 /** Why no iPhone is ready for a direct install, in a word or two. */
 function phoneUnavailable(devices: readonly ApplePlanPhysicalIphone[]): string {
@@ -832,7 +854,7 @@ function expoGoPhoneOption(input: {
   const off = !input.laneId
     ? { unavailable: "Not set up yet", setup: ["Ask me to set this app up for your phone first.", "Then ask me again."] }
     : !compatibility || compatibility.offline
-      ? { unavailable: "Couldn’t check", setup: ["Check this computer’s internet connection.", "Then ask me again."] }
+      ? { unavailable: "Couldn’t check", setup: [`Check that ${hostPlace(facts.host)} is online.`, "Then ask me again."] }
       : !compatibility.compatible
         ? newer
           ? { unavailable: "Expo Go is behind", setup: ["This app uses a newer Expo version than the Expo Go app does yet.", "Use the install link instead, or ask me to move the app to the version Expo Go has."] }
@@ -851,13 +873,21 @@ function expoGoPhoneOption(input: {
         ? "Your computer sends the app to your phone, so it works while your computer is on. Changes show up on your phone right away."
         : "Your computer sends the app to your phone, so it works while your computer is on. It isn’t installed as its own app.",
     ],
+    // Read on the phone itself: no code to scan, the button opens Expo Go.
+    onPhone: {
+      subtitle: "Opens in the Expo Go app on this iPhone. Changes show up instantly.",
+      needs: [
+        "Install Expo Go from the App Store (free).",
+        `${capitalized(hostPlace(facts.host))} sends the app to this iPhone, so it works while it’s on. It isn’t installed as its own app.`,
+      ],
+    },
     eta: "About 1 min",
     cost: { kind: "free", label: "Free", requiresSpendConsent: false },
     recommended: false,
     publishes: true,
     requires: [],
     caveats: [
-      "Keep this computer on and the preview running while it's open. The link works for 4 hours.",
+      `Keep ${hostPlace(facts.host)} on and the preview running while it's open. The link works for 4 hours.`,
       "Anyone with the link can open it, so keep it private.",
       ...(compatibility && !compatibility.compatible ? [compatibility.reason] : []),
     ],
@@ -1077,9 +1107,9 @@ export function resolveMobilePlan(input: {
       options.push({
         id: "local-mac",
         label: name,
-        subtitle: macSubtitle(intent, "this Mac", true),
+        subtitle: macSubtitle(intent, hostPlace(facts.host), true),
         eta: intent === "test" ? "2–4 min" : facts.host.hasLaneSimulator ? "About 1 min" : "2–4 min",
-        needs: macNeeds(intent, "this Mac", true),
+        needs: macNeeds(intent, hostPlace(facts.host), true),
         recommended: true,
         cost: {
           kind: "free",
@@ -1106,7 +1136,7 @@ export function resolveMobilePlan(input: {
     for (const peer of facts.fleet.peers.filter((p) => !p.isCloudMac)) {
       const machineTarget = peer.machineKey;
       const off = peerUnavailable(peer);
-      const place = macPlace(peer.name, false);
+      const place = macPlace(peer.name);
       options.push({
         id: `peer-mac:${peer.machineKey}`,
         label: peer.name,
@@ -1408,9 +1438,10 @@ export function resolveMobilePlan(input: {
       : null;
     if (laneOnly) notices.push("Phone previews and install links run in a lane. Open a lane for this app, then plan again.");
 
-    // The person's own iPhone, straight from this Mac: always on the card on a
-    // Mac, with how to get it ready when no phone is ready.
+    // The person's own iPhone, straight from the Mac the plan runs on: always
+    // on the card on a Mac, with how to get it ready when no phone is ready.
     let phoneReady = false;
+    const mac = hostPlace(facts.host);
     if (phone && iosApp && facts.host.platform === "darwin") {
       if (facts.physicalIphone.hint) notices.push(facts.physicalIphone.hint);
       if (!canArchive && facts.host.detail) notices.push(facts.host.detail);
@@ -1422,12 +1453,14 @@ export function resolveMobilePlan(input: {
         options.push({
           id: `physical-iphone:${device.udid}`,
           label: phoneName(device, facts.physicalIphone.devices),
-          subtitle: PHYSICAL_IPHONE_SUBTITLE,
+          subtitle: physicalIphoneSubtitle(mac),
+          // On the phone, one ready phone is the one in their hand.
+          onPhone: physicalIphoneOnPhone(mac, ready.length === 1 ? "Install on this iPhone" : `Install on ${phoneName(device, facts.physicalIphone.devices)}`),
           eta: "2–4 min",
           recommended: device.udid === facts.physicalIphone.savedUdid || ready.length === 1,
           cost: free,
           caveats: capsCaveats, requires: ["Keep the iPhone unlocked and trusted"],
-          needs: PHYSICAL_IPHONE_NEEDS,
+          needs: physicalIphoneNeeds(mac),
           ...(facts.host.machineKey ? { machineKey: facts.host.machineKey } : {}),
           steps: [{
             label: `Build, install and run on ${device.name}`,
@@ -1440,12 +1473,15 @@ export function resolveMobilePlan(input: {
         const off = xcodeGen
           ? { unavailable: "Not set up yet", setup: ["This app’s Xcode project has to be made first. Ask me to make it.", "Then tap Check again."] }
           : !canArchive
-            ? { unavailable: "Needs Xcode", setup: ["Install Xcode from the App Store on this Mac and open it once.", "Then tap Check again."] }
-            : { unavailable: phoneUnavailable(facts.physicalIphone.devices), setup: PHYSICAL_IPHONE_SETUP };
+            ? { unavailable: "Needs Xcode", setup: [`Install Xcode from the App Store on ${mac} and open it once.`, "Then tap Check again."] }
+            : { unavailable: phoneUnavailable(facts.physicalIphone.devices), setup: physicalIphoneSetup(mac) };
+        const onPhone = physicalIphoneOnPhone(mac, "Install on this iPhone");
         options.push({
           id: "physical-iphone", label: "Plug in your iPhone",
-          subtitle: PHYSICAL_IPHONE_SUBTITLE,
-          needs: PHYSICAL_IPHONE_NEEDS,
+          subtitle: physicalIphoneSubtitle(mac),
+          needs: physicalIphoneNeeds(mac),
+          // The phone's own setup steps only where the desktop shows the phone ones.
+          onPhone: !xcodeGen && canArchive ? onPhone : { ...onPhone, setup: off.setup },
           recommended: false, cost: free, caveats: [], requires: [],
           ...off,
           steps: [],
@@ -1489,6 +1525,15 @@ export function resolveMobilePlan(input: {
             "Each friend turns on Developer Mode and installs AppDrop’s VPN profile the first time.",
             "With a free Apple ID, the app needs refreshing every 7 days.",
           ],
+        // Read on the phone itself, the link opens right there.
+        ...(phone ? { onPhone: {
+          subtitle: "Tap to install on this iPhone. It walks you through a one-time setup.",
+          needs: [
+            "First time only: turn on Developer Mode on this iPhone (needs a restart).",
+            "Install AppDrop’s VPN profile when it asks. It stays on this iPhone and is only used to install the app.",
+            "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days.",
+          ],
+        } } : {}),
         ...(needsLane ?? noBuilder ?? {}),
         steps: [
           { label: "Check the build before anything is published", argv: [...upload, "--dry-run", "--text"] },
@@ -1511,7 +1556,7 @@ export function resolveMobilePlan(input: {
       // Whether anything here can build it, connected or not: never a route that dead-ends after sign-in.
       const shipping = resolveMobilePlan({ ...input, intent: "ship", change: false });
       const off = facts.asc.offHere
-        ? { unavailable: "Off on this computer", setup: ["Turn on App Store Connect for this computer in Settings › Integrations.", "Then ask me again."] }
+        ? { unavailable: "Turned off", setup: [`Turn on App Store Connect for ${hostPlace(facts.host)} in Settings › Integrations.`, "Then ask me again."] }
         : shipping?.mode === "block"
           ? { unavailable: "Can’t build it here", setup: [`TestFlight needs a Mac with Xcode, or ${BRAND.CLOUD_NAME}, to build the app.`, "Then ask me again."] }
           : null;
@@ -1765,7 +1810,7 @@ export function resolveMobilePlan(input: {
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
         // (A single team's id stays the destination's, so a saved release host matches; its argv
         // carries --team, and a late answer is refused when that argv changed: `sameRoute`.)
-        label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On this Mac" : `On your ${name}`,
+        label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : `On your ${name}`,
         subtitle: cloud
           ? `${forTeam}Builds in the cloud. Nothing needed from your Macs.`
           : `${forTeam}Your Mac builds it and sends it to Apple. Keep it on until it’s done.`,
@@ -1850,7 +1895,9 @@ function cardOption(opt: MobilePlanOption): ApplePlanCardMetadata["options"][num
     costKind: opt.cost.kind,
     costBadge: opt.cost.label,
     ...(opt.cost.outsideAccount ? { costOutside: true } : {}),
-    ...(opt.outsideReady ? { outsideReady: true } : {}),
+    // Said either way, so a card can tell "not connected" from an older brain.
+    ...(opt.cost.outsideAccount ? { outsideReady: opt.outsideReady === true } : {}),
+    ...(opt.onPhone ? { onPhone: opt.onPhone } : {}),
     recommended: opt.recommended,
     requiresSpendConsent: opt.cost.requiresSpendConsent,
     ...(opt.unavailable ? { unavailable: opt.unavailable } : {}),

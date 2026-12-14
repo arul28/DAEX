@@ -296,6 +296,18 @@ export type MobilePlanStep = {
   argv: string[];
 };
 
+/**
+ * An option's words for a card read on the iPhone it would install on (the
+ * phone app): "Install on this iPhone", setup steps for the person holding it.
+ * Each field replaces the desktop one; a missing field keeps it.
+ */
+export type ApplePlanOnPhone = {
+  label?: string;
+  subtitle?: string;
+  needs?: string[];
+  setup?: string[];
+};
+
 export type MobilePlanOption = {
   id: string;
   label: string;
@@ -323,6 +335,8 @@ export type MobilePlanOption = {
   machineKey?: string | null;
   /** The outside account its cost names (Apple's) is already connected. */
   outsideReady?: boolean;
+  /** The words for a card read on the phone itself (see ApplePlanOnPhone). */
+  onPhone?: ApplePlanOnPhone;
   /**
    * A ship card's fix for one readiness line ("Fix it for me"): picking it is
    * the person's consent for that one change, never an upload.
@@ -498,8 +512,14 @@ export type ApplePlanCardOption = {
   unavailable?: string;
   /** Step-by-step setup for an unavailable option, behind "Set it up". */
   setup?: string[];
-  /** The outside account the badge names is already connected ("Apple account connected"). */
+  /**
+   * Whether the outside account the badge names is connected ("Apple account
+   * connected"). False means not yet: the button connects it. Absent from an
+   * older brain, which keeps the option's own button.
+   */
   outsideReady?: boolean;
+  /** The words for a card read on the phone itself; desktop ignores it. */
+  onPhone?: ApplePlanOnPhone;
   /** The account machine this option runs on, for its usual icon and color. */
   machineKey?: string;
   /** A checklist line's fix, not a place to run: the card shows it as that line's button. */
@@ -538,6 +558,23 @@ export type ApplePlanCardMetadata = {
    */
   receipt?: string;
 };
+
+function cleanSteps(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const steps = value.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10);
+  return steps.length ? steps : null;
+}
+
+function readOnPhone(value: unknown): ApplePlanOnPhone | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : null;
+  const subtitle = typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle.trim() : null;
+  const needs = cleanSteps(raw.needs);
+  const setup = cleanSteps(raw.setup);
+  if (!label && !subtitle && !needs && !setup) return null;
+  return { ...(label ? { label } : {}), ...(subtitle ? { subtitle } : {}), ...(needs ? { needs } : {}), ...(setup ? { setup } : {}) };
+}
 
 /**
  * The answers key a closed card's receipt carries when a newer card from the
@@ -587,7 +624,8 @@ export function readApplePlanCard(
       ...(Array.isArray(opt.setup) && opt.setup.some((step) => typeof step === "string" && step.trim())
         ? { setup: opt.setup.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10) }
         : {}),
-      ...(opt.outsideReady === true ? { outsideReady: true } : {}),
+      ...(typeof opt.outsideReady === "boolean" ? { outsideReady: opt.outsideReady } : {}),
+      ...(readOnPhone(opt.onPhone) ? { onPhone: readOnPhone(opt.onPhone)! } : {}),
       ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
       ...(opt.fix === true ? { fix: true } : {}),
       ...(opt.publishes === true ? { publishes: true } : {}),
