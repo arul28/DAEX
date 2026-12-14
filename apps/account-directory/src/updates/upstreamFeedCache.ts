@@ -172,7 +172,11 @@ export function createUpstreamFeedCache(deps: {
     const taken = slots.filter((slot) => remember(slot, url, copy));
     if (!cache) return;
     const { order: _order, ...stored } = copy;
-    for (const slot of taken) await writeEdgeCopy(cache, url, slot, stored);
+    for (const slot of taken) {
+      // Checked again before each write: a newer read may have taken the slot during the last await.
+      if (memory[slot].get(url) !== copy) continue;
+      await writeEdgeCopy(cache, url, slot, stored);
+    }
   };
 
   /** An active 429 rest outlives any overlapping read; otherwise the latest failure sets it. */
