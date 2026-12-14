@@ -4,7 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathComparisonKey } from "../../desktop/src/main/services/shared/pathCompare";
-import { isRecord, type JsonObject } from "./cli";
+import { pathIsWithinRoot } from "../../desktop/src/shared/pathContainment";
+import { findProjectRoots, getGitRemote, isRecord, type JsonObject } from "./cli";
 import { pushFileToWorkCopy, type WorkCopyFileCall } from "./cliRemoteWork";
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -22,6 +23,43 @@ import { pushFileToWorkCopy, type WorkCopyFileCall } from "./cliRemoteWork";
    For an Expo preview a follower keeps the copy in step with edits here, so
    Metro there sees each save and Fast Refresh shows it.
    ────────────────────────────────────────────────────────────────────────── */
+
+/** `target`'s real path, or its plain resolved path when it is missing. */
+export function realPathOf(target: string): string {
+  try {
+    return fs.realpathSync.native(path.resolve(target));
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+/** The project this shell runs in: the chat's (`ADE_PROJECT_ROOT`), else the one found above the working folder. */
+export function shellProjectRoot(): string {
+  return process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot;
+}
+
+/** A folder outside this shell's project (the person's own app folder), read by its real path. */
+export function isOutsideShellProject(value: string): boolean {
+  return !pathIsWithinRoot(realPathOf(shellProjectRoot()), realPathOf(value));
+}
+
+/**
+ * A named app folder that is not inside a git checkout of this shell's
+ * project with an origin (its lane, its primary checkout): another Mac can
+ * build only from a folder copy of it. Inside such a checkout the git work
+ * copy carries it, as before.
+ */
+export function namesFolderForCopy(value: string): boolean {
+  return isOutsideShellProject(value) || !getGitRemote(shellProjectRoot());
+}
+
+/** A folder far too broad to send: a drive root, the home folder or above it, the temp folder or above it. */
+export function isTooBroadToSend(root: string): boolean {
+  const real = realPathOf(root);
+  return real === path.parse(real).root
+    || pathIsWithinRoot(real, realPathOf(os.homedir()))
+    || pathIsWithinRoot(real, realPathOf(os.tmpdir()));
+}
 
 /** The folder's id on this machine: its real path, case-folded where the disk folds case. Never sent as a path. */
 export function remoteFolderId(root: string): string {
@@ -176,13 +214,52 @@ function processAlive(pid: number): boolean {
   }
 }
 
-/** The pid of a follower already keeping this folder in step with this Mac, or null. */
-export function runningFollower(machine: string, root: string): number | null {
+/** A follower refreshes its lock this often; one not refreshed for `FOLLOW_LOCK_STALE_MS` is gone. */
+const FOLLOW_HEARTBEAT_MS = 60_000;
+const FOLLOW_LOCK_STALE_MS = 5 * 60_000;
+
+/**
+ * The pid of a live follower in a lock file, or null. A lock nobody
+ * refreshed lately was left by a follower that was killed or crashed: its pid
+ * may name another process by now, so it is never trusted.
+ */
+function lockHolder(lock: string): number | null {
   try {
-    const held = JSON.parse(fs.readFileSync(followLockPath(machine, remoteFolderId(root)), "utf8")) as { pid?: unknown };
+    if (Date.now() - fs.statSync(lock).mtimeMs > FOLLOW_LOCK_STALE_MS) return null;
+    const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown };
     return typeof held.pid === "number" && held.pid !== process.pid && processAlive(held.pid) ? held.pid : null;
   } catch {
     return null;
+  }
+}
+
+/** The pid of a follower already keeping this folder in step with this Mac, or null. */
+export function runningFollower(machine: string, root: string): number | null {
+  return lockHolder(followLockPath(machine, remoteFolderId(root)));
+}
+
+/** Takes the follower lock for this process; false when a live follower holds it. */
+function takeFollowLock(lock: string): boolean {
+  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() });
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(lock, body, { flag: "wx" });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "EEXIST" || lockHolder(lock) !== null) return false;
+      // Left by a follower that is gone.
+      fs.rmSync(lock, { force: true });
+    }
+  }
+  return false;
+}
+
+function releaseFollowLock(lock: string): void {
+  try {
+    const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown };
+    if (held.pid === process.pid) fs.rmSync(lock, { force: true });
+  } catch {
+    // Gone already.
   }
 }
 
@@ -220,14 +297,17 @@ export function startFolderFollower(input: {
 
 /** Stops the follower of this folder and Mac (`daex expo stop`), if one runs. */
 export function stopFolderFollower(machine: string, root: string): boolean {
-  const pid = runningFollower(machine, root);
+  const lock = followLockPath(machine, remoteFolderId(root));
+  const pid = lockHolder(lock);
   if (!pid) return false;
   try {
     process.kill(pid);
-    return true;
   } catch {
     return false;
   }
+  // A killed follower (always on Windows) cannot clear its own lock.
+  fs.rmSync(lock, { force: true });
+  return true;
 }
 
 /**
@@ -245,8 +325,21 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
 }): Promise<{ syncs: number; reason: "idle" | "failing" | "already_running" }> {
   const folderId = remoteFolderId(input.root);
   const lock = followLockPath(input.machine, folderId);
-  if (runningFollower(input.machine, input.root)) return { syncs: 0, reason: "already_running" };
-  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+  if (!takeFollowLock(lock)) return { syncs: 0, reason: "already_running" };
+  const heartbeat = setInterval(() => {
+    const now = new Date();
+    try {
+      fs.utimesSync(lock, now, now);
+    } catch {
+      // Removed by `daex expo stop`; this process is being stopped.
+    }
+  }, FOLLOW_HEARTBEAT_MS);
+  // Stopped by a signal: the lock goes with this process.
+  const onSignal = () => {
+    releaseFollowLock(lock);
+    process.exit(0);
+  };
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.once(signal, onSignal);
   const idleMs = input.idleMs ?? FOLDER_FOLLOW_IDLE_MS;
   let syncs = 0;
   let failures = 0;
@@ -302,14 +395,11 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
     return { syncs, reason };
   } finally {
     watcher.close();
+    clearInterval(heartbeat);
     if (debounce) clearTimeout(debounce);
     if (idle) clearTimeout(idle);
-    try {
-      const held = JSON.parse(fs.readFileSync(lock, "utf8")) as { pid?: unknown };
-      if (held.pid === process.pid) fs.rmSync(lock, { force: true });
-    } catch {
-      // Gone already.
-    }
+    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.removeListener(signal, onSignal);
+    releaseFollowLock(lock);
   }
 }
 

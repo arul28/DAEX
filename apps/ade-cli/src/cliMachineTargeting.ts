@@ -30,7 +30,12 @@ import {
   folderSyncLine,
   followFolderEdits,
   markFolderInstalled,
+  isOutsideShellProject,
+  isTooBroadToSend,
+  namesFolderForCopy,
+  realPathOf,
   remoteFolderId,
+  shellProjectRoot,
   withLocalFolderPath,
   startFolderFollower,
   stopFolderFollower,
@@ -48,7 +53,7 @@ import type { AdeAccountMachine } from "../../desktop/src/shared/types/account";
 import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefaultNames";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
-import { pathIsWithinRoot, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
+import { samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
@@ -669,40 +674,6 @@ const APPLE_FOLDER_MACHINE_ACTIONS: ReadonlySet<string> = new Set([
   "getStatus", "runtimeList", "derivedDataList", "listDevices", "listPhysicalDevices", "deviceList", "getStreamStatus",
 ]);
 
-function realPathOf(target: string): string {
-  try {
-    return fs.realpathSync.native(path.resolve(target));
-  } catch {
-    return path.resolve(target);
-  }
-}
-
-/** A folder outside this shell's project (the person's own app folder), read by its real path. */
-function isOutsideShellProject(value: string): boolean {
-  const shellProject = process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot;
-  return !pathIsWithinRoot(realPathOf(shellProject), realPathOf(value));
-}
-
-/**
- * A named app folder that is not inside a git checkout of this shell's
- * project with an origin (its lane, its primary checkout): another Mac can
- * build only from a folder copy of it. Inside such a checkout the git work
- * copy carries it, as before.
- */
-function namesFolderForCopy(value: string): boolean {
-  if (isOutsideShellProject(value)) return true;
-  const shellProject = process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot;
-  return !getGitRemote(shellProject);
-}
-
-/** A folder far too broad to send: a drive root, the home folder or above it, the temp folder or above it. */
-function isTooBroadToSend(root: string): boolean {
-  const real = realPathOf(root);
-  return real === path.parse(real).root
-    || pathIsWithinRoot(real, realPathOf(os.homedir()))
-    || pathIsWithinRoot(real, realPathOf(os.tmpdir()));
-}
-
 /**
  * The person's own app folder an Apple call on `machine` carries as a folder
  * copy, or null for this checkout's work copy as before: a named folder
@@ -1080,7 +1051,7 @@ export async function createMachineRemoteConnection(
     if (localProjectId) return localProjectId;
     // A person's own folder is never made a project for proof: the proof goes
     // to the project this command runs from (the lane's), as a proof here would.
-    const proofRoot = folderRoot ? (process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot) : roots.projectRoot;
+    const proofRoot = folderRoot ? (shellProjectRoot()) : roots.projectRoot;
     const registered = await socketClient.request(
       "projects.add",
       automaticProjectRegistrationParams(proofRoot),
@@ -1564,7 +1535,7 @@ export async function createMachineRemoteConnection(
         await resolveAppleNamedFolder({
           requested: root,
           laneRoot: process.env.ADE_WORKSPACE_ROOT?.trim() || null,
-          projectRoot: process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot,
+          projectRoot: shellProjectRoot(),
           mode: "read",
         });
       } catch (error) {

@@ -74,6 +74,7 @@ import {
   openRemoteFolderCopy,
   remoteFolderArchiveName,
   RemoteFolderError,
+  type RemoteFolderCopy,
 } from "../../desktop/src/main/services/remoteWork/remoteWorkFolders";
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
@@ -3451,19 +3452,21 @@ async function prepareCallerWorkCopy(
  * remoteWorkFolders.ts), or null when the call names no folder. A folder
  * named but never synced is refused: the caller syncs before every build.
  */
-function callerFolderCopy(session: SessionState, folder: unknown): { laneId: string; path: string } | null {
-  if (!isRecord(folder)) return null;
-  const owner = workCopyOwner(session);
-  const peerDeviceId = parseForeignCallerSessionId(owner)?.peerDeviceId ?? "";
-  const copy = findRemoteFolderCopy(peerDeviceId, folder.id);
+function callerFolderCopy(session: SessionState, folder: unknown): RemoteFolderCopy | null {
+  return isRecord(folder) ? requireCallerFolderCopy(workCopyOwner(session), folder) : null;
+}
+
+/** The copy of the folder `folder` names that the calling chat's machine (`owner`) synced here, or a refusal. */
+function requireCallerFolderCopy(owner: string, folder: unknown): RemoteFolderCopy {
+  const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", isRecord(folder) ? folder.id : null);
   if (!copy) {
     throw new JsonRpcError(
       JsonRpcErrorCode.invalidParams,
-      "Your app's folder is not on this Mac yet. Run the preview or build again: it sends the folder first.",
+      "Your app's folder is not on this Mac yet. Run the command again: it sends the folder first.",
       { code: "folder_copy_missing", retryable: true },
     );
   }
-  return { laneId: copy.laneId, path: copy.path };
+  return copy;
 }
 
 /** How many of the files a sync kept in place an answer names. */
@@ -10031,22 +10034,19 @@ async function runTool(args: {
           };
         }
         case "folder_apply": {
-          const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", isRecord(toolArgs.folder) ? toolArgs.folder.id : null);
-          if (!copy) throw new RemoteFolderError("folder_copy_missing", "Your app's folder is not on this Mac yet; run the command again.");
+          const copy = requireCallerFolderCopy(owner, toolArgs.folder);
           const applied = await applyRemoteFolderSync(copy, { archive: toolArgs.archive ?? null, deletes: toolArgs.deletes, manifest: toolArgs.manifest, base: toolArgs.base });
           return { laneId: applied.laneId, written: applied.written, deleted: applied.deleted, stale: applied.stale, revision: applied.revision };
         }
         case "folder_installed": {
-          const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", isRecord(toolArgs.folder) ? toolArgs.folder.id : null);
-          if (!copy) throw new RemoteFolderError("folder_copy_missing", "Your app's folder is not on this Mac yet; run the command again.");
+          const copy = requireCallerFolderCopy(owner, toolArgs.folder);
           await markRemoteFolderInstalled(copy, toolArgs.installedDeps);
           return { installedDeps: copy.installedDeps };
         }
         case "push_begin": {
           if (isRecord(toolArgs.folder)) {
             // The archive of a folder sync's changed files, into the copy's own `incoming` folder.
-            const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", toolArgs.folder.id);
-            if (!copy) throw new RemoteFolderError("folder_copy_missing", "Your app's folder is not on this Mac yet; run the command again.");
+            const copy = requireCallerFolderCopy(owner, toolArgs.folder);
             return files.beginPush({ owner, copyRoot: copy.incoming, path: toolArgs.path, size: toolArgs.size, sha256: toolArgs.sha256 });
           }
           // Made at the caller's commit when missing, used as it is otherwise

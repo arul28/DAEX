@@ -1814,7 +1814,7 @@ function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
     while (argv[at] === "--workspace-root" || argv[at] === "--project-root") at += 2;
     const [family, verb] = [argv[at], argv[at + 1]];
     const machineAt = argv.indexOf("--machine");
-    const otherMac = machineAt >= 0 && argv[machineAt + 1] !== "cloud";
+    const otherMac = machineAt >= 0 && argv[machineAt + 1] !== "cloud" && (family === "apple" || family === "expo");
     if (!family || !verb || (!otherMac && !OUTSIDE_FOLDER_VERBS[family]?.has(verb))) return [...argv];
     const flags = [
       ...(argv.includes("--project-root") || argv.includes("--workspace-root") ? [] : ["--project-root", root]),
