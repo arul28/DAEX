@@ -17890,7 +17890,16 @@ function AgentChatPaneContent({
       if (kind === "chat" && confirmCloudFreeModelSendRef.current) {
         const confirmed = await confirmCloudFreeModelSendRef.current(snapshot, {
           stillWanted: () => paneMountedRef.current,
-          onNoFreeModel: () => setError({ message: "Select a model first", kind: "hint" }),
+          onNoFreeModel: () => {
+            // No free model to fall back on: point at the two ways forward
+            // instead of a bare "Select a model" with nothing to select.
+            showToast({
+              tone: "info",
+              title: "No free model is open right now",
+              message: "Add an API key or sign in to a provider.",
+              actions: [{ label: "Open AI settings", onClick: openHarnessSettings }],
+            });
+          },
         });
         if (!confirmed) return;
         snapshot = confirmed;
@@ -18144,6 +18153,7 @@ function AgentChatPaneContent({
     modelId,
     onLaunchCliSession,
     onShowChatDraft,
+    openHarnessSettings,
     openLaunchedDraftSession,
     patchDraftLaunchJob,
     parallelLaunchBusy,
@@ -24065,7 +24075,7 @@ function AgentChatPaneContent({
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
   const composerAboveSlot = useMemo(() => {
-    const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} onAction={openAdeCloudSettings} /> : null;
+    const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
     const laneStatus = selectedSessionId && chatLaneJob ? <CloudLaneChatStatus job={chatLaneJob} /> : null;
     const tierRequests = selectedSessionId && cloudTierRequestCards.length > 0
@@ -24663,7 +24673,7 @@ function AgentChatPaneContent({
       }
       return !draftNewLaneConfig;
     },
-    applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId }) => {
+    applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId, action }) => {
       const chosenLaneId = explicitLaneId?.trim() || null;
       const laneReady = chosenLaneId
         ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
@@ -24676,9 +24686,17 @@ function AgentChatPaneContent({
           kind: "status",
         });
       }
-      if (!next) return laneReady;
+      if (action || !next) return laneReady;
+      // Home sent a model nobody here is signed in to: apply it as DAEX's
+      // pick, not a person's choice, so the free-model draft can still swap
+      // in a model that runs (no "Sign in first" dead end on a first send).
+      const handoffWithoutSignIn = aiStatus?.freeModels?.nothingSignedIn === true
+        && !isFreeModelId(next)
+        && !(aiStatus.availableModelIds ?? []).includes(next);
       const pick = latestPickHandlersRef.current.picker;
-      const applied = pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
+      const applied = handoffWithoutSignIn
+        ? adeModelChangeRef.current?.(next) ?? false
+        : pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
       if (applied !== true) return false;
       const permission = launch.permissionMode;
       if (permission) {
@@ -24812,6 +24830,12 @@ function AgentChatPaneContent({
     focusComposer: () => setComposerFocusRequest((current) => current + 1),
     submit: () => {
       void submit();
+    },
+    onOpenShell: () => {
+      void launchShellForDraftLane();
+    },
+    onOpenImport: () => {
+      setImportBrowserOpen(true);
     },
   });
 
@@ -26484,7 +26508,11 @@ function AgentChatPaneContent({
             sdkSlashCommands={sdkSlashCommands}
             modelId={subagentComposerModel?.modelId ?? (modelId || (launchProvidesComposerFallback && chatLaunch?.modelId ? chatLaunch.modelId : ""))}
             // Only a new draft asks for a pick; an existing chat's model is still being read.
-            modelEmptyLabel={renderedSessionId ? "Loading model…" : undefined}
+            modelEmptyLabel={renderedSessionId
+              ? "Loading model…"
+              // A fresh draft whose model list is still being read: say so,
+              // not "Select model" with nothing to select yet.
+              : freeDefaultDraftOpen && !modelId && (!preferencesReady || loading) ? "Loading models…" : undefined}
             fastModeAllowed={fastModeAllowedForComposer}
             {...(!fastModeAllowedForComposer ? { onFastModeLocked: openFastModeSetting } : {})}
             // A chat launched from a saved preset is named by the preset in the

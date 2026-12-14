@@ -83,9 +83,16 @@ export type GridMetrics = {
   height: number;
 };
 
-export function gridMetrics(availableWidth: number, availableHeight: number): GridMetrics {
-  const columns = Math.max(1, Math.min(MAX_COLUMNS, Math.floor((availableWidth + GRID_GAP) / (COL_MIN + GRID_GAP))));
-  const width = Math.min(availableWidth, columns * (columns >= 4 ? COL_MAX_WIDE : COL_MAX) + (columns - 1) * GRID_GAP);
+export function gridMetrics(
+  availableWidth: number,
+  availableHeight: number,
+  options?: { minColumnWidth?: number; fillWidth?: boolean },
+): GridMetrics {
+  const minCol = options?.minColumnWidth ?? COL_MIN;
+  const columns = Math.max(1, Math.min(MAX_COLUMNS, Math.floor((availableWidth + GRID_GAP) / (minCol + GRID_GAP))));
+  const width = options?.fillWidth
+    ? availableWidth
+    : Math.min(availableWidth, columns * (columns >= 4 ? COL_MAX_WIDE : COL_MAX) + (columns - 1) * GRID_GAP);
   const maxRows = Math.max(1, Math.floor((availableHeight + GRID_GAP) / (ROW_MIN + GRID_GAP)));
   return { columns, maxRows, width, height: availableHeight };
 }

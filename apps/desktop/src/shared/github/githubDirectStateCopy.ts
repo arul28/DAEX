@@ -51,15 +51,20 @@ const capitalized = (text: string): string => text.charAt(0).toUpperCase() + tex
 
 const ownerLabel = (ctx: GithubDirectStateContext): string => ctx.owner ?? "the repository's owner";
 
-/** A GitHub installation page we trust: only on github.com, else the generic list. */
-function installationUrl(url: string | null | undefined): string {
-  if (!url) return GITHUB_INSTALLATIONS_SETTINGS_URL;
+/** `url` when it is an https page on github.com, else null: the only fix links DAEX opens. */
+export function trustedGithubPageUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
   try {
     const parsed = new URL(url);
-    return parsed.protocol === "https:" && parsed.hostname === "github.com" ? parsed.toString() : GITHUB_INSTALLATIONS_SETTINGS_URL;
+    return parsed.protocol === "https:" && parsed.hostname === "github.com" ? parsed.toString() : null;
   } catch {
-    return GITHUB_INSTALLATIONS_SETTINGS_URL;
+    return null;
   }
+}
+
+/** A GitHub installation page we trust: only on github.com, else the generic list. */
+function installationUrl(url: string | null | undefined): string {
+  return trustedGithubPageUrl(url) ?? GITHUB_INSTALLATIONS_SETTINGS_URL;
 }
 
 /**

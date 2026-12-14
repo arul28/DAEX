@@ -52,19 +52,32 @@ export type ScenePreferences = {
 export const SCENE_DEFAULTS_REVISION = 2;
 
 /**
- * The desktop default: a picture that fits the screen, a new one on each wake.
- * Only pictures sharp at the screen's size are in the draw, so a first launch
- * opens on a wallpaper that looks right on that display (`sceneFitsScreen`).
+ * Bundled pictures the shipped default leaves out of the shuffle. A first
+ * launch should open on a calm landscape, not a film-styled starship; the
+ * picture stays in the library and Settings puts it back in.
+ */
+export const DEFAULT_SHUFFLE_EXCLUDE: readonly string[] = ["ade:star-destroyer"];
+
+/**
+ * The default bundled wallpaper for a brand-new desktop install: DAEX's
+ * twilight sky (clouds and stars), sized per screen through `sceneLibrary`.
+ */
+export const DEFAULT_SCENE_IMAGE_ID = "ade:twilight-sky" as const;
+
+/**
+ * The desktop default: DAEX's twilight sky on first launch, crisp at every
+ * display size through `sceneSrcForScreen`. Users can switch to any bundled
+ * scene or turn on shuffle in Settings.
  */
 export const DEFAULT_SCENE_PREFERENCES: ScenePreferences = {
-  mode: "shuffle",
-  imageId: null,
+  mode: "image",
+  imageId: DEFAULT_SCENE_IMAGE_ID,
   showImage: true,
   texture: "none",
-  dim: 30,
+  dim: 24,
   matchTheme: true,
   shuffleEvery: "wake",
-  shuffleExclude: [],
+  shuffleExclude: [...DEFAULT_SHUFFLE_EXCLUDE],
   shuffleInclude: [],
   choiceMade: false,
   defaultsRevision: SCENE_DEFAULTS_REVISION,
@@ -82,10 +95,10 @@ export const WEB_DEFAULT_SCENE_PREFERENCES: ScenePreferences = {
   mode: "plain",
 };
 
-/** This client's default: shuffle on desktop, plain on the hosted web client. */
+/** This client's default: the twilight sky on desktop, plain on the hosted web client. */
 export function defaultScenePreferences(): ScenePreferences {
   const defaults = isWebClientMode() ? WEB_DEFAULT_SCENE_PREFERENCES : DEFAULT_SCENE_PREFERENCES;
-  return { ...defaults, shuffleExclude: [], shuffleInclude: [] };
+  return { ...defaults, shuffleExclude: [...DEFAULT_SHUFFLE_EXCLUDE], shuffleInclude: [] };
 }
 
 const MAX_LISTED = 200;
@@ -113,8 +126,14 @@ export function normalizeScenePreferences(value: unknown): ScenePreferences {
   const dimRaw = typeof raw.dim === "number" && Number.isFinite(raw.dim) ? raw.dim : DEFAULT_SCENE_PREFERENCES.dim;
   const shuffleEvery: SceneShuffleEvery =
     raw.shuffleEvery === "launch" || raw.shuffleEvery === "hour" || raw.shuffleEvery === "day" ? raw.shuffleEvery : "wake";
-  const shuffleExclude = idList(raw.shuffleExclude);
   const shuffleInclude = idList(raw.shuffleInclude);
+  const choiceMade = raw.choiceMade === true;
+  // Someone still on the untouched default (stored before the default left
+  // pictures out) gets the same leave-outs; a picked pool stands as picked.
+  const storedExclude = idList(raw.shuffleExclude);
+  const shuffleExclude = choiceMade
+    ? storedExclude
+    : [...new Set([...storedExclude, ...DEFAULT_SHUFFLE_EXCLUDE.filter((id) => !shuffleInclude.includes(id))])];
   return {
     mode: mode === "image" && !imageId ? "shuffle" : mode,
     imageId,
@@ -125,7 +144,7 @@ export function normalizeScenePreferences(value: unknown): ScenePreferences {
     shuffleEvery,
     shuffleExclude,
     shuffleInclude,
-    choiceMade: raw.choiceMade === true,
+    choiceMade,
     defaultsRevision: SCENE_DEFAULTS_REVISION,
   };
 }

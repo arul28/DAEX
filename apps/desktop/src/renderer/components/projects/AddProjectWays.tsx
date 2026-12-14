@@ -3,7 +3,13 @@ import { CaretDown, Check, Desktop, FolderOpen, FolderPlus, GithubLogo, HardDriv
 import type { CopyPlace } from "./accountProjectCopies";
 import "./projectFlow.css";
 
-export type AddProjectPlace = { key: string; name: string; isLocal: boolean };
+export type AddProjectPlace = {
+  key: string;
+  name: string;
+  isLocal: boolean;
+  /** A saved computer that is asleep or offline: shown, never picked. */
+  offline?: boolean;
+};
 
 type AddProjectWay = "repo" | "folder" | "new";
 
@@ -60,13 +66,14 @@ export function AddProjectWays({
   // Where the folder is (or the project is made): this computer to start.
   const [sourceKey, setSourceKey] = useState<string | null>(() => places.find((place) => place.isLocal)?.key ?? places[0]?.key ?? null);
   const [copyKeys, setCopyKeys] = useState<ReadonlySet<string>>(() => new Set());
-  // A computer that disconnects leaves the list: the source falls back to the first one listed.
-  const source = places.find((place) => place.key === sourceKey) ?? places[0] ?? null;
+  // A computer that disconnects goes offline: the source falls back to the first online one.
+  const onlinePlaces = useMemo(() => places.filter((place) => !place.offline), [places]);
+  const source = onlinePlaces.find((place) => place.key === sourceKey) ?? onlinePlaces[0] ?? null;
   const copyTo = useMemo<CopyPlace[]>(
-    () => places
+    () => onlinePlaces
       .filter((place) => place.key !== source?.key && copyKeys.has(place.key))
       .map((place) => ({ targetId: place.isLocal ? null : place.key, name: place.name })),
-    [places, source?.key, copyKeys],
+    [onlinePlaces, source?.key, copyKeys],
   );
   useEffect(() => {
     if (source) onPlaceChange(source.key);
@@ -93,7 +100,7 @@ export function AddProjectWays({
       copyLabel={kind === "folder" ? "Copy folder to" : "Copy project to"}
       copyNote={kind === "folder" ? null : "after Publish"}
       places={places}
-      sourceKey={source?.key ?? null}
+      source={source}
       onSource={chooseSource}
       copyKeys={copyKeys}
       onToggleCopy={toggleCopy}
@@ -125,7 +132,7 @@ export function AddProjectWays({
           <div className="ade-project-actions">
             <button type="button" className="kit-btn" onClick={onCancel}>Cancel</button>
             <button type="button" className="kit-btn ade-project-primary" disabled={!source} onClick={() => onOpenFolder(copyTo)}>
-              {source && places.length > 1 ? `Choose folder on ${placeWord(source)}…` : "Choose folder…"}
+              {source && onlinePlaces.length > 1 ? `Choose folder on ${placeWord(source)}…` : "Choose folder…"}
             </button>
           </div>
         </>
@@ -150,7 +157,7 @@ function SourceAndCopies({
   copyLabel,
   copyNote,
   places,
-  sourceKey,
+  source,
   onSource,
   copyKeys,
   onToggleCopy,
@@ -161,18 +168,18 @@ function SourceAndCopies({
   /** Muted words after the chips (a new project's copies wait for Publish). */
   copyNote: string | null;
   places: readonly AddProjectPlace[];
-  sourceKey: string | null;
+  /** The online place it starts from (the parent's choice, with its fallback). */
+  source: AddProjectPlace | null;
   onSource: (key: string) => void;
   copyKeys: ReadonlySet<string>;
   onToggleCopy: (key: string, on: boolean) => void;
   disabled: boolean;
 }) {
-  if (places.length < 2) return null;
+  if (places.length < 2 || !source) return null;
   const iconOf = (place: AddProjectPlace) => (place.isLocal ? Desktop : HardDrives);
-  const source = places.find((place) => place.key === sourceKey) ?? places[0]!;
   const SourceIcon = iconOf(source);
   const others = places.filter((place) => place.key !== source.key);
-  const anyCopy = others.some((place) => copyKeys.has(place.key));
+  const anyCopy = others.some((place) => !place.offline && copyKeys.has(place.key));
   return (
     <div className="ade-project-route">
       <span className="ade-project-label" id="ade-project-route-from">{sourceLabel}</span>
@@ -184,14 +191,18 @@ function SourceAndCopies({
           disabled={disabled}
           onChange={(event) => onSource(event.target.value)}
         >
-          {places.map((place) => <option key={place.key} value={place.key}>{place.name}</option>)}
+          {places.map((place) => (
+            <option key={place.key} value={place.key} disabled={place.offline}>
+              {place.offline ? `${place.name} (Offline)` : place.name}
+            </option>
+          ))}
         </select>
         <CaretDown size={12} weight="bold" className="ade-project-source-caret" aria-hidden />
       </span>
       <span className="ade-project-label" id="ade-project-route-to">{copyLabel}</span>
       <span className="ade-project-route-chips" role="group" aria-labelledby="ade-project-route-to">
         {others.map((place) => {
-          const on = copyKeys.has(place.key);
+          const on = !place.offline && copyKeys.has(place.key);
           const Icon = iconOf(place);
           return (
             <button
@@ -199,14 +210,15 @@ function SourceAndCopies({
               type="button"
               className="ade-project-chip"
               aria-pressed={on}
-              disabled={disabled}
-              title={place.name}
+              disabled={disabled || place.offline}
+              title={place.offline ? `${place.name} is offline` : place.name}
               onClick={() => onToggleCopy(place.key, !on)}
             >
               {on
                 ? <Check size={13} weight="bold" className="ade-project-chip-mark" aria-hidden />
                 : <Icon size={14} weight="duotone" aria-hidden />}
               <span className="truncate">{place.name}</span>
+              {place.offline ? <span className="ade-project-route-note">Offline</span> : null}
             </button>
           );
         })}

@@ -15,6 +15,7 @@ import { create } from "zustand";
 import { MotionConfig, motion } from "motion/react";
 import { ArrowsInLineHorizontal, ArrowsInLineVertical, DotsSixVertical, EyeSlash, Stack, X } from "@phosphor-icons/react";
 import {
+  canRemoveHomeWidget,
   dropLanding,
   layoutCells,
   useHomeLayoutStore,
@@ -167,6 +168,7 @@ function WidgetFrame({
   stacked,
   editing,
   canStack,
+  canRemove = true,
   renderWidget,
   dragHandleProps,
   onDragStart,
@@ -179,6 +181,7 @@ function WidgetFrame({
   stacked: boolean;
   editing: boolean;
   canStack: boolean;
+  canRemove?: boolean;
   renderWidget: (ctx: WidgetRenderContext) => ReactNode;
   dragHandleProps?: React.ButtonHTMLAttributes<HTMLButtonElement>;
   /** Picks this card up (edit mode): the card itself is the drag source, so a press drags the card under the pointer. */
@@ -306,9 +309,11 @@ function WidgetFrame({
               <Stack size={14} />
             </button>
           ) : null}
-          <button type="button" className="ade-home-edit-btn" data-danger="true" title="Remove" aria-label={`Remove ${meta.title}`} onClick={() => remove(item.id)}>
-            <X size={13} weight="bold" />
-          </button>
+          {canRemove ? (
+            <button type="button" className="ade-home-edit-btn" data-danger="true" title="Remove" aria-label={`Remove ${meta.title}`} onClick={() => remove(item.id)}>
+              <X size={13} weight="bold" />
+            </button>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -327,10 +332,16 @@ function cardMinRowPx(item: HomeLayoutItem, sizeClass: HomeSizeClass | undefined
 export function HomeWidgetGrid({
   style,
   renderWidget,
+  minColumnWidth,
+  fillWidth = false,
 }: {
   /** The page's card-look overrides (opacity and blur tokens), scoped to the widgets. */
   style?: React.CSSProperties;
   renderWidget: (ctx: WidgetRenderContext) => ReactNode;
+  /** Narrower column threshold for compact docks such as Focus Home's shelf-width row. */
+  minColumnWidth?: number;
+  /** Fill the container width exactly instead of capping to dashboard column widths. */
+  fillWidth?: boolean;
 }) {
   const layout = useHomeLayoutStore((s) => s.layout);
   const editing = useHomeLayoutStore((s) => s.editing);
@@ -367,8 +378,9 @@ export function HomeWidgetGrid({
   // engine at all): pack for the shipped page's size until it has one.
   const metrics = useMemo(() => {
     if (!box) return null;
-    return box.width < 1 || box.height < 1 ? gridMetrics(1120, 640) : gridMetrics(box.width, box.height);
-  }, [box]);
+    const opts = minColumnWidth != null || fillWidth ? { minColumnWidth, fillWidth } : undefined;
+    return box.width < 1 || box.height < 1 ? gridMetrics(1120, 640, opts) : gridMetrics(box.width, box.height, opts);
+  }, [box, fillWidth, minColumnWidth]);
   useEffect(() => {
     if (metrics) setMetrics(metrics);
   }, [metrics, setMetrics]);
@@ -404,9 +416,10 @@ export function HomeWidgetGrid({
   const gridWidth = packed?.width ?? metrics?.width;
   const setPackedWidth = useHomeGridMetrics((s) => s.setPackedWidth);
   useEffect(() => {
+    if (fillWidth) return undefined;
     setPackedWidth(gridWidth ?? null);
     return () => setPackedWidth(null);
-  }, [gridWidth, setPackedWidth]);
+  }, [fillWidth, gridWidth, setPackedWidth]);
   const rows = packed?.rows ?? 2;
   // The height each row is drawn at: the rows share the grid's height evenly.
   const drawnRowPx = metrics && packed ? (metrics.height - (rows - 1) * GRID_GAP) / rows : 0;
@@ -514,6 +527,7 @@ export function HomeWidgetGrid({
                   stacked={false}
                   editing={editing}
                   canStack={index > 0}
+                  canRemove={canRemoveHomeWidget(items, host.id)}
                   renderWidget={renderWidget}
                   span={{ w, h }}
                   shownClass={cls}
@@ -538,6 +552,7 @@ export function HomeWidgetGrid({
                     stacked
                     editing={editing}
                     canStack={false}
+                    canRemove={canRemoveHomeWidget(items, item.id)}
                     renderWidget={renderWidget}
                     onDragStart={(event) => startDrag(event, item.id, event.currentTarget)}
                     onDragEnd={endDrag}
@@ -557,19 +572,22 @@ export function HomeWidgetGrid({
             <span>{hidden.length} hidden, no room:</span>
             {hidden.map((cell) => {
               const title = HOME_WIDGET_CATALOG[cell.host.type].title;
+              const removable = canRemoveHomeWidget(items, cell.host.id);
               return (
                 <span key={cell.host.id} className="ade-home-hidden-chip">
                   {title}
-                  <button
-                    type="button"
-                    className="ade-home-edit-btn"
-                    data-danger="true"
-                    title={`Remove ${title}`}
-                    aria-label={`Remove ${title}`}
-                    onClick={() => remove(cell.host.id)}
-                  >
-                    <X size={11} weight="bold" />
-                  </button>
+                  {removable ? (
+                    <button
+                      type="button"
+                      className="ade-home-edit-btn"
+                      data-danger="true"
+                      title={`Remove ${title}`}
+                      aria-label={`Remove ${title}`}
+                      onClick={() => remove(cell.host.id)}
+                    >
+                      <X size={11} weight="bold" />
+                    </button>
+                  ) : null}
                 </span>
               );
             })}

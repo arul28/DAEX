@@ -1864,7 +1864,7 @@ struct HubConnectingCard: View {
 
   var body: some View {
     VStack(spacing: 16) {
-      ADELoadingStateView(title: "Connecting to your machine…")
+      ADELoadingStateView(title: "Connecting to your computer…")
         .fixedSize(horizontal: false, vertical: true)
       if syncService.tailscaleOffHintVisible {
         ADETailscaleOffHintCard()

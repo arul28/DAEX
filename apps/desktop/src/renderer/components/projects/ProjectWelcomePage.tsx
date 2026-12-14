@@ -56,11 +56,12 @@ import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
-import { useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
+import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerGroups,
   defaultHomePickerSelection,
+  sameProjectRow,
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
 import type { HomeProjectAction } from "../home/HomeProjectPicker";
@@ -104,6 +105,7 @@ import { useHomeRowRemoval } from "./useHomeRowRemoval";
 import { plainErrorText } from "../../lib/plainError";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { BRAND } from "../../../shared/brand";
+import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
 // someone customizes the page, never on the boot path.
@@ -212,6 +214,7 @@ export function ProjectWelcomePage() {
   // window), so the hero's buttons end where the cards end.
   const packedGridWidth = useHomeGridMetrics((s) => s.packedWidth);
   const homeMode = useHomeLayoutStore((s) => s.layout.mode);
+  const homeItems = useHomeLayoutStore((s) => s.layout.items);
   const switchChatDashboard = useHomeLayoutStore((s) => s.switchChatDashboard);
   const editingHome = useHomeLayoutStore((s) => s.editing);
   const hiddenApps = useHomeLayoutStore((s) => s.layout.hiddenApps);
@@ -744,10 +747,6 @@ export function ProjectWelcomePage() {
   // A chat with no project runs on an online computer of the person's own;
   // with none online it is hidden (nothing says a computer is needed).
   const hasOwnComputer = useHasOwnComputer();
-  const getStarted = useGetStartedState({
-    // Desktop: unknown until the recents are read, so a list still loading never finishes the card.
-    priorWork: webMode ? hasOwnComputer && webRecents.length > 0 : recentsLoaded ? recentProjects.length > 0 : null,
-  });
   const showChatWithoutProject = !webMode || activeWebMachine != null;
   useDesktopFirstAccountTab({ enabled: !webMode && recentsLoaded, hasLocalProjects: recentProjects.length > 0 });
 
@@ -786,6 +785,22 @@ export function ProjectWelcomePage() {
     syncComposerDraftOwner(accountStatus.userId ?? null);
   }, [accountStatus.userId, syncComposerDraftOwner]);
 
+  const handleOpenComposerTarget = useCallback(
+    (target: HomePickerSelection) => {
+      if (target.kind === "personal") {
+        if (webMode) void openWebChats();
+        else navigate("/bots");
+        return;
+      }
+      if (target.kind === "local-folder") {
+        void switchProjectToPath(target.rootPath);
+        return;
+      }
+      handleOpen(target.row.rp);
+    },
+    [handleOpen, navigate, openWebChats, switchProjectToPath, webMode],
+  );
+
   const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
     setManualSelection(next);
   }, []);
@@ -796,10 +811,17 @@ export function ProjectWelcomePage() {
         return showChatWithoutProject ? manualSelection : null;
       }
       if (manualSelection.kind === "local-folder") {
-        return manualSelection;
+        // Once the folder is a saved project, its real row takes over.
+        const saved = pickerGroups.allProjectItems.find(
+          (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, manualSelection.rootPath),
+        );
+        return saved ?? manualSelection;
       }
-      const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id);
-      return updated ?? null;
+      // The same project under a new row (the account list took it in) stays picked.
+      const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id)
+        ?? pickerGroups.allProjectItems.find((item) => sameProjectRow(item, manualSelection));
+      // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
+      if (updated) return updated;
     }
     return defaultHomePickerSelection({
       allProjectItems: pickerGroups.allProjectItems,
@@ -820,7 +842,11 @@ export function ProjectWelcomePage() {
     setComposerDraft("");
     setComposerAttachments([]);
   }, [setComposerAttachments, setComposerDraft]);
-  const { submit: handleHomeComposerSubmit, submitting: composerSubmitting } = useHomeComposerSend({
+  const {
+    submit: handleHomeComposerSubmit,
+    openShelfAction: handleHomeShelfAction,
+    submitting: composerSubmitting,
+  } = useHomeComposerSend({
     webMode,
     workspace,
     activeWebMachine,
@@ -903,6 +929,18 @@ export function ProjectWelcomePage() {
     renderProjects: projectsCard,
   });
 
+  // "Send your first chat" is done only by a real chat: the account's usage
+  // read (the one the Activity widget already makes, so no extra poll) counts
+  // chat sessions. A saved local folder is not a chat. Unknown until read.
+  const desktopPriorChats = homeData.stats == null
+    ? null
+    : homeData.stats === "unavailable"
+      ? false
+      : (homeData.stats.summary.chatSessions ?? 0) > 0;
+  const getStarted = useGetStartedState({
+    priorWork: webMode ? hasOwnComputer && webRecents.length > 0 : desktopPriorChats,
+  });
+
   const backgroundPageEntries = useMemo((): ContextMenuEntry[] => {
     const entries: ContextMenuEntry[] = [
       {
@@ -917,7 +955,7 @@ export function ProjectWelcomePage() {
       entries.push({
         kind: "item",
         key: "chat",
-        label: "Chat without a project",
+        label: "Start a projectless chat",
         icon: ChatCircleDots,
         onSelect: () => (webMode ? openWebChats() : navigate("/bots")),
       });
@@ -1118,6 +1156,8 @@ export function ProjectWelcomePage() {
                   groups={pickerGroups}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
+                  onOpenTarget={handleOpenComposerTarget}
+                  onShelfAction={handleHomeShelfAction}
                   webMode={webMode}
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
@@ -1131,6 +1171,18 @@ export function ProjectWelcomePage() {
                   autoFocus
                 />
               </Suspense>
+
+              <div
+                className="ade-home-chat-widgets"
+                data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
+              >
+                <HomeWidgetGrid
+                  style={appearanceStyle}
+                  renderWidget={renderWidget}
+                  minColumnWidth={260}
+                  fillWidth
+                />
+              </div>
 
               {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
               {webMode && !hasOwnComputer && homeRows.length === 0 ? (
@@ -1161,7 +1213,8 @@ export function ProjectWelcomePage() {
                 headline={headline}
                 onHeadline={openHeadlineTarget}
                 machinesOnline={machinesOnline}
-                machinesTotal={machineRows.length}
+                // DAEX Cloud is a row of its own, not one of the person's computers.
+                machinesTotal={machineRows.filter((row) => row.key !== ADE_CLOUD_MACHINE_ID).length}
                 actions={(
                   <>
                     <HomeAction
@@ -1175,7 +1228,7 @@ export function ProjectWelcomePage() {
                     {showChatWithoutProject ? (
                       <HomeAction
                         icon={ChatCircleDots}
-                        label={webMode && activeWebMachine ? `Chat on ${activeWebMachine.name}` : "Chat without a project"}
+                        label={webMode && activeWebMachine ? `Chat on ${activeWebMachine.name}` : "Projectless chat"}
                         onClick={() => (webMode ? openWebChats() : navigate("/bots"))}
                       />
                     ) : null}
@@ -1257,6 +1310,8 @@ export function ProjectWelcomePage() {
                     groups={pickerGroups}
                     selected={selectedComposerTarget}
                     onSelectTarget={handleSelectComposerTarget}
+                    onOpenTarget={handleOpenComposerTarget}
+                    onShelfAction={handleHomeShelfAction}
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}

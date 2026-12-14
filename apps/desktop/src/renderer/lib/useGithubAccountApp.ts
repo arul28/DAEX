@@ -504,8 +504,8 @@ export async function finishGithubConnect(input: {
       tone: "success",
       title: "GitHub connected",
       message: noRepos
-        ? `Your free cloud machines are ready. Choose which repositories ${BRAND.NAME} can use on GitHub.`
-        : "Your free cloud machines are ready.",
+        ? `Your free cloud computers are ready. Choose which repositories ${BRAND.NAME} can use on GitHub.`
+        : "Your free cloud computers are ready.",
       actions: chooseRepos,
       durationMs: READABLE_TOAST_DURATION_MS,
     });

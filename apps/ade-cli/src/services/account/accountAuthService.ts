@@ -31,6 +31,7 @@ import { createRotationJournal } from "./accountSessionRotationJournal";
 import { type DeviceLoginStartOptions, readDeviceStartRetryMs, requestDeviceCodeWithRetry } from "./deviceLoginStart";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { type AccountBrokeredTokenRequest, getBrokeredAccountToken } from "./brokeredAccountToken";
+import { brandDocument } from "../../../../account-directory/src/brandPage";
 
 export const ACCOUNT_SESSION_CREDENTIAL_KEY = "account.session.v1";
 /**
@@ -118,49 +119,37 @@ const SHARED_REFRESH_TIMEOUT_MS = 30_000;
 const SHARED_REFRESH_ROTATION_HEADROOM_MS = 15_000;
 const ACCOUNT_TOKEN_ENV_KEY = "ADE_ACCOUNT_TOKEN";
 const PROVISIONED_ACCOUNT_TOKEN_PREFIX = "ade_account_v1.";
-const SUCCESS_HTML = `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Signed in to ${BRAND.NAME}</title>
-  </head>
-  <body>
-    <main>
-      <h1>Signed in to ${BRAND.NAME}</h1>
-      <p>You can close this tab — signed in to ${BRAND.NAME}.</p>
-    </main>
-  </body>
-</html>`;
-const FAILURE_HTML = `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${BRAND.NAME} sign-in failed</title>
-  </head>
-  <body>
-    <main>
-      <h1>${BRAND.NAME} sign-in failed</h1>
-      <p>Return to ${BRAND.NAME} and try signing in again.</p>
-    </main>
-  </body>
-</html>`;
-
-const EXPIRED_HTML = `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${BRAND.NAME} sign-in timed out</title>
-  </head>
-  <body>
-    <main>
-      <h1>This ${BRAND.NAME} sign-in timed out</h1>
-      <p>Return to ${BRAND.NAME} and choose Sign in again. Your account is ready in this browser, so the next sign-in finishes at once.</p>
-    </main>
-  </body>
-</html>`;
+/**
+ * The browser tab a loopback sign-in lands on: DAEX's shared glass-card page
+ * (`brandDocument`, the account server's own pages), no script. "Open DAEX"
+ * brings the app forward: the OS activates it for the link, which parses
+ * (`open/<place>`) and does nothing more from outside a chat
+ * (`protocolHandler`). The desktop also focuses its window once the poll
+ * reads `signed_in`.
+ */
+const SUCCESS_HTML = brandDocument({
+  title: `Signed in to ${BRAND.NAME}`,
+  card: `<p class="sub">You can close this tab and return to the app.</p>
+<a class="primary" href="${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://open/home">Open ${BRAND.NAME}</a>`,
+});
+const FAILURE_HTML = brandDocument({
+  title: `${BRAND.NAME} sign-in failed`,
+  heading: "Sign-in didn't finish",
+  card: `<p class="sub">Return to ${BRAND.NAME} and choose Sign in again.</p>`,
+});
+const EXPIRED_HTML = brandDocument({
+  title: `${BRAND.NAME} sign-in timed out`,
+  heading: "This sign-in timed out",
+  card: `<p class="sub">Return to ${BRAND.NAME} and choose Sign in again. Your account is ready in this browser, so the next sign-in finishes at once.</p>`,
+});
+/** A second request for a callback whose code is still being exchanged (it normally waits for the answer instead). */
+const FINISHING_HTML = brandDocument({
+  title: `Finishing ${BRAND.NAME} sign-in`,
+  heading: "Finishing sign-in\u2026",
+  card: `<p class="sub">You can close this tab and return to the app.</p>`,
+});
+/** How long a loopback sign-in waits on the issuer for its code exchange; the sign-in can't time out meanwhile. */
+const LOOPBACK_EXCHANGE_TIMEOUT_MS = 30_000;
 
 export type AccountOAuthConfig = {
   issuer: string;
@@ -314,6 +303,8 @@ type PendingLoginSession = {
   expiryTimer: NodeJS.Timeout;
   phase: "pending" | "exchanging" | "signed_in" | "expired" | "error";
   message: string | null;
+  /** Settles when the code exchange in flight ends (either way); null when none runs. */
+  exchange: Promise<void> | null;
 };
 
 type PendingDeviceLoginSession = {
@@ -831,7 +822,8 @@ function respondHtml(response: ServerResponse, statusCode: number, html: string)
   response.writeHead(statusCode, {
     "cache-control": "no-store",
     connection: "close",
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
+    // `img-src data:`: the page's inlined DAEX logo (`brandDocument`), nothing else.
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     "content-type": "text/html; charset=utf-8",
     "x-content-type-options": "nosniff",
   });
@@ -2024,7 +2016,10 @@ export function createAccountAuthService(args: {
   };
 
   const expirePendingSession = (session: PendingLoginSession): void => {
-    if (session.phase !== "pending" && session.phase !== "exchanging") return;
+    // A code already being exchanged was valid when it came back: the exchange
+    // (bounded by LOOPBACK_EXCHANGE_TIMEOUT_MS) ends the sign-in either way, so
+    // the clock doesn't throw a good code away mid-exchange.
+    if (session.phase !== "pending") return;
     session.phase = "expired";
     session.message = `${BRAND.NAME} account sign-in timed out. Choose Sign in again.`;
     clearTimeout(session.expiryTimer);
@@ -2196,6 +2191,7 @@ export function createAccountAuthService(args: {
         client_id: config.clientId,
         redirect_uri: session.redirectUri,
       },
+      signal: AbortSignal.timeout(LOOPBACK_EXCHANGE_TIMEOUT_MS),
     });
     return await buildSessionRecord(token, null, "loopback", config);
   };
@@ -2219,8 +2215,17 @@ export function createAccountAuthService(args: {
       respondHtml(response, 400, FAILURE_HTML);
       return;
     }
-    if (session.phase !== "pending") {
-      respondHtml(response, 409, session.phase === "signed_in" ? SUCCESS_HTML : FAILURE_HTML);
+    if (session.phase === "exchanging" && session.exchange) {
+      // The same callback again while its code is exchanged: answer with how that ends.
+      await session.exchange;
+    }
+    // (The cast widens the type: the compiler still believes the checks above.)
+    const phase = session.phase as PendingLoginSession["phase"];
+    if (phase !== "pending") {
+      const html = phase === "signed_in"
+        ? SUCCESS_HTML
+        : phase === "exchanging" ? FINISHING_HTML : phase === "expired" ? EXPIRED_HTML : FAILURE_HTML;
+      respondHtml(response, 409, html);
       return;
     }
     const oauthError = requestUrl.searchParams.get("error");
@@ -2233,13 +2238,14 @@ export function createAccountAuthService(args: {
 
     session.phase = "exchanging";
     const epochAtExchange = authEpoch;
+    let endExchange: () => void = () => {};
+    session.exchange = new Promise<void>((resolve) => { endExchange = resolve; });
     try {
       const record = await exchangeAuthorizationCode(session, code);
       if (
         authEpoch !== epochAtExchange
         || pendingSessions.get(session.sessionId) !== session
         || session.phase !== "exchanging"
-        || session.expiresAtMs <= now()
       ) {
         // `signed_in` here means another sign-in completed during the
         // exchange and closed this one as done. That answer stands, and the
@@ -2268,6 +2274,11 @@ export function createAccountAuthService(args: {
       finishPendingSession(session, "error", message);
       logger.warn("account.login_exchange_failed", { error: message });
       respondHtml(response, 502, FAILURE_HTML);
+    } finally {
+      session.exchange = null;
+      endExchange();
+      // Never leave a sign-in stuck mid-exchange (its clock no longer ends it).
+      if (session.phase === "exchanging") finishPendingSession(session, "error", `${BRAND.NAME} account sign-in was cancelled.`);
     }
   };
 
@@ -2337,6 +2348,7 @@ export function createAccountAuthService(args: {
       expiryTimer,
       phase: "pending",
       message: null,
+      exchange: null,
     };
     pendingSessions.set(sessionId, session);
 

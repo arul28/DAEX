@@ -129,7 +129,7 @@ export function HomePricingStrip() {
   const guarantees = [
     {
       Icon: KeyRound,
-      title: "$0 on your machines",
+      title: "$0 on your computers",
       line: "Bring your own AI plans. 0% markup.",
     },
     {

@@ -254,6 +254,10 @@ function HomeModeArt({ mode }: { mode: HomeMode }) {
         <>
           <AdeWordmark alt="" className="ade-home-mode-art-mark" draggable={false} />
           {prompt}
+          <span className="ade-home-mode-art-cards">
+            <span className="ade-home-mode-art-card" />
+            <span className="ade-home-mode-art-card" />
+          </span>
         </>
       ) : mode === "hybrid" ? (
         <>

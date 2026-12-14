@@ -609,7 +609,18 @@ final class GitHubAccountConnection: ObservableObject {
     return true
   }
 
-  enum ConnectMode: String { case auto, authorize }
+  /// `install`: an existing installation goes straight to its repo picker
+  /// (a repository DAEX can't reach yet).
+  enum ConnectMode: String { case auto, authorize, install }
+
+  /// This build's own link scheme for GitHub's way back: `ade-beta` in DAEX
+  /// Beta, else `ade`. The server sends the person back on it, so a return
+  /// from Safari opens this app, not the other one.
+  nonisolated static let clientScheme: String = {
+    let types = Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]] ?? []
+    let schemes = types.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }.map { $0.lowercased() }
+    return schemes.contains("ade-beta") ? "ade-beta" : "ade"
+  }()
 
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
   func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto) async {
@@ -623,7 +634,7 @@ final class GitHubAccountConnection: ObservableObject {
     let requestedUserId = userId
     let authorizeURL: URL
     let start: GitHubAppSignInStartAnswer
-    switch await call("POST", path: "github/app/sign-in", body: ["client": "ios", "mode": mode.rawValue]) {
+    switch await call("POST", path: "github/app/sign-in", body: ["client": "ios", "mode": mode.rawValue, "clientScheme": Self.clientScheme]) {
     case .failure(.accountChanged):
       return
     case .failure(let failure):
@@ -646,7 +657,11 @@ final class GitHubAccountConnection: ObservableObject {
       authorizeURL = url
       start = decoded
     }
-    let callback = await presentWebSheet(url: authorizeURL)
+    guard let callback = await presentWebSheet(url: authorizeURL) else {
+      // iOS would not open the GitHub page at all: nothing happened on GitHub.
+      problem = "\(Brand.name) couldn't open GitHub. Try again."
+      return
+    }
     guard userId == requestedUserId else { return }
     let parsed = callback.flatMap(GitHubConnectCallback.init(url:))
     // The sheet closed. Read the sign-in once: the person may have finished
@@ -799,11 +814,13 @@ final class GitHubAccountConnection: ObservableObject {
     }
   }
 
-  private func presentWebSheet(url: URL) async -> URL? {
+  /// Nil when the sheet never opened (`start()` refused); else the callback,
+  /// itself nil when the person closed the sheet first.
+  private func presentWebSheet(url: URL) async -> URL?? {
     defer { webSession = nil }
-    return await withCheckedContinuation { (continuation: CheckedContinuation<URL?, Never>) in
+    return await withCheckedContinuation { (continuation: CheckedContinuation<URL??, Never>) in
       let once = WebAuthResumeOnce(continuation)
-      let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "ade") { callbackURL, _ in
+      let session = ASWebAuthenticationSession(url: url, callbackURLScheme: Self.clientScheme) { callbackURL, _ in
         once.resume(with: .success(callbackURL))
       }
       // The person is usually signed in to GitHub in Safari already: reuse it.
@@ -812,7 +829,7 @@ final class GitHubAccountConnection: ObservableObject {
       webSession = session
       if !session.start() {
         webSession = nil
-        once.resume(with: .success(nil))
+        once.resume(with: .success(.none))
       }
     }
   }

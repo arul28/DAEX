@@ -406,6 +406,8 @@ export type GitHubRemoteStatus = {
   repo: GitHubRepoRef | null;
   // True when the project has any `origin` remote, even non-GitHub.
   hasOrigin: boolean;
+  /** True when git could not read the origin just now (not "no origin"). */
+  originUnknown?: boolean;
   projectRoot?: string;
 };
 

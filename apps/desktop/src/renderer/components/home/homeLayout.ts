@@ -41,7 +41,7 @@ export const HOME_LAYOUTS_STORAGE_KEY = "ade.home.layouts.v2";
  * changes in a way every user should see: the next launch puts the new stack
  * in as "Default" and shows it, once (see the file header).
  */
-export const HOME_DEFAULT_STACK_VERSION = 2;
+export const HOME_DEFAULT_STACK_VERSION = 3;
 
 /** Cycles saved layouts while the home page shows; rebindable in keybindings. */
 export const HOME_LAYOUT_KEYBINDING = { id: "home.layout.next", fallback: "Mod+Shift+L" } as const;
@@ -133,16 +133,34 @@ function resolveLastChatMode(active: HomeLayout, stored: unknown): HomeChatMode 
   return chatModeOf(active.mode) ?? normalizeHomeChatMode(stored);
 }
 
+/** The Projects card is always kept on Home so the person can always open a project. */
+export function isRequiredHomeWidget(type: HomeWidgetType): boolean {
+  return type === "projects";
+}
+
+/** True when removing `id` will not drop the last required widget from `items`. */
+export function canRemoveHomeWidget(items: readonly HomeLayoutItem[], id: string): boolean {
+  const target = items.find((item) => item.id === id);
+  if (!target || !isRequiredHomeWidget(target.type)) return true;
+  return items.filter((item) => item.type === target.type).length > 1;
+}
+
 export function defaultHomeLayout(mode: HomeMode = "chat"): HomeLayout {
+  const items: HomeLayoutItem[] = mode === "chat"
+    ? [
+        { id: "projects", type: "projects", size: "s" },
+        { id: "heatmap", type: "heatmap", size: "s" },
+      ]
+    : [
+        { id: "projects", type: "projects", size: "m" },
+        { id: "running", type: "running", size: "s", stacked: true },
+        { id: "prs", type: "prs", size: "s" },
+        { id: "heatmap", type: "heatmap", size: "w" },
+        { id: "clock", type: "clock", size: "s" },
+      ];
   return {
     mode,
-    items: [
-      { id: "projects", type: "projects", size: "m" },
-      { id: "running", type: "running", size: "s", stacked: true },
-      { id: "prs", type: "prs", size: "s" },
-      { id: "heatmap", type: "heatmap", size: "w" },
-      { id: "clock", type: "clock", size: "s" },
-    ],
+    items,
     columns: 3,
     appearance: { cardOpacity: null, cardBlur: null },
     hiddenApps: [],
@@ -183,9 +201,14 @@ export function normalizeHomeLayout(value: unknown, fallbackMode: HomeMode = "da
     });
   }
   const appearance = (raw.appearance && typeof raw.appearance === "object" ? raw.appearance : {}) as Record<string, unknown>;
+  const resolvedMode = normalizeHomeMode(raw.mode, fallbackMode);
+  const resolvedItems = Array.isArray(raw.items) ? items : fallback.items;
+  const ensuredItems = resolvedItems.some((item) => item.type === "projects")
+    ? resolvedItems
+    : [{ id: seen.has("projects") ? newItemId("projects") : "projects", type: "projects" as const, size: resolvedMode === "chat" ? "s" as const : "m" as const }, ...resolvedItems];
   return {
-    mode: normalizeHomeMode(raw.mode, fallbackMode),
-    items: Array.isArray(raw.items) ? items : fallback.items,
+    mode: resolvedMode,
+    items: ensuredItems,
     columns: raw.columns === 4 ? 4 : 3,
     appearance: {
       cardOpacity: clampOrNull(appearance.cardOpacity, 0, 100),
@@ -298,7 +321,7 @@ export function normalizeHomeLayouts(stored: unknown, legacy?: unknown): HomeLay
       const active = presets.find((preset) => preset.id === activeId)?.layout ?? presets[0]!.layout;
       const lastChatMode = resolveLastChatMode(active, raw.lastChatMode);
       const layouts: HomeLayouts = { version: 2, defaultStack: Math.max(1, stack), activeId, lastChatMode, presets };
-      return stack >= HOME_DEFAULT_STACK_VERSION ? layouts : withShippedDefaultStack(layouts, "dashboard");
+      return stack >= HOME_DEFAULT_STACK_VERSION ? layouts : withShippedDefaultStack(layouts, active.mode);
     }
   }
   // Nothing usable in version 2. The version 1 layout is this computer's own
@@ -560,6 +583,7 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
     resize: (id, size) => withItems(get().layout.items.map((item) => (item.id === id ? { ...item, size } : item))),
     remove: (id) => {
       const items = get().layout.items;
+      if (!canRemoveHomeWidget(items, id)) return;
       const index = items.findIndex((item) => item.id === id);
       if (index < 0) return;
       const removed = items[index]!;
@@ -579,7 +603,7 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
         return shrink ? { ...item, size: shrink.size } : item;
       });
       const replaceAt = options?.replaceId ? items.findIndex((item) => item.id === options.replaceId) : -1;
-      if (replaceAt >= 0) {
+      if (replaceAt >= 0 && canRemoveHomeWidget(items, items[replaceAt]!.id)) {
         const replaced = items[replaceAt]!;
         items = items.filter((item) => item.id !== replaced.id);
         // The new widget takes the replaced one's place; its stack stays under it.
@@ -587,13 +611,7 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
       } else {
         items = [...items, added];
       }
-      // Adding a widget while in pure Chat Focus reveals widgets below the prompt.
-      const currentLayout = get().layout;
-      if (currentLayout.mode === "chat") {
-        commit({ ...currentLayout, mode: "hybrid", items }, "hybrid");
-      } else {
-        withItems(items);
-      }
+      withItems(items);
       captureHomeWidgetAdded(type);
       markFoundHere("home-widgets");
       return id;

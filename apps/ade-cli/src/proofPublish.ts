@@ -86,10 +86,14 @@ export function assertGhSupportsAttach(run: typeof spawnSync = spawnSync): void 
   }
 }
 
-/** What to do when only ADE's GitHub App sign-in could upload, which GitHub refuses. */
+/**
+ * What to do when only the DAEX GitHub App sign-in could upload, which GitHub
+ * refuses. GitHub is already connected in DAEX here, so the way out is a gh
+ * login or a token, on this computer or in Settings.
+ */
 export const GH_UPLOAD_NEEDS_GH_LOGIN =
-  `GitHub does not take file uploads from ${BRAND.NAME}'s GitHub App sign-in, and it is the only GitHub sign-in this command has. ` +
-  `Run gh auth login on this computer, or connect GitHub CLI / a personal access token in Settings › Integrations › GitHub (ade://settings/integrations.github), then run this again.`;
+  `GitHub doesn't take file uploads from ${BRAND.NAME} for GitHub, and it's the only GitHub sign-in this command has. ` +
+  `Sign in with gh auth login on this computer, or add a gh login or personal access token in Settings › Integrations › GitHub (${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.github), then run this again.`;
 
 /** GitHub App tokens: user-to-server and installation. The upload endpoint refuses most of them. */
 const isGithubAppToken = (token: string): boolean => /^gh[us]_/.test(token);

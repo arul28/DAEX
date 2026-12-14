@@ -493,7 +493,7 @@ final class AccountCloudStore: ObservableObject {
       return .queued(result.message, wakeState: result.wake?.state ?? "waking")
     } catch CloudServerClient.Failure.noAccess {
       return .routeMissing
-    } catch CloudServerClient.Failure.refused(let code, let message) {
+    } catch CloudServerClient.Failure.refused(let code, let message, _) {
       // An older computer the server can't update on wake: today's path.
       if code == "update_needed" { return .routeMissing }
       return .refused(cloudFreeGithubHoldRefusal(code: code) ?? message)

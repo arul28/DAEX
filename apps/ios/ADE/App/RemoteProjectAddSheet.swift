@@ -298,7 +298,11 @@ struct RemoteProjectAddSheet: View {
         title: "From GitHub",
         subtitle: hasComputer || canAddFromAccountGitHub
           ? "a repository you have on GitHub"
-          : "Connect a computer with GitHub to list your repositories.",
+          : governsAccount && accountGitHub.state == .unknown
+            ? "Checking GitHub…"
+            : accountGitHub.state == .signedOut
+              ? "Sign in to \(Brand.name) to list your repositories."
+              : "Connect a computer to list your GitHub repositories.",
         enabled: hasComputer || canAddFromAccountGitHub
       ) {
         if accountGitHub.state.isConnected && governsAccount || !hasComputer {
@@ -306,6 +310,11 @@ struct RemoteProjectAddSheet: View {
           actionError = nil
           gitHubDirect = true
           screen = .gitHub
+          // No computer and no GitHub yet: Connect GitHub starts at once, so
+          // the list is one step away instead of behind another card.
+          if !hasComputer, accountGitHub.state == .notConnected, !accountGitHub.connecting {
+            Task { await accountGitHub.connect() }
+          }
         } else {
           gitHubDirect = false
           begin(.gitHub)
@@ -763,5 +772,53 @@ struct RemoteProjectAddSheet: View {
       syncService.selectProject(target.folder)
     }
     dismiss()
+  }
+}
+
+struct RemoteProjectSuccessView: View {
+  let title: String
+  let detail: String?
+  let notice: String?
+  let canOpen: Bool
+  let onStay: () -> Void
+  let onOpen: () -> Void
+
+  var body: some View {
+    VStack(spacing: 18) {
+      Image(systemName: "checkmark.circle.fill")
+        .font(.system(size: 44, weight: .semibold))
+        .foregroundStyle(ADEColor.success)
+      VStack(spacing: 6) {
+        Text(title)
+          .font(.system(.title3, design: .rounded).weight(.bold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .multilineTextAlignment(.center)
+        if let detail, !detail.isEmpty {
+          Text(detail)
+            .font(projectTextIsPath(detail) ? .system(.caption, design: .monospaced) : .system(size: 13.5))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(3)
+            .multilineTextAlignment(.center)
+        }
+      }
+      if let notice {
+        InlineProjectNotice(message: notice, tone: .muted)
+      }
+      HStack(spacing: 10) {
+        Button("Done", action: onStay)
+          .buttonStyle(ProjectSecondaryButtonStyle())
+        if canOpen {
+          Button("Open", action: onOpen)
+            .buttonStyle(ProjectPrimaryButtonStyle())
+        }
+      }
+    }
+    .padding(24)
+    .frame(maxWidth: .infinity)
+    .background(ADEColor.cardBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .stroke(ADEColor.success.opacity(0.38), lineWidth: 1)
+    )
   }
 }

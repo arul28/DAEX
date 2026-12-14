@@ -50,8 +50,8 @@ function openAccountProject(project: { id: string; name: string }): void {
 /**
  * The state of the three first steps, from what the app already holds: the
  * account's GitHub sign-in, its project list, and its ADE Cloud chats.
- * `priorWork` counts as a first chat already sent (someone with projects on
- * a computer of their own never sees the card).
+ * `priorWork` is a real chat already sent (the account's chat session count
+ * on Desktop), never a saved folder: a new folder is not a chat.
  */
 export function useGetStartedState({ priorWork }: { priorWork: boolean | null }) {
   const github = useGithubAccountApp();
@@ -186,7 +186,7 @@ export function GetStartedCard({
     {
       id: "chat",
       title: "Send your first chat",
-      hint: chatDone ? undefined : `Your first message starts a ${BRAND.CLOUD_NAME} computer.`,
+      hint: chatDone ? undefined : "Open a project and send a message.",
       state: chatDone ? "done" : "todo",
       action: chatDone || !firstProject ? undefined : (
         <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => openAccountProject(firstProject)}>

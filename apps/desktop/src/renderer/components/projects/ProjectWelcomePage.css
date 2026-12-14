@@ -260,6 +260,10 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   .ade-home-facts > div:nth-child(n+2) { display: none; }
   .ade-home-activity .ade-home-card-scope { display: none; }
 }
+@container widget (max-width: 400px) {
+  .ade-contrib .ade-home-card-scope { display: none; }
+  .ade-contrib .kit-card-head-action:not(.ade-contrib-view + .kit-card-head-action) { margin-left: auto; }
+}
 
 /* Edit mode: tiles you can pick up. Content goes inert and dims a little;
    each tile wears its controls in a frosted pill. */
@@ -1113,7 +1117,7 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   display: flex;
   align-items: safe center;
   justify-content: center;
-  padding: 42px 4px clamp(48px, 12cqh, 116px);
+  padding: clamp(36px, 5.5cqh, 60px) 16px clamp(20px, 4cqh, 40px);
   overflow-y: auto;
   overflow-x: clip;
   isolation: isolate;
@@ -1123,10 +1127,29 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: clamp(16px, 3cqh, 28px);
+  gap: clamp(14px, 2.4cqh, 22px);
   width: 100%;
-  max-width: 680px;
+  max-width: 760px;
   min-width: 0;
+}
+
+/* Focus Home's widget dock: exact width of the bottom launch shelf (`calc(100% - 6rem)`),
+   splitting Projects and Contributions evenly underneath the rail. */
+.ade-home-chat-widgets {
+  width: calc(100% - 6rem);
+  min-width: min(100%, 320px);
+  height: clamp(256px, 34cqh, 316px);
+  display: flex;
+  flex-direction: column;
+  flex: none;
+}
+
+.ade-home-chat-widgets[data-multi="true"] {
+  height: clamp(440px, 54cqh, 540px);
+}
+
+.ade-home-chat-widgets > .ade-home-grid-host {
+  width: 100%;
 }
 
 .ade-home-chat-brand {

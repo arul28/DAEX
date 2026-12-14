@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { CLOUD_INVITE_DEEPLINK_BASE, CLOUD_INVITE_URL_BASE, parseCloudInviteCode } from "../../../../account-directory/src/cloud/inviteCode";
+import { parseCloudInviteCode } from "../../../../account-directory/src/cloud/inviteCode";
 
 /**
  * A DAEX Cloud invite this computer (or browser) is holding for whoever signs
@@ -89,24 +89,4 @@ export function usePendingInviteCode(): string | null {
     current,
     () => null,
   );
-}
-
-/** Where an invite link starts: the website's link (with or without `www.`) and the app links, old scheme too. */
-const INVITE_LINK_STARTS = [
-  CLOUD_INVITE_URL_BASE,
-  CLOUD_INVITE_URL_BASE.replace("https://", "https://www."),
-  CLOUD_INVITE_DEEPLINK_BASE,
-  CLOUD_INVITE_DEEPLINK_BASE.replace("daex://", "ade://"),
-].map((start) => start.toLowerCase());
-
-/**
- * An invite link in some text (the clipboard): only a whole invite link, never
- * a bare 8-letter word, so an unrelated copy can't fill the box.
- */
-export function inviteCodeFromLinkText(text: string | null | undefined): string | null {
-  const value = text?.trim() ?? "";
-  if (!value || value.length > 300) return null;
-  const lower = value.toLowerCase();
-  if (!INVITE_LINK_STARTS.some((start) => lower.startsWith(start))) return null;
-  return parseCloudInviteCode(value);
 }

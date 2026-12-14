@@ -40,6 +40,9 @@ struct AccountSignInView: View {
   @State private var email = ""
   @State private var code = ""
   @State private var busy: BusyKind?
+  /// After sign-in, the machines load owns `busy`: the sign-in action that
+  /// finished leaves it set, so no button re-enables while the list loads.
+  @State private var finishingSignIn = false
   @State private var errorText: String?
   /// The invite box: filled from a held invite (`SyncService.pendingInviteCode`).
   @State private var inviteText = ""
@@ -112,8 +115,10 @@ struct AccountSignInView: View {
         // the person is in. The code step keeps its spinner while they load.
         if newValue == .signedIn, step != .machines {
           busy = busy ?? .verify
+          finishingSignIn = true
           Task {
             await account.loadMachines()
+            finishingSignIn = false
             busy = nil
             // Only a list that loaded and is empty: a failed read shows the step and its error.
             if account.machinesState == .loaded && account.machines.isEmpty {
@@ -329,6 +334,11 @@ struct AccountSignInView: View {
       if expanded { focusedField = .invite }
     }
     .onChange(of: inviteText) { _, text in
+      // Cleared by hand: the held invite is gone, the box stays open to type another.
+      if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, inviteHeldAtOpen {
+        inviteHeldAtOpen = false
+        showInviteField = true
+      }
       // Half-typed is no code: hold one only once the box reads as one.
       let next = PendingInvite.code(from: text)
       if SyncService.shared?.pendingInviteCode != next { SyncService.shared?.pendingInviteCode = next }
@@ -552,7 +562,7 @@ struct AccountSignInView: View {
     } catch {
       showError(error)
     }
-    busy = nil
+    if !finishingSignIn { busy = nil }
   }
 
   private func signIn(_ kind: BusyKind, _ operation: @escaping () async throws -> Void) async {
@@ -569,7 +579,7 @@ struct AccountSignInView: View {
         showError(error, for: kind)
       }
     }
-    busy = nil
+    if !finishingSignIn { busy = nil }
   }
 
   private static func isUserCancellation(_ error: Error) -> Bool {

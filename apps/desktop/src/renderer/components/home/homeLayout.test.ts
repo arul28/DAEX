@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdeAccountStatus } from "../../../shared/types";
-import { normalizeHomeLayouts } from "./homeLayout";
+import { canRemoveHomeWidget, normalizeHomeLayout, normalizeHomeLayouts } from "./homeLayout";
 import {
   claimHomePromptHandoff,
   clearHomePromptHandoff,
@@ -12,7 +12,14 @@ describe("home layout migration and chat-first routing contracts", () => {
   it("defaults brand-new users to Chat Focus while preserving Dashboard for existing stored layouts", () => {
     const fresh = normalizeHomeLayouts(null, null);
     expect(fresh.presets[0]?.layout.mode).toBe("chat");
+    expect(fresh.presets[0]?.layout.items.map((item) => item.type)).toEqual(["projects", "heatmap"]);
     expect(fresh.lastChatMode).toBe("chat");
+
+    // Projects widget can never be dropped from a layout so users always have a way to open projects.
+    const noProjects = normalizeHomeLayout({ mode: "chat", items: [{ id: "clock", type: "clock", size: "s" }], columns: 3 }, "chat");
+    expect(noProjects.items[0]?.type).toBe("projects");
+    expect(canRemoveHomeWidget(noProjects.items, noProjects.items[0]!.id)).toBe(false);
+    expect(canRemoveHomeWidget(noProjects.items, "clock")).toBe(true);
 
     // Existing v2 storage without `mode` (pre-chat-first user) stays on Dashboard.
     const existingV2 = normalizeHomeLayouts(

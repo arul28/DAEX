@@ -62,7 +62,12 @@ export const BUNDLED_SCENES: readonly BundledScene[] = [
   scene("dark-castle", "Dark castle", 5120, 1440),
   scene("rooftop-city", "Rooftop city", 5120, 1440),
   scene("tree-village", "Tree village", 5120, 1440),
-  // Standard (16:10).
+  // Standard (16:9 / 16:10).
+  {
+    ...scene("twilight-sky", "Twilight sky", 3840, 2172, "50% 76%"),
+    copies: [{ src: "./scenes/1920/twilight-sky.webp", width: 1920, height: 1086 }],
+    signIn: { src: "./scenes/1920/twilight-sky.webp", width: 1920, height: 1086 },
+  },
   { ...withCopies(scene("mountain-vista", "Mountain vista", 3840, 2400)), signIn: { src: "./scenes/signin/mountain-vista.webp", width: 1920, height: 1200 } },
   withCopies(scene("alpine-chalet", "Alpine chalet", 3840, 2400)),
   withCopies(scene("blossom-geese", "Blossom geese", 3840, 2400)),

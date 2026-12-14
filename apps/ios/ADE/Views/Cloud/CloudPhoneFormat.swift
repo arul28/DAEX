@@ -63,7 +63,7 @@ func cloudFreeGithubLine(_ account: CloudPhoneAccount) -> String? {
   let words = CloudBalanceWords(account)
   switch state {
   case "no_github":
-    return "Connect GitHub to get your free cloud machines."
+    return "Connect GitHub to get your free cloud computers."
   case "too_new":
     if let at = github.oldEnoughAt {
       return "Your GitHub account is new, so \(words.free) start on \(cloudFreeGithubDay(at))."

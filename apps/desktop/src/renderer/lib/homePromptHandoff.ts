@@ -44,12 +44,16 @@ export type HomePromptLaunch = ModelPickerSelection & {
   } | null;
 };
 
+export type HomePromptHandoffAction = "shell" | "import";
+
 export type HomePromptHandoff = {
   id: string;
   text: string;
   modelId: string | null;
   launch: HomePromptLaunch;
   laneId?: string | null;
+  /** Opens a draft shelf tool (Shell or Import) instead of submitting a chat prompt. */
+  action?: HomePromptHandoffAction;
   /** Files the Home composer already saved, the same refs a Work draft holds. */
   attachments: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
@@ -91,6 +95,7 @@ export function queueHomePromptHandoff(input: {
   modelId: string | null;
   launch: HomePromptLaunch;
   laneId?: string | null;
+  action?: HomePromptHandoffAction;
   attachments?: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
 }): HomePromptHandoff {
@@ -101,6 +106,7 @@ export function queueHomePromptHandoff(input: {
     modelId: input.modelId,
     launch: input.launch,
     laneId: input.laneId?.trim() || null,
+    ...(input.action ? { action: input.action } : {}),
     attachments: input.attachments ? [...input.attachments] : [],
     target: input.target,
     createdAt: Date.now(),
@@ -108,7 +114,7 @@ export function queueHomePromptHandoff(input: {
   pendingHandoff = entry;
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);
-  setHomeSendCover({ handoff: entry, phase: "waiting" });
+  if (!input.action) setHomeSendCover({ handoff: entry, phase: "waiting" });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HOME_PROMPT_HANDOFF_EVENT, { detail: { id: entry.id } }));
   }
@@ -253,6 +259,7 @@ export type PendingWorktreeHomeSend = {
   text: string;
   modelId: string | null;
   launch: HomePromptLaunch;
+  action?: HomePromptHandoffAction;
   attachments: readonly AgentChatFileRef[];
   onConsumed?: () => void;
 };
@@ -265,10 +272,12 @@ export function setPendingWorktreeHomeSend(entry: PendingWorktreeHomeSend | null
 
 export function consumePendingWorktreeHomeSend(activeRootPath: string | null): PendingWorktreeHomeSend | null {
   const pending = pendingWorktreeHomeSend;
-  pendingWorktreeHomeSend = null;
   if (!pending || !activeRootPath) return null;
   const matchesParent = Boolean(pending.parentRoot && arePathsEqual(activeRootPath, pending.parentRoot));
   const matchesWorktree = Boolean(pending.worktreeRoot && arePathsEqual(activeRootPath, pending.worktreeRoot));
+  // Another project opened first: keep the held prompt for its own project
+  // instead of dropping it unseen. Cancel clears it explicitly.
   if (!matchesParent && !matchesWorktree) return null;
+  pendingWorktreeHomeSend = null;
   return pending;
 }

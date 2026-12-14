@@ -179,7 +179,7 @@ export function DraftMachinePicker({
   tooltipDescription?: string;
   triggerLabel?: string;
   /**
-   * With one machine, still name it (a plain pill, no menu) instead of
+   * With one machine, still name it (the menu with its one row) instead of
    * rendering nothing: a surface where the choice would otherwise look missing.
    */
   showWhenSingle?: boolean;
@@ -250,31 +250,16 @@ export function DraftMachinePicker({
   const selected = machines.find((machine) => machine.id === selectedMachineId) ?? null;
   const displayed = selected ?? machines[0];
   const selectionUnavailable = selectedMachineId != null && selected == null;
+  // One row and nothing else to show: hidden, unless the surface asks to name
+  // it. Then it stays a real menu (its one row and "Manage computers…"),
+  // never a dead pill that looks disabled.
   if (
     machines.length + connectRows.length < 2
     && !selectionUnavailable
     && !selected?.unavailableReason?.trim()
+    && !showWhenSingle
   ) {
-    if (!showWhenSingle || !displayed) return null;
-    return (
-      <SmartTooltip
-        forceEnabled
-        content={{
-          label: tooltipLabel,
-          description: tooltipDescription ?? "Runs on this computer. Pair another computer in Connections to run chats there.",
-        }}
-      >
-        <span
-          data-draft-machine-picker
-          data-onboarding-anchor="run-on"
-          className="inline-flex h-7 min-w-0 shrink items-center gap-1.5 rounded-md border border-fg/[0.07] bg-fg/[0.03] px-2 font-sans text-[11px] font-medium text-muted-fg/75"
-          aria-label={`Runs on ${displayed.name}`}
-        >
-          {machineIcon(displayed)}
-          <span className="min-w-0 truncate">{displayed.name}</span>
-        </span>
-      </SmartTooltip>
-    );
+    return null;
   }
   if (!displayed) return null;
   const availableFallback = machines.find((machine) => !machine.unavailableReason?.trim()) ?? displayed;

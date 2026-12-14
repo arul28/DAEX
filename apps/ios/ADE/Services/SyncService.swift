@@ -996,7 +996,7 @@ enum InitialHydrationGate {
     throw NSError(
       domain: "ADE",
       code: 22,
-      userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for the machine to sync project data. Try reconnecting."]
+      userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for the computer to sync project data. Try reconnecting."]
     )
   }
 }
@@ -3471,10 +3471,10 @@ enum SyncUserFacingError {
     let scanned = rawMessage.utf8.count > 4_096 ? String(rawMessage.prefix(4_096)) : rawMessage
     let lowered = scanned.lowercased()
     if lowered.contains("timed out waiting for host to sync project data") {
-      return "Timed out waiting for the machine to sync project data. Try reconnecting."
+      return "Timed out waiting for the computer to sync project data. Try reconnecting."
     }
     if lowered.contains("no project row") || lowered.contains("project data") {
-      return "Waiting for the machine to sync project data..."
+      return SyncHydrationMessaging.waitingForProjectData
     }
     if lowered.contains("host took too long to respond") {
       return SyncRequestTimeout.message

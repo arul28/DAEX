@@ -1043,6 +1043,7 @@ struct WorkFreeModelsLockSheet: View {
   let onDone: () -> Void
   @ObservedObject private var github = GitHubAccountConnection.shared
   @Environment(\.scenePhase) private var scenePhase
+  @State private var providerSignInOpen = false
 
   private static let recheckEvery: Duration = .seconds(30)
 
@@ -1089,7 +1090,15 @@ struct WorkFreeModelsLockSheet: View {
               .disabled(github.connecting)
               .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
           }
-          WorkSponsoredCTA(title: "OK", primary: lock.reason != CloudFreeModelsLock.noGithub) { onDone() }
+          if lock.reason == CloudFreeModelsLock.tooNew {
+            // A new GitHub account waits for the unlock date; its own provider runs chats now.
+            WorkSponsoredCTA(title: "Sign in to a provider", primary: true) { providerSignInOpen = true }
+              .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
+          }
+          WorkSponsoredCTA(
+            title: "OK",
+            primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
+          ) { onDone() }
             .accessibilityIdentifier("Work.FreeModelsLock.OK")
         }
         if lock.reason == CloudFreeModelsLock.noGithub {
@@ -1104,6 +1113,11 @@ struct WorkFreeModelsLockSheet: View {
     .presentationDragIndicator(.visible)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(Brand.name) Free Models are locked")
+    .sheet(isPresented: $providerSignInOpen) {
+      NavigationStack {
+        SettingsProviderAccountsPage(syncService: SyncMenuSafePublisher.shared.service)
+      }
+    }
     // Read once on open (the copy may be old), then cheaply while it waits.
     .task {
       SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)

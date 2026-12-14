@@ -82,7 +82,7 @@ extension SyncService {
     }
     do {
       return try await client.linearQuery(origin: origin, op: op, vars: vars).data
-    } catch CloudServerClient.Failure.refused(let code, let message) {
+    } catch CloudServerClient.Failure.refused(let code, let message, _) {
       throw AccountLinearError(code: code, message: message)
     } catch CloudServerClient.Failure.noAccess {
       throw AccountLinearError(code: "not_found", message: "Linear shows here when \(Brand.name) on a computer is online.")

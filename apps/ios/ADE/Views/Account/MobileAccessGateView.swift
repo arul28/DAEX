@@ -337,7 +337,7 @@ private struct SignInCapabilities: View {
 
   @ViewBuilder private var capabilities: some View {
     Label("Live lanes", systemImage: "arrow.triangle.branch")
-    Label("Multi-machine", systemImage: "macbook.and.iphone")
+    Label("All your computers", systemImage: "macbook.and.iphone")
     Label("Cloud", systemImage: "cloud")
   }
 

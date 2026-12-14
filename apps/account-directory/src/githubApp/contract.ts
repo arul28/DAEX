@@ -107,6 +107,8 @@ export type GithubAppSignInStartRequest = {
    * the install-mode sign-in expects GitHub back; unset, every mode signs in only.
    */
   mode?: "auto" | "install" | "authorize";
+  /** iOS only: callback URL scheme (`ade` or `ade-beta` for Beta builds). Ignored for other clients. */
+  clientScheme?: "ade" | "ade-beta";
 };
 
 export type GithubAppSignInStartResponse = {

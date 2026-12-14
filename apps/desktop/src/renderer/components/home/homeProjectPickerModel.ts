@@ -1,5 +1,6 @@
 import { adeCloudBinding } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
+import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
 import type { OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { arePathsEqual } from "../../lib/pathUtils";
@@ -197,6 +198,35 @@ export function defaultHomePickerSelection(args: {
     }
   }
   return best;
+}
+
+/** Desktop's name for a chat with no project: it reads as a choice, not an empty slot. */
+export const HOME_PROJECTLESS_CHAT_LABEL = "Projectless chat";
+
+function localRootOf(selection: HomePickerProjectItem): string | null {
+  const local = selection.picks.find((candidate) => candidate.kind === "local");
+  return local?.kind === "local" ? local.rootPath : null;
+}
+
+function githubIdentityOf(selection: HomePickerProjectItem): string | null {
+  const origin = selection.row.rp.gitOriginUrl ?? selection.row.rp.remote?.gitOriginUrl ?? null;
+  return githubRepoOf(origin)?.identity.toLowerCase() ?? null;
+}
+
+/**
+ * Whether two picker rows are the same project under a new row: a copy (this
+ * computer's folder or another computer's) the account list then took in, or
+ * the same GitHub repository. For a pick whose row id changed, never to merge rows.
+ */
+export function sameProjectRow(a: HomePickerSelection | null, b: HomePickerSelection | null): boolean {
+  if (a?.kind !== "project" || b?.kind !== "project") return false;
+  const leftRoot = localRootOf(a);
+  const rightRoot = localRootOf(b);
+  if (leftRoot != null && rightRoot != null && arePathsEqual(leftRoot, rightRoot)) return true;
+  const copies = new Set(a.picks.filter((candidate) => candidate.kind !== "cloud").map((candidate) => candidate.binding.key));
+  if (b.picks.some((candidate) => candidate.kind !== "cloud" && copies.has(candidate.binding.key))) return true;
+  const leftRepo = githubIdentityOf(a);
+  return leftRepo != null && leftRepo === githubIdentityOf(b);
 }
 
 export function homePickerPlaceholder(args: { webMode: boolean; hasOwnComputer: boolean }): string {
