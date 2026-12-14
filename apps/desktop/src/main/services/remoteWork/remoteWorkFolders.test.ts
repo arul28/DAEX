@@ -80,5 +80,23 @@ describe.skipIf(process.platform === "win32")("a person's own folder copied from
     const renamed = archive(copy.incoming, { "App.txt": "v1" });
     await applyRemoteFolderSync(copy, { archive: renamed, deletes: ["app.txt"], manifest: { "App.txt": `file:${sha("v1")}` }, base: revision });
     expect(fs.readdirSync(copy.path).filter((name) => name.toLowerCase() === "app.txt")).toEqual(["App.txt"]);
+
+    // A folder replaced by a file of its name: the folder its last file left empty goes first.
+    const kept = { "App.txt": `file:${sha("v1")}` };
+    await applyRemoteFolderSync(copy, { archive: archive(copy.incoming, { "src/x.txt": "x" }), deletes: [], manifest: { ...kept, "src/x.txt": `file:${sha("x")}` } });
+    const srcFile = { ...kept, src: `file:${sha("now a file")}` };
+    await applyRemoteFolderSync(copy, { archive: archive(copy.incoming, { src: "now a file" }), deletes: ["src/x.txt"], manifest: srcFile });
+    expect(fs.readFileSync(path.join(copy.path, "src"), "utf8")).toBe("now a file");
+
+    // An apply that fails partway (a folder holding a file made on this Mac blocks the file taking its
+    // name) keeps no saved hash for what it deleted or wrote, so the next sync sends those again.
+    await applyRemoteFolderSync(copy, { archive: archive(copy.incoming, { "lib/b.txt": "b" }), deletes: [], manifest: { ...srcFile, "lib/b.txt": `file:${sha("b")}` } });
+    fs.writeFileSync(path.join(copy.path, "lib", "built.bin"), "made here");
+    await expect(applyRemoteFolderSync(copy, { archive: archive(copy.incoming, { lib: "file" }), deletes: ["lib/b.txt"], manifest: { ...srcFile, lib: `file:${sha("file")}` } }))
+      .rejects.toMatchObject({ code: "unpack_failed" });
+    const saved = findRemoteFolderCopy("device-a", folderId, adeHome)!.manifest;
+    expect(saved).not.toHaveProperty("lib/b.txt");
+    expect(saved).not.toHaveProperty("lib");
+    expect(saved).toEqual(srcFile);
   });
 });

@@ -266,7 +266,11 @@ function safeRelative(name: unknown): string {
   }
 }
 
-/** Deletes one listed file (or link) inside the copy; a missing one is fine, a folder is left. */
+/**
+ * Deletes one listed file (or link) inside the copy; a missing one is fine.
+ * Folders it leaves empty go too (so a file may take a folder's name);
+ * a folder holding anything made here (`node_modules`, a build) stays.
+ */
 function removeInside(root: string, relative: string): void {
   let target: string;
   try {
@@ -280,9 +284,18 @@ function removeInside(root: string, relative: string): void {
   if (!isPathInside(target, root)) throw new RemoteFolderError("invalid_path", `${relative} leads outside the folder copy; nothing was deleted.`);
   try {
     const stat = fs.lstatSync(target);
-    if (!stat.isDirectory()) fs.unlinkSync(target);
+    if (stat.isDirectory()) return;
+    fs.unlinkSync(target);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+  }
+  for (let dir = path.dirname(target); dir !== root && isPathInside(dir, root); dir = path.dirname(dir)) {
+    try {
+      fs.rmdirSync(dir);
+    } catch {
+      // Not empty (or gone): the folders above it stay too.
+      break;
+    }
   }
 }
 

@@ -185,7 +185,8 @@ the temp folder a project (`findProjectRoots`).
   device plus the folder's id (a hash of its real path, never sent as a
   path), so two computers never share a copy. The archive must list only
   names in the new manifest; names, deletes and the archive name are checked
-  against the copy; folders are never deleted, so `node_modules` there stays.
+  against the copy; a folder goes only when a delete leaves it empty (so a
+  file may take its name), so `node_modules` there stays.
   Its lane id is `remoteWorkLaneIdFor("folder:<key>")`, so Apple calls use it
   like a work copy (`findRemoteWorkCopyForLane` falls back to it).
 - **Edits follow.** After an Expo preview the CLI starts `daex expo follow`
