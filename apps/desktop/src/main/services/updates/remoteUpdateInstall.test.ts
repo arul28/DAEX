@@ -214,11 +214,18 @@ describe("remote update stopped after the answer", () => {
   }
 
   /** What the asking computer's card says once the brain passes the file on. */
-  function askingComputerSees(sentAtMs: number, pendingVersion: string) {
+  function askingComputerSees(sentAtMs: number, pendingVersion: string, options: { sendTimeKnown?: boolean } = {}) {
     const raw: unknown = JSON.parse(fs.readFileSync(path.join(runtimeDir, "update-blocked.json"), "utf8"));
     const block = readHostUpdateBlock(parseUpdateBlockedReport(raw, Date.now(), () => "1.2.90"));
     return describeMachineUpdateAttempt(
-      { ok: true, message: "Downloading…", pendingVersion, downloading: true, startedAtMs: sentAtMs },
+      {
+        ok: true,
+        message: "Downloading…",
+        pendingVersion,
+        downloading: true,
+        startedAtMs: sentAtMs,
+        ...(options.sendTimeKnown ? { sentAtMs } : {}),
+      },
       // The brain never restarted: it has been up for an hour.
       { version: "1.2.90", hostStartedAt: sentAtMs - 3_600_000, hostUpdateBlock: block, connected: true },
       Date.now(),
@@ -270,9 +277,19 @@ describe("remote update stopped after the answer", () => {
     expect(seen).toMatchObject({ ok: false, inFlight: false });
     expect(seen.message).toContain(reason);
     expect(updates.quitAndInstall).toHaveBeenCalledTimes(label.startsWith("the install") ? 1 : 0);
+    // A retry sent just after it (the brain still serves this report from its
+    // cache) never takes this reason as its own.
+    expect(askingComputerSees(Date.now() + 1, "1.2.91", { sendTimeKnown: true })).toMatchObject({ inFlight: true });
 
-    // A new request clears the old reason before it answers.
-    await installer.install({ targetVersion: "1.2.91" });
-    expect(fs.existsSync(path.join(runtimeDir, "update-blocked.json"))).toBe(false);
+    // A retry that takes the update over clears the old reason before it
+    // answers; one refused at once answers with the reason itself.
+    const retry = await installer.install({ targetVersion: "1.2.91" });
+    if (agentsStartLater) {
+      expect(retry.outcome).toBe("failed");
+      expect(retry.message).toContain(reason);
+    } else {
+      expect(retry.outcome).not.toBe("failed");
+      expect(fs.existsSync(path.join(runtimeDir, "update-blocked.json"))).toBe(false);
+    }
   });
 });
