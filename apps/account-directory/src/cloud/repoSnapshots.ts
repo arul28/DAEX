@@ -35,7 +35,7 @@ import {
   reportCloudFailure,
   type CloudEnv,
 } from "./store";
-import { LAUNCH_BOOT_MIN_BUILD, channelTemplate, readUpdateTargets } from "./updates";
+import { channelTemplate, parseAdeTemplateBuild, readUpdateTargets, snapshotBaseBelowFloor, snapshotBaseFloor } from "./updates";
 
 export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
 
@@ -111,17 +111,6 @@ export type ResolvedLaunchSnapshot = {
   region: string;
   revision: number;
 };
-
-/** Parses `ade@170` -> `170`. Returns null for non-`ade@N` template names. */
-export function parseAdeTemplateBuild(template: string | null | undefined): number | null {
-  const match = template ? /^ade@(\d+)$/.exec(template.trim()) : null;
-  return match ? Number(match[1]) : null;
-}
-
-/** Oldest `ade@N` a warm snapshot may be built on: `snapshot_min_template_build`, never below `LAUNCH_BOOT_MIN_BUILD`. */
-function snapshotBaseFloor(minBuild: number | null): number {
-  return Math.max(LAUNCH_BOOT_MIN_BUILD, minBuild ?? LAUNCH_BOOT_MIN_BUILD);
-}
 
 /**
  * Whether a snapshot built from `snapshotBase` is still compatible with the
@@ -570,8 +559,7 @@ export async function enqueueRepoSnapshotForComputer(
   const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
   if (!baseTemplateVersion) return { queued: false, reason: "no_template_version" };
   // A computer on a base below the floor would publish a snapshot no launch can use (and replace a good one).
-  const baseBuild = parseAdeTemplateBuild(baseTemplateVersion);
-  if (baseBuild != null && baseBuild < snapshotBaseFloor(targets.snapshotMinBuild ?? null)) {
+  if (snapshotBaseBelowFloor(baseTemplateVersion, targets.snapshotMinBuild ?? null)) {
     return { queued: false, reason: "unsupported_base_template" };
   }
   return await enqueueRepoSnapshotBuild(

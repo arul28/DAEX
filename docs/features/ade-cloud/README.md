@@ -2872,8 +2872,9 @@ migration `0106_cloud_repo_snapshots.sql`):
   (Agent 37 "busy changing state", unreachable, timeout, 5xx) keeps the scrubbed
   fork and retries on the next job tick (about once a minute) for up to 3 minutes;
   each retry first reads the template and adopts a revision newer than the one there
-  before this build's first call, so a build never publishes twice. A computer whose
-  base is under the compatibility floor (next bullet) queues no build.
+  before this build's first call, so a build never publishes twice. A build whose base
+  is under the compatibility floor (next bullet) is not queued, and a queued one
+  stops before publishing if the floor rises.
 - **Shape-locked lookup & template updates:** `POST /cloud/launches` resolves a
   compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
   `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to

@@ -7,6 +7,7 @@ import {
 } from "./jobs";
 import { CloudProviderError, isTransientProviderError, type CloudProvider } from "./provider";
 import { buildSnapshotScrubScript, parseSnapshotScrubResult } from "./repoSnapshotScrub";
+import { readUpdateTargets, snapshotBaseBelowFloor } from "./updates";
 import {
   CLOUD_ENV_METADATA,
   cloudEnvironmentOf,
@@ -555,6 +556,15 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
       return await failCreate("snapshot_create_retry_exhausted", "DAEX Cloud stayed busy and could not save the snapshot in time.");
     }
   } else {
+    if (!retryBudgetLeft) {
+      return await failCreate("snapshot_create_retry_exhausted", "DAEX Cloud stayed busy and could not save the snapshot in time.");
+    }
+    // The floor may have been raised since this build was queued: never publish a base no launch would use.
+    // Failing before the first publish keeps a refresh's prior ready revision (undo).
+    if (snapshotBaseBelowFloor(params.baseTemplateVersion, (await readUpdateTargets(env)).snapshotMinBuild ?? null)) {
+      await cleanupFork("base_below_floor");
+      return { kind: "fail", error: "This computer's image is too old for a warm snapshot.", code: "base_below_floor", refused: true };
+    }
     // Saved before the call (outside any try: a lost lease throws to the runner, never fails the build).
     await ctx.save({
       facts_json: withFacts(job, {

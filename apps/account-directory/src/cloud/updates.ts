@@ -357,6 +357,23 @@ export function channelTemplate(targets: CloudUpdateTargets, channel: CloudUpdat
  */
 export const LAUNCH_BOOT_MIN_BUILD = 53;
 
+/** Parses `ade@170` -> `170`. Returns null for non-`ade@N` template names. */
+export function parseAdeTemplateBuild(template: string | null | undefined): number | null {
+  const match = template ? /^ade@(\d+)$/.exec(template.trim()) : null;
+  return match ? Number(match[1]) : null;
+}
+
+/** Oldest `ade@N` a warm repo snapshot may be built on: `snapshot_min_template_build`, never below `LAUNCH_BOOT_MIN_BUILD`. */
+export function snapshotBaseFloor(minBuild: number | null): number {
+  return Math.max(LAUNCH_BOOT_MIN_BUILD, minBuild ?? LAUNCH_BOOT_MIN_BUILD);
+}
+
+/** Whether an `ade@N` base is under the snapshot floor (a snapshot on it would never be used). */
+export function snapshotBaseBelowFloor(base: string, minBuild: number | null): boolean {
+  const build = parseAdeTemplateBuild(base);
+  return build != null && build < snapshotBaseFloor(minBuild);
+}
+
 function templateBuild(template: string | null): number | null {
   const match = template ? /@(\d+)$/.exec(template.trim()) : null;
   return match ? Number(match[1]) : null;
