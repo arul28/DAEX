@@ -6,7 +6,6 @@ import { useWindowInFront } from "../../../hooks/useWindowInFront";
 import { ADE_TIPS, runTipAction, settingTipAction, tipActionAvailable, type AdeTipId } from "../../../onboarding/adeTips";
 import { markTipTried } from "../../../onboarding/situationalSuggestions";
 import { useGoTo } from "../../onboarding/spotlight/useGoTo";
-import { isWebClientMode } from "../../../lib/webClientMode";
 import "./whatsNewFeature.css";
 
 /** The size of a picture that does not give its own. */
@@ -75,8 +74,7 @@ export function WhatsNewFeature({ close, place, headline, sentence, picture, rec
   const tip = action && "tipId" in action ? ADE_TIPS.find((entry) => entry.id === action.tipId) : undefined;
   const setting = action && "setting" in action ? action : null;
   const target = tip?.action ?? (setting ? settingTipAction(setting.setting, setting.hint) : undefined);
-  // A desktop-only tip's place does not exist on ADE Web.
-  const canRun = tipActionAvailable(target) && !(tip?.desktopOnly && isWebClientMode());
+  const canRun = tipActionAvailable(target);
   const run = useCallback(() => {
     if (!target) return;
     close();
