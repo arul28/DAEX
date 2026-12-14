@@ -267,10 +267,30 @@ const FOLLOW_DEBOUNCE_MS = 150;
 /** Failed syncs in a row before a follower gives up (the Mac went offline, the copy was removed). */
 const FOLLOW_MAX_FAILURES = 5;
 
-/** A file in the temp folder for one folder and Mac (its follower's lock, its project there). */
+/**
+ * This user's own folder in the temp folder for follower locks and saved
+ * routes. A shared temp folder (`/tmp` on Linux) lets another account plant a
+ * lock naming one of this user's processes for `daex expo stop` to kill, so
+ * the folder must be this user's and closed to everyone else, or nothing is
+ * read from it. Windows already gives each account its own temp folder.
+ */
+function folderStateDir(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const dir = path.join(os.tmpdir(), uid == null ? "daex-folder" : `daex-folder-${uid}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (uid != null) {
+    const stat = fs.lstatSync(dir);
+    if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0) {
+      throw new Error("The folder for preview follower state is not this user's own.");
+    }
+  }
+  return dir;
+}
+
+/** A file in this user's temp state folder for one folder and Mac (its follower's lock, its project there). */
 function folderMachineFile(kind: "follow" | "route", machine: string, folderId: string): string {
   const key = createHash("sha256").update(`${machine.toLowerCase()}\n${folderId}`).digest("hex").slice(0, 24);
-  return path.join(os.tmpdir(), `daex-folder-${kind}-${key}.json`);
+  return path.join(folderStateDir(), `${kind}-${key}.json`);
 }
 
 function followLockPath(machine: string, folderId: string): string {
@@ -294,8 +314,8 @@ export function folderRouteProject(machine: string, folderId: string): string | 
 
 /** Saves (or, with null, forgets) the project there that this folder's calls go to. */
 export function rememberFolderRouteProject(machine: string, folderId: string, projectId: string | null): void {
-  const file = folderMachineFile("route", machine, folderId);
   try {
+    const file = folderMachineFile("route", machine, folderId);
     if (projectId) fs.writeFileSync(file, JSON.stringify({ projectId }));
     else fs.rmSync(file, { force: true });
   } catch {
@@ -333,12 +353,16 @@ function lockHolder(lock: string): number | null {
 
 /** The pid of a follower already keeping this folder in step with this Mac, or null. */
 export function runningFollower(machine: string, root: string): number | null {
-  return lockHolder(followLockPath(machine, remoteFolderId(root)));
+  try {
+    return lockHolder(followLockPath(machine, remoteFolderId(root)));
+  } catch {
+    return null;
+  }
 }
 
 /** Takes the follower lock for this process; false when a live follower holds it. */
-function takeFollowLock(lock: string, mode: string | null): boolean {
-  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), mode });
+function takeFollowLock(lock: string, held: FollowerKeeps): boolean {
+  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), mode: held.mode, appPath: held.appPath });
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       fs.writeFileSync(lock, body, { flag: "wx" });
@@ -391,12 +415,15 @@ export function startFolderFollower(input: {
   noWake?: boolean;
 }): { started: boolean; pid: number | null } {
   const running = runningFollower(input.machine, input.root);
-  const mode = input.mode && input.mode !== "auto" ? input.mode : null;
+  const wanted = followerKeeps(input);
   if (running) {
-    // Started for another preview mode (a build, now Expo Go): a package change must reinstall in this one.
-    if (followerMode(input.machine, input.root) === mode) return { started: false, pid: running };
+    // Started for another preview mode (a build, now Expo Go) or another app in the folder:
+    // a package change must reinstall in this one.
+    const held = followerHolds(input.machine, input.root);
+    if (held && held.mode === wanted.mode && held.appPath === wanted.appPath) return { started: false, pid: running };
     stopFolderFollower(input.machine, input.root);
   }
+  const mode = wanted.mode;
   const script = process.argv[1];
   if (!script) return { started: false, pid: null };
   // The folder and socket are global flags: before the command, where they are read as such.
@@ -416,11 +443,25 @@ export function startFolderFollower(input: {
   return { started: true, pid: child.pid ?? null };
 }
 
-/** The preview mode the follower of this folder and Mac keeps (null: the default), as its lock says. */
-function followerMode(machine: string, root: string): string | null {
+/** The preview a follower keeps for a reinstall: its mode (null: the default) and app inside the folder (null: the folder). */
+type FollowerKeeps = { mode: string | null; appPath: string | null };
+
+function followerKeeps(input: { mode?: string | null; appPath?: string | null }): FollowerKeeps {
+  const appPath = input.appPath ? input.appPath.replace(/\\/g, "/").replace(/^(\.\/)+|\/+$/g, "") : "";
+  return {
+    mode: input.mode && input.mode !== "auto" ? input.mode : null,
+    appPath: appPath && appPath !== "." ? appPath : null,
+  };
+}
+
+/** What the follower of this folder and Mac keeps, as its lock says; null when unreadable. */
+function followerHolds(machine: string, root: string): FollowerKeeps | null {
   try {
-    const held = JSON.parse(fs.readFileSync(followLockPath(machine, remoteFolderId(root)), "utf8")) as { mode?: unknown };
-    return typeof held.mode === "string" && held.mode ? held.mode : null;
+    const held = JSON.parse(fs.readFileSync(followLockPath(machine, remoteFolderId(root)), "utf8")) as { mode?: unknown; appPath?: unknown };
+    return followerKeeps({
+      mode: typeof held.mode === "string" ? held.mode : null,
+      appPath: typeof held.appPath === "string" ? held.appPath : null,
+    });
   } catch {
     return null;
   }
@@ -428,7 +469,12 @@ function followerMode(machine: string, root: string): string | null {
 
 /** Stops the follower of this folder and Mac (`daex expo stop`), if one runs. */
 export function stopFolderFollower(machine: string, root: string): boolean {
-  const lock = followLockPath(machine, remoteFolderId(root));
+  let lock: string;
+  try {
+    lock = followLockPath(machine, remoteFolderId(root));
+  } catch {
+    return false;
+  }
   const pid = lockHolder(lock);
   if (!pid) return false;
   try {
@@ -453,12 +499,14 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
   idleMs?: number;
   /** The preview mode it keeps for a reinstall (written in its lock, so a preview in another mode replaces it). */
   mode?: string | null;
+  /** The app inside the folder it keeps (written in its lock, so a preview of another app replaces it). */
+  appPath?: string | null;
   /** Runs after each sync, before the next one starts. */
   onSync?: (result: RemoteFolderSyncResult) => Promise<void> | void;
 }): Promise<{ syncs: number; reason: "idle" | "failing" | "already_running" }> {
   const folderId = remoteFolderId(input.root);
   const lock = followLockPath(input.machine, folderId);
-  if (!takeFollowLock(lock, input.mode && input.mode !== "auto" ? input.mode : null)) return { syncs: 0, reason: "already_running" };
+  if (!takeFollowLock(lock, followerKeeps(input))) return { syncs: 0, reason: "already_running" };
   // Stopped by a signal: the lock goes with this process.
   const onSignal = () => {
     releaseFollowLock(lock);

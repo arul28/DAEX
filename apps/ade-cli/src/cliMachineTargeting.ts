@@ -1781,6 +1781,7 @@ export async function createMachineRemoteConnection(
           machine: await folderMachine(),
           root: folderRoot,
           mode,
+          appPath,
           // A changed package list: install it there and reload the preview on the running Metro.
           onSync: async (synced) => {
             wanted = synced.dependenciesStale ? synced.dependencies : null;

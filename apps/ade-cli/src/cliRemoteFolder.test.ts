@@ -7,10 +7,14 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { remoteFolderId, runningFollower, stopFolderFollower } from "./cliRemoteFolder";
 
-/** The lock a follower writes and `daex expo stop` reads (two processes): one per folder and Mac, in the temp folder. */
+/** This user's own folder in the temp folder, holding the follower locks. */
+const stateDir = path.join(os.tmpdir(), typeof process.getuid === "function" ? `daex-folder-${process.getuid()}` : "daex-folder");
+
+/** The lock a follower writes and `daex expo stop` reads (two processes): one per folder and Mac. */
 function followLock(machine: string, root: string): string {
   const key = createHash("sha256").update(`${machine.toLowerCase()}\n${remoteFolderId(root)}`).digest("hex").slice(0, 24);
-  return path.join(os.tmpdir(), `daex-folder-follow-${key}.json`);
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  return path.join(stateDir, `follow-${key}.json`);
 }
 
 describe("the follower of a person's own folder", () => {
@@ -33,9 +37,21 @@ describe("the follower of a person's own folder", () => {
       expect(other.exitCode).toBeNull();
       expect(() => process.kill(other.pid!, 0)).not.toThrow();
 
-      // Fresh again: a live follower. Stopping ends it and removes the lock it can no longer clear.
+      // Fresh, but in a folder other accounts can write to (a shared `/tmp`): anyone may have planted it.
       const now = new Date();
       fs.utimesSync(lock, now, now);
+      if (process.platform !== "win32") {
+        fs.chmodSync(stateDir, 0o777);
+        try {
+          expect(runningFollower(machine, root)).toBeNull();
+          expect(stopFolderFollower(machine, root)).toBe(false);
+          expect(() => process.kill(other.pid!, 0)).not.toThrow();
+        } finally {
+          fs.chmodSync(stateDir, 0o700);
+        }
+      }
+
+      // Fresh in this user's own folder: a live follower. Stopping ends it and removes the lock it can no longer clear.
       const exited = once(other, "exit");
       expect(stopFolderFollower(machine, root)).toBe(true);
       await exited;
