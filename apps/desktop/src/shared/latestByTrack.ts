@@ -43,7 +43,7 @@ const TRACK_MANIFEST_URLS: Record<UpdateTrack, string> = {
   beta: BETA_FEED_MANIFEST_URL,
 };
 
-export function createLatestByTrackReader(args: {
+export type LatestByTrackReadArgs = {
   /** Resolves the parsed JSON, `null` for a 404, and throws on other failures. */
   fetchJson: (url: string) => Promise<unknown | null>;
   /**
@@ -52,16 +52,18 @@ export function createLatestByTrackReader(args: {
    */
   fetchStableFallback?: () => Promise<string | null>;
   logger?: { warn(event: string, data: Record<string, unknown>): void };
-  /** A "Check for updates" pressed again right away reuses the last read. */
-  minIntervalMs?: number;
-  nowMs?: () => number;
-}): LatestByTrackReader {
-  const minIntervalMs = args.minIntervalMs ?? 60_000;
-  const nowMs = args.nowMs ?? (() => Date.now());
-  let latest: AutoUpdateLatestByTrack = { stable: null, beta: null };
-  let lastReadAtMs: number | null = null;
-  let inFlight: Promise<AutoUpdateLatestByTrack> | null = null;
+};
 
+/**
+ * One read of both tracks, with no state: an answer replaces `previous`, no
+ * answer keeps it. Never rejects. A Cloudflare Worker calls this per request
+ * and keeps only the settled result (a Worker must never hand one request a
+ * Promise another request started).
+ */
+export async function readLatestByTrack(
+  args: LatestByTrackReadArgs,
+  previous: AutoUpdateLatestByTrack = { stable: null, beta: null },
+): Promise<AutoUpdateLatestByTrack> {
   async function readTrack(track: UpdateTrack): Promise<string | null> {
     try {
       const raw = await args.fetchJson(TRACK_MANIFEST_URLS[track]);
@@ -79,11 +81,28 @@ export function createLatestByTrackReader(args: {
       return null;
     }
   }
+  const [stable, beta] = await Promise.all([readTrack("stable"), readTrack("beta")]);
+  return { stable: stable ?? previous.stable, beta: beta ?? previous.beta };
+}
+
+/**
+ * A long-lived process's reader (the desktop main process): coalesces
+ * overlapping refreshes into one read. Not for a Cloudflare Worker, where a
+ * shared in-flight Promise crosses requests; use `readLatestByTrack` there.
+ */
+export function createLatestByTrackReader(args: LatestByTrackReadArgs & {
+  /** A "Check for updates" pressed again right away reuses the last read. */
+  minIntervalMs?: number;
+  nowMs?: () => number;
+}): LatestByTrackReader {
+  const minIntervalMs = args.minIntervalMs ?? 60_000;
+  const nowMs = args.nowMs ?? (() => Date.now());
+  let latest: AutoUpdateLatestByTrack = { stable: null, beta: null };
+  let lastReadAtMs: number | null = null;
+  let inFlight: Promise<AutoUpdateLatestByTrack> | null = null;
 
   async function readBoth(): Promise<AutoUpdateLatestByTrack> {
-    const [stable, beta] = await Promise.all([readTrack("stable"), readTrack("beta")]);
-    // An answer replaces the old value; no answer keeps it.
-    latest = { stable: stable ?? latest.stable, beta: beta ?? latest.beta };
+    latest = await readLatestByTrack(args, latest);
     lastReadAtMs = nowMs();
     return latest;
   }

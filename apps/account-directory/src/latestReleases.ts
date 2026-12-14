@@ -1,5 +1,5 @@
 import { fetchAdeLatestRelease } from "../../desktop/src/main/services/github/adeReleaseFeed";
-import { createLatestByTrackReader } from "../../desktop/src/shared/latestByTrack";
+import { readLatestByTrack } from "../../desktop/src/shared/latestByTrack";
 import { compareUpdateVersions } from "../../desktop/src/shared/updateVersions";
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { fail, json, withNoStoreCorsHeaders } from "./cloud/http";
@@ -9,6 +9,7 @@ import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedO
 import { findRevocation } from "./updates/killSwitch";
 import { getAccountRing, resolveRingTracks } from "./updates/rolloutRings";
 import { ALL_PLATFORMS, DEFAULT_APP_ID, normalizePlatform } from "./updates/types";
+import { fetchUpstreamOnce, sharedUpstreamFeedCache } from "./updates/upstreamFeedCache";
 
 /**
  * `GET /releases/latest` (`latestReleasesContract.ts`).
@@ -20,9 +21,13 @@ import { ALL_PLATFORMS, DEFAULT_APP_ID, normalizePlatform } from "./updates/type
  * not allowed to install.
  *
  * Caching invariant:
- *   - The module-level `reader` ONLY caches the public GitHub fallback when a
- *     track has no D1 ring pin.
- *   - Per-account / ring-resolved responses NEVER touch `reader` and ALWAYS
+ *   - The module-level `publicLatest` ONLY keeps the public GitHub fallback
+ *     (used when a track has no D1 ring pin), as settled plain data with the
+ *     time it was read. Never a Promise: a Worker must not hand one request
+ *     I/O another request started. Overlapping requests each read for
+ *     themselves; the upstream files they read come from the shared public
+ *     upstream cache (`updates/upstreamFeedCache.ts`).
+ *   - Per-account / ring-resolved responses NEVER touch `publicLatest` and ALWAYS
  *     return `Cache-Control: private, no-store` + `Vary: Authorization`.
  */
 
@@ -38,28 +43,45 @@ const FETCH_TIMEOUT_MS = 8_000;
 
 /** The parsed JSON, `null` for a 404 (a release older than its manifest); throws on other failures. */
 async function fetchManifestJson(url: string): Promise<unknown | null> {
-  const response = await fetch(url, {
-    headers: { accept: "application/json" },
-    redirect: "follow",
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return await response.json();
+  const answer = await sharedUpstreamFeedCache.read(url, (u) => fetchUpstreamOnce(u));
+  if (!answer) throw new Error("upstream_unreachable");
+  if (answer.status === 404) return null;
+  if (answer.status < 200 || answer.status >= 300) throw new Error(`HTTP ${answer.status}`);
+  return JSON.parse(answer.body) as unknown;
 }
 
-const reader = createLatestByTrackReader({
+const readPublicArgs = {
   fetchJson: fetchManifestJson,
   fetchStableFallback: async () => (await fetchAdeLatestRelease({
     fetchImpl: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }),
   }))?.version ?? null,
-  logger: { warn: (event, data) => console.warn(event, JSON.stringify(data)) },
-  minIntervalMs: READ_INTERVAL_MS,
-});
+  logger: { warn: (event: string, data: Record<string, unknown>) => console.warn(event, JSON.stringify(data)) },
+};
 
-/** The newest public build of each track, from the same 10-minute cached GitHub read (`daexUpdatesHost.ts`). */
-export function readPublicLatestReleases(): Promise<LatestReleasesResponse> {
-  return reader.refresh();
+/** The last public answer and when it was read: plain data only, never in-flight work. */
+let publicLatest: { value: LatestReleasesResponse; readAtMs: number } | null = null;
+
+/**
+ * The newest public build of each track, read at most every 10 minutes per
+ * isolate (`daexUpdatesHost.ts` uses it too). Each call that needs a read does
+ * its own, inside its own request. Never rejects.
+ */
+export async function readPublicLatestReleases(
+  args: Parameters<typeof readLatestByTrack>[0] = readPublicArgs,
+  nowMs: () => number = Date.now,
+): Promise<LatestReleasesResponse> {
+  const kept = publicLatest;
+  if (kept && nowMs() - kept.readAtMs < READ_INTERVAL_MS) return { ...kept.value };
+  const answered = await readLatestByTrack(args);
+  // Merged with what is kept NOW, not at the start: an overlapping read that
+  // answered first is never wiped by this one failing later.
+  const current = publicLatest?.value;
+  const value: LatestReleasesResponse = {
+    stable: answered.stable ?? current?.stable ?? null,
+    beta: answered.beta ?? current?.beta ?? null,
+  };
+  publicLatest = { value, readAtMs: nowMs() };
+  return { ...value };
 }
 
 export function isLatestReleasesRequest(url: URL): boolean {
@@ -102,7 +124,7 @@ export async function handleLatestReleasesRequest(
   const signedOut = env.DB ? await refuseSignedOutMachine(request, caller.userId, { DB: env.DB }) : null;
   if (signedOut) return finalize(signedOut);
 
-  const readFallback = options.readGithubFallback ?? (() => reader.refresh());
+  const readFallback = options.readGithubFallback ?? (() => readPublicLatestReleases());
   if (!env.DB) {
     return finalize(json(await readFallback()));
   }

@@ -420,7 +420,8 @@ that track.
   `Vary: Authorization` so per-account rings never bleed through shared caches.
 - Each isolate reuses one GitHub fallback read for ten minutes when no D1 pin
   exists. A track whose manifest fails keeps its last value (null until it has
-  one).
+  one). The isolate keeps only the settled answer and the time it was read,
+  never an in-flight read, so no request waits on I/O another request started.
 - Path and shape: `src/latestReleasesContract.ts`.
 
 ## Staged update rollout rings and kill switch
@@ -448,7 +449,17 @@ for both Beta and Stable without waiting on GitHub CDN caching.
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
   data is always read fresh from D1 (shared isolate caches are used only for
   public unpinned GitHub fallback reads on `/releases/latest` and global
-  unauthenticated `/client/minimum` reads). Signed-out `/updates/*` and
+  unauthenticated `/client/minimum` reads).
+- **Public upstream cache** (`src/updates/upstreamFeedCache.ts`): unpinned
+  GitHub feed and manifest files are kept by URL, as public data only, in the
+  isolate (2 minutes fresh) and the colo's Cache API (up to 6 hours). A GitHub
+  `429`, `5xx` or timeout serves the last good copy and rests that URL for a
+  jittered 30 s–5 min (longer when GitHub sends `Retry-After`). Revocations,
+  halts and the account's ring are checked against the kept body on every
+  read, so a revoked build is never served from the cache. With no copy, the
+  feed answers `503 upstream_busy` with `Retry-After` for a `429` (other
+  failures stay `502 upstream_unavailable`), and `/updates/manifest` answers an
+  empty manifest. Signed-out `/updates/*` and
   `/client/minimum` responses use `Cache-Control: no-store` +
   `Vary: Authorization` so instant kill switches apply immediately.
 - **Health check-ins, auto-brake and auto-promotion** (migration
