@@ -104,6 +104,8 @@ export function createRemoteUpdateInstaller(args: {
   let pendingInstall: { timer: ReturnType<typeof setTimeout>; version: string | null; request: AnsweredRequest } | null = null;
   /** The wait for a download to finish; one at a time, the latest request wins. */
   let pendingDownload: { stop: () => void; request: AnsweredRequest } | null = null;
+  /** The request whose install started and has not settled yet (`quitAndInstall` still verifies). */
+  let startingInstall: AnsweredRequest | null = null;
   /** Counts requests that took the wait over: only the latest may report a stop. */
   let requestSeq = 0;
   let disposed = false;
@@ -186,10 +188,17 @@ export function createRemoteUpdateInstaller(args: {
         return;
       }
       args.logger.info("autoUpdate.remote_install_start", { version });
+      // Kept until the install settles: a quit while it still verifies the
+      // download must still tell the asker.
+      startingInstall = current;
+      const settled = () => {
+        if (startingInstall === current) startingInstall = null;
+      };
       // Resume interrupted chats on relaunch, as the in-app button offers: the
       // person who asked is not here to resume them by hand.
       void service.quitAndInstall(true, { requestedRemotely: true }).then(
         (started) => {
+          settled();
           if (!started) {
             args.logger.warn("autoUpdate.remote_install_not_started", { version });
             // The install's own checks put it off: a chat started, unsaved
@@ -202,6 +211,7 @@ export function createRemoteUpdateInstaller(args: {
           }
         },
         (error: unknown) => {
+          settled();
           const message = error instanceof Error ? error.message : String(error);
           args.logger.warn("autoUpdate.remote_install_failed", { version, error: message });
           reportStopped(service, current, `${named} couldn't install: ${message}`);
@@ -524,7 +534,7 @@ export function createRemoteUpdateInstaller(args: {
     dispose() {
       // This app is closing while another computer still waits on it. Not
       // when it closes to install: that update is going ahead.
-      const waiting = (pendingDownload ?? pendingInstall)?.request;
+      const waiting = (pendingDownload ?? pendingInstall)?.request ?? startingInstall;
       if (waiting && waiting.seq === requestSeq && args.getService()?.getSnapshot().status !== "installing") {
         void args.blockReport?.write({
           targetVersion: waiting.announced,
