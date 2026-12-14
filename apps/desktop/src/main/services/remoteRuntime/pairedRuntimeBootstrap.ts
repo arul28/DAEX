@@ -106,10 +106,10 @@ type OpenRaceWinner = {
 
 /**
  * Staggered Happy Eyeballs (RFC 8305): give each direct route a short head
- * start (160 ms) before launching the next candidate
+ * start (60 ms) before launching the next candidate
  * concurrently with per-attempt AbortControllers. Healthy direct routes win
  * alone without ever dialing fallback tiers; off-LAN/blackholed routes fall
- * through in ~160–320 ms instead of 3–8 s. Losing attempts are aborted and
+ * through in ~60–120 ms instead of 3–8 s. Losing attempts are aborted and
  * any late-resolving loser transport is closed immediately before handshake.
  */
 async function raceNextPairedTransport(args: {

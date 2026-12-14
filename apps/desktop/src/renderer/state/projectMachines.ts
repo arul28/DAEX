@@ -24,6 +24,7 @@ import { connectionPhaseKind, type RemoteConnectionPhase } from "../../shared/re
 import { connectionLinkSlow, machineReadTimeoutForConnection, type RemoteReadTier } from "./machineReadTimeout";
 import { FAR_RTT_ON_MS } from "../../shared/slowLinkMode";
 import { machineIdOfSlot, THIS_MACHINE_ID } from "../../shared/machineIdentity";
+import { isStructurallyEqual } from "../lib/stableIdentity";
 import { readLocalSyncStatus } from "../lib/localSyncStatusReader";
 import { useAppStore, useRootAppStore } from "./appStore";
 import { isAdeCloudComputer, useAdeCloudLaneComputers } from "./adeCloudLaneIndex";
@@ -155,7 +156,15 @@ function startSharedSnapshot(): () => void {
   const apply = (next: RemoteRuntimeConnectionSnapshot | null | undefined) => {
     if (stopped) return;
     if (next && !(sharedSnapshot && sharedSnapshot.updatedAt > next.updatedAt)) {
+      // Advance the ordering watermark even when only the clock changed.
+      // Error and manual disconnect recovery compare updatedAt to the last
+      // connect, so those snapshots must always reach subscribers.
+      const previous = sharedSnapshot;
       sharedSnapshot = next;
+      if (sharedSnapshotState.loaded && previous
+        && previous.connectedCount === next.connectedCount
+        && next.connections.every((entry) => entry.state === "connected" && !entry.reconnectBlocked)
+        && isStructurallyEqual(previous.connections, next.connections)) return;
       noteLinkReadiness(next);
     }
     for (const targetId of slowLinkChipClosed) {
