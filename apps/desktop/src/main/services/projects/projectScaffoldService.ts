@@ -650,7 +650,8 @@ export function createProjectScaffoldService({
         if (items.length < perPage) break;
       }
       repos = collected;
-      cachedRepos = { tokenHash, expiresAt: now + REPO_LIST_CACHE_TTL_MS, repos };
+      // An empty list isn't kept: picking repositories on GitHub must show on the next read.
+      cachedRepos = collected.length > 0 ? { tokenHash, expiresAt: now + REPO_LIST_CACHE_TTL_MS, repos } : null;
     }
 
     const search = (input.search ?? "").trim().toLowerCase();

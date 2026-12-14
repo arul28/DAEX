@@ -16,6 +16,7 @@ import {
   restartGithubAccountAppSignInAsAuthorize,
   startGithubAccountAppSignIn,
   subscribeGithubAccountApp,
+  type GithubAccountAppSignInStartOutcome,
 } from "./useGithubAccountApp";
 import { isWebClientMode } from "./webClientMode";
 
@@ -51,12 +52,8 @@ function showWaitingToast(onDone?: () => void): void {
           variant: "secondary" as const,
           onClick: () => {
             dismissToast(WAITING_TOAST_ID);
-            void restartGithubAccountAppSignInAsAuthorize(() => {
-              refreshCloudAccount();
-              onDone?.();
-            }).then((outcome) => {
-              if (outcome === "failed") showStartFailed();
-              else showWaitingToast(onDone);
+            void restartGithubConnectAsSignIn(onDone).then((outcome) => {
+              if (outcome !== "failed") showWaitingToast(onDone);
             });
           },
         }]
@@ -71,6 +68,19 @@ function showWaitingToast(onDone?: () => void): void {
     dismissToast(WAITING_TOAST_ID);
   });
   waitingToastUnsubscribe = stop;
+}
+
+/**
+ * "Already installed? Sign in instead": ends the install connect and opens
+ * the sign-in alone; one that can't open says why (`showStartFailed`).
+ */
+export async function restartGithubConnectAsSignIn(onDone?: () => void): Promise<GithubAccountAppSignInStartOutcome> {
+  const outcome = await restartGithubAccountAppSignInAsAuthorize(() => {
+    refreshCloudAccount();
+    onDone?.();
+  });
+  if (outcome === "failed") showStartFailed();
+  return outcome;
 }
 
 /** The one listener that takes the waiting toast down when the connect ends. */

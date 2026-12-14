@@ -69,8 +69,6 @@ export type AddProjectFormProps = {
   onClose: () => void;
   /** Opens one copy of the project, once it is there. */
   onOpenProject: (target: CopyOpenTarget) => Promise<void>;
-  /** The other ways to add a project (open a folder, a new empty project), under the form. */
-  moreActions?: React.ReactNode;
 };
 
 type RowState =
@@ -192,7 +190,6 @@ export function AddProjectForm({
   onCancel,
   onClose,
   onOpenProject,
-  moreActions = null,
 }: AddProjectFormProps) {
   const webMode = isWebClientMode();
   const { snapshot } = useRemoteConnectionSnapshot(true);
@@ -723,7 +720,6 @@ export function AddProjectForm({
           {addLabel}
         </button>
       </div>
-      {moreActions}
     </div>
   );
 }

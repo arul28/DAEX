@@ -489,6 +489,12 @@ const USER_READ_RETRY_DELAYS_MS = [1_000, 2_500] as const;
 /** One more exchange after a 5xx or a network failure: GitHub may never have used the code. */
 const EXCHANGE_RETRY_DELAY_MS = 1_000;
 
+/** GitHub's own pages (no state DAEX knows): a request waits on the owners, an install or update is done; anything else is unknown. */
+function installElsewherePage(setupAction: GithubAppSetupAction | null): Response {
+  if (setupAction === "request") return installRequestedPage();
+  return setupAction ? installedPage() : failurePage("unknown");
+}
+
 /**
  * `GET /github/app/callback?code&state` (or `?error&state`). The state finds
  * the sign-in by its hash and is spent by one conditional update, so it works
@@ -519,13 +525,13 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
   const setupAction = parseSetupAction(url.searchParams.get("setup_action"));
   if (!state || state.length > 128) {
     if (setupAction) logGithubApp({ event: "github_app.installed_elsewhere", userId: "unknown", setupAction });
-    return setupAction ? installedPage() : failurePage("unknown");
+    return installElsewherePage(setupAction);
   }
   const stateHash = await sha256Hex(state);
   const row = await rt.db.prepare("select * from github_app_sign_ins where state_hash = ?").bind(stateHash).first<SignInRow>();
   if (!row) {
     logGithubApp({ event: "github_app.sign_in_refused", userId: "unknown", code: "unknown_state", setupAction: setupAction ?? undefined });
-    return setupAction ? installedPage() : failurePage("unknown");
+    return installElsewherePage(setupAction);
   }
   const now = Date.now();
   if (row.status === "expired" || (row.status === "pending" && row.expires_at <= now)) {

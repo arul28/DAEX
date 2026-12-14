@@ -91,6 +91,8 @@ ${approval}
 
 /** The organization's owners approve an install a member asked for; until then DAEX sees none of its repositories. */
 const APPROVAL_PENDING_NOTE = "Your organization's owners need to approve DAEX for GitHub. Its repositories show up in DAEX once they do.";
+/** The same request with no grant saved (GitHub sent no code): nothing connected, so the person connects again after. */
+const REQUEST_SENT_NOTE = "Your organization's owners need to approve DAEX for GitHub. Nothing is connected yet: once they approve, connect GitHub again in DAEX.";
 
 /** Desktop and CLI: the grant is saved. `replacedLogin`: the account was connected to another GitHub user before. */
 export function connectedPage(identity: PageIdentity, replacedLogin: string | null, approvalPending = false): Response {
@@ -203,7 +205,7 @@ export function installRequestedPage(): Response {
   const document = brandDocument({
     title: "Request sent",
     heading: "Request sent to your organization",
-    card: `<p class="sub">${APPROVAL_PENDING_NOTE}</p>
+    card: `<p class="sub">${REQUEST_SENT_NOTE}</p>
 <p class="next">To use your own repositories now, go back to DAEX and connect GitHub again with your personal account.</p>`,
     foot: "You can close this page and go back to DAEX.",
   });

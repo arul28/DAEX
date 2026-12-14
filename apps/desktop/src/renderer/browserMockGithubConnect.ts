@@ -12,7 +12,8 @@
  * `&mockGithubSetup=install|update|request` (default install): GitHub's
  * `setup_action` on the way back; `request` previews an organization approval.
  * `&mockGithubLocal=gh` makes this computer's own GitHub status say a `gh`
- * login reaches GitHub (no "Connect GitHub" for repositories then).
+ * login reaches GitHub (no "Connect GitHub" for repositories then), and Add
+ * project's Browse GitHub lists the same `mockGithubRepos` through it.
  */
 import { markBrowserMockGithubConnected } from "./browserMockCloud";
 
@@ -52,6 +53,8 @@ export function applyBrowserMockGithubConnect(ade: any): void {
   const setupAction = setup === "update" || setup === "request" ? setup : "install";
   let connected = mode === "connected";
   let pending: { doneAt: number; connectMode: "install_and_auth" | "oauth_reauth" } | null = null;
+  // Starting connected is the state a finished mock sign-in reaches: the cloud hold lifts too.
+  if (connected) markBrowserMockGithubConnected();
 
   const status = () => ({
     available: true,
@@ -84,6 +87,26 @@ export function applyBrowserMockGithubConnect(ade: any): void {
         ghCliPath: null,
       };
     },
+    // `mockGithubLocal=gh`: the desktop's own gh sign-in lists the same repositories in Add project.
+    ...(localGh
+      ? {
+          listMyRepos: async ({ search }: { search?: string } = {}) => ({
+            repos: mockRepositories(repoCount)
+              .filter((repo) => !search || repo.fullName.includes(search))
+              .map((repo) => ({
+                owner: repo.owner,
+                name: repo.name,
+                fullName: repo.fullName,
+                isPrivate: repo.private,
+                pushedAt: repo.pushedAt,
+                defaultBranch: repo.defaultBranch,
+                htmlUrl: repo.htmlUrl,
+                cloneUrl: `${repo.htmlUrl}.git`,
+                sshUrl: `git@github.com:${repo.fullName}.git`,
+              })),
+          }),
+        }
+      : {}),
     getAccountAppStatus: async () => status(),
     startAccountAppSignIn: async (args?: { mode?: string }) => {
       pending = { doneAt: Date.now() + FINISH_AFTER_MS, connectMode: args?.mode === "authorize" ? "oauth_reauth" : "install_and_auth" };
@@ -94,12 +117,14 @@ export function applyBrowserMockGithubConnect(ade: any): void {
       if (Date.now() < pending.doneAt) return { ok: true, status: "pending", resultCode: null, githubLogin: null, setupAction: null, connectMode: pending.connectMode };
       const connectMode = pending.connectMode;
       pending = null;
-      if (setupAction === "request" && repoCount === 0) {
+      // GitHub's install outcomes come only from its install page; the sign-in alone has none.
+      const installing = connectMode === "install_and_auth";
+      if (installing && setupAction === "request" && repoCount === 0) {
         return { ok: true, status: "failed", resultCode: "requested", githubLogin: null, setupAction: "request", connectMode };
       }
       connected = true;
       markBrowserMockGithubConnected();
-      return { ok: true, status: "done", resultCode: "ok", githubLogin: "octo", setupAction, connectMode };
+      return { ok: true, status: "done", resultCode: "ok", githubLogin: "octo", setupAction: installing ? setupAction : null, connectMode };
     },
     signOutAccountApp: async () => {
       connected = false;

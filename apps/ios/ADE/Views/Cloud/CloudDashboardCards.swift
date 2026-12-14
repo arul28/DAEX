@@ -251,6 +251,8 @@ struct CloudHero: View {
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
   @ObservedObject private var github = GitHubAccountConnection.shared
+  /// A paired phone with no DAEX sign-in: Connect GitHub signs in to DAEX first (GitHub joins the account).
+  @State private var signingIn = false
 
   /// No number to promise: what connecting gets, the same line as the desktop app's.
   private var connectGitHub: some View {
@@ -261,6 +263,10 @@ struct CloudHero: View {
         .foregroundStyle(CloudBrandColor.skyText)
         .fixedSize(horizontal: false, vertical: true)
       Button(github.connecting ? "Connecting…" : "Connect GitHub") {
+        if github.state == .signedOut {
+          signingIn = true
+          return
+        }
         Task { @MainActor in
           await github.connect(forCloudLaunch: true)
           if github.state.isConnected { await store.refresh() }
@@ -268,6 +274,7 @@ struct CloudHero: View {
       }
       .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
       .disabled(github.connecting)
+      .sheet(isPresented: $signingIn) { AccountSignInView(finishesOnSignIn: true) }
       GitHubSignInInsteadButton(forCloudLaunch: true) { await store.refresh() }
       if let problem = github.problem {
         Text(problem).font(.footnote).foregroundStyle(CloudBrandColor.skyText2)
@@ -282,6 +289,9 @@ struct CloudHero: View {
       VStack(alignment: .leading, spacing: 16) {
         header(account)
         if account.needsGitHubForFreeCredits, account.hours.leftMilli <= 0 {
+          // The free credits connecting turns on, then the one thing to do first (the desktop's hero and meter).
+          let waiting = account.creditsWaitingForGitHub
+          if waiting.leftMilli > 0 { waitingBalance(waiting.leftMilli, words: words) }
           connectGitHub
           if let left = account.earnedHours?.leftMilli, left > 0 {
             Text("\(words.amount(left)) left from invites")
@@ -380,6 +390,29 @@ struct CloudHero: View {
     guard account.freeRulesApply, account.hours.includedMilli <= 0, (account.catalog?.plans.free.includedMilli ?? 0) > 0 else { return false }
     // A GitHub check that passed (`ok`) holds nothing, as on the desktop's hero.
     return cloudFreeGithubLine(account) != nil || account.freePlan?.state == "refused"
+  }
+
+  /// No GitHub yet: the free credits as the desktop's hero shows them, with
+  /// no bar (nothing is on yet). The connect card goes under it.
+  private func waitingBalance(_ leftMilli: Int, words: CloudBalanceWords) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(words.leftTitle)
+        .font(.system(size: 12))
+        .foregroundStyle(CloudBrandColor.skyText2)
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(words.number(leftMilli))
+          .font(.system(size: 44, weight: .medium))
+          .tracking(-1.2)
+          .foregroundStyle(CloudBrandColor.skyText)
+          .lineLimit(1)
+          .minimumScaleFactor(0.6)
+        Text("\(words.free) with GitHub")
+          .font(.system(size: 13))
+          .foregroundStyle(CloudBrandColor.skyText2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .accessibilityElement(children: .combine)
+    }
   }
 
   private func balance(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> some View {
@@ -1026,7 +1059,8 @@ struct CloudSizesCard: View {
   /// The phone's own read carries `pricing` (both prices) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
-  private var leftMilli: Int? { account.displayHoursLeftMilli }
+  /// Time at each size from the credits the page shows (with the free ones that turn on with GitHub, as on desktop).
+  private var leftMilli: Int? { account.shownHoursLeftMilli }
   private var words: CloudBalanceWords { CloudBalanceWords(account) }
 
   var body: some View {

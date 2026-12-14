@@ -699,14 +699,18 @@ final class GitHubAccountConnection: ObservableObject {
       problem = nil
       CloudLaneActions.shared.toast = ADEToastMessage(
         text: "Request sent to your organization", kind: .info,
-        detail: "Its owners need to approve \(Brand.name) for GitHub. The repositories show up here once they do."
+        detail: read?.status == "done"
+          ? "Its owners need to approve \(Brand.name) for GitHub. The repositories show up here once they do."
+          : "Its owners need to approve \(Brand.name) for GitHub. Connect GitHub again once they do."
       )
       guard read?.status == "done" else { return }
     }
     // Closing GitHub's installation settings can leave the sign-in pending.
     // A late grant discovered by the status read clears the fallback again.
-    if (connectMode ?? read?.connectMode) == "install_and_auth", read?.status != "done",
-       callback == nil || read?.status == "pending" {
+    // Only a sign-in still pending (or unread, with no callback): an expired
+    // or failed one keeps its own message below.
+    if (connectMode ?? read?.connectMode) == "install_and_auth",
+       read?.status == "pending" || (read == nil && callback == nil) {
       offersSignInInstead = true
       problem = nil
       await refreshStatus(force: true)

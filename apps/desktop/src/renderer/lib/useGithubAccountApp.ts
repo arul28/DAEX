@@ -256,7 +256,7 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
         reason,
         message: null,
       });
-      if (reason === "requested") showOrgApprovalToast();
+      if (reason === "requested") showOrgApprovalToast(false);
       return;
     }
     // The server no longer knows the sign-in (it ran out), or this window
@@ -318,9 +318,13 @@ export async function startGithubAccountAppSignIn(
   if (!api) return "failed";
   restartedSince = null;
   pollTick = 0;
-  grantBefore = store.status?.connected ? store.status.connectedAt : null;
   const generation = store.generation;
   setPhase({ kind: "starting" });
+  // The grant to tell a new one from is the account's now, not a cached read
+  // (another device may have replaced it since); "starting" holds off a second start meanwhile.
+  const before = (await refreshGithubAccountApp().catch(() => null)) ?? store.status;
+  if (store.generation !== generation) return "failed";
+  grantBefore = before?.connected ? before.connectedAt : null;
   // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
   const result = await api.start({ mode: options.mode ?? "auto" }).catch((error: unknown) => {
     reportGithubConnectError("start_threw", error);
@@ -397,11 +401,17 @@ function reportGithubConnectError(stage: string, error: unknown): void {
   }
 }
 
-/** An organization's owners must approve the install: said the same on Desktop and the web. */
-export function showOrgApprovalToast(): void {
+/**
+ * An organization's owners must approve the install: said the same on
+ * Desktop and the web. `connected`: the sign-in saved a grant, so the
+ * repositories show up once they approve; without one, connect again then.
+ */
+export function showOrgApprovalToast(connected: boolean): void {
   showToast({
     title: "Request sent to your organization",
-    message: `Its owners need to approve ${BRAND.NAME} for GitHub. Its repositories show up in ${BRAND.NAME} once they do.`,
+    message: connected
+      ? `Its owners need to approve ${BRAND.NAME} for GitHub. Its repositories show up in ${BRAND.NAME} once they do.`
+      : `Its owners need to approve ${BRAND.NAME} for GitHub. Connect GitHub again once they do.`,
     durationMs: READABLE_TOAST_DURATION_MS,
   });
 }
@@ -469,7 +479,7 @@ export async function finishGithubConnect(input: {
     });
   }
   if (input.setupAction === "request") {
-    showOrgApprovalToast();
+    showOrgApprovalToast(true);
     return;
   }
   const noRepos = reposCount === 0;
@@ -609,7 +619,7 @@ export function githubSignInFailureDetail(phase: Extract<GithubAccountAppSignInP
   return phase.reason === "denied"
     ? "The sign-in was cancelled on GitHub, so nothing changed. Connect again to try once more."
     : phase.reason === "requested"
-      ? "Request sent to your organization's owners. Its repositories show up once they approve."
+      ? "Request sent to your organization's owners. Connect again once they approve."
     : phase.reason === "refused"
       ? "GitHub didn't finish the sign-in, so nothing changed. Connect again to try once more."
     : phase.reason === "expired"

@@ -29,6 +29,8 @@ export function FirstRunGithubStrip() {
   const [note, setNote] = useState<string | null>(null);
   /** Shown once a connect made here landed, so the row confirms instead of vanishing. */
   const [connectedHere, setConnectedHere] = useState(false);
+  /** GitHub was set up on this computer before the row showed (any login or stored token): no prompt. */
+  const [setUpAtStart, setSetUpAtStart] = useState<boolean | null>(null);
 
   const readStatus = useCallback(async (forceRefresh = false) => {
     const getStatus = window.ade?.github?.getStatus;
@@ -43,11 +45,10 @@ export function FirstRunGithubStrip() {
   }, []);
 
   useEffect(() => {
-    void readStatus();
+    void readStatus().then((first) => setSetUpAtStart(githubReachable(first)));
   }, [readStatus]);
 
   const connecting = account.connecting;
-  const reachable = githubReachable(status) || account.connected;
 
   useEffect(() => {
     if (account.connected && read && !githubReachable(status)) setConnectedHere(true);
@@ -81,13 +82,16 @@ export function FirstRunGithubStrip() {
   const checkGh = useCallback(async () => {
     setNote(null);
     const next = await readStatus(true);
-    if (githubReachable(next)) setConnectedHere(true);
+    // A login that works, not a stored token: a revoked one stays stored after a failed save.
+    if (next?.connected) setConnectedHere(true);
     else setNote("No gh login yet.");
   }, [readStatus]);
 
-  if (!read || (reachable && !connectedHere)) return null;
+  // A stored token or login at the start hides the prompt; only a connect that works confirms it.
+  if (!read || setUpAtStart === null) return null;
+  if (!connectedHere && (setUpAtStart || account.connected)) return null;
 
-  if (reachable) {
+  if (connectedHere) {
     return (
       <section className="ade-fr-github" data-state="done" aria-label="GitHub" data-testid="first-run-github">
         <span className="ade-fr-device-glyph" data-done>

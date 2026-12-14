@@ -126,7 +126,8 @@ export function useAccountGithubRepositories(enabled: boolean) {
  */
 export async function refreshAccountGithubRepositories(): Promise<number | null> {
   if (typeof window === "undefined" || !window.ade?.githubDirect) return null;
-  await store.refresh(REPOSITORIES_REQUEST);
+  // After a connect: a read that began before it would hand back the old list.
+  await store.refresh(REPOSITORIES_REQUEST, { afterChange: true });
   const snapshot = store.snapshot<"listRepositories">(REPOSITORIES_REQUEST);
   return snapshot.error || !snapshot.data ? null : snapshot.data.length;
 }

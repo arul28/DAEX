@@ -1775,7 +1775,11 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   Settings detour, so a typed draft stays. The return
   (`finishGithubConnect`) reads the account and the repositories again at
   once; with 0 repositories it offers "Choose repos on GitHub" instead of an
-  empty list. A desktop with a `gh` login or token is never asked to connect
+  empty list. It runs once per sign-in: from Desktop's poll, the web's return
+  page, or the status read when a web return lost its query
+  (`refreshGithubAccountApp`). Back from GitHub without finishing restores the
+  web page from the browser's cache still waiting, so `pageshow` stops the
+  wait and offers the sign-in alone (`resumeAfterBackFromGithub`). A desktop with a `gh` login or token is never asked to connect
   GitHub for repositories, only where free credits or Free Models are held.
 - **Referrals**: one code per account (`https://ade-app.dev/invite/<CODE>`,
   `daex://invite/<CODE>`); 20 credits to both when the friend's first chat runs

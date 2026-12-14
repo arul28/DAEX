@@ -93,7 +93,7 @@ struct CloudIphoneSheet: View {
 
   private var words: CloudBalanceWords { CloudBalanceWords(accountStore.account) }
   private var minutesLeft: CloudIphoneStatus.Minutes? {
-    accountStore.account?.hidesHeldBalance == true ? nil : model.status?.minutes
+    cloudPhoneMinutesShown(model.status?.minutes, account: accountStore.account)
   }
 
   /// Pricing v3: the iPhone's two prices from the catalog, or nil (today's one rate).

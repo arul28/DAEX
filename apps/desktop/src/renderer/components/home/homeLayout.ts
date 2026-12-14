@@ -5,6 +5,7 @@ import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
 import { showToast } from "../app/toast/toastStore";
+import { heldAttachmentsToCarry, restoreCarriedHeldAttachments, type CarriedHeldAttachment } from "../chat/heldChatAttachments";
 
 /**
  * The home page's widget layout: which widgets, in what order, at what size,
@@ -683,8 +684,11 @@ type HomeComposerDraftStore = {
 /** The Home draft kept across a same-tab redirect (the web's GitHub connect): this tab only, minutes only, its account only. */
 const REDIRECT_DRAFT_KEY = "ade.home.composerDraft.redirect.v1";
 const REDIRECT_DRAFT_TTL_MS = 20 * 60_000;
+/** Base64 characters of held files the redirect carries: well under a tab's session storage. */
+const REDIRECT_HELD_MAX_CHARS = 3_000_000;
 
-type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; at: number };
+/** `held`: the bytes of files kept on this device, which the web holds in memory only. */
+type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; at: number };
 
 /**
  * Takes the draft a redirect kept for `userId` (once), or null. Another
@@ -715,7 +719,13 @@ function liveRedirectDraft(raw: string): RedirectDraft | null {
   }
   if (!parsed || typeof parsed.userId !== "string" || typeof parsed.draft !== "string" || typeof parsed.at !== "number") return null;
   if (Date.now() - parsed.at > REDIRECT_DRAFT_TTL_MS) return null;
-  return { userId: parsed.userId, draft: parsed.draft, attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [], at: parsed.at };
+  return {
+    userId: parsed.userId,
+    draft: parsed.draft,
+    attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
+    held: Array.isArray(parsed.held) ? parsed.held : [],
+    at: parsed.at,
+  };
 }
 
 /**
@@ -738,7 +748,9 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
     if (state.ownerUserId === userId) return state;
     if (state.ownerUserId === null) {
       const kept = state.draft || state.attachments.length ? null : takeRedirectDraft(userId);
-      return kept ? { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments } : { ownerUserId: userId };
+      if (!kept) return { ownerUserId: userId };
+      restoreCarriedHeldAttachments(kept.held);
+      return { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments };
     }
     return { ownerUserId: userId, draft: "", attachments: [] };
   }),
@@ -774,9 +786,16 @@ export function dropHomeComposerDraftForRedirect(): void {
 export function keepHomeComposerDraftForRedirect(): void {
   const { ownerUserId, draft, attachments } = useHomeComposerDraftStore.getState();
   if (!ownerUserId || (!draft.trim() && attachments.length === 0)) return;
+  const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, held: [], at: Date.now() };
+  const held = heldAttachmentsToCarry(attachments.map((attachment) => attachment.path), REDIRECT_HELD_MAX_CHARS);
   try {
-    const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, at: Date.now() };
-    window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify(kept));
+    window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify({ ...kept, held }));
+    return;
+  } catch {
+    // Too big with the files' bytes: keep the rest, and those files say to attach them again.
+  }
+  try {
+    if (held.length > 0) window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify(kept));
   } catch {
     // No session storage: the draft can't outlive the redirect.
   }

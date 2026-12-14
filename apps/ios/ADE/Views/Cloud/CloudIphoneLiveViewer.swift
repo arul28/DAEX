@@ -210,7 +210,7 @@ struct CloudIphoneLiveViewer: View {
   private var drawnAspect: CGFloat { turned ? (1.0 / baseAspect) : baseAspect }
   private var words: CloudBalanceWords { CloudBalanceWords(accountStore.account) }
   private var minutesLeft: CloudIphoneStatus.Minutes? {
-    accountStore.account?.hidesHeldBalance == true ? nil : status?.minutes
+    cloudPhoneMinutesShown(status?.minutes, account: accountStore.account)
   }
 
   private var phonePriceNow: (short: String, reason: String?)? {

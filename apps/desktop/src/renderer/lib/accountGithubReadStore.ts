@@ -221,9 +221,15 @@ export function createAccountGithubReadStore(deps: AccountGithubReadStoreDeps) {
     snapshot<O extends GithubDirectOp>(request: Extract<GithubDirectRequest, { op: O }>): AccountGithubReadSnapshot<GithubDirectData[O]> {
       return (entries.get(accountGithubReadKey(request))?.snapshot ?? EMPTY) as AccountGithubReadSnapshot<GithubDirectData[O]>;
     },
-    /** A person asked: read now (not a background read). */
-    refresh(request: GithubDirectRequest): Promise<void> {
-      return read(entryFor(request), false);
+    /**
+     * A person asked: read now (not a background read). `afterChange`: a read
+     * already running began before what changed (a GitHub connect), so its
+     * answer can't stand in; read again once it ends.
+     */
+    async refresh(request: GithubDirectRequest, options: { afterChange?: boolean } = {}): Promise<void> {
+      const entry = entryFor(request);
+      if (options.afterChange && entry.inFlight) await entry.inFlight.catch(() => undefined);
+      return await read(entry, false);
     },
   };
 }

@@ -113,7 +113,9 @@ struct ProjectGitHubRepoPicker: View {
         .disabled(isSubmitting)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
-    .task(id: search) {
+    // A new search, or repositories picked on GitHub (an App install or
+    // update), reads the list again.
+    .task(id: "\(search)#\(accountGitHub.installationsRevision)") {
       // A pause while typing, so one search sends one request.
       if !search.isEmpty {
         try? await Task.sleep(nanoseconds: 300_000_000)

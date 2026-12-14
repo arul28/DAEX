@@ -81,7 +81,7 @@ async function finishGithubReturn(returned: GithubOAuthReturn): Promise<void> {
     setupAction,
   });
   if (returned.status === "requested") {
-    showOrgApprovalToast();
+    showOrgApprovalToast(false);
     return;
   }
   if (returned.status === "denied") {

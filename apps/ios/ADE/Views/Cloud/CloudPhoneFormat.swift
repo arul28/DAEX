@@ -1048,6 +1048,14 @@ func cloudCapitalized(_ phrase: String) -> String {
   phrase.prefix(1).uppercased() + phrase.dropFirst()
 }
 
+/// The Cloud iPhone's minutes to show: hidden only while a GitHub hold
+/// leaves none (never "0 left" for credits that wait on GitHub). A newer
+/// read with minutes left always shows, whatever an older account read said.
+func cloudPhoneMinutesShown(_ minutes: CloudIphoneStatus.Minutes?, account: CloudPhoneAccount?) -> CloudIphoneStatus.Minutes? {
+  guard let minutes else { return nil }
+  return account?.hidesHeldBalance == true && minutes.left <= 0 ? nil : minutes
+}
+
 extension CloudPhoneAccount {
   var needsGitHubForFreeCredits: Bool { freeRulesApply && freePlan?.github?.state == "no_github" }
 
@@ -1058,6 +1066,24 @@ extension CloudPhoneAccount {
 
   var hidesHeldBalance: Bool { needsGitHubForFreeCredits && hoursLeftMilli <= 0 }
   var displayHoursLeftMilli: Int? { hidesHeldBalance ? nil : hoursLeftMilli }
+
+  /// The free credits the server holds until GitHub is connected (it sends 0
+  /// of them then): the free plan's, less what this period used before. None
+  /// for a refused free plan, which gets nothing back (desktop
+  /// `cloudCreditsWaitingForGithub`).
+  var creditsWaitingForGitHub: (leftMilli: Int, totalMilli: Int) {
+    guard needsGitHubForFreeCredits, freePlan?.state != "refused", hours.includedMilli <= 0,
+          let total = catalog?.plans.free.includedMilli, total > 0 else { return (0, 0) }
+    let planUsed = max(0, (hours.usedMilli ?? 0) - max(0, earnedHours?.usedThisPeriodMilli ?? 0))
+    return (max(0, total - planUsed), total)
+  }
+
+  /// The credits the Cloud page shows (desktop `cloudHoursShownMilli`): what
+  /// can be spent, plus the free credits that turn on with GitHub.
+  var shownHoursLeftMilli: Int? {
+    let waiting = creditsWaitingForGitHub.leftMilli
+    return waiting > 0 ? hoursLeftMilli + waiting : displayHoursLeftMilli
+  }
 
   /// The credits the person can spend, the plan's and invites', as every "hours left" and "minutes left" counts them (desktop `cloudHoursLeftMilli`).
   var hoursLeftMilli: Int { hours.leftMilli + max(0, earnedHours?.leftMilli ?? 0) }

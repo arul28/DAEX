@@ -4,8 +4,8 @@ import { CreditCard, GithubLogo, LockSimple } from "@phosphor-icons/react";
 import type { CloudFreeModelsState } from "../../../../shared/adeCloud";
 import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
 import { CloudFreeGithubHold, freeModelsLockHold, useCloudFreeUnlock } from "../../settings/cloudDashboard/CloudFreeGithubNotice";
-import { connectGithubForCloud } from "../../../lib/githubConnect";
-import { cancelGithubAccountAppSignIn, restartGithubAccountAppSignInAsAuthorize, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { connectGithubForCloud, restartGithubConnectAsSignIn } from "../../../lib/githubConnect";
+import { cancelGithubAccountAppSignIn, useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { Banner } from "../../ui/notice";
 import { Dialog, openDialog, type DialogAction } from "../../ui/dialog";
 
@@ -98,18 +98,22 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   if (!hold) {
     actions = [notNow];
   } else if (githubWaiting) {
+    // Only once GitHub's page is open: a start still on its way can't be replaced (its answer would land after).
+    const opened = github.phase.kind === "waiting";
     actions = [
       ...(installing
-        ? [{ label: "Already installed? Sign in instead", variant: "link" as const, onClick: () => void restartGithubAccountAppSignInAsAuthorize(refreshCloudAccount) }]
+        ? [{ label: "Already installed? Sign in instead", variant: "link" as const, onClick: () => void restartGithubConnectAsSignIn() }]
         : []),
-      {
-        label: "Open GitHub again",
-        variant: "link",
-        onClick: () => {
-          cancelGithubAccountAppSignIn();
-          connectGithub();
-        },
-      },
+      ...(opened
+        ? [{
+          label: "Open GitHub again",
+          variant: "link" as const,
+          onClick: () => {
+            cancelGithubAccountAppSignIn();
+            connectGithub();
+          },
+        }]
+        : []),
       checkAgain,
       notNow,
     ];

@@ -214,7 +214,8 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, emptyAct
           aria-label="Filter your repositories"
         />
       </div>
-      <div role="listbox" aria-label="Your repositories" aria-busy={busy} style={{ maxHeight: 220, overflowY: "auto" }}>
+      {/* Four rows and half of the next, so a longer list reads as one that scrolls. */}
+      <div role="listbox" aria-label="Your repositories" aria-busy={busy} style={{ maxHeight: 172, overflowY: "auto" }}>
         {loading ? (
           <div className="ade-project-list-note" role="status">
             <CircleNotch size={15} weight="bold" className="animate-spin" aria-hidden />
