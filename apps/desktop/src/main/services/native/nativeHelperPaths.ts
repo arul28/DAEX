@@ -22,6 +22,10 @@ import { promisify } from "node:util";
 import { resolveAssociatedAppBundleId } from "../../../../../ade-cli/src/serviceManager/common";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { BRAND } from "../../../shared/brand";
+import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { resolveDesktopLayerVersionForShell } from "../shared/layers/activeLayers";
+import { resolveLayersRootDir } from "../shared/layers/layerStore";
+import type { LayerPublicKeySet } from "../shared/layers/types";
 
 /** The name of the Mac Desktop helper in `resources/native`. */
 const MAC_DESKTOP_DRIVER_BINARY = "ade-desktop-driver";
@@ -609,13 +613,54 @@ export function readInstalledDesktopApp(input: {
   return null;
 }
 
-/** `readInstalledDesktopApp`'s version: what a brain reports as `desktopAppVersion`. */
+/**
+ * The version the installed app runs: what a brain reports as
+ * `desktopAppVersion` (see `readInstalledDesktopAppEffective`).
+ */
 export function readInstalledDesktopAppVersion(input: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
 } = {}): string | null {
-  return readInstalledDesktopApp(input)?.version ?? null;
+  return readInstalledDesktopAppEffective(input)?.version ?? null;
+}
+
+/**
+ * The installed app with `version` set to the version it runs. A fast update
+ * leaves the shell binary (Info.plist, ADE.exe) at its old version and runs a
+ * newer desktop layer; this reports that layer's version when the boot shim
+ * loads it (`resolveDesktopLayerVersionForShell`). Only the updatable stable
+ * app on macOS and Windows takes layers here: Alpha and Beta keep their
+ * binary's version, and Linux keeps full updates. Paths, the macOS app swap
+ * and the Windows rescue use `readInstalledDesktopApp`: the shell binary.
+ */
+export function readInstalledDesktopAppEffective(input: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  /** Test seam: where macOS looks for the app, and the layer signing keys. */
+  applicationsDirs?: readonly string[];
+  layerKeySet?: LayerPublicKeySet | null;
+} = {}): InstalledDesktopApp | null {
+  const app = readInstalledDesktopApp(input);
+  const shellVersion = app?.version?.trim();
+  if (!app || !shellVersion || !app.updatable || (app.platform !== "darwin" && app.platform !== "win32")) return app;
+  const env = input.env ?? process.env;
+  // The brain's home: `ADE_HOME` (DAEX_HOME is folded into it at start), else
+  // the default home, which is the stable desktop boot shim's home too.
+  const adeHome = input.homeDir && !env.ADE_HOME?.trim()
+    ? resolveDefaultAdeHome(null, input.homeDir)
+    : resolveMachineAdeDir(env);
+  const version = resolveDesktopLayerVersionForShell({
+    layersRootDir: resolveLayersRootDir(adeHome),
+    resourcesDir: app.platform === "darwin"
+      ? path.join(app.path, "Contents", "Resources")
+      : path.join(path.dirname(app.path), "resources"),
+    shellVersion,
+    env,
+    keySet: input.layerKeySet,
+  });
+  return { ...app, version };
 }
 
 /**

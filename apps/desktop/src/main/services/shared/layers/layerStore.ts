@@ -490,6 +490,11 @@ export type ResolveActiveLayerResult =
     fallbackFrom: string | null;
   };
 
+/** The version a shell runs for a resolved layer: the layer's, else the built-in shell's. */
+export function resolvedLayerVersion(resolved: ResolveActiveLayerResult, shellVersion: string): string {
+  return resolved.kind === "layer" ? resolved.manifest.version : shellVersion;
+}
+
 export type LayerGcResult = {
   removedLayerDirs: string[];
   removedStagingEntries: string[];
@@ -535,6 +540,13 @@ export type LayerStore = {
     runtimeEnv: LayerRuntimeEnv;
     verifyAllFiles?: boolean;
     rejectUndeclaredFiles?: boolean;
+    /**
+     * False for a read-only answer from outside the shell that boots this
+     * component (the brain asking what the desktop runs): superseded layers
+     * are skipped but not retired, so the call never waits on the state lock.
+     * Defaults to true.
+     */
+    retireSuperseded?: boolean;
   }) => ResolveActiveLayerResult;
   resolveLayerById: (
     layerId: string,
@@ -1228,6 +1240,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     runtimeEnv: LayerRuntimeEnv;
     verifyAllFiles?: boolean;
     rejectUndeclaredFiles?: boolean;
+    retireSuperseded?: boolean;
   }): ResolveActiveLayerResult => {
     // Fast-path fail-closed when keys are unconfigured (Wave 2 dormant state).
     if (!hasConfiguredPublicKeys(opts.keySet)) {
@@ -1272,7 +1285,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     }
 
     const retireSupersededSelections = (retiredIds: readonly string[]): void => {
-      if (retiredIds.length === 0) return;
+      if (retiredIds.length === 0 || opts.retireSuperseded === false) return;
       const retiredSet = new Set(retiredIds);
       try {
         withStateLock(() => {
