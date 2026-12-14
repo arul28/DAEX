@@ -157,20 +157,29 @@ the temp folder a project (`findProjectRoots`).
 
 - **What may go.** The rule a build here uses (`resolveAppleNamedFolder`):
   never another lane or another project's lane, DAEX's own data, a drive
-  root, the home folder or the temp folder (or a folder above them).
+  root, the home folder or a temp folder (`TMPDIR`, `/tmp`, `/var/tmp`, or a
+  folder above them). A folder inside the shell's own project (no git
+  origin) is never under its `.ade`, `.daex` or `.git`, outside the shell's
+  own lane.
 
 - **What travels.** The cloud iPhone's packer lists and hashes the folder
   (`prepareNomacDeltaSync` in `cloudPhonePack.ts`): never `.env` files, keys,
   `node_modules`, a repository inside it or a link; its `.gitignore` holds.
   Only files whose hash differs from the copy there go, as one `.tar.gz`
   pushed in chunks (`work_copy_file` ops `folder_state`, then the push
-  steps, each with `folder` so they reach the same project there, then
-  `folder_apply`), so the usual wake, keep-awake and permission rules apply.
+  steps, each with `folder`, then `folder_apply`), so the usual wake,
+  keep-awake and permission rules apply. The first folder call goes to any
+  project there; the CLI saves which one took it (a file in the temp folder,
+  per folder and Mac), and every later call of the folder (a stop, the
+  follower, a read) goes to that project, where its preview runs, until it
+  is gone there.
   A warm run with nothing changed sends nothing. Every apply names the
   copy's `revision` it was planned against; a sync that lost a race (the
   follower and a command at once) changes nothing, answers `stale`, and is
   planned again. Deletes go before the unpack, so a rename that changes only
-  case survives a disk that ignores case.
+  case survives a disk that ignores case. Before the copy changes, the
+  names it deletes or writes leave the saved list, so an apply that fails
+  partway (a full disk) has them sent again next time.
 - **Where it lands.** `<ADE_HOME>/remote-work/folders/<key>/files` on that
   Mac (`remoteWorkFolders.ts`), never its projects. The key is the caller's
   device plus the folder's id (a hash of its real path, never sent as a
@@ -181,14 +190,15 @@ the temp folder a project (`findProjectRoots`).
   like a work copy (`findRemoteWorkCopyForLane` falls back to it).
 - **Edits follow.** After an Expo preview the CLI starts `daex expo follow`
   in the background (one per folder and Mac, a lock file in the temp
-  folder). It watches the folder and syncs each save (150 ms debounce), so
-  Metro there Fast-Refreshes. It stops after 2 hours with no edit or 5
+  folder, refreshed each minute and stale after five, removed on stop). It
+  watches the folder and syncs each save (150 ms debounce), so Metro there
+  Fast-Refreshes. It stops after 2 hours with no edit or 5
   failed syncs in a row, and `daex expo stop` stops it. It also syncs once
   when it starts, for saves made while the preview built. The copy records
   a fingerprint of the package lists its last install used
   (`folder_installed`); while the folder's differs, a preview or a save
-  installs again there (`expoPreview` with `reinstall`; the follower tries at
-  most once a minute until one succeeds).
+  installs again there (`expoPreview` with `reinstall`; after a failed
+  install the follower waits a minute, then installs the latest lists).
 - **Reads.** `apple status` and the device list name the folder's copy
   (`remoteWorkFolder`), else the machine's; a capture is read back from the
   project there that made it. Proof files in the chat's own lane here.

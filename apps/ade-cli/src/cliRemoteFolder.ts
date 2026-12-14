@@ -53,12 +53,16 @@ export function namesFolderForCopy(value: string): boolean {
   return isOutsideShellProject(value) || !getGitRemote(shellProjectRoot());
 }
 
-/** A folder far too broad to send: a drive root, the home folder or above it, the temp folder or above it. */
+/** The temp folders a stray throwaway run fills: this user's (`TMPDIR`) and the shared ones on macOS and Linux. */
+function tempRoots(): string[] {
+  return [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/var/tmp"])];
+}
+
+/** A folder far too broad to send: a drive root, the home folder or above it, a temp folder or above it. */
 export function isTooBroadToSend(root: string): boolean {
   const real = realPathOf(root);
   return real === path.parse(real).root
-    || pathIsWithinRoot(real, realPathOf(os.homedir()))
-    || pathIsWithinRoot(real, realPathOf(os.tmpdir()));
+    || [os.homedir(), ...tempRoots()].some((broad) => pathIsWithinRoot(real, realPathOf(broad)));
 }
 
 /** The folder's id on this machine: its real path, case-folded where the disk folds case. Never sent as a path. */
@@ -200,9 +204,40 @@ const FOLLOW_DEBOUNCE_MS = 150;
 /** Failed syncs in a row before a follower gives up (the Mac went offline, the copy was removed). */
 const FOLLOW_MAX_FAILURES = 5;
 
-function followLockPath(machine: string, folderId: string): string {
+/** A file in the temp folder for one folder and Mac (its follower's lock, its project there). */
+function folderMachineFile(kind: "follow" | "route", machine: string, folderId: string): string {
   const key = createHash("sha256").update(`${machine.toLowerCase()}\n${folderId}`).digest("hex").slice(0, 24);
-  return path.join(os.tmpdir(), `daex-folder-follow-${key}.json`);
+  return path.join(os.tmpdir(), `daex-folder-${kind}-${key}.json`);
+}
+
+function followLockPath(machine: string, folderId: string): string {
+  return folderMachineFile("follow", machine, folderId);
+}
+
+/**
+ * The project on the other Mac that took this folder's first call. Every
+ * later call of the folder (a stop, the follower, a status read) goes to the
+ * same one, where its preview runs, even after the person opens another
+ * project there. Null when none is known yet.
+ */
+export function folderRouteProject(machine: string, folderId: string): string | null {
+  try {
+    const saved = JSON.parse(fs.readFileSync(folderMachineFile("route", machine, folderId), "utf8")) as { projectId?: unknown };
+    return typeof saved.projectId === "string" && saved.projectId.trim() ? saved.projectId : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Saves (or, with null, forgets) the project there that this folder's calls go to. */
+export function rememberFolderRouteProject(machine: string, folderId: string, projectId: string | null): void {
+  const file = folderMachineFile("route", machine, folderId);
+  try {
+    if (projectId) fs.writeFileSync(file, JSON.stringify({ projectId }));
+    else fs.rmSync(file, { force: true });
+  } catch {
+    // Unsaved, the next call picks a project there again.
+  }
 }
 
 function processAlive(pid: number): boolean {

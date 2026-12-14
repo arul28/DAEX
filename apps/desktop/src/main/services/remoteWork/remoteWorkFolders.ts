@@ -330,6 +330,7 @@ export async function applyRemoteFolderSync(copy: RemoteFolderCopy, input: {
     const root = fs.realpathSync.native(copy.path);
     let archivePath: string | null = null;
     let written = 0;
+    let unpacking: string[] = [];
     if (input.archive != null) {
       const name = typeof input.archive === "string" ? input.archive : "";
       if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(name)) throw new RemoteFolderError("invalid_archive", "The sync named no archive it sent.");
@@ -340,13 +341,15 @@ export async function applyRemoteFolderSync(copy: RemoteFolderCopy, input: {
       if (archivePath) {
         const listed = await runTar(["-tzf", archivePath], root);
         if (listed.code !== 0) throw new RemoteFolderError("invalid_archive", `Could not read the folder's changes: ${listed.stderr.trim() || "tar failed"}.`);
-        const names = listed.stdout.split("\n").map((line) => line.replace(/\/$/, "")).filter((line) => line && line !== ".");
-        for (const name of names) {
-          const relative = safeRelative(name.replace(/^\.\//, ""));
+        unpacking = listed.stdout.split("\n").map((line) => line.replace(/\/$/, "")).filter((line) => line && line !== ".")
+          .map((name) => safeRelative(name.replace(/^\.\//, "")));
+        for (const relative of unpacking) {
           if (!(relative in manifest)) throw new RemoteFolderError("invalid_archive", `The folder's changes hold ${relative}, which the sync did not list.`);
         }
-        written = names.length;
+        written = unpacking.length;
       }
+      // Before the copy changes, so a failure partway never leaves a stale hash saved for a file.
+      forgetTouched(dir, [...unpacking, ...deletes]);
       for (const name of deletes) removeInside(root, name);
       if (archivePath) {
         // bsdtar (macOS) and GNU tar refuse `..` and absolute names by default; bsdtar also refuses writing through a link.
@@ -364,6 +367,20 @@ export async function applyRemoteFolderSync(copy: RemoteFolderCopy, input: {
     return { path: copy.path, laneId: copy.laneId, written, deleted: deletes.length, stale: false, revision };
   };
   return await serialized(copy.key, run);
+}
+
+/**
+ * Drops the files a sync is about to delete or write from the saved list:
+ * after a failure partway (a full disk) they may be gone or half written, and
+ * the next sync sends them again. Counts a revision, so a sync planned
+ * meanwhile plans again.
+ */
+function forgetTouched(dir: string, touched: string[]): void {
+  const meta = readMeta(dir);
+  if (!meta) return;
+  const manifest = { ...meta.manifest };
+  for (const name of touched) delete manifest[name];
+  writeMeta(dir, { ...meta, manifest, revision: meta.revision + 1 });
 }
 
 /** Records the package lists an install here used (the caller's fingerprint of them). */
