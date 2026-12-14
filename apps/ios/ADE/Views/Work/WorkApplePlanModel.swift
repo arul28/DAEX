@@ -324,7 +324,7 @@ enum WorkApplePlanWords {
 
   static func question(_ card: WorkApplePlanCardModel) -> String {
     // An older brain's simulator question, in the person's words.
-    if card.question == "Where should I run the iPhone Simulator?" { return "Where should I open your app so you can try it?" }
+    if card.question == "Where should I run the iPhone Simulator?" { return "Where should I open your app?" }
     return friendly(card.question, fallback: "Which option would you like to use?")
   }
 
