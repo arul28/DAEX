@@ -27,10 +27,13 @@ request.on("error", fail).on("response", fail).on("upgrade", (res, socket, head)
 // Taint mode ignores PERL5OPT/PERL5LIB inherited from the provider.
 const macMcpShim = String.raw`
 use Socket;
+binmode(STDIN, ":raw") or die;
+binmode(STDOUT, ":raw") or die;
 my ($port) = $ENV{ADE_MCP_PORT} =~ /\A([0-9]{1,5})\z/ or die;
 my ($path) = $ENV{ADE_MCP_PATH} =~ m{\A(/mcp/[a-f0-9]{32})\z} or die;
 my ($auth) = $ENV{ADE_MCP_AUTH} =~ /\A(Bearer [A-Za-z0-9_-]{43})\z/ or die;
 socket(my $s, AF_INET, SOCK_STREAM, 0) or die;
+binmode($s, ":raw") or die;
 connect($s, sockaddr_in($port, inet_aton("127.0.0.1"))) or die;
 sub send_all {
   my ($fh, $buf) = @_;
@@ -68,7 +71,10 @@ export function mcpShimLaunch(config: BridgeConfig) {
     ADE_MCP_AUTH: config.headers.Authorization,
   };
   if (process.platform === "darwin" && existsSync("/usr/bin/perl")) {
-    return { command: "/usr/bin/perl", args: ["-T", "-e", macMcpShim], env };
+    // PERLIO and PERL_UNICODE can alter sysread/syswrite even in taint mode.
+    env.PERLIO = "unix";
+    env.PERL_UNICODE = "0";
+    return { command: "/usr/bin/perl", args: ["-T", "-C0", "-e", macMcpShim], env };
   }
   if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
   return {
