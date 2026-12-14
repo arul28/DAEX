@@ -40,6 +40,11 @@ const CI_GATE_CHECK = "ci-pass";
 /** ci.yml runs for pull requests into main only; any other base needs a dispatch. */
 const CI_PR_BASE = "main";
 
+/** One POSIX shell word: a branch name may hold `(`, `$` or a quote. */
+function shellQuote(value) {
+  return `'${String(value).replaceAll("'", `'\\''`)}'`;
+}
+
 /** The Actions run id in a run or job URL, or null. */
 function runIdOf(link) {
   return /\/actions\/runs\/(\d+)/.exec(String(link ?? ""))?.[1] ?? null;
@@ -150,7 +155,7 @@ export function summarizePoll({
   // no run yet, and an empty list must never read as "CI passed".
   const ciSeen = latestRuns.some((run) => run.name === CI_WORKFLOW) || ciChecks.some((check) => check.name === CI_GATE_CHECK);
   const ciDispatch = !ciSeen && pr.baseRefName !== CI_PR_BASE && pr.headRefName
-    ? `gh workflow run ci.yml --ref ${pr.headRefName}`
+    ? `gh workflow run ci.yml --ref ${shellQuote(pr.headRefName)}`
     : null;
   const pendingReviewBots = botChecks.filter(pending).map((check) => check.name);
 

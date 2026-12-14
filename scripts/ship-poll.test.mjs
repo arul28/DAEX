@@ -198,7 +198,7 @@ test("routes the loop from every surface, never from CI alone", () => {
       "a stacked PR with no CI run is told to start one",
       {
         checks: [],
-        pr: { state: "OPEN", isDraft: false, mergeStateStatus: "CLEAN", headRefOid: "abc1234567", headRefName: "layer-2", baseRefName: "layer-1" },
+        pr: { state: "OPEN", isDraft: false, mergeStateStatus: "CLEAN", headRefOid: "abc1234567", headRefName: "fix(ci)-it's", baseRefName: "layer-1" },
       },
       "dispatch-ci",
     ],
@@ -228,6 +228,9 @@ test("routes the loop from every surface, never from CI alone", () => {
   for (const [label, overrides, expected] of cases) {
     assert.equal(poll(overrides).next, expected, label);
   }
+  // The dispatch command is one shell word whatever the branch is called.
+  const stacked = cases.find(([label]) => label.startsWith("a stacked PR"))[1];
+  assert.equal(poll(stacked).ciDispatch, "gh workflow run ci.yml --ref 'fix(ci)-it'\\''s'");
 });
 
 test("a cancelled or timed-out job is reported apart from failures, with one rerun command per run", () => {
