@@ -3305,8 +3305,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       // Replaced or closed while this answer was being checked: it writes nothing.
       if (scope.signal.aborted) throw new Error("A newer question replaced this one.");
 
-      // Phones are probed again on the next plan, not read from the cache.
-      if (found.id === "check-again") physicalCache.clear();
+      // Check again probes everything fresh: a Mac just woken or a phone just set up shows now.
+      if (found.id === "check-again") {
+        hostCache.clear();
+        fleetCache.clear();
+        cloudCache.clear();
+        physicalCache.clear();
+      }
       pickedOption = found;
       answeredPlan = basis;
       creditsConfirmed = found.cost.requiresSpendConsent;
