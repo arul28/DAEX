@@ -703,6 +703,26 @@ function laneFlags(laneId: string | null | undefined): string[] {
   return laneId && laneId.trim() ? ["--lane", laneId.trim()] : [];
 }
 
+/** An option that isn't ready but can be: it has setup steps to show. */
+const settable = (option: MobilePlanOption) => Boolean(option.unavailable && option.setup?.length);
+
+/**
+ * Nothing can run yet, but something can be set up: the card still posts,
+ * every row with its Set it up steps, and Check again plans afresh so a row
+ * that's ready by then can be picked. The agent waits on it as on any card.
+ */
+function checkAgainOption(intent: MobilePlanIntent, laneId: string | null | undefined, appPath: string | null | undefined): MobilePlanOption {
+  return {
+    id: "check-again", label: "Check again",
+    subtitle: "Looks again for what’s ready.",
+    eta: "A few seconds",
+    cost: { kind: "free", label: "Free", requiresSpendConsent: false }, recommended: false, caveats: [], requires: [],
+    steps: [{ label: "Check what's ready again", argv: ["daex", "apple", "plan", intent, ...laneFlags(laneId), ...pathFlags(appPath), "--ask"] }],
+  };
+}
+
+const SETUP_ONLY_WHY = "Nothing can run yet. The card shows how to set up each option; Check again looks again. Wait for the person's pick.";
+
 // An explicit lane already suppresses saved chat routing. Without one,
 // keep the command on this host even if the chat switches devices later.
 function localSimulatorFlags(laneId?: string | null): string[] {
@@ -1271,6 +1291,13 @@ export function resolveMobilePlan(input: {
     }
 
     const available = options.filter((option) => !option.unavailable);
+    // Nothing usable yet, but something can be set up: the card shows how.
+    if (available.length === 0 && options.some(settable)) {
+      return finalize({
+        mode: "ask", why: SETUP_ONLY_WHY, options: [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        rememberSlot: "sim_target", supportsSpendConsent: false,
+      });
+    }
     // Nothing usable at all -> a clean block with the exact reason and what would fix it.
     if (available.length === 0) {
       let code = "no_apple_target";
@@ -1625,6 +1652,13 @@ export function resolveMobilePlan(input: {
     const available = options.filter((o) => !o.unavailable && o.id !== "check-again");
     const question = QUESTION_TITLE_BY_INTENT[intent];
     const nothing = "Nothing can deliver this app right now. Check the app folder, connect an iPhone to a Mac, or check your DAEX Cloud plan.";
+    if (!available.length && options.some(settable)) {
+      return finalize({
+        mode: "ask", why: [...notices, SETUP_ONLY_WHY].join(" "),
+        options: options.some((o) => o.id === "check-again") ? options : [...options, checkAgainOption(intent, laneId, explicitSubpath)],
+        rememberSlot: slot, supportsSpendConsent: false,
+      });
+    }
     if (!available.length) {
       return finalize({
         mode: "block", why: [...notices, nothing].join(" "), options: [], rememberSlot: slot, supportsSpendConsent: false,
@@ -1876,7 +1910,9 @@ export function resolveMobilePlan(input: {
     }
   }
   const usable = shipOptions.filter((option) => !option.unavailable);
-  if (!usable.length) {
+  // Nothing to build on yet, but a place can be set up: the card shows how.
+  const setupOnly = !usable.length && shipOptions.some(settable);
+  if (!usable.length && !setupOnly) {
     if (xcodeGen && !cloudBuilder) {
       const message = "Generate the Xcode project before signing a release on a Mac.";
       return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
@@ -1901,14 +1937,15 @@ export function resolveMobilePlan(input: {
   const rememberSlot = multiple ? "apple_team_id" : "release_host";
   const savedRelease = facts.preferences.resolved.release_host;
   const remembered = !multiple && savedRelease && !input.change ? findMatchingOption(usable, savedRelease.value) : null;
-  const preferred = remembered ?? (multiple ? null : usable[0]!);
-  const options = [...shipOptions.map((o) => ({ ...o, recommended: o === preferred })), ...fixOptions];
+  const preferred = remembered ?? (multiple ? null : usable[0] ?? null);
+  const options = [...shipOptions.map((o) => ({ ...o, recommended: o === preferred })), ...fixOptions,
+    ...(setupOnly ? [checkAgainOption("ship", laneId, explicitSubpath)] : [])];
   const extras = { explainer: TESTFLIGHT_EXPLAINER, checklist };
   // A remembered build place is preselected, never sent on its own: each
   // upload is its own Send on the card.
   return finalize({
     mode: "ask",
-    why: blocked
+    why: setupOnly ? SETUP_ONLY_WHY : blocked
       ? `Before uploading: ${checklist.filter((c) => !c.ok).map((c) => c.label).join(" ")} Each line's fix is an option; nothing uploads until all are ok.`
       : multiple ? `Choose the App Store Connect team and release host. ${cloudNote}`
         : remembered ? `${remembered.label} is the person's saved build place; they confirm each upload on the card.`
@@ -1924,7 +1961,7 @@ export function resolveMobilePlan(input: {
 
 const QUESTION_TITLE_BY_INTENT: Record<MobilePlanIntent, string> = {
   preview: "Where should I open your app?",
-  "my-iphone": "How should it reach your iPhone?",
+  "my-iphone": "How do you want to test the app on your phone?",
   share: "How do you want to share it?",
   ship: "Send your app to TestFlight",
   test: "Where should I run the tests?",

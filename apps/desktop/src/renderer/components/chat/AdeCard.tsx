@@ -606,7 +606,7 @@ function InstallLinkLine({ text, url }: { text: string; url: string }) {
         </div>
         <a
           href={url}
-          className="self-start whitespace-nowrap text-[color:var(--chat-accent)] underline-offset-2 hover:underline"
+          className="self-start whitespace-nowrap text-[#c9b8ff] underline-offset-2 hover:underline [[data-theme=light]_&]:text-[#6d4aff]"
           onClick={(event) => { event.preventDefault(); openExternalUrl(url); }}
         >
           {url}

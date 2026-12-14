@@ -868,9 +868,11 @@ describe("applePlanResolver topologies & safety contracts", () => {
       }),
     });
 
-    expect(plan.mode).toBe("block");
-    expect(plan.block?.code).toBe("cloud_iphone_human_hold");
-    expect(plan.options.some((o) => o.id === "cloud-iphone")).toBe(false);
+    // Nothing to run yet: the card still posts, the phone "In use", with Check again. Never taken over.
+    expect(plan.mode).toBe("ask");
+    expect(plan.options.find((o) => o.id === "cloud-iphone")?.unavailable).toBe("In use");
+    expect(plan.options.filter((o) => !o.unavailable).map((o) => o.id)).toEqual(["check-again"]);
+    expect(plan.chosen).toBeFalsy();
   });
 
   it("enforces Free plan Kind A vs Kind B and iPhone/iPad platform restrictions", () => {
@@ -915,7 +917,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(expoGoPlan.options.some((o) => o.id === "cloud-iphone")).toBe(true);
     expect(expoGoPlan.fallbackOptionId).toBe("stop");
 
-    // Free plan + native-expo -> Kind B refused -> blocked cleanly
+    // Free plan + native-expo -> Kind B refused: a setup-only card, never a pick
     const nativePlan = resolveMobilePlan({
       intent: "preview",
       facts: baseFacts({
@@ -924,8 +926,9 @@ describe("applePlanResolver topologies & safety contracts", () => {
         app: { ...baseFacts().app, stack: "native-expo", platformTargets: ["ios"] },
       }),
     });
-    expect(nativePlan.mode).toBe("block");
-    expect(nativePlan.block?.code).toBe("cloud_build_plan_required");
+    expect(nativePlan.mode).toBe("ask");
+    expect(nativePlan.options.find((o) => o.id === "cloud-iphone")?.unavailable).toBe("Needs a paid plan");
+    expect(nativePlan.options.filter((o) => !o.unavailable).map((o) => o.id)).toEqual(["check-again"]);
 
     // Paid plan + watchOS-only app -> Cloud iPhone ineligible
     const watchPlan = resolveMobilePlan({

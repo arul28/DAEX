@@ -81,7 +81,8 @@
 
 .ade-apple-plan-question {
   margin: 0;
-  font-size: 17px;
+  font-size: min(17px, calc(100cqw / (var(--q-len, 30) * 0.56)));
+  white-space: nowrap;
   font-weight: 650;
   line-height: 1.25;
   letter-spacing: -0.015em;
@@ -94,8 +95,6 @@
   line-height: 1.5;
   color: var(--ap-ink-2);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Sections (ship card: what's missing, then how to build). */
@@ -625,15 +624,17 @@
 
 /* Narrow (the smallest composer): price and time drop under the caption so every line stays on one line. */
 @container (max-width: 520px) {
-  .ade-apple-plan-row-main { grid-template-columns: auto minmax(0, 1fr); row-gap: 6px; }
-  .ade-apple-plan-row-cost { grid-column: 2; flex-direction: row; align-items: baseline; gap: 10px; text-align: left; }
+  /* Title and caption take the full width; price, time and the radio share the line under them. */
+  .ade-apple-plan-row-main { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 6px; }
+  .ade-apple-plan-row-text { grid-column: 2 / span 2; }
+  .ade-apple-plan-row-cost { grid-column: 2; grid-row: 2; flex-direction: row; align-items: baseline; gap: 10px; text-align: left; }
+  .ade-apple-plan-radio { grid-column: 3; grid-row: 2; }
   .ade-apple-plan-rec { display: none; }
   /* Set it up opens its own Check again: the row keeps one link so it fits. */
   .ade-apple-plan-row-links:has(.ade-apple-plan-setup-link) .ade-apple-plan-text-btn { display: none; }
   .ade-apple-plan-check { flex-wrap: wrap; row-gap: 6px; padding-block: 8px; }
   .ade-apple-plan-check-label { flex-basis: calc(100% - 30px); }
   .ade-apple-plan-fix-btn { margin-left: 30px; }
-  .ade-apple-plan-radio { display: none; }
   .ade-apple-plan-setup { margin-left: 14px; }
   .ade-apple-plan-actions { width: 100%; }
   .ade-apple-plan-primary-btn { flex: 1; }

@@ -6,7 +6,7 @@
  * it or write saved preferences / spend consents on the person's behalf.
  */
 
-import { useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   ArrowClockwise,
   Camera,
@@ -338,7 +338,8 @@ export function ApplePlanComposer({
     <div className="ade-apple-plan-card" data-testid="apple-plan-card" role="region" aria-label={question}>
       <div className="ade-apple-plan-head">
         {scoutName ? <div className="ade-apple-plan-asker">{scoutName} is asking</div> : null}
-        <h3 className="ade-apple-plan-question">{question}</h3>
+        {/* The owner's words, never shortened: a narrow card steps the size down so it stays one line. */}
+        <h3 className="ade-apple-plan-question" style={{ "--q-len": question.length } as CSSProperties}>{question}</h3>
         {explainer ? <p className="ade-apple-plan-explainer" title={explainer}>{explainer}</p> : null}
       </div>
 
