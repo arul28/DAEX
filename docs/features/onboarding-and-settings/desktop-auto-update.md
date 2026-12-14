@@ -220,6 +220,10 @@ Beta is an update track of the normal install, not a separate app: same
   (`rollout_halted`) pauses updates quietly without showing a network-error
   banner. When the account server is unreachable or unconfigured, clients fall
   back seamlessly to direct GitHub feeds (`releases/latest` and `beta-feed`).
+  An unpinned feed comes from the server's public upstream cache, so a GitHub
+  `429` serves the last good copy; with no copy the server answers
+  `503 upstream_busy` with `Retry-After` (no halt header), which clients treat
+  as an outage and fall back the same way.
 - **Update health check-ins** (`updateHealthReporter.ts`): once a packaged
   launch's boot is healthy (`daex:layer-healthy`) and its post-update
   transaction finished, Desktop sends `POST /updates/health` for the running

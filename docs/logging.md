@@ -151,6 +151,10 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
   it never sends the address or the device), Traffic Cop failures
   (`reportCloudFailure(..., "updates")`: an unreachable upstream feed, a
+  GitHub feed status no kept copy covers (`updates.upstream_feed_status`,
+  `updates.upstream_manifest_status`; a failure that the public upstream cache's
+  last good copy answers is only the Worker log line
+  `updates.upstream_stale_served`, once per rest), a
   YAML that cannot be made absolute, an email lookup error, and
   `updates.layer_offer_invalid` when a stored ring layer offer cannot be read,
   which then serves no offer; only ring, track and platform go along;
