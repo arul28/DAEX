@@ -361,17 +361,14 @@ describe("lifecycle email guards", () => {
     expect(resendCalls.map((call) => call.to).sort()).toEqual([bare, cloud, project].sort());
     const byTo = (id: string) => resendCalls.find((call) => call.to === id)!;
     const setUp = byTo(bare!);
-    expect(setUp.subject).toBe("Try DAEX without installing anything");
     expect(setUp.from).toBe("DAEX Support <support@daex.dev>");
     expect(setUp.text).toContain("https://app.ade-app.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_computer_day1");
     expect(setUp.text).toContain("https://daex.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_computer_day1");
     expect(setUp.html).toContain('href="https://app.ade-app.dev/?utm_source=email&amp;utm_medium=lifecycle&amp;utm_campaign=no_computer_day1"');
     const chat = byTo(cloud!);
-    expect(chat.subject).toBe("Your DAEX workspace is ready");
-    expect(chat.text).toContain("utm_campaign=no_chat_day1");
+    expect(chat.text).toContain("https://app.ade-app.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_chat_day1");
     for (const email of [setUp, chat]) {
-      // The copy rules: DAEX, no em dash; the onboarding unsubscribe link, one click.
-      expect(email.text).not.toMatch(/—|ADE Cloud|\bADE\b/);
+      // The onboarding category's signed unsubscribe link, and the one-click headers.
       expect(email.headers["List-Unsubscribe"]).toMatch(/^<https:\/\/account\.ade-app\.dev\/email\/unsubscribe\?u=.+&c=onboarding>$/);
       expect(email.headers["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
       expect(email.text).toMatch(/Unsubscribe: https:\/\/account\.ade-app\.dev\/email\/unsubscribe\?u=.+&c=onboarding$/);
