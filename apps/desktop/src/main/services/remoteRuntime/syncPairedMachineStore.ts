@@ -1,4 +1,3 @@
-import { raceAdoptionRoutes } from "./raceAdoptionRoutes";
 import {
   generateKeyPairSync,
   randomBytes,
@@ -57,7 +56,8 @@ import {
   waitForSyncEnvelope,
   type OpenSyncEnvelopeConnectionOptions,
 } from "./syncRuntimeTransport";
-import { MAX_ROUTE_ATTEMPTS } from "./pairedRuntimeRoutes";
+import { raceAdoptionRoutes } from "./raceAdoptionRoutes";
+import { MAX_ROUTE_ATTEMPTS, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -1279,15 +1279,9 @@ export class DesktopPairedMachineStore {
         throw error;
       }
     };
-    const last = existing?.endpointStates?.filter((state) => state.lastSucceededAt != null)
-      .sort((a, b) => b.lastSucceededAt! - a.lastSucceededAt!)[0]?.endpoint;
-    const remaining = new Set(accountAuthenticationRoutes);
+    const remaining = new Set(prioritizeRaceRoutes(accountAuthenticationRoutes, existing?.endpointStates));
     while (remaining.size) {
-      const routes = [...remaining].sort((a, b) => Number(b.endpoint === last) - Number(a.endpoint === last));
-      // Bound relay delay even when a host advertises many interfaces.
-      const relay = routes.findIndex((route) => route.kind === "relay");
-      if (relay > 2) routes.splice(2, 0, ...routes.splice(relay, 1));
-      const winner = await raceAdoptionRoutes(routes, options.signal, verify, (route, error) => {
+      const winner = await raceAdoptionRoutes([...remaining], options.signal, verify, (route, error) => {
         remaining.delete(route);
         recordFailure(route, error);
       });
@@ -1463,9 +1457,6 @@ export class DesktopPairedMachineStore {
       } catch (error) {
         throwIfAborted(options.signal);
         if (error instanceof AccountPairingAuthorizationError) throw error;
-        if (error instanceof AccountHostIdentityVerificationError) {
-          throw error;
-        }
         recordFailure(route, error);
       } finally {
         connection.close(1000, "Account pairing finished.");

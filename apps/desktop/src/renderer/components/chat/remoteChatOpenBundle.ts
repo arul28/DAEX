@@ -46,6 +46,7 @@ const cachedBundledSummaryByKey = new Map<string, CachedBundledSummary>();
 const MAX_SHARED_HISTORY_ENTRIES = 16;
 const MAX_SHARED_HISTORY_EVENTS = 200;
 const RECENT_HISTORY_TTL_MS = 2_000;
+const OPEN_HISTORY_FRESH_MS = 5_000;
 type RecentChatHistoryEntry = {
   connectionMark?: string;
   freshUntil: number;
@@ -80,7 +81,7 @@ export function publishRecentChatHistoryEvents(
   recentChatHistoryByKey.set(key, {
     events: tail,
     connectionMark,
-    freshUntil: Date.now() + BUNDLED_SUMMARY_TTL_MS,
+    freshUntil: Date.now() + OPEN_HISTORY_FRESH_MS,
     expiresAt: Date.now() + RECENT_HISTORY_TTL_MS,
   });
   while (recentChatHistoryByKey.size > MAX_SHARED_HISTORY_ENTRIES) {
@@ -93,15 +94,16 @@ export function publishRecentChatHistoryEvents(
 
 // A short freshness window covers rapid tab switches. Reconnects, a
 // different cached tail, live invalidation and account changes all bypass it.
-export function hasFreshRemoteHistory(
+export function remoteHistoryFreshMs(
   pinKey: string,
   sessionId: string,
   connectionMark: string,
   events: readonly AgentChatEventEnvelope[],
-): boolean {
+): number {
   const entry = recentChatHistoryByKey.get(bundledKey(pinKey, sessionId));
-  return Boolean(connectionMark && entry?.connectionMark === connectionMark
-    && entry.freshUntil > Date.now() && events.length && entry.events.at(-1) === events.at(-1));
+  if (!connectionMark || entry?.connectionMark !== connectionMark
+    || !events.length || entry.events.at(-1) !== events.at(-1)) return 0;
+  return Math.max(0, entry.freshUntil - Date.now());
 }
 
 type OpeningHistory = { snapshot: AgentChatEventHistorySnapshot; summary?: AgentChatSessionSummary | null };
@@ -134,7 +136,7 @@ export function peekRecentChatHistoryEvents(
   const entry = recentChatHistoryByKey.get(key);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
-    recentChatHistoryByKey.delete(key);
+    if (entry.freshUntil <= Date.now()) recentChatHistoryByKey.delete(key);
     return null;
   }
   return entry.events;

@@ -1,3 +1,4 @@
+import { ROUTE_STAGGER_MS } from "./pairedRuntimeRoutes";
 import type { AccountMachineAdoptionRoute } from "../../../shared/accountDirectory";
 
 // Only pre-authentication work belongs here. A losing hello could rotate the
@@ -36,7 +37,7 @@ export function raceAdoptionRoutes<T extends { connection: { close(): void } }>(
       // Allow the relay readiness negotiation before dialing a second relay.
       if (next < routes.length) {
         const anotherRelay = route.kind === "relay" && routes[next].kind === "relay";
-        timer = setTimeout(launch, anotherRelay ? 400 : 160);
+        timer = setTimeout(launch, anotherRelay ? 400 : ROUTE_STAGGER_MS);
       }
       void verify(route, controller.signal).then((winner) => {
         if (controller.signal.aborted) {

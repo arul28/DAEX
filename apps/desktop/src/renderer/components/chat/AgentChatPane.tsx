@@ -497,6 +497,7 @@ import {
 } from "./closingPendingInputs";
 import { useComposerSendStart } from "./useComposerSendStart";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { useFreeModelsDraft } from "./useFreeModelsDraft";
 import { useModelUpgradeSuggestion } from "./useModelUpgradeSuggestion";
@@ -726,7 +727,7 @@ import { getProjectConfigCached, onProjectConfigChanged } from "../../lib/projec
 import {
   clearCachedBundledSummary,
   consumePendingOpenBundleSummary,
-  hasFreshRemoteHistory,
+  remoteHistoryFreshMs,
   shareOpeningHistory,
   invalidateRecentChatHistoryEvents,
   publishRecentChatHistoryEvents,
@@ -6096,7 +6097,7 @@ export function AgentChatPane({
    */
   const sentDraftItemsClearRef = useRef<SentDraftItemsClear | null>(null);
   const composerDraftBuildRef = useRef<ComposerDraftSnapshotBuilder | null>(null);
-  const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; promise: Promise<boolean> }>>(new Map());
+  const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; connectionMark: string; accountGeneration?: number; promise: Promise<boolean> }>>(new Map());
   const latestComposerDraftSnapshotRef = useRef<{
     storageKey: string;
     snapshot: ComposerDraftStorageSnapshot;
@@ -11223,12 +11224,16 @@ export function AgentChatPane({
       : chatRuntimePinRef.current;
     const historyRouteKey = historyPin?.key ?? activeProjectBindingKeyRef.current;
     const connectionMark = historyPin?.kind === "remote" ? remoteConnectionMarkNow(historyPin.targetId) : "";
+    const account = historyPin?.kind === "remote" ? accountReadStamp() : null;
+    const stillCurrent = () => !account || isAccountReadCurrent(account);
     // Dedupe concurrent non-forced history reads (and deferred mount reconcile
     // timers via `skipIfInFlight`) while an `openBundle` / `getEventHistory`
     // RPC is already in flight for the same session and machine. Explicit
     // `force: true` recovery/reconnect reads always run a fresh request.
     const existingInFlight = inFlightHistoryBySessionRef.current.get(sessionId);
-    if ((!options?.force || options?.skipIfInFlight) && existingInFlight && existingInFlight.routeKey === historyRouteKey) {
+    if ((!options?.force || options?.skipIfInFlight) && existingInFlight
+      && existingInFlight.routeKey === historyRouteKey && existingInFlight.connectionMark === connectionMark
+      && existingInFlight.accountGeneration === account?.generation) {
       return existingInFlight.promise;
     }
     if (options?.force) {
@@ -11346,6 +11351,7 @@ export function AgentChatPane({
           const result = historyPin?.kind === "remote" && options?.skipIfInFlight
             ? await shareOpeningHistory(JSON.stringify([historyRouteKey, connectionMark, sessionId, resume]), read)
             : await read();
+          if (!stillCurrent()) return false;
           if (result.summary !== undefined) {
             bundledSummarySeen = true;
             bundledSummaryValue = result.summary;
@@ -11362,6 +11368,7 @@ export function AgentChatPane({
               resumed = true;
             } else {
               snapshot = await readSnapshot(null);
+              if (!stillCurrent()) return false;
             }
           }
           if (snapshot?.sessionId === sessionId && typeof snapshot.tailEndOffset === "number" && typeof snapshot.historyGeneration === "number") {
@@ -11397,6 +11404,7 @@ export function AgentChatPane({
       } catch {
         usedSnapshotPath = false;
       }
+      if (!stillCurrent()) return false;
       if (!usedSnapshotPath && isBoundScopePane) {
         // The terminal-session fallback below reads the project's runtime,
         // which has never heard of a personal chat.
@@ -11424,6 +11432,7 @@ export function AgentChatPane({
         historyResumeBySessionRef.current.delete(sessionId);
       }
 
+      if (!stillCurrent()) return false;
       // The view moved in the chat's history while this read was out (a jump
       // to a search hit, say): the read's tail would undo that move.
       if ((historyNavigationBySessionRef.current.get(sessionId) ?? 0) !== navigationAtStart) return false;
@@ -11546,7 +11555,7 @@ export function AgentChatPane({
     })();
 
     if (!settled) {
-      inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, promise: task });
+      inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
   }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId]);
@@ -12852,10 +12861,24 @@ export function AgentChatPane({
     // immediately instead of two back-to-back history reads on the same tick.
     const singleForceReconcile = restoredFromCache && adopted;
     const pin = chatRuntimePinRef.current;
-    if (restoredFromCache && pin?.kind === "remote" && hasFreshRemoteHistory(
-      pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
-    )) return;
-    const initialRefreshOptions = { force: !restoredFromCache || singleForceReconcile, skipIfInFlight: true };
+    // An evicted retention subscription leaves a gap even if the connection
+    // never dropped and the last event still matches. Keep its catch-up read.
+    if (singleForceReconcile && pin?.kind === "remote") {
+      const remaining = () => remoteHistoryFreshMs(
+        pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
+      );
+      const freshMs = remaining();
+      if (freshMs > 0) {
+        // A silent pump gap leaves the tail unchanged. If the chat stays
+        // open until expiry and no newer read landed, reconcile it once.
+        const timer = window.setTimeout(() => {
+          if (chatRuntimePinRef.current?.key !== pin.key || remaining() > 0) return;
+          void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
+        }, freshMs);
+        return () => window.clearTimeout(timer);
+      }
+    }
+    const initialRefreshOptions = { force: !restoredFromCache || singleForceReconcile, skipIfInFlight: pin?.kind === "remote" };
     // `mergeChatHistorySnapshot` dedupes, so this can never blank the view.
     const reconcileDelayMs = 650;
     let cancelled = false;

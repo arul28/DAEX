@@ -34,6 +34,8 @@ import {
   dominantPairedRuntimeFailure,
   isRelayHostReplacedError,
   orderPairedCandidates,
+  prioritizeRaceRoutes,
+  ROUTE_STAGGER_MS,
   pairedRuntimeFailureCode,
   pairedRuntimeFailureMessage,
   pairedRouteConnectTimeoutMs,
@@ -60,16 +62,6 @@ export type PairedRuntimeBootstrapResult = {
   /** Ephemeral owner whose proof authorized the active Relay route. */
   relayAccountOwnerUserId: string | null;
   result: RemoteRuntimeConnectResult;
-};
-
-export const HAPPY_EYEBALLS_LAN_STAGGER_MS = 160;
-export const HAPPY_EYEBALLS_TAILNET_STAGGER_MS = 160;
-export const HAPPY_EYEBALLS_RELAY_STAGGER_MS = 160;
-
-const HAPPY_EYEBALLS_STAGGER_BY_KIND: Record<PairedRuntimeEndpointCandidate["kind"], number> = {
-  lan: HAPPY_EYEBALLS_LAN_STAGGER_MS,
-  tailnet: HAPPY_EYEBALLS_TAILNET_STAGGER_MS,
-  relay: HAPPY_EYEBALLS_RELAY_STAGGER_MS,
 };
 
 let lastPairedConnectionAttemptStartedAtMs = 0;
@@ -210,13 +202,13 @@ async function raceNextPairedTransport(args: {
     };
     outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
 
-    const armStagger = (kind: PairedRuntimeEndpointCandidate["kind"]): void => {
+    const armStagger = (): void => {
       clearStagger();
       if (settled || state.nextCandidateIndex >= orderedCandidates.length) return;
       staggerTimer = setTimeout(() => {
         staggerTimer = null;
         if (!settled) launchNext();
-      }, HAPPY_EYEBALLS_STAGGER_BY_KIND[kind]);
+      }, ROUTE_STAGGER_MS);
       staggerTimer.unref?.();
     };
 
@@ -245,7 +237,7 @@ async function raceNextPairedTransport(args: {
       const safeHost = pairedRuntimeRouteHost(candidate.endpoint);
       const controller = new AbortController();
       inFlight.set(controller, candidate);
-      if (hasFallback) armStagger(candidate.kind);
+      if (hasFallback) armStagger();
 
       void (async () => {
         let relayAccountToken: string | null = null;
@@ -470,13 +462,7 @@ export async function bootstrapPairedRuntime(args: {
   // A route whose socket and hello went through but whose runtime never
   // answered `ade/initialize`: the final message names that step.
   let handshakeTimedOut = false;
-  const orderedCandidates = orderPairedCandidates(candidates);
-  // Persisted per peer. Never promote a route still in failure backoff.
-  const last = orderedCandidates.filter((candidate) => !candidate.failing && candidate.lastSucceededAt != null)
-    .sort((a, b) => b.lastSucceededAt! - a.lastSucceededAt!)[0];
-  if (last) orderedCandidates.unshift(...orderedCandidates.splice(orderedCandidates.indexOf(last), 1));
-  const relay = orderedCandidates.findIndex((candidate) => !candidate.failing && candidate.kind === "relay");
-  if (relay > 2) orderedCandidates.splice(2, 0, ...orderedCandidates.splice(relay, 1));
+  const orderedCandidates = prioritizeRaceRoutes(orderPairedCandidates(candidates), credentials.endpointStates);
   // The user can remove (or re-pair) the machine while a dial is still running,
   // and the route bookkeeping below then finds no record to update. That ends
   // the connect: there is nothing left to connect to, and the answer says so

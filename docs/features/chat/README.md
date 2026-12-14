@@ -207,6 +207,12 @@ files are listed in the provider docs; renderer chat files in
 - **Compaction is one idempotent policy** for storage and wire
   (`shared/chatEventCompaction.ts`); new heavy fields go in its cap table. See
   [Persisted transcript](transcript-and-turns.md#persisted-transcript).
+- **Opening a remote transcript** shares a pending read across panes on
+  the same session, connection and resume position. The first bundle asks
+  for history and summary. Provider status, project settings and commands
+  load through their own caches after the bundle. A retained feed and matching
+  cached tail on the same connection skips the opening read for up to five seconds.
+  Reconnect and recovery reads bypass that window.
 - **Transcript reads** merge fragments by `messageId`/`turnId`
   (`MAX_TRANSCRIPT_READ_CHARS` 120,000).
 - **Resume-time splice repair** (`chatEnvelopeSpliceRepair.ts`) rebuilds runs of
