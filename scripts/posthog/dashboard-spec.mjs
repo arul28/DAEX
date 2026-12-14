@@ -420,7 +420,7 @@ function trends({
               },
             }
           : {}),
-      filterTestAccounts: false,
+      filterTestAccounts: !includeInternal,
     },
   };
 }
@@ -441,7 +441,7 @@ function funnel({ series, dateFrom = "-90d", windowInterval = 7, windowUnit = "d
         funnelWindowInterval: windowInterval,
         funnelWindowIntervalUnit: windowUnit,
       },
-      filterTestAccounts: false,
+      filterTestAccounts: true,
     },
   };
 }
@@ -477,7 +477,7 @@ function retention({
         retentionReference: "total",
         totalIntervals: intervals,
       },
-      filterTestAccounts: false,
+      filterTestAccounts: true,
     },
   };
 }

@@ -261,7 +261,9 @@ included). A computer of its own that says nothing (a build from before the
 field, or a removed one) keeps the account out. One that goes first holds the
 welcome email back through the shared cap; a held-out account still gets the
 welcome email. The welcome email itself skips an account with any of that
-work (`skipped_active`).
+work (`skipped_active`). `no_chat_day1` has two letters: an account signed in
+on a computer of its own gets the desktop one (no web link); a DAEX Cloud or
+web-only account gets the one with the browser link.
 
 ## Testing ads end to end
 

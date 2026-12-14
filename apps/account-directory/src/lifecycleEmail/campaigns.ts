@@ -292,12 +292,16 @@ const welcomedSql = (alias: string): string =>
   `exists (select 1 from welcome_emails we where we.user_id = ${alias}.user_id and we.outcome = 'sent')`;
 
 /** What the day-1 nudges re-check at send time, in one read. */
-type Day1State = { signed_up_at: number; has_setup: number; unknown_computer: number; has_work: number; welcomed: number };
+type Day1State = { signed_up_at: number; has_setup: number; unknown_computer: number; has_own_computer: number; has_work: number; welcomed: number };
+
+/** SQL: the account `alias.user_id` signed in on a computer of its own (not a DAEX Cloud computer's brain). */
+const ownComputerSql = (alias: string): string => `exists (select 1 from machines m where m.user_id = ${alias}.user_id
+    and not exists (select 1 from cloud_computers c where c.user_id = m.user_id and lower(c.machine_key) = lower(m.machine_key)))`;
 
 async function day1State(db: D1Database, userId: string): Promise<Day1State | null> {
   return db.prepare(`
     select w.signed_up_at, ${anySetupSql("w")} as has_setup, ${unknownComputerSql("w")} as unknown_computer,
-      ${accountWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed
+      ${ownComputerSql("w")} as has_own_computer, ${accountWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed
     from welcome_emails w where w.user_id = ?
   `).bind(userId).first<Day1State>();
 }
@@ -359,18 +363,30 @@ const noComputerDay1: LifecycleCampaign = {
 
 const NO_CHAT_DAY1_UTM = "no_chat_day1";
 
-/** The day-1 letter for an account set up (a computer, DAEX Cloud or the web) that hasn't sent a prompt. */
-export function noChatDay1Letter(firstName: string | null, signedUpAtMs: number): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
+/**
+ * The day-1 letter for an account set up (a computer, DAEX Cloud or the web) that hasn't sent a prompt.
+ * One signed in on a computer of its own gets the desktop letter (no web link); the rest get the browser one.
+ */
+export function noChatDay1Letter(firstName: string | null, signedUpAtMs: number, hasOwnComputer = false): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
+  const replyLine = "If anything felt clunky or broke, just reply here. I read every reply.";
   return {
     kind: "letter",
-    subject: "Your DAEX workspace is ready",
-    preheader: "Send one quick prompt to see it work.",
-    paragraphs: [
-      greeting(firstName),
-      `Your workspace is ready in DAEX. Open it and send one quick prompt to see what an agent does with your repo:\n${campaignUrl(WEB_APP, NO_CHAT_DAY1_UTM)}`,
-      "No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
-      "If anything gets in the way, reply to this email.",
-    ],
+    subject: "Did you get a chance to try DAEX?",
+    preheader: "Pick a repo and ask an agent something small.",
+    paragraphs: hasOwnComputer
+      ? [
+          greeting(firstName),
+          "Saw you got DAEX set up on your computer yesterday, just checking in.",
+          "If you haven't tried a prompt yet, open DAEX, pick a repo, and ask an agent to explain or fix something small. No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
+          replyLine,
+        ]
+      : [
+          greeting(firstName),
+          "Saw you set up DAEX yesterday, just checking in.",
+          `If you haven't sent a prompt yet, open DAEX in your browser, pick a repo, and ask an agent to explain or fix something small:\n${campaignUrl(WEB_APP, NO_CHAT_DAY1_UTM)}`,
+          "No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
+          replyLine,
+        ],
     signature: FOUNDER_SIGNATURE,
     footer: `You signed up for DAEX on ${dayLabel(signedUpAtMs)}. This is a one-time email.`,
   };
@@ -394,7 +410,7 @@ const noChatDay1: LifecycleCampaign = {
     if (!state.has_setup) return { kind: "skip", reason: "no_setup" };
     if (state.unknown_computer) return { kind: "skip", reason: "computer_unknown" };
     if (state.has_work) return { kind: "skip", reason: "has_work" };
-    return { kind: "send", content: noChatDay1Letter(firstName, state.signed_up_at) };
+    return { kind: "send", content: noChatDay1Letter(firstName, state.signed_up_at, Boolean(state.has_own_computer)) };
   },
 };
 
