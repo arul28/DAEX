@@ -12872,7 +12872,9 @@ export function AgentChatPane({
     // than the primary catch-up — fire it immediately and only once.
     const previous = historyPinRef.current;
     const moved = previous.sessionId === readableSessionId && previous.pinKey !== chatRuntimePinKey;
-    historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
+    // A hidden preload can stop at the cached view. Leave the move for
+    // the visible pane to reconcile against the destination machine.
+    if (isTileVisible) historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
     const adopted = isTileVisible && adoptRetainedSession(readableSessionId);
     const restoredFromCache = applyCachedSessionView(readableSessionId);
     // A hidden scout needs at most the first transcript read. Leave a retained
