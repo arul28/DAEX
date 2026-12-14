@@ -211,41 +211,44 @@ enum WorkApplePlanPhoneWords {
   static func derive(_ option: inout WorkApplePlanOption, intent: String, mac: String?) {
     // "Arul's Mac Studio" reads as is; "Mac Studio" becomes "your Mac Studio".
     let place = mac.map { $0.range(of: #"['’]s\b"#, options: .regularExpression) == nil ? "your \($0)" : $0 } ?? "your Mac"
-    let placeTitle = place.prefix(1).uppercased() + place.dropFirst()
     switch WorkApplePlanWords.tileKind(option) {
     case .phone:
-      // The brain's words: a ready phone installs from the Mac, one that isn't plugs in.
+      // The plugged-in phone may not be the one in hand, so it's "your iPhone", never "this iPhone".
       let ready = option.id.hasPrefix("physical-iphone:")
       option.label = ready ? "Install from \(place)" : "Plug into \(place)"
-      option.subtitle = ready ? "\(placeTitle) installs it on this iPhone." : "\(placeTitle) installs it on this iPhone over a cable."
+      option.subtitle = ready ? "Installs right onto your iPhone." : "Installs on your iPhone by cable."
       option.needs = [
-        "\(placeTitle) installs the app on this iPhone directly, like Xcode does.",
-        "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
+        "Installs like Xcode does. Free.",
+        "A free Apple ID lasts 7 days.",
+        "Then I reinstall it for you.",
       ]
       if option.unavailable != nil, !option.setup.isEmpty {
         option.setup = [
-          "Plug this iPhone into \(place) with a cable. After the first time, being on the same Wi‑Fi is enough.",
-          "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
-          "First time only: on this iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep it plugged in for a minute, then look again.",
-          "This iPhone asks to restart. After it restarts, unlock it, tap Turn On, then enter your passcode.",
-          "Keep this iPhone unlocked, then tap Check again.",
+          "Plug your iPhone into \(place).",
+          "Later, the same Wi‑Fi is enough.",
+          "Unlock it. Tap Trust if asked.",
+          "Open Settings › Privacy & Security.",
+          "Turn on Developer Mode at the end.",
+          "Restart, unlock, tap Turn On.",
+          "Keep it unlocked, then Check again.",
         ]
       }
     case .link where intent == "my-iphone":
       option.label = "Install with a link"
-      option.subtitle = "Opens right here in Safari. No cable needed."
+      option.subtitle = "Opens in Safari. No cable."
       option.needs = [
-        "First time only: turn on Developer Mode on this iPhone (it restarts).",
-        "Install AppDrop’s VPN profile when Safari asks. It stays on this iPhone and is only used to install the app.",
-        "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days.",
+        "Turn on Developer Mode once.",
+        "Add AppDrop’s VPN profile.",
+        "Sign in with any Apple ID.",
+        "A free ID needs a refresh weekly.",
       ] + publishWarnings(option.needs)
     case .expo:
       option.label = "Open in Expo Go on this iPhone"
       option.subtitle = "Changes show up instantly."
       option.needs = [
-        "Install Expo Go from the App Store (free).",
-        "Your app opens in Expo Go on this iPhone. There's no code to scan.",
-        "Your computer sends the app to this iPhone, so it works while your computer is on.",
+        "Get Expo Go from the App Store.",
+        "Opens here. No code to scan.",
+        "Works while your computer is on.",
       ] + publishWarnings(option.needs)
     default:
       break
@@ -296,6 +299,15 @@ enum WorkApplePlanWords {
   static func cleanTitle(_ label: String) -> String {
     let first = label.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces) ?? ""
     return first.isEmpty ? "Device" : first
+  }
+
+  /// Steps as one-line pieces: a step of several sentences becomes one line
+  /// per sentence, so nothing on the card wraps.
+  static func lines(_ steps: [String]) -> [String] {
+    steps.flatMap { step in
+      step.replacingOccurrences(of: #"(?<=[.!?])\s+(?=[A-Z“"‘'])"#, with: "\n", options: .regularExpression)
+        .split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
   }
 
   /// "On your Mac Studio" -> "Mac Studio".
@@ -351,8 +363,8 @@ enum WorkApplePlanWords {
     case .flight: verb = "Send to TestFlight"
     case .expo: verb = "Open in Expo Go"
     case .shot: verb = "Make screenshots"
-    // On the phone itself ("Plug into…", "Install from…") it installs on this iPhone.
-    case .phone: verb = title.hasPrefix("Plug into ") || title.hasPrefix("Install from ") ? "Install on this iPhone" : "Install on my iPhone"
+    // The plugged-in phone may not be the one in hand: never "this iPhone".
+    case .phone: verb = "Install on my iPhone"
     case .cloud where intent == "preview": verb = "Open on \(Brand.cloudName) iPhone"
     case _ where intent == "test": verb = "Run tests on \(where_)"
     case _ where title.range(of: #"^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b"#, options: .regularExpression) != nil:
@@ -393,11 +405,11 @@ enum WorkApplePlanCardFixtures {
   private static let cloudIphone = opt([
     "id": "cloud-iphone",
     "label": "\(Brand.cloudName) iPhone",
-    "subtitle": "A virtual iPhone in the cloud, for when your Macs are busy or off.",
+    "subtitle": "A virtual iPhone in the cloud.",
     "needs": [
-      "Charges only while it runs: 5 credits a minute, so 10 minutes is about 50 credits.",
-      "It stops by itself after a couple of minutes with nothing happening.",
-      "Your agent stops it when it's done.",
+      "5 credits a minute while it runs.",
+      "10 minutes is about 50 credits.",
+      "Stops by itself when idle.",
     ],
     "eta": "1–2 min",
     "costKind": "credits",
@@ -405,70 +417,66 @@ enum WorkApplePlanCardFixtures {
     "requiresSpendConsent": true,
   ])
 
-  private static let testflightNeeds = ["Needs a paid Apple Developer account. Yours is connected.", "Apple checks each build first, usually 15–30 minutes."]
+  private static let testflightNeeds = ["Needs a paid Apple Developer account.", "Apple checks each build: 15–30 min."]
 
   static func card(_ variant: String) -> [String: Any] {
     let base: [String: Any] = ["v": 1, "canRemember": true, "rememberScopeLabel": "Remember for this project", "defaultSpendCapMinutes": 60]
     var card: [String: Any]
     switch variant {
     case "test":
-      card = ["planId": "ap_mock_test", "intent": "test", "question": "Where should I run your app’s tests?", "options": [
-        opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Runs the tests on your Mac Studio and shows the results here.", "eta": "2–4 min", "recommended": true]),
-        opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs the tests on your MacBook.", "eta": "2–4 min"]),
-        cloudIphone.merging(["id": "cloud-mac:test", "label": "\(Brand.cloudName) Mac", "subtitle": "Runs the tests on a Mac in the cloud.", "eta": "3–5 min"]) { _, new in new },
+      card = ["planId": "ap_mock_test", "intent": "test", "question": "Where should I run the tests?", "options": [
+        opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Results show up here.", "eta": "2–4 min", "recommended": true]),
+        opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs on your MacBook.", "eta": "2–4 min"]),
+        cloudIphone.merging(["id": "cloud-mac:test", "label": "\(Brand.cloudName) Mac", "subtitle": "Runs on a Mac in the cloud.", "eta": "3–5 min"]) { _, new in new },
       ]]
     case "my-iphone":
-      card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How do you want to test the app on your phone?", "options": [
+      card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How should I get it on your phone?", "options": [
         // The brain's own phone words (`onPhone`); the other rows are derived on the phone.
         opt(["id": "physical-iphone", "label": "Plug in your iPhone",
              "onPhone": ["label": "Plug into your Mac Studio",
-                         "subtitle": "Your Mac Studio installs it on this iPhone over a cable.",
+                         "subtitle": "Installs on your iPhone by cable.",
                          "setup": [
-                           "Plug this iPhone into your Mac Studio with a cable. After the first time, being on the same Wi‑Fi is enough.",
-                           "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
-                           "First time only: on this iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode.",
-                           "This iPhone asks to restart. After it restarts, unlock it, tap Turn On, then enter your passcode.",
-                           "Keep this iPhone unlocked, then tap Check again.",
-                         ]], "subtitle": "Installs straight from your Mac. The quickest way to try changes.",
-             "needs": ["Your Mac installs the app on your iPhone directly, like Xcode does.", "Free. With a free Apple ID the app works for 7 days, then I reinstall it."],
+                           "Plug your iPhone into your Mac Studio.",
+                           "Later, the same Wi‑Fi is enough.",
+                           "Unlock it. Tap Trust if asked.",
+                           "Open Settings › Privacy & Security.",
+                           "Turn on Developer Mode at the end.",
+                           "Restart, unlock, tap Turn On.",
+                           "Keep it unlocked, then Check again.",
+                         ]], "subtitle": "Installs straight from your Mac.",
+             "needs": ["Installs like Xcode does. Free.", "A free Apple ID lasts 7 days."],
              "unavailable": "Not connected",
-             "setup": [
-               "Plug your iPhone into this Mac with a cable. After the first time, being on the same Wi‑Fi is enough.",
-               "Unlock your iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
-               "First time only: on your iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep the phone plugged in for a minute, then look again.",
-               "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
-               "Keep the phone unlocked, then tap Check again.",
-             ]]),
-        opt(["id": "appdrop", "label": "Install link", "subtitle": "Open a link, add a VPN profile, and the app installs on your phone.",
-             "needs": ["First time only: turn on Developer Mode on the phone (needs a restart).", "Install AppDrop’s VPN profile when it asks. It stays on the phone and is only used to install the app.", "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days."],
+             "setup": ["Plug your iPhone into this Mac.", "Unlock it. Tap Trust if asked.", "Turn on Developer Mode.", "Keep it unlocked, then Check again."]]),
+        opt(["id": "appdrop", "label": "Install link", "subtitle": "Opens a link to install it.",
+             "needs": ["Turn on Developer Mode once.", "Add AppDrop’s VPN profile.", "Sign in with any Apple ID.", "Anyone with the link can install it."],
              "eta": "5–10 min the first time", "recommended": true]),
-        opt(["id": "expo-go-phone", "label": "Expo Go", "subtitle": "Scan a code to open it in the Expo Go app. Changes show up instantly.",
-             "needs": ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera.", "Your computer sends the app to your phone, so it works while your computer is on. It isn’t installed as its own app."],
+        opt(["id": "expo-go-phone", "label": "Expo Go", "subtitle": "Scan a code to open it.",
+             "needs": ["Get Expo Go from the App Store.", "Scan the code with your camera.", "Anyone with the link can open it."],
              "eta": "About 1 min"]),
-        opt(["id": "testflight", "label": "TestFlight", "subtitle": "Install from Apple’s TestFlight app. Lasts 90 days and is easy to share.",
+        opt(["id": "testflight", "label": "TestFlight", "subtitle": "From Apple’s TestFlight app.",
              "needs": testflightNeeds, "eta": "15–30 min", "costBadge": "Needs paid Apple account", "costOutside": true, "outsideReady": true]),
         opt(["id": "check-again", "label": "Check again", "subtitle": "Looks for your iPhone again."]),
       ]]
     case "share":
       card = ["planId": "ap_mock_share", "intent": "share", "question": "How do you want to share your app?", "options": [
-        opt(["id": "appdrop", "label": "Install link", "subtitle": "Send a link. Each friend sets up their iPhone once.",
-             "needs": ["Each friend turns on Developer Mode and installs AppDrop’s VPN profile the first time.", "With a free Apple ID, the app needs refreshing every 7 days."],
+        opt(["id": "appdrop", "label": "Install link", "subtitle": "One link, each friend sets up once.",
+             "needs": ["Each friend turns on Developer Mode.", "Then adds AppDrop’s VPN profile.", "A free Apple ID needs a weekly refresh.", "Anyone with the link can install it."],
              "eta": "5–10 min per friend", "recommended": true]),
-        opt(["id": "testflight", "label": "TestFlight", "subtitle": "Friends install from Apple’s TestFlight app. No setup on their phones.",
+        opt(["id": "testflight", "label": "TestFlight", "subtitle": "No setup on their phones.",
              "needs": testflightNeeds, "eta": "15–30 min", "costBadge": "Needs paid Apple account", "costOutside": true, "outsideReady": true]),
       ]]
     case "ship":
       card = ["planId": "ap_mock_ship", "intent": "ship", "question": "Send your app to TestFlight",
-              "explainer": "TestFlight is Apple’s app for installing test builds before they’re on the App Store.",
+              "explainer": "Apple’s app for testing before the App Store.",
               "checklist": [
-                ["label": "Your Apple Developer account is connected", "ok": true],
-                ["label": "Your app needs its own ID. It still has the placeholder one.", "ok": false, "fixOptionId": "fix-bundle-id", "fixLabel": "Fix it for me"],
-                ["label": "Your app isn’t in App Store Connect yet.", "ok": false, "fixOptionId": "fix-asc-app", "fixLabel": "Set it up for me"],
+                ["label": "Apple Developer account connected", "ok": true],
+                ["label": "Needs its own app ID", "ok": false, "fixOptionId": "fix-bundle-id", "fixLabel": "Fix it for me"],
+                ["label": "Not on App Store Connect", "ok": false, "fixOptionId": "fix-asc-app", "fixLabel": "Set it up"],
               ],
               "options": [
-                opt(["id": "release-peer-mac:\(studio)", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
-                     "needs": ["About 15–30 minutes, then Apple checks it before it shows up."], "eta": "15–30 min", "recommended": true]),
-                opt(["id": "release-cloud", "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud. Nothing needed from your Macs.", "needs": ["Included in your plan."], "eta": "20–40 min", "costBadge": "Included"]),
+                opt(["id": "release-peer-mac:\(studio)", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.",
+                     "needs": ["Keep your Mac on until it’s done.", "Then Apple checks it, about 15–30 min."], "eta": "15–30 min", "recommended": true]),
+                opt(["id": "release-cloud", "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "needs": ["Included in your plan."], "eta": "20–40 min", "costBadge": "Included"]),
               ]]
     case "legacy":
       // An older brain: no needs, eta, unavailable, setup, checklist or machine key.
@@ -478,15 +486,15 @@ enum WorkApplePlanCardFixtures {
       ]]
     default:
       card = ["planId": "ap_mock_preview", "intent": "preview", "question": "Where should I open your app?", "options": [
-        opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Runs on an iPhone simulator on your Mac Studio. You’ll see it here, live.",
-             "needs": ["Your app opens on an iPhone simulator on your Mac Studio and streams here, so you can tap around.", "Your Mac Studio just needs to be on. Nothing to install."],
+        opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Streams here, live.",
+             "needs": ["Opens in a simulator on your Mac Studio.", "It streams here, so you can tap around.", "Your Mac just needs to be on."],
              "eta": "About 1 min", "recommended": true]),
-        opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs on an iPhone simulator on your MacBook.",
-             "needs": ["Your app opens on an iPhone simulator on your MacBook and streams here.", "Your MacBook just needs to be on and awake."], "eta": "About 1 min",
+        opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "A simulator on your MacBook.",
+             "needs": ["Opens in a simulator on your MacBook.", "Your MacBook needs to be on."], "eta": "About 1 min",
              // An offline Mac is a row with its reason, not a line under the question.
-             "unavailable": "Offline", "setup": ["Turn on your MacBook and open \(Brand.name) on it.", "Then ask me again."]]),
-        opt(["id": "expo-go", "label": "Your iPhone, with Expo Go", "subtitle": "Scan a code to open it in the Expo Go app.",
-             "needs": ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera and your app opens in Expo Go.", "Your computer sends the app to your phone, so it works while your computer is on. Changes show up on your phone right away."],
+             "unavailable": "Offline", "setup": ["Turn on your MacBook.", "Open \(Brand.name) on it.", "Then ask me again."]]),
+        opt(["id": "expo-go", "label": "Your iPhone, with Expo Go", "subtitle": "Scan a code to open it.",
+             "needs": ["Get Expo Go from the App Store.", "Scan the code with your camera.", "Works while your computer is on."],
              "eta": "About 1 min"]),
         cloudIphone,
       ]]

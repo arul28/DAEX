@@ -90,13 +90,14 @@ struct WorkApplePhoneLinkCard: View {
           Text(card.title)
             .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(WorkApplePlanInk.ink)
+            .oneLine()
           if let subtitle = card.subtitle {
             Text(subtitle)
               .font(.system(size: 13))
               .foregroundStyle(WorkApplePlanInk.ink2)
+              .oneLine()
           }
         }
-        .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
       }
 
@@ -119,16 +120,18 @@ struct WorkApplePhoneLinkCard: View {
         Text("Ask for a new one in this chat.")
           .font(.system(size: 13))
           .foregroundStyle(WorkApplePlanInk.ink2)
+          .oneLine()
       } else if let problem {
         Text(problem)
           .font(.system(size: 13))
           .foregroundStyle(WorkApplePlanInk.warn)
-          .fixedSize(horizontal: false, vertical: true)
+          .oneLine()
       } else if needsExpoGo, let store = URL(string: "https://apps.apple.com/app/id982107779") {
         HStack(spacing: 10) {
-          Text("Expo Go isn’t on this \(deviceName).")
+          Text("Expo Go isn’t installed.")
             .font(.system(size: 13))
             .foregroundStyle(WorkApplePlanInk.warn)
+            .oneLine()
           Link("Get Expo Go", destination: store)
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(WorkApplePlanInk.live)
@@ -151,7 +154,7 @@ struct WorkApplePhoneLinkCard: View {
       defer { opening = false }
       switch link.target {
       case .installLink(let url):
-        if !(await UIApplication.shared.open(url)) { problem = "Couldn’t open the link. Check Safari, then try again." }
+        if !(await UIApplication.shared.open(url)) { problem = "Couldn’t open the link. Try again." }
       case .expoGo(let laneId):
         guard let url = await expoUrl(laneId: routedLaneId(laneId)) else { return }
         if !(await UIApplication.shared.open(url)) { needsExpoGo = true }
@@ -171,7 +174,7 @@ struct WorkApplePhoneLinkCard: View {
   /// tools drawer's call). A link that ran out is renewed once when it can be.
   private func expoUrl(laneId: String) async -> URL? {
     guard let sync = SyncService.shared else {
-      problem = "Connect to your computer, then try again."
+      problem = "Connect to your computer first."
       return nil
     }
     func current() async throws -> URL? {
@@ -189,10 +192,12 @@ struct WorkApplePhoneLinkCard: View {
           return nil
         }
       }
-      problem = "This preview ended. Ask your agent to start it again."
+      problem = "Preview ended. Ask to restart it."
       return nil
     } catch {
-      problem = error.localizedDescription
+      // An older computer's long refusal, in one short line.
+      let message = error.localizedDescription
+      problem = message.localizedCaseInsensitiveContains("newer") ? "Update \(Brand.name) on your computer." : message
       return nil
     }
   }

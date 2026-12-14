@@ -299,10 +299,12 @@ struct WorkApplePlanCard: View {
       Text("These options have expired.")
         .font(font(15, .semibold))
         .foregroundStyle(WorkApplePlanInk.ink)
+        .oneLine()
       if refreshState == .failed {
-        Text("Couldn’t request new options. Try again.")
+        Text("Couldn’t ask for new options. Try again.")
           .font(font(13))
           .foregroundStyle(WorkApplePlanInk.warn)
+          .oneLine()
       }
       HStack(spacing: 8) {
         Button {
@@ -326,6 +328,7 @@ struct WorkApplePlanCard: View {
             Task { refreshState = await onRefresh(card.intent) ? .sent : .failed }
           } label: {
             Text(refreshState == .sent ? "Refresh requested" : refreshState == .asking ? "Requesting…" : "Refresh options")
+              .lineLimit(1)
               .font(font(15, .semibold))
               .foregroundStyle(Color.white)
               .padding(.horizontal, 18)
@@ -336,9 +339,10 @@ struct WorkApplePlanCard: View {
           .buttonStyle(.plain)
           .disabled(busy || refreshState == .asking || refreshState == .sent)
         } else {
-          Text("Ask your agent to check availability again.")
+          Text("Ask me to check again.")
             .font(font(13))
             .foregroundStyle(WorkApplePlanInk.ink2)
+            .oneLine()
         }
       }
     }
@@ -388,20 +392,20 @@ struct WorkApplePlanCard: View {
         Text("\(name) is asking")
           .font(font(12.5))
           .foregroundStyle(WorkApplePlanInk.ink3)
+          .oneLine()
       }
       Text(question)
         .font(font(17, .semibold))
         .tracking(-0.25)
         .foregroundStyle(WorkApplePlanInk.ink)
-        .fixedSize(horizontal: false, vertical: true)
+        .oneLine()
         .accessibilityAddTraits(.isHeader)
       // The ship card keeps one line on what TestFlight is; the others are just the question.
       if card.intent == "ship", let explainer = card.explainer {
         Text(explainer)
           .font(font(13.5))
           .foregroundStyle(WorkApplePlanInk.ink2)
-          .lineLimit(2)
-          .fixedSize(horizontal: false, vertical: true)
+          .oneLine()
       }
     }
   }
@@ -440,9 +444,8 @@ struct WorkApplePlanCard: View {
             Text(check.label)
               .font(font(13.5))
               .foregroundStyle(WorkApplePlanInk.ink)
-              .lineSpacing(2)
+              .oneLine()
               .frame(maxWidth: .infinity, alignment: .leading)
-              .fixedSize(horizontal: false, vertical: true)
             if !check.ok, let fix = check.fixOptionId {
               pillButton(check.fixLabel ?? "Fix it for me") { answer(fix, remember: false, spend: false) }
             }
@@ -532,50 +535,34 @@ struct WorkApplePlanCard: View {
   /// only when the title leaves no room.
   @ViewBuilder
   private func titleLine(_ title: String, recommended: Bool) -> some View {
-    let titleFont = font(14.5, .semibold)
+    let titleText = Text(title).font(font(14.5, .semibold)).foregroundStyle(WorkApplePlanInk.ink)
     if recommended {
-      WorkApplePlanFlowLayout(spacing: 5, lineSpacing: 3) {
-        ForEach(Array(title.split(separator: " ").enumerated()), id: \.offset) { _, word in
-          Text(String(word)).font(titleFont).foregroundStyle(WorkApplePlanInk.ink)
-        }
-        Text("Recommended")
-          .font(font(11.5, .semibold))
-          .foregroundStyle(WorkApplePlanInk.lilac)
-          .padding(.horizontal, 8)
-          .padding(.vertical, 1.5)
-          .background(WorkApplePlanInk.violetWash, in: Capsule())
-          .lineLimit(1)
+      let pill = Text("Recommended")
+        .font(font(11.5, .semibold))
+        .foregroundStyle(WorkApplePlanInk.lilac)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 1.5)
+        .background(WorkApplePlanInk.violetWash, in: Capsule())
+        .fixedSize()
+      // No text wraps: a title too long for the pill beside it puts the pill under it.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 6) { titleText.fixedSize(); pill }
+        VStack(alignment: .leading, spacing: 3) { titleText.oneLine(); pill }
       }
     } else {
-      Text(title)
-        .font(titleFont)
-        .foregroundStyle(WorkApplePlanInk.ink)
-        .fixedSize(horizontal: false, vertical: true)
+      titleText.oneLine()
     }
   }
 
   @ViewBuilder
   private func subtitleLine(_ line: String, option: WorkApplePlanOption, title: String) -> some View {
-    let lineFont = font(13)
-    if option.needs.isEmpty {
+    HStack(spacing: 6) {
       Text(line)
-        .font(lineFont)
+        .font(font(13))
         .foregroundStyle(WorkApplePlanInk.ink2)
-        .lineSpacing(2)
-        .fixedSize(horizontal: false, vertical: true)
+        .oneLine()
         .accessibilityHidden(true)
-    } else {
-      // The last word rides with the "?" so it never sits alone on a line.
-      let words = line.split(separator: " ").map(String.init)
-      WorkApplePlanFlowLayout(spacing: 3.6, lineSpacing: 2.5) {
-        ForEach(Array(words.dropLast().enumerated()), id: \.offset) { _, word in
-          Text(word).font(lineFont).foregroundStyle(WorkApplePlanInk.ink2).accessibilityHidden(true)
-        }
-        HStack(spacing: 6) {
-          Text(words.last ?? "").font(lineFont).foregroundStyle(WorkApplePlanInk.ink2).accessibilityHidden(true)
-          infoTip(option, title: title)
-        }
-      }
+      if !option.needs.isEmpty { infoTip(option, title: title) }
     }
   }
 
@@ -602,18 +589,18 @@ struct WorkApplePlanCard: View {
       arrowEdge: .top
     ) {
       VStack(alignment: .leading, spacing: 8) {
-        ForEach(Array(option.needs.enumerated()), id: \.offset) { _, step in
+        ForEach(Array(WorkApplePlanWords.lines(option.needs).enumerated()), id: \.offset) { _, step in
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text("•").foregroundStyle(WorkApplePlanInk.ink3)
             Text(step)
               .foregroundStyle(WorkApplePlanInk.ink2)
-              .fixedSize(horizontal: false, vertical: true)
+              .oneLine()
           }
           .font(font(13.5))
         }
       }
       .padding(16)
-      .frame(width: 290, alignment: .leading)
+      .frame(width: 320, alignment: .leading)
       .presentationCompactAdaptation(.popover)
       .presentationBackground(WorkApplePlanInk.popover)
     }
@@ -626,8 +613,7 @@ struct WorkApplePlanCard: View {
         Text(reason)
           .font(font(13, .medium))
           .foregroundStyle(WorkApplePlanInk.warn)
-          .multilineTextAlignment(.trailing)
-          .fixedSize(horizontal: false, vertical: true)
+          .fixedSize()
         HStack(spacing: 12) {
           setUpLink(option)
           checkAgainTextButton
@@ -638,15 +624,12 @@ struct WorkApplePlanCard: View {
           (Text(Image(systemName: "checkmark")).font(font(11, .bold)) + Text(" Apple account connected"))
           .font(font(13, .semibold))
           .foregroundStyle(WorkApplePlanInk.live)
-          .multilineTextAlignment(.trailing)
-          .fixedSize(horizontal: regular, vertical: true)
+          .fixedSize()
         } else {
           Text(WorkApplePlanWords.costText(option))
             .font(font(13))
             .foregroundStyle(WorkApplePlanInk.ink2)
-            .multilineTextAlignment(.trailing)
-            .frame(maxWidth: regular ? 116 : nil, alignment: .trailing)
-            .fixedSize(horizontal: false, vertical: true)
+            .fixedSize()
         }
       } else {
         Text(WorkApplePlanWords.costText(option))
@@ -659,12 +642,10 @@ struct WorkApplePlanCard: View {
         Text(eta)
           .font(font(12.5))
           .foregroundStyle(WorkApplePlanInk.ink3)
-          .multilineTextAlignment(.trailing)
-          .fixedSize(horizontal: false, vertical: true)
+          .fixedSize()
       }
     }
-    .frame(maxWidth: option.costOutside ? 132 : nil, alignment: .trailing)
-    .fixedSize(horizontal: !option.costOutside, vertical: false)
+    .fixedSize()
   }
 
   /// A phone's cost and time: one quiet line under the row's words
@@ -672,12 +653,12 @@ struct WorkApplePlanCard: View {
   @ViewBuilder
   private func metaLine(_ option: WorkApplePlanOption) -> some View {
     if let reason = option.unavailable {
-      WorkApplePlanFlowLayout(spacing: 14, lineSpacing: 4) {
-        Text(reason)
-          .font(font(13, .medium))
-          .foregroundStyle(WorkApplePlanInk.warn)
-        setUpLink(option)
-        checkAgainTextButton
+      let why = Text(reason).font(font(13, .medium)).foregroundStyle(WorkApplePlanInk.warn)
+      // One line: Check again stays inside Set it up when there's no room beside it.
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 14) { why.fixedSize(); setUpLink(option).fixedSize(); checkAgainTextButton.fixedSize() }
+        HStack(spacing: 14) { why.fixedSize(); setUpLink(option).fixedSize() }
+        why.oneLine()
       }
     } else {
       let cost: Text = {
@@ -694,8 +675,11 @@ struct WorkApplePlanCard: View {
           .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.lilac : WorkApplePlanInk.live)
       }()
       let eta = option.eta.map { Text("  ·  \($0)").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3) } ?? Text("")
-      (cost + eta)
-        .fixedSize(horizontal: false, vertical: true)
+      // The time drops before anything wraps.
+      ViewThatFits(in: .horizontal) {
+        (cost + eta).fixedSize()
+        cost.oneLine()
+      }
     }
   }
 
@@ -744,7 +728,7 @@ struct WorkApplePlanCard: View {
     let steps = option.setup.isEmpty ? option.needs : option.setup
     return VStack(alignment: .leading, spacing: 12) {
       VStack(alignment: .leading, spacing: 8) {
-        ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+        ForEach(Array(WorkApplePlanWords.lines(steps).enumerated()), id: \.offset) { index, step in
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text("\(index + 1).")
               .font(font(13, .semibold))
@@ -753,9 +737,8 @@ struct WorkApplePlanCard: View {
             Text(step)
               .font(font(13))
               .foregroundStyle(WorkApplePlanInk.ink)
-              .lineSpacing(2)
+              .oneLine()
               .frame(maxWidth: .infinity, alignment: .leading)
-              .fixedSize(horizontal: false, vertical: true)
           }
         }
       }
@@ -966,55 +949,9 @@ private struct WorkApplePlanFooterHeightKey: PreferenceKey {
   static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
 }
 
-/// Words that wrap like a paragraph, so a trailing control can ride the last word.
-private struct WorkApplePlanFlowLayout: Layout {
-  var spacing: CGFloat
-  var lineSpacing: CGFloat
-
-  private func lines(for width: CGFloat, subviews: Subviews) -> [[(index: Int, size: CGSize)]] {
-    var lines: [[(index: Int, size: CGSize)]] = [[]]
-    var x: CGFloat = 0
-    for (index, subview) in subviews.enumerated() {
-      var size = subview.sizeThatFits(.unspecified)
-      // A word wider than the column (a long machine name) wraps in its own width.
-      if size.width > width { size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
-      if x > 0, x + size.width > width {
-        lines.append([])
-        x = 0
-      }
-      lines[lines.count - 1].append((index, size))
-      x += size.width + spacing
-    }
-    return lines
-  }
-
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let width = proposal.width ?? .infinity
-    let rows = lines(for: width, subviews: subviews)
-    var height: CGFloat = 0
-    var widest: CGFloat = 0
-    for (index, row) in rows.enumerated() {
-      let rowWidth = row.reduce(0) { $0 + $1.size.width } + spacing * CGFloat(max(0, row.count - 1))
-      widest = max(widest, rowWidth)
-      height += (row.map(\.size.height).max() ?? 0) + (index > 0 ? lineSpacing : 0)
-    }
-    return CGSize(width: proposal.width ?? widest, height: height)
-  }
-
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    var y = bounds.minY
-    for row in lines(for: bounds.width, subviews: subviews) {
-      let rowHeight = row.map(\.size.height).max() ?? 0
-      var x = bounds.minX
-      for item in row {
-        subviews[item.index].place(
-          at: CGPoint(x: x, y: y + rowHeight / 2),
-          anchor: .leading,
-          proposal: ProposedViewSize(item.size)
-        )
-        x += item.size.width + spacing
-      }
-      y += rowHeight + lineSpacing
-    }
+extension View {
+  /// The plan cards never wrap a line: text shrinks a little, then ends in "…".
+  func oneLine() -> some View {
+    lineLimit(1).minimumScaleFactor(0.8).truncationMode(.tail)
   }
 }
