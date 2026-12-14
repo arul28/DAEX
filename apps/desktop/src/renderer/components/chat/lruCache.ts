@@ -17,6 +17,13 @@ export class LRUCache<K, V> {
     return value;
   }
 
+  trimTo(limit: number): void {
+    for (const key of this.map.keys()) {
+      if (this.map.size <= limit) break;
+      this.map.delete(key);
+    }
+  }
+
   set(key: K, value: V): void {
     if (this.map.has(key)) {
       this.map.delete(key);

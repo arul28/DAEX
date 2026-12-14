@@ -1,3 +1,4 @@
+import { registerChatCacheCompactor } from "../../lib/chatCacheCompaction";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 
 /** The syntax tree remark-parse returns; only cloned and handed back here. */
@@ -105,7 +106,15 @@ export function createRemarkCachedParse(limits?: {
     trees.set(text, { tree, bytes });
     cachedChars += text.length;
     cachedBytes += bytes;
-    while (trees.size > maxTrees || cachedChars > maxChars || cachedBytes > maxBytes) {
+    trim(maxBytes);
+  }
+
+  // Keep the most recently parsed replies warm. Mounted markdown owns its
+  // rendered elements independently of the parser's private copies.
+  registerChatCacheCompactor(() => trim(Math.min(maxBytes, 2 * 1024 * 1024)));
+
+  function trim(byteLimit: number): void {
+    while (trees.size > maxTrees || cachedChars > maxChars || cachedBytes > byteLimit) {
       const oldest = trees.entries().next().value;
       if (oldest === undefined) break;
       trees.delete(oldest[0]);

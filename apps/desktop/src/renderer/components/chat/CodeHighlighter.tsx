@@ -1,3 +1,4 @@
+import { registerChatCacheCompactor } from "../../lib/chatCacheCompaction";
 import React, { Suspense, useEffect, useMemo, useState, useRef, type CSSProperties } from "react";
 import { CopySimple, Checks } from "@phosphor-icons/react";
 import { useAppStore, type CodeBlockCopyButtonPosition } from "../../state/appStore";
@@ -16,6 +17,7 @@ import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "
 /* ── LRU cache for highlighted HTML ── */
 
 const highlightCache = new LRUCache<string, string>(300);
+registerChatCacheCompactor(() => highlightCache.trimTo(32));
 
 /**
  * The colours a block is highlighted with. Stock dark keeps Shiki's
