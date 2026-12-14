@@ -368,6 +368,7 @@ export type AcpDaexHttpMcpLease = {
   url: string;
   headers?: Record<string, string>;
   stdioBridgeCommand: string;
+  shim?: () => Promise<ReturnType<typeof registryBridgeLaunch>>;
 };
 
 /**
@@ -377,6 +378,7 @@ export type AcpDaexHttpMcpLease = {
  */
 export type AcpRegistryMcpBridge = {
   names: ReadonlySet<string>;
+  shim?: (name: string) => Promise<ReturnType<typeof registryBridgeLaunch>>;
   command: string;
   env?: Record<string, string>;
 };
@@ -518,16 +520,20 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   });
   const connection = leased.connection;
   const agentCapabilities = connection.initializeResult?.agentCapabilities ?? {};
-  const leaseServers = buildDaexLeaseMcpServers(
+  const releaseOnBridgeFailure = (error: unknown): never => {
+    leased.release();
+    throw error;
+  };
+  const leaseServers = await buildDaexLeaseMcpServers(
     args.daexHttpMcpLeases ?? [],
     agentCapabilities.mcpCapabilities?.http === true,
-  );
+  ).catch(releaseOnBridgeFailure);
   const leaseNames = new Set(leaseServers.map((server) => server.name));
-  const bridgedMcpServers = bridgeUnsupportedRegistryAcpMcpServers(
+  const bridgedMcpServers = await bridgeUnsupportedRegistryAcpMcpServers(
     args.mcpServers ?? [],
     args.registryMcpBridge ?? null,
     agentCapabilities.mcpCapabilities ?? null,
-  );
+  ).catch(releaseOnBridgeFailure);
   const effectiveMcpServers = [
     ...filterMcpServers(dialect, bridgedMcpServers, agentCapabilities.mcpCapabilities ?? null)
       .filter((server) => !leaseNames.has(server.name)),
@@ -1407,11 +1413,11 @@ function mergeAcpEntryMeta(
   return merged;
 }
 
-function buildDaexLeaseMcpServers(
+async function buildDaexLeaseMcpServers(
   leases: readonly AcpDaexHttpMcpLease[],
   agentSupportsHttp: boolean,
-): AcpMcpServer[] {
-  return leases.map((lease): AcpMcpServer => {
+): Promise<AcpMcpServer[]> {
+  return Promise.all(leases.map(async (lease): Promise<AcpMcpServer> => {
     if (agentSupportsHttp) {
       return {
         type: "http",
@@ -1419,6 +1425,11 @@ function buildDaexLeaseMcpServers(
         url: lease.url,
         headers: Object.entries(lease.headers ?? {}).map(([name, value]) => ({ name, value })),
       };
+    }
+    if (lease.shim) {
+      const launch = await lease.shim();
+      return { name: lease.name, command: launch.command, args: launch.args,
+        env: Object.entries(launch.env).map(([name, value]) => ({ name, value })) };
     }
     const spawn = resolveDaexCliSpawn(lease.stdioBridgeCommand);
     const env: Array<{ name: string; value: string }> = [
@@ -1434,23 +1445,23 @@ function buildDaexLeaseMcpServers(
       args: [...spawn.prefixArgs, "mcp", "stdio-bridge"],
       env,
     };
-  });
+  }));
 }
 
-function bridgeUnsupportedRegistryAcpMcpServers(
+async function bridgeUnsupportedRegistryAcpMcpServers(
   servers: readonly AcpMcpServer[],
   bridge: AcpRegistryMcpBridge | null,
   mcpCapabilities: { http?: boolean; sse?: boolean } | null,
-): AcpMcpServer[] {
+): Promise<AcpMcpServer[]> {
   if (!bridge || !bridge.names.size) return [...servers];
   const supportsHttp = mcpCapabilities?.http === true;
   const supportsSse = mcpCapabilities?.sse === true;
-  return servers.map((server): AcpMcpServer => {
+  return Promise.all(servers.map(async (server): Promise<AcpMcpServer> => {
     const needsBridge = "type" in server
       && bridge.names.has(server.name)
       && ((server.type === "http" && !supportsHttp) || (server.type === "sse" && !supportsSse));
     if (!needsBridge) return server;
-    const launch = registryBridgeLaunch(server.name, {
+    const launch = bridge.shim ? await bridge.shim(server.name) : registryBridgeLaunch(server.name, {
       cliCommand: bridge.command,
       env: bridge.env,
     });
@@ -1460,7 +1471,7 @@ function bridgeUnsupportedRegistryAcpMcpServers(
       args: launch.args,
       env: Object.entries(launch.env).map(([name, value]) => ({ name, value })),
     };
-  });
+  }));
 }
 
 function filterMcpServers(

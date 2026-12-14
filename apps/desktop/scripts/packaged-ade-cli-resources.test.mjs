@@ -60,6 +60,7 @@ test("reports every missing runtime-critical ADE CLI payload", () => {
       "cli-impl.cjs",
       "cli-fast.cjs",
       "layer-exec.cjs",
+      "mcp-stdio-shim.cjs",
       "watchdogCheck.cjs",
       "bootstrap.cjs",
       "ptyHostWorker.cjs",

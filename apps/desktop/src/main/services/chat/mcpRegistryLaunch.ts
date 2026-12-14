@@ -313,6 +313,12 @@ export function bridgeRegistryRemoteServers(
   return changed ? out : servers;
 }
 
+// Provenance is object identity, never a caller-supplied name or command.
+const appsScopes = new WeakMap<CallerMcpServers[string], { projectKeys: string[]; isPersonalChat: boolean }>();
+export function daexAppsScope(server: CallerMcpServers[string]) {
+  return appsScopes.get(server);
+}
+
 export function daexAppsBridgeServer(
   cliCommand?: string | null,
   scope?: { projectKeys?: readonly string[]; isPersonalChat?: boolean },
@@ -330,12 +336,17 @@ export function daexAppsBridgeServer(
     // DAEX-WINDOW: keep ADE_ alias while older `daex`/`ade` binaries on PATH may still read ADE_*.
     env.ADE_IS_PERSONAL_CHAT = "1";
   }
-  return {
+  const server: CallerMcpServers[string] = {
     type: "stdio",
     command: cli,
     args: ["apps", "mcp"],
     ...(Object.keys(env).length > 0 ? { env } : {}),
   };
+  appsScopes.set(server, {
+    projectKeys: scope?.projectKeys?.filter(Boolean).slice(0, 16) ?? [],
+    isPersonalChat: scope?.isPersonalChat === true,
+  });
+  return server;
 }
 
 export type McpRegistryLaunch = {

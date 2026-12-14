@@ -493,6 +493,10 @@ async function assertPackagedResolutionClaudeUsageFallback({
   }
 }
 
+const shim = await fs.readFile(path.join(distRoot, "mcp-stdio-shim.cjs"), "utf8");
+if (Buffer.byteLength(shim) >= 50_000 || /require\((?!["']node:)/.test(shim)) {
+  throw new Error("[ade-cli:build] MCP shim must stay below 50 KB and use only Node built-ins");
+}
 const contents = await fs.readFile(cliPath, "utf8");
 const packageJson = JSON.parse(await fs.readFile(packageJsonPath, "utf8"));
 const expectedVersion = process.env.ADE_CLI_VERSION?.trim() || packageJson.version;

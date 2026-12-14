@@ -502,8 +502,13 @@ if (!/(^|[/\\\\])cli\\.(?:ts|js|cjs)$/.test(__adeSeaArgv1)) {
   const source = droppedShebang
     ? cliSource.replace(/^#!.*\n/u, "")
     : cliSource;
-  const prefix = `${banner}\n`;
-  await fs.writeFile(seaEntryPath, `${prefix}${source}`, "utf8");
+  const shim = await fs.readFile(path.join(packageRoot, "dist/mcp-stdio-shim.cjs"), "utf8");
+  const prefix = `${banner}
+if (process.argv[2] === "--daex-mcp-stdio-shim") {
+${shim}
+} else {
+`;
+  await fs.writeFile(seaEntryPath, `${prefix}${source}\n}\n`, "utf8");
   if (sourceMapsRequested()) await writeSeaSourceMap(sentryDir, seaEntryPath, cliPath, prefix, droppedShebang);
   return seaEntryPath;
 }

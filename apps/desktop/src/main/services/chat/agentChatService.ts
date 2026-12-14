@@ -704,13 +704,16 @@ import {
 import { crossMachineRouteFor, crossMachineRouteNotice, launchRouteTransition, readCrossMachineRoute, readPresetLaunchTarget } from "./chatLaunchRoute";
 import {
   DAEX_APPS_MCP_SERVER_NAME,
-  bridgeRegistryRemoteServers,
+  daexAppsScope,
   buildRegistryBridgeContextEnv,
   daexAppsBridgeServer,
   mcpRegistryLaunchNotices,
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
 } from "./mcpRegistryLaunch";
+import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
+import { mcpShimLaunch } from "./mcpStdioShim";
+import { createRegistryTargetResolver, createStaticTargetResolver, runMcpStdioBridge } from "../../../../../ade-cli/src/cliMcpBridge";
 import { hasActiveComposioApps } from "../composio/composioAppsCache";
 import { readLocalMachineKey } from "../mcp/mcpRegistryCache";
 import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatContextPreview, type AdeChatMainText } from "./adeChatContextPreview";
@@ -14362,6 +14365,7 @@ export function createAgentChatService(args: {
    * launch. Absent (tests, the in-process desktop) launches registry servers
    * without their secret values.
    */
+  callAppsMcp?: (input: Record<string, unknown>) => Promise<unknown>;
   readAccountSecret?: ((vaultKey: string) => string | null) | null;
   /**
    * Add a preset a launch carried (`AgentChatCreateArgs.presetSnapshot`) to
@@ -15089,7 +15093,7 @@ export function createAgentChatService(args: {
   const withScoutAppsSubject = (managed: ManagedChatSession, servers: CallerMcpServers | null): CallerMcpServers | null => {
     const bridge = servers?.[DAEX_APPS_MCP_SERVER_NAME];
     const subjectId = scoutIdOfSession(managed.session);
-    if (!servers || !bridge || bridge.type !== "stdio" || !subjectId) return servers;
+    if (args.callAppsMcp || !servers || !bridge || bridge.type !== "stdio" || !subjectId) return servers;
     return {
       ...servers,
       [DAEX_APPS_MCP_SERVER_NAME]: { ...bridge, env: { ...(bridge.env ?? {}), ADE_BOT_SUBJECT_ID: subjectId, DAEX_BOT_SUBJECT_ID: subjectId } },
@@ -15309,30 +15313,63 @@ export function createAgentChatService(args: {
     return names;
   };
 
-  /**
-   * Caller MCP servers for `managed` with any remote (`http`/`sse`) registry
-   * servers whose transport `provider` lacks natively rewritten into DAEX's
-   * secret-free `daex mcp stdio-bridge registry <name>` stdio server.
-   */
-  const bridgedCallerServersFor = (
-    managed: ManagedChatSession,
-    provider: AgentChatProvider,
-  ): CallerMcpServers | null => {
-    const raw = callerMcpServersForLaunch(managed);
-    const nativeUnsupported = (callerMcpSupport(provider)?.unsupportedTransports ?? [])
-      .filter((t): t is "http" | "sse" => t === "http" || t === "sse");
-    if (!nativeUnsupported.length) return raw;
-    const personal = isPersonalSession(managed.session);
-    return bridgeRegistryRemoteServers(
-      raw,
-      registryRemoteServerNamesFor(managed, raw),
-      {
-        transports: nativeUnsupported,
-        adeHome: args.machineAdeHome,
-        projectRoot: personal ? null : args.projectRoot,
-        isPersonalChat: personal,
-      },
-    );
+  // Keep transient loopback credentials out of session persistence and registry
+  // diffs. Teardown also revokes leases still waiting for listen() to finish.
+  const bridgeLeases = new WeakMap<ManagedChatSession, Map<string, Promise<BridgeLease>>>();
+  const chatBridge = async (managed: ManagedChatSession, key: string, open: () => Promise<BridgeLease>) => {
+    const leases = bridgeLeases.get(managed) ?? new Map<string, Promise<BridgeLease>>();
+    bridgeLeases.set(managed, leases);
+    let pending = leases.get(key);
+    if (!pending) {
+      pending = open();
+      leases.set(key, pending);
+      void pending.catch(() => leases.delete(key));
+    }
+    const lease = await pending;
+    if (bridgeLeases.get(managed) !== leases) throw new Error("MCP launch cancelled");
+    return lease.config;
+  };
+
+  const registryShim = async (managed: ManagedChatSession, name: string) => {
+    const config = await chatBridge(managed, "registry/" + name, () => leaseMcpBridge({
+      pipe: stream => runMcpStdioBridge({
+        input: stream, output: stream,
+        targetResolver: createRegistryTargetResolver({
+          serverName: name, adeHome: args.machineAdeHome ?? undefined,
+          projectRoot: args.projectRoot, cwd: managed.laneWorktreePath,
+          isPersonalChat: isPersonalSession(managed.session),
+        }),
+      }),
+    }));
+    return mcpShimLaunch(config);
+  };
+
+  const providerMcpServers = async (managed: ManagedChatSession): Promise<CallerMcpServers | null> => {
+    const servers = callerMcpServersForLaunch(managed);
+    if (!servers) return null;
+    const out = { ...servers };
+    const apps = servers[DAEX_APPS_MCP_SERVER_NAME];
+    const scope = apps && daexAppsScope(apps);
+    const call = args.callAppsMcp;
+    if (scope && call) {
+      const subjectId = scoutIdOfSession(managed.session);
+      out[DAEX_APPS_MCP_SERVER_NAME] = await chatBridge(managed, "apps", () => leaseAppsBridge({
+        ...scope, subjectId, chatSessionId: managed.session.id,
+        trigger: process.env.ADE_TRIGGER_KIND || "person",
+      }, call));
+    }
+    const unsupported = callerMcpSupport(managed.session.provider)?.unsupportedTransports;
+    if (unsupported?.length) {
+      for (const name of registryRemoteServerNamesFor(managed, servers)) {
+        const server = servers[name]!;
+        if (!unsupported.includes(server.type)) continue;
+        out[name] = {
+          type: "stdio", ...await registryShim(managed, name),
+          allowedTools: server.allowedTools, disallowedTools: server.disallowedTools,
+        };
+      }
+    }
+    return out;
   };
 
   /**
@@ -15344,7 +15381,7 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     reasoningEffort: string | null | undefined,
   ): Promise<{ config: Record<string, unknown> }> => {
-    const callerServers = bridgedCallerServersFor(managed, "codex");
+    const callerServers = await providerMcpServers(managed);
     // A side chat is strict: approval `never` means no card could stop an MCP
     // call, and an MCP tool can change anything.
     const sideChat = Boolean(managed.session.sideChatParentSessionId);
@@ -24677,7 +24714,7 @@ export function createAgentChatService(args: {
     // last so a caller cannot displace one by reusing its name. OpenCode's
     // config calls an HTTP/SSE server "remote" and a stdio server "local".
     await chatUserMcp.prepareProviderServers(chatMcpTarget(managed));
-    const opencodeCallerMcpServers = callerMcpServersForLaunch(managed);
+    const opencodeCallerMcpServers = await providerMcpServers(managed);
     const opencodeMcpConfig = opencodeMcpLeases.length || opencodeCallerMcpServers
       ? {
         ...(opencodeCallerMcpServers
@@ -24933,7 +24970,7 @@ export function createAgentChatService(args: {
     mode: Pick<PiSdkMcpInit, "approval" | "userConfig">,
   ): Promise<PiSdkMcpInit> => {
     const leases = await ensureHttpMcpLeases(managed);
-    const callerServers = bridgedCallerServersFor(managed, "pi");
+    const callerServers = await providerMcpServers(managed);
     const servers = {
       ...piSdkMcpServersFromCaller(callerServers),
       ...Object.fromEntries(leases.map((lease) => [
@@ -36438,6 +36475,9 @@ export function createAgentChatService(args: {
 
   /** Drops every HTTP MCP lease held by a session. All teardown paths use this. */
   const closeHttpMcpServers = (managed: ManagedChatSession): void => {
+    const bridges = bridgeLeases.get(managed);
+    bridgeLeases.delete(managed);
+    for (const pending of bridges?.values() ?? []) void pending.then(lease => lease.close(), () => {});
     for (const toolSet of HTTP_MCP_TOOL_SET_KEYS) {
       const lease = managed.httpMcpServers[toolSet];
       if (!lease) continue;
@@ -45342,6 +45382,7 @@ export function createAgentChatService(args: {
       url: string;
       headers?: Record<string, string>;
       stdioBridgeCommand: string;
+      shim?: () => Promise<ReturnType<typeof mcpShimLaunch>>;
     }>;
     privateProcess: boolean;
   }> => {
@@ -45356,7 +45397,7 @@ export function createAgentChatService(args: {
       return { mcpServers: [], daexHttpMcpLeases: [], privateProcess: false };
     }
     const leases = await ensureHttpMcpLeases(managed);
-    const rawLaunchServers = callerMcpServersForLaunch(managed);
+    const rawLaunchServers = await providerMcpServers(managed);
     // An Antigravity terminal in this lane may have written DAEX-owned entries
     // into `.agents/mcp_config.json`, which `agy acp` loads from disk while
     // `providerOwnMcpServerNames` deliberately excludes them from user-owned
@@ -45374,11 +45415,23 @@ export function createAgentChatService(args: {
     const cliCommand = resolveDaexCliCommand(
       runtimeEnv.ADE_CLI_PATH?.trim() || runtimeEnv.DAEX_CLI_PATH?.trim(),
     );
-    const daexHttpMcpLeases = leases.map((lease) => ({
+    const apps = launchServers?.[DAEX_APPS_MCP_SERVER_NAME];
+    const ownedApps = apps?.type === "http" && bridgeLeases.get(managed)?.has("apps")
+      && !Object.hasOwn(managed.session.mcpServers ?? {}, DAEX_APPS_MCP_SERVER_NAME);
+    const local = ownedApps
+      ? [...leases, { serverName: DAEX_APPS_MCP_SERVER_NAME, url: apps.url, headers: apps.headers }]
+      : leases;
+    const daexHttpMcpLeases = local.map((lease) => ({
       name: lease.serverName,
       url: lease.url,
       ...(lease.headers ? { headers: lease.headers } : {}),
       stdioBridgeCommand: cliCommand,
+      shim: async () => mcpShimLaunch(await chatBridge(managed, "stdio/" + lease.serverName, () => leaseMcpBridge({
+        pipe: stream => runMcpStdioBridge({
+          input: stream, output: stream,
+          targetResolver: createStaticTargetResolver({ url: new URL(lease.url), headers: lease.headers }),
+        }),
+      }))),
     }));
     const personal = isPersonalSession(managed.session);
     const bridgeEnv = buildRegistryBridgeContextEnv({
@@ -45389,10 +45442,10 @@ export function createAgentChatService(args: {
     return {
       mcpServers: callerServers,
       ...(registryRemoteNames.size
-        ? { registryMcpBridge: { names: registryRemoteNames, command: cliCommand, env: bridgeEnv } }
+        ? { registryMcpBridge: { names: registryRemoteNames, command: cliCommand, env: bridgeEnv, shim: (name: string) => registryShim(managed, name) } }
         : {}),
       daexHttpMcpLeases,
-      privateProcess: leases.length > 0,
+      privateProcess: local.length > 0,
     };
   };
 
@@ -46730,7 +46783,7 @@ export function createAgentChatService(args: {
 
   const museMcpServersFor = async (managed: ManagedChatSession) => {
     const leases = await ensureHttpMcpLeases(managed);
-    const caller = bridgedCallerServersFor(managed, "muse");
+    const caller = await providerMcpServers(managed);
     // ADE's own servers last, so a caller reusing an ADE server name cannot
     // displace the lease (the same rule the Droid path follows).
     return toMuseSessionMcpServers({
@@ -58443,6 +58496,7 @@ export function createAgentChatService(args: {
 
   const buildClaudeQueryOptions = (
     managed: ManagedChatSession,
+    callerClaudeMcpServers: CallerMcpServers | null,
     runtime: ClaudeRuntime,
   ): { model: string } & ClaudeSDKOptions => {
     // Resolve the activity instruction before native permission normalization.
@@ -58675,7 +58729,6 @@ export function createAgentChatService(args: {
     // name. The user's own MCP config still loads unless the caller asked for
     // strictMcpConfig, which the SDK honors by ignoring ~/.claude.json and
     // project .mcp.json while leaving programmatic servers — these — in place.
-    const callerClaudeMcpServers = callerMcpServersForLaunch(managed);
     if (callerClaudeMcpServers) {
       opts.mcpServers = {
         ...callerMcpServersToInlineRecord(callerClaudeMcpServers),
@@ -59617,9 +59670,11 @@ export function createAgentChatService(args: {
       claudeSdk = await claudeSdkLoad;
       assertCurrentStart();
     }
+    const servers = startsWarm ? null : await providerMcpServers(managed);
+    assertCurrentStart();
     const options: ReturnType<typeof buildClaudeQueryOptions> = startsWarm
       ? { model: managed.session.model }
-      : buildClaudeQueryOptions(managed, runtime);
+      : buildClaudeQueryOptions(managed, servers, runtime);
     if (!startsWarm) applyClaudeMcp(managed, options);
     if (runtime.forkFromSdkSessionId) {
       if (!runtime.sdkSessionId) {
@@ -60160,7 +60215,9 @@ export function createAgentChatService(args: {
       // The query's own strict decision: it ignores ~/.claude.json, so there is nothing to prepare.
       ignoresUserMcp: resolveClaudeStrictMcpConfig(managed.session, isLightweightSession(managed.session)),
     });
-        const options = buildClaudeQueryOptions(managed, runtime);
+        const servers = await providerMcpServers(managed);
+        if (warmupStopped()) return;
+        const options = buildClaudeQueryOptions(managed, servers, runtime);
         applyClaudeMcp(managed, options);
         if (runtime.forkFromSdkSessionId) {
           if (!runtime.sdkSessionId) {
@@ -74358,7 +74415,7 @@ export function createAgentChatService(args: {
       ensureHttpMcpLeases(managed),
       chatUserMcp.prepareProviderServers(chatMcpTarget(managed)),
     ]);
-    const cursorCallerMcpServers = callerMcpServersForLaunch(managed);
+    const cursorCallerMcpServers = await providerMcpServers(managed);
     const cursorMcpServerConfig = cursorMcpLeases.length || cursorCallerMcpServers
       ? {
         ...(cursorCallerMcpServers ? callerMcpServersToInlineRecord(cursorCallerMcpServers) : {}),
@@ -78119,7 +78176,7 @@ export function createAgentChatService(args: {
       // none gets exactly the caller's servers. Leases land last so a caller
       // reusing an ADE server name cannot displace one.
       const copilotMcpLeases = await ensureHttpMcpLeases(managed);
-      const copilotCallerMcpServers = callerMcpServersForLaunch(managed);
+      const copilotCallerMcpServers = await providerMcpServers(managed);
       const copilotMcpServers = copilotMcpLeases.length
         ? {
           ...(copilotCallerMcpServers ?? {}),
@@ -79356,7 +79413,7 @@ export function createAgentChatService(args: {
       // Caller-injected servers (ADE SDK embedders) ride the same list. Droid's
       // config shape is `{ name, ...transport }`, and the ADE leases go last so
       // a caller reusing an ADE server name cannot displace the lease.
-      const droidCallerMcpServers = callerMcpServersForLaunch(managed);
+      const droidCallerMcpServers = await providerMcpServers(managed);
       const droidMcpServerList = droidMcpLeases.length || droidCallerMcpServers
         ? [
           ...(droidCallerMcpServers ? callerMcpServersToDroidList(droidCallerMcpServers) : []),

@@ -1,6 +1,7 @@
 import { defineConfig } from "tsup";
 import type { Plugin } from "esbuild";
-import { readFileSync } from "node:fs";
+import { nodeMcpShim } from "../desktop/src/main/services/chat/mcpStdioShim";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
@@ -96,6 +97,9 @@ export default defineConfig([
     minify: minifyBundle,
     keepNames: minifyBundle,
     clean: true,
+    async onSuccess() {
+      writeFileSync(path.join(packageRoot, "dist/mcp-stdio-shim.cjs"), nodeMcpShim);
+    },
     // @opencode/client is ESM-only (no "require" export); force-inline it so
     // the CJS runtime bundle does not emit a bare require() that packaged
     // Electron-as-node cannot resolve. @muse-code/sdk is ESM-only (zero deps)

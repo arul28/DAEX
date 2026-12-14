@@ -6941,6 +6941,12 @@ app.whenReady().then(async () => {
           return null;
         }
       },
+      callAppsMcp: async (input) => {
+        const host = buildAdeActionRuntimeForAutomations();
+        const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
+        if (typeof call !== "function") throw new Error("Connected apps unavailable");
+        return call(input);
+      },
       machineAdeHome: machineAdeLayout.adeDir,
       resolveMcpAuthToken,
       runtimeBudget: chatRuntimeBudget,

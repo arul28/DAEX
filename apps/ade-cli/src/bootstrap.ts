@@ -3774,6 +3774,12 @@ export async function createAdeRuntime(args: {
         mcpHubProjectId: mcpProjectId,
         sessionToolUse,
         listActivePrWatches: () => headlessLinearServices.prService.chatWatchStore.activeBySession(),
+        callAppsMcp: async (input) => {
+          const host = runtimeForCtoActions;
+          const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
+          if (typeof call !== "function") throw new Error("Connected apps unavailable");
+          return call(input);
+        },
         machineAdeHome: resolveMachineAdeLayout().adeDir,
         // One value per machine: this brain decides its own resumes.
         readContinueAfterRestart: () => resolveContinueAfterRestart(),
