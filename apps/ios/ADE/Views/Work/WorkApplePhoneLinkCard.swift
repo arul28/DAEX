@@ -55,6 +55,8 @@ struct WorkApplePhoneLink: Hashable {
 struct WorkApplePhoneLinkCard: View {
   let card: WorkAdeCardModel
   let link: WorkApplePhoneLink
+  /// The chat it sits in, so an Expo tap asks the chat's own computer.
+  var sessionId: String? = nil
 
   @State private var opening = false
   /// Why the last tap didn't open, in plain words.
@@ -69,7 +71,9 @@ struct WorkApplePhoneLinkCard: View {
   var body: some View {
     // Re-checked each minute, so a link that runs out stops looking tappable.
     TimelineView(.periodic(from: .now, by: 60)) { context in
-      content(expired: link.expiresAt.map { $0 <= context.date } ?? false)
+      // An Expo Go card past its time still taps: the computer renews the
+      // preview when it still runs. An install link that ran out is done.
+      content(expired: !link.isExpoGo && (link.expiresAt.map { $0 <= context.date } ?? false))
     }
   }
 
@@ -149,10 +153,18 @@ struct WorkApplePhoneLinkCard: View {
       case .installLink(let url):
         if !(await UIApplication.shared.open(url)) { problem = "Couldn’t open the link. Check Safari, then try again." }
       case .expoGo(let laneId):
-        guard let url = await expoUrl(laneId: laneId) else { return }
+        guard let url = await expoUrl(laneId: routedLaneId(laneId)) else { return }
         if !(await UIApplication.shared.open(url)) { needsExpoGo = true }
       }
     }
+  }
+
+  /// A chat another computer serves: its lane is that computer's, never a
+  /// lane of the focused computer with the same id.
+  private func routedLaneId(_ laneId: String) -> String {
+    guard let sessionId, let machineKey = SyncService.shared?.remoteChatMachineKey(sessionId: sessionId) else { return laneId }
+    if workParseRemoteLaneId(laneId) != nil { return laneId }
+    return workRemoteLaneId(machineKey: machineKey, laneId: laneId)
   }
 
   /// The lane's live Expo link, from the computer (`apple.previewLink`, the

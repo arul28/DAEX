@@ -238,7 +238,7 @@ enum WorkApplePlanPhoneWords {
         "First time only: turn on Developer Mode on this iPhone (it restarts).",
         "Install AppDrop’s VPN profile when Safari asks. It stays on this iPhone and is only used to install the app.",
         "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days.",
-      ]
+      ] + publishWarnings(option.needs)
     case .expo:
       option.label = "Open in Expo Go on this iPhone"
       option.subtitle = "Changes show up instantly."
@@ -246,10 +246,16 @@ enum WorkApplePlanPhoneWords {
         "Install Expo Go from the App Store (free).",
         "Your app opens in Expo Go on this iPhone. There's no code to scan.",
         "Your computer sends the app to this iPhone, so it works while your computer is on.",
-      ]
+      ] + publishWarnings(option.needs)
     default:
       break
     }
+  }
+
+  /// The brain's warnings before something is published ("Anyone with the
+  /// link…", "Sharing again updates the same link.") stay on the card.
+  private static func publishWarnings(_ needs: [String]) -> [String] {
+    needs.filter { $0.range(of: "anyone with the link|sharing again", options: [.regularExpression, .caseInsensitive]) != nil }
   }
 }
 

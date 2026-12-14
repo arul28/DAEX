@@ -1307,6 +1307,8 @@ struct WorkStructuredQuestionCard: View {
   /// Provider to fall back on when the parsed question carries no `source`
   /// (legacy `structured_question` envelopes). Usually the session provider.
   var fallbackProvider: String? = nil
+  /// The computer this chat runs on, named in an Apple plan card's phone steps.
+  var applePlanMacName: String? = nil
   /// Hard ceiling for the card's total laid-out height, computed from the space
   /// actually available (keyboard included). The card never exceeds it — the
   /// option list scrolls internally instead. 0 until measured.
@@ -1447,7 +1449,7 @@ struct WorkStructuredQuestionCard: View {
           answerError: answerError,
           onRefresh: onRefreshApplePlan,
           requestId: question.id,
-          macName: SyncService.shared.flatMap { $0.focusedMachineAccountName ?? $0.hostName }
+          macName: applePlanMacName
         )
       } else {
         standardQuestionBody

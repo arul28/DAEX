@@ -430,7 +430,7 @@ extension WorkChatSessionView {
         WorkMcpAppCardView(card: card)
       } else if let link = card.phoneLink {
         // The link a plan card answered here came back with: one tap opens it.
-        WorkApplePhoneLinkCard(card: card, link: link)
+        WorkApplePhoneLinkCard(card: card, link: link, sessionId: session.id)
       } else if card.toolHold != nil {
         // A person's hold on one of the chat's tools: Take over / Done — hand back.
         WorkToolHandoffCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
@@ -610,6 +610,7 @@ extension WorkChatSessionView {
           }
         },
         fallbackProvider: chatSummaryContext.provider,
+        applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),
         maxCardHeight: question.applePlanCard == nil
           ? workInlinePendingInputMaxHeight(transcriptViewportHeight: transcriptVisibleHeight)
           : max(240, transcriptVisibleHeight * 0.85),
@@ -1409,6 +1410,7 @@ extension WorkChatSessionView {
         },
         onDismiss: pendingQuestionDismissHandler(model.id, dismissible: model.dismissible),
         fallbackProvider: chatSummaryContext.provider,
+        applePlanMacName: SyncService.shared?.chatMachineName(sessionId: session.id),
         maxCardHeight: model.applePlanCard == nil ? pendingInputMaxHeight : applePlanMaxHeight,
         answerError: errorMessage,
         onRefreshApplePlan: applePlanRefreshHandler(model.id)
