@@ -1,9 +1,8 @@
 import {
   AccountRefreshUnavailableError,
-  accountTokenFingerprint,
-  type AccountBrokeredTokenRequest,
   type AccountRefreshBroker,
 } from "./accountAuthService";
+import { accountTokenFingerprint, type AccountBrokeredTokenRequest } from "./brokeredAccountToken";
 import { carryExpected } from "../../../../desktop/src/shared/expectedError";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 

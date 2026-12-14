@@ -1,9 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  AccountRefreshUnavailableError,
-  accountTokenFingerprint,
-  getBrokeredAccountToken,
-} from "./accountAuthService";
+import { AccountRefreshUnavailableError } from "./accountAuthService";
+import { accountTokenFingerprint, getBrokeredAccountToken } from "./brokeredAccountToken";
 import {
   createCliRefreshBroker,
   type CliRefreshBrokerClient,
@@ -206,6 +203,7 @@ describe("getBrokeredAccountToken", () => {
     let rotations = 0;
     return {
       get rotations() { return rotations; },
+      signInAs(token: string) { current = token; },
       getAccessToken: vi.fn(async (options?: { forceRefresh?: boolean }) => {
         if (options?.forceRefresh) {
           rotations += 1;
@@ -239,7 +237,13 @@ describe("getBrokeredAccountToken", () => {
     const refusedFresh = { forceRefresh: true, rejectedTokenSha256: accountTokenFingerprint("fresh-1") };
     await expect(getBrokeredAccountToken(service, refusedFresh, now)).resolves.toBe("fresh-1");
     expect(service.rotations).toBe(1);
-    // ...and one more once it has passed.
+    // An account switch inside the floor: the answer is the token current
+    // now, never the earlier session's refresh result.
+    service.signInAs("other-account");
+    const refusedOther = { forceRefresh: true, rejectedTokenSha256: accountTokenFingerprint("other-account") };
+    await expect(getBrokeredAccountToken(service, refusedOther, now)).resolves.toBe("other-account");
+    service.signInAs("fresh-1");
+    // ...and one more rotation once the floor has passed.
     clock += 30_001;
     await expect(getBrokeredAccountToken(service, refusedFresh, now)).resolves.toBe("fresh-2");
     expect(service.rotations).toBe(2);

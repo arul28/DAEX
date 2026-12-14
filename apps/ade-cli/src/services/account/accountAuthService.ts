@@ -30,6 +30,7 @@ import { isFetchTransportFailure } from "../../../../desktop/src/shared/fetchTra
 import { createRotationJournal } from "./accountSessionRotationJournal";
 import { type DeviceLoginStartOptions, readDeviceStartRetryMs, requestDeviceCodeWithRetry } from "./deviceLoginStart";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { type AccountBrokeredTokenRequest, getBrokeredAccountToken } from "./brokeredAccountToken";
 
 export const ACCOUNT_SESSION_CREDENTIAL_KEY = "account.session.v1";
 /**
@@ -447,63 +448,6 @@ export type AccountActionDomainService = {
   getToken(args?: AccountBrokeredTokenRequest): Promise<string>;
   createToken(): Promise<AccountTokenCreateResult>;
 };
-
-/**
- * What a non-brain process sends with `account.call getToken` when the relay
- * refused the token it holds: "replace THIS one". Only a fingerprint of the
- * refused token travels.
- */
-export type AccountBrokeredTokenRequest = {
-  forceRefresh?: boolean;
-  rejectedTokenSha256?: string;
-};
-
-/** The fingerprint a broker sends for a refused token (never the token itself). */
-export function accountTokenFingerprint(token: string): string {
-  return createHash("sha256").update(token.trim(), "utf8").digest("hex");
-}
-
-/**
- * The brain refreshes for a caller at most this often. The relay refusing
- * every token (an outage of its verifier, a clock far off) must not turn into
- * a refresh-token rotation per request from every process on the machine.
- */
-const BROKERED_FORCE_REFRESH_MIN_INTERVAL_MS = 30_000;
-const brokeredForceRefreshes = new WeakMap<
-  Pick<AccountAuthService, "getAccessToken">,
-  { at: number; refreshed: Promise<string> }
->();
-
-/**
- * The brain's answer to `getToken`. A plain ask returns the current token. A
- * forced ask refreshes only when the refused token is still the current one
- * (compare-and-refresh), so a caller holding a token already replaced gets the
- * new one, and callers refused together share one refresh.
- *
- * Why it exists: after an account removal the relay refuses every token issued
- * before it (`account_token_stale`). The desktop and the CLI may not refresh
- * themselves (the refresh token is single-use; only the brain exchanges it),
- * and a broker that dropped `forceRefresh` handed back the same refused token
- * until it expired on its own, so every retry failed the same way.
- */
-export async function getBrokeredAccountToken(
-  service: Pick<AccountAuthService, "getAccessToken">,
-  request?: AccountBrokeredTokenRequest,
-  now: () => number = Date.now,
-): Promise<string> {
-  const current = await service.getAccessToken();
-  const rejected = request?.forceRefresh === true ? readNonEmptyString(request.rejectedTokenSha256) : null;
-  if (!rejected || accountTokenFingerprint(current) !== rejected) return current;
-  const last = brokeredForceRefreshes.get(service);
-  if (last && now() - last.at < BROKERED_FORCE_REFRESH_MIN_INTERVAL_MS) {
-    // A refresh for this token already ran or is running: share its answer.
-    const shared = await last.refreshed.catch(() => current);
-    return shared;
-  }
-  const refreshed = service.getAccessToken({ forceRefresh: true });
-  brokeredForceRefreshes.set(service, { at: now(), refreshed });
-  return await refreshed;
-}
 
 /**
  * The signed-in account's access token, or `null` when there is no session to
@@ -1369,6 +1313,13 @@ export function createAccountAuthService(args: {
   const pendingDeviceSessions = new Map<string, PendingDeviceLoginSession>();
   const devicePollsInFlight = new Map<string, Promise<AccountDeviceLoginPollResult>>();
   let refreshInFlight: Promise<AccountSessionRecord | null> | null = null;
+  /**
+   * The last token the brain handed this process. A stored token near expiry
+   * is not what gets sent: the brain's answer is, and it is not saved here. A
+   * forced refresh must name the token actually refused, or the brain's
+   * compare-and-refresh sees an older one and hands the refused token back.
+   */
+  let lastBrokeredAccessToken: string | null = null;
   let envRefreshInFlight: Promise<string> | null = null;
   let envSession: AccountSessionRecord | null = null;
   let envSessionCredential: string | null = null;
@@ -2993,7 +2944,13 @@ export function createAccountAuthService(args: {
         brokered = await refreshBroker.getAccessToken({
           forceRefresh: options.forceRefresh === true,
           signal,
-          ...(options.forceRefresh === true ? { rejectedToken: record.accessToken } : {}),
+          ...(options.forceRefresh === true
+            ? {
+              rejectedToken: Number.isFinite(expiresAtMs) && expiresAtMs > now() + ACCESS_TOKEN_REFRESH_SKEW_MS
+                ? record.accessToken
+                : lastBrokeredAccessToken ?? record.accessToken,
+            }
+            : {}),
         });
       } catch (error) {
         signal?.throwIfAborted();
@@ -3015,6 +2972,7 @@ export function createAccountAuthService(args: {
             `The ${BRAND.NAME} brain returned an empty account token.`,
           );
         }
+        lastBrokeredAccessToken = token;
         return token;
       }
       // No brain was listening at this instant. The local exchange below is
