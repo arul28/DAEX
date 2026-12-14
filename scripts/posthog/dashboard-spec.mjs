@@ -494,18 +494,20 @@ function eventsTable({ event, select, properties = [], dateFrom = "-90d", limit 
       after: dateFrom,
       orderBy: ["timestamp DESC"],
       limit,
+      filterTestAccounts: true,
     },
   };
 }
 
 /**
  * A HogQL table. The query names its events and properties the same way a
- * HogQL filter does, so the validator checks them against the catalog.
+ * HogQL filter does, so the validator checks them against the catalog. Its
+ * `{filters}` placeholder applies the project's test account filters.
  */
 function hogqlTable(query) {
   return {
     kind: "DataTableNode",
-    source: { kind: "HogQLQuery", query },
+    source: { kind: "HogQLQuery", query, filters: { filterTestAccounts: true } },
   };
 }
 
@@ -1583,6 +1585,7 @@ export const dashboardSpec = Object.freeze({
             `  and ifNull(toString(person.properties.${PROPERTIES.IS_INTERNAL}), '') != 'true'`,
             `  and ifNull(toString(properties.${PROPERTIES.REVIEW_CONTEXT}), '') != 'app_review'`,
             `  and ifNull(toString(properties.${PROPERTIES.ENVIRONMENT}), '') != 'ci'`,
+            "  and {filters}",
             "group by domain, action",
             "order by first_seen desc",
             "limit 50",
