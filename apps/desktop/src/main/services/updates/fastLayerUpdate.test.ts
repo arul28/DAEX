@@ -73,7 +73,8 @@ describe("fastLayerUpdate & layerTelemetry contracts", () => {
       return new Response(releaseBody, { status: 200 });
     });
     const fetchOffer = vi.fn(async () => ({
-      kind: "offer" as const,
+      kind: "ok" as const,
+      version: "1.0.0-beta.10",
       layerOffer: {
         schema: 1,
         kind: "renderer_only",
