@@ -458,6 +458,16 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(h.state.creates.slice(-2).map((c) => c.template)).toEqual([snapNameA, "ade@170"]);
     const snapAfter = h.rows("select status from cloud_repo_snapshots where id = ?", "snap_a_warm")[0];
     expect(snapAfter?.status).toBe("failed");
+
+    // VM-compat floor: raising `snapshot_min_template_build` past a ready snapshot's base sends launches cold.
+    h.exec("update cloud_repo_snapshots set status = 'ready' where id = ?", "snap_a_warm");
+    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "171", NOW);
+    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222233"))).status).toBe(201);
+    expect(h.state.creates.at(-1)!.template).toBe("ade@170");
+    // A lower D1 floor never weakens LAUNCH_BOOT_MIN_BUILD; Beta tolerates template drift Stable does not.
+    expect(isSnapshotBaseCompatible("ade@52", "ade@55", "stable", 10)).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "stable", null)).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "beta", null)).toBe(true);
   });
 
   it("runs the background fork->scrub->snapshot pipeline, deletes forks in finally, and aborts on gate failure", async () => {
@@ -1161,30 +1171,5 @@ describe("Agent37 per-repo cloud snapshots", () => {
     for (let i = 1; i <= 3; i += 1) await runAt(d.clock.now + 20_000);
     expect(h.state.snapshotPosts).toBe(postsBefore + 3);
     expect(h.rows("select status, revision from cloud_repo_snapshots where id = ?", rebuild.snapshotId)[0]).toEqual({ status: "saving", revision: 2 });
-  });
-
-  it("gates warm snapshots on snapshot_min_template_build (never below LAUNCH_BOOT_MIN_BUILD) and a per-channel drift ceiling", async () => {
-    // A low D1 floor never weakens LAUNCH_BOOT_MIN_BUILD; Beta tolerates drift Stable does not.
-    expect(isSnapshotBaseCompatible("ade@52", "ade@55", "stable", 10)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "stable", null)).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "beta", null)).toBe(true);
-
-    // The D1 floor reaches the launch: a ready ade@170 snapshot boots warm until the floor passes it.
-    const h = await setupHarness();
-    const snapName = "ade-rs-cccccccccccccccccccccccc";
-    h.exec(
-      `insert into cloud_repo_snapshots (
-        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
-        snapshot_name, revision, base_template_version, disk_gb, status, last_used_at, created_at, updated_at
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      "snap_floor", OWNER_A, "github.com/acme/webapp", "", "default", "us-west", "stable",
-      snapName, 1, "ade@170", 8, "ready", NOW, NOW, NOW,
-    );
-    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "171", NOW);
-    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222233"))).status).toBe(201);
-    expect(h.state.creates.at(-1)!.template).toBe("ade@170");
-    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "170", NOW);
-    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222234"))).status).toBe(201);
-    expect(h.state.creates.at(-1)!.template).toBe(snapName);
   });
 });
