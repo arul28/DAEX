@@ -4022,14 +4022,15 @@ export async function createAdeRuntime(args: {
           cloudChatUploader?.noteTurnEnded(sessionId, "completed");
         },
         onTurnSettled: (event) => {
+          // A turn the desktop quit kept running gives back its provider
+          // process as soon as it ends (`brainIdleMemory.ts`); first, so an
+          // analytics failure cannot skip it.
+          noteAgentTurnSettled();
           captureAgentTurnSettledAnalytics({
             analytics: productAnalyticsService,
             projectId,
             event,
           });
-          // A turn the desktop quit kept running gives back its provider
-          // process as soon as it ends (`brainIdleMemory.ts`).
-          noteAgentTurnSettled();
         },
         // The `ade chat ask` path, once the runtime exists; before that the
         // chat service writes the same marker without the phone push.

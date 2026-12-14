@@ -272,6 +272,23 @@ export function createLaneShareRightsStore(options: {
     },
 
     /**
+     * Shares a guest may still reach this machine for: every stored grant,
+     * plus every link not yet past {@link LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS}
+     * (its claim lands only while this machine is on). The brain's clean idle
+     * exit holds while this is above zero. Throws when the database cannot
+     * answer.
+     */
+    countHosted(): number {
+      const grants = Number(db.get<{ n: number }>(`select count(*) as n from ${LANE_SHARE_RIGHTS_TABLE}`)?.n);
+      const links = Number(db.get<{ n: number }>(
+        `select count(*) as n from ${LANE_SHARE_LINK_RIGHTS_TABLE} where created_at > ?`,
+        [now() - LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS],
+      )?.n);
+      if (!Number.isFinite(grants) || !Number.isFinite(links)) throw new Error("lane share count unreadable");
+      return grants + links;
+    },
+
+    /**
      * A new share's row, or the rights of an existing one (its counters
      * stay). `createdBy` counts only for a new row: an existing row keeps how
      * it was made, so a person who raises an agent's share keeps the label.

@@ -92,7 +92,8 @@ The brain's clean idle exit (`brainCleanIdleExit.ts`) writes
 `brain.clean_idle_exit_held` (`blocker`: a closed code such as `work_running`,
 `paired_devices`, `account_other_devices` (the account has another machine),
 `account_unknown` (signed in, and the sign-in or the account's machine list
-could not be read) or `lane_shares`) once per change while a condition holds
+could not be read) or `lane_shares` (a share or a share link a guest can still
+claim)) once per change while a condition holds
 it. A turn the quit kept running gives back its provider process as soon as it
 ends (`brain.quit_turn_agents_released`), and the exit looks again then. The Windows supervisor log says `exited cleanly while idle`; the
 macOS watchdog reports `idle_exited`.

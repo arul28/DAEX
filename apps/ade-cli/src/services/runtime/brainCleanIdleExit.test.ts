@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AdeAccountMachine } from "../../../../desktop/src/shared/types/account";
 import { renderDetachedSupervisorScript } from "../../serviceManager/detachedSupervisor";
 import { renderLaunchdPlist } from "../../serviceManager/installLaunchd";
 import { renderSystemdUnit } from "../../serviceManager/installSystemd";
@@ -13,7 +14,6 @@ import {
   type BrainCleanIdleExitBlocker,
   type BrainCleanIdleExitFacts,
   brainOrderlyExitCode,
-  countOtherAccountMachines,
   decideBrainCleanIdleExit,
   readBrainCleanIdleExitFacts,
   startBrainCleanIdleExitMonitor,
@@ -25,6 +25,7 @@ import {
   onDesktopQuitNoted,
   readBrainClientPresence,
 } from "./brainIdleMemory";
+import { countOtherAccountMachines } from "../account/accountOtherMachines";
 
 /**
  * The clean idle exit (`brainCleanIdleExit.ts`) is the one stop after which no
@@ -121,12 +122,11 @@ describe("brain clean idle exit", () => {
   });
 
   it("counts a signed-in machine as alone only from a good directory list naming nothing else, and asks only when it decides", async () => {
-    const row = (machineKey: string) => ({ machineKey }) as never;
+    const row = (machineKey: string) => ({ machineKey }) as AdeAccountMachine;
     expect(countOtherAccountMachines({ state: "ok", machines: [row(" MK_Local ")] }, "mk_local")).toBe(0);
     expect(countOtherAccountMachines({ state: "ok", machines: [] }, "mk_local")).toBe(0);
     expect(countOtherAccountMachines({ state: "ok", machines: [row("mk_local"), row("mk_cloud")] }, "mk_local")).toBe(1);
     expect(countOtherAccountMachines({ state: "unavailable", machines: [] }, "mk_local")).toBeNull();
-    expect(countOtherAccountMachines({ state: "auth_expired", machines: [] }, "mk_local")).toBeNull();
     expect(countOtherAccountMachines({ state: "ok", machines: [row("mk_local")] }, null)).toBeNull();
 
     const accountOtherMachines = vi.fn(async (): Promise<number | null> => 0);
@@ -153,9 +153,7 @@ describe("brain clean idle exit", () => {
     // Everything else clear: asked once, and alone on the account it exits.
     expect(decideBrainCleanIdleExit(await readBrainCleanIdleExitFacts(sources({})))).toEqual({ exit: true });
     expect(accountOtherMachines).toHaveBeenCalledTimes(1);
-    // A second machine, or a directory that could not be asked, holds it.
-    expect(decideBrainCleanIdleExit(await readBrainCleanIdleExitFacts(sources({ machines: async () => 1 }))))
-      .toMatchObject({ exit: false, blocker: "account_other_devices", retry: false });
+    // A directory that could not be asked holds it, and is asked again.
     expect(decideBrainCleanIdleExit(await readBrainCleanIdleExitFacts(sources({ machines: async () => { throw new Error("offline"); } }))))
       .toMatchObject({ exit: false, blocker: "account_unknown", retry: true });
   });

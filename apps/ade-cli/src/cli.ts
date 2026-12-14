@@ -995,7 +995,6 @@ import {
   BRAIN_CLEAN_IDLE_EXIT_FORCE_MS,
   brainOrderlyExitCode,
   clearBrainIdleExitRecord,
-  countOtherAccountMachines,
   readBrainCleanIdleExitFacts,
   startBrainCleanIdleExitMonitor,
   writeBrainIdleExitRecord,
@@ -40051,15 +40050,13 @@ async function runServe(
       idleMemory,
       { activeRemoteRunCount },
       { isMachineUpdateInFlight },
-      { AccountMachineDirectoryService },
-      { readLocalAccountMachineKey },
+      { createAccountOtherMachinesReader },
     ] = await Promise.all([
       import("./serviceManager"),
       import("./services/runtime/brainIdleMemory"),
       import("./services/remoteMcp/remoteMcpRunner"),
       import("./services/runtime/machineUpdateInFlight"),
-      import("./services/account/accountMachineDirectoryService"),
-      import("./services/account/accountMachineSignOut"),
+      import("./services/account/accountOtherMachines"),
     ]);
     try {
       serviceSupervised = isRuntimeServiceMainProcess();
@@ -40082,29 +40079,14 @@ async function runServe(
       });
     };
     // The account's other machines, for a signed-in brain whose every local
-    // fact is clear. A good answer is reused for a minute (a quit's looks come
-    // seconds apart); a failed one is never reused, so it holds and is asked
-    // again at the slow recheck.
-    let otherMachinesAnswer: { at: number; userId: string | null; count: number } | null = null;
-    const readAccountOtherMachines = async (): Promise<number | null> => {
-      const userId = brainAccountAuthService.getStatus().userId ?? null;
-      const now = Date.now();
-      if (otherMachinesAnswer && otherMachinesAnswer.userId === userId && now - otherMachinesAnswer.at < 60_000) {
-        return otherMachinesAnswer.count;
-      }
-      const localKey = readLocalAccountMachineKey(layout.secretsDir);
-      const listed = await new AccountMachineDirectoryService(brainAccountAuthService, {
-        directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
-          projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
-        }),
-        localMachineKey: () => localKey,
-        // Read only: the gate never prunes saved targets or pairings.
-        skipLocalTargetPrune: true,
-      }).listMachines({ timeoutMs: 5_000 });
-      const count = countOtherAccountMachines(listed, localKey);
-      otherMachinesAnswer = count == null ? null : { at: now, userId, count };
-      return count;
-    };
+    // fact is clear.
+    const readAccountOtherMachines = createAccountOtherMachinesReader({
+      account: brainAccountAuthService,
+      secretsDir: layout.secretsDir,
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
+        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
+      }),
+    });
     const readFacts = () => readBrainCleanIdleExitFacts({
       supervised: () => serviceSupervised,
       embedded,
@@ -40181,6 +40163,7 @@ async function runServe(
         // The decision line survives a teardown that dies before the batched write.
         try {
           headlessProjectLogger.flushSync?.();
+          idleMemory.flushBrainIdleMemoryLog();
         } catch {
           // Logging only.
         }

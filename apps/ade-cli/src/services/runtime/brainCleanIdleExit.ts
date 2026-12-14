@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import type { RuntimeActivitySummary } from "../../../../desktop/src/shared/types/core";
-import type { AdeAccountMachinesResult } from "../../../../desktop/src/shared/types/account";
+import { createLaneShareRightsStore } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { writeJsonAtomic } from "./atomicJson";
 
 /**
@@ -48,8 +48,11 @@ export const BRAIN_SUPERVISOR_RESTART_EXIT_CODE = 75;
 export const BRAIN_CLEAN_IDLE_EXIT_GRACE_MS = 8_000;
 /** How often a held exit looks again (a turn finishing, a terminal closing). */
 export const BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS = 30_000;
-/** A held exit waiting on a schedule (often hours away) looks again this rarely. */
-export const BRAIN_CLEAN_IDLE_EXIT_SCHEDULE_RECHECK_MS = 5 * 60_000;
+/**
+ * A held exit waiting on a schedule (often hours away) or on an account
+ * directory that could not answer looks again this rarely.
+ */
+export const BRAIN_CLEAN_IDLE_EXIT_SLOW_RECHECK_MS = 5 * 60_000;
 /**
  * The longest the teardown after the decision may take before the brain exits
  * anyway, as a stop signal allows. Installers that find it mid-exit wait this
@@ -155,17 +158,18 @@ export type BrainCleanIdleExitFacts = {
   syncPeersConnected: boolean | null;
   /** Phones and computers paired to this machine (`sync-paired-devices.json`). */
   pairedDevices: number | null;
-  /** Signed in to a DAEX account: the phone, the web app and the account's other computers reach this one. */
+  /** Signed in to a DAEX account. Alone it holds nothing: the account's other machines decide ({@link accountOtherMachines}). */
   accountSignedIn: boolean | null;
   /**
    * Signed in only: the account's machines other than this one (other
    * computers and DAEX Cloud computers) in a fresh account-directory answer.
    * 0 only when the directory answered and lists nothing but this machine;
    * null when it could not be asked, answered anything but a list, or this
-   * machine's key is unknown. Not signed in: 0 (never asked).
+   * machine's key is unknown. 0 also when it was never asked: not signed in,
+   * or an earlier fact already holds the brain (that fact is the one reported).
    */
   accountOtherMachines: number | null;
-  /** Lane shares this machine hosts (stored rights rows in any booted project): their guests reach it over the relay. */
+  /** Lane shares and share links this machine hosts in any booted project (`countHosted`): their guests reach it over the relay. */
   laneShares: number | null;
   /** Enabled automation rules that run here, in any booted project, personal chats or the scouts scope. */
   automations: number | null;
@@ -213,10 +217,11 @@ export function brainIdleExitAnalyticsOutcome(blocker: BrainCleanIdleExitBlocker
 
 /** How long a held exit waits before it looks again. */
 function recheckDelayMs(blocker: BrainCleanIdleExitBlocker, recheckMs: number): number {
-  // An account directory that could not be asked (offline, slow) is asked
-  // again rarely: each look is a network request.
+  // An account that could not be read (the directory offline or slow, the
+  // stored session unreadable) is read again rarely: a directory look is a
+  // network request.
   return blocker === "scheduled_wake" || blocker === "account_unknown"
-    ? Math.max(recheckMs, BRAIN_CLEAN_IDLE_EXIT_SCHEDULE_RECHECK_MS)
+    ? Math.max(recheckMs, BRAIN_CLEAN_IDLE_EXIT_SLOW_RECHECK_MS)
     : recheckMs;
 }
 
@@ -248,7 +253,7 @@ export type BrainCleanIdleExitBlocker =
 /**
  * Pure: whether the brain may make its clean idle exit now. `retry` false
  * means the brain stops polling: who it is, or a confirmed reason to stay
- * (an account, a pairing, an automation, a scout), which only a client can
+ * (another machine on the account, a pairing, an automation, a scout), which only a client can
  * change; an unreadable one is retried. The last client leaving still wakes one more look. `retry` true
  * means look again later (work finishing, a client leaving).
  */
@@ -307,7 +312,7 @@ export type BrainCleanIdleExitFactSources = {
   accountSignedIn: () => boolean | null;
   /**
    * Signed in only: the account's machines other than this one
-   * ({@link countOtherAccountMachines}); null when unknown. Asked only after
+   * (`accountOtherMachines.ts`); null when unknown. Asked only after
    * every local fact is clear, so a held exit makes no request.
    */
   accountOtherMachines: () => Promise<number | null>;
@@ -370,7 +375,7 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     accountSignedIn: readOrNull("account", sources.accountSignedIn),
     // Filled in below, and only when it decides the exit.
     accountOtherMachines: 0,
-    laneShares: perRuntime("lane_shares", countHostedLaneShares),
+    laneShares: perRuntime("lane_shares", (runtime) => createLaneShareRightsStore({ db: runtime.db }).countHosted()),
     automations: perRuntime("automations", (runtime) => (runtime.automationService?.list() ?? [])
       .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
     linearIngress: linear == null ? null : linear > 0,
@@ -386,37 +391,6 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     });
   }
   return facts;
-}
-
-/**
- * The account's machines other than this one in a directory answer: 0 only
- * for a good list that names nothing but this machine (or nothing at all);
- * null for any other answer, or when this machine's key is unknown.
- */
-export function countOtherAccountMachines(
-  listed: Pick<AdeAccountMachinesResult, "state" | "machines">,
-  localMachineKey: string | null,
-): number | null {
-  if (listed.state !== "ok" || !Array.isArray(listed.machines)) return null;
-  const local = localMachineKey?.trim().toLowerCase();
-  if (!local) return null;
-  return listed.machines.filter((machine) => machine.machineKey?.trim().toLowerCase() !== local).length;
-}
-
-/**
- * Lane shares a project hosts: its stored rights rows (`laneShareRightsStore.ts`),
- * one per share it ever gave and has not yet forgotten. A project that never
- * shared has no table. Throws when the database cannot answer (unknown).
- */
-function countHostedLaneShares(runtime: AdeRuntime): number {
-  const table = runtime.db.get<{ n: number }>(
-    "select count(*) as n from sqlite_master where type = 'table' and name = 'lane_share_rights'",
-  );
-  if (!table || Number(table.n) === 0) return 0;
-  const rows = runtime.db.get<{ n: number }>("select count(*) as n from lane_share_rights");
-  const count = Number(rows?.n);
-  if (!Number.isFinite(count)) throw new Error("lane share count unreadable");
-  return count;
 }
 
 /**

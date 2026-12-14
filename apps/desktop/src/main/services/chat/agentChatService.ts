@@ -97160,11 +97160,13 @@ export function createAgentChatService(args: {
    * and runtime-budget eviction. A send accepted here (`turnAcceptedAt`) has not
    * started its turn yet, so the chat can still read idle; releasing now would
    * end the turn that send is starting (`releaseChatRuntime` refuses on the same
-   * marker).
+   * marker). A turn start still in flight (`hasTurnStartInFlight`) holds it the
+   * same way.
    */
   const isRuntimeProtectedFromIdleReap = (managed: ManagedChatSession, now: number): boolean =>
     managed.session.status !== "idle"
     || Boolean(managed.turnAcceptedAt)
+    || hasTurnStartInFlight(managed.session.id)
     || hasLivePendingInput(managed)
     || hasLiveProviderHostedSchedule(managed, now);
 
