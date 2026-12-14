@@ -286,6 +286,8 @@ export function ApplePlanComposer({
   const team = teams.length > 1 ? teams.find((t) => t.id === teamId) ?? teams[0]! : null;
   const rows = team ? allRows.filter((opt) => !opt.team || opt.team.id === team.id) : allRows;
   const pickable = rows.filter((opt) => !opt.unavailable);
+  // Nothing can be picked yet: the card is all setup, and its one button is Check again.
+  const setupOnly = Boolean(checkAgain) && !allRows.some((opt) => !opt.unavailable);
   const defaultSelectedId = pickable.find((opt) => opt.recommended)?.id ?? pickable[0]?.id ?? "";
   const [selectedId, setSelectedId] = useState<string>(defaultSelectedId);
   const [setupOpen, setSetupOpen] = useState<string | null>(null);
@@ -329,7 +331,7 @@ export function ApplePlanComposer({
     if (!selectedOption || blockers.length) return;
     answer(selectedOption.id, card.canRemember && rememberChoice, paid);
   };
-  const checkButton = (className: string) => checkAgain ? (
+  const checkButton = (className: string) => checkAgain && !setupOnly ? (
     <button type="button" className={className} disabled={responding} onClick={() => answer(checkAgain.id, false, false)}>
       <ArrowClockwise size={12} weight="bold" aria-hidden /> Check again
     </button>
@@ -475,7 +477,7 @@ export function ApplePlanComposer({
       </section>
 
       <div className="ade-apple-plan-footer">
-        {card.canRemember ? (
+        {card.canRemember && !setupOnly ? (
           <label className="ade-apple-plan-remember">
             <input type="checkbox" checked={rememberChoice} disabled={responding} data-testid="apple-plan-remember"
               onChange={(event) => setRememberChoice(event.target.checked)} />
@@ -487,13 +489,21 @@ export function ApplePlanComposer({
             onClick={onDecline} data-testid="apple-plan-decline">
             Not now
           </button>
-          <button type="button" className="ade-apple-plan-primary-btn"
-            disabled={responding || !selectedOption || blockers.length > 0}
-            title={blockers.length ? "Finish the steps above first" : undefined}
-            onClick={submit} data-testid="apple-plan-confirm">
-            {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
-            <span>{selectedOption ? actionLabel(selectedOption, paid, card.intent) : "Continue"}</span>
-          </button>
+          {setupOnly ? (
+            <button type="button" className="ade-apple-plan-primary-btn" disabled={responding}
+              onClick={() => answer(checkAgain!.id, false, false)} data-testid="apple-plan-confirm">
+              {responding ? <SpinnerGap size={13} className="ade-spin" /> : <ArrowClockwise size={13} weight="bold" aria-hidden />}
+              <span>Check again</span>
+            </button>
+          ) : (
+            <button type="button" className="ade-apple-plan-primary-btn"
+              disabled={responding || !selectedOption || blockers.length > 0}
+              title={blockers.length ? "Finish the steps above first" : undefined}
+              onClick={submit} data-testid="apple-plan-confirm">
+              {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
+              <span>{selectedOption ? actionLabel(selectedOption, paid, card.intent) : "Continue"}</span>
+            </button>
+          )}
         </div>
       </div>
 
