@@ -25,7 +25,10 @@ import { isEmbeddedAdeRuntime } from "../shared/processExecution";
  *
  * - The endpoint: a Unix socket in `<ADE home>/sock` (a 0700 folder) on
  *   macOS and Linux; a named pipe scoped by ADE home and Windows user (quirk
- *   5) on Windows. One per process (desktop main, brain), named by its pid.
+ *   5) on Windows. One per process that starts shells (the brain; desktop
+ *   main only with an in-process project runtime), named by its pid. Desktop
+ *   main keeps none otherwise, so macOS App Nap on the app never holds a
+ *   `gh` waiting.
  *   `GET /v1/token?owner=<owner>` answers 200 with the token, or 204 when
  *   ADE has none for that owner (the shim then steps aside).
  *   `GET /v1/token?use=upload` asks for a token that can upload files (`gh
@@ -57,7 +60,7 @@ import { isEmbeddedAdeRuntime } from "../shared/processExecution";
  *   not-found error cannot be copied; it gets cmd.exe's text.
  *
  * Off by default: a process turns it on with `configureGithubShellShim`
- * (desktop main and the brain do at start). Until then, and wherever the shim
+ * (the brain at start; desktop main when an in-process project runtime opens). Until then, and wherever the shim
  * cannot be written, githubSessionEnv.ts falls back to the frozen `GH_TOKEN`.
  */
 

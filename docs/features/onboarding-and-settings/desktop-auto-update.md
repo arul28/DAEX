@@ -116,9 +116,15 @@ After download, Squirrel.Mac fetches the ZIP through a loopback server and
 ShipIt replaces and relaunches the app. `apps/desktop/package.json` sets
 `NSAppSleepDisabled: true` in `build.mac.extendInfo` (checked by
 `validate-mac-artifacts.mjs`) so macOS App Nap does not suspend Electron's main
-runloop and wedge local IPC servers (`desktop-bridge.sock`, `gh-token-*.sock`)
-while unattended or display-locked, without blocking normal display/system
-sleep. Volume checks: the updater cache before
+runloop and wedge `desktop-bridge.sock` while unattended or display-locked,
+without blocking normal display/system sleep. The `gh` token endpoint is not in
+Electron main: the brain starts agent shells and serves `gh-token-<pid>.sock`
+(desktop main opens one only for an in-process project runtime). Keep the key:
+on a hidden Electron 44 app on macOS 27 (2026-12-14) it made no measurable
+difference to idle CPU (0.16% with and without it over 300 s), to timers (1 s
+intervals within 3 ms) or to bridge replies (2 ms), so removing it gains
+nothing, while the wedge it fixed (a display-locked Mac Studio, #3263) cannot
+be reproduced without locking the screen. Volume checks: the updater cache before
 download, `process.execPath` before install. The launchd plist keeps
 `ThrottleInterval` at 10 s as crash-loop protection during `.app` swaps, while
 intentional updates and takeovers use `launchctl kickstart -k`

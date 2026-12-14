@@ -5746,6 +5746,17 @@ app.whenReady().then(async () => {
     preserveRecentOrder?: boolean;
     userSelectedProject?: boolean;
   }): Promise<AppContext> => {
+    // `gh` and `git` in agent shells and chats ask for the current account
+    // token on every run (githubShellShim.ts). The brain starts agent shells
+    // and serves that endpoint, so desktop main opens its own only here, for
+    // the shells this runtime starts. A dev app's `process.resourcesPath` is
+    // Electron's own; the launcher it copies as `gh.exe` is in the app's
+    // `resources/native`.
+    configureGithubShellShim({
+      env: process.env,
+      logger: getMachineMainLogger(),
+      resourcesPath: app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), "resources"),
+    });
     // Loaded here, not at the top: only an in-process project runtime (tests,
     // the opt-in desktop sync host) reaches this, so normal daemon-backed builds
     // dead-code-eliminate the entire graph.
@@ -13482,22 +13493,6 @@ app.whenReady().then(async () => {
     getAccountUserId: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getStatus().userId,
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
-  });
-  // `gh` and `git` in this window's agent shells and chats ask for the current
-  // account token on every run (githubShellShim.ts); off, they get a frozen one.
-  // A dev app's `process.resourcesPath` is Electron's own; the launcher it
-  // copies as `gh.exe` is in the app's `resources/native`. Deferred via
-  // setImmediate so shim disk writes / launcher copies and socket binding do
-  // not block first window creation.
-  const githubShellShimResourcesPath = app.isPackaged
-    ? process.resourcesPath
-    : path.join(app.getAppPath(), "resources");
-  setImmediate(() => {
-    configureGithubShellShim({
-      env: process.env,
-      logger: getMachineMainLogger(),
-      resourcesPath: githubShellShimResourcesPath,
-    });
   });
   // Direct GitHub reads with that sign-in (no machine). Account-scoped: no pin.
   registerGithubDirectIpc({
