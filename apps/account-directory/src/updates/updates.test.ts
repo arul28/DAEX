@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { eraseAccountData } from "../accountErasure";
 import { handleClientMinimumRequest } from "../clientMinimum";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../directory";
-import { handleLatestReleasesRequest } from "../latestReleases";
+import { createPublicLatestReader, handleLatestReleasesRequest } from "../latestReleases";
 import {
   ROLLBACK_BLOCKED_DB_COMPAT,
   accountOnBeta,
@@ -19,10 +19,11 @@ import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwk
 import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
-import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
+import { handleUpdatesRequest, type UpdatesEnv } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
 import { runUpdateRolloutCron } from "./rolloutGuard";
 import { setAccountUpdateTrack } from "./rolloutRings";
+import { createUpstreamFeedCache, UPSTREAM_FRESH_MS, type UpstreamFeedCache, type UpstreamFetchResult } from "./upstreamFeedCache";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
 const OWNER_TOKEN = "owner_secret_rollout_rings_test_token";
@@ -80,12 +81,12 @@ function makeHarness() {
   async function anon(
     method: "GET",
     path: string,
-    options: { fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null> } = {},
+    options: { fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null>; upstreamCache?: UpstreamFeedCache } = {},
   ) {
     return handleUpdatesRequest(
       new Request(`https://account.ade-app.dev${path}`, { method }),
       env,
-      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream }),
+      daexUpdatesOptions(env, { now: NOW, fetchUpstream: options.fetchUpstream, upstreamCache: options.upstreamCache }),
     );
   }
 
@@ -369,6 +370,107 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
       targetVersion: null,
       manifestYml: null,
     });
+  });
+
+  it("keeps the public GitHub feed through a 429 without ever serving a revoked build from it", async () => {
+    const h = makeHarness();
+    let clock = NOW;
+    const upstreamCache = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const answers: Array<UpstreamFetchResult | null> = [
+      { status: 200, body: "version: 1.2.142-beta.8\npath: DAEX-1.2.142-beta.8.zip\n" },
+      { status: 429, body: "rate limited", retryAfterS: 120 },
+    ];
+    const asked: string[] = [];
+    const fetchUpstream = async (url: string) => {
+      asked.push(url);
+      return answers.shift() ?? { status: 500, body: "" };
+    };
+    const feed = () => h.anon("GET", "/updates/feed/beta/latest-mac.yml", { fetchUpstream, upstreamCache });
+
+    expect((await feed()).status).toBe(200);
+    clock += UPSTREAM_FRESH_MS + 1;
+    // GitHub answers 429: the last good copy serves, and the URL rests instead of asking again.
+    const throughLimit = await feed();
+    expect(throughLimit.status).toBe(200);
+    expect(throughLimit.headers.get("x-daex-update-version")).toBe("1.2.142-beta.8");
+    expect((await feed()).status).toBe(200);
+    expect(asked).toHaveLength(2);
+
+    // A revocation applies to the kept copy at once.
+    expect((await h.admin("POST", "/updates/admin/revoke", { version: "1.2.142-beta.8", reason: "crash on startup" })).status).toBe(200);
+    expect((await feed()).status).toBe(410);
+    const manifest = await h.anon("GET", "/updates/manifest?track=beta&platform=darwin", { fetchUpstream, upstreamCache });
+    expect(await manifest.json()).toMatchObject({ revoked: true, targetVersion: null, manifestYml: null });
+
+    // No copy at all: a 429 is busy with a Retry-After, never a 502, and the rest skips GitHub.
+    const empty = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    let limitedAsks = 0;
+    const limited = async () => {
+      limitedAsks += 1;
+      return { status: 429, body: "", retryAfterS: 120 };
+    };
+    for (let i = 0; i < 2; i += 1) {
+      const busy = await h.anon("GET", "/updates/feed/stable/latest-mac.yml", { fetchUpstream: limited, upstreamCache: empty });
+      expect(busy.status).toBe(503);
+      expect(busy.headers.get("retry-after")).toBe("120");
+      expect(busy.headers.get("x-daex-update-halted")).toBeNull();
+      expect(((await busy.json()) as { error: { code: string } }).error.code).toBe("upstream_busy");
+    }
+    expect(limitedAsks).toBe(1);
+
+    // A 404 after a good copy is reused while fresh (no repeat GitHub reads), and a
+    // later 429 still answers with the good copy, never the 404.
+    const missing = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const missingAnswers: UpstreamFetchResult[] = [
+      { status: 200, body: "version: 1.2.143-beta.1\npath: DAEX-1.2.143-beta.1.zip\n" },
+      { status: 404, body: "not found" },
+      { status: 429, body: "", retryAfterS: 60 },
+    ];
+    let missingAsks = 0;
+    const missingFeed = () => h.anon("GET", "/updates/feed/beta/latest-mac.yml", {
+      fetchUpstream: async () => { missingAsks += 1; return missingAnswers.shift() ?? { status: 500, body: "" }; },
+      upstreamCache: missing,
+    });
+    expect((await missingFeed()).status).toBe(200);
+    clock += UPSTREAM_FRESH_MS + 1;
+    expect((await missingFeed()).status).toBe(404);
+    expect((await missingFeed()).status).toBe(404);
+    expect(missingAsks).toBe(2);
+    clock += UPSTREAM_FRESH_MS + 1;
+    const afterMiss = await missingFeed();
+    expect(afterMiss.status).toBe(200);
+    expect(afterMiss.headers.get("x-daex-update-version")).toBe("1.2.143-beta.1");
+    expect(missingAsks).toBe(3);
+  });
+
+  it("keeps only settled public releases: overlapping reads never share one, and a late failure never wipes a newer answer", async () => {
+    let clock = NOW;
+    const reads: Array<{ resolve: (value: { stable: string | null; beta: string | null }) => void }> = [];
+    const reader = createPublicLatestReader({
+      read: () => new Promise((resolve) => { reads.push({ resolve }); }),
+      nowMs: () => clock,
+    });
+    const first = reader.refresh();
+    const second = reader.refresh();
+    // Each overlapping request does its own read: no Promise crosses requests.
+    expect(reads).toHaveLength(2);
+    reads[1]!.resolve({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    expect(await second).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    // The first read settles late with an older Stable and no Beta: the newer answer stays.
+    reads[0]!.resolve({ stable: "1.2.148", beta: null });
+    expect(await first).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    // Within the interval the settled answer serves with no read at all.
+    clock += 60_000;
+    expect(await reader.refresh()).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    expect(reads).toHaveLength(2);
+    // A later read that failed Stable settles first: an earlier read's newer Stable still lands.
+    clock += 10 * 60_000;
+    const earlier = reader.refresh();
+    const laterRead = reader.refresh();
+    reads[3]!.resolve({ stable: null, beta: "1.2.151-beta.1" });
+    await laterRead;
+    reads[2]!.resolve({ stable: "1.2.151", beta: "1.2.150-beta.2" });
+    expect(await earlier).toEqual({ stable: "1.2.151", beta: "1.2.151-beta.1" });
   });
 
   it("enforces instant platform-scoped revocation, ring-scoped halts, and blocks promoting revoked versions", async () => {

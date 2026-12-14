@@ -5,7 +5,9 @@
  *   - Every authenticated response sets `Cache-Control: private, no-store`
  *     and `Vary: Authorization` (preserving `Origin` when CORS applies).
  *   - Per-account and ring-resolved responses NEVER touch any module-level
- *     isolate cache.
+ *     isolate cache. The only shared cache is `upstreamFeedCache.ts`: the
+ *     host's PUBLIC upstream files by URL, settled data only. Revocations,
+ *     halts and the account's ring are checked against its body on every read.
  *   - Unauthenticated / signed-out responses serve `ring_name = 'default'`
  *     (falling back cleanly to the host's upstream release feed when no D1 row
  *     exists) with `Cache-Control: no-store` and `Vary: Authorization` so
@@ -58,6 +60,15 @@ import {
   type UpdatePolicyResponse,
   type UpdateTrack,
 } from "./types";
+import {
+  fetchUpstreamOnce,
+  reportUpdatesFailure,
+  sharedUpstreamFeedCache,
+  upstreamAnswer,
+  type UpstreamFeedCache,
+  type UpstreamFeedRead,
+  type UpstreamFetchResult,
+} from "./upstreamFeedCache";
 
 export const UPDATES_PATH_PREFIX = "/updates";
 
@@ -67,15 +78,16 @@ export type UpdatesEnv = CallerTokenEnv & WebClientOriginEnv & {
   CLERK_SECRET_KEY?: string;
 };
 
-export type UpstreamFetchResult = {
-  status: number;
-  body: string;
-  contentType?: string;
-};
 
 export type UpdatesRequestOptions = UpdatesAdminOptions & {
   /** Optional upstream fetcher (injected in tests so unit tests never touch the network). */
   fetchUpstream?: (url: string) => Promise<UpstreamFetchResult | null>;
+  /**
+   * The public upstream cache. Defaults to the isolate's shared one when the
+   * fetcher is the default; an injected `fetchUpstream` reads uncached unless
+   * a cache is passed too.
+   */
+  upstreamCache?: UpstreamFeedCache;
   /** Host callback resolving the upstream fallback URL for `(appId, track, filename)`. */
   resolveUpstreamUrl?: (appId: string, track: UpdateTrack, filename: string) => string | null;
   /** Host callback resolving the versioned release download base URL (for absolutizing relative `.yml` asset refs). */
@@ -105,32 +117,23 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
 /** What `onUpdateFailureReported` gets: the check-in's closed fields and the ring. */
 export type UpdateFailureReport = Omit<UpdateHealthReportInput, "appId"> & { ringName: string; inAudience: boolean };
 
-const UPSTREAM_TIMEOUT_MS = 8_000;
+/**
+ * Reads the host's public upstream file through the public cache
+ * (`upstreamFeedCache.ts`). The kept copy is public data only: callers check
+ * revocations, halts and the account's ring on every read.
+ */
+function readUpstream(url: string, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
+  const fetchUpstream = options.fetchUpstream ?? ((u: string) => fetchUpstreamOnce(u, options.onFailure));
+  const cache = options.upstreamCache ?? (options.fetchUpstream ? null : sharedUpstreamFeedCache);
+  if (cache) return cache.read(url, fetchUpstream);
+  return fetchUpstream(url).then((answer) => (answer ? upstreamAnswer(answer) : null));
+}
 
-async function defaultFetchUpstream(
-  url: string,
-  onFailure?: UpdatesRequestOptions["onFailure"],
-): Promise<UpstreamFetchResult | null> {
-  try {
-    const response = await fetch(url, {
-      redirect: "follow",
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
-    const body = await response.text();
-    return {
-      status: response.status,
-      body,
-      contentType: response.headers.get("content-type") ?? undefined,
-    };
-  } catch (error) {
-    const payload = {
-      code: error instanceof Error ? error.name : "fetch_failed",
-      message: error instanceof Error ? error.message : String(error),
-    };
-    if (onFailure) onFailure("updates.upstream_fetch_failed", payload);
-    else console.warn("updates.upstream_fetch_failed", JSON.stringify(payload));
-    return null;
-  }
+/** A rate-limited (or resting) feed with no kept copy: busy, with when to come back. */
+function upstreamBusy(retryAfterS: number | undefined): Response {
+  const busy = fail("upstream_busy", "The release feed is busy right now. Try again in a few minutes.", 503);
+  busy.headers.set("retry-after", String(retryAfterS ?? 60));
+  return busy;
 }
 
 export function isUpdatesRequest(url: URL): boolean {
@@ -185,8 +188,7 @@ export function ringLayerOffer(
   if (resolution.resolvedRing !== resolution.requestedRing || resolution.row.ring_name !== resolution.requestedRing) return null;
   const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
     const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
-    if (onFailure) onFailure("updates.layer_offer_invalid", payload);
-    else console.warn("updates.layer_offer_invalid", JSON.stringify(payload));
+    reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
   });
   if (!offer) return null;
   const revoked = findRevocation(resolution.revokedList, offer.version, platform, {
@@ -354,19 +356,33 @@ async function handleFeedRequest(
   if (!upstreamUrl) {
     return withNoStoreCorsHeaders(fail("not_found", "No release pinned for this app.", 404), auth.authenticated, corsOrigin);
   }
-  const fetchUpstream = options.fetchUpstream ?? ((u) => defaultFetchUpstream(u, options.onFailure));
-  const upstream = await fetchUpstream(upstreamUrl);
+  const upstream = await readUpstream(upstreamUrl, options);
   if (!upstream) {
     return withNoStoreCorsHeaders(fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502), auth.authenticated, corsOrigin);
+  }
+  // Resting after a failure a moment ago (already reported): upstream was not asked.
+  if (upstream.kind === "resting") {
+    return withNoStoreCorsHeaders(
+      upstream.rateLimited
+        ? upstreamBusy(upstream.retryAfterS)
+        : fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502),
+      auth.authenticated,
+      corsOrigin,
+    );
   }
   if (upstream.status === 404) {
     return withNoStoreCorsHeaders(fail("not_found", "Release manifest not found.", 404), auth.authenticated, corsOrigin);
   }
   if (upstream.status < 200 || upstream.status >= 300) {
-    const payload = { appId, track, filename, code: `http_${upstream.status}` };
-    if (options.onFailure) options.onFailure("updates.upstream_feed_status", payload);
-    else console.warn("updates.upstream_feed_status", JSON.stringify(payload));
-    return withNoStoreCorsHeaders(fail("upstream_unavailable", `Release feed answered HTTP ${upstream.status}.`, 502), auth.authenticated, corsOrigin);
+    reportUpdatesFailure(options.onFailure, "updates.upstream_feed_status", { appId, track, filename, code: `http_${upstream.status}` });
+    // A rate limit is busy, never a gateway error; anything else is a real upstream fault.
+    return withNoStoreCorsHeaders(
+      upstream.status === 429
+        ? upstreamBusy(upstream.retryAfterS)
+        : fail("upstream_unavailable", `Release feed answered HTTP ${upstream.status}.`, 502),
+      auth.authenticated,
+      corsOrigin,
+    );
   }
 
   const upstreamVersion = spec.format === "yml"
@@ -395,8 +411,7 @@ async function handleFeedRequest(
     const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
     if (!rewritten.ok) {
       const payload = { appId, track, filename, reason: rewritten.reason };
-      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
-      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
+      reportUpdatesFailure(options.onFailure, "updates.upstream_yml_absolutize_failed", payload);
       return withNoStoreCorsHeaders(fail("upstream_unavailable", "Upstream update manifest could not be rewritten safely.", 502), auth.authenticated, corsOrigin);
     }
     responseBody = rewritten.yml;
@@ -570,13 +585,10 @@ async function handleManifestRequest(
 
   const spec = defaultFeedFileSpecFor(track, platform);
   const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, spec.filename) ?? null;
-  const fetchUpstream = options.fetchUpstream ?? ((u) => defaultFetchUpstream(u, options.onFailure));
-  const upstream = upstreamUrl ? await fetchUpstream(upstreamUrl) : null;
-  if (!upstream || upstream.status < 200 || upstream.status >= 300) {
-    if (upstream && upstream.status !== 404) {
-      const payload = { appId, track, filename: spec.filename, code: `http_${upstream.status}` };
-      if (options.onFailure) options.onFailure("updates.upstream_manifest_status", payload);
-      else console.warn("updates.upstream_manifest_status", JSON.stringify(payload));
+  const upstream = upstreamUrl ? await readUpstream(upstreamUrl, options) : null;
+  if (!upstream || upstream.kind === "resting" || upstream.status < 200 || upstream.status >= 300) {
+    if (upstream?.kind === "answer" && upstream.status !== 404) {
+      reportUpdatesFailure(options.onFailure, "updates.upstream_manifest_status", { appId, track, filename: spec.filename, code: `http_${upstream.status}` });
     }
     return buildManifest({});
   }
@@ -603,8 +615,7 @@ async function handleManifestRequest(
     const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
     if (!rewritten.ok) {
       const payload = { appId, track, filename: spec.filename, reason: rewritten.reason };
-      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
-      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
+      reportUpdatesFailure(options.onFailure, "updates.upstream_yml_absolutize_failed", payload);
       return buildManifest({});
     }
     manifestYml = rewritten.yml;
