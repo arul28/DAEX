@@ -740,11 +740,13 @@ func rosterChangedProjectIds(
 /// project's newest activity is read once, before sorting.
 func rosterHubOrdered(_ projects: [RemoteRosterProject]) -> [RemoteRosterProject] {
   let keyed = projects.map { project in
-    (
-      project: project,
-      attention: project.attentionCount > 0,
-      activity: project.chats.lazy.compactMap(\.lastActivityAt).max() ?? project.lastOpenedAt ?? ""
-    )
+    // A plain loop: the lazy `compactMap().max()` costs twice as much here.
+    var newest: String?
+    for chat in project.chats {
+      guard let at = chat.lastActivityAt else { continue }
+      if newest.map({ at > $0 }) ?? true { newest = at }
+    }
+    return (project: project, attention: project.attentionCount > 0, activity: newest ?? project.lastOpenedAt ?? "")
   }
   return keyed.sorted { lhs, rhs in
     if lhs.attention != rhs.attention {
