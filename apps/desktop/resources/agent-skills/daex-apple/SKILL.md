@@ -177,6 +177,9 @@ on a Mac or the Cloud iPhone).
   A saved link can update in place. Use `--new` for a separate one.
   `daex apple share crashes <link>` reads reports. Preview deletion with
   `daex apple share revoke <link> --dry-run` and omit `--dry-run` to revoke.
+- A finished `daex apple share` or `daex expo preview --phone` from a chat
+  posts an **Open on this iPhone** card into that chat for DAEX Mobile. Say
+  in one line that it's ready; don't paste the Expo link.
 - **TestFlight** needs Apple Developer membership and **daex-asc**. Confirm
   the build and upload. `daex apple release` signs and uploads on this Mac,
   `daex apple release --machine "<Mac>"` on an enabled peer. Both accept

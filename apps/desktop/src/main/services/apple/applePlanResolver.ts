@@ -646,9 +646,10 @@ const physicalIphoneSetup = (mac: string) => [
   "Keep the phone unlocked, then tap Check again.",
 ];
 /** The same, for the person holding the phone the card is read on. */
-const physicalIphoneOnPhone = (mac: string, label: string): ApplePlanOnPhone => ({
-  label,
-  subtitle: `${capitalized(mac)} installs it on this iPhone.`,
+const physicalIphoneOnPhone = (mac: string, ready: boolean): ApplePlanOnPhone => ({
+  // Not ready yet: the cable is the next step. Ready: it's already paired.
+  label: ready ? `Install from ${mac}` : `Plug into ${mac}`,
+  subtitle: ready ? `${capitalized(mac)} installs it on this iPhone.` : `${capitalized(mac)} installs it on this iPhone over a cable.`,
   needs: [
     `${capitalized(mac)} installs the app on this iPhone directly, like Xcode does.`,
     "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
@@ -875,7 +876,8 @@ function expoGoPhoneOption(input: {
     ],
     // Read on the phone itself: no code to scan, the button opens Expo Go.
     onPhone: {
-      subtitle: "Opens in the Expo Go app on this iPhone. Changes show up instantly.",
+      label: "Open in Expo Go on this iPhone",
+      subtitle: "Changes show up instantly.",
       needs: [
         "Install Expo Go from the App Store (free).",
         `${capitalized(hostPlace(facts.host))} sends the app to this iPhone, so it works while it’s on. It isn’t installed as its own app.`,
@@ -1455,7 +1457,8 @@ export function resolveMobilePlan(input: {
           label: phoneName(device, facts.physicalIphone.devices),
           subtitle: physicalIphoneSubtitle(mac),
           // On the phone, one ready phone is the one in their hand.
-          onPhone: physicalIphoneOnPhone(mac, ready.length === 1 ? "Install on this iPhone" : `Install on ${phoneName(device, facts.physicalIphone.devices)}`),
+          // Several ready phones: the desktop's names tell them apart.
+          ...(ready.length === 1 ? { onPhone: physicalIphoneOnPhone(mac, true) } : {}),
           eta: "2–4 min",
           recommended: device.udid === facts.physicalIphone.savedUdid || ready.length === 1,
           cost: free,
@@ -1475,7 +1478,7 @@ export function resolveMobilePlan(input: {
           : !canArchive
             ? { unavailable: "Needs Xcode", setup: [`Install Xcode from the App Store on ${mac} and open it once.`, "Then tap Check again."] }
             : { unavailable: phoneUnavailable(facts.physicalIphone.devices), setup: physicalIphoneSetup(mac) };
-        const onPhone = physicalIphoneOnPhone(mac, "Install on this iPhone");
+        const onPhone = physicalIphoneOnPhone(mac, false);
         options.push({
           id: "physical-iphone", label: "Plug in your iPhone",
           subtitle: physicalIphoneSubtitle(mac),
@@ -1527,7 +1530,8 @@ export function resolveMobilePlan(input: {
           ],
         // Read on the phone itself, the link opens right there.
         ...(phone ? { onPhone: {
-          subtitle: "Tap to install on this iPhone. It walks you through a one-time setup.",
+          label: "Install with a link",
+          subtitle: "Opens right here in Safari. No cable needed.",
           needs: [
             "First time only: turn on Developer Mode on this iPhone (needs a restart).",
             "Install AppDrop’s VPN profile when it asks. It stays on this iPhone and is only used to install the app.",

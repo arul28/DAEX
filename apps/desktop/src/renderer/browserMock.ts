@@ -4373,7 +4373,8 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "costKind": "free",
         "costBadge": "Free",
         "onPhone": {
-          "subtitle": "Opens in the Expo Go app on this iPhone. Changes show up instantly.",
+          "label": "Open in Expo Go on this iPhone",
+          "subtitle": "Changes show up instantly.",
           "needs": [
             "Install Expo Go from the App Store (free).",
             "Your Windows PC sends the app to this iPhone, so it works while it’s on. It isn’t installed as its own app."
@@ -4484,8 +4485,8 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "costKind": "free",
         "costBadge": "Free",
         "onPhone": {
-          "label": "Install on this iPhone",
-          "subtitle": "Your Mac Studio installs it on this iPhone.",
+          "label": "Plug into your Mac Studio",
+          "subtitle": "Your Mac Studio installs it on this iPhone over a cable.",
           "needs": [
             "Your Mac Studio installs the app on this iPhone directly, like Xcode does.",
             "Free. With a free Apple ID the app works for 7 days, then I reinstall it."
@@ -4522,7 +4523,8 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "costKind": "free",
         "costBadge": "Free",
         "onPhone": {
-          "subtitle": "Tap to install on this iPhone. It walks you through a one-time setup.",
+          "label": "Install with a link",
+          "subtitle": "Opens right here in Safari. No cable needed.",
           "needs": [
             "First time only: turn on Developer Mode on this iPhone (needs a restart).",
             "Install AppDrop’s VPN profile when it asks. It stays on this iPhone and is only used to install the app.",
@@ -4546,7 +4548,8 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "costKind": "free",
         "costBadge": "Free",
         "onPhone": {
-          "subtitle": "Opens in the Expo Go app on this iPhone. Changes show up instantly.",
+          "label": "Open in Expo Go on this iPhone",
+          "subtitle": "Changes show up instantly.",
           "needs": [
             "Install Expo Go from the App Store (free).",
             "Your Mac Studio sends the app to this iPhone, so it works while it’s on. It isn’t installed as its own app."
