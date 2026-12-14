@@ -67,5 +67,18 @@ describe.skipIf(process.platform === "win32")("a person's own folder copied from
     expect(fs.readFileSync(path.join(copy.path, "app.txt"), "utf8")).toBe("v1");
     expect(fs.existsSync(path.join(copy.path, "extra.sh"))).toBe(false);
     await expect(applyRemoteFolderSync(copy, { archive: "../../x.tar.gz", deletes: [], manifest: {} })).rejects.toMatchObject({ code: "invalid_archive" });
+
+    // A sync planned before another one landed changes nothing: the caller plans it again.
+    const revision = findRemoteFolderCopy("device-a", folderId, adeHome)!.revision;
+    const late = archive(copy.incoming, { "app.txt": "late" });
+    await expect(applyRemoteFolderSync(copy, { archive: late, deletes: [], manifest: { "app.txt": `file:${sha("late")}` }, base: revision - 1 }))
+      .resolves.toMatchObject({ stale: true });
+    expect(fs.readFileSync(path.join(copy.path, "app.txt"), "utf8")).toBe("v1");
+    expect(fs.existsSync(path.join(copy.incoming, late))).toBe(false);
+
+    // A rename that changes only case keeps the file on a disk that ignores case.
+    const renamed = archive(copy.incoming, { "App.txt": "v1" });
+    await applyRemoteFolderSync(copy, { archive: renamed, deletes: ["app.txt"], manifest: { "App.txt": `file:${sha("v1")}` }, base: revision });
+    expect(fs.readdirSync(copy.path).filter((name) => name.toLowerCase() === "app.txt")).toEqual(["App.txt"]);
   });
 });

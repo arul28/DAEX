@@ -1421,6 +1421,21 @@ export function remoteWorkCopyDrivesDevice(projectRoot: string, owner: string): 
   return false;
 }
 
+/** Any project's device service here says the lane `laneId` (a folder copy's, which any project may run) drives a device. */
+export function remoteWorkLaneDrivesDevice(laneId: string): boolean {
+  for (const state of projectStates.values()) {
+    for (const deviceInUse of state.deviceInUse) {
+      try {
+        if (deviceInUse(laneId)) return true;
+      } catch (error) {
+        console.warn(`[remote_work] could not tell whether lane ${laneId} drives a device`, error);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * One sweep of every project on this machine that holds work copies (the
  * brain runs it on a timer). `ownerGone` names a copy's chat as gone or

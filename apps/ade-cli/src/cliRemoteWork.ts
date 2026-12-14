@@ -567,6 +567,8 @@ export async function pushFileToWorkCopy(
   }), "push_begin");
   const transferId = asString(begun.transferId);
   if (!transferId) throw new Error("The other machine did not open the push.");
+  // A folder sync's steps say so too, so each one goes where its push began.
+  const folder = "folder" in input ? { folder: input.folder } : {};
   const chunkBytes = Math.min(
     REMOTE_WORK_FILE_CHUNK_BYTES,
     typeof begun.chunkBytes === "number" && begun.chunkBytes > 0 ? begun.chunkBytes : REMOTE_WORK_FILE_CHUNK_BYTES,
@@ -578,10 +580,10 @@ export async function pushFileToWorkCopy(
     while (offset < stat.size) {
       const length = fs.readSync(fd, buffer, 0, Math.min(chunkBytes, stat.size - offset), offset);
       if (length <= 0) throw new CliUsageError(`${localPath} got shorter while it was sent; run the push again.`);
-      await call({ op: "push_chunk", transferId, offset, dataBase64: buffer.subarray(0, length).toString("base64") });
+      await call({ op: "push_chunk", ...folder, transferId, offset, dataBase64: buffer.subarray(0, length).toString("base64") });
       offset += length;
     }
-    const committed = answerRecord(await call({ op: "push_commit", transferId }), "push_commit");
+    const committed = answerRecord(await call({ op: "push_commit", ...folder, transferId }), "push_commit");
     // The other end checked the bytes against `sha256`; a file that changed
     // here while it was read fails there with both hashes named.
     return {
@@ -593,7 +595,7 @@ export async function pushFileToWorkCopy(
     };
   } catch (error) {
     // Best effort: the other machine also drops a push idle for 10 minutes.
-    await call({ op: "push_abort", transferId }).catch(() => undefined);
+    await call({ op: "push_abort", ...folder, transferId }).catch(() => undefined);
     throw error;
   } finally {
     fs.closeSync(fd);

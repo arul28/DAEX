@@ -61,6 +61,10 @@ type FolderMeta = {
   lastUsedAt: string;
   /** Path → `<kind>:<sha256>` of every file the last sync left in place. */
   manifest: Record<string, string>;
+  /** Counts applied syncs: a sync planned against another revision is refused, so two never interleave. */
+  revision: number;
+  /** The caller's fingerprint of the package lists the last install here used, or null. */
+  installedDeps: string | null;
 };
 
 export type RemoteFolderCopy = {
@@ -75,6 +79,8 @@ export type RemoteFolderCopy = {
   createdAt: string;
   lastUsedAt: string;
   manifest: Record<string, string>;
+  revision: number;
+  installedDeps: string | null;
 };
 
 const foldersRoot = (adeHome: string): string => path.join(adeHome, "remote-work", "folders");
@@ -111,6 +117,8 @@ function readMeta(dir: string): FolderMeta | null {
       createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date(0).toISOString(),
       lastUsedAt: typeof parsed.lastUsedAt === "string" ? parsed.lastUsedAt : new Date(0).toISOString(),
       manifest,
+      revision: typeof parsed.revision === "number" && Number.isSafeInteger(parsed.revision) ? parsed.revision : 0,
+      installedDeps: typeof parsed.installedDeps === "string" ? parsed.installedDeps : null,
     };
   } catch {
     return null;
@@ -132,6 +140,8 @@ function toCopy(dir: string, meta: FolderMeta): RemoteFolderCopy {
     createdAt: meta.createdAt,
     lastUsedAt: meta.lastUsedAt,
     manifest: meta.manifest,
+    revision: meta.revision,
+    installedDeps: meta.installedDeps,
   };
 }
 
@@ -173,6 +183,8 @@ export function openRemoteFolderCopy(input: {
     createdAt: existing?.createdAt ?? nowIso,
     lastUsedAt: nowIso,
     manifest: existing?.manifest ?? {},
+    revision: existing?.revision ?? 0,
+    installedDeps: existing?.installedDeps ?? null,
   };
   writeMeta(dir, meta);
   return toCopy(dir, meta);
@@ -274,19 +286,44 @@ function removeInside(root: string, relative: string): void {
   }
 }
 
+/** Per copy, one change at a time (a sync, an install mark). */
+async function serialized<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = applying.get(key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(run);
+  applying.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (applying.get(key) === next) applying.delete(key);
+  }
+}
+
 /**
- * Puts one sync in place: the pushed archive (`archive`, a name in the
- * copy's `incoming` folder, or null when nothing changed) is unpacked into
- * the copy, every path in `deletes` goes, and `manifest` becomes the copy's.
- * Every name is checked first, so a bad one changes nothing.
+ * Puts one sync in place: every path in `deletes` goes, then the pushed
+ * archive (`archive`, a name in the copy's `incoming` folder, or null when
+ * nothing changed) is unpacked into the copy, and `manifest` becomes the
+ * copy's. Every name is checked first, so a bad one changes nothing.
+ * Deleting first keeps a rename that changes only case (`Card.tsx` to
+ * `card.tsx`) on a disk that ignores case. A sync planned against another
+ * `base` revision (another sync of the folder landed in between) changes
+ * nothing and answers `stale`, so the caller plans it again.
  */
 export async function applyRemoteFolderSync(copy: RemoteFolderCopy, input: {
   archive: unknown;
   deletes: unknown;
   manifest: unknown;
+  base?: unknown;
   now?: () => Date;
-}): Promise<{ path: string; laneId: string; written: number; deleted: number }> {
+}): Promise<{ path: string; laneId: string; written: number; deleted: number; stale: boolean; revision: number }> {
   const run = async () => {
+    const dir = path.dirname(copy.path);
+    const current = readMeta(dir);
+    if (typeof input.base === "number" && current && current.revision !== input.base) {
+      if (typeof input.archive === "string" && /^[A-Za-z0-9._-]+\.tar\.gz$/.test(input.archive)) {
+        fs.rmSync(path.join(copy.incoming, input.archive), { force: true });
+      }
+      return { path: copy.path, laneId: copy.laneId, written: 0, deleted: 0, stale: true, revision: current.revision };
+    }
     const manifest = readManifest(input.manifest);
     const deletes = Array.isArray(input.deletes) ? input.deletes.map(safeRelative) : [];
     if (deletes.some((name) => name in manifest)) throw new RemoteFolderError("invalid_manifest", "The sync both deletes and keeps one file.");
@@ -309,28 +346,37 @@ export async function applyRemoteFolderSync(copy: RemoteFolderCopy, input: {
           if (!(relative in manifest)) throw new RemoteFolderError("invalid_archive", `The folder's changes hold ${relative}, which the sync did not list.`);
         }
         written = names.length;
+      }
+      for (const name of deletes) removeInside(root, name);
+      if (archivePath) {
         // bsdtar (macOS) and GNU tar refuse `..` and absolute names by default; bsdtar also refuses writing through a link.
         const unpacked = await runTar(["-xzf", archivePath, "-C", root, "--no-same-owner"], root);
         if (unpacked.code !== 0) throw new RemoteFolderError("unpack_failed", `Could not unpack the folder's changes here: ${unpacked.stderr.trim() || "tar failed"}.`);
       }
-      for (const name of deletes) removeInside(root, name);
     } finally {
       if (archivePath) fs.rmSync(archivePath, { force: true });
     }
+    const meta = readMeta(dir);
+    const revision = (meta?.revision ?? 0) + 1;
+    if (meta) writeMeta(dir, { ...meta, manifest, revision, lastUsedAt: (input.now?.() ?? new Date()).toISOString() });
+    copy.manifest = manifest;
+    copy.revision = revision;
+    return { path: copy.path, laneId: copy.laneId, written, deleted: deletes.length, stale: false, revision };
+  };
+  return await serialized(copy.key, run);
+}
+
+/** Records the package lists an install here used (the caller's fingerprint of them). */
+export async function markRemoteFolderInstalled(copy: RemoteFolderCopy, installedDeps: unknown): Promise<void> {
+  if (typeof installedDeps !== "string" || !/^[0-9a-f]{64}$/.test(installedDeps)) {
+    throw new RemoteFolderError("invalid_manifest", "The install mark has no valid fingerprint.");
+  }
+  await serialized(copy.key, async () => {
     const dir = path.dirname(copy.path);
     const meta = readMeta(dir);
-    if (meta) writeMeta(dir, { ...meta, manifest, lastUsedAt: (input.now?.() ?? new Date()).toISOString() });
-    copy.manifest = manifest;
-    return { path: copy.path, laneId: copy.laneId, written, deleted: deletes.length };
-  };
-  const previous = applying.get(copy.key) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(run);
-  applying.set(copy.key, next);
-  try {
-    return await next;
-  } finally {
-    if (applying.get(copy.key) === next) applying.delete(copy.key);
-  }
+    if (meta) writeMeta(dir, { ...meta, installedDeps });
+    copy.installedDeps = installedDeps;
+  });
 }
 
 /** Deletes one folder copy (its files, its installed packages, its builds). */

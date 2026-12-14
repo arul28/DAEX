@@ -37398,7 +37398,7 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
@@ -37406,8 +37406,8 @@ async function runServe(
       ]);
       // `--scratch` folders a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
-      // People's own app folders from other machines, unused for a week.
-      sweepRemoteFolderCopies({ logger: headlessProjectLogger });
+      // People's own app folders from other machines, unused for a week; never one whose simulator is in use.
+      sweepRemoteFolderCopies({ logger: headlessProjectLogger, inUse: remoteWorkLaneDrivesDevice });
       await sweepMachineRemoteWork({
         logger: headlessProjectLogger,
         ownerGone: async (owner) => {
@@ -50368,38 +50368,6 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
 }
 
 /**
- * The chat's saved device is another Mac, and this command names the
- * person's own app folder (its `--project-root`, or the app folder the shell
- * stands in): another Mac's work copy is this lane's checkout, so it would
- * run the lane's app. Refused with the way to run it here.
- */
-function refuseOtherMacForAppFolder(
-  typed: ParsedCli,
-  chosen: { parsed: ParsedCli; cloudIphone: boolean },
-): { parsed: ParsedCli; cloudIphone: boolean } {
-  if (chosen.cloudIphone || chosen.parsed === typed) return chosen;
-  const machineOf = (command: readonly string[]) => {
-    const at = command.indexOf("--machine");
-    return at >= 0 ? command[at + 1] ?? null : null;
-  };
-  const added = machineOf(chosen.parsed.command);
-  if (!added || machineOf(typed.command) || added.toLowerCase() === "cloud") return chosen;
-  const sub = (typed.command[1] ?? "").toLowerCase();
-  const verbReadsFolder = typed.command[0]?.toLowerCase() === "expo" ? sub === "preview" : CALLER_APP_FOLDER_VERBS.has(sub);
-  if (!verbReadsFolder) return chosen;
-  const named = readValue([...typed.command], ["--project-root", "--root"]);
-  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
-  const outside = named
-    ? Boolean(shellProject) && !isPathInside(realpathIfExists(resolveCliPathArg(named)), realpathIfExists(path.resolve(shellProject!)))
-    : Boolean(callerAppFolderOutsideLane());
-  if (!outside) return chosen;
-  throw new CliUsageError(
-    `This chat runs Apple commands on ${added}, whose copy is this lane's checkout, not ${named ?? "this folder"}; nothing ran. `
-      + `Run it on this computer: add --here (or pick it with ${BRAND.CLI} apple plan preview${named ? ` --project-root ${quoteShellArg(named)}` : ""} --ask).`,
-  );
-}
-
-/**
  * A cloud command's `--project-root <dir>`: `--workspace-root` when `<dir>`
  * is an app folder outside the shell's project, checked by the same folder
  * rule as a build here (`resolveAppleNamedFolder`: never another lane, a
@@ -50493,7 +50461,7 @@ async function runCli(
           },
           cloudIphone: false,
         }
-      : refuseOtherMacForAppFolder(typed, await cliDevices.withChatDeviceChoice(typed));
+      : await cliDevices.withChatDeviceChoice(typed);
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for

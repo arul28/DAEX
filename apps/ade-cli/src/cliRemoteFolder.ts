@@ -45,12 +45,17 @@ export type RemoteFolderSyncResult = {
   /** Bytes of the archive sent; 0 when nothing changed. */
   bytes: number;
   ms: number;
-  /** A package list or lockfile changed in a copy that had files already, so its packages there need installing again. */
-  dependenciesChanged: boolean;
+  /** Fingerprint of the folder's package lists and lockfiles. */
+  dependencies: string;
+  /** The copy there had files already and its last install used other package lists: install them again there. */
+  dependenciesStale: boolean;
 };
 
 /** Files whose change means the app's packages changed. */
 const DEPENDENCY_FILES = new Set(["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]);
+
+/** Syncs planned again when another sync of the folder landed first. */
+const STALE_SYNC_ATTEMPTS = 4;
 
 /**
  * Brings the other Mac's copy of `root` up to date: what it holds
@@ -59,6 +64,16 @@ const DEPENDENCY_FILES = new Set(["package.json", "package-lock.json", "npm-shri
  */
 export async function syncFolderToMachine(call: WorkCopyFileCall, root: string): Promise<RemoteFolderSyncResult> {
   const started = Date.now();
+  for (let attempt = 1; ; attempt += 1) {
+    const result = await syncFolderOnce(call, root, started);
+    // Another sync of this folder (the follower, a second command) landed between this one's read and its write.
+    if (result) return result;
+    if (attempt >= STALE_SYNC_ATTEMPTS) throw new Error("Your app's folder kept changing on the other Mac while it was sent; run the command again.");
+  }
+}
+
+/** One planned sync; null when another sync landed first and nothing was applied. */
+async function syncFolderOnce(call: WorkCopyFileCall, root: string, started: number): Promise<RemoteFolderSyncResult | null> {
   const { prepareNomacDeltaSync } = await import("../../desktop/src/main/services/adeCloud/cloudPhonePack");
   const plan = await prepareNomacDeltaSync(root);
   const folder = { id: remoteFolderId(root), name: path.basename(path.resolve(root)) };
@@ -86,16 +101,42 @@ export async function syncFolderToMachine(call: WorkCopyFileCall, root: string):
       fs.rmSync(packed.file, { force: true });
     }
   }
+  const base = isRecord(state) && typeof state.revision === "number" ? state.revision : undefined;
   const applied = changed.length || deletes.length
-    ? await call({ op: "folder_apply", folder: { id: folder.id }, archive, deletes, manifest })
+    ? await call({ op: "folder_apply", folder: { id: folder.id }, archive, deletes, manifest, ...(base !== undefined ? { base } : {}) })
     : null;
+  if (isRecord(applied) && applied.stale === true) return null;
   const laneId = isRecord(applied) && typeof applied.laneId === "string"
     ? applied.laneId
     : isRecord(state) && typeof state.laneId === "string" ? state.laneId : null;
   const remotePath = isRecord(state) && typeof state.path === "string" ? state.path : null;
-  const dependenciesChanged = Object.keys(remote).length > 0
-    && [...changed, ...deletes].some((name) => DEPENDENCY_FILES.has(name.split("/").pop() ?? ""));
-  return { folderId: folder.id, laneId, remotePath, sent: changed.length, deleted: deletes.length, bytes, ms: Date.now() - started, dependenciesChanged };
+  const dependencies = dependencyFingerprint(manifest);
+  const installedDeps = isRecord(state) && typeof state.installedDeps === "string" ? state.installedDeps : null;
+  return {
+    folderId: folder.id,
+    laneId,
+    remotePath,
+    sent: changed.length,
+    deleted: deletes.length,
+    bytes,
+    ms: Date.now() - started,
+    dependencies,
+    dependenciesStale: Object.keys(remote).length > 0 && installedDeps !== dependencies,
+  };
+}
+
+/** One hash of every package list and lockfile in the folder, with its path. */
+function dependencyFingerprint(manifest: Record<string, string>): string {
+  const lines = Object.keys(manifest)
+    .filter((name) => DEPENDENCY_FILES.has(name.split("/").pop() ?? ""))
+    .sort()
+    .map((name) => `${name}\t${manifest[name]}`);
+  return createHash("sha256").update(lines.join("\n")).digest("hex");
+}
+
+/** Tells the other Mac its copy's packages now match `dependencies` (after an install there). */
+export async function markFolderInstalled(call: WorkCopyFileCall, root: string, dependencies: string): Promise<void> {
+  await call({ op: "folder_installed", folder: { id: remoteFolderId(root) }, installedDeps: dependencies });
 }
 
 /** One line for stderr after a sync, in plain words. */
@@ -150,23 +191,43 @@ export function runningFollower(machine: string, root: string): number | null {
  * unless one runs already. It outlives this command and stops by itself
  * (`FOLDER_FOLLOW_IDLE_MS` with no edit, or the Mac stops answering).
  */
-export function startFolderFollower(input: { machine: string; root: string; appPath?: string | null; socketPath?: string | null }): { started: boolean; pid: number | null } {
+export function startFolderFollower(input: {
+  machine: string;
+  root: string;
+  appPath?: string | null;
+  socketPath?: string | null;
+  noWake?: boolean;
+}): { started: boolean; pid: number | null } {
   const running = runningFollower(input.machine, input.root);
   if (running) return { started: false, pid: running };
   const script = process.argv[1];
   if (!script) return { started: false, pid: null };
+  // The folder and socket are global flags: before the command, where they are read as such.
   const child = spawn(process.execPath, [
     ...process.execArgv,
     script,
+    "--project-root", path.resolve(input.root),
+    ...(input.socketPath ? ["--socket", input.socketPath] : []),
     "expo", "follow",
     "--machine", input.machine,
-    "--project-root", path.resolve(input.root),
+    ...(input.noWake ? ["--no-wake"] : []),
     ...(input.appPath ? ["--path", input.appPath] : []),
-    ...(input.socketPath ? ["--socket", input.socketPath] : []),
   ], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
   child.on("error", () => undefined);
   child.unref();
   return { started: true, pid: child.pid ?? null };
+}
+
+/** Stops the follower of this folder and Mac (`daex expo stop`), if one runs. */
+export function stopFolderFollower(machine: string, root: string): boolean {
+  const pid = runningFollower(machine, root);
+  if (!pid) return false;
+  try {
+    process.kill(pid);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -233,6 +294,9 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
   const watcher = fs.watch(input.root, { recursive: true, persistent: true }, onChange);
   watcher.on("error", () => finish("failing"));
   armIdle();
+  // Saves made while the preview installed and built (before this watch began) go now.
+  dirty = true;
+  syncing = runSync().finally(() => { syncing = null; });
   try {
     const reason = await done;
     return { syncs, reason };
@@ -254,11 +318,21 @@ export function folderRemoteWork(folderId: string): JsonObject {
   return { folder: { id: folderId } };
 }
 
-/** `value` with the other Mac's path of the folder copy shown as the person's own folder here, wherever it appears. */
+/** A folder copy's path on the other Mac (`<DAEX home>/remote-work/folders/<key>/files`) inside a sentence or alone. */
+const FOLDER_COPY_PATH = /(^|[\s"'(])(\/[^\n"']*?\/remote-work\/folders\/[0-9a-f]{24}\/files)(?=$|[\/\s"'),.:;])/g;
+
+/**
+ * `value` with the other Mac's path of the folder copy shown as the person's
+ * own folder here, wherever it appears. With no `remotePath` (a call that
+ * sent nothing first), any folder copy's path there is read as this one's:
+ * such a call answers about this folder's copy only.
+ */
 export function withLocalFolderPath<T>(value: T, remotePath: string | null, localRoot: string): T {
-  if (!remotePath) return value;
   const swap = (item: unknown): unknown => {
-    if (typeof item === "string") return item.includes(remotePath) ? item.split(remotePath).join(localRoot) : item;
+    if (typeof item === "string") {
+      if (remotePath) return item.includes(remotePath) ? item.split(remotePath).join(localRoot) : item;
+      return item.includes("/remote-work/folders/") ? item.replace(FOLDER_COPY_PATH, (_match, lead: string) => `${lead}${localRoot}`) : item;
+    }
     if (Array.isArray(item)) return item.map(swap);
     if (isRecord(item)) return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, swap(entry)]));
     return item;

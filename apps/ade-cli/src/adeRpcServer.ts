@@ -70,6 +70,7 @@ import { isRemoteWorkFileOp, REMOTE_WORK_FILE_CHUNK_BYTES, type RemoteWorkFileOp
 import {
   applyRemoteFolderSync,
   findRemoteFolderCopy,
+  markRemoteFolderInstalled,
   openRemoteFolderCopy,
   remoteFolderArchiveName,
   RemoteFolderError,
@@ -8345,11 +8346,20 @@ async function runTool(args: {
         // sends no `remoteWork`: a read makes no copy) is about that chat's
         // lane here, its work copy's, when there is one: its own device, not
         // whichever simulator this Mac has booted, and `mine` on the device it
-        // made. With no copy it stays the machine's.
+        // made. With no copy it stays the machine's. A read about a person's
+        // own folder (`remoteWorkFolder`) is about that folder's copy only.
+        const { remoteWorkFolder, ...readArgs } = appleArgs;
+        appleArgs = readArgs;
         const owner = asOptionalTrimmedString(session.identity.chatSessionId);
-        const copyLaneId = owner && parseForeignCallerSessionId(owner) ? remoteWorkLaneIdFor(owner) : null;
-        if (copyLaneId && findRemoteWorkCopyForLane(runtime.projectRoot, copyLaneId)) {
-          appleArgs = { ...appleArgs, laneId: copyLaneId };
+        const foreign = owner ? parseForeignCallerSessionId(owner) : null;
+        if (isRecord(remoteWorkFolder)) {
+          const copy = foreign ? findRemoteFolderCopy(foreign.peerDeviceId, remoteWorkFolder.id) : null;
+          if (copy) appleArgs = { ...appleArgs, laneId: copy.laneId };
+        } else {
+          const copyLaneId = foreign ? remoteWorkLaneIdFor(owner!) : null;
+          if (copyLaneId && findRemoteWorkCopyForLane(runtime.projectRoot, copyLaneId)) {
+            appleArgs = { ...appleArgs, laneId: copyLaneId };
+          }
         }
       }
       scopedObjectArgs = isUserClient
@@ -10010,13 +10020,27 @@ async function runTool(args: {
             sourceName: isRecord(toolArgs.folder) ? toolArgs.folder.name : null,
             machineName: externalChatContext(owner)?.machineName ?? null,
           });
-          return { laneId: copy.laneId, path: copy.path, manifest: copy.manifest, archiveName: remoteFolderArchiveName(), chunkBytes: REMOTE_WORK_FILE_CHUNK_BYTES };
+          return {
+            laneId: copy.laneId,
+            path: copy.path,
+            manifest: copy.manifest,
+            revision: copy.revision,
+            installedDeps: copy.installedDeps,
+            archiveName: remoteFolderArchiveName(),
+            chunkBytes: REMOTE_WORK_FILE_CHUNK_BYTES,
+          };
         }
         case "folder_apply": {
           const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", isRecord(toolArgs.folder) ? toolArgs.folder.id : null);
           if (!copy) throw new RemoteFolderError("folder_copy_missing", "Your app's folder is not on this Mac yet; run the command again.");
-          const applied = await applyRemoteFolderSync(copy, { archive: toolArgs.archive ?? null, deletes: toolArgs.deletes, manifest: toolArgs.manifest });
-          return { laneId: applied.laneId, written: applied.written, deleted: applied.deleted };
+          const applied = await applyRemoteFolderSync(copy, { archive: toolArgs.archive ?? null, deletes: toolArgs.deletes, manifest: toolArgs.manifest, base: toolArgs.base });
+          return { laneId: applied.laneId, written: applied.written, deleted: applied.deleted, stale: applied.stale, revision: applied.revision };
+        }
+        case "folder_installed": {
+          const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", isRecord(toolArgs.folder) ? toolArgs.folder.id : null);
+          if (!copy) throw new RemoteFolderError("folder_copy_missing", "Your app's folder is not on this Mac yet; run the command again.");
+          await markRemoteFolderInstalled(copy, toolArgs.installedDeps);
+          return { installedDeps: copy.installedDeps };
         }
         case "push_begin": {
           if (isRecord(toolArgs.folder)) {
