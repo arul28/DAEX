@@ -19038,6 +19038,8 @@ const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
   new: "scaffold",
   status: "expo-status",
   stop: "expo-stop",
+  // Started in the background by a folder preview on another Mac (cliRemoteFolder.ts).
+  follow: "expo-follow",
   skills: "expo-skills",
   plan: "plan",
 };
@@ -19418,6 +19420,23 @@ function buildIosSimulatorPlan(
   if (sub === "expo-status") {
     assertStrictAppleVerbArgs("expo status", "expo", args, { values: {}, booleans: { "--here": "here" } }, "none");
     return { ...iosAction("Expo Metro servers", "expoPreviewStatus"), formatter: "expo-servers" as const };
+  }
+  if (sub === "expo-follow") {
+    // Keeps a person's own app folder on another Mac in step with saves here (`daex expo preview --machine` starts it).
+    if (!targetMachine) throw new CliUsageError("daex expo follow keeps your app folder in step with another Mac: add --machine <Mac> --project-root <folder>.");
+    return {
+      kind: "execute",
+      label: "expo follow",
+      minTimeoutMs: 24 * 60 * 60_000,
+      steps: [actionCallStep("result", "work_copy_file", { op: "folder_follow" })],
+      formatText: (result: unknown) => {
+        const record = isRecord(result) ? result : {};
+        const syncs = typeof record.syncs === "number" ? record.syncs : 0;
+        return record.reason === "already_running"
+          ? "Your edits already reach that Mac."
+          : `Stopped sending your edits (${record.reason === "idle" ? "no edits for a while" : "that Mac stopped answering"}) after ${syncs} update${syncs === 1 ? "" : "s"}.`;
+      },
+    };
   }
   if (sub === "expo-stop") {
     // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
@@ -37379,13 +37398,16 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork }, { sweepRemoteWorkScratch }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
+        import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
         import("../../desktop/src/shared/runtimeClientNames"),
       ]);
       // `--scratch` folders a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
+      // People's own app folders from other machines, unused for a week.
+      sweepRemoteFolderCopies({ logger: headlessProjectLogger });
       await sweepMachineRemoteWork({
         logger: headlessProjectLogger,
         ownerGone: async (owner) => {

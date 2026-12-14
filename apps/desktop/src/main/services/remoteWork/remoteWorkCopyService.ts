@@ -46,6 +46,7 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { readGitOriginUrlFromConfigOrGit } from "../projects/recentProjectSummary";
 import { gitRemoteIdentity } from "../github/githubSshAlias";
 import { resolveDefaultAdeHome, resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { findRemoteFolderCopyForLane } from "./remoteWorkFolders";
 
 /** What the calling chat sends with each command. */
 export type RemoteWorkSource = {
@@ -226,6 +227,8 @@ function readRegistryAt(projectRoot: string): Registry {
  */
 export function remoteWorkLaneState(projectRoot: string, laneId: string): "live" | "gone" | "unknown" {
   if (!isRemoteWorkLaneId(laneId)) return "gone";
+  // A person's own folder from another machine (remoteWorkFolders.ts): kept per machine, not per project.
+  if (findRemoteFolderCopyForLane(laneId)) return "live";
   try {
     const copy = readRegistryAt(projectRoot).copies.find((entry) => remoteWorkLaneIdFor(entry.owner) === laneId);
     if (!copy) return "gone";
@@ -247,7 +250,9 @@ export function findRemoteWorkCopyForLane(projectRoot: string, laneId: string): 
   if (!isRemoteWorkLaneId(laneId)) return null;
   try {
     return readRegistryAt(projectRoot).copies
-      .find((copy) => remoteWorkLaneIdFor(copy.owner) === laneId && fs.existsSync(copy.path)) ?? null;
+      .find((copy) => remoteWorkLaneIdFor(copy.owner) === laneId && fs.existsSync(copy.path))
+      // A person's own folder from another machine, whichever project here answered the call.
+      ?? findRemoteFolderCopyForLane(laneId);
   } catch (error) {
     // Unreadable: say "gone" to the lane lookups, and say so in the log.
     console.warn(`[remote_work] ${error instanceof Error ? error.message : String(error)}`);

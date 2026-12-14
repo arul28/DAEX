@@ -358,20 +358,21 @@ describe("applePlanResolver topologies & safety contracts", () => {
     for (const intent of ["preview", "my-iphone", "share", "ship", "test"] as const) {
       const plan = await resolver.plan({ intent, laneId: "lane", cwd: own, outsideFolders: true });
       expect(plan.target.projectRoot).toBe(real);
-      expect(plan.options.some((option) => option.id.includes("peer-mac:"))).toBe(false);
       for (const step of plan.options.flatMap((option) => option.steps)) {
-        if (readsApp(step.argv)) expect(namesFolder(step.argv)).toBe(true);
+        // Every step on another Mac names the folder (it sends the folder there), a snapshot too.
+        const onOtherMac = step.argv.includes("--machine") && step.argv[step.argv.indexOf("--machine") + 1] !== "cloud";
+        if (readsApp(step.argv) || onOtherMac) expect(namesFolder(step.argv)).toBe(true);
       }
       const ids = plan.options.map((option) => option.id);
-      if (intent === "preview") expect(ids).toEqual(expect.arrayContaining(["local-mac", "cloud-iphone"]));
+      if (intent === "preview") expect(ids).toEqual(expect.arrayContaining(["local-mac", "peer-mac:peer", "cloud-iphone"]));
       if (intent === "my-iphone") expect(ids).toEqual(expect.arrayContaining(["physical-iphone:U1", "appdrop", "testflight-my-iphone"]));
       if (intent === "share") expect(ids).toEqual(expect.arrayContaining(["appdrop", "share-testflight"]));
       if (intent === "ship") expect(ids).toContain("release-local-mac");
     }
 
-    // A computer with no simulator: another Mac would run the lane's copy, so it
-    // is left out; what is left (the cloud iPhone) says it costs credits, and with
-    // nothing left the next step is not this same plan again.
+    // A computer with no simulator: another Mac on the account gets the folder
+    // itself, free and first, with its machine key; the cloud iPhone stays the
+    // paid choice after it.
     const windows = (cloud: boolean) => createApplePlanResolver({
       projectId: "own-win", projectRoot: primary, resolveLaneRoot: async (id) => (id === "lane" ? lane : null),
       prefs: createApplePlanPrefsStore({ db: null }),
@@ -382,13 +383,21 @@ describe("applePlanResolver topologies & safety contracts", () => {
         creditsLeft: 100, planRulesId: null, slotHolder: null, humanHoldActive: false, reason: null,
       }),
     });
-    const cloudOnly = await windows(true).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
-    expect(cloudOnly.options.map((option) => option.id)).toEqual(["cloud-iphone"]);
-    expect(cloudOnly.chosen).toBeNull();
-    expect(cloudOnly.why).not.toMatch(/free/i);
-    const nothing = await windows(false).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
-    expect(nothing.block?.code).toBe("outside_folder_route");
-    expect(nothing.block?.nextSteps.join(" ")).not.toMatch(/--project-root/);
+    const fromWindows = await windows(true).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
+    expect(fromWindows.options.map((option) => option.id)).toEqual(["peer-mac:peer", "cloud-iphone"]);
+    expect(fromWindows.options[0]).toMatchObject({ machineKey: "peer", cost: { kind: "free", requiresSpendConsent: false } });
+    expect(namesFolder(fromWindows.options[0]!.steps[0]!.argv)).toBe(true);
+    expect(fromWindows.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--machine", "peer"]));
+    expect(fromWindows.options[1]?.cost.requiresSpendConsent).toBe(true);
+    const peerOnly = await windows(false).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
+    expect(peerOnly.options.map((option) => option.id)).toEqual(["peer-mac:peer"]);
+    expect(peerOnly.block).toBeFalsy();
+    // An Expo folder there arrives without node_modules: its first preview installs them.
+    const expoOwn = makeTempDir("apple-own-expo-");
+    fs.writeFileSync(path.join(expoOwn, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0", react: "19.0.0", "react-native": "0.81.0" } }));
+    fs.writeFileSync(path.join(expoOwn, "app.json"), JSON.stringify({ expo: { name: "tiny" } }));
+    const expoPlan = await windows(false).plan({ intent: "preview", laneId: "lane", projectRoot: expoOwn, outsideFolders: true });
+    expect(expoPlan.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--workspace-root", fs.realpathSync(expoOwn), "expo", "preview", "--machine", "peer", "--install"]));
 
     // Another DAEX project: its own folder (the person registered their app) is
     // planned; its lane is another chat's work, refused with the folder to name,

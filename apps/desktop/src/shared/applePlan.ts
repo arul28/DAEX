@@ -293,6 +293,8 @@ export type MobilePlanOption = {
   eta?: string | null;
   /** A public link, relay or TestFlight upload always needs an explicit choice. */
   publishes?: boolean;
+  /** The account machine this option runs on (another Mac on the account); absent for this computer and the cloud iPhone. */
+  machineKey?: string;
   steps: MobilePlanStep[];
   prefWrite?: {
     slot: ApplePlanPrefSlot;

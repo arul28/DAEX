@@ -544,7 +544,8 @@ function remoteTargetPath(remotePath: string, localPath: string): string {
 
 export async function pushFileToWorkCopy(
   call: WorkCopyFileCall,
-  input: { localPath: string; remotePath: string; checkout: string },
+  /** `checkout`: the git checkout whose commit makes the copy there; `folder`: a folder sync's own copy there instead (cliRemoteFolder.ts). */
+  input: { localPath: string; remotePath: string } & ({ checkout: string } | { folder: JsonObject }),
 ): Promise<WorkCopyFileResult> {
   const localPath = path.resolve(input.localPath);
   let stat: fs.Stats;
@@ -562,7 +563,7 @@ export async function pushFileToWorkCopy(
     size: stat.size,
     sha256,
     // Enough to make the copy there when this chat has none yet.
-    remoteWork: readLocalHead(input.checkout),
+    ...("folder" in input ? { folder: input.folder } : { remoteWork: readLocalHead(input.checkout) }),
   }), "push_begin");
   const transferId = asString(begun.transferId);
   if (!transferId) throw new Error("The other machine did not open the push.");

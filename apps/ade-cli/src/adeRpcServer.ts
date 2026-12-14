@@ -66,7 +66,14 @@ import {
   RemoteWorkFileError,
   type RemoteWorkFiles,
 } from "../../desktop/src/main/services/remoteWork/remoteWorkFiles";
-import { isRemoteWorkFileOp, type RemoteWorkFileOp } from "../../desktop/src/shared/types/remoteWork";
+import { isRemoteWorkFileOp, REMOTE_WORK_FILE_CHUNK_BYTES, type RemoteWorkFileOp } from "../../desktop/src/shared/types/remoteWork";
+import {
+  applyRemoteFolderSync,
+  findRemoteFolderCopy,
+  openRemoteFolderCopy,
+  remoteFolderArchiveName,
+  RemoteFolderError,
+} from "../../desktop/src/main/services/remoteWork/remoteWorkFolders";
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
@@ -3438,6 +3445,26 @@ async function prepareCallerWorkCopy(
   return { owner, laneId, prepared: answer.prepared };
 }
 
+/**
+ * The calling machine's copy of a folder it synced here (`remoteWork.folder`,
+ * remoteWorkFolders.ts), or null when the call names no folder. A folder
+ * named but never synced is refused: the caller syncs before every build.
+ */
+function callerFolderCopy(session: SessionState, folder: unknown): { laneId: string; path: string } | null {
+  if (!isRecord(folder)) return null;
+  const owner = workCopyOwner(session);
+  const peerDeviceId = parseForeignCallerSessionId(owner)?.peerDeviceId ?? "";
+  const copy = findRemoteFolderCopy(peerDeviceId, folder.id);
+  if (!copy) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "Your app's folder is not on this Mac yet. Run the preview or build again: it sends the folder first.",
+      { code: "folder_copy_missing", retryable: true },
+    );
+  }
+  return { laneId: copy.laneId, path: copy.path };
+}
+
 /** How many of the files a sync kept in place an answer names. */
 const REMOTE_WORK_KEPT_FILES_SHOWN = 20;
 
@@ -3467,6 +3494,17 @@ function remoteWorkDeviceScope(
   prepareOptions: RemoteWorkPrepareOptions = {},
 ) {
   const { remoteWork, laneId: _laneId, projectRoot: _projectRoot, ...rest } = deviceArgs;
+  const folder = callerFolderCopy(session, (remoteWork as Record<string, unknown>).folder);
+  if (folder) {
+    // A person's own folder (no git) the caller synced here first: the copy is ready as it is.
+    return {
+      rest,
+      laneId: folder.laneId,
+      copyExists: (): boolean => true,
+      prepare: async (): Promise<() => void> => () => undefined,
+      withWorkCopy: (value: unknown): unknown => (isRecord(value) ? { ...value, workCopy: { laneId: folder.laneId, folder: true } } : value),
+    };
+  }
   const laneId = remoteWorkLaneIdFor(workCopyOwner(session));
   const request = { ...(remoteWork as Record<string, unknown>), ...(sync ? { sync } : {}) };
   // What the prepared copy adds to the answer's `workCopy`.
@@ -9963,7 +10001,30 @@ async function runTool(args: {
     const op: RemoteWorkFileOp | null = isRemoteWorkFileOp(toolArgs.op) ? toolArgs.op : null;
     try {
       switch (op) {
+        case "folder_state": {
+          // A person's own folder from the calling machine: its copy here
+          // (made when missing) and what the last sync left in it.
+          const copy = openRemoteFolderCopy({
+            peerDeviceId: parseForeignCallerSessionId(owner)?.peerDeviceId ?? "",
+            folderId: isRecord(toolArgs.folder) ? toolArgs.folder.id : null,
+            sourceName: isRecord(toolArgs.folder) ? toolArgs.folder.name : null,
+            machineName: externalChatContext(owner)?.machineName ?? null,
+          });
+          return { laneId: copy.laneId, path: copy.path, manifest: copy.manifest, archiveName: remoteFolderArchiveName(), chunkBytes: REMOTE_WORK_FILE_CHUNK_BYTES };
+        }
+        case "folder_apply": {
+          const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", isRecord(toolArgs.folder) ? toolArgs.folder.id : null);
+          if (!copy) throw new RemoteFolderError("folder_copy_missing", "Your app's folder is not on this Mac yet; run the command again.");
+          const applied = await applyRemoteFolderSync(copy, { archive: toolArgs.archive ?? null, deletes: toolArgs.deletes, manifest: toolArgs.manifest });
+          return { laneId: applied.laneId, written: applied.written, deleted: applied.deleted };
+        }
         case "push_begin": {
+          if (isRecord(toolArgs.folder)) {
+            // The archive of a folder sync's changed files, into the copy's own `incoming` folder.
+            const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", toolArgs.folder.id);
+            if (!copy) throw new RemoteFolderError("folder_copy_missing", "Your app's folder is not on this Mac yet; run the command again.");
+            return files.beginPush({ owner, copyRoot: copy.incoming, path: toolArgs.path, size: toolArgs.size, sha256: toolArgs.sha256 });
+          }
           // Made at the caller's commit when missing, used as it is otherwise
           // (as a lane-less Android call does): a push never syncs the copy.
           const remoteWork = isRecord(toolArgs.remoteWork) ? toolArgs.remoteWork : {};
@@ -9988,7 +10049,7 @@ async function runTool(args: {
           throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `work_copy_file has no step '${asOptionalTrimmedString(toolArgs.op) ?? ""}'.`);
       }
     } catch (error) {
-      if (error instanceof RemoteWorkFileError) {
+      if (error instanceof RemoteWorkFileError || error instanceof RemoteFolderError) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, { code: error.code });
       }
       if (error instanceof JsonRpcError) throw error;

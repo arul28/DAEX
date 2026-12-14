@@ -1,0 +1,387 @@
+/**
+ * Folder copies: a person's own app folder from another machine, here.
+ *
+ * `daex expo preview --machine <this Mac> --project-root <folder>` from a
+ * computer with no simulator (a Windows PC) runs the app in that folder on
+ * this Mac. The folder is often no git repository, so the git work copy
+ * (remoteWorkCopyService.ts) cannot carry it. Instead the caller packs the
+ * folder's files with the cloud iPhone's packer (`prepareNomacDeltaSync` in
+ * cloudPhonePack.ts: never `.env` files, keys, `node_modules`, a repository
+ * inside it or a link, and its `.gitignore` holds) and sends only what
+ * changed since the last sync.
+ *
+ * Rules:
+ *  - DAEX's own folder. Each copy lives under `<DAEX home>/remote-work/folders`,
+ *    never in a project or a checkout here, keyed by the calling machine's
+ *    device id and the folder's id there, so one folder is one copy and a
+ *    second run sends only its edits. The caller names no path here.
+ *  - Nothing outside the copy is written. Every name in an archive and every
+ *    deleted path is checked before tar runs, and tar itself refuses `..`,
+ *    absolute names and writing through a link.
+ *  - Ignored files made here stay: `node_modules` installed here, Metro's
+ *    cache, a compiled build. A sync only writes and deletes what the caller's
+ *    folder lists.
+ *  - Never clutter: a copy unused for a week goes in the hourly sweep.
+ */
+
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { isPathInside } from "../shared/pathCompare";
+import { isPathEscapeError, resolvePathWithinRoot, writeTextAtomic } from "../shared/utils";
+import { workCopyRelativeSegments } from "./remoteWorkFiles";
+import { defaultAdeHome, remoteWorkLaneIdFor, type RemoteWorkCopy, type RemoteWorkLogger } from "./remoteWorkCopyService";
+
+/** A copy no sync touched for this long goes in the sweep. */
+export const REMOTE_FOLDER_COPY_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+/** The most files one sync may list (the caller's whole folder). */
+const MAX_MANIFEST_ENTRIES = 200_000;
+const FOLDER_ID = /^[0-9a-f]{64}$/;
+const ENTRY_HASH = /^(file|executable|symlink):[0-9a-f]{64}$/;
+const META_FILE = "folder.json";
+
+export class RemoteFolderError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+type FolderMeta = {
+  version: 1;
+  key: string;
+  laneId: string;
+  peerDeviceId: string;
+  /** The folder's name on the calling machine, for people reading a list; never a path. */
+  sourceName: string | null;
+  machineName: string | null;
+  createdAt: string;
+  lastUsedAt: string;
+  /** Path → `<kind>:<sha256>` of every file the last sync left in place. */
+  manifest: Record<string, string>;
+};
+
+export type RemoteFolderCopy = {
+  key: string;
+  laneId: string;
+  /** The folder's files: the app's root here. */
+  path: string;
+  /** Where a pushed archive waits for `applyRemoteFolderSync`. */
+  incoming: string;
+  sourceName: string | null;
+  machineName: string | null;
+  createdAt: string;
+  lastUsedAt: string;
+  manifest: Record<string, string>;
+};
+
+const foldersRoot = (adeHome: string): string => path.join(adeHome, "remote-work", "folders");
+
+/** One copy per calling machine and folder: the caller's folder id alone could name another machine's copy. */
+export function remoteFolderKey(peerDeviceId: string, folderId: string): string {
+  return createHash("sha256").update(`${peerDeviceId}\n${folderId}`).digest("hex").slice(0, 24);
+}
+
+/** The lane id a folder copy stands in for, as a work copy's (`remote-work-<12 hex>`). */
+export function remoteFolderLaneId(key: string): string {
+  return remoteWorkLaneIdFor(`folder:${key}`);
+}
+
+export function isRemoteFolderId(value: unknown): value is string {
+  return typeof value === "string" && FOLDER_ID.test(value);
+}
+
+function readMeta(dir: string): FolderMeta | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8")) as Partial<FolderMeta>;
+    if (parsed.version !== 1 || typeof parsed.key !== "string" || typeof parsed.laneId !== "string") return null;
+    const manifest: Record<string, string> = {};
+    if (parsed.manifest && typeof parsed.manifest === "object") {
+      for (const [name, value] of Object.entries(parsed.manifest)) if (typeof value === "string") manifest[name] = value;
+    }
+    return {
+      version: 1,
+      key: parsed.key,
+      laneId: parsed.laneId,
+      peerDeviceId: typeof parsed.peerDeviceId === "string" ? parsed.peerDeviceId : "",
+      sourceName: typeof parsed.sourceName === "string" ? parsed.sourceName : null,
+      machineName: typeof parsed.machineName === "string" ? parsed.machineName : null,
+      createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date(0).toISOString(),
+      lastUsedAt: typeof parsed.lastUsedAt === "string" ? parsed.lastUsedAt : new Date(0).toISOString(),
+      manifest,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeMeta(dir: string, meta: FolderMeta): void {
+  writeTextAtomic(path.join(dir, META_FILE), `${JSON.stringify(meta)}\n`);
+}
+
+function toCopy(dir: string, meta: FolderMeta): RemoteFolderCopy {
+  return {
+    key: meta.key,
+    laneId: meta.laneId,
+    path: path.join(dir, "files"),
+    incoming: path.join(dir, "incoming"),
+    sourceName: meta.sourceName,
+    machineName: meta.machineName,
+    createdAt: meta.createdAt,
+    lastUsedAt: meta.lastUsedAt,
+    manifest: meta.manifest,
+  };
+}
+
+/** A folder's display name from the caller: its last part only, printable, short. */
+function cleanSourceName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.replace(/[\u0000-\u001f\u007f]/g, "").split(/[\\/]/).pop()?.trim().slice(0, 120) ?? "";
+  return name || null;
+}
+
+/**
+ * The calling machine's copy of `folderId`, made when missing; its last use
+ * is now. `adeHome` is this machine's DAEX home.
+ */
+export function openRemoteFolderCopy(input: {
+  peerDeviceId: string;
+  folderId: unknown;
+  sourceName?: unknown;
+  machineName?: string | null;
+  adeHome?: string;
+  now?: () => Date;
+}): RemoteFolderCopy {
+  if (!isRemoteFolderId(input.folderId)) throw new RemoteFolderError("invalid_folder", "The folder to copy here has no valid id.");
+  if (!input.peerDeviceId.trim()) throw new RemoteFolderError("invalid_folder", "Only a command from another machine keeps a folder copy here.");
+  const adeHome = input.adeHome ?? defaultAdeHome();
+  const key = remoteFolderKey(input.peerDeviceId, input.folderId);
+  const dir = path.join(foldersRoot(adeHome), key);
+  const nowIso = (input.now?.() ?? new Date()).toISOString();
+  fs.mkdirSync(path.join(dir, "files"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "incoming"), { recursive: true });
+  const existing = readMeta(dir);
+  const meta: FolderMeta = {
+    version: 1,
+    key,
+    laneId: remoteFolderLaneId(key),
+    peerDeviceId: input.peerDeviceId,
+    sourceName: cleanSourceName(input.sourceName) ?? existing?.sourceName ?? null,
+    machineName: input.machineName?.trim() || existing?.machineName || null,
+    createdAt: existing?.createdAt ?? nowIso,
+    lastUsedAt: nowIso,
+    manifest: existing?.manifest ?? {},
+  };
+  writeMeta(dir, meta);
+  return toCopy(dir, meta);
+}
+
+/** The calling machine's existing copy of `folderId`, or null. Never makes one. */
+export function findRemoteFolderCopy(peerDeviceId: string, folderId: unknown, adeHome: string = defaultAdeHome()): RemoteFolderCopy | null {
+  if (!isRemoteFolderId(folderId) || !peerDeviceId.trim()) return null;
+  const dir = path.join(foldersRoot(adeHome), remoteFolderKey(peerDeviceId, folderId));
+  const meta = readMeta(dir);
+  return meta && fs.existsSync(path.join(dir, "files")) ? toCopy(dir, meta) : null;
+}
+
+function listCopies(adeHome: string): Array<{ dir: string; meta: FolderMeta | null }> {
+  let names: string[];
+  try {
+    names = fs.readdirSync(foldersRoot(adeHome));
+  } catch {
+    return [];
+  }
+  return names.filter((name) => /^[0-9a-f]{24}$/.test(name)).map((name) => {
+    const dir = path.join(foldersRoot(adeHome), name);
+    return { dir, meta: readMeta(dir) };
+  });
+}
+
+/** The folder copy a `remote-work-…` lane id names, as a work copy record, or null. */
+export function findRemoteFolderCopyForLane(laneId: string, adeHome: string = defaultAdeHome()): RemoteWorkCopy | null {
+  for (const { dir, meta } of listCopies(adeHome)) {
+    if (!meta || meta.laneId !== laneId || !fs.existsSync(path.join(dir, "files"))) continue;
+    return {
+      owner: `folder:${meta.key}`,
+      path: path.join(dir, "files"),
+      head: "",
+      branch: null,
+      machineName: meta.machineName,
+      syncedTree: null,
+      createdAt: meta.createdAt,
+      lastUsedAt: meta.lastUsedAt,
+    };
+  }
+  return null;
+}
+
+/** Per copy, one sync at a time. */
+const applying = new Map<string, Promise<unknown>>();
+
+function runTar(args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("tar", args, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr: stderr.slice(-2000) }));
+  });
+}
+
+/** One manifest from the caller: path → `<kind>:<sha256>`, each path a plain one inside the folder. */
+function readManifest(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new RemoteFolderError("invalid_manifest", "The sync did not list the folder's files.");
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > MAX_MANIFEST_ENTRIES) throw new RemoteFolderError("invalid_manifest", `The folder lists over ${MAX_MANIFEST_ENTRIES} files; that is too many to copy.`);
+  const manifest: Record<string, string> = {};
+  for (const [name, hash] of entries) {
+    if (typeof hash !== "string" || !ENTRY_HASH.test(hash)) throw new RemoteFolderError("invalid_manifest", `The sync listed ${name} without its hash.`);
+    manifest[safeRelative(name)] = hash;
+  }
+  return manifest;
+}
+
+/** A caller's path as `/`-separated segments inside the copy, or a refusal. */
+function safeRelative(name: unknown): string {
+  try {
+    return workCopyRelativeSegments(name).join("/");
+  } catch (error) {
+    throw new RemoteFolderError("invalid_path", error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Deletes one listed file (or link) inside the copy; a missing one is fine, a folder is left. */
+function removeInside(root: string, relative: string): void {
+  let target: string;
+  try {
+    // The parent resolved through links must stay in the copy; the name itself is never followed.
+    const parent = resolvePathWithinRoot(root, path.dirname(relative), { allowMissing: true });
+    target = path.join(parent, path.basename(relative));
+  } catch (error) {
+    if (isPathEscapeError(error)) throw new RemoteFolderError("invalid_path", `${relative} leads outside the folder copy; nothing was deleted.`);
+    return;
+  }
+  if (!isPathInside(target, root)) throw new RemoteFolderError("invalid_path", `${relative} leads outside the folder copy; nothing was deleted.`);
+  try {
+    const stat = fs.lstatSync(target);
+    if (!stat.isDirectory()) fs.unlinkSync(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+  }
+}
+
+/**
+ * Puts one sync in place: the pushed archive (`archive`, a name in the
+ * copy's `incoming` folder, or null when nothing changed) is unpacked into
+ * the copy, every path in `deletes` goes, and `manifest` becomes the copy's.
+ * Every name is checked first, so a bad one changes nothing.
+ */
+export async function applyRemoteFolderSync(copy: RemoteFolderCopy, input: {
+  archive: unknown;
+  deletes: unknown;
+  manifest: unknown;
+  now?: () => Date;
+}): Promise<{ path: string; laneId: string; written: number; deleted: number }> {
+  const run = async () => {
+    const manifest = readManifest(input.manifest);
+    const deletes = Array.isArray(input.deletes) ? input.deletes.map(safeRelative) : [];
+    if (deletes.some((name) => name in manifest)) throw new RemoteFolderError("invalid_manifest", "The sync both deletes and keeps one file.");
+    const root = fs.realpathSync.native(copy.path);
+    let archivePath: string | null = null;
+    let written = 0;
+    if (input.archive != null) {
+      const name = typeof input.archive === "string" ? input.archive : "";
+      if (!/^[A-Za-z0-9._-]+\.tar\.gz$/.test(name)) throw new RemoteFolderError("invalid_archive", "The sync named no archive it sent.");
+      archivePath = path.join(copy.incoming, name);
+      if (!fs.existsSync(archivePath)) throw new RemoteFolderError("invalid_archive", "The folder's changes did not arrive here; run the command again.");
+    }
+    try {
+      if (archivePath) {
+        const listed = await runTar(["-tzf", archivePath], root);
+        if (listed.code !== 0) throw new RemoteFolderError("invalid_archive", `Could not read the folder's changes: ${listed.stderr.trim() || "tar failed"}.`);
+        const names = listed.stdout.split("\n").map((line) => line.replace(/\/$/, "")).filter((line) => line && line !== ".");
+        for (const name of names) {
+          const relative = safeRelative(name.replace(/^\.\//, ""));
+          if (!(relative in manifest)) throw new RemoteFolderError("invalid_archive", `The folder's changes hold ${relative}, which the sync did not list.`);
+        }
+        written = names.length;
+        // bsdtar (macOS) and GNU tar refuse `..` and absolute names by default; bsdtar also refuses writing through a link.
+        const unpacked = await runTar(["-xzf", archivePath, "-C", root, "--no-same-owner"], root);
+        if (unpacked.code !== 0) throw new RemoteFolderError("unpack_failed", `Could not unpack the folder's changes here: ${unpacked.stderr.trim() || "tar failed"}.`);
+      }
+      for (const name of deletes) removeInside(root, name);
+    } finally {
+      if (archivePath) fs.rmSync(archivePath, { force: true });
+    }
+    const dir = path.dirname(copy.path);
+    const meta = readMeta(dir);
+    if (meta) writeMeta(dir, { ...meta, manifest, lastUsedAt: (input.now?.() ?? new Date()).toISOString() });
+    copy.manifest = manifest;
+    return { path: copy.path, laneId: copy.laneId, written, deleted: deletes.length };
+  };
+  const previous = applying.get(copy.key) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(run);
+  applying.set(copy.key, next);
+  try {
+    return await next;
+  } finally {
+    if (applying.get(copy.key) === next) applying.delete(copy.key);
+  }
+}
+
+/** Deletes one folder copy (its files, its installed packages, its builds). */
+export function removeRemoteFolderCopy(copy: Pick<RemoteFolderCopy, "path">, adeHome: string = defaultAdeHome(), logger?: RemoteWorkLogger): boolean {
+  const dir = path.dirname(copy.path);
+  if (!isPathInside(dir, foldersRoot(adeHome))) {
+    logger?.warn("remote_work.folder_outside_root", { dir });
+    return false;
+  }
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    return true;
+  } catch (error) {
+    logger?.warn("remote_work.folder_remove_failed", { error: error instanceof Error ? error.message : String(error) });
+    return false;
+  }
+}
+
+/**
+ * Removes folder copies no sync used for a week (`inUse` keeps one whose
+ * lane still has a device or app running). Called from the hourly work-copy sweep.
+ */
+export function sweepRemoteFolderCopies(input: {
+  adeHome?: string;
+  logger?: RemoteWorkLogger;
+  now?: () => number;
+  inUse?: (laneId: string) => boolean;
+} = {}): string[] {
+  const adeHome = input.adeHome ?? defaultAdeHome();
+  const cutoff = (input.now?.() ?? Date.now()) - REMOTE_FOLDER_COPY_MAX_AGE_MS;
+  const removed: string[] = [];
+  for (const { dir, meta } of listCopies(adeHome)) {
+    let lastUsed = meta ? Date.parse(meta.lastUsedAt) : NaN;
+    if (!Number.isFinite(lastUsed)) {
+      try {
+        lastUsed = fs.statSync(dir).mtimeMs;
+      } catch {
+        continue;
+      }
+    }
+    if (lastUsed >= cutoff) continue;
+    if (meta && input.inUse?.(meta.laneId)) continue;
+    if (removeRemoteFolderCopy({ path: path.join(dir, "files") }, adeHome, input.logger)) {
+      removed.push(meta?.laneId ?? path.basename(dir));
+      input.logger?.info("remote_work.folder_swept", { key: path.basename(dir) });
+    }
+  }
+  return removed;
+}
+
+/** A fresh name for a pushed archive in `incoming`. */
+export function remoteFolderArchiveName(): string {
+  return `${randomUUID()}.tar.gz`;
+}
