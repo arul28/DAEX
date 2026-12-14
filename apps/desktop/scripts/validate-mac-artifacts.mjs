@@ -306,8 +306,8 @@ async function assertBundledCaptureHelper(resourcesPath, description) {
 
 async function assertMacAppSleepDisabled(resourcesPath, description) {
   // Prevents macOS App Nap from suspending Electron's main runloop while
-  // unattended/display-locked, which otherwise wedges local IPC servers
-  // (`desktop-bridge.sock`, `gh-token-*.sock`) without blocking system sleep.
+  // unattended/display-locked, which otherwise wedges `desktop-bridge.sock`,
+  // without blocking system sleep (see desktop-auto-update.md, "Platform paths").
   const plistPath = path.join(resourcesPath, "..", "Info.plist");
   const { stdout } = await execFileAsync("/usr/libexec/PlistBuddy", [
     "-c", "Print :NSAppSleepDisabled", plistPath,

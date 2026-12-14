@@ -5723,6 +5723,20 @@ app.whenReady().then(async () => {
     });
   }
 
+  // `gh` and `git` in agent shells and chats ask for the current account token
+  // on every run (githubShellShim.ts). The brain starts shells and hosts that
+  // endpoint, so this process starts its own only with an in-process project
+  // runtime (initContextForProjectRoot), the one thing here that starts shells.
+  // A dev app's `process.resourcesPath` is Electron's own; the launcher it
+  // copies as `gh.exe` is in the app's `resources/native`.
+  const configureInProcessGithubShellShim = (): void => {
+    configureGithubShellShim({
+      env: process.env,
+      logger: getMachineMainLogger(),
+      resourcesPath: app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), "resources"),
+    });
+  };
+
   // Only the in-process runtime reaches this (see __ADE_IN_PROCESS_PROJECT_RUNTIME__);
   // a build without it keeps a stub, and its service graph is not bundled.
   const initContextForProjectRoot = !(typeof __ADE_IN_PROCESS_PROJECT_RUNTIME__ !== "boolean" || __ADE_IN_PROCESS_PROJECT_RUNTIME__)
@@ -5746,6 +5760,8 @@ app.whenReady().then(async () => {
     preserveRecentOrder?: boolean;
     userSelectedProject?: boolean;
   }): Promise<AppContext> => {
+    // This runtime's shells get this process's token endpoint (see above).
+    configureInProcessGithubShellShim();
     // Loaded here, not at the top: only an in-process project runtime (tests,
     // the opt-in desktop sync host) reaches this, so normal daemon-backed builds
     // dead-code-eliminate the entire graph.
@@ -13482,22 +13498,6 @@ app.whenReady().then(async () => {
     getAccountUserId: () => getSharedAccountAuthService({ secretsDir: machineAdeLayout.secretsDir }).getStatus().userId,
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
-  });
-  // `gh` and `git` in this window's agent shells and chats ask for the current
-  // account token on every run (githubShellShim.ts); off, they get a frozen one.
-  // A dev app's `process.resourcesPath` is Electron's own; the launcher it
-  // copies as `gh.exe` is in the app's `resources/native`. Deferred via
-  // setImmediate so shim disk writes / launcher copies and socket binding do
-  // not block first window creation.
-  const githubShellShimResourcesPath = app.isPackaged
-    ? process.resourcesPath
-    : path.join(app.getAppPath(), "resources");
-  setImmediate(() => {
-    configureGithubShellShim({
-      env: process.env,
-      logger: getMachineMainLogger(),
-      resourcesPath: githubShellShimResourcesPath,
-    });
   });
   // Direct GitHub reads with that sign-in (no machine). Account-scoped: no pin.
   registerGithubDirectIpc({
