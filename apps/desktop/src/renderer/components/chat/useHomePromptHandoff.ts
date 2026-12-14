@@ -70,6 +70,9 @@ export function useHomePromptHandoff(args: {
   addAttachments: (attachments: readonly AgentChatFileRef[]) => void;
   focusComposer: () => void;
   submit: () => void;
+  /** Runs when Home handed off a Shell or Import shelf action instead of a chat prompt. */
+  onOpenShell?: () => void;
+  onOpenImport?: () => void;
   /** Whether a queued prompt is for this pane, before its computer and lane settle. */
   coverMatches: (target: HomePromptHandoffTarget) => boolean;
   /** A pane that can take a Home prompt at all: a Work chat draft or Personal Chats. */
@@ -107,6 +110,19 @@ export function useHomePromptHandoff(args: {
       matchesCurrentDestination(candidate.target, current),
     );
     if (!handoff) return;
+
+    if (handoff.action === "shell" || handoff.action === "import") {
+      const applied = current.applyLaunch(handoff);
+      if (applied) {
+        const action = handoff.action;
+        requestAnimationFrame(() => {
+          const latest = argsRef.current;
+          if (action === "shell") latest.onOpenShell?.();
+          else latest.onOpenImport?.();
+        });
+      }
+      return;
+    }
 
     const applied = current.applyLaunch(handoff);
     // Always apply the Home draft (even empty text for file-only sends) so

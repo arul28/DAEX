@@ -3,7 +3,7 @@ import { SizeGlyph } from "./SizeGlyph";
 import { ArrowLeft, CheckCircle, MagnifyingGlass, Plus, SquaresFour, Warning } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
 import { HomeRenderWidgetContext } from "./homeData";
-import { layoutCells, useHomeLayoutStore, type HomeLayoutCell, type HomeWidgetSize, type HomeWidgetType } from "./homeLayout";
+import { canRemoveHomeWidget, layoutCells, useHomeLayoutStore, type HomeLayoutCell, type HomeWidgetSize, type HomeWidgetType } from "./homeLayout";
 import {
   HOME_CLASS_LABEL,
   HOME_GALLERY_ORDER,
@@ -263,7 +263,7 @@ function PickerDetail({ type, metrics, onBack, onAdded }: { type: HomeWidgetType
       <span className="ade-picker-replace">
         <select className="ade-picker-select" value={replaceId} onChange={(event) => setReplaceId(event.target.value)} aria-label="Widget to replace">
           <option value="">Replace…</option>
-          {cells.map((cell) => (
+          {cells.filter((cell) => canRemoveHomeWidget(items, cell.host.id)).map((cell) => (
             <option key={cell.host.id} value={cell.host.id}>{HOME_WIDGET_CATALOG[cell.host.type].title}</option>
           ))}
         </select>

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
-  ArrowUpRight,
   CaretDown,
   ChatCircleDots,
   Check,
@@ -140,9 +139,11 @@ export function HomeProjectPicker({
   };
 
   const hasRemoteMachines = groups.machineItems.some((item) => !item.isLocal);
+  const hasOfflineItems = groups.allProjectItems.some((item) => !item.online);
   // One group needs no heading, and a row needs no "This computer" when every row says it.
   const showGroupLabels = groups.cloudItems.length > 0 && groups.machineItems.length > 0;
   const showPlaces = hasRemoteMachines || webMode;
+  const hasPlaceColumn = showPlaces || groups.cloudItems.length > 0 || hasOfflineItems;
   const machineGroupLabel = webMode
     ? "Your online computers"
     : hasRemoteMachines
@@ -175,15 +176,29 @@ export function HomeProjectPicker({
     const isSelected = item.id === selected?.id;
     const cloud = item.group === "cloud";
     const detail = item.repository || item.row.rp.rootPath;
+    const canOpen = item.online && onOpenTarget != null;
+    const placeLabel = !item.online
+      ? "Offline"
+      : cloud
+        ? BRAND.CLOUD_NAME
+        : showPlaces && item.place
+          ? item.place
+          : null;
     return (
-      <div key={item.id} className="group/row flex items-center gap-0.5">
+      <div
+        key={item.id}
+        className={cn(
+          "group/row relative flex items-center rounded-md transition-colors",
+          item.online && "hover:bg-fg/[0.06]",
+        )}
+      >
         <button
           type="button"
           data-project-result=""
           disabled={!item.online}
           aria-pressed={isSelected}
           title={detail}
-          className={cn(MENU_ITEM_CLASS, "min-w-0 flex-1 text-[12px]")}
+          className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md pl-2 pr-[46px] text-[12px] text-fg/85 focus-visible:bg-fg/[0.06] focus-visible:outline-none disabled:cursor-default disabled:opacity-45"
           onClick={() => {
             onSelect(item);
             onOpenChange(false);
@@ -191,26 +206,37 @@ export function HomeProjectPicker({
         >
           <ProjectGlyph iconDataUrl={item.row.iconDataUrl} rootPath={item.isLocal ? item.row.rp.rootPath : null} />
           <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
-          <span className="flex max-w-[45%] shrink-0 items-center gap-1.5 text-[11px] text-muted-fg/70">
-            {cloud ? <CloudMark size={12} brand /> : null}
-            {!item.online ? <span>Offline</span> : showPlaces && !cloud && item.place ? <span className="truncate">{item.place}</span> : null}
-          </span>
-          <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", isSelected ? "visible" : "invisible")} />
+          {hasPlaceColumn ? (
+            <span className="flex w-[94px] shrink-0 items-center justify-start gap-1 text-left text-[11px] text-muted-fg/70">
+              {cloud ? <CloudMark size={12} brand /> : null}
+              {placeLabel ? <span className="truncate">{placeLabel}</span> : null}
+            </span>
+          ) : null}
         </button>
-        {item.online && onOpenTarget ? (
-          <button
-            type="button"
-            aria-label={`Open ${item.displayName}`}
-            title={`Open ${item.displayName}`}
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-fg/65 opacity-0 transition-all hover:bg-fg/[0.08] hover:text-fg focus-visible:opacity-100 focus-visible:outline-none group-hover/row:opacity-100"
-            onClick={() => {
-              onOpenChange(false);
-              onOpenTarget(item);
-            }}
-          >
-            <ArrowUpRight size={13} weight="bold" aria-hidden />
-          </button>
-        ) : null}
+        <div className="pointer-events-none absolute right-2 top-1/2 flex w-[34px] -translate-y-1/2 items-center justify-end">
+          {isSelected ? (
+            <Check
+              size={12}
+              weight="bold"
+              aria-hidden
+              className={cn("shrink-0 text-fg/80", canOpen && "group-hover/row:hidden group-focus-within/row:hidden")}
+            />
+          ) : null}
+          {canOpen ? (
+            <button
+              type="button"
+              aria-label={`Open ${item.displayName}`}
+              title={`Open ${item.displayName}`}
+              className="pointer-events-auto hidden text-[11px] font-medium text-muted-fg transition-colors hover:text-fg focus-visible:inline-flex focus-visible:text-fg focus-visible:outline-none group-hover/row:inline-flex group-focus-within/row:inline-flex"
+              onClick={() => {
+                onOpenChange(false);
+                onOpenTarget(item);
+              }}
+            >
+              Open
+            </button>
+          ) : null}
+        </div>
       </div>
     );
   };
@@ -240,8 +266,8 @@ export function HomeProjectPicker({
           // covered the greeting and the tab bar. Only the project list scrolls.
           avoidCollisions={false}
           collisionPadding={12}
-          className={cn(POPOVER_SURFACE_CLASS, "flex w-[320px] max-w-[calc(100vw-24px)] flex-col overflow-hidden p-1 font-sans text-fg/85")}
-          style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(420px, var(--radix-popover-content-available-height))" }}
+          className={cn(POPOVER_SURFACE_CLASS, "flex w-[340px] max-w-[calc(100vw-24px)] flex-col overflow-hidden p-1 font-sans text-fg/85")}
+          style={{ zIndex: Z_LAYERS.popover, maxHeight: "min(360px, calc(var(--radix-popover-content-available-height) - 12px))" }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
             if (!openingDialog.current) onClosed?.();
@@ -267,19 +293,46 @@ export function HomeProjectPicker({
               {/* A folder picked before it was a saved project stays listed, so it never vanishes. */}
               {selected?.kind === "local-folder" && !needle ? (
                 <div className="py-0.5">
-                  <button
-                    type="button"
-                    data-project-result=""
-                    aria-pressed
-                    title={selected.rootPath}
-                    className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-                    onClick={() => onOpenChange(false)}
-                  >
-                    <Folder size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                    <span className="min-w-0 flex-1 truncate text-left">{selected.displayName}</span>
-                    <span className="shrink-0 text-[11px] text-muted-fg/70">This computer</span>
-                    <Check size={12} weight="bold" aria-hidden className="shrink-0 text-fg/80" />
-                  </button>
+                  <div className="group/row relative flex items-center rounded-md transition-colors hover:bg-fg/[0.06]">
+                    <button
+                      type="button"
+                      data-project-result=""
+                      aria-pressed
+                      title={selected.rootPath}
+                      className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md pl-2 pr-[46px] text-[12px] text-fg/85 focus-visible:bg-fg/[0.06] focus-visible:outline-none"
+                      onClick={() => onOpenChange(false)}
+                    >
+                      <Folder size={14} className="shrink-0 text-muted-fg" aria-hidden />
+                      <span className="min-w-0 flex-1 truncate text-left">{selected.displayName}</span>
+                      {hasPlaceColumn ? (
+                        <span className="flex w-[94px] shrink-0 items-center justify-start text-left text-[11px] text-muted-fg/70">
+                          <span className="truncate">This computer</span>
+                        </span>
+                      ) : null}
+                    </button>
+                    <div className="pointer-events-none absolute right-2 top-1/2 flex w-[34px] -translate-y-1/2 items-center justify-end">
+                      <Check
+                        size={12}
+                        weight="bold"
+                        aria-hidden
+                        className={cn("shrink-0 text-fg/80", onOpenTarget && "group-hover/row:hidden group-focus-within/row:hidden")}
+                      />
+                      {onOpenTarget ? (
+                        <button
+                          type="button"
+                          aria-label={`Open ${selected.displayName}`}
+                          title={`Open ${selected.displayName}`}
+                          className="pointer-events-auto hidden text-[11px] font-medium text-muted-fg transition-colors hover:text-fg focus-visible:inline-flex focus-visible:text-fg focus-visible:outline-none group-hover/row:inline-flex group-focus-within/row:inline-flex"
+                          onClick={() => {
+                            onOpenChange(false);
+                            onOpenTarget(selected);
+                          }}
+                        >
+                          Open
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
                 </div>
               ) : null}
 

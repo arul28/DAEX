@@ -56,7 +56,7 @@ import { BotsTabBadge } from "../bots/BotsTabBadge";
 import { HomeWidgetGrid, useHomeGridMetrics } from "../home/HomeWidgetGrid";
 import { gridMetrics } from "../home/homeGridPack";
 import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
-import { useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
+import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerGroups,
@@ -214,6 +214,7 @@ export function ProjectWelcomePage() {
   // window), so the hero's buttons end where the cards end.
   const packedGridWidth = useHomeGridMetrics((s) => s.packedWidth);
   const homeMode = useHomeLayoutStore((s) => s.layout.mode);
+  const homeItems = useHomeLayoutStore((s) => s.layout.items);
   const switchChatDashboard = useHomeLayoutStore((s) => s.switchChatDashboard);
   const editingHome = useHomeLayoutStore((s) => s.editing);
   const hiddenApps = useHomeLayoutStore((s) => s.layout.hiddenApps);
@@ -841,7 +842,11 @@ export function ProjectWelcomePage() {
     setComposerDraft("");
     setComposerAttachments([]);
   }, [setComposerAttachments, setComposerDraft]);
-  const { submit: handleHomeComposerSubmit, submitting: composerSubmitting } = useHomeComposerSend({
+  const {
+    submit: handleHomeComposerSubmit,
+    openShelfAction: handleHomeShelfAction,
+    submitting: composerSubmitting,
+  } = useHomeComposerSend({
     webMode,
     workspace,
     activeWebMachine,
@@ -1152,6 +1157,7 @@ export function ProjectWelcomePage() {
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
                   onOpenTarget={handleOpenComposerTarget}
+                  onShelfAction={handleHomeShelfAction}
                   webMode={webMode}
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
@@ -1165,6 +1171,18 @@ export function ProjectWelcomePage() {
                   autoFocus
                 />
               </Suspense>
+
+              <div
+                className="ade-home-chat-widgets"
+                data-multi={layoutCells(homeItems).length > 2 ? "true" : undefined}
+              >
+                <HomeWidgetGrid
+                  style={appearanceStyle}
+                  renderWidget={renderWidget}
+                  minColumnWidth={260}
+                  fillWidth
+                />
+              </div>
 
               {/* Quiet inline desktop link only on Web when the person has no computers or projects yet. */}
               {webMode && !hasOwnComputer && homeRows.length === 0 ? (
@@ -1293,6 +1311,7 @@ export function ProjectWelcomePage() {
                     selected={selectedComposerTarget}
                     onSelectTarget={handleSelectComposerTarget}
                     onOpenTarget={handleOpenComposerTarget}
+                    onShelfAction={handleHomeShelfAction}
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}

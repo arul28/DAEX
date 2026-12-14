@@ -9,6 +9,8 @@ import { useHomeLayoutStore } from "../homeLayout";
 import { useHasOwnComputer } from "../../../state/ownComputers";
 import { useWidgetPreview, useWidgetVisible } from "../HomeWidgetGrid";
 import type { HomeWidgetProps } from "../homeWidgetRegistry";
+import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { GitHubAccessCard } from "../../projects/GitHubAccessCard";
 import "../homeWidgets.css";
 import { BRAND } from "../../../../shared/brand";
 
@@ -111,6 +113,8 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
   // No computer of their own (ADE Web): no machine has history to read, so
   // the card is the plain empty map, not "unavailable on this machine".
   const hasOwnComputer = useHasOwnComputer();
+  const github = useGithubAccountApp();
+  const showGithubConnect = !calendar && github.loaded && github.supported && !github.connected;
 
   return (
     <section className="kit-card ade-home-card ade-contrib" aria-label="Contributions">
@@ -118,7 +122,7 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
         {calendar ? (
           <span className="ade-home-card-scope" title={`GitHub's contribution calendar for your account, plus your chats in ${BRAND.NAME} on this computer.`}>GitHub + {BRAND.NAME}</span>
         ) : hasOwnComputer ? (
-          <span className="ade-home-card-scope">this machine</span>
+          <span className="ade-home-card-scope">this computer</span>
         ) : null}
         {any ? <ContributionSkylineToggle className="ade-contrib-view" view={view} onChange={setView} /> : null}
       </WelcomeCardHead>
@@ -128,10 +132,23 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
         ) : stats === "unavailable" && !calendar && hasOwnComputer ? (
           <div className="ade-home-empty"><span>Activity history is unavailable here.</span></div>
         ) : !any ? (
-          <div className="ade-home-empty">
-            <SquaresFour size={18} aria-hidden />
-            <span>Your first chat starts the map.</span>
-          </div>
+          showGithubConnect ? (
+            <div className="flex flex-1 items-center justify-center px-4 py-3">
+              <GitHubAccessCard
+                state="not_connected"
+                entry="home_card"
+                title="Connect GitHub"
+                description={`See your contributions and unlock free ${BRAND.CLOUD_NAME} computers.`}
+                className="w-full"
+                testId="contributions-github-card"
+              />
+            </div>
+          ) : (
+            <div className="ade-home-empty">
+              <SquaresFour size={18} aria-hidden />
+              <span>Your first chat starts the map.</span>
+            </div>
+          )
         ) : (
           <ContributionSkyline
             data={data}

@@ -3,7 +3,9 @@ import { useNavigate } from "react-router-dom";
 import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
-import { peekHomePromptHandoff, queueHomePromptHandoff, setPendingWorktreeHomeSend } from "../../lib/homePromptHandoff";
+import { peekHomePromptHandoff, queueHomePromptHandoff, setPendingWorktreeHomeSend, type HomePromptHandoffAction } from "../../lib/homePromptHandoff";
+import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
+import type { HomePickerSelection } from "../home/homeProjectPickerModel";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { plainErrorText } from "../../lib/plainError";
 import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
@@ -13,6 +15,14 @@ import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
 import { openHomeWorkDraft } from "./openHomeWorkDraft";
 
 type WebMachine = ReturnType<typeof useWebMachines>[number];
+
+export type HomeShelfActionPayload = {
+  action: HomePromptHandoffAction;
+  target: HomePickerSelection;
+  pick: QuickPromptProjectPick;
+  laneMode: "new-lane" | "primary" | null;
+  laneId: string | null;
+};
 
 /**
  * Sends a Home prompt to its destination: opens the project (a personal chat,
@@ -30,7 +40,11 @@ export function useHomeComposerSend(args: {
   setRowError: (message: string | null) => void;
   /** A send held for a worktree prompt went out: clear Home's box. */
   onWorktreeSendConsumed: () => void;
-}): { submit: (payload: HomeComposerSubmitPayload) => Promise<boolean>; submitting: boolean } {
+}): {
+  submit: (payload: HomeComposerSubmitPayload) => Promise<boolean>;
+  openShelfAction: (payload: HomeShelfActionPayload) => Promise<boolean>;
+  submitting: boolean;
+} {
   const {
     webMode,
     workspace,
@@ -64,7 +78,7 @@ export function useHomeComposerSend(args: {
     const { pick } = launch;
     // Seed Work with the exact machine too. A null machine would first mount
     // the user's saved "Start on" copy and hydrate its draft and lane list.
-    const prompt = { text, modelId, attachments, launch, laneId };
+    const prompt = { text, modelId, attachments, launch, laneId, ...(payload.action ? { action: payload.action } : {}) };
 
     try {
       if (target.kind === "personal") {
@@ -247,5 +261,26 @@ export function useHomeComposerSend(args: {
     workspace,
   ]);
 
-  return { submit, submitting };
+  const openShelfAction = useCallback(
+    (payload: HomeShelfActionPayload): Promise<boolean> =>
+      submit({
+        text: "",
+        modelId: null,
+        attachments: [],
+        target: payload.target,
+        launch: {
+          fastMode: false,
+          pick: payload.pick,
+          laneMode: payload.laneMode,
+          reasoningEffort: null,
+          fastTier: null,
+          permissionMode: null,
+        },
+        laneId: payload.laneId,
+        action: payload.action,
+      }),
+    [submit],
+  );
+
+  return { submit, openShelfAction, submitting };
 }

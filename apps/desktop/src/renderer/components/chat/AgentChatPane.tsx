@@ -24658,7 +24658,7 @@ export function AgentChatPane({
       }
       return !draftNewLaneConfig;
     },
-    applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId }) => {
+    applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId, action }) => {
       const chosenLaneId = explicitLaneId?.trim() || null;
       const laneReady = chosenLaneId
         ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
@@ -24671,7 +24671,7 @@ export function AgentChatPane({
           kind: "status",
         });
       }
-      if (!next) return laneReady;
+      if (action || !next) return laneReady;
       // Home sent a model nobody here is signed in to: apply it as DAEX's
       // pick, not a person's choice, so the free-model draft can still swap
       // in a model that runs (no "Sign in first" dead end on a first send).
@@ -24815,6 +24815,12 @@ export function AgentChatPane({
     focusComposer: () => setComposerFocusRequest((current) => current + 1),
     submit: () => {
       void submit();
+    },
+    onOpenShell: () => {
+      void launchShellForDraftLane();
+    },
+    onOpenImport: () => {
+      setImportBrowserOpen(true);
     },
   });
 

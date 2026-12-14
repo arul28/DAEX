@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, CaretDown, Check, GitBranch, GitFork } from "@phosphor-icons/react";
+import { CaretDown, Check, DownloadSimple, GitBranch, GitFork, Terminal } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -22,7 +22,7 @@ import { arePathsEqual } from "../../lib/pathUtils";
 import { listLanesCoalesced } from "../../lib/laneReadCache";
 import type { NativeControlState } from "../../lib/draftLaunchJobs";
 import { useFastModeEnabled } from "../../lib/fastModePolicy";
-import type { HomePromptLaunch } from "../../lib/homePromptHandoff";
+import type { HomePromptHandoffAction, HomePromptLaunch } from "../../lib/homePromptHandoff";
 import {
   defaultNativeControls,
   openCodePermissionModeForDevin,
@@ -56,6 +56,7 @@ import { resolveDisplayedReasoningEffort } from "../shared/ModelPicker/Reasoning
 import { useReasoningByFamily } from "../shared/ModelPicker/useReasoningByFamily";
 import { familiesFromStatus, familiesWithoutRuntime } from "../shared/ModelPicker/useProviderAuthStatus";
 import { cn } from "../ui/cn";
+import { SmartTooltip } from "../ui/SmartTooltip";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
@@ -82,6 +83,8 @@ export type HomeComposerSubmitPayload = {
   launch: HomePromptLaunch;
   /** An existing lane to send into; null starts a new lane or uses the Main checkout (`launch.laneMode`). */
   laneId: string | null;
+  /** Opens Shell or Import in the destination Work pane instead of submitting a prompt. */
+  action?: HomePromptHandoffAction;
 };
 
 const NO_ATTACHMENTS: AgentChatFileRef[] = [];
@@ -320,6 +323,7 @@ export default function HomeComposer({
   selected,
   onSelectTarget,
   onOpenTarget,
+  onShelfAction,
   webMode,
   hasOwnComputer,
   showChatWithoutProject,
@@ -337,6 +341,13 @@ export default function HomeComposer({
   selected: HomePickerSelection | null;
   onSelectTarget: (selection: HomePickerSelection) => void;
   onOpenTarget?: (selection: HomePickerSelection) => void;
+  onShelfAction?: (payload: {
+    action: HomePromptHandoffAction;
+    target: HomePickerSelection;
+    pick: HomeExecutionPick;
+    laneMode: "new-lane" | "primary" | null;
+    laneId: string | null;
+  }) => Promise<boolean>;
   webMode: boolean;
   hasOwnComputer: boolean;
   showChatWithoutProject: boolean;
@@ -957,18 +968,66 @@ export default function HomeComposer({
               />
             </>
           ) : null}
-          {selected && onOpenTarget ? (
-            <button
-              type="button"
-              disabled={locked}
-              data-testid="home-open-project-btn"
-              title={personal ? "Open projectless chats" : `Open ${selected.displayName}`}
-              className={cn(HOME_SHELF_TRIGGER_CLASS, "ml-auto text-fg/80 hover:text-fg")}
-              onClick={() => onOpenTarget(selected)}
-            >
-              <span>{personal ? "Open chats" : "Open project"}</span>
-              <ArrowUpRight size={12} weight="bold" aria-hidden />
-            </button>
+          {selected && !personal && !isCloudTarget && pick && onShelfAction ? (
+            <div className="ml-auto flex shrink-0 items-center gap-1">
+              <SmartTooltip
+                content={{
+                  label: "Open shell",
+                  description: laneControlValue === "new-lane"
+                    ? "Select a lane first — a shell needs a lane folder."
+                    : "Launch a new shell in the selected lane.",
+                }}
+              >
+                <button
+                  type="button"
+                  className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 font-sans text-[11px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg/85 disabled:cursor-not-allowed disabled:opacity-35"
+                  disabled={locked || laneControlValue === "new-lane"}
+                  data-testid="home-open-shell-btn"
+                  aria-label="Open shell in selected lane"
+                  onClick={() => {
+                    if (laneControlValue === "new-lane") return;
+                    void onShelfAction({
+                      action: "shell",
+                      target: selected,
+                      pick,
+                      laneMode: chosenLane ? null : "primary",
+                      laneId: chosenLane?.id ?? null,
+                    });
+                  }}
+                >
+                  <Terminal size={13} weight="regular" aria-hidden />
+                  Shell
+                </button>
+              </SmartTooltip>
+              <SmartTooltip
+                content={{
+                  label: "Import session",
+                  description: laneControlValue === "new-lane"
+                    ? "Choose the destination lane after opening the importer."
+                    : "Continue a Claude, Codex, Cursor, Droid, OpenCode, or Pi chat here.",
+                }}
+              >
+                <button
+                  type="button"
+                  className="inline-flex h-7 items-center justify-center gap-1.5 rounded-md px-2 font-sans text-[11px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg/85 disabled:cursor-not-allowed disabled:opacity-35"
+                  disabled={locked}
+                  data-testid="home-import-session-btn"
+                  aria-label="Import an external CLI session"
+                  onClick={() => {
+                    void onShelfAction({
+                      action: "import",
+                      target: selected,
+                      pick,
+                      laneMode: chosenLane ? null : laneControlValue === "primary" ? "primary" : "new-lane",
+                      laneId: chosenLane?.id ?? null,
+                    });
+                  }}
+                >
+                  <DownloadSimple size={13} weight="regular" aria-hidden />
+                  Import
+                </button>
+              </SmartTooltip>
+            </div>
           ) : null}
         </div>
       </div>

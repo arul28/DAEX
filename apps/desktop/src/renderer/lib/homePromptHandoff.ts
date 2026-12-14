@@ -44,12 +44,16 @@ export type HomePromptLaunch = ModelPickerSelection & {
   } | null;
 };
 
+export type HomePromptHandoffAction = "shell" | "import";
+
 export type HomePromptHandoff = {
   id: string;
   text: string;
   modelId: string | null;
   launch: HomePromptLaunch;
   laneId?: string | null;
+  /** Opens a draft shelf tool (Shell or Import) instead of submitting a chat prompt. */
+  action?: HomePromptHandoffAction;
   /** Files the Home composer already saved, the same refs a Work draft holds. */
   attachments: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
@@ -91,6 +95,7 @@ export function queueHomePromptHandoff(input: {
   modelId: string | null;
   launch: HomePromptLaunch;
   laneId?: string | null;
+  action?: HomePromptHandoffAction;
   attachments?: readonly AgentChatFileRef[];
   target: HomePromptHandoffTarget;
 }): HomePromptHandoff {
@@ -101,6 +106,7 @@ export function queueHomePromptHandoff(input: {
     modelId: input.modelId,
     launch: input.launch,
     laneId: input.laneId?.trim() || null,
+    ...(input.action ? { action: input.action } : {}),
     attachments: input.attachments ? [...input.attachments] : [],
     target: input.target,
     createdAt: Date.now(),
@@ -108,7 +114,7 @@ export function queueHomePromptHandoff(input: {
   pendingHandoff = entry;
   if (expiryTimer) clearTimeout(expiryTimer);
   expiryTimer = setTimeout(pruneExpired, HANDOFF_TTL_MS + 50);
-  setHomeSendCover({ handoff: entry, phase: "waiting" });
+  if (!input.action) setHomeSendCover({ handoff: entry, phase: "waiting" });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent(HOME_PROMPT_HANDOFF_EVENT, { detail: { id: entry.id } }));
   }
