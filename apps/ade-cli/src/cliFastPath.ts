@@ -192,6 +192,11 @@ export function holdsNestedProjectState(folder: string): boolean {
   return ADE_DIR_NAMES.some((name) => projectAdeDirHoldsState(path.join(folder, name)));
 }
 
+/** A registered project's own root (or a validated lane worktree root) is exactly `folder`. */
+export function isRegisteredProjectRoot(folder: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return lookupRegisteredProject(folder, resolveMachineAdeDir(env), false) != null;
+}
+
 /**
  * The project an app-folder plan runs in: the one this shell stands in, else
  * (a shell outside every project) the one holding the named folder. A folder
@@ -277,8 +282,8 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
   if (plan.ask || plan.help || plan.laneId || plan.planId || plan.timeoutMs) return { handled: false };
   if (plan.projectRoot && leadingProjectRoot) return { handled: false };
   // `--project-root <folder>` names the app folder wherever it is typed (before
-  // `apple` or after `plan`): the plan runs in the project that holds it.
-  // A folder that is not there (or a project id) is the full CLI's to word.
+  // `apple` or after `plan`), as `applePlanFolderRoot` reads it. A folder that
+  // is not there (or a project id) is the full CLI's to word.
   const namedRaw = plan.projectRoot ?? leadingProjectRoot;
   // A network folder is never read here (reading one can start an SMB sign-in).
   if (namedRaw && isNetworkPath(namedRaw)) return { handled: false };
@@ -307,7 +312,9 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
   } else {
     const cwd = process.cwd();
     if (!path.isAbsolute(cwd)) return { handled: false };
-    const registered = applePlanProjectFor(cwd, namedFolder, env);
+    // A leading folder that is a project's own root still names the project.
+    const leadingProject = leadingProjectRoot && namedFolder ? lookupRegisteredProject(namedFolder, adeDir, false) : null;
+    const registered = leadingProject ?? applePlanProjectFor(cwd, namedFolder, env);
     if (!registered) {
       // Only fast-refuse an implicit cwd that has neither a registered parent
       // nor any ancestor `.git`/`.daex`/`.ade` marker. Named folders and nested

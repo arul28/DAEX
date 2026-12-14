@@ -344,7 +344,7 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { assertWordNamesFolder } from "./cliStrayWords";
-import { applePlanProjectFor, holdsNestedProjectState } from "./cliFastPath";
+import { applePlanProjectFor, holdsNestedProjectState, isRegisteredProjectRoot } from "./cliFastPath";
 import { nearestFlag, parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
@@ -50385,8 +50385,9 @@ function targetsAnotherMachine(parsed: ParsedCli): boolean {
  * to the plan, which runs in the shell's own project (as the trailing flag
  * always did), so `--project-root apps\ios` before `apple` no longer stops at
  * "not a project". A folder that is not there is said so here, before any
- * brain is asked. Both placements at once keep their old meanings (project,
- * then app folder).
+ * brain is asked. A leading folder that is a registered project's root, and
+ * both placements at once, keep their old meanings (the project, then the app
+ * folder).
  */
 function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
   const primary = (parsed.command[0] ?? "").toLowerCase();
@@ -50405,6 +50406,9 @@ function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
   const own = readValue([...head], ["--project-root", "--root", "--workspace-root"]);
   const global = parsed.options.projectRoot;
   if (Boolean(own?.trim()) === Boolean(global)) return null;
+  // A leading folder that is a project of its own (or a project id, already
+  // its folder) still names the project the command runs in.
+  if (global && !isNetworkPath(global) && isRegisteredProjectRoot(global)) return null;
   const command = own?.trim()
     ? [...parsed.command]
     : [...head, "--project-root", global!, ...(fence >= 0 ? parsed.command.slice(fence) : [])];
