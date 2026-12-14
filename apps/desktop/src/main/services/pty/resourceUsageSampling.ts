@@ -515,8 +515,11 @@ function electronRoleUsage(
  * machine). A calm-ok caller (the top bar's pressure check) may reuse the
  * last `ps` for a while, depending on what that `ps` showed:
  * - The process trees (the brain, terminals, agents) were far below every
- *   pressure line: reuse it for 30 s. The hidden chip samples on that period
- *   only to decide whether to show itself.
+ *   pressure line: reuse it for 45 s. The hidden chip samples every 30 s
+ *   only to decide whether to show itself, and each sample arrives a little
+ *   more than 30 s after the `ps` it would reuse (the timer starts once the
+ *   answer lands), so a 30 s window was always just missed and every idle
+ *   sample spawned a fresh `ps`. At 45 s every other sample reuses it.
  * - Their CPU was far below the CPU lines, but their memory was not: reuse it
  *   for 10 s. A shown chip samples every 2 s, and with agents holding memory
  *   on a small Mac it can stay shown at rest; memory moves slowly, so a fresh
@@ -524,7 +527,7 @@ function electronRoleUsage(
  * Electron's own numbers and system memory are read fresh on every call, and
  * a fresh caller (Settings > Health) always gets a new `ps`.
  */
-const CALM_PROCESS_SAMPLE_REUSE_MS = 30_000;
+const CALM_PROCESS_SAMPLE_REUSE_MS = 45_000;
 const CPU_CALM_PROCESS_SAMPLE_REUSE_MS = 10_000;
 
 /**

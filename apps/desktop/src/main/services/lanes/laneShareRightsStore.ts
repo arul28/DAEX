@@ -45,6 +45,19 @@ export const LANE_SHARE_LINK_RIGHTS_TABLE = "lane_share_link_rights";
  * guest who claimed in time the link's rights.
  */
 export const LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/**
+ * The shares a guest may still reach this machine for: every stored grant,
+ * plus every link row still kept (younger than
+ * {@link LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS}, bound to `links`' one parameter;
+ * the row stays until revoked or adopted, and a claim made in time is adopted
+ * only while this machine is on). The brain's clean idle exit holds while
+ * their sum is above zero (`headlessHostedLaneShares.ts`, which reads them off
+ * the main thread).
+ */
+export const LANE_SHARE_HOSTED_COUNT_SQL = {
+  grants: `select count(*) as n from ${LANE_SHARE_RIGHTS_TABLE}`,
+  links: `select count(*) as n from ${LANE_SHARE_LINK_RIGHTS_TABLE} where created_at > ?`,
+} as const;
 
 /** `chat`: a chat the guest created, whose settings it may change. */
 export type LaneShareGuestItemKind = "draft" | "comment" | "steer" | "turn" | "chat";

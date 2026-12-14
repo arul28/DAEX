@@ -121,7 +121,8 @@ export function machineAdeHomeHoldsState(dir: string): boolean {
 
 /**
  * Which of `parent/<name>` and `parent/<legacyName>` is the data folder, by the
- * rule at the top of this file. Two exceptions:
+ * rule at the top of this file (mirrored, off the main thread, in
+ * `headlessHostedLaneShares.ts`; keep the two in step). Two exceptions:
  * - When both are real folders and only the legacy one holds state (a
  *   teammate's commit brought `.daex/skills` into a checkout whose state is
  *   still in `.ade`), the legacy one is used. Nothing is moved or merged here.

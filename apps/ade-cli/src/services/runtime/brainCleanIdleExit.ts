@@ -47,8 +47,11 @@ export const BRAIN_SUPERVISOR_RESTART_EXIT_CODE = 75;
 export const BRAIN_CLEAN_IDLE_EXIT_GRACE_MS = 8_000;
 /** How often a held exit looks again (a turn finishing, a terminal closing). */
 export const BRAIN_CLEAN_IDLE_EXIT_RECHECK_MS = 30_000;
-/** A held exit waiting on a schedule (often hours away) looks again this rarely. */
-export const BRAIN_CLEAN_IDLE_EXIT_SCHEDULE_RECHECK_MS = 5 * 60_000;
+/**
+ * A held exit waiting on a schedule (often hours away) or on an account
+ * directory that could not answer looks again this rarely.
+ */
+export const BRAIN_CLEAN_IDLE_EXIT_SLOW_RECHECK_MS = 5 * 60_000;
 /**
  * The longest the teardown after the decision may take before the brain exits
  * anyway, as a stop signal allows. Installers that find it mid-exit wait this
@@ -154,8 +157,23 @@ export type BrainCleanIdleExitFacts = {
   syncPeersConnected: boolean | null;
   /** Phones and computers paired to this machine (`sync-paired-devices.json`). */
   pairedDevices: number | null;
-  /** Signed in to a DAEX account: the phone, the web app and the account's other computers reach this one. */
+  /** Signed in to a DAEX account. Alone it holds nothing: the account's other machines decide ({@link accountOtherMachines}). */
   accountSignedIn: boolean | null;
+  /**
+   * Signed in only: the account's machines other than this one (other
+   * computers and DAEX Cloud computers) in a fresh account-directory answer.
+   * 0 only when the directory answered and lists nothing but this machine;
+   * null when it could not be asked, answered anything but a list, or this
+   * machine's key is unknown. 0 also when it was never asked: not signed in,
+   * or an earlier fact already holds the brain (that fact is the one reported).
+   */
+  accountOtherMachines: number | null;
+  /**
+   * Lane shares and share links this machine hosts in any registered project,
+   * open or not (`LANE_SHARE_HOSTED_COUNT_SQL`): their guests reach it over the relay. 0 also
+   * when never read (an earlier fact already holds the brain).
+   */
+  laneShares: number | null;
   /** Enabled automation rules that run here, in any booted project, personal chats or the scouts scope. */
   automations: number | null;
   /** A booted project's Linear rules or Linear agent want events. */
@@ -175,11 +193,19 @@ export type BrainCleanIdleExitDecision =
  * and for a brain that was never a candidate (embedded, unsupervised, cloud).
  */
 export type BrainIdleExitAnalyticsOutcome =
-  | "completed" | "hold_account" | "hold_devices" | "hold_automations" | "hold_work" | "hold_schedule";
+  | "completed"
+  | "hold_account_unknown"
+  | "hold_other_devices"
+  | "hold_devices"
+  | "hold_automations"
+  | "hold_work"
+  | "hold_schedule";
 
 export function brainIdleExitAnalyticsOutcome(blocker: BrainCleanIdleExitBlocker): BrainIdleExitAnalyticsOutcome | null {
   switch (blocker) {
-    case "account_signed_in": return "hold_account";
+    case "account_unknown": return "hold_account_unknown";
+    case "account_other_devices":
+    case "lane_shares": return "hold_other_devices";
     case "paired_devices":
     case "sync_peer_connected": return "hold_devices";
     case "automations":
@@ -194,7 +220,13 @@ export function brainIdleExitAnalyticsOutcome(blocker: BrainCleanIdleExitBlocker
 
 /** How long a held exit waits before it looks again. */
 function recheckDelayMs(blocker: BrainCleanIdleExitBlocker, recheckMs: number): number {
-  return blocker === "scheduled_wake" ? Math.max(recheckMs, BRAIN_CLEAN_IDLE_EXIT_SCHEDULE_RECHECK_MS) : recheckMs;
+  // An account that could not be read (the directory offline or slow, the
+  // stored session unreadable) is read again rarely: a directory look is a
+  // network request. A hosted share changes over days (a link row ageing
+  // out), and each look reads every project's database.
+  return blocker === "scheduled_wake" || blocker === "account_unknown" || blocker === "lane_shares"
+    ? Math.max(recheckMs, BRAIN_CLEAN_IDLE_EXIT_SLOW_RECHECK_MS)
+    : recheckMs;
 }
 
 export type BrainCleanIdleExitBlocker =
@@ -211,7 +243,11 @@ export type BrainCleanIdleExitBlocker =
   | "remote_run"
   | "sync_peer_connected"
   | "paired_devices"
-  | "account_signed_in"
+  /** Signed in, and the account's machine list (or the sign-in itself) could not be read. */
+  | "account_unknown"
+  /** Signed in, and the account has another computer or DAEX Cloud computer that reaches this one. */
+  | "account_other_devices"
+  | "lane_shares"
   | "automations"
   | "linear_ingress"
   | "scouts"
@@ -221,7 +257,7 @@ export type BrainCleanIdleExitBlocker =
 /**
  * Pure: whether the brain may make its clean idle exit now. `retry` false
  * means the brain stops polling: who it is, or a confirmed reason to stay
- * (an account, a pairing, an automation, a scout), which only a client can
+ * (another machine on the account, a pairing, an automation, a scout), which only a client can
  * change; an unreadable one is retried. The last client leaving still wakes one more look. `retry` true
  * means look again later (work finishing, a client leaving).
  */
@@ -238,10 +274,21 @@ export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainC
   if (facts.wakeHoldLeftMs > 0) return hold("wake_hold");
   if (facts.updateInFlight) return hold("update_in_flight");
   // Who could reach it after it left: kept alive for them. A confirmed setting
-  // stops the polling (an idle signed-in machine must not wake every 30 s to
-  // re-read its account); a value that could not be read is looked at again.
-  if (facts.accountSignedIn !== false) return hold("account_signed_in", facts.accountSignedIn == null);
+  // stops the polling (an idle machine with another device must not wake
+  // every 30 s to re-read it); a value that could not be read is looked at
+  // again. A signed-in account alone no longer holds: only another machine
+  // on it (a computer, a DAEX Cloud computer), a paired device (every phone,
+  // browser or computer that ever connected here, by pairing or by account,
+  // has a pairing record) or a lane share can reach this one.
+  if (facts.accountSignedIn == null) return hold("account_unknown");
+  if (facts.accountSignedIn) {
+    if (facts.accountOtherMachines == null) return hold("account_unknown");
+    if (facts.accountOtherMachines !== 0) return hold("account_other_devices", false);
+  }
   if (facts.pairedDevices !== 0) return hold("paired_devices", facts.pairedDevices == null);
+  // Always looked at again: a link row ages out (or is adopted) with no
+  // client event to wake the check.
+  if (facts.laneShares !== 0) return hold("lane_shares");
   if (facts.syncPeersConnected !== false) return hold("sync_peer_connected");
   // What would stop running.
   if (facts.automations !== 0) return hold("automations", facts.automations == null);
@@ -269,6 +316,14 @@ export type BrainCleanIdleExitFactSources = {
   pairedDevices: () => number | null;
   /** Signed in to a DAEX account; null when the credential store could not be read. */
   accountSignedIn: () => boolean | null;
+  /**
+   * Signed in only: the account's machines other than this one
+   * (`accountOtherMachines.ts`); null when unknown. Asked only after
+   * every local fact is clear, so a held exit makes no request.
+   */
+  accountOtherMachines: () => Promise<number | null>;
+  /** Lane shares and share links hosted across every registered project (`headlessHostedLaneShares.ts`); rejects when unknown. Read only when it decides. */
+  hostedLaneShares: () => Promise<number>;
   /** Null when the scouts could not be started (unknown). */
   scouts: () => number | null;
   updateInFlight: () => boolean;
@@ -308,7 +363,7 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
   });
   const peers = perRuntime("sync_peers", (runtime) => runtime.syncService?.getHostService()?.getPeerStates().length ?? 0);
   const linear = perRuntime("linear_ingress", (runtime) => (runtime.linearIngressService?.wantsEvents() ? 1 : 0));
-  return {
+  const facts: BrainCleanIdleExitFacts = {
     supervised: sources.supervised(),
     embedded: sources.embedded,
     cloudComputer: sources.cloudComputer(),
@@ -326,12 +381,32 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     syncPeersConnected: peers == null ? null : peers > 0,
     pairedDevices: readOrNull("paired_devices", sources.pairedDevices),
     accountSignedIn: readOrNull("account", sources.accountSignedIn),
+    // Filled in below, and only when it decides the exit.
+    accountOtherMachines: 0,
+    // Filled in below, and only when it decides the exit.
+    laneShares: 0,
     automations: perRuntime("automations", (runtime) => (runtime.automationService?.list() ?? [])
       .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
     linearIngress: linear == null ? null : linear > 0,
     scouts: readOrNull("scouts", sources.scouts),
     updateInFlight: sources.updateInFlight(),
   };
+  // Hosted shares are a database read per registered project, and the account
+  // directory a network request: each is asked only when it decides the exit,
+  // so a held exit (a turn running, a paired phone) asks neither.
+  if (decideBrainCleanIdleExit(facts).exit) {
+    facts.laneShares = await sources.hostedLaneShares().catch((error: unknown) => {
+      sources.onReadFailed?.("lane_shares", error);
+      return null;
+    });
+  }
+  if (facts.accountSignedIn === true && decideBrainCleanIdleExit(facts).exit) {
+    facts.accountOtherMachines = await sources.accountOtherMachines().catch((error: unknown) => {
+      sources.onReadFailed?.("account_machines", error);
+      return null;
+    });
+  }
+  return facts;
 }
 
 /**

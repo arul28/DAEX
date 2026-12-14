@@ -400,6 +400,7 @@ import { readGitOriginUrl } from "../../desktop/src/main/services/projects/recen
 import { BRAIN_HEARTBEAT_STALE_MS, readBrainHeartbeat, servesMachineRuntimeEndpoint } from "./services/runtime/brainHeartbeat";
 import { readExistingOsBoundKeyMaterialAsync } from "./services/credentials/osBoundKeyMaterial";
 import { createBrainLogger } from "./services/runtime/brainLogger";
+import { noteAgentTurnSettled } from "./services/runtime/brainIdleMemory";
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
 import { createPushRelayClient } from "./services/push/pushRelayClient";
@@ -4036,11 +4037,17 @@ export async function createAdeRuntime(args: {
           // turn here: upload it now so a rest before the next turn keeps it.
           cloudChatUploader?.noteTurnEnded(sessionId, "completed");
         },
-        onTurnSettled: (event) => captureAgentTurnSettledAnalytics({
-          analytics: productAnalyticsService,
-          projectId,
-          event,
-        }),
+        onTurnSettled: (event) => {
+          // A turn the desktop quit kept running gives back its provider
+          // process as soon as it ends (`brainIdleMemory.ts`); first, so an
+          // analytics failure cannot skip it.
+          noteAgentTurnSettled();
+          captureAgentTurnSettledAnalytics({
+            analytics: productAnalyticsService,
+            projectId,
+            event,
+          });
+        },
         // The `ade chat ask` path, once the runtime exists; before that the
         // chat service writes the same marker without the phone push.
         requestSessionAttention: (request) => runtimeForCtoActions

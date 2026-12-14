@@ -40045,11 +40045,20 @@ async function runServe(
   // deeplink starts it again through the service manager.
   const stopCleanIdleExitMonitor = await (async () => {
     if (embedded || !writesBrainRun) return () => {};
-    const [{ isRuntimeServiceMainProcess }, idleMemory, { activeRemoteRunCount }, { isMachineUpdateInFlight }] = await Promise.all([
+    const [
+      { isRuntimeServiceMainProcess },
+      idleMemory,
+      { activeRemoteRunCount },
+      { isMachineUpdateInFlight },
+      { createAccountOtherMachinesReader },
+      { countHostedLaneSharesOnDisk },
+    ] = await Promise.all([
       import("./serviceManager"),
       import("./services/runtime/brainIdleMemory"),
       import("./services/remoteMcp/remoteMcpRunner"),
       import("./services/runtime/machineUpdateInFlight"),
+      import("./services/account/accountOtherMachines"),
+      import("./services/sync/headlessHostedLaneShares"),
     ]);
     try {
       serviceSupervised = isRuntimeServiceMainProcess();
@@ -40071,6 +40080,15 @@ async function runServe(
         fingerprint: ["brain_idle_exit", "read_fact_failed", fact],
       });
     };
+    // The account's other machines, for a signed-in brain whose every local
+    // fact is clear.
+    const readAccountOtherMachines = createAccountOtherMachinesReader({
+      account: brainAccountAuthService,
+      secretsDir: layout.secretsDir,
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
+        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
+      }),
+    });
     const readFacts = () => readBrainCleanIdleExitFacts({
       supervised: () => serviceSupervised,
       embedded,
@@ -40098,6 +40116,9 @@ async function runServe(
       // the brain for the phone and the account's other computers.
       accountSignedIn: () => accountSessionRetainsMachineOwnership(brainAccountAuthService.getStatus())
         || brainAccountUserId() != null,
+      accountOtherMachines: readAccountOtherMachines,
+      // Every registered project, open or not: a guest's claim opens a closed one.
+      hostedLaneShares: () => countHostedLaneSharesOnDisk(projectRegistry.list().map((record) => record.rootPath)),
       // `scouts` is null here only when their optional start failed: unknown, not none.
       scouts: () => (scouts ? scouts.registry.read().bots.length : null),
       updateInFlight: isMachineUpdateInFlight,
@@ -40146,6 +40167,7 @@ async function runServe(
         // The decision line survives a teardown that dies before the batched write.
         try {
           headlessProjectLogger.flushSync?.();
+          idleMemory.flushBrainIdleMemoryLog();
         } catch {
           // Logging only.
         }
