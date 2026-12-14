@@ -143,6 +143,38 @@ survive between runs. A new copy waits up to 20 s, else answers
   whose menu lists the commands and Stop. Settings › Your computers lists copies
   (`remote_work.list`, `remote_work.delete`).
 
+## A person's own app folder there
+
+`daex expo preview|apple launch … --machine <Mac> --project-root <folder>`
+for a folder that is not the caller's project (often no git repository, on
+a Windows PC with no simulator) cannot use the git work copy. The CLI
+(`cliRemoteFolder.ts`) sends the folder itself instead:
+
+- **What travels.** The cloud iPhone's packer lists and hashes the folder
+  (`prepareNomacDeltaSync` in `cloudPhonePack.ts`): never `.env` files, keys,
+  `node_modules`, a repository inside it or a link; its `.gitignore` holds.
+  Only files whose hash differs from the copy there go, as one `.tar.gz`
+  pushed in chunks (`work_copy_file` ops `folder_state`, `push_begin` with
+  `folder`, `folder_apply`), so the usual wake, keep-awake and permission
+  rules apply. A warm run with nothing changed sends nothing.
+- **Where it lands.** `<ADE_HOME>/remote-work/folders/<key>/files` on that
+  Mac (`remoteWorkFolders.ts`), never its projects. The key is the caller's
+  device plus the folder's id (a hash of its real path, never sent as a
+  path), so two computers never share a copy. The archive must list only
+  names in the new manifest; names, deletes and the archive name are checked
+  against the copy; folders are never deleted, so `node_modules` there stays.
+  Its lane id is `remoteWorkLaneIdFor("folder:<key>")`, so Apple calls use it
+  like a work copy (`findRemoteWorkCopyForLane` falls back to it).
+- **Edits follow.** After an Expo preview the CLI starts `daex expo follow`
+  in the background (one per folder and Mac, a lock file in the temp
+  folder). It watches the folder and syncs each save (150 ms debounce), so
+  Metro there Fast-Refreshes. It stops after 2 hours with no edit or 5
+  failed syncs in a row. A changed `package.json` or lockfile reinstalls the
+  packages there (`expoPreview` with `reinstall`).
+- **Paths.** Answers name the person's folder, not the copy's path there.
+- **Cleanup.** The hourly sweep removes a copy unused for 7 days
+  (`sweepRemoteFolderCopies`).
+
 ## Choosing a machine for new work
 
 Nothing moves by itself; "Least loaded" picks only when someone starts new work.

@@ -1493,7 +1493,9 @@ export async function createMachineRemoteConnection(
       }
       if (options.json !== true) process.stderr.write(`${folderSyncLine(synced, folderMachineName ?? machine)}\n`);
     }
-    const folderParams: JsonObject = { ...params, arguments: { ...toolArgs, args: { ...args, remoteWork: folderRemoteWork(folderId!) } } };
+    // Packages added here since the copy's last install are installed there too.
+    const reinstall = action === "expoPreview" && synced?.dependenciesChanged ? { install: true, reinstall: true } : {};
+    const folderParams: JsonObject = { ...params, arguments: { ...toolArgs, args: { ...args, ...reinstall, remoteWork: folderRemoteWork(folderId!) } } };
     const { params: appleCall, copyTo } = takeScreenshotCopyTarget(folderParams);
     const proofAction = appleActionFiledAsProof(appleCall);
     let answer: unknown;
@@ -1507,15 +1509,19 @@ export async function createMachineRemoteConnection(
     const failed = isRecord(answer) && (answer.isError === true || answer.ok === false);
     let follows = false;
     if (action === "expoPreview" && !failed) {
-      follows = startFolderFollower({ machine, root: folderRoot!, socketPath: options.socketPath ?? null }).pid != null;
+      follows = startFolderFollower({ machine, root: folderRoot!, appPath: asString(args.path), socketPath: options.socketPath ?? null }).pid != null;
       if (follows && options.json !== true) {
         process.stderr.write(`Edits you save in ${path.basename(folderRoot!)} reach ${folderMachineName ?? machine} as you go, so Fast Refresh shows them.\n`);
       }
     }
     answer = withLocalFolderPath(answer, synced?.remotePath ?? null, folderRoot!);
     const record = appleActionResult(answer);
+    // Dependencies went into the folder's copy there, not into the folder here.
+    const installedThere = record && asString(record.dependenciesInstalledIn)
+      ? { dependenciesInstalledIn: `${path.basename(folderRoot!)} on ${folderMachineName ?? machine}` }
+      : {};
     const withFolder = record && synced
-      ? withAppleActionResult(answer, { ...record, folderSync: { sent: synced.sent, deleted: synced.deleted, bytes: synced.bytes, ms: synced.ms, followsEdits: follows } })
+      ? withAppleActionResult(answer, { ...record, ...installedThere, folderSync: { sent: synced.sent, deleted: synced.deleted, bytes: synced.bytes, ms: synced.ms, followsEdits: follows } })
       : answer;
     return copyTo ? await bringRemoteScreenshotHere(withFolder, copyTo) : withFolder;
   };
@@ -1541,7 +1547,23 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params?.name === "work_copy_file" && isRecord(params.arguments) && params.arguments.op === "folder_follow") {
         // `daex expo follow` (started in the background by a folder preview): edits here reach the copy there.
         if (!folderRoot) throw new CliUsageError(`${BRAND.CLI} expo follow keeps your own app folder in step with another Mac: pass --project-root <folder>.`);
-        const followed = await followFolderEdits(folderFileCall, { machine, root: folderRoot });
+        const appPath = asString(params.arguments.path);
+        const followed = await followFolderEdits(folderFileCall, {
+          machine,
+          root: folderRoot,
+          // A changed package list: install it there and reload the preview on the running Metro.
+          onSync: async (synced) => {
+            if (!synced.dependenciesChanged) return;
+            await callRemote("ade/actions/call", {
+              name: "run_ade_action",
+              arguments: {
+                domain: "ios_simulator",
+                action: "expoPreview",
+                args: { ...(appPath ? { path: appPath } : {}), install: true, reinstall: true, remoteWork: folderRemoteWork(folderId!) },
+              },
+            });
+          },
+        });
         return { ...followed, machine };
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && folderRoot && folderId

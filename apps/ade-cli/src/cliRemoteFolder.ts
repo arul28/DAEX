@@ -45,7 +45,12 @@ export type RemoteFolderSyncResult = {
   /** Bytes of the archive sent; 0 when nothing changed. */
   bytes: number;
   ms: number;
+  /** A package list or lockfile changed in a copy that had files already, so its packages there need installing again. */
+  dependenciesChanged: boolean;
 };
+
+/** Files whose change means the app's packages changed. */
+const DEPENDENCY_FILES = new Set(["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb"]);
 
 /**
  * Brings the other Mac's copy of `root` up to date: what it holds
@@ -88,7 +93,9 @@ export async function syncFolderToMachine(call: WorkCopyFileCall, root: string):
     ? applied.laneId
     : isRecord(state) && typeof state.laneId === "string" ? state.laneId : null;
   const remotePath = isRecord(state) && typeof state.path === "string" ? state.path : null;
-  return { folderId: folder.id, laneId, remotePath, sent: changed.length, deleted: deletes.length, bytes, ms: Date.now() - started };
+  const dependenciesChanged = Object.keys(remote).length > 0
+    && [...changed, ...deletes].some((name) => DEPENDENCY_FILES.has(name.split("/").pop() ?? ""));
+  return { folderId: folder.id, laneId, remotePath, sent: changed.length, deleted: deletes.length, bytes, ms: Date.now() - started, dependenciesChanged };
 }
 
 /** One line for stderr after a sync, in plain words. */
@@ -143,7 +150,7 @@ export function runningFollower(machine: string, root: string): number | null {
  * unless one runs already. It outlives this command and stops by itself
  * (`FOLDER_FOLLOW_IDLE_MS` with no edit, or the Mac stops answering).
  */
-export function startFolderFollower(input: { machine: string; root: string; socketPath?: string | null }): { started: boolean; pid: number | null } {
+export function startFolderFollower(input: { machine: string; root: string; appPath?: string | null; socketPath?: string | null }): { started: boolean; pid: number | null } {
   const running = runningFollower(input.machine, input.root);
   if (running) return { started: false, pid: running };
   const script = process.argv[1];
@@ -154,6 +161,7 @@ export function startFolderFollower(input: { machine: string; root: string; sock
     "expo", "follow",
     "--machine", input.machine,
     "--project-root", path.resolve(input.root),
+    ...(input.appPath ? ["--path", input.appPath] : []),
     ...(input.socketPath ? ["--socket", input.socketPath] : []),
   ], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
   child.on("error", () => undefined);
@@ -171,7 +179,8 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
   machine: string;
   root: string;
   idleMs?: number;
-  onSync?: (result: RemoteFolderSyncResult) => void;
+  /** Runs after each sync, before the next one starts. */
+  onSync?: (result: RemoteFolderSyncResult) => Promise<void> | void;
 }): Promise<{ syncs: number; reason: "idle" | "failing" | "already_running" }> {
   const folderId = remoteFolderId(input.root);
   const lock = followLockPath(input.machine, folderId);
@@ -197,7 +206,8 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
         const result = await syncFolderToMachine(call, input.root);
         syncs += 1;
         failures = 0;
-        input.onSync?.(result);
+        // A failed follow-up (a package install there) never stops the edits.
+        await Promise.resolve(input.onSync?.(result)).catch(() => undefined);
       } catch {
         failures += 1;
         if (failures >= FOLLOW_MAX_FAILURES) {

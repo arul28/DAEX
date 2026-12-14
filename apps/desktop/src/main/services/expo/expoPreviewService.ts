@@ -455,7 +455,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     let node: ExpoNodeRuntime | null = null;
     const nodeRuntime = async () => (node ??= await resolveExpoNodeRuntime());
     let installedIn: string | null = null;
-    if (!resolveExpoCliScript(appDir) && args.install) {
+    if (args.install && (args.reinstall || !resolveExpoCliScript(appDir))) {
       installedIn = await installDependencies(appDir, root, await nodeRuntime());
       mark("install");
     }
