@@ -242,7 +242,7 @@
 }
 
 .ade-apple-plan-row:has(input:focus-visible) {
-  outline: 2px solid var(--ap-violet);
+  outline: 2px solid var(--ap-violet, var(--color-accent));
   outline-offset: -2px;
 }
 
@@ -328,7 +328,7 @@
   left: 50%;
   top: calc(100% + 8px);
   width: max-content;
-  max-width: min(340px, 70vw);
+  max-width: min(340px, 70vw, calc(100cqw - 16px));
   padding: 12px 14px;
   border-radius: 12px;
   background: #221e2c;
@@ -337,7 +337,7 @@
   box-shadow: 0 20px 40px -16px rgba(4, 2, 14, 0.9);
   opacity: 0;
   visibility: hidden;
-  transform: translate(-50%, -4px);
+  transform: translate(calc(-50% + var(--tip-shift, 0px)), -4px);
   transition: opacity 120ms ease, transform 120ms ease, visibility 120ms;
   pointer-events: none;
 }
@@ -346,7 +346,7 @@
 .ade-apple-plan-tip[data-up="true"] .ade-apple-plan-tip-pop {
   top: auto;
   bottom: calc(100% + 8px);
-  transform: translate(-50%, 4px);
+  transform: translate(calc(-50% + var(--tip-shift, 0px)), 4px);
 }
 
 [data-theme="light"] .ade-apple-plan-tip-pop { background: #ffffff; color: #3c3850; border-color: rgba(20, 17, 31, 0.1); box-shadow: 0 1px 2px rgba(20, 17, 31, 0.05), 0 20px 40px -18px rgba(20, 17, 31, 0.35); }
@@ -356,8 +356,14 @@
 .ade-apple-plan-tip[data-open="true"] .ade-apple-plan-tip-pop {
   opacity: 1;
   visibility: visible;
-  transform: translate(-50%, 0);
+  transform: translate(calc(-50% + var(--tip-shift, 0px)), 0);
   pointer-events: auto;
+}
+
+.ade-apple-plan-tip[data-dismissed="true"] .ade-apple-plan-tip-pop {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .ade-apple-plan-tip-pop ul {
@@ -445,7 +451,7 @@
 
 .ade-apple-plan-price[data-cost="free"] { color: var(--ap-live); }
 .ade-apple-plan-price[data-cost="credits"] { color: var(--ap-lilac); }
-.ade-apple-plan-price[data-cost="external"] { color: var(--ap-ink-2); font-weight: 500; white-space: normal; max-width: 15ch; }
+.ade-apple-plan-price[data-cost="external"] { color: var(--ap-ink-2); font-weight: 500; }
 
 .ade-apple-plan-eta {
   font-size: 12.5px;
@@ -566,7 +572,7 @@
 .ade-apple-plan-tip-btn:focus-visible,
 .ade-apple-plan-setup-link:focus-visible,
 .ade-apple-plan-text-btn:focus-visible {
-  outline: 2px solid var(--ap-violet);
+  outline: 2px solid var(--ap-violet, var(--color-accent));
   outline-offset: 2px;
 }
 
@@ -617,8 +623,16 @@
   --ap-violet: var(--color-accent-text);
 }
 
+/* Narrow (the smallest composer): price and time drop under the caption so every line stays on one line. */
 @container (max-width: 520px) {
-  .ade-apple-plan-row-main { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .ade-apple-plan-row-main { grid-template-columns: auto minmax(0, 1fr); row-gap: 6px; }
+  .ade-apple-plan-row-cost { grid-column: 2; flex-direction: row; align-items: baseline; gap: 10px; text-align: left; }
+  .ade-apple-plan-rec { display: none; }
+  /* Set it up opens its own Check again: the row keeps one link so it fits. */
+  .ade-apple-plan-row-links:has(.ade-apple-plan-setup-link) .ade-apple-plan-text-btn { display: none; }
+  .ade-apple-plan-check { flex-wrap: wrap; row-gap: 6px; padding-block: 8px; }
+  .ade-apple-plan-check-label { flex-basis: calc(100% - 30px); }
+  .ade-apple-plan-fix-btn { margin-left: 30px; }
   .ade-apple-plan-radio { display: none; }
   .ade-apple-plan-setup { margin-left: 14px; }
   .ade-apple-plan-actions { width: 100%; }

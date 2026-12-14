@@ -28,6 +28,6 @@ export function buildApplePhoneLinkCard(
     phoneLink,
     fallbackText: link.kind === "install_link"
       ? `${app} is ready to install: ${link.url}`
-      : `${app} is ready in Expo Go. Open it from ${BRAND.NAME} on your iPhone.`,
+      : `${app} is ready. Open it in ${BRAND.NAME} on your iPhone.`,
   };
 }

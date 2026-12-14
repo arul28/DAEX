@@ -41,7 +41,6 @@ import {
 import { isPlaceholderBundleId, type AscAppRecordLookup } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
 import { quoteShellArg } from "../../../shared/shell";
-import { CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
 import {
@@ -554,16 +553,16 @@ function capitalized(text: string): string {
 }
 
 /** One line on what a Mac does; the first one on the card says it in full. */
-function macSubtitle(intent: MobilePlanIntent, place: string, lead: boolean): string {
-  if (intent === "test") return `Runs the tests on ${place} and shows the results here.`;
-  return lead ? `Runs on an iPhone simulator on ${place}. You’ll see it here, live.` : `Runs on an iPhone simulator on ${place}.`;
+function macSubtitle(intent: MobilePlanIntent, lead: boolean): string {
+  if (intent === "test") return "Runs the tests, results here.";
+  return lead ? "iPhone simulator, live here." : "Runs an iPhone simulator.";
 }
 
 function macNeeds(intent: MobilePlanIntent, place: string, local: boolean): string[] | undefined {
   if (intent === "test") return undefined;
   return [
-    `Your app opens on an iPhone simulator on ${place} and streams here, so you can tap around.`,
-    local ? "Nothing to install." : `${capitalized(place)} just needs to be on. Nothing to install.`,
+    "Streams here so you can tap around.",
+    local ? "Nothing to install." : `Just keep ${place} on.`,
   ];
 }
 
@@ -580,11 +579,11 @@ function peerUnavailable(peer: ApplePlanPeerMac): { unavailable: string; setup: 
   const place = `your ${peer.name}`;
   if (!peer.online) {
     return peer.sleeping || peer.asleepPersonalMac
-      ? { unavailable: "Asleep", setup: [`Wake ${place}: open the lid or press a key.`, `Keep ${BRAND.NAME} open on it, then ask me again.`] }
-      : { unavailable: "Offline", setup: [`Turn on ${place} and open ${BRAND.NAME} on it.`, "Then ask me again."] };
+      ? { unavailable: "Asleep", setup: [`Wake ${place}.`, "Open the lid or press a key.", `Keep ${BRAND.NAME} open on it.`, "Then ask me again."] }
+      : { unavailable: "Offline", setup: [`Turn on ${place}.`, `Open ${BRAND.NAME} on it.`, "Then ask me again."] };
   }
   if (peer.xcodeVersion && !peer.xcodeMeetsProject) {
-    return { unavailable: "Needs a newer Xcode", setup: [`Update Xcode on ${place} from the App Store.`, "Open it once to finish setup, then ask me again."] };
+    return { unavailable: "Needs a newer Xcode", setup: [`Update Xcode on ${place}.`, "Open it once to finish setup.", "Then ask me again."] };
   }
   return null;
 }
@@ -594,13 +593,15 @@ function cloudRate(cloud: MobilePlanFacts["cloudIphone"]): number | null {
 }
 
 /** The cloud iPhone's "?": what it costs, and that it stops by itself. */
-function cloudIphoneNeeds(cloud: MobilePlanFacts["cloudIphone"]): string[] {
+function cloudIphoneNeeds(cloud: MobilePlanFacts["cloudIphone"], eligibility?: CloudPhoneEligibilityFacts): string[] {
+  // A running phone reports its own idle time; the next one's depends on where it starts.
+  const idleMinutes = eligibility?.activeSession ? Math.max(1, Math.round(eligibility.activeSession.idleSeconds / 60)) : null;
   const perMin = cloudRate(cloud);
   return [
-    perMin != null
-      ? `Charges only while it runs: ${perMin} credits a minute, so 10 minutes is about ${Math.round(perMin * 10)} credits.`
-      : "Charges only while it runs, by the minute.",
-    `It stops by itself after ${CLOUD_PHONE_IDLE_MINUTES} minutes with nothing happening.`,
+    ...(perMin != null
+      ? [`${perMin} credits a minute, only while it runs.`, `10 minutes is about ${Math.round(perMin * 10)} credits.`]
+      : ["Charged by the minute, only while it runs."]),
+    idleMinutes ? `Stops after ${idleMinutes} idle minutes.` : "Stops by itself when idle.",
     "Your agent stops it when it’s done.",
   ];
 }
@@ -611,14 +612,14 @@ function cloudIphoneUnavailable(
 ): { unavailable: string; setup: string[] } {
   switch (reason) {
     case "out_of_credits":
-      return { unavailable: "Out of credits", setup: [`Add credits in Settings › ${BRAND.CLOUD_NAME}.`, "Then ask me again."] };
+      return { unavailable: "Out of credits", setup: ["Add credits in Settings.", "Then ask me again."] };
     case "busy":
     case "human_hold":
       return { unavailable: "In use", setup: ["Someone is using it right now.", "Try again when they’re done."] };
     case "plan_required":
-      return { unavailable: "Needs a paid plan", setup: [`Building this app in the cloud needs a paid ${BRAND.CLOUD_NAME} plan.`, `Upgrade in Settings › ${BRAND.CLOUD_NAME}, then ask me again.`] };
+      return { unavailable: "Needs a paid plan", setup: [`Needs a paid ${BRAND.CLOUD_NAME} plan.`, "Upgrade in Settings.", "Then ask me again."] };
     default:
-      return { unavailable: "Not available right now", setup: [`Check that you’re signed in to ${BRAND.CLOUD_NAME} in Settings.`, "Then ask me again."] };
+      return { unavailable: "Not available right now", setup: [`Sign in to ${BRAND.CLOUD_NAME} in Settings.`, "Then ask me again."] };
   }
 }
 
@@ -627,22 +628,31 @@ function cloudIphoneUnavailable(
  * Never its id or OS build: the person doesn't know those.
  */
 function phoneName(device: ApplePlanPhysicalIphone, all: readonly ApplePlanPhysicalIphone[]): string {
-  if (all.filter((other) => other.name === device.name).length < 2 || !device.model) return device.name;
-  return `${device.name} (${device.model})`;
+  const sameName = all.filter((other) => other.name === device.name);
+  if (sameName.length < 2) return device.name;
+  const base = device.model ? `${device.name} (${device.model})` : device.name;
+  // Same name and model too: by how it's connected, else by its place in the list.
+  const twins = sameName.filter((other) => (other.model ?? null) === (device.model ?? null));
+  if (twins.length < 2) return base;
+  const transport = { usb: "cable", wifi: "Wi‑Fi", unknown: null }[device.transport];
+  if (transport && twins.filter((other) => other.transport === device.transport).length === 1) return `${base}, ${transport}`;
+  return `${base} ${twins.indexOf(device) + 1}`;
 }
 
-const physicalIphoneSubtitle = (mac: string) => `Installs straight from ${mac}. The quickest way to try changes.`;
+// Every line here fits one line on a phone and on desktop: short, never wrapped.
+const physicalIphoneSubtitle = (mac: string) => `Installs from ${mac}.`;
 const physicalIphoneNeeds = (mac: string) => [
-  `${capitalized(mac)} installs the app on your iPhone directly, like Xcode does.`,
-  "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
+  `${capitalized(mac)} installs it directly.`,
+  "Free. A free Apple ID lasts 7 days.",
 ];
-/** Getting an iPhone ready for a direct install, the first time, step by step. */
-const physicalIphoneSetup = (mac: string) => [
-  `Plug your iPhone into ${mac} with a cable. After the first time, being on the same Wi‑Fi is enough.`,
-  "Unlock your iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
-  "First time only: on your iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep the phone plugged in for a minute, then look again.",
-  "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
-  "Keep the phone unlocked, then tap Check again.",
+/** Getting an iPhone ready for a direct install, the first time: one short line a step. */
+const PHYSICAL_IPHONE_SETUP = [
+  "Plug your iPhone in with a cable.",
+  "Unlock it. Tap Trust if asked.",
+  "Settings › Privacy & Security.",
+  "Turn on Developer Mode.",
+  "Restart, unlock, tap Turn On.",
+  "Keep it unlocked, then Check again.",
 ];
 /**
  * The same, for a card read on a phone. That phone may not be the plugged-in
@@ -655,12 +665,12 @@ const physicalIphoneOnPhone = (mac: string, ready: boolean, deviceName: string |
   // Not ready yet: the cable is the next step. Ready: it's already paired.
   return {
     label: ready ? `Install from ${mac}` : `Plug into ${mac}`,
-    subtitle: ready ? `${capitalized(mac)} installs it on ${phone}.` : `${capitalized(mac)} installs it on ${phone} over a cable.`,
+    subtitle: ready ? `Onto ${phone}.` : `Over a cable from ${mac}.`,
     needs: [
-      `${capitalized(mac)} installs the app on ${phone} directly, like Xcode does.`,
-      "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
+      `${capitalized(mac)} installs it directly.`,
+      "Free. A free Apple ID lasts 7 days.",
     ],
-    setup: physicalIphoneSetup(mac),
+    setup: [...PHYSICAL_IPHONE_SETUP],
   };
 };
 
@@ -681,8 +691,8 @@ function phoneUnavailable(devices: readonly ApplePlanPhysicalIphone[]): string {
   }
 }
 
-const TESTFLIGHT_COST = { kind: "free" as const, label: "Needs paid Apple account", outsideAccount: true, requiresSpendConsent: false };
-const TESTFLIGHT_EXPLAINER = "TestFlight is Apple’s app for installing test builds before they’re on the App Store.";
+const TESTFLIGHT_COST = { kind: "free" as const, label: "Paid Apple account", outsideAccount: true, requiresSpendConsent: false };
+const TESTFLIGHT_EXPLAINER = "TestFlight: Apple’s app for test builds.";
 
 function cloudIphoneSupportsAppPlatform(app: MobilePlanFacts["app"]): boolean {
   if (app.platformTargets.length === 0) return true;
@@ -854,34 +864,35 @@ function expoGoPhoneOption(input: {
   const newer = compatibility && compatibility.projectSdk != null && compatibility.appStoreSdk != null
     && compatibility.projectSdk > compatibility.appStoreSdk;
   const off = !input.laneId
-    ? { unavailable: "Not set up yet", setup: ["Ask me to set this app up for your phone first.", "Then ask me again."] }
+    ? { unavailable: "Not set up yet", setup: ["Ask me to set it up for your phone.", "Then ask me again."] }
     : !compatibility || compatibility.offline
       ? { unavailable: "Couldn’t check", setup: [`Check that ${hostPlace(facts.host)} is online.`, "Then ask me again."] }
       : !compatibility.compatible
         ? newer
-          ? { unavailable: "Expo Go is behind", setup: ["This app uses a newer Expo version than the Expo Go app does yet.", "Use the install link instead, or ask me to move the app to the version Expo Go has."] }
-          : { unavailable: "Needs an update", setup: ["This app uses an older Expo version than Expo Go supports.", "Ask me to update it, then ask me again."] }
-        : null;
+          ? { unavailable: "Expo Go is behind", setup: ["Expo Go is on an older Expo.", "Use the install link instead.", "Or ask me to match Expo Go."] }
+          : { unavailable: "Needs an update", setup: ["This app’s Expo is too old.", "Ask me to update it.", "Then ask me again."] }
+        // The phone preview starts Metro from the app's own packages: none, no preview.
+        : facts.app.dependenciesInstalled === false
+          ? { unavailable: "Packages missing", setup: ["Its packages aren’t installed yet.", "Ask me to install them.", "Then ask me again."] }
+          : null;
   return {
     id: "expo-go-phone",
     label: preview ? "Your iPhone, with Expo Go" : "Expo Go",
-    subtitle: preview
-      ? "Scan a code to open it in the Expo Go app."
-      : "Scan a code to open it in the Expo Go app. Changes show up instantly.",
+    subtitle: "Scan a code with your iPhone.",
     needs: [
-      "Install Expo Go from the App Store (free).",
-      preview ? "Scan the code with your iPhone camera and your app opens in Expo Go." : "Scan the code with your iPhone camera.",
-      preview
-        ? "Your computer sends the app to your phone, so it works while your computer is on. Changes show up on your phone right away."
-        : "Your computer sends the app to your phone, so it works while your computer is on. It isn’t installed as its own app.",
+      "Get Expo Go from the App Store. Free.",
+      "Scan the code with your camera.",
+      "Runs from your computer while it’s on.",
+      preview ? "Changes show up right away." : "It isn’t installed as its own app.",
     ],
     // Read on the phone itself: no code to scan, the button opens Expo Go.
     onPhone: {
-      label: "Open in Expo Go on this iPhone",
-      subtitle: "Changes show up instantly.",
+      label: "Open in Expo Go",
+      subtitle: "Changes show up right away.",
       needs: [
-        "Install Expo Go from the App Store (free).",
-        `${capitalized(hostPlace(facts.host))} sends the app to this iPhone, so it works while it’s on. It isn’t installed as its own app.`,
+        "Get Expo Go from the App Store. Free.",
+        `Runs from ${hostPlace(facts.host)} while it’s on.`,
+        "It isn’t installed as its own app.",
       ],
     },
     eta: "About 1 min",
@@ -1109,7 +1120,7 @@ export function resolveMobilePlan(input: {
       options.push({
         id: "local-mac",
         label: name,
-        subtitle: macSubtitle(intent, hostPlace(facts.host), true),
+        subtitle: macSubtitle(intent, true),
         eta: intent === "test" ? "2–4 min" : facts.host.hasLaneSimulator ? "About 1 min" : "2–4 min",
         needs: macNeeds(intent, hostPlace(facts.host), true),
         recommended: true,
@@ -1142,7 +1153,7 @@ export function resolveMobilePlan(input: {
       options.push({
         id: `peer-mac:${peer.machineKey}`,
         label: peer.name,
-        subtitle: macSubtitle(intent, place, !off && lead()),
+        subtitle: macSubtitle(intent, !off && lead()),
         eta: peerEta(peer, intent),
         needs: macNeeds(intent, place, false),
         recommended: !off && lead(),
@@ -1192,10 +1203,10 @@ export function resolveMobilePlan(input: {
         id: "cloud-iphone",
         label: `${BRAND.CLOUD_NAME} iPhone`,
         subtitle: intent === "test"
-          ? "Runs the tests on a virtual iPhone in the cloud."
-          : "A virtual iPhone in the cloud, for when your Macs are busy or off.",
+          ? "Tests on a virtual iPhone."
+          : "A virtual iPhone in the cloud.",
         eta: "1–2 min",
-        needs: cloudIphoneNeeds(facts.cloudIphone),
+        needs: cloudIphoneNeeds(facts.cloudIphone, input.eligibility),
         recommended: !blocked && lead(),
         cost: {
           kind: "credits",
@@ -1230,9 +1241,9 @@ export function resolveMobilePlan(input: {
         id: `cloud-mac:${cloudMac.machineKey}`,
         machineKey: cloudMac.machineKey,
         label: name,
-        subtitle: intent === "test" ? "Runs the tests on a Mac in the cloud." : "Runs on an iPhone simulator on a Mac in the cloud.",
+        subtitle: intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
         eta: peerEta(cloudMac, intent),
-        needs: [cloudMac.billingNote ?? "Uses credits while it runs.", "Stops using credits when it goes back to sleep."],
+        needs: [cloudMac.billingNote ?? "Uses credits while it runs.", "Stops billing once it sleeps."],
         recommended: lead(),
         cost: {
           kind: "credits",
@@ -1475,10 +1486,10 @@ export function resolveMobilePlan(input: {
       }
       if (!phoneReady) {
         const off = xcodeGen
-          ? { unavailable: "Not set up yet", setup: ["This app’s Xcode project has to be made first. Ask me to make it.", "Then tap Check again."] }
+          ? { unavailable: "Not set up yet", setup: ["Ask me to make its Xcode project.", "Then tap Check again."] }
           : !canArchive
-            ? { unavailable: "Needs Xcode", setup: [`Install Xcode from the App Store on ${mac} and open it once.`, "Then tap Check again."] }
-            : { unavailable: phoneUnavailable(facts.physicalIphone.devices), setup: physicalIphoneSetup(mac) };
+            ? { unavailable: "Needs Xcode", setup: [`Install Xcode on ${mac}.`, "Open it once.", "Then tap Check again."] }
+            : { unavailable: phoneUnavailable(facts.physicalIphone.devices), setup: [...PHYSICAL_IPHONE_SETUP] };
         const onPhone = physicalIphoneOnPhone(mac, false);
         options.push({
           id: "physical-iphone", label: "Plug in your iPhone",
@@ -1508,35 +1519,42 @@ export function resolveMobilePlan(input: {
       // A share preview runs here. A peer-only upload could not verify its
       // builder or saved link before publishing, so it is never the builder.
       const noBuilder = !canArchive && !cloudUnsigned
-        ? { unavailable: "Needs a Mac or the cloud", setup: [`Turn on a Mac with Xcode, or sign in to ${BRAND.CLOUD_NAME}, to build the link.`, "Then ask me again."] }
+        ? { unavailable: "Needs a Mac or the cloud", setup: ["Turn on a Mac with Xcode.", `Or sign in to ${BRAND.CLOUD_NAME}.`, "Then ask me again."] }
         : null;
       options.push({
         id: "appdrop", label: "Install link",
         subtitle: phone
-          ? "Open a link, add a VPN profile, and the app installs on your phone."
-          : "Send a link. Each friend sets up their iPhone once.",
+          ? "Open a link to install it."
+          : "Send friends a link.",
         eta: phone ? "5–10 min the first time" : "5–10 min per friend",
         cost: free, recommended: false, publishes: true,
         caveats, requires: [],
         // AppDrop's own setup (APPDROP_IPHONE_SETUP_STEPS), in the person's words.
         needs: phone
           ? [
-            "First time only: turn on Developer Mode on the phone (needs a restart).",
-            "Install AppDrop’s VPN profile when it asks. It stays on the phone and is only used to install the app.",
-            "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days.",
+            "First time, turn on Developer Mode.",
+            "That needs one restart.",
+            "Add AppDrop’s VPN profile when asked.",
+            "It’s only used to install the app.",
+            "Any Apple ID works.",
+            "A free one needs a refresh every 7 days.",
           ]
           : [
-            "Each friend turns on Developer Mode and installs AppDrop’s VPN profile the first time.",
-            "With a free Apple ID, the app needs refreshing every 7 days.",
+            "Friends turn on Developer Mode once.",
+            "And add AppDrop’s VPN profile once.",
+            "Free Apple IDs need a weekly refresh.",
           ],
         // Read on the phone itself, the link opens right there.
         ...(phone ? { onPhone: {
           label: "Install with a link",
-          subtitle: "Opens right here in Safari. No cable needed.",
+          subtitle: "Opens here in Safari.",
           needs: [
-            "First time only: turn on Developer Mode on this iPhone (needs a restart).",
-            "Install AppDrop’s VPN profile when it asks. It stays on this iPhone and is only used to install the app.",
-            "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days.",
+            "First time, turn on Developer Mode.",
+            "That needs one restart.",
+            "Add AppDrop’s VPN profile when asked.",
+            "It’s only used to install the app.",
+            "Any Apple ID works.",
+            "A free one needs a refresh every 7 days.",
           ],
         } } : {}),
         ...(needsLane ?? noBuilder ?? {}),
@@ -1561,17 +1579,17 @@ export function resolveMobilePlan(input: {
       // Whether anything here can build it, connected or not: never a route that dead-ends after sign-in.
       const shipping = resolveMobilePlan({ ...input, intent: "ship", change: false });
       const off = facts.asc.offHere
-        ? { unavailable: "Turned off", setup: [`Turn on App Store Connect for ${hostPlace(facts.host)} in Settings › Integrations.`, "Then ask me again."] }
+        ? { unavailable: "Turned off", setup: ["Open Settings › Integrations.", "Turn on App Store Connect.", "Then ask me again."] }
         : shipping?.mode === "block"
-          ? { unavailable: "Can’t build it here", setup: [`TestFlight needs a Mac with Xcode, or ${BRAND.CLOUD_NAME}, to build the app.`, "Then ask me again."] }
+          ? { unavailable: "Can’t build it here", setup: [`Needs a Mac with Xcode or ${BRAND.CLOUD_NAME}.`, "Then ask me again."] }
           : null;
       const reviewUpload = { label: "Review the TestFlight upload", argv: ["daex", "apple", "plan", "ship", ...localFlags, "--ask"] };
       options.push({
         id: phone ? "testflight-my-iphone" : "share-testflight",
         label: "TestFlight",
         subtitle: phone
-          ? "Install from Apple’s TestFlight app. Lasts 90 days and is easy to share."
-          : "Friends install from Apple’s TestFlight app. No setup on their phones.",
+          ? "Apple’s app. Lasts 90 days."
+          : "Friends install from Apple’s app.",
         eta: "15–30 min",
         // No DAEX credits, but Apple's paid membership: the badge says so.
         cost: TESTFLIGHT_COST,
@@ -1579,10 +1597,9 @@ export function resolveMobilePlan(input: {
         recommended: false, publishes: true, caveats: capsCaveats,
         requires: ["Paid Apple Developer membership"],
         needs: [
-          connected
-            ? "Needs a paid Apple Developer account. Yours is connected."
-            : "Needs a paid Apple Developer account. You connect it the first time.",
-          "Apple checks each build first, usually 15–30 minutes.",
+          "Needs a paid Apple account.",
+          connected ? "Yours is connected." : "You connect it the first time.",
+          "Apple checks each build: 15–30 min.",
         ],
         ...(off ?? {}),
         steps: connected ? [reviewUpload] : [
@@ -1689,9 +1706,9 @@ export function resolveMobilePlan(input: {
   // What must be true before anything uploads, from the release's own checks.
   const checklist: MobilePlanCheck[] = [];
   checklist.push(connected
-    ? { id: "account", label: "Your Apple Developer account is connected", ok: true }
+    ? { id: "account", label: "Apple account connected", ok: true }
     : {
-      id: "account", label: "Connect your Apple Developer account.", ok: false, fixLabel: "Connect",
+      id: "account", label: "Connect your Apple account.", ok: false, fixLabel: "Connect",
       fixOptionId: fix("connect-asc", "account", "Connect your Apple Developer account", [{
         label: "Connect App Store Connect",
         argv: ["daex", "integrations", "connect", "appstore", "--reason", "Sign and upload builds to TestFlight"],
@@ -1709,7 +1726,7 @@ export function resolveMobilePlan(input: {
       ? { id: "bundle-id", label: "Your app has its own ID", ok: true }
       : {
         id: "bundle-id",
-        label: bundleId ? "Your app needs its own ID. It still has the placeholder one." : "Your app needs its own ID.",
+        label: bundleId ? "App still has a placeholder ID" : "Your app needs its own ID.",
         ok: false, fixLabel: "Fix it for me",
         fixOptionId: fix("fix-bundle-id", "bundle-id", "Give the app its own ID", [planShipAgain], [
           `Propose a real reverse-DNS bundle ID (like com.<their name>.${appName.toLowerCase().replace(/[^a-z0-9]/g, "") || "app"}), tell the person which one in one line, set it in the project (expo.ios.bundleIdentifier in app.json, or PRODUCT_BUNDLE_IDENTIFIER in Xcode), then check the release again.`,
@@ -1718,32 +1735,40 @@ export function resolveMobilePlan(input: {
   }
   if (connected && bundleOk && facts.asc.appRecord) {
     const record = facts.asc.appRecord;
+    // Several teams: the team this record was read for, by name.
+    const recordTeamName = (facts.asc.teams?.length ?? facts.asc.teamCount) > 1 && facts.asc.appRecordTeamId
+      ? facts.asc.teams?.find((team) => team.id === facts.asc.appRecordTeamId)?.name ?? facts.asc.appRecordTeamId : null;
     checklist.push(record === "found"
       ? { id: "app-record", label: "Your app is in App Store Connect", ok: true }
       : record === "missing"
         ? {
-          id: "app-record", label: "Your app isn’t in App Store Connect yet.", ok: false, fixLabel: "Set it up for me",
+          id: "app-record", label: "App isn’t in App Store Connect yet.", ok: false, fixLabel: "Set it up for me",
           fixOptionId: fix("fix-asc-app", "app-record", "Create the app in App Store Connect", [
+            // The web session creates under whichever team it has selected: with several, check it first.
+            ...(recordTeamName ? [{ label: `Check the Apple web session is on ${recordTeamName}`, argv: ["daex", "asc", "web", "auth", "status"] }] : []),
             { label: `Create the App Store Connect app record for ${bundleId}`, argv: ["daex", "asc", "web", "apps", "create", "--name", appName, "--bundle-id", bundleId!, "--sku", bundleId!.replace(/[^A-Za-z0-9]/g, "").toUpperCase().slice(0, 40)] },
             planShipAgain,
-          ], ["Creating the app record needs the person's Apple web session; follow daex-asc to sign in if asked."]),
+          ], [
+            "Creating the app record needs the person's Apple web session; follow daex-asc to sign in if asked.",
+            ...(recordTeamName ? [`Create it only when the web session is on ${recordTeamName}. On another team, or if you can't tell, create nothing: ask the person to switch to ${recordTeamName} in App Store Connect on the web, then check again.`] : []),
+          ]),
         }
         : record === "key-refused"
           ? {
-            id: "app-record", label: "Apple didn’t accept your account’s key. Connect it again.", ok: false, fixLabel: "Reconnect",
+            id: "app-record", label: "Apple refused your key. Reconnect.", ok: false, fixLabel: "Reconnect",
             fixOptionId: fix("reconnect-asc", "app-record", "Reconnect your Apple account", [{
               label: "Reconnect App Store Connect",
               argv: ["daex", "integrations", "connect", "appstore", "--reason", "Apple refused the saved key"],
             }, planShipAgain]),
           }
           : {
-            id: "app-record", label: "Couldn’t reach App Store Connect to check your app.", ok: false, fixLabel: "Check again",
+            id: "app-record", label: "Couldn’t reach App Store Connect.", ok: false, fixLabel: "Check again",
             fixOptionId: fix("recheck-asc", "app-record", "Check App Store Connect again", [planShipAgain]),
           });
   }
   if (facts.app.release?.exportComplianceDeclared === false) {
     checklist.push({
-      id: "export-compliance", label: "Apple’s encryption question isn’t answered yet.", ok: false, fixLabel: "Answer it for me",
+      id: "export-compliance", label: "Encryption question not answered", ok: false, fixLabel: "Answer it for me",
       fixOptionId: fix("fix-export-compliance", "export-compliance", "Answer Apple's encryption question", [planShipAgain], [
         "Set ITSAppUsesNonExemptEncryption to NO (expo.ios.config.usesNonExemptEncryption: false in app.json, or the Info.plist key) when the app uses only standard HTTPS and Apple's own encryption. If it ships its own encryption, ask the person first.",
       ]),
@@ -1799,11 +1824,23 @@ export function resolveMobilePlan(input: {
       // default team only, and the person can change which one that is.
       const teamOff = cloud && !cloudAllowed && multiple && team.id && facts.asc.storage !== "device"
         ? { unavailable: "Default team only", setup: [
-          `${BRAND.CLOUD_NAME} signs with your default Apple team.`,
-          `Make ${teamLabel} the default in Settings › Integrations › App Store Connect, then ask me again.`,
+          `${BRAND.CLOUD_NAME} uses your default team.`,
+          "Open Settings › Integrations.",
+          `Make ${teamLabel} the default.`,
+          "Then ask me again.",
         ] }
         : null;
       if (cloud && !cloudAllowed && !teamOff) continue;
+      // Each team's own app record: one team's record never makes another team's row ready.
+      // (The checklist already covers the team it was read for.)
+      const signTeam = cloud ? facts.asc.defaultTeamId : team.id;
+      const record = multiple && signTeam && signTeam !== facts.asc.appRecordTeamId ? facts.asc.appRecordByTeam?.[signTeam] : undefined;
+      const recordOff = !record || record === "found" ? null
+        : record === "missing"
+          ? { unavailable: "Not on this team", setup: ["Your app isn’t on this team yet.", "Ask me to add it to this team.", "Then ask me again."] }
+          : record === "key-refused"
+            ? { unavailable: "Key refused", setup: ["Open Settings › Integrations.", "Reconnect App Store Connect.", "Then ask me again."] }
+            : { unavailable: "Couldn’t check", setup: ["Couldn’t reach App Store Connect.", "Then ask me again."] };
       const argv = [
         ...(machine ? peerCli : ["daex"]), "apple", "release",
         ...(machine ? ["--machine", machine] : laneFlags(laneId)), ...pathFlags(explicitSubpath),
@@ -1815,10 +1852,10 @@ export function resolveMobilePlan(input: {
         // carries --team, and a late answer is refused when that argv changed: `sameRoute`.)
         label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : `On your ${name}`,
         subtitle: cloud
-          ? "Builds in the cloud. Nothing needed from your Macs."
-          : "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+          ? "Builds in the cloud."
+          : "Builds and uploads. Keep it on.",
         eta: cloud ? "20–40 min" : "15–30 min",
-        needs: cloud ? ["Included in your plan."] : ["About 15–30 minutes, then Apple checks it before it shows up."],
+        needs: cloud ? ["Included in your plan."] : ["About 15–30 minutes.", "Then Apple checks it."],
         recommended: false,
         cost: { kind: "free", label: cloud ? "Included" : "Free", requiresSpendConsent: false },
         publishes: true,
@@ -1827,7 +1864,7 @@ export function resolveMobilePlan(input: {
         // Several teams: the card shows one team's rows at a time, by this.
         ...(multiple && team.id ? { team: { id: team.id, label: teamLabel } } : {}),
         ...(destination.machineKey ? { machineKey: destination.machineKey } : {}),
-        ...(destination.off ?? teamOff ?? {}),
+        ...(destination.off ?? teamOff ?? recordOff ?? {}),
         caveats: [...caveats, ...(cloudBuilder && !cloudAllowed ? [cloudNote] : []),
           ...(machine && !cloud ? ["Verify the selected App Store Connect key is available on the destination Mac."] : [])],
         requires: ["Apple Developer signing and App Store Connect upload access"],
@@ -1844,6 +1881,11 @@ export function resolveMobilePlan(input: {
       const message = "Generate the Xcode project before signing a release on a Mac.";
       return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
         block: { code: "missing_xcode_project", message, nextSteps: [] } });
+    }
+    if (shipOptions.length && shipOptions.every((option) => option.unavailable === "Not on this team")) {
+      const message = "This app isn't in App Store Connect on any connected team.";
+      return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
+        block: { code: "asc_app_missing", message, nextSteps: ["Create the app record on the team you ship with (daex-asc), then plan again."] } });
     }
     const paidRequired = facts.cloudIphone.kindB === "plan-refused";
     const message = cloudBuilder ? cloudNote : paidRequired
@@ -1882,10 +1924,10 @@ export function resolveMobilePlan(input: {
 
 const QUESTION_TITLE_BY_INTENT: Record<MobilePlanIntent, string> = {
   preview: "Where should I open your app?",
-  "my-iphone": "How do you want to test the app on your phone?",
-  share: "How do you want to share your app?",
+  "my-iphone": "How should it reach your iPhone?",
+  share: "How do you want to share it?",
   ship: "Send your app to TestFlight",
-  test: "Where should I run your app’s tests?",
+  test: "Where should I run the tests?",
 };
 
 /** One option as the card shows it. */
@@ -2010,7 +2052,8 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack, bundl
     const declared = appJson?.expo?.ios?.config?.usesNonExemptEncryption !== undefined
       || appJson?.expo?.ios?.infoPlist?.ITSAppUsesNonExemptEncryption !== undefined;
     const icon = [appJson?.expo?.ios?.icon, appJson?.expo?.icon].find((value): value is string => typeof value === "string" && value.trim().length > 0);
-    const iconPresent = icon ? fs.existsSync(path.resolve(appRoot, icon.trim())) : false;
+    // A file, as the release's own check wants: a folder is no icon.
+    const iconPresent = icon ? fs.statSync(path.resolve(appRoot, icon.trim()), { throwIfNoEntry: false })?.isFile() === true : false;
     // A committed ios/ project can already carry both in its native settings.
     const nativeDir = path.join(appRoot, "ios");
     const native = (!declared || !iconPresent) && fs.existsSync(nativeDir) ? await readNativeReleaseFacts(nativeDir, bundleId) : null;
@@ -2030,7 +2073,9 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack, bundl
  * answer, in its build settings or its Info.plist: a sibling target's answer
  * is not the release's. Null when the target or its plist can't be read.
  */
-async function appTargetDeclaresEncryption(files: string[], bundleId: string): Promise<boolean | null> {
+async function appTargetDeclaresEncryption(files: string[], bundleId: string, inheritable: boolean): Promise<boolean | null> {
+  // Missing from the target and its plist: no answer, unless an .xcconfig may hand it down (unknown then).
+  const missing = inheritable ? null : false;
   for (const file of files.filter((name) => path.basename(name) === "project.pbxproj")) {
     const text = await fs.promises.readFile(file, "utf8").catch(() => "");
     const blocks = [...text.matchAll(/buildSettings = \{([^}]*)\};\s*name = "?([^";]+)"?;/g)]
@@ -2042,11 +2087,11 @@ async function appTargetDeclaresEncryption(files: string[], bundleId: string): P
     for (const block of release.length ? release : blocks) {
       if (/ITSAppUsesNonExemptEncryption/.test(block.settings)) continue;
       const plist = block.settings.match(/INFOPLIST_FILE = "?([^";]+)"?;/)?.[1]?.replace(/^\$[({]SRCROOT[)}]\//, "");
-      if (!plist) return false;
+      if (!plist) return missing;
       if (plist.includes("$")) return null;
       const plistText = await fs.promises.readFile(path.resolve(projectDir, plist), "utf8").catch(() => null);
       if (plistText == null) return null;
-      if (!/ITSAppUsesNonExemptEncryption/.test(plistText)) return false;
+      if (!/ITSAppUsesNonExemptEncryption/.test(plistText)) return missing;
     }
     return true;
   }
@@ -2057,10 +2102,14 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
   const files = await findReleaseFiles(projectRoot, (name) => name.endsWith(".plist") || name.endsWith(".xcconfig")
     || name === "project.pbxproj" || name === "project.yml");
   let declared = false;
+  let inheritable = false;
   const iconNames = new Set<string>();
   for (const file of files) {
     const text = await fs.promises.readFile(file, "utf8").catch(() => "");
-    if (/ITSAppUsesNonExemptEncryption/.test(text)) declared = true;
+    if (/ITSAppUsesNonExemptEncryption/.test(text)) {
+      declared = true;
+      if (file.endsWith(".xcconfig")) inheritable = true;
+    }
     for (const match of text.matchAll(/ASSETCATALOG_COMPILER_APPICON_NAME\s*[:=]\s*"?([^";\s]+)"?/g)) iconNames.add(match[1]!);
   }
   // Xcode's default set is AppIcon. A name built from variables, or targets
@@ -2071,7 +2120,7 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
     ? await appIconCheck({ appDir: projectRoot, projectKind: "xcode", iconName, appJsonIcon: null }).catch(() => null)
     : null;
   // Declared somewhere: it counts only once it's the app target's own answer.
-  const exportComplianceDeclared = !declared ? false : bundleId ? await appTargetDeclaresEncryption(files, bundleId) : null;
+  const exportComplianceDeclared = !declared ? false : bundleId ? await appTargetDeclaresEncryption(files, bundleId, inheritable) : null;
   return { exportComplianceDeclared, appIconPresent: icon ? icon.status === "pass" : null };
 }
 
@@ -2835,19 +2884,29 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         ?? (facts.asc.multiTeamUnbound ? null : facts.asc.defaultTeamId);
       // A card is a fresh look: an app created a moment ago is seen.
       if (rawArgs.ask) appRecordCache.clear();
-      const [release, record] = await Promise.all([
+      // Several teams: each ship row signs with its own team, so each team's record is read.
+      const canLookup = Boolean(bundleId && facts.asc.connected && !facts.asc.offHere && deps.lookupAscAppRecord && !isPlaceholderBundleId(bundleId));
+      const teamIds = [...new Set([
+        ...(lookupTeam ? [lookupTeam] : []),
+        ...((facts.asc.teams?.length ?? 0) > 1 ? facts.asc.teams!.map((team) => team.id) : []),
+      ])];
+      const lookup = (teamId: string) => appRecordCache.read(JSON.stringify([account, teamId, bundleId]),
+        () => deps.lookupAscAppRecord!({ bundleId: bundleId!, teamId }),
+        { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false }).then((snap) => snap.value);
+      const [release, records] = await Promise.all([
         readReleaseDiskFacts(appFact.root, appFact.stack, appFact.bundleIdentifier?.trim() || null).catch(() => null),
-        bundleId && lookupTeam && facts.asc.connected && !facts.asc.offHere && deps.lookupAscAppRecord && !isPlaceholderBundleId(bundleId)
-          ? appRecordCache.read(JSON.stringify([account, lookupTeam, bundleId]),
-            () => deps.lookupAscAppRecord!({ bundleId, teamId: lookupTeam }),
-            { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false }).then((snap) => snap.value)
-          : Promise.resolve(null),
+        canLookup ? Promise.all(teamIds.map(lookup)) : Promise.resolve([]),
       ]);
       if (release) facts.app.release = release;
-      if (record) {
-        facts.asc.appRecord = record.state === "found" ? "found" : record.state === "no_app" ? "missing"
-          : record.keyRefused ? "key-refused" : "unchecked";
+      const recordState = (record: (typeof records)[number]) => record.state === "found" ? "found" as const
+        : record.state === "no_app" ? "missing" as const : record.keyRefused ? "key-refused" as const : "unchecked" as const;
+      const byTeam = Object.fromEntries(teamIds.map((teamId, index) => [teamId, records[index]]).filter(([, record]) => record)
+        .map(([teamId, record]) => [teamId, recordState(record as (typeof records)[number])]));
+      if (lookupTeam && byTeam[lookupTeam]) {
+        facts.asc.appRecord = byTeam[lookupTeam];
+        facts.asc.appRecordTeamId = lookupTeam;
       }
+      if (teamIds.length > 1 && records.length) facts.asc.appRecordByTeam = byTeam;
     }
 
     const planResult = resolveMobilePlan({
@@ -2880,11 +2939,14 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     }
 
     const appKey = appFact.root ?? explicitSubpath ?? "";
-    // A late pick replays the request for this same app folder. A folder outside
-    // the lane found from the agent's shell is named outright: with --lane, the
-    // CLI no longer forwards that shell's folder.
+    // A late pick replays the request for this same app folder. A folder found
+    // from the agent's shell is named outright: with --lane, the CLI no longer
+    // forwards that shell's folder.
     const replayRoot = requestArgs.projectRoot ?? (outside.root ? rawArgs.projectRoot ?? outside.root : null);
-    const replayPath = requestArgs.projectRoot || !outside.root ? requestArgs.path : rawArgs.projectRoot ? rawArgs.path : rawArgs.path ?? outside.subpath;
+    // In the lane, an app found from the shell's folder is named by its lane path for the same reason.
+    const replayPath = requestArgs.projectRoot ? requestArgs.path
+      : !outside.root ? requestArgs.path ?? explicitSubpath ?? undefined
+        : rawArgs.projectRoot ? rawArgs.path : rawArgs.path ?? outside.subpath;
     const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey].join("\u0000") : "";
     // A pick already made on this request's card is read before anything else.
     const pendingAsk = rawArgs.ask && chatSessionId ? openPlanAsks.get(askKey) : undefined;

@@ -395,7 +395,8 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(fromWindows.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--machine", "peer"]));
     expect(fromWindows.options[1]?.cost.requiresSpendConsent).toBe(true);
     const peerOnly = await windows(false).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
-    expect(peerOnly.options.map((option) => option.id)).toEqual(["peer-mac:peer"]);
+    // The cloud iPhone stays listed, not ready, so the person sees why.
+    expect(peerOnly.options.filter((option) => !option.unavailable).map((option) => option.id)).toEqual(["peer-mac:peer"]);
     expect(peerOnly.block).toBeFalsy();
     // An Expo folder there arrives without node_modules: its first preview installs them.
     const expoOwn = makeTempDir("apple-own-expo-");

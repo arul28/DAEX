@@ -93,8 +93,8 @@ iPhone or `daex apple share --dry-run` to review AppDrop. An archived SDK
 working on the simulator does not establish compatibility on a phone.
 
 After approval, `daex expo preview --phone` publishes a temporary Metro relay.
-Open it from DAEX Mobile with Relay enabled: the chat gets an **Open on this
-iPhone** card. Keep the link private. On a Mac
+Once it's ready, the chat gets an **Open on this iPhone** card: have the person
+tap it in DAEX Mobile with Relay enabled. Keep the link private. On a Mac
 this also previews on the simulator. On Windows and Linux the CLI starts
 Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
 and Metro. Close the relay with `daex apple expo-tunnel-stop`.

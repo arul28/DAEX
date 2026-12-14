@@ -587,27 +587,30 @@ export function AdeCard({
 /** "Habit Tracker is ready to install: <link> · Copy link", the link opening in the browser. */
 function InstallLinkLine({ text, url }: { text: string; url: string }) {
   const { copy, copied } = useCopyToClipboard();
-  const lead = text.endsWith(url) ? text.slice(0, -url.length).trimEnd() : `${text.replace(/[.:]?\s*$/, "")}:`;
+  // The lead and Copy link on one line, the link on its own: neither wraps.
+  const lead = `${(text.endsWith(url) ? text.slice(0, -url.length) : text).trim().replace(/[.:]$/, "")}.`;
   return (
     <div className={cn(CHAT_TRANSCRIPT_GLASS_CARD_CLASS, CHAT_CARD_WIDTH_CLASS, "px-3.5 py-2.5")} data-testid="apple-phone-link-install">
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 font-sans text-[length:calc(var(--chat-font-size)*11/14)] leading-relaxed text-fg/62">
-        <span>{lead}</span>
+      <div className="flex flex-col gap-1 font-sans text-[length:calc(var(--chat-font-size)*11/14)] leading-relaxed text-fg/62">
+        <div className="flex items-center justify-between gap-3">
+          <span className="whitespace-nowrap">{lead}</span>
+          <button
+            type="button"
+            onClick={() => void copy(url)}
+            aria-label={copied ? "Copied" : "Copy link"}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-fg/[0.06] bg-fg/[0.03] px-1.5 py-0.5 text-[length:calc(var(--chat-font-size)*9/14)] text-fg/50 transition-colors hover:border-violet-400/20 hover:bg-violet-500/[0.06] hover:text-fg/75"
+          >
+            {copied ? <Checks size={10} weight="bold" aria-hidden /> : <CopySimple size={10} aria-hidden />}
+            {copied ? "Copied" : "Copy link"}
+          </button>
+        </div>
         <a
           href={url}
-          className="break-all text-[color:var(--chat-accent)] underline-offset-2 hover:underline"
+          className="self-start whitespace-nowrap text-[color:var(--chat-accent)] underline-offset-2 hover:underline"
           onClick={(event) => { event.preventDefault(); openExternalUrl(url); }}
         >
           {url}
         </a>
-        <button
-          type="button"
-          onClick={() => void copy(url)}
-          aria-label={copied ? "Copied" : "Copy link"}
-          className="inline-flex items-center gap-1 rounded-md border border-fg/[0.06] bg-fg/[0.03] px-1.5 py-0.5 text-[length:calc(var(--chat-font-size)*9/14)] text-fg/50 transition-colors hover:border-violet-400/20 hover:bg-violet-500/[0.06] hover:text-fg/75"
-        >
-          {copied ? <Checks size={10} weight="bold" aria-hidden /> : <CopySimple size={10} aria-hidden />}
-          {copied ? "Copied" : "Copy link"}
-        </button>
       </div>
     </div>
   );

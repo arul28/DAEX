@@ -1473,7 +1473,7 @@ describe("createAgentChatService", () => {
         decision: "accept",
         answers: { apple_plan_option: ["peer-mac:studio"] },
       });
-      await expect(answer).resolves.toMatchObject({ decision: "accept" });
+      await expect(answer).resolves.toMatchObject({ decision: "accept", answers: { apple_plan_option: ["peer-mac:studio"] } });
     });
 
     it("cancels a Codex steering card when the turn completes", async () => {

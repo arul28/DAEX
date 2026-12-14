@@ -251,6 +251,10 @@ export type MobilePlanFacts = {
      * Connect (asked of Apple, read-only)? Absent when it wasn't asked.
      */
     appRecord?: "found" | "missing" | "unchecked" | "key-refused";
+    /** The team `appRecord` was read for. */
+    appRecordTeamId?: string | null;
+    /** Several teams: each team's record, so each ship row is checked for the team it signs with. */
+    appRecordByTeam?: Record<string, "found" | "missing" | "unchecked" | "key-refused">;
   };
   preferences: {
     chatOverride: {

@@ -6,7 +6,7 @@
  * it or write saved preferences / spend consents on the person's behalf.
  */
 
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowClockwise,
   Camera,
@@ -108,16 +108,36 @@ function OptionTile({ option }: { option: ApplePlanCardOption }) {
 /** A small "?" that shows what an option involves, on hover, focus or click. */
 function InfoTip({ steps, label, up = false }: { steps: string[]; label: string; up?: boolean }) {
   const [open, setOpen] = useState(false);
+  // Closed on purpose (Escape, or a second click): hover and focus don't reopen it until a new hover or focus.
+  const [dismissed, setDismissed] = useState(false);
   const tipId = useId();
+  const popRef = useRef<HTMLSpanElement>(null);
+  const close = () => { setOpen(false); setDismissed(true); };
+  // Kept inside the card: near an edge, the tip slides over instead of running past it.
+  const fit = () => {
+    const pop = popRef.current;
+    const card = pop?.closest(".ade-apple-plan-card");
+    if (!pop || !card) return;
+    pop.style.setProperty("--tip-shift", "0px");
+    const tip = pop.getBoundingClientRect();
+    const box = card.getBoundingClientRect();
+    const shift = tip.right > box.right - 8 ? box.right - 8 - tip.right : tip.left < box.left + 8 ? box.left + 8 - tip.left : 0;
+    pop.style.setProperty("--tip-shift", `${Math.round(shift)}px`);
+  };
   return (
-    <span className="ade-apple-plan-tip" data-open={open} data-up={up} onMouseLeave={() => setOpen(false)}>
+    <span className="ade-apple-plan-tip" data-open={open} data-dismissed={dismissed} data-up={up}
+      onMouseEnter={() => { setDismissed(false); fit(); }} onMouseLeave={() => setOpen(false)}>
       <button type="button" className="ade-apple-plan-tip-btn" aria-label={`What ${label} involves`}
-        aria-expanded={open} aria-describedby={tipId}
-        onClick={(event) => { event.preventDefault(); event.stopPropagation(); setOpen((v) => !v); }}
-        onKeyDown={(event) => { if (event.key === "Escape") setOpen(false); }}>
+        aria-expanded={open && !dismissed} aria-describedby={tipId}
+        onFocus={() => { setDismissed(false); fit(); }}
+        onClick={(event) => {
+          event.preventDefault(); event.stopPropagation();
+          if (open) close(); else { fit(); setOpen(true); setDismissed(false); }
+        }}
+        onKeyDown={(event) => { if (event.key === "Escape") close(); }}>
         <Question size={12} weight="bold" aria-hidden />
       </button>
-      <span role="tooltip" id={tipId} className="ade-apple-plan-tip-pop">
+      <span role="tooltip" id={tipId} ref={popRef} className="ade-apple-plan-tip-pop">
         <ul>{steps.map((step) => <li key={step}>{step}</li>)}</ul>
       </span>
     </span>
@@ -226,7 +246,8 @@ function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string)
             : kind === "phone" ? "Install on my iPhone"
               // A wakeable cloud Mac shares the cloud tile; only the cloud iPhone is named so.
               : option.id === "cloud-iphone" && intent === "preview" ? `Open on ${BRAND.CLOUD_NAME} iPhone`
-              : intent === "test" ? "Run tests on " + title.replace(/^On (?:your )?/i, "")
+              // Paid: the price takes the place's room, so the button stays one line.
+              : intent === "test" ? (paid ? "Run tests" : "Run tests on " + title.replace(/^On (?:your )?/i, ""))
                 : /^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b/.test(title) ? title
                   : "Open on " + title.replace(/^On (?:your )?/i, "");
   return paid ? `${verb} · ${costText(option)}` : verb;
@@ -283,9 +304,9 @@ export function ApplePlanComposer({
   const explainer = card.intent === "ship" ? card.explainer : null;
   if (/plan expired|options have expired|plan_stale/i.test(error ?? "")) return <RefreshPlan card={card} onDecline={onDecline} responding={responding} />;
 
-  const chooseTeam = (id: string) => {
+  const chooseTeam = (id: string, keepMenuOpen = false) => {
     setTeamId(id);
-    setTeamMenuOpen(false);
+    if (!keepMenuOpen) setTeamMenuOpen(false);
     setSetupOpen(null);
     // The same place on the new team stays picked when it can; else that team's first.
     const place = (opt: ApplePlanCardOption | null) => opt?.id.replace(/:team:.*$/, "") ?? "";
@@ -352,9 +373,20 @@ export function ApplePlanComposer({
               aria-expanded={teamMenuOpen} onClick={() => setTeamMenuOpen((open) => !open)}>Change</button>
             {teamMenuOpen ? <span className="ade-apple-plan-team-break" aria-hidden /> : null}
             {teamMenuOpen ? (
-              <div className="ade-apple-plan-team-menu" role="radiogroup" aria-label="Apple team">
+              <div className="ade-apple-plan-team-menu" role="radiogroup" aria-label="Apple team"
+                onKeyDown={(event) => {
+                  // A radio group: arrows move the pick, one tab stop.
+                  const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+                  if (!step || responding) return;
+                  event.preventDefault();
+                  const at = teams.findIndex((t) => t.id === team.id);
+                  const next = teams[(at + step + teams.length) % teams.length]!;
+                  chooseTeam(next.id, true);
+                  event.currentTarget.querySelectorAll<HTMLButtonElement>("button")[teams.indexOf(next)]?.focus();
+                }}>
                 {teams.map((t) => (
                   <button key={t.id} type="button" role="radio" aria-checked={t.id === team.id}
+                    tabIndex={t.id === team.id ? 0 : -1}
                     data-selected={t.id === team.id} disabled={responding} onClick={() => chooseTeam(t.id)}>{t.label}</button>
                 ))}
               </div>
@@ -410,7 +442,7 @@ export function ApplePlanComposer({
                     ) : opt.costOutside ? (
                       opt.outsideReady ? (
                         <span className="ade-apple-plan-price" data-cost="free">
-                          <Check size={12} weight="bold" aria-hidden /> Apple account connected
+                          <Check size={12} weight="bold" aria-hidden /> Account connected
                         </span>
                       ) : (
                         <span className="ade-apple-plan-price" data-cost="external">{costText(opt)}</span>
