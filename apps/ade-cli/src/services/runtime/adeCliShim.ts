@@ -329,8 +329,9 @@ export type InstalledAdeCliShim = {
  *   execs the entry (a Node SEA `ade` directly, a JS entry under this runtime).
  * - Windows, JS entry (the app's `ADE.exe …\cli.cjs`): `ade.cmd` for cmd and
  *   PowerShell, `ade` for Git Bash, and, when the app ships it, the native
- *   launcher as `launcher\ade.exe` for ADE_CLI_PATH. cmd.exe ends a command at
- *   its first line feed, so `ade.cmd` cut every multi-line `--prompt`.
+ *   launcher as `launcher\ade.exe` for ADE_CLI_PATH (and `launcher\daex.exe`,
+ *   its folder first on PATH, so a typed `daex` skips cmd.exe too). cmd.exe
+ *   ends a command at its first line feed, so `ade.cmd` cut every multi-line `--prompt`.
  * - Windows, native entry (the standalone `ade.exe`): ADE_CLI_PATH is that
  *   exe, its own folder goes on PATH so `ade` finds it in every shell, and
  *   the shim folder keeps only the Git Bash `ade` (which also carries the
@@ -402,9 +403,10 @@ export function installAdeCliShim(args: {
     } catch {
       // Best effort: `ade` still works.
     }
-    const launcher = installWindowsCliLauncher({
+    const launcherDir = path.join(dir, "launcher");
+    const launcherInput = {
       launcherSource: resolveWindowsCliLauncherSource({ resourcesPath: args.resourcesPath, cliEntry: args.entryPath }),
-      dir: path.join(dir, "launcher"),
+      dir: launcherDir,
       spec: electronCliLaunchSpec({
         execPath: args.execPath,
         entryPath: args.entryPath,
@@ -415,9 +417,16 @@ export function installAdeCliShim(args: {
         ].filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0),
         adeHome: args.brain.adeHome ?? resolveMachineAdeDir(),
       }),
-    });
+    };
+    const launcher = installWindowsCliLauncher(launcherInput);
     if (launcher.reason) warnLauncherFallbackOnce(launcher.reason, cmdPath);
-    return { dir, commandPath: launcher.exePath ?? cmdPath, pathDirs: [dir] };
+    if (!launcher.exePath) return { dir, commandPath: cmdPath, pathDirs: [dir] };
+    // The same launcher as `daex.exe`, and its folder first on PATH: a typed
+    // `daex` or `ade` in PowerShell or cmd then runs it instead of the `.cmd`,
+    // which costs a cmd.exe start (~25 ms on every call) and cuts a multi-line
+    // argument at its first line. The `.cmd` stays as the fallback.
+    const daexLauncher = installWindowsCliLauncher({ ...launcherInput, name: "daex" });
+    return { dir, commandPath: launcher.exePath, pathDirs: daexLauncher.exePath ? [launcherDir, dir] : [dir] };
   } catch {
     return null;
   }

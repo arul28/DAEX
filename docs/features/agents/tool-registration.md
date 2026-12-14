@@ -149,7 +149,14 @@ brain's. The hash covers entry, runtime, socket and home. An explicit
 standalone brain (Node SEA) is its own entry (`process.execPath`). On Windows
 the app's brain uses a copy of `ade-cli-launcher.exe` at
 `<shim>\launcher\ade.exe` beside an `ade.launch` file; it keeps the Node compile
-cache under `<ADE_HOME>\cache\node-compile`.
+cache under `<ADE_HOME>\cache\node-compile`. The same launcher is also
+`<shim>\launcher\daex.exe`, and `launcher\` comes first on the agent's PATH,
+so a typed `daex` or `ade` in PowerShell or cmd runs it instead of `daex.cmd`
+(no cmd.exe start, about 25 ms a call, and no cut at a line feed). The `.cmd`
+files stay as the fallback. Codex threads also carry the CLI's own paths
+(`ADE_CLI_PATH`, `ADE_PROJECT_ROOT`, socket, role) in
+`shell_environment_policy.set`, beside the chat identity, because Codex can run
+a command with only its core env plus that set.
 
 A shell rc that rebuilds PATH can hide the shim, so every CLI run first checks
 `ADE_CLI_PATH` (`cliDelegation.ts`, loaded first by `cliDelegationEntry.ts`)

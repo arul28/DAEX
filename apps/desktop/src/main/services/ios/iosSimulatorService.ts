@@ -5043,14 +5043,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const selectedWindow = pickPreviewWindow(windows, projectRoot);
     const setupSteps: string[] = [];
-    if (process.platform !== "darwin") setupSteps.push("Use macOS for Xcode Preview rendering.");
-    if (!xcodeVersion) setupSteps.push("Install Xcode 26.3 or newer.");
-    if (!mcpbridgeAvailable) setupSteps.push("Install or select an Xcode that provides `xcrun mcpbridge`.");
     const projectLabel = path.relative(projectRoot, previewWorkspaceOpenPath(projectRoot)) || path.basename(projectRoot);
     if (process.platform !== "darwin") {
-      setupSteps.push(`Or render it on a Mac: ${BRAND.CLI} apple preview-render --source <swift-file> --machine "<Mac>".`);
+      // Nothing to install here: Xcode runs only on a Mac.
+      setupSteps.push("SwiftUI previews need Xcode, which runs only on a Mac.");
+      setupSteps.push(`Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple preview-render --source <swift-file> --machine "<Mac>".`);
+      setupSteps.push(`Or open the app on the ${BRAND.CLOUD_NAME} iPhone: ${BRAND.CLI} apple plan preview --ask (uses credits, asks first).`);
+    } else {
+      if (!xcodeVersion) setupSteps.push("Install Xcode 26.3 or newer.");
+      if (!mcpbridgeAvailable) setupSteps.push("Install or select an Xcode that provides `xcrun mcpbridge`.");
+      if (!xcodeRunning) setupSteps.push(`Open ${projectLabel} in Xcode before rendering previews.`);
     }
-    if (!xcodeRunning) setupSteps.push(`Open ${projectLabel} in Xcode before rendering previews.`);
     if (error) setupSteps.push("If Xcode shows an \"Allow\" prompt for ADE Preview Lab, click Allow and keep DAEX open until the retry finishes.");
     if (error) setupSteps.push("If no prompt appears, open Xcode > Settings > Intelligence and enable \"Allow external agents to use Xcode tools\" under Model Context Protocol.");
     if (xcodeRunning && !error && !selectedWindow) setupSteps.push(`Bring the Xcode window for ${projectLabel} forward, then retry.`);
@@ -5178,7 +5181,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         status: "no-context",
         target: null,
         confidence: "none",
-        reason: "Select a source-backed simulator element first (`daex --socket ios-sim select --x <x> --y <y> --text`) or pass `--source <swift-file> --line <n>` before opening the screen in Preview Lab.",
+        reason: `Pick a screen first: select it in the simulator (\`${BRAND.CLI} apple select --x <x> --y <y>\`), or pass --source <swift-file> --line <n>.`,
         selectedSourceFile: null,
         selectedSourceLine,
         ...suggestion,

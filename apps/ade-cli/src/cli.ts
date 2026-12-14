@@ -345,7 +345,8 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { assertWordNamesFolder } from "./cliStrayWords";
-import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
+import { applePlanProjectFor, holdsNestedProjectState, isRegisteredProjectRoot } from "./cliFastPath";
+import { nearestFlag, parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
@@ -8262,7 +8263,8 @@ const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOpt
     // account project id or `owner/name` with no such folder names the
     // account's project, and a local id (`project_<24 hex>`) a project of the
     // machine's registry (both resolved in `applyAccountProjectSelector`).
-    if (!fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
+    // A network path is never probed here (reading one can start an SMB sign-in).
+    if (!isNetworkPath(resolved) && !fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
       options.projectSelector = value.trim();
       options.projectRoot = null;
       return;
@@ -19133,6 +19135,20 @@ const CALLER_APP_FOLDER_VERBS: ReadonlySet<string> = new Set([
 /** Verbs that put the app somewhere others get it: share, release, a phone install. */
 const PUBLISHING_APPLE_VERBS: ReadonlySet<string> = new Set(["share", "release", "run", "expo-tunnel-start"]);
 
+/**
+ * Xcode draws SwiftUI previews, so off a Mac a preview render stops before any
+ * brain is asked (exit 1) and names the places that can draw it.
+ */
+function refusePreviewOffMac(sub: string, targetMachine: string | null): void {
+  if (process.platform === "darwin" || targetMachine) return;
+  throw new CliToolError(
+    `SwiftUI previews need Xcode, so they render on a Mac, not this ${process.platform === "win32" ? "PC" : "computer"}. Nothing ran. `
+      + `Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple ${sub} --machine "<Mac>" … (see ${BRAND.CLI} machines list), `
+      + `or run ${BRAND.CLI} apple plan preview --ask to open the app on a Mac or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`,
+    { verb: sub },
+  );
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -19768,23 +19784,10 @@ function buildIosSimulatorPlan(
     sub === "render-preview" ||
     sub === "preview"
   ) {
-    // Its own words first (a missing --source is exit 2), then whether this computer can render.
-    const sourceFilePath = requireValue(readValue(args, ["--source", "--file"]), "sourceFilePath");
-    // Xcode draws SwiftUI previews, so off a Mac this names the places that can.
-    if (process.platform !== "darwin" && !targetMachine) {
-      throw new CliToolError(
-        `SwiftUI previews need Xcode, so they render on a Mac, not this ${process.platform === "win32" ? "PC" : "computer"}. Nothing ran. `
-          + `Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple ${sub} --machine "<Mac>" … (see ${BRAND.CLI} machines list), `
-          + `or run ${BRAND.CLI} apple plan preview --ask to open the app on a Mac or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`,
-        { verb: sub },
-      );
-    }
-    return {
-      // A render that did not happen (Xcode not ready, no preview image) exits 1.
-      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
-      ...iosAction("iOS simulator preview render", "renderPreview", {
+    // Its own words first (a missing --source or a bad number is exit 2), then whether this computer can render.
+    const renderArgs = {
       ...rootArgs(),
-      sourceFilePath,
+      sourceFilePath: requireValue(readValue(args, ["--source", "--file"]), "sourceFilePath"),
       previewDefinitionIndexInFile: readNumberOption(
         args,
         ["--index"],
@@ -19792,7 +19795,12 @@ function buildIosSimulatorPlan(
       ),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    }),
+    };
+    refusePreviewOffMac(sub, targetMachine);
+    return {
+      // A render that did not happen (Xcode not ready, no preview image) exits 1.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator preview render", "renderPreview", renderArgs),
     };
   }
   if (
@@ -19802,7 +19810,8 @@ function buildIosSimulatorPlan(
     sub === "open-current-preview" ||
     sub === "render-current-preview"
   ) {
-    return iosAction("iOS simulator current preview render", "renderCurrentPreview", {
+    // Its own words first (a bad number is exit 2), then whether this computer can render.
+    const currentArgs = {
       ...rootArgs(),
       sourceFile: readValue(args, ["--source", "--file"]),
       sourceLine: readNumberOption(args, ["--line"]),
@@ -19810,7 +19819,13 @@ function buildIosSimulatorPlan(
       componentId: readValue(args, ["--component-id", "--component"]),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    });
+    };
+    refusePreviewOffMac(sub, targetMachine);
+    return {
+      // No preview matched, or Xcode could not draw it: exit 1, as preview-render does.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator current preview render", "renderCurrentPreview", currentArgs),
+    };
   }
   if (
     sub === "preview-open" ||
@@ -28741,7 +28756,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return buildIntegrationsPlan(args);
   if (primary === "cloud") {
     // The server runs this before a stop; it's for this computer's own brain.
-    if (!cliCloudEnabled) throw new CliUsageError(`Unknown command '${primary}'. Run 'daex help'.`);
+    if (!cliCloudEnabled) throw new CliUsageError(unknownCommandMessage(primary));
     const buildOnComputerPlan = CLOUD_ON_COMPUTER_PLANS.get(firstPositional([...args]) ?? "");
     if (buildOnComputerPlan) return buildOnComputerPlan(args);
     return buildCloudPlan(args);
@@ -28771,7 +28786,17 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (command[command.indexOf(primary) - 1] === "--project") {
     throw new CliUsageError(`Unknown command '--project ${primary}'. Did you mean --project-root ${primary}? Run 'daex help'.`);
   }
-  throw new CliUsageError(`Unknown command '${primary}'. Run 'daex help'.`);
+  throw new CliUsageError(unknownCommandMessage(primary));
+}
+
+/** `Unknown command 'aple'. Did you mean apple?`: the nearest command or alias, when one is close. */
+function unknownCommandMessage(primary: string): string {
+  const lower = primary.toLowerCase();
+  // Only commands this build runs: a hidden one (`cloud` while it is off) is never offered.
+  const known = [...Object.keys(HELP_BY_COMMAND), ...Object.keys(CLI_COMMAND_ALIASES), "expo", "help", "version"]
+    .filter((key) => key !== lower && (cliCloudEnabled || (key !== "cloud" && !key.startsWith("cloud "))));
+  const near = primary.startsWith("-") ? null : nearestFlag(lower, known);
+  return `Unknown command '${primary}'.${near ? ` Did you mean ${near}?` : ""} Run 'daex help'.`;
 }
 
 function buildGithubPlan(args: string[]): CliPlan {
@@ -28859,11 +28884,22 @@ function findProjectRoots(startDir: string): {
   if (linkedLane) return linkedLane;
 
   let cursor = canonicalStart;
+  // A `.ade` folder that holds no project (a tool's notes committed in an app
+  // subfolder, as `apps/ios/.ade/`) is passed over for the project above it,
+  // as the fast path's registry walk does, but never past a repository of its
+  // own: an app inside a nested repository is that repository's.
+  let stray: string | null = null;
   while (true) {
     // A repo under a Windows profile from WSL or under a DAEX Cloud Mac's `~/drive`
     // (which holds `~/drive/.ade` and `~/drive/.daex/{boot,env}.sh`) must not resolve there.
     if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor)) {
-      return { projectRoot: cursor, workspaceRoot: cursor };
+      if (!holdsNestedProjectState(cursor) && !fs.existsSync(path.join(cursor, ".git"))) {
+        stray ??= cursor;
+      } else {
+        return { projectRoot: cursor, workspaceRoot: cursor };
+      }
+    } else if (stray && fs.existsSync(path.join(cursor, ".git"))) {
+      break;
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
@@ -28882,6 +28918,11 @@ function findProjectRoots(startDir: string): {
     // silently treating the cwd as the project. Trusting is the user's call.
     const ownership = parseGitOwnershipError(String(git.stderr ?? ""));
     if (ownership) process.stderr.write(`daex: ${gitOwnershipMessage(ownership)}\n`);
+  }
+  // The stray folder stands for its project only when no repository holds it.
+  const realGitRoot = gitRoot ? realpathIfExists(path.resolve(gitRoot)) : null;
+  if (stray && !(realGitRoot && isPathInside(stray, realGitRoot) && !pathsEqual(stray, realGitRoot))) {
+    return { projectRoot: stray, workspaceRoot: stray };
   }
   const fallback = gitRoot ? path.resolve(gitRoot) : path.resolve(startDir);
   return { projectRoot: fallback, workspaceRoot: fallback };
@@ -30613,8 +30654,11 @@ export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, 
   if (!shouldAutoRegisterProjectForPlan(plan)) return null;
   if (!plan.steps.every(stepOnlyReads)) return null;
   if (!isPlainStandaloneFolder(projectRoot)) return null;
+  if (!fs.existsSync(projectRoot)) {
+    return `The folder ${quoteShellArg(projectRoot)} does not exist, so ${BRAND.NAME} read nothing. Check its name, or run this from a project folder.`;
+  }
   return `${projectRoot} is not a ${BRAND.NAME} project and is in no git repository, so ${BRAND.NAME} did not read it or make it a project. `
-    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
+    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${quoteShellArg(projectRoot)}\`.`;
 }
 
 /**
@@ -44970,7 +45014,7 @@ function formatIosSimPreview(value: unknown): string {
       ["rendered", render?.renderedAt],
       ["reason", match.reason],
       ["error", record.error ?? render?.error],
-    ]);
+    ], ["reason", "error"]);
   }
   if (typeof record.status === "string" && "confidence" in record) {
     const target = isRecord(record.target) ? record.target : null;
@@ -44992,16 +45036,28 @@ function formatIosSimPreview(value: unknown): string {
       ["suggested file", record.suggestedSourceFilePath ?? record.suggestedSourceFile],
       ["suggested title", record.suggestedTitle],
       ["reason", record.reason],
-    ]);
+    ], ["reason"]);
   }
   const capability = isRecord(record.capability) ? record.capability : record;
+  // Off a Mac there is nothing to set up: Xcode does not run there.
+  if (typeof capability.platform === "string" && capability.platform !== "darwin") {
+    const where = capability.platform === "win32" ? "a Windows PC" : "this computer";
+    return [
+      `${BRAND.NAME} iOS Preview Lab`,
+      `supported  no`,
+      "",
+      `SwiftUI previews need Xcode, which runs only on a Mac, so ${where} can't render them.`,
+      `  - Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple preview-status --machine "<Mac>" (${BRAND.CLI} machines list shows them).`,
+      `  - Or open the app on the ${BRAND.CLOUD_NAME} iPhone: ${BRAND.CLI} apple plan preview --ask (uses credits, asks first).`,
+    ].join("\n");
+  }
   const steps = Array.isArray(capability.setupSteps)
-    ? capability.setupSteps.join("; ")
-    : null;
+    ? capability.setupSteps.filter((step): step is string => typeof step === "string" && step.trim().length > 0)
+    : [];
   const selectedWindow = isRecord(capability.selectedWindow)
     ? capability.selectedWindow
     : {};
-  return renderKeyValues(`${BRAND.NAME} iOS Preview Lab`, [
+  const table = renderKeyValues(`${BRAND.NAME} iOS Preview Lab`, [
     ["supported", capability.supported ?? record.ok],
     ["xcode", capability.xcodeVersion],
     ["mcpbridge", capability.mcpbridgeAvailable],
@@ -45009,9 +45065,10 @@ function formatIosSimPreview(value: unknown): string {
     ["xcode tab", selectedWindow.tabIdentifier],
     ["snapshot", record.previewSnapshotPath],
     ["rendered", record.renderedAt],
-    ["setup", steps],
     ["error", record.error ?? capability.error],
   ]);
+  // One step per line, never cut at the table's width.
+  return steps.length ? `${table}\n\nSetup:\n${steps.map((step) => `  - ${step}`).join("\n")}` : table;
 }
 
 function formatAppControlStatus(value: unknown): string {
@@ -50348,7 +50405,59 @@ function targetsAnotherMachine(parsed: ParsedCli): boolean {
       || (token.startsWith("--machine=") && notCloud(token.slice("--machine=".length))));
 }
 
+/**
+ * `apple plan` (and `expo plan`) reads `--project-root <folder>` as its app
+ * folder wherever it is typed: before `apple` or after `plan`. The folder goes
+ * to the plan, which runs in the shell's own project (as the trailing flag
+ * always did), so `--project-root apps\ios` before `apple` no longer stops at
+ * "not a project". A folder that is not there is said so here, before any
+ * brain is asked. A leading folder that is a registered project's root, and
+ * both placements at once, keep their old meanings (the project, then the app
+ * folder).
+ */
+function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  if (!isApple || targetsAnotherMachine(parsed)) return null;
+  try {
+    if (!isApplePlanCommand(parsed.command)) return null;
+  } catch {
+    // `--machine` on a plan: refused by runCli in its own words.
+    return null;
+  }
+  const fence = parsed.command.indexOf("--");
+  const head = fence >= 0 ? parsed.command.slice(0, fence) : parsed.command;
+  // A share preview (`share --dry-run`) keeps the folder rules of the share it previews.
+  if (!head.some((token) => token.toLowerCase() === "plan")) return null;
+  const own = readValue([...head], ["--project-root", "--root", "--workspace-root"]);
+  const global = parsed.options.projectRoot;
+  if (!own?.trim() && !global) return null;
+  // Both at once: the leading one names the project, the plan's own one the
+  // app folder; the command stays as typed (never a second app-folder flag).
+  if (own?.trim() && global) return parsed;
+  // A leading folder that is a project of its own (or a project id, already
+  // its folder) still names the project the command runs in.
+  if (global && !isNetworkPath(global) && isRegisteredProjectRoot(global)) return null;
+  const command = own?.trim()
+    ? [...parsed.command]
+    : [...head, "--project-root", global!, ...(fence >= 0 ? parsed.command.slice(fence) : [])];
+  const named = own?.trim() ? resolveCliPathArg(own.trim()) : global!;
+  if (!isNetworkPath(named) && !fs.existsSync(named)) {
+    throw new CliUsageError(
+      `The folder ${quoteShellArg(named)} does not exist, so nothing was planned. Check its name, or run this from the app's folder.`,
+    );
+  }
+  // The shell's own project runs the plan (an agent's lane, or the project
+  // this folder is in), as when the flag follows `plan`. Only a shell outside
+  // every project runs it in the project holding the folder.
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  const owner = shellProject || isNetworkPath(named) ? null : applePlanProjectFor(process.cwd(), named);
+  return { ...parsed, command, options: { ...parsed.options, projectRoot: owner?.viaFolder ? owner.rootPath : null } };
+}
+
 function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
+  const planned = applePlanFolderRoot(parsed);
+  if (planned) return planned;
   const folder = parsed.options.projectRoot;
   const primary = (parsed.command[0] ?? "").toLowerCase();
   const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";

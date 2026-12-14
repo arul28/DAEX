@@ -30,8 +30,9 @@ choosing how to share/ship, run the deterministic resolver:
 (`daex expo plan <intent> --ask` is an alias for `daex apple plan`.)
 
 Planning checks Xcode, peer Macs, cloud eligibility and rates, app stack,
-capabilities, ASC teams and saved choices without waking a computer. Keep
-`--here` for a one-time local simulator choice. Only my-iphone scans attached
+capabilities, ASC teams and saved choices without waking a computer. A plan
+always runs here (`--here` on a plan changes nothing); put `--here` on the
+action (`apple launch --here`) for a one-time local simulator. Only my-iphone scans attached
 phones. Follow `auto` for a ready free route. For `ask`, use `--ask` to let the
 person choose and optionally remember the device. Every option that spends
 credits asks the person each time (a remembered cloud choice is preselected,
