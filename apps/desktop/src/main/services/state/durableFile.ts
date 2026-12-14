@@ -283,11 +283,16 @@ export function writeFileAtomic(
   }
 }
 
-async function renameRetryingOnWindowsAsync(tempPath: string, filePath: string): Promise<void> {
+async function renameRetryingOnWindowsAsync(
+  tempPath: string,
+  filePath: string,
+  shouldCommit?: () => boolean,
+): Promise<boolean> {
   for (let attempt = 0; ; attempt += 1) {
+    if (shouldCommit && !shouldCommit()) return false;
     try {
       await fs.promises.rename(tempPath, filePath);
-      return;
+      return true;
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (process.platform !== "win32" || !code || !WINDOWS_TRANSIENT_RENAME_CODES.has(code)
@@ -303,19 +308,30 @@ async function replaceViaRenameAsync(
   filePath: string,
   mode?: number,
   renameOnly = false,
+  shouldCommit?: () => boolean,
 ): Promise<void> {
   try {
-    await renameRetryingOnWindowsAsync(tempPath, filePath);
+    const committed = await renameRetryingOnWindowsAsync(tempPath, filePath, shouldCommit);
+    if (!committed) await bestEffortUnlinkAsync(tempPath);
     return;
   } catch (renameError) {
     const code = (renameError as NodeJS.ErrnoException).code;
     if (!code || !COPY_RECOVERABLE_RENAME_CODES.has(code)) throw renameError;
+    if (shouldCommit && !shouldCommit()) {
+      await bestEffortUnlinkAsync(tempPath);
+      return;
+    }
 
     const stagedPath = siblingTempPath(filePath);
     let reachedStagedRename = false;
     try {
       await fs.promises.copyFile(tempPath, stagedPath);
       if (mode != null) await fs.promises.chmod(stagedPath, mode);
+      if (shouldCommit && !shouldCommit()) {
+        await bestEffortUnlinkAsync(stagedPath);
+        await bestEffortUnlinkAsync(tempPath);
+        return;
+      }
       reachedStagedRename = true;
       await fs.promises.rename(stagedPath, filePath);
       await bestEffortUnlinkAsync(tempPath);
@@ -328,6 +344,10 @@ async function replaceViaRenameAsync(
       }
     }
 
+    if (shouldCommit && !shouldCommit()) {
+      await bestEffortUnlinkAsync(tempPath);
+      return;
+    }
     try {
       await fs.promises.copyFile(tempPath, filePath);
       if (mode != null) {
@@ -367,7 +387,7 @@ export async function writeFileAtomicAsync(
       await bestEffortUnlinkAsync(tempPath);
       return;
     }
-    await replaceViaRenameAsync(tempPath, filePath, mode, opts.renameOnly);
+    await replaceViaRenameAsync(tempPath, filePath, mode, opts.renameOnly, opts.shouldCommit);
 
     if (opts.fsync && process.platform !== "win32") {
       let dirHandle: fs.promises.FileHandle | null = null;

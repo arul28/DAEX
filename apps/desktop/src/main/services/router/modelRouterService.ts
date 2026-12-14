@@ -573,6 +573,7 @@ export function createModelRouterService(args: {
   sweepTimer?.unref?.();
 
   const readShadowRows = async (sinceMs: number): Promise<Array<RouterShadowDecisionRow | RouterShadowOutcomeRow>> => {
+    await appendChain.catch(() => {});
     const rows: Array<RouterShadowDecisionRow | RouterShadowOutcomeRow> = [];
     let files: string[] = [];
     try {

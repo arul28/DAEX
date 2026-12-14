@@ -452,15 +452,19 @@ async function getCachedDroidModelsAsync(droidPathForRevalidate?: string | null)
     return cached.models;
   }
   // A new process: the last answer for this same droid and settings file.
-  const generationAtStart = cacheGeneration;
-  const fromDisk = !cached && droidPathForRevalidate ? await readDiskModelsAsync(droidPathForRevalidate) : null;
-  if (cached) {
-    // A concurrent live probe installed newer rows while we awaited disk I/O.
-    return cached.models;
-  }
-  if (fromDisk && generationAtStart === cacheGeneration) {
-    cached = { at: Date.now(), models: fromDisk };
-    return fromDisk;
+  if (!cached && droidPathForRevalidate) {
+    const generationAtStart = cacheGeneration;
+    // Wait for any pending write/clear before reading disk so a cold read
+    // cannot resurrect rows that `clearDroidCliModelsCache` is removing.
+    await droidDiskWriteChain.catch(() => {});
+    if (cached) return (cached as { at: number; models: DroidExecHelpModelRow[] }).models;
+    if (generationAtStart !== cacheGeneration) return null;
+    const fromDisk = await readDiskModelsAsync(droidPathForRevalidate);
+    if (cached) return (cached as { at: number; models: DroidExecHelpModelRow[] }).models;
+    if (fromDisk && generationAtStart === cacheGeneration) {
+      cached = { at: Date.now(), models: fromDisk };
+      return fromDisk;
+    }
   }
   // Stale-while-revalidate: serve last-known-good rows past the freshness
   // window and refresh in the background so passive consumers never watch

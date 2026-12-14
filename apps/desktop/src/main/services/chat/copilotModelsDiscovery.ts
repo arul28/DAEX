@@ -215,6 +215,11 @@ export async function refreshCopilotModelCatalog(args: {
       try {
         return await writeCopilotModelCatalogCacheAsync(descriptors, login);
       } catch (error) {
+        if (copilotInvalidationGeneration !== invalidationGenAtStart) {
+          const stale: CopilotModelCatalogCache = { savedAt: Date.now(), descriptors, login };
+          copilotCacheInvalidationGen.set(stale, invalidationGenAtStart);
+          return stale;
+        }
         args.logger?.warn("agent_chat.copilot_model_cache_write_failed", { error: error instanceof Error ? error.message : String(error) });
         return rememberCopilotModelCatalogCache({ savedAt: Date.now(), descriptors, login }, { supersedeDisk: true });
       }
@@ -447,12 +452,13 @@ function readCopilotModelCatalogDiskCache(filePath: string, filePathKey: string)
 
 async function readCopilotModelCatalogDiskCacheAsync(filePath: string, filePathKey: string): Promise<CopilotModelCatalogCache | null> {
   const genAtStart = copilotInvalidationGeneration;
+  const catalogGenAtStart = copilotCatalogGenerationCounter;
   const invalidated = invalidatedDiskStates.get(filePathKey);
   if (invalidated?.kind === "until-write") {
     return null;
   }
   const stampResult = await diskCacheStampAsync(filePath);
-  if (copilotInvalidationGeneration !== genAtStart) return null;
+  if (copilotInvalidationGeneration !== genAtStart || copilotCatalogGenerationCounter !== catalogGenAtStart) return null;
   if (stampResult.status !== "ok") {
     if (stampResult.status === "missing" && diskCopilotModelsMemo?.filePathKey === filePathKey) {
       diskCopilotModelsMemo = null;
@@ -472,7 +478,7 @@ async function readCopilotModelCatalogDiskCacheAsync(filePath: string, filePathK
   } catch {
     return null;
   }
-  if (copilotInvalidationGeneration !== genAtStart) return null;
+  if (copilotInvalidationGeneration !== genAtStart || copilotCatalogGenerationCounter !== catalogGenAtStart) return null;
   return parseCopilotModelCatalogDiskCache(raw, filePathKey, stamp);
 }
 

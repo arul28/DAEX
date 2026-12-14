@@ -2030,7 +2030,6 @@ import {
   copilotSdkModelDescriptors,
   isCopilotModelCatalogCacheFresh,
   readCopilotModelCatalogCache,
-  readCopilotModelCatalogCacheAsync,
   readCopilotModelCatalogCacheForLogin,
   refreshCopilotModelCatalog,
 } from "./copilotModelsDiscovery";
@@ -95343,8 +95342,8 @@ export function createAgentChatService(args: {
             } else {
               // A login change or invalidation landed mid-flight: never install
               // the previous account's models or mark Copilot fresh.
-              const currentSaved = await readCopilotModelCatalogCacheAsync();
-              descriptors = currentSaved && currentSaved.login === currentLogin
+              const currentSaved = await readCopilotModelCatalogCacheForLogin(baseEnv);
+              descriptors = currentSaved
                 ? currentSaved.descriptors
                 : copilotSdkModelDescriptors([]);
             }
@@ -95610,7 +95609,8 @@ export function createAgentChatService(args: {
           // stay pickable and a chat start reports the real failure. Only a
           // sign-in failure, or no list yet, empties the page.
           await applyPersistedAcpModelCatalogsAsync();
-          if (health?.state !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
+          const currentHealth = getProviderRuntimeHealth(provider) ?? health;
+          if (currentHealth?.state !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
         } else if (args.activateRuntime) {
           // An active read waits for the provider's own list when it is
           // missing or old (a sign-in marks it old), so the answer carries
@@ -95628,13 +95628,16 @@ export function createAgentChatService(args: {
           const stateAfterWait = getProviderRuntimeHealth(provider)?.state ?? null;
           if (stateAfterWait !== stateBeforeWait && stateAfterWait !== "ready") {
             await applyPersistedAcpModelCatalogsAsync();
-            if (stateAfterWait !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
+            const currentState = getProviderRuntimeHealth(provider)?.state ?? stateAfterWait;
+            if (currentState !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
           }
         } else {
           // Load any saved live list before reading the registry so the first
           // cold passive read returns saved provider models instead of fallback
           // rows, while any stale refresh still runs in the background.
           await applyPersistedAcpModelCatalogsAsync();
+          const currentHealth = getProviderRuntimeHealth(provider);
+          if (currentHealth?.state === "auth-failed") return [];
           warmAcpModelCatalog(provider, { logger });
         }
         return await listAcpModelInfos(provider);

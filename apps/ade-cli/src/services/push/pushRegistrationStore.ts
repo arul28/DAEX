@@ -271,6 +271,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
   let cache: PushRegistrationFile | null = null;
   let writeGeneration = 0;
   let pendingAsyncWrite: { value: PushRegistrationFile; generation: number } | null = null;
+  let failedAsyncWrite: { value: PushRegistrationFile; generation: number; error: Error } | null = null;
   let asyncWriteLoop: Promise<void> | null = null;
   const asyncWriteFailures = createRepeatedFailureGate();
 
@@ -306,13 +307,19 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
           if (process.platform !== "win32" && next.generation === writeGeneration) {
             await fs.promises.chmod(args.filePath, 0o600).catch(() => {});
           }
+          if (next.generation === writeGeneration) {
+            failedAsyncWrite = null;
+          }
           asyncWriteFailures.clear();
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          if (!asyncWriteFailures.repeated(detail)) {
+          const err = error instanceof Error ? error : new Error(String(error));
+          if (next.generation === writeGeneration) {
+            failedAsyncWrite = { value: next.value, generation: next.generation, error: err };
+          }
+          if (!asyncWriteFailures.repeated(err.message)) {
             args.logger?.warn?.("push.registration_async_write_failed", {
               filePath: args.filePath,
-              detail,
+              detail: err.message,
             });
           }
         }
@@ -333,6 +340,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
   const write = (value: PushRegistrationFile): void => {
     writeGeneration += 1;
     pendingAsyncWrite = null;
+    failedAsyncWrite = null;
     // 0o600 at temp-file creation so the secrets never exist world-readable.
     writeTextAtomic(args.filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
     try {
@@ -353,6 +361,7 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
   const writeAsync = (value: PushRegistrationFile): void => {
     cache = value;
     writeGeneration += 1;
+    failedAsyncWrite = null;
     pendingAsyncWrite = { value, generation: writeGeneration };
     void drainAsyncWrites();
   };
@@ -917,7 +926,9 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
     nextActivityRosterEpoch(): number {
       const file = load();
       const next = Math.max(0, file.activityRosterEpoch) + 1;
-      writeAsync({ ...file, activityRosterEpoch: next });
+      // Durable before the publisher sends the first reconcile page so a
+      // restart cannot reuse the same epoch.
+      write({ ...file, activityRosterEpoch: next });
       return next;
     },
 
@@ -1004,9 +1015,19 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
       writeAsync({ ...file, lastRelayContactAt: at });
     },
 
-    /** Wait for any queued non-blocking write to land on disk. */
-    flush(): Promise<void> {
-      return pendingAsyncWrite ? drainAsyncWrites() : (asyncWriteLoop ?? Promise.resolve());
+    /** Wait for any queued non-blocking write to land on disk; retries a failed dirty snapshot and rejects if it still fails. */
+    async flush(): Promise<void> {
+      if (!pendingAsyncWrite && failedAsyncWrite && failedAsyncWrite.generation === writeGeneration) {
+        pendingAsyncWrite = { value: failedAsyncWrite.value, generation: failedAsyncWrite.generation };
+      }
+      if (pendingAsyncWrite) {
+        await drainAsyncWrites();
+      } else if (asyncWriteLoop) {
+        await asyncWriteLoop;
+      }
+      if (failedAsyncWrite && failedAsyncWrite.generation === writeGeneration) {
+        throw failedAsyncWrite.error;
+      }
     },
 
     getStatusSnapshot(): PushStoreStatusSnapshot {
