@@ -4294,306 +4294,80 @@ function browserMockPendingInputMode(): "slow" | "fail" | null {
 
 browserMockPendingInputMode();
 
+const mockOpt = (o: Record<string, unknown>) => ({ costKind: "free", costBadge: "Free", recommended: false, requiresSpendConsent: false, subtitle: "", ...o });
+const MOCK_CLOUD_IPHONE = mockOpt({
+  id: "cloud-iphone",
+  label: "DAEX Cloud iPhone",
+  subtitle: "A virtual iPhone in the cloud, for when your Macs are busy or off.",
+  needs: [
+    "Charges only while it runs: 5 credits a minute, so 10 minutes is about 50 credits.",
+    "It stops by itself after a couple of minutes with nothing happening.",
+    "Your agent stops it when it's done.",
+  ],
+  eta: "1–2 min",
+  costKind: "credits",
+  costBadge: "5 credits/min",
+  requiresSpendConsent: true,
+});
 const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
   "preview": {
-    "v": 1,
-    "planId": "ap_mock_preview",
-    "intent": "preview",
-    "question": "Where should I open your app so you can try it?",
-    "options": [
-      {
-        "id": "peer-mac:studio",
-        "label": "Mac Studio · Free",
-        "subtitle": "Opens your app on a virtual iPhone on Mac Studio and shows it here.",
-        "needs": [
-          "This Mac is on your Wi-Fi.",
-          "Nothing to set up."
-        ],
-        "eta": "About a minute",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": true,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "cloud-iphone",
-        "label": "DAEX Cloud iPhone · Uses credits",
-        "subtitle": "Opens your app on a virtual iPhone in DAEX Cloud and shows it here.",
-        "needs": [
-          "Charges only while it runs (5 credits/min), billed by the second: 10 minutes is about 50 credits.",
-          "Stops by itself after 2 minutes with no input (5 on some phones), and those minutes count. Your agent stops it when done.",
-          "DAEX asks before every run that spends credits."
-        ],
-        "eta": "1–2 min to start",
-        "costKind": "credits",
-        "costBadge": "5 credits/min",
-        "recommended": false,
-        "requiresSpendConsent": true
-      }
+    v: 1, planId: "ap_mock_preview", intent: "preview",
+    question: "Where should I open your app?",
+    options: [
+      mockOpt({ id: "peer-mac:studio", machineKey: "mock-mac-studio", label: "Mac Studio", subtitle: "Runs on an iPhone simulator on your Mac Studio. You’ll see it here, live.", needs: ["Your app opens on an iPhone simulator on your Mac Studio and streams here, so you can tap around.", "Your Mac Studio just needs to be on. Nothing to install."], eta: "About 1 min", recommended: true }),
+      mockOpt({ id: "peer-mac:macbook", machineKey: "mock-macbook", label: "MacBook", subtitle: "Runs on an iPhone simulator on your MacBook.", needs: ["Your app opens on an iPhone simulator on your MacBook and streams here.", "Your MacBook just needs to be on and awake."], eta: "About 1 min" }),
+      mockOpt({ id: "expo-go", label: "Your iPhone, with Expo Go", subtitle: "Scan a code to open it in the Expo Go app.", needs: ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera and your app opens in Expo Go.", "Your computer sends the app to your phone, so it works while your computer is on. Changes show up on your phone right away."], eta: "About 1 min" }),
+      MOCK_CLOUD_IPHONE,
     ],
-    "canRemember": true,
-    "rememberScopeLabel": "Remember for this workspace",
-    "defaultSpendCapMinutes": 60
+    canRemember: true, rememberScopeLabel: "Remember for this project", defaultSpendCapMinutes: 60,
   },
   "test": {
-    "v": 1,
-    "planId": "ap_mock_test",
-    "intent": "test",
-    "question": "Where should I run your app's tests?",
-    "options": [
-      {
-        "id": "peer-mac:studio",
-        "label": "Mac Studio · Free",
-        "subtitle": "Runs your app's tests on a virtual iPhone on Mac Studio and shows it here.",
-        "needs": [
-          "This Mac is on your Wi-Fi.",
-          "Nothing to set up."
-        ],
-        "eta": "A few minutes",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": true,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "cloud-iphone",
-        "label": "DAEX Cloud iPhone · Uses credits",
-        "subtitle": "Runs your app's tests on a virtual iPhone in DAEX Cloud and shows it here.",
-        "needs": [
-          "Charges only while it runs (5 credits/min), billed by the second: 10 minutes is about 50 credits.",
-          "Stops by itself after 2 minutes with no input (5 on some phones), and those minutes count. Your agent stops it when done.",
-          "DAEX asks before every run that spends credits."
-        ],
-        "eta": "1–2 min to start",
-        "costKind": "credits",
-        "costBadge": "5 credits/min",
-        "recommended": false,
-        "requiresSpendConsent": true
-      }
+    v: 1, planId: "ap_mock_test", intent: "test",
+    question: "Where should I run your app’s tests?",
+    options: [
+      mockOpt({ id: "peer-mac:studio", machineKey: "mock-mac-studio", label: "Mac Studio", subtitle: "Runs the tests on your Mac Studio and shows the results here.", eta: "2–4 min", recommended: true }),
+      mockOpt({ id: "peer-mac:macbook", machineKey: "mock-macbook", label: "MacBook", subtitle: "Runs the tests on your MacBook.", eta: "2–4 min" }),
+      mockOpt({ ...MOCK_CLOUD_IPHONE, id: "cloud-mac:test", label: "DAEX Cloud Mac", subtitle: "Runs the tests on a Mac in the cloud.", eta: "3–5 min" }),
     ],
-    "canRemember": true,
-    "rememberScopeLabel": "Remember for this workspace",
-    "defaultSpendCapMinutes": 60
+    canRemember: true, rememberScopeLabel: "Remember for this project", defaultSpendCapMinutes: 60,
   },
   "my-iphone": {
-    "v": 1,
-    "planId": "ap_mock_my_iphone",
-    "intent": "my-iphone",
-    "question": "How do you want to get this app onto your iPhone?",
-    "options": [
-      {
-        "id": "expo-go-phone",
-        "label": "Open in Expo Go · $0",
-        "subtitle": "Opens your app on your iPhone in the free Expo Go app.",
-        "needs": [
-          "Install the free Expo Go app from the App Store on the iPhone.",
-          "Optional: DAEX Mobile on the iPhone, to open the preview with one tap.",
-          "Keep this computer on and the preview running while you use the app. The link works for 4 hours.",
-          "Anyone with the link can open it, so keep it private."
-        ],
-        "eta": "About a minute",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": true,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "physical-iphone:00008110-AAAA",
-        "label": "Run on Arul's iPhone · $0",
-        "subtitle": "Installs your app straight onto this iPhone over Wi-Fi.",
-        "needs": [
-          "Keep the iPhone unlocked and near this Mac (on the same Wi-Fi, or plugged in).",
-          "Developer Mode on: Settings › Privacy & Security › Developer Mode (the iPhone restarts once)."
-        ],
-        "eta": "A few minutes the first time",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": false,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "appdrop",
-        "label": "Create an install link · $0",
-        "subtitle": "Makes a link that installs your app on your iPhone.",
-        "needs": [
-          "Open the link on the iPhone in Safari.",
-          "The first time, turn on Developer Mode: Settings › Privacy & Security › Developer Mode. The iPhone restarts once.",
-          "Follow the steps to add a VPN profile. It stays on the iPhone and lets it install the app without a cable.",
-          "Sign in with any free Apple ID when asked.",
-          "Open the app from the link again every 7 days to keep it working.",
-          "Anyone with the link can install it. Sharing again updates the same link."
-        ],
-        "eta": "5–10 min the first time on each iPhone",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": false,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "testflight-my-iphone",
-        "label": "Send with TestFlight · Needs a paid Apple Developer account",
-        "subtitle": "Sends a build to Apple so you install it from the TestFlight app.",
-        "needs": [
-          "A paid Apple Developer account.",
-          "The TestFlight app from the App Store on each iPhone.",
-          "DAEX uploads a new build to App Store Connect. If your app isn't there yet, it makes it first, with your OK.",
-          "You pick the Apple team before anything uploads.",
-          "People outside your Apple team wait for Apple's review of the first build, often about a day."
-        ],
-        "eta": "15–30 min to show up",
-        "costKind": "free",
-        "costBadge": "Needs a paid Apple Developer account",
-        "costOutside": true,
-        "recommended": false,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "check-again",
-        "label": "Check again · $0",
-        "subtitle": "Looks for your iPhone again after you unlock it or plug it in.",
-        "eta": "A few seconds",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": false,
-        "requiresSpendConsent": false
-      }
+    v: 1, planId: "ap_mock_phone", intent: "my-iphone",
+    question: "How do you want to test the app on your phone?",
+    options: [
+      mockOpt({ id: "physical-iphone:arul", label: "Plug in your iPhone", subtitle: "Installs straight from your Mac. The quickest way to try changes.", needs: ["Your Mac installs the app on your iPhone directly, like Xcode does.", "Free. With a free Apple ID the app works for 7 days, then I reinstall it."], unavailable: "Not connected", setup: ["Plug your iPhone into this Mac with a cable. After the first time, being on the same Wi‑Fi is enough.", "Unlock your iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.", "First time only: on your iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep the phone plugged in for a minute, then look again.", "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.", "Keep the phone unlocked, then tap Check again."] }),
+      mockOpt({ id: "appdrop", label: "Install link", subtitle: "Open a link, add a VPN profile, and the app installs on your phone.", needs: ["First time only: turn on Developer Mode on the phone (needs a restart).", "Install AppDrop’s VPN profile when it asks. It stays on the phone and is only used to install the app.", "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days."], eta: "5–10 min the first time", recommended: true }),
+      mockOpt({ id: "expo-go", label: "Expo Go", subtitle: "Scan a code to open it in the Expo Go app. Changes show up instantly.", needs: ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera.", "Your computer sends the app to your phone, so it works while your computer is on. It isn’t installed as its own app."], eta: "About 1 min" }),
+      mockOpt({ id: "testflight", label: "TestFlight", subtitle: "Install from Apple’s TestFlight app. Lasts 90 days and is easy to share.", needs: ["Needs a paid Apple Developer account. Yours is connected.", "Apple checks each build first, usually 15–30 minutes."], eta: "15–30 min", costBadge: "Needs paid Apple account", costOutside: true, outsideReady: true }),
+      mockOpt({ id: "check-again", label: "Check again", subtitle: "Looks for your iPhone again." }),
     ],
-    "canRemember": true,
-    "rememberScopeLabel": "Remember for this workspace",
-    "defaultSpendCapMinutes": 60
+    canRemember: true, rememberScopeLabel: "Remember for this project", defaultSpendCapMinutes: 60,
   },
   "share": {
-    "v": 1,
-    "planId": "ap_mock_share",
-    "intent": "share",
-    "question": "How do you want to share this app?",
-    "options": [
-      {
-        "id": "appdrop",
-        "label": "Create an install link · $0",
-        "subtitle": "Makes a link that installs your app on any iPhone.",
-        "needs": [
-          "Open the link on the iPhone in Safari.",
-          "The first time, turn on Developer Mode: Settings › Privacy & Security › Developer Mode. The iPhone restarts once.",
-          "Follow the steps to add a VPN profile. It stays on the iPhone and lets it install the app without a cable.",
-          "Sign in with any free Apple ID when asked.",
-          "Open the app from the link again every 7 days to keep it working.",
-          "Anyone with the link can install it. Sharing again updates the same link."
-        ],
-        "eta": "5–10 min the first time on each iPhone",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": true,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "expo-go-phone",
-        "label": "Open in Expo Go · $0",
-        "subtitle": "Opens your app for people who have the free Expo Go app.",
-        "needs": [
-          "Install the free Expo Go app from the App Store on the iPhone.",
-          "Optional: DAEX Mobile on the iPhone, to open the preview with one tap.",
-          "Keep this computer on and the preview running while you use the app. The link works for 4 hours.",
-          "Anyone with the link can open it, so keep it private."
-        ],
-        "eta": "About a minute",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": false,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "share-testflight",
-        "label": "Send with TestFlight · Needs a paid Apple Developer account",
-        "subtitle": "Sends a build to Apple so testers install it from the TestFlight app.",
-        "needs": [
-          "A paid Apple Developer account.",
-          "The TestFlight app from the App Store on each iPhone.",
-          "DAEX uploads a new build to App Store Connect. If your app isn't there yet, it makes it first, with your OK.",
-          "You pick the Apple team before anything uploads.",
-          "People outside your Apple team wait for Apple's review of the first build, often about a day."
-        ],
-        "eta": "15–30 min to show up",
-        "costKind": "free",
-        "costBadge": "Needs a paid Apple Developer account",
-        "costOutside": true,
-        "recommended": false,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "share-static-proof",
-        "label": "Screenshot on MacBook Pro · Free",
-        "subtitle": "Opens your app and takes a picture of the screen to share.",
-        "eta": "About a minute",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": false,
-        "requiresSpendConsent": false
-      }
+    v: 1, planId: "ap_mock_share", intent: "share",
+    question: "How do you want to share your app?",
+    options: [
+      mockOpt({ id: "appdrop", label: "Install link", subtitle: "Send a link. Each friend sets up their iPhone once.", needs: ["Each friend turns on Developer Mode and installs AppDrop’s VPN profile the first time.", "With a free Apple ID, the app needs refreshing every 7 days."], eta: "5–10 min per friend", recommended: true }),
+      mockOpt({ id: "testflight", label: "TestFlight", subtitle: "Friends install from Apple’s TestFlight app. No setup on their phones.", needs: ["Needs a paid Apple Developer account. Yours is connected.", "Apple checks each build first, usually 15–30 minutes."], eta: "15–30 min", costBadge: "Needs paid Apple account", costOutside: true, outsideReady: true }),
+      mockOpt({ id: "share-static-proof", label: "Screenshots and a video", subtitle: "Send what it looks like. Nothing to install." , eta: "About 2 min" }),
     ],
-    "canRemember": true,
-    "rememberScopeLabel": "Remember for this workspace",
-    "defaultSpendCapMinutes": 60
+    canRemember: true, rememberScopeLabel: "Remember for this project", defaultSpendCapMinutes: 60,
   },
   "ship": {
-    "v": 1,
-    "planId": "ap_mock_ship",
-    "intent": "ship",
-    "question": "Where should I build your app and send it to TestFlight?",
-    "options": [
-      {
-        "id": "release-local-mac",
-        "label": "Upload with Acme Inc on MacBook Pro · Free",
-        "subtitle": "Builds your app on MacBook Pro and sends it to TestFlight.",
-        "needs": [
-          "Signs with Acme Inc. Your Apple Developer membership covers it; there's no extra charge.",
-          "Your app has to be in App Store Connect first; your agent can make it there, with your OK.",
-          "Testers install it free from Apple's TestFlight app.",
-          "People outside your Apple team wait for Apple's review of the first version, often about a day."
-        ],
-        "eta": "15–30 min",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": true,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "release-peer-mac:studio",
-        "label": "Upload with Acme Inc on Mac Studio · Free",
-        "subtitle": "Builds your app on Mac Studio and sends it to TestFlight.",
-        "needs": [
-          "Signs with Acme Inc. Your Apple Developer membership covers it; there's no extra charge.",
-          "Your app has to be in App Store Connect first; your agent can make it there, with your OK.",
-          "Testers install it free from Apple's TestFlight app.",
-          "People outside your Apple team wait for Apple's review of the first version, often about a day."
-        ],
-        "eta": "15–30 min",
-        "costKind": "free",
-        "costBadge": "Free",
-        "recommended": false,
-        "requiresSpendConsent": false
-      },
-      {
-        "id": "release-cloud",
-        "label": "Upload with Acme Inc on DAEX Cloud · Included on plan",
-        "subtitle": "Builds your app in DAEX Cloud and sends it to TestFlight.",
-        "needs": [
-          "Signs with Acme Inc, your default Apple team. Your Apple Developer membership covers it; there's no extra charge.",
-          "Your app has to be in App Store Connect first; your agent can make it there, with your OK.",
-          "Testers install it free from Apple's TestFlight app.",
-          "People outside your Apple team wait for Apple's review of the first version, often about a day."
-        ],
-        "eta": "20–40 min",
-        "costKind": "free",
-        "costBadge": "Included on plan",
-        "recommended": false,
-        "requiresSpendConsent": false
-      }
+    v: 1, planId: "ap_mock_ship", intent: "ship",
+    question: "Send your app to TestFlight",
+    explainer: "TestFlight is Apple’s app for installing test builds before they’re on the App Store.",
+    checklist: [
+      { label: "Your Apple Developer account is connected", ok: true },
+      { label: "Your app needs its own ID. It still has the placeholder one.", ok: false, fixOptionId: "fix-bundle-id", fixLabel: "Fix it for me" },
+      { label: "Your app isn’t in App Store Connect yet.", ok: false, fixOptionId: "fix-asc-app", fixLabel: "Set it up for me" },
     ],
-    "canRemember": true,
-    "rememberScopeLabel": "Remember for this workspace",
-    "defaultSpendCapMinutes": 60
-  }
+    options: [
+      mockOpt({ id: "release-local:studio", machineKey: "mock-mac-studio", label: "On your Mac Studio", subtitle: "Your Mac builds it and sends it to Apple. Keep it on until it’s done.", needs: ["About 15–30 minutes, then Apple checks it before it shows up."], eta: "15–30 min", recommended: true }),
+      mockOpt({ id: "release-cloud", label: "In DAEX Cloud", subtitle: "Builds in the cloud. Nothing needed from your Macs.", needs: ["Included in your plan."], eta: "20–40 min", costBadge: "Included" }),
+    ],
+    canRemember: true, rememberScopeLabel: "Remember for this project", defaultSpendCapMinutes: 60,
+  },
 };
 
 /**

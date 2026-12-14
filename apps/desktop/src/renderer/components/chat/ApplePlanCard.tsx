@@ -10,18 +10,13 @@ import { useId, useMemo, useState } from "react";
 import {
   ArrowClockwise,
   Camera,
-  CaretRight,
-  Clock,
-  Cloud,
-  Desktop,
+  Check,
   DeviceMobile,
-  Info,
   LinkSimple,
-  PaperPlaneTilt,
   Plugs,
-  Robot,
+  Question,
   SpinnerGap,
-  X,
+  Warning,
 } from "@phosphor-icons/react";
 import type { PendingInputRequest } from "../../../shared/types";
 import {
@@ -33,27 +28,95 @@ import {
   type ApplePlanCardOption,
 } from "../../../shared/applePlan";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
-import { CtoAvatar } from "../cto/avatar/CtoAvatar";
-import { useCtoLook } from "../cto/ctoLook";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { withChatPin } from "./chatMachinePin";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { showToast } from "../app/toast/toastStore";
 import { CardError, CardReceipt } from "./composerCardParts";
+import { MachineAvatar, machineFormFactor } from "../remoteTargets/MachineIdentity";
+import { CloudLogo } from "../remoteTargets/cloudBrand";
 import "./applePlanCard.css";
 
-function OptionGlyph({ option, size = 15 }: { option: ApplePlanCardOption; size?: number }) {
+type TileKind = "mac" | "cloud" | "flight" | "link" | "expo" | "phone" | "shot" | "setup";
+
+function tileKind(option: ApplePlanCardOption): TileKind {
   const id = option.id;
-  if (id === "appdrop") return <LinkSimple size={size} weight="duotone" />;
-  if (id.includes("testflight") || id.startsWith("release-")) return <PaperPlaneTilt size={size} weight="duotone" />;
-  if (id.startsWith("share-static-proof")) return <Camera size={size} weight="duotone" />;
-  if (id === "check-again") return <ArrowClockwise size={size} weight="duotone" />;
-  if (id === "connect-asc") return <Plugs size={size} weight="duotone" />;
-  if (id === "cloud-iphone" || id.startsWith("cloud-mac:")) return <Cloud size={size} weight="duotone" />;
-  if (id.startsWith("physical-iphone:") || id.includes("iphone") || id.startsWith("expo-go")) {
-    return <DeviceMobile size={size} weight="duotone" />;
+  if (id === "appdrop") return "link";
+  if (id.startsWith("peer-mac:") || id.startsWith("local") || id.startsWith("release-local")) return "mac";
+  if (id === "cloud-iphone" || id.startsWith("cloud-mac:") || id === "release-cloud") return "cloud";
+  if (id.includes("testflight") || id.startsWith("release-")) return "flight";
+  if (id.startsWith("share-static-proof")) return "shot";
+  if (id === "check-again" || id === "connect-asc" || id.startsWith("fix-")) return "setup";
+  if (id.startsWith("expo-go")) return "expo";
+  return id.startsWith("physical-iphone:") ? "phone" : "mac";
+}
+
+/** Expo's own mark (the "A" chevron), as Expo Go's icon draws it. */
+const EXPO_MARK = "M0 20.084c.043.53.23 1.063.718 1.778.58.849 1.576 1.315 2.303.567.49-.505 5.794-9.776 8.35-13.29a.761.761 0 011.248 0c2.556 3.514 7.86 12.785 8.35 13.29.727.748 1.723.282 2.303-.567.57-.835.728-1.42.728-2.046 0-.426-8.26-15.798-9.092-17.078-.8-1.23-1.044-1.498-2.397-1.542h-1.032c-1.353.044-1.597.311-2.398 1.542C8.267 3.991.33 18.758 0 19.77Z";
+
+/** Apple's TestFlight icon, as the DAEX website draws it. */
+function TestFlightIcon({ size }: { size: number }) {
+  const id = useId().replace(/[^a-zA-Z0-9]/g, "");
+  const blade = "M32 32C28.6 27.4 28.4 19.6 32 14.6C35.6 19.6 35.4 27.4 32 32Z";
+  return (
+    <svg viewBox="0 0 64 64" width={size} height={size} aria-hidden focusable="false">
+      <defs>
+        <linearGradient id={`${id}tf`} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor="#5fd3ff" />
+          <stop offset="1" stopColor="#1668f2" />
+        </linearGradient>
+      </defs>
+      <rect width="64" height="64" rx="14.5" fill={`url(#${id}tf)`} />
+      <circle cx="32" cy="32" r="19.5" fill="none" stroke="#fff" strokeOpacity="0.85" strokeWidth="2.6" />
+      <g fill="#fff">
+        <path d={blade} />
+        <path d={blade} transform="rotate(120 32 32)" />
+        <path d={blade} transform="rotate(240 32 32)" />
+      </g>
+      <circle cx="32" cy="32" r="3.4" fill="#1d7cf5" stroke="#fff" strokeWidth="2.2" />
+    </svg>
+  );
+}
+
+const TILE = 38;
+
+/** The same icon the person sees for this place everywhere else in DAEX. */
+function OptionTile({ option }: { option: ApplePlanCardOption }) {
+  const kind = tileKind(option);
+  const name = cleanOptionTitle(option.label).replace(/^On (?:your )?/i, "");
+  if (kind === "mac") {
+    const key = option.machineKey ?? option.id.split(":").slice(1).join(":") ?? option.id;
+    return <MachineAvatar colorKey={key} name={name} platform="mac" formFactor={machineFormFactor({ name })} size={TILE} />;
   }
-  return <Desktop size={size} weight="duotone" />;
+  if (kind === "flight") return <span className="ade-apple-plan-tile" data-kind="flight" aria-hidden><TestFlightIcon size={TILE} /></span>;
+  const glyph = {
+    cloud: <CloudLogo size={24} />,
+    link: <LinkSimple size={18} weight="bold" />,
+    expo: <svg viewBox="0 0 24 24" width={19} height={19} aria-hidden focusable="false"><path d={EXPO_MARK} fill="currentColor" /></svg>,
+    phone: <DeviceMobile size={19} weight="fill" />,
+    shot: <Camera size={18} weight="fill" />,
+    setup: <Plugs size={18} weight="fill" />,
+  }[kind];
+  return <span className="ade-apple-plan-tile" data-kind={kind} aria-hidden>{glyph}</span>;
+}
+
+/** A small "?" that shows what an option involves, on hover, focus or click. */
+function InfoTip({ steps, label }: { steps: string[]; label: string }) {
+  const [open, setOpen] = useState(false);
+  const tipId = useId();
+  return (
+    <span className="ade-apple-plan-tip" data-open={open} onMouseLeave={() => setOpen(false)}>
+      <button type="button" className="ade-apple-plan-tip-btn" aria-label={`What ${label} involves`}
+        aria-expanded={open} aria-describedby={tipId}
+        onClick={(event) => { event.preventDefault(); event.stopPropagation(); setOpen((v) => !v); }}
+        onKeyDown={(event) => { if (event.key === "Escape") setOpen(false); }}>
+        <Question size={12} weight="bold" aria-hidden />
+      </button>
+      <span role="tooltip" id={tipId} className="ade-apple-plan-tip-pop">
+        <ul>{steps.map((step) => <li key={step}>{step}</li>)}</ul>
+      </span>
+    </span>
+  );
 }
 
 function friendly(text: string | null | undefined, fallback = ""): string {
@@ -136,9 +199,28 @@ function cleanOptionTitle(label: string): string {
   return parts[0]?.trim() || "Device";
 }
 
-/** The confirm button: an action title reads as is ("Upload with Acme on …"), a place gets "Use". */
-function confirmLabel(title: string): string {
-  return /^(?:Upload|Run|Open|Create|Send|Screenshot|Check|Connect)\b/.test(title) ? title : "Use " + title;
+
+/** Plain cost text for the right edge of a row. */
+function costText(option: ApplePlanCardOption): string {
+  return friendly(option.costBadge, option.costKind === "free" ? "Free" : "Uses credits");
+}
+
+/** The main button for the picked option: what happens, plus the price when it costs credits. */
+function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string): string {
+  const title = cleanOptionTitle(option.label);
+  const kind = tileKind(option);
+  const verb = option.costOutside && !option.outsideReady ? "Connect Apple account"
+    : intent === "ship" ? "Send to TestFlight"
+    : kind === "link" ? "Create install link"
+      : kind === "flight" ? "Send to TestFlight"
+        : kind === "expo" ? "Open in Expo Go"
+          : kind === "shot" ? "Make screenshots"
+            : kind === "phone" ? "Install on my iPhone"
+              : kind === "cloud" && intent === "preview" ? "Open on DAEX Cloud iPhone"
+              : intent === "test" ? "Run tests on " + title.replace(/^On (?:your )?/i, "")
+                : /^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b/.test(title) ? title
+                  : "Open on " + title.replace(/^On (?:your )?/i, "");
+  return paid ? `${verb} · ${costText(option)}` : verb;
 }
 
 export function ApplePlanComposer({
@@ -156,199 +238,176 @@ export function ApplePlanComposer({
   onDecline: () => void | Promise<boolean>;
   chatProvider?: string | null;
 }) {
-  const scoutLook = useCtoLook();
   const scoutName = useChatPaneScope()?.scoutName;
-  // The person reads "Your agent", never which model provider runs it.
-  const asker = scoutName || "Your agent";
-
-  const defaultSelectedId = useMemo(
-    () => card.options.find((opt) => opt.recommended)?.id ?? card.options[0]?.id ?? "",
-    [card.options],
-  );
+  const checkAgain = card.options.find((opt) => opt.id === "check-again") ?? null;
+  // "Check again" is not a place to run the app: it lives inside the row it helps.
+  const rows = useMemo(() => card.options.filter((opt) => opt.id !== "check-again"), [card.options]);
+  const pickable = rows.filter((opt) => !opt.unavailable);
+  const defaultSelectedId = pickable.find((opt) => opt.recommended)?.id ?? pickable[0]?.id ?? "";
   const [selectedId, setSelectedId] = useState<string>(defaultSelectedId);
+  const [setupOpen, setSetupOpen] = useState<string | null>(null);
   const radioName = useId();
-  // Remembering is ticked for a free choice and never for a paid one: the person ticks it themselves.
-  const [rememberChoice, setRememberChoice] = useState(() => {
-    const first = card.options.find((opt) => opt.id === defaultSelectedId);
-    return card.canRemember && !(first?.requiresSpendConsent || first?.costKind === "credits");
-  });
-  // Paying is its own answer, never implied by saving the device.
-  const [payConfirmed, setPayConfirmed] = useState(false);
-
-  const selectedOption = card.options.find((opt) => opt.id === selectedId) ?? card.options[0] ?? null;
+  const selectedOption = pickable.find((opt) => opt.id === selectedId) ?? pickable[0] ?? null;
+  const paid = Boolean(selectedOption?.requiresSpendConsent || selectedOption?.costKind === "credits");
+  // Choices that publish never start remembered; the person ticks it themselves.
+  const publishes = (opt: ApplePlanCardOption | null) => Boolean(opt && (card.intent === "ship" || tileKind(opt) === "flight" || tileKind(opt) === "link"));
+  const [rememberChoice, setRememberChoice] = useState(() => card.canRemember && !publishes(selectedOption));
   const rememberScopeValue = /project/i.test(card.rememberScopeLabel) ? "project" : "lane";
-
-  const paid = selectedOption?.requiresSpendConsent || selectedOption?.costKind === "credits";
-  const remember = card.canRemember && rememberChoice;
+  const blockers = (card.checklist ?? []).filter((check) => !check.ok);
   const question = questionFor(card);
-  const notice = friendly(card.notice);
-  const showNotice = notice && notice !== question && !/^(choose |select |pick )/i.test(notice);
-  const price = [selectedOption?.costBadge, selectedOption?.subtitle].join(" ");
-  const rate = Number(price.match(/([\d.]+)\s*credits?\s*(?:\/|per )\s*min/i)?.[1]);
+  // The ship card keeps one line on what TestFlight is; the others are just the question.
+  const explainer = card.intent === "ship" ? card.explainer : null;
   if (/plan expired|options have expired|plan_stale/i.test(error ?? "")) return <RefreshPlan card={card} onDecline={onDecline} responding={responding} />;
 
-  const submit = () => {
-    if (responding || !selectedOption) return;
-    if (paid && !payConfirmed) return;
-    const answers: Record<string, string> = {
-      [APPLE_PLAN_OPTION_QUESTION_ID]: selectedOption.id,
+  const answer = (optionId: string, remember: boolean, spend: boolean) => {
+    if (responding) return;
+    onAnswer({
+      [APPLE_PLAN_OPTION_QUESTION_ID]: optionId,
       ...(card.canRemember ? { [APPLE_PLAN_REMEMBER_QUESTION_ID]: remember ? rememberScopeValue : "once" } : {}),
-      ...(paid ? { [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: APPLE_PLAN_SPEND_CONFIRM_VALUE } : {}),
-    };
-    onAnswer(answers);
+      // The button names the price, so pressing it is the spend consent.
+      ...(spend ? { [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: APPLE_PLAN_SPEND_CONFIRM_VALUE } : {}),
+    });
   };
+  const submit = () => {
+    if (!selectedOption || blockers.length) return;
+    answer(selectedOption.id, card.canRemember && rememberChoice, paid);
+  };
+  const checkButton = (className: string) => checkAgain ? (
+    <button type="button" className={className} disabled={responding} onClick={() => answer(checkAgain.id, false, false)}>
+      <ArrowClockwise size={12} weight="bold" aria-hidden /> Check again
+    </button>
+  ) : null;
 
   return (
-    <div
-      className="ade-apple-plan-card"
-      data-testid="apple-plan-card"
-      role="region"
-      aria-label={question}
-    >
+    <div className="ade-apple-plan-card" data-testid="apple-plan-card" role="region" aria-label={question}>
       <div className="ade-apple-plan-head">
-        <span className="ade-apple-plan-asker">
-          {scoutName ? (
-            <CtoAvatar look={scoutLook} state="idle" size={15} />
-          ) : (
-            <Robot size={14} weight="duotone" aria-hidden />
-          )}
-          <span className="ade-apple-plan-asker-name">{asker}</span>
-        </span>
-        <button
-          type="button"
-          className="ade-apple-plan-close-btn"
-          aria-label="Close"
-          title="Not now"
-          disabled={responding}
-          onClick={onDecline}
-          data-testid="apple-plan-close"
-        >
-          <X size={13} weight="bold" />
-        </button>
+        {scoutName ? <div className="ade-apple-plan-asker">{scoutName} is asking</div> : null}
+        <h3 className="ade-apple-plan-question">{question}</h3>
+        {explainer ? <p className="ade-apple-plan-explainer" title={explainer}>{explainer}</p> : null}
       </div>
 
-      <div className="ade-apple-plan-body">
-        <div className="ade-apple-plan-title-row">
-          <span className="ade-apple-plan-mark" aria-hidden>
-            <DeviceMobile size={15} weight="duotone" />
-          </span>
-          <div className="ade-apple-plan-title-copy">
-            <div className="ade-apple-plan-question">{question}</div>
-            {showNotice ? (
-              <div className="ade-apple-plan-notice" role="status" data-testid="apple-plan-notice">
-                <Info size={13} weight="regular" className="ade-apple-plan-notice-icon" />
-                <span>{notice}</span>
-              </div>
-            ) : null}
-          </div>
-        </div>
+      {card.checklist?.length ? (
+        <section className="ade-apple-plan-section" aria-label="Before you can send it">
+          <h4 className="ade-apple-plan-section-title">Before you can send it</h4>
+          <ul className="ade-apple-plan-checks">
+            {card.checklist.map((check) => (
+              <li key={check.label} className="ade-apple-plan-check" data-ok={check.ok}>
+                <span className="ade-apple-plan-check-mark" aria-hidden>
+                  {check.ok ? <Check size={12} weight="bold" /> : <Warning size={13} weight="fill" />}
+                </span>
+                <span className="ade-apple-plan-check-label">{check.label}</span>
+                {!check.ok && check.fixOptionId ? (
+                  <button type="button" className="ade-apple-plan-fix-btn" disabled={responding}
+                    onClick={() => answer(check.fixOptionId!, false, false)}>
+                    {check.fixLabel ?? "Fix it for me"}
+                  </button>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
-        <div className="ade-apple-plan-options" role="radiogroup" aria-label={question}>
-          {card.options.map((opt) => {
+      <section className="ade-apple-plan-section" aria-label={question}>
+        {card.checklist?.length ? <h4 className="ade-apple-plan-section-title">Where should I build it?</h4> : null}
+        <div className="ade-apple-plan-list" role="radiogroup" aria-label={question}>
+          {rows.map((opt) => {
             const active = opt.id === selectedOption?.id;
-            const title = cleanOptionTitle(opt.label);
+            const off = Boolean(opt.unavailable);
             const line = subtitle(opt);
+            const title = cleanOptionTitle(opt.label);
+            const showingSetup = off && setupOpen === opt.id;
             return (
-              <div
-                key={opt.id}
-                className={"ade-apple-plan-option" + (active ? " is-selected" : "") + (opt.recommended ? " is-recommended" : "")}
-                data-testid={"apple-plan-option-" + opt.id}
-              >
-                <label className="ade-apple-plan-option-main">
-                  <input type="radio" name={radioName} checked={active} disabled={responding}
-                    onChange={() => {
-                    setSelectedId(opt.id);
-                    setPayConfirmed(false);
-                    setRememberChoice(card.canRemember && !(opt.requiresSpendConsent || opt.costKind === "credits"));
-                  }} />
-                  <span className="ade-apple-plan-option-icon" data-cost={badgeKind(opt)} aria-hidden>
-                    <OptionGlyph option={opt} size={17} />
-                  </span>
-                  <span className="ade-apple-plan-option-text">
-                    <span className="ade-apple-plan-option-top">
-                      <span className="ade-apple-plan-option-title">{title}</span>
-                      {opt.recommended ? <span className="ade-apple-plan-rec">Recommended</span> : null}
+              <div key={opt.id} className="ade-apple-plan-row" data-selected={active} data-off={off}
+                data-testid={"apple-plan-option-" + opt.id}>
+                <label className="ade-apple-plan-row-main">
+                  <input type="radio" name={radioName} checked={active} disabled={responding || off}
+                    onChange={() => { setSelectedId(opt.id); setRememberChoice(card.canRemember && !publishes(opt)); }} />
+                  <OptionTile option={opt} />
+                  <span className="ade-apple-plan-row-text">
+                    <span className="ade-apple-plan-row-title">
+                      {title}
+                      {opt.recommended && !off ? <span className="ade-apple-plan-rec">Recommended</span> : null}
                     </span>
-                    {line ? <span className="ade-apple-plan-option-sub">{line}</span> : null}
-                    <span className="ade-apple-plan-option-meta">
-                      <span className="ade-apple-plan-badge" data-cost={badgeKind(opt)}>
-                        {friendly(opt.costBadge, opt.costKind === "free" ? "Free" : "Uses credits")}
+                    {line ? (
+                      <span className="ade-apple-plan-row-sub">
+                        {opt.needs?.length ? (
+                          <>
+                            {line.replace(/\s*\S+$/, "")}{" "}
+                            {/* The last word rides with the "?" so it never sits alone on a line. */}
+                            <span className="ade-apple-plan-nowrap">{line.match(/\S+$/)?.[0]}<InfoTip steps={opt.needs} label={title} /></span>
+                          </>
+                        ) : line}
                       </span>
-                      {opt.eta ? (
-                        <span className="ade-apple-plan-eta">
-                          <Clock size={12} weight="regular" aria-hidden />
-                          {opt.eta}
-                        </span>
-                      ) : null}
-                    </span>
+                    ) : null}
                   </span>
+                  <span className="ade-apple-plan-row-cost">
+                    {off ? (
+                      <>
+                        <span className="ade-apple-plan-off">{opt.unavailable}</span>
+                        <span className="ade-apple-plan-row-links">
+                          {opt.setup?.length || opt.needs?.length ? (
+                            <button type="button" className="ade-apple-plan-setup-link" aria-expanded={showingSetup}
+                              onClick={(event) => { event.preventDefault(); setSetupOpen(showingSetup ? null : opt.id); }}>
+                              Set it up
+                            </button>
+                          ) : null}
+                          {checkButton("ade-apple-plan-text-btn")}
+                        </span>
+                      </>
+                    ) : opt.costOutside ? (
+                      opt.outsideReady ? (
+                        <span className="ade-apple-plan-price" data-cost="free">
+                          <Check size={12} weight="bold" aria-hidden /> Apple account connected
+                        </span>
+                      ) : (
+                        <span className="ade-apple-plan-price" data-cost="external">{costText(opt)}</span>
+                      )
+                    ) : (
+                      <span className="ade-apple-plan-price" data-cost={badgeKind(opt)}>{costText(opt)}</span>
+                    )}
+                    {opt.eta && !off ? <span className="ade-apple-plan-eta">{opt.eta}</span> : null}
+                  </span>
+                  <span className="ade-apple-plan-radio" aria-hidden />
                 </label>
-                {opt.needs?.length ? (
-                  <details className="ade-apple-plan-needs" data-testid={"apple-plan-needs-" + opt.id}>
-                    <summary>
-                      <CaretRight size={11} weight="bold" className="ade-apple-plan-needs-caret" aria-hidden />
-                      See what’s involved
-                    </summary>
-                    <ul>
-                      {opt.needs.map((step) => <li key={step}>{step}</li>)}
-                    </ul>
-                  </details>
+                {showingSetup ? (
+                  <div className="ade-apple-plan-setup">
+                    <ol>{(opt.setup ?? opt.needs ?? []).map((step) => <li key={step}>{step}</li>)}</ol>
+                    {checkButton("ade-apple-plan-fix-btn")}
+                  </div>
                 ) : null}
               </div>
             );
           })}
         </div>
+      </section>
 
-        {paid && selectedOption && (
-          <div className="ade-apple-plan-spend">
-            <strong>{selectedOption.id.startsWith("cloud-mac:") ? "Waking this Mac spends credits while it’s awake." : "This option spends cloud credits."}</strong>
-            {rate > 0 && !selectedOption.costBadge.includes(String(rate)) && <span>{rate} credits per minute</span>}
-            <label className="ade-apple-plan-remember">
-              <input type="checkbox" checked={payConfirmed} disabled={responding} data-testid="apple-plan-pay"
-                onChange={(event) => setPayConfirmed(event.target.checked)} />
-              Spend credits for this run
-            </label>
-            <span>DAEX asks again before every run that spends credits.</span>
-          </div>
-        )}
-        <div className="ade-apple-plan-footer">
-          {card.canRemember && (
-            <label className="ade-apple-plan-remember">
-              <input type="checkbox" checked={rememberChoice} disabled={responding} data-testid="apple-plan-remember"
-                onChange={(event) => setRememberChoice(event.target.checked)} />
-              {paid ? "Remember this choice (still asks before spending)" : friendly(card.rememberScopeLabel, "Remember this choice")}
-            </label>
-          )}
-          <div className="ade-apple-plan-actions">
-            <button
-              type="button"
-              className="ade-apple-plan-secondary-btn"
-              disabled={responding}
-              onClick={onDecline}
-              data-testid="apple-plan-decline"
-            >
-              Not now
-            </button>
-            <button
-              type="button"
-              className="ade-apple-plan-primary-btn"
-              disabled={responding || !selectedOption || (paid && !payConfirmed)}
-              onClick={submit}
-              data-testid="apple-plan-confirm"
-            >
-              {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
-              <span>
-                {!selectedOption ? "Continue" : paid ? "Pay and " + confirmLabel(cleanOptionTitle(selectedOption.label)).replace(/^\w/, (c) => c.toLowerCase())
-                  : confirmLabel(cleanOptionTitle(selectedOption.label))}
-              </span>
-            </button>
-          </div>
+      <div className="ade-apple-plan-footer">
+        {card.canRemember ? (
+          <label className="ade-apple-plan-remember">
+            <input type="checkbox" checked={rememberChoice} disabled={responding} data-testid="apple-plan-remember"
+              onChange={(event) => setRememberChoice(event.target.checked)} />
+            <span>Use this next time</span>
+          </label>
+        ) : <span />}
+        <div className="ade-apple-plan-actions">
+          <button type="button" className="ade-apple-plan-secondary-btn" disabled={responding}
+            onClick={onDecline} data-testid="apple-plan-decline">
+            Not now
+          </button>
+          <button type="button" className="ade-apple-plan-primary-btn"
+            disabled={responding || !selectedOption || blockers.length > 0}
+            title={blockers.length ? "Finish the steps above first" : undefined}
+            onClick={submit} data-testid="apple-plan-confirm">
+            {responding ? <SpinnerGap size={13} className="ade-spin" /> : null}
+            <span>{selectedOption ? actionLabel(selectedOption, paid, card.intent) : "Continue"}</span>
+          </button>
         </div>
       </div>
 
       {error ? (
         <div className="ade-apple-plan-error">
-          <CardError id="apple-plan-error" message={friendly(error, "Couldn’t use this option. Try another device.")} />
+          <CardError id="apple-plan-error" message={friendly(error, "Couldn’t use this option. Try another one.")} />
         </div>
       ) : null}
     </div>
@@ -393,7 +452,7 @@ export function ApplePlanReceipt({
   const after = !accepted
     ? (resolution === "declined" ? "not now" : "closed")
     : matched
-      ? `${cleanOptionTitle(matched.label)}${remembered ? " · saved" : ""}`
+      ? `${cleanOptionTitle(matched.label)}${remembered ? " · remembered" : ""}`
       : "selected";
 
   return (

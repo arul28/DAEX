@@ -413,6 +413,23 @@ export type ApplePlanCardOption = {
   costOutside?: boolean;
   recommended: boolean;
   requiresSpendConsent: boolean;
+  /** Shown but not pickable yet, with why in plain words ("Not connected"). Absent from an older brain. */
+  unavailable?: string;
+  /** Step-by-step setup for an unavailable option, behind "Set it up". */
+  setup?: string[];
+  /** The outside account the badge names is already connected ("Apple account connected"). */
+  outsideReady?: boolean;
+  /** The account machine this option runs on, for its usual icon and color. */
+  machineKey?: string;
+};
+
+/** One "Before you can send it" line on a ship card. */
+export type ApplePlanCardCheck = {
+  label: string;
+  ok: boolean;
+  /** An option id that fixes it ("Fix it for me"). */
+  fixOptionId?: string;
+  fixLabel?: string;
 };
 
 export type ApplePlanCardMetadata = {
@@ -422,6 +439,10 @@ export type ApplePlanCardMetadata = {
   question: string;
   /** Optional warm 1-line note, e.g. "Mac Studio is offline". */
   notice?: string | null;
+  /** One plain sentence on what this is ("TestFlight is Apple's app for testing…"). */
+  explainer?: string;
+  /** What must be true first; the main button stays off while any line is not ok. */
+  checklist?: ApplePlanCardCheck[];
   options: ApplePlanCardOption[];
   canRemember: boolean;
   rememberScopeLabel: string;
@@ -465,11 +486,28 @@ export function readApplePlanCard(
       costBadge: costBadge || (costKind === "free" ? "Free" : "Uses credits"),
       recommended: opt.recommended === true,
       requiresSpendConsent: opt.requiresSpendConsent === true,
+      ...(typeof opt.unavailable === "string" && opt.unavailable.trim() ? { unavailable: opt.unavailable.trim() } : {}),
+      ...(Array.isArray(opt.setup) && opt.setup.some((step) => typeof step === "string" && step.trim())
+        ? { setup: opt.setup.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10) }
+        : {}),
+      ...(opt.outsideReady === true ? { outsideReady: true } : {}),
+      ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
     });
   }
   if (options.length === 0) return null;
 
   const notice = typeof entry.notice === "string" && entry.notice.trim() ? entry.notice.trim() : null;
+  const explainer = typeof entry.explainer === "string" && entry.explainer.trim() ? entry.explainer.trim() : null;
+  const checklist: ApplePlanCardCheck[] = [];
+  for (const item of Array.isArray(entry.checklist) ? entry.checklist.slice(0, 8) : []) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const check = item as Record<string, unknown>;
+    const label = typeof check.label === "string" ? check.label.trim() : "";
+    if (!label) continue;
+    const fixOptionId = typeof check.fixOptionId === "string" && check.fixOptionId.trim() ? check.fixOptionId.trim() : null;
+    const fixLabel = typeof check.fixLabel === "string" && check.fixLabel.trim() ? check.fixLabel.trim() : null;
+    checklist.push({ label, ok: check.ok === true, ...(fixOptionId ? { fixOptionId } : {}), ...(fixLabel ? { fixLabel } : {}) });
+  }
   const rememberScopeLabel = typeof entry.rememberScopeLabel === "string" && entry.rememberScopeLabel.trim()
     ? entry.rememberScopeLabel.trim()
     : "Remember for this workspace";
@@ -483,6 +521,8 @@ export function readApplePlanCard(
     intent,
     question,
     ...(notice ? { notice } : {}),
+    ...(explainer ? { explainer } : {}),
+    ...(checklist.length ? { checklist } : {}),
     options,
     canRemember: entry.canRemember === true,
     rememberScopeLabel,
