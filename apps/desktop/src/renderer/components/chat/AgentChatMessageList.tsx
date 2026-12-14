@@ -1,3 +1,6 @@
+import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { registerChatCacheCompactor } from "../../lib/chatCacheCompaction";
+import { residentChatEventBytes } from "./chatHistoryWindow";
 import React, { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isInParkedSurface, observeSurfaceUnparked } from "../../lib/parkedSurface";
 import { AnimatePresence, motion } from "motion/react";
@@ -6753,6 +6756,10 @@ function readChatScrollMemory(sessionId: string | null | undefined): ChatScrollM
   return chatScrollMemoryBySession.get(sessionId) ?? null;
 }
 
+export function chatOpensAtTail(sessionId: string): boolean {
+  return readChatScrollMemory(sessionId)?.wasPinnedToBottom ?? true;
+}
+
 function rememberChatScrollMemory(sessionId: string, memory: ChatScrollMemory): void {
   rememberBoundedChatScrollMemory(chatScrollMemoryBySession, sessionId, memory);
 }
@@ -6877,13 +6884,31 @@ type TranscriptCollapseCache = {
   events: AgentChatEventEnvelope[];
   rows: TranscriptRenderEnvelope[];
   context: CollapseTranscriptResult["context"] | null;
+  grouped?: TranscriptGroupedEnvelope[];
+  geometry?: { width: number; gap: number; fontSize: number; heights: Map<string, number> };
 };
 
-const MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES = 4;
+// The event array is the immutable revision. Cap retained source bytes too:
+// one backfilled transcript alone can exceed the ordinary view-cache budget.
+const MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES = 16;
+const MAX_TRANSCRIPT_COLLAPSE_SOURCE_BYTES = 4 * 1024 * 1024;
 const transcriptCollapseCacheBySessionId = new Map<string, TranscriptCollapseCache>();
 
 export function resetTranscriptCollapseCacheForTests(): void {
   transcriptCollapseCacheBySessionId.clear();
+}
+
+registerAccountOwnedCache("chat: collapsed transcripts", () => transcriptCollapseCacheBySessionId.clear());
+registerChatCacheCompactor(() => trimTranscriptCache(2 * 1024 * 1024));
+
+function trimTranscriptCache(limit: number): void {
+  let bytes = 0;
+  for (const entry of transcriptCollapseCacheBySessionId.values()) bytes += residentChatEventBytes(entry.events);
+  for (const [key, entry] of transcriptCollapseCacheBySessionId) {
+    if (bytes <= limit && transcriptCollapseCacheBySessionId.size <= MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES) break;
+    bytes -= residentChatEventBytes(entry.events);
+    transcriptCollapseCacheBySessionId.delete(key);
+  }
 }
 
 function readTranscriptCollapseCache(sessionId: string | null | undefined): TranscriptCollapseCache {
@@ -6899,14 +6924,11 @@ function writeTranscriptCollapseCache(
   sessionId: string | null | undefined,
   cached: TranscriptCollapseCache,
 ): void {
-  if (!sessionId) return;
+  if (!sessionId || !cached.events.length) return;
   transcriptCollapseCacheBySessionId.delete(sessionId);
+  if (residentChatEventBytes(cached.events) > MAX_TRANSCRIPT_COLLAPSE_SOURCE_BYTES) return;
   transcriptCollapseCacheBySessionId.set(sessionId, cached);
-  while (transcriptCollapseCacheBySessionId.size > MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES) {
-    const oldest = transcriptCollapseCacheBySessionId.keys().next().value;
-    if (typeof oldest !== "string") break;
-    transcriptCollapseCacheBySessionId.delete(oldest);
-  }
+  trimTranscriptCache(MAX_TRANSCRIPT_COLLAPSE_SOURCE_BYTES);
 }
 
 /** How far back from the tail we look for the streaming text row. */
@@ -7475,7 +7497,14 @@ function AgentChatMessageListMain({
   // keys are session-scoped and position-independent, so a prepended page, a
   // front trim, or a snapshot merge keeps every surviving row's height; rows
   // that left are pruned against the current keys below.
-  const measuredHeights = useRef<Map<string, number>>(new Map());
+  // Copy on mount so a second pane can measure the same chat independently.
+  const fontSize = useAppStore((state) => state.chatFontSizePx);
+  const [seed] = useState(() => {
+    const geometry = collapseCacheState.cache.events === events ? collapseCacheState.cache.geometry : undefined;
+    const matches = geometry && geometry.gap === timelineRowGapPx && geometry.fontSize === fontSize;
+    return { width: geometry?.width, heights: new Map(matches ? geometry.heights : undefined) };
+  });
+  const measuredHeights = useRef(seed.heights);
   // Per-kind height guesses for rows never measured (see
   // `estimateTranscriptRowHeight`), cached per key and per column-width step.
   const rowEstimatesRef = useRef<{ widthStep: number; byKey: Map<string, number> }>({
@@ -7797,11 +7826,19 @@ function AgentChatMessageListMain({
       cached.rows,
       cached.context,
     );
-    const nextCache = { events, rows: nextRows, context };
+    const nextCache: TranscriptCollapseCache = {
+      events, rows: nextRows, context,
+      grouped: nextRows === cached.rows ? cached.grouped : undefined,
+    };
     collapseCacheState.cache = nextCache;
     writeTranscriptCollapseCache(resolvedTranscriptCollapseCacheKey, nextCache);
     return nextRows;
   }, [collapseCacheState, events, resolvedTranscriptCollapseCacheKey]);
+  useLayoutEffect(() => {
+    if (columnWidthPx > 0) {
+      collapseCacheState.cache.geometry = { width: columnWidthPx, fontSize, gap: timelineRowGapPx, heights: measuredHeights.current };
+    }
+  }, [collapseCacheState, columnWidthPx, events, fontSize, timelineRowGapPx]);
   const previousAllGroupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
   const allGroupedRows = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
@@ -7810,13 +7847,19 @@ function AgentChatMessageListMain({
     // broke activity phases — two Thinking rows separated only by a hidden
     // `context_usage` row stayed two rows instead of merging into one.
     () => {
+      const cached = collapseCacheState.cache;
+      if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
+        previousAllGroupedRowsRef.current = cached.grouped;
+        return cached.grouped;
+      }
       const visible = filterVisibleTranscriptRows(rows);
       const grouped = foldTurnFailureRows(groupChatTranscriptRows(visible, previousAllGroupedRowsRef.current));
       // The grouping pass reuses its own previous output, so it keeps the unfiltered rows.
+      cached.grouped = grouped;
       previousAllGroupedRowsRef.current = grouped;
       return surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
     },
-    [rows, surfaceProfile],
+    [collapseCacheState, rows, surfaceProfile],
   );
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
   // than rescanning the summaries once per rendered row.
@@ -8553,7 +8596,21 @@ function AgentChatMessageListMain({
   // per new key (and again only when the column width moves a full step), so an
   // unmeasured row's model height never drifts under the virtualizer. Added
   // before the anchors below read heights; pruned with the measured heights.
-  const estimateColumnWidthPx = columnWidthPx > 0 ? columnWidthPx : ESTIMATE_DEFAULT_COLUMN_WIDTH_PX;
+  const estimateColumnWidthPx = columnWidthPx > 0 ? columnWidthPx : seed.width ?? ESTIMATE_DEFAULT_COLUMN_WIDTH_PX;
+  const heightsWidthRef = useRef(seed.width);
+  const firstMeasurements = useRef<Set<string> | null>(null);
+  if (columnWidthPx > 0 && heightsWidthRef.current != null) {
+    // The first layout already measured the mounted rows at this width.
+    // Discard only the off-screen guesses copied from a different pane.
+    if (movedByAPixel(heightsWidthRef.current, columnWidthPx)) {
+      for (const key of measuredHeights.current.keys()) {
+        if (!firstMeasurements.current?.has(key)) measuredHeights.current.delete(key);
+      }
+      measuredHeightsVersionRef.current += 1;
+    }
+    heightsWidthRef.current = undefined;
+    firstMeasurements.current = null;
+  }
   const estimateWidthStep = Math.round(estimateColumnWidthPx / ESTIMATE_WIDTH_STEP_PX);
   const lastEstimateSourcesRef = useRef<{
     grouped: readonly string[];
@@ -9164,8 +9221,8 @@ function AgentChatMessageListMain({
   // flip the list between the plain and virtualized render paths, which would
   // remount every row and drop its measured height.
   const shouldVirtualize = presentedRows.length >= VIRTUALIZATION_THRESHOLD;
-  // A chat opening at its end paints only the rows on screen and two above
-  // them; the rest of the overscan mounts in the commit after that paint. Rows
+  // A chat opening at its end paints only the rows on screen. The rest of
+  // the overscan mounts in the commit after that paint. Rows
   // above the view are parsed, drawn and measured for a scroll that has not
   // started, and on a long chat they were half the open (a 1,000 px reply
   // among them). A window that does not fill the pane widens before paint.
@@ -9649,6 +9706,7 @@ function AgentChatMessageListMain({
   const handleMeasure = useCallback((key: string, height: number) => {
     const index = rowIndexByKey.get(key);
     if (index === undefined) return;
+    if (heightsWidthRef.current != null) (firstMeasurements.current ??= new Set()).add(key);
     const prev = measuredHeights.current.get(key);
     if (prev !== height) {
       const previousHeight = prev ?? heightForKey(key);

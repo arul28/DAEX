@@ -1,3 +1,4 @@
+import { registerChatCacheCompactor } from "./chatCacheCompaction";
 import type { OpenProjectBinding } from "../../shared/types/core";
 import { useAppStore } from "../state/appStore";
 import { effectiveRuntimeBinding } from "./chatMachineRouting";
@@ -90,10 +91,12 @@ const imageDataUrlCache = new Map<string, ImageDataUrlCacheEntry>();
 /** Sum of `chars` over the settled entries. */
 let imageDataUrlCacheChars = 0;
 
-function trimImageDataUrlCache(): void {
+registerChatCacheCompactor(() => trimImageDataUrlCache(4 * 1024 * 1024));
+
+function trimImageDataUrlCache(limit = IMAGE_DATA_URL_CACHE_MAX_CHARS): void {
   for (const [key, entry] of imageDataUrlCache) {
     // Keep the newest entry even when it alone is over budget.
-    if (imageDataUrlCacheChars <= IMAGE_DATA_URL_CACHE_MAX_CHARS || imageDataUrlCache.size <= 1) break;
+    if (imageDataUrlCacheChars <= limit || imageDataUrlCache.size <= 1) break;
     // Still in flight: its size is unknown and its reader is waiting on it.
     if (entry.chars === null) continue;
     imageDataUrlCache.delete(key);

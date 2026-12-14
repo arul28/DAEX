@@ -1,3 +1,4 @@
+import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
@@ -275,6 +276,7 @@ import { familiesFromStatus, familiesWithoutRuntime } from "../shared/ModelPicke
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
 import {
   AgentChatMessageList,
+  chatOpensAtTail,
   ChatInfoHostContext,
 } from "./AgentChatMessageList";
 import {
@@ -1692,6 +1694,7 @@ const OLDER_HISTORY_CURSOR_RECOVERY_INTERVAL_MS = 15_000;
 const OLDER_HISTORY_FAR_REREAD_PAGES = 32;
 
 const MAX_RETAINED_CHAT_SESSION_HISTORIES = 6;
+const LOCAL_CHAT_OPEN_TAIL_EVENTS = 120;
 /**
  * The chats a pane showed last, before the one on screen. Each keeps its
  * resident window at the selected-chat caps, so a switch back to it paints
@@ -1724,7 +1727,7 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 24 * 1024 * 1024;
-const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 12 * 1024 * 1024;
+const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 2 * 1024 * 1024;
 const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 20_000;
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
@@ -2392,6 +2395,7 @@ function cancelIdleViewCacheReclaim(): void {
 }
 
 function trimIdleAgentChatSessionViewCache(): void {
+  compactChatCaches();
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED || agentChatSessionViewCacheBySessionId.size <= 1) return;
   let totalBytes = 0;
   for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
@@ -11215,7 +11219,7 @@ export function AgentChatPane({
 
   const loadHistory = useCallback(async (
     sessionId: string,
-    options?: { force?: boolean; skipIfInFlight?: boolean; pin?: OpenProjectBinding | null },
+    options?: { force?: boolean; skipIfInFlight?: boolean; pin?: OpenProjectBinding | null; openingTile?: boolean },
   ): Promise<boolean> => {
     // Freeze routing for this request. Reading chatRuntimePinRef after an await
     // can cross a project transition and splice the result into the wrong chat.
@@ -11325,6 +11329,18 @@ export function AgentChatPane({
       try {
         if (typeof agentChatApiRef.current.getEventHistory === "function") {
           const resolvedPin = chatApiPin(historyPin, isBoundScopePaneRef.current);
+          // At the bottom, draw a local tile from a tail. Keep the same
+          // window on a quick return so the refresh doesn't prepend history
+          // before paint. Larger windows, scroll restores, remote reads and
+          // recovery still get the normal budget. The list pages older rows
+          // in at idle or immediately if this doesn't fill the viewport.
+          const heldCount = eventsBySessionRef.current[sessionId]?.length ?? 0;
+          const openTail = resolvedPin?.kind === "local"
+            && options?.openingTile
+            && !isBoundScopePaneRef.current
+            && (heldCount === 0 || (heldCount === LOCAL_CHAT_OPEN_TAIL_EVENTS && olderHistoryCursorRef.current[sessionId] != null))
+            && typeof agentChatApiRef.current.getEventHistoryPage === "function"
+            && chatOpensAtTail(sessionId);
           const readSnapshot = (resumeFrom: typeof resume) => withChatPin(resolvedPin, (chatPin) =>
             readChatHistoryWithRemoteOpenBundle({
               api: agentChatApiRef.current,
@@ -11332,7 +11348,7 @@ export function AgentChatPane({
               sessionId,
               laneId,
               projectRoot,
-              maxEvents: INITIAL_SELECTED_CHAT_HISTORY_EVENTS,
+              maxEvents: openTail ? LOCAL_CHAT_OPEN_TAIL_EVENTS : INITIAL_SELECTED_CHAT_HISTORY_EVENTS,
               maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
               resumeFrom,
               includeSummary: true,
@@ -12878,7 +12894,11 @@ export function AgentChatPane({
         return () => window.clearTimeout(timer);
       }
     }
-    const initialRefreshOptions = { force: !restoredFromCache || singleForceReconcile, skipIfInFlight: pin?.kind === "remote" };
+    const initialRefreshOptions = {
+      force: !restoredFromCache || singleForceReconcile,
+      skipIfInFlight: pin?.kind === "remote",
+      openingTile: lockedSingleSessionMode,
+    };
     // `mergeChatHistorySnapshot` dedupes, so this can never blank the view.
     const reconcileDelayMs = 650;
     let cancelled = false;
@@ -13261,7 +13281,11 @@ export function AgentChatPane({
 
   // Fetch provider slash commands when session, lane, or draft provider changes.
   useEffect(() => {
-    if (!isTileActive) { setSdkSlashCommands([]); return; }
+    if (!isTileActive) {
+      setSdkSlashCommands([]);
+      setSdkSlashCommandsChatId(null);
+      return;
+    }
     if (chatScope) {
       // The personal scope answers for its own chats and its own workspace.
       let cancelledPersonal = false;
@@ -13312,13 +13336,15 @@ export function AgentChatPane({
   // arrival changes nothing. Keyed on the transcript's chat, which leads the
   // selection by one render in a prop-driven switch. With nothing cached, the
   // state's list is used as before.
-  const cachedSlashCommandsForChat = isTileActive && !isBoundScopePane && renderedSessionId
+  const cachedSlashCommandsForChat = !isBoundScopePane && renderedSessionId
     && !isDeferredComposerModelSelection(modelId, selectedSessionModelId, deferredComposerSessionIdRef.current, renderedSessionId)
     ? peekAgentChatSlashCommandsCache({ sessionId: renderedSessionId, projectRoot }, renderedChatRuntimePin)
     : undefined;
   // A read that belongs to the chat on screen is current; until it lands, the
   // cached list stands in.
-  const skillNameSource = sdkSlashCommandsChatId === renderedSessionId
+  // Parking clears the composer's actions. The hidden transcript can keep
+  // using its scoped names instead of rebuilding every skill link twice.
+  const skillNameSource = isTileActive && sdkSlashCommandsChatId === renderedSessionId
     ? sdkSlashCommands
     : cachedSlashCommandsForChat ?? sdkSlashCommands;
   const threadEntitySkillNames = useStableIdentity(
