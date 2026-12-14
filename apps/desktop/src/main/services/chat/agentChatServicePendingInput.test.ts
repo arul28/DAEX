@@ -1458,7 +1458,7 @@ describe("createAgentChatService", () => {
         } => event.event.type === "approval_request" && event.event.description === "Where should I open your app?",
       );
 
-      // The agent ends its turn with "Waiting for you to pick on the card above."
+      // The agent ends its turn with "Waiting for your answer below."
       mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn-1", status: "completed" } } });
       await waitForEvent(
         events,

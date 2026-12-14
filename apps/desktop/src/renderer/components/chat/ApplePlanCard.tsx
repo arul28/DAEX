@@ -28,7 +28,9 @@ import {
   APPLE_PLAN_SPEND_CONFIRM_VALUE,
   type ApplePlanCardMetadata,
   type ApplePlanCardOption,
+  type ApplePlanTeam,
 } from "../../../shared/applePlan";
+import { BRAND } from "../../../shared/brand";
 import { ownQuestionValue } from "../../../shared/pendingInputAnswers";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { withChatPin } from "./chatMachinePin";
@@ -222,7 +224,8 @@ function actionLabel(option: ApplePlanCardOption, paid: boolean, intent: string)
         : kind === "expo" ? "Open in Expo Go"
           : kind === "shot" ? "Make screenshots"
             : kind === "phone" ? "Install on my iPhone"
-              : kind === "cloud" && intent === "preview" ? "Open on DAEX Cloud iPhone"
+              // A wakeable cloud Mac shares the cloud tile; only the cloud iPhone is named so.
+              : option.id === "cloud-iphone" && intent === "preview" ? `Open on ${BRAND.CLOUD_NAME} iPhone`
               : intent === "test" ? "Run tests on " + title.replace(/^On (?:your )?/i, "")
                 : /^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b/.test(title) ? title
                   : "Open on " + title.replace(/^On (?:your )?/i, "");
@@ -248,7 +251,19 @@ export function ApplePlanComposer({
   const checkAgain = card.options.find((opt) => opt.id === "check-again") ?? null;
   // "Check again" and the checklist's fixes are not places to run the app:
   // each lives beside the line it helps.
-  const rows = useMemo(() => card.options.filter((opt) => opt.id !== "check-again" && !opt.fix), [card.options]);
+  const allRows = useMemo(() => card.options.filter((opt) => opt.id !== "check-again" && !opt.fix), [card.options]);
+  // Ship with several Apple teams: one team's rows at a time, each place once.
+  const teams = useMemo(() => {
+    const seen = new Map<string, ApplePlanTeam>();
+    for (const opt of allRows) if (opt.team && !seen.has(opt.team.id)) seen.set(opt.team.id, opt.team);
+    return [...seen.values()];
+  }, [allRows]);
+  const startTeam = allRows.find((opt) => opt.team && opt.recommended && !opt.unavailable)?.team?.id
+    ?? allRows.find((opt) => opt.team && !opt.unavailable)?.team?.id ?? teams[0]?.id ?? null;
+  const [teamId, setTeamId] = useState<string | null>(startTeam);
+  const [teamMenuOpen, setTeamMenuOpen] = useState(false);
+  const team = teams.length > 1 ? teams.find((t) => t.id === teamId) ?? teams[0]! : null;
+  const rows = team ? allRows.filter((opt) => !opt.team || opt.team.id === team.id) : allRows;
   const pickable = rows.filter((opt) => !opt.unavailable);
   const defaultSelectedId = pickable.find((opt) => opt.recommended)?.id ?? pickable[0]?.id ?? "";
   const [selectedId, setSelectedId] = useState<string>(defaultSelectedId);
@@ -268,6 +283,17 @@ export function ApplePlanComposer({
   const explainer = card.intent === "ship" ? card.explainer : null;
   if (/plan expired|options have expired|plan_stale/i.test(error ?? "")) return <RefreshPlan card={card} onDecline={onDecline} responding={responding} />;
 
+  const chooseTeam = (id: string) => {
+    setTeamId(id);
+    setTeamMenuOpen(false);
+    setSetupOpen(null);
+    // The same place on the new team stays picked when it can; else that team's first.
+    const place = (opt: ApplePlanCardOption | null) => opt?.id.replace(/:team:.*$/, "") ?? "";
+    const next = allRows.filter((opt) => opt.team?.id === id && !opt.unavailable);
+    const keep = next.find((opt) => place(opt) === place(selectedOption)) ?? next.find((opt) => opt.recommended) ?? next[0] ?? null;
+    if (keep) setSelectedId(keep.id);
+    setRememberChoice(card.canRemember && !startsUnticked(keep));
+  };
   const answer = (optionId: string, remember: boolean, spend: boolean) => {
     if (responding) return;
     onAnswer({
@@ -318,6 +344,23 @@ export function ApplePlanComposer({
       ) : null}
 
       <section className="ade-apple-plan-section" aria-label={question}>
+        {team ? (
+          <div className="ade-apple-plan-team" data-testid="apple-plan-team">
+            <span>Apple team: <strong>{team.label}</strong></span>
+            <span aria-hidden>·</span>
+            <button type="button" className="ade-apple-plan-team-change" disabled={responding}
+              aria-expanded={teamMenuOpen} onClick={() => setTeamMenuOpen((open) => !open)}>Change</button>
+            {teamMenuOpen ? <span className="ade-apple-plan-team-break" aria-hidden /> : null}
+            {teamMenuOpen ? (
+              <div className="ade-apple-plan-team-menu" role="radiogroup" aria-label="Apple team">
+                {teams.map((t) => (
+                  <button key={t.id} type="button" role="radio" aria-checked={t.id === team.id}
+                    data-selected={t.id === team.id} disabled={responding} onClick={() => chooseTeam(t.id)}>{t.label}</button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         {card.checklist?.length ? <h4 className="ade-apple-plan-section-title">Where should I build it?</h4> : null}
         <div className="ade-apple-plan-list" role="radiogroup" aria-label={question}>
           {rows.map((opt, index) => {
@@ -482,7 +525,7 @@ export function ApplePlanReceipt({
 
   if (resolution === "cancelled") {
     if (ownQuestionValue(answers, APPLE_PLAN_CLOSED_ANSWER_KEY) === APPLE_PLAN_REPLACED) {
-      return <CardReceipt testId="apple-plan-receipt-replaced" logo={logo} state="not-done" name="Apple" after="replaced by a newer question" />;
+      return <CardReceipt testId="apple-plan-receipt-replaced" logo={logo} state="not-done" name="" before="Replaced by a newer question" />;
     }
     return <RefreshPlan card={card} />;
   }

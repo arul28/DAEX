@@ -296,6 +296,9 @@ export type MobilePlanStep = {
   argv: string[];
 };
 
+/** An Apple team a ship row signs with: its id and the name the person sees. */
+export type ApplePlanTeam = { id: string; label: string };
+
 /**
  * An option's words for a card read on the iPhone it would install on (the
  * phone app): "Install on this iPhone", setup steps for the person holding it.
@@ -337,6 +340,8 @@ export type MobilePlanOption = {
   outsideReady?: boolean;
   /** The words for a card read on the phone itself (see ApplePlanOnPhone). */
   onPhone?: ApplePlanOnPhone;
+  /** Ship with several Apple teams: the team this row signs with (see ApplePlanCardOption.team). */
+  team?: ApplePlanTeam;
   /**
    * A ship card's fix for one readiness line ("Fix it for me"): picking it is
    * the person's consent for that one change, never an upload.
@@ -492,7 +497,7 @@ export const APPLE_PLAN_SPEND_CONFIRM_VALUE = "confirm" as const;
 export const APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY = 60;
 
 /** The one line an agent ends its turn with while a plan card waits for the person. */
-export const APPLE_PLAN_WAITING_LINE = "Waiting for you to pick on the card above";
+export const APPLE_PLAN_WAITING_LINE = "Waiting for your answer below";
 
 export type ApplePlanCardOption = {
   id: string;
@@ -520,6 +525,11 @@ export type ApplePlanCardOption = {
   outsideReady?: boolean;
   /** The words for a card read on the phone itself; desktop ignores it. */
   onPhone?: ApplePlanOnPhone;
+  /**
+   * Ship with several Apple teams: the team this row signs with. The card shows
+   * one team's rows at a time under an "Apple team: <label> · Change" line.
+   */
+  team?: ApplePlanTeam;
   /** The account machine this option runs on, for its usual icon and color. */
   machineKey?: string;
   /** A checklist line's fix, not a place to run: the card shows it as that line's button. */
@@ -563,6 +573,14 @@ function cleanSteps(value: unknown): string[] | null {
   if (!Array.isArray(value)) return null;
   const steps = value.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10);
   return steps.length ? steps : null;
+}
+
+function readTeam(value: unknown): ApplePlanTeam | null {
+  if (!value || typeof value !== "object") return null;
+  const { id, label } = value as { id?: unknown; label?: unknown };
+  return typeof id === "string" && id.trim() && typeof label === "string" && label.trim()
+    ? { id: id.trim(), label: label.trim() }
+    : null;
 }
 
 function readOnPhone(value: unknown): ApplePlanOnPhone | null {
@@ -626,6 +644,7 @@ export function readApplePlanCard(
         : {}),
       ...(typeof opt.outsideReady === "boolean" ? { outsideReady: opt.outsideReady } : {}),
       ...(readOnPhone(opt.onPhone) ? { onPhone: readOnPhone(opt.onPhone)! } : {}),
+      ...(readTeam(opt.team) ? { team: readTeam(opt.team)! } : {}),
       ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
       ...(opt.fix === true ? { fix: true } : {}),
       ...(opt.publishes === true ? { publishes: true } : {}),

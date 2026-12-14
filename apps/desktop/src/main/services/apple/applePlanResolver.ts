@@ -655,7 +655,7 @@ const physicalIphoneOnPhone = (mac: string, ready: boolean, deviceName: string |
   // Not ready yet: the cable is the next step. Ready: it's already paired.
   return {
     label: ready ? `Install from ${mac}` : `Plug into ${mac}`,
-    subtitle: `${capitalized(mac)} installs it on ${phone} over a cable.`,
+    subtitle: ready ? `${capitalized(mac)} installs it on ${phone}.` : `${capitalized(mac)} installs it on ${phone} over a cable.`,
     needs: [
       `${capitalized(mac)} installs the app on ${phone} directly, like Xcode does.`,
       "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
@@ -1808,16 +1808,14 @@ export function resolveMobilePlan(input: {
         ...(machine ? ["--machine", machine] : laneFlags(laneId)), ...pathFlags(explicitSubpath),
         ...(!cloud && team.id ? ["--team", team.id] : []), "--text",
       ];
-      // The team only when there are several, as a quiet part of the line.
-      const forTeam = multiple ? `For ${teamLabel}. ` : "";
       shipOptions.push({
         id: multiple ? `${destination.id}:team:${team.id}` : destination.id,
         // (A single team's id stays the destination's, so a saved release host matches; its argv
         // carries --team, and a late answer is refused when that argv changed: `sameRoute`.)
         label: cloud ? `In ${BRAND.CLOUD_NAME}` : local && !facts.host.machineName ? "On your Mac" : `On your ${name}`,
         subtitle: cloud
-          ? `${forTeam}Builds in the cloud. Nothing needed from your Macs.`
-          : `${forTeam}Your Mac builds it and sends it to Apple. Keep it on until it’s done.`,
+          ? "Builds in the cloud. Nothing needed from your Macs."
+          : "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
         eta: cloud ? "20–40 min" : "15–30 min",
         needs: cloud ? ["Included in your plan."] : ["About 15–30 minutes, then Apple checks it before it shows up."],
         recommended: false,
@@ -1825,6 +1823,8 @@ export function resolveMobilePlan(input: {
         publishes: true,
         // The team it signs with: a cloud release's command doesn't name it.
         routeKey: `team:${(cloud ? facts.asc.defaultTeamId : team.id) ?? ""}`,
+        // Several teams: the card shows one team's rows at a time, by this.
+        ...(multiple && team.id ? { team: { id: team.id, label: teamLabel } } : {}),
         ...(destination.machineKey ? { machineKey: destination.machineKey } : {}),
         ...(destination.off ?? teamOff ?? {}),
         caveats: [...caveats, ...(cloudBuilder && !cloudAllowed ? [cloudNote] : []),
@@ -1902,6 +1902,7 @@ function cardOption(opt: MobilePlanOption): ApplePlanCardMetadata["options"][num
     // Said either way, so a card can tell "not connected" from an older brain.
     ...(opt.cost.outsideAccount ? { outsideReady: opt.outsideReady === true } : {}),
     ...(opt.onPhone ? { onPhone: opt.onPhone } : {}),
+    ...(opt.team ? { team: opt.team } : {}),
     recommended: opt.recommended,
     requiresSpendConsent: opt.cost.requiresSpendConsent,
     ...(opt.unavailable ? { unavailable: opt.unavailable } : {}),
@@ -2001,7 +2002,7 @@ async function findReleaseFiles(root: string, wanted: (name: string) => boolean,
  * Apple's encryption question (export compliance) and the App Store icon.
  * Null when this app's setup can't tell (a dynamic Expo config, another stack).
  */
-async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack): Promise<NonNullable<MobilePlanFacts["app"]["release"]>> {
+async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack, bundleId: string | null = null): Promise<NonNullable<MobilePlanFacts["app"]["release"]>> {
   if (stack === "expo-go-compatible" || stack === "native-expo") {
     const appJson = await readJsonOrNull<{ expo?: { icon?: unknown; ios?: { icon?: unknown; infoPlist?: Record<string, unknown>; config?: { usesNonExemptEncryption?: unknown } } } }>(path.join(appRoot, "app.json"));
     const dynamic = ["app.config.js", "app.config.ts", "app.config.cjs", "app.config.mjs"].some((name) => fs.existsSync(path.join(appRoot, name)));
@@ -2011,7 +2012,7 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack): Prom
     const iconPresent = icon ? fs.existsSync(path.resolve(appRoot, icon.trim())) : false;
     // A committed ios/ project can already carry both in its native settings.
     const nativeDir = path.join(appRoot, "ios");
-    const native = (!declared || !iconPresent) && fs.existsSync(nativeDir) ? await readNativeReleaseFacts(nativeDir) : null;
+    const native = (!declared || !iconPresent) && fs.existsSync(nativeDir) ? await readNativeReleaseFacts(nativeDir, bundleId) : null;
     const settle = (fromAppJson: boolean, fromNative: boolean | null | undefined): boolean | null =>
       fromAppJson || fromNative === true ? true : dynamic || (native && fromNative === null) ? null : false;
     return {
@@ -2020,10 +2021,38 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack): Prom
     };
   }
   if (stack !== "swiftui-xcode") return { exportComplianceDeclared: null, appIconPresent: null };
-  return readNativeReleaseFacts(appRoot);
+  return readNativeReleaseFacts(appRoot, bundleId);
 }
 
-async function readNativeReleaseFacts(projectRoot: string): Promise<NonNullable<MobilePlanFacts["app"]["release"]>> {
+/**
+ * Whether the app's own target (by its bundle ID) declares Apple's encryption
+ * answer, in its build settings or its Info.plist: a sibling target's answer
+ * is not the release's. Null when the target or its plist can't be read.
+ */
+async function appTargetDeclaresEncryption(files: string[], bundleId: string): Promise<boolean | null> {
+  for (const file of files.filter((name) => path.basename(name) === "project.pbxproj")) {
+    const text = await fs.promises.readFile(file, "utf8").catch(() => "");
+    const blocks = [...text.matchAll(/buildSettings = \{([^}]*)\};\s*name = "?([^";]+)"?;/g)]
+      .map((match) => ({ settings: match[1]!, name: match[2]! }))
+      .filter((block) => new RegExp(`PRODUCT_BUNDLE_IDENTIFIER = "?${bundleId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"?;`).test(block.settings));
+    if (!blocks.length) continue;
+    const release = blocks.filter((block) => /release/i.test(block.name));
+    const projectDir = path.dirname(path.dirname(file));
+    for (const block of release.length ? release : blocks) {
+      if (/ITSAppUsesNonExemptEncryption/.test(block.settings)) continue;
+      const plist = block.settings.match(/INFOPLIST_FILE = "?([^";]+)"?;/)?.[1]?.replace(/^\$[({]SRCROOT[)}]\//, "");
+      if (!plist) return false;
+      if (plist.includes("$")) return null;
+      const plistText = await fs.promises.readFile(path.resolve(projectDir, plist), "utf8").catch(() => null);
+      if (plistText == null) return null;
+      if (!/ITSAppUsesNonExemptEncryption/.test(plistText)) return false;
+    }
+    return true;
+  }
+  return null;
+}
+
+async function readNativeReleaseFacts(projectRoot: string, bundleId: string | null = null): Promise<NonNullable<MobilePlanFacts["app"]["release"]>> {
   const files = await findReleaseFiles(projectRoot, (name) => name.endsWith(".plist") || name.endsWith(".xcconfig")
     || name === "project.pbxproj" || name === "project.yml");
   let declared = false;
@@ -2040,7 +2069,9 @@ async function readNativeReleaseFacts(projectRoot: string): Promise<NonNullable<
   const icon = iconName
     ? await appIconCheck({ appDir: projectRoot, projectKind: "xcode", iconName, appJsonIcon: null }).catch(() => null)
     : null;
-  return { exportComplianceDeclared: declared, appIconPresent: icon ? icon.status === "pass" : null };
+  // Declared somewhere: it counts only once it's the app target's own answer.
+  const exportComplianceDeclared = !declared ? false : bundleId ? await appTargetDeclaresEncryption(files, bundleId) : null;
+  return { exportComplianceDeclared, appIconPresent: icon ? icon.status === "pass" : null };
 }
 
 /* ───────────────────────── Cached Live Resolver & `--ask` Flow ───────────────────────── */
@@ -2516,6 +2547,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
 
   const plan = async (
     rawArgs: ApplePlanRequestArgs & { cwd?: string; projectRoot?: string; outsideFolders?: boolean; livePrice?: boolean },
+    /** Internal only: a repriced retry keeps its request's place in the chat's order. */
+    retry?: { askSeq: number },
   ): Promise<TargetedMobilePlan> => {
     const laneId = typeof rawArgs.laneId === "string" && rawArgs.laneId.trim() ? rawArgs.laneId.trim() : null;
     const chatSessionId = typeof rawArgs.chatSessionId === "string" && rawArgs.chatSessionId.trim()
@@ -2524,7 +2557,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // The request as the agent wrote it: a late pick names this same command.
     const requestArgs = rawArgs;
     // Newest request wins in a chat: an older one still probing never replaces its card.
-    const askSeq = rawArgs.ask && chatSessionId ? nextPlanAskSeq(chatSessionId) : 0;
+    const askSeq = rawArgs.ask && chatSessionId ? retry?.askSeq ?? nextPlanAskSeq(chatSessionId) : 0;
 
     // 1. Read saved preferences FIRST so a saved `target_app` drives app detection in monorepos!
     const chatIosOverride = chatSessionId && deps.readChatIosOverride
@@ -2824,7 +2857,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       // A card is a fresh look: an app created a moment ago is seen.
       if (rawArgs.ask) appRecordCache.clear();
       const [release, record] = await Promise.all([
-        readReleaseDiskFacts(appFact.root, appFact.stack).catch(() => null),
+        readReleaseDiskFacts(appFact.root, appFact.stack, appFact.bundleIdentifier?.trim() || null).catch(() => null),
         bundleId && lookupTeam && facts.asc.connected && !facts.asc.offHere && deps.lookupAscAppRecord && !isPlaceholderBundleId(bundleId)
           ? appRecordCache.read(JSON.stringify([account, lookupTeam, bundleId]),
             () => deps.lookupAscAppRecord!({ bundleId, teamId: lookupTeam }),
@@ -2863,10 +2896,16 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     if (savedPick?.cost.requiresSpendConsent && !rawArgs.livePrice) {
       cloudCache.clear();
       fleetCache.clear();
-      return await plan({ ...rawArgs, livePrice: true });
+      // The same request priced again keeps its place in the chat's order.
+      return await plan({ ...rawArgs, livePrice: true }, { askSeq });
     }
 
     const appKey = appFact.root ?? explicitSubpath ?? "";
+    // A late pick replays the request for this same app folder. A folder outside
+    // the lane found from the agent's shell is named outright: with --lane, the
+    // CLI no longer forwards that shell's folder.
+    const replayRoot = requestArgs.projectRoot ?? (outside.root ? rawArgs.projectRoot ?? outside.root : null);
+    const replayPath = requestArgs.projectRoot || !outside.root ? requestArgs.path : rawArgs.projectRoot ? rawArgs.path : rawArgs.path ?? outside.subpath;
     const askKey = chatSessionId ? [account, deps.projectId, laneId ?? "", chatSessionId, rawArgs.intent, appKey].join("\u0000") : "";
     // A pick already made on this request's card is read before anything else.
     const pendingAsk = rawArgs.ask && chatSessionId ? openPlanAsks.get(askKey) : undefined;
@@ -2907,6 +2946,10 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     let ask = openPlanAsks.get(askKey);
     // A Change asks afresh: the open card (if any) is replaced by the new one.
     if (ask && rawArgs.change && ask.settledAt == null) {
+      // An older Change still probing never closes a newer one's card.
+      if (latestPlanAsk.get(chatSessionId) !== askSeq) {
+        return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "A newer question from this chat replaced this one. Nothing ran." } };
+      }
       ask.replace();
       ask = undefined;
     }
@@ -2956,8 +2999,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         const command = [BRAND.CLI, "apple", "plan", rawArgs.intent,
           // The card's own lane: a --path is relative to it, and the answer is kept under it.
           ...(laneId ? ["--lane", laneId] : []),
-          ...(requestArgs.projectRoot ? ["--project-root", requestArgs.projectRoot] : []),
-          ...(requestArgs.path ? ["--path", requestArgs.path] : []),
+          ...(replayRoot ? ["--project-root", replayRoot] : []),
+          ...(replayPath ? ["--path", replayPath] : []),
           "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
         const tell = deps.tellAgent;
         // On the next tick: a run that read the answer from the open card meanwhile wins.
@@ -3046,6 +3089,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     let creditsConfirmed = false;
     // Options expired under the card: its "Not now" is a refresh, not a refusal.
     let expiredSeen = false;
+    /** The pick's saved choice: written only once the card is accepted, so a Stop saves nothing. */
+    const commitChoice: { run: (() => Promise<void>) | null } = { run: null };
     const hasAnySpendOption = card.options.some((opt) => opt.requiresSpendConsent);
 
     const questions: NonNullable<Parameters<CardRequestChatInput>[0]["questions"]> = [
@@ -3149,6 +3194,11 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           if (!liveCloud?.available || liveCloud.kindA !== "ok") {
             throw new Error(`The ${BRAND.CLOUD_NAME} iPhone is no longer available right now.`);
           }
+          // The last look at the price: a changed (or unknown) rate is a new choice to confirm.
+          if (found.cost.requiresSpendConsent && (liveCloud.ratePerMin ?? null) !== (found.cost.ratePerMin ?? null)) {
+            expiredSeen = true;
+            throw new Error("These options have expired. The price changed.");
+          }
         }
       }
 
@@ -3161,6 +3211,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       answeredPlan = basis;
       creditsConfirmed = found.cost.requiresSpendConsent;
 
+      commitChoice.run = async () => {
       const rememberAnswer = firstAnswer(answers, APPLE_PLAN_REMEMBER_QUESTION_ID).trim().toLowerCase();
       const wantsRemember = rememberAnswer === "lane" || rememberAnswer === "project" || rememberAnswer === "yes";
       const targetScopeLaneId = rememberAnswer === "project" || !laneId ? null : laneId;
@@ -3205,6 +3256,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
           await deps.setChatIosOverride(chatSessionId, { kind: "machine", machineKey, machineName });
         }
       }
+      };
     };
 
     const response = await deps.requestChatInput!({
@@ -3248,6 +3300,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     }
 
     const finalChoice: MobilePlanOption = pickedOption;
+    await commitChoice.run?.();
     return {
       ...answeredPlan,
       chosen: {
@@ -3268,7 +3321,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
   };
 
   return {
-    plan,
+    // One argument from outside: the retry slot stays internal.
+    plan: (rawArgs: Parameters<typeof plan>[0]) => plan(rawArgs),
     invalidateCache,
     prefs: deps.prefs,
   };

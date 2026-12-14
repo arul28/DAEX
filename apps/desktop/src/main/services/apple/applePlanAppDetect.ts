@@ -569,15 +569,17 @@ async function classifySingleAppDir(
         ? await xcodeGenHasTests(dir, filePath, text)
         : /\bproductType\s*=\s*"?com\.apple\.product-type\.bundle\.(?:unit-test|ui-testing)\b/.test(text);
       if (!bundleIdentifier) {
-        // The app's own ID, not a test or extension target's: those end in a
-        // suffix and usually extend the app's ID, so the shortest plain one wins.
+        // The app's own ID, not a test or extension target's. Extensions extend
+        // the app's ID, so an ID others build on is the app's; else the first
+        // plain one in file order. Only test or extension IDs: left unknown.
         // A value built from build variables ($(…) or ${…}) is skipped, not cut
         // down to its literal part.
         const ids = [...text.matchAll(/PRODUCT_BUNDLE_IDENTIFIER\s*[:=]\s*"?([^";\s]+)"?/g)]
           .map((match) => match[1]!)
           .filter((id) => /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(id));
-        const plain = ids.filter((id) => !/[.-](?:ui)?tests?$|[.-](?:widget|extension|intents|clip|watchkitapp|watchkitextension|notification\w*)$/i.test(id));
-        const pick = [...(plain.length ? plain : ids)].sort((a, b) => a.length - b.length)[0];
+        const plain = ids.filter((id) => !/(?:UI)?Tests$/.test(id)
+          && !/[.-](?:ui)?tests?$|[.-](?:widget|extension|intents|clip|watchkitapp|watchkitextension|notification\w*)$/i.test(id));
+        const pick = plain.find((id) => ids.some((other) => other !== id && other.startsWith(`${id}.`))) ?? plain[0];
         if (pick) bundleIdentifier = pick;
       }
       if (/\b(?:StoreKit|StoreKit2)\b/.test(text)) {

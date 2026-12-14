@@ -11,8 +11,8 @@ Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
 and path on the chosen steps. The choice is the person's: never pick for
 them. If `--ask` prints `Waiting for the person's answer` (exit 3), nothing
-ran: pick nothing, open no other card, and end your turn with "Waiting for you
-to pick on the card above." Their pick arrives as a message with the command
+ran: pick nothing, open no other card, and end your turn with "Waiting for your
+answer below." Their pick arrives as a message with the command
 to continue. A remembered choice runs without a card; don't ask again (to
 change it, run the plan with `--change --ask`). If asked, explain the options
 in two or three plain sentences and offer to walk the person through setup

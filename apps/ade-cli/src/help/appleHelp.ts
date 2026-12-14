@@ -34,7 +34,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
 
   No answer within the wait prints "Waiting for the person's answer" and
   exits 3: nothing ran and the card stays open. Pick nothing, open no other
-  card, and end your turn with "Waiting for you to pick on the card above."
+  card, and end your turn with "Waiting for your answer below."
   Their pick arrives in the chat as a message with the command to continue.
   A remembered choice runs without a card (a paid one only at the price the
   person agreed to); the chat shows a one-line receipt.

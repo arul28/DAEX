@@ -4840,7 +4840,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
   },
   "ship-teams": {
     "v": 1,
-    "planId": "ap_59cd96a8a9a01573",
+    "planId": "ap_77903e5aeacb9b73",
     "intent": "ship",
     "question": "Send your app to TestFlight",
     "explainer": "TestFlight is Apple’s app for installing test builds before they’re on the App Store.",
@@ -4862,13 +4862,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-local-mac:team:TEAM1",
         "label": "On your Mac Studio",
-        "subtitle": "For Acme Inc. Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+        "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
         "needs": [
           "About 15–30 minutes, then Apple checks it before it shows up."
         ],
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
+        "team": {
+          "id": "TEAM1",
+          "label": "Acme Inc"
+        },
         "recommended": true,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
@@ -4877,13 +4881,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-peer-mac:mock-macbook:team:TEAM1",
         "label": "On your MacBook",
-        "subtitle": "For Acme Inc. Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+        "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
         "needs": [
           "About 15–30 minutes, then Apple checks it before it shows up."
         ],
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
+        "team": {
+          "id": "TEAM1",
+          "label": "Acme Inc"
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-macbook",
@@ -4892,13 +4900,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-peer-mac:mock-mac-mini:team:TEAM1",
         "label": "On your Mac mini",
-        "subtitle": "For Acme Inc. Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+        "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
         "needs": [
           "About 15–30 minutes, then Apple checks it before it shows up."
         ],
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
+        "team": {
+          "id": "TEAM1",
+          "label": "Acme Inc"
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
@@ -4912,13 +4924,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-cloud:team:TEAM1",
         "label": "In DAEX Cloud",
-        "subtitle": "For Acme Inc. Builds in the cloud. Nothing needed from your Macs.",
+        "subtitle": "Builds in the cloud. Nothing needed from your Macs.",
         "needs": [
           "Included in your plan."
         ],
         "eta": "20–40 min",
         "costKind": "free",
         "costBadge": "Included",
+        "team": {
+          "id": "TEAM1",
+          "label": "Acme Inc"
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "publishes": true
@@ -4926,13 +4942,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-local-mac:team:TEAM2",
         "label": "On your Mac Studio",
-        "subtitle": "For Side Projects. Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+        "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
         "needs": [
           "About 15–30 minutes, then Apple checks it before it shows up."
         ],
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
+        "team": {
+          "id": "TEAM2",
+          "label": "Side Projects"
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-mac-studio",
@@ -4941,13 +4961,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-peer-mac:mock-macbook:team:TEAM2",
         "label": "On your MacBook",
-        "subtitle": "For Side Projects. Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+        "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
         "needs": [
           "About 15–30 minutes, then Apple checks it before it shows up."
         ],
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
+        "team": {
+          "id": "TEAM2",
+          "label": "Side Projects"
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "machineKey": "mock-macbook",
@@ -4956,13 +4980,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-peer-mac:mock-mac-mini:team:TEAM2",
         "label": "On your Mac mini",
-        "subtitle": "For Side Projects. Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
+        "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
         "needs": [
           "About 15–30 minutes, then Apple checks it before it shows up."
         ],
         "eta": "15–30 min",
         "costKind": "free",
         "costBadge": "Free",
+        "team": {
+          "id": "TEAM2",
+          "label": "Side Projects"
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
@@ -4976,13 +5004,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
       {
         "id": "release-cloud:team:TEAM2",
         "label": "In DAEX Cloud",
-        "subtitle": "For Side Projects. Builds in the cloud. Nothing needed from your Macs.",
+        "subtitle": "Builds in the cloud. Nothing needed from your Macs.",
         "needs": [
           "Included in your plan."
         ],
         "eta": "20–40 min",
         "costKind": "free",
         "costBadge": "Included",
+        "team": {
+          "id": "TEAM2",
+          "label": "Side Projects"
+        },
         "recommended": false,
         "requiresSpendConsent": false,
         "unavailable": "Default team only",
@@ -5103,7 +5135,7 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
       sessionId,
       timestamp: at,
       sequence: 990_003,
-      event: { type: "text", turnId: "mock-question-turn", itemId: "mock-apple-plan-waiting", text: "Waiting for you to pick on the card above." },
+      event: { type: "text", turnId: "mock-question-turn", itemId: "mock-apple-plan-waiting", text: "Waiting for your answer below." },
     }];
   }
   return [request];

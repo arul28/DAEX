@@ -54,8 +54,7 @@ shell's own tool timeout. Don't pass a shorter `--timeout-ms`. If it prints
 in JSON), nothing ran and the card stays open. Then:
 
 1. Pick nothing, open no other card, and don't re-run the plan.
-2. End your turn with one short line: "Waiting for you to pick on the card
-   above."
+2. End your turn with one short line: "Waiting for your answer below."
 3. Their pick arrives in this chat as a message with the exact command to
    continue. Run it and carry on with its steps.
 
