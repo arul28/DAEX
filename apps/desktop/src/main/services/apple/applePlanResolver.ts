@@ -2153,8 +2153,14 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
   let declared = false;
   let inheritable = false;
   const iconNames = new Set<string>();
+  // .xcconfig files the project names but the scan didn't read (outside its folder, say).
+  const scannedConfigs = new Set(files.filter((file) => file.endsWith(".xcconfig")).map((file) => path.basename(file)));
+  let unscannedConfig = false;
   for (const file of files) {
     const text = await fs.promises.readFile(file, "utf8").catch(() => "");
+    if (path.basename(file) === "project.pbxproj" || file.endsWith(".xcconfig")) {
+      for (const match of text.matchAll(/([^\s"=;]+\.xcconfig)\b/g)) if (!scannedConfigs.has(path.basename(match[1]!))) unscannedConfig = true;
+    }
     if (/ITSAppUsesNonExemptEncryption/.test(text)) {
       declared = true;
       if (file.endsWith(".xcconfig")) inheritable = true;
@@ -2169,7 +2175,9 @@ async function readNativeReleaseFacts(projectRoot: string, bundleId: string | nu
     ? await appIconCheck({ appDir: projectRoot, projectKind: "xcode", iconName, appJsonIcon: null }).catch(() => null)
     : null;
   // Declared somewhere: it counts only once it's the app target's own answer.
-  const exportComplianceDeclared = !declared ? false : bundleId ? await appTargetDeclaresEncryption(files, bundleId, inheritable) : null;
+  // A setting that may come from an unread .xcconfig is unknown, never missing.
+  const exportComplianceDeclared = !declared ? (unscannedConfig ? null : false)
+    : bundleId ? await appTargetDeclaresEncryption(files, bundleId, inheritable || unscannedConfig) : null;
   return { exportComplianceDeclared, appIconPresent: icon ? icon.status === "pass" : null };
 }
 
@@ -3155,7 +3163,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // handed out: the same choice, at the same price, running the same steps.
     const picked = answered.chosen && !answered.chosen.declined
       ? answered.options.find((option) => option.id === answered.chosen!.optionId) ?? null : null;
-    if (picked && !resolved.options.some((option) => !option.unavailable && sameRoute(option, picked))) {
+    // Check again is a refresh, not a place: it needs no matching option now.
+    if (picked && picked.id !== "check-again" && !resolved.options.some((option) => !option.unavailable && sameRoute(option, picked))) {
       return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "The person's choice is no longer available. Nothing ran; plan again." } };
     }
     // Still nothing uploads while a readiness line is open.
@@ -3239,7 +3248,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       // A paid choice is checked at its live price every time, inside the window too.
       // A ship pick is checked against fresh readiness too: an icon removed or
       // an app created since the card opened changes what may run.
-      if (now().getTime() > Date.parse(resolved.validUntil) || found.cost.requiresSpendConsent || rawArgs.intent === "ship") {
+      // Check again only asks for a fresh look: never refused as expired.
+      if (found.id !== "check-again" && (now().getTime() > Date.parse(resolved.validUntil) || found.cost.requiresSpendConsent || rawArgs.intent === "ship")) {
         // A paid pick is priced live, never from a cached price: a changed rate is a new choice.
         if (found.cost.requiresSpendConsent) {
           cloudCache.clear();

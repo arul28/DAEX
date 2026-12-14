@@ -593,7 +593,7 @@ function InstallLinkLine({ text, url }: { text: string; url: string }) {
     <div className={cn(CHAT_TRANSCRIPT_GLASS_CARD_CLASS, CHAT_CARD_WIDTH_CLASS, "px-3.5 py-2.5")} data-testid="apple-phone-link-install">
       <div className="flex flex-col gap-1 font-sans text-[length:calc(var(--chat-font-size)*11/14)] leading-relaxed text-fg/62">
         <div className="flex items-center justify-between gap-3">
-          <span className="whitespace-nowrap">{lead}</span>
+          <span className="min-w-0 truncate whitespace-nowrap">{lead}</span>
           <button
             type="button"
             onClick={() => void copy(url)}
@@ -606,7 +606,7 @@ function InstallLinkLine({ text, url }: { text: string; url: string }) {
         </div>
         <a
           href={url}
-          className="self-start whitespace-nowrap text-[#c9b8ff] underline-offset-2 hover:underline [[data-theme=light]_&]:text-[#6d4aff]"
+          className="block max-w-full self-start truncate whitespace-nowrap text-[#c9b8ff] underline-offset-2 hover:underline [[data-theme=light]_&]:text-[#6d4aff]"
           onClick={(event) => { event.preventDefault(); openExternalUrl(url); }}
         >
           {url}
