@@ -452,7 +452,9 @@ export function ApplePlanComposer({
                     ) : opt.costOutside ? (
                       opt.outsideReady ? (
                         <span className="ade-apple-plan-price" data-cost="free">
-                          <Check size={12} weight="bold" aria-hidden /> Account connected
+                          <Check size={12} weight="bold" aria-hidden />
+                          <span className="ade-apple-plan-wide-only">Account connected</span>
+                          <span className="ade-apple-plan-narrow-only">Connected</span>
                         </span>
                       ) : (
                         <span className="ade-apple-plan-price" data-cost="external">{costText(opt)}</span>

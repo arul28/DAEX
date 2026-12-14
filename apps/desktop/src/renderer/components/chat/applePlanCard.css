@@ -92,6 +92,7 @@
 /* Steps down from 17px to fit one line, never under 14px (the captions are 13px). */
 .ade-apple-plan-question > span { font-size: max(14px, min(17px, calc(100cqw / (var(--q-len, 30) * 0.56)))); }
 .ade-apple-plan-question-narrow { display: none; }
+.ade-apple-plan-narrow-only { display: none; }
 
 /* Too narrow for the longest full question (47 characters) at 14px: the shorter one. */
 @container (max-width: 380px) {
@@ -640,6 +641,9 @@
   .ade-apple-plan-row-cost { grid-column: 2; grid-row: 2; flex-direction: row; align-items: baseline; gap: 10px; text-align: left; }
   .ade-apple-plan-radio { grid-column: 3; grid-row: 2; }
   .ade-apple-plan-rec { display: none; }
+  /* Short words beside the radio, so price, time and radio share one line. */
+  .ade-apple-plan-wide-only { display: none; }
+  .ade-apple-plan-narrow-only { display: inline; }
   /* Set it up opens its own Check again: the row keeps one link so it fits. */
   .ade-apple-plan-row-links:has(.ade-apple-plan-setup-link) .ade-apple-plan-text-btn { display: none; }
   .ade-apple-plan-check { flex-wrap: wrap; row-gap: 6px; padding-block: 8px; }
