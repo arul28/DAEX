@@ -1,7 +1,7 @@
 /* "Connect GitHub" in "Choose your projects" (`FirstRunGithubStrip.tsx`): one
-   row in the devices strip's cell look (`firstRunDevices.css`). The other ways
-   in sit beside the title, and the one picked takes the subtitle's line, so the
-   card is the same height whatever is open. */
+   row in the cell look of `firstRunDevices.css`. The line under the title holds
+   the other ways in, and the one picked takes that line, so the card is the
+   same height whatever is open. */
 .ade-fr-github {
   margin-top: 16px;
   display: flex;
@@ -26,31 +26,6 @@
   text-overflow: ellipsis;
 }
 
-.ade-fr-github-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.ade-fr-github-other {
-  display: inline-flex;
-  align-items: center;
-  gap: 0;
-  flex: 0 0 auto;
-}
-
-/* Quiet beside the title: the text buttons' own look, a step smaller. */
-.ade-fr-github-other .ade-fr-text-btn {
-  padding: 1px 6px;
-  font-size: 11px;
-}
-
-.ade-fr-github-other .ade-fr-text-btn[aria-pressed="true"] {
-  color: var(--color-fg);
-  background: var(--gate-chip-fill);
-}
-
 /* The gate's own primary (`.ade-glass-primary`), sized for a row. */
 .ade-fr-github-connect.ade-glass-primary {
   flex: 0 0 auto;
@@ -61,7 +36,7 @@
   font-size: 12.5px;
 }
 
-/* The gh hint or the token field, on the subtitle's line (the same height). */
+/* The line under the title: the other ways, or the gh hint or token field once one is picked. */
 .ade-fr-github-panel {
   display: flex;
   align-items: center;
@@ -76,6 +51,16 @@
 .ade-fr-github-panel > span {
   margin-right: 2px;
   white-space: nowrap;
+}
+
+/* The other ways read as links on the muted line. */
+.ade-fr-github-panel .ade-fr-text-btn {
+  padding: 1px 4px;
+  color: var(--gate-accent-text);
+}
+
+.ade-fr-github-panel .ade-fr-text-btn:hover {
+  color: var(--color-fg);
 }
 
 .ade-fr-github-panel code {

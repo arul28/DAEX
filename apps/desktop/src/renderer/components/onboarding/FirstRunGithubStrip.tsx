@@ -16,7 +16,7 @@ type Mode = "idle" | "gh" | "pat";
  * "Choose your projects": one quiet row for a computer with no GitHub at all
  * (no `gh` login, no token, no App sign-in). Connect GitHub opens GitHub's
  * one screen to pick repositories and authorize; the `gh` CLI and a pasted
- * token are the quiet other ways. Hidden for anyone GitHub already reaches,
+ * token are the other ways, on the line under it. Hidden for anyone GitHub already reaches,
  * and skippable like the rest of setup.
  */
 export function FirstRunGithubStrip() {
@@ -107,33 +107,17 @@ export function FirstRunGithubStrip() {
     );
   }
 
-  const otherWays = (
-    <span className="ade-fr-github-other">
-      <button
-        type="button"
-        className="ade-fr-text-btn"
-        aria-pressed={mode === "gh"}
-        onClick={() => {
-          setNote(null);
-          setMode(mode === "gh" ? "idle" : "gh");
-          if (mode !== "gh") captureGithubConnectFallback("gh_cli", "first_run");
-        }}
-      >
-        Use gh CLI
-      </button>
-      <button
-        type="button"
-        className="ade-fr-text-btn"
-        aria-pressed={mode === "pat"}
-        onClick={() => {
-          setNote(null);
-          setMode(mode === "pat" ? "idle" : "pat");
-          if (mode !== "pat") captureGithubConnectFallback("pat", "first_run");
-        }}
-      >
-        Paste a token
-      </button>
-    </span>
+  const backButton = (
+    <button
+      type="button"
+      className="ade-fr-text-btn"
+      onClick={() => {
+        setNote(null);
+        setMode("idle");
+      }}
+    >
+      Back
+    </button>
   );
 
   // One row whatever is open: the subtitle line becomes the gh hint or the token field, so the card never grows.
@@ -143,10 +127,7 @@ export function FirstRunGithubStrip() {
         <GithubLogo size={20} weight="fill" />
       </span>
       <span className="ade-fr-device-text">
-        <span className="ade-fr-github-title">
-          <span className="ade-fr-device-title">Connect GitHub</span>
-          {otherWays}
-        </span>
+        <span className="ade-fr-device-title">Connect GitHub</span>
         {mode === "gh" ? (
           <span className="ade-fr-github-panel">
             <span>
@@ -155,6 +136,7 @@ export function FirstRunGithubStrip() {
             <button type="button" className="ade-fr-text-btn" onClick={() => void checkGh()}>
               Check again
             </button>
+            {backButton}
             {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
           </span>
         ) : mode === "pat" ? (
@@ -186,10 +168,37 @@ export function FirstRunGithubStrip() {
             <button type="submit" className="ade-fr-text-btn" disabled={saving}>
               {saving ? "Checking…" : "Save"}
             </button>
+            {backButton}
             {note ? <span className="ade-fr-github-note" role="status">{note}</span> : null}
           </form>
         ) : (
-          <span className="ade-fr-device-sub">Private repos, pull requests, and your free cloud machines.</span>
+          // The other ways in, in plain sight: a gh login or a token works on this computer only.
+          <span className="ade-fr-github-panel">
+            <span>Or</span>
+            <button
+              type="button"
+              className="ade-fr-text-btn"
+              onClick={() => {
+                setNote(null);
+                setMode("gh");
+                captureGithubConnectFallback("gh_cli", "first_run");
+              }}
+            >
+              use the gh CLI
+            </button>
+            <span aria-hidden>·</span>
+            <button
+              type="button"
+              className="ade-fr-text-btn"
+              onClick={() => {
+                setNote(null);
+                setMode("pat");
+                captureGithubConnectFallback("pat", "first_run");
+              }}
+            >
+              paste a token
+            </button>
+          </span>
         )}
       </span>
       <button

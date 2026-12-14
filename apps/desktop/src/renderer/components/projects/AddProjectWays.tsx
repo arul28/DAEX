@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { Desktop, FolderOpen, FolderPlus, GithubLogo, HardDrives } from "@phosphor-icons/react";
+import { CaretDown, Check, Desktop, FolderOpen, FolderPlus, GithubLogo, HardDrives } from "@phosphor-icons/react";
 import type { CopyPlace } from "./accountProjectCopies";
 import "./projectFlow.css";
 
@@ -91,7 +91,7 @@ export function AddProjectWays({
     <SourceAndCopies
       sourceLabel={kind === "folder" ? "Open folder from" : "Create on"}
       copyLabel={kind === "folder" ? "Copy folder to" : "Copy project to"}
-      copyDetail={kind === "folder" ? "" : "After Publish"}
+      copyNote={kind === "folder" ? null : "after Publish"}
       places={places}
       sourceKey={source?.key ?? null}
       onSource={chooseSource}
@@ -141,14 +141,14 @@ export function AddProjectWays({
 }
 
 /**
- * The computer that has the project (one, picked above), then the other
- * computers, each ticked for a copy. One computer only: nothing to pick,
- * nothing shows.
+ * Where the project is and where copies go, as two quiet lines: the computer
+ * that has it (a menu), then each other computer as a chip to tick for a
+ * copy. One computer only: nothing to pick, nothing shows.
  */
 function SourceAndCopies({
   sourceLabel,
   copyLabel,
-  copyDetail,
+  copyNote,
   places,
   sourceKey,
   onSource,
@@ -158,7 +158,8 @@ function SourceAndCopies({
 }: {
   sourceLabel: string;
   copyLabel: string;
-  copyDetail: string;
+  /** Muted words after the chips (a new project's copies wait for Publish). */
+  copyNote: string | null;
   places: readonly AddProjectPlace[];
   sourceKey: string | null;
   onSource: (key: string) => void;
@@ -168,66 +169,49 @@ function SourceAndCopies({
 }) {
   if (places.length < 2) return null;
   const iconOf = (place: AddProjectPlace) => (place.isLocal ? Desktop : HardDrives);
+  const source = places.find((place) => place.key === sourceKey) ?? places[0]!;
+  const SourceIcon = iconOf(source);
+  const others = places.filter((place) => place.key !== source.key);
+  const anyCopy = others.some((place) => copyKeys.has(place.key));
   return (
-    <>
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <span className="ade-project-label">{sourceLabel}</span>
-        <div
-          className="ade-project-ways"
-          role="radiogroup"
-          aria-label={sourceLabel}
-          style={{ gridTemplateColumns: `repeat(${Math.min(places.length, 3)}, minmax(0, 1fr))` }}
+    <div className="ade-project-route">
+      <span className="ade-project-label" id="ade-project-route-from">{sourceLabel}</span>
+      <span className="ade-project-source">
+        <SourceIcon size={15} weight="duotone" className="ade-project-source-icon" aria-hidden />
+        <select
+          aria-labelledby="ade-project-route-from"
+          value={source.key}
+          disabled={disabled}
+          onChange={(event) => onSource(event.target.value)}
         >
-          {places.map((place) => {
-            const Icon = iconOf(place);
-            return (
-              <button
-                key={place.key}
-                type="button"
-                role="radio"
-                aria-checked={place.key === sourceKey}
-                disabled={disabled}
-                onClick={() => onSource(place.key)}
-              >
-                <span className="ade-project-well" data-tone={place.isLocal ? "local" : "remote"}><Icon size={16} weight="duotone" aria-hidden /></span>
-                <span className="truncate" title={place.name}>{place.name}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <span className="ade-project-label">{copyLabel}</span>
-        <div role="group" aria-label={copyLabel} className="ade-project-destinations">
-          {places.filter((place) => place.key !== sourceKey).map((place, index) => {
-            const Icon = iconOf(place);
-            const ticked = copyKeys.has(place.key);
-            return (
-              <label
-                key={place.key}
-                className="kit-row ade-project-machine"
-                style={{ cursor: disabled ? "default" : "pointer", borderTop: index === 0 ? "none" : "1px solid var(--project-edge)" }}
-              >
-                <input
-                  type="checkbox"
-                  className="ade-project-tick"
-                  checked={ticked}
-                  disabled={disabled}
-                  aria-label={`Put a copy on ${place.name}`}
-                  onChange={(event) => onToggleCopy(place.key, event.target.checked)}
-                />
-                <span className="ade-project-machine-name">
-                  <span className="ade-project-well" data-tone={place.isLocal ? "local" : "remote"} data-online="true" role="img" aria-label="Connected">
-                    <Icon size={17} weight="duotone" aria-hidden />
-                  </span>
-                  <span className="truncate" title={place.name}>{place.name}</span>
-                </span>
-                <span className="ade-project-detail">{ticked ? copyDetail : ""}</span>
-              </label>
-            );
-          })}
-        </div>
-      </div>
-    </>
+          {places.map((place) => <option key={place.key} value={place.key}>{place.name}</option>)}
+        </select>
+        <CaretDown size={12} weight="bold" className="ade-project-source-caret" aria-hidden />
+      </span>
+      <span className="ade-project-label" id="ade-project-route-to">{copyLabel}</span>
+      <span className="ade-project-route-chips" role="group" aria-labelledby="ade-project-route-to">
+        {others.map((place) => {
+          const on = copyKeys.has(place.key);
+          const Icon = iconOf(place);
+          return (
+            <button
+              key={place.key}
+              type="button"
+              className="ade-project-chip"
+              aria-pressed={on}
+              disabled={disabled}
+              title={place.name}
+              onClick={() => onToggleCopy(place.key, !on)}
+            >
+              {on
+                ? <Check size={13} weight="bold" className="ade-project-chip-mark" aria-hidden />
+                : <Icon size={14} weight="duotone" aria-hidden />}
+              <span className="truncate">{place.name}</span>
+            </button>
+          );
+        })}
+        {copyNote && anyCopy ? <span className="ade-project-route-note">{copyNote}</span> : null}
+      </span>
+    </div>
   );
 }

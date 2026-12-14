@@ -254,14 +254,9 @@ struct CloudHero: View {
   /// A paired phone with no DAEX sign-in: Connect GitHub signs in to DAEX first (GitHub joins the account).
   @State private var signingIn = false
 
-  /// No number to promise: what connecting gets, the same line as the desktop app's.
+  /// The way to the free credits: the balance line above says what they are, so no title here.
   private var connectGitHub: some View {
     VStack(alignment: .leading, spacing: 14) {
-      Text("Connect GitHub to get your free cloud machines")
-        .font(.title3.weight(.semibold))
-        .padding(.trailing, 52) // Leave room for the moon.
-        .foregroundStyle(CloudBrandColor.skyText)
-        .fixedSize(horizontal: false, vertical: true)
       Button(github.connecting ? "Connecting…" : "Connect GitHub") {
         if github.state == .signedOut {
           signingIn = true
@@ -291,7 +286,13 @@ struct CloudHero: View {
         if account.needsGitHubForFreeCredits, account.hours.leftMilli <= 0 {
           // The free credits connecting turns on, then the one thing to do first (the desktop's hero and meter).
           let waiting = account.creditsWaitingForGitHub
-          if waiting.leftMilli > 0 { waitingBalance(waiting.leftMilli, words: words) }
+          if waiting.leftMilli > 0 {
+            waitingBalance(waiting.leftMilli, words: words)
+          } else {
+            Text("Free \(words.unit) with GitHub")
+              .font(.system(size: 13))
+              .foregroundStyle(CloudBrandColor.skyText2)
+          }
           connectGitHub
           if let left = account.earnedHours?.leftMilli, left > 0 {
             Text("\(words.amount(left)) left from invites")

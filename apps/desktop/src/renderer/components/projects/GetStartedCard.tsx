@@ -140,11 +140,7 @@ export function GetStartedCard({
     {
       id: "github",
       title: githubDone ? (github.status?.githubLogin ? `GitHub connected as ${github.status.githubLogin}` : "GitHub connected") : "Connect GitHub",
-      hint: githubDone
-        ? undefined
-        : github.phase.kind === "failed"
-          ? githubSignInFailureDetail(github.phase)
-          : "For private repos, pull requests and your free cloud machines.",
+      hint: !githubDone && github.phase.kind === "failed" ? githubSignInFailureDetail(github.phase) : undefined,
       state: githubDone ? "done" : connecting ? "running" : github.phase.kind === "failed" ? "failed" : "todo",
       action: githubDone ? undefined : (
         <button
