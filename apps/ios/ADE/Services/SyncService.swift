@@ -5104,9 +5104,9 @@ final class SyncService: ObservableObject {
   /// in a chat's PR pane (and vice-versa, including remote-machine chats).
   private var prDetailCoordinateIndex: [String: String] = [:]
   /// Expensive unmapped-detail reads are single-flight per `(host, project, owner/repo#number)`.
-  /// SwiftUI task cancellation does not cancel an already-sent host command,
-  /// so every later revision joins the same service-owned request.
-  private var prMobileGithubDetailInFlight: [String: (id: UUID, task: Task<PrMobileGithubDetailSnapshot, Error>)] = [:]
+  /// Records the `prsRemoteRevision` at start so a webhook-driven reload never
+  /// joins a pre-webhook request.
+  private var prMobileGithubDetailInFlight: [String: (id: UUID, startedRevision: Int, task: Task<PrMobileGithubDetailSnapshot, Error>)] = [:]
   private struct GitHubSnapshotRequestKey: Hashable {
     let scopeKey: String
     let includeExternalClosed: Bool
@@ -5124,6 +5124,49 @@ final class SyncService: ObservableObject {
   private var githubPrSnapshotCacheOrder: [String] = []
   private var githubPrSnapshotDiskLoadedKeys: Set<String> = []
   private static let githubPrSnapshotCacheMaxProjects = 6
+  /// Bumped when an async disk seed populates `githubPrSnapshotCacheByScope`
+  /// for the active scope so `PRsTabView` paints cached rows immediately.
+  @Published private(set) var githubPrSnapshotCacheRevision: Int = 0
+  /// Serializes compact PR snapshot disk writes against account-reset cleanup
+  /// so a queued write from a signed-out account can never recreate or overwrite
+  /// a later account's cache file.
+  private final class PrSnapshotDiskWriter: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.ade.ios.pr-snapshot-disk-cache", qos: .utility)
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    func currentGeneration() -> UInt64 {
+      lock.lock()
+      defer { lock.unlock() }
+      return generation
+    }
+
+    func invalidateAndRemoveDirectory(_ dir: URL?) {
+      lock.lock()
+      generation &+= 1
+      lock.unlock()
+      queue.async {
+        if let dir {
+          try? FileManager.default.removeItem(at: dir)
+        }
+      }
+    }
+
+    func write(_ saved: SavedGitHubPrSnapshot, to url: URL, expectedGeneration: UInt64) {
+      queue.async { [weak self] in
+        guard let self, self.currentGeneration() == expectedGeneration else { return }
+        do {
+          try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+          let data = try JSONEncoder().encode(saved)
+          guard self.currentGeneration() == expectedGeneration else { return }
+          try data.write(to: url, options: .atomic)
+        } catch {
+          syncConnectLog.info("failed to write GitHub PR snapshot cache: \(error.localizedDescription, privacy: .public)")
+        }
+      }
+    }
+  }
+  private let prSnapshotDiskWriter = PrSnapshotDiskWriter()
 
   /// Repo-scoped GitHub PR list shared by the Lanes and Work tabs so a lane (a
   /// branch) can surface a PR opened directly on GitHub — not only PRs mapped
@@ -8054,6 +8097,10 @@ final class SyncService: ObservableObject {
     if scopeChanged {
       resetOutboundCursorStateForActiveProject()
       clearWarmPrDetailCache()
+      // Drop the previous project's repo-scoped GitHub PR items before seeding
+      // the new project so an uncached project never inherits another repo's PRs.
+      if !laneGithubPrItems.isEmpty { laneGithubPrItems = [] }
+      laneGithubPrItemsFetchedAt = nil
       seedCachedGitHubPrSnapshotForActiveProject()
     }
     // Switching projects without passing through the hub leaves the marker
@@ -15961,6 +16008,7 @@ final class SyncService: ObservableObject {
     clearWarmPrDetailCache()
     prsTabVisitedProjectId = nil
     deferredPrHydrationConnectionGeneration = nil
+    prSnapshotDiskWriter.invalidateAndRemoveDirectory(Self.workSessionsCacheDirectory)
   }
 
   private func applyLaneGithubPrItems(
@@ -16020,18 +16068,8 @@ final class SyncService: ObservableObject {
     if persist, let url = githubPrSnapshotCacheURL(for: scopeKey) {
       let compact = Self.compactPersistedGitHubPrSnapshot(merged)
       let saved = SavedGitHubPrSnapshot(key: scopeKey, snapshot: compact)
-      // Create the directory synchronously on MainActor (matching
-      // `saveWorkSessionsCache`) so an account reset deleting the folder
-      // causes an in-flight detached write to fail instead of recreating it.
-      try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      Task.detached(priority: .utility) {
-        do {
-          let data = try JSONEncoder().encode(saved)
-          try? data.write(to: url, options: .atomic)
-        } catch {
-          syncConnectLog.info("failed to encode GitHub PR snapshot cache: \(error.localizedDescription, privacy: .public)")
-        }
-      }
+      let writeGeneration = prSnapshotDiskWriter.currentGeneration()
+      prSnapshotDiskWriter.write(saved, to: url, expectedGeneration: writeGeneration)
     }
   }
 
@@ -16072,6 +16110,9 @@ final class SyncService: ObservableObject {
           self.storeCachedGitHubPrSnapshot(snapshot, for: scopeKey, persist: false)
         }
         self.applyLaneGithubPrItems(from: snapshot, for: scopeKey, onlyIfEmpty: true)
+        if self.githubPrSnapshotScopeKey() == scopeKey {
+          self.githubPrSnapshotCacheRevision &+= 1
+        }
       }
     }
   }
@@ -16176,7 +16217,8 @@ final class SyncService: ObservableObject {
   func fetchPrMobileGithubDetail(
     repoOwner: String,
     repoName: String,
-    githubPrNumber: Int
+    githubPrNumber: Int,
+    minRemoteRevision: Int? = nil
   ) async throws -> PrMobileGithubDetailSnapshot {
     guard supportsRemoteAction("prs.getMobileGithubDetail") else {
       throw NSError(
@@ -16191,8 +16233,10 @@ final class SyncService: ObservableObject {
     let generation = accountDataGeneration
     let targetProjectId = activeProjectId
     let targetProjectRootPath = activeProjectRootPath
+    let currentRemoteRev = prsRemoteRevision
     let requestKey = "\(githubPrSnapshotScopeKey() ?? "")|\(repoOwner.lowercased())/\(repoName.lowercased())#\(githubPrNumber)"
-    if let inFlight = prMobileGithubDetailInFlight[requestKey] {
+    if let inFlight = prMobileGithubDetailInFlight[requestKey],
+       minRemoteRevision.map({ inFlight.startedRevision >= $0 }) ?? true {
       return try await inFlight.task.value
     }
 
@@ -16211,7 +16255,7 @@ final class SyncService: ObservableObject {
         as: PrMobileGithubDetailSnapshot.self
       )
     }
-    prMobileGithubDetailInFlight[requestKey] = (id: token, task: task)
+    prMobileGithubDetailInFlight[requestKey] = (id: token, startedRevision: currentRemoteRev, task: task)
     defer {
       if prMobileGithubDetailInFlight[requestKey]?.id == token {
         prMobileGithubDetailInFlight[requestKey] = nil
@@ -33892,11 +33936,13 @@ extension SyncService {
     return hostName ?? activeHostProfile?.hostName
   }
 
-  /// A remote machine's connection changed phase. Only chats open on that
-  /// machine care, so the focused observers re-render only then: their
-  /// reachability gates re-evaluate.
+  /// A remote machine's connection changed phase. Re-render focused observers
+  /// when any open chat OR active-project remote repo lives on that machine so
+  /// Files/Work action reachability gates re-evaluate promptly.
   func fleetConnectionPhaseChanged(machineKey: String) {
-    guard remoteMachineChatsBySession.values.contains(where: { $0.machineKey == machineKey }) else { return }
+    let hasRemoteChat = remoteMachineChatsBySession.values.contains(where: { $0.machineKey == machineKey })
+    let hasActiveRepo = remoteReposForActiveProject().contains(where: { $0.machineKey == machineKey })
+    guard hasRemoteChat || hasActiveRepo else { return }
     objectWillChange.send()
   }
 }

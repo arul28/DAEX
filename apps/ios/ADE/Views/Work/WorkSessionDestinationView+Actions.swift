@@ -2109,14 +2109,17 @@ extension WorkSessionDestinationView {
       return nil
     }()
 
-    // Cache-first immediate publish: if SQLite or the cached GitHub PR list
-    // already knows this lane's PR, show the pill on frame 0 while live
-    // revalidation runs in the background.
+    // Cache-first immediate publish: only when no PR is already displayed, so
+    // an already-resolved remote summary is never temporarily shadowed by a
+    // stale GitHub cache entry while live revalidation runs.
     let cachedGithubItems = sameRepoAsActive ? syncService.cachedLaneGithubPrItems : []
     let ownsEarlyWrites = ownershipToken == nil || ownershipToken == prDetailsRequestToken
     if !Task.isCancelled,
        headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
-       ownsEarlyWrites {
+       ownsEarlyWrites,
+       lanePrTag == nil,
+       lanePrSummary == nil,
+       laneOpenPr == nil {
       let cachedResolution = workChatResolveLanePr(
         lane: resolvedLane,
         pullRequests: localItems,
@@ -2124,8 +2127,8 @@ extension WorkSessionDestinationView {
         githubPrs: cachedGithubItems
       )
       if let cachedTag = cachedResolution.tag {
-        if lanePrTag != cachedTag { lanePrTag = cachedTag }
-        if let mapped = cachedResolution.mappedPr, laneOpenPr != mapped { laneOpenPr = mapped }
+        lanePrTag = cachedTag
+        laneOpenPr = cachedResolution.mappedPr
       }
     }
 

@@ -418,6 +418,12 @@ struct PRsTabView: View, Equatable {
     .onChange(of: githubCategoryRawValue) { _, _ in recomputeGitHubDerived() }
     .onChange(of: githubScopeFilterRawValue) { _, _ in recomputeGitHubDerived() }
     .onChange(of: githubSortRawValue) { _, _ in recomputeGitHubDerived() }
+    .onChange(of: syncService.githubPrSnapshotCacheRevision) { _, _ in
+      guard isActive, githubSnapshot == nil,
+            let cached = syncService.cachedGitHubPullRequestSnapshot()
+      else { return }
+      githubSnapshot = cached
+    }
     .onAppear {
       if githubSnapshot == nil, let cached = syncService.cachedGitHubPullRequestSnapshot() {
         githubSnapshot = cached
@@ -1141,13 +1147,11 @@ struct PRsTabView: View, Equatable {
       if shouldAttemptLiveSnapshots {
         lastPrsLiveSnapshotAttempt = now
         let includeExternalClosed = githubSnapshotShouldIncludeExternalClosed
-        // If `loadGitHubExternalHistoryIfNeeded` is already fetching external
-        // history, skip the external-closed arm here so we don't issue a
-        // duplicate concurrent request. The other task will populate the
-        // snapshot.
-        let suppressExternalClosed = includeExternalClosed && isLoadingExternalHistory
-        let effectiveIncludeExternalClosed = includeExternalClosed && !suppressExternalClosed
-        let markLoadingExternal = effectiveIncludeExternalClosed
+        // `fetchGitHubPullRequestSnapshot` single-flight coalesces identical
+        // history requests, so a replacement reload after cancellation can
+        // safely join any already-running external-history fetch instead of
+        // downgrading to open-only.
+        let markLoadingExternal = includeExternalClosed && !isLoadingExternalHistory
         if markLoadingExternal { isLoadingExternalHistory = true }
         defer {
           if markLoadingExternal, syncService.activeProjectId == requestedProjectId {
@@ -1159,8 +1163,8 @@ struct PRsTabView: View, Equatable {
           do {
             return .success(try await syncService.fetchGitHubPullRequestSnapshot(
               force: refreshRemote,
-              includeExternalClosed: effectiveIncludeExternalClosed,
-              historyPageLimit: effectiveIncludeExternalClosed ? githubHistoryPageLimit : nil,
+              includeExternalClosed: includeExternalClosed,
+              historyPageLimit: includeExternalClosed ? githubHistoryPageLimit : nil,
               includeStateCounts: true
             ))
           } catch {
@@ -1172,7 +1176,7 @@ struct PRsTabView: View, Equatable {
         nextMobileSnapshot = loadedMobile
         switch loadedGithub {
         case let .success(nextGithubSnapshot):
-          if effectiveIncludeExternalClosed {
+          if includeExternalClosed {
             githubExternalHistoryLoaded = true
           }
           if githubSnapshot != nextGithubSnapshot {

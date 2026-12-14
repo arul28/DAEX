@@ -2749,17 +2749,30 @@ struct WorkSessionDestinationView: View {
         }
       }
       .onChange(of: syncService.laneGithubPrItems) { _, newItems in
-        guard sharesActiveProjectRepo, resolvesLanePr, !newItems.isEmpty else { return }
+        guard sharesActiveProjectRepo, resolvesLanePr else { return }
         let trimmed = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let lane = lanes.first(where: { $0.id == trimmed }) else { return }
-        let resolution = workChatResolveLanePr(
+        // Reconcile against the refreshed GitHub list directly (without letting
+        // a stale `lanePrSummary` shadow newer title/state updates), and clear
+        // a GitHub-only tag when the refreshed list no longer contains a match.
+        let resolvedTag = selectLaneTabPrTag(
           lane: lane,
           pullRequests: laneOpenPr.map { [$0] } ?? [],
-          remoteSummary: lanePrSummary,
           githubPrs: newItems
         )
-        if let tag = resolution.tag, lanePrTag != tag {
-          lanePrTag = tag
+        if let resolvedTag {
+          if lanePrTag != resolvedTag {
+            lanePrTag = resolvedTag
+          }
+          if let existingSummary = lanePrSummary,
+             existingSummary.githubPrNumber != resolvedTag.githubPrNumber || existingSummary.state != resolvedTag.state {
+            lanePrSummary = nil
+          }
+        } else if lanePrSummary == nil && laneOpenPr == nil {
+          if lanePrTag != nil { lanePrTag = nil }
+        } else if let existingSummary = lanePrSummary {
+          let summaryTag = workChatLanePrTag(from: existingSummary)
+          if lanePrTag != summaryTag { lanePrTag = summaryTag }
         }
       }
       .task(id: pollingKey) {

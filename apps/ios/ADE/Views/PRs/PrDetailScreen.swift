@@ -366,9 +366,10 @@ struct PrDetailView: View {
   ) -> PullRequestListItem {
     let detail = snapshot?.detail
     let status = snapshot?.status
+    let filesPopulated = snapshot?.hasPopulatedArrayPart("files") == true
     let files = snapshot?.files ?? []
-    let additions = files.reduce(0) { $0 + $1.additions }
-    let deletions = files.reduce(0) { $0 + $1.deletions }
+    let additions = filesPopulated ? files.reduce(0) { $0 + $1.additions } : (githubItem?.additions ?? 0)
+    let deletions = filesPopulated ? files.reduce(0) { $0 + $1.deletions } : (githubItem?.deletions ?? 0)
     return PullRequestListItem(
       id: prId,
       laneId: "",
@@ -561,20 +562,26 @@ struct PrDetailView: View {
       // A real `prs_updated` webhook while this detail is mounted bypasses the
       // 25s freshness window (after a brief 250ms burst coalesce) so check
       // completions and review comments land in real time. Record
-      // `lastObservedPrsRemoteRevision` only after the sleep survives
-      // cancellation so an intervening local projection bump never drops it.
+      // `lastObservedPrsRemoteRevision` only after an uncancelled refresh
+      // completes so an interrupted reload keeps the webhook revision pending.
       let currentRemoteRev = syncService.prsRemoteRevision
       let remoteWebhookArrived = lastObservedPrsRemoteRevision >= 0 && currentRemoteRev != lastObservedPrsRemoteRevision
       if remoteWebhookArrived {
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled else { return }
       }
-      lastObservedPrsRemoteRevision = currentRemoteRev
       let needLiveSidecars = remoteWebhookArrived
         || !hasLoadedLiveSidecars
         || snapshot?.detail == nil
         || !syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
-      await reload(includeLiveSidecars: needLiveSidecars)
+      let didApply = await reload(
+        includeLiveSidecars: needLiveSidecars,
+        minRemoteRevision: remoteWebhookArrived ? currentRemoteRev : nil
+      )
+      guard !Task.isCancelled else { return }
+      if !remoteWebhookArrived || didApply {
+        lastObservedPrsRemoteRevision = currentRemoteRev
+      }
     }
     .modifier(PrDetailPresentations(view: self))
   }
@@ -1188,27 +1195,33 @@ struct PrDetailView: View {
         case .failure(let error): noteFailure("commits", error)
         }
       }
+      var nextReviewThreads: [PrReviewThread]?
+      var nextActionRuns: [PrActionRun]?
+      var nextActivityEvents: [PrActivityEvent]?
+      var nextDeployments: [PrDeployment]?
+      var nextCapabilities: PrActionCapabilities?
+
       if let reviewThreadsTask {
         switch await reviewThreadsTask.value {
-        case .success(let value): reviewThreads = value; succeededPrimaryParts += 1
+        case .success(let value): nextReviewThreads = value; succeededPrimaryParts += 1
         case .failure(let error): noteFailure("review_threads", error)
         }
       }
       if let actionRunsTask {
         switch await actionRunsTask.value {
-        case .success(let value): actionRuns = value; succeededPrimaryParts += 1
+        case .success(let value): nextActionRuns = value; succeededPrimaryParts += 1
         case .failure(let error): noteFailure("action_runs", error)
         }
       }
       if let activityTask {
         switch await activityTask.value {
-        case .success(let value): activityEvents = value; succeededPrimaryParts += 1
+        case .success(let value): nextActivityEvents = value; succeededPrimaryParts += 1
         case .failure(let error): noteFailure("activity", error)
         }
       }
       if let deploymentsTask {
         switch await deploymentsTask.value {
-        case .success(let value): deployments = value
+        case .success(let value): nextDeployments = value
         case .failure(let error):
           prDetailLog.warning("PR deployments fetch failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -1216,7 +1229,7 @@ struct PrDetailView: View {
       if let capabilitiesTask {
         switch await capabilitiesTask.value {
         case .success(let value):
-          if let value { capabilities = value }
+          if let value { nextCapabilities = value }
         case .failure(let error):
           prDetailLog.warning("PR capabilities fetch failed: \(error.localizedDescription, privacy: .public)")
         }
@@ -1233,10 +1246,16 @@ struct PrDetailView: View {
         commits: nextCommits,
         populatedArrayParts: populatedParts
       )
+      if let nextReviewThreads { reviewThreads = nextReviewThreads }
+      if let nextActionRuns { actionRuns = nextActionRuns }
+      if let nextActivityEvents { activityEvents = nextActivityEvents }
+      if let nextDeployments { deployments = nextDeployments }
+      if let nextCapabilities { capabilities = nextCapabilities }
       if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
         snapshot = merged
         if let snapshotPrId {
           await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
+          guard !Task.isCancelled else { return false }
         }
       }
       unavailableDetailParts = unavailable
@@ -1247,7 +1266,12 @@ struct PrDetailView: View {
   }
 
   @MainActor
-  private func reload(refreshRemote: Bool = false, includeLiveSidecars: Bool? = nil) async {
+  @discardableResult
+  private func reload(
+    refreshRemote: Bool = false,
+    includeLiveSidecars: Bool? = nil,
+    minRemoteRevision: Int? = nil
+  ) async -> Bool {
     detailLoadInFlight = true
     defer { detailLoadInFlight = false }
     let requestedPrNumber = routedPrNumber
@@ -1265,7 +1289,7 @@ struct PrDetailView: View {
             try await syncService.refreshPullRequestSnapshots()
           }
         } catch is CancellationError {
-          return
+          return false
         } catch {
           refreshError = error
         }
@@ -1339,9 +1363,10 @@ struct PrDetailView: View {
           let mobileDetail = try await syncService.fetchPrMobileGithubDetail(
             repoOwner: coords.repoOwner,
             repoName: coords.repoName,
-            githubPrNumber: coords.githubPrNumber
+            githubPrNumber: coords.githubPrNumber,
+            minRemoteRevision: minRemoteRevision
           )
-          guard !Task.isCancelled else { return }
+          guard !Task.isCancelled else { return false }
           let unavailable = Set(mobileDetail.unavailableParts)
           let merged = prMergeMobileGithubSnapshot(
             incoming: mobileDetail.snapshot,
@@ -1404,11 +1429,12 @@ struct PrDetailView: View {
       }
       errorMessage = refreshError?.localizedDescription
     } catch is CancellationError {
-      return
+      return false
     } catch {
       errorMessage = error.localizedDescription
     }
 
+    guard !Task.isCancelled else { return false }
     recomputeDerivedModels()
 
     if liveLoadSucceeded {
@@ -1419,6 +1445,7 @@ struct PrDetailView: View {
       storeWarmCache()
     }
     hasAttemptedInitialLoad = true
+    return liveLoadSucceeded
   }
 
   // MARK: - Live checks
@@ -2636,7 +2663,9 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
 
   @ViewBuilder
   private var checksTabBadge: some View {
-    if !model.checks.isEmpty {
+    let overall = model.overallChecksStatus?.lowercased()
+    let hasMissingRequired = !model.missingRequired.isEmpty
+    if !model.checks.isEmpty || hasMissingRequired {
       let stats = prChecksSummaryStats(
         checks: model.checks,
         overallChecksStatus: model.overallChecksStatus
@@ -2648,7 +2677,7 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
             .frame(width: 6, height: 6)
           Text(verbatim: "\(stats.fail)")
             .font(.adeMono(10.5, weight: .bold))
-            .foregroundStyle(ADEColor.danger)
+            .foregroundStyle(ADEColor.dangerText)
         }
       } else if stats.pending > 0 {
         HStack(spacing: 2) {
@@ -2657,9 +2686,20 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
             .frame(width: 6, height: 6)
           Text(verbatim: "\(stats.pass)/\(stats.total)")
             .font(.adeMono(10, weight: .semibold))
-            .foregroundStyle(ADEColor.warning)
+            .foregroundStyle(ADEColor.warningText)
         }
-      } else if stats.pass > 0 && model.overallChecksStatus?.lowercased() != "not_run" {
+      } else if hasMissingRequired || overall == "pending" {
+        HStack(spacing: 2) {
+          Circle()
+            .fill(ADEColor.warning)
+            .frame(width: 6, height: 6)
+          if hasMissingRequired {
+            Text(verbatim: "\(model.missingRequired.count)")
+              .font(.adeMono(10, weight: .semibold))
+              .foregroundStyle(ADEColor.warningText)
+          }
+        }
+      } else if stats.pass > 0 && overall != "not_run" {
         Image(systemName: "checkmark.circle.fill")
           .font(.system(size: 10.5, weight: .semibold))
           .foregroundStyle(ADEColor.success)
@@ -3180,7 +3220,10 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     .listSectionSpacing(.compact)
     .refreshable { await actions.refresh() }
     .modifier(PrRowDockOverlay(
-      enabled: showsRowDock && !selecting,
+      // Checks has no vertical side-dock, so keep the row dock available in
+      // non-selecting Checks whenever the PR is ready (even if Overview already
+      // measured a wide pane for its own vertical dock).
+      enabled: (showsRowDock || (isReady && context == .pane)) && !selecting,
       compactEdgeRail: compactEdgeRail,
       hasEdgeBar: duo.hasEdgeBar
     ) { rowDock })

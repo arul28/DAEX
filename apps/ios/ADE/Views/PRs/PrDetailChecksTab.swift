@@ -322,12 +322,12 @@ struct PrCheckRow: View {
       if let duration = trailingDuration {
         Text(duration)
           .font(.adeMono(11))
-          .foregroundStyle(isRunning ? ADEColor.warning : ADEColor.textMuted)
+          .foregroundStyle(isRunning ? ADEColor.warningText : ADEColor.textMuted)
           .fixedSize()
       } else if isRunning {
-        Text("Running")
+        Text(check.status == "queued" ? "Queued" : "Running")
           .font(.caption2.weight(.medium))
-          .foregroundStyle(ADEColor.warning)
+          .foregroundStyle(ADEColor.warningText)
           .fixedSize()
       }
     }
@@ -380,57 +380,88 @@ private struct PrChecksSummaryCard: View {
     return parts.joined(separator: " · ")
   }
 
+  @ViewBuilder
+  private var statusBadge: some View {
+    Group {
+      if stats.fail == 0 && stats.pending > 0 {
+        ProgressView()
+          .controlSize(.small)
+          .tint(ADEColor.warning)
+      } else {
+        Image(systemName: icon.symbol)
+          .font(.system(size: 15, weight: .semibold))
+          .foregroundStyle(icon.tint)
+      }
+    }
+    .frame(width: 28, height: 28)
+    .background(icon.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+  }
+
+  private var rerunButton: some View {
+    Button(action: onRerun) {
+      HStack(spacing: 4) {
+        Image(systemName: "arrow.clockwise")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(ADEColor.accent)
+        Text("Re-run")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(ADEColor.accentText)
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+      .background(ADEColor.accent.opacity(0.13), in: Capsule(style: .continuous))
+      .overlay(
+        Capsule(style: .continuous)
+          .stroke(ADEColor.accent.opacity(0.28), lineWidth: 0.7)
+      )
+      .fixedSize()
+    }
+    .buttonStyle(.borderless)
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      HStack(alignment: .center, spacing: 10) {
-        Group {
-          if stats.fail == 0 && stats.pending > 0 {
-            ProgressView()
-              .controlSize(.small)
-              .tint(ADEColor.warning)
-          } else {
-            Image(systemName: icon.symbol)
-              .font(.system(size: 15, weight: .semibold))
-              .foregroundStyle(icon.tint)
-          }
-        }
-        .frame(width: 28, height: 28)
-        .background(icon.tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-        VStack(alignment: .leading, spacing: 2) {
-          Text(primaryHeadline)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          if !secondaryLine.isEmpty {
-            Text(secondaryLine)
-              .font(.caption)
-              .foregroundStyle(ADEColor.textSecondary)
+      // Fit headline + Re-run on one row when space permits; fall back to
+      // wrapping headline with Re-run stacked underneath on narrow panes or
+      // large Dynamic Type sizes so required-missing counts never truncate.
+      ViewThatFits(in: .horizontal) {
+        HStack(alignment: .center, spacing: 10) {
+          statusBadge
+          VStack(alignment: .leading, spacing: 2) {
+            Text(primaryHeadline)
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(ADEColor.textPrimary)
               .lineLimit(1)
-          }
-        }
-
-        Spacer(minLength: 6)
-
-        if showsRerun {
-          Button(action: onRerun) {
-            HStack(spacing: 4) {
-              Image(systemName: "arrow.clockwise")
-                .font(.system(size: 11, weight: .semibold))
-              Text("Re-run")
-                .font(.caption.weight(.semibold))
+              .fixedSize(horizontal: true, vertical: false)
+            if !secondaryLine.isEmpty {
+              Text(secondaryLine)
+                .font(.caption)
+                .foregroundStyle(ADEColor.textSecondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .foregroundStyle(ADEColor.accent)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(ADEColor.accent.opacity(0.13), in: Capsule(style: .continuous))
-            .overlay(
-              Capsule(style: .continuous)
-                .stroke(ADEColor.accent.opacity(0.28), lineWidth: 0.7)
-            )
-            .fixedSize()
           }
-          .buttonStyle(.borderless)
+          Spacer(minLength: 6)
+          if showsRerun { rerunButton }
+        }
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(alignment: .top, spacing: 10) {
+            statusBadge
+            VStack(alignment: .leading, spacing: 2) {
+              Text(primaryHeadline)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ADEColor.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+              if !secondaryLine.isEmpty {
+                Text(secondaryLine)
+                  .font(.caption)
+                  .foregroundStyle(ADEColor.textSecondary)
+                  .fixedSize(horizontal: false, vertical: true)
+              }
+            }
+            Spacer(minLength: 0)
+          }
+          if showsRerun { rerunButton }
         }
       }
 
