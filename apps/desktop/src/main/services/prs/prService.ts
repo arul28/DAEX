@@ -235,6 +235,7 @@ import {
 } from "./prTranscriptGists";
 import {
   createPrCommentMutations,
+  positiveGithubId,
   reactionGroupsByNodeId,
   reactionToGraphqlEnum,
   REACTABLE_REACTION_GROUPS_QUERY,
@@ -244,6 +245,7 @@ import {
   type GithubCommentSource,
 } from "./prCommentMutations";
 import { redactGitOutput } from "../../utils/redaction";
+import { parseDirtyPorcelainZ, parseUntrackedPorcelainZ } from "../chat/turnDiffSummary";
 import { BRAND } from "../../../shared/brand";
 import { runWithCaller } from "../runtime/callerScope";
 
@@ -1538,30 +1540,35 @@ export const DIRTY_WORKTREE_PREFIX = "DIRTY_WORKTREE:";
  * `untrackedOnly` lists the lane's untracked files when they are its only
  * changes, which is most often a PR body file written into the worktree.
  */
-function formatDirtyWorktreeError(lanes: LaneSummary[], untrackedOnly: string[] | null = null): Error {
-  const names = lanes.map((lane) => lane.name).join(", ");
+function formatDirtyWorktreeError(lane: LaneSummary, untrackedOnly: string[] | null): Error {
   if (untrackedOnly?.length) {
     const shown = untrackedOnly.slice(0, 5).join(", ");
     const more = untrackedOnly.length > 5 ? ` (+${untrackedOnly.length - 5} more)` : "";
     return new Error(
-      `${DIRTY_WORKTREE_PREFIX} Untracked files in ${names}: ${shown}${more}. Commit or delete them, or explicitly continue anyway. Write a PR body file to .ade/cache/ or the OS temp folder, not the worktree.`
+      `${DIRTY_WORKTREE_PREFIX} Untracked files in ${lane.name}: ${shown}${more}. Commit or delete them, or explicitly continue anyway. Write a PR body file outside the lane, for example in the OS temp folder.`
     );
   }
   return new Error(
-    `${DIRTY_WORKTREE_PREFIX} Uncommitted changes detected in ${names}. Commit, stash, or discard them before creating the PR, or explicitly continue anyway.`
+    `${DIRTY_WORKTREE_PREFIX} Uncommitted changes detected in ${lane.name}. Commit, stash, or discard them before creating the PR, or explicitly continue anyway.`
   );
 }
 
-/** The worktree's untracked paths when nothing tracked changed; else (or when git fails) null. */
-async function untrackedOnlyPaths(worktreePath: string): Promise<string[] | null> {
+/**
+ * The worktree's untracked paths when nothing tracked changed; else null. A
+ * git failure only costs the file names: the refusal keeps its generic text.
+ */
+async function untrackedOnlyPaths(worktreePath: string, logger: Logger): Promise<string[] | null> {
   if (!worktreePath) return null;
   try {
     const result = await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all"], { cwd: worktreePath, timeoutMs: 8_000 });
-    if (result.exitCode !== 0 || result.stdoutTruncated) return null;
-    const entries = result.stdout.split("\0").filter(Boolean);
-    if (!entries.length || entries.some((entry) => !entry.startsWith("?? "))) return null;
-    return entries.map((entry) => entry.slice(3));
-  } catch {
+    if (result.exitCode !== 0 || result.stdoutTruncated) {
+      logger.warn("prs.untracked_only_probe_failed", { exitCode: result.exitCode, truncated: Boolean(result.stdoutTruncated) });
+      return null;
+    }
+    const untracked = parseUntrackedPorcelainZ(result.stdout);
+    return untracked.length > 0 && untracked.length === parseDirtyPorcelainZ(result.stdout).length ? untracked : null;
+  } catch (error) {
+    logger.warn("prs.untracked_only_probe_failed", { error: error instanceof Error ? error.message : String(error) });
     return null;
   }
 }
@@ -2923,7 +2930,6 @@ export function createPrService({
     // ADE posted it for an agent: a PR watch must not wake that agent with
     // its own reply.
     recordAdeCommentForPr(args.prId, asString(comment.id));
-    const databaseId = Number(comment.databaseId);
     return {
       id: asString(comment.id) || String(randomUUID()),
       author: asString(comment.author?.login) || "unknown",
@@ -2932,7 +2938,38 @@ export function createPrService({
       url: asString(comment.url) || null,
       createdAt: asString(comment.createdAt) || null,
       updatedAt: asString(comment.updatedAt) || null,
-      githubId: Number.isSafeInteger(databaseId) && databaseId > 0 ? databaseId : null,
+      githubId: positiveGithubId(comment.databaseId),
+    };
+  };
+
+  /**
+   * Resolves or reopens a review thread. Resolving may not bump the pull's
+   * updated_at, so the read cache is dropped or the quiet-reuse fingerprint
+   * would keep serving the old thread state.
+   */
+  const setThreadResolved = async (
+    prId: string,
+    threadId: string,
+    resolved: boolean,
+  ): Promise<SetPrReviewThreadResolvedResult> => {
+    const { repo } = await assertThreadBelongsToPr(prId, threadId);
+    const field = resolved ? "resolveReviewThread" : "unresolveReviewThread";
+    const data = await graphqlRequest<Record<string, { thread?: { id?: unknown; isResolved?: unknown } | null } | null | undefined>>(
+      `
+        mutation ${resolved ? "AdeResolveReviewThread" : "AdeUnresolveReviewThread"}($threadId: ID!) {
+          ${field}(input: { threadId: $threadId }) {
+            thread { id isResolved }
+          }
+        }
+      `,
+      { threadId },
+      { repo },
+    );
+    readCache.forgetRepo(repo);
+    const thread = data[field]?.thread ?? null;
+    return {
+      threadId: asString(thread?.id) || threadId,
+      isResolved: thread?.isResolved === true,
     };
   };
 
@@ -9167,7 +9204,7 @@ export function createPrService({
         ? (await laneService.getSummary(recorded.id, { includeStatus: true })) ?? recorded
         : recorded;
       if (targetWithStatus.status?.dirty) {
-        throw formatDirtyWorktreeError([targetWithStatus], await untrackedOnlyPaths(targetWithStatus.worktreePath));
+        throw formatDirtyWorktreeError(targetWithStatus, await untrackedOnlyPaths(targetWithStatus.worktreePath, logger));
       }
     }
 
@@ -13555,24 +13592,7 @@ export function createPrService({
     },
 
     async resolveReviewThread(args: ResolvePrReviewThreadArgs): Promise<void> {
-      const { repo } = await assertThreadBelongsToPr(args.prId, args.threadId);
-      await graphqlRequest(
-        `
-          mutation AdeResolveReviewThread($threadId: ID!) {
-            resolveReviewThread(input: { threadId: $threadId }) {
-              thread {
-                id
-                isResolved
-              }
-            }
-          }
-        `,
-        { threadId: args.threadId },
-        { repo },
-      );
-      // Resolving may not bump the pull's updated_at, so the quiet-reuse
-      // fingerprint would keep serving the unresolved thread.
-      readCache.forgetRepo(repo);
+      await setThreadResolved(args.prId, args.threadId, true);
     },
 
     async postReviewComment(args: PostPrReviewCommentArgs): Promise<PrReviewThreadComment> {
@@ -13580,47 +13600,7 @@ export function createPrService({
     },
 
     async setReviewThreadResolved(args: SetPrReviewThreadResolvedArgs): Promise<SetPrReviewThreadResolvedResult> {
-      const { repo } = await assertThreadBelongsToPr(args.prId, args.threadId);
-      if (args.resolved) {
-        const data = await graphqlRequest<{
-          resolveReviewThread?: { thread?: { id?: unknown; isResolved?: unknown } | null } | null;
-        }>(
-          `
-            mutation AdeResolveReviewThread($threadId: ID!) {
-              resolveReviewThread(input: { threadId: $threadId }) {
-                thread { id isResolved }
-              }
-            }
-          `,
-          { threadId: args.threadId },
-          { repo },
-        );
-        readCache.forgetRepo(repo);
-        const thread = data.resolveReviewThread?.thread ?? null;
-        return {
-          threadId: asString(thread?.id) || args.threadId,
-          isResolved: thread?.isResolved === true,
-        };
-      }
-      const data = await graphqlRequest<{
-        unresolveReviewThread?: { thread?: { id?: unknown; isResolved?: unknown } | null } | null;
-      }>(
-        `
-          mutation AdeUnresolveReviewThread($threadId: ID!) {
-            unresolveReviewThread(input: { threadId: $threadId }) {
-              thread { id isResolved }
-            }
-          }
-        `,
-        { threadId: args.threadId },
-        { repo },
-      );
-      readCache.forgetRepo(repo);
-      const thread = data.unresolveReviewThread?.thread ?? null;
-      return {
-        threadId: asString(thread?.id) || args.threadId,
-        isResolved: thread?.isResolved === true,
-      };
+      return await setThreadResolved(args.prId, args.threadId, args.resolved);
     },
 
     async reactToComment(args: ReactToPrCommentArgs): Promise<void> {

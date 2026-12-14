@@ -42,11 +42,13 @@ const CODERABBIT_REVIEW_BODY = [
 ].join("\n");
 
 const PUSHED_AT = "2026-10-05T17:30:00Z";
+const CI_PASS = { name: "ci-pass", state: "SUCCESS", bucket: "pass" };
+const CI_PASS_FAILED = { name: "ci-pass", state: "FAILURE", bucket: "fail" };
 
 function poll(overrides = {}) {
   return summarizePoll({
     pr: { state: "OPEN", isDraft: false, mergeStateStatus: "CLEAN", headRefOid: "abc1234567", baseRefName: "main" },
-    checks: [{ name: "test-desktop (1)", state: "SUCCESS", bucket: "pass" }],
+    checks: [CI_PASS, { name: "test-desktop (1)", state: "SUCCESS", bucket: "pass" }],
     issueComments: [],
     reviews: [],
     threads: [],
@@ -123,7 +125,7 @@ test("routes the loop from every surface, never from CI alone", () => {
     ["a resolved thread is done", { threads: [thread(41, true)] }, "merge"],
     [
       "a review bot still running holds the loop",
-      { checks: [{ name: "CodeRabbit", state: "PENDING", bucket: "pending" }] },
+      { checks: [CI_PASS, { name: "CodeRabbit", state: "PENDING", bucket: "pending" }] },
       "wait",
     ],
     [
@@ -149,34 +151,56 @@ test("routes the loop from every surface, never from CI alone", () => {
     ],
     [
       "a failed CI job is fix work",
-      { checks: [{ name: "windows-foundation", state: "FAILURE", bucket: "fail" }] },
+      { checks: [CI_PASS_FAILED, { name: "windows-foundation", state: "FAILURE", bucket: "fail" }] },
       "fix",
     ],
     ["a new head with no CI run or check yet is never merge-ready", { checks: [], workflowRuns: [] }, "wait"],
     [
-      "review-bot checks alone are not evidence that CI ran",
-      { checks: [{ name: "CodeRabbit", state: "SUCCESS", bucket: "pass" }] },
+      "checks other than CI's (a bot, a docs deploy) are not evidence that CI ran",
+      {
+        checks: [
+          { name: "CodeRabbit", state: "SUCCESS", bucket: "pass" },
+          { name: "Mintlify Deployment", state: "SUCCESS", bucket: "pass" },
+        ],
+      },
       "wait",
     ],
     [
-      "a cancelled CI job is a rerun, not fix work",
-      { checks: [{ name: "test-desktop (2)", state: "CANCELLED", bucket: "cancel" }] },
+      "a cancelled CI job is a rerun, though it failed ci-pass",
+      { checks: [CI_PASS_FAILED, { name: "test-desktop (2)", state: "CANCELLED", bucket: "cancel" }] },
       "rerun",
     ],
     [
       "a timed-out CI run is a rerun, not fix work",
-      { workflowRuns: [{ name: "CI", status: "completed", conclusion: "timed_out" }] },
+      { checks: [], workflowRuns: [{ id: 9, name: "CI", status: "completed", conclusion: "timed_out", attempt: 1 }] },
       "rerun",
+    ],
+    [
+      "a job that stops again after its rerun is fix work",
+      {
+        checks: [CI_PASS_FAILED, { name: "test-desktop (2)", state: "TIMED_OUT", bucket: "fail", link: "https://github.com/o/r/actions/runs/9/job/1" }],
+        workflowRuns: [{ id: 9, name: "CI", status: "completed", conclusion: "failure", attempt: 2 }],
+      },
+      "fix",
     ],
     [
       "a real failure beside a cancelled sibling is fix work",
       {
         checks: [
+          CI_PASS_FAILED,
           { name: "test-desktop (1)", state: "FAILURE", bucket: "fail" },
           { name: "test-desktop (2)", state: "CANCELLED", bucket: "cancel" },
         ],
       },
       "fix",
+    ],
+    [
+      "a stacked PR with no CI run is told to start one",
+      {
+        checks: [],
+        pr: { state: "OPEN", isDraft: false, mergeStateStatus: "CLEAN", headRefOid: "abc1234567", headRefName: "layer-2", baseRefName: "layer-1" },
+      },
+      "dispatch-ci",
     ],
     ["a base that moved without conflicts needs no rebase", { behindBy: 1 }, "merge"],
     [
@@ -206,18 +230,19 @@ test("routes the loop from every surface, never from CI alone", () => {
   }
 });
 
-test("a cancelled or timed-out job is reported apart from failures, with its rerun command", () => {
+test("a cancelled or timed-out job is reported apart from failures, with one rerun command per run", () => {
   const summary = poll({
     checks: [
-      { name: "ci-pass", state: "SUCCESS", bucket: "pass" },
+      CI_PASS_FAILED,
       { name: "windows-foundation (ade-cli)", state: "TIMED_OUT", bucket: "fail", link: "https://github.com/o/r/actions/runs/123/job/456" },
+      { name: "windows-foundation (desktop-sync)", state: "CANCELLED", bucket: "cancel", link: "https://github.com/o/r/actions/runs/123/job/457" },
     ],
   });
   assert.equal(summary.next, "rerun");
   assert.deepEqual(summary.ciFailed, []);
-  assert.deepEqual(summary.ciInterrupted, [{
-    name: "windows-foundation (ade-cli) (timed_out)",
-    link: "https://github.com/o/r/actions/runs/123/job/456",
-    rerun: "gh run rerun 123 --failed",
-  }]);
+  assert.deepEqual(summary.ciInterrupted.map((entry) => entry.name), [
+    "windows-foundation (ade-cli) (timed_out)",
+    "windows-foundation (desktop-sync) (cancelled)",
+  ]);
+  assert.deepEqual(summary.ciReruns, ["gh run rerun 123 --failed"]);
 });

@@ -810,10 +810,14 @@ thread whatever its age, findings that bots put in a review body instead of a
 thread (CodeRabbit's "Outside diff range comments"), new comments since the
 last push, bot notices (a bot that could not run, or has no reviews left this
 hour), base movement, and held local commits. Its `next` field is the Phase 2
-route: `wait`, `fix`, `rerun`, `rebase`, `resolve-threads`, `merge`, `merged`.
-A head with no CI run or check yet is `wait`, never `merge`. A cancelled or
-timed-out job goes to `ciInterrupted` with its `gh run rerun` command, not to
-`ciFailed`.
+route: `wait`, `fix`, `rerun`, `dispatch-ci`, `rebase`, `resolve-threads`,
+`merge`, `merged`. A head with no `CI` run or `ci-pass` check yet is `wait`,
+never `merge`; a PR whose base is not `main` gets `dispatch-ci` instead, with
+the `gh workflow run` command in `ciDispatch`. A cancelled or timed-out job goes
+to `ciInterrupted`, not to `ciFailed`, with one `gh run rerun` command per run
+in `ciReruns`; the
+`ci-pass` failure it causes is not counted. A job that stops again after one
+rerun is a failure.
 
 Do not hand-write a poll, and do not act on part of one. A poll that read CI
 and a time-filtered comment list is how this loop missed a CodeRabbit review
@@ -925,6 +929,13 @@ summary instead of reporting the bot as clean.
   "ciFailed": [
     { "name": "test-desktop (3)", "link": "https://github.com/.../runs/123" }
   ],
+  "ciInterrupted": [
+    { "name": "windows-foundation / tests (ade-cli) (cancelled)",
+      "link": "https://github.com/.../actions/runs/456/job/789" }
+  ],
+  "ciReruns": ["gh run rerun 456 --failed"],
+  "ciSeen": true,
+  "ciDispatch": null,
   "reviewBotsRunning": false,
   "pendingReviewBots": [],
   "openThreads": [
@@ -948,6 +959,11 @@ summary instead of reporting the bot as clean.
 
 `localAhead` is `true` when local HEAD has commits that the remote branch does
 not (`git rev-list --count "origin/$CURRENT_BRANCH"..HEAD` is non-zero).
+
+`ciSeen` is `false` while the head has no `CI` run or `ci-pass` check yet (a
+push seconds ago); the poll then says `wait`, never `merge`. `ciInterrupted`
+lists jobs and runs that were cancelled or timed out for the first time: rerun
+them, do not fix code for them.
 
 `reviewBotsRunning` is `true` whenever `pendingReviewBots` is non-empty. CI is
 running while `ciRunning` lists any check. It also lists each Actions run on
@@ -976,8 +992,11 @@ Pure logic on the poll summary:
 | `mode == "stack"` (evaluate before every ordinary row) | If externally merged, report `stack-coordinator-merged` without running merge confirmation/deletion. If the parent, base, or head moved outside this lane, clear this and upstack bindings and exit `stack-coordinator-sync-required`. If CI or review is still in flight, schedule the next wake. If both signals are terminal and fix work exists on this layer, go to **Phase 3b** and fix it. If terminal-green with nothing outstanding, go to **3c.0** only. Never enter 3a, 3c.1–3c.5, or 3d. |
 | `merged == true` | Run **Confirm the validated merge result**; exit `done-clean` only when it succeeds. |
 | `conflicting == true` | In ordinary mode, go to Phase 3a (rebase), apply the rebase budget rebate, then schedule/poll according to Phase 5. In stack mode this is external movement and the stack row above already routed it to `stack-coordinator-sync-required`. A PR that is only behind its base (`behindBase` without `conflicting`) does not come here; it continues down this table. |
+| `ciDispatch` set (`next: dispatch-ci`) | The base is not `main`, so ci.yml did not run. Run the `ciDispatch` command, then go to Phase 5. |
+| `ciSeen == false` | No CI on the current head yet. Go to Phase 5 (schedule next wake). Never merge on an empty check list. |
 | `ciRunning == true` OR `reviewBotsRunning == true` | Do NOT iterate on a partial signal. Go to Phase 5 (schedule next wake). This applies even if the other signal already shows failures/comments — pushing a fix now means the next CI+review cycle races the fix and you likely re-push for the other half. |
-| `ciFailed` empty, `newComments` empty, `localAhead == false`, `ciRunning == false`, `reviewBotsRunning == false` | Go to **Phase 3c**. Done-clean does not mean "stop and leave for human" — it means everything is green, and the lane should land on `main`. |
+| `ciFailed` empty, `ciInterrupted` not empty, no other fix work | Run each `ciReruns` command, then go to Phase 5. A job that times out again on its rerun is a failure: fix it in Phase 3b. |
+| `ciFailed` empty, `ciInterrupted` empty, `newComments` empty, `localAhead == false`, `ciRunning == false`, `reviewBotsRunning == false` | Go to **Phase 3c**. Done-clean does not mean "stop and leave for human" — it means everything is green, and the lane should land on `main`. |
 | Otherwise (both signals terminal, fix work exists) | Go to Phase 3b (fix). Fix CI failures and review comments **in the same iteration / same push**. Held commits (`localAhead == true`) are fix work: when nothing else needs fixing, 3b still runs to push them. A 3b pass that only pushes held commits does not increment `iteration`. |
 
 ---

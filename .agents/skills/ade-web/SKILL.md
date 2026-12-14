@@ -33,16 +33,19 @@ The web renderer must run from the **current lane's worktree**, not the main pro
 WORKTREE_ROOT="$(pwd)"
 ```
 
+Set `WORKTREE_ROOT` again at the start of each new shell; the commands below use it.
 If `pwd` is not inside `.ade/worktrees/<lane>/`, there is no lane context: ask the
 user which lane. Confirm that `$WORKTREE_ROOT/apps/desktop/package.json` exists.
 
 ### 2. Pick a free port
 
 Other lanes run their own Vite servers, often on `5173`. Never kill a process
-that you did not start. Let the OS pick a free port:
+that you did not start. Let the OS pick a free port, and write it to a file
+(shell variables do not survive between agent tool calls):
 
 ```bash
-PORT="$(node -e 'const s=require("net").createServer();s.listen(0,()=>{console.log(s.address().port);s.close()})')"
+mkdir -p "$WORKTREE_ROOT/.ade/cache"
+node -e 'const s=require("net").createServer();s.listen(0,()=>{console.log(s.address().port);s.close()})' > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.port"
 ```
 
 ### 3. Seed the database snapshot
@@ -68,24 +71,26 @@ Start Vite itself (not `npm run dev:vite`: that script fixes port 5173, and its
 pre-hook replaces a demo snapshot with real data):
 
 ```bash
-cd "$WORKTREE_ROOT/apps/desktop" && mkdir -p "$WORKTREE_ROOT/.ade/cache"
+cd "$WORKTREE_ROOT/apps/desktop"
+PORT="$(cat "$WORKTREE_ROOT/.ade/cache/ade-web-vite.port")"
 node node_modules/vite/bin/vite.js --port "$PORT" --strictPort > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.log" 2>&1 &
-VITE_PID=$!
+echo $! > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"
 ```
 
-Wait for `ready` in the log, then open `http://localhost:$PORT/work`. Mock
+Wait for `ready` in the log, then open `http://localhost:<port>/work` (the port
+is in `.ade/cache/ade-web-vite.port`). Mock
 switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`).
 
 ### 5. Open in the DAEX browser (optional)
 
 ```bash
-daex actions run built_in_browser createTab --socket --text --arg url=http://localhost:$PORT/work
+daex actions run built_in_browser createTab --socket --text --arg url=http://localhost:<port>/work
 ```
 
 Or navigate an existing tab:
 
 ```bash
-daex actions run built_in_browser navigate --socket --text --arg url=http://localhost:$PORT/work
+daex actions run built_in_browser navigate --socket --text --arg url=http://localhost:<port>/work
 ```
 
 `--socket` talks to the running DAEX instance. It does **not** start a runtime.
@@ -97,7 +102,7 @@ daex actions run built_in_browser navigate --socket --text --arg url=http://loca
 - **Never start or manage the DAEX socket directly** (`/tmp/ade-runtime-dev.sock`,
   `~/.ade-beta/sock/ade.sock`, etc.).
 - **Never kill by port.** `lsof -ti :<port> | xargs kill` kills other lanes' servers.
-  Kill only `$VITE_PID`, the process that this session started.
+  Kill only the PID in `.ade/cache/ade-web-vite.pid`, the process that this session started.
 - **Always run from the worktree.** All `cd` commands, file reads, and file edits must
   target paths under `$WORKTREE_ROOT`, never the main project checkout. When `grep` or
   `find` returns absolute paths rooted at the main checkout, translate them to the
@@ -108,7 +113,8 @@ daex actions run built_in_browser navigate --socket --text --arg url=http://loca
 When done, stop only the server that you started:
 
 ```bash
-kill "$VITE_PID"
+kill "$(cat "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid")"
+rm -f "$WORKTREE_ROOT"/.ade/cache/ade-web-vite.{pid,port,log}
 ```
 
 If you used the demo snapshot, delete `src/renderer/browser-mock-ade-snapshot.generated.json`.

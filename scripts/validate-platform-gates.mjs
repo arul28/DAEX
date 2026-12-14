@@ -479,10 +479,10 @@ export function parseCiWorkflow(yamlText) {
 
 /**
  * A matrix job whose steps run by `if: matrix.group == '<name>'`
- * (windows-foundation) passes green while it tests nothing when a condition
- * names a group that the matrix does not list, or a listed group has no step.
- * Returns one message for each such problem. Reads the two-space job headers
- * of ci.yml and ignores comment lines.
+ * (`tests` in windows-foundation.yml) passes green while it tests nothing when
+ * a condition names a group that the matrix does not list, or a listed group
+ * has no step. Returns one message for each such problem. Reads the two-space
+ * job headers of one workflow file and ignores comment lines.
  */
 function matrixGroupProblems(yamlText) {
   const lines = yamlText.split(/\r?\n/).filter((line) => !line.trim().startsWith("#"));
@@ -616,9 +616,10 @@ function fixHintFor(violation) {
     return "the condition selects no platform, so this assertion can never run anywhere; delete the gate or fix the condition";
   }
   const platforms = violation.platforms.join(" or ");
-  const label = violation.platforms.includes("win32") ? "windows-latest" : "macos-*";
-  const workflow = violation.platforms.includes("win32") ? "windows-foundation.yml" : "ci.yml";
-  return `add ${violation.file} to a ${label} job in .github/workflows/${workflow}, or annotate the gate with \`// ${violation.platforms.includes("win32") ? "WINDOWS" : "DARWIN"}-GATE: <reason>\` (runs only on: ${platforms})`;
+  const isWin = violation.platforms.includes("win32");
+  const label = isWin ? "windows-latest" : "macos-*";
+  const workflow = isWin ? "windows-foundation.yml" : "ci.yml";
+  return `add ${violation.file} to a ${label} job in .github/workflows/${workflow}, or annotate the gate with \`// ${isWin ? "WINDOWS" : "DARWIN"}-GATE: <reason>\` (runs only on: ${platforms})`;
 }
 
 export function evaluateGates(gates, coverage) {

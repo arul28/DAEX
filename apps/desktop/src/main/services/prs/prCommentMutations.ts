@@ -24,6 +24,7 @@ export type GithubCommentApi = {
     path: string;
     body?: unknown;
     repo?: GitHubRepoRef;
+    capability?: "read" | "write";
   }) => Promise<{ data: T }>;
 };
 
@@ -222,7 +223,7 @@ export async function resolveReactableSubjectId(args: {
   throw new Error("Comment does not belong to the target PR.");
 }
 
-function positiveGithubId(raw: unknown): number | null {
+export function positiveGithubId(raw: unknown): number | null {
   const value = Number(raw);
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
@@ -259,6 +260,11 @@ export function toPrComment(
   };
 }
 
+const COMMENT_SOURCE_BY_TYPENAME: Partial<Record<string, GithubCommentSource>> = {
+  PullRequestReviewComment: "review",
+  IssueComment: "issue",
+};
+
 export function createPrCommentMutations(args: {
   githubService: GithubCommentApi;
   resolveWriteViewerLogin: () => Promise<string | null>;
@@ -293,6 +299,8 @@ export function createPrCommentMutations(args: {
     }>({
       method: "POST",
       path: "/graphql",
+      // A query: a POST would otherwise ask for write credentials.
+      capability: "read",
       repo,
       body: {
         query: "query AdeCommentDatabaseId($id: ID!) { node(id: $id) { __typename ... on IssueComment { databaseId } ... on PullRequestReviewComment { databaseId } } }",
@@ -302,8 +310,7 @@ export function createPrCommentMutations(args: {
     const node = data?.data?.node;
     const id = positiveGithubId(node?.databaseId);
     if (id == null) return null;
-    const typename = asString(node?.__typename);
-    return { id, source: typename === "PullRequestReviewComment" ? "review" : typename === "IssueComment" ? "issue" : null };
+    return { id, source: COMMENT_SOURCE_BY_TYPENAME[asString(node?.__typename)] ?? null };
   };
 
   const updateGithubCommentByCoords = async (updateArgs: {

@@ -24,6 +24,8 @@ concurrency:
 jobs:
   windows-label:
     if: github.event.label.name == 'windows' && github.event.pull_request.state == 'open'
+    # The called job asks for actions: write (its cache prune, which runs only
+    # on main); a caller must grant at least that or the call fails.
     permissions:
       contents: read
       actions: write
