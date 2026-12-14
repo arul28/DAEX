@@ -162,15 +162,18 @@ struct MachineUpdateAttempt: Equatable {
   var pendingVersion: String?
   /// The machine's app is still downloading, which takes longer to land.
   var downloading: Bool
+  /// When the answer came back; every wait counts from here.
   var startedAt: Date
   var steps: [MachineUpdateStep] = []
   /// A Linux package the person installs by hand there.
   var manualDownloadURL: URL?
+  /// When the request left this phone; a refusal written after it is its answer.
+  var sentAt: Date?
 
   /// An app swap plus the brain restart behind it; a download first takes longer.
   var grace: TimeInterval { downloading ? 35 * 60 : 5 * 60 }
 
-  static func fromResult(_ raw: Any, name: String, now: Date) -> MachineUpdateAttempt {
+  static func fromResult(_ raw: Any, name: String, now: Date, sentAt: Date? = nil) -> MachineUpdateAttempt {
     let record = raw as? [String: Any] ?? [:]
     let ok = (record["ok"] as? Bool) == true
     let message = nonEmptyTrimmed(record["message"] as? String) ?? (ok ? "\(name) updated — reconnecting…" : "The update didn’t start.")
@@ -198,7 +201,8 @@ struct MachineUpdateAttempt: Equatable {
       downloading: ok && (route == "desktop_app" || route == "terminal") && updateApplied == false && pendingVersion != nil,
       startedAt: now,
       steps: steps,
-      manualDownloadURL: manualURL
+      manualDownloadURL: manualURL,
+      sentAt: sentAt
     )
   }
 
@@ -287,11 +291,15 @@ private let machineUpdateRecheck: TimeInterval = 15
 /// A block's `at` is rebuilt from an age, so it can land a little before the
 /// attempt it belongs to.
 private let machineUpdateBlockClockSlack: TimeInterval = 30
-/// A refusal is written after the machine answered, and its time is rebuilt
-/// from an age (which adds the reply's trip). The slack covers rounding only,
-/// so the refusal of an earlier try never ends this one. Same as
-/// `UPDATE_REFUSAL_CLOCK_SLACK_MS` in `shared/updateBlock.ts`.
-private let machineUpdateRefusalClockSlack: TimeInterval = 2
+/// From when a machine's refusal can be this attempt's. A refusal's time is
+/// rebuilt from an age, which adds the reply's trip, so a refusal of this
+/// request always reads at or after its send, and the refusal of an earlier
+/// try reads before it. An attempt without its send time counts from its
+/// answer, less the slack. Same as `updateRefusalMatches` in
+/// `shared/updateBlock.ts`.
+private func machineUpdateRefusalSince(_ attempt: MachineUpdateAttempt) -> Date {
+  attempt.sentAt ?? attempt.startedAt.addingTimeInterval(-2)
+}
 
 /// A refusal's reason as one sentence, as `readUpdateBlockMessage` reads it on
 /// desktop; nil when absent or blank.
@@ -339,7 +347,7 @@ func describeMachineUpdateAttempt(
   // The app there stopped this attempt after it answered and said why; no
   // restart happened. The desktop says the same (`machineUpdateStatus.ts`).
   if live, let refusal = facts?.block, let reason = refusal.message,
-     refusal.at >= attempt.startedAt.addingTimeInterval(-machineUpdateRefusalClockSlack),
+     refusal.at >= machineUpdateRefusalSince(attempt),
      refusal.targetVersion == nil || refusal.targetVersion == pending {
     let saysRetry = reason.range(of: "\\b(retry|try again)\\b", options: [.regularExpression, .caseInsensitive]) != nil
     let retry = saysRetry ? "" : " Tap Update to try again."
@@ -682,10 +690,6 @@ final class MachineUpdateStore: ObservableObject {
     attempts[machineKey] = nil
   }
 
-  /// "Stop waiting" on a machine whose update is still landing: this phone
-  /// forgets the wait, so Update works again at once. It does not stop an
-  /// install already running there. A canary-first rollout that waits on it
-  /// stops too. Desktop: `stopWaitingForMachineUpdate` in `machineUpdates.ts`.
   /// Whether "Stop waiting" shows: the update is still landing, this phone is
   /// not sending it, and no canary-first rollout holds the machine back.
   /// Desktop: `canStopWaitingForMachineUpdate`.
@@ -695,6 +699,10 @@ final class MachineUpdateStore: ObservableObject {
     return true
   }
 
+  /// "Stop waiting" on a machine whose update is still landing: this phone
+  /// forgets the wait, so Update works again at once. It does not stop an
+  /// install already running there. A canary-first rollout that waits on it
+  /// stops too. Desktop: `stopWaitingForMachineUpdate` in `machineUpdates.ts`.
   func stopWaiting(machineKey: String) {
     if case .canary = canaryRoles[machineKey] { cancelCanaryRollout(canaryId: machineKey) }
     attempts[machineKey] = nil
@@ -930,7 +938,7 @@ final class MachineUpdateStore: ObservableObject {
     attempts[target.id] = nil
     let attempt: MachineUpdateAttempt
     // Before the send: a refusal the machine writes while its answer travels
-    // back must still belong to this attempt.
+    // back must still belong to this attempt. Waits count from the answer.
     let sentAt = Date()
     do {
       let raw = try await send(
@@ -942,7 +950,7 @@ final class MachineUpdateStore: ObservableObject {
         machineKey: target.id,
         timeoutNanoseconds: Self.updateTimeoutNanoseconds
       )
-      attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: sentAt)
+      attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: Date(), sentAt: sentAt)
     } catch let error where Self.lostAnswer(error) {
       // Sent, and the answer lost to the restart or the link: wait for the
       // machine to come back on the version it was sent.
@@ -951,7 +959,8 @@ final class MachineUpdateStore: ObservableObject {
         message: "Lost touch with \(target.name) while it updated — checking when it’s back.",
         pendingVersion: target.targetVersion,
         downloading: false,
-        startedAt: Date()
+        startedAt: Date(),
+        sentAt: sentAt
       )
     } catch {
       attempt = .failed(Self.sendFailureMessage(error, name: target.name), now: Date())

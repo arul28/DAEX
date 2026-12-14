@@ -111,7 +111,9 @@ func focusedMachineVersionBlock(
   }
   let updating = updates.updatingKeys.contains(key)
     || updates.checkingKeys.contains(key)
-    || updates.attempts[key].map { describeMachineUpdateAttempt($0, live: connected, version: version, now: Date()).inFlight } == true
+    || updates.attempts[key].map {
+      describeMachineUpdateAttempt($0, live: connected, version: version, facts: sync.hostUpdateFactsByMachineKey[key], now: Date()).inFlight
+    } == true
   guard connected || updating else { return nil }
   let remedy: MachineVersionBlock.Remedy = updates.canAsk(machineKey: key) || updating
     ? .updateFromPhone(MachineUpdateTarget(

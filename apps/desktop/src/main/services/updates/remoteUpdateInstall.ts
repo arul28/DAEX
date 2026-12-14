@@ -339,12 +339,21 @@ export function createRemoteUpdateInstaller(args: {
         `This ${BRAND.NAME} app is a development or channel build and does not update itself.`,
       );
     }
-    // A new request: an earlier refusal no longer speaks for this one.
-    await args.blockReport?.clear();
     // Called only when this request takes the wait over: from then on an
-    // earlier request still waiting cannot report over it. A request that
-    // ends early leaves the earlier one able to report.
-    const takeOver = (announced: string | null): AnsweredRequest => ({ seq: ++requestSeq, announced, track });
+    // earlier request still waiting cannot report over it, and its refusal no
+    // longer speaks. A request that ends early leaves both as they are.
+    const takeOver = async (announced: string | null): Promise<AnsweredRequest> => {
+      const answered = { seq: ++requestSeq, announced, track };
+      await args.blockReport?.clear();
+      return answered;
+    };
+    // This request refused, and so does any earlier one still waiting: its
+    // install must not fire now, and its asker hears why.
+    const refuseWaiting = (message: string): void => {
+      const waiting = pendingDownload?.request ?? pendingInstall?.request;
+      clearPending();
+      if (waiting) reportStopped(service, waiting, message);
+    };
     try {
       let snapshot = service.getSnapshot();
       args.logger.info("autoUpdate.remote_install_requested", {
@@ -402,11 +411,13 @@ export function createRemoteUpdateInstaller(args: {
         }
         const blocked = await preflight();
         if (blocked) {
-          // An earlier request's install must not fire after this refusal.
-          clearPending();
-          return result("failed", snapshot, snapshot.version, `${BRAND.NAME} ${snapshot.version} is downloaded but can't install: ${blocked}`);
+          const message = `${BRAND.NAME} ${snapshot.version} is downloaded but can't install: ${blocked}`;
+          refuseWaiting(message);
+          return result("failed", snapshot, snapshot.version, message);
         }
-        scheduleInstall(service, snapshot.version, takeOver(snapshot.version));
+        const answered = await takeOver(snapshot.version);
+        if (disposed) return result("failed", snapshot, snapshot.version, `The ${BRAND.NAME} app on that computer is closing.`);
+        scheduleInstall(service, snapshot.version, answered);
         return result("installing", snapshot, snapshot.version, `Installing ${BRAND.NAME} ${snapshot.version}.`);
       }
       if (snapshot.status === "downloading" && (!track || covers(snapshot.version, targetVersion, track))) {
@@ -415,19 +426,16 @@ export function createRemoteUpdateInstaller(args: {
         // would refuse must say so in this answer, not minutes later.
         const blocked = await preflight();
         if (blocked) {
-          // An earlier request's wait is over too. The download itself goes
-          // on: the next Update, or the quiet install when idle, starts at once.
-          clearPending();
+          // The download itself goes on: the next Update, or the quiet
+          // install when idle, starts at once.
           args.logger.warn("autoUpdate.remote_install_blocked", { version: announced, reason: blocked, phase: "downloading" });
-          return result(
-            "failed",
-            snapshot,
-            announced,
-            `Downloading ${BRAND.NAME} ${announced ?? "update"} in the background, but can't restart right now: ${blocked}`,
-          );
+          const message = `Downloading ${BRAND.NAME} ${announced ?? "update"} in the background, but can't restart right now: ${blocked}`;
+          refuseWaiting(message);
+          return result("failed", snapshot, announced, message);
         }
+        const answered = await takeOver(announced);
         if (disposed) return result("failed", snapshot, announced, `The ${BRAND.NAME} app on that computer is closing.`);
-        installWhenDownloaded(service, targetVersion, takeOver(announced));
+        installWhenDownloaded(service, targetVersion, answered);
         return result(
           "downloading",
           snapshot,

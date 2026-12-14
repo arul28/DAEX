@@ -73,6 +73,7 @@ import {
 } from "../../../shared/types";
 import { coerceProjectIcon, coerceProjects, readRuntimeInfoUpdateBlock } from "./remoteBootstrap";
 import { HOST_UPDATE_BLOCK_POLL_MS, HostUpdateBlockWatches, type HostUpdateBlockWatchOptions } from "./remoteHostUpdateBlockWatch";
+import { machineComparableVersion } from "../../../shared/machineVersions";
 import {
   isMachineUpdateReachabilityFailure,
   machineUpdateDisconnectMaskMs,
@@ -695,8 +696,14 @@ export class RemoteConnectionService {
       this.mergeStatus(targetId, { hostUpdateBlock: block });
       this.emit();
     },
-    isSettled: (targetId, targetVersion) => !this.registry.get(targetId)
-      || (targetVersion != null && this.statusById.get(targetId)?.version === targetVersion),
+    // Settled on the version the machine as a whole runs: the brain can already
+    // run the target while the app there still downloads it.
+    isSettled: (targetId, targetVersion) => {
+      if (!this.registry.get(targetId)) return true;
+      const status = this.statusById.get(targetId);
+      return targetVersion != null
+        && machineComparableVersion({ brainVersion: status?.version, appVersion: status?.appVersion }) === targetVersion;
+    },
     current: (targetId) => this.statusById.get(targetId)?.hostUpdateBlock ?? null,
   });
   /** When a held link dropped (RECONNECT_HOLD_MS), by target. */

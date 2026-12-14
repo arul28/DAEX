@@ -852,9 +852,14 @@ guests) update and restart a machine from anywhere. One run per process
   with the reason (`machineUpdateStatus.ts`). The web client and the phone
   read the same fact from the sync `brain_status` push, which the brain sends
   when the block changes (`webclient/sync/client.ts`,
-  `MachineConnection.swift`, `SyncService.swift`). A new request clears the file; the app
-  clears a refusal for a version it now runs at launch (also after a fast
-  layer).
+  `MachineConnection.swift`, `SyncService.swift`). A refusal counts for an
+  attempt only when it reads at or after the request left the asker: its time
+  is rebuilt from an age, which only adds the reply's trip, so the refusal of
+  an earlier try never ends a retry. A request that takes the update over
+  removes an old refusal (the installer's holder report stays); a request
+  refused at once also tells an earlier asker still waiting. The app removes a
+  refusal for the exact version it runs at launch (also after a fast layer),
+  so a refused switch to an older track still shows.
 - **Stop waiting.** A row that waits on an update offers "Stop waiting"
   (Settings › General and Account rows; the Connections row menu, and the row
   itself after 2 minutes; on the phone, Settings machine updates and the

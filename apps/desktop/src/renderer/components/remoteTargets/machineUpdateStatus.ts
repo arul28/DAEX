@@ -3,7 +3,7 @@ import { isMachineVersionCurrent, machineUpdateTrack, type ConnectedMachine } fr
 import { updateTrackOfVersion } from "../../../shared/updateTrack";
 import { BRAND } from "../../../shared/brand";
 import { MACHINE_UPDATE_DOWNLOAD_GRACE_MS, MACHINE_UPDATE_INSTALL_GRACE_MS } from "../../../shared/machineUpdating";
-import { updateRefusalMatches, updateRefusalSaysRetry } from "../../../shared/updateBlock";
+import { UPDATE_REFUSAL_CLOCK_SLACK_MS, updateRefusalMatches, updateRefusalSaysRetry } from "../../../shared/updateBlock";
 
 // ---------------------------------------------------------------------------
 // Where an "Update & restart" sent to another machine stands: in flight,
@@ -22,7 +22,10 @@ export type MachineUpdateAttempt = {
   pendingVersion: string | null;
   /** True while the far app is still downloading, which takes longer to land. */
   downloading: boolean;
+  /** When the answer came back; every wait counts from here. */
   startedAtMs: number;
+  /** When the request left this computer; a refusal written after it is its answer. */
+  sentAtMs?: number;
   updateInstallMode?: RemoteRuntimeConnectionStatus["updateInstallMode"];
   downloadUrl?: string | null;
 };
@@ -54,6 +57,11 @@ export function machineUpdateGraceMs(attempt: MachineUpdateAttempt): number {
   return attempt.downloading ? MACHINE_UPDATE_DOWNLOAD_GRACE_MS : MACHINE_UPDATE_INSTALL_GRACE_MS;
 }
 
+/** From when a machine's refusal can be this attempt's (`updateRefusalMatches`). */
+function refusalSinceMs(attempt: MachineUpdateAttempt): number {
+  return attempt.sentAtMs ?? attempt.startedAtMs - UPDATE_REFUSAL_CLOCK_SLACK_MS;
+}
+
 /** Turn the host's reply into an attempt the card can check against the machine. */
 export function machineUpdateAttemptFromResult(
   result: {
@@ -68,6 +76,7 @@ export function machineUpdateAttemptFromResult(
   },
   fallbackMessage: string,
   nowMs: number,
+  sentAtMs?: number,
 ): MachineUpdateAttempt {
   // Hosts from before `pendingVersion` only had the standalone route, where an
   // applied update means the target is what should come back.
@@ -89,6 +98,7 @@ export function machineUpdateAttemptFromResult(
       && result.updateApplied === false
       && pendingVersion != null,
     startedAtMs: nowMs,
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     updateInstallMode: result.updateInstallMode,
     downloadUrl: result.downloadUrl,
   };
@@ -132,7 +142,7 @@ export function describeMachineUpdateAttempt(
   // The app there stopped this attempt after it answered and said why; no
   // restart happened (`updateBlockReport.ts`).
   const refusal = machine.hostUpdateBlock;
-  if (machine.connected && updateRefusalMatches(refusal, { startedAtMs: attempt.startedAtMs, targetVersion: pending })) {
+  if (machine.connected && updateRefusalMatches(refusal, { sinceMs: refusalSinceMs(attempt), targetVersion: pending })) {
     const retry = updateRefusalSaysRetry(refusal.message) ? "" : " Press Update to try again.";
     return { ok: false, message: `The update to ${pending} stopped: ${refusal.message}${retry}`, inFlight: false };
   }

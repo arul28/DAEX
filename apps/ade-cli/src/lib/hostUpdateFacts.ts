@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
 import { scrubFreeTextThenCut } from "../../../desktop/src/shared/sentry/scrub";
-import { readUpdateBlockHolders, readUpdateBlockMessage } from "../../../desktop/src/shared/updateBlock";
+import { readUpdateBlockHolders, readUpdateBlockMessage, UPDATE_BLOCK_REFUSED_KIND } from "../../../desktop/src/shared/updateBlock";
 import type { SyncHostUpdateBlock, SyncPeerMetadata } from "../../../desktop/src/shared/types/sync";
 import { readInstalledDesktopAppVersion } from "../../../desktop/src/main/services/native/nativeHelperPaths";
 import { resolveMachineAdeLayout } from "../services/projects/machineLayout";
@@ -74,7 +74,13 @@ export function parseUpdateBlockedReport(
     ? record.targetVersion.trim()
     : null;
   const installed = targetVersion ? installedVersion() : null;
-  if (targetVersion && installed && compareUpdateVersions(installed, targetVersion) >= 0) return null;
+  if (targetVersion && installed) {
+    const order = compareUpdateVersions(installed, targetVersion);
+    // The installer's report ends once any version at or past it is in. A
+    // refusal ends only on its own version: a switch to an older track can be
+    // refused while a newer build runs.
+    if (record.kind === UPDATE_BLOCK_REFUSED_KIND ? order === 0 : order >= 0) return null;
+  }
   const message = readUpdateBlockMessage(record.message);
   return { ageMs, targetVersion, holders: readUpdateBlockHolders(record.holders), ...(message ? { message } : {}) };
 }
@@ -248,9 +254,12 @@ export function primeMachineUpdateBlock(warn?: Warn): void {
 }
 
 /** This machine's report for a handshake; null when there is none worth showing. */
-export function readMachineUpdateBlock(installedVersion: () => string | null): SyncHostUpdateBlock | null {
+export function readMachineUpdateBlock(
+  installedVersion: () => string | null,
+  nowMs = Date.now(),
+): SyncHostUpdateBlock | null {
   primeMachineUpdateBlock();
-  return machineReader?.read(Date.now(), installedVersion) ?? null;
+  return machineReader?.read(nowMs, installedVersion) ?? null;
 }
 
 /** The update facts for a sync hello's `brain` metadata. */

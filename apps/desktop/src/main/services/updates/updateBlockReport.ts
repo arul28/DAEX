@@ -16,9 +16,12 @@ import { writeFileAtomicAsync } from "../state/durableFile";
 export type UpdateBlockReportWriter = {
   /** Writes a refusal for `targetVersion`. Never rejects. */
   write(report: { targetVersion: string | null; message: string }): Promise<void>;
-  /** Removes the report: a new remote install starts. Never rejects. */
+  /**
+   * Removes a refusal: a new remote install takes over. The installer's report
+   * stays (its time already says it is older). Never rejects.
+   */
   clear(): Promise<void>;
-  /** Removes a refusal for a version this app now runs (or passed). Never rejects. */
+  /** Removes a refusal for the version this app now runs. Never rejects. */
   clearIfLanded(currentVersion: string): Promise<void>;
 };
 
@@ -35,19 +38,41 @@ export function createUpdateBlockReportWriter(args: {
       code: (error as NodeJS.ErrnoException)?.code ?? null,
     });
   };
-  // One file, one writer at a time: a clear never lands after a newer write.
+  // One file, one step at a time: a read and the delete it decides never
+  // straddle a newer write.
   let queue: Promise<void> = Promise.resolve();
   const serial = (step: () => Promise<void>): Promise<void> => {
     queue = queue.then(step, step);
     return queue;
   };
-  const clear = () => serial(async () => {
+  /** The refusal in the file, or null for none, the installer's report, or a broken file. */
+  const readRefusal = async (): Promise<{ targetVersion: string } | null> => {
+    let raw: unknown;
+    try {
+      raw = JSON.parse((await fs.promises.readFile(filePath, "utf8")).replace(/^\uFEFF/, ""));
+    } catch (error) {
+      // No report is the usual case. A broken one is left to the installer
+      // and the brain, which both skip it.
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") warn("read", error);
+      return null;
+    }
+    if (!raw || typeof raw !== "object") return null;
+    const record = raw as Record<string, unknown>;
+    if (record.kind !== UPDATE_BLOCK_REFUSED_KIND) return null;
+    return { targetVersion: typeof record.targetVersion === "string" ? record.targetVersion.trim() : "" };
+  };
+  const removeRefusal = async (landedOn?: string): Promise<void> => {
+    const refusal = await readRefusal();
+    if (!refusal) return;
+    // A refusal for another version still speaks for that request: a switch to
+    // an older track can be refused while a newer build runs.
+    if (landedOn !== undefined && (!refusal.targetVersion || compareUpdateVersions(landedOn, refusal.targetVersion) !== 0)) return;
     try {
       await fs.promises.rm(filePath, { force: true });
     } catch (error) {
       warn("clear", error);
     }
-  });
+  };
   return {
     write({ targetVersion, message }) {
       // Stamped when it stopped, not when an earlier file step lets it through.
@@ -68,24 +93,7 @@ export function createUpdateBlockReportWriter(args: {
         }
       });
     },
-    clear,
-    async clearIfLanded(currentVersion) {
-      let raw: unknown;
-      try {
-        raw = JSON.parse((await fs.promises.readFile(filePath, "utf8")).replace(/^\uFEFF/, ""));
-      } catch (error) {
-        // No report is the usual case. A broken one is left to the installer
-        // and the brain, which both skip it.
-        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") warn("read", error);
-        return;
-      }
-      if (!raw || typeof raw !== "object") return;
-      const record = raw as Record<string, unknown>;
-      // The installer's own report stays: the next launch reads it.
-      if (record.kind !== UPDATE_BLOCK_REFUSED_KIND) return;
-      const target = typeof record.targetVersion === "string" ? record.targetVersion.trim() : "";
-      if (target && compareUpdateVersions(currentVersion, target) < 0) return;
-      await clear();
-    },
+    clear: () => serial(() => removeRefusal()),
+    clearIfLanded: (currentVersion) => serial(() => removeRefusal(currentVersion)),
   };
 }

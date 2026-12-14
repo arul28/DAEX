@@ -24,24 +24,28 @@ export function readUpdateBlockMessage(raw: unknown): string | null {
 }
 
 /**
- * A refusal is written after the machine answered, and its time is rebuilt on
- * the reader's clock from an age (which adds the reply's trip, never removes
- * it). The slack covers rounding only, so a refusal of the try before this one
- * (still in the brain's cache for a few seconds) never ends this one. The phone
- * uses the same value (`MachineUpdateStore.swift`).
+ * For an attempt saved without its send time (`sentAtMs`): its time is the
+ * answer's, so a refusal written while the answer travelled back sits a little
+ * before it. The phone uses the same value (`MachineUpdateStore.swift`).
  */
 export const UPDATE_REFUSAL_CLOCK_SLACK_MS = 2_000;
 
 /**
  * Whether a machine's report says it stopped this update attempt: a refusal
- * (it has a `message`), from after the attempt started, for its version.
+ * (it has a `message`), written at or after `sinceMs`, for its version.
+ *
+ * `sinceMs` is when the request left this computer. A refusal's time is rebuilt
+ * on the reader's clock from an age, which adds the reply's trip and never
+ * removes it, so a refusal of this request always reads at or after its send.
+ * A refusal of the try before it (still in the brain's cache for a few
+ * seconds) reads before it and never ends this one.
  */
 export function updateRefusalMatches(
   block: { at: number; targetVersion: string | null; message?: string } | null | undefined,
-  attempt: { startedAtMs: number; targetVersion: string | null },
+  attempt: { sinceMs: number; targetVersion: string | null },
 ): block is { at: number; targetVersion: string | null; message: string } {
   if (!block?.message) return false;
-  if (block.at < attempt.startedAtMs - UPDATE_REFUSAL_CLOCK_SLACK_MS) return false;
+  if (block.at < attempt.sinceMs) return false;
   return !block.targetVersion || !attempt.targetVersion || block.targetVersion === attempt.targetVersion;
 }
 

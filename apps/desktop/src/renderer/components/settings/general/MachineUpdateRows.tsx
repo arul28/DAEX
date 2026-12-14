@@ -15,6 +15,7 @@ import {
   machineCanaryLine,
   requestMachineUpdates,
   canStopWaitingForMachineUpdate,
+  machineUpdateAttemptInFlight,
   stopWaitingForMachineUpdate,
   STOP_WAITING_FOR_UPDATE_TITLE,
   useKnownAdeVersions,
@@ -224,6 +225,15 @@ function MachineUpdateRow({
         </button>
       );
     }
+  } else {
+    // Offline mid-update (an install restarts it): the wait still runs, so it
+    // can still be forgotten here.
+    const attempt = updates.attempts[machine.machineId];
+    waitingOnUpdate = canStopWaitingForMachineUpdate(
+      updates,
+      machine.machineId,
+      attempt ? { inFlight: machineUpdateAttemptInFlight(attempt, updates.nowMs) } : null,
+    );
   }
   // Canary-first "Update all": the canary's step (also while it is offline,
   // restarting), or the canary this one waits for.

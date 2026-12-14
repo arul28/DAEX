@@ -64,7 +64,7 @@ export class HostUpdateBlockWatches {
       if (block !== undefined) {
         if (!sameUpdateBlock(this.callbacks.current(targetId), block)) this.callbacks.onBlock(targetId, block);
         // The machine said why it stopped: the update cards have their answer.
-        if (updateRefusalMatches(block, { startedAtMs: options.sentAtMs, targetVersion: options.targetVersion })) {
+        if (updateRefusalMatches(block, { sinceMs: options.sentAtMs, targetVersion: options.targetVersion })) {
           this.stop(targetId);
           return;
         }

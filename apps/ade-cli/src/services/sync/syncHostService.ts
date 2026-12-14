@@ -96,7 +96,6 @@ import type {
   PersonalChatScopeContract,
   SyncBrainStatusPayload,
   SyncHostHealth,
-  SyncHostUpdateBlock,
   SyncApplicationCompressionCodec,
   SyncChangesetAckPayload,
   SyncChangesetBatchPayload,
@@ -6158,13 +6157,18 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   const stopHostGoingAwayListener = onHostGoingAwayChange(broadcastHostHealth);
 
   /**
-   * The update report's part of a status fingerprint. The report's time is in
-   * it, so a second refusal with the same words still counts as news.
+   * The update report's part of a status fingerprint, read at `nowMs`. The
+   * report's time is in it, so a second refusal with the same words still
+   * counts as news. The read is the cached one, and it never reads the app
+   * version: a report for a version that landed stays in the key, unchanged.
    */
-  function brainStatusUpdateBlockKey(block: SyncHostUpdateBlock | null | undefined, nowMs: number): string {
+  function brainStatusUpdateBlockKey(nowMs: number): string {
+    const block = readMachineUpdateBlock(() => null, nowMs);
     if (!block) return "";
-    const reportedAtS = Math.round((nowMs - block.ageMs) / 1_000);
-    return `${block.targetVersion ?? ""}|${block.message ?? ""}|${block.holders.length}|${reportedAtS}`;
+    // A report dated ahead of this clock reads age 0 on every tick; its time
+    // would change each tick, so it is left out.
+    const reportedAtMs = block.ageMs > 0 ? nowMs - block.ageMs : "";
+    return `${block.targetVersion ?? ""}|${block.message ?? ""}|${block.holders.length}|${reportedAtMs}`;
   }
 
   /**
@@ -6179,29 +6183,25 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     // that connects is sent a fresh status by its own handshake, so an idle
     // host should not pay for the build every five seconds.
     const sentAtMs = Date.now();
+    const openPeers = [...peers].filter((peer) => peer.authenticated && peer.ws.readyState === WebSocket.OPEN);
+    if (openPeers.length === 0) return;
     // A new update report (a stopped update) goes to every peer on this tick,
-    // relay peers too: the asker waits on it. The read is cached and reads no
-    // app version while there is no report.
-    const updateBlockKey = brainStatusUpdateBlockKey(
-      readMachineUpdateBlock(() => readInstalledDesktopAppVersion()),
-      sentAtMs,
-    );
-    const recipients = [...peers].filter(
-      (peer) => peer.authenticated
-        && peer.ws.readyState === WebSocket.OPEN
-        && !(
-          options.periodic
-          && peer.transportOrigin === "relay-bridge"
-          && peer.lastBrainStatusFingerprint?.startsWith(`${updateBlockKey}:`)
-          && sentAtMs - peer.lastBrainStatusAtMs < RELAY_PEER_BRAIN_STATUS_INTERVAL_MS
-        ),
+    // relay peers too: the asker waits on it.
+    const updateBlockKey = brainStatusUpdateBlockKey(sentAtMs);
+    const recipients = openPeers.filter(
+      (peer) => !(
+        options.periodic
+        && peer.transportOrigin === "relay-bridge"
+        && peer.lastBrainStatusFingerprint?.startsWith(`${updateBlockKey}:`)
+        && sentAtMs - peer.lastBrainStatusAtMs < RELAY_PEER_BRAIN_STATUS_INTERVAL_MS
+      ),
     );
     if (recipients.length === 0) return;
     // Runs from timers and event handlers alike; a failed build (the device
     // row write hit a disk I/O error) skips this status, never the process.
     try {
       const payload = buildBrainStatus();
-      const fingerprint = `${brainStatusUpdateBlockKey(payload.brain.lastUpdateBlock, sentAtMs)}:${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
+      const fingerprint = `${updateBlockKey}:${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
       for (const peer of recipients) {
         if (
           options.periodic
