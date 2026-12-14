@@ -23,8 +23,8 @@ function placeWord(place: AddProjectPlace): string {
  * that is already on a computer, or a new empty project), then the computers.
  * A repo is cloned on each ticked computer (this computer is ticked to start;
  * it can be unticked). A folder or a new project shows two things: the one
- * computer that has it ("Folder is on", "Create on"), and the computers to
- * have it on, where that one is fixed and each other one can get a copy. The
+ * computer that has it ("Open folder from", "Create on"), and the other
+ * computers, each ticked to get a copy ("Copy folder to"). The
  * copies come from GitHub: a folder with no GitHub repo, and a new project,
  * open Publish to GitHub first (`holdCopiesUntilPublished`).
  *
@@ -89,9 +89,9 @@ export function AddProjectWays({
   };
   const computers = (kind: "folder" | "new") => (
     <SourceAndCopies
-      sourceLabel={kind === "folder" ? "Folder is on" : "Create on"}
-      sourceDetail={kind === "folder" ? "Has the folder" : "Made here"}
-      copyDetail={kind === "folder" ? "Gets a copy" : "Gets a copy after Publish"}
+      sourceLabel={kind === "folder" ? "Open folder from" : "Create on"}
+      copyLabel={kind === "folder" ? "Copy folder to" : "Copy project to"}
+      copyDetail={kind === "folder" ? "" : "After Publish"}
       places={places}
       sourceKey={source?.key ?? null}
       onSource={chooseSource}
@@ -141,13 +141,13 @@ export function AddProjectWays({
 }
 
 /**
- * The computer that has the project (one, picked above), then every computer
- * with what it gets: the source is ticked and fixed, each other one can be
- * ticked for a copy. One computer only: nothing to pick, nothing shows.
+ * The computer that has the project (one, picked above), then the other
+ * computers, each ticked for a copy. One computer only: nothing to pick,
+ * nothing shows.
  */
 function SourceAndCopies({
   sourceLabel,
-  sourceDetail,
+  copyLabel,
   copyDetail,
   places,
   sourceKey,
@@ -157,7 +157,7 @@ function SourceAndCopies({
   disabled,
 }: {
   sourceLabel: string;
-  sourceDetail: string;
+  copyLabel: string;
   copyDetail: string;
   places: readonly AddProjectPlace[];
   sourceKey: string | null;
@@ -197,24 +197,23 @@ function SourceAndCopies({
         </div>
       </div>
       <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <span className="ade-project-label">Have it on</span>
-        <div role="group" aria-label="Have it on" className="ade-project-destinations">
-          {places.map((place, index) => {
+        <span className="ade-project-label">{copyLabel}</span>
+        <div role="group" aria-label={copyLabel} className="ade-project-destinations">
+          {places.filter((place) => place.key !== sourceKey).map((place, index) => {
             const Icon = iconOf(place);
-            const isSource = place.key === sourceKey;
-            const ticked = isSource || copyKeys.has(place.key);
+            const ticked = copyKeys.has(place.key);
             return (
               <label
                 key={place.key}
                 className="kit-row ade-project-machine"
-                style={{ cursor: disabled || isSource ? "default" : "pointer", borderTop: index === 0 ? "none" : "1px solid var(--project-edge)" }}
+                style={{ cursor: disabled ? "default" : "pointer", borderTop: index === 0 ? "none" : "1px solid var(--project-edge)" }}
               >
                 <input
                   type="checkbox"
                   className="ade-project-tick"
                   checked={ticked}
-                  disabled={disabled || isSource}
-                  aria-label={isSource ? `${place.name} has it` : `Put a copy on ${place.name}`}
+                  disabled={disabled}
+                  aria-label={`Put a copy on ${place.name}`}
                   onChange={(event) => onToggleCopy(place.key, event.target.checked)}
                 />
                 <span className="ade-project-machine-name">
@@ -223,7 +222,7 @@ function SourceAndCopies({
                   </span>
                   <span className="truncate" title={place.name}>{place.name}</span>
                 </span>
-                <span className="ade-project-detail">{isSource ? sourceDetail : ticked ? copyDetail : ""}</span>
+                <span className="ade-project-detail">{ticked ? copyDetail : ""}</span>
               </label>
             );
           })}

@@ -181,9 +181,9 @@ Renderer components are under `renderer/components/`.
   computer the account directory sees awake (`copyMachines` with
   `fetchAccountMachines`); ticking one that is not connected connects it
   (`window.ade.machines.connect`), and Add waits for that connect. A folder
-  and a new project first name the computer that has it ("Folder is on" /
-  "Create on"), then a "Have it on" list: that computer's row is ticked and
-  fixed, the others are ticked to get a copy. A folder with a GitHub origin
+  and a new project first name the computer that has it ("Open folder from" /
+  "Create on"), then list the other computers ("Copy folder to" / "Copy
+  project to"), each ticked to get a copy. A folder with a GitHub origin
   goes on the account and the ticked computers clone it; a folder with no
   origin opens Publish to GitHub and they clone it once it is published
   (`holdCopiesUntilPublished`); a folder whose origin is on another host opens

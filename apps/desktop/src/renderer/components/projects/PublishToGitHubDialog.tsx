@@ -97,8 +97,8 @@ function publishLogin(status: { connected: boolean; userLogin: string | null; wr
 }
 
 const VISIBILITY = [
-  { value: true, label: "Private", detail: "Only you and people you invite", icon: LockSimple },
-  { value: false, label: "Public", detail: "Anyone on the internet can see it", icon: GlobeHemisphereWest },
+  { value: true, label: "Private", detail: "Only you and people you add", icon: LockSimple },
+  { value: false, label: "Public", detail: "Anyone can see it", icon: GlobeHemisphereWest },
 ] as const;
 
 /** GitHub's avatar for a login, or the GitHub mark while the owner is blank or not a login yet. */

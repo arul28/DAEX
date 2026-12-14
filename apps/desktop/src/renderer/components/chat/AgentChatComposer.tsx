@@ -11271,7 +11271,8 @@ function AgentChatComposerImpl({
       </div>
       {aboveComposerSlot ? (
         // Same frame as the box below: its side inset outside, its column width inside.
-        <div className={cn("min-w-0", composerInsetClassName)}>
+        // `mb-0`: a parent's `space-y-*` must not widen the gap the strips close to sit on the box.
+        <div className={cn("mb-0 min-w-0", composerInsetClassName)}>
           <div
             data-composer-above-slot="true"
             // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.
