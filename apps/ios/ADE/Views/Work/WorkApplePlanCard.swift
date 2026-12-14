@@ -210,6 +210,7 @@ struct WorkApplePlanCard: View {
     let kept = WorkApplePlanPicks.kept[pickKey]
     _selectedId = State(initialValue: kept?.optionId)
     _rememberChoice = State(initialValue: kept?.remember)
+    _teamId = State(initialValue: kept?.teamId)
   }
 
   private static let padding: CGFloat = 16
@@ -985,7 +986,7 @@ struct WorkApplePlanCard: View {
   }
 
   private func keep() {
-    WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice)
+    WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice, teamId: teamId)
   }
 
   /// The button's words on one line; on a narrow phone a price that does not

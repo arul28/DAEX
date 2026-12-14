@@ -188,7 +188,8 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
 /// person's choice. A sent answer forgets it: a later card asks fresh.
 @MainActor
 enum WorkApplePlanPicks {
-  struct Pick { var optionId: String?; var remember: Bool? }
+  /// The team is kept on its own: a team with no ready place has no option to keep.
+  struct Pick { var optionId: String?; var remember: Bool?; var teamId: String? = nil }
   static var kept: [String: Pick] = [:]
   static func key(requestId: String?, planId: String) -> String { "\(requestId ?? ""):\(planId)" }
 }
