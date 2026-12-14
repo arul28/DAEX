@@ -209,7 +209,9 @@ them in PostHog and update this list in the same branch.
   `environment = 'ci'`. Do not count `ade_signed_up` or `ade_marketing_*` as
   someone who used the app. Count installs with `uniq(properties.machine_id)`.
   The provisioned dashboards apply the first three filters
-  (`scripts/posthog/dashboard-spec.mjs`). CI and the cloud template check
+  (`scripts/posthog/dashboard-spec.mjs`) and also turn on the project's test
+  account filters (`filterTestAccounts`), except the ingested-volume cards,
+  which count DAEX's own installs on purpose. CI and the cloud template check
   send nothing; a development build that opts in sends `is_internal: true`.
 - **Transformation "Mark ADE team accounts internal"**: sets
   `is_internal: true` (and `is_internal_source: account`) on every event from a

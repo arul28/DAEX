@@ -3,6 +3,13 @@ import OSLog
 
 private let machineConnectionLog = Logger(subsystem: "com.ade.ios", category: "fleet")
 
+/// The `sentAt` of a heartbeat ping or pong, from one shared formatter.
+private nonisolated(unsafe) let syncHeartbeatFormatter = ISO8601DateFormatter()
+
+func syncHeartbeatSentAt() -> String {
+  syncHeartbeatFormatter.string(from: Date())
+}
+
 /// One light "roster" connection to a paired machine that is NOT the focused
 /// machine. It never replicates the project database and never switches the
 /// machine's project: it keeps the machine-wide roster live (every project's
@@ -260,7 +267,7 @@ final class MachineConnection {
     let timeout = syncService?.transportProbeTimeoutNanoseconds ?? SyncSocketTiming.transportProbeTimeoutNanoseconds
     send(type: "heartbeat", requestId: nil, payload: [
       "kind": "ping",
-      "sentAt": ISO8601DateFormatter().string(from: Date()),
+      "sentAt": syncHeartbeatSentAt(),
       "dbVersion": 0,
     ])
     linkProbeTask = Task { @MainActor [weak self] in
@@ -644,7 +651,7 @@ final class MachineConnection {
       if let dict = payload as? [String: Any], (dict["kind"] as? String) == "ping" {
         send(type: "heartbeat", requestId: pre.requestId, payload: [
           "kind": "pong",
-          "sentAt": dict["sentAt"] as? String ?? ISO8601DateFormatter().string(from: Date()),
+          "sentAt": dict["sentAt"] as? String ?? syncHeartbeatSentAt(),
           "dbVersion": 0,
         ])
       }
@@ -1048,7 +1055,7 @@ final class MachineConnection {
         if silence >= interval {
           self.send(type: "heartbeat", requestId: nil, payload: [
             "kind": "ping",
-            "sentAt": ISO8601DateFormatter().string(from: Date()),
+            "sentAt": syncHeartbeatSentAt(),
             "dbVersion": 0,
           ])
         }

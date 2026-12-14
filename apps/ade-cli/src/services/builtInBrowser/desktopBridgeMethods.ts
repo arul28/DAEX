@@ -90,6 +90,7 @@ export const BUILT_IN_BROWSER_DESKTOP_BRIDGE_METHODS = [
    * leaves the prose out; this is how an agent reads an article or a doc.
    */
   "readText",
+  "getConsoleLog",
   "stopFindInPage",
   "setDevTools",
   "setNetworkLogging",
@@ -183,6 +184,7 @@ export const BUILT_IN_BROWSER_METHOD_ROUTES = {
   setZoom: "user-desktop",
   findInPage: "user-desktop",
   readText: "user-desktop",
+  getConsoleLog: "user-desktop",
   stopFindInPage: "user-desktop",
   setDevTools: "user-desktop",
   setNetworkLogging: "user-desktop",

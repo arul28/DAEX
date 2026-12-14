@@ -131,10 +131,15 @@ export function chatIdForLookup(parsed: ParsedCli): string | null {
  * here has that id and the report went nowhere. A `remote:<device>:terminal`
  * caller is a terminal, which takes no message: refused, naming why.
  */
-export function routedFromForeignChatId(parsed: ParsedCli): ParsedCli {
+export async function routedFromForeignChatId(parsed: ParsedCli): Promise<ParsedCli> {
   const target = chatTargetArgument(parsed);
-  if (!target?.value.startsWith("remote:")) return parsed;
-  const raw = target.value;
+  if (!target) return parsed;
+  // A parent may be pasted as just its chat UUID. Only the inherited
+  // qualified parent can supply a device for that exact session.
+  const parent = process.env.ADE_PARENT_CHAT_SESSION_ID?.trim();
+  const raw = parent && parseForeignCallerSessionId(parent)?.chatSessionId === target.value
+    ? parent : target.value;
+  if (!raw.startsWith("remote:")) return parsed;
   const foreign = parseForeignCallerSessionId(raw);
   if (!foreign) {
     throw new CliUsageError(`"${raw}" is not a chat id. A chat on another machine is remote:<machine>:<chat id>, or pass the chat id with --machine <name>.`);
@@ -144,8 +149,20 @@ export function routedFromForeignChatId(parsed: ParsedCli): ParsedCli {
   }
   if (parsed.options.allMachines) throw new CliUsageError(`${raw} names its machine; drop --all-machines.`);
   const machine = parsed.options.machine?.trim();
-  if (machine && machine !== foreign.peerDeviceId) {
-    throw new CliUsageError(`${raw} is on machine ${foreign.peerDeviceId}, but --machine names ${machine}. Drop one.`);
+  if (machine && machine.toLowerCase() !== foreign.peerDeviceId.toLowerCase()) {
+    // Resolve the explicit selector with the brain's own ambiguity rules.
+    // The chat always travels by its pinned device id, never a display name.
+    const client = await connectMachineRuntimeDaemon(parsed.options, parsed.options.socketPath?.trim() || null, { allowSpawn: false });
+    try {
+      const reply = await client.request("account.call", { action: "showMachine", args: { machine } });
+      const snapshot = isRecord(reply) && isRecord(reply.result) ? reply.result.machine : null;
+      const ids = isRecord(snapshot) ? [snapshot.deviceId, snapshot.machineKey] : [];
+      if (!ids.some((id) => asString(id)?.toLowerCase() === foreign.peerDeviceId.toLowerCase())) {
+        throw new CliUsageError(`${raw} is on machine ${foreign.peerDeviceId}. Drop --machine ${machine}.`);
+      }
+    } finally {
+      client.close();
+    }
   }
   // Only the argument that names the chat: a message text equal to the id
   // stays the message.

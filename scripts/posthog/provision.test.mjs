@@ -41,6 +41,14 @@ test("dashboard spec is valid and excludes replay queries", () => {
   assert.doesNotMatch(JSON.stringify(dashboardSpec), /\$snapshot|session replay|recording_property/i);
 });
 
+test("every managed card applies the project's test account filters except ingested volume", () => {
+  for (const item of dashboardSpec.dashboards.flatMap((dashboard) => dashboard.insights)) {
+    const source = item.query.source;
+    const applied = source.filterTestAccounts ?? source.filters?.filterTestAccounts;
+    assert.equal(applied, !item.key.startsWith("monthly-analytics-volume"), item.key);
+  }
+});
+
 test("dashboard queries match the bounded instrumentation semantics", () => {
   const surface = findInsight("active-installations-by-surface");
   assert.equal(surface.name, "Feature-active installations by surface");

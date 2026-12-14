@@ -239,6 +239,7 @@ import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
+import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
 import { captureError, captureProblem, flushSentry } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
@@ -344,7 +345,8 @@ import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { assertWordNamesFolder } from "./cliStrayWords";
-import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
+import { applePlanProjectFor, holdsNestedProjectState, isRegisteredProjectRoot } from "./cliFastPath";
+import { nearestFlag, parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
 import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
 import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
@@ -1351,6 +1353,7 @@ export type FormatterId =
   | "browser-dev-servers"
   | "browser-dev-server-stop"
   | "browser-text"
+  | "browser-console"
   | "browser-sessions"
   | "browser-observation"
   | "browser-trace"
@@ -3207,11 +3210,12 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs list-open --text                     List every open GitHub PR in the repo, keyed by head branch
     $ daex prs create --lane <lane> --base main     Open a GitHub PR from a lane; prints GitHub + ${BRAND.NAME} URLs
                                                     --lane takes the lane's id or name; inside a lane it defaults to it
-    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file pr.md
+    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file <temp>/pr.md
+                                                    <temp> = the OS temp folder: a new file in the lane makes create refuse.
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
@@ -5145,6 +5149,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser text --tab <tab-id> --text          Read the page's text (main content)
     $ daex browser text --tab <tab-id> --offset 20000 --text
     $ daex browser text --tab <tab-id> --selector "#content" --max-chars 5000
+    $ daex browser console --tab <tab-id> --text       Read recent console logs (read-only)
+    $ daex browser console --tab <tab-id> --errors --limit 20 --text
     $ daex browser find --tab <tab-id> "checkout"
     $ daex browser find-stop --tab <tab-id>
     $ daex browser devtools --tab <tab-id> --mode bottom
@@ -5212,8 +5218,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --diagnostics, --no-diagnostics
                          Include or skip console/network diagnostics in observations.
     --max-elements <n>   Cap DOM elements captured per observation (default 80).
-    --limit <n>          Trace/network entries to show for browser trace or network, or
-                         downloads for browser downloads (default 20/50).
+    --limit <n>          Trace/console/network entries to show (default 20/50), or
+                         downloads for browser downloads.
+    --level <lvl>        Console level filter for browser console (error, warning, info, debug, log).
+    --errors             Only error-level entries for browser console (or failed entries for network/har).
     --device <preset>    Emulation preset for browser emulate/open: desktop, iphone-17,
                          iphone-17-pro, iphone-17-pro-max, ipad, pixel, responsive.
     --width/--height <n> Custom emulation viewport for browser emulate.
@@ -8260,7 +8268,8 @@ const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOpt
     // account project id or `owner/name` with no such folder names the
     // account's project, and a local id (`project_<24 hex>`) a project of the
     // machine's registry (both resolved in `applyAccountProjectSelector`).
-    if (!fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
+    // A network path is never probed here (reading one can start an SMB sign-in).
+    if (!isNetworkPath(resolved) && !fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
       options.projectSelector = value.trim();
       options.projectRoot = null;
       return;
@@ -19133,6 +19142,20 @@ const CALLER_APP_FOLDER_VERBS: ReadonlySet<string> = new Set([
 /** Verbs that put the app somewhere others get it: share, release, a phone install. */
 const PUBLISHING_APPLE_VERBS: ReadonlySet<string> = new Set(["share", "release", "run", "expo-tunnel-start"]);
 
+/**
+ * Xcode draws SwiftUI previews, so off a Mac a preview render stops before any
+ * brain is asked (exit 1) and names the places that can draw it.
+ */
+function refusePreviewOffMac(sub: string, targetMachine: string | null): void {
+  if (process.platform === "darwin" || targetMachine) return;
+  throw new CliToolError(
+    `SwiftUI previews need Xcode, so they render on a Mac, not this ${process.platform === "win32" ? "PC" : "computer"}. Nothing ran. `
+      + `Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple ${sub} --machine "<Mac>" … (see ${BRAND.CLI} machines list), `
+      + `or run ${BRAND.CLI} apple plan preview --ask to open the app on a Mac or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`,
+    { verb: sub },
+  );
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -19790,23 +19813,10 @@ function buildIosSimulatorPlan(
     sub === "render-preview" ||
     sub === "preview"
   ) {
-    // Its own words first (a missing --source is exit 2), then whether this computer can render.
-    const sourceFilePath = requireValue(readValue(args, ["--source", "--file"]), "sourceFilePath");
-    // Xcode draws SwiftUI previews, so off a Mac this names the places that can.
-    if (process.platform !== "darwin" && !targetMachine) {
-      throw new CliToolError(
-        `SwiftUI previews need Xcode, so they render on a Mac, not this ${process.platform === "win32" ? "PC" : "computer"}. Nothing ran. `
-          + `Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple ${sub} --machine "<Mac>" … (see ${BRAND.CLI} machines list), `
-          + `or run ${BRAND.CLI} apple plan preview --ask to open the app on a Mac or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`,
-        { verb: sub },
-      );
-    }
-    return {
-      // A render that did not happen (Xcode not ready, no preview image) exits 1.
-      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
-      ...iosAction("iOS simulator preview render", "renderPreview", {
+    // Its own words first (a missing --source or a bad number is exit 2), then whether this computer can render.
+    const renderArgs = {
       ...rootArgs(),
-      sourceFilePath,
+      sourceFilePath: requireValue(readValue(args, ["--source", "--file"]), "sourceFilePath"),
       previewDefinitionIndexInFile: readNumberOption(
         args,
         ["--index"],
@@ -19814,7 +19824,12 @@ function buildIosSimulatorPlan(
       ),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    }),
+    };
+    refusePreviewOffMac(sub, targetMachine);
+    return {
+      // A render that did not happen (Xcode not ready, no preview image) exits 1.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator preview render", "renderPreview", renderArgs),
     };
   }
   if (
@@ -19824,7 +19839,8 @@ function buildIosSimulatorPlan(
     sub === "open-current-preview" ||
     sub === "render-current-preview"
   ) {
-    return iosAction("iOS simulator current preview render", "renderCurrentPreview", {
+    // Its own words first (a bad number is exit 2), then whether this computer can render.
+    const currentArgs = {
       ...rootArgs(),
       sourceFile: readValue(args, ["--source", "--file"]),
       sourceLine: readNumberOption(args, ["--line"]),
@@ -19832,7 +19848,13 @@ function buildIosSimulatorPlan(
       componentId: readValue(args, ["--component-id", "--component"]),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    });
+    };
+    refusePreviewOffMac(sub, targetMachine);
+    return {
+      // No preview matched, or Xcode could not draw it: exit 1, as preview-render does.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator current preview render", "renderCurrentPreview", currentArgs),
+    };
   }
   if (
     sub === "preview-open" ||
@@ -21863,13 +21885,14 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       ],
     };
   }
-  return {
-    kind: "execute",
-    label: `app-control ${sub}`,
-    steps: [
-      appControlStep("result", sub, collectGenericObjectArgs(args)),
-    ],
-  };
+  throw new CliUsageError(
+    `'daex app-control ${sub}' is not a command. Supported verbs: `
+    + "status, logs, launch, connect, targets, attach-target, stop, claim, terminal, "
+    + "focus, minimize, show, screenshot, snapshot, observe, inspect, select, click, "
+    + "right-click, hover, fill, clear, type, press, key, scroll, wait, trace, windows, "
+    + "switch-window, drivers, record, proof, actions, help. See 'daex help app-control' or "
+    + "'daex actions list --domain app_control'.",
+  );
 }
 
 /**
@@ -21905,6 +21928,7 @@ const BROWSER_SESSION_SUBCOMMANDS = {
   findStop: ["find-stop", "stop-find"],
   find: ["find", "find-in-page", "search-page"],
   text: ["text", "read", "read-text", "page-text"],
+  console: ["console", "console-log", "logs"],
   devtools: ["devtools", "dev-tools", "inspector"],
   network: ["network", "net", "requests"],
   har: ["har", "export-har"],
@@ -23180,6 +23204,30 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ],
     };
   }
+  if (isBrowserSubcommand(sub, "console")) {
+    const level = readValue(args, ["--level"]);
+    const errorsOnly = readFlag(args, ["--errors", "--failed"]);
+    const filter = readValue(args, ["--filter", "--match", "--grep"]);
+    const limit = readNumberOption(args, ["--limit", "--entries"]);
+    return {
+      kind: "execute",
+      label: "browser console",
+      steps: [
+        actionStep(
+          "result",
+          "built_in_browser",
+          "getConsoleLog",
+          collectGenericObjectArgs(args, {
+            ...readBrowserOwnedTabTargetArgs(args),
+            ...(level ? { level } : {}),
+            ...(errorsOnly ? { errorsOnly: true } : {}),
+            ...(filter ? { filter } : {}),
+            ...(limit == null ? {} : { limit }),
+          }),
+        ),
+      ],
+    };
+  }
   if (isBrowserSubcommand(sub, "find")) {
     // `--text` is the global output switch, not this command's value.
     const explicitText = readValue(args, ["--query", "--find"]);
@@ -23918,7 +23966,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   // instead of sending an action name the runtime does not have.
   if (sub === "eval" || sub === "evaluate" || sub === "exec" || sub === "js") {
     throw new CliUsageError(
-      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
+      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser text --tab <tab-id> --text\`, \`daex browser console --tab <tab-id> --text\`, or \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
     );
   }
   return refuseUnknownSubcommand("browser", "built_in_browser", sub);
@@ -28763,7 +28811,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return buildIntegrationsPlan(args);
   if (primary === "cloud") {
     // The server runs this before a stop; it's for this computer's own brain.
-    if (!cliCloudEnabled) throw new CliUsageError(`Unknown command '${primary}'. Run 'daex help'.`);
+    if (!cliCloudEnabled) throw new CliUsageError(unknownCommandMessage(primary));
     const buildOnComputerPlan = CLOUD_ON_COMPUTER_PLANS.get(firstPositional([...args]) ?? "");
     if (buildOnComputerPlan) return buildOnComputerPlan(args);
     return buildCloudPlan(args);
@@ -28793,7 +28841,17 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (command[command.indexOf(primary) - 1] === "--project") {
     throw new CliUsageError(`Unknown command '--project ${primary}'. Did you mean --project-root ${primary}? Run 'daex help'.`);
   }
-  throw new CliUsageError(`Unknown command '${primary}'. Run 'daex help'.`);
+  throw new CliUsageError(unknownCommandMessage(primary));
+}
+
+/** `Unknown command 'aple'. Did you mean apple?`: the nearest command or alias, when one is close. */
+function unknownCommandMessage(primary: string): string {
+  const lower = primary.toLowerCase();
+  // Only commands this build runs: a hidden one (`cloud` while it is off) is never offered.
+  const known = [...Object.keys(HELP_BY_COMMAND), ...Object.keys(CLI_COMMAND_ALIASES), "expo", "help", "version"]
+    .filter((key) => key !== lower && (cliCloudEnabled || (key !== "cloud" && !key.startsWith("cloud "))));
+  const near = primary.startsWith("-") ? null : nearestFlag(lower, known);
+  return `Unknown command '${primary}'.${near ? ` Did you mean ${near}?` : ""} Run 'daex help'.`;
 }
 
 function buildGithubPlan(args: string[]): CliPlan {
@@ -28887,12 +28945,23 @@ function findProjectRoots(startDir: string): {
   if (linkedLane) return linkedLane;
 
   let cursor = canonicalStart;
+  // A `.ade` folder that holds no project (a tool's notes committed in an app
+  // subfolder, as `apps/ios/.ade/`) is passed over for the project above it,
+  // as the fast path's registry walk does, but never past a repository of its
+  // own: an app inside a nested repository is that repository's.
+  let stray: string | null = null;
   while (true) {
     // A repo under a Windows profile from WSL or under a DAEX Cloud Mac's `~/drive`
     // (which holds `~/drive/.ade` and `~/drive/.daex/{boot,env}.sh`) must not resolve there.
     // Nor the temp folder itself: a stray `.ade` there (a throwaway run) made all of it the project of an app in it.
     if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor) && !isTempFolderRoot(cursor)) {
-      return { projectRoot: cursor, workspaceRoot: cursor };
+      if (!holdsNestedProjectState(cursor) && !fs.existsSync(path.join(cursor, ".git"))) {
+        stray ??= cursor;
+      } else {
+        return { projectRoot: cursor, workspaceRoot: cursor };
+      }
+    } else if (stray && fs.existsSync(path.join(cursor, ".git"))) {
+      break;
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
@@ -28911,6 +28980,11 @@ function findProjectRoots(startDir: string): {
     // silently treating the cwd as the project. Trusting is the user's call.
     const ownership = parseGitOwnershipError(String(git.stderr ?? ""));
     if (ownership) process.stderr.write(`daex: ${gitOwnershipMessage(ownership)}\n`);
+  }
+  // The stray folder stands for its project only when no repository holds it.
+  const realGitRoot = gitRoot ? realpathIfExists(path.resolve(gitRoot)) : null;
+  if (stray && !(realGitRoot && isPathInside(stray, realGitRoot) && !pathsEqual(stray, realGitRoot))) {
+    return { projectRoot: stray, workspaceRoot: stray };
   }
   const fallback = gitRoot ? path.resolve(gitRoot) : path.resolve(startDir);
   return { projectRoot: fallback, workspaceRoot: fallback };
@@ -28988,6 +29062,11 @@ async function runAccountMachineConnect(
       });
     }
     paired = unwrapped;
+  } catch (error) {
+    if (!(error instanceof Error) || !/account\.pairMachine requires the cto role/i.test(error.message)) throw error;
+    throw new CliUsageError(
+      `Already paired? Use --machine ${quoteShellArg(plan.machine)}. For new pairing, run daex machines connect from your terminal.`,
+    );
   } finally {
     await connection.close();
   }
@@ -30637,8 +30716,11 @@ export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, 
   if (!shouldAutoRegisterProjectForPlan(plan)) return null;
   if (!plan.steps.every(stepOnlyReads)) return null;
   if (!isPlainStandaloneFolder(projectRoot)) return null;
+  if (!fs.existsSync(projectRoot)) {
+    return `The folder ${quoteShellArg(projectRoot)} does not exist, so ${BRAND.NAME} read nothing. Check its name, or run this from a project folder.`;
+  }
   return `${projectRoot} is not a ${BRAND.NAME} project and is in no git repository, so ${BRAND.NAME} did not read it or make it a project. `
-    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
+    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${quoteShellArg(projectRoot)}\`.`;
 }
 
 /**
@@ -30674,24 +30756,25 @@ function projectNotRegisteredMessage(input: {
  */
 function inheritedProjectRootConflict(
   options: Pick<GlobalOptions, "projectRoot">,
-  cwd = process.cwd(),
-  argv: readonly string[] = process.argv.slice(2),
+  explicitSocket: boolean,
 ): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
-  // The command names its own folder (`apple … --project-root <dir>`), or it
-  // is an Apple or Expo command, which plans the app folder it runs in itself:
-  // the shell's project is not "instead of this folder" for either.
-  if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
-  try {
-    const primary = (parseCliArgs([...argv]).command[0] ?? "").toLowerCase();
-    if (primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple") return null;
-  } catch {
-    // Unparseable here: the note below as before.
+  // Only parsed project options confirm an explicit socket. For a socket
+  // inherited from the shell, keep the existing advisory behavior.
+  if (!explicitSocket) {
+    const argv = process.argv.slice(2);
+    if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
+    try {
+      const primary = (parseCliArgs(argv).command[0] ?? "").toLowerCase();
+      if (primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple") return null;
+    } catch {
+      // Still warn when raw arguments are unavailable.
+    }
   }
   const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
   if (!envRoot) return null;
   const inherited = path.resolve(envRoot);
-  const here = findProjectRoots(cwd).projectRoot;
+  const here = findProjectRoots(process.cwd()).projectRoot;
   return pathsEqual(realpathIfExists(here), realpathIfExists(inherited)) ? null : { inherited, here };
 }
 
@@ -31521,6 +31604,15 @@ async function createConnection(
     null;
   const legacySocketPath = explicitEndpoint || layout.socketPath;
   const autoRegisterProject = args.autoRegisterProject ?? true;
+  // Refuse before opening either socket, including the legacy fallback.
+  const conflict = explicitEndpoint && autoRegisterProject && !options.headless
+    ? inheritedProjectRootConflict(options, Boolean(socketPathOverride)) : null;
+  if (socketPathOverride && conflict && fs.existsSync(conflict.inherited)) {
+    throw new CliToolError(
+      `--socket inherited ADE_PROJECT_ROOT=${conflict.inherited}. Confirm the project with --project-root <folder> (here: ${conflict.here}).`,
+      conflict,
+    );
+  }
   /** Why the machine brain was not used, for a live-only call that then has nowhere to go. */
   let machineConnectError: unknown = null;
   /** The refusal for a live-only `feature` that reached no brain, with the reason when one is known. */
@@ -31560,7 +31652,6 @@ async function createConnection(
       if (autoRegisterProject) {
         // `--socket` at another brain with an inherited root that is not this
         // folder's project: say which one the command uses.
-        const conflict = explicitEndpoint ? inheritedProjectRootConflict(options) : null;
         if (conflict) {
           process.stderr.write(
             `daex: using ADE_PROJECT_ROOT=${conflict.inherited} (inherited), not this folder's ${conflict.here}. `
@@ -34980,6 +35071,14 @@ async function runServe(
     // prompt it had. Signed out, or an account with no saved answer: withheld.
     // `createCloudBrainAccess` replaces this hook with the one that asks.
     useCloudAccessMemory(path.join(layout.adeDir, "cloud-access.json"));
+    // Read by the account publisher below; written when an agent runs here.
+    // "No agent yet" only on an install this build sees from a fresh start:
+    // no project and no personal chat. One used before stays unknown.
+    startChatStartedMarker(chatStartedMarkerFile(layout.adeDir), () => {
+      const personalChatsState = layout.personalChatsStateRoot ?? path.join(layout.adeDir, "personal-chats", "state");
+      return projectRegistry.list().length === 0
+        && (!fs.existsSync(personalChatsState) || fs.readdirSync(personalChatsState).length === 0);
+    });
     let rememberedDirectory: string | null | undefined;
     setAgentSkillAccessRefresh(() => {
       const status = brainAccountAuthService.getStatus();
@@ -36214,6 +36313,8 @@ async function runServe(
   sharedSyncListener?.onLoopbackStatusChanged(() => {
     accountMachinePublisher?.requestPublishAfterCurrentAttempt();
   });
+  // The first agent run here reaches the directory now, not at the next beat.
+  onChatStarted(() => accountMachinePublisher?.requestPublishAfterCurrentAttempt());
   /** Set below; a project scope took sync hosting over from the projectless brain. */
   let releaseProjectlessHostLease: () => void = () => {};
   /** Set below; starts hosting the newest project, with no repair override. */
@@ -44978,7 +45079,7 @@ function formatIosSimPreview(value: unknown): string {
       ["rendered", render?.renderedAt],
       ["reason", match.reason],
       ["error", record.error ?? render?.error],
-    ]);
+    ], ["reason", "error"]);
   }
   if (typeof record.status === "string" && "confidence" in record) {
     const target = isRecord(record.target) ? record.target : null;
@@ -45000,16 +45101,28 @@ function formatIosSimPreview(value: unknown): string {
       ["suggested file", record.suggestedSourceFilePath ?? record.suggestedSourceFile],
       ["suggested title", record.suggestedTitle],
       ["reason", record.reason],
-    ]);
+    ], ["reason"]);
   }
   const capability = isRecord(record.capability) ? record.capability : record;
+  // Off a Mac there is nothing to set up: Xcode does not run there.
+  if (typeof capability.platform === "string" && capability.platform !== "darwin") {
+    const where = capability.platform === "win32" ? "a Windows PC" : "this computer";
+    return [
+      `${BRAND.NAME} iOS Preview Lab`,
+      `supported  no`,
+      "",
+      `SwiftUI previews need Xcode, which runs only on a Mac, so ${where} can't render them.`,
+      `  - Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple preview-status --machine "<Mac>" (${BRAND.CLI} machines list shows them).`,
+      `  - Or open the app on the ${BRAND.CLOUD_NAME} iPhone: ${BRAND.CLI} apple plan preview --ask (uses credits, asks first).`,
+    ].join("\n");
+  }
   const steps = Array.isArray(capability.setupSteps)
-    ? capability.setupSteps.join("; ")
-    : null;
+    ? capability.setupSteps.filter((step): step is string => typeof step === "string" && step.trim().length > 0)
+    : [];
   const selectedWindow = isRecord(capability.selectedWindow)
     ? capability.selectedWindow
     : {};
-  return renderKeyValues(`${BRAND.NAME} iOS Preview Lab`, [
+  const table = renderKeyValues(`${BRAND.NAME} iOS Preview Lab`, [
     ["supported", capability.supported ?? record.ok],
     ["xcode", capability.xcodeVersion],
     ["mcpbridge", capability.mcpbridgeAvailable],
@@ -45017,9 +45130,10 @@ function formatIosSimPreview(value: unknown): string {
     ["xcode tab", selectedWindow.tabIdentifier],
     ["snapshot", record.previewSnapshotPath],
     ["rendered", record.renderedAt],
-    ["setup", steps],
     ["error", record.error ?? capability.error],
   ]);
+  // One step per line, never cut at the table's width.
+  return steps.length ? `${table}\n\nSetup:\n${steps.map((step) => `  - ${step}`).join("\n")}` : table;
 }
 
 function formatAppControlStatus(value: unknown): string {
@@ -45552,6 +45666,26 @@ function formatBrowserText(value: unknown): string {
     ? []
     : ["", `(more: daex browser text --offset ${nextOffset}${result.tabId ? ` --tab ${String(result.tabId)}` : ""})`];
   return [...header, "", text || "(no text on this page)", ...footer].join("\n");
+}
+
+function formatBrowserConsole(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const entries = firstArray(result, ["entries"]);
+  const recorded = typeof result.recordedCount === "number" ? result.recordedCount : entries.length;
+  const matched = typeof result.matchedCount === "number" ? result.matchedCount : recorded;
+  const suppressed = typeof result.suppressedCount === "number" ? result.suppressedCount : 0;
+  const matchedPart = matched !== recorded ? `, ${matched} matched` : "";
+  const suppressedPart = suppressed > 0 ? `, ${suppressed} suppressed` : "";
+  const header = `${asString(result.url) ?? `${BRAND.NAME} browser console`} (${entries.length} shown of ${recorded}${matchedPart}${suppressedPart})`;
+  if (entries.length === 0) return `${header}\n(no console entries)`;
+  const lines = entries.map((entry) => {
+    const level = (asString(entry.level) ?? "log").toUpperCase();
+    const message = asString(entry.message) ?? "";
+    const source = asString(entry.sourceId);
+    const line = typeof entry.line === "number" && entry.line > 0 ? `:${entry.line}` : "";
+    return `[${level}] ${message}${source ? ` (${source}${line})` : ""}`;
+  });
+  return [header, ...lines].join("\n");
 }
 
 function formatBrowserDevServers(value: unknown): string {
@@ -47540,6 +47674,8 @@ function formatTextOutput(
       return formatBrowserDevServerStop(value);
     case "browser-text":
       return formatBrowserText(value);
+    case "browser-console":
+      return formatBrowserConsole(value);
     case "work-tools-state":
       return formatWorkToolsState(value);
     case "work-tool-show":
@@ -47867,6 +48003,7 @@ function inferFormatter(
   if (label === "browser dev servers") return "browser-dev-servers";
   if (label === "browser dev server stop") return "browser-dev-server-stop";
   if (label === "browser text") return "browser-text";
+  if (label === "browser console") return "browser-console";
   if (label === "work tools state") return "work-tools-state";
   if (
     label === "browser session start" ||
@@ -50356,7 +50493,59 @@ function targetsAnotherMachine(parsed: ParsedCli): boolean {
       || (token.startsWith("--machine=") && notCloud(token.slice("--machine=".length))));
 }
 
+/**
+ * `apple plan` (and `expo plan`) reads `--project-root <folder>` as its app
+ * folder wherever it is typed: before `apple` or after `plan`. The folder goes
+ * to the plan, which runs in the shell's own project (as the trailing flag
+ * always did), so `--project-root apps\ios` before `apple` no longer stops at
+ * "not a project". A folder that is not there is said so here, before any
+ * brain is asked. A leading folder that is a registered project's root, and
+ * both placements at once, keep their old meanings (the project, then the app
+ * folder).
+ */
+function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  if (!isApple || targetsAnotherMachine(parsed)) return null;
+  try {
+    if (!isApplePlanCommand(parsed.command)) return null;
+  } catch {
+    // `--machine` on a plan: refused by runCli in its own words.
+    return null;
+  }
+  const fence = parsed.command.indexOf("--");
+  const head = fence >= 0 ? parsed.command.slice(0, fence) : parsed.command;
+  // A share preview (`share --dry-run`) keeps the folder rules of the share it previews.
+  if (!head.some((token) => token.toLowerCase() === "plan")) return null;
+  const own = readValue([...head], ["--project-root", "--root", "--workspace-root"]);
+  const global = parsed.options.projectRoot;
+  if (!own?.trim() && !global) return null;
+  // Both at once: the leading one names the project, the plan's own one the
+  // app folder; the command stays as typed (never a second app-folder flag).
+  if (own?.trim() && global) return parsed;
+  // A leading folder that is a project of its own (or a project id, already
+  // its folder) still names the project the command runs in.
+  if (global && !isNetworkPath(global) && isRegisteredProjectRoot(global)) return null;
+  const command = own?.trim()
+    ? [...parsed.command]
+    : [...head, "--project-root", global!, ...(fence >= 0 ? parsed.command.slice(fence) : [])];
+  const named = own?.trim() ? resolveCliPathArg(own.trim()) : global!;
+  if (!isNetworkPath(named) && !fs.existsSync(named)) {
+    throw new CliUsageError(
+      `The folder ${quoteShellArg(named)} does not exist, so nothing was planned. Check its name, or run this from the app's folder.`,
+    );
+  }
+  // The shell's own project runs the plan (an agent's lane, or the project
+  // this folder is in), as when the flag follows `plan`. Only a shell outside
+  // every project runs it in the project holding the folder.
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  const owner = shellProject || isNetworkPath(named) ? null : applePlanProjectFor(process.cwd(), named);
+  return { ...parsed, command, options: { ...parsed.options, projectRoot: owner?.viaFolder ? owner.rootPath : null } };
+}
+
 function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
+  const planned = applePlanFolderRoot(parsed);
+  if (planned) return planned;
   const folder = parsed.options.projectRoot;
   const primary = (parsed.command[0] ?? "").toLowerCase();
   const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
@@ -50509,7 +50698,7 @@ async function runCli(
     return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
-  const parsed = routedFromForeignChatId(extractMachineTargeting(chosen));
+  const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);

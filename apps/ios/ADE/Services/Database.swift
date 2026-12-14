@@ -1967,8 +1967,11 @@ final class DatabaseService {
     return decodeJson(raw, as: [FileTreeNode].self)
   }
 
-  func cacheFileContentSnapshot(workspaceId: String, path: String, blob: SyncFileBlob) throws {
-    try withLock { try cacheFileContentSnapshotLocked(workspaceId: workspaceId, path: path, blob: blob) }
+  func cacheFileContentSnapshot(workspaceId: String, path: String, blob: SyncFileBlob, replicaEpoch: Int? = nil) throws {
+    try withLock {
+      try requireReplicaEpochLocked(replicaEpoch)
+      try cacheFileContentSnapshotLocked(workspaceId: workspaceId, path: path, blob: blob)
+    }
   }
 
   private func cacheFileContentSnapshotLocked(workspaceId: String, path: String, blob: SyncFileBlob) throws {

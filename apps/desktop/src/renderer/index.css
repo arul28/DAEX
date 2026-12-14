@@ -43,7 +43,7 @@
    of a core in Chromium at rest, more than the rest of an idle window. Not
    for signs of work that runs (spinners of a turn, a working row). A window
    in the background rests them at once: nobody is looking at it. */
-html.caret-resting .ade-rests-when-idle,
+html[data-caret-resting] .ade-rests-when-idle,
 html[data-window-blurred] .ade-rests-when-idle {
   animation: none !important;
 }
@@ -7294,3 +7294,48 @@ button, [role="button"] {
     animation: none;
   }
 }
+
+/* Quiet "Updated to vX · What's new" pill (AutoUpdateControl). A static emerald
+   edge and a soft glow, in the hue of its Sparkle icon (the light theme remaps
+   --color-emerald-400 darker). On mount, one sheen crosses it once: transform
+   only, no loop, no blur. */
+.ade-update-pill {
+  --update-pill-hue: var(--color-emerald-400);
+  --update-pill-glow: 35%;
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  border-color: color-mix(in srgb, var(--update-pill-hue) 55%, transparent);
+  background: color-mix(in srgb, var(--update-pill-hue) 7%, var(--color-card));
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--update-pill-hue) 12%, transparent),
+    0 0 12px -2px color-mix(in srgb, var(--update-pill-hue) var(--update-pill-glow), transparent);
+}
+.ade-update-pill:hover {
+  border-color: color-mix(in srgb, var(--update-pill-hue) 75%, transparent);
+  background: color-mix(in srgb, var(--update-pill-hue) 11%, var(--color-card));
+}
+[data-theme="light"] .ade-update-pill {
+  --update-pill-glow: 25%;
+}
+.ade-update-pill > button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--update-pill-hue) 80%, transparent);
+  outline-offset: -2px;
+}
+.ade-update-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--update-pill-hue) 22%, transparent) 50%, transparent 70%);
+  transform: translateX(-100%);
+  animation: ade-update-pill-sheen 900ms cubic-bezier(0.22, 1, 0.36, 1) 300ms 1 both;
+}
+@keyframes ade-update-pill-sheen {
+  to { transform: translateX(100%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ade-update-pill::after { animation: none; opacity: 0; }
+}
+html[data-motion="reduced"] .ade-update-pill::after { animation: none; opacity: 0; }

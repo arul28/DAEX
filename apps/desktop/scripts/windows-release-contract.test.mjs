@@ -23,6 +23,8 @@ const releaseTriggerWorkflow = fs.readFileSync(path.join(repoRoot, ".github", "w
 const releasePublishWorkflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release-publish.yml"), "utf8").replace(/\r\n/g, "\n");
 const prepareWorkflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "prepare-release.yml"), "utf8").replace(/\r\n/g, "\n");
 const ciWorkflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "ci.yml"), "utf8").replace(/\r\n/g, "\n");
+// ci.yml and windows-label.yml call this for the native Windows test matrix.
+const windowsFoundationWorkflow = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "windows-foundation.yml"), "utf8").replace(/\r\n/g, "\n");
 const appUpdate = parseYaml(fs.readFileSync(path.join(desktopRoot, "resources", "app-update.yml"), "utf8"));
 // Downloads moved out of a dedicated page and into the home hero, one button
 // per platform. The gate disclosure moved with them, so this reads the hero.
@@ -698,11 +700,13 @@ test("CI runs Windows tests but never builds installers -- packaging belongs to 
   // fresh on the release tag, signed, and its verify job needs ci-pass (the
   // TESTS) on that SHA, not a pre-built installer. These pins keep packaging
   // from creeping back into the per-commit path.
-  assert.doesNotMatch(ciWorkflow, /npm run dist:win/);
-  assert.doesNotMatch(ciWorkflow, /dist:win:signed/);
-  assert.doesNotMatch(ciWorkflow, /\bpackage-win\b/);
+  for (const workflow of [ciWorkflow, windowsFoundationWorkflow]) {
+    assert.doesNotMatch(workflow, /npm run dist:win/);
+    assert.doesNotMatch(workflow, /dist:win:signed/);
+    assert.doesNotMatch(workflow, /\bpackage-win\b/);
+  }
   // The Windows test job stays: it is the platform's test-desktop, not packaging.
-  assert.match(ciWorkflow, /windows-foundation:/);
+  assert.match(ciWorkflow, /windows-foundation:\n[\s\S]*?uses: \.\/\.github\/workflows\/windows-foundation\.yml/);
   const ciPass = jobBlock(ciWorkflow, "ci-pass", null);
   assert.match(ciPass, /- windows-foundation/);
   // The signed release path carries the packaging, the installed-product

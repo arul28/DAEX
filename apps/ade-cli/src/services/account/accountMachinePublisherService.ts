@@ -79,6 +79,7 @@ import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeClo
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { isAdeDirName } from "../../../../desktop/src/shared/adeDirNames";
 import { readHostUpdatingState } from "../runtime/hostUpdatingState";
+import { readChatStarted } from "../../../../desktop/src/main/services/usage/chatStartedMarker";
 import { resolveCloudUpdateTrack } from "../runtime/updateTrackStore";
 import type { UpdateTrack } from "../../../../desktop/src/shared/updateTrack";
 
@@ -168,6 +169,12 @@ export type AccountMachineRegistration = {
   updateTrack?: UpdateTrack;
   /** Live running DAEX version reported on every machine heartbeat (migration 0112). */
   runningVersion?: string;
+  /**
+   * Whether a chat turn has run on this install (`chatStartedMarker.ts`).
+   * Always sent by builds that know it, so the directory can tell "no chat
+   * yet" from an older host that does not say.
+   */
+  chatStarted?: boolean;
   /** The immutable shell (app binary) version under a signed fast layer. */
   shellVersion?: string;
   /** True when the running Brain executes a signed fast layer, not its built-in code. */
@@ -782,6 +789,7 @@ export function buildAccountMachineRegistration(args: {
   install?: { channel?: AdeInstallChannel; adeHome?: string } | null;
   updateTrack?: UpdateTrack | null;
   runningVersion?: string | null;
+  chatStarted?: boolean | null;
   shellIdentity?: { shellVersion: string | null; layerApplied: boolean } | null;
 }): AccountMachineRegistration | null {
   const machineKey = args.machineKey.trim();
@@ -869,6 +877,7 @@ export function buildAccountMachineRegistration(args: {
     ...(args.install?.adeHome ? { adeHome: args.install.adeHome } : {}),
     ...(args.updateTrack ? { updateTrack: args.updateTrack } : {}),
     ...(args.runningVersion?.trim() ? { runningVersion: args.runningVersion.trim() } : {}),
+    ...(typeof args.chatStarted === "boolean" ? { chatStarted: args.chatStarted } : {}),
     ...(args.shellIdentity?.shellVersion?.trim() ? { shellVersion: args.shellIdentity.shellVersion.trim() } : {}),
     ...(args.shellIdentity ? { layerApplied: args.shellIdentity.layerApplied } : {}),
   }, args.powerPublication ?? null);
@@ -1007,6 +1016,8 @@ export function createAccountMachinePublisherService(options: {
   readUpdateTrack?: () => UpdateTrack | null;
   /** The running DAEX version sent on every machine heartbeat. */
   readRunningVersion?: () => string | null;
+  /** Whether a chat turn has run on this install; read on every publish, null sends none. */
+  readChatStarted?: () => boolean | null;
   /**
    * The ADE process that holds the machine-wide sync host lease when it is NOT
    * this one, or null when this brain holds it (or no conflict is readable).
@@ -1734,6 +1745,7 @@ export function createAccountMachinePublisherService(options: {
       install: readAdeInstall(),
       updateTrack: options.readUpdateTrack?.() ?? null,
       runningVersion: options.readRunningVersion?.() ?? null,
+      chatStarted: options.readChatStarted?.() ?? null,
       shellIdentity: readBrainShellIdentity(),
     });
     if (!observedRegistration) {
@@ -2634,6 +2646,7 @@ export function createBrainAccountMachinePublisherService(options: {
     },
     readUpdateTrack: () => (options.runningVersion && !isAdeCloudComputer() ? resolveCloudUpdateTrack(options.runningVersion) : null),
     readRunningVersion: () => options.runningVersion?.trim() || null,
+    readChatStarted,
     readCompetingSyncHostOwner: options.readCompetingSyncHostOwner,
     getMachineIdentitySigningPublicKey: () =>
       signingStore.getOrCreate().publicKeyRawBase64,

@@ -445,6 +445,29 @@ describe("appDropShareProvider: management keys, dry run and revoke", () => {
 });
 
 describe("appDropShareProvider: saved links across stores", () => {
+  it("revokes a named account link across lanes without exposing device links or widening --all", async () => {
+    const account = memoryVault();
+    const device = memoryVault();
+    const seed = (dropId: string) => JSON.stringify({ dropId, manageKey: "fixture", shareUrl: `https://appdrop.test/d/${dropId}`, bundleId: "app", updatedAt: new Date().toISOString() });
+    account.data.set("other", seed("drop123456"));
+    device.data.set("other", seed("drop654321"));
+    const provider = createAppDropShareProvider({
+      origin: "https://appdrop.test",
+      vault: { ...account.store, listKeys: () => ({ keys: [...account.data.keys()], incomplete: false }) },
+      deviceVault: device.store,
+      fetchImpl: async () => new Response(null, { status: 204 }),
+    });
+    const scope = { vaultScopeKey: "here" };
+    expect((await provider.revoke({ ...scope, all: true })).revoked).toEqual([]);
+    expect((await provider.revoke({ ...scope, linkOrId: "drop654321" })).revoked[0]?.remote).toBe("no-key");
+    account.data.set("unreadable", "{");
+    await expect(provider.revoke({ ...scope, linkOrId: "drop654321" })).rejects.toMatchObject({ code: "api_error" });
+    const result = await provider.revoke({ ...scope, linkOrId: "https://appdrop.test/d/drop123456" });
+    expect(result.revoked[0]).toMatchObject({ remote: "deleted", forgotten: true });
+    expect(account.data.get("other")).not.toContain("fixture");
+    expect(device.data.get("other")).toContain("fixture");
+  });
+
   it("merges both stores, uses this computer's store when the account vault is full, and only reports keys removed once the write is accepted", async () => {
     const dir = await makeTempDir();
     const ipaPath = path.join(dir, "App.ipa");

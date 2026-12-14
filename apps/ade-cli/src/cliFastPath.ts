@@ -1,8 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { ADE_DIR_NAMES, projectAdeDirHoldsState } from "../../desktop/src/shared/adeDirNames";
 import { BRAND } from "../../desktop/src/shared/brand";
+import { quoteShellArg } from "../../desktop/src/shared/shell";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { isForeignUncPath } from "../../desktop/src/main/services/shared/utils";
+import { isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import type { MobilePlan } from "../../desktop/src/shared/applePlan";
 import { applePlanActionArgs, formatApplePlanText, parseApplePlanArgs } from "./cliApplePlan";
 import { looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
@@ -110,7 +113,7 @@ function lookupRegisteredProject(
   targetPath: string,
   adeDir: string,
   allowDescendant: boolean,
-): { projectId: string; rootPath: string } | null {
+): { projectId: string; rootPath: string; laneWorktree?: boolean } | null {
   let raw: string;
   try {
     raw = fs.readFileSync(path.join(adeDir, "projects.json"), "utf8");
@@ -169,18 +172,47 @@ function lookupRegisteredProject(
   }
   let cursor = realTarget;
   while (!pathsEqual(cursor, stopBoundary)) {
-    if (
-      fs.existsSync(path.join(cursor, ".git"))
-      || fs.existsSync(path.join(cursor, ".daex"))
-      || fs.existsSync(path.join(cursor, ".ade"))
-    ) {
+    if (fs.existsSync(path.join(cursor, ".git")) || holdsNestedProjectState(cursor)) {
       return null;
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
     cursor = parent;
   }
-  return { projectId: best.projectId, rootPath: best.rootPath };
+  return { projectId: best.projectId, rootPath: best.rootPath, laneWorktree: inLaneWorktree };
+}
+
+/**
+ * A `.daex`/`.ade` below a registered project marks a nested project only
+ * when it holds a project's own state (its database). A repository can carry
+ * a stray `.ade` folder (a tool's notes, a committed skill) in an app
+ * subfolder; that folder is still the parent project's app.
+ */
+export function holdsNestedProjectState(folder: string): boolean {
+  return ADE_DIR_NAMES.some((name) => projectAdeDirHoldsState(path.join(folder, name)));
+}
+
+/** A registered project's own root (or a validated lane worktree root) is exactly `folder`. */
+export function isRegisteredProjectRoot(folder: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return lookupRegisteredProject(folder, resolveMachineAdeDir(env), false) != null;
+}
+
+/**
+ * The project an app-folder plan runs in: the one this shell stands in, else
+ * (a shell outside every project) the one holding the named folder. A folder
+ * in another lane's worktree never picks its project: the brain judges it
+ * from the shell's own project, as before.
+ */
+export function applePlanProjectFor(
+  cwd: string,
+  namedFolder: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): { projectId: string; rootPath: string; viaFolder: boolean } | null {
+  const adeDir = resolveMachineAdeDir(env);
+  const own = lookupRegisteredProject(cwd, adeDir, true);
+  if (own) return { projectId: own.projectId, rootPath: own.rootPath, viaFolder: false };
+  const holder = namedFolder ? lookupRegisteredProject(namedFolder, adeDir, true) : null;
+  return holder && !holder.laneWorktree ? { projectId: holder.projectId, rootPath: holder.rootPath, viaFolder: true } : null;
 }
 
 function resolveFastPathExpectedBuildHash(): string | null {
@@ -194,7 +226,7 @@ function resolveFastPathExpectedBuildHash(): string | null {
 function formatPlainFolderRefusal(projectRoot: string): string {
   const message =
     `${projectRoot} is not a ${BRAND.NAME} project and is in no git repository, so ${BRAND.NAME} did not read it or make it a project. `
-    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
+    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${quoteShellArg(projectRoot)}\`.`;
   return `daex: ${message}\nRun 'daex help'.\n`;
 }
 
@@ -231,17 +263,32 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
     explicitSocket = argv[1]!;
     argv = argv.slice(2);
   }
-  let explicitProjectRoot: string | null = null;
+  let leadingProjectRoot: string | null = null;
   if (argv[0] === "--project-root" && typeof argv[1] === "string" && argv[1].trim()) {
-    explicitProjectRoot = resolveCliPathArg(argv[1].trim());
+    leadingProjectRoot = argv[1].trim();
     argv = argv.slice(2);
   }
   if (!["apple", "expo"].includes(argv[0]!) || argv[1] !== "plan") return { handled: false };
-  const text = argv.at(-1) === "--text";
-  const tokens = argv.slice(2, text || argv.at(-1) === "--json" ? -1 : undefined);
-  if (tokens.length > 1 || tokens[0]?.startsWith("-")) return { handled: false };
-  const plan = parseApplePlanArgs(tokens);
-  if (plan.ask || plan.help) return { handled: false };
+  const planArgs = argv.slice(2);
+  const text = planArgs.includes("--text");
+  if (text && planArgs.includes("--json")) return { handled: false };
+  let plan: ReturnType<typeof parseApplePlanArgs>;
+  try {
+    plan = parseApplePlanArgs(planArgs);
+  } catch {
+    // The full CLI words the refusal (and its did-you-mean).
+    return { handled: false };
+  }
+  if (plan.ask || plan.help || plan.laneId || plan.planId || plan.timeoutMs) return { handled: false };
+  if (plan.projectRoot && leadingProjectRoot) return { handled: false };
+  // `--project-root <folder>` names the app folder wherever it is typed (before
+  // `apple` or after `plan`), as `applePlanFolderRoot` reads it. A folder that
+  // is not there (or a project id) is the full CLI's to word.
+  const namedRaw = plan.projectRoot ?? leadingProjectRoot;
+  // A network folder is never read here (reading one can start an SMB sign-in).
+  if (namedRaw && isNetworkPath(namedRaw)) return { handled: false };
+  const namedFolder = namedRaw ? resolveCliPathArg(namedRaw) : null;
+  if (namedFolder && (!path.isAbsolute(namedFolder) || !fs.existsSync(namedFolder))) return { handled: false };
 
   const namesEndpoint = Boolean(
     explicitSocket
@@ -253,37 +300,36 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
   const adeDir = resolveMachineAdeDir(env);
   const envRoot = env.ADE_PROJECT_ROOT?.trim();
   let root: string;
-  let projectRootArg: string | null = null;
   let knownProjectId: string | null = null;
   if (envRoot) {
     if (!path.isAbsolute(envRoot) || isPlainStandaloneFolder(envRoot)) return { handled: false };
-    // A different --project-root changes the shell's lane and account scope.
-    if (explicitProjectRoot && !pathsEqual(explicitProjectRoot, envRoot)) return { handled: false };
+    // A different folder changes the shell's lane and account scope.
+    if (namedFolder && !pathsEqual(namedFolder, envRoot)) return { handled: false };
     const registered = lookupRegisteredProject(envRoot, adeDir, false);
     if (!env.ADE_WORKSPACE_ROOT?.trim() && !registered) return { handled: false };
     root = registered?.rootPath ?? envRoot;
     knownProjectId = registered?.projectId ?? null;
-    // Preserve the caller's explicit `--project-root` (e.g. a worktree) rather than rewriting it to the parent checkout.
-    projectRootArg = explicitProjectRoot;
   } else {
-    const targetDir = explicitProjectRoot ?? process.cwd();
-    if (!path.isAbsolute(targetDir)) return { handled: false };
-    const registered = lookupRegisteredProject(targetDir, adeDir, !explicitProjectRoot);
+    const cwd = process.cwd();
+    if (!path.isAbsolute(cwd)) return { handled: false };
+    // A leading folder that is a project's own root still names the project.
+    const leadingProject = leadingProjectRoot && namedFolder ? lookupRegisteredProject(namedFolder, adeDir, false) : null;
+    const registered = leadingProject ?? applePlanProjectFor(cwd, namedFolder, env);
     if (!registered) {
       // Only fast-refuse an implicit cwd that has neither a registered parent
-      // nor any ancestor `.git`/`.daex`/`.ade` marker. Explicit `--project-root`
-      // values (which may be a `project_<id>` selector) and nested non-Git DAEX
-      // subdirectories fall back to the full CLI.
-      if (!explicitProjectRoot && !namesEndpoint && !hasAncestorProjectMarker(targetDir)) {
-        return { handled: true, stderr: formatPlainFolderRefusal(path.resolve(targetDir)), exitCode: 2 };
+      // nor any ancestor `.git`/`.daex`/`.ade` marker. Named folders and nested
+      // non-Git DAEX subdirectories fall back to the full CLI.
+      if (!namedFolder && !namesEndpoint && !hasAncestorProjectMarker(cwd)) {
+        return { handled: true, stderr: formatPlainFolderRefusal(path.resolve(cwd)), exitCode: 2 };
       }
       return { handled: false };
     }
-    if (isPlainStandaloneFolder(targetDir)) return { handled: false };
+    if (!namedFolder && isPlainStandaloneFolder(cwd)) return { handled: false };
     root = registered.rootPath;
     knownProjectId = registered.projectId;
-    projectRootArg = explicitProjectRoot;
   }
+  // The caller's own folder goes to the brain as typed (e.g. a worktree), never rewritten to the parent checkout.
+  const projectRootArg = namedFolder;
 
   const socket = endpoint || resolveReachableMachineRuntimeSocketPath();
   if (!path.isAbsolute(socket)) return { handled: false };

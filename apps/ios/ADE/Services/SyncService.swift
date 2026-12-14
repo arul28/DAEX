@@ -7139,9 +7139,17 @@ final class SyncService: ObservableObject {
   /// whole batch, so a main-actor read would wait it out.
   func readDatabaseOffMain<T>(_ read: @escaping (DatabaseService) -> T) async -> T {
     let database = self.database
-    return await withCheckedContinuation { continuation in
+    let accountGeneration = accountDataGeneration
+    let projectId = activeProjectId
+    let value = await withCheckedContinuation { continuation in
       Self.offMainDatabaseQueue.async { continuation.resume(returning: read(database)) }
     }
+    if accountGeneration != accountDataGeneration || projectId != activeProjectId {
+      return await withCheckedContinuation { continuation in
+        Self.offMainDatabaseQueue.async { continuation.resume(returning: read(database)) }
+      }
+    }
+    return value
   }
 
   /// `readDatabaseOffMain` for work that writes or throws. Jobs run one at a
@@ -14351,11 +14359,11 @@ final class SyncService: ObservableObject {
   }
 
   func fetchLanes(includeArchived: Bool = false) async throws -> [LaneSummary] {
-    database.fetchLanes(includeArchived: includeArchived)
+    await readDatabaseOffMain { $0.fetchLanes(includeArchived: includeArchived) }
   }
 
   func fetchLaneListSnapshots(includeArchived: Bool = true) async throws -> [LaneListSnapshot] {
-    database.fetchLaneListSnapshots(includeArchived: includeArchived)
+    await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
   }
 
   func refreshLaneDetail(laneId: String) async throws -> LaneDetailPayload {
@@ -14372,7 +14380,8 @@ final class SyncService: ObservableObject {
     let statusAttempt = beginDomainHydrationAttempt([.lanes])
     do {
       var args: [String: Any] = ["laneId": laneId]
-      let hasCachedDetail = database.fetchLaneDetail(laneId: laneId) != nil
+      let hasCachedDetail = await readDatabaseOffMain { $0.fetchLaneDetail(laneId: laneId) != nil }
+      try requireCurrentHydrationProjectScope(scope)
       if hasCachedDetail, let signature = laneDetailSignatures[laneId] {
         args["ifNoneMatch"] = signature
       }
@@ -14390,10 +14399,12 @@ final class SyncService: ObservableObject {
         if let signature = envelope.signature {
           laneDetailSignatures[laneId] = signature
         }
-        if let cachedDetail = database.fetchLaneDetail(laneId: laneId) {
+        if let cachedDetail = await readDatabaseOffMain({ $0.fetchLaneDetail(laneId: laneId) }) {
+          try requireCurrentHydrationProjectScope(scope)
           finishDomainHydrationAttempt(statusAttempt, phase: .ready)
           return cachedDetail
         }
+        try requireCurrentHydrationProjectScope(scope)
         // The cached row vanished between request and response (a concurrent
         // full re-hydration can prune lane_detail_snapshots). The notModified
         // shell has no detail fields, so re-request the full payload instead
@@ -14411,7 +14422,10 @@ final class SyncService: ObservableObject {
       }
       let detail = try decodeHydrationPayload(raw, as: LaneDetailPayload.self, domainLabel: "lane detail", decoder: decoder)
       try requireCurrentHydrationProjectScope(scope)
-      try database.replaceLaneDetail(detail, expectedProjectId: scope.projectId)
+      try await performDatabaseOffMain {
+        try $0.replaceLaneDetail(detail, expectedProjectId: scope.projectId)
+      }
+      try requireCurrentHydrationProjectScope(scope)
       if let signature = detail.signature {
         laneDetailSignatures[laneId] = signature
       }
@@ -14440,7 +14454,7 @@ final class SyncService: ObservableObject {
 
   func fetchLaneDetail(laneId: String) async throws -> LaneDetailPayload? {
     if workParseRemoteLaneId(laneId) != nil { return remoteLaneDetails[laneId] }
-    return database.fetchLaneDetail(laneId: laneId)
+    return await readDatabaseOffMain { $0.fetchLaneDetail(laneId: laneId) }
   }
 
   func listWorkspaces() async throws -> [FilesWorkspace] {
@@ -14457,27 +14471,33 @@ final class SyncService: ObservableObject {
           as: [FilesWorkspace].self
         )
         try requireCurrentHydrationProjectScope(scope)
-        try database.replaceFilesWorkspaces(
-          live,
-          expectedProjectId: scope.projectId
-        )
-        return database.listWorkspaces()
+        let workspaces = try await performDatabaseOffMain { database in
+          try database.replaceFilesWorkspaces(
+            live,
+            expectedProjectId: scope.projectId
+          )
+          return database.listWorkspaces()
+        }
+        try requireCurrentHydrationProjectScope(scope)
+        return workspaces
       } catch is CancellationError {
         throw CancellationError()
       } catch {
         try requireCurrentHydrationProjectScope(scope)
-        let cached = database.listWorkspaces()
+        let cached = await readDatabaseOffMain { $0.listWorkspaces() }
+        try requireCurrentHydrationProjectScope(scope)
         if !cached.isEmpty {
           return cached
         }
         throw error
       }
     }
-    return database.listWorkspaces()
+    return await readDatabaseOffMain { $0.listWorkspaces() }
   }
 
   func fetchSessions() async throws -> [TerminalSessionSummary] {
-    localSessions()
+    let rows = await readDatabaseOffMain { $0.fetchSessions() }
+    return overlayLocalSessions(rows)
   }
 
   /// The Work list's three replicated reads, run off the main actor.
@@ -14516,7 +14536,8 @@ final class SyncService: ObservableObject {
   }
 
   func fetchSession(id sessionId: String) async throws -> TerminalSessionSummary? {
-    localSession(id: sessionId)
+    guard let row = await readDatabaseOffMain({ $0.fetchSession(id: sessionId) }) else { return nil }
+    return overlayLocalSession(row)
   }
 
   /// **The session read chokepoint.** Every read that feeds UI must come through
@@ -14553,6 +14574,10 @@ final class SyncService: ObservableObject {
   /// The session in the focused computer's open project (the local database).
   func localSession(id sessionId: String) -> TerminalSessionSummary? {
     guard let row = database.fetchSession(id: sessionId) else { return nil }
+    return overlayLocalSession(row)
+  }
+
+  private func overlayLocalSession(_ row: TerminalSessionSummary) -> TerminalSessionSummary {
     let session = applySessionParentIdentityKey(to: row)
     guard !pendingSessionOverlaysAreEmpty else { return session }
     prunePendingSessionOverlays(against: [session])
@@ -14697,8 +14722,10 @@ final class SyncService: ObservableObject {
   }
 
   func fetchComputerUseArtifacts(ownerKind: String, ownerId: String) async throws -> [ComputerUseArtifactSummary] {
-    database.fetchComputerUseArtifacts(ownerKind: ownerKind, ownerId: ownerId)
-      .filter { !workProofIsExcludedFromLists($0) }
+    let rows = await readDatabaseOffMain {
+      $0.fetchComputerUseArtifacts(ownerKind: ownerKind, ownerId: ownerId)
+    }
+    return rows.filter { !workProofIsExcludedFromLists($0) }
   }
 
   /// A proof record by id from the replicated project database, whatever chat filed it.
@@ -15643,15 +15670,15 @@ final class SyncService: ObservableObject {
   }
 
   func fetchPullRequests() async throws -> [PrSummary] {
-    database.fetchPullRequests()
+    await readDatabaseOffMain { $0.fetchPullRequests() }
   }
 
   func fetchPullRequestListItems() async throws -> [PullRequestListItem] {
-    database.fetchPullRequestListItems()
+    await readDatabaseOffMain { $0.fetchPullRequestListItems() }
   }
 
   func fetchPullRequestListItems(laneId: String) async throws -> [PullRequestListItem] {
-    database.fetchPullRequestListItems(forLane: laneId)
+    await readDatabaseOffMain { $0.fetchPullRequestListItems(forLane: laneId) }
   }
 
   func fetchGitHubStacks(
@@ -15730,7 +15757,7 @@ final class SyncService: ObservableObject {
   }
 
   func fetchPullRequestSnapshot(prId: String) async throws -> PullRequestSnapshot? {
-    database.fetchPullRequestSnapshot(prId: prId)
+    await readDatabaseOffMain { $0.fetchPullRequestSnapshot(prId: prId) }
   }
 
   func savePullRequestSnapshotCache(prId: String, snapshot: PullRequestSnapshot) async {
@@ -16079,6 +16106,7 @@ final class SyncService: ObservableObject {
   }
 
   func readFile(workspaceId: String, path: String) async throws -> SyncFileBlob {
+    let replicaEpoch = database.replicaEpoch
     do {
       let blob = try decode(
         try await performFileRequest(action: "readFile", args: [
@@ -16087,10 +16115,13 @@ final class SyncService: ObservableObject {
         ]),
         as: SyncFileBlob.self
       )
-      try? database.cacheFileContentSnapshot(workspaceId: workspaceId, path: path, blob: blob)
+      try? await performDatabaseOffMain {
+        try $0.cacheFileContentSnapshot(workspaceId: workspaceId, path: path, blob: blob, replicaEpoch: replicaEpoch)
+      }
       return blob
     } catch {
-      if shouldUseCachedFileSnapshot(for: error), let cached = database.fetchFileContentSnapshot(workspaceId: workspaceId, path: path) {
+      if shouldUseCachedFileSnapshot(for: error),
+         let cached = await readDatabaseOffMain({ $0.fetchFileContentSnapshot(workspaceId: workspaceId, path: path) }) {
         return cached
       }
       throw error
@@ -27148,7 +27179,7 @@ final class SyncService: ObservableObject {
       if let dict = payload as? [String: Any], (dict["kind"] as? String) == "ping" {
         sendEnvelope(type: "heartbeat", requestId: requestId, payload: [
           "kind": "pong",
-          "sentAt": dict["sentAt"] as? String ?? ISO8601DateFormatter().string(from: Date()),
+          "sentAt": dict["sentAt"] as? String ?? syncHeartbeatSentAt(),
           "dbVersion": database.currentDbVersion(),
         ])
       }
@@ -27424,7 +27455,7 @@ final class SyncService: ObservableObject {
         }
         self.sendEnvelope(type: "heartbeat", requestId: nil, payload: [
           "kind": "ping",
-          "sentAt": ISO8601DateFormatter().string(from: Date()),
+          "sentAt": syncHeartbeatSentAt(),
           "dbVersion": self.database.currentDbVersion(),
         ])
       }
@@ -28398,7 +28429,7 @@ final class SyncService: ObservableObject {
     )
     sendEnvelope(type: "heartbeat", requestId: nil, payload: [
       "kind": "ping",
-      "sentAt": ISO8601DateFormatter().string(from: Date()),
+      "sentAt": syncHeartbeatSentAt(),
       "dbVersion": database.currentDbVersion(),
     ])
     let probeTimeoutNanoseconds = syncTransportProbeTimeoutNanoseconds(
@@ -31752,7 +31783,7 @@ extension SyncService {
   }
 
   func applyRosterSnapshot(_ snapshot: RemoteRosterSnapshotPayload) {
-    let nextProjects = sortRosterProjects(snapshot.projects.map { $0.excludingIdentityChats() })
+    let nextProjects = rosterHubOrdered(snapshot.projects.map { $0.excludingIdentityChats() })
     let changedProjectIds = rosterChangedProjectIds(previous: rosterProjects, next: nextProjects)
     rosterProjects = nextProjects
     rosterSeq = snapshot.seq
@@ -31770,16 +31801,15 @@ extension SyncService {
 
   func applyRosterDelta(_ delta: RemoteRosterDeltaPayload) {
     if !rosterSupported { rosterSupported = true }
-    switch rosterApplyDelta(current: rosterProjects, currentSeq: rosterSeq, delta: delta) {
+    switch rosterHubApplyDelta(current: rosterProjects, currentSeq: rosterSeq, delta: delta) {
     case .needsSnapshot:
       // No baseline or a seq gap — re-request a full snapshot rather than apply
       // onto an unknown baseline (mirrors the chat_event sinceSeq discipline).
       requestRosterSnapshot()
     case .dropped:
       break // duplicate / out-of-order replay
-    case let .applied(projects, seq):
+    case let .applied(nextProjects, seq):
       if !rosterLiveOnConnection { rosterLiveOnConnection = true }
-      let nextProjects = sortRosterProjects(projects.map { $0.excludingIdentityChats() })
       // A delta already carries its changed/removed project ids. Avoid a deep
       // all-project chat-array comparison on the MainActor every 250 ms.
       let changedProjectIds = delta.touchedProjectIds
@@ -32019,22 +32049,6 @@ extension SyncService {
     )
   }
 
-  private func sortRosterProjects(_ projects: [RemoteRosterProject]) -> [RemoteRosterProject] {
-    // Attention first, then most-recently-active, then name — so the projects
-    // that need the user float to the top of the hub.
-    projects.sorted { lhs, rhs in
-      if (lhs.attentionCount > 0) != (rhs.attentionCount > 0) {
-        return lhs.attentionCount > 0
-      }
-      let lhsActivity = lhs.chats.compactMap { $0.lastActivityAt }.max() ?? lhs.lastOpenedAt ?? ""
-      let rhsActivity = rhs.chats.compactMap { $0.lastActivityAt }.max() ?? rhs.lastOpenedAt ?? ""
-      if lhsActivity != rhsActivity {
-        return lhsActivity > rhsActivity
-      }
-      return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-    }
-  }
-
   // MARK: Persistence (App Group UserDefaults — instant offline hub render)
 
   private func schedulePersistRoster() {
@@ -32068,7 +32082,7 @@ extension SyncService {
     guard let data = ADESharedContainer.defaults.data(forKey: rosterCacheKey),
           let projects = try? JSONDecoder().decode([RemoteRosterProject].self, from: data)
     else { return [] }
-    return sortRosterProjects(projects.map { $0.excludingIdentityChats() })
+    return rosterHubOrdered(projects.map { $0.excludingIdentityChats() })
   }
 
   private func reloadRosterForActiveHost() {
@@ -32225,7 +32239,7 @@ extension SyncService {
       next.append(local)
     }
 
-    rosterProjects = sortRosterProjects(next)
+    rosterProjects = rosterHubOrdered(next)
     rosterRevision &+= 1
     let mergedProjectId = existingIndex.map { next[$0].projectId } ?? local.projectId
     markRosterProjectsChanged([local.projectId, mergedProjectId])

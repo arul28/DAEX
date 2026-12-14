@@ -156,12 +156,20 @@ export function AutoUpdateBanner() {
 
   const showBanner = Boolean(banner) && signature !== dismissedSignature;
   // A fast layer never raises the top prompt: the top-bar button (Gear 2) and
-  // the True Idle countdown (Gear 1) carry it. Only full updates and failures do.
+  // the True Idle countdown (Gear 1) carry it. With automatic updates on, those
+  // two also carry a full update, so the prompt stays off the chat. It still
+  // shows for manual installs (Download update) and an asked-for track switch.
+  const restartAction = updateRestartAction(snapshot);
+  const readyPromptNeeded =
+    snapshot.automaticInstall !== true
+    || snapshot.installMode === "manual"
+    || Boolean(restartAction.switchTo);
   const showReadyUpdatePrompt =
     snapshot.status === "ready"
     && Boolean(updateVersion)
     && !banner
     && !isFastLayerUpdateKind(snapshot.updateKind)
+    && readyPromptNeeded
     && dismissedReadyVersion !== updateVersion;
 
   useAppBanner(
@@ -192,7 +200,6 @@ export function AutoUpdateBanner() {
     APP_BANNER,
   );
 
-  const restartAction = updateRestartAction(snapshot);
   useAppBanner(
     showReadyUpdatePrompt
       ? {

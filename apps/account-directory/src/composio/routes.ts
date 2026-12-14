@@ -615,9 +615,10 @@ async function handleMcpGateway(
     return true;
   });
 
+  const includeTools = method === "initialize" && request.headers.get("x-ade-include-tools") === "1";
   if (activeConnections.length === 0) {
     if (method === "initialize") {
-      return json({
+      const init = {
         jsonrpc: "2.0",
         id: body.id ?? null,
         result: {
@@ -625,7 +626,10 @@ async function handleMcpGateway(
           capabilities: { tools: {} },
           serverInfo: { name: "daex-apps", version: "1.0.0" },
         },
-      });
+      };
+      return json(includeTools
+        ? { daexInitialize: init, daexToolsList: { jsonrpc: "2.0", id: "list", result: { tools: [] } } }
+        : init);
     }
     if (method === "tools/list") {
       return json({ jsonrpc: "2.0", id: body.id ?? null, result: { tools: [] } });
@@ -826,7 +830,19 @@ async function handleMcpGateway(
     return json(upstream.payload, upstream.status);
   }
 
-  // Protocol meta-methods (`initialize`, `tools/list`, etc.):
+  // Protocol meta-methods (initialize, tools/list, etc.).
   const upstream = await callComposioMcp(env, session.mcpUrl, body);
+  // Claude immediately lists tools after initialize. Keep the protocol order
+  // and use the same scoped session without a second directory round trip.
+  // On a failed lookup the ordinary tools/list retains its full timeout.
+  if (includeTools && upstream.status === 200 && upstream.payload && typeof upstream.payload === "object"
+    && "result" in upstream.payload) {
+    const list = await callComposioMcp(env, session.mcpUrl, {
+      jsonrpc: "2.0", id: "list", method: "tools/list",
+    }, AbortSignal.timeout(2_000)).catch(() => null);
+    if (list?.status === 200) {
+      return json({ daexInitialize: upstream.payload, daexToolsList: list.payload });
+    }
+  }
   return json(upstream.payload, upstream.status);
 }

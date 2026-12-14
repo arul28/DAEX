@@ -1165,7 +1165,7 @@ export function resolveMobilePlan(input: {
     if (onlineFreePeers.length > 1) {
       return finalize({
         mode: "ask",
-        why: "Choose where to preview your app.",
+        why: intent === "test" ? "Choose where to run your app's tests." : "Choose where to preview your app.",
         options,
         rememberSlot: "sim_target",
         supportsSpendConsent: options.some((o) => o.cost.requiresSpendConsent),
@@ -2084,9 +2084,10 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // folder outside it (a person's own app folder) only through
     // `resolveOutsidePlanRoot`, and only when the caller may name one.
     const workspace = await applePlanWorkspace(deps, laneId);
-    // `--path /abs/app` outside the lane names the app folder itself, as `--project-root` does.
-    if (rawArgs.path && path.isAbsolute(rawArgs.path) && rawArgs.projectRoot == null
-      && !isPathInside(path.resolve(rawArgs.path), workspace)) {
+    // `--path /abs/app` outside the lane names the app folder itself, as `--project-root` does,
+    // also beside a `--project-root` that names the lane's own folder (the checkout, or a folder in it).
+    if (rawArgs.path && path.isAbsolute(rawArgs.path) && !isPathInside(path.resolve(rawArgs.path), workspace)
+      && (rawArgs.projectRoot == null || isPathInside(path.resolve(rawArgs.projectRoot), workspace))) {
       rawArgs = { ...rawArgs, projectRoot: rawArgs.path, path: null };
     }
     // `--path "second app"` from a shell standing outside the lane: relative to that folder, not the lane.

@@ -42,7 +42,7 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
 ]);
 
 /** Every flag `apple plan` takes, for the did-you-mean on a typo. */
-const PLAN_FLAGS = ["--ask", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
+const PLAN_FLAGS = ["--ask", "--here", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
 
 export function applePlanHelpText(): string {
   return [
@@ -54,6 +54,7 @@ export function applePlanHelpText(): string {
     "",
     "Options:",
     "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick",
+    "  --here            Accepted: a plan always runs on this computer",
     "  --path <dir>      Target a specific app subfolder in a monorepo",
     "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
     "                    (an agent on this computer; never another lane's worktree or another DAEX project).",
@@ -188,6 +189,9 @@ export function parseApplePlanArgs(
     }
     // Output flags belong to the CLI, which reads them itself: never "unknown" here.
     if (token === "--text" || token === "--json") continue;
+    // A plan always runs on this computer, so `--here` (an action's "use this
+    // computer once") is accepted and changes nothing.
+    if (token === "--here") continue;
     // `--workspace-root` names the folder to plan too (a Windows agent's habit of the global flag).
     if (/^--(?:root|project-root|workspace-root)(?:=|$)/.test(token)) {
       if (projectRoot) throw new Error("Pass one --project-root.");
@@ -235,11 +239,17 @@ export function parseApplePlanArgs(
     const lower = token.toLowerCase();
     if (!intent) {
       if (!isMobilePlanIntent(lower)) {
-        throw new Error(`Unknown plan intent '${token}'. Expected one of: ${MOBILE_PLAN_INTENTS.join(", ")}.`);
+        const near = nearestFlag(lower, MOBILE_PLAN_INTENTS);
+        throw new Error(`Unknown plan intent '${token}'.${near ? ` Did you mean ${near}?` : ""} Expected one of: ${MOBILE_PLAN_INTENTS.join(", ")}.`);
       }
       intent = lower;
     } else {
-      throw new Error(`Unexpected extra argument '${token}'. Usage: ${BRAND.CLI} apple plan <${MOBILE_PLAN_INTENTS.join("|")}> [--ask]`);
+      // A flag typed without its dashes (`ask`, `text`) or a second intent.
+      const nearFlag = isMobilePlanIntent(lower) ? null : nearestFlag(`--${lower.replace(/^-+/, "")}`, PLAN_FLAGS);
+      const hint = isMobilePlanIntent(lower)
+        ? " A plan takes one intent."
+        : nearFlag ? ` Did you mean ${nearFlag}?` : "";
+      throw new Error(`Unexpected extra argument '${token}'.${hint} Usage: ${BRAND.CLI} apple plan <${MOBILE_PLAN_INTENTS.join("|")}> [--ask]`);
     }
   }
 

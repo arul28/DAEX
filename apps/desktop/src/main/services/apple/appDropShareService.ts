@@ -97,6 +97,9 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
     const isSameAccount = (): boolean => (deps.getAccountId?.() ?? null) === startAccountId;
     const pin = (store: AppDropVaultStore | null | undefined, prefix: string): AppDropVaultStore | null => (store
       ? {
+        ...(!prefix && startAccountId && store.listKeys
+          ? { listKeys: () => isSameAccount() ? store.listKeys!() : { keys: [], incomplete: true } }
+          : {}),
         get: (key) => (isSameAccount() ? store.get(`${prefix}${key}`) : null),
         set: (key, value) => (writable && isSameAccount() ? store.set(`${prefix}${key}`, value) : false),
       }
@@ -137,12 +140,20 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
       agentCaller: target.agentCaller === true,
       localCaller: target.localCaller === true,
     });
-    const safeSubPath = target.path != null ? appleWorkspacePath(scopedRoot, target.path) : null;
+    let safeSubPath = target.path != null ? appleWorkspacePath(scopedRoot, target.path) : null;
     const ipaPath = target.ipaPath != null ? appleWorkspacePath(scopedRoot, target.ipaPath, "file") : null;
     // An app's folder or `.ipa` never lives in DAEX's own data, where other lanes nest.
     for (const [flag, inside] of [["--path", safeSubPath], ["the .ipa", ipaPath]] as const) {
       if (inside && entersDaexData(path.relative(scopedRoot, inside))) {
         throw markExpected(new Error(`${flag} ${path.relative(scopedRoot, inside)} is inside ${BRAND.NAME}'s own data, where other lanes work; nothing was built or shared. Name the app's own folder.`), "user");
+      }
+    }
+    if (!ipaPath && !/\.(xcodeproj|xcworkspace)$/i.test(safeSubPath ?? "")) {
+      const supplied = safeSubPath ?? scopedRoot;
+      const { detectAppleAppFact } = await import("./applePlanAppDetect");
+      const { candidateTargets } = await detectAppleAppFact({ rootPath: supplied });
+      if (candidateTargets.length === 1) {
+        safeSubPath = appleWorkspacePath(supplied, candidateTargets[0]!.path);
       }
     }
     const standaloneRoot = deps.isStandaloneRoot && await deps.isStandaloneRoot(scopedRoot, target.laneId ?? null) ? scopedRoot : null;
@@ -176,22 +187,22 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
       forceNewLink: target.forceNewLink ?? false,
     });
     const blockers = [...(buildPlan?.blockers ?? []), ...inspected.blockers];
-    const linkStep = inspected.linkAction === "update"
-      ? `Upload it to AppDrop as a new version of ${inspected.existingShareUrl ?? "the saved link"} (testers keep the same link).`
+    const source = buildPlan?.buildsOn === "cloud"
+      ? `Your source goes to ${BRAND.CLOUD_NAME}. AppDrop gets the app.`
+      : "Your source stays here. AppDrop gets only the app.";
+    const install = "Open the link in Safari on iPhone. First install needs Developer Mode, AppDrop’s VPN profile and a free Apple ID.";
+    const link = inspected.linkAction === "update"
+      ? `Update ${inspected.existingShareUrl ?? "the saved link"}.`
       : inspected.linkAction === "unknown"
-        ? `Upload it to AppDrop: a new version of the saved link when the built app has the same bundle id${inspected.existingShareUrl ? ` (${inspected.existingShareUrl})` : ""}, else a NEW public link anyone with it can install.`
-        : "Upload it to AppDrop as a NEW public link: anyone with the link can install it.";
-    const buildStep = buildPlan
-      ? `Build an unsigned ARM64 .ipa ${buildPlan.buildsOn === "local-mac" ? "on this Mac (0 cloud credits)" : `on the ${BRAND.CLOUD_NAME} unsigned .ipa runner (your source is uploaded there)`}`
-        + `${buildPlan.needsPrebuild ? " after expo prebuild" : ""}${buildPlan.needsPodInstall ? " after pod install" : ""}.`
-      : "Use the .ipa you passed (no build).";
+        ? "Reuse the saved link for the same app, otherwise create a public link."
+        : "Create a public link anyone can use.";
     return {
       ...inspected,
       ipaSource: ipaPath ? "prebuilt" : "build",
       build: buildPlan,
       ready: blockers.length === 0,
       blockers,
-      wouldDo: [buildStep, linkStep, "Save the link's management key in your DAEX account vault (never printed)."],
+      wouldDo: [source, install, link],
     };
   }
 
@@ -276,8 +287,11 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
 
   /** `daex apple share revoke`: ask AppDrop to delete a link and drop DAEX's saved key for it. */
   async function revoke(revokeArgs: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean; localCaller?: boolean; link?: string | null; all?: boolean; forget?: boolean; dryRun?: boolean } = {}) {
-    const { provider } = providerFor(revokeArgs.dryRun !== true);
+    const { provider, isSameAccount } = providerFor(revokeArgs.dryRun !== true);
     const result = await provider.revoke({
+      beforeRevoke: () => {
+        if (disposed || !isSameAccount()) throw markExpected(new Error("AppDrop account changed. Retry revocation."), "user");
+      },
       linkOrId: revokeArgs.link ?? null,
       ...(await scopeForRoot(revokeArgs)),
       all: revokeArgs.all === true,

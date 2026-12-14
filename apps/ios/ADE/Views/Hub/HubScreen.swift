@@ -64,6 +64,8 @@ struct HubScreen: View {
   /// several computers reconnect (`HubResumeSettle`).
   @State private var resumeSettle = HubResumeSettle()
   @State private var resumeSettleTask: Task<Void, Never>?
+  /// Folds the rebuilds roster traffic asks for (`HubRosterRebuildThrottle`).
+  @State private var rosterRebuildThrottle = HubRosterRebuildThrottle()
   /// The app went to the background since it was last in front.
   @State private var wasInBackground = false
   @State private var personalChatsPresented = false
@@ -500,6 +502,10 @@ struct HubScreen: View {
       guard hubPresentationKey != nil else { return }
       rebuildHubProjectPresentations()
     }
+    .task(id: hubRosterRevisionKey) {
+      guard hubRosterRevisionKey != nil else { return }
+      requestRosterRebuild()
+    }
     .task(id: rosterRequestKey) {
       guard rosterRequestKey != nil, canShowProjects else { return }
       // Use delta-preserving subscribe instead of `requestRosterSnapshot()`,
@@ -522,8 +528,9 @@ struct HubScreen: View {
         try? await Task.sleep(nanoseconds: 3_000_000_000)
       }
     }
-    .task(id: machineFleet.machines) { rebuildHubProjectPresentations() }
-    .onChange(of: machineFleet.restingCloudMachines) { _, _ in rebuildHubProjectPresentations() }
+    .task(id: machineFleet.machines) { requestRosterRebuild() }
+    .onChange(of: machineFleet.restingCloudMachines) { _, _ in requestRosterRebuild() }
+    .onDisappear { rosterRebuildThrottle.cancel() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in rebuildHubProjectPresentations() }
     .task(id: accountRebuildKey) {
       guard accountRebuildKey != nil else { return }
@@ -1374,13 +1381,19 @@ struct HubScreen: View {
     }.joined(separator: "|")
     return [
       projectKey,
-      String(syncService.rosterRevision),
+      // A launch the person started shows its rail at once.
       String(syncService.chatLaunchRevision),
       syncService.activeProjectId ?? "",
       String(syncService.isProjectSwitching),
       // "Only on <computer>" shows only while that computer is reachable.
       String(describing: syncService.connectionState),
     ].joined(separator: "#")
+  }
+
+  /// Roster traffic: rebuilt through `requestRosterRebuild`, not at once.
+  private var hubRosterRevisionKey: Int? {
+    guard hubIsActive else { return nil }
+    return syncService.rosterRevision
   }
 
   private var rosterRequestKey: String? {
@@ -1513,7 +1526,16 @@ struct HubScreen: View {
     rebuildHubProjectPresentations()
   }
 
+  /// A rebuild that roster traffic asked for: a delta from any computer, or
+  /// the fleet republishing its machines. The first runs at once; the rest
+  /// within `HubRosterRebuildThrottle.interval` fold into one trailing rebuild.
+  private func requestRosterRebuild() {
+    rosterRebuildThrottle.request { rebuildHubProjectPresentations() }
+  }
+
   private func rebuildHubProjectPresentations() {
+    // Any rebuild covers what a pending trailing one would have done.
+    rosterRebuildThrottle.didRebuild()
     let focusedProjects = hubProjects
     // A machine whose work is not listed (offline past its reconnect window,
     // parked, disconnected) keeps its project cards but adds no chats or

@@ -554,6 +554,19 @@ fails closed (`machine_key_unavailable`). The outcome is
 `routeHealth.accountDirectory` in `sync.getStatus`, `daex sync status` and the
 This computer card.
 
+The heartbeat also says whether an agent ever ran on the install
+(`chatStarted`, from `usage/chatStartedMarker.ts`: a file in the DAEX home
+that a chat send, a CLI session start or any settled turn writes, in the brain
+or the desktop's in-process runtime). It is a yes or no and nothing else, and
+it does not wait on the analytics opt-in. "No" is sent only for an install
+this build saw from a fresh start (no project or personal chat when the brain
+first made the file); one used before stays unknown (null) until an agent runs.
+`0122_machine_chat_started.sql` stores it on the row, once 1 never back; older
+builds send none (null). Only
+the getting-started emails read it (`apps/account-directory/src/lifecycleEmail/campaigns.ts`,
+`welcomeEmail.ts`), so they never tell an active desktop person to send a
+first prompt.
+
 Sleep is stated, not inferred. `0006_machine_power.sql` adds `power`,
 `sleep_state` and `sleep_state_at`; the register upsert coalesces them. On
 suspend the desktop calls `machine.reportPowerTransition` within 2 s and the

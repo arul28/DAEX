@@ -28,8 +28,8 @@ let loadFailed = false;
 let loading: Promise<void> | null = null;
 
 function loadKatex(): Promise<void> {
-  loading ??= Promise.all([import("katex"), import("katex/dist/katex.min.css")])
-    .then(([module]) => {
+  loading ??= import("./katexLoader")
+    .then((module) => {
       katex = module.default;
     })
     .catch((error: unknown) => {

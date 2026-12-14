@@ -212,6 +212,7 @@ const METHOD_COMMAND_WORDS: Record<string, string> = {
   findInPage: "find",
   stopFindInPage: "find-stop",
   readText: "text",
+  getConsoleLog: "console",
   setDevTools: "devtools",
   setNetworkLogging: "network",
   getNetworkLog: "network",

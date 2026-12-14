@@ -376,4 +376,47 @@ describe("layerStore", () => {
     expect(isWindowsTransientLockError(busyErr, "darwin")).toBe(false);
     expect(isWindowsTransientLockError(Object.assign(new Error("denied"), { code: "EACCES" }), "linux")).toBe(false);
   });
+
+  it("retires stale layer selections cleanly after a shell upgrade without emitting failure telemetry", () => {
+    const root = makeTempDir("ade-layer-retire-");
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    const events: unknown[] = [];
+    const store = createLayerStore({
+      layersRootDir: root,
+      component: "desktop",
+      onEvent: (event) => events.push(event),
+    });
+
+    const staged = store.stage({
+      ...makeSignedLayer({ id: "1-oldshell001", version: "1.2.101", seq: 1 }, kp.privateKey),
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+    expect(staged.ok).toBe(true);
+    if (!staged.ok) return;
+    expect(store.activate(staged.layerId, { keySet, runtimeEnv: RUNTIME }).ok).toBe(true);
+    expect(store.readState().current).toBe(staged.layerId);
+
+    // Shell upgrades to 1.2.101 (same version as the previously active layer).
+    const upgradedRuntime: LayerRuntimeEnv = { ...RUNTIME, shellVersion: "1.2.101" };
+    const first = store.resolveActive({ keySet, runtimeEnv: upgradedRuntime });
+    expect(first).toEqual({
+      kind: "builtin",
+      reason: "layer_not_newer_than_shell",
+      fallbackFrom: staged.layerId,
+    });
+    expect(events).toEqual([]);
+    expect(store.readState().current).toBeNull();
+    expect(store.readState().previousGood).toEqual([]);
+
+    // Subsequent boots see no active layer and emit zero telemetry.
+    const second = store.resolveActive({ keySet, runtimeEnv: upgradedRuntime });
+    expect(second).toEqual({
+      kind: "builtin",
+      reason: "no_active_layer",
+      fallbackFrom: null,
+    });
+    expect(events).toEqual([]);
+  });
 });

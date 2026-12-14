@@ -103,7 +103,7 @@
    refresh, and the dialog's blurred scrim makes each frame redraw the whole
    window on macOS. A step moves a cloud well under a pixel. The drift moves
    only transforms on its own layer, so it stays plain CSS
-   (`data-loop-clock="off"`, `steppedLoopClock.ts`). It holds still after 10 s with no input (`caret-resting`)
+   (`data-loop-clock="off"`, `steppedLoopClock.ts`). It holds still after 10 s with no input (`data-caret-resting`)
    and while the window is not in front (`data-resting`). */
 .ade-wn-sky-cloud,
 .ade-wn-sky-bank-row--back {
@@ -111,7 +111,10 @@
 }
 .ade-wn-sky-cloud[data-cloud="2"] { animation-duration: 120s; animation-timing-function: steps(960); animation-delay: -40s; }
 .ade-wn-sky-bank-row--back { animation-duration: 160s; animation-timing-function: steps(1280); }
-html.caret-resting .ade-wn-sky *,
+/* Name the drifting boxes: `html.caret-resting .ade-wn-sky *` (a universal
+   subject under the root class) restyled the whole document, ~18 ms for 3,000
+   elements, on the first key after every 10 s rest (`caretRest.ts`). */
+html[data-caret-resting] :is(.ade-wn-sky-cloud, .ade-wn-sky-bank-row--back),
 .ade-wn-sky[data-resting] * {
   animation-play-state: paused !important;
 }

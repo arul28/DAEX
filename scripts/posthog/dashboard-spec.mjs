@@ -46,6 +46,7 @@ export const EVENTS = Object.freeze({
   CLOUD_IDLE_CLEANUP: "ade_cloud_idle_cleanup",
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
+  FREE_MODELS_REFUSED: "ade_free_models_refused",
   UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
@@ -153,6 +154,8 @@ export const PROPERTIES = Object.freeze({
   MACHINE_ID: "machine_id",
   ERROR_CODE: "error_code",
   CODE: "code",
+  // Which DAEX Free Models rule refused a call (`ade_free_models_refused`).
+  SCOPE: "scope",
   // A closed bucket of a count: "0", "1", "2_5", "6_plus".
   COUNT_BUCKET: "count_bucket",
   // The welcome email's form: `start` (no computer yet) or `first_chat`.
@@ -365,6 +368,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
   EVENTS.GITHUB_APP_CONNECT,
+  EVENTS.FREE_MODELS_REFUSED,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -416,7 +420,7 @@ function trends({
               },
             }
           : {}),
-      filterTestAccounts: false,
+      filterTestAccounts: !includeInternal,
     },
   };
 }
@@ -437,7 +441,7 @@ function funnel({ series, dateFrom = "-90d", windowInterval = 7, windowUnit = "d
         funnelWindowInterval: windowInterval,
         funnelWindowIntervalUnit: windowUnit,
       },
-      filterTestAccounts: false,
+      filterTestAccounts: true,
     },
   };
 }
@@ -473,7 +477,7 @@ function retention({
         retentionReference: "total",
         totalIntervals: intervals,
       },
-      filterTestAccounts: false,
+      filterTestAccounts: true,
     },
   };
 }
@@ -490,18 +494,20 @@ function eventsTable({ event, select, properties = [], dateFrom = "-90d", limit 
       after: dateFrom,
       orderBy: ["timestamp DESC"],
       limit,
+      filterTestAccounts: true,
     },
   };
 }
 
 /**
  * A HogQL table. The query names its events and properties the same way a
- * HogQL filter does, so the validator checks them against the catalog.
+ * HogQL filter does, so the validator checks them against the catalog. Its
+ * `{filters}` placeholder applies the project's test account filters.
  */
 function hogqlTable(query) {
   return {
     kind: "DataTableNode",
-    source: { kind: "HogQLQuery", query },
+    source: { kind: "HogQLQuery", query, filters: { filterTestAccounts: true } },
   };
 }
 
@@ -1579,6 +1585,7 @@ export const dashboardSpec = Object.freeze({
             `  and ifNull(toString(person.properties.${PROPERTIES.IS_INTERNAL}), '') != 'true'`,
             `  and ifNull(toString(properties.${PROPERTIES.REVIEW_CONTEXT}), '') != 'app_review'`,
             `  and ifNull(toString(properties.${PROPERTIES.ENVIRONMENT}), '') != 'ci'`,
+            "  and {filters}",
             "group by domain, action",
             "order by first_seen desc",
             "limit 50",
@@ -1606,6 +1613,19 @@ export const dashboardSpec = Object.freeze({
             breakdown: PROPERTIES.KIND,
             interval: "day",
             dateFrom: "-30d",
+          }),
+        ),
+        insight(
+          "free-models-refusals-by-code-and-scope",
+          "DAEX Free Models refusals by code and scope",
+          "Accounts a DAEX Free Models call was refused for (403, 424 or 429, `ade_free_models_refused`), by closed code and scope, last 14 days: no ad asked for (slowed or paused), the account's or every account's minute, the day, Gravity's `provider_rate_limited`, or a gate. Splits the desktop's `rate_limit` failures by cause. Capped at 6 events per account, code and scope a day.",
+          trends({
+            series: [eventNode(EVENTS.FREE_MODELS_REFUSED, "Accounts", { math: "dau" })],
+            breakdowns: [PROPERTIES.CODE, PROPERTIES.SCOPE],
+            dateFrom: "-14d",
+            interval: "day",
+            display: "ActionsBarValue",
+            breakdownLimit: 30,
           }),
         ),
         insight(

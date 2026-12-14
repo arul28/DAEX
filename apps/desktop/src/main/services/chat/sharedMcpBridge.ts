@@ -98,6 +98,10 @@ export async function leaseAppsBridge(scope: {
   isPersonalChat: boolean;
   trigger: string;
 }, call: (args: Rpc) => Promise<unknown>) {
+  // One handshake only. Never share metadata between leases or serve it
+  // on a refresh, reconnect, paginated request or another client's query.
+  let handshake = 0;
+  let initialList: { result: object; expires: number } | undefined;
   return leaseMcpBridge({
     async rpc(rpcBody) {
       const { id, method } = rpcBody;
@@ -106,7 +110,25 @@ export async function leaseAppsBridge(scope: {
       // implements standard MCP only, so avoid a serialized WAN round trip.
       if (method === "server/discover") return { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } };
       try {
-        const reply = await call({ ...scope, rpcBody });
+        const params = rpcBody.params as { clientInfo?: { name?: string } } | undefined;
+        const includeTools = method === "initialize" && params?.clientInfo?.name === "claude-code";
+        const generation = ++handshake;
+        const list = initialList;
+        initialList = undefined;
+        if (method === "tools/list" && params == null && list && performance.now() < list.expires) {
+          return { jsonrpc: "2.0", id, result: list.result };
+        }
+        let reply = await call({ ...scope, rpcBody, ...(includeTools ? { includeTools } : {}) });
+        if (includeTools && reply && typeof reply === "object" && "daexInitialize" in reply && "daexToolsList" in reply) {
+          const tools = reply.daexToolsList as { result?: { tools?: unknown } } | null;
+          reply = reply.daexInitialize;
+          if (
+            generation === handshake && tools?.result && Array.isArray(tools.result.tools)
+            && reply && typeof reply === "object" && "result" in reply
+          ) {
+            initialList = { result: tools.result, expires: performance.now() + 1000 };
+          }
+        }
         return reply && typeof reply === "object" && "jsonrpc" in reply
           ? { ...reply, id } : { jsonrpc: "2.0", id, result: reply };
       } catch (error) {

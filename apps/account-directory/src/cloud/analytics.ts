@@ -1,5 +1,5 @@
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
-import type { CloudPlanId, CloudTierId } from "./contract";
+import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { logCloud, type CloudEnv } from "./store";
 
@@ -480,6 +480,82 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
         ...(event.billedMinutes != null ? { billed_minutes: event.billedMinutes } : {}),
         ...(event.provider ? { provider: event.provider } : {}),
         ...(event.route ? { route: event.route } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/* ---- DAEX Free Models refusals (`freeModels.ts`) ---- */
+
+/** The refusal's closed code: what the call's answer says in `error.code`. */
+export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_limited";
+
+/**
+ * Which rule refused, for the codes that several rules share:
+ * - `gate`: a rule before any limit (switch, GitHub lock, yes, watcher, country);
+ * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
+ * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
+ * - `daily`: the account's day (`free_models_limit`, a 403);
+ * - `upstream`: Gravity or the paid fallback refused or failed (with `upstream`).
+ */
+export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "upstream";
+
+export type FreeModelsRefusalEvent = {
+  code: FreeModelsRefusalCode;
+  /** Only 403, 424 and 429 refusals are recorded. */
+  httpStatus: 403 | 424 | 429;
+  scope: FreeModelsRefusalScope;
+  upstream?: "gravity" | "fallback";
+  /** The account's plan when the refusal read it (`planIdOf`); absent before that read. */
+  plan?: CloudPlanId;
+};
+
+/** Events one account sends a UTC day for one code and scope: enough to say which refusal fired, never a retry loop's every call. */
+export const FREE_MODELS_REFUSAL_EVENTS_PER_DAY = 6;
+
+/** The account's day count of one refusal (`cloud_sponsored_days`, under the account): also read as a sign of work (`lifecycleEmail/campaigns.ts`). */
+export const freeModelsRefusalKind = (code: FreeModelsRefusalCode, scope: FreeModelsRefusalScope): string => `fm_refused:${code}:${scope}`;
+
+/**
+ * A DAEX Free Models call refused with a 403, 424 or 429. Always counted for
+ * the account, code and scope a UTC day (`freeModelsRefusalKind`), so the
+ * server knows the account tried a call even when the refusal came before any
+ * other row. While that day's count is at most
+ * `FREE_MODELS_REFUSAL_EVENTS_PER_DAY`, also one `ade_free_models_refused`
+ * with its closed code and scope (the desktop's `ade_error` sees only
+ * `rate_limit`), one uuid per account, code, scope and minute. Closed values
+ * only: never the prompt, the chat, the model's words, an address or an IP.
+ * After the answer (`waitUntil`); a failure never touches the call.
+ */
+export function captureFreeModelsRefusal(
+  env: AnalyticsEnv & { DB: D1Database },
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: FreeModelsRefusalEvent,
+  now: number,
+): void {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const minute = Math.floor(now / MINUTE_MS) * MINUTE_MS;
+  hold(waitUntil, (async () => {
+    const counted = await env.DB.prepare(`
+      insert into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, ?, 1)
+      on conflict (day, user_id, kind) do update set count = count + 1
+      returning count
+    `).bind(day, userId, freeModelsRefusalKind(event.code, event.scope)).first<{ count: number }>();
+    if (!env.POSTHOG_PROJECT_TOKEN?.trim() || (counted?.count ?? Infinity) > FREE_MODELS_REFUSAL_EVENTS_PER_DAY) return;
+    await sendAnalyticsEvent(env, {
+      event: "ade_free_models_refused",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-free-models-refused-v1:${userId}:${event.code}:${event.scope}:${minute}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        code: event.code,
+        http_status: event.httpStatus,
+        scope: event.scope,
+        ...(event.upstream ? { upstream: event.upstream } : {}),
+        ...(event.plan ? { plan: event.plan } : {}),
         $geoip_disable: true,
       },
     });
