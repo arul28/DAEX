@@ -2463,6 +2463,8 @@ DAEX browser
     $ daex browser text --tab <tab-id> --text          Read the page's text (main content)
     $ daex browser text --tab <tab-id> --offset 20000 --text
     $ daex browser text --tab <tab-id> --selector "#content" --max-chars 5000
+    $ daex browser console --tab <tab-id> --text       Read recent console logs (read-only)
+    $ daex browser console --tab <tab-id> --errors --limit 20 --text
     $ daex browser find --tab <tab-id> "checkout"
     $ daex browser find-stop --tab <tab-id>
     $ daex browser devtools --tab <tab-id> --mode bottom
@@ -2530,8 +2532,10 @@ DAEX browser
     --diagnostics, --no-diagnostics
                          Include or skip console/network diagnostics in observations.
     --max-elements <n>   Cap DOM elements captured per observation (default 80).
-    --limit <n>          Trace/network entries to show for browser trace or network, or
-                         downloads for browser downloads (default 20/50).
+    --limit <n>          Trace/console/network entries to show (default 20/50), or
+                         downloads for browser downloads.
+    --level <lvl>        Console level filter for browser console (error, warning, info, debug, log).
+    --errors             Only error-level entries for browser console (or failed entries for network/har).
     --device <preset>    Emulation preset for browser emulate/open: desktop, iphone-17,
                          iphone-17-pro, iphone-17-pro-max, ipad, pixel, responsive.
     --width/--height <n> Custom emulation viewport for browser emulate.

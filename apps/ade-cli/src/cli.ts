@@ -1353,6 +1353,7 @@ export type FormatterId =
   | "browser-dev-servers"
   | "browser-dev-server-stop"
   | "browser-text"
+  | "browser-console"
   | "browser-sessions"
   | "browser-observation"
   | "browser-trace"
@@ -5148,6 +5149,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser text --tab <tab-id> --text          Read the page's text (main content)
     $ daex browser text --tab <tab-id> --offset 20000 --text
     $ daex browser text --tab <tab-id> --selector "#content" --max-chars 5000
+    $ daex browser console --tab <tab-id> --text       Read recent console logs (read-only)
+    $ daex browser console --tab <tab-id> --errors --limit 20 --text
     $ daex browser find --tab <tab-id> "checkout"
     $ daex browser find-stop --tab <tab-id>
     $ daex browser devtools --tab <tab-id> --mode bottom
@@ -5215,8 +5218,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --diagnostics, --no-diagnostics
                          Include or skip console/network diagnostics in observations.
     --max-elements <n>   Cap DOM elements captured per observation (default 80).
-    --limit <n>          Trace/network entries to show for browser trace or network, or
-                         downloads for browser downloads (default 20/50).
+    --limit <n>          Trace/console/network entries to show (default 20/50), or
+                         downloads for browser downloads.
+    --level <lvl>        Console level filter for browser console (error, warning, info, debug, log).
+    --errors             Only error-level entries for browser console (or failed entries for network/har).
     --device <preset>    Emulation preset for browser emulate/open: desktop, iphone-17,
                          iphone-17-pro, iphone-17-pro-max, ipad, pixel, responsive.
     --width/--height <n> Custom emulation viewport for browser emulate.
@@ -21856,13 +21861,14 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       ],
     };
   }
-  return {
-    kind: "execute",
-    label: `app-control ${sub}`,
-    steps: [
-      appControlStep("result", sub, collectGenericObjectArgs(args)),
-    ],
-  };
+  throw new CliUsageError(
+    `'daex app-control ${sub}' is not a command. Supported verbs: `
+    + "status, logs, launch, connect, targets, attach-target, stop, claim, terminal, "
+    + "focus, minimize, show, screenshot, snapshot, observe, inspect, select, click, "
+    + "right-click, hover, fill, clear, type, press, key, scroll, wait, trace, windows, "
+    + "switch-window, drivers, record, proof, actions, help. See 'daex help app-control' or "
+    + "'daex actions list --domain app_control'.",
+  );
 }
 
 /**
@@ -21898,6 +21904,7 @@ const BROWSER_SESSION_SUBCOMMANDS = {
   findStop: ["find-stop", "stop-find"],
   find: ["find", "find-in-page", "search-page"],
   text: ["text", "read", "read-text", "page-text"],
+  console: ["console", "console-log", "logs"],
   devtools: ["devtools", "dev-tools", "inspector"],
   network: ["network", "net", "requests"],
   har: ["har", "export-har"],
@@ -23173,6 +23180,30 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ],
     };
   }
+  if (isBrowserSubcommand(sub, "console")) {
+    const level = readValue(args, ["--level"]);
+    const errorsOnly = readFlag(args, ["--errors", "--failed"]);
+    const filter = readValue(args, ["--filter", "--match", "--grep"]);
+    const limit = readNumberOption(args, ["--limit", "--entries"]);
+    return {
+      kind: "execute",
+      label: "browser console",
+      steps: [
+        actionStep(
+          "result",
+          "built_in_browser",
+          "getConsoleLog",
+          collectGenericObjectArgs(args, {
+            ...readBrowserOwnedTabTargetArgs(args),
+            ...(level ? { level } : {}),
+            ...(errorsOnly ? { errorsOnly: true } : {}),
+            ...(filter ? { filter } : {}),
+            ...(limit == null ? {} : { limit }),
+          }),
+        ),
+      ],
+    };
+  }
   if (isBrowserSubcommand(sub, "find")) {
     // `--text` is the global output switch, not this command's value.
     const explicitText = readValue(args, ["--query", "--find"]);
@@ -23911,7 +23942,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   // instead of sending an action name the runtime does not have.
   if (sub === "eval" || sub === "evaluate" || sub === "exec" || sub === "js") {
     throw new CliUsageError(
-      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
+      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser text --tab <tab-id> --text\`, \`daex browser console --tab <tab-id> --text\`, or \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
     );
   }
   return refuseUnknownSubcommand("browser", "built_in_browser", sub);
@@ -45603,6 +45634,26 @@ function formatBrowserText(value: unknown): string {
   return [...header, "", text || "(no text on this page)", ...footer].join("\n");
 }
 
+function formatBrowserConsole(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const entries = firstArray(result, ["entries"]);
+  const recorded = typeof result.recordedCount === "number" ? result.recordedCount : entries.length;
+  const matched = typeof result.matchedCount === "number" ? result.matchedCount : recorded;
+  const suppressed = typeof result.suppressedCount === "number" ? result.suppressedCount : 0;
+  const matchedPart = matched !== recorded ? `, ${matched} matched` : "";
+  const suppressedPart = suppressed > 0 ? `, ${suppressed} suppressed` : "";
+  const header = `${asString(result.url) ?? `${BRAND.NAME} browser console`} (${entries.length} shown of ${recorded}${matchedPart}${suppressedPart})`;
+  if (entries.length === 0) return `${header}\n(no console entries)`;
+  const lines = entries.map((entry) => {
+    const level = (asString(entry.level) ?? "log").toUpperCase();
+    const message = asString(entry.message) ?? "";
+    const source = asString(entry.sourceId);
+    const line = typeof entry.line === "number" && entry.line > 0 ? `:${entry.line}` : "";
+    return `[${level}] ${message}${source ? ` (${source}${line})` : ""}`;
+  });
+  return [header, ...lines].join("\n");
+}
+
 function formatBrowserDevServers(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const servers = firstArray(result, ["servers"]);
@@ -47589,6 +47640,8 @@ function formatTextOutput(
       return formatBrowserDevServerStop(value);
     case "browser-text":
       return formatBrowserText(value);
+    case "browser-console":
+      return formatBrowserConsole(value);
     case "work-tools-state":
       return formatWorkToolsState(value);
     case "work-tool-show":
@@ -47916,6 +47969,7 @@ function inferFormatter(
   if (label === "browser dev servers") return "browser-dev-servers";
   if (label === "browser dev server stop") return "browser-dev-server-stop";
   if (label === "browser text") return "browser-text";
+  if (label === "browser console") return "browser-console";
   if (label === "work tools state") return "work-tools-state";
   if (
     label === "browser session start" ||

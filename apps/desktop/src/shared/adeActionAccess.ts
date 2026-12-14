@@ -772,7 +772,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
   built_in_browser: {
     live: "all",
     read: [
-      "getStatus", "getDevServers", "listSessions", "getTrace", "readText", "getNetworkLog",
+      "getStatus", "getDevServers", "listSessions", "getTrace", "readText", "getConsoleLog", "getNetworkLog",
       "listDownloads", "waitForDownload", "readClipboard",
       // Messages on the person's Mac: reached only through the `messages`
       // domain; the RPC server refuses them as browser actions.
