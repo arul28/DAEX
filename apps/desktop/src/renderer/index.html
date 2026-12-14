@@ -7,6 +7,23 @@
     <title>DAEX</title>
   </head>
   <body>
+    <style>
+      #boot-shell { position:fixed; inset:0; z-index:20; background:#141416; color:#eee; font:14px system-ui; color-scheme:light dark }
+      @media (prefers-color-scheme: light) { #boot-shell { background:#f8f8f9; color:#202022 } }
+      #boot-shell header { height:44px; padding-left:90px; line-height:44px; -webkit-app-region:drag }
+      #boot-shell strong { position:absolute; top:40%; left:50%; transform:translateX(-50%); font-size:28px; letter-spacing:-1px }
+      #boot-input { position:absolute; box-sizing:border-box; color:inherit; background:inherit; border:none; border-radius:9px; outline:1px solid currentColor; outline-offset:8px; resize:none }
+      #boot-shell.committed { pointer-events:none; background:transparent!important }
+      #boot-shell.committed :is(header,strong) { display:none }
+      #boot-shell.committed textarea { pointer-events:auto; background:Canvas; color:CanvasText }
+      #boot-shell.unclaimed { display:flex; align-items:center; gap:12px; inset:auto 24px 24px; padding:18px; background:Canvas!important; color:CanvasText; border-radius:14px; pointer-events:auto }
+      #boot-shell.unclaimed textarea { position:static; flex:1; max-width:80%; min-height:44px }
+    </style>
+    <div id="boot-shell" hidden>
+      <header id="boot-tab" hidden></header>
+      <strong>DAEX</strong>
+      <textarea id="boot-input" aria-label="New chat" hidden></textarea>
+    </div>
     <div id="root"></div>
     <script type="module" src="/main.tsx"></script>
   </body>

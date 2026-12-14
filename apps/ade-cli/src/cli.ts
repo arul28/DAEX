@@ -549,7 +549,7 @@ import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_M
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
 import { ASC_HELP } from "./cliAscHelp";
-import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
+import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../desktop/src/shared/mcpCatalogueIndex";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
 import { resolveRepoRoot } from "../../desktop/src/main/services/projects/projectService";
@@ -1017,7 +1017,7 @@ import { ADE_DIR_NAMES, defaultHomeSpellings, hasAdeDirIn, resolveLaneAdeDir, re
 function catalogueNameLines(): string {
   const lines: string[] = [];
   let line = "";
-  for (const id of MCP_CATALOGUE.filter((entry) => !entry.native).map((entry) => entry.id)) {
+  for (const [id] of MCP_CATALOGUE_SETTINGS_INDEX) {
     const next = line ? `${line}, ${id}` : id;
     if (next.length > 72 && line) {
       lines.push(`${line},`);
@@ -37342,7 +37342,7 @@ async function runServe(
     // any cloud approval card asked during boot or from `cloud.call` finds its
     // asking chat immediately.
     const scopedChats = crossScopeChats;
-    const { setCloudCardChatLocator } = await import("../../desktop/src/main/services/adeActions/registry");
+    const { setCloudCardChatLocator } = await import("../../desktop/src/main/services/adeActions/cloudChatHooks");
     setCloudCardChatLocator(async (chatSessionId) => {
       const located = await scopedChats.locateChat(chatSessionId, { boot: false });
       const chat = located?.runtime.agentChatService;

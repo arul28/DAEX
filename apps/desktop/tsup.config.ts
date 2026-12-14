@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { lazyCommonJs } from "../../scripts/build/lazyCommonJs";
 import { defineConfig } from "tsup";
 import { assertPublicPostHogToken } from "../../scripts/posthog/publicPostHogToken";
 import { asciiBundleSource } from "../../scripts/build/asciiBundleSource";
@@ -86,7 +87,14 @@ export default defineConfig({
   // Keeps the bundle's source pure ASCII, which V8 stores at one byte per character; see the plugin.
   plugins: [asciiBundleSource()],
   // One import wrapper per Node built-in instead of one per importing module; see the plugin.
-  esbuildPlugins: [sharedNodeBuiltins()],
+  esbuildPlugins: [
+    sharedNodeBuiltins(),
+    // Watch mode rewrites files in place. Keep it single-file so a running
+    // window cannot request a previous build's now-deleted chunk.
+    ...(devMainReadyMarker || process.argv.includes("--watch") ? [] : [
+      lazyCommonJs(["main/main"], /\/(chromiumDemoEngine|mcpOAuthRenewal|messages|scenePreviewRenderer|diagnosticReportService|prBodyProofStaging|storageInsightsService|cursorSdkPool|inProcessProjectRuntimeModules|projectHealthService|adeRpcServer|freeModelsRelay|ascProcess|projectBrowserService|tempCleanupService|orphanedAgentProcessReaper)$/),
+    ]),
+  ],
   // The plugin strips `node:` itself; tsup's own plugin would run first and claim those imports.
   removeNodeProtocol: false,
   // Inline build-time env variables so they're available in the packaged app.

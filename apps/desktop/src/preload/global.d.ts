@@ -1482,6 +1482,10 @@ declare global {
         getProject: () => Promise<ProjectInfo | null>;
         /** Drops every per-copy read kept in the preload, on a sign-out or another account. */
         dropAccountOwnedReads?: () => void;
+        getBootWindowSession?: () => Promise<{
+          binding: OpenProjectBinding | null;
+          repositoryTabs?: SavedWindowRepositoryTabs | null;
+        }>;
         getWindowSession: () => Promise<{
           windowId: number | null;
           project: ProjectInfo | null;

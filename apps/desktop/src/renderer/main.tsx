@@ -1,3 +1,4 @@
+import { showBootShell } from "./lib/bootShell";
 import { QUICK_PROMPT_ROUTE_HASH } from "../shared/quickPromptRoute";
 
 // Launch timing (`ade:boot:*`, see `markBoot`): the entry chunk runs.
@@ -19,6 +20,7 @@ void (async () => {
     return;
   }
   if (!hasElectronPreload) await import("./browserMock");
+  else showBootShell();
   try { performance.mark("ade:boot:boot-import"); } catch { /* diagnostics only */ }
   await import("./rendererBoot");
 })();

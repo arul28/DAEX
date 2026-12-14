@@ -42,6 +42,20 @@ function packagedAdeCliResources(options = {}) {
     if (!entry || typeof entry.from !== "string" || typeof entry.to !== "string") return [];
     const destination = normalizeResourcePath(entry.to);
     if (destination !== "ade-cli" && !destination.startsWith("ade-cli/")) return [];
+    // Mirror the builder glob with concrete sibling files. Treating the
+    // entire dist directory as shipped would defeat the dependency gate.
+    if (entry.from === "../ade-cli/dist" && destination === "ade-cli" && entry.filter?.includes("lazy-*.cjs")) {
+      const root = path.resolve(desktopRoot, entry.from);
+      if (options.allowMissingSources && !fs.existsSync(root)) return [];
+      return fs.readdirSync(root, { withFileTypes: true })
+        .filter(file => file.isFile() && /^lazy-.*\.cjs$/.test(file.name))
+        .map(({ name }) => ({
+          from: entry.from + "/" + name,
+          sourcePath: path.join(root, name),
+          to: "ade-cli/" + name,
+          relativePath: name,
+        }));
+    }
     return [{
       from: entry.from,
       sourcePath: path.resolve(desktopRoot, entry.from),

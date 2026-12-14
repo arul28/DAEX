@@ -1,3 +1,4 @@
+import { lazyCommonJs } from "../../scripts/build/lazyCommonJs";
 import { defineConfig } from "tsup";
 import type { Plugin } from "esbuild";
 import { nodeMcpShim } from "../desktop/src/main/services/chat/mcpStdioShim";
@@ -128,7 +129,15 @@ export default defineConfig([
     // One import wrapper per Node built-in instead of one per importing module
     // (scripts/build/sharedNodeBuiltins.ts). The plugin strips `node:` itself,
     // because tsup's own plugin would run first and claim those imports.
-    esbuildPlugins: [droidSdkOwnZod, sharedNodeBuiltins()],
+    esbuildPlugins: [
+      droidSdkOwnZod,
+      sharedNodeBuiltins(),
+      // A SEA has no sibling JS files. The standalone executable embeds one
+      // bundle, as do the tiny independent workers and permanent boot shim.
+      ...(process.env.ADE_SEA_BUILD === "1" || process.argv.includes("--watch") ? [] : [
+        lazyCommonJs(["cli", "bootstrap", "adeRpcServer"], /\/(bootstrap|adeRpcServer|registry|projectDeviceServices|cliCloudIphone|cliDevices|proofPublish|syncService|macDesktopService|ctoOperatorTools|remoteMcpRunner)$/),
+      ]),
+    ],
     removeNodeProtocol: false,
     plugins: [asciiBundleSource()],
     esbuildOptions(options) {

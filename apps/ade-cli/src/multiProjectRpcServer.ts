@@ -23,7 +23,6 @@ import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
 import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expectedError";
-import { createAdeRpcRequestHandler } from "./adeRpcServer";
 import { conditionalActionResult } from "./conditionalActionResult";
 import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../desktop/src/shared/conditionalActionResult";
 import { BACKGROUND_JOB_PARAM, backgroundJobFingerprint, createBackgroundActionJobs } from "./backgroundActionJobs";
@@ -144,7 +143,6 @@ import {
   isCtoOnlyAdeAction,
   scopeAccountStatusForRole,
 } from "../../desktop/src/main/services/adeActions/actionPolicy";
-import { buildSendNotificationAction } from "../../desktop/src/main/services/adeActions/registry";
 import { sendNotifyAsChatMessage } from "./services/push/chatMessageNotify";
 import { callerIdentityIsAgent, normalizeAdeRuntimeRole, resolveSessionBoundRole } from "./runtimeRoles";
 import { requestMachineRemovalFromUser } from "./services/account/machineRemovalRequest";
@@ -2618,6 +2616,7 @@ export function createMultiProjectRpcRequestHandler(
 
     const pending = (async () => {
       const scope = await scopeFor(projectId, requestedBy);
+      const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
       const handler = createAdeRpcRequestHandler({
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
@@ -2734,6 +2733,7 @@ export function createMultiProjectRpcRequestHandler(
     }
     const pending = (async () => {
       const scope = await scopeRegistry.get(projectId);
+      const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
       const handler = createAdeRpcRequestHandler({
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
@@ -3792,6 +3792,7 @@ export function createMultiProjectRpcRequestHandler(
     if (botsScopeHandler?.runtime !== runtime) {
       const previous = botsScopeHandler;
       const entry = (async (): Promise<HandlerEntry> => {
+        const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
         const scoped = createAdeRpcRequestHandler({ runtime, serverVersion: options.serverVersion });
         if (initializedParams) {
           await scoped({ jsonrpc: "2.0", id: "initialize-bots-scope", method: "ade/initialize", params: initializedParams });
@@ -4742,6 +4743,7 @@ export function createMultiProjectRpcRequestHandler(
       const notifyArgs = isRecord(params.args) ? params.args : {};
       const chatSessionId = callerChatSessionId()
         ?? (typeof notifyArgs.sessionId === "string" ? notifyArgs.sessionId.trim() : "");
+      const { buildSendNotificationAction } = await import("../../desktop/src/main/services/adeActions/registry");
       const send = buildSendNotificationAction(
         runtime,
         (notification) => publisher.sendCustomNotification(notification),

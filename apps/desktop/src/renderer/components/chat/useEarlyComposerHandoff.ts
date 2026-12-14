@@ -1,4 +1,5 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
+import { isBootComposing, subscribeBootComposition } from "../../lib/bootShell";
 import {
   claimEarlyComposer,
   recordEarlyComposerLayout,
@@ -181,8 +182,10 @@ export function useEarlyComposerHandoff(args: {
   const argsRef = useRef(args);
   argsRef.current = args;
   const { enabled, projectRoot } = args;
+  // A warm route may have finished preloading before composition started.
+  const composing = useSyncExternalStore(subscribeBootComposition, isBootComposing, isBootComposing);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || composing) return;
     noteFirstDraftComposer();
     const { dockRef, readDraft, applyDraft } = argsRef.current;
     const dock = dockRef.current;
@@ -226,5 +229,5 @@ export function useEarlyComposerHandoff(args: {
     });
     return stopRecordRetry;
     // Mount only: the hand-over happens once, on the first draft composer.
-  }, [enabled, projectRoot]);
+  }, [composing, enabled, projectRoot]);
 }
