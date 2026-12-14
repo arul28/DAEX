@@ -361,76 +361,80 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
   const folderId = remoteFolderId(input.root);
   const lock = followLockPath(input.machine, folderId);
   if (!takeFollowLock(lock)) return { syncs: 0, reason: "already_running" };
-  const heartbeat = setInterval(() => {
-    const now = new Date();
-    try {
-      fs.utimesSync(lock, now, now);
-    } catch {
-      // Removed by `daex expo stop`; this process is being stopped.
-    }
-  }, FOLLOW_HEARTBEAT_MS);
   // Stopped by a signal: the lock goes with this process.
   const onSignal = () => {
     releaseFollowLock(lock);
     process.exit(0);
   };
-  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.once(signal, onSignal);
-  const idleMs = input.idleMs ?? FOLDER_FOLLOW_IDLE_MS;
-  let syncs = 0;
-  let failures = 0;
-  let dirty = false;
-  let syncing: Promise<void> | null = null;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let watcher: fs.FSWatcher | null = null;
   let debounce: ReturnType<typeof setTimeout> | null = null;
   let idle: ReturnType<typeof setTimeout> | null = null;
-  let finish!: (reason: "idle" | "failing") => void;
-  const done = new Promise<"idle" | "failing">((resolve) => { finish = resolve; });
-  const armIdle = () => {
-    if (idle) clearTimeout(idle);
-    idle = setTimeout(() => finish("idle"), idleMs);
-  };
-  const runSync = async (): Promise<void> => {
-    while (dirty) {
-      dirty = false;
-      try {
-        const result = await syncFolderToMachine(call, input.root);
-        syncs += 1;
-        failures = 0;
-        // A failed follow-up (a package install there) never stops the edits.
-        await Promise.resolve(input.onSync?.(result)).catch(() => undefined);
-      } catch {
-        failures += 1;
-        if (failures >= FOLLOW_MAX_FAILURES) {
-          finish("failing");
-          return;
-        }
-        dirty = true;
-        await new Promise((resolve) => setTimeout(resolve, Math.min(30_000, 1_000 * 2 ** failures)));
-      }
-    }
-  };
-  const onChange = (_event: string, filename: string | Buffer | null) => {
-    const name = typeof filename === "string" ? filename : filename ? filename.toString("utf8") : null;
-    if (ignoredChange(name)) return;
-    dirty = true;
-    armIdle();
-    if (debounce) clearTimeout(debounce);
-    debounce = setTimeout(() => {
-      if (syncing) return;
-      syncing = runSync().finally(() => { syncing = null; });
-    }, FOLLOW_DEBOUNCE_MS);
-  };
-  const watcher = fs.watch(input.root, { recursive: true, persistent: true }, onChange);
-  watcher.on("error", () => finish("failing"));
-  armIdle();
-  // Saves made while the preview installed and built (before this watch began) go now.
-  dirty = true;
-  syncing = runSync().finally(() => { syncing = null; });
+  // Everything after the lock is taken sits inside the cleanup, so a watch that cannot start
+  // (the folder gone, the watch limit reached) never leaves a lock kept fresh with nothing watching.
   try {
+    heartbeat = setInterval(() => {
+      const now = new Date();
+      try {
+        fs.utimesSync(lock, now, now);
+      } catch {
+        // Removed by `daex expo stop`; this process is being stopped.
+      }
+    }, FOLLOW_HEARTBEAT_MS);
+    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.once(signal, onSignal);
+    const idleMs = input.idleMs ?? FOLDER_FOLLOW_IDLE_MS;
+    let syncs = 0;
+    let failures = 0;
+    let dirty = false;
+    let syncing: Promise<void> | null = null;
+    let finish!: (reason: "idle" | "failing") => void;
+    const done = new Promise<"idle" | "failing">((resolve) => { finish = resolve; });
+    const armIdle = () => {
+      if (idle) clearTimeout(idle);
+      idle = setTimeout(() => finish("idle"), idleMs);
+    };
+    const runSync = async (): Promise<void> => {
+      while (dirty) {
+        dirty = false;
+        try {
+          const result = await syncFolderToMachine(call, input.root);
+          syncs += 1;
+          failures = 0;
+          // A failed follow-up (a package install there) never stops the edits.
+          await Promise.resolve(input.onSync?.(result)).catch(() => undefined);
+        } catch {
+          failures += 1;
+          if (failures >= FOLLOW_MAX_FAILURES) {
+            finish("failing");
+            return;
+          }
+          dirty = true;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(30_000, 1_000 * 2 ** failures)));
+        }
+      }
+    };
+    const onChange = (_event: string, filename: string | Buffer | null) => {
+      const name = typeof filename === "string" ? filename : filename ? filename.toString("utf8") : null;
+      if (ignoredChange(name)) return;
+      dirty = true;
+      armIdle();
+      if (debounce) clearTimeout(debounce);
+      debounce = setTimeout(() => {
+        if (syncing) return;
+        syncing = runSync().finally(() => { syncing = null; });
+      }, FOLLOW_DEBOUNCE_MS);
+    };
+    watcher = fs.watch(input.root, { recursive: true, persistent: true }, onChange);
+    watcher.on("error", () => finish("failing"));
+    armIdle();
+    // Saves made while the preview installed and built (before this watch began) go now.
+    dirty = true;
+    syncing = runSync().finally(() => { syncing = null; });
     const reason = await done;
     return { syncs, reason };
   } finally {
-    watcher.close();
-    clearInterval(heartbeat);
+    watcher?.close();
+    if (heartbeat) clearInterval(heartbeat);
     if (debounce) clearTimeout(debounce);
     if (idle) clearTimeout(idle);
     for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.removeListener(signal, onSignal);

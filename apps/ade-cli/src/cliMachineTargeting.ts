@@ -1679,11 +1679,15 @@ export async function createMachineRemoteConnection(
         await assertFolderMaySync();
         const appPath = asString(params.arguments.path);
         // Changed packages are installed there at once. After a failed install (no network) the next
-        // try waits a minute; a change saved meanwhile is installed when the minute is up.
+        // try waits a minute; a change saved meanwhile is installed when the minute is up. Installs run
+        // one at a time (two package managers in one folder break it), and lists installed already are skipped.
         let retryAt = 0;
         let waiting: string | null = null;
         let retry: ReturnType<typeof setTimeout> | null = null;
+        let installs: Promise<void> = Promise.resolve();
+        let installedNow: string | null = null;
         const install = async (dependencies: string): Promise<void> => {
+          if (dependencies === installedNow) return;
           const answer = await callRemote("ade/actions/call", {
             name: "run_ade_action",
             arguments: {
@@ -1697,8 +1701,10 @@ export async function createMachineRemoteConnection(
             return;
           }
           retryAt = 0;
+          installedNow = dependencies;
           await markInstalled(dependencies);
         };
+        const queueInstall = (dependencies: string): Promise<void> => (installs = installs.then(() => install(dependencies)));
         const followed = await followFolderEdits(folderFileCall, {
           machine,
           root: folderRoot,
@@ -1709,17 +1715,18 @@ export async function createMachineRemoteConnection(
               return;
             }
             const wait = retryAt - Date.now();
-            if (wait <= 0) return await install(synced.dependencies);
+            if (wait <= 0) return await queueInstall(synced.dependencies);
             waiting = synced.dependencies;
             retry ??= setTimeout(() => {
               retry = null;
               const dependencies = waiting;
               waiting = null;
-              if (dependencies) void install(dependencies);
+              if (dependencies) void queueInstall(dependencies);
             }, wait);
           },
         });
         if (retry) clearTimeout(retry);
+        await installs;
         return { ...followed, machine };
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && folderRoot && folderId
