@@ -33,6 +33,14 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   /// The brain's words for the person holding the iPhone (`onPhone`). Nil
   /// from an older brain: the card then derives them from the row's kind.
   var onPhone: WorkApplePlanPhoneText? = nil
+  /// Ship with several Apple teams: the team this row signs with. The card
+  /// shows one team's rows at a time under "Apple team: <label> · Change".
+  var team: WorkApplePlanTeam? = nil
+}
+
+struct WorkApplePlanTeam: Hashable {
+  let id: String
+  let label: String
 }
 
 /// A row's words when the person answers on the iPhone itself.
@@ -138,6 +146,10 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
           setup: planSteps(phone["setup"], limit: 10)
         )
         return text == WorkApplePlanPhoneText() ? nil : text
+      },
+      team: (entry["team"] as? [String: Any]).flatMap { team in
+        guard let id = planText(team["id"]), let label = planText(team["label"]) else { return nil }
+        return WorkApplePlanTeam(id: id, label: label)
       }
     )
   }
@@ -477,6 +489,18 @@ enum WorkApplePlanCardFixtures {
                 opt(["id": "release-peer-mac:\(studio)", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.",
                      "needs": ["Keep your Mac on until it’s done.", "Then Apple checks it, about 15–30 min."], "eta": "15–30 min", "recommended": true]),
                 opt(["id": "release-cloud", "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "needs": ["Included in your plan."], "eta": "20–40 min", "costBadge": "Included"]),
+              ]]
+    case "ship-teams":
+      // Several Apple teams: each build place once per team, one team on show.
+      let acme = ["id": "TEAM1ACME", "label": "Acme Studio"], arul = ["id": "TEAM2SELF", "label": "Personal"]
+      card = ["planId": "ap_mock_ship_teams", "intent": "ship", "question": "Send your app to TestFlight",
+              "explainer": "Apple’s app for testing before the App Store.",
+              "checklist": [["label": "Apple Developer account connected", "ok": true]],
+              "options": [
+                opt(["id": "release-peer-mac:\(studio):team:TEAM1ACME", "machineKey": studio, "team": acme, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.", "eta": "15–30 min", "recommended": true]),
+                opt(["id": "release-cloud:team:TEAM1ACME", "team": acme, "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "eta": "20–40 min", "costBadge": "Included"]),
+                opt(["id": "release-peer-mac:\(studio):team:TEAM2SELF", "machineKey": studio, "team": arul, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.", "eta": "15–30 min"]),
+                opt(["id": "release-cloud:team:TEAM2SELF", "team": arul, "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "eta": "20–40 min", "costBadge": "Included"]),
               ]]
     case "legacy":
       // An older brain: no needs, eta, unavailable, setup, checklist or machine key.

@@ -2304,6 +2304,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case applePlanMyIphone = "apple-plan-my-iphone"
   case applePlanShare = "apple-plan-share"
   case applePlanShip = "apple-plan-ship"
+  case applePlanShipTeams = "apple-plan-ship-teams"
   case applePlanLegacy = "apple-plan-legacy"
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
@@ -2907,6 +2908,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
+    case .applePlanShipTeams: WorkApplePlanCardPreview(variant: "ship-teams")
     case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     case .applePlanLink: WorkApplePhoneLinkPreview()

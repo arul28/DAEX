@@ -170,6 +170,8 @@ struct WorkApplePlanCard: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   @State private var selectedId: String?
+  /// Ship with several Apple teams: the team whose rows show.
+  @State private var teamId: String?
   /// Nil until the person touches the box: then the pick's own default holds.
   @State private var rememberChoice: Bool?
   @State private var refreshState: RefreshState = .ready
@@ -213,7 +215,24 @@ struct WorkApplePlanCard: View {
   private static let padding: CGFloat = 16
   private static let footerGap: CGFloat = 14
 
-  private var rows: [WorkApplePlanOption] { card.options.filter { $0.id != "check-again" } }
+  private var allRows: [WorkApplePlanOption] { card.options.filter { $0.id != "check-again" } }
+  private var teams: [WorkApplePlanTeam] {
+    var seen = Set<String>()
+    return allRows.compactMap(\.team).filter { seen.insert($0.id).inserted }
+  }
+  /// The team on show: the person's pick, else the recommended ready row's.
+  private var team: WorkApplePlanTeam? {
+    guard teams.count > 1 else { return nil }
+    let start = allRows.first { $0.team != nil && $0.recommended && $0.unavailable == nil }?.team?.id
+      ?? allRows.first { $0.team != nil && $0.unavailable == nil }?.team?.id
+    // A kept pick (the card was minimized) keeps its team on show.
+    let picked = allRows.first { $0.id == selectedId }?.team?.id
+    return teams.first { $0.id == (teamId ?? picked ?? start) } ?? teams[0]
+  }
+  private var rows: [WorkApplePlanOption] {
+    guard let team else { return allRows }
+    return allRows.filter { $0.team == nil || $0.team?.id == team.id }
+  }
   private var checkAgain: WorkApplePlanOption? { card.options.first { $0.id == "check-again" } }
   private var pickable: [WorkApplePlanOption] { rows.filter { $0.unavailable == nil } }
   private var selected: WorkApplePlanOption? {
@@ -372,6 +391,7 @@ struct WorkApplePlanCard: View {
       head
       if !card.checklist.isEmpty { checklist }
       VStack(alignment: .leading, spacing: 8) {
+        if let team { teamLine(team) }
         if !card.checklist.isEmpty { sectionTitle("Where should I build it?") }
         optionList
         // A card whose rows are all ready still offers the rescan it was sent with.
@@ -408,6 +428,48 @@ struct WorkApplePlanCard: View {
           .oneLine()
       }
     }
+  }
+
+  /// "Apple team: Acme · Change": one team's rows at a time, as on desktop.
+  private func teamLine(_ team: WorkApplePlanTeam) -> some View {
+    HStack(spacing: 6) {
+      (Text("Apple team: ").foregroundStyle(WorkApplePlanInk.ink2) + Text(team.label).foregroundStyle(WorkApplePlanInk.ink).bold())
+        .font(font(13))
+        .oneLine()
+      Text("·").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3).accessibilityHidden(true)
+      Menu {
+        ForEach(teams, id: \.id) { option in
+          Button {
+            chooseTeam(option.id)
+          } label: {
+            if option.id == team.id { Label(option.label, systemImage: "checkmark") } else { Text(option.label) }
+          }
+        }
+      } label: {
+        Text("Change")
+          .font(font(13, .semibold))
+          .underline(true, color: WorkApplePlanInk.live)
+          .foregroundStyle(WorkApplePlanInk.live)
+          .fixedSize()
+      }
+      .disabled(locked)
+      .accessibilityLabel("Change Apple team")
+    }
+  }
+
+  /// The same place on the new team stays picked when it can; else that team's first.
+  private func chooseTeam(_ id: String) {
+    ADEHaptics.light()
+    let place = { (option: WorkApplePlanOption?) in
+      option?.id.replacingOccurrences(of: #":team:.*$"#, with: "", options: .regularExpression) ?? ""
+    }
+    let next = allRows.filter { $0.team?.id == id && $0.unavailable == nil }
+    let stay = next.first { place($0) == place(selected) } ?? next.first { $0.recommended } ?? next.first
+    teamId = id
+    setupOpen = nil
+    selectedId = stay?.id
+    rememberChoice = nil
+    keep()
   }
 
   private func sectionTitle(_ text: String) -> some View {
