@@ -1228,6 +1228,7 @@ export function resolveMobilePlan(input: {
       const name = wakeableCloudMacs.length > 1 ? `${BRAND.CLOUD_NAME} Mac (${cloudMac.name})` : `${BRAND.CLOUD_NAME} Mac`;
       options.push({
         id: `cloud-mac:${cloudMac.machineKey}`,
+        machineKey: cloudMac.machineKey,
         label: name,
         subtitle: intent === "test" ? "Runs the tests on a Mac in the cloud." : "Runs on an iPhone simulator on a Mac in the cloud.",
         eta: peerEta(cloudMac, intent),
@@ -2230,67 +2231,45 @@ const OUTSIDE_FOLDER_VERBS: Readonly<Record<string, ReadonlySet<string>>> = {
  * The plan of the person's own app folder outside the lane (a folder that
  * `resolveAppleNamedFolder` accepted: not another lane, not the primary
  * checkout, not another project's lane). Every route stays: this Mac's
- * simulator, an iPhone, the free install link, the cloud iPhone
- * (its own spend card) and a release (its own team checks). Each step that
- * builds, uploads or reads the app names the folder (`--project-root`, or the
- * `--workspace-root` a cloud step already carries), so no step falls back to
- * the lane's checkout.
+ * simulator, another Mac on the account, an iPhone, the free install link,
+ * the cloud iPhone (its own spend card) and a release (its own team checks).
+ * Each step that builds, uploads or reads the app names the folder
+ * (`--project-root`, or the `--workspace-root` a cloud step already carries),
+ * so no step falls back to the lane's checkout.
  *
- * Left out: another Mac on the account (a peer or a cloud Mac). Its work copy
- * is made from the caller's project, so it would run the lane's app.
+ * Another Mac gets the folder itself: a `--machine <Mac>` step with
+ * `--project-root` sends the folder's files there (cliRemoteFolder.ts, with the
+ * cloud iPhone's privacy filter), never the lane's work copy. So every step on
+ * another Mac names the folder, a screenshot or a snapshot too, and an Expo
+ * preview there installs the app's packages on its first run (`--install`:
+ * the folder travels without `node_modules`).
  */
-function withOutsidePlanRoot(plan: MobilePlan, root: string, workspace: string): MobilePlan {
+function withOutsidePlanRoot(plan: MobilePlan, root: string): MobilePlan {
   if (plan.mode === "block") return plan;
-  const otherMac = (option: MobilePlanOption): boolean => option.steps.some((step) => {
-    const at = step.argv.indexOf("--machine");
-    return at >= 0 && step.argv[at + 1] !== "cloud";
-  });
   const named = (argv: readonly string[]): string[] => {
-    const at = argv[0] === "daex" ? 1 : -1;
-    if (at < 0 || argv.includes("--project-root") || argv.includes("--workspace-root")) return [...argv];
+    if (argv[0] !== "daex") return [...argv];
+    // `daex --workspace-root <folder> apple …` (a step for another computer) already names it.
+    let at = 1;
+    while (argv[at] === "--workspace-root" || argv[at] === "--project-root") at += 2;
     const [family, verb] = [argv[at], argv[at + 1]];
-    if (!family || !verb || !OUTSIDE_FOLDER_VERBS[family]?.has(verb)) return [...argv];
+    const machineAt = argv.indexOf("--machine");
+    const otherMac = machineAt >= 0 && argv[machineAt + 1] !== "cloud" && (family === "apple" || family === "expo");
+    if (!family || !verb || (!otherMac && !OUTSIDE_FOLDER_VERBS[family]?.has(verb))) return [...argv];
+    const flags = [
+      ...(argv.includes("--project-root") || argv.includes("--workspace-root") ? [] : ["--project-root", root]),
+      ...(otherMac && family === "expo" && verb === "preview" && !argv.includes("--install") ? ["--install"] : []),
+    ];
     const out = [...argv];
     const text = out.indexOf("--text");
-    out.splice(text >= 0 ? text : out.length, 0, "--project-root", root);
+    out.splice(text >= 0 ? text : out.length, 0, ...flags);
     return out;
   };
-  const options = plan.options.filter((option) => !otherMac(option)).map((option) => ({
-    ...option,
-    steps: option.steps.map((step) => ({ ...step, argv: named(step.argv) })),
-  }));
-  const otherMacNote = `Another Mac on the account runs this lane's copy, not ${root}, so it is left out.`;
-  // A place to run: never a checklist fix or a re-check, which need the person's click.
-  const usable = options.filter((option) => !option.unavailable && !option.fixes && option.id !== "check-again");
-  if (usable.length === 0) {
-    // The one route that works: the app inside this lane, where another Mac gets it too.
-    const name = path.basename(root);
-    const message = `Only another Mac could run this ${plan.intent} plan here. ${otherMacNote}`;
-    return {
-      ...plan, mode: "block", why: message, options: [], chosen: null, fallbackOptionId: "stop",
-      block: {
-        code: "outside_folder_route",
-        message,
-        nextSteps: [`Copy ${name} into this lane's folder (${workspace}), then plan it there: daex apple plan ${plan.intent} --path ${quoteShellArg(name)} --ask`],
-      },
-    };
-  }
-  if (options.length === plan.options.length) {
-    return { ...plan, options };
-  }
-  const kept = new Set(options.map((option) => option.id));
-  const keptChoice = plan.chosen && kept.has(plan.chosen.optionId) ? plan.chosen : null;
-  const onlyFree = usable.length === 1 && usable[0]!.cost.kind === "free" && !usable[0]!.publishes;
-  const chosen = keptChoice ?? (onlyFree ? { optionId: usable[0]!.id, source: "auto" as const } : null);
-  const paidLeft = usable.every((option) => option.cost.requiresSpendConsent);
   return {
     ...plan,
-    options,
-    chosen,
-    fallbackOptionId: kept.has(plan.fallbackOptionId) ? plan.fallbackOptionId : "stop",
-    mode: keptChoice ? plan.mode : chosen ? "auto" : "ask",
-    // The planner's own "why" may describe the Mac left out: say what is left instead.
-    why: keptChoice ? plan.why : `${otherMacNote}${paidLeft ? " What is left uses credits, so you are asked first." : ""}`,
+    options: plan.options.map((option) => ({
+      ...option,
+      steps: option.steps.map((step) => ({ ...step, argv: named(step.argv) })),
+    })),
   };
 }
 
@@ -2885,7 +2864,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     });
 
     const resolved: TargetedMobilePlan = {
-      ...(outside.root ? withOutsidePlanRoot(planResult, outside.root, workspace) : planResult),
+      ...(outside.root ? withOutsidePlanRoot(planResult, outside.root) : planResult),
       ...(outside.note ? { why: `${outside.note} ${planResult.why}`.trim() } : {}),
       target: { machine: facts.host.machineName || os.hostname(), laneId, projectRoot: base, appRoot: appFact.root },
     };

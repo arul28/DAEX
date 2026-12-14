@@ -278,6 +278,9 @@
 		E1000000000000000000002B /* WorkChatSessionView+Actions.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002B /* WorkChatSessionView+Actions.swift */; };
 		E1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift */; };
 		E1000000000000000000C0DE /* WorkChatHandoff.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000C0DE /* WorkChatHandoff.swift */; };
+		A9A1A9A1A9A1A9A1A9A1A904 /* WorkApplePlanModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A903 /* WorkApplePlanModel.swift */; };
+		A9A1A9A1A9A1A9A1A9A1A906 /* WorkApplePhoneLinkCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A905 /* WorkApplePhoneLinkCard.swift */; };
+		A9A1A9A1A9A1A9A1A9A1A902 /* WorkApplePlanCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9A1A9A1A9A1A9A1A9A1A901 /* WorkApplePlanCard.swift */; };
 		E10000000000000000C0A7A1 /* WorkChatAccountNote.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */; };
 		E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */; };
 		E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */; };
@@ -896,6 +899,9 @@
 		D1000000000000000000002B /* WorkChatSessionView+Actions.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = "WorkChatSessionView+Actions.swift"; path = "ADE/Views/Work/WorkChatSessionView+Actions.swift"; sourceTree = "<group>"; };
 		D1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatHeaderAndMessageViews.swift; path = ADE/Views/Work/WorkChatHeaderAndMessageViews.swift; sourceTree = "<group>"; };
 		D1000000000000000000C0DE /* WorkChatHandoff.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatHandoff.swift; path = ADE/Views/Work/WorkChatHandoff.swift; sourceTree = "<group>"; };
+		A9A1A9A1A9A1A9A1A9A1A903 /* WorkApplePlanModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApplePlanModel.swift; path = ADE/Views/Work/WorkApplePlanModel.swift; sourceTree = "<group>"; };
+		A9A1A9A1A9A1A9A1A9A1A905 /* WorkApplePhoneLinkCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApplePhoneLinkCard.swift; path = ADE/Views/Work/WorkApplePhoneLinkCard.swift; sourceTree = "<group>"; };
+		A9A1A9A1A9A1A9A1A9A1A901 /* WorkApplePlanCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApplePlanCard.swift; path = ADE/Views/Work/WorkApplePlanCard.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatAccountNote.swift; path = ADE/Views/Work/WorkChatAccountNote.swift; sourceTree = "<group>"; };
 		D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignIn.swift; path = ADE/Views/Work/WorkProviderSignIn.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignInSteps.swift; path = ADE/Views/Work/WorkProviderSignInSteps.swift; sourceTree = "<group>"; };
@@ -1881,6 +1887,9 @@
 				D1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift */,
 				D1000000000000000000C0DE /* WorkChatHandoff.swift */,
 				D10000000000000000C0A7A1 /* WorkChatAccountNote.swift */,
+				A9A1A9A1A9A1A9A1A9A1A901 /* WorkApplePlanCard.swift */,
+				A9A1A9A1A9A1A9A1A9A1A903 /* WorkApplePlanModel.swift */,
+				A9A1A9A1A9A1A9A1A9A1A905 /* WorkApplePhoneLinkCard.swift */,
 				D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */,
 				D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */,
 				D5C0000000000000000F7EE1 /* WorkFreeModels.swift */,
@@ -3103,6 +3112,9 @@
 				E1000000000000000000002C /* WorkChatHeaderAndMessageViews.swift in Sources */,
 				E1000000000000000000C0DE /* WorkChatHandoff.swift in Sources */,
 				E10000000000000000C0A7A1 /* WorkChatAccountNote.swift in Sources */,
+				A9A1A9A1A9A1A9A1A9A1A902 /* WorkApplePlanCard.swift in Sources */,
+				A9A1A9A1A9A1A9A1A9A1A904 /* WorkApplePlanModel.swift in Sources */,
+				A9A1A9A1A9A1A9A1A9A1A906 /* WorkApplePhoneLinkCard.swift in Sources */,
 				E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */,
 				E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */,
 				E5C0000000000000000F7EE1 /* WorkFreeModels.swift in Sources */,

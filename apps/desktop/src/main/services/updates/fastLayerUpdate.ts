@@ -90,6 +90,61 @@ const ANALYTICS_DEDUPE_MS = 60 * 60_000;
  */
 const EXPECTED_GATE_REASONS = new Set(["not_newer", "skipped_version", "quarantined", "revoked", "seq_below_floor"]);
 
+/**
+ * Shell-compatibility gates that permanently disqualify a specific offer for
+ * the currently installed shell binary (e.g. a Windows shell with a different
+ * native addon hash). The safety gate stays intact, the caller falls back to
+ * the full installer, and the same offer is cached so subsequent checks do not
+ * re-download or spam Sentry.
+ */
+const SHELL_INCOMPATIBLE_GATE_REASONS = new Set([
+  "shell_native_hash_mismatch",
+  "abi_hash_mismatch",
+  "schema_changed",
+  "db_compat_changed",
+  "sync_protocol_incompatible",
+]);
+const MAX_INCOMPATIBLE_OFFER_CACHE = 64;
+const incompatibleOfferCache = new Map<string, string>();
+
+export function resetIncompatibleOfferCacheForTests(): void {
+  incompatibleOfferCache.clear();
+}
+
+function incompatibleOfferCacheKey(
+  layersRootDir: string,
+  baseUrl: string,
+  builtin: {
+    shellNativeHash: string;
+    abiHash: string;
+    schemaFingerprint: string;
+    dbCompat: number;
+    syncProtocol: { version: number; minSupported: number };
+  },
+  offer: { version: string; seq: number; releaseUrl: string },
+): string {
+  return [
+    layersRootDir,
+    baseUrl,
+    builtin.shellNativeHash,
+    builtin.abiHash,
+    builtin.schemaFingerprint,
+    String(builtin.dbCompat),
+    `${builtin.syncProtocol.version}:${builtin.syncProtocol.minSupported}`,
+    offer.version,
+    String(offer.seq),
+    offer.releaseUrl,
+  ].join("\n");
+}
+
+function rememberIncompatibleOffer(key: string, reason: string): void {
+  if (incompatibleOfferCache.size >= MAX_INCOMPATIBLE_OFFER_CACHE && !incompatibleOfferCache.has(key)) {
+    const oldest = incompatibleOfferCache.keys().next().value;
+    if (oldest !== undefined) incompatibleOfferCache.delete(oldest);
+  }
+  incompatibleOfferCache.set(key, reason);
+}
+
 /** Closed `layer_fallback_to_full` outcomes. */
 export type LayerFallbackOutcome = "gate_rejected" | "download_failed" | "verify_failed" | "stage_failed" | "apply_failed";
 
@@ -217,6 +272,23 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
     return { kind: "no_offer" };
   }
 
+  const offerCacheKey = incompatibleOfferCacheKey(
+    deps.layersRootDir,
+    baseUrl,
+    deps.layerRuntime.builtinShellCompat,
+    offer,
+  );
+  const cachedIncompatibleReason = incompatibleOfferCache.get(offerCacheKey);
+  if (cachedIncompatibleReason) {
+    deps.logger?.info("fastLayer.offer_skipped_cached_incompatible", {
+      gate: cachedIncompatibleReason,
+      kind: offer.kind,
+      version: offer.version,
+      platform: deps.platform,
+    });
+    return { kind: "fallback", stage: "gate", reason: cachedIncompatibleReason };
+  }
+
   const onApplierEvent = (event: LayerApplierEvent): void => {
     if (event.kind === "patch_fallback") {
       deps.logger?.info("fastLayer.patch_fallback", { component: event.component, reason: event.reason });
@@ -243,6 +315,17 @@ export async function checkAndStageFastLayer(deps: FastLayerCheckDeps): Promise<
   if (!result.ok && result.stage === "gate" && EXPECTED_GATE_REASONS.has(result.reason)) {
     deps.logger?.info("fastLayer.offer_skipped", { gate: result.reason, kind: offer.kind });
     return { kind: "no_offer" };
+  }
+  if (!result.ok && result.stage === "gate" && SHELL_INCOMPATIBLE_GATE_REASONS.has(result.reason)) {
+    rememberIncompatibleOffer(offerCacheKey, result.reason);
+    deps.logger?.info("fastLayer.offer_incompatible_shell", {
+      gate: result.reason,
+      kind: offer.kind,
+      version: offer.version,
+      platform: deps.platform,
+    });
+    captureLayerAnalytics(deps.captureAnalytics, deps.surface, "layer_fallback_to_full", "gate_rejected");
+    return { kind: "fallback", stage: result.stage, reason: result.reason };
   }
   if (!result.ok) {
     const outcome = fallbackOutcomeForStage(result.stage);

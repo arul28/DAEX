@@ -64,6 +64,23 @@ extension WorkSessionDestinationView {
     cardAnswerError = WorkCardAnswerError(itemId: itemId, message: message)
   }
 
+  /// One plain line into the chat as a steer, as desktop's plan-card
+  /// refresh does: a steer joins a running turn and starts one in an idle
+  /// chat. It carries no pending comments and writes no held model pick.
+  @MainActor
+  func steerPlainText(_ text: String) async -> Bool {
+    do {
+      let delivery = try await syncService.steerChatSession(sessionId: sessionId, text: text)
+      if case .dropped = delivery { throw CancellationError() }
+      schedulePostSendReconciliation()
+      return true
+    } catch {
+      ADEHaptics.error()
+      errorMessage = "Couldn’t ask for new options. Ask this chat to check again."
+      return false
+    }
+  }
+
   @MainActor
   func sendMessage(
     _ text: String,

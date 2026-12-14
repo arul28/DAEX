@@ -1353,6 +1353,7 @@ export type FormatterId =
   | "browser-dev-servers"
   | "browser-dev-server-stop"
   | "browser-text"
+  | "browser-console"
   | "browser-sessions"
   | "browser-observation"
   | "browser-trace"
@@ -1434,6 +1435,7 @@ export type FormatterId =
   | "models-catalog"
   | "models-sheet"
   | "machine-update-status"
+  | "machine-update-track"
   | "notify"
   | "remote-mcp"
   | "passwords"
@@ -5148,6 +5150,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser text --tab <tab-id> --text          Read the page's text (main content)
     $ daex browser text --tab <tab-id> --offset 20000 --text
     $ daex browser text --tab <tab-id> --selector "#content" --max-chars 5000
+    $ daex browser console --tab <tab-id> --text       Read recent console logs (read-only)
+    $ daex browser console --tab <tab-id> --errors --limit 20 --text
     $ daex browser find --tab <tab-id> "checkout"
     $ daex browser find-stop --tab <tab-id>
     $ daex browser devtools --tab <tab-id> --mode bottom
@@ -5215,8 +5219,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --diagnostics, --no-diagnostics
                          Include or skip console/network diagnostics in observations.
     --max-elements <n>   Cap DOM elements captured per observation (default 80).
-    --limit <n>          Trace/network entries to show for browser trace or network, or
-                         downloads for browser downloads (default 20/50).
+    --limit <n>          Trace/console/network entries to show (default 20/50), or
+                         downloads for browser downloads.
+    --level <lvl>        Console level filter for browser console (error, warning, info, debug, log).
+    --errors             Only error-level entries for browser console (or failed entries for network/har).
     --device <preset>    Emulation preset for browser emulate/open: desktop, iphone-17,
                          iphone-17-pro, iphone-17-pro-max, ipad, pixel, responsive.
     --width/--height <n> Custom emulation viewport for browser emulate.
@@ -6200,9 +6206,24 @@ ${CURSOR_CLOUD_HELP.cloud}`,
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
     $ daex update status                            This machine's version and last update, and the open app's updater
     $ daex update check                             Whether this machine's release is there (changes nothing)
+    $ daex update track                             Which track this computer follows, and the account's
+    $ daex update track beta                        Switch the account to Beta
+    $ daex update track stable                      Switch the account back to Stable
+
+  Stable and Beta are update tracks of the same install; a build's version
+  says which (X.Y.Z-beta.N is Beta). Signed in, one choice covers every
+  signed-in computer and ${BRAND.CLOUD_NAME}: \`daex update track beta\` on any of
+  them switches them all, and no machine keeps the other track by choice. Each
+  computer picks up the choice on its next update check and installs that
+  track's build under its own update settings (or now, with \`daex update\` on
+  it); until then it keeps running its current build. A computer whose local
+  databases are newer than the target track holds safely on its current track
+  until that track's build catches up. Signed out, the choice is this computer
+  only.
 
   To update another machine, run \`daex update\` on it, or press Update &
-  restart for it in the ${BRAND.NAME} app or on the phone.
+  restart for it in the ${BRAND.NAME} app or on the phone. \`daex update track\`
+  is the one command that moves the whole account's track.
 
   If the brain on this machine does not start, run \`daex brain update\`: it
   updates the runtime without the brain.
@@ -19042,6 +19063,8 @@ const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
   new: "scaffold",
   status: "expo-status",
   stop: "expo-stop",
+  // Started in the background by a folder preview on another Mac (cliRemoteFolder.ts).
+  follow: "expo-follow",
   skills: "expo-skills",
   plan: "plan",
 };
@@ -19436,6 +19459,28 @@ function buildIosSimulatorPlan(
   if (sub === "expo-status") {
     assertStrictAppleVerbArgs("expo status", "expo", args, { values: {}, booleans: { "--here": "here" } }, "none");
     return { ...iosAction("Expo Metro servers", "expoPreviewStatus"), formatter: "expo-servers" as const };
+  }
+  if (sub === "expo-follow") {
+    // Keeps a person's own app folder on another Mac in step with saves here (`daex expo preview --machine` starts it).
+    if (!targetMachine) throw new CliUsageError("daex expo follow keeps your app folder in step with another Mac: add --machine <Mac> --project-root <folder>.");
+    return {
+      kind: "execute",
+      label: "expo follow",
+      minTimeoutMs: 24 * 60 * 60_000,
+      steps: [actionCallStep("result", "work_copy_file", {
+        op: "folder_follow",
+        // `/` on the wire, as for a preview: a Mac reads `apps\\mobile` as one name.
+        path: readValue(args, ["--path"])?.split(path.sep).join("/") ?? null,
+        mode: readValue(args, ["--mode"]) ?? null,
+      })],
+      formatText: (result: unknown) => {
+        const record = isRecord(result) ? result : {};
+        const syncs = typeof record.syncs === "number" ? record.syncs : 0;
+        return record.reason === "already_running"
+          ? "Your edits already reach that Mac."
+          : `Stopped sending your edits (${record.reason === "idle" ? "no edits for a while" : "that Mac stopped answering"}) after ${syncs} update${syncs === 1 ? "" : "s"}.`;
+      },
+    };
   }
   if (sub === "expo-stop") {
     // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
@@ -21856,13 +21901,14 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       ],
     };
   }
-  return {
-    kind: "execute",
-    label: `app-control ${sub}`,
-    steps: [
-      appControlStep("result", sub, collectGenericObjectArgs(args)),
-    ],
-  };
+  throw new CliUsageError(
+    `'daex app-control ${sub}' is not a command. Supported verbs: `
+    + "status, logs, launch, connect, targets, attach-target, stop, claim, terminal, "
+    + "focus, minimize, show, screenshot, snapshot, observe, inspect, select, click, "
+    + "right-click, hover, fill, clear, type, press, key, scroll, wait, trace, windows, "
+    + "switch-window, drivers, record, proof, actions, help. See 'daex help app-control' or "
+    + "'daex actions list --domain app_control'.",
+  );
 }
 
 /**
@@ -21898,6 +21944,7 @@ const BROWSER_SESSION_SUBCOMMANDS = {
   findStop: ["find-stop", "stop-find"],
   find: ["find", "find-in-page", "search-page"],
   text: ["text", "read", "read-text", "page-text"],
+  console: ["console", "console-log", "logs"],
   devtools: ["devtools", "dev-tools", "inspector"],
   network: ["network", "net", "requests"],
   har: ["har", "export-har"],
@@ -23173,6 +23220,30 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ],
     };
   }
+  if (isBrowserSubcommand(sub, "console")) {
+    const level = readValue(args, ["--level"]);
+    const errorsOnly = readFlag(args, ["--errors", "--failed"]);
+    const filter = readValue(args, ["--filter", "--match", "--grep"]);
+    const limit = readNumberOption(args, ["--limit", "--entries"]);
+    return {
+      kind: "execute",
+      label: "browser console",
+      steps: [
+        actionStep(
+          "result",
+          "built_in_browser",
+          "getConsoleLog",
+          collectGenericObjectArgs(args, {
+            ...readBrowserOwnedTabTargetArgs(args),
+            ...(level ? { level } : {}),
+            ...(errorsOnly ? { errorsOnly: true } : {}),
+            ...(filter ? { filter } : {}),
+            ...(limit == null ? {} : { limit }),
+          }),
+        ),
+      ],
+    };
+  }
   if (isBrowserSubcommand(sub, "find")) {
     // `--text` is the global output switch, not this command's value.
     const explicitText = readValue(args, ["--query", "--find"]);
@@ -23911,7 +23982,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   // instead of sending an action name the runtime does not have.
   if (sub === "eval" || sub === "evaluate" || sub === "exec" || sub === "js") {
     throw new CliUsageError(
-      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
+      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser text --tab <tab-id> --text\`, \`daex browser console --tab <tab-id> --text\`, or \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
     );
   }
   return refuseUnknownSubcommand("browser", "built_in_browser", sub);
@@ -28871,6 +28942,12 @@ function buildCursorPlan(args: string[]): CliPlan {
   return { kind: "cursor-cloud", rest: args };
 }
 
+/** The OS temp folder itself (`os.tmpdir()`, and `/tmp` on macOS and Linux), by real path. */
+function isTempFolderRoot(dir: string): boolean {
+  const temps = [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"])];
+  return temps.some((temp) => pathsEqual(realpathIfExists(temp), realpathIfExists(dir)));
+}
+
 function findProjectRoots(startDir: string): {
   projectRoot: string;
   workspaceRoot: string;
@@ -28892,7 +28969,8 @@ function findProjectRoots(startDir: string): {
   while (true) {
     // A repo under a Windows profile from WSL or under a DAEX Cloud Mac's `~/drive`
     // (which holds `~/drive/.ade` and `~/drive/.daex/{boot,env}.sh`) must not resolve there.
-    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor)) {
+    // Nor the temp folder itself: a stray `.ade` there (a throwaway run) made all of it the project of an app in it.
+    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor) && !isTempFolderRoot(cursor)) {
       if (!holdsNestedProjectState(cursor) && !fs.existsSync(path.join(cursor, ".git"))) {
         stray ??= cursor;
       } else {
@@ -37449,13 +37527,16 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork }, { sweepRemoteWorkScratch }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
+        import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
         import("../../desktop/src/shared/runtimeClientNames"),
       ]);
       // `--scratch` folders a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
+      // People's own app folders from other machines, unused for a week; never one whose simulator is in use.
+      sweepRemoteFolderCopies({ logger: headlessProjectLogger, inUse: remoteWorkLaneDrivesDevice });
       await sweepMachineRemoteWork({
         logger: headlessProjectLogger,
         ownerGone: async (owner) => {
@@ -42605,6 +42686,67 @@ function formatMachineUpdateStatus(value: unknown): string {
     : `${head}\nNo ${BRAND.NAME} app is open on this machine.`;
 }
 
+/**
+ * `daex update track`: the track this computer follows, and the one account
+ * choice behind every signed-in computer and DAEX Cloud. The result carries the
+ * raw names ("stable", "beta"); a person reads "Stable" and "Beta".
+ */
+function formatMachineUpdateTrack(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const label = (track: string | null): string | null =>
+    track === "beta" ? "Beta" : track === "stable" ? "Stable" : null;
+  const running = label(asString(result.runningTrack));
+  const local = label(asString(result.localTrack));
+  const account = label(asString(result.accountTrack));
+  const accountError = asString(result.accountTrackError);
+  const accountSource = asString(result.accountTrackSource);
+  const message = asString(result.message);
+  const ring = asString(result.ring);
+  const halted = result.halted === true;
+  // A switch just made leads with what it changed; the facts follow it.
+  const lines = message ? [message] : [];
+  const rows: Array<[string, unknown]> = [
+    ["account", account ?? (accountError ? "could not be read just now" : accountSource ? "not set" : "none")],
+    ["this computer", running ? `runs ${running}` : null],
+    ["saved choice", local],
+  ];
+  if (ring) rows.push(["ring", ring]);
+  if (halted) rows.push(["updates", "paused by the server"]);
+  lines.push(renderKeyValues(`${BRAND.NAME} update track`, rows));
+  if (!message) {
+    if (account) {
+      lines.push(
+        `Every signed-in computer and ${BRAND.CLOUD_NAME} follows ${account}. Each picks up the choice on its next update check `
+        + "and installs under its own update settings; `daex update` here installs one now.",
+      );
+    } else if (accountError) {
+      lines.push(
+        "Could not read your account's track just now; this computer's saved choice is the one shown. "
+        + "Check your connection and run it again.",
+      );
+    } else if (accountSource) {
+      lines.push(
+        "Your account has not chosen a track yet, so each computer keeps its own saved choice. "
+        + `\`${BRAND.CLI} update track <stable|beta>\` sets one for every signed-in computer and ${BRAND.CLOUD_NAME}.`,
+      );
+    } else {
+      lines.push(
+        "No account is read here, so this computer keeps its own choice. "
+        + "Signed in, one account-wide choice covers every computer and " + BRAND.CLOUD_NAME + ".",
+      );
+    }
+    if (account && running && running !== account) {
+      lines.push(
+        `This computer still runs ${running}. It picks up ${account} on its next update check and installs under its own `
+        + "update settings; `daex update` here installs one now.",
+      );
+    } else if (!account && local && running && local !== running) {
+      lines.push(`The saved choice is ${local}; \`${BRAND.CLI} update\` installs it on this computer.`);
+    }
+  }
+  return lines.join("\n");
+}
+
 function formatUpdateStatus(value: unknown, title = `${BRAND.NAME} update`): string {
   if (!isRecord(value)) return JSON.stringify(value, null, 2);
   const errorDetails = isRecord(value.errorDetails) ? value.errorDetails : null;
@@ -45603,6 +45745,26 @@ function formatBrowserText(value: unknown): string {
   return [...header, "", text || "(no text on this page)", ...footer].join("\n");
 }
 
+function formatBrowserConsole(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const entries = firstArray(result, ["entries"]);
+  const recorded = typeof result.recordedCount === "number" ? result.recordedCount : entries.length;
+  const matched = typeof result.matchedCount === "number" ? result.matchedCount : recorded;
+  const suppressed = typeof result.suppressedCount === "number" ? result.suppressedCount : 0;
+  const matchedPart = matched !== recorded ? `, ${matched} matched` : "";
+  const suppressedPart = suppressed > 0 ? `, ${suppressed} suppressed` : "";
+  const header = `${asString(result.url) ?? `${BRAND.NAME} browser console`} (${entries.length} shown of ${recorded}${matchedPart}${suppressedPart})`;
+  if (entries.length === 0) return `${header}\n(no console entries)`;
+  const lines = entries.map((entry) => {
+    const level = (asString(entry.level) ?? "log").toUpperCase();
+    const message = asString(entry.message) ?? "";
+    const source = asString(entry.sourceId);
+    const line = typeof entry.line === "number" && entry.line > 0 ? `:${entry.line}` : "";
+    return `[${level}] ${message}${source ? ` (${source}${line})` : ""}`;
+  });
+  return [header, ...lines].join("\n");
+}
+
 function formatBrowserDevServers(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const servers = firstArray(result, ["servers"]);
@@ -46878,7 +47040,10 @@ function brainStatusFormatter(rest: string[]): FormatterId | undefined {
   const words = rest.filter((arg) => arg !== "--" && !arg.startsWith("-"));
   const sub = words[0] ?? "status";
   // Any "status" word makes `brain update` the status read (`parseBrainUpdateArgs`).
-  if (sub === "update") return words.includes("status") ? "machine-update-status" : undefined;
+  if (sub === "update") {
+    if (words.includes("track")) return "machine-update-track";
+    return words.includes("status") ? "machine-update-status" : undefined;
+  }
   return sub === "status" || sub === "show" ? "brain-status" : undefined;
 }
 
@@ -47589,6 +47754,8 @@ function formatTextOutput(
       return formatBrowserDevServerStop(value);
     case "browser-text":
       return formatBrowserText(value);
+    case "browser-console":
+      return formatBrowserConsole(value);
     case "work-tools-state":
       return formatWorkToolsState(value);
     case "work-tool-show":
@@ -47756,6 +47923,11 @@ function formatTextOutput(
       return isRecord(value) && value.action === "update-status"
         ? formatMachineUpdateStatus(value)
         : formatTextOutput(value, undefined);
+    case "machine-update-track":
+      // The argv only guesses (a flag value can read "track"); the result says which ran.
+      return isRecord(value) && value.action === "update-track"
+        ? formatMachineUpdateTrack(value)
+        : formatTextOutput(value, undefined);
     case "github-app-auth":
       return formatGithubAppUserAuth(value);
     case "remote-mcp":
@@ -47916,6 +48088,7 @@ function inferFormatter(
   if (label === "browser dev servers") return "browser-dev-servers";
   if (label === "browser dev server stop") return "browser-dev-server-stop";
   if (label === "browser text") return "browser-text";
+  if (label === "browser console") return "browser-console";
   if (label === "work tools state") return "work-tools-state";
   if (
     label === "browser session start" ||
@@ -50481,38 +50654,6 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
 }
 
 /**
- * The chat's saved device is another Mac, and this command names the
- * person's own app folder (its `--project-root`, or the app folder the shell
- * stands in): another Mac's work copy is this lane's checkout, so it would
- * run the lane's app. Refused with the way to run it here.
- */
-function refuseOtherMacForAppFolder(
-  typed: ParsedCli,
-  chosen: { parsed: ParsedCli; cloudIphone: boolean },
-): { parsed: ParsedCli; cloudIphone: boolean } {
-  if (chosen.cloudIphone || chosen.parsed === typed) return chosen;
-  const machineOf = (command: readonly string[]) => {
-    const at = command.indexOf("--machine");
-    return at >= 0 ? command[at + 1] ?? null : null;
-  };
-  const added = machineOf(chosen.parsed.command);
-  if (!added || machineOf(typed.command) || added.toLowerCase() === "cloud") return chosen;
-  const sub = (typed.command[1] ?? "").toLowerCase();
-  const verbReadsFolder = typed.command[0]?.toLowerCase() === "expo" ? sub === "preview" : CALLER_APP_FOLDER_VERBS.has(sub);
-  if (!verbReadsFolder) return chosen;
-  const named = readValue([...typed.command], ["--project-root", "--root"]);
-  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
-  const outside = named
-    ? Boolean(shellProject) && !isPathInside(realpathIfExists(resolveCliPathArg(named)), realpathIfExists(path.resolve(shellProject!)))
-    : Boolean(callerAppFolderOutsideLane());
-  if (!outside) return chosen;
-  throw new CliUsageError(
-    `This chat runs Apple commands on ${added}, whose copy is this lane's checkout, not ${named ?? "this folder"}; nothing ran. `
-      + `Run it on this computer: add --here (or pick it with ${BRAND.CLI} apple plan preview${named ? ` --project-root ${quoteShellArg(named)}` : ""} --ask).`,
-  );
-}
-
-/**
  * A cloud command's `--project-root <dir>`: `--workspace-root` when `<dir>`
  * is an app folder outside the shell's project, checked by the same folder
  * rule as a build here (`resolveAppleNamedFolder`: never another lane, a
@@ -50606,7 +50747,7 @@ async function runCli(
           },
           cloudIphone: false,
         }
-      : refuseOtherMacForAppFolder(typed, await cliDevices.withChatDeviceChoice(typed));
+      : await cliDevices.withChatDeviceChoice(typed);
   // The ADE Cloud iPhone: the chat's `ios@cloud` choice, or `--machine cloud` on one `ade apple` command.
   // Read before machine targeting, which knows no machine "cloud"; the
   // selected project (`--project-root`, an account project) applies as for
@@ -51889,6 +52030,7 @@ export {
   buildCliPlan,
   resolveSnoozeUntilIso,
   checkLinearReadiness,
+  callerAppFolderOutsideLane,
   findProjectRoots,
   formatDiagnosticError,
   formatOutput,

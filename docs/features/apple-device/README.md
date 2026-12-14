@@ -55,6 +55,8 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
 | `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
+| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"). |
+| `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | "Open on this iPhone" (`ade_card` variant `apple_phone_link`): an install link opens in Safari; an Expo preview carries only its lane, and the phone asks `apple.previewLink` for the tokened `exp://` link on tap. `-adePreviewScreen apple-plan-link`. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
 
@@ -149,10 +151,13 @@ Only a person, or an agent the brain marks `localCaller` (not a chat on
 another machine, not an outside AI app through DAEX MCP), may name one; the
 brain sets the mark and strips any caller copy. A plan of such a folder
 keeps every route (`withOutsidePlanRoot`): this Mac's simulator, an iPhone,
-AppDrop, the DAEX Cloud iPhone and a release, each step naming the folder
-(`--project-root`, or the `--workspace-root` a cloud step carries). Only
-another Mac on the account is left out: its work copy is the caller's
-project. A plan run from a folder it may not use that holds an app stops;
+AppDrop, another Mac on the account (free, ranked first by `rankPeerMacs`,
+with its `machineKey`), the DAEX Cloud iPhone and a release, each step naming
+the folder (`--project-root`, or the `--workspace-root` a cloud step
+carries); an Expo preview on another Mac also gets `--install`. The CLI sends
+the folder to that Mac before the build and keeps it in step after an Expo
+preview ([cross-machine agents](../sync-and-multi-device/cross-machine-agents.md#a-persons-own-app-folder-there)).
+A plan run from a folder it may not use that holds an app stops;
 it never plans the lane's app in its place. `launch`, `test`, `run --on`,
 `share`, `release`, `expo-compat` and `expo preview` check an agent's root
 with the same rule. From a lane shell, `apple launch|test|share|release|run`

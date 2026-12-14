@@ -2326,7 +2326,8 @@ func pendingWorkQuestionFromApproval(
       blocking: workReadIsBlocking([request]),
       dismissible: workReadIsDismissible([request]),
       isCloudApproval: workReadIsCloudApproval(request),
-      cloudLaneApproval: workReadCloudLaneApproval(request)
+      cloudLaneApproval: workReadCloudLaneApproval(request),
+      applePlanCard: workReadApplePlanCard(request)
     )
   }
 

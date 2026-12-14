@@ -292,7 +292,7 @@ func workAdeCardModel(
     isTerminal: isTerminal
   )
   let cardId = optionalString(eventDict["cardId"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-  return WorkAdeCardModel(
+  var model = WorkAdeCardModel(
     // A payload without a usable `cardId` gets a deterministic per-envelope id:
     // it can't merge with anything, but it still renders exactly once.
     id: (cardId?.isEmpty == false ? cardId : nil) ?? workFallbackItemID(
@@ -319,6 +319,10 @@ func workAdeCardModel(
     turnId: turnId,
     timestamp: timestamp
   )
+  if variant == WorkApplePhoneLink.variant {
+    model.phoneLink = WorkApplePhoneLink(eventDict["phoneLink"] as? [String: Any])
+  }
+  return model
 }
 
 private func workTranscriptToolName(from eventDict: [String: Any]) -> String {

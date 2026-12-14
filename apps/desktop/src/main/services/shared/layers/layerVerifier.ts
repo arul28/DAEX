@@ -599,14 +599,18 @@ export function parseAndVerifyLayerManifest(input: VerifyLayerManifestInput): La
   }
 
   // Never execute a layer older than or equal to the built-in shell version!
+  // A layer <= shellVersion is expected right after a full shell upgrade; do
+  // not emit a verification_failed telemetry event unless semver parsing failed.
   const layerVsShell = compareLayerSemver(manifest.version, input.runtimeEnv.shellVersion);
   if (layerVsShell === null || layerVsShell <= 0) {
-    input.onEvent?.({
-      kind: "verification_failed",
-      component: manifest.component,
-      layerId: manifest.id,
-      reason: "layer_not_newer_than_shell",
-    });
+    if (layerVsShell === null) {
+      input.onEvent?.({
+        kind: "verification_failed",
+        component: manifest.component,
+        layerId: manifest.id,
+        reason: "layer_not_newer_than_shell",
+      });
+    }
     return {
       ok: false,
       reason: "layer_not_newer_than_shell",

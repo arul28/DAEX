@@ -433,11 +433,13 @@ export default defineConfig({
               // Merge remaining small third-party libraries strictly by exact
               // entry set (`entriesAwareMergeThreshold: 0`) so signed-out never
               // pulls workspace libraries while shared pages avoid micro-chunks.
+              // Exclude CSS assets so Rolldown never emits an empty dynamic-CSS
+              // JS chunk with an undefined `*_exports` binding.
               name: "vendor-misc",
               priority: 30,
               entriesAware: true,
               entriesAwareMergeThreshold: 0,
-              test: /[\\/]node_modules[\\/]/,
+              test: (id) => /[\\/]node_modules[\\/]/.test(id) && !/\.css(?:$|\?)/.test(id),
             },
             ...appBootChunks.groups,
           ],

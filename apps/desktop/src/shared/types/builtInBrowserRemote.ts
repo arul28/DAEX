@@ -178,6 +178,7 @@ export const BUILT_IN_BROWSER_REMOTE_CALL_METHODS = [
   "setZoom",
   "findInPage",
   "readText",
+  "getConsoleLog",
   "stopFindInPage",
   "setNetworkLogging",
   "getNetworkLog",

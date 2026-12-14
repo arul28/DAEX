@@ -1053,6 +1053,9 @@ struct WorkChatSessionView: View {
   let onOpenLane: (() -> Void)?
   let onSend: @MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode) async -> Bool
   var onSendWithCompaction: (@MainActor (String, [WorkChatInputAttachment], WorkActiveSendMode, Bool) async -> Bool)? = nil
+  /// Steers one plain line into the chat (the plan card's Refresh options):
+  /// no pending comments, no held model pick. Nil when this screen cannot.
+  var onSteerPlainText: (@MainActor (String) async -> Bool)? = nil
   let onInterrupt: @MainActor (AgentChatStopMode) async -> Void
   let onRestoreCancelledQueue: (@MainActor (String) async -> Void)?
   /// `chat.updateSession { autoContinueAtUsageLimit: }` — false for Don't
@@ -1748,6 +1751,10 @@ struct WorkChatSessionView: View {
 
   var pendingInputMaxHeight: CGFloat {
     workPendingInputMaxHeight(chatSurfaceHeight: chatSurfaceHeight)
+  }
+
+  var applePlanMaxHeight: CGFloat {
+    workApplePlanMaxHeight(chatSurfaceHeight: chatSurfaceHeight)
   }
 
   /// Open approval / permission gates that "Accept all" can sweep. Question,
@@ -4398,6 +4405,14 @@ func workPendingInputMaxHeight(chatSurfaceHeight: CGFloat) -> CGFloat {
   let composerReserve: CGFloat = 110
   let available = max(0, chatSurfaceHeight - composerReserve)
   return max(160, min(available * 0.82, chatSurfaceHeight * 0.62))
+}
+
+/// Budget for the Apple plan card in the strip: about three quarters of the
+/// screen, so a ship card's first build choice shows without scrolling. The
+/// composer keeps its reserve below it.
+func workApplePlanMaxHeight(chatSurfaceHeight: CGFloat) -> CGFloat {
+  let available = max(0, chatSurfaceHeight - 110)
+  return max(160, min(available - 8, chatSurfaceHeight * 0.85))
 }
 
 /// Budget for the inline-in-transcript question card, which is bounded by the

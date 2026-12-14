@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { crc32, gunzipSync, inflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import { appDigest, classifyProjectEntry, detectCleanGitRemote, packApp, packAppZip, packProject } from "./cloudPhonePack";
+import { appDigest, classifyProjectEntry, detectCleanGitRemote, packApp, packAppZip, packProject, prepareNomacDeltaSync } from "./cloudPhonePack";
 
 /** One archive member: its type (`file` or `link`), mode bits, bytes, or a link's target. */
 type Member = { type: "file" | "link"; mode: number; data: Buffer; link: string };
@@ -189,6 +189,15 @@ describe("packProject: a person's own app folder with no repository", () => {
         if (process.platform !== "win32") expect(membersOf(packed.file).get("scripts/build.sh")?.mode).toBe(0o755);
       } finally {
         fs.rmSync(packed.file, { force: true });
+      }
+      // The same boundary for a folder sent to another Mac on the account (cliRemoteFolder.ts): its listing and its archive.
+      const delta = await prepareNomacDeltaSync(dir);
+      expect(delta.entries.map((entry) => entry.path).sort()).toEqual([".git-not/ok", ".gitignore", "App.tsx", "app.json", "package.json", "scripts/build.sh"]);
+      const subset = await delta.packSubset(["App.tsx", ".env", "node_modules/expo/index.js"]);
+      try {
+        expect([...membersOf(subset.file).keys()].filter((name) => !path.posix.basename(name).startsWith("._"))).toEqual(["App.tsx"]);
+      } finally {
+        fs.rmSync(subset.file, { force: true });
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });

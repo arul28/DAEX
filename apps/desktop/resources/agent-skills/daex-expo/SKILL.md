@@ -45,7 +45,8 @@ starter. It needs no network, asks no questions and takes a few milliseconds:
   A fresh starter has no `node_modules`, so the first preview needs
   `--install` (the plan adds it). Every route works for that folder: the
   simulator, Expo Go or an install link on an iPhone, the DAEX Cloud iPhone
-  (its own credit card) and TestFlight. Each planned step carries
+  (its own credit card), another Mac on the account (free; the folder is
+  sent there and saves follow it) and TestFlight. Each planned step carries
   `--project-root <folder>`. Registering it (`daex projects add`) is never
   needed and takes no route away.
 - `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
@@ -118,7 +119,11 @@ automatically.
   (paid plan). See **daex-apple** (`references/cloud-iphone.md`) for live rates,
   timers, and tunnels.
 - **Another Mac:** `--machine "<Mac>"` syncs your code and runs Metro beside
-  that Mac's simulator (add `--install` the first time).
+  that Mac's simulator (add `--install` the first time). For the person's own
+  folder (`--project-root <folder>`, no repo needed) only changed files are
+  sent, and a background `daex expo follow` sends each save after it, so Fast
+  Refresh works; it stops after 2 hours with no edit or with `daex expo stop`. A changed
+  `package.json` or lockfile is installed there on the next save or preview.
 
 ## When Expo Go cannot run the app
 
