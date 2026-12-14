@@ -565,6 +565,9 @@ auto-starts a resolution chat. Agents use the `pr_*` RPC tools
 `pr_reply_to_review_thread`, `pr_resolve_review_thread`). `pr_get_check_log`
 and `pr_refresh_issue_inventory` are listed in `ai/tools/systemPrompt.ts` but
 have no handler. See [chat/tool-system.md](../chat/tool-system.md#pr-issue-resolution).
+A reply or resolve first checks that the thread belongs to the PR with one
+GraphQL `node(id)` read, not the PR's whole thread list. A reply returns its
+REST id as `githubId`; a comment edit also takes the GraphQL node id.
 
 ### PR episodes in chat
 
