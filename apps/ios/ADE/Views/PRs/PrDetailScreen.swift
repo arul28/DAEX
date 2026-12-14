@@ -112,8 +112,10 @@ struct PrDetailView: View {
   /// On screen rather than covered by a pushed page: the live checks poll
   /// only runs while someone can see it.
   @State private var isOnScreen = false
-  /// Tracks the last `prsRemoteRevision` observed by this view so a live
-  /// `prs_updated` webhook invalidates the 25s warm freshness window.
+  /// Tracks the initial `prsRemoteRevision` seen when this view mounted and
+  /// the last revision successfully applied, so a `prs_updated` webhook even
+  /// during the first startup load forces a newer request (`minRemoteRevision`).
+  @State private var initialPrsRemoteRevision: Int?
   @State private var lastObservedPrsRemoteRevision = -1
 
   /// How often checks are re-read while CI runs and the PR is on screen. A
@@ -562,10 +564,18 @@ struct PrDetailView: View {
       // A real `prs_updated` webhook while this detail is mounted bypasses the
       // 25s freshness window (after a brief 250ms burst coalesce) so check
       // completions and review comments land in real time. Record
+      // `initialPrsRemoteRevision` synchronously on first entry while advancing
       // `lastObservedPrsRemoteRevision` only after an uncancelled refresh
-      // completes so an interrupted reload keeps the webhook revision pending.
+      // applies, so a webhook during startup or an interrupted reload still
+      // requires a newer request (`minRemoteRevision`).
       let currentRemoteRev = syncService.prsRemoteRevision
-      let remoteWebhookArrived = lastObservedPrsRemoteRevision >= 0 && currentRemoteRev != lastObservedPrsRemoteRevision
+      if initialPrsRemoteRevision == nil {
+        initialPrsRemoteRevision = currentRemoteRev
+      }
+      let baselineRev = lastObservedPrsRemoteRevision >= 0
+        ? lastObservedPrsRemoteRevision
+        : (initialPrsRemoteRevision ?? currentRemoteRev)
+      let remoteWebhookArrived = currentRemoteRev != baselineRev
       if remoteWebhookArrived {
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled else { return }

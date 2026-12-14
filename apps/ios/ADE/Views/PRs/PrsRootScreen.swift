@@ -418,7 +418,7 @@ struct PRsTabView: View, Equatable {
     .onChange(of: githubCategoryRawValue) { _, _ in recomputeGitHubDerived() }
     .onChange(of: githubScopeFilterRawValue) { _, _ in recomputeGitHubDerived() }
     .onChange(of: githubSortRawValue) { _, _ in recomputeGitHubDerived() }
-    .onChange(of: syncService.githubPrSnapshotCacheRevision) { _, _ in
+    .onChange(of: inputs.githubPrSnapshotCacheRevision) { _, _ in
       guard isActive, githubSnapshot == nil,
             let cached = syncService.cachedGitHubPullRequestSnapshot()
       else { return }
