@@ -514,15 +514,19 @@ export type FreeModelsRefusalEvent = {
 /** Events one account sends a UTC day for one code and scope: enough to say which refusal fired, never a retry loop's every call. */
 export const FREE_MODELS_REFUSAL_EVENTS_PER_DAY = 6;
 
+/** The account's day count of one refusal (`cloud_sponsored_days`, under the account): also read as a sign of work (`lifecycleEmail/campaigns.ts`). */
+export const freeModelsRefusalKind = (code: FreeModelsRefusalCode, scope: FreeModelsRefusalScope): string => `fm_refused:${code}:${scope}`;
+
 /**
- * One `ade_free_models_refused`: a DAEX Free Models call refused with a 403,
- * 424 or 429, by its closed code and scope (the desktop's `ade_error` sees
- * only `rate_limit`). Closed values only: never the prompt, the chat, the
- * model's words, an address or an IP. Bounded: at most
- * `FREE_MODELS_REFUSAL_EVENTS_PER_DAY` per account, code and scope a UTC day,
- * claimed in `cloud_sponsored_days` (`fm_refusal_event:<code>:<scope>`, under
- * the account) before the send, and one uuid per account, code, scope and
- * minute. After the answer (`waitUntil`); a failure never touches the call.
+ * A DAEX Free Models call refused with a 403, 424 or 429. Always counted for
+ * the account, code and scope a UTC day (`freeModelsRefusalKind`), so the
+ * server knows the account tried a call even when the refusal came before any
+ * other row. While that day's count is at most
+ * `FREE_MODELS_REFUSAL_EVENTS_PER_DAY`, also one `ade_free_models_refused`
+ * with its closed code and scope (the desktop's `ade_error` sees only
+ * `rate_limit`), one uuid per account, code, scope and minute. Closed values
+ * only: never the prompt, the chat, the model's words, an address or an IP.
+ * After the answer (`waitUntil`); a failure never touches the call.
  */
 export function captureFreeModelsRefusal(
   env: AnalyticsEnv & { DB: D1Database },
@@ -531,15 +535,15 @@ export function captureFreeModelsRefusal(
   event: FreeModelsRefusalEvent,
   now: number,
 ): void {
-  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
   const day = new Date(now).toISOString().slice(0, 10);
   const minute = Math.floor(now / MINUTE_MS) * MINUTE_MS;
   hold(waitUntil, (async () => {
-    const claimed = await env.DB.prepare(`
+    const counted = await env.DB.prepare(`
       insert into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, ?, 1)
-      on conflict (day, user_id, kind) do update set count = count + 1 where count < ?
-    `).bind(day, userId, `fm_refusal_event:${event.code}:${event.scope}`, FREE_MODELS_REFUSAL_EVENTS_PER_DAY).run();
-    if ((claimed.meta?.changes ?? 0) !== 1) return;
+      on conflict (day, user_id, kind) do update set count = count + 1
+      returning count
+    `).bind(day, userId, freeModelsRefusalKind(event.code, event.scope)).first<{ count: number }>();
+    if (!env.POSTHOG_PROJECT_TOKEN?.trim() || (counted?.count ?? Infinity) > FREE_MODELS_REFUSAL_EVENTS_PER_DAY) return;
     await sendAnalyticsEvent(env, {
       event: "ade_free_models_refused",
       distinct_id: await accountDistinctId(userId),

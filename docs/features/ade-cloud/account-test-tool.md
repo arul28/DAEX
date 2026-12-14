@@ -253,8 +253,9 @@ DAEX Cloud computer and no project. `no_chat_day1`: a DAEX Cloud computer or a
 project, no computer of its own running DAEX (its chats never reach the
 server, so an active desktop user can't be told from an idle one), and no
 work the server sees (a DAEX Cloud chat, message, session or chat launch, a
-DAEX Free Models call, a sponsored or pay-per-use turn, a lane beyond the
-primary one, an automation). One that goes first holds the welcome email back
+DAEX Free Models chat, a pay-per-use turn, a lane beyond the primary one, an
+automation, or any of the account's own ad, card or DAEX Free Models day
+counts since sign-up, refused calls included). One that goes first holds the welcome email back
 through the shared cap; a held-out account still gets the welcome email.
 
 ## Testing ads end to end

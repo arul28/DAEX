@@ -300,11 +300,11 @@ describe("lifecycle email guards", () => {
     const env = environment(data.DB);
     const [bare, bareOptedOut, bareCategoryOut, bareWelcomed, bareTooOld, bareTooNew, bareWorked] = await pickIds("b", false, 7, "no_computer_day1");
     const [bareHeld] = await pickIds("bh", true, 1, "no_computer_day1");
-    const [cloud, project, cloudChatted, desktop, freeModels, laned, paidTurn, launched, cloudInternal] = await pickIds("c", false, 9, "no_chat_day1");
+    const [cloud, project, cloudChatted, desktop, freeModels, laned, paidTurn, launched, cloudInternal, refusedOnly] = await pickIds("c", false, 10, "no_chat_day1");
     const signup = (id: string, ageMs: number, welcome?: "sent") =>
       data.exec("insert into welcome_emails (user_id, signed_up_at, due_at, finished_at, outcome) values (?, ?, ?, ?, ?)",
         id, tick - ageMs, tick - ageMs + DAY, welcome ? tick - ageMs + DAY : null, welcome ?? null);
-    for (const id of [bare, bareOptedOut, bareCategoryOut, bareHeld, bareWorked, cloud, project, cloudChatted, desktop, freeModels, laned, paidTurn, launched, cloudInternal]) signup(id!, 20 * HOUR);
+    for (const id of [bare, bareOptedOut, bareCategoryOut, bareHeld, bareWorked, cloud, project, cloudChatted, desktop, freeModels, laned, paidTurn, launched, cloudInternal, refusedOnly]) signup(id!, 20 * HOUR);
     signup(bareWelcomed!, 20 * HOUR, "sent");
     signup(bareTooOld!, 37 * HOUR);
     signup(bareTooNew!, 17 * HOUR);
@@ -319,7 +319,7 @@ describe("lifecycle email guards", () => {
         `inst-${id}`, id, tick - HOUR, tick - HOUR, key);
       data.exec("insert into machines (user_id, machine_key, last_seen_at, created_at) values (?, ?, ?, ?)", id, key.toUpperCase(), tick, tick - HOUR);
     };
-    for (const id of [cloud, cloudChatted, freeModels, paidTurn, launched, cloudInternal]) cloudComputer(id!, `mk-${id}`);
+    for (const id of [cloud, cloudChatted, freeModels, paidTurn, launched, cloudInternal, refusedOnly]) cloudComputer(id!, `mk-${id}`);
     for (const id of [project, laned]) {
       data.exec("insert into account_projects (id, user_id, host, repo_key, owner, name, added_at, change_seq, updated_at) values (?, ?, 'github.com', 'repo:github.com/acme/web', 'acme', 'web', ?, 1, ?)", `p-${id}`, id, tick - HOUR, tick - HOUR);
     }
@@ -330,6 +330,8 @@ describe("lifecycle email guards", () => {
     data.exec("insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at) values (?, 'chat-2', ?, ?)", freeModels, tick - HOUR, tick - HOUR);
     data.exec("insert into account_lane_index (user_id, machine_key, lane_id, name, is_primary, updated_at) values (?, 'mk-web', 'lane-2', 'fix-login', 0, ?)", laned, tick - HOUR);
     data.exec("insert into account_spend_turns (user_id, turn_key, repo_key, provider, cost_usd, finished_at, updated_at) values (?, 't-1', 'repo:github.com/acme/web', 'openai', 0.01, ?, ?)", paidTurn, tick - HOUR, tick - HOUR);
+    // A refused DAEX Free Models call, the UTC day after sign-up: the only trace is the account's day count.
+    data.exec("insert into cloud_sponsored_days (day, user_id, kind, count) values ('2026-12-02', ?, 'fm_refused:free_models_consent:gate', 1)", refusedOnly);
     data.exec("insert into cloud_launches (launch_id, user_id, state, kind, created_at, updated_at, expires_at) values (?, ?, 'running', 'chat', ?, ?, ?)", `l-${launched}`, launched, tick - HOUR, tick - HOUR, tick + DAY);
 
     const runTick = async (at: number) => {

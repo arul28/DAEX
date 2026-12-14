@@ -240,10 +240,13 @@ const ownComputerSql = (alias: string): string => `(
 /**
  * SQL: any work the server sees for the account `alias.user_id`: a DAEX Cloud
  * chat (a saved copy, or a message queued for one), a CLI or shell session
- * there, a chat launch, a DAEX Free Models call (a refused one too: the
- * person tried), a sponsored turn, a pay-per-use turn from any computer, a
- * lane beyond a project's primary one, or an automation. Errs toward "active":
- * any one of them and the account gets no "send a first prompt" email.
+ * there, a chat launch, a DAEX Free Models chat, a pay-per-use turn from any
+ * computer, a lane beyond a project's primary one, an automation, or any of
+ * the account's own day counts since sign-up (`cloud_sponsored_days`, never
+ * pruned: ad and card requests, DAEX Free Models calls, and every refused
+ * call, `freeModelsRefusalKind`, which the person tried even when nothing
+ * else was written). Errs toward "active": any one of them and the account
+ * gets no "send a first prompt" email.
  */
 const serverWorkSql = (alias: string): string => `(
   exists (select 1 from cloud_chat_copies w1 where w1.user_id = ${alias}.user_id)
@@ -251,10 +254,18 @@ const serverWorkSql = (alias: string): string => `(
   or exists (select 1 from cloud_session_copies w3 where w3.user_id = ${alias}.user_id)
   or exists (select 1 from cloud_launches w4 where w4.user_id = ${alias}.user_id and w4.kind = 'chat')
   or exists (select 1 from cloud_free_model_chats w5 where w5.user_id = ${alias}.user_id)
-  or exists (select 1 from cloud_sponsored_turns w6 where w6.user_id = ${alias}.user_id)
+  or exists (select 1 from cloud_sponsored_days w6 where w6.user_id = ${alias}.user_id and w6.day in (${signupDaysSql(alias)}))
   or exists (select 1 from account_spend_turns w7 where w7.user_id = ${alias}.user_id)
   or exists (select 1 from account_lane_index w8 where w8.user_id = ${alias}.user_id and w8.is_primary = 0)
   or exists (select 1 from cloud_automations w9 where w9.user_id = ${alias}.user_id))`;
+
+/**
+ * SQL: the UTC days (`YYYY-MM-DD`, as `cloud_sponsored_days.day`) from the
+ * sign-up of `alias` to 2 days later, which hold the 36-hour window: exact
+ * lookups on that table's `(day, user_id, kind)` key, never a scan.
+ */
+const signupDaysSql = (alias: string): string => [0, 1, 2]
+  .map((offset) => `date(${alias}.signed_up_at / 1000, 'unixepoch', '+${offset} days')`).join(", ");
 
 /** SQL: the welcome email reached the account `alias.user_id`. */
 const welcomedSql = (alias: string): string =>

@@ -11630,11 +11630,20 @@ describe("ADE Free Models", () => {
       harness.exec("delete from cloud_request_windows where user_id = ?", OWNER);
       expect(await refusedCall()).toEqual([429, "free_models_limit"]);
       expect(captured.map((event) => (event.properties as Row).scope)).toEqual([...Array(6).fill("account_minute"), "global_minute"]);
+      // Every refusal still counts under the account (the day-1 emails read it as a sign of work).
+      const accountCount = (kind: string) => harness.row("select count from cloud_sponsored_days where user_id = ? and kind = ?", OWNER, kind)?.count;
+      expect(accountCount("fm_refused:free_models_limit:account_minute")).toBe(9);
       // PostHog unreachable: the refusal is the same, and nothing throws.
       posthogDown = true;
       harness.exec("delete from cloud_free_model_consent");
       expect(await refusedCall()).toEqual([403, "free_models_consent"]);
       expect(captured).toHaveLength(7);
+      // No PostHog token: no event, and the account's count still moves.
+      delete (harness.env as unknown as Row).POSTHOG_PROJECT_TOKEN;
+      posthogDown = false;
+      expect(await refusedCall()).toEqual([403, "free_models_consent"]);
+      expect(captured).toHaveLength(7);
+      expect(accountCount("fm_refused:free_models_consent:gate")).toBe(2);
     });
   });
 
