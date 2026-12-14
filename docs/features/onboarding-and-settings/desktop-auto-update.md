@@ -809,7 +809,10 @@ as "Installed" once it is `ready` or `parked`.
 - A `ready` update shows a floating prompt (**Restart and update**, or **Restart
   and switch to Stable/Beta** when the build is on the other track;
   `updateRestartAction.ts` names it once for every surface). Dismissal hides it
-  for that version this session.
+  for that version this session. With automatic updates on, the prompt does
+  not show: the top-bar button and the True Idle countdown carry the update.
+  It still shows for a manual install (**Download update**) and for a track
+  switch.
 - Recovery banners: "DAEX update didn't finish — Restart to retry" (parked) and
   "DAEX update did not install — Restart to retry" (did not land), dismissed by
   failure signature.
