@@ -622,7 +622,11 @@ Each machine connection measures itself; nothing is global.
   bootstrap (`pairedRuntimeBootstrap.ts`) uses staggered Happy Eyeballs across
   LAN, tailnet and Relay so a blackholed LAN route falls back without waiting
   out its full connect timeout, aborting and closing losing transports before
-  RPC open.
+  RPC open. Account adoption races only through host verification, then
+  sends one authenticated hello. Both paths prefer the last successful
+  endpoint for that peer, stagger alternatives by 160 ms and give a healthy
+  relay one of the first three slots. Consecutive adoption relays allow
+  400 ms for the readiness negotiation.
 - **A slow connect says so.** A connect that has not finished in 150 s reads
   "<machine> is taking longer than expected to connect. DAEX is still trying."
   A DAEX Cloud Mac the connect starts gets its own wait (about 11 minutes:

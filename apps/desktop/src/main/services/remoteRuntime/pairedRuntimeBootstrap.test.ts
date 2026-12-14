@@ -26,6 +26,7 @@ vi.mock("./syncPortForwardClient", () => ({
 }));
 
 import { bootstrapPairedRuntime } from "./pairedRuntimeBootstrap";
+import { ROUTE_STAGGER_MS } from "./pairedRuntimeRoutes";
 import {
   PairedRuntimeCompatibilityError,
   PairedRuntimeHelloRejectedError,
@@ -723,12 +724,12 @@ describe("bootstrapPairedRuntime", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(dialed).toEqual(["ws://192.168.1.50:8787/"]);
 
-      // After the LAN head-start (400 ms), the second LAN route joins.
-      await vi.advanceTimersByTimeAsync(400);
+      // After the LAN head-start, the second LAN route joins.
+      await vi.advanceTimersByTimeAsync(ROUTE_STAGGER_MS);
       expect(dialed).toEqual(["ws://192.168.1.50:8787/", "ws://192.168.1.51:8787/"]);
 
-      // After another 400 ms, Relay joins and wins immediately without waiting 3 s per LAN route.
-      await vi.advanceTimersByTimeAsync(400);
+      // After another stagger, Relay joins and wins immediately without waiting 3 s per LAN route.
+      await vi.advanceTimersByTimeAsync(ROUTE_STAGGER_MS);
       const result = await bootstrapPromise;
 
       expect(result.result.route?.kind).toBe("relay");
@@ -808,7 +809,7 @@ describe("bootstrapPairedRuntime", () => {
       });
 
       // Let LAN stagger expire so Relay launches in parallel.
-      await vi.advanceTimersByTimeAsync(400);
+      await vi.advanceTimersByTimeAsync(ROUTE_STAGGER_MS);
       expect(relayCalls).toBe(1);
       // Now LAN resolves first (aborting Relay #1), then fails `initialize`.
       // Relay must be re-queued and dialed again with a strictly newer attempt.

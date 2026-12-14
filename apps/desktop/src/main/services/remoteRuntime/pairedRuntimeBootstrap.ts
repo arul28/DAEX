@@ -34,6 +34,8 @@ import {
   dominantPairedRuntimeFailure,
   isRelayHostReplacedError,
   orderPairedCandidates,
+  prioritizeRaceRoutes,
+  ROUTE_STAGGER_MS,
   pairedRuntimeFailureCode,
   pairedRuntimeFailureMessage,
   pairedRouteConnectTimeoutMs,
@@ -60,16 +62,6 @@ export type PairedRuntimeBootstrapResult = {
   /** Ephemeral owner whose proof authorized the active Relay route. */
   relayAccountOwnerUserId: string | null;
   result: RemoteRuntimeConnectResult;
-};
-
-export const HAPPY_EYEBALLS_LAN_STAGGER_MS = 400;
-export const HAPPY_EYEBALLS_TAILNET_STAGGER_MS = 1_000;
-export const HAPPY_EYEBALLS_RELAY_STAGGER_MS = 1_500;
-
-const HAPPY_EYEBALLS_STAGGER_BY_KIND: Record<PairedRuntimeEndpointCandidate["kind"], number> = {
-  lan: HAPPY_EYEBALLS_LAN_STAGGER_MS,
-  tailnet: HAPPY_EYEBALLS_TAILNET_STAGGER_MS,
-  relay: HAPPY_EYEBALLS_RELAY_STAGGER_MS,
 };
 
 let lastPairedConnectionAttemptStartedAtMs = 0;
@@ -114,10 +106,10 @@ type OpenRaceWinner = {
 
 /**
  * Staggered Happy Eyeballs (RFC 8305): give each direct route a short head
- * start (400 ms LAN, 1,000 ms Tailnet) before launching the next candidate
+ * start (160 ms) before launching the next candidate
  * concurrently with per-attempt AbortControllers. Healthy direct routes win
  * alone without ever dialing fallback tiers; off-LAN/blackholed routes fall
- * through in ~400–800 ms instead of 3–8 s. Losing attempts are aborted and
+ * through in ~160–320 ms instead of 3–8 s. Losing attempts are aborted and
  * any late-resolving loser transport is closed immediately before handshake.
  */
 async function raceNextPairedTransport(args: {
@@ -210,13 +202,13 @@ async function raceNextPairedTransport(args: {
     };
     outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
 
-    const armStagger = (kind: PairedRuntimeEndpointCandidate["kind"]): void => {
+    const armStagger = (): void => {
       clearStagger();
       if (settled || state.nextCandidateIndex >= orderedCandidates.length) return;
       staggerTimer = setTimeout(() => {
         staggerTimer = null;
         if (!settled) launchNext();
-      }, HAPPY_EYEBALLS_STAGGER_BY_KIND[kind]);
+      }, ROUTE_STAGGER_MS);
       staggerTimer.unref?.();
     };
 
@@ -245,7 +237,7 @@ async function raceNextPairedTransport(args: {
       const safeHost = pairedRuntimeRouteHost(candidate.endpoint);
       const controller = new AbortController();
       inFlight.set(controller, candidate);
-      if (hasFallback) armStagger(candidate.kind);
+      if (hasFallback) armStagger();
 
       void (async () => {
         let relayAccountToken: string | null = null;
@@ -470,9 +462,7 @@ export async function bootstrapPairedRuntime(args: {
   // A route whose socket and hello went through but whose runtime never
   // answered `ade/initialize`: the final message names that step.
   let handshakeTimedOut = false;
-  // Keep the phases explicit even if a future candidate-builder change
-  // accidentally reorders endpoints.
-  const orderedCandidates = orderPairedCandidates(candidates);
+  const orderedCandidates = prioritizeRaceRoutes(orderPairedCandidates(candidates), credentials.endpointStates);
   // The user can remove (or re-pair) the machine while a dial is still running,
   // and the route bookkeeping below then finds no record to update. That ends
   // the connect: there is nothing left to connect to, and the answer says so
