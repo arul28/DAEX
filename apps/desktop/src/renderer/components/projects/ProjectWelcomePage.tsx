@@ -61,7 +61,7 @@ import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerGroups,
   defaultHomePickerSelection,
-  sameLocalFolder,
+  sameProjectRow,
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
 import type { HomeProjectAction } from "../home/HomeProjectPicker";
@@ -816,9 +816,9 @@ export function ProjectWelcomePage() {
         );
         return saved ?? manualSelection;
       }
-      // The same folder under a new row (the account list took it in) stays picked.
+      // The same project under a new row (the account list took it in) stays picked.
       const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id)
-        ?? pickerGroups.allProjectItems.find((item) => sameLocalFolder(item, manualSelection));
+        ?? pickerGroups.allProjectItems.find((item) => sameProjectRow(item, manualSelection));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
       if (updated) return updated;
     }

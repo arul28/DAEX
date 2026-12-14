@@ -15,7 +15,7 @@ import {
 } from "../chat/useAdeCloudDraft";
 import { GitHubAccessCard } from "../projects/GitHubAccessCard";
 import { addRepoToAccount } from "../projects/useAddToAccount";
-import { homePickKey, sameLocalFolder, type HomeExecutionPick, type HomePickerSelection } from "./homeProjectPickerModel";
+import { homePickKey, sameProjectRow, type HomeExecutionPick, type HomePickerSelection } from "./homeProjectPickerModel";
 
 /** Run on's DAEX Cloud row for a project that has no cloud pick yet (not on the account, or not on GitHub). */
 export const HOME_CLOUD_OPTION_ID = "home-cloud";
@@ -47,16 +47,19 @@ export function useHomeCloudTarget(args: {
     && machine?.project === selected.id
     && machine.key === HOME_CLOUD_OPTION_ID;
 
-  // Once the add lands, the account list takes the folder into an account row
-  // (a new id): keep its Run-on choice, now on the row's own cloud pick.
+  // Once the add lands, the account list takes the project into an account
+  // row (a new id): keep its Run-on choice, now on the row's own cloud pick.
   const previousSelected = useRef(selected);
   useEffect(() => {
     const before = previousSelected.current;
     previousSelected.current = selected;
     if (!machine || !before || !selected || before.id === selected.id || machine.project !== before.id) return;
-    if (!sameLocalFolder(before, selected) || selected.kind !== "project") return;
+    if (!sameProjectRow(before, selected) || selected.kind !== "project") return;
     const cloud = selected.picks.find((candidate) => candidate.kind === "cloud");
-    setMachine({ project: selected.id, key: machine.key === HOME_CLOUD_OPTION_ID && cloud ? homePickKey(cloud) : machine.key });
+    const key = machine.key === HOME_CLOUD_OPTION_ID && cloud ? homePickKey(cloud) : machine.key;
+    // Only a choice the new row can run on; else its own first copy stands.
+    if (key !== HOME_CLOUD_OPTION_ID && !selected.picks.some((candidate) => homePickKey(candidate) === key)) return;
+    setMachine({ project: selected.id, key });
   }, [machine, selected, setMachine]);
 
   const [accountCloud, setAccountCloud] = useState<{
