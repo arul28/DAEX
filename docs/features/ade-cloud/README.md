@@ -2868,11 +2868,22 @@ migration `0106_cloud_repo_snapshots.sql`):
   the clean git checkout, harvested `node_modules/`, and `/home/node/.npm/_cacache`,
   enforces a mandatory 12-second clean-room verification gate, calls
   `POST /v1/instances/{forkId}/snapshot`, and deletes the temporary fork immediately
-  (and on any failure/cancellation/cron sweep).
+  (and on any failure/cancellation/cron sweep). A transient `/snapshot` error
+  (Agent 37 "busy changing state", unreachable, timeout, 5xx) keeps the scrubbed
+  fork and retries on the next job tick (about once a minute) for up to 3 minutes;
+  each retry first reads the template and adopts a revision newer than the one there
+  before this build's first call, so a build never publishes twice. A build whose base
+  is under the compatibility floor (next bullet) is not queued, and a queued one
+  stops before publishing if the floor rises.
 - **Shape-locked lookup & template updates:** `POST /cloud/launches` resolves a
   compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
   `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to
-  `max(requestedDiskGb, snapshot.disk_gb)`). Snapshot-born computers store
+  `max(requestedDiskGb, snapshot.disk_gb)`). A snapshot's base `ade@N` must be at
+  least `max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)` — operators raise
+  the `cloud_settings` key `snapshot_min_template_build` on a breaking VM/entrypoint
+  change to retire older snapshots without a Worker deploy — and within the
+  channel's freshness ceiling of the active template (10 builds on Stable, 50 on
+  Beta, which ships many builds a day). Snapshot-born computers store
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
   auto-update and rollback continue working cleanly without adding columns to
   `cloud_computers`.

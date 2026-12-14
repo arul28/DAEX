@@ -35,6 +35,29 @@ export const TRY_AGAIN_CODE = "try_again";
 
 const BUSY_CHANGING_STATE = "The computer is busy changing state. Try again in a moment.";
 
+/** Codes for a computer that is briefly busy or unreachable on the provider side. */
+const PROVIDER_BUSY_CODES = [
+  TRY_AGAIN_CODE,
+  "wake_failed",
+  "wake_timeout",
+  "container_unreachable",
+  "upstream_unreachable",
+  "host_mesh_not_ready",
+] as const;
+
+const TRANSIENT_PROVIDER_CODES: ReadonlySet<string> = new Set([...PROVIDER_BUSY_CODES, "rate_limited", "timeout", "network"]);
+
+/**
+ * Whether a provider call failed for a reason a later retry can fix: busy or
+ * unreachable, rate limited, timed out, or a 5xx. Never a refusal (4xx) or an
+ * answer ADE could not read (`bad_response`).
+ */
+export function isTransientProviderError(error: unknown): boolean {
+  if (!(error instanceof CloudProviderError)) return false;
+  if (TRANSIENT_PROVIDER_CODES.has(error.code)) return true;
+  return error.code !== "bad_response" && error.status >= 500;
+}
+
 /**
  * ADE's own sentence for each provider error code it words itself: these
  * say more than the provider would, so a refusal with one of them never shows
@@ -51,12 +74,7 @@ const OWN_SENTENCES: Readonly<Record<string, string>> = {
   capacity_unavailable: "DAEX Cloud has no room for this size right now. Try again in a few minutes or pick another size.",
   not_found: "DAEX Cloud has no such computer.",
   rate_limited: "DAEX Cloud is limiting requests right now. Try again in a minute.",
-  [TRY_AGAIN_CODE]: BUSY_CHANGING_STATE,
-  wake_failed: BUSY_CHANGING_STATE,
-  wake_timeout: BUSY_CHANGING_STATE,
-  container_unreachable: BUSY_CHANGING_STATE,
-  upstream_unreachable: BUSY_CHANGING_STATE,
-  host_mesh_not_ready: BUSY_CHANGING_STATE,
+  ...Object.fromEntries(PROVIDER_BUSY_CODES.map((code) => [code, BUSY_CHANGING_STATE])),
   provisioning_failed: "DAEX Cloud could not start the computer.",
   timeout: "DAEX Cloud did not answer in time. Try again.",
   network: "Could not reach DAEX Cloud. Try again.",

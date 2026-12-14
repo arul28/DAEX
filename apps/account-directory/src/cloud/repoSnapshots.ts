@@ -35,7 +35,7 @@ import {
   reportCloudFailure,
   type CloudEnv,
 } from "./store";
-import { LAUNCH_BOOT_MIN_BUILD, channelTemplate, readUpdateTargets } from "./updates";
+import { channelTemplate, parseAdeTemplateBuild, readUpdateTargets, snapshotBaseBelowFloor, snapshotBaseFloor } from "./updates";
 
 export { REPO_SNAPSHOT_JOB_KIND } from "./repoSnapshotJob";
 
@@ -62,8 +62,12 @@ export const SNAPSHOT_MAX_CONCURRENT_BUILDS = 2;
 /** Unused snapshots older than this are deleted automatically by the cleanup sweep. */
 export const SNAPSHOT_STALE_DAYS = 14;
 export const SNAPSHOT_STALE_MS = SNAPSHOT_STALE_DAYS * 24 * 60 * 60_000;
-/** Maximum `ade@N` build drift still allowed to boot from a warm snapshot before falling back. */
-export const SNAPSHOT_MAX_TEMPLATE_DRIFT = 10;
+/**
+ * Maximum `ade@N` build drift still allowed to boot from a warm snapshot before falling back,
+ * per channel. This is a freshness ceiling, not the compatibility gate: Beta ships many builds
+ * a day, so it gets more room. A breaking VM image change raises `snapshot_min_template_build`.
+ */
+const SNAPSHOT_MAX_TEMPLATE_DRIFT: Readonly<Record<CloudUpdateChannel, number>> = { stable: 10, beta: 50 };
 /** Minimum interval between background refreshes of the same ready snapshot. */
 export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
 
@@ -108,27 +112,24 @@ export type ResolvedLaunchSnapshot = {
   revision: number;
 };
 
-/** Parses `ade@170` -> `170`. Returns null for non-`ade@N` template names. */
-export function parseAdeTemplateBuild(template: string | null | undefined): number | null {
-  const match = template ? /^ade@(\d+)$/.exec(template.trim()) : null;
-  return match ? Number(match[1]) : null;
-}
-
 /**
  * Whether a snapshot built from `snapshotBase` is still compatible with the
- * active channel's `activeTemplate` (within `SNAPSHOT_MAX_TEMPLATE_DRIFT` builds
- * and never below `LAUNCH_BOOT_MIN_BUILD`).
+ * active channel's `activeTemplate`: never below the VM-compatibility floor
+ * (`max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)`), and within the
+ * channel's drift ceiling (`SNAPSHOT_MAX_TEMPLATE_DRIFT`).
  */
 export function isSnapshotBaseCompatible(
   snapshotBase: string | null | undefined,
   activeTemplate: string | null | undefined,
+  channel: CloudUpdateChannel,
+  minBuild: number | null,
 ): boolean {
   const snapBuild = parseAdeTemplateBuild(snapshotBase);
   const activeBuild = parseAdeTemplateBuild(activeTemplate);
   if (snapBuild == null || activeBuild == null) return false;
-  if (snapBuild < LAUNCH_BOOT_MIN_BUILD) return false;
+  if (snapBuild < snapshotBaseFloor(minBuild)) return false;
   if (snapBuild > activeBuild) return true;
-  return activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT;
+  return activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT[channel];
 }
 
 /**
@@ -206,6 +207,8 @@ export async function resolveLaunchSnapshot(
     instanceType: "default" | "vm";
     channel: CloudUpdateChannel;
     activeTemplateVersion: string | null;
+    /** `snapshot_min_template_build` (`readUpdateTargets`); clamped to `LAUNCH_BOOT_MIN_BUILD`. */
+    minTemplateBuild: number | null;
     maxDiskGb: number;
     region?: string | null;
     enabled?: boolean;
@@ -231,7 +234,7 @@ export async function resolveLaunchSnapshot(
   for (const row of rows) {
     if (row.channel !== args.channel) continue;
     if (row.disk_gb > args.maxDiskGb) continue;
-    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion)) continue;
+    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion, args.channel, args.minTemplateBuild)) continue;
     return {
       id: row.id,
       snapshotName: row.snapshot_name,
@@ -555,6 +558,10 @@ export async function enqueueRepoSnapshotForComputer(
   const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
   const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
   if (!baseTemplateVersion) return { queued: false, reason: "no_template_version" };
+  // A computer on a base below the floor would publish a snapshot no launch can use (and replace a good one).
+  if (snapshotBaseBelowFloor(baseTemplateVersion, targets.snapshotMinBuild ?? null)) {
+    return { queued: false, reason: "unsupported_base_template" };
+  }
   return await enqueueRepoSnapshotBuild(
     env,
     {

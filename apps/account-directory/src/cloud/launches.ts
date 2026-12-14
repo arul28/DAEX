@@ -1303,6 +1303,7 @@ export async function startServerLaunch(
       instanceType: size.type as "default" | "vm",
       channel: effectiveChannel,
       activeTemplateVersion,
+      minTemplateBuild: targets.snapshotMinBuild ?? null,
       maxDiskGb: size.diskMaxGb,
       enabled: true,
     })
