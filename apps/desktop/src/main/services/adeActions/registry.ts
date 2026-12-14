@@ -6913,6 +6913,19 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       }
       return result;
     },
+    // Windows, Linux and Macs without a simulator turn `expo preview --phone`
+    // into a tunnel start; it posts the same card for the agent's chat.
+    expoTunnelStart: async (...callArgs: Parameters<typeof sim.expoTunnelStart>) => {
+      const result = await sim.expoTunnelStart(...callArgs);
+      const tunnelArgs = callArgs[0] as (Parameters<typeof sim.expoTunnelStart>[0] & { chatSessionId?: string | null }) | undefined;
+      const opened = result as { laneId?: unknown; phonePreview?: { ready?: boolean; projectName?: string | null; compatibleWithAppStoreExpoGo?: boolean | null } };
+      const phone = opened.phonePreview;
+      const laneId = typeof opened.laneId === "string" ? opened.laneId.trim() : "";
+      if (tunnelArgs?.agentCaller === true && phone?.ready === true && phone.compatibleWithAppStoreExpoGo !== false && laneId) {
+        post(tunnelArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
+      }
+      return result;
+    },
   };
 }
 

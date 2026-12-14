@@ -571,8 +571,12 @@ async function classifySingleAppDir(
       if (!bundleIdentifier) {
         // The app's own ID, not a test or extension target's: those end in a
         // suffix and usually extend the app's ID, so the shortest plain one wins.
-        const ids = [...text.matchAll(/PRODUCT_BUNDLE_IDENTIFIER\s*[:=]\s*"?([A-Za-z0-9.-]+)"?/g)].map((match) => match[1]!).filter((id) => !id.endsWith("."));
-        const plain = ids.filter((id) => !/(?:^|[.-])(?:ui)?tests?$|(?:widget|extension|intents|clip|watchkitapp|watchkitextension|notification\w*)$/i.test(id));
+        // A value built from build variables ($(…) or ${…}) is skipped, not cut
+        // down to its literal part.
+        const ids = [...text.matchAll(/PRODUCT_BUNDLE_IDENTIFIER\s*[:=]\s*"?([^";\s]+)"?/g)]
+          .map((match) => match[1]!)
+          .filter((id) => /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(id));
+        const plain = ids.filter((id) => !/[.-](?:ui)?tests?$|[.-](?:widget|extension|intents|clip|watchkitapp|watchkitextension|notification\w*)$/i.test(id));
         const pick = [...(plain.length ? plain : ids)].sort((a, b) => a.length - b.length)[0];
         if (pick) bundleIdentifier = pick;
       }

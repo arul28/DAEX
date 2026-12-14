@@ -256,10 +256,11 @@ export function ApplePlanComposer({
   const radioName = useId();
   const selectedOption = pickable.find((opt) => opt.id === selectedId) ?? pickable[0] ?? null;
   const paid = Boolean(selectedOption?.requiresSpendConsent || selectedOption?.costKind === "credits");
-  // Choices that publish never start remembered; the person ticks it themselves.
-  const publishes = (opt: ApplePlanCardOption | null) => Boolean(opt && (opt.publishes || card.intent === "ship"
+  // Choices that publish or cost credits never start remembered; the person ticks it themselves.
+  const startsUnticked = (opt: ApplePlanCardOption | null) => Boolean(opt && (opt.publishes || card.intent === "ship"
+    || opt.requiresSpendConsent || opt.costKind === "credits"
     || tileKind(opt) === "flight" || tileKind(opt) === "link" || tileKind(opt) === "expo"));
-  const [rememberChoice, setRememberChoice] = useState(() => card.canRemember && !publishes(selectedOption));
+  const [rememberChoice, setRememberChoice] = useState(() => card.canRemember && !startsUnticked(selectedOption));
   const rememberScopeValue = /project/i.test(card.rememberScopeLabel) ? "project" : "lane";
   const blockers = (card.checklist ?? []).filter((check) => !check.ok);
   const question = questionFor(card);
@@ -330,7 +331,7 @@ export function ApplePlanComposer({
                 data-testid={"apple-plan-option-" + opt.id}>
                 <label className="ade-apple-plan-row-main">
                   <input type="radio" name={radioName} checked={active} disabled={responding || off}
-                    onChange={() => { setSelectedId(opt.id); setRememberChoice(card.canRemember && !publishes(opt)); }} />
+                    onChange={() => { setSelectedId(opt.id); setRememberChoice(card.canRemember && !startsUnticked(opt)); }} />
                   <OptionTile option={opt} />
                   <span className="ade-apple-plan-row-text">
                     <span className="ade-apple-plan-row-title">

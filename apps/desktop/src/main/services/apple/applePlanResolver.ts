@@ -45,7 +45,6 @@ import { CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
 import {
-  CARD_REQUEST_DEFAULT_TIMEOUT_MS,
   cardTimeoutMs,
   cardWasDeclined,
   firstAnswer,
@@ -1067,7 +1066,6 @@ export function resolveMobilePlan(input: {
     return finalize({ mode: "block", why: message, options: [], rememberSlot: null, supportsSpendConsent: false,
       block: { code: "missing_xcode_project", message, nextSteps: [] } });
   }
-  const onlineFreePeers = facts.fleet.peers.filter((p) => p.online && !p.isCloudMac && (!p.xcodeVersion || p.xcodeMeetsProject));
   const wakeableCloudMacs = facts.fleet.peers.filter((p) => p.isCloudMac && (p.online || p.wakeable));
   const localReady = isLocalMacReady(facts.host.readiness);
   const canArchive = localReady || facts.host.readiness === "no-runtime";
@@ -2018,14 +2016,19 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack): Prom
   const files = await findReleaseFiles(appRoot, (name) => name.endsWith(".plist") || name.endsWith(".xcconfig")
     || name === "project.pbxproj" || name === "project.yml");
   let declared = false;
+  const iconNames = new Set<string>();
   for (const file of files) {
     const text = await fs.promises.readFile(file, "utf8").catch(() => "");
-    if (/ITSAppUsesNonExemptEncryption/.test(text)) {
-      declared = true;
-      break;
-    }
+    if (/ITSAppUsesNonExemptEncryption/.test(text)) declared = true;
+    for (const match of text.matchAll(/ASSETCATALOG_COMPILER_APPICON_NAME\s*[:=]\s*"?([^";\s]+)"?/g)) iconNames.add(match[1]!);
   }
-  const icon = await appIconCheck({ appDir: appRoot, projectKind: "xcode", iconName: "AppIcon", appJsonIcon: null }).catch(() => null);
+  // Xcode's default set is AppIcon. A name built from variables, or targets
+  // that disagree, leave the icon line unknown rather than guessed.
+  const names = [...iconNames];
+  const iconName = names.length === 0 ? "AppIcon" : names.length === 1 && !names[0]!.includes("$") ? names[0]! : null;
+  const icon = iconName
+    ? await appIconCheck({ appDir: appRoot, projectKind: "xcode", iconName, appJsonIcon: null }).catch(() => null)
+    : null;
   return { exportComplianceDeclared: declared, appIconPresent: icon ? icon.status === "pass" : null };
 }
 
