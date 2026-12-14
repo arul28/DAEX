@@ -2321,11 +2321,12 @@ export function CommandPalette({
       if (actionOutcome) addFlowTitle = "Project ready";
   }
 
-  const addProjectRepoForm = (
+  const addProjectRepoForm = (onBusyChange?: (busy: boolean) => void) => (
     <AddProjectForm
       onCancel={() => onOpenChange(false)}
       onClose={() => onOpenChange(false)}
       onOpenProject={openProjectCopyHere}
+      onBusyChange={onBusyChange}
     />
   );
 
@@ -2565,7 +2566,7 @@ export function CommandPalette({
                       // One screen: what to add (a GitHub repo, a folder, a
                       // new project), then the computers for it. ADE Web
                       // adds GitHub repos only.
-                      isWebClientMode() ? addProjectRepoForm : (
+                      isWebClientMode() ? addProjectRepoForm() : (
                         <AddProjectWays
                           repoForm={addProjectRepoForm}
                           places={addProjectPlaces}

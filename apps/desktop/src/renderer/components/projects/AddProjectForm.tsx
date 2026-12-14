@@ -69,6 +69,8 @@ export type AddProjectFormProps = {
   onClose: () => void;
   /** Opens one copy of the project, once it is there. */
   onOpenProject: (target: CopyOpenTarget) => Promise<void>;
+  /** True from Add until the add is done: it may still open a copy and close the host. */
+  onBusyChange?: (busy: boolean) => void;
 };
 
 type RowState =
@@ -190,6 +192,7 @@ export function AddProjectForm({
   onCancel,
   onClose,
   onOpenProject,
+  onBusyChange,
 }: AddProjectFormProps) {
   const webMode = isWebClientMode();
   const { snapshot } = useRemoteConnectionSnapshot(true);
@@ -604,6 +607,10 @@ export function AddProjectForm({
   });
   // The add was handed off, or a clone still runs: the form only closes now.
   const handedOff = submitted || jobs.some((job) => job.status === "cloning");
+  const addPending = busy || submitted;
+  useEffect(() => {
+    onBusyChange?.(addPending);
+  }, [addPending, onBusyChange]);
   let addLabel = opensCopy ? "Add copy" : "Add project";
   if (connectingForAdd) addLabel = "Connecting…";
   else if (addingToAccount) addLabel = "Adding…";

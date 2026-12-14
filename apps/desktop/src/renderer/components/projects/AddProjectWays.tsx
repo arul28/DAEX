@@ -18,7 +18,9 @@ const WAYS: ReadonlyArray<{ way: AddProjectWay; label: string; Icon: typeof Gith
  * computers, in the same list for each. A repo can be cloned on several
  * computers (or none yet: the account keeps the project); a folder opens
  * from one, and a new project starts on one. The repo form stays mounted
- * while another way shows, so switching back keeps what was typed.
+ * while another way shows, so switching back keeps what was typed. Once Add
+ * runs, the other ways lock: the add may still open the project and close
+ * the dialog, which would drop anything typed there.
  */
 export function AddProjectWays({
   repoForm,
@@ -29,8 +31,8 @@ export function AddProjectWays({
   newProjectForm,
   onCancel,
 }: {
-  /** The GitHub repo way: the repository and the computers to clone it on. */
-  repoForm: React.ReactNode;
+  /** The GitHub repo way: the repository and the computers to clone it on; it says while its add runs. */
+  repoForm: (onBusyChange: (busy: boolean) => void) => React.ReactNode;
   /** This computer first, then each connected computer. */
   places: readonly AddProjectPlace[];
   placeKey: string;
@@ -42,6 +44,7 @@ export function AddProjectWays({
   onCancel: () => void;
 }) {
   const [way, setWay] = useState<AddProjectWay>("repo");
+  const [repoBusy, setRepoBusy] = useState(false);
   return (
     <div className="ade-project-form">
       <div className="ade-project-ways" role="tablist" aria-label="What to add">
@@ -51,6 +54,7 @@ export function AddProjectWays({
             type="button"
             role="tab"
             aria-selected={way === option}
+            disabled={repoBusy && option !== way}
             onClick={() => setWay(option)}
           >
             <span className="ade-project-well" data-tone={tone}><Icon size={16} weight={option === "repo" ? "fill" : "duotone"} aria-hidden /></span>
@@ -58,7 +62,7 @@ export function AddProjectWays({
           </button>
         ))}
       </div>
-      <div hidden={way !== "repo"}>{repoForm}</div>
+      <div hidden={way !== "repo"}>{repoForm(setRepoBusy)}</div>
       {way === "folder" ? (
         <>
           <PlaceList label="Open on" places={places} placeKey={placeKey} onPlaceChange={onPlaceChange} />
