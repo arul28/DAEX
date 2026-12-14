@@ -6767,6 +6767,11 @@ function buildIosSimulatorDomainService(
                     });
                   }
                 : undefined),
+            // A remembered choice used without a card leaves a one-line receipt in its chat.
+            recordChoiceReceipt: async (chatSessionId, receipt) => {
+              const holder = await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger);
+              holder?.chat.recordAnsweredCard?.({ chatSessionId, ...receipt });
+            },
           }
         : null,
       getAccountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
@@ -6775,6 +6780,13 @@ function buildIosSimulatorDomainService(
           return appStoreConnectServiceFor(runtime).getPlanningStatus();
         } catch {
           return null;
+        }
+      },
+      lookupAscAppRecord: async ({ bundleId, teamId }) => {
+        try {
+          return await appStoreConnectServiceFor(runtime).lookupAppRecord({ bundleId, teamId });
+        } catch {
+          return { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false };
         }
       },
       getCloudPhoneStatus: async (args) => {

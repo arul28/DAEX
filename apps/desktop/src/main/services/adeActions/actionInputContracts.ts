@@ -1418,7 +1418,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     plan: {
       description: "Deterministic Apple / mobile capability resolver (`daex apple plan <preview|my-iphone|share|ship|test> [--ask]`). Inspects host readiness, peer Macs, Cloud iPhone eligibility, app stack/capabilities, App Store Connect, saved preferences, physical iPhone hook, and spend consent; with `ask: true` posts a user-only non-technical question card when a decision or credit spend is needed.",
-      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number }",
+      input: "object { intent: 'preview' | 'my-iphone' | 'share' | 'ship' | 'test', ask?: boolean, path?: string, laneId?: string, chatSessionId?: string, planId?: string, timeoutMs?: number, change?: boolean }",
       example: "daex apple plan preview --ask --json",
     },
     getPlanPreferences: {

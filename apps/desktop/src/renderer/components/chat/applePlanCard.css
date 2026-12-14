@@ -294,6 +294,13 @@
   pointer-events: none;
 }
 
+/* The card sits at the bottom of the chat: lower rows open their tip upward so it is never cut off. */
+.ade-apple-plan-tip[data-up="true"] .ade-apple-plan-tip-pop {
+  top: auto;
+  bottom: calc(100% + 8px);
+  transform: translate(-50%, 4px);
+}
+
 [data-theme="light"] .ade-apple-plan-tip-pop { background: #ffffff; color: #3c3850; border-color: rgba(20, 17, 31, 0.1); box-shadow: 0 1px 2px rgba(20, 17, 31, 0.05), 0 20px 40px -18px rgba(20, 17, 31, 0.35); }
 
 .ade-apple-plan-tip:hover .ade-apple-plan-tip-pop,
@@ -479,7 +486,9 @@
 }
 
 .ade-apple-plan-primary-btn:hover:not(:disabled) { background: var(--ap-violet); }
-.ade-apple-plan-primary-btn:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+/* Can't be pressed yet: still readable, clearly off (the same as on the phone). */
+.ade-apple-plan-primary-btn:disabled { cursor: not-allowed; box-shadow: none; background: rgba(109, 74, 255, 0.3); color: rgba(255, 255, 255, 0.62); }
+[data-theme="light"] .ade-apple-plan-primary-btn:disabled { background: #e4defb; color: #4e3f9e; }
 
 .ade-apple-plan-secondary-btn {
   min-height: 38px;
@@ -539,6 +548,25 @@
   --ap-hair: color-mix(in srgb, var(--color-fg) 8%, transparent);
   --ap-hair-2: var(--color-border);
   min-height: 32px;
+}
+
+/* A remembered choice used without a card: one quiet line and Change. */
+.ade-apple-plan-remembered {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  color: var(--color-fg);
+}
+
+.ade-apple-plan-remembered-text { color: color-mix(in srgb, var(--color-fg) 72%, transparent); }
+
+.ade-apple-plan-remembered .ade-apple-plan-text-btn {
+  --ap-ink: var(--color-fg);
+  --ap-ink-2: var(--color-accent-text);
+  --ap-violet: var(--color-accent-text);
 }
 
 @container (max-width: 520px) {
