@@ -286,6 +286,7 @@ export const TRAY_ACTION_LABEL: Record<AdeCloudTrayAction, string> = {
   github: "Connect GitHub",
   "computer-limit": "See your options",
   "ads-on": "Turn on ads",
+  publish: "Publish to GitHub",
 };
 
 /**

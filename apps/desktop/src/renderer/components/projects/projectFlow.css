@@ -282,7 +282,8 @@
 }
 .ade-project-ways > button:hover:enabled { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 4%, transparent); }
 .ade-project-ways > button:disabled { opacity: .45; cursor: default; }
-.ade-project-ways > button[aria-selected="true"] {
+.ade-project-ways > button[aria-selected="true"],
+.ade-project-ways > button[aria-checked="true"] {
   color: var(--color-fg);
   background: color-mix(in srgb, var(--project-focus) 12%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--project-focus) 40%, transparent);

@@ -91,7 +91,7 @@ import {
   PROJECT_SIDEBAR_TOGGLE_KEYBINDING,
   projectSidebarShortcutLabel,
 } from "./projectSidebar/projectSidebarTabs";
-import { copyPublishedProjectTo, releaseCopiesAfterPublish, useCopiesAwaitingPublish } from "../projects/accountProjectCopies";
+import { copyPublishedProjectTo, releaseCopiesAfterPublish, useCopiesAwaitingPublish, usePublishAsks } from "../projects/accountProjectCopies";
 const MusicTabContent = React.lazy(() => import("../music/MusicTabContent").then((m) => ({ default: m.MusicTabContent })));
 function closeMusicTab(): void {
   void import("../music/musicStore").then((m) => m.musicActions.unload()).catch(() => {});
@@ -843,6 +843,11 @@ export function TopBar({
   useEffect(() => {
     if (copiesAwaitingPublish) setPublishOpen(true);
   }, [copiesAwaitingPublish]);
+  // An action that needs GitHub (a new DAEX Cloud computer) asked for Publish.
+  const publishAsks = usePublishAsks();
+  useEffect(() => {
+    if (publishAsks > 0) setPublishOpen(true);
+  }, [publishAsks]);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
   const setOpenProjectTabRoots = useAppStore((s) => s.setOpenProjectTabRoots);
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);

@@ -387,7 +387,7 @@ function isGithubOrigin(originUrl: string | null | undefined): boolean {
 }
 
 /** A start refusal: the sentence, and a short form for a narrow prompt box. */
-export type CloudLaneLaunchRefusal = { message: string; short: string };
+export type CloudLaneLaunchRefusal = { message: string; short: string; /** `no_github`: Publish to GitHub lifts it. */ code?: "no_github" };
 
 /**
  * Why a new ADE Cloud launch can't start, with a short form, or null. The
@@ -402,8 +402,9 @@ export function cloudLaneLaunchStartRefusal(input: { args: ChatLaunchArgs; origi
   if (!args.cloud?.sizeId) return { message: `Pick a size for the ${BRAND.CLOUD_NAME} computer.`, short: "Pick a size first." };
   if (!isGithubOrigin(input.originUrl)) {
     return {
-      message: `${BRAND.CLOUD_NAME} sets up GitHub repositories only, and this project has no GitHub origin.`,
-      short: `${BRAND.CLOUD_NAME} needs a GitHub origin.`,
+      message: `${BRAND.CLOUD_NAME} gets your code from GitHub, and this project isn't on GitHub yet.`,
+      short: "Publish to GitHub first.",
+      code: "no_github",
     };
   }
   if (args.laneConfig?.start?.on === "uncommitted") {

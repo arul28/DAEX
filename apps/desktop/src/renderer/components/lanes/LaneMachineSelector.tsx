@@ -194,14 +194,16 @@ function LaneMachineCard({
 /** ADE Cloud's card: the lane gets a new computer of its own, in the cloud's own color. */
 function AdeCloudCard({ choice, disabled }: { choice: AdeCloudLaneChoice; disabled?: boolean }) {
   const available = !choice.unavailableReason;
+  // Not on GitHub: the card stays pressable and opens Publish to GitHub, its way through.
+  const publish = !available ? choice.onPublish : undefined;
   return (
     <button
       type="button"
       role="radio"
       aria-checked={choice.selected}
-      disabled={disabled || !available}
+      disabled={disabled || (!available && !publish)}
       title={available ? `Each lane gets a new ${BRAND.CLOUD_NAME} computer of its own. It sleeps when idle.` : undefined}
-      onClick={choice.onSelect}
+      onClick={publish ?? choice.onSelect}
       className={cn(CARD_CLASS_NAME, "!p-2.5", choice.selected && CARD_ACTIVE_CLASS_NAME)}
     >
       <div className="flex items-start gap-2">
@@ -218,7 +220,7 @@ function AdeCloudCard({ choice, disabled }: { choice: AdeCloudLaneChoice; disabl
       </div>
       {/* The reason it is off is read here, not only in a tooltip. */}
       <div className={cn("mt-1 text-[10px] leading-snug", available ? "truncate text-muted-fg/60" : "whitespace-normal text-amber-300/80")}>
-        {available ? choice.detail : choice.unavailableReason}
+        {available ? choice.detail : publish ? "Publish to GitHub first" : choice.unavailableReason}
       </div>
     </button>
   );

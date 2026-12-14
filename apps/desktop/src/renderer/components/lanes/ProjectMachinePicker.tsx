@@ -197,6 +197,7 @@ function ProjectMachinePickerDialog({
             unavailableReason: adeCloud.unavailableReason,
             detail: adeCloud.detail,
             onSelect: () => setSelectedMachineId(ADE_CLOUD_MACHINE_ID),
+            onPublish: adeCloud.onPublish,
           }
           : null}
       />

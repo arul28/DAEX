@@ -1,4 +1,5 @@
 import { connectGithubForCloud } from "../../lib/githubConnect";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { captureError } from "../../../shared/sentry/capture";
 import {
@@ -57,7 +58,7 @@ export { ADE_CLOUD_MACHINE_ID };
  * (all the plan's cloud computers in use: free one up, delete a lane, or a
  * bigger plan), or the ads answer itself (`ads-on`, the Settings switch's yes).
  */
-export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on";
+export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on" | "publish";
 
 /**
  * The label above the prompt box while ADE Cloud is picked and Send can't go:
@@ -140,6 +141,11 @@ export function runAdeCloudTrayAction(
     // The Settings switch's yes: its "Turn on ads?" confirm when the server asks for one, and `noticeSeen`.
     // The account read that follows lifts the block, so Send works.
     void setCloudAdsOn(true, cloudAccountNow() ?? {}).catch((error: unknown) => showCloudAdsAnswerFailure(error, "Couldn't turn on ads"));
+    return;
+  }
+  if (action === "publish") {
+    // Publish to GitHub opens over this screen, for the open project; Send unlocks once it has a GitHub origin.
+    askToPublishToGitHub();
     return;
   }
   if (action === "github") {
@@ -638,7 +644,8 @@ export function useAdeCloudComposer(input: {
       },
       originUrl,
     });
-    if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: [] };
+    // Not on GitHub: Publish is the way through, right where Send stopped (the desktop's header owns it).
+    if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: problem.code === "no_github" && !isWebClientMode() ? ["publish"] : [] };
     if (gitRefusal) {
       return {
         tone: "blocked",

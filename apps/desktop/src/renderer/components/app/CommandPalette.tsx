@@ -2010,7 +2010,7 @@ export function CommandPalette({
         }
         folderCopiesRef.current = [];
         onOpenChange(false);
-        if (copyTo.length > 0) copyOpenedFolderTo(copyTo, origin, browseMachineName);
+        if (copyTo.length > 0) copyOpenedFolderTo(copyTo, origin, browseMachineName, nextTarget);
       } catch (error) {
         setBrowseError(extractError(error));
       } finally {

@@ -215,6 +215,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // a protected branch.
   new RegExp(String.raw`^${PRODUCT_NAME_PATTERN} Cloud isn't available on this account yet\.$`),
   new RegExp(String.raw`^${PRODUCT_NAME_PATTERN} Cloud sets up GitHub repositories only, and this project has no GitHub origin\.$`),
+  new RegExp(String.raw`^${PRODUCT_NAME_PATTERN} Cloud gets your code from GitHub, and this project isn't on GitHub yet\.$`),
   /^Refusing to clean up protected branch "/,
   /^A move to .+ may have landed\. Retry it, or open .+ to check, or dismiss it\.$/,
   // Added from Sentry traffic, 2026-11-17. Marked where thrown now; the text

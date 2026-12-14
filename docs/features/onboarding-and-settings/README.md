@@ -181,13 +181,22 @@ Renderer components are under `renderer/components/`.
   computer the account directory sees awake (`copyMachines` with
   `fetchAccountMachines`); ticking one that is not connected connects it
   (`window.ade.machines.connect`), and Add waits for that connect. A folder
-  is picked on the first ticked computer; when it has a GitHub origin it goes
-  on the account and the other ticked computers clone it, else it opens on
-  that one only and a toast says why. A new project is made on the first
-  ticked computer (the create form starts over when that computer changes);
-  with others ticked, Publish to GitHub opens for it and they clone it once it
-  is published (`holdCopiesUntilPublished`). DAEX Web shows the GitHub repo
-  way only.
+  and a new project first name the computer that has it ("Folder is on" /
+  "Create on"), then a "Have it on" list: that computer's row is ticked and
+  fixed, the others are ticked to get a copy. A folder with a GitHub origin
+  goes on the account and the ticked computers clone it; a folder with no
+  origin opens Publish to GitHub and they clone it once it is published
+  (`holdCopiesUntilPublished`); a folder whose origin is on another host opens
+  on its computer only and a toast says why. A new project is made on its
+  computer (the create form starts over when that computer changes); with
+  copies ticked, Publish to GitHub opens and they clone it once it is
+  published. DAEX Web shows the GitHub repo way only.
+- `projects/accountProjectCopies.ts` (`askToPublishToGitHub`): DAEX copies
+  GitHub repos only, so every place that needs a copy offers Publish to
+  GitHub when the project has no origin: the DAEX Cloud notice in the prompt
+  box, the DAEX Cloud row in the lane menus ("Publish to GitHub first"), and
+  another computer without a copy in the prompt box's Run on menu. The top
+  bar owns the Publish dialog and opens it on each ask.
 - `projects/ProjectCopiesMenu.tsx`, `useProjectCopiesMenu.ts`,
   `projectCopies.ts`: a project's copies, one row per machine.
 - `projects/RemoveProjectDialog.tsx`, `shared/projectRemoval.ts`,

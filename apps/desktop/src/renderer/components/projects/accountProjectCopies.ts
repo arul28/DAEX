@@ -61,14 +61,20 @@ export async function localOriginOf(rootPath: string): Promise<string | null> {
 
 /**
  * After Open folder with other computers ticked: they clone the folder's
- * repository, or the person learns why they can't (no GitHub repo).
+ * GitHub repository. With no remote at all, Publish to GitHub opens for it
+ * and they clone once it is published; another host's remote says why not.
  */
-export function copyOpenedFolderTo(copyTo: readonly CopyPlace[], origin: string | null, openedOn: string): void {
+export function copyOpenedFolderTo(copyTo: readonly CopyPlace[], origin: string | null, openedOn: string, folderPath: string): void {
   if (copyProjectToPlaces(origin, copyTo)) {
     showToast({ tone: "success", title: `Cloning on ${namesOf(copyTo)}` });
     return;
   }
-  showToast({ tone: "warning", title: `Opened on ${openedOn} only`, message: "It has no GitHub repo to copy from." });
+  if (!origin?.trim()) {
+    const name = folderPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || folderPath;
+    holdCopiesUntilPublished({ name, places: copyTo });
+    return;
+  }
+  showToast({ tone: "warning", title: `Opened on ${openedOn} only`, message: "Its repo isn't on GitHub, so it can't be copied." });
 }
 
 /** After Publish: the computers that waited clone the new repository. */
@@ -102,6 +108,28 @@ export function releaseCopiesAfterPublish(): CopiesAwaitingPublish | null {
   awaiting = null;
   emit();
   return taken;
+}
+
+let publishAsks = 0;
+
+/**
+ * Opens Publish to GitHub for the open project, from wherever an action
+ * stopped because it isn't on GitHub (a new DAEX Cloud computer clones from
+ * GitHub). The header owns the dialog.
+ */
+export function askToPublishToGitHub(): void {
+  publishAsks += 1;
+  emit();
+}
+
+export function usePublishAsks(): number {
+  return useSyncExternalStore(
+    (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    () => publishAsks,
+  );
 }
 
 export function useCopiesAwaitingPublish(): CopiesAwaitingPublish | null {
