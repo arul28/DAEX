@@ -299,6 +299,7 @@ const FallbackChainEditor = lazy(() =>
 import { FallbackChainMark, FallbackChainRow } from "./fallbackChain/FallbackChainMark";
 import { ChatWorkspacePathProvider, useWorkspacePathOpener } from "./chatWorkspacePaths";
 import { ChatRuntimeScopeProvider, useChatScopeDerivation } from "./ChatRuntimeScope";
+import { ChatPaneRenderBoundary } from "./ChatRenderBoundary";
 import { ChatActionsToggleBadge } from "./ChatActionsToggleBadge";
 import { chatApiPin, chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
 import { beginChatSendTiming, noteChatSendBubbleShown, noteChatSendTimingEvent, type ChatSendTimingHandle } from "./chatSendTiming";
@@ -5214,7 +5215,21 @@ function draftTextLeftAfterSend(current: string, submitted: string, edit?: Submi
   return `${placeholders}${left}`;
 }
 
-export function AgentChatPane({
+/**
+ * Every host (Work, CTO, Browser, personal chats, bots) gets the same
+ * containment: a chat that throws while drawing shows a card in this pane, and
+ * whatever the host draws around the pane (the Work sidebar and session list)
+ * keeps working. Opening another chat resets it.
+ */
+export function AgentChatPane(props: React.ComponentProps<typeof AgentChatPaneContent>) {
+  return (
+    <ChatPaneRenderBoundary sessionId={props.lockSessionId ?? props.initialSessionId ?? null}>
+      <AgentChatPaneContent {...props} />
+    </ChatPaneRenderBoundary>
+  );
+}
+
+function AgentChatPaneContent({
   laneId,
   laneLabel,
   initialSessionId,

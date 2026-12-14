@@ -7,6 +7,7 @@ import {
   ERROR_PRIMARY_BUTTON,
   ERROR_SECONDARY_BUTTON,
   ErrorSurfaceCard,
+  ErrorSurfaceScreen,
   TechnicalDetailsFold,
 } from "./errorSurfaceKit";
 import { ReportIssueFooter } from "./ReportIssueFooter";
@@ -98,11 +99,7 @@ class PageErrorBoundaryInner extends React.Component<
     if (this.state.hasError) {
       const { chunkFailure, crashEventId, errorReportReceived, message } = this.state;
       return (
-        <div className="h-full w-full overflow-y-auto text-fg">
-          {/* Min-height row rather than `items-center` on the scroller: a card
-              taller than the pane would otherwise be clipped at the top. */}
-          <div className="flex min-h-full items-center justify-center p-8">
-          <div className="w-full max-w-[520px]">
+        <ErrorSurfaceScreen>
             <ErrorSurfaceCard
               icon={<WarningCircle size={14} weight="bold" aria-hidden="true" />}
               headline={PAGE_CRASH_HEADLINE}
@@ -154,9 +151,7 @@ class PageErrorBoundaryInner extends React.Component<
               text={message || "No error message was recorded."}
               className="mt-4"
             />
-          </div>
-          </div>
-        </div>
+        </ErrorSurfaceScreen>
       );
     }
     return this.props.children;
