@@ -7,9 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const sentryCaptureMock = vi.fn();
 vi.mock("../../../shared/sentry/capture", () => ({
   captureError: (...args: unknown[]) => sentryCaptureMock(...args),
+  addSentryBreadcrumb: () => {},
+  sendSentryLog: () => {},
 }));
 
-import { checkAndStageFastLayer, resetIncompatibleOfferCacheForTests } from "./fastLayerUpdate";
+import { captureLayerFailure, checkAndStageFastLayer, resetIncompatibleOfferCacheForTests } from "./fastLayerUpdate";
 import {
   reportLayerTelemetryToAnalytics,
   reportLayerTelemetryToSentry,
@@ -166,5 +168,21 @@ describe("fastLayerUpdate & layerTelemetry contracts", () => {
     reportLayerTelemetryToSentry(realFailure);
     reportLayerTelemetryToSentry(realFailure);
     expect(sentryCaptureMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps expected safety declines out of Sentry issues but still reports real failures", () => {
+    // The anti-downgrade floor refusing an older layer, and offers built for
+    // another schema/shell: the gate working, not a failure.
+    reportLayerTelemetryToSentry({ kind: "verification_failed", component: "brain", layerId: "3-old", reason: "seq_below_floor" });
+    captureLayerFailure("layer_offer_rejected", "desktop", "schema_changed");
+    captureLayerFailure("layer_offer_rejected", "cli", "seq_below_floor");
+    expect(sentryCaptureMock).not.toHaveBeenCalled();
+
+    // A boot that had to fall back, a bad signature, and a verify failure stay issues.
+    reportLayerTelemetryToSentry({ kind: "layer_boot_fallback", component: "brain", layerId: "3-old", reason: "seq_below_floor", fallbackTarget: "builtin" });
+    reportLayerTelemetryToSentry({ kind: "signature_failed", component: "desktop", layerId: "4-forged", reason: "invalid_signature" });
+    captureLayerFailure("layer_verify_failed", "desktop", "seq_below_floor");
+    captureLayerFailure("layer_offer_rejected", "desktop", "malformed_offer");
+    expect(sentryCaptureMock).toHaveBeenCalledTimes(4);
   });
 });

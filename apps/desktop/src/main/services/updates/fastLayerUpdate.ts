@@ -185,6 +185,13 @@ export function captureLayerFailure(
   platform: NodeJS.Platform = process.platform,
 ): void {
   const tagReason = safeReason(reason);
+  // An offer refused by a safety gate (older than the floor, skipped, or built
+  // for another shell/schema) is the gate working: the caller logs it, and it
+  // is never a Sentry issue, whichever call site reaches here.
+  if (
+    step === "layer_offer_rejected"
+    && (EXPECTED_GATE_REASONS.has(tagReason) || SHELL_INCOMPATIBLE_GATE_REASONS.has(tagReason))
+  ) return;
   const level: "warning" | "error" = step === "layer_verify_failed" || step === "layer_stage_failed" || step === "layer_apply_failed"
     ? "error"
     : "warning";

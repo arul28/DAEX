@@ -277,26 +277,28 @@ describe("accountBridge.removeMachine", () => {
   });
 
   /**
-   * The reason this fact is recorded here and not at the IPC handler. The
-   * directory delete is the authoritative membership change; the Activity purge
-   * that follows rethrows so the user can retry clearing it. The machine IS off
-   * the account, and telemetry that called that a failed removal would be wrong
-   * about the only thing it reports.
+   * The account server clears the machine's Activity inside the removal. A
+   * second, client-side purge after it was always refused (the removal signs
+   * the machine out and the relay then rejects every older account token), so
+   * every retry failed too. The removal is one call, and a retry after a
+   * partial one is the same call, which the server finishes.
    */
-  it("still reports the removal when only the Activity purge fails", async () => {
-    deleteMachine.mockResolvedValue({ removed: true });
-    const recordMachineRemoved = vi.fn();
-    const bridge = createAccountBridge({
-      getProjectRoot: () => null,
-      recordMachineRemoved,
-      purgeMachineActivity: async () => {
-        throw new Error("activity store is locked");
-      },
-    });
+  it("surfaces a partial removal and finishes it on retry with the same single call", async () => {
+    const { AccountMachineActivityPurgeError } = await import(
+      "../../../../../ade-cli/src/services/account/accountMachineDirectoryService"
+    );
+    deleteMachine
+      .mockRejectedValueOnce(new AccountMachineActivityPurgeError("machine_1", "relay 502"))
+      .mockResolvedValueOnce({ removed: true });
+    const onMachinesDropped = vi.fn();
+    const bridge = createAccountBridge({ getProjectRoot: () => null, onMachinesDropped });
 
-    await expect(bridge.removeMachine("machine_1")).rejects.toThrow(/Activity could not be cleared/);
+    await expect(bridge.removeMachine("machine_1")).rejects.toThrow(/Activity couldn't be cleared/);
+    // Off the roster either way: local targets go now, not after the retry.
+    expect(onMachinesDropped).toHaveBeenCalledWith([{ machineKey: "machine_1" }]);
 
-    expect(recordMachineRemoved).toHaveBeenCalledWith("completed");
+    await expect(bridge.removeMachine("machine_1")).resolves.toEqual({ removed: true });
+    expect(deleteMachine).toHaveBeenCalledTimes(2);
   });
 
   it("never lets the telemetry sink break the removal", async () => {

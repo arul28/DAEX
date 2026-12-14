@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { AccountRefreshUnavailableError } from "./accountAuthService";
+import {
+  AccountRefreshUnavailableError,
+  accountTokenFingerprint,
+  getBrokeredAccountToken,
+} from "./accountAuthService";
 import {
   createCliRefreshBroker,
   type CliRefreshBrokerClient,
@@ -20,7 +24,7 @@ function fakeClient(
 }
 
 describe("createCliRefreshBroker", () => {
-  it("returns the brain's token and never forwards forceRefresh", async () => {
+  it("returns the brain's token and forwards forceRefresh only with the refused token", async () => {
     const calls: unknown[] = [];
     const broker = await createCliRefreshBroker({
       connect: async () =>
@@ -41,6 +45,21 @@ describe("createCliRefreshBroker", () => {
       },
     ]);
     expect(JSON.stringify(calls)).not.toContain("forceRefresh");
+
+    // Refused by the relay: the brain is asked to replace exactly that token,
+    // named by fingerprint. The token itself never travels back.
+    calls.length = 0;
+    await broker!.getAccessToken({ forceRefresh: true, rejectedToken: "refused-token" });
+    expect(calls).toEqual([
+      {
+        method: "account.call",
+        params: {
+          action: "getToken",
+          args: { forceRefresh: true, rejectedTokenSha256: accountTokenFingerprint("refused-token") },
+        },
+      },
+    ]);
+    expect(JSON.stringify(calls)).not.toContain("refused-token");
   });
 
   it("returns null per request when no brain is reachable, so the service keeps its local exchange", async () => {
@@ -135,7 +154,7 @@ describe("createCliRefreshBroker", () => {
 });
 
 describe("account refresh broker policy", () => {
-  it("unwraps and trims a token without forwarding refresh options", async () => {
+  it("unwraps and trims a token, forwarding a forced refresh only with a refused token", async () => {
     const requestToken = vi.fn(async () => ({
       domain: "account",
       action: "getToken",
@@ -144,7 +163,7 @@ describe("account refresh broker policy", () => {
     const broker = createAccountRefreshBroker({ requestToken });
 
     await expect(broker.getAccessToken({ forceRefresh: true })).resolves.toBe("token-from-brain");
-    expect(requestToken).toHaveBeenCalledWith();
+    expect(requestToken).toHaveBeenCalledWith(undefined);
   });
 
   it("returns null when the transport probe cannot reach the brain", async () => {
@@ -173,5 +192,56 @@ describe("account refresh broker policy", () => {
     await expect(empty.getAccessToken({ forceRefresh: false })).rejects.toBeInstanceOf(
       AccountRefreshUnavailableError,
     );
+  });
+});
+
+/**
+ * The brain's half: after an account removal the relay refuses every older
+ * token, and only the brain may refresh. It must replace a refused token once,
+ * not hand the same one back (every retry failed) and not rotate per caller.
+ */
+describe("getBrokeredAccountToken", () => {
+  function brainService(initial: string) {
+    let current = initial;
+    let rotations = 0;
+    return {
+      get rotations() { return rotations; },
+      getAccessToken: vi.fn(async (options?: { forceRefresh?: boolean }) => {
+        if (options?.forceRefresh) {
+          rotations += 1;
+          current = `fresh-${rotations}`;
+        }
+        return current;
+      }),
+    };
+  }
+
+  it("refreshes a refused current token once, shares it, and rate-limits repeat refusals", async () => {
+    let clock = 1_000_000;
+    const now = () => clock;
+    const service = brainService("stale");
+    const refused = { forceRefresh: true, rejectedTokenSha256: accountTokenFingerprint("stale") };
+
+    // Two processes refused at once: one rotation, both get the new token.
+    const [a, b] = await Promise.all([
+      getBrokeredAccountToken(service, refused, now),
+      getBrokeredAccountToken(service, refused, now),
+    ]);
+    expect([a, b]).toEqual(["fresh-1", "fresh-1"]);
+    expect(service.rotations).toBe(1);
+
+    // A late caller still naming the replaced token gets the current one.
+    await expect(getBrokeredAccountToken(service, refused, now)).resolves.toBe("fresh-1");
+    // A plain ask never rotates.
+    await expect(getBrokeredAccountToken(service, undefined, now)).resolves.toBe("fresh-1");
+
+    // The relay refuses the fresh token too: no rotation inside the floor...
+    const refusedFresh = { forceRefresh: true, rejectedTokenSha256: accountTokenFingerprint("fresh-1") };
+    await expect(getBrokeredAccountToken(service, refusedFresh, now)).resolves.toBe("fresh-1");
+    expect(service.rotations).toBe(1);
+    // ...and one more once it has passed.
+    clock += 30_001;
+    await expect(getBrokeredAccountToken(service, refusedFresh, now)).resolves.toBe("fresh-2");
+    expect(service.rotations).toBe(2);
   });
 });

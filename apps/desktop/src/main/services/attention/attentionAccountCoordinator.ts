@@ -38,19 +38,7 @@ type AccountAttentionClient = Pick<
   | "putAttentionDevicePreferences"
   | "renameAttentionDevice"
   | "putAttentionProjectPreferences"
->> & {
-  /**
-   * Purge every Activity row a removed machine published (relay
-   * `DELETE /attention/account/machines/:machineKey`). Optional so a relay
-   * client built before the route exists still satisfies the contract; the
-   * desktop then reports the purge as unavailable rather than silently
-   * pretending the machine's work is gone.
-   */
-  purgeAccountMachineActivity?: (
-    expectedAccountUserId: string,
-    machineKey: string,
-  ) => Promise<void>;
-};
+>>;
 
 type AttentionAccountCoordinatorOptions = {
   getLogger: () => Pick<Logger, "warn" | "info">;
@@ -709,7 +697,8 @@ export class AttentionAccountCoordinator {
   }
 
   /**
-   * Presence found no usable account token while signed in. Backs off (per
+   * Presence found no usable account token while signed in (or the relay
+   * refused it after a forced refresh). Backs off (per
    * account, doubling to a few minutes) and logs the edge into it, rather than
    * asking for a token on every heartbeat and saying nothing.
    */
@@ -747,8 +736,15 @@ export class AttentionAccountCoordinator {
         this.noteRelayAvailable();
       } catch (error) {
         // No account token to send (a session that could not refresh, or a
-        // sign-out racing this send): nothing to report until one comes back.
-        if (isPushRelayNoAccountTokenError(error)) {
+        // sign-out racing this send), or the relay refused the token even
+        // after the client's one forced refresh (`account token rejected`,
+        // e.g. a token older than an account removal while the brain cannot
+        // renew it yet): nothing to report until a usable one comes back.
+        // Backed off, never a Sentry issue per heartbeat.
+        if (
+          isPushRelayNoAccountTokenError(error)
+          || (error instanceof PushRelayRequestError && error.status === 401)
+        ) {
           this.notePresenceNoToken(ownerId, error);
           return;
         }
@@ -1034,33 +1030,6 @@ export class AttentionAccountCoordinator {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-  }
-
-  /**
-   * Drop a removed machine's Activity from the account feed.
-   *
-   * Removing a machine deletes one account-directory row and nothing else, so
-   * its items outlived the machine (idle rows are written with no expiry). The
-   * relay owns the purge; this is the desktop's call into it, and it reports
-   * failure instead of swallowing it — a machine the user believes is gone must
-   * not keep showing work.
-   */
-  async purgeMachineActivity(machineKey: unknown): Promise<void> {
-    const normalizedMachineKey = typeof machineKey === "string" ? machineKey.trim() : "";
-    if (!normalizedMachineKey) {
-      throw new Error("A machine is required to clear its Activity.");
-    }
-    const accountOwnerId = this.currentAccountOwnerId();
-    if (!accountOwnerId) return;
-    const purge = this.options.accountAttentionClient?.purgeAccountMachineActivity;
-    if (!purge) {
-      this.options.getLogger().warn("attention.machine_purge_unsupported", {
-        machineKey: normalizedMachineKey,
-        recovery: "update_relay_client",
-      });
-      return;
-    }
-    await purge(accountOwnerId, normalizedMachineKey);
   }
 
   private currentAccountOwnerId(): string | null {

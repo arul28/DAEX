@@ -1132,44 +1132,6 @@ export function createPushRelayClient(args: {
       return readAttentionPreferenceReceipt(body);
     },
 
-    /**
-     * Purge every Activity row a machine published and revoke its ability to
-     * publish more. Called when the account owner removes the machine: the
-     * directory delete only drops the roster row, and without this the removed
-     * machine's agents stay in the feed forever (its own key is the only thing
-     * the relay's epoch sweep is scoped to).
-     *
-     * Errors propagate deliberately. A partial removal — roster row gone,
-     * Activity left behind — must reach the user, not be swallowed into a
-     * success message beside a feed that still lists the machine.
-     */
-    async purgeAccountMachineActivity(
-      expectedAccountUserId: string,
-      machineKey: string,
-    ): Promise<void> {
-      const trimmedMachineKey = machineKey.trim();
-      if (!trimmedMachineKey) {
-        throw new PushRelayRequestError(
-          "purgeAccountMachineActivity",
-          400,
-          "a machine key is required to purge Activity",
-        );
-      }
-      const response = await request(
-        "DELETE",
-        `/attention/account/machines/${encodeURIComponent(trimmedMachineKey)}`,
-        {
-          accountAuthorized: true,
-          expectedAccountUserId,
-          deadlineMs: PUSH_RELAY_FOREGROUND_DEADLINE_MS,
-        },
-      );
-      // Already purged (or never published) is the desired end state, not a
-      // failure — removing a machine twice must not report an error.
-      if (response.status === 404) return;
-      requireOk("purgeAccountMachineActivity", response);
-    },
-
     async putActivityMachinePreferences(
       expectedAccountUserId: string,
       machineKey: string,

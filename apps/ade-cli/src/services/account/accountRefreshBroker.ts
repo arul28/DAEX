@@ -1,5 +1,7 @@
 import {
   AccountRefreshUnavailableError,
+  accountTokenFingerprint,
+  type AccountBrokeredTokenRequest,
   type AccountRefreshBroker,
 } from "./accountAuthService";
 import { carryExpected } from "../../../../desktop/src/shared/expectedError";
@@ -8,8 +10,12 @@ import { BRAND } from "../../../../desktop/src/shared/brand";
 export type AccountRefreshBrokerTransport = {
   /** Probe the transport immediately before a request; false hands auth back to its local path. */
   isReachable?: () => Promise<boolean>;
-  /** Return the raw account-token response, including any transport envelope. */
-  requestToken: () => Promise<unknown>;
+  /**
+   * Return the raw account-token response, including any transport envelope.
+   * `request` is the `account.call getToken` args: set only when the caller's
+   * token was refused, naming that token so the brain replaces just it.
+   */
+  requestToken: (request?: AccountBrokeredTokenRequest) => Promise<unknown>;
 };
 
 export type AccountRefreshBrokerOptions = AccountRefreshBrokerTransport & {
@@ -47,7 +53,7 @@ export function createAccountRefreshBroker(
     ?? `The ${BRAND.NAME} brain did not return an account token.`;
 
   return {
-    async getAccessToken(_requestOptions) {
+    async getAccessToken(requestOptions) {
       if (options.isReachable) {
         let reachable = false;
         try {
@@ -59,7 +65,14 @@ export function createAccountRefreshBroker(
       }
 
       try {
-        const token = unwrapAccountActionResult(await options.requestToken());
+        // A forced refresh names the refused token; the brain refreshes only
+        // if it is still current, so this can never rotate on every call.
+        const rejectedToken = requestOptions?.forceRefresh ? requestOptions.rejectedToken?.trim() : "";
+        const token = unwrapAccountActionResult(await options.requestToken(
+          rejectedToken
+            ? { forceRefresh: true, rejectedTokenSha256: accountTokenFingerprint(rejectedToken) }
+            : undefined,
+        ));
         if (typeof token !== "string" || !token.trim()) {
           throw new AccountRefreshUnavailableError(emptyTokenMessage);
         }

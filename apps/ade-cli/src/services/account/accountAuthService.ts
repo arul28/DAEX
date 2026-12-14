@@ -444,9 +444,66 @@ export type AccountActionDomainService = {
   status(): AccountAuthStatus;
   cancelLogin(args: { sessionId?: string }): void;
   signOut(): AccountAuthStatus;
-  getToken(): Promise<string>;
+  getToken(args?: AccountBrokeredTokenRequest): Promise<string>;
   createToken(): Promise<AccountTokenCreateResult>;
 };
+
+/**
+ * What a non-brain process sends with `account.call getToken` when the relay
+ * refused the token it holds: "replace THIS one". Only a fingerprint of the
+ * refused token travels.
+ */
+export type AccountBrokeredTokenRequest = {
+  forceRefresh?: boolean;
+  rejectedTokenSha256?: string;
+};
+
+/** The fingerprint a broker sends for a refused token (never the token itself). */
+export function accountTokenFingerprint(token: string): string {
+  return createHash("sha256").update(token.trim(), "utf8").digest("hex");
+}
+
+/**
+ * The brain refreshes for a caller at most this often. The relay refusing
+ * every token (an outage of its verifier, a clock far off) must not turn into
+ * a refresh-token rotation per request from every process on the machine.
+ */
+const BROKERED_FORCE_REFRESH_MIN_INTERVAL_MS = 30_000;
+const brokeredForceRefreshes = new WeakMap<
+  Pick<AccountAuthService, "getAccessToken">,
+  { at: number; refreshed: Promise<string> }
+>();
+
+/**
+ * The brain's answer to `getToken`. A plain ask returns the current token. A
+ * forced ask refreshes only when the refused token is still the current one
+ * (compare-and-refresh), so a caller holding a token already replaced gets the
+ * new one, and callers refused together share one refresh.
+ *
+ * Why it exists: after an account removal the relay refuses every token issued
+ * before it (`account_token_stale`). The desktop and the CLI may not refresh
+ * themselves (the refresh token is single-use; only the brain exchanges it),
+ * and a broker that dropped `forceRefresh` handed back the same refused token
+ * until it expired on its own, so every retry failed the same way.
+ */
+export async function getBrokeredAccountToken(
+  service: Pick<AccountAuthService, "getAccessToken">,
+  request?: AccountBrokeredTokenRequest,
+  now: () => number = Date.now,
+): Promise<string> {
+  const current = await service.getAccessToken();
+  const rejected = request?.forceRefresh === true ? readNonEmptyString(request.rejectedTokenSha256) : null;
+  if (!rejected || accountTokenFingerprint(current) !== rejected) return current;
+  const last = brokeredForceRefreshes.get(service);
+  if (last && now() - last.at < BROKERED_FORCE_REFRESH_MIN_INTERVAL_MS) {
+    // A refresh for this token already ran or is running: share its answer.
+    const shared = await last.refreshed.catch(() => current);
+    return shared;
+  }
+  const refreshed = service.getAccessToken({ forceRefresh: true });
+  brokeredForceRefreshes.set(service, { at: now(), refreshed });
+  return await refreshed;
+}
 
 /**
  * The signed-in account's access token, or `null` when there is no session to
@@ -1087,7 +1144,7 @@ export function createAccountActionDomainService(
       analytics?.resetAccountIdentity();
       return status;
     },
-    getToken: () => service.getAccessToken(),
+    getToken: (args) => getBrokeredAccountToken(service, args),
     createToken: () => service.createToken(),
   };
 }
@@ -1129,7 +1186,10 @@ export async function callAccountAction(args: {
   } else if (action === "signOut") {
     result = domain.signOut();
   } else if (action === "getToken") {
-    result = await domain.getToken();
+    result = await domain.getToken({
+      forceRefresh: actionArgs.forceRefresh === true,
+      rejectedTokenSha256: readNonEmptyString(actionArgs.rejectedTokenSha256) ?? undefined,
+    });
   } else {
     result = await domain.createToken();
   }
@@ -1150,7 +1210,12 @@ export type AccountRefreshBroker = {
    * broker sees only transport failures; it cannot observe the issuer, so it is
    * never entitled to condemn a session.
    */
-  getAccessToken(options: { forceRefresh: boolean; signal?: AbortSignal }): Promise<string | null>;
+  getAccessToken(options: {
+    forceRefresh: boolean;
+    signal?: AbortSignal;
+    /** The token this process sent and was refused; the broker replaces only that one. */
+    rejectedToken?: string;
+  }): Promise<string | null>;
 };
 
 /**
@@ -2928,6 +2993,7 @@ export function createAccountAuthService(args: {
         brokered = await refreshBroker.getAccessToken({
           forceRefresh: options.forceRefresh === true,
           signal,
+          ...(options.forceRefresh === true ? { rejectedToken: record.accessToken } : {}),
         });
       } catch (error) {
         signal?.throwIfAborted();
