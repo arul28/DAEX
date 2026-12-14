@@ -537,40 +537,39 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
 
   let created: Awaited<ReturnType<CloudProvider["snapshotInstance"]>> | null = null;
   const baseline = facts.snapshotBaseline;
-  if (baseline) {
-    if (existing && templateNewerThan(existing, baseline)) {
-      if (existing.status === "failed" || existing.status === "error") {
-        // As in `stepPoll`: the newer revision is what the name now serves, so undo must not keep rev N `ready`.
-        await ctx.save({ facts_json: withFacts(job, { publishedNewRevision: true }) });
-        await cleanupFork("snapshot_failed");
-        return failSnapshotStep(params.snapshotId, "snapshot", "snapshot_provider_failed", "Agent 37 reported snapshot build failed.");
-      }
-      logCloud("cloud.repo_snapshot_create_adopted", {
-        snapshotId: params.snapshotId,
-        forkId,
-        revision: existing.revision,
-        status: existing.status,
-      });
-      created = existing;
-    } else if (!retryBudgetLeft) {
-      return await failCreate("snapshot_create_retry_exhausted", "DAEX Cloud stayed busy and could not save the snapshot in time.");
+  if (baseline && existing && templateNewerThan(existing, baseline)) {
+    if (existing.status === "failed" || existing.status === "error") {
+      // As in `stepPoll`: the newer revision is what the name now serves, so undo must not keep rev N `ready`.
+      await ctx.save({ facts_json: withFacts(job, { publishedNewRevision: true }) });
+      await cleanupFork("snapshot_failed");
+      return failSnapshotStep(params.snapshotId, "snapshot", "snapshot_provider_failed", "Agent 37 reported snapshot build failed.");
     }
+    logCloud("cloud.repo_snapshot_create_adopted", {
+      snapshotId: params.snapshotId,
+      forkId,
+      revision: existing.revision,
+      status: existing.status,
+    });
+    created = existing;
   } else {
+    // About to POST `/snapshot` (first call or a retry): only within the budget, and only for a base
+    // still at or above the floor, which may have been raised since this build was queued. Failing
+    // before anything is published keeps a refresh's prior ready revision (undo).
     if (!retryBudgetLeft) {
       return await failCreate("snapshot_create_retry_exhausted", "DAEX Cloud stayed busy and could not save the snapshot in time.");
     }
-    // The floor may have been raised since this build was queued: never publish a base no launch would use.
-    // Failing before the first publish keeps a refresh's prior ready revision (undo).
     if (snapshotBaseBelowFloor(params.baseTemplateVersion, (await readUpdateTargets(env)).snapshotMinBuild ?? null)) {
       await cleanupFork("base_below_floor");
       return { kind: "fail", error: "This computer's image is too old for a warm snapshot.", code: "base_below_floor", refused: true };
     }
-    // Saved before the call (outside any try: a lost lease throws to the runner, never fails the build).
-    await ctx.save({
-      facts_json: withFacts(job, {
-        snapshotBaseline: { existed: existing != null, revision: existing?.revision ?? null, updated: existing?.updated ?? null },
-      }),
-    });
+    if (!baseline) {
+      // Saved before the first call (outside any try: a lost lease throws to the runner, never fails the build).
+      await ctx.save({
+        facts_json: withFacts(job, {
+          snapshotBaseline: { existed: existing != null, revision: existing?.revision ?? null, updated: existing?.updated ?? null },
+        }),
+      });
+    }
   }
 
   if (!created) {
