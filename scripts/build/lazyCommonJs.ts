@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import type { Plugin, OutputFile } from "esbuild";
 import type { Node } from "typescript";
+import { shiftMap } from "./asciiBundleSource";
 
 // esbuild splits ESM graphs. Convert each output to CJS separately so the
 // verified layer reader sees only relative require()s for internal imports.
@@ -75,21 +76,33 @@ export function lazyCommonJs(entries: string[], boundary: RegExp): Plugin {
           let code = file.text;
           if (code.includes("import(")) {
             const tree = ts.createSourceFile(file.path, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+            // Each local import gets the same wrapper. Shift the intermediate
+            // map before esbuild composes it into the final CJS map. Otherwise
+            // even one rewrite moves all later frames on a minified line.
+            const columns = new Map<number, number[]>();
+            const prefix = "Promise.resolve().then(()=>require";
             let rewritten = "";
             let last = 0;
             function visit(node: Node) {
               if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
                 && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0])
                 && node.arguments[0].text.startsWith("./") && node.arguments[0].text.endsWith(".cjs")) {
-                rewritten += code.slice(last, node.getStart(tree))
-                  + "Promise.resolve().then(()=>require(" + node.arguments[0].getText(tree) + "))";
+                const start = node.getStart(tree);
+                const { line, character } = tree.getLineAndCharacterOfPosition(start);
+                const edits = columns.get(line) ?? [];
+                edits.push(character);
+                columns.set(line, edits);
+                rewritten += code.slice(last, start) + prefix + code.slice(node.expression.end, node.end) + ")";
                 last = node.end;
               } else {
                 ts.forEachChild(node, visit);
               }
             }
             visit(tree);
-            if (last) code = rewritten + code.slice(last);
+            if (last) {
+              code = rewritten + code.slice(last);
+              if (map) replace(map, JSON.stringify(shiftMap(JSON.parse(map.text), columns, prefix.length + 1 - "import".length)));
+            }
           }
           const input = map ? code + "\n//# sourceMappingURL=data:application/json;base64," + Buffer.from(map.contents).toString("base64") : code;
           const output = await esbuild.transform(input, {

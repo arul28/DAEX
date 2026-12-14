@@ -9,17 +9,13 @@ import { releaseBootShell } from "./bootShell";
  * Idempotent per page load.
  */
 let notified = false;
+let mounted = false;
 let pendingTimer: number | null = null;
 let fallbackTimer: number | null = null;
 
 function sendNow(): void {
   if (notified) return;
   notified = true;
-  releaseBootShell();
-  if (pendingTimer != null) {
-    window.clearTimeout(pendingTimer);
-    pendingTimer = null;
-  }
   if (fallbackTimer != null) {
     window.clearTimeout(fallbackTimer);
     fallbackTimer = null;
@@ -32,12 +28,16 @@ function sendNow(): void {
 }
 
 export function notifyDesktopWindowReady(): void {
-  if (notified || pendingTimer != null || typeof window === "undefined") return;
+  // Only a mounted surface can retire a draft. A slow Work import can
+  // outlast the reveal timeout and still claim the original input.
+  if (mounted || pendingTimer != null || typeof window === "undefined") return;
   // Do not gate on `requestAnimationFrame`: on macOS Chromium pauses rAF on a
   // `show: false` BrowserWindow until `win.show()` runs. A macrotask after
   // React's commit lets layout/paint flush without stalling on hidden rAF.
   pendingTimer = window.setTimeout(() => {
     pendingTimer = null;
+    mounted = true;
+    releaseBootShell();
     sendNow();
   }, 0);
 }

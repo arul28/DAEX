@@ -1,4 +1,4 @@
-import { rememberBootShell, takeBootInput } from "./bootShell";
+import { isBootComposing, rememberBootShell, subscribeBootComposition, takeBootInput } from "./bootShell";
 import { COMPOSER_DRAFT_STORAGE_KEY_PREFIX, storedDraftHasContent } from "../state/composerDraftPresenceStore";
 import { composerTypingQuietRemainingMs, noteComposerTypingActivity } from "./composerTypingActivity";
 
@@ -752,6 +752,15 @@ export function noteEarlyComposerComposing(composing: boolean): void {
  * when Enter (`pendingKey`) has been pressed.
  */
 export function whenEarlyComposerSettled(): Promise<void> {
+  if (isBootComposing()) {
+    return new Promise<void>((resolve) => {
+      const unsubscribe = subscribeBootComposition(() => {
+        if (isBootComposing()) return;
+        unsubscribe();
+        resolve();
+      });
+    }).then(whenEarlyComposerSettled);
+  }
   const typingQuietRemaining = () => {
     if (state.retired || state.projectRoot == null || state.pendingKey != null || state.text.length === 0) {
       return 0;

@@ -19,6 +19,22 @@ export function rememberBootShell(projectRoot: string, field: HTMLTextAreaElemen
 let owner: string | undefined;
 let pendingKey: { metaKey: boolean; ctrlKey: boolean } | null = null;
 let composing = false;
+const compositionListeners = new Set<() => void>();
+
+export function isBootComposing() {
+  return composing;
+}
+
+export function subscribeBootComposition(listener: () => void) {
+  compositionListeners.add(listener);
+  return () => { compositionListeners.delete(listener); };
+}
+
+function setBootComposing(value: boolean) {
+  composing = value;
+  for (const listener of compositionListeners) listener();
+}
+
 let committed = false;
 
 export function showBootShell() {
@@ -45,6 +61,8 @@ export function showBootShell() {
   void app.getBootWindowSession?.().then(({ binding, repositoryTabs }) => {
     if (committed || binding?.kind === "remote") return;
     const tab = repositoryTabs?.tabs.find(item => item.id === repositoryTabs.activeId);
+    // Home has no active tab, even when a local project is still bound.
+    if (repositoryTabs && (!tab || tab.copy?.kind !== "local")) return;
     if (binding && tab && (tab.copy?.kind !== "local" || tab.copy.rootPath !== binding.rootPath)) return;
     const project = binding?.rootPath ?? (tab?.copy?.kind === "local" ? tab.copy.rootPath : null);
     if (!project) {
@@ -77,8 +95,15 @@ export function showBootShell() {
     field.style.padding = layout.padding;
     field.style.font = layout.font;
     field.placeholder = layout.placeholder;
-    field.addEventListener("compositionstart", () => { composing = true; });
-    field.addEventListener("compositionend", () => { composing = false; });
+    let compositionEnd: number | undefined;
+    field.addEventListener("compositionstart", () => {
+      window.clearTimeout(compositionEnd);
+      setBootComposing(true);
+    });
+    field.addEventListener("compositionend", () => {
+      // Let the browser commit its final input before React swaps fields.
+      compositionEnd = window.setTimeout(() => setBootComposing(false), 0);
+    });
     field.onkeydown = event => {
       if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || composing || event.keyCode === 229) return;
       event.preventDefault();
@@ -101,7 +126,7 @@ export function commitBootShell() {
 }
 
 export function takeBootInput(projectRoot: string | null) {
-  if (!owner || owner !== projectRoot) return null;
+  if (composing || !owner || owner !== projectRoot) return null;
   const field = document.getElementById("boot-input");
   if (!(field instanceof HTMLTextAreaElement)) return null;
   const input = {
@@ -117,10 +142,18 @@ export function takeBootInput(projectRoot: string | null) {
 // Never send its input elsewhere. Leave typed text available to copy.
 export function releaseBootShell() {
   if (!owner) return;
+  if (composing) {
+    const unsubscribe = subscribeBootComposition(() => {
+      if (composing) return;
+      unsubscribe();
+      window.setTimeout(releaseBootShell, 0);
+    });
+    return;
+  }
   const shell = document.getElementById("boot-shell");
   const field = document.getElementById("boot-input");
   if (!shell || !(field instanceof HTMLTextAreaElement)) return;
-  if (!field.value && !composing) {
+  if (!field.value) {
     owner = undefined;
     shell.remove();
     return;
