@@ -302,6 +302,7 @@ import {
   type ComputerUseArtifactBrokerService,
 } from "../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
 import type { IosSimulatorService } from "../../desktop/src/main/services/ios/iosSimulatorService";
+import { createRegistryTargetResolver, createStaticTargetResolver, runMcpStdioBridge } from "./cliMcpBridge";
 import { buildCloudUnsignedIpaForRuntime } from "../../desktop/src/main/services/adeActions/registry";
 import type { AppControlService } from "../../desktop/src/main/services/appControl/appControlService";
 import { resolveSessionLaneId } from "../../desktop/src/main/services/lanes/resolveSessionLaneId";
@@ -3774,6 +3775,19 @@ export async function createAdeRuntime(args: {
         mcpHubProjectId: mcpProjectId,
         sessionToolUse,
         listActivePrWatches: () => headlessLinearServices.prService.chatWatchStore.activeBySession(),
+        pipeMcp: async (stream, target) => runMcpStdioBridge({
+          input: stream,
+          output: stream,
+          targetResolver: "serverName" in target
+            ? createRegistryTargetResolver({ ...target, adeHome: resolveMachineAdeLayout().adeDir })
+            : createStaticTargetResolver({ url: new URL(target.url), headers: target.headers }),
+        }),
+        callAppsMcp: async (input) => {
+          const host = runtimeForCtoActions;
+          const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
+          if (typeof call !== "function") throw new Error("Connected apps unavailable");
+          return call(input);
+        },
         machineAdeHome: resolveMachineAdeLayout().adeDir,
         // One value per machine: this brain decides its own resumes.
         readContinueAfterRestart: () => resolveContinueAfterRestart(),

@@ -325,6 +325,10 @@
         "to": "ade-cli/layer-exec.cjs"
       },
       {
+        "from": "../ade-cli/dist/mcp-stdio-shim.cjs",
+        "to": "ade-cli/mcp-stdio-shim.cjs"
+      },
+      {
         "from": "../ade-cli/dist/watchdogCheck.cjs",
         "to": "ade-cli/watchdogCheck.cjs"
       },

@@ -13,6 +13,26 @@ import {
 } from "./cliMcpBridge";
 
 describe("cliMcpBridge", () => {
+  it("cancels remote SSE initialization when the Brain revokes a duplex lease without EOF", async () => {
+    const socket = new PassThrough();
+    let started!: (signal: AbortSignal) => void;
+    const ready = new Promise<AbortSignal>(resolve => { started = resolve; });
+    const done = runMcpStdioBridge({
+      input: socket, output: socket,
+      targetResolver: createStaticTargetResolver({ url: new URL("https://example.test/sse"), transport: "sse", remote: true }),
+      fetchImpl: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+        const signal = init!.signal!;
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        started(signal);
+      }),
+    });
+    socket.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) + "\n");
+    const signal = await ready;
+    socket.destroy();
+    await done;
+    expect(signal.aborted).toBe(true);
+  });
+
   it("accepts loopback URLs and rejects remote hosts", () => {
     expect(parseLoopbackMcpBridgeUrl("http://127.0.0.1:4321/mcp").hostname).toBe("127.0.0.1");
     expect(parseLoopbackMcpBridgeUrl("http://localhost:4321/mcp").hostname).toBe("localhost");
