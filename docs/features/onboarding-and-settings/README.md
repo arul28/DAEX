@@ -172,16 +172,22 @@ Renderer components are under `renderer/components/`.
   `homeGridPack.ts` fits widgets without scroll. Main side
   `main/services/home/` behind `ade.home.*`.
 - `projects/AddProjectWays.tsx`, `AddProjectForm.tsx`,
-  `projectCopyJobs.ts`: **Add project** is one screen: first what to add (a
-  GitHub repo, a folder already on a computer, or a new project), then the
-  computers, in one list. A GitHub repo goes on the account and its tab opens
-  at once; each ticked computer clones in the background. That list holds
-  connected computers and every computer the account directory sees awake
-  (`copyMachines` with `fetchAccountMachines`); ticking one that is not
-  connected connects it (`window.ade.machines.connect`), and Add waits for
-  that connect. A folder opens from one connected computer and a new project
-  starts on one (the create form starts over when the computer changes).
-  DAEX Web shows the GitHub repo way only.
+  `accountProjectCopies.ts`, `projectCopyJobs.ts`: **Add project** is one
+  screen: first what to add (a GitHub repo, a folder already on a computer,
+  or a new project), then the computers to have it on, ticked like copies.
+  The desktop starts with this computer ticked; it can be unticked. A GitHub
+  repo goes on the account and its tab opens at once; each ticked computer
+  clones in the background. That list holds connected computers and every
+  computer the account directory sees awake (`copyMachines` with
+  `fetchAccountMachines`); ticking one that is not connected connects it
+  (`window.ade.machines.connect`), and Add waits for that connect. A folder
+  is picked on the first ticked computer; when it has a GitHub origin it goes
+  on the account and the other ticked computers clone it, else it opens on
+  that one only and a toast says why. A new project is made on the first
+  ticked computer (the create form starts over when that computer changes);
+  with others ticked, Publish to GitHub opens for it and they clone it once it
+  is published (`holdCopiesUntilPublished`). DAEX Web shows the GitHub repo
+  way only.
 - `projects/ProjectCopiesMenu.tsx`, `useProjectCopiesMenu.ts`,
   `projectCopies.ts`: a project's copies, one row per machine.
 - `projects/RemoveProjectDialog.tsx`, `shared/projectRemoval.ts`,

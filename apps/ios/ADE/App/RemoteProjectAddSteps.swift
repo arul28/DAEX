@@ -45,6 +45,8 @@ struct ProjectGitHubRepoPicker: View {
   @State private var repos: [MobileGitHubRepoSummary] = []
   @State private var search = ""
   @State private var loading = true
+  /// The newest read: a late answer from an older one changes nothing.
+  @State private var requestId = 0
   @State private var errorMessage: String?
   @State private var pickedId: String?
 
@@ -127,16 +129,19 @@ struct ProjectGitHubRepoPicker: View {
 
   private func load() async {
     let query = search
+    requestId += 1
+    let request = requestId
     loading = true
     errorMessage = nil
-    // Only the current search ends the spinner or shows an error.
-    defer { if query == search { loading = false } }
+    // Only the newest read ends the spinner or shows an error: a new search
+    // or a new install reads again, and an older answer arriving late is dropped.
+    defer { if request == requestId { loading = false } }
     do {
       let next = try await syncService.listMachineGitHubRepos(search: query, onMachine: machineKey)
-      guard query == search else { return }
+      guard request == requestId else { return }
       repos = next
     } catch {
-      guard query == search, !Task.isCancelled, !(error is CancellationError) else { return }
+      guard request == requestId, !Task.isCancelled, !(error is CancellationError) else { return }
       errorMessage = SyncUserFacingError.message(for: error)
     }
   }

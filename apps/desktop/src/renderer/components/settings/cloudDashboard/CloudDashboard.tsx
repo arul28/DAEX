@@ -1,5 +1,6 @@
 import { connectGithubForCloud } from "../../../lib/githubConnect";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { githubConnectInProgress, subscribeGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowsOutLineVertical, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
@@ -467,6 +468,8 @@ function CloudHero({
 }) {
   const heroRef = useRef<HTMLElement | null>(null);
   useStillWhenHidden(heroRef);
+  // A connect still opening GitHub: the link waits, so a second press can't race it.
+  const githubStarting = useSyncExternalStore(subscribeGithubAccountApp, () => githubConnectInProgress()?.kind === "starting");
   const words = cloudUnitWords(account);
   const catalog = cloudCatalogOf(account);
   const hours = account.hours;
@@ -576,7 +579,7 @@ function CloudHero({
                 ? `When credits run out, computers keep going on extra credits at ${words.scale === 1 ? `${formatCloudCentsPerHour(extraCents)} each` : words.extraPrice(extraCents)}, billed after use.${extra.usedMilli > 0 ? ` ${words.milli(extra.usedMilli)} extra this month.` : ""}`
                 : `${pauseLine}${account.plan === "free" && !held ? ` Paid plans can keep going ${words.scale === 1 ? `for ${formatCloudCentsPerHour(catalog.extraHourCents)} ${words.perUnit}` : `at ${words.extraPrice(catalog.extraHourCents)}`}.` : ""}`}
               {noGithub ? (
-                <> <button type="button" className="adecd-linkish" onClick={() => connectGithubForCloud("cloud_dashboard")}>Connect GitHub</button></>
+                <> <button type="button" className="adecd-linkish" disabled={githubStarting} onClick={() => connectGithubForCloud("cloud_dashboard")}>Connect GitHub</button></>
               ) : extra.available ? (
                 <> <button type="button" className="adecd-linkish" onClick={toExtra}>{extra.enabled ? "Change" : "Turn on extra credits"}</button></>
               ) : account.plan === "free" ? (

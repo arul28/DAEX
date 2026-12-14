@@ -5,6 +5,7 @@ import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
 import { showToast } from "../app/toast/toastStore";
+import { onAccountScope } from "../../state/accountScopedStorage";
 import { heldAttachmentsToCarry, restoreCarriedHeldAttachments, type CarriedHeldAttachment } from "../chat/heldChatAttachments";
 
 /**
@@ -771,6 +772,13 @@ subscribeHomePromptHandoffExpired((handoff) => {
     title: "Your prompt didn't send",
     message: typed ? "It's back on Home, under what you typed." : "It's back on Home.",
   });
+});
+
+// A sign-out or another account drops the kept draft and its file bytes. The
+// first account read after the reload (from unknown, or from signed out) keeps
+// it for that account to take back.
+onAccountScope((_next, previous) => {
+  if (previous) dropHomeComposerDraftForRedirect();
 });
 
 /** The redirect didn't happen after all: nothing to bring back. */

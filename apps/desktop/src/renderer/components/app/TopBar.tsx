@@ -91,6 +91,7 @@ import {
   PROJECT_SIDEBAR_TOGGLE_KEYBINDING,
   projectSidebarShortcutLabel,
 } from "./projectSidebar/projectSidebarTabs";
+import { copyPublishedProjectTo, releaseCopiesAfterPublish, useCopiesAwaitingPublish } from "../projects/accountProjectCopies";
 const MusicTabContent = React.lazy(() => import("../music/MusicTabContent").then((m) => ({ default: m.MusicTabContent })));
 function closeMusicTab(): void {
   void import("../music/musicStore").then((m) => m.musicActions.unload()).catch(() => {});
@@ -837,6 +838,11 @@ export function TopBar({
     [],
   );
   const [publishOpen, setPublishOpen] = useState(false);
+  // A new project made with other computers ticked: Publish opens for it, and they clone it once it is on GitHub.
+  const copiesAwaitingPublish = useCopiesAwaitingPublish();
+  useEffect(() => {
+    if (copiesAwaitingPublish) setPublishOpen(true);
+  }, [copiesAwaitingPublish]);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
   const setOpenProjectTabRoots = useAppStore((s) => s.setOpenProjectTabRoots);
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);
@@ -3611,10 +3617,17 @@ export function TopBar({
         <React.Suspense fallback={null}>
           <PublishToGitHubDialog
             open={publishOpen}
-            onOpenChange={setPublishOpen}
-            defaultRepoName={publishDefaultName}
-            onPublished={() => {
+            onOpenChange={(next) => {
+              setPublishOpen(next);
+              // Closed without publishing: the project stays on its one computer.
+              if (!next) releaseCopiesAfterPublish();
+            }}
+            defaultRepoName={copiesAwaitingPublish?.name ?? publishDefaultName}
+            copyToNames={copiesAwaitingPublish?.places.map((place) => place.name)}
+            onPublished={(result) => {
               refreshRemote();
+              const copies = releaseCopiesAfterPublish();
+              if (copies) copyPublishedProjectTo(result.htmlUrl, copies.places);
             }}
           />
         </React.Suspense>

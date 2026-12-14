@@ -302,6 +302,11 @@ async function completeConnect(
   onDone();
 }
 
+/** A start that another account, or a Cancel, ended while it awaited. */
+function startCancelled(generation: number): boolean {
+  return store.generation !== generation || githubConnectInProgress()?.kind !== "starting";
+}
+
 export type GithubAccountAppSignInStartOutcome = "started" | "in_progress" | "failed";
 
 /**
@@ -324,14 +329,16 @@ export async function startGithubAccountAppSignIn(
   // The grant to tell a new one from is the account's now, not a cached read
   // (another device may have replaced it since); "starting" holds off a second start meanwhile.
   const before = (await refreshGithubAccountApp().catch(() => null)) ?? store.status;
-  if (store.generation !== generation) return "failed";
+  // Cancelled (or another account) while the grant was read: GitHub never opens.
+  if (startCancelled(generation)) return "failed";
   grantBefore = before?.connected ? before.connectedAt : null;
   // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
   const result = await api.start({ mode: options.mode ?? "auto" }).catch((error: unknown) => {
     reportGithubConnectError("start_threw", error);
     return { ok: false as const, error: "unavailable", message: null };
   });
-  if (store.generation !== generation) return "failed";
+  // Cancelled while GitHub was opening: nothing waits on it.
+  if (startCancelled(generation)) return "failed";
   if (!result.ok) {
     const reason = result.error === "unsupported" || result.error === "signed_out" || result.error === "rate_limited"
       ? result.error

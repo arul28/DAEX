@@ -40,6 +40,7 @@ import {
   type CopyJob,
 } from "./projectCopyJobs";
 import { BRAND } from "../../../shared/brand";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 
 /**
  * Opens a copy in this window. Its repository tab shows that copy; nothing
@@ -57,7 +58,7 @@ export async function openProjectCopy(target: CopyOpenTarget): Promise<void> {
 export type AddProjectFormProps = {
   /** Fills the repository, e.g. for another copy of a project that is open. */
   initialUrl?: string;
-  /** Machines ticked at first. Nothing is ticked by default. */
+  /** Machines ticked at first. Left out: this computer on the desktop, none on the web. */
   initialMachineIds?: readonly string[];
   /**
    * Adding a copy of a project that is already open: the form opens the
@@ -199,8 +200,8 @@ export function AddProjectForm({
   const { status: accountStatus, loading: accountLoading } = useAccountStatus();
   const [recents, setRecents] = useState<RecentProjectSummary[] | null>(null);
   const [urlInput, setUrlInput] = useState(initialUrl ?? "");
-  /** By `rowKey` (or a row id from `initialMachineIds`). */
-  const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? []));
+  /** By `rowKey` (or a row id from `initialMachineIds`). The desktop starts with this computer ticked; it can be unticked. */
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? (webMode ? [] : [THIS_MACHINE_ID])));
   /** The parent folder of each row's copy, by `rowKey`. */
   const [parentByMachine, setParentByMachine] = useState<Record<string, string>>({});
   /** The `rowKey` of the row whose folder field is open. */

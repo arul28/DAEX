@@ -90,9 +90,11 @@ export function applyBrowserMockGithubConnect(ade: any): void {
     // `mockGithubLocal=gh`: the desktop's own gh sign-in lists the same repositories in Add project.
     ...(localGh
       ? {
-          listMyRepos: async ({ search }: { search?: string } = {}) => ({
+          listMyRepos: async ({ search }: { search?: string } = {}) => {
+            const query = search?.trim().toLowerCase() ?? "";
+            return {
             repos: mockRepositories(repoCount)
-              .filter((repo) => !search || repo.fullName.includes(search))
+              .filter((repo) => !query || repo.fullName.toLowerCase().includes(query))
               .map((repo) => ({
                 owner: repo.owner,
                 name: repo.name,
@@ -104,7 +106,8 @@ export function applyBrowserMockGithubConnect(ade: any): void {
                 cloneUrl: `${repo.htmlUrl}.git`,
                 sshUrl: `git@github.com:${repo.fullName}.git`,
               })),
-          }),
+            };
+          },
         }
       : {}),
     getAccountAppStatus: async () => status(),

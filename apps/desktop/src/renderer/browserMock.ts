@@ -9291,6 +9291,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
     archive: createMockArchive(),
     project: {
       openRepo: resolved(MOCK_PROJECT),
+      // Add project's New project makes the folder (nothing is written).
+      createLocal: async ({ name, parentDir }: { name: string; parentDir: string }) => ({ rootPath: `${parentDir}/${name}` }),
       // Add project's first screen reads it to fill the folder field.
       getDefaultParentDir: resolved("/Users/ade/Projects"),
       chooseDirectory: resolvedArg(null),

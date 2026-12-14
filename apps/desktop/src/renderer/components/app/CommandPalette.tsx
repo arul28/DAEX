@@ -147,6 +147,7 @@ import { focusShownLanesFilter } from "../../lib/lanesFilterFocus";
 import { useCommandPaletteLanePr } from "./commandPaletteLanePr";
 import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
+import { copyOpenedFolderTo, holdCopiesUntilPublished, localOriginOf, type CopyPlace } from "../projects/accountProjectCopies";
 import { AddProjectForm, openProjectCopy } from "../projects/AddProjectForm";
 import type { CopyOpenTarget } from "../projects/projectCopies";
 import { CreateProjectForm } from "../projects/CreateProjectForm";
@@ -590,6 +591,12 @@ export function CommandPalette({
     if (selectedPlaceDisconnected) setSelectedProjectLocation(null);
   }, [selectedPlaceDisconnected]);
 
+  /** The other computers ticked on Add project's Open folder: they clone the opened folder from GitHub. */
+  const folderCopiesRef = useRef<CopyPlace[]>([]);
+  useEffect(() => {
+    if (!open) folderCopiesRef.current = [];
+  }, [open]);
+
   const startProjectBrowse = useCallback(() => {
     commitShownPlace();
     setMode("project-browse");
@@ -607,6 +614,7 @@ export function CommandPalette({
   }, [activeProjectLocation, browseRootForLocation, commitShownPlace]);
 
   const startProjectAdd = useCallback(() => {
+    folderCopiesRef.current = [];
     setMode("project-add");
     setQ("");
     setActionOutcome(null);
@@ -1983,19 +1991,26 @@ export function CommandPalette({
       try {
         // One tab per repo: the machine is a dimension of the tab, not a second
         // tab, so opening a project on another machine just rebinds this one.
+        // Kept until the open succeeds: a failed open can be tried again with the same copies.
+        const copyTo = folderCopiesRef.current;
+        let origin: string | null = null;
         if (activeRemoteTargetId) {
           const remoteProject = await window.ade.remoteRuntime.addProject(
             activeRemoteTargetId,
             nextTarget,
           );
+          origin = remoteProject.gitOriginUrl;
           await switchRemoteProject(
             activeRemoteTargetId,
             remoteProject.projectId,
           );
         } else {
           await switchProjectToPath(nextTarget);
+          if (copyTo.length > 0) origin = await localOriginOf(nextTarget);
         }
+        folderCopiesRef.current = [];
         onOpenChange(false);
+        if (copyTo.length > 0) copyOpenedFolderTo(copyTo, origin, browseMachineName);
       } catch (error) {
         setBrowseError(extractError(error));
       } finally {
@@ -2336,8 +2351,13 @@ export function CommandPalette({
    * read from one computer is never created on another. `standalone` (its own
    * screen) names the computer; on Add project the list above it does.
    */
-  const createProjectForm = (onCancel: () => void, standalone: boolean) => (
+  const createProjectForm = (
+    onCancel: () => void,
+    standalone: boolean,
+    extra: { onBusyChange?: (busy: boolean) => void; copyTo?: CopyPlace[] } = {},
+  ) => (
     <CreateProjectForm
+      onBusyChange={extra.onBusyChange}
       key={activeRemoteTargetId ?? LOCAL_PLACE_KEY}
       machineName={standalone && activeRemoteTargetId ? browseMachineName : undefined}
       unavailableReason={
@@ -2362,7 +2382,11 @@ export function CommandPalette({
           : undefined
       }
       onCancel={onCancel}
-      onCreated={(result) => handleProjectActionSuccess("Created", result)}
+      onCreated={async (result) => {
+        await handleProjectActionSuccess("Created", result);
+        // Open now: Publish opens for it, and the other ticked computers clone it from GitHub.
+        if (extra.copyTo?.length) holdCopiesUntilPublished({ name: result.displayName, places: extra.copyTo });
+      }}
     />
   );
 
@@ -2570,13 +2594,15 @@ export function CommandPalette({
                         <AddProjectWays
                           repoForm={addProjectRepoForm}
                           places={addProjectPlaces}
-                          placeKey={activeRemoteTargetId ?? LOCAL_PLACE_KEY}
                           onPlaceChange={(key) => {
                             const remote = remoteLocations.find((location) => location.kind === "remote" && location.targetId === key);
                             setSelectedProjectLocation(remote ?? null);
                           }}
-                          onOpenFolder={startProjectBrowse}
-                          newProjectForm={createProjectForm(() => onOpenChange(false), false)}
+                          onOpenFolder={(copyTo) => {
+                            startProjectBrowse();
+                            folderCopiesRef.current = copyTo;
+                          }}
+                          newProjectForm={(onBusyChange, copyTo) => createProjectForm(() => onOpenChange(false), false, { onBusyChange, copyTo })}
                           onCancel={() => onOpenChange(false)}
                         />
                       )
