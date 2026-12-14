@@ -6206,11 +6206,12 @@ ${CURSOR_CLOUD_HELP.cloud}`,
   says which (X.Y.Z-beta.N is Beta). Signed in, one choice covers every
   signed-in computer and ${BRAND.CLOUD_NAME}: \`daex update track beta\` on any of
   them switches them all, and no machine keeps the other track by choice. Each
-  computer installs the other track's build on its next update check (or now,
-  with \`daex update\` on it); until then it keeps running its current build. A
-  computer whose local databases are newer than the target track holds safely
-  on its current track until that track's build catches up. Signed out, the
-  choice is this computer only.
+  computer picks up the choice on its next update check and installs that
+  track's build under its own update settings (or now, with \`daex update\` on
+  it); until then it keeps running its current build. A computer whose local
+  databases are newer than the target track holds safely on its current track
+  until that track's build catches up. Signed out, the choice is this computer
+  only.
 
   To update another machine, run \`daex update\` on it, or press Update &
   restart for it in the ${BRAND.NAME} app or on the phone. \`daex update track\`
@@ -42563,13 +42564,14 @@ function formatMachineUpdateTrack(value: unknown): string {
   const local = label(asString(result.localTrack));
   const account = label(asString(result.accountTrack));
   const accountError = asString(result.accountTrackError);
+  const accountSource = asString(result.accountTrackSource);
   const message = asString(result.message);
   const ring = asString(result.ring);
   const halted = result.halted === true;
   // A switch just made leads with what it changed; the facts follow it.
   const lines = message ? [message] : [];
   const rows: Array<[string, unknown]> = [
-    ["account", account ?? (accountError ? "could not be read just now" : "none")],
+    ["account", account ?? (accountError ? "could not be read just now" : accountSource ? "not set" : "none")],
     ["this computer", running ? `runs ${running}` : null],
     ["saved choice", local],
   ];
@@ -42579,13 +42581,18 @@ function formatMachineUpdateTrack(value: unknown): string {
   if (!message) {
     if (account) {
       lines.push(
-        `Every signed-in computer and ${BRAND.CLOUD_NAME} follows ${account}. Each installs that track's build on its next update check; `
-        + "`daex update` here installs one now.",
+        `Every signed-in computer and ${BRAND.CLOUD_NAME} follows ${account}. Each picks up the choice on its next update check `
+        + "and installs under its own update settings; `daex update` here installs one now.",
       );
     } else if (accountError) {
       lines.push(
         "Could not read your account's track just now; this computer's saved choice is the one shown. "
         + "Check your connection and run it again.",
+      );
+    } else if (accountSource) {
+      lines.push(
+        "Your account has not chosen a track yet, so each computer keeps its own saved choice. "
+        + `\`${BRAND.CLI} update track <stable|beta>\` sets one for every signed-in computer and ${BRAND.CLOUD_NAME}.`,
       );
     } else {
       lines.push(
@@ -42595,10 +42602,8 @@ function formatMachineUpdateTrack(value: unknown): string {
     }
     if (account && running && running !== account) {
       lines.push(
-        account === "stable" && running === "beta"
-          ? "This computer still runs Beta. It moves to Stable when Stable's build catches up with this computer's databases; "
-            + "`daex update` installs it then."
-          : `This computer still runs ${running}. It moves to ${account} on its next update check; \`daex update\` here installs one now.`,
+        `This computer still runs ${running}. It picks up ${account} on its next update check and installs under its own `
+        + "update settings; `daex update` here installs one now.",
       );
     } else if (!account && local && running && local !== running) {
       lines.push(`The saved choice is ${local}; \`${BRAND.CLI} update\` installs it on this computer.`);

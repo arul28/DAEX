@@ -548,8 +548,8 @@ Beta is an update track of the normal install, not a separate app: same
 - `daex brain update` with `latest` follows the machine's track;
   `daex update track [stable|beta]` inspects or switches the account's one
   choice when signed in (every signed-in computer and DAEX Cloud) and this
-  computer's saved choice when signed out. Each computer installs the chosen
-  track's build on its next update check.
+  computer's saved choice when signed out. Each computer picks up the chosen
+  track on its next update check and installs under its own update settings.
 
 Beta builds come from `.github/workflows/beta.yml`.
 

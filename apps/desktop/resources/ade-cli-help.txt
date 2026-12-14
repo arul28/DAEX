@@ -2612,9 +2612,24 @@ Update
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
     $ daex update status                            This machine's version and last update, and the open app's updater
     $ daex update check                             Whether this machine's release is there (changes nothing)
+    $ daex update track                             Which track this computer follows, and the account's
+    $ daex update track beta                        Switch the account to Beta
+    $ daex update track stable                      Switch the account back to Stable
+
+  Stable and Beta are update tracks of the same install; a build's version
+  says which (X.Y.Z-beta.N is Beta). Signed in, one choice covers every
+  signed-in computer and DAEX Cloud: `daex update track beta` on any of
+  them switches them all, and no machine keeps the other track by choice. Each
+  computer picks up the choice on its next update check and installs that
+  track's build under its own update settings (or now, with `daex update` on
+  it); until then it keeps running its current build. A computer whose local
+  databases are newer than the target track holds safely on its current track
+  until that track's build catches up. Signed out, the choice is this computer
+  only.
 
   To update another machine, run `daex update` on it, or press Update &
-  restart for it in the DAEX app or on the phone.
+  restart for it in the DAEX app or on the phone. `daex update track`
+  is the one command that moves the whole account's track.
 
   If the brain on this machine does not start, run `daex brain update`: it
   updates the runtime without the brain.
