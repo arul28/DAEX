@@ -222,8 +222,9 @@ export function brainIdleExitAnalyticsOutcome(blocker: BrainCleanIdleExitBlocker
 function recheckDelayMs(blocker: BrainCleanIdleExitBlocker, recheckMs: number): number {
   // An account that could not be read (the directory offline or slow, the
   // stored session unreadable) is read again rarely: a directory look is a
-  // network request.
-  return blocker === "scheduled_wake" || blocker === "account_unknown"
+  // network request. A hosted share changes over hours (a link's claim
+  // window), and each look reads every project's database.
+  return blocker === "scheduled_wake" || blocker === "account_unknown" || blocker === "lane_shares"
     ? Math.max(recheckMs, BRAIN_CLEAN_IDLE_EXIT_SLOW_RECHECK_MS)
     : recheckMs;
 }
@@ -285,7 +286,9 @@ export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainC
     if (facts.accountOtherMachines !== 0) return hold("account_other_devices", false);
   }
   if (facts.pairedDevices !== 0) return hold("paired_devices", facts.pairedDevices == null);
-  if (facts.laneShares !== 0) return hold("lane_shares", facts.laneShares == null);
+  // Always looked at again: a share link stops counting once its claim window
+  // passes, with no client event to wake the check.
+  if (facts.laneShares !== 0) return hold("lane_shares");
   if (facts.syncPeersConnected !== false) return hold("sync_peer_connected");
   // What would stop running.
   if (facts.automations !== 0) return hold("automations", facts.automations == null);
@@ -319,8 +322,8 @@ export type BrainCleanIdleExitFactSources = {
    * every local fact is clear, so a held exit makes no request.
    */
   accountOtherMachines: () => Promise<number | null>;
-  /** Lane shares and share links hosted across every registered project (`headlessHostedLaneShares.ts`); throws when unknown. Read only when it decides. */
-  hostedLaneShares: () => number;
+  /** Lane shares and share links hosted across every registered project (`headlessHostedLaneShares.ts`); rejects when unknown. Read only when it decides. */
+  hostedLaneShares: () => Promise<number>;
   /** Null when the scouts could not be started (unknown). */
   scouts: () => number | null;
   updateInFlight: () => boolean;
@@ -391,7 +394,12 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
   // Hosted shares are a database read per registered project, and the account
   // directory a network request: each is asked only when it decides the exit,
   // so a held exit (a turn running, a paired phone) asks neither.
-  if (decideBrainCleanIdleExit(facts).exit) facts.laneShares = readOrNull("lane_shares", sources.hostedLaneShares);
+  if (decideBrainCleanIdleExit(facts).exit) {
+    facts.laneShares = await sources.hostedLaneShares().catch((error: unknown) => {
+      sources.onReadFailed?.("lane_shares", error);
+      return null;
+    });
+  }
   if (facts.accountSignedIn === true && decideBrainCleanIdleExit(facts).exit) {
     facts.accountOtherMachines = await sources.accountOtherMachines().catch((error: unknown) => {
       sources.onReadFailed?.("account_machines", error);

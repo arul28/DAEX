@@ -741,8 +741,8 @@ could reach it exits, so an idle machine pays 0 MB for DAEX
 then: the quitting app can still hold a probe socket that closes a moment
 later. It waits 8 s (`BRAIN_CLEAN_IDLE_EXIT_GRACE_MS`; any client that connects
 disarms it), then needs zero clients. The last client leaving wakes it at once;
-otherwise it looks again every 30 s while work holds it (5 min for a schedule
-or an account it could not read). A confirmed setting that holds it (another
+otherwise it looks again every 30 s while work holds it (5 min for a schedule,
+a hosted share, or an account it could not read). A confirmed setting that holds it (another
 machine on the account, a pairing, an automation, a scout) stops the polling
 until the next quit; one that could not be read is retried. Only the desktop app's own connection can arm
 it. Every condition fails closed (an unreadable one holds the brain):
@@ -761,8 +761,9 @@ it. Every condition fails closed (an unreadable one holds the brain):
   (`account_other_devices`);
 - no paired phone or computer (`sync-paired-devices.json`); no device on a sync
   host; no lane share or share link a guest can still claim in any registered
-  project, open or not (`headlessHostedLaneShares.ts`, read-only, read only when
-  it decides);
+  project, open or not (`headlessHostedLaneShares.ts`: read-only, the folder
+  probed off the event loop first, read only when it decides; a link counts
+  for its one-day claim window);
 - no enabled automation that runs here, no Linear rule or agent wanting events,
   no scout, in any booted project, personal chats or the scouts scope;
 - idle activity (no turn, pending approval, terminal, CLI session, lane setup,

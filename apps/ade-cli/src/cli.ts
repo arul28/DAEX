@@ -40118,8 +40118,11 @@ async function runServe(
         || brainAccountUserId() != null,
       accountOtherMachines: readAccountOtherMachines,
       // Every registered project, open or not: a guest's claim opens a closed one.
-      hostedLaneShares: () => projectRegistry.list()
-        .reduce((total, record) => total + countHostedLaneSharesOnDisk(record.rootPath), 0),
+      hostedLaneShares: async () => {
+        let total = 0;
+        for (const record of projectRegistry.list()) total += await countHostedLaneSharesOnDisk(record.rootPath);
+        return total;
+      },
       // `scouts` is null here only when their optional start failed: unknown, not none.
       scouts: () => (scouts ? scouts.registry.read().bots.length : null),
       updateInFlight: isMachineUpdateInFlight,
