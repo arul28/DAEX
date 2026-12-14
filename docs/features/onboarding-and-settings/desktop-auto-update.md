@@ -154,7 +154,11 @@ from the build's publish config and must match `ADE_RELEASE_REPOSITORY` (default
   `apps/ade-cli/src/lib/hostUpdateFacts.ts`), and another computer's Machines
   card names the blocker
   (`renderer/components/remoteTargets/machineUpdateStatus.ts`; the phone has
-  the same rules in `MachineUpdateStore.swift`).
+  the same rules in `MachineUpdateStore.swift`). On every platform the app
+  also writes this file (`kind: "refused"`, with a `message`) when an update
+  another computer asked for stops after the app answered
+  (`updateBlockReport.ts`; see
+  [Remote runtime](../remote-runtime/README.md#machineupdateandrestart)).
 - **In-place updates do only what an update needs** (`-Updating`): stop the
   service, refresh the terminal shim, leave PATH, link handlers, associations
   and the firewall rule. The relaunched app reinstalls and restarts the service

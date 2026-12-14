@@ -507,6 +507,19 @@ export function cancelCanaryRollout(canaryId: string): void {
 }
 
 /**
+ * "Stop waiting" beside a machine whose update is still landing: this
+ * computer forgets the wait, so Update works again at once. It does not stop
+ * an install that already runs on that machine. A canary-first rollout that
+ * waits on it stops too, and the machines held for it are not sent anything.
+ */
+export function stopWaitingForMachineUpdate(machineId: string): void {
+  if (rolloutControllers.has(machineId)) cancelCanaryRollout(machineId);
+  if (!(machineId in state.attempts)) return;
+  const { [machineId]: _forgotten, ...attempts } = state.attempts;
+  setState({ attempts });
+}
+
+/**
  * Moves the store with the rollout. On "done" the waiting machines are let go,
  * unless the rollout `released` them: then each stays reserved until its own
  * send claims it (`releaseWaiting`), so no other request can take it between.

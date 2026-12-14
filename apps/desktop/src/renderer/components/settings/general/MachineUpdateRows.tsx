@@ -14,6 +14,7 @@ import {
   isMachineUpdateBusy,
   machineCanaryLine,
   requestMachineUpdates,
+  stopWaitingForMachineUpdate,
   useKnownAdeVersions,
   useMachineUpdates,
   machineUpdateIsManual,
@@ -145,6 +146,8 @@ function MachineUpdateRow({
   let target: string | null = null;
   let action: ReactNode = null;
   let status: { ok: boolean; message: string } | null = null;
+  // This computer still waits on an update it sent there (the call answered).
+  let waitingOnUpdate = false;
   const cloudBox = machine.isThisMachine ? null : cloud.boxFor(fact?.colorKey ?? machine.machineId);
   if (cloudBox) {
     // It updates itself when idle or asleep: the line, not an Update button.
@@ -199,6 +202,7 @@ function MachineUpdateRow({
       : null;
     status = described ? { ok: described.ok, message: described.message } : null;
     const updating = updates.updatingIds.has(machine.machineId) || described?.inFlight === true;
+    waitingOnUpdate = described?.inFlight === true && !updates.updatingIds.has(machine.machineId);
     const checking = updates.checkingIds.has(machine.machineId);
     target = updating && attempt?.pendingVersion ? attempt.pendingVersion : machineUpdateTargetVersion(connected, known);
     if (target && machineUpdateIsManual(connected, attempt)) {
@@ -240,6 +244,23 @@ function MachineUpdateRow({
       >
         Cancel
       </button>
+    );
+  }
+  // Never a row locked for the whole grace: forget the wait and Update again.
+  if (waitingOnUpdate && !canary?.waitingFor) {
+    action = (
+      <>
+        {action}
+        <button
+          type="button"
+          className="ade-modern-btn"
+          data-size="sm"
+          title="Forget this update on this computer so you can try again. An install already running on that machine goes on."
+          onClick={() => stopWaitingForMachineUpdate(machine.machineId)}
+        >
+          Stop waiting
+        </button>
+      </>
     );
   }
   if (!action && !canary) {

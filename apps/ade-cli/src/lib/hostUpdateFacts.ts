@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
 import { scrubFreeTextThenCut } from "../../../desktop/src/shared/sentry/scrub";
-import { readUpdateBlockHolders } from "../../../desktop/src/shared/updateBlock";
+import { readUpdateBlockHolders, readUpdateBlockMessage } from "../../../desktop/src/shared/updateBlock";
 import type { SyncHostUpdateBlock, SyncPeerMetadata } from "../../../desktop/src/shared/types/sync";
 import { readInstalledDesktopAppVersion } from "../../../desktop/src/main/services/native/nativeHelperPaths";
 import { resolveMachineAdeLayout } from "../services/projects/machineLayout";
@@ -22,10 +22,12 @@ import { DEFAULT_AUTO_UPDATE_PREFERENCES } from "../../../desktop/src/shared/typ
  *   start after the update was sent means the brain restarted for it. Not
  *   `process.uptime()`: on macOS and Linux that clock stops while the
  *   computer sleeps, so a laptop that slept would look freshly restarted.
- * - `lastUpdateBlock`: what kept the last Windows update from installing.
- *   The installer writes `<ADE home>/runtime/update-blocked.json` when the old
- *   uninstaller fails (`apps/desktop/build/ade-update-holders.ps1`): the
- *   processes that held files in the install folder open.
+ * - `lastUpdateBlock`: what kept the last update from installing, read from
+ *   `<ADE home>/runtime/update-blocked.json`. The Windows installer writes it
+ *   when the old uninstaller fails (`apps/desktop/build/ade-update-holders.ps1`):
+ *   the processes that held files in the install folder open. The desktop app
+ *   writes it on every platform when an update another computer asked for
+ *   stops after the app answered (`updateBlockReport.ts`), with a `message`.
  *
  * Both are ages, not times: the reader's clock is another machine's.
  */
@@ -39,7 +41,13 @@ export function brainStartedAgoMs(nowMs = Date.now()): number {
 
 /** Older than this, the block says nothing about the update in front of you. */
 const MAX_REPORT_AGE_MS = 6 * 60 * 60_000;
-/** Hellos and status ticks come often; the file changes once per failed update. */
+/**
+ * Hellos and status ticks come often; the file changes once per failed update.
+ * Short enough that a computer waiting on an update hears a refusal within
+ * seconds (`remoteConnectionService` asks `runtime/info` every few seconds then).
+ */
+const UPDATE_BLOCK_REFRESH_INTERVAL_MS = 5_000;
+/** The automatic-install toggle changes by hand, rarely. */
 const REFRESH_INTERVAL_MS = 30_000;
 
 type Warn = (event: string, meta: Record<string, unknown>) => void;
@@ -67,12 +75,13 @@ export function parseUpdateBlockedReport(
     : null;
   const installed = targetVersion ? installedVersion() : null;
   if (targetVersion && installed && compareUpdateVersions(installed, targetVersion) >= 0) return null;
-  return { ageMs, targetVersion, holders: readUpdateBlockHolders(record.holders) };
+  const message = readUpdateBlockMessage(record.message);
+  return { ageMs, targetVersion, holders: readUpdateBlockHolders(record.holders), ...(message ? { message } : {}) };
 }
 
 /**
  * Reads the report without touching the disk on the event loop: `read`
- * answers from the last read and starts the next one at most every 30 s
+ * answers from the last read and starts the next one at most every 5 s
  * (never two at once). The first read starts when the reader is made. The
  * file is parsed once per change; a file that cannot be read or parsed is
  * logged once.
@@ -98,7 +107,7 @@ export function createUpdateBlockedReader(runtimeDir: string, warn?: Warn): {
     }
   };
   const refresh = (nowMs: number) => {
-    if (reading || nowMs - lastReadAt < REFRESH_INTERVAL_MS) return;
+    if (reading || nowMs - lastReadAt < UPDATE_BLOCK_REFRESH_INTERVAL_MS) return;
     reading = true;
     lastReadAt = nowMs;
     fs.promises.readFile(filePath, "utf8")
@@ -230,17 +239,16 @@ export function readMachineAutomaticInstall(): boolean | undefined {
 
 /**
  * Starts reading this machine's report at brain start, so the handshakes right
- * after a failed update (the ones that matter) already carry it. Only the
- * Windows installer writes one; elsewhere this does nothing.
+ * after a failed update (the ones that matter) already carry it. The Windows
+ * installer and the desktop app (on every platform) write one.
  */
 export function primeMachineUpdateBlock(warn?: Warn): void {
-  if (process.platform !== "win32" || machineReader) return;
+  if (machineReader) return;
   machineReader = createUpdateBlockedReader(path.join(resolveMachineAdeLayout().adeDir, "runtime"), warn);
 }
 
-/** This machine's report for a handshake; always null off Windows. */
+/** This machine's report for a handshake; null when there is none worth showing. */
 export function readMachineUpdateBlock(installedVersion: () => string | null): SyncHostUpdateBlock | null {
-  if (process.platform !== "win32") return null;
   primeMachineUpdateBlock();
   return machineReader?.read(Date.now(), installedVersion) ?? null;
 }

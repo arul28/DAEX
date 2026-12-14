@@ -71,6 +71,17 @@ function formatStallTime(endedAt: number): string {
   return at.toLocaleString(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
 }
 
+const unreachableToggleStyle: CSSProperties = {
+  justifySelf: "start",
+  padding: 0,
+  border: "none",
+  background: "none",
+  color: "var(--kit-text-3)",
+  fontFamily: SANS_FONT,
+  fontSize: 12,
+  cursor: "pointer",
+};
+
 const DIAGNOSIS_STATE: Record<NonNullable<RemoteRuntimeDoctorResult["diagnosis"]>["tone"], DiagnosisState> = {
   success: "ok",
   warning: "warning",
@@ -108,9 +119,12 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
   const [result, setResult] = useState<RemoteRuntimeDoctorResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Routes that failed while another one works: folded away until asked for.
+  const [showUnreachable, setShowUnreachable] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
+    setShowUnreachable(false);
     setLoading(true);
     setError(null);
     setResult(null);
@@ -140,6 +154,12 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
   const sortedChecks = checks
     ? [...checks].sort((left, right) => Number(right.ok) - Number(left.ok))
     : [];
+  const okChecks = sortedChecks.filter((check) => check.ok);
+  const failedChecks = sortedChecks.filter((check) => !check.ok);
+  // With a working route, the failed ones are noise; with none, they are the
+  // whole story, so they stay open.
+  const foldUnreachable = okChecks.length > 0 && failedChecks.length > 0;
+  const shownChecks = foldUnreachable && !showUnreachable ? okChecks : sortedChecks;
   const verdictState: DiagnosisState = result?.diagnosis
     ? DIAGNOSIS_STATE[result.diagnosis.tone]
     : sortedChecks.some((check) => check.ok) ? "ok" : "failed";
@@ -190,7 +210,7 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
             </span>
           ) : (
             <DiagnosisList label="Routes">
-              {sortedChecks.map((check, index) => {
+              {shownChecks.map((check, index) => {
                 const failure = failureLabel(check.failure);
                 return (
                   <DiagnosisRow
@@ -207,6 +227,18 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
               })}
             </DiagnosisList>
           )}
+          {foldUnreachable ? (
+            <button
+              type="button"
+              aria-expanded={showUnreachable}
+              onClick={() => setShowUnreachable((open) => !open)}
+              style={unreachableToggleStyle}
+            >
+              {showUnreachable
+                ? "Hide unreachable routes"
+                : `Show ${failedChecks.length} unreachable ${failedChecks.length === 1 ? "route" : "routes"}`}
+            </button>
+          ) : null}
         </div>
       ) : null}
 

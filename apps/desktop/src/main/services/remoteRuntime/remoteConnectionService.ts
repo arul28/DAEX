@@ -71,14 +71,14 @@ import {
   REMOTE_TARGET_NOT_FOUND_MESSAGE,
   RemoteRuntimeConnectError,
 } from "../../../shared/types";
-import { coerceProjectIcon, coerceProjects } from "./remoteBootstrap";
+import { coerceProjectIcon, coerceProjects, readHostUpdateBlock } from "./remoteBootstrap";
 import {
   isMachineUpdateReachabilityFailure,
   machineUpdateDisconnectMaskMs,
   resolveMachineUpdatingState,
 } from "../../../shared/machineUpdating";
 import { describeHostGoingAway } from "../../../shared/hostGoingAway";
-import type { RemoteRuntimeHostGoingAway, RemoteRuntimeHostUpdating } from "../../../shared/types/remoteRuntime";
+import type { RemoteRuntimeHostGoingAway, RemoteRuntimeHostUpdating, RemoteRuntimeUpdateBlock } from "../../../shared/types/remoteRuntime";
 import type {
   ProjectRemovalOutcome,
   ProjectRemovalReport,
@@ -166,6 +166,18 @@ import { REMOTE_FAST_REDIAL_WINDOW_MS } from "../../../shared/remoteConnectionPh
 import type { MachineEventRequest } from "../bots/machineEventSubscription";
 
 type StatusPatch = Partial<Omit<RemoteRuntimeConnectionStatus, "target">>;
+
+/** How often a machine landing an update this computer sent is asked for its block report. */
+const HOST_UPDATE_BLOCK_POLL_MS = 4_000;
+
+/** The same report, read twice: `at` is rebuilt from an age each read, so it moves a little. */
+function sameHostUpdateBlock(a: RemoteRuntimeUpdateBlock | null, b: RemoteRuntimeUpdateBlock | null): boolean {
+  if (!a || !b) return a === b;
+  return a.targetVersion === b.targetVersion
+    && (a.message ?? null) === (b.message ?? null)
+    && a.holders.length === b.holders.length
+    && Math.abs(a.at - b.at) < 2_000;
+}
 
 /** One link summary line per machine this often (`remote.link_summary`). */
 const LINK_SUMMARY_INTERVAL_MS = 5 * 60_000;
@@ -676,6 +688,8 @@ export class RemoteConnectionService {
   private readonly fastRedialUntilByTargetId = new Map<string, number>();
   /** Ends a machine's "updating" state when its platform limit passes. */
   private readonly hostUpdatingExpiryTimers = new Map<string, NodeJS.Timeout>();
+  /** Machines this computer sent an update to, read again while it lands (`watchHostUpdateBlock`). */
+  private readonly hostUpdateBlockWatches = new Map<string, { timer: NodeJS.Timeout | null }>();
   /** When a held link dropped (RECONNECT_HOLD_MS), by target. */
   private readonly reconnectHoldSinceByTargetId = new Map<string, number>();
   private readonly reconnectHoldTimers = new Map<string, NodeJS.Timeout>();
@@ -2949,9 +2963,72 @@ export class RemoteConnectionService {
     return (await this.callMachine(target, method, params, options)) as T;
   }
 
+  /**
+   * After this computer sent a machine an update it answered "downloading" or
+   * "installing" for: reads its `runtimeInfo.lastUpdateBlock` every few
+   * seconds on the open link (never a dial), so an update the machine stopped
+   * without restarting (agents started, the download failed) ends the wait
+   * here within seconds. A connect reads the report too, so a dropped link
+   * just skips its turn. Ends after `forMs`, once that refusal arrives, or
+   * when the machine is removed.
+   */
+  watchHostUpdateBlock(targetId: string, options: { forMs: number; targetVersion: string | null }): void {
+    this.stopHostUpdateBlockWatch(targetId);
+    const startedAtMs = Date.now();
+    const untilMs = startedAtMs + options.forMs;
+    const watch: { timer: NodeJS.Timeout | null } = { timer: null };
+    const current = () => this.hostUpdateBlockWatches.get(targetId) === watch;
+    const next = () => {
+      if (!current()) return;
+      watch.timer = setTimeout(() => void tick(), HOST_UPDATE_BLOCK_POLL_MS);
+      watch.timer.unref?.();
+    };
+    const tick = async (): Promise<void> => {
+      if (!current()) return;
+      const status = this.statusById.get(targetId);
+      if (Date.now() >= untilMs || !this.registry.get(targetId)
+        || (options.targetVersion != null && status?.version === options.targetVersion)) {
+        this.stopHostUpdateBlockWatch(targetId);
+        return;
+      }
+      if (status?.state === "connected") {
+        try {
+          const info = await this.pool.callOpenLink(targetId, "runtime/info", {}, { timeoutMs: HOST_UPDATE_BLOCK_POLL_MS });
+          const runtimeInfo = info && typeof info === "object" ? (info as { runtimeInfo?: unknown }).runtimeInfo : null;
+          if (current() && runtimeInfo && typeof runtimeInfo === "object") {
+            const block = readHostUpdateBlock((runtimeInfo as { lastUpdateBlock?: unknown }).lastUpdateBlock);
+            if (!sameHostUpdateBlock(this.statusById.get(targetId)?.hostUpdateBlock ?? null, block)) {
+              this.mergeStatus(targetId, { hostUpdateBlock: block });
+              this.emit();
+            }
+            // The machine said why it stopped: the update cards have their answer.
+            if (block?.message && block.at >= startedAtMs - HOST_UPDATE_BLOCK_POLL_MS
+              && (!block.targetVersion || !options.targetVersion || block.targetVersion === options.targetVersion)) {
+              this.stopHostUpdateBlockWatch(targetId);
+              return;
+            }
+          }
+        } catch {
+          // A closed or slow link: the next turn, or the reconnect's own read.
+        }
+      }
+      next();
+    };
+    this.hostUpdateBlockWatches.set(targetId, watch);
+    next();
+  }
+
+  stopHostUpdateBlockWatch(targetId: string): void {
+    const watch = this.hostUpdateBlockWatches.get(targetId);
+    if (!watch) return;
+    if (watch.timer) clearTimeout(watch.timer);
+    this.hostUpdateBlockWatches.delete(targetId);
+  }
+
   dispose(): void {
     this.stopAutoconnect();
     this.stopHostReturnWatches();
+    for (const targetId of [...this.hostUpdateBlockWatches.keys()]) this.stopHostUpdateBlockWatch(targetId);
     for (const timer of this.hostUpdatingExpiryTimers.values()) clearTimeout(timer);
     this.hostUpdatingExpiryTimers.clear();
     this.pool.dispose();

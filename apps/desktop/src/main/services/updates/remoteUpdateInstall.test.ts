@@ -1,7 +1,14 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UpdateTrack } from "../../../shared/updateTrack";
 import type { AutoUpdateSnapshot } from "../../../shared/types";
+import { parseUpdateBlockedReport } from "../../../../../ade-cli/src/lib/hostUpdateFacts";
+import { describeMachineUpdateAttempt } from "../../../renderer/components/remoteTargets/machineUpdateStatus";
+import { readHostUpdateBlock } from "../remoteRuntime/remoteBootstrap";
 import { createRemoteUpdateInstaller } from "./remoteUpdateInstall";
+import { createUpdateBlockReportWriter } from "./updateBlockReport";
 
 /**
  * Stands in for the auto-update service, which wraps electron-updater (the
@@ -165,5 +172,107 @@ describe("createRemoteUpdateInstaller", () => {
     expect(answer.outcome).toBe(outcome);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(updates.quitAndInstall).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * An update another computer asked for, stopped after this app answered
+ * "downloading". The asking computer must hear why from the brain's next read
+ * of `update-blocked.json` (`hostUpdateFacts` -> `runtimeInfo.lastUpdateBlock`
+ * -> `readHostUpdateBlock` -> the update card), not after its 35-minute grace.
+ */
+describe("remote update stopped after the answer", () => {
+  let runtimeDir: string;
+
+  beforeEach(() => {
+    runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-update-block-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(runtimeDir, { recursive: true, force: true });
+  });
+
+  function reportingInstaller(
+    updates: ReturnType<typeof createUpdateService>,
+    preflightInstall: () => Promise<{ ok: true } | { ok: false; message: string }>,
+  ) {
+    const writer = createUpdateBlockReportWriter({ runtimeDir, logger });
+    let written: Promise<void> = Promise.resolve();
+    const installer = createRemoteUpdateInstaller({
+      getService: () => updates.service,
+      supported: true,
+      checkTrackSwitch: allowTrackSwitch,
+      preflightInstall,
+      blockReport: {
+        write: (report) => (written = writer.write(report)),
+        clear: () => writer.clear(),
+      },
+      logger,
+      installDelayMs: 1_000,
+    });
+    return { installer, written: () => written };
+  }
+
+  /** What the asking computer's card says once the brain passes the file on. */
+  function askingComputerSees(sentAtMs: number, pendingVersion: string) {
+    const raw: unknown = JSON.parse(fs.readFileSync(path.join(runtimeDir, "update-blocked.json"), "utf8"));
+    const block = readHostUpdateBlock(parseUpdateBlockedReport(raw, Date.now(), () => "1.2.90"));
+    return describeMachineUpdateAttempt(
+      { ok: true, message: "Downloading…", pendingVersion, downloading: true, startedAtMs: sentAtMs },
+      // The brain never restarted: it has been up for an hour.
+      { version: "1.2.90", hostStartedAt: sentAtMs - 3_600_000, hostUpdateBlock: block, connected: true },
+      Date.now(),
+    );
+  }
+
+  it("refuses at once, never \"downloading\", when the install would refuse", async () => {
+    vi.useFakeTimers();
+    const updates = createUpdateService({ status: "idle" }, (set) => set({ status: "downloading", version: "1.2.91" }));
+    const preflight = vi.fn(async () => ({ ok: false as const, message: "Agents are working. Retry when they finish." }));
+    const { installer } = reportingInstaller(updates, preflight);
+
+    const answer = await installer.install({ targetVersion: "1.2.91" });
+
+    expect(answer).toMatchObject({ outcome: "failed", version: "1.2.91" });
+    expect(answer.message).toContain("Agents are working");
+    // The download goes on; finishing it installs nothing on its own.
+    updates.set({ status: "ready", version: "1.2.91" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(updates.quitAndInstall).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["agents start before the download finishes", "Agents are working", (updates: ReturnType<typeof createUpdateService>) => {
+      updates.set({ status: "ready", version: "1.2.91" });
+    }],
+    ["the download fails", "network down", (updates: ReturnType<typeof createUpdateService>) => {
+      updates.set({ status: "error", error: "network down" });
+    }],
+    ["the install does not start", "didn't start installing", (updates: ReturnType<typeof createUpdateService>) => {
+      updates.quitAndInstall.mockResolvedValueOnce(false);
+      updates.set({ status: "ready", version: "1.2.91" });
+    }],
+  ] as const)("tells the asking computer why when %s", async (label, reason, stop) => {
+    vi.useFakeTimers();
+    const updates = createUpdateService({ status: "idle" }, (set) => set({ status: "downloading", version: "1.2.91" }));
+    const agentsStartLater = label.startsWith("agents");
+    const preflight = vi.fn(async () => ({ ok: true as const }));
+    const { installer, written } = reportingInstaller(updates, preflight);
+
+    const sentAtMs = Date.now();
+    expect((await installer.install({ targetVersion: "1.2.91" })).outcome).toBe("downloading");
+    if (agentsStartLater) preflight.mockResolvedValue({ ok: false, message: "Agents are working. Retry when they finish." } as never);
+    stop(updates);
+    await vi.advanceTimersByTimeAsync(1_500);
+    await written();
+
+    const seen = askingComputerSees(sentAtMs, "1.2.91");
+    expect(seen).toMatchObject({ ok: false, inFlight: false });
+    expect(seen.message).toContain(reason);
+    expect(updates.quitAndInstall).toHaveBeenCalledTimes(label.startsWith("the install") ? 1 : 0);
+
+    // A new request clears the old reason before it answers.
+    await installer.install({ targetVersion: "1.2.91" });
+    expect(fs.existsSync(path.join(runtimeDir, "update-blocked.json"))).toBe(false);
   });
 });

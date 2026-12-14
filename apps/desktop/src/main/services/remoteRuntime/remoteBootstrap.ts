@@ -20,7 +20,7 @@ import type {
 } from "../../../shared/types/remoteRuntime";
 import type { DesktopPairedMachineCredentials } from "../../../shared/types/pairedRuntime";
 import { RemoteRuntimeConnectError } from "../../../shared/types/remoteRuntime";
-import { readUpdateBlockHolders } from "../../../shared/updateBlock";
+import { readUpdateBlockHolders, readUpdateBlockMessage } from "../../../shared/updateBlock";
 import {
   bundledRuntimeBinaryFileName,
   bundledRuntimeNativeArchiveFileName,
@@ -267,14 +267,16 @@ export function validateRemoteRuntimeInitializeResult(args: {
 }
 
 /** `runtimeInfo.lastUpdateBlock` (`SyncHostUpdateBlock`), or null when absent or malformed. */
-function readHostUpdateBlock(value: unknown): RemoteRuntimeUpdateBlock | null {
+export function readHostUpdateBlock(value: unknown): RemoteRuntimeUpdateBlock | null {
   if (!isRecord(value)) return null;
   const ageMs = typeof value.ageMs === "number" && Number.isFinite(value.ageMs) && value.ageMs >= 0 ? value.ageMs : null;
   if (ageMs == null) return null;
+  const message = readUpdateBlockMessage(value.message);
   return {
     at: Date.now() - ageMs,
     targetVersion: typeof value.targetVersion === "string" && value.targetVersion.trim() ? value.targetVersion.trim() : null,
     holders: readUpdateBlockHolders(value.holders),
+    ...(message ? { message } : {}),
   };
 }
 

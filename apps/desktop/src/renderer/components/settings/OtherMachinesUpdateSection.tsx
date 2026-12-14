@@ -15,6 +15,7 @@ import {
   cancelCanaryRollout,
   machineCanaryLine,
   machineUpdateIsManual,
+  stopWaitingForMachineUpdate,
 } from "../remoteTargets/machineUpdates";
 import {
   connectedMachinesFromSnapshot,
@@ -185,6 +186,17 @@ function OtherMachinesUpdates({ group, anchor, compact = false }: UpdatesProps) 
               onChange={(next) => { void requestMachineTrackSwitch(machine, next); }}
             />
           ) : null;
+          // Never a row locked for the whole grace: forget the wait and Update again.
+          const stopWaiting = status?.inFlight === true && !machineUpdates.updatingIds.has(machine.id) ? (
+            <button
+              type="button"
+              className="ade-modern-btn"
+              title="Forget this update on this computer so you can try again. An install already running on that machine goes on."
+              onClick={() => stopWaitingForMachineUpdate(machine.id)}
+            >
+              Stop waiting
+            </button>
+          ) : null;
           const updateControl = canary?.waitingFor ? (
             <button
               type="button"
@@ -236,7 +248,7 @@ function OtherMachinesUpdates({ group, anchor, compact = false }: UpdatesProps) 
                     : null}
                 </>
               )}
-              control={trackSwitch || updateControl ? <>{trackSwitch}{updateControl}</> : undefined}
+              control={trackSwitch || updateControl || stopWaiting ? <>{trackSwitch}{updateControl}{canary?.waitingFor ? null : stopWaiting}</> : undefined}
             >
               {canary ? (
                 <div role="status" className="ade-ap-rowhint">

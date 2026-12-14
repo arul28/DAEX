@@ -209,7 +209,9 @@ struct MachineUpdateAttempt: Equatable {
 
 /// The processes that held files in a Windows install folder open when an
 /// update could not replace it. `at` is the phone's clock, rebuilt from the
-/// age the machine sends.
+/// age the machine sends. `message` is set instead when the app on that
+/// machine stopped the update without a restart (agents started, the download
+/// failed): why, in plain words (`updateBlockReport.ts` on desktop).
 struct HostUpdateBlock: Equatable {
   struct Holder: Equatable {
     let pid: Int
@@ -218,6 +220,7 @@ struct HostUpdateBlock: Equatable {
   let at: Date
   let targetVersion: String?
   let holders: [Holder]
+  var message: String? = nil
 }
 
 /// What a machine's hello says about its last update: when its brain started
@@ -247,7 +250,8 @@ struct HostUpdateFacts: Equatable {
       block = HostUpdateBlock(
         at: now.addingTimeInterval(-ageMs / 1000),
         targetVersion: nonEmptyTrimmed(raw["targetVersion"] as? String),
-        holders: Array(holders.prefix(8))
+        holders: Array(holders.prefix(8)),
+        message: nonEmptyTrimmed(raw["message"] as? String).map { String($0.prefix(400)) }
       )
     }
     return HostUpdateFacts(brainStartedAt: startedAt, block: block)
@@ -263,6 +267,9 @@ private let machineUpdateRecheck: TimeInterval = 15
 /// A block's `at` is rebuilt from an age, so it can land a little before the
 /// attempt it belongs to.
 private let machineUpdateBlockClockSlack: TimeInterval = 30
+/// A refusal is written after the machine answered; the slack covers the
+/// reply's trip only, so the refusal of an earlier try never ends this one.
+private let machineUpdateRefusalClockSlack: TimeInterval = 5
 
 /// "node.exe (PID 7292) had ADE’s files open." Follows "didn’t install: ".
 /// The desktop says the same (`describeUpdateBlock` in
@@ -297,6 +304,16 @@ func describeMachineUpdateAttempt(
   if live, let version = nonEmptyTrimmed(version), compareAdeVersions(version, pending) >= 0 {
     return MachineUpdateStatus(ok: true, message: "Updated to \(version).", inFlight: false)
   }
+  // The app there stopped this attempt after it answered and said why; no
+  // restart happened. The desktop says the same (`machineUpdateStatus.ts`).
+  if live, let refusal = facts?.block, let reason = refusal.message,
+     refusal.at >= attempt.startedAt.addingTimeInterval(-machineUpdateRefusalClockSlack),
+     refusal.targetVersion == nil || refusal.targetVersion == pending {
+    let sentence = reason.hasSuffix(".") || reason.hasSuffix("!") || reason.hasSuffix("?") ? reason : reason + "."
+    let lower = sentence.lowercased()
+    let retry = lower.contains("retry") || lower.contains("try again") ? "" : " Tap Update to try again."
+    return MachineUpdateStatus(ok: false, message: "The update to \(pending) stopped: \(sentence)\(retry)", inFlight: false)
+  }
   // Its brain restarted after the update was sent and has stayed up on the old
   // version: the install ran and failed. Say so now, not after the wait.
   let restartedAt = live ? facts?.brainStartedAt.flatMap { $0 > attempt.startedAt ? $0 : nil } : nil
@@ -306,7 +323,7 @@ func describeMachineUpdateAttempt(
   // report before it reopens the old ADE, so a brain that never restarted is
   // still reading the report of an earlier try.
   let block = restartedAt != nil
-    ? facts?.block.flatMap { $0.at >= attempt.startedAt.addingTimeInterval(-machineUpdateBlockClockSlack) ? $0 : nil }
+    ? facts?.block.flatMap { $0.message == nil && $0.at >= attempt.startedAt.addingTimeInterval(-machineUpdateBlockClockSlack) ? $0 : nil }
     : nil
   if block == nil, !restartedOnOldVersion, now.timeIntervalSince(attempt.startedAt) < attempt.grace {
     return MachineUpdateStatus(ok: true, message: attempt.message, inFlight: true)

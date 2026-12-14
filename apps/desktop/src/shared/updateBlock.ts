@@ -1,5 +1,23 @@
 import type { UpdateBlockHolder } from "./types/sync";
 
+/**
+ * `kind` of an `update-blocked.json` this app writes when an update another
+ * computer asked for stops after its answer went back (agents started, a
+ * download failed, the install did not start). The Windows installer's report
+ * has no `kind`: it lists the processes that held the install folder.
+ */
+export const UPDATE_BLOCK_REFUSED_KIND = "refused";
+
+/** At most this many characters of a refusal's reason travel to other devices. */
+export const MAX_UPDATE_BLOCK_MESSAGE_CHARS = 400;
+
+/** A refusal's reason, from the file or off the wire; null when absent or blank. */
+export function readUpdateBlockMessage(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const message = raw.replace(/\s+/g, " ").trim().slice(0, MAX_UPDATE_BLOCK_MESSAGE_CHARS);
+  return message || null;
+}
+
 /** At most this many processes ride with a blocked update (the installer lists 8). */
 export const MAX_UPDATE_BLOCK_HOLDERS = 8;
 
@@ -42,6 +60,8 @@ export type UpdateBlockCause = (typeof UPDATE_BLOCK_CAUSES)[number];
 export function updateBlockCause(raw: unknown, targetVersion: string, requestedAtMs: number): UpdateBlockCause {
   if (!raw || typeof raw !== "object" || !Number.isFinite(requestedAtMs)) return "none";
   const record = raw as Record<string, unknown>;
+  // A refusal never ran the installer: nothing held its files.
+  if (record.kind === UPDATE_BLOCK_REFUSED_KIND) return "none";
   const reported = typeof record.targetVersion === "string" ? record.targetVersion.trim() : "";
   if (!reported || reported !== targetVersion.trim()) return "none";
   const at = typeof record.at === "string" ? Date.parse(record.at) : Number.NaN;

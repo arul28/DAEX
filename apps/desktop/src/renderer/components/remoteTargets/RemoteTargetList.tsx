@@ -65,7 +65,7 @@ import {
   machineMatchesSavedTarget,
   type MachineSection,
 } from "./remoteMachineModel";
-import { describeMachineUpdateAttempt, machineMatchesUpdateTarget, machineUpdateGraceMs, machineUpdatePhase } from "./machineUpdateStatus";
+import { describeMachineUpdateAttempt, MACHINE_UPDATE_STOP_WAITING_AFTER_MS, machineMatchesUpdateTarget, machineUpdateGraceMs, machineUpdatePhase } from "./machineUpdateStatus";
 import {
   accountMachinePresence,
   connectedMachineIds,
@@ -73,7 +73,7 @@ import {
 } from "../../../shared/machinePresence";
 import { SavedMachineRow } from "./SavedMachineRow";
 import { MachinesBehindBanner } from "./MachinesBehindBanner";
-import { isMachineUpdateBusy, machineCanaryLine, machineUpdateIsManual, requestMachineUpdates, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
+import { isMachineUpdateBusy, machineCanaryLine, machineUpdateIsManual, requestMachineUpdates, stopWaitingForMachineUpdate, useKnownAdeVersions, useMachineUpdates } from "./machineUpdates";
 import { DiscoveredMachineRow } from "./DiscoveredMachineRow";
 import { AccountMachineRow } from "./AccountMachineRow";
 import { useOptionalWebWorkspace } from "../../webclient/workspace/WebWorkspaceContext";
@@ -1413,6 +1413,10 @@ export function RemoteTargetList({
           updateStatus={updateStatus ? { ok: updateStatus.ok, message: updateStatus.message } : null}
           updateAttempt={updateAttempt}
           accountMachine={pairAgainMachine}
+          onStopWaitingForUpdate={updateAttempt && updateStatus?.inFlight && !machineUpdates.updatingIds.has(row.target.id)
+            ? () => stopWaitingForMachineUpdate(row.target.id)
+            : undefined}
+          updateWaitSlow={Boolean(updateAttempt && updateClockMs - updateAttempt.startedAtMs >= MACHINE_UPDATE_STOP_WAITING_AFTER_MS)}
           onUpdateAndRestart={(targetVersion) =>
             machineUpdateIsManual(row.status ?? {}, updateAttempt) ? openExternalUrl(row.status?.downloadUrl ?? updateAttempt?.downloadUrl) : void requestMachineUpdates(
               [{ id: row.target.id, name: row.target.name, version: row.version, versionLabel: row.versionLabel, targetVersion }],
