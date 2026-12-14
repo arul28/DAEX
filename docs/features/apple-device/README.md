@@ -151,10 +151,13 @@ Only a person, or an agent the brain marks `localCaller` (not a chat on
 another machine, not an outside AI app through DAEX MCP), may name one; the
 brain sets the mark and strips any caller copy. A plan of such a folder
 keeps every route (`withOutsidePlanRoot`): this Mac's simulator, an iPhone,
-AppDrop, the DAEX Cloud iPhone and a release, each step naming the folder
-(`--project-root`, or the `--workspace-root` a cloud step carries). Only
-another Mac on the account is left out: its work copy is the caller's
-project. A plan run from a folder it may not use that holds an app stops;
+AppDrop, another Mac on the account (free, ranked first by `rankPeerMacs`,
+with its `machineKey`), the DAEX Cloud iPhone and a release, each step naming
+the folder (`--project-root`, or the `--workspace-root` a cloud step
+carries); an Expo preview on another Mac also gets `--install`. The CLI sends
+the folder to that Mac before the build and keeps it in step after an Expo
+preview ([cross-machine agents](../sync-and-multi-device/cross-machine-agents.md#a-persons-own-app-folder-there)).
+A plan run from a folder it may not use that holds an app stops;
 it never plans the lane's app in its place. `launch`, `test`, `run --on`,
 `share`, `release`, `expo-compat` and `expo preview` check an agent's root
 with the same rule. From a lane shell, `apple launch|test|share|release|run`

@@ -78,9 +78,14 @@ The person's own app folder outside the project (`/tmp/x/my-app`,
 `$env:TEMP\my-app`) works: run the plan from that folder, or pass
 `--project-root <its absolute path>`; its steps carry the same
 `--project-root`. Such a plan offers every route: this Mac's simulator, an
-iPhone, the free install link (AppDrop), the DAEX Cloud iPhone (its own
-credit card) and TestFlight (its own team checks). Only another Mac on the
-account is left out. A folder the person registered as its own DAEX project
+iPhone, the free install link (AppDrop), another Mac on the account (free,
+listed first on Windows and Linux), the DAEX Cloud iPhone (its own credit
+card) and TestFlight (its own team checks). On another Mac the folder is sent
+there first (only changed files; never `.env` files, keys, `node_modules`, a
+repo inside it or links; `.gitignore` holds) into DAEX's own folder on that
+Mac, never its projects. An Expo preview there keeps following saves, so Fast
+Refresh shows edits made here; a changed package list is installed there too.
+A folder the person registered as its own DAEX project
 works the same way, and so does `--project-root project_<id>`. Refused, in
 one line with the folder to use instead: another lane's worktree (also
 another project's lane), this project's primary checkout. Run from such a

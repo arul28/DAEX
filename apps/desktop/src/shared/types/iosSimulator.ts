@@ -573,6 +573,8 @@ export type AppleExpoPreviewArgs = {
   port?: number | null;
   /** Install the app's dependencies first when `node_modules` is missing. */
   install?: boolean | null;
+  /** With `install`: install even when `node_modules` is there (the app's package list changed since). */
+  reinstall?: boolean | null;
   force?: boolean | null;
   openDrawer?: boolean | null;
   /**

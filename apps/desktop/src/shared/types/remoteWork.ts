@@ -21,8 +21,15 @@ export const REMOTE_WORK_FILE_MAX_BYTES = 256 * 1024 * 1024;
  */
 export const REMOTE_WORK_FILE_CHUNK_BYTES = 4 * 1024 * 1024;
 
-/** The steps of the `work_copy_file` tool: a push is begin, chunks, commit (or abort); a pull is stat, then chunks. */
-export const REMOTE_WORK_FILE_OPS = ["push_begin", "push_chunk", "push_commit", "push_abort", "pull_stat", "pull_chunk"] as const;
+/**
+ * The steps of the `work_copy_file` tool: a push is begin, chunks, commit (or abort); a pull is stat, then chunks.
+ * A person's own folder (no git) is synced with `folder_state` (what the copy there holds), a push of the
+ * changed files' archive (`push_begin` with `folder`, and `folder` on every later push step), then
+ * `folder_apply`; `folder_installed` records the package lists an install there used.
+ */
+export const REMOTE_WORK_FILE_OPS = [
+  "push_begin", "push_chunk", "push_commit", "push_abort", "pull_stat", "pull_chunk", "folder_state", "folder_apply", "folder_installed",
+] as const;
 export type RemoteWorkFileOp = (typeof REMOTE_WORK_FILE_OPS)[number];
 
 export function isRemoteWorkFileOp(value: unknown): value is RemoteWorkFileOp {
