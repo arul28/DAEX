@@ -842,7 +842,20 @@ struct WorkBackgroundCommandPresentation: Equatable {
 
 /// Mirrors desktop `chatScheduledWork.ts` `backgroundCommandLabel`, with cwd
 /// extraction from the same leading `cd <path> &&` prefix for the iOS detail.
+///
+/// Memoized by command: the timeline fold and the row's body both ask again
+/// for the same command on every pass, and redaction runs about twenty
+/// patterns over it.
 func workBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
+  workBackgroundCommandPresentationMemo(command)
+}
+
+private let workBackgroundCommandPresentationMemo = WorkPureStringMemo(
+  capacity: 512,
+  makeWorkBackgroundCommandPresentation
+)
+
+private func makeWorkBackgroundCommandPresentation(_ command: String) -> WorkBackgroundCommandPresentation {
   let original = workRedactCommandLine(command)
     .split(whereSeparator: { $0.isNewline })
     .map(String.init)
@@ -854,13 +867,10 @@ func workBackgroundCommandPresentation(_ command: String) -> WorkBackgroundComma
 
   var label = original
   var cwd: String?
-  let cdPattern = #"^cd\s+(?:\"((?:\\.|[^\"])*)\"|'((?:\\.|[^'])*)'|((?:\\.|[^\s&])+?))\s*&&\s*"#
-  let environmentPattern = #"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s]*)\s+)+"#
-  let wrapperPattern = #"^(?:nohup|exec)\s+"#
 
   for _ in 0..<32 {
     let before = label
-    if let match = workRegexPrefixMatch(cdPattern, in: label) {
+    if let match = workRegexPrefixMatch(workBackgroundCommandCdPrefix, in: label) {
       if cwd == nil {
         cwd = (1...3).compactMap { capture -> String? in
           guard capture < match.numberOfRanges,
@@ -873,8 +883,8 @@ func workBackgroundCommandPresentation(_ command: String) -> WorkBackgroundComma
         label.removeSubrange(range)
       }
     }
-    label = workRemovingRegexPrefix(environmentPattern, from: label)
-    label = workRemovingRegexPrefix(wrapperPattern, from: label)
+    label = workRemovingRegexPrefix(workBackgroundCommandEnvironmentPrefix, from: label)
+    label = workRemovingRegexPrefix(workBackgroundCommandWrapperPrefix, from: label)
     label = workCollapsedCommandWhitespace(label)
     if label == before || label.isEmpty { break }
   }
@@ -886,23 +896,44 @@ func workBackgroundCommandPresentation(_ command: String) -> WorkBackgroundComma
 }
 
 private func workCollapsedCommandWhitespace(_ value: String) -> String {
-  value
-    .trimmingCharacters(in: .whitespacesAndNewlines)
-    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+  let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+  return workCommandWhitespaceRun?.stringByReplacingMatches(
+    in: trimmed,
+    range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed),
+    withTemplate: " "
+  ) ?? trimmed
 }
 
-private func workRegexPrefixMatch(_ pattern: String, in value: String) -> NSTextCheckingResult? {
-  guard let expression = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-    return nil
-  }
-  return expression.firstMatch(
+private nonisolated(unsafe) let workCommandWhitespaceRun = try? NSRegularExpression(pattern: #"\s+"#)
+
+// Compiled once: a background command's label is derived on every timeline
+// fold and in its row's body, up to 32 rounds of three patterns each.
+private nonisolated(unsafe) let workBackgroundCommandCdPrefix = try? NSRegularExpression(
+  pattern: #"^cd\s+(?:\"((?:\\.|[^\"])*)\"|'((?:\\.|[^'])*)'|((?:\\.|[^\s&])+?))\s*&&\s*"#,
+  options: [.caseInsensitive]
+)
+private nonisolated(unsafe) let workBackgroundCommandEnvironmentPrefix = try? NSRegularExpression(
+  pattern: #"^(?:[A-Za-z_][A-Za-z0-9_]*=(?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^\s]*)\s+)+"#,
+  options: [.caseInsensitive]
+)
+private nonisolated(unsafe) let workBackgroundCommandExitCode = try? NSRegularExpression(
+  pattern: #".*?exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]?\s*(-?\d+)"#,
+  options: [.caseInsensitive]
+)
+private nonisolated(unsafe) let workBackgroundCommandWrapperPrefix = try? NSRegularExpression(
+  pattern: #"^(?:nohup|exec)\s+"#,
+  options: [.caseInsensitive]
+)
+
+private func workRegexPrefixMatch(_ expression: NSRegularExpression?, in value: String) -> NSTextCheckingResult? {
+  expression?.firstMatch(
     in: value,
     range: NSRange(value.startIndex..<value.endIndex, in: value)
   )
 }
 
-private func workRemovingRegexPrefix(_ pattern: String, from value: String) -> String {
-  guard let match = workRegexPrefixMatch(pattern, in: value),
+private func workRemovingRegexPrefix(_ expression: NSRegularExpression?, from value: String) -> String {
+  guard let match = workRegexPrefixMatch(expression, in: value),
         let range = Range(match.range, in: value)
   else { return value }
   var result = value
@@ -1316,10 +1347,7 @@ private func workBackgroundCommandExitLabel(
   status: WorkSubagentSnapshot.Status
 ) -> String {
   if let summary,
-     let match = workRegexPrefixMatch(
-       #".*?exit(?:ed)?(?:\s+with)?(?:\s+code)?\s*[:=]?\s*(-?\d+)"#,
-       in: summary
-     ),
+     let match = workRegexPrefixMatch(workBackgroundCommandExitCode, in: summary),
      match.numberOfRanges > 1,
      let range = Range(match.range(at: 1), in: summary) {
     return "exit \(summary[range])"

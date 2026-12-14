@@ -154,39 +154,46 @@ func hubMergeFleetRosters(
   var seenChatIds = Set(focused.flatMap { $0.roster?.chats.map(\.id) ?? [] })
   var extraIndexByKey: [String: Int] = [:]
   var extraAccountId: [Int: String] = [:]
+  // Extra cards are recounted and re-sorted once at the end, not after every
+  // machine adds to them: the sort is stable, so the order is the same.
+  var extrasToRecount = Set<Int>()
+  var focusedContributions: [String: [HubFocusedContribution]] = [:]
+  var focusedOrder: [String] = []
 
   for machine in machines {
     for remote in machine.projects {
-      let identity = workRepoIdentity(originUrl: remote.repoOriginUrl)
-      let ownerProject = remote.asRemoteMachineProjectSummary
+      let sliceEntry = hubMachineProjectSlice(machineKey: machine.machineKey, remote: remote)
+      let slice = sliceEntry.slice
+      let identity = slice.identity
+      let ownerProject = slice.ownerProject
       // This machine's lanes and chats, namespaced and labelled.
-      var lanes: [RemoteRosterLane] = []
-      for lane in remote.lanes {
-        var copy = lane
-        copy.id = workRemoteLaneId(machineKey: machine.machineKey, laneId: lane.id)
-        if copy.laneType == "primary" { copy.laneType = "worktree" }
-        lanes.append(copy)
-        merge.laneOwners[copy.id] = HubRemoteOwner(machineKey: machine.machineKey, project: ownerProject, lane: lane)
+      let lanes = slice.lanes
+      for (laneId, owner) in slice.laneOwners {
+        merge.laneOwners[laneId] = owner
       }
-      let laneById = Dictionary(remote.lanes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-      var chats: [RemoteRosterChat] = []
-      for chat in remote.chats where seenChatIds.insert(chat.id).inserted {
-        var copy = chat
-        copy.laneId = workRemoteLaneId(machineKey: machine.machineKey, laneId: chat.laneId)
-        chats.append(copy)
-        merge.chatOwners[chat.id] = HubRemoteOwner(
-          machineKey: machine.machineKey,
-          project: ownerProject,
-          lane: laneById[chat.laneId]
-        )
+      // The chats no earlier roster listed; almost always all of them, and
+      // then the slice's array is used as it is.
+      // One pass that reads each chat once: a filter and a second indexed
+      // pass cost a quarter more on a 15,000-chat fleet.
+      var deduplicated = false
+      var kept: [RemoteRosterChat] = []
+      for (index, chat) in slice.chats.enumerated() {
+        if seenChatIds.insert(chat.id).inserted {
+          merge.chatOwners[chat.id] = slice.chatOwners[index]
+          if deduplicated { kept.append(chat) }
+        } else if !deduplicated {
+          deduplicated = true
+          kept = Array(slice.chats[..<index])
+        }
       }
+      let chats = deduplicated ? kept : slice.chats
 
       // One card per project, not one per machine.
-      let folder = hubProjectFolderKey(remote.rootPath, displayName: remote.displayName)
+      let folder = slice.folder
       let accountId = resolver?.accountProjectId(
         fleetKey: machine.machineKey,
         checkoutId: remote.projectId,
-        gitHubIdentity: hubGitHubRepoIdentity(originUrl: remote.repoOriginUrl),
+        gitHubIdentity: slice.gitHubIdentity,
         sentId: remote.accountProjectId
       )
       // Two folders the account knows as different projects never merge.
@@ -215,26 +222,11 @@ func hubMergeFleetRosters(
           if focusedByAccount[accountId] == nil { focusedByAccount[accountId] = focusedId }
         }
         merge.projectLocations[focusedId, default: []].append(location)
-        var target = merge.mergedRosters[focusedId]
-          ?? focusedRosterById[focusedId].flatMap { $0 }
-          ?? RemoteRosterProject(
-            projectId: focusedId,
-            rootPath: nil,
-            displayName: remote.displayName,
-            iconDataUrl: nil,
-            lastOpenedAt: nil,
-            booted: false,
-            runningCount: 0,
-            attentionCount: 0,
-            lanes: [],
-            chats: []
-          )
-        // Chats a paged roster has not loaded yet, from either side.
-        let unloaded = target.unloadedChatCount + remote.unloadedChatCount
-        target.lanes.append(contentsOf: lanes)
-        target.chats.append(contentsOf: chats)
-        target.chatTotal = unloaded > 0 ? target.chats.count + unloaded : nil
-        merge.mergedRosters[focusedId] = hubRecountedRoster(target)
+        // Folded into the card after the loop (`hubFocusedMergedRoster`).
+        if focusedContributions[focusedId] == nil { focusedOrder.append(focusedId) }
+        focusedContributions[focusedId, default: []].append(
+          HubFocusedContribution(entry: sliceEntry, chats: chats, deduplicated: deduplicated)
+        )
         continue
       }
 
@@ -257,7 +249,8 @@ func hubMergeFleetRosters(
         roster.lanes.append(contentsOf: lanes)
         roster.chats.append(contentsOf: chats)
         roster.chatTotal = unloaded > 0 ? roster.chats.count + unloaded : nil
-        merge.extraProjects[index].roster = hubRecountedRoster(roster)
+        merge.extraProjects[index].roster = roster
+        extrasToRecount.insert(index)
         continue
       }
       let cardId = hubRemoteProjectCardId(machineKey: machine.machineKey, projectId: remote.projectId)
@@ -275,12 +268,175 @@ func hubMergeFleetRosters(
         extraAccountId[newIndex] = accountId
         merge.accountIdByCardId[cardId] = accountId
       }
-      merge.extraProjects.append((summary: summary, roster: hubRecountedRoster(roster)))
+      merge.extraProjects.append((summary: summary, roster: roster))
+      extrasToRecount.insert(newIndex)
       merge.projectOwners[cardId] = location
       merge.projectLocations[cardId, default: []].append(location)
     }
   }
+  for focusedId in focusedOrder {
+    merge.mergedRosters[focusedId] = hubFocusedMergedRoster(
+      focusedId: focusedId,
+      focused: focusedRosterById[focusedId].flatMap { $0 },
+      contributions: focusedContributions[focusedId] ?? []
+    )
+  }
+  for index in extrasToRecount {
+    merge.extraProjects[index].roster = hubRecountedRoster(merge.extraProjects[index].roster)
+  }
   return merge
+}
+
+/// One machine's project as `hubMergeFleetRosters` adds it: its lanes and
+/// chats under that machine's namespaced lane ids, and who owns each.
+private struct HubMachineProjectSlice {
+  let identity: String?
+  let gitHubIdentity: String?
+  let folder: String?
+  let ownerProject: MobileProjectSummary
+  let lanes: [RemoteRosterLane]
+  /// In roster order; a later duplicate lane id overwrites an earlier one.
+  let laneOwners: [(String, HubRemoteOwner)]
+  let chats: [RemoteRosterChat]
+  /// Parallel to `chats`.
+  let chatOwners: [HubRemoteOwner]
+}
+
+/// A class so a focused card's merge can tell an unchanged slice by identity.
+private final class HubMachineProjectSliceEntry {
+  let remote: RemoteRosterProject
+  let slice: HubMachineProjectSlice
+
+  init(remote: RemoteRosterProject, slice: HubMachineProjectSlice) {
+    self.remote = remote
+    self.slice = slice
+  }
+}
+
+/// Each Hub rebuild merges every machine's every project, and a roster delta
+/// changes one of them: the rest reuse their slice. Keyed by machine and
+/// project id, checked against the project itself.
+private let hubMachineProjectSlices = WorkKeyedLastValueMemo<RemoteRosterProject, HubMachineProjectSliceEntry>(
+  capacity: 2_048
+)
+
+private func hubMachineProjectSlice(machineKey: String, remote: RemoteRosterProject) -> HubMachineProjectSliceEntry {
+  hubMachineProjectSlices.value(id: "\(machineKey)\u{1F}\(remote.projectId)", key: remote) {
+    makeHubMachineProjectSlice(machineKey: machineKey, remote: remote)
+  }
+}
+
+private func makeHubMachineProjectSlice(machineKey: String, remote: RemoteRosterProject) -> HubMachineProjectSliceEntry {
+  let ownerProject = remote.asRemoteMachineProjectSummary
+  var lanes: [RemoteRosterLane] = []
+  var laneOwners: [(String, HubRemoteOwner)] = []
+  var namespacedLaneIds: [String: String] = [:]
+  for lane in remote.lanes {
+    var copy = lane
+    copy.id = workRemoteLaneId(machineKey: machineKey, laneId: lane.id)
+    namespacedLaneIds[lane.id] = copy.id
+    if copy.laneType == "primary" { copy.laneType = "worktree" }
+    lanes.append(copy)
+    laneOwners.append((copy.id, HubRemoteOwner(machineKey: machineKey, project: ownerProject, lane: lane)))
+  }
+  let laneById = Dictionary(remote.lanes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+  var chats: [RemoteRosterChat] = []
+  var chatOwners: [HubRemoteOwner] = []
+  chats.reserveCapacity(remote.chats.count)
+  chatOwners.reserveCapacity(remote.chats.count)
+  for chat in remote.chats {
+    var copy = chat
+    copy.laneId = namespacedLaneIds[chat.laneId] ?? workRemoteLaneId(machineKey: machineKey, laneId: chat.laneId)
+    chats.append(copy)
+    chatOwners.append(HubRemoteOwner(machineKey: machineKey, project: ownerProject, lane: laneById[chat.laneId]))
+  }
+  let slice = HubMachineProjectSlice(
+    identity: workRepoIdentity(originUrl: remote.repoOriginUrl),
+    gitHubIdentity: hubGitHubRepoIdentity(originUrl: remote.repoOriginUrl),
+    folder: hubProjectFolderKey(remote.rootPath, displayName: remote.displayName),
+    ownerProject: ownerProject,
+    lanes: lanes,
+    laneOwners: laneOwners,
+    chats: chats,
+    chatOwners: chatOwners
+  )
+  return HubMachineProjectSliceEntry(remote: remote, slice: slice)
+}
+
+/// One other machine's copy folded into a focused card, in merge order.
+private struct HubFocusedContribution {
+  let entry: HubMachineProjectSliceEntry
+  /// The slice's chats less those an earlier roster listed.
+  let chats: [RemoteRosterChat]
+  let deduplicated: Bool
+}
+
+/// What a focused card's merged roster is made from. Slices compare by
+/// identity; the key holds them, so an address cannot be reused meanwhile.
+private struct HubFocusedMergeKey: Equatable {
+  let focused: RemoteRosterProject?
+  let parts: [HubMachineProjectSliceEntry]
+
+  static func == (lhs: HubFocusedMergeKey, rhs: HubFocusedMergeKey) -> Bool {
+    lhs.focused == rhs.focused
+      && lhs.parts.count == rhs.parts.count
+      && zip(lhs.parts, rhs.parts).allSatisfy { $0 === $1 }
+  }
+}
+
+/// The last merged roster per focused card. A delta changes one machine's one
+/// project; every other card's inputs are the same slices, and reusing its
+/// roster also keeps its arrays, so the card memo compares it at once.
+private let hubFocusedMerges = WorkKeyedLastValueMemo<HubFocusedMergeKey, HubClockBoundValue<RemoteRosterProject>>(
+  capacity: 512
+)
+
+/// A focused card's roster with the other machines' copies added, recounted.
+private func hubFocusedMergedRoster(
+  focusedId: String,
+  focused: RemoteRosterProject?,
+  contributions: [HubFocusedContribution]
+) -> RemoteRosterProject {
+  func make() -> RemoteRosterProject {
+    makeHubFocusedMergedRoster(focusedId: focusedId, focused: focused, contributions: contributions)
+  }
+  // A chat another roster already listed was dropped from a part: which ones
+  // depends on more than these parts, so that card is not memoized.
+  guard !contributions.contains(where: \.deduplicated) else { return make() }
+  let key = HubFocusedMergeKey(focused: focused, parts: contributions.map(\.entry))
+  // `runningCount` leaves out snoozed chats, so it also lapses with the clock.
+  let now = Date()
+  return hubFocusedMerges.value(id: focusedId, key: key, isFresh: { $0.isFresh(at: now) }) {
+    let roster = make()
+    return HubClockBoundValue(value: roster, chats: roster.chats, now: now)
+  }.value
+}
+
+private func makeHubFocusedMergedRoster(
+  focusedId: String,
+  focused: RemoteRosterProject?,
+  contributions: [HubFocusedContribution]
+) -> RemoteRosterProject {
+  var target = focused ?? RemoteRosterProject(
+    projectId: focusedId,
+    rootPath: nil,
+    displayName: contributions.first?.entry.remote.displayName ?? "",
+    iconDataUrl: nil,
+    lastOpenedAt: nil,
+    booted: false,
+    runningCount: 0,
+    attentionCount: 0,
+    lanes: [],
+    chats: []
+  )
+  for contribution in contributions {
+    // Chats a paged roster has not loaded yet, from either side.
+    let unloaded = target.unloadedChatCount + contribution.entry.remote.unloadedChatCount
+    target.lanes.append(contentsOf: contribution.entry.slice.lanes)
+    target.chats.append(contentsOf: contribution.chats)
+    target.chatTotal = unloaded > 0 ? target.chats.count + unloaded : nil
+  }
+  return hubRecountedRoster(target)
 }
 
 private func hubRecountedRoster(_ roster: RemoteRosterProject) -> RemoteRosterProject {

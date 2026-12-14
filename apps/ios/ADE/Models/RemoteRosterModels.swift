@@ -735,6 +735,43 @@ func rosterChangedProjectIds(
   )
 }
 
+/// The Hub's project order: attention first, then most-recently-active, then
+/// name — so the projects that need the user float to the top. Each
+/// project's newest activity is read once, before sorting.
+func rosterHubOrdered(_ projects: [RemoteRosterProject]) -> [RemoteRosterProject] {
+  let keyed = projects.map { project in
+    // A plain loop: the lazy `compactMap().max()` costs twice as much here.
+    var newest: String?
+    for chat in project.chats {
+      guard let at = chat.lastActivityAt else { continue }
+      if newest.map({ at > $0 }) ?? true { newest = at }
+    }
+    return (project: project, attention: project.attentionCount > 0, activity: newest ?? project.lastOpenedAt ?? "")
+  }
+  return keyed.sorted { lhs, rhs in
+    if lhs.attention != rhs.attention {
+      return lhs.attention
+    }
+    if lhs.activity != rhs.activity {
+      return lhs.activity > rhs.activity
+    }
+    return lhs.project.displayName.localizedCaseInsensitiveCompare(rhs.project.displayName) == .orderedAscending
+  }.map(\.project)
+}
+
+/// `rosterApplyDelta` for the focused connection's Hub roster: the applied
+/// projects come back without identity chats and in `rosterHubOrdered` order.
+func rosterHubApplyDelta(
+  current: [RemoteRosterProject],
+  currentSeq: Int?,
+  delta: RemoteRosterDeltaPayload
+) -> RosterDeltaOutcome {
+  let outcome = rosterApplyDelta(current: current, currentSeq: currentSeq, delta: delta)
+  guard case let .applied(projects, seq) = outcome else { return outcome }
+  // `rosterApplyDelta` already left out every identity chat.
+  return .applied(projects: rosterHubOrdered(projects), seq: seq)
+}
+
 /// Pure delta-merge with the same sinceSeq discipline as chat_event: never apply
 /// onto an unknown baseline or across a gap (request a snapshot instead), drop
 /// duplicates, and upsert `changed` / drop `removed` only for `currentSeq + 1`.
@@ -866,6 +903,9 @@ extension RemoteRosterProject {
   /// Remove identity rows from any roster boundary and repair the derived
   /// counts that older hosts may have computed before filtering them.
   func excludingIdentityChats() -> RemoteRosterProject {
+    // Every roster delta runs this over every project; almost none holds an
+    // identity chat, and without one there are no descendants to drop either.
+    guard chats.contains(where: \.isIdentityChat) else { return self }
     var identitySessionIds = Set(chats.filter(\.isIdentityChat).map(\.id))
     var identityDescendantAdded = true
     while identityDescendantAdded {
