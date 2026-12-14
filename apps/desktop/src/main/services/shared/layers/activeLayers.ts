@@ -1,6 +1,7 @@
 import fs from "node:fs";
 
-import { createLayerStore } from "./layerStore";
+import { resolveLayerRuntime } from "./layerRuntimeConfig";
+import { createLayerStore, resolvedLayerVersion } from "./layerStore";
 import { isPathStrictlyUnderRoot } from "./layerVerifier";
 import type {
   LayerEventSink,
@@ -104,4 +105,72 @@ export function resolveActiveBrainLayer(options: {
     version: resolved.manifest.version,
     dir: resolved.dir,
   };
+}
+
+const desktopLayerVersionCache = new Map<string, { stamp: string; version: string; expiresAtMs: number }>();
+/** How long an answer other than "the current layer" is kept: it may come from a passing lock or read. */
+const DESKTOP_LAYER_FALLBACK_TTL_MS = 30_000;
+
+/**
+ * The version an installed desktop shell runs, read from outside that shell
+ * (the brain reports it as `desktopAppVersion`). A fast update swaps the
+ * desktop layer and leaves the shell binary at its old version. This asks the
+ * desktop layer store with the shell's own `shell-compat.json` (under
+ * `resourcesDir`) and baked keys, exactly as `bootShimEntry.ts` does, so it
+ * names the layer's version only when the boot shim loads that layer:
+ * signature, floor, quarantine, shell compat, and strictly newer than the
+ * shell. Otherwise it returns `shellVersion`.
+ *
+ * Read-only: superseded layers are not retired here (the shell does that at
+ * boot), so it never waits on the store's state lock. The current layer's
+ * answer is cached against `state.json`, which every activation, strike and
+ * quarantine rewrites by rename (new inode). Any other answer, which a
+ * locked or half-written file can cause, is kept for 30 s at most.
+ */
+export function resolveDesktopLayerVersionForShell(options: {
+  layersRootDir: string;
+  /** The shell's packaged `Resources` directory. */
+  resourcesDir: string;
+  shellVersion: string;
+  env?: NodeJS.ProcessEnv;
+  /** Test seam: the layer signing keys. The baked keys otherwise. */
+  keySet?: LayerPublicKeySet | null;
+}): string {
+  const { shellVersion } = options;
+  const nowMs = Date.now();
+  const store = createLayerStore({ layersRootDir: options.layersRootDir, component: "desktop" });
+  let stamp: string;
+  try {
+    const stat = fs.statSync(store.statePath);
+    stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    // No desktop layer was ever activated (or the state is unreadable): the
+    // boot shim then runs the shell's own bundle.
+    return shellVersion;
+  }
+  const cacheKey = `${options.resourcesDir}\0${shellVersion}\0${store.componentDir}`;
+  const cached = desktopLayerVersionCache.get(cacheKey);
+  if (cached?.stamp === stamp && nowMs < cached.expiresAtMs) return cached.version;
+  try {
+    const runtime = resolveLayerRuntime({
+      isPackaged: true,
+      env: options.env,
+      shellVersion,
+      resourcesDir: options.resourcesDir,
+    });
+    // No `shell-compat.json` for this shell: the boot shim refuses every layer.
+    const keySet = runtime.builtinShellCompat ? (options.keySet ?? runtime.keySet) : null;
+    const resolved = store.resolveActive({ keySet, runtimeEnv: runtime.runtimeEnv, retireSuperseded: false });
+    const version = resolvedLayerVersion(resolved, shellVersion);
+    const settled = resolved.kind === "layer" && resolved.source === "current";
+    desktopLayerVersionCache.set(cacheKey, {
+      stamp,
+      version,
+      expiresAtMs: settled ? Number.POSITIVE_INFINITY : nowMs + DESKTOP_LAYER_FALLBACK_TTL_MS,
+    });
+    return version;
+  } catch {
+    // A store read raced a write: report the shell and try again next time.
+    return shellVersion;
+  }
 }

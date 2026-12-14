@@ -168,7 +168,8 @@ export type MachineUpdateControlsArgs = {
   noteAcceptedUpdate?: MachineUpdateAndRestartDeps["noteAcceptedUpdate"];
   /**
    * The installed ADE app on this machine, as the brain reports it
-   * (`readInstalledDesktopApp`), or null. The brain update moves the app too,
+   * (`readInstalledDesktopAppEffective`: the active desktop fast layer's
+   * version when the app runs one), or null. The brain update moves the app too,
    * so the machine is behind when either one is: a brain that already runs the
    * target beside an older, closed app would otherwise answer "already on the
    * newest version" and leave the app behind for good.

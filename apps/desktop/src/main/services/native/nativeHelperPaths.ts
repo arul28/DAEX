@@ -23,9 +23,9 @@ import { resolveAssociatedAppBundleId } from "../../../../../ade-cli/src/service
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { BRAND } from "../../../shared/brand";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
-import { resolveLayerRuntime } from "../shared/layers/layerRuntimeConfig";
-import { createLayerStore, resolveLayersRootDir } from "../shared/layers/layerStore";
-import { LAYER_STATE_FILENAME, type LayerPublicKeySet } from "../shared/layers/types";
+import { resolveDesktopLayerVersionForShell } from "../shared/layers/activeLayers";
+import { resolveLayersRootDir } from "../shared/layers/layerStore";
+import type { LayerPublicKeySet } from "../shared/layers/types";
 
 /** The name of the Mac Desktop helper in `resources/native`. */
 const MAC_DESKTOP_DRIVER_BINARY = "ade-desktop-driver";
@@ -615,86 +615,52 @@ export function readInstalledDesktopApp(input: {
 
 /**
  * The version the installed app runs: what a brain reports as
- * `desktopAppVersion`. This is the shell binary's version, or the version of
- * the active desktop fast layer when the boot shim would load that layer.
+ * `desktopAppVersion` (see `readInstalledDesktopAppEffective`).
  */
 export function readInstalledDesktopAppVersion(input: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
 } = {}): string | null {
-  return effectiveInstalledDesktopAppVersion(readInstalledDesktopApp(input), input);
+  return readInstalledDesktopAppEffective(input)?.version ?? null;
 }
 
-/** The installed app with `version` set to the version it runs (see `effectiveInstalledDesktopAppVersion`). */
+/**
+ * The installed app with `version` set to the version it runs. A fast update
+ * leaves the shell binary (Info.plist, ADE.exe) at its old version and runs a
+ * newer desktop layer; this reports that layer's version when the boot shim
+ * loads it (`resolveDesktopLayerVersionForShell`). Only the updatable stable
+ * app on macOS and Windows takes layers here: Alpha and Beta keep their
+ * binary's version, and Linux keeps full updates. Paths, the macOS app swap
+ * and the Windows rescue use `readInstalledDesktopApp`: the shell binary.
+ */
 export function readInstalledDesktopAppEffective(input: {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
+  /** Test seam: where macOS looks for the app, and the layer signing keys. */
+  applicationsDirs?: readonly string[];
+  layerKeySet?: LayerPublicKeySet | null;
 } = {}): InstalledDesktopApp | null {
   const app = readInstalledDesktopApp(input);
-  return app ? { ...app, version: effectiveInstalledDesktopAppVersion(app, input) } : null;
-}
-
-const effectiveVersionCache = new Map<string, { stamp: string; version: string }>();
-
-/**
- * The version `app` runs. A fast update swaps the desktop JS layer under
- * `<ADE home>/layers/desktop` and leaves the shell binary (Info.plist,
- * ADE.exe) at its old version. The boot shim loads that layer only when it
- * passes the shim's own checks: signature, floor, quarantine, this shell's
- * `shell-compat.json`, and a version strictly newer than the shell. This
- * function asks the same layer store with the same runtime, so it reports
- * the layer's version only when the boot shim loads it. In all other cases
- * it reports the shell binary's version.
- *
- * Only the updatable stable app takes layers here: an Alpha or Beta app keeps
- * its own home and its binary version. The answer is cached against the
- * layer state file, which changes on every activation, strike or quarantine.
- */
-export function effectiveInstalledDesktopAppVersion(
-  app: InstalledDesktopApp | null,
-  input: {
-    env?: NodeJS.ProcessEnv;
-    homeDir?: string;
-    /** Test seam: the layer signing keys. Packaged keys otherwise. */
-    layerKeySet?: LayerPublicKeySet | null;
-  } = {},
-): string | null {
-  const shellVersion = app?.version?.trim() || null;
-  if (!app || !shellVersion || !app.updatable) return app?.version ?? null;
-  if (app.platform !== "darwin" && app.platform !== "win32") return shellVersion;
-  const resourcesDir = app.platform === "darwin"
-    ? path.join(app.path, "Contents", "Resources")
-    : path.join(path.dirname(app.path), "resources");
+  const shellVersion = app?.version?.trim();
+  if (!app || !shellVersion || !app.updatable || (app.platform !== "darwin" && app.platform !== "win32")) return app;
   const env = input.env ?? process.env;
-  const adeHome = env.ADE_HOME?.trim() ? resolveMachineAdeDir(env) : resolveDefaultAdeHome(null, input.homeDir ?? os.homedir());
-  const layersRootDir = resolveLayersRootDir(adeHome);
-  const statePath = path.join(layersRootDir, "desktop", LAYER_STATE_FILENAME);
-  let stamp: string;
-  try {
-    const stat = fs.statSync(statePath);
-    stamp = `${stat.size}:${stat.mtimeMs}`;
-  } catch {
-    // No desktop layer was ever activated: the shell runs its own bundle.
-    return shellVersion;
-  }
-  const cacheKey = `${resourcesDir}\0${shellVersion}\0${layersRootDir}`;
-  const cached = effectiveVersionCache.get(cacheKey);
-  if (cached && cached.stamp === stamp) return cached.version;
-  let version = shellVersion;
-  try {
-    const runtime = resolveLayerRuntime({ isPackaged: true, env, shellVersion, resourcesDir });
-    // No `shell-compat.json` for this shell: the boot shim refuses every layer.
-    const keySet = runtime.builtinShellCompat ? (input.layerKeySet ?? runtime.keySet) : null;
-    const resolved = createLayerStore({ layersRootDir, component: "desktop" })
-      .resolveActive({ keySet, runtimeEnv: runtime.runtimeEnv });
-    if (resolved.kind === "layer" && resolved.manifest.version.trim()) version = resolved.manifest.version.trim();
-  } catch {
-    version = shellVersion;
-  }
-  effectiveVersionCache.set(cacheKey, { stamp, version });
-  return version;
+  // The brain's home: `ADE_HOME` (DAEX_HOME is folded into it at start), else
+  // the default home, which is the stable desktop boot shim's home too.
+  const adeHome = input.homeDir && !env.ADE_HOME?.trim()
+    ? resolveDefaultAdeHome(null, input.homeDir)
+    : resolveMachineAdeDir(env);
+  const version = resolveDesktopLayerVersionForShell({
+    layersRootDir: resolveLayersRootDir(adeHome),
+    resourcesDir: app.platform === "darwin"
+      ? path.join(app.path, "Contents", "Resources")
+      : path.join(path.dirname(app.path), "resources"),
+    shellVersion,
+    env,
+    keySet: input.layerKeySet,
+  });
+  return { ...app, version };
 }
 
 /**

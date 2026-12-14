@@ -9,6 +9,7 @@ import vm from "node:vm";
 import { pathIsWithinRoot } from "../../../../shared/pathContainment";
 import {
   createLayerStore,
+  resolvedLayerVersion,
   writeFileAtomicDurableSync,
   type LayerStore,
 } from "./layerStore";
@@ -764,9 +765,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
   const activeLayerId = resolved.kind === "layer" ? resolved.layerId : null;
   const activeLayerSeq = resolved.kind === "layer" ? resolved.manifest.seq : null;
   const activeLayerMinSeq = resolved.kind === "layer" ? resolved.manifest.minSeq : undefined;
-  const effectiveVersion = resolved.kind === "layer"
-    ? resolved.manifest.version
-    : options.runtimeEnv.shellVersion;
+  const effectiveVersion = resolvedLayerVersion(resolved, options.runtimeEnv.shellVersion);
   const verifiedReader = resolved.kind === "layer" ? resolved.reader : null;
   const markerKey = bootMarkerKey(options.runtimeEnv.shellVersion, activeLayerId);
 

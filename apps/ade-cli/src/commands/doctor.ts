@@ -496,7 +496,7 @@ export function resolveDefaultDesktopAppName(env: NodeJS.ProcessEnv = process.en
 
 /**
  * The installed ADE app's version and location (the `.app` on macOS, the
- * `.exe` on Windows), as the brain reports it (`readInstalledDesktopAppVersion`):
+ * `.exe` on Windows), as the brain reports it (`readInstalledDesktopAppEffective`):
  * the version of the active desktop fast layer when the app runs one.
  */
 export function readInstalledDesktopVersion(): { version: string | null; path: string | null } {
