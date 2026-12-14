@@ -4,17 +4,20 @@
  * Chromium repaints a blinking caret every 500 ms, and each repaint keeps the
  * display link running for a while, so a focused prompt box with nobody typing
  * still wakes the app about 60 times a second. After `REST_AFTER_MS` with no
- * key, pointer, wheel or focus change, the root gets `caret-resting` and the
- * focused element gets `caret-rest-target`, where index.css sets
+ * key, pointer, wheel or focus change, the root gets `data-caret-resting` and
+ * the focused element gets `caret-rest-target`, where index.css sets
  * `caret-animation: manual`: the caret stays drawn, solid, and stops blinking.
  * Only the focused element shows a caret, so only it is restyled. A rule on
  * every element (`html.caret-resting *`) made the first key after a rest
- * restyle the whole document, 35-50 ms with a few thousand elements. The terminal cursor clock (`xtermCursorBlink.ts`) rests on
+ * restyle the whole document, 35-50 ms with a few thousand elements. The flag
+ * is an attribute, not a root class: theme watchers observe `<html>` class
+ * changes and read computed colours, which forced a whole-document restyle,
+ * 30-40 ms each, on the first key after every rest. The terminal cursor clock (`xtermCursorBlink.ts`) rests on
  * the same signal, and so does any looping attention signal marked
  * `ade-rests-when-idle` (index.css). The first input brings them back at once.
  */
 const REST_AFTER_MS = 10_000;
-const RESTING_CLASS = "caret-resting";
+const RESTING_ATTRIBUTE = "data-caret-resting";
 const TARGET_CLASS = "caret-rest-target";
 
 const listeners = new Set<(resting: boolean) => void>();
@@ -26,7 +29,7 @@ let target: Element | null = null;
 function setResting(next: boolean): void {
   if (resting === next) return;
   resting = next;
-  document.documentElement.classList.toggle(RESTING_CLASS, next);
+  document.documentElement.toggleAttribute(RESTING_ATTRIBUTE, next);
   target?.classList.remove(TARGET_CLASS);
   target = next ? document.activeElement : null;
   target?.classList.add(TARGET_CLASS);
