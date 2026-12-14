@@ -3428,6 +3428,7 @@ struct WorkSessionDestinationView: View {
       onSendWithCompaction: { text, attachments, mode, enabled in
         await sendMessage(text, attachments: attachments, deliveryMode: mode, compactFirst: enabled)
       },
+      onSteerPlainText: { text in await steerPlainText(text) },
       onInterrupt: interruptSession,
       onRestoreCancelledQueue: restoreCancelledQueueAction,
       onSetUsageLimitAutoContinue: setUsageLimitAutoContinue,
