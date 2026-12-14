@@ -1418,6 +1418,17 @@ the only caller of `inference.trygravity.ai`.
   asks for an ad with every turn. The account state's `freeModels.throttle`
   says `slowed` or `paused`. The daily report counts accounts slowed and
   paused (`fm_slowed`, `fm_paused`, once a stretch).
+- **Refusal events**: every call refused with a 403, 424 or 429 is also one
+  `ade_free_models_refused` PostHog event (`captureFreeModelsRefusal` in
+  `cloud/analytics.ts`, after the answer) with the closed `code`
+  (`free_models_*` or Gravity's `provider_rate_limited`), `http_status`,
+  `scope` (`gate`, `paused`, `slowed`, `account_minute`, `global_minute`,
+  `daily`, `upstream` with `upstream` gravity or fallback) and `plan`. The
+  desktop's `ade_error` keeps its coarse `rate_limit`: the server decides the
+  refusal for every client version, so it names it. At most 6 a UTC day per
+  account, code and scope (`fm_refusal_event:<code>:<scope>` in
+  `cloud_sponsored_days`), so a retry loop never floods PostHog; the daily
+  report's `fm_refused:<code>` counts stay the totals.
 - **Uncovered calls** (`askFreeModelCoverage` in `gravity.ts`): Gravity
   answers 403 `gravity_turn_uncovered` to a call that no recent card request
   in the chat's session covers. This happens to a turn that no app asked a

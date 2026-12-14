@@ -246,6 +246,17 @@ held out), anyone with a lifecycle email in the last 7 days, and anyone with
 the welcome email in the last 7 days or still to come. The CSV stays outside
 the repo.
 
+The day-1 nudges (`no_computer_day1`, `no_chat_day1`, category `onboarding`)
+run from the cron, 18 to 36 hours after sign-up, for accounts the day-2
+welcome email hasn't reached. `no_computer_day1`: no computer of its own, no
+DAEX Cloud computer and no project. `no_chat_day1`: a DAEX Cloud computer or a
+project, no computer of its own running DAEX (its chats never reach the
+server, so an active desktop user can't be told from an idle one), and no
+work the server sees (a DAEX Cloud chat, message, session or chat launch, a
+DAEX Free Models call, a sponsored or pay-per-use turn, a lane beyond the
+primary one, an automation). One that goes first holds the welcome email back
+through the shared cap; a held-out account still gets the welcome email.
+
 ## Testing ads end to end
 
 1. `tester <you> on`, then `act-as <you> free` (a paid account sees no cards).

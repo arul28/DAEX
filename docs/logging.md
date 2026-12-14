@@ -566,6 +566,13 @@ account (so retries dedupe):
   occurrence: `campaign_id`, `category` and `variant` (`sent`, or `held_out`
   for the campaign's ~10% holdout that gets no email; the one-time
   `launch_live` letter has no holdout). Never the address.
+- `ade_free_models_refused` for a DAEX Free Models call refused with a 403,
+  424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
+  the closed `code` (`free_models_*` or `provider_rate_limited`),
+  `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
+  `global_minute`, `daily`, `upstream`), `upstream` (gravity or fallback) and
+  `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
+  account, code and scope a UTC day. Never the prompt, chat, address or IP.
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 - `ade_github_app_connect` for each step of the account's GitHub App connect

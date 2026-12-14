@@ -13,7 +13,8 @@
  * computers (`machines`, whose `last_seen_at` moves with every 30 s heartbeat
  * while DAEX runs, so it says "DAEX was running", not "the person used it"),
  * DAEX Cloud computers and their metered days, saved chat copies of DAEX
- * Cloud chats (`cloud_chat_copies`) and the lane index (`account_lane_index`).
+ * Cloud chats (`cloud_chat_copies`), the lane index (`account_lane_index`),
+ * projects (`account_projects`) and the work the server sees (`serverWorkSql`).
  * The exceptions: `winback`'s recipient list, imported once from PostHog by
  * the owner (`scripts/cloud-owner.mjs winback`), and `launch_live`, which
  * pages through every Clerk account (`scripts/cloud-owner.mjs launch-live`).
@@ -30,7 +31,16 @@ import { uuidFromSeed } from "../sinkUtils";
 import type { LifecycleCategory } from "./categories";
 import type { LifecycleEmailContent, LifecycleLetterContent } from "./render";
 
-export const LIFECYCLE_CAMPAIGN_IDS = ["winback", "no_computer_day3", "weekly_digest", "first_success_next_step", "winback_whats_new", "launch_live"] as const;
+export const LIFECYCLE_CAMPAIGN_IDS = [
+  "winback",
+  "no_computer_day1",
+  "no_chat_day1",
+  "no_computer_day3",
+  "weekly_digest",
+  "first_success_next_step",
+  "winback_whats_new",
+  "launch_live",
+] as const;
 export type LifecycleCampaignId = (typeof LIFECYCLE_CAMPAIGN_IDS)[number];
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -178,6 +188,182 @@ const winback: LifecycleCampaign = {
         footer: "You have a DAEX account and haven’t used DAEX in a few weeks. This is a one-time email.",
       },
     };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// The day-1 stall-point nudges: 18 to 36 hours after sign-up, for the two
+// places a new account stops. A person who sends a first prompt in the first
+// day mostly comes back; one who doesn't mostly never does, so day 3 is late.
+//
+// - `no_computer_day1`: nothing set up: no computer of its own (`machines`,
+//   `forgotten_machines`), no DAEX Cloud computer (any row, deleted too) and
+//   no project (`account_projects`, removed too).
+// - `no_chat_day1`: set up on DAEX Cloud or the web (a DAEX Cloud computer or
+//   a project) but no work the server can see (`SERVER_WORK_SQL`). An account
+//   with a computer of its own running DAEX is never a recipient: chats on a
+//   person's own computer never reach the server (only pay-per-use turns and
+//   DAEX Free Models calls do), so the server cannot tell an active desktop
+//   user from an idle one, and an active user must never get this email.
+//
+// With the welcome email: it is due a day after sign-up. These start at 18
+// hours, so when one goes first, its claim holds the welcome email back (the
+// shared cap: one tip email in 3 days); a held-out account (no email, a
+// `held_out` row the cap doesn't count) still gets the welcome email, so the
+// holdout compares this nudge with the welcome email. An account the welcome
+// email already reached is never a candidate. `no_computer_day3` waits out
+// the same cap (day 4 or later) and its 7-day edge.
+
+const HOUR_MS = 60 * 60_000;
+const DAY1_FROM_MS = 18 * HOUR_MS;
+const DAY1_UNTIL_MS = 36 * HOUR_MS;
+/** A failed or capped try runs again inside the 18-hour window (a day later it has closed). */
+const DAY1_RETRY_AFTER_MS = 2 * HOUR_MS;
+
+/** SQL: the account `alias.user_id` has a computer of its own, a DAEX Cloud computer, or a project. */
+const anySetupSql = (alias: string): string => `(
+  exists (select 1 from machines m where m.user_id = ${alias}.user_id)
+  or exists (select 1 from forgotten_machines f where f.user_id = ${alias}.user_id)
+  or exists (select 1 from cloud_computers c where c.user_id = ${alias}.user_id)
+  or exists (select 1 from account_projects p where p.user_id = ${alias}.user_id))`;
+
+/**
+ * SQL: the account `alias.user_id` has a computer of its own: a signed-in or
+ * forgotten machine that is no DAEX Cloud computer of the account's (a DAEX
+ * Cloud computer's brain signs in as a machine with the computer's key).
+ */
+const ownComputerSql = (alias: string): string => `(
+  exists (select 1 from machines m where m.user_id = ${alias}.user_id
+    and not exists (select 1 from cloud_computers c where c.user_id = m.user_id and lower(c.machine_key) = lower(m.machine_key)))
+  or exists (select 1 from forgotten_machines f where f.user_id = ${alias}.user_id))`;
+
+/**
+ * SQL: any work the server sees for the account `alias.user_id`: a DAEX Cloud
+ * chat (a saved copy, or a message queued for one), a CLI or shell session
+ * there, a chat launch, a DAEX Free Models call (a refused one too: the
+ * person tried), a sponsored turn, a pay-per-use turn from any computer, a
+ * lane beyond a project's primary one, or an automation. Errs toward "active":
+ * any one of them and the account gets no "send a first prompt" email.
+ */
+const serverWorkSql = (alias: string): string => `(
+  exists (select 1 from cloud_chat_copies w1 where w1.user_id = ${alias}.user_id)
+  or exists (select 1 from cloud_chat_messages w2 where w2.user_id = ${alias}.user_id)
+  or exists (select 1 from cloud_session_copies w3 where w3.user_id = ${alias}.user_id)
+  or exists (select 1 from cloud_launches w4 where w4.user_id = ${alias}.user_id and w4.kind = 'chat')
+  or exists (select 1 from cloud_free_model_chats w5 where w5.user_id = ${alias}.user_id)
+  or exists (select 1 from cloud_sponsored_turns w6 where w6.user_id = ${alias}.user_id)
+  or exists (select 1 from account_spend_turns w7 where w7.user_id = ${alias}.user_id)
+  or exists (select 1 from account_lane_index w8 where w8.user_id = ${alias}.user_id and w8.is_primary = 0)
+  or exists (select 1 from cloud_automations w9 where w9.user_id = ${alias}.user_id))`;
+
+/** SQL: the welcome email reached the account `alias.user_id`. */
+const welcomedSql = (alias: string): string =>
+  `exists (select 1 from welcome_emails we where we.user_id = ${alias}.user_id and we.outcome = 'sent')`;
+
+/** What the day-1 nudges re-check at send time, in one read. */
+type Day1State = { signed_up_at: number; has_setup: number; own_computer: number; has_work: number; welcomed: number };
+
+async function day1State(db: D1Database, userId: string): Promise<Day1State | null> {
+  return db.prepare(`
+    select w.signed_up_at, ${anySetupSql("w")} as has_setup, ${ownComputerSql("w")} as own_computer,
+      ${serverWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed
+    from welcome_emails w where w.user_id = ?
+  `).bind(userId).first<Day1State>();
+}
+
+/** The cron's read for a day-1 nudge: accounts 18 to 36 hours old the welcome email hasn't reached, plus `where`. */
+async function day1Candidates(db: D1Database, campaignId: LifecycleCampaignId, where: string, now: number, limit: number): Promise<LifecycleCandidate[]> {
+  const { results } = await db.prepare(`
+    select w.user_id from welcome_emails w
+    where w.signed_up_at <= ? and w.signed_up_at > ?
+      and not ${welcomedSql("w")}
+      and ${where}
+      and ${openRowSql("w", "''")}
+    order by w.signed_up_at limit ?
+  `).bind(now - DAY1_FROM_MS, now - DAY1_UNTIL_MS, campaignId, ...openRowBinds(now, DAY1_RETRY_AFTER_MS), limit).all<{ user_id: string }>();
+  return results.map((row) => ({ userId: row.user_id, occurrence: "" }));
+}
+
+const greeting = (firstName: string | null): string => (firstName ? `Hi ${firstName},` : "Hi,");
+const FOUNDER_SIGNATURE = ["Arul", "Founder, DAEX"];
+
+const NO_COMPUTER_DAY1_UTM = "no_computer_day1";
+
+/** The day-1 letter for an account that set nothing up. */
+export function noComputerDay1Letter(firstName: string | null, signedUpAtMs: number): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
+  return {
+    kind: "letter",
+    subject: "Try DAEX without installing anything",
+    preheader: "A free cloud computer in your browser, one click.",
+    paragraphs: [
+      greeting(firstName),
+      `Saw you signed up for DAEX yesterday. If you want to try it without setting anything up, you can start a free cloud computer in your browser in one click:\n${campaignUrl(WEB_APP, NO_COMPUTER_DAY1_UTM)}`,
+      `Or install the desktop app for Mac, Windows or Linux:\n${campaignUrl(`${SITE_URL}/`, NO_COMPUTER_DAY1_UTM)}`,
+      "Then open a repo, pick an agent and ask it something. If anything gets in the way, reply to this email.",
+    ],
+    signature: FOUNDER_SIGNATURE,
+    footer: `You signed up for DAEX on ${dayLabel(signedUpAtMs)}. This is a one-time email.`,
+  };
+}
+
+const noComputerDay1: LifecycleCampaign = {
+  id: "no_computer_day1",
+  category: "onboarding",
+  trigger: "cron",
+  utmCampaign: NO_COMPUTER_DAY1_UTM,
+  from: SUPPORT_FROM,
+  idempotencyKey: idempotencyFor("lifecycle-no-computer-day1", "no_computer_day1"),
+  runsAt: () => true,
+  retryAfterMs: DAY1_RETRY_AFTER_MS,
+  candidates: (db, now, limit) => day1Candidates(db, "no_computer_day1", `not ${anySetupSql("w")} and not ${serverWorkSql("w")}`, now, limit),
+  async prepare({ db, userId, firstName }) {
+    const state = await day1State(db, userId);
+    if (!state) return { kind: "skip", reason: "no_signup_row" };
+    if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (state.has_setup) return { kind: "skip", reason: "has_setup" };
+    if (state.has_work) return { kind: "skip", reason: "has_work" };
+    return { kind: "send", content: noComputerDay1Letter(firstName, state.signed_up_at) };
+  },
+};
+
+const NO_CHAT_DAY1_UTM = "no_chat_day1";
+
+/** The day-1 letter for an account set up on DAEX Cloud or the web that hasn't sent a prompt. */
+export function noChatDay1Letter(firstName: string | null, signedUpAtMs: number): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
+  return {
+    kind: "letter",
+    subject: "Your DAEX workspace is ready",
+    preheader: "Send one quick prompt to see it work.",
+    paragraphs: [
+      greeting(firstName),
+      `Your workspace is ready in DAEX. Open it and send one quick prompt to see what an agent does with your repo:\n${campaignUrl(WEB_APP, NO_CHAT_DAY1_UTM)}`,
+      "No API key? DAEX Free Models cost nothing in the US and Canada once you turn them on.",
+      "If anything gets in the way, reply to this email.",
+    ],
+    signature: FOUNDER_SIGNATURE,
+    footer: `You signed up for DAEX on ${dayLabel(signedUpAtMs)}. This is a one-time email.`,
+  };
+}
+
+const noChatDay1: LifecycleCampaign = {
+  id: "no_chat_day1",
+  category: "onboarding",
+  trigger: "cron",
+  utmCampaign: NO_CHAT_DAY1_UTM,
+  from: SUPPORT_FROM,
+  idempotencyKey: idempotencyFor("lifecycle-no-chat-day1", "no_chat_day1"),
+  runsAt: () => true,
+  retryAfterMs: DAY1_RETRY_AFTER_MS,
+  candidates: (db, now, limit) =>
+    day1Candidates(db, "no_chat_day1", `${anySetupSql("w")} and not ${ownComputerSql("w")} and not ${serverWorkSql("w")}`, now, limit),
+  async prepare({ db, userId, firstName }) {
+    const state = await day1State(db, userId);
+    if (!state) return { kind: "skip", reason: "no_signup_row" };
+    if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (!state.has_setup) return { kind: "skip", reason: "no_setup" };
+    if (state.own_computer) return { kind: "skip", reason: "own_computer" };
+    if (state.has_work) return { kind: "skip", reason: "has_work" };
+    return { kind: "send", content: noChatDay1Letter(firstName, state.signed_up_at) };
   },
 };
 
@@ -534,6 +720,8 @@ const launchLive: LifecycleCampaign = {
 
 export const LIFECYCLE_CAMPAIGNS: Readonly<Record<LifecycleCampaignId, LifecycleCampaign>> = {
   winback,
+  no_computer_day1: noComputerDay1,
+  no_chat_day1: noChatDay1,
   no_computer_day3: noComputerDay3,
   weekly_digest: weeklyDigest,
   first_success_next_step: firstSuccessNextStep,

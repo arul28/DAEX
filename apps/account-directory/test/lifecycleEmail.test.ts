@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleOwnerLifecycleRequest, isHeldOut, runLifecycleEmails } from "../src/lifecycleEmail/engine";
-import { handleUnsubscribeRequest } from "../src/welcomeEmail";
+import { handleUnsubscribeRequest, runWelcomeEmails } from "../src/welcomeEmail";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -289,6 +289,110 @@ describe("lifecycle email guards", () => {
     const again = await run({ confirm: true, phLink });
     expect(again.flatMap((page) => page.recipients).filter((entry) => entry.result === "sent")).toEqual([]);
     expect(resendCalls).toHaveLength(sentTo.length);
+  });
+
+  it("day-1 nudges: each reaches only its stall point, never an active, opted-out, desktop or welcomed account, once, and holds back the welcome email", async () => {
+    // A tick of the lifecycle cron (minute 7) and, later, of the welcome email's (minute 4).
+    const tick = Date.UTC(2026, 11, 2, 15, 7, 0);
+    vi.setSystemTime(tick);
+    const HOUR = 60 * 60_000;
+    const data = sqliteD1();
+    const env = environment(data.DB);
+    const [bare, bareOptedOut, bareCategoryOut, bareWelcomed, bareTooOld, bareTooNew, bareWorked] = await pickIds("b", false, 7, "no_computer_day1");
+    const [bareHeld] = await pickIds("bh", true, 1, "no_computer_day1");
+    const [cloud, project, cloudChatted, desktop, freeModels, laned, paidTurn, launched, cloudInternal] = await pickIds("c", false, 9, "no_chat_day1");
+    const signup = (id: string, ageMs: number, welcome?: "sent") =>
+      data.exec("insert into welcome_emails (user_id, signed_up_at, due_at, finished_at, outcome) values (?, ?, ?, ?, ?)",
+        id, tick - ageMs, tick - ageMs + DAY, welcome ? tick - ageMs + DAY : null, welcome ?? null);
+    for (const id of [bare, bareOptedOut, bareCategoryOut, bareHeld, bareWorked, cloud, project, cloudChatted, desktop, freeModels, laned, paidTurn, launched, cloudInternal]) signup(id!, 20 * HOUR);
+    signup(bareWelcomed!, 20 * HOUR, "sent");
+    signup(bareTooOld!, 37 * HOUR);
+    signup(bareTooNew!, 17 * HOUR);
+    data.exec("insert into email_opt_outs (user_id, opted_out_at) values (?, ?)", bareOptedOut, tick - HOUR);
+    data.exec("insert into email_category_opt_outs (user_id, category, opted_out_at) values (?, 'onboarding', ?)", bareCategoryOut, tick - HOUR);
+    clerk[cloudInternal!] = { internal: true };
+    // Work with nothing set up: a DAEX Free Models call on a computer that is gone.
+    data.exec("insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at) values (?, 'chat-x', ?, ?)", bareWorked, tick - HOUR, tick - HOUR);
+    // Set up on DAEX Cloud: the computer's brain signs in as a machine with the computer's key.
+    const cloudComputer = (id: string, key: string) => {
+      data.exec("insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at, machine_key) values (?, ?, 'small', 2, 4, 20, 1000, 'running', ?, ?, ?)",
+        `inst-${id}`, id, tick - HOUR, tick - HOUR, key);
+      data.exec("insert into machines (user_id, machine_key, last_seen_at, created_at) values (?, ?, ?, ?)", id, key.toUpperCase(), tick, tick - HOUR);
+    };
+    for (const id of [cloud, cloudChatted, freeModels, paidTurn, launched, cloudInternal]) cloudComputer(id!, `mk-${id}`);
+    for (const id of [project, laned]) {
+      data.exec("insert into account_projects (id, user_id, host, repo_key, owner, name, added_at, change_seq, updated_at) values (?, ?, 'github.com', 'repo:github.com/acme/web', 'acme', 'web', ?, 1, ?)", `p-${id}`, id, tick - HOUR, tick - HOUR);
+    }
+    // A computer of its own: its chats never reach the server, so it is never told to send a first prompt.
+    data.exec("insert into machines (user_id, machine_key, last_seen_at, created_at) values (?, 'mk-laptop', ?, ?)", desktop, tick, tick - HOUR);
+    // The work the server sees.
+    data.exec("insert into cloud_chat_copies (user_id, machine_key, chat_id, r2_key, updated_at) values (?, ?, 'chat-1', 'r2/chat-1', ?)", cloudChatted, `mk-${cloudChatted}`, tick - HOUR);
+    data.exec("insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at) values (?, 'chat-2', ?, ?)", freeModels, tick - HOUR, tick - HOUR);
+    data.exec("insert into account_lane_index (user_id, machine_key, lane_id, name, is_primary, updated_at) values (?, 'mk-web', 'lane-2', 'fix-login', 0, ?)", laned, tick - HOUR);
+    data.exec("insert into account_spend_turns (user_id, turn_key, repo_key, provider, cost_usd, finished_at, updated_at) values (?, 't-1', 'repo:github.com/acme/web', 'openai', 0.01, ?, ?)", paidTurn, tick - HOUR, tick - HOUR);
+    data.exec("insert into cloud_launches (launch_id, user_id, state, kind, created_at, updated_at, expires_at) values (?, ?, 'running', 'chat', ?, ?, ?)", `l-${launched}`, launched, tick - HOUR, tick - HOUR, tick + DAY);
+
+    const runTick = async (at: number) => {
+      let done = false;
+      const pending = runLifecycleEmails(env, at).finally(() => { done = true; });
+      while (!done) await vi.advanceTimersByTimeAsync(600);
+      await pending;
+    };
+    const log = () => Object.fromEntries(data.rows("select user_id, campaign_id, outcome from lifecycle_email_log order by user_id")
+      .map((row) => [row.user_id as string, `${row.campaign_id as string}:${row.outcome as string}`]));
+
+    // Both off (every campaign starts off): nothing read, written or sent.
+    await runTick(tick);
+    expect(resendCalls).toEqual([]);
+    expect(log()).toEqual({});
+
+    await ownerCall(env, { action: "set", campaign: "no_computer_day1", enabled: true });
+    await ownerCall(env, { action: "set", campaign: "no_chat_day1", enabled: true });
+    await runTick(tick);
+    expect(log()).toEqual({
+      [bare!]: "no_computer_day1:sent",
+      [bareHeld!]: "no_computer_day1:held_out",
+      [bareOptedOut!]: "no_computer_day1:skipped_opted_out",
+      [bareCategoryOut!]: "no_computer_day1:skipped_category_opted_out",
+      [cloud!]: "no_chat_day1:sent",
+      [project!]: "no_chat_day1:sent",
+      [cloudInternal!]: "no_chat_day1:skipped_internal",
+    });
+    expect(resendCalls.map((call) => call.to).sort()).toEqual([bare, cloud, project].sort());
+    const byTo = (id: string) => resendCalls.find((call) => call.to === id)!;
+    const setUp = byTo(bare!);
+    expect(setUp.subject).toBe("Try DAEX without installing anything");
+    expect(setUp.from).toBe("DAEX Support <support@daex.dev>");
+    expect(setUp.text).toContain("https://app.ade-app.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_computer_day1");
+    expect(setUp.text).toContain("https://daex.dev/?utm_source=email&utm_medium=lifecycle&utm_campaign=no_computer_day1");
+    expect(setUp.html).toContain('href="https://app.ade-app.dev/?utm_source=email&amp;utm_medium=lifecycle&amp;utm_campaign=no_computer_day1"');
+    const chat = byTo(cloud!);
+    expect(chat.subject).toBe("Your DAEX workspace is ready");
+    expect(chat.text).toContain("utm_campaign=no_chat_day1");
+    for (const email of [setUp, chat]) {
+      // The copy rules: DAEX, no em dash; the onboarding unsubscribe link, one click.
+      expect(email.text).not.toMatch(/—|ADE Cloud|\bADE\b/);
+      expect(email.headers["List-Unsubscribe"]).toMatch(/^<https:\/\/account\.ade-app\.dev\/email\/unsubscribe\?u=.+&c=onboarding>$/);
+      expect(email.headers["List-Unsubscribe-Post"]).toBe("List-Unsubscribe=One-Click");
+      expect(email.text).toMatch(/Unsubscribe: https:\/\/account\.ade-app\.dev\/email\/unsubscribe\?u=.+&c=onboarding$/);
+    }
+    expect(events.filter((event) => event.event === "ade_lifecycle_email_sent").map((event) => event.variant).sort()).toEqual(["held_out", "sent", "sent", "sent"]);
+
+    // The next ticks email nobody twice.
+    await runTick(tick + 10 * 60_000);
+    await runTick(tick + 3 * HOUR);
+    expect(resendCalls).toHaveLength(3);
+
+    // The welcome email comes due at 24 hours: a nudge that went holds it back (one tip email in 3 days);
+    // the held-out account gets it, so the holdout compares the nudge with the welcome email.
+    const welcomeTick = tick + 5 * HOUR - 3 * 60_000;
+    vi.setSystemTime(welcomeTick);
+    await runWelcomeEmails(env, welcomeTick);
+    const welcome = Object.fromEntries(data.rows("select user_id, outcome from welcome_emails where user_id in (?, ?, ?)", bare, bareHeld, cloud)
+      .map((row) => [row.user_id as string, row.outcome as string]));
+    expect(welcome).toEqual({ [bare!]: "skipped_cap", [cloud!]: "skipped_cap", [bareHeld!]: "sent" });
+    expect(resendCalls.map((call) => call.to)).toContain(bareHeld);
+    expect(resendCalls.filter((call) => call.to === bare)).toHaveLength(1);
   });
 
   it("weekly_digest cron paces sends under Resend's rate limit and recovers from a transient 429", async () => {
