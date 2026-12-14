@@ -17,8 +17,7 @@
  * (429, 5xx, a timeout), the last good copy younger than `UPSTREAM_STALE_MS`
  * answers instead, and the URL rests for a jittered backoff (never shorter
  * than upstream's `Retry-After`) so the isolate does not keep asking a feed
- * that refused it. Only a 2xx copy answers for a failure: a kept 404 counts
- * only while fresh, so a briefly missing file never outlives a GitHub outage.
+ * that refused it. Only a 2xx copy answers for a failure (see `Slot`).
  * With no copy at all, the failure goes back to the caller, and a read during
  * the rest is `resting`, with when to come back.
  */
@@ -70,8 +69,16 @@ const MAX_MEMORY_ENTRIES = 64;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 
 const CACHE_NAME = "daex-updates-upstream";
-const cacheKeyFor = (url: string): string =>
-  `https://daex-updates-upstream.invalid/v1/${encodeURIComponent(url)}`;
+
+/**
+ * Two slots per URL: `latest` is upstream's last definite answer (a file or a
+ * 404) and answers while fresh; `good` is its last 2xx file and answers for a
+ * failure. A 404 replaces `latest` only, so a briefly missing file is reused
+ * like any answer but never outlives a GitHub outage that follows it.
+ */
+type Slot = "latest" | "good";
+const cacheKeyFor = (url: string, slot: Slot): string =>
+  `https://daex-updates-upstream.invalid/v2/${slot}/${encodeURIComponent(url)}`;
 
 type KeptCopy = { status: number; body: string; contentType?: string; fetchedAtMs: number };
 
@@ -89,9 +96,9 @@ async function openDefaultCache(): Promise<Cache | null> {
   });
 }
 
-async function readEdgeCopy(cache: Cache, url: string): Promise<KeptCopy | null> {
+async function readEdgeCopy(cache: Cache, url: string, slot: Slot): Promise<KeptCopy | null> {
   try {
-    const hit = await cache.match(cacheKeyFor(url));
+    const hit = await cache.match(cacheKeyFor(url, slot));
     if (!hit) return null;
     const status = Number(hit.headers.get("x-daex-upstream-status"));
     const fetchedAtMs = Number(hit.headers.get("x-daex-fetched-at"));
@@ -107,7 +114,7 @@ async function readEdgeCopy(cache: Cache, url: string): Promise<KeptCopy | null>
   }
 }
 
-async function writeEdgeCopy(cache: Cache, url: string, copy: KeptCopy): Promise<void> {
+async function writeEdgeCopy(cache: Cache, url: string, slot: Slot, copy: KeptCopy): Promise<void> {
   const headers: Record<string, string> = {
     "cache-control": `public, max-age=${Math.floor(UPSTREAM_STALE_MS / 1000)}`,
     "x-daex-upstream-status": String(copy.status),
@@ -115,7 +122,7 @@ async function writeEdgeCopy(cache: Cache, url: string, copy: KeptCopy): Promise
   };
   if (copy.contentType) headers["x-daex-upstream-content-type"] = copy.contentType;
   // Stored as 200 so the Cache API keeps a 404 answer too; the real status rides in a header.
-  await cache.put(cacheKeyFor(url), new Response(copy.body, { status: 200, headers })).catch((error: unknown) => {
+  await cache.put(cacheKeyFor(url, slot), new Response(copy.body, { status: 200, headers })).catch((error: unknown) => {
     console.warn("updates.upstream_cache_put_failed", JSON.stringify({ code: errorName(error) }));
   });
 }
@@ -135,21 +142,27 @@ export function createUpstreamFeedCache(deps: {
   const now = deps.now ?? (() => Date.now());
   const random = deps.random ?? Math.random;
   const openCache = deps.openCache ?? openDefaultCache;
-  const memory = new Map<string, KeptCopy>();
+  const memory: Record<Slot, Map<string, KeptCopy>> = { latest: new Map(), good: new Map() };
   const restUntil = new Map<string, { untilMs: number; rateLimited: boolean }>();
 
-  /** Keeps `copy` unless memory already holds one from a later read. Returns whether it was kept. */
-  const remember = (url: string, copy: KeptCopy): boolean => {
-    const held = memory.get(url);
+  /** Keeps `copy` in `slot` unless it already holds one from a later read. Returns whether it was kept. */
+  const remember = (slot: Slot, url: string, copy: KeptCopy): boolean => {
+    const map = memory[slot];
+    const held = map.get(url);
     if (held && held.fetchedAtMs > copy.fetchedAtMs) return false;
-    memory.delete(url);
-    memory.set(url, copy);
-    while (memory.size > MAX_MEMORY_ENTRIES) {
-      const oldest = memory.keys().next().value;
+    map.delete(url);
+    map.set(url, copy);
+    while (map.size > MAX_MEMORY_ENTRIES) {
+      const oldest = map.keys().next().value;
       if (oldest === undefined) break;
-      memory.delete(oldest);
+      map.delete(oldest);
     }
     return true;
+  };
+
+  /** Into memory and, when memory took it, the colo cache. */
+  const keep = async (cache: Cache | null, slot: Slot, url: string, copy: KeptCopy): Promise<void> => {
+    if (remember(slot, url, copy) && cache) await writeEdgeCopy(cache, url, slot, copy);
   };
 
   /** A jittered 30 s–5 min, never shorter than upstream's `Retry-After` (up to an hour). */
@@ -159,27 +172,29 @@ export function createUpstreamFeedCache(deps: {
     return Math.max(retryAfterMs, Math.round(base * (0.75 + random() * 0.5)));
   };
 
-  /** The newest 2xx copy young enough to answer for a failure. */
-  const newestGood = (copies: Array<KeptCopy | null | undefined>, at: number): KeptCopy | null =>
-    copies
+  /** The newest 2xx copy young enough to answer for a failure (memory read at call time). */
+  const goodCopy = async (cache: Cache | null, url: string, at: number): Promise<KeptCopy | null> => {
+    const atEdge = cache ? await readEdgeCopy(cache, url, "good") : null;
+    return [memory.good.get(url), atEdge]
       .filter((copy): copy is KeptCopy => copy != null && isGood(copy.status) && at - copy.fetchedAtMs < UPSTREAM_STALE_MS)
       .sort((a, b) => b.fetchedAtMs - a.fetchedAtMs)[0] ?? null;
+  };
 
   return {
     async read(url, fetchUpstream) {
       const startedAt = now();
-      const inMemory = memory.get(url) ?? null;
+      const inMemory = memory.latest.get(url);
       if (inMemory && startedAt - inMemory.fetchedAtMs < UPSTREAM_FRESH_MS) return toRead(inMemory);
 
       const cache = await openCache();
-      const atEdge = cache ? await readEdgeCopy(cache, url) : null;
+      const atEdge = cache ? await readEdgeCopy(cache, url, "latest") : null;
       if (atEdge && startedAt - atEdge.fetchedAtMs < UPSTREAM_FRESH_MS) {
-        remember(url, atEdge);
+        remember("latest", url, atEdge);
         return toRead(atEdge);
       }
       const rest = restUntil.get(url);
       if (rest && rest.untilMs > startedAt) {
-        const kept = newestGood([inMemory, atEdge], startedAt);
+        const kept = await goodCopy(cache, url, startedAt);
         if (kept) return toRead(kept);
         return { kind: "resting", retryAfterS: Math.ceil((rest.untilMs - startedAt) / 1000), rateLimited: rest.rateLimited };
       }
@@ -187,25 +202,23 @@ export function createUpstreamFeedCache(deps: {
       const answer = await fetchUpstream(url);
       if (answer && keepable(answer.status)) {
         restUntil.delete(url);
-        // Dated from when the read started, so a slower, older read never
-        // replaces a newer one; and a 404 never replaces a good copy (it may be
-        // a brief GitHub miss, and the good copy must outlive a later outage).
-        const replacesGood = !isGood(answer.status) && newestGood([memory.get(url), atEdge], now()) != null;
+        // Dated from when the read started, so a slower, older read never replaces a newer one.
         const copy: KeptCopy = {
           status: answer.status,
           body: answer.body,
           ...(answer.contentType ? { contentType: answer.contentType } : {}),
           fetchedAtMs: startedAt,
         };
-        if (!replacesGood && remember(url, copy) && cache) await writeEdgeCopy(cache, url, copy);
+        await keep(cache, "latest", url, copy);
+        if (isGood(copy.status)) await keep(cache, "good", url, copy);
         return upstreamAnswer(answer);
       }
 
       const failedAt = now();
       const restMs = backoffMs(answer?.retryAfterS);
       restUntil.set(url, { untilMs: failedAt + restMs, rateLimited: answer?.status === 429 });
-      // Read memory again: an overlapping request may have kept a good copy while this one waited.
-      const newest = newestGood([memory.get(url), atEdge], failedAt);
+      // Read at failure time: an overlapping request may have kept a good copy while this one waited.
+      const newest = await goodCopy(cache, url, failedAt);
       if (newest) {
         // Logged once per rest: the kept copy hides the failure from callers.
         console.warn("updates.upstream_stale_served", JSON.stringify({

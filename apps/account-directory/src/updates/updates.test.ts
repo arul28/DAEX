@@ -417,6 +417,30 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
       expect(((await busy.json()) as { error: { code: string } }).error.code).toBe("upstream_busy");
     }
     expect(limitedAsks).toBe(1);
+
+    // A 404 after a good copy is reused while fresh (no repeat GitHub reads), and a
+    // later 429 still answers with the good copy, never the 404.
+    const missing = createUpstreamFeedCache({ now: () => clock, random: () => 0.5, openCache: async () => null });
+    const missingAnswers: UpstreamFetchResult[] = [
+      { status: 200, body: "version: 1.2.143-beta.1\npath: DAEX-1.2.143-beta.1.zip\n" },
+      { status: 404, body: "not found" },
+      { status: 429, body: "", retryAfterS: 60 },
+    ];
+    let missingAsks = 0;
+    const missingFeed = () => h.anon("GET", "/updates/feed/beta/latest-mac.yml", {
+      fetchUpstream: async () => { missingAsks += 1; return missingAnswers.shift() ?? { status: 500, body: "" }; },
+      upstreamCache: missing,
+    });
+    expect((await missingFeed()).status).toBe(200);
+    clock += UPSTREAM_FRESH_MS + 1;
+    expect((await missingFeed()).status).toBe(404);
+    expect((await missingFeed()).status).toBe(404);
+    expect(missingAsks).toBe(2);
+    clock += UPSTREAM_FRESH_MS + 1;
+    const afterMiss = await missingFeed();
+    expect(afterMiss.status).toBe(200);
+    expect(afterMiss.headers.get("x-daex-update-version")).toBe("1.2.143-beta.1");
+    expect(missingAsks).toBe(3);
   });
 
   it("keeps only settled public releases: overlapping reads never share one, and a late failure never wipes a newer answer", async () => {
@@ -439,6 +463,14 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
     clock += 60_000;
     expect(await reader.refresh()).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
     expect(reads).toHaveLength(2);
+    // A later read that failed Stable settles first: an earlier read's newer Stable still lands.
+    clock += 10 * 60_000;
+    const earlier = reader.refresh();
+    const laterRead = reader.refresh();
+    reads[3]!.resolve({ stable: null, beta: "1.2.151-beta.1" });
+    await laterRead;
+    reads[2]!.resolve({ stable: "1.2.151", beta: "1.2.150-beta.2" });
+    expect(await earlier).toEqual({ stable: "1.2.151", beta: "1.2.151-beta.1" });
   });
 
   it("enforces instant platform-scoped revocation, ring-scoped halts, and blocks promoting revoked versions", async () => {

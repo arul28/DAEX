@@ -81,25 +81,27 @@ export function createPublicLatestReader(deps: {
 }): { refresh(): Promise<LatestReleasesResponse> } {
   const nowMs = deps.nowMs ?? Date.now;
   const intervalMs = deps.intervalMs ?? READ_INTERVAL_MS;
-  let kept: { value: LatestReleasesResponse; readAtMs: number; seq: number } | null = null;
+  // Each track keeps the answer of the latest-started read that answered it:
+  // an overlapping, slower read never replaces a newer answer, and a read that
+  // failed a track never blocks an older read's answer for it.
+  const tracks: Record<"stable" | "beta", { version: string | null; seq: number }> = {
+    stable: { version: null, seq: 0 },
+    beta: { version: null, seq: 0 },
+  };
+  let readAtMs: number | null = null;
   let started = 0;
+  const value = (): LatestReleasesResponse => ({ stable: tracks.stable.version, beta: tracks.beta.version });
   return {
     async refresh() {
-      if (kept && nowMs() - kept.readAtMs < intervalMs) return { ...kept.value };
+      if (readAtMs != null && nowMs() - readAtMs < intervalMs) return value();
       const seq = ++started;
       const answered = await deps.read();
-      // Merged with what is kept NOW, not at the start. A read that started
-      // later wins each track it answered: an overlapping, slower read never
-      // replaces its newer answer, and never wipes it by failing.
-      const current = kept;
-      const newer = current && current.seq > seq ? current.value : answered;
-      const older = newer === answered ? current?.value : answered;
-      const value: LatestReleasesResponse = {
-        stable: newer.stable ?? older?.stable ?? null,
-        beta: newer.beta ?? older?.beta ?? null,
-      };
-      kept = { value, readAtMs: Math.max(nowMs(), current?.readAtMs ?? 0), seq: Math.max(seq, current?.seq ?? 0) };
-      return { ...value };
+      for (const track of ["stable", "beta"] as const) {
+        const version = answered[track];
+        if (version != null && seq > tracks[track].seq) tracks[track] = { version, seq };
+      }
+      readAtMs = Math.max(nowMs(), readAtMs ?? 0);
+      return value();
     },
   };
 }
