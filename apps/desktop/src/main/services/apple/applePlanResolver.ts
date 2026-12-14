@@ -2007,13 +2007,22 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack): Prom
       || appJson?.expo?.ios?.infoPlist?.ITSAppUsesNonExemptEncryption !== undefined;
     const icon = [appJson?.expo?.ios?.icon, appJson?.expo?.icon].find((value): value is string => typeof value === "string" && value.trim().length > 0);
     const iconPresent = icon ? fs.existsSync(path.resolve(appRoot, icon.trim())) : false;
+    // A committed ios/ project can already carry both in its native settings.
+    const nativeDir = path.join(appRoot, "ios");
+    const native = (!declared || !iconPresent) && fs.existsSync(nativeDir) ? await readNativeReleaseFacts(nativeDir) : null;
+    const settle = (fromAppJson: boolean, fromNative: boolean | null | undefined): boolean | null =>
+      fromAppJson || fromNative === true ? true : dynamic || (native && fromNative === null) ? null : false;
     return {
-      exportComplianceDeclared: declared ? true : dynamic ? null : false,
-      appIconPresent: iconPresent ? true : dynamic ? null : false,
+      exportComplianceDeclared: settle(declared, native?.exportComplianceDeclared),
+      appIconPresent: settle(iconPresent, native?.appIconPresent),
     };
   }
   if (stack !== "swiftui-xcode") return { exportComplianceDeclared: null, appIconPresent: null };
-  const files = await findReleaseFiles(appRoot, (name) => name.endsWith(".plist") || name.endsWith(".xcconfig")
+  return readNativeReleaseFacts(appRoot);
+}
+
+async function readNativeReleaseFacts(projectRoot: string): Promise<NonNullable<MobilePlanFacts["app"]["release"]>> {
+  const files = await findReleaseFiles(projectRoot, (name) => name.endsWith(".plist") || name.endsWith(".xcconfig")
     || name === "project.pbxproj" || name === "project.yml");
   let declared = false;
   const iconNames = new Set<string>();
@@ -2027,7 +2036,7 @@ async function readReleaseDiskFacts(appRoot: string, stack: AppleAppStack): Prom
   const names = [...iconNames];
   const iconName = names.length === 0 ? "AppIcon" : names.length === 1 && !names[0]!.includes("$") ? names[0]! : null;
   const icon = iconName
-    ? await appIconCheck({ appDir: appRoot, projectKind: "xcode", iconName, appJsonIcon: null }).catch(() => null)
+    ? await appIconCheck({ appDir: projectRoot, projectKind: "xcode", iconName, appJsonIcon: null }).catch(() => null)
     : null;
   return { exportComplianceDeclared: declared, appIconPresent: icon ? icon.status === "pass" : null };
 }
@@ -2806,9 +2815,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // what has to be fixed first: the disk, and Apple (read-only, cached briefly).
     if (rawArgs.intent === "ship" && appFact.root && appFact.stack !== "monorepo-multi-target") {
       const bundleId = appFact.bundleIdentifier?.trim();
-      // The team this upload signs with: the remembered one, the project's, or
-      // the only one. With several and none chosen, the release checks per team.
-      const lookupTeam = prefState.resolved.apple_team_id?.value ?? facts.asc.boundTeamId
+      // The team this upload signs with, in the upload's order: the project's,
+      // the remembered one, or the only one. With several and none chosen, the release checks per team.
+      const lookupTeam = facts.asc.boundTeamId ?? prefState.resolved.apple_team_id?.value
         ?? (facts.asc.multiTeamUnbound ? null : facts.asc.defaultTeamId);
       // A card is a fresh look: an app created a moment ago is seen.
       if (rawArgs.ask) appRecordCache.clear();
