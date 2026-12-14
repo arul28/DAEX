@@ -7834,10 +7834,20 @@ function AgentChatMessageListMain({
     writeTranscriptCollapseCache(resolvedTranscriptCollapseCacheKey, nextCache);
     return nextRows;
   }, [collapseCacheState, events, resolvedTranscriptCollapseCacheKey]);
+  // Until the layout changes, the live heights are safe to share. After
+  // a resize the reader still needs them for anchoring, but a reopened pane
+  // must only receive rows actually measured under the new layout.
+  const reusableGeometry = useRef<TranscriptCollapseCache["geometry"]>(undefined);
   useLayoutEffect(() => {
-    if (columnWidthPx > 0) {
-      collapseCacheState.cache.geometry = { width: columnWidthPx, fontSize, gap: timelineRowGapPx, heights: measuredHeights.current };
+    if (columnWidthPx <= 0) return;
+    const prior = reusableGeometry.current;
+    if (!prior || prior.width !== columnWidthPx || prior.fontSize !== fontSize || prior.gap !== timelineRowGapPx) {
+      reusableGeometry.current = {
+        width: columnWidthPx, fontSize, gap: timelineRowGapPx,
+        heights: prior ? new Map() : measuredHeights.current,
+      };
     }
+    collapseCacheState.cache.geometry = reusableGeometry.current;
   }, [collapseCacheState, columnWidthPx, events, fontSize, timelineRowGapPx]);
   const previousAllGroupedRowsRef = useRef<readonly TranscriptGroupedEnvelope[]>([]);
   const allGroupedRows = useMemo(
@@ -8785,7 +8795,9 @@ function AgentChatMessageListMain({
     const liveKeys = new Set(presentedRowKeys);
     for (const fold of turnFolds) liveKeys.add(fold.foldId);
     for (const key of measuredHeights.current.keys()) {
-      if (!liveKeys.has(key)) measuredHeights.current.delete(key);
+      if (liveKeys.has(key)) continue;
+      measuredHeights.current.delete(key);
+      reusableGeometry.current?.heights.delete(key);
     }
     for (const key of rowEstimatesRef.current.byKey.keys()) {
       if (!liveKeys.has(key)) rowEstimatesRef.current.byKey.delete(key);
@@ -9707,6 +9719,8 @@ function AgentChatMessageListMain({
     const index = rowIndexByKey.get(key);
     if (index === undefined) return;
     if (heightsWidthRef.current != null) (firstMeasurements.current ??= new Set()).add(key);
+    const reusable = reusableGeometry.current?.heights;
+    if (reusable && reusable !== measuredHeights.current) reusable.set(key, height);
     const prev = measuredHeights.current.get(key);
     if (prev !== height) {
       const previousHeight = prev ?? heightForKey(key);
