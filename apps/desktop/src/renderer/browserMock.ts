@@ -4501,24 +4501,26 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
             "Free. A free Apple ID lasts 7 days."
           ],
           "setup": [
-            "Plug your iPhone in with a cable.",
+            "Plug your iPhone into your Mac Studio.",
             "Unlock it. Tap Trust if asked.",
-            "Settings › Privacy & Security.",
-            "Turn on Developer Mode.",
+            "Open Settings › Privacy & Security.",
+            "Scroll down, turn on Developer Mode.",
             "Restart, unlock, tap Turn On.",
-            "Keep it unlocked, then Check again."
+            "Keep it unlocked, then Check again.",
+            "Next time, the same Wi‑Fi is enough."
           ]
         },
         "recommended": false,
         "requiresSpendConsent": false,
         "unavailable": "Not connected",
         "setup": [
-          "Plug your iPhone in with a cable.",
+          "Plug your iPhone into your Mac Studio.",
           "Unlock it. Tap Trust if asked.",
-          "Settings › Privacy & Security.",
-          "Turn on Developer Mode.",
+          "Open Settings › Privacy & Security.",
+          "Scroll down, turn on Developer Mode.",
           "Restart, unlock, tap Turn On.",
-          "Keep it unlocked, then Check again."
+          "Keep it unlocked, then Check again.",
+          "Next time, the same Wi‑Fi is enough."
         ]
       },
       {
@@ -5067,6 +5069,112 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
           "Then ask me again."
         ],
         "publishes": true
+      }
+    ],
+    "canRemember": true,
+    "rememberScopeLabel": "Use this next time",
+    "defaultSpendCapMinutes": 60
+  },
+  "setup-only": {
+    "v": 1,
+    "planId": "ap_a7de130401d1a7c7",
+    "intent": "preview",
+    "question": "Where should I open your app?",
+    "options": [
+      {
+        "id": "peer-mac:mock-mac-studio",
+        "label": "Mac Studio",
+        "subtitle": "Runs an iPhone simulator.",
+        "needs": [
+          "Streams here so you can tap around.",
+          "Just keep your Mac Studio on."
+        ],
+        "eta": "2–4 min",
+        "costKind": "free",
+        "costBadge": "Free",
+        "recommended": false,
+        "requiresSpendConsent": false,
+        "unavailable": "Offline",
+        "setup": [
+          "Turn on your Mac Studio.",
+          "Open DAEX on it.",
+          "Then ask me again."
+        ],
+        "machineKey": "mock-mac-studio"
+      },
+      {
+        "id": "peer-mac:mock-macbook",
+        "label": "MacBook",
+        "subtitle": "Runs an iPhone simulator.",
+        "needs": [
+          "Streams here so you can tap around.",
+          "Just keep your MacBook on."
+        ],
+        "eta": "2–4 min",
+        "costKind": "free",
+        "costBadge": "Free",
+        "recommended": false,
+        "requiresSpendConsent": false,
+        "unavailable": "Offline",
+        "setup": [
+          "Turn on your MacBook.",
+          "Open DAEX on it.",
+          "Then ask me again."
+        ],
+        "machineKey": "mock-macbook"
+      },
+      {
+        "id": "peer-mac:mock-mac-mini",
+        "label": "Mac mini",
+        "subtitle": "Runs an iPhone simulator.",
+        "needs": [
+          "Streams here so you can tap around.",
+          "Just keep your Mac mini on."
+        ],
+        "eta": "2–4 min",
+        "costKind": "free",
+        "costBadge": "Free",
+        "recommended": false,
+        "requiresSpendConsent": false,
+        "unavailable": "Asleep",
+        "setup": [
+          "Wake your Mac mini.",
+          "Open the lid or press a key.",
+          "Keep DAEX open on it.",
+          "Then ask me again."
+        ],
+        "machineKey": "mock-mac-mini"
+      },
+      {
+        "id": "cloud-iphone",
+        "label": "DAEX Cloud iPhone",
+        "subtitle": "A virtual iPhone in the cloud.",
+        "needs": [
+          "5 credits a minute, only while it runs.",
+          "10 minutes is about 50 credits.",
+          "Stops by itself when idle.",
+          "Your agent stops it when it’s done."
+        ],
+        "eta": "1–2 min",
+        "costKind": "credits",
+        "costBadge": "5 credits/min",
+        "recommended": false,
+        "requiresSpendConsent": true,
+        "unavailable": "Out of credits",
+        "setup": [
+          "Add credits in Settings.",
+          "Then ask me again."
+        ]
+      },
+      {
+        "id": "check-again",
+        "label": "Check again",
+        "subtitle": "Looks again for what’s ready.",
+        "eta": "A few seconds",
+        "costKind": "free",
+        "costBadge": "Free",
+        "recommended": false,
+        "requiresSpendConsent": false
       }
     ],
     "canRemember": true,

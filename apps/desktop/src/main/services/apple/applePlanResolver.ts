@@ -646,13 +646,14 @@ const physicalIphoneNeeds = (mac: string) => [
   "Free. A free Apple ID lasts 7 days.",
 ];
 /** Getting an iPhone ready for a direct install, the first time: one short line a step. */
-const PHYSICAL_IPHONE_SETUP = [
-  "Plug your iPhone in with a cable.",
+const physicalIphoneSetup = (mac: string) => [
+  `Plug your iPhone into ${mac}.`,
   "Unlock it. Tap Trust if asked.",
-  "Settings › Privacy & Security.",
-  "Turn on Developer Mode.",
+  "Open Settings › Privacy & Security.",
+  "Scroll down, turn on Developer Mode.",
   "Restart, unlock, tap Turn On.",
   "Keep it unlocked, then Check again.",
+  "Next time, the same Wi‑Fi is enough.",
 ];
 /**
  * The same, for a card read on a phone. That phone may not be the plugged-in
@@ -670,7 +671,7 @@ const physicalIphoneOnPhone = (mac: string, ready: boolean, deviceName: string |
       `${capitalized(mac)} installs it directly.`,
       "Free. A free Apple ID lasts 7 days.",
     ],
-    setup: [...PHYSICAL_IPHONE_SETUP],
+    setup: physicalIphoneSetup(mac),
   };
 };
 
@@ -1516,7 +1517,7 @@ export function resolveMobilePlan(input: {
           ? { unavailable: "Not set up yet", setup: ["Ask me to make its Xcode project.", "Then tap Check again."] }
           : !canArchive
             ? { unavailable: "Needs Xcode", setup: [`Install Xcode on ${mac}.`, "Open it once.", "Then tap Check again."] }
-            : { unavailable: phoneUnavailable(facts.physicalIphone.devices), setup: [...PHYSICAL_IPHONE_SETUP] };
+            : { unavailable: phoneUnavailable(facts.physicalIphone.devices), setup: physicalIphoneSetup(mac) };
         const onPhone = physicalIphoneOnPhone(mac, false);
         options.push({
           id: "physical-iphone", label: "Plug in your iPhone",
@@ -3226,8 +3227,8 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     const beforeAccept = async (answers: Record<string, string[]>): Promise<void> => {
       const chosenId = firstAnswer(answers, APPLE_PLAN_OPTION_QUESTION_ID).trim();
       let found = resolved.options.find((o) => o.id === chosenId) ?? null;
-      if (!found) throw new Error("Pick one of the listed options to continue.");
-      if (found.unavailable) throw new Error("That one isn’t ready yet. Tap Set it up to see what it needs.");
+      if (!found) throw new Error("Pick one of the options.");
+      if (found.unavailable) throw new Error("Not ready yet. Tap Set it up.");
       let basis = resolved;
       // An answer after the plan's window is checked against fresh facts: the
       // same choice, at the same cost, must still be on offer.
@@ -3243,10 +3244,10 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         if (rawArgs.intent === "ship") appRecordCache.clear();
         const fresh = await plan({ ...rawArgs, ask: false });
         const again = fresh.options.find((o) => o.id === chosenId) ?? null;
-        // A changed price, team, app or machine is a different choice.
-        if (!again || !sameRoute(again, found)) {
+        // A changed price, team, app or machine is a different choice; one no longer ready is gone.
+        if (!again || again.unavailable || !sameRoute(again, found)) {
           expiredSeen = true;
-          throw new Error("These options have expired. That choice isn't available any more.");
+          throw new Error("These options have expired.");
         }
         found = again;
         basis = fresh;
@@ -3257,7 +3258,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       if (rawArgs.intent === "ship" && found.publishes && !found.fixes && applePlanHasBlockers(basis)) {
         throw new Error("Finish the steps above first.");
       }
-      if (found.unavailable) throw new Error("That one isn’t ready yet. Tap Set it up to see what it needs.");
+      if (found.unavailable) throw new Error("Not ready yet. Tap Set it up.");
 
       // Saving a device never pays for it: every credit run is confirmed here.
       if (found.cost.requiresSpendConsent
@@ -3269,20 +3270,20 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       if (found.id === "cloud-iphone") {
         const liveHold = deps.hasHumanCloudPhoneHold?.({ chatSessionId, laneId }) === true;
         if (liveHold) {
-          throw new Error(`Someone is actively using the ${BRAND.CLOUD_NAME} iPhone right now, so I won't take it over.`);
+          throw new Error("Someone else is using the cloud iPhone.");
         }
         if (deps.probeCloudIphone) {
           const liveCloud = await deps.probeCloudIphone({ chatSessionId, laneId }).catch(() => null);
           if (liveCloud?.humanHoldActive) {
-            throw new Error(`Someone is actively using the ${BRAND.CLOUD_NAME} iPhone right now, so I won't take it over.`);
+            throw new Error("Someone else is using the cloud iPhone.");
           }
           if (!liveCloud?.available || liveCloud.kindA !== "ok") {
-            throw new Error(`The ${BRAND.CLOUD_NAME} iPhone is no longer available right now.`);
+            throw new Error("The cloud iPhone isn’t available now.");
           }
           // The last look at the price: a changed (or unknown) rate is a new choice to confirm.
           if (found.cost.requiresSpendConsent && (liveCloud.ratePerMin ?? null) !== (found.cost.ratePerMin ?? null)) {
             expiredSeen = true;
-            throw new Error("These options have expired. The price changed.");
+            throw new Error("These options have expired. New price.");
           }
         }
       }
