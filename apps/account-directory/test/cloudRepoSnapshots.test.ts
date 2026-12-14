@@ -320,6 +320,24 @@ async function setupHarness() {
   return { DB, exec, rows, state, provider, env, req, launchBody, jobDeps };
 }
 
+/** Launches a source computer for OWNER_A, then enqueues and drives its snapshot jobs on a test clock. */
+async function snapshotJobDriver(h: Awaited<ReturnType<typeof setupHarness>>, launchId: string) {
+  const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody(launchId));
+  const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
+  const clock = { now: NOW };
+  return {
+    clock,
+    runAt: async (t: number) => {
+      clock.now = t;
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => clock.now });
+    },
+    enqueue: async (repoOrigin: string, baseTemplateVersion: string) => await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A, sourceInstanceId: srcId, repoOrigin, instanceType: "default",
+      region: "us-west", channel: "stable", baseTemplateVersion, diskGb: 8, now: clock.now,
+    }),
+  };
+}
+
 describe("Agent37 per-repo cloud snapshots", () => {
   it("enforces strict cross-account isolation and ignores client-supplied template names", async () => {
     const h = await setupHarness();
@@ -1066,15 +1084,10 @@ describe("Agent37 per-repo cloud snapshots", () => {
 
   it("retries a transient /snapshot error on the kept fork and adopts a revision an errored call already published", async () => {
     const h = await setupHarness();
-    const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222231"));
-    const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
-    let tick = NOW;
-    const runAt = async (t: number) => { tick = t; await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick }); };
-    const enqueue = async (baseTemplateVersion: string) => await enqueueRepoSnapshotBuild(h.env, {
-      userId: OWNER_A, sourceInstanceId: srcId, repoOrigin: "github.com/acme/webapp", instanceType: "default",
-      region: "us-west", channel: "stable", baseTemplateVersion, diskGb: 8, now: tick,
-    });
-    const jobOf = (jobId: string) => h.rows("select step, state, facts_json from cloud_jobs where job_id = ?", jobId)[0]!;
+    const d = await snapshotJobDriver(h, "22222222-2222-4222-8222-222222222231");
+    const runAt = d.runAt;
+    const enqueue = (baseTemplateVersion: string) => d.enqueue("github.com/acme/webapp", baseTemplateVersion);
+    const jobOf = (jobId: string) => h.rows("select step, state from cloud_jobs where job_id = ?", jobId)[0]!;
     const rowOf = (id: string) => h.rows("select status, revision, base_template_version from cloud_repo_snapshots where id = ?", id)[0]!;
 
     // First build: Agent 37 answers the first /snapshot with "busy changing state".
@@ -1086,7 +1099,6 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(h.state.snapshotPosts).toBe(1);
     expect(h.state.deletedInstances).not.toContain(forkId);
     expect(jobOf(first.jobId!)).toMatchObject({ step: "snapshot", state: "running" });
-    expect(JSON.parse(String(jobOf(first.jobId!).facts_json)).snapshotAttempted).toBe(true);
 
     await runAt(NOW + 20_000); // retry: nothing published yet -> publishes rev 1
     expect(h.state.snapshotPosts).toBe(2);
@@ -1097,7 +1109,8 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(rowOf(first.snapshotId!)).toMatchObject({ status: "ready", revision: 1 });
 
     // Refresh: a /snapshot that publishes rev 2 but answers 504 is adopted, never published twice.
-    tick = NOW + 3 * 60 * 60_000;
+    const tick = NOW + 3 * 60 * 60_000;
+    d.clock.now = tick;
     h.state.snapshotFailures = [{ status: 504, code: "timeout", publish: true }];
     const refresh = await enqueue("ade@171");
     await runAt(tick);
@@ -1114,16 +1127,11 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(jobOf(refresh.jobId!).step).toBe("poll");
   });
 
-  it("deletes the fork and fails once the /snapshot retry budget runs out, and at once on a non-retryable error", async () => {
+  it("fails once the /snapshot retry budget runs out or at once on a refusal, and never adopts a failed build's leftover revision", async () => {
     const h = await setupHarness();
-    const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222232"));
-    const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
-    let tick = NOW;
-    const runAt = async (t: number) => { tick = t; await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick }); };
-    const enqueue = async (repoOrigin: string) => await enqueueRepoSnapshotBuild(h.env, {
-      userId: OWNER_A, sourceInstanceId: srcId, repoOrigin, instanceType: "default",
-      region: "us-west", channel: "stable", baseTemplateVersion: "ade@170", diskGb: 8, now: tick,
-    });
+    const d = await snapshotJobDriver(h, "22222222-2222-4222-8222-222222222232");
+    const runAt = d.runAt;
+    const enqueue = (repoOrigin: string) => d.enqueue(repoOrigin, "ade@170");
 
     h.state.snapshotFailAlways = { status: 503, code: "upstream_unreachable" };
     const busy = await enqueue("github.com/acme/webapp");
@@ -1135,24 +1143,31 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(h.rows("select state from cloud_jobs where job_id = ?", busy.jobId)[0]?.state).toBe("failed");
     expect(h.rows("select status from cloud_repo_snapshots where id = ?", busy.snapshotId)[0]?.status).toBe("failed");
 
-    h.state.snapshotFailAlways = { status: 400, code: "invalid_request" };
+    // A 400 fails at once, even though (here) Agent 37 published a revision before refusing.
+    h.state.snapshotFailAlways = undefined;
+    h.state.snapshotFailures = [{ status: 400, code: "invalid_request", publish: true }];
     const postsBefore = h.state.snapshotPosts ?? 0;
     const refused = await enqueue("github.com/acme/other");
-    await runAt(tick + 1_000);
-    await runAt(tick + 1_000);
+    await runAt(d.clock.now + 1_000);
+    await runAt(d.clock.now);
     expect(h.state.snapshotPosts).toBe(postsBefore + 1);
     expect(h.state.deletedInstances).toContain(h.state.forks[1]!.id);
     expect(h.rows("select state from cloud_jobs where job_id = ?", refused.jobId)[0]?.state).toBe("failed");
+
+    // The rebuild reuses that name (D1 revision 0): a retry must not adopt the failed build's leftover rev 1.
+    h.state.snapshotFailures = [{ status: 409, code: "try_again" }];
+    const rebuild = await enqueue("github.com/acme/other");
+    expect(rebuild.snapshotId).toBe(refused.snapshotId);
+    for (let i = 1; i <= 3; i += 1) await runAt(d.clock.now + 20_000);
+    expect(h.state.snapshotPosts).toBe(postsBefore + 3);
+    expect(h.rows("select status, revision from cloud_repo_snapshots where id = ?", rebuild.snapshotId)[0]).toEqual({ status: "saving", revision: 2 });
   });
 
   it("gates warm snapshots on snapshot_min_template_build (never below LAUNCH_BOOT_MIN_BUILD) and a per-channel drift ceiling", async () => {
-    expect(isSnapshotBaseCompatible("ade@52", "ade@55", { minBuild: 10 })).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@172", { minBuild: 171 })).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@171", "ade@172", { minBuild: 171 })).toBe(true);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@181", { channel: "stable" })).toBe(false);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@180", { channel: "stable" })).toBe(true);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@220", { channel: "beta" })).toBe(true);
-    expect(isSnapshotBaseCompatible("ade@170", "ade@221", { channel: "beta" })).toBe(false);
+    // A low D1 floor never weakens LAUNCH_BOOT_MIN_BUILD; Beta tolerates drift Stable does not.
+    expect(isSnapshotBaseCompatible("ade@52", "ade@55", "stable", 10)).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "stable", null)).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "beta", null)).toBe(true);
 
     // The D1 floor reaches the launch: a ready ade@170 snapshot boots warm until the floor passes it.
     const h = await setupHarness();

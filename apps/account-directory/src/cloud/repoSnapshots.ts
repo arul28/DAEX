@@ -67,8 +67,7 @@ export const SNAPSHOT_STALE_MS = SNAPSHOT_STALE_DAYS * 24 * 60 * 60_000;
  * per channel. This is a freshness ceiling, not the compatibility gate: Beta ships many builds
  * a day, so it gets more room. A breaking VM image change raises `snapshot_min_template_build`.
  */
-export const SNAPSHOT_MAX_TEMPLATE_DRIFT_STABLE = 10;
-export const SNAPSHOT_MAX_TEMPLATE_DRIFT_BETA = 50;
+const SNAPSHOT_MAX_TEMPLATE_DRIFT: Readonly<Record<CloudUpdateChannel, number>> = { stable: 10, beta: 50 };
 /** Minimum interval between background refreshes of the same ready snapshot. */
 export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
 
@@ -119,25 +118,29 @@ export function parseAdeTemplateBuild(template: string | null | undefined): numb
   return match ? Number(match[1]) : null;
 }
 
+/** Oldest `ade@N` a warm snapshot may be built on: `snapshot_min_template_build`, never below `LAUNCH_BOOT_MIN_BUILD`. */
+function snapshotBaseFloor(minBuild: number | null): number {
+  return Math.max(LAUNCH_BOOT_MIN_BUILD, minBuild ?? LAUNCH_BOOT_MIN_BUILD);
+}
+
 /**
  * Whether a snapshot built from `snapshotBase` is still compatible with the
  * active channel's `activeTemplate`: never below the VM-compatibility floor
  * (`max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)`), and within the
- * channel's drift ceiling (`SNAPSHOT_MAX_TEMPLATE_DRIFT_STABLE` / `_BETA`).
+ * channel's drift ceiling (`SNAPSHOT_MAX_TEMPLATE_DRIFT`).
  */
 export function isSnapshotBaseCompatible(
   snapshotBase: string | null | undefined,
   activeTemplate: string | null | undefined,
-  options?: { channel?: CloudUpdateChannel; minBuild?: number | null },
+  channel: CloudUpdateChannel,
+  minBuild: number | null,
 ): boolean {
   const snapBuild = parseAdeTemplateBuild(snapshotBase);
   const activeBuild = parseAdeTemplateBuild(activeTemplate);
   if (snapBuild == null || activeBuild == null) return false;
-  const effectiveMinBuild = Math.max(LAUNCH_BOOT_MIN_BUILD, options?.minBuild ?? LAUNCH_BOOT_MIN_BUILD);
-  if (snapBuild < effectiveMinBuild) return false;
+  if (snapBuild < snapshotBaseFloor(minBuild)) return false;
   if (snapBuild > activeBuild) return true;
-  const maxDrift = options?.channel === "beta" ? SNAPSHOT_MAX_TEMPLATE_DRIFT_BETA : SNAPSHOT_MAX_TEMPLATE_DRIFT_STABLE;
-  return activeBuild - snapBuild <= maxDrift;
+  return activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT[channel];
 }
 
 /**
@@ -216,7 +219,7 @@ export async function resolveLaunchSnapshot(
     channel: CloudUpdateChannel;
     activeTemplateVersion: string | null;
     /** `snapshot_min_template_build` (`readUpdateTargets`); clamped to `LAUNCH_BOOT_MIN_BUILD`. */
-    minTemplateBuild?: number | null;
+    minTemplateBuild: number | null;
     maxDiskGb: number;
     region?: string | null;
     enabled?: boolean;
@@ -242,7 +245,7 @@ export async function resolveLaunchSnapshot(
   for (const row of rows) {
     if (row.channel !== args.channel) continue;
     if (row.disk_gb > args.maxDiskGb) continue;
-    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion, { channel: args.channel, minBuild: args.minTemplateBuild })) continue;
+    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion, args.channel, args.minTemplateBuild)) continue;
     return {
       id: row.id,
       snapshotName: row.snapshot_name,
@@ -566,6 +569,11 @@ export async function enqueueRepoSnapshotForComputer(
   const channel: CloudUpdateChannel = computer.channel === "beta" ? "beta" : "stable";
   const baseTemplateVersion = computer.template_version || channelTemplate(targets, channel);
   if (!baseTemplateVersion) return { queued: false, reason: "no_template_version" };
+  // A computer on a base below the floor would publish a snapshot no launch can use (and replace a good one).
+  const baseBuild = parseAdeTemplateBuild(baseTemplateVersion);
+  if (baseBuild != null && baseBuild < snapshotBaseFloor(targets.snapshotMinBuild ?? null)) {
+    return { queued: false, reason: "unsupported_base_template" };
+  }
   return await enqueueRepoSnapshotBuild(
     env,
     {

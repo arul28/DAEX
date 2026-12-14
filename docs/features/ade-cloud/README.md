@@ -2870,9 +2870,10 @@ migration `0106_cloud_repo_snapshots.sql`):
   `POST /v1/instances/{forkId}/snapshot`, and deletes the temporary fork immediately
   (and on any failure/cancellation/cron sweep). A transient `/snapshot` error
   (Agent 37 "busy changing state", unreachable, timeout, 5xx) keeps the scrubbed
-  fork and retries every 15 s for up to 3 minutes (`SNAPSHOT_CREATE_RETRY_MAX_MS`);
-  each retry first reads the template and adopts a revision an earlier errored call
-  already published, so a build never publishes twice.
+  fork and retries on the next job tick (about once a minute) for up to 3 minutes;
+  each retry first reads the template and adopts a revision newer than the one there
+  before this build's first call, so a build never publishes twice. A computer whose
+  base is under the compatibility floor (next bullet) queues no build.
 - **Shape-locked lookup & template updates:** `POST /cloud/launches` resolves a
   compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
   `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to
