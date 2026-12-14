@@ -9,14 +9,16 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
-and path on the chosen steps. `--ask` waits about 90 seconds; `No answer yet`
-(exit 3) is not a refusal: the card stays open. Take only the free choice it
-names (never a paid or publishing one), or carry on with other work; DAEX
-messages you when the person picks, and the same command then reads it (see
-**daex-apple**). With the card, explain the options in two or three plain
-sentences, recommend one with a reason, and offer to walk the person through
-its setup one step at a time (no jargon: "virtual iPhone", "install link"). See **daex-apple** for simulator
-controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+and path on the chosen steps. The choice is the person's: never pick for
+them. If `--ask` prints `Waiting for the person's answer` (exit 3), nothing
+ran: pick nothing, open no other card, and end your turn with "Waiting for your
+answer below." Their pick arrives as a message with the command
+to continue. A remembered choice runs without a card; don't ask again (to
+change it, run the plan with `--change --ask`). If asked, explain the options
+in two or three plain sentences and offer to walk the person through setup
+one step at a time (no jargon: "virtual iPhone", "install link"). See
+**daex-apple** for waiting, simulator controls and proof. An Expo app tests
+with Jest or Vitest, not XCTest.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an
 iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
@@ -91,7 +93,8 @@ iPhone or `daex apple share --dry-run` to review AppDrop. An archived SDK
 working on the simulator does not establish compatibility on a phone.
 
 After approval, `daex expo preview --phone` publishes a temporary Metro relay.
-Open it from DAEX Mobile with Relay enabled. Keep the link private. On a Mac
+Once it's ready, the chat gets an **Open on this iPhone** card: have the person
+tap it in DAEX Mobile with Relay enabled. Keep the link private. On a Mac
 this also previews on the simulator. On Windows and Linux the CLI starts
 Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
 and Metro. Close the relay with `daex apple expo-tunnel-stop`.

@@ -1,3 +1,4 @@
+import { APPLE_PLAN_CARD_METADATA_KEY, APPLE_PLAN_CLOSED_ANSWER_KEY, APPLE_PLAN_REPLACED } from "../../../shared/applePlan";
 import { DAEX_ENV_MIRROR_KEY, applyDaexEnvAliases, daexEnvCopies, withDaexEnvAliases } from "../../../shared/envAliases";
 import {
   buildMirroredChildPendingRequest,
@@ -5688,6 +5689,16 @@ function hasLivePendingInput(managed: ManagedChatSession | null | undefined): bo
   // `localPendingInputs`, which the check above already covered.
   if (runtime.kind === "claude" || runtime.kind === "pi" || runtime.kind === "acp" || runtime.kind === "copilot") return false;
   return false;
+}
+
+/**
+ * A card that stays open after the turn that raised it completes: an Apple
+ * plan card (`daex apple plan --ask`) waits for the person while the agent
+ * ends its turn, and the person's answer arrives as a message that wakes it.
+ */
+function cardOutlivesTurn(request: PendingInputRequest | null | undefined): boolean {
+  const card = request?.providerMetadata?.[APPLE_PLAN_CARD_METADATA_KEY];
+  return Boolean(card && typeof card === "object");
 }
 
 function hasLiveSteeringInput(managed: ManagedChatSession | null | undefined): boolean {
@@ -36113,6 +36124,8 @@ export function createAgentChatService(args: {
       answers?: Record<string, string | string[]> | undefined;
       /** Legacy/single-question callers may still send only responseText. */
       responseText?: string | null | undefined;
+      /** A cancelled card a newer one from the same asker replaced (one open plan card per chat). */
+      replaced?: boolean;
       /**
        * The request's questions. REQUIRED, not optional: it is the only way to
        * know which answers are secret, and a defaulted `[]` would fail open —
@@ -36145,7 +36158,10 @@ export function createAgentChatService(args: {
       type: "pending_input_resolved",
       itemId: args.itemId,
       resolution,
-      ...(recordedAnswers ? { answers: recordedAnswers } : {}),
+      // A replaced card's receipt reads "Replaced", not "Request closed".
+      ...(recordedAnswers
+        ? { answers: recordedAnswers }
+        : resolution === "cancelled" && args.replaced ? { answers: { [APPLE_PLAN_CLOSED_ANSWER_KEY]: APPLE_PLAN_REPLACED } } : {}),
       ...(typeof args.turnId === "string" && args.turnId.trim().length ? { turnId: args.turnId.trim() } : {}),
     });
     managed.pendingInputSettlementResolvedIds?.add(args.itemId);
@@ -36668,7 +36684,7 @@ export function createAgentChatService(args: {
    * waiter with `cancel`, and writes the `pending_input_resolved` receipt.
    * A card that is already gone is left alone.
    */
-  function cancelLocalPendingInput(managed: ManagedChatSession, itemId: string): void {
+  function cancelLocalPendingInput(managed: ManagedChatSession, itemId: string, options: { replaced?: boolean } = {}): void {
     const pending = managed.localPendingInputs.get(itemId);
     if (!pending) return;
     managed.localPendingInputs.delete(itemId);
@@ -36678,6 +36694,7 @@ export function createAgentChatService(args: {
       decision: "cancel",
       turnId: pending.request.turnId ?? null,
       questions: pending.request.questions,
+      ...(options.replaced ? { replaced: true } : {}),
     });
   }
 
@@ -36978,8 +36995,20 @@ export function createAgentChatService(args: {
       managed.answeredPlanApprovalItemIds.delete(followup.itemId);
     }
     // A Codex turn owns the `ade` cards raised by ADE's own tools during it as
-    // well as its own, and both block the next send.
-    if (!options.only) cancelPendingInputsFrom(managed, "codex", "ade");
+    // well as its own, and both block the next send. A turn that completed
+    // leaves the cards that outlive it open: a plan card waits for the person
+    // after the agent ends its turn, and their answer wakes it.
+    if (!options.only) {
+      if (options.planApprovals === "retain-waiters") {
+        for (const [itemId, pending] of [...managed.localPendingInputs]) {
+          if (pending.request.source !== "codex" && pending.request.source !== "ade") continue;
+          if (cardOutlivesTurn(pending.request)) continue;
+          cancelLocalPendingInput(managed, itemId);
+        }
+      } else {
+        cancelPendingInputsFrom(managed, "codex", "ade");
+      }
+    }
   };
 
   /**
@@ -63336,7 +63365,9 @@ export function createAgentChatService(args: {
     const textAt = (at: { link: string; machine: string }) => [
       `Your subagent "${childTitle}" (${child.session.id}) on ${at.machine} is waiting on the user: ${what}.`,
       `The card is in that chat: [Open "${childTitle}"](${at.link}).`,
-      "Only the user can answer this card; an agent cannot answer or decline it. The subagent stops until they do.",
+      cardOutlivesTurn(request)
+        ? "Only the user can answer this card; an agent cannot answer or decline it. The subagent ended its turn to wait and picks up again on its own once they answer."
+        : "Only the user can answer this card; an agent cannot answer or decline it. The subagent is paused on it and continues on its own once they answer.",
       "Do not start another chat for the same work. Tell the user (include the link) if it is urgent, then carry on with other work.",
     ].join(" ");
     const summary = summaryAt(where);
@@ -103566,6 +103597,54 @@ export function createAgentChatService(args: {
   };
 
   /**
+   * Write a card the person already answered: a remembered choice DAEX used
+   * for them leaves this receipt ("Opening on Mac Studio · Change"). Nothing
+   * waits on it, the chat is not blocked, and no turn starts. Chats this
+   * brain doesn't hold (a CLI's terminal) get nothing.
+   */
+  const recordAnsweredCard = (args: {
+    chatSessionId: string;
+    title: string;
+    providerMetadata: Record<string, unknown>;
+    questions: NonNullable<RequestChatInputArgs["questions"]>;
+    answers: Record<string, string[]>;
+  }): void => {
+    if (cliCardTargetSessionId(args.chatSessionId)) return;
+    const managed = ensureManagedSession(args.chatSessionId);
+    const itemId = randomUUID();
+    const questions: PendingInputQuestion[] = args.questions.map((q, i) => ({
+      id: q.id ?? `q_${i + 1}`,
+      header: q.header?.trim() || `Question ${i + 1}`,
+      question: q.question.trim() || args.title,
+      allowsFreeform: q.allowsFreeform ?? false,
+      ...(q.options?.length ? { options: q.options.map((o) => ({ label: o.label, value: o.value ?? o.label })) } : {}),
+    }));
+    const request: PendingInputRequest = {
+      requestId: itemId,
+      itemId,
+      source: "ade",
+      kind: "structured_question",
+      title: args.title,
+      description: args.title,
+      questions,
+      allowsFreeform: false,
+      blocking: false,
+      canProceedWithoutAnswer: true,
+      providerMetadata: args.providerMetadata,
+      turnId: managed.runtime?.activeTurnId ?? null,
+    };
+    emitPendingInputRequest(managed, request, { kind: "tool_call", description: args.title, answeredByNewTurn: true });
+    emitPendingInputResolved(managed, {
+      itemId,
+      decision: "accept",
+      turnId: request.turnId ?? null,
+      answers: args.answers,
+      questions,
+    });
+    persistChatState(managed);
+  };
+
+  /**
    * An MCP server's elicitation on the shared card path (`mcpElicitation.ts`
    * builds the card), for every provider whose host callback can wait on it:
    * Claude, Copilot, Cursor and the ACP agents. Codex answers its own JSON-RPC request
@@ -103633,7 +103712,8 @@ export function createAgentChatService(args: {
     let expiry: ReturnType<typeof setTimeout> | null = null;
     // Removed once the card settles: a long-lived signal (an ACP session's)
     // would otherwise keep one listener per card it ever raised.
-    const onAbort = (): void => cancelLocalPendingInput(managed, itemId);
+    // A newer card from the same asker replaced this one: its receipt says so.
+    const onAbort = (): void => cancelLocalPendingInput(managed, itemId, { replaced: args.signal?.reason === APPLE_PLAN_REPLACED });
     const response = await new Promise<{
       decision?: AgentChatApprovalDecision;
       answers?: Record<string, string | string[]>;
@@ -106327,6 +106407,7 @@ ${schedule.prompt}`
     revokeMcpAppGrant,
     dismissPendingInputForSettlement,
     requestChatInput,
+    recordAnsweredCard,
     postQuietNotice,
     getAvailableModels,
     getModelCatalog,

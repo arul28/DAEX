@@ -1,0 +1,33 @@
+import { randomUUID } from "node:crypto";
+import type { AdeCardPayload, AdeCardPhoneLink } from "../../../shared/adeCard";
+import { BRAND } from "../../../shared/brand";
+
+/** How long a published Expo Go phone preview link works. */
+const EXPO_PHONE_LINK_HOURS = 4;
+
+/**
+ * The chat card for an app an agent just made ready for a phone: DAEX Mobile
+ * draws "Open on this iPhone"; desktop shows the fallback line. Each run is
+ * its own card, so a later link never rewrites an older row.
+ */
+export function buildApplePhoneLinkCard(
+  link: { kind: "install_link"; url: string; appName?: string | null } | { kind: "expo_go"; laneId: string; appName?: string | null },
+  now: Date = new Date(),
+): AdeCardPayload {
+  const app = link.appName?.trim() || "Your app";
+  const phoneLink: AdeCardPhoneLink = link.kind === "install_link"
+    ? { kind: "install_link", url: link.url, expiresAt: null }
+    : { kind: "expo_go", laneId: link.laneId, expiresAt: new Date(now.getTime() + EXPO_PHONE_LINK_HOURS * 3_600_000).toISOString() };
+  return {
+    cardId: `apple-phone-link:${link.kind}:${randomUUID()}`,
+    variant: "apple_phone_link",
+    state: "terminal",
+    title: `${app} is ready`,
+    subtitle: link.kind === "install_link" ? "Tap to install it on this iPhone." : "Tap to open it in Expo Go.",
+    actions: [{ id: "open_on_phone", label: "Open on this iPhone", kind: "primary" }],
+    phoneLink,
+    fallbackText: link.kind === "install_link"
+      ? `${app} is ready to install: ${link.url}`
+      : `${app} is ready. Open it in ${BRAND.NAME} on your iPhone.`,
+  };
+}

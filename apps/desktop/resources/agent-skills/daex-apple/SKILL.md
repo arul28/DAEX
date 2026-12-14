@@ -23,7 +23,7 @@ choosing how to share/ship, run the deterministic resolver:
 "$DAEX_CLI_PATH" apple plan preview --ask --text    # preview / build / run on simulator
 "$DAEX_CLI_PATH" apple plan test --ask --text       # run XCTest / UI tests
 "$DAEX_CLI_PATH" apple plan my-iphone --ask --text  # run on the person's physical iPhone
-"$DAEX_CLI_PATH" apple plan share --ask --text      # Expo Go, AppDrop, TestFlight or a screenshot
+"$DAEX_CLI_PATH" apple plan share --ask --text      # install link or TestFlight
 "$DAEX_CLI_PATH" apple plan ship --ask --text       # archive and upload to TestFlight
 ```
 
@@ -34,42 +34,51 @@ capabilities, ASC teams and saved choices without waking a computer. A plan
 always runs here (`--here` on a plan changes nothing); put `--here` on the
 action (`apple launch --here`) for a one-time local simulator. Only my-iphone scans attached
 phones. Follow `auto` for a ready free route. For `ask`, use `--ask` to let the
-person choose and optionally remember the device. Every option that spends
-credits asks the person each time (a remembered cloud choice is preselected,
-never started on its own). Stop when they choose Not now. Without a person,
-follow only `fallbackOptionId` (non-publishing $0 or `stop`). A recommendation
-never authorizes upload. Recheck with `--plan <planId>` if facts may have changed.
+person choose; the card lists every option that could work, including ones
+that aren't ready yet ("Asleep", "Not connected") with what each needs. Stop
+when they choose Not now. Without a person, follow only `fallbackOptionId`
+(non-publishing $0 or `stop`). A recommendation never authorizes upload.
+Recheck with `--plan <planId>` if facts may have changed.
 
-**Waiting for the person.** `--ask` waits about 90 seconds by default, inside
-your shell's own tool timeout, so you are never stuck on a card. Don't pass a
-shorter `--timeout-ms`. If it prints `No answer yet` (exit code 3,
-`answerWait.state: "waiting"` in JSON), nothing ran and the card stays open
-for 30 minutes. Then do exactly this:
+**The choice is the person's.** Never pick an option for them, free or paid,
+and never open another card while one is waiting. A remembered choice
+("Use this next time") runs without a card and the chat shows a one-line
+receipt; don't ask again. A remembered paid choice is reused only at the price
+they agreed to: a new price asks again. If they want to change a remembered
+choice, run the same plan with `--change --ask`. One plan card is open per
+chat; a newer one replaces the older one.
 
-1. Tell the person in one line that a choice is waiting in the chat.
-2. If the output names a free choice (`answerWait.freeDefaultOptionId`, "You
-   may go ahead with the free choice"), you may run its steps now. It is free
-   and publishes nothing. Never take a paid or publishing option for them,
-   and never pick any option that isn't the named free choice.
-3. If there is no free choice, carry on with other work. Don't re-run the plan
-   in a loop.
-4. If they answer later, DAEX sends you a message naming their pick. Run the
-   same plan command again (same folder) to get its steps, then switch to it,
-   even if you already took the free choice.
+**Waiting for the person.** `--ask` waits about 90 seconds, inside your
+shell's own tool timeout. Don't pass a shorter `--timeout-ms`. If it prints
+`Waiting for the person's answer` (exit code 3, `answerWait.state: "waiting"`
+in JSON), nothing ran and the card stays open. Then:
+
+1. Pick nothing, open no other card, and don't re-run the plan.
+2. End your turn with one short line: "Waiting for your answer below."
+3. Their pick arrives in this chat as a message with the exact command to
+   continue. Run it and carry on with its steps.
 
 Never treat no answer as a refusal. `answerWait.state: "closed"` means the
 card closed unanswered: ask the person in the chat before planning again.
 
-**Explain the choice in plain words.** These cards can confuse people. With
-the card (or right after it), write two or three plain sentences: what each
-option does on their phone or Mac, what it costs, and roughly how long. Say
-which one you recommend and why. No jargon: say "virtual iPhone" (not
-simulator), "install link" (not IPA or AppDrop), "your workspace" (not lane),
-"Apple's TestFlight app", "your Apple developer account". When they pick an
-option that needs setup (an install link: Developer Mode, then the VPN
-profile, then a free Apple ID; TestFlight: a paid Apple Developer account),
-offer to walk them through it one step at a time, and confirm each step
-worked before the next.
+**What would it take?** When the person only asks what an option needs or
+costs (for example "what would it take to put this on TestFlight?"), run the
+plan without `--ask` and answer in text. Don't raise a card for a question.
+
+**Explain the choice in plain words when asked.** In two or three plain
+sentences: what each option does on their phone or Mac, what it costs, and
+roughly how long. No jargon: say "virtual iPhone" (not simulator), "install
+link" (not IPA or AppDrop), "Apple's TestFlight app", "your Apple developer
+account". Never name lanes, paths or device IDs. When they pick an option that
+needs setup (an install link: Developer Mode, then the VPN profile, then a
+free Apple ID; TestFlight: a paid Apple Developer account), offer to walk them
+through it one step at a time, and confirm each step worked before the next.
+
+**Shipping checklist.** The ship card lists what TestFlight still needs (the
+Apple account, the app's own ID, the app in App Store Connect, Apple's
+encryption question, an app icon). Send stays off until every line is done. A
+"Fix it for me" click is the person's OK for that one change only: run the
+steps the plan returns for it, then plan ship again with `--ask`.
 
 Use `--json` to inspect `target.appRoot`, `facts` and each option’s `steps`.
 Use `--path apps/mobile` to select one app or `--project-root <dir>` to discover
@@ -172,6 +181,9 @@ on a Mac or the Cloud iPhone).
   A saved link can update in place. Use `--new` for a separate one.
   `daex apple share crashes <link>` reads reports. Preview deletion with
   `daex apple share revoke <link> --dry-run` and omit `--dry-run` to revoke.
+- A finished `daex apple share` or `daex expo preview --phone` from a chat
+  posts an **Open on this iPhone** card into that chat for DAEX Mobile. Say
+  in one line that it's ready; don't paste the Expo link.
 - **TestFlight** needs Apple Developer membership and **daex-asc**. Confirm
   the build and upload. `daex apple release` signs and uploads on this Mac,
   `daex apple release --machine "<Mac>"` on an enabled peer. Both accept
@@ -211,8 +223,7 @@ Common controls:
 
 ## 5. Proof and recording
 
-For static proof choose the screenshot in `daex apple plan share`. Launch the
-requested app first. On that same destination check `apple snapshot` for the
+For static proof (screenshots or a video), launch the requested app first. On that same destination check `apple snapshot` for the
 expected screen. Stop on a blank phone or the wrong app. Clear transient UI.
 On Cloud iPhone use `daex apple screenshot --machine cloud --caption "Home"`
 or `daex apple record start --machine cloud` then `record stop --machine cloud`.

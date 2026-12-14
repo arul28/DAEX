@@ -45,8 +45,10 @@ describe("cliApplePlan", () => {
       laneId: "l1",
       planId: "ap_1234",
       timeoutMs: null,
+      change: false,
       help: false,
     });
+    expect(parseApplePlanArgs(["preview", "--ask", "--change"]).change).toBe(true);
     expect(() => parseApplePlanArgs(["preview", "--path", "--ask"])).toThrow(/requires a value/i);
     expect(() => parseApplePlanArgs(["bogus-intent"])).toThrow(/Unknown plan intent/i);
   });
@@ -81,7 +83,8 @@ describe("Apple plan execution contracts", () => {
             const plan = await resolver.plan({ intent, path: app, laneId: "lane-a" });
             for (const option of plan.options) {
               seen.add(option.id);
-              if (host === "peer") expect(option.id).not.toBe("appdrop");
+              // No builder for an install link here: listed, not ready.
+              if (host === "peer" && option.id === "appdrop") expect(option.unavailable).toBeTruthy();
               for (const step of option.steps) {
                 const parsed = parseCliArgs(step.argv.slice(1));
                 // The top-level preflight can reject flags before dispatch.
@@ -106,7 +109,7 @@ describe("Apple plan execution contracts", () => {
         }
       }
       expect([...seen]).toEqual(expect.arrayContaining(["release-local-mac", "release-peer-mac:peer", "release-cloud",
-        "share-static-proof-cloud", "share-static-proof", "appdrop", "physical-iphone:phone", "expo-go-phone", "target:mobile"]));
+        "appdrop", "physical-iphone:phone", "expo-go-phone", "target:mobile"]));
     } finally {
       platform.mockRestore();
       fs.rmSync(dir, { recursive: true, force: true });

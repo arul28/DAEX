@@ -1431,6 +1431,51 @@ describe("createAgentChatService", () => {
       expect(summary?.steeringInput).toBeUndefined();
     });
 
+    it("keeps an Apple plan card open after the Codex turn completes, so the person's later pick still lands", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.sendMessage({ sessionId: session.id, text: "Open my app." }, { awaitDispatch: true });
+      const answer = service.requestChatInput({
+        chatSessionId: session.id,
+        title: "Where should I open your app?",
+        body: "Where should I open your app?",
+        allowsFreeform: false,
+        providerMetadata: { applePlanChoice: { v: 1, planId: "ap_1", intent: "preview", question: "Where should I open your app?", options: [] } },
+        questions: [{
+          id: "apple_plan_option",
+          header: "Apple target",
+          question: "Where should I open your app?",
+          options: [{ label: "Mac Studio", value: "peer-mac:studio" }],
+        }],
+      });
+      const card = await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope & {
+          event: Extract<AgentChatEventEnvelope["event"], { type: "approval_request" }>;
+        } => event.event.type === "approval_request" && event.event.description === "Where should I open your app?",
+      );
+
+      // The agent ends its turn with "Waiting for your answer below."
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "turn-1", status: "completed" } } });
+      await waitForEvent(
+        events,
+        (event): event is AgentChatEventEnvelope => event.event.type === "status" && event.event.turnStatus === "completed",
+      );
+      expect(events.some((event) => event.event.type === "pending_input_resolved" && event.event.itemId === card.event.itemId)).toBe(false);
+      expect((await service.getSessionSummary(session.id))?.awaitingInput).toBe(true);
+
+      await service.respondToInput({
+        sessionId: session.id,
+        itemId: card.event.itemId,
+        decision: "accept",
+        answers: { apple_plan_option: ["peer-mac:studio"] },
+      });
+      await expect(answer).resolves.toMatchObject({ decision: "accept", answers: { apple_plan_option: ["peer-mac:studio"] } });
+    });
+
     it("cancels a Codex steering card when the turn completes", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({

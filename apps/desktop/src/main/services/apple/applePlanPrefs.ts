@@ -54,6 +54,8 @@ type SpendConsentRow = {
 type AtomicPrefPayload = {
   value: string;
   label: string | null;
+  /** A remembered paid choice's price (`applePlanPriceKey`), in the same atomic JSON as its value. */
+  price?: string | null;
   updatedAt: string;
   updatedBy: ApplePlanWriterKind;
 };
@@ -122,6 +124,7 @@ function rowToPreference(row: PrefRow): ApplePlanPreference | null {
       slot: row.slot,
       value,
       label: typeof parsed.label === "string" && parsed.label.trim() ? parsed.label.trim() : null,
+      price: typeof parsed.price === "string" && parsed.price.trim() ? parsed.price.trim() : null,
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
       updatedBy: writer,
     };
@@ -193,13 +196,13 @@ export function createApplePlanPrefsStore(deps: {
   }): {
     laneDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
     projectDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
-    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null }>>;
+    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null }>>;
   } => {
     const projectId = normalizeProjectId(input.projectId);
     const laneScope = laneScopeOf(input.laneId);
     const projectDefaults = readScope(projectId, "");
     const laneDefaults = laneScope ? readScope(projectId, laneScope) : {};
-    const resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null }>> = {};
+    const resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; label: string | null; price?: string | null }>> = {};
 
     const chatIos = typeof input.chatIosOverride === "string" && input.chatIosOverride.trim()
       ? input.chatIosOverride.trim()
@@ -212,12 +215,12 @@ export function createApplePlanPrefsStore(deps: {
       }
       const lanePref = laneDefaults[slot];
       if (lanePref) {
-        resolved[slot] = { value: lanePref.value, source: "lane-default", label: lanePref.label };
+        resolved[slot] = { value: lanePref.value, source: "lane-default", label: lanePref.label, ...(lanePref.price ? { price: lanePref.price } : {}) };
         continue;
       }
       const projPref = projectDefaults[slot];
       if (projPref) {
-        resolved[slot] = { value: projPref.value, source: "project-default", label: projPref.label };
+        resolved[slot] = { value: projPref.value, source: "project-default", label: projPref.label, ...(projPref.price ? { price: projPref.price } : {}) };
       }
     }
 
@@ -231,6 +234,8 @@ export function createApplePlanPrefsStore(deps: {
       slot: ApplePlanPrefSlot;
       value: string;
       label?: string | null;
+      /** The price the person agreed to, for a remembered paid choice. */
+      price?: string | null;
     },
     auth: ApplePlanPrefWriteAuth,
   ): ApplePlanPreference => {
@@ -249,7 +254,8 @@ export function createApplePlanPrefsStore(deps: {
     const laneScope = laneScopeOf(input.laneId);
     const label = typeof input.label === "string" && input.label.trim() ? input.label.trim() : null;
     const updatedAt = now().toISOString();
-    const payload: AtomicPrefPayload = { value, label, updatedAt, updatedBy: writer };
+    const price = typeof input.price === "string" && input.price.trim() ? input.price.trim() : null;
+    const payload: AtomicPrefPayload = { value, label, ...(price ? { price } : {}), updatedAt, updatedBy: writer };
 
     deps.db.run(
       `insert into apple_plan_preferences (project_id, lane_scope, slot, entry_json)
@@ -265,6 +271,7 @@ export function createApplePlanPrefsStore(deps: {
       slot: input.slot,
       value,
       label,
+      price,
       updatedAt,
       updatedBy: writer,
     };
