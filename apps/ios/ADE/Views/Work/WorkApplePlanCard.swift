@@ -215,7 +215,8 @@ struct WorkApplePlanCard: View {
   private static let padding: CGFloat = 16
   private static let footerGap: CGFloat = 14
 
-  private var allRows: [WorkApplePlanOption] { card.options.filter { $0.id != "check-again" } }
+  // Checklist fixes are that line's button, never a build place.
+  private var allRows: [WorkApplePlanOption] { card.options.filter { $0.id != "check-again" && !$0.fix } }
   private var teams: [WorkApplePlanTeam] {
     var seen = Set<String>()
     return allRows.compactMap(\.team).filter { seen.insert($0.id).inserted }
@@ -242,6 +243,11 @@ struct WorkApplePlanCard: View {
     rememberChoice ?? (card.canRemember && !WorkApplePlanWords.publishes(selected, intent: card.intent))
   }
   private var blocked: Bool { card.checklist.contains { !$0.ok } }
+  /// Nothing can run yet (desktop's rule): the brain sent Check again and every
+  /// row, on every team, needs setting up. The main button checks again.
+  private var setupOnly: Bool {
+    checkAgain != nil && !allRows.isEmpty && allRows.allSatisfy { $0.unavailable != nil }
+  }
   private var locked: Bool { busy || sending != nil }
   private var regular: Bool { sizeClass == .regular }
   private var question: String { WorkApplePlanWords.question(card) }
@@ -414,12 +420,16 @@ struct WorkApplePlanCard: View {
           .foregroundStyle(WorkApplePlanInk.ink3)
           .oneLine()
       }
-      Text(question)
-        .font(font(17, .semibold))
-        .tracking(-0.25)
-        .foregroundStyle(WorkApplePlanInk.ink)
-        .oneLine()
-        .accessibilityAddTraits(.isHeader)
+      // One line at the heading's size; a long question has shorter words for a
+      // narrow phone, and the heading never shrinks below the captions.
+      ViewThatFits(in: .horizontal) {
+        heading(question).fixedSize()
+        if let short = narrowQuestion { heading(short).fixedSize() }
+        heading(narrowQuestion ?? question).lineLimit(1).minimumScaleFactor(0.8)
+      }
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(question)
+      .accessibilityAddTraits(.isHeader)
       // The ship card keeps one line on what TestFlight is; the others are just the question.
       if card.intent == "ship", let explainer = card.explainer {
         Text(explainer)
@@ -437,7 +447,7 @@ struct WorkApplePlanCard: View {
         .font(font(13))
         .oneLine()
       Text("·").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3).accessibilityHidden(true)
-      Menu {
+      ADEMenu {
         ForEach(teams, id: \.id) { option in
           Button {
             chooseTeam(option.id)
@@ -470,6 +480,19 @@ struct WorkApplePlanCard: View {
     selectedId = stay?.id
     rememberChoice = nil
     keep()
+  }
+
+  /// The brain's narrow question, else the phone's own shorter words.
+  private var narrowQuestion: String? {
+    card.questionNarrow.map { WorkApplePlanWords.friendly($0) }.flatMap { $0.isEmpty ? nil : $0 }
+      ?? WorkApplePlanWords.shortQuestion(question)
+  }
+
+  private func heading(_ text: String) -> some View {
+    Text(text)
+      .font(font(17, .semibold))
+      .tracking(-0.25)
+      .foregroundStyle(WorkApplePlanInk.ink)
   }
 
   private func sectionTitle(_ text: String) -> some View {
@@ -618,13 +641,17 @@ struct WorkApplePlanCard: View {
 
   @ViewBuilder
   private func subtitleLine(_ line: String, option: WorkApplePlanOption, title: String) -> some View {
-    HStack(spacing: 6) {
-      Text(line)
-        .font(font(13))
-        .foregroundStyle(WorkApplePlanInk.ink2)
-        .oneLine()
-        .accessibilityHidden(true)
-      if !option.needs.isEmpty { infoTip(option, title: title) }
+    let text = Text(line).font(font(13)).foregroundStyle(WorkApplePlanInk.ink2)
+    // Full size whenever it fits; shrinking is only the safety net.
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 6) {
+        text.fixedSize().accessibilityHidden(true)
+        if !option.needs.isEmpty { infoTip(option, title: title) }
+      }
+      HStack(spacing: 6) {
+        text.oneLine().accessibilityHidden(true)
+        if !option.needs.isEmpty { infoTip(option, title: title) }
+      }
     }
   }
 
@@ -716,11 +743,13 @@ struct WorkApplePlanCard: View {
   private func metaLine(_ option: WorkApplePlanOption) -> some View {
     if let reason = option.unavailable {
       let why = Text(reason).font(font(13, .medium)).foregroundStyle(WorkApplePlanInk.warn)
-      // One line: Check again stays inside Set it up when there's no room beside it.
+      // Each on one line: the controls move under the reason when there's no room beside it.
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 14) { why.fixedSize(); setUpLink(option).fixedSize(); checkAgainTextButton.fixedSize() }
-        HStack(spacing: 14) { why.fixedSize(); setUpLink(option).fixedSize() }
-        why.oneLine()
+        VStack(alignment: .leading, spacing: 4) {
+          why.oneLine()
+          HStack(spacing: 14) { setUpLink(option).fixedSize(); checkAgainTextButton.fixedSize() }
+        }
       }
     } else {
       let cost: Text = {
@@ -765,7 +794,7 @@ struct WorkApplePlanCard: View {
 
   @ViewBuilder
   private var checkAgainTextButton: some View {
-    if let checkAgain {
+    if let checkAgain, !setupOnly {
       Button {
         answer(checkAgain.id, remember: false, spend: false)
       } label: {
@@ -804,7 +833,7 @@ struct WorkApplePlanCard: View {
           }
         }
       }
-      if let checkAgain {
+      if let checkAgain, !setupOnly {
         pillButton("Check again", symbol: "arrow.clockwise", spinning: sending == checkAgain.id) {
           answer(checkAgain.id, remember: false, spend: false)
         }
@@ -868,7 +897,7 @@ struct WorkApplePlanCard: View {
 
   @ViewBuilder
   private var rememberBox: some View {
-    if card.canRemember {
+    if card.canRemember && !setupOnly {
       Button {
         ADEHaptics.light()
         rememberChoice = !remember
@@ -914,17 +943,23 @@ struct WorkApplePlanCard: View {
       .buttonStyle(.plain)
       .disabled(locked)
 
-      let enabled = !locked && selected != nil && !blocked
+      let enabled = !locked && (setupOnly || (selected != nil && !blocked))
       Button {
-        guard let selected, enabled else { return }
+        guard enabled else { return }
         ADEHaptics.light()
-        answer(selected.id, remember: card.canRemember && remember, spend: WorkApplePlanWords.isPaid(selected))
+        if setupOnly, let checkAgain {
+          answer(checkAgain.id, remember: false, spend: false)
+        } else if let selected {
+          answer(selected.id, remember: card.canRemember && remember, spend: WorkApplePlanWords.isPaid(selected))
+        }
       } label: {
         HStack(spacing: 6) {
-          if let selected, sending == selected.id {
+          if let id = setupOnly ? checkAgain?.id : selected?.id, sending == id {
             ProgressView().controlSize(.small).tint(Color.white)
+          } else if setupOnly {
+            Image(systemName: "arrow.clockwise").font(font(13, .bold))
           }
-          primaryLabel
+          if setupOnly { Text("Check again").lineLimit(1) } else { primaryLabel }
         }
         .font(font(15, .semibold))
         .foregroundStyle(enabled ? Color.white : WorkApplePlanInk.offInk)
@@ -937,7 +972,7 @@ struct WorkApplePlanCard: View {
       }
       .buttonStyle(.plain)
       .disabled(!enabled)
-      .accessibilityHint(blocked ? "Finish the steps above first" : "")
+      .accessibilityHint(blocked && !setupOnly ? "Finish the steps above first" : "")
     }
   }
 

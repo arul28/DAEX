@@ -188,7 +188,8 @@ struct WorkApplePhoneLinkCard: View {
         let sent = try await sync.sendApplePreviewToPhone(laneId: laneId, previewId: nil)
         if sent.ready, let url = try await current() { return url }
         if !sent.ready, let message = sent.message, !message.isEmpty {
-          problem = message
+          // The computer's longer words for a stopped preview, in one short line.
+          problem = message.localizedCaseInsensitiveContains("no app preview") ? "Preview ended. Ask to restart it." : message
           return nil
         }
       }

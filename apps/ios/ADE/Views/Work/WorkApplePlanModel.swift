@@ -36,6 +36,8 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   /// Ship with several Apple teams: the team this row signs with. The card
   /// shows one team's rows at a time under "Apple team: <label> · Change".
   var team: WorkApplePlanTeam? = nil
+  /// A checklist line's fix ("Fix it for me"), not a place to run.
+  var fix = false
 }
 
 struct WorkApplePlanTeam: Hashable {
@@ -65,6 +67,8 @@ struct WorkApplePlanCardModel: Hashable {
   let question: String
   /// One plain sentence on what this is. Only the ship card shows it.
   var explainer: String? = nil
+  /// The brain's shorter question for a narrow phone (`questionNarrow`).
+  var questionNarrow: String? = nil
   /// What must be true first; the main button stays off while a line is not ok.
   var checklist: [WorkApplePlanCheck] = []
   var options: [WorkApplePlanOption]
@@ -150,7 +154,8 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
       team: (entry["team"] as? [String: Any]).flatMap { team in
         guard let id = planText(team["id"]), let label = planText(team["label"]) else { return nil }
         return WorkApplePlanTeam(id: id, label: label)
-      }
+      },
+      fix: planTrue(entry["fix"])
     )
   }
   guard !options.isEmpty else { return nil }
@@ -170,6 +175,7 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
     intent: intent,
     question: question,
     explainer: planText(raw["explainer"]),
+    questionNarrow: planText(raw["questionNarrow"]),
     checklist: checklist,
     options: options,
     canRemember: planTrue(raw["canRemember"]),
@@ -340,6 +346,14 @@ enum WorkApplePlanWords {
     return friendly(card.question, fallback: "Which option would you like to use?")
   }
 
+  /// A question's shorter words, for when the full one doesn't fit one line.
+  static func shortQuestion(_ question: String) -> String? {
+    let short = [
+      "How do you want to test the app on your phone?": "How do you want to test on your phone?",
+    ]
+    return short[question]
+  }
+
   static func costText(_ option: WorkApplePlanOption) -> String {
     friendly(option.costBadge, fallback: option.costKind == "free" ? "Free" : "Uses credits")
   }
@@ -442,7 +456,7 @@ enum WorkApplePlanCardFixtures {
         cloudIphone.merging(["id": "cloud-mac:test", "label": "\(Brand.cloudName) Mac", "subtitle": "Runs on a Mac in the cloud.", "eta": "3–5 min"]) { _, new in new },
       ]]
     case "my-iphone":
-      card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How should I get it on your phone?", "options": [
+      card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How do you want to test the app on your phone?", "options": [
         // The brain's own phone words (`onPhone`); the other rows are derived on the phone.
         opt(["id": "physical-iphone", "label": "Plug in your iPhone",
              "onPhone": ["label": "Plug into your Mac Studio",
@@ -471,7 +485,7 @@ enum WorkApplePlanCardFixtures {
       ]]
     case "share":
       card = ["planId": "ap_mock_share", "intent": "share", "question": "How do you want to share your app?", "options": [
-        opt(["id": "appdrop", "label": "Install link", "subtitle": "One link, each friend sets up once.",
+        opt(["id": "appdrop", "label": "Install link", "subtitle": "Send friends a link.",
              "needs": ["Each friend turns on Developer Mode.", "Then adds AppDrop’s VPN profile.", "A free Apple ID needs a weekly refresh.", "Anyone with the link can install it."],
              "eta": "5–10 min per friend", "recommended": true]),
         opt(["id": "testflight", "label": "TestFlight", "subtitle": "No setup on their phones.",
@@ -502,6 +516,15 @@ enum WorkApplePlanCardFixtures {
                 opt(["id": "release-peer-mac:\(studio):team:TEAM2SELF", "machineKey": studio, "team": arul, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.", "eta": "15–30 min"]),
                 opt(["id": "release-cloud:team:TEAM2SELF", "team": arul, "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "eta": "20–40 min", "costBadge": "Included"]),
               ]]
+    case "setup":
+      // Nothing can run yet: every row is set up first, then Check again.
+      card = ["planId": "ap_mock_setup", "intent": "preview", "question": "Where should I open your app?", "options": [
+        opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Streams here, live.", "eta": "About 1 min",
+             "unavailable": "Offline", "setup": ["Turn on your Mac Studio.", "Open \(Brand.name) on it.", "Then tap Check again."]]),
+        opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "A simulator on your MacBook.", "eta": "About 1 min",
+             "unavailable": "Asleep", "setup": ["Wake your MacBook.", "Then tap Check again."]]),
+        opt(["id": "check-again", "label": "Check again", "subtitle": "Looks for your Macs again."]),
+      ]]
     case "legacy":
       // An older brain: no needs, eta, unavailable, setup, checklist or machine key.
       card = ["planId": "ap_mock_legacy", "intent": "preview", "question": "Where should I run the iPhone Simulator?", "options": [
