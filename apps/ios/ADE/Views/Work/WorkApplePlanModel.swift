@@ -367,7 +367,9 @@ enum WorkApplePlanCardFixtures {
              "needs": ["Your app opens on an iPhone simulator on your Mac Studio and streams here, so you can tap around.", "Your Mac Studio just needs to be on. Nothing to install."],
              "eta": "About 1 min", "recommended": true]),
         opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs on an iPhone simulator on your MacBook.",
-             "needs": ["Your app opens on an iPhone simulator on your MacBook and streams here.", "Your MacBook just needs to be on and awake."], "eta": "About 1 min"]),
+             "needs": ["Your app opens on an iPhone simulator on your MacBook and streams here.", "Your MacBook just needs to be on and awake."], "eta": "About 1 min",
+             // An offline Mac is a row with its reason, not a line under the question.
+             "unavailable": "Offline", "setup": ["Turn on your MacBook and open \(Brand.name) on it.", "Then ask me again."]]),
         opt(["id": "expo-go", "label": "Your iPhone, with Expo Go", "subtitle": "Scan a code to open it in the Expo Go app.",
              "needs": ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera and your app opens in Expo Go.", "Your computer sends the app to your phone, so it works while your computer is on. Changes show up on your phone right away."],
              "eta": "About 1 min"]),

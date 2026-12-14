@@ -5,7 +5,8 @@ import UIKit
 // one `daex apple plan <intent> --ask` posts. The desktop twin is
 // `ApplePlanCard.tsx` + `applePlanCard.css`: the question, one grouped list of
 // places to run, real app-style tiles, cost and time on the right, and one
-// violet button that names what it does. User-only on every surface: the
+// violet button that names what it does. On a phone, cost and time sit on
+// one quiet line under each row's words instead of a right-hand column. User-only on every surface: the
 // answer this card sends is the person's own pick. The model, parser and
 // words live in `WorkApplePlanModel.swift`.
 
@@ -34,6 +35,9 @@ enum WorkApplePlanInk {
   static let warn = planDynamic(light: planHex(0xB85F00), dark: planHex(0xFFB15C))
   static let checkGreen = planHex(0x19B46A)
   static let popover = planDynamic(light: .white, dark: planHex(0x221E2C))
+  /// A main button that can't be pressed yet: still readable, clearly off.
+  static let offFill = planDynamic(light: planHex(0xE4DEFB), dark: planHex(0x6D4AFF, 0.3))
+  static let offInk = planDynamic(light: planHex(0x4E3F9E), dark: Color.white.opacity(0.62))
 }
 
 // MARK: - Tiles
@@ -175,6 +179,8 @@ struct WorkApplePlanCard: View {
   @State private var sending: String?
   @State private var measuredBody: CGFloat?
   @State private var footerHeight: CGFloat = 104
+  /// The choices scroll and their end is out of sight: the bottom edge fades.
+  @State private var moreBelow = false
 
   private enum RefreshState { case ready, asking, sent, failed }
 
@@ -244,6 +250,20 @@ struct WorkApplePlanCard: View {
       }
       .frame(height: bodyHeight)
       .scrollBounceBehavior(.basedOnSize)
+      .onScrollGeometryChange(for: Bool.self) { geo in
+        geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height) > 4
+      } action: { _, next in
+        moreBelow = next
+      }
+      .mask {
+        // A soft fade at the bottom edge says there is more to scroll to.
+        VStack(spacing: 0) {
+          Rectangle()
+          LinearGradient(colors: [.black, .black.opacity(moreBelow ? 0 : 1)], startPoint: .top, endPoint: .bottom)
+            .frame(height: 36)
+        }
+      }
+      .animation(.easeOut(duration: 0.15), value: moreBelow)
       .onPreferenceChange(WorkApplePlanBodyHeightKey.self) { height in
         if measuredBody.map({ abs($0 - height) > 0.5 }) ?? true { measuredBody = height }
       }
@@ -467,23 +487,27 @@ struct WorkApplePlanCard: View {
       HStack(alignment: .center, spacing: 12) {
         WorkApplePlanTile(option: option)
           .opacity(off ? 0.6 : 1)
-        VStack(alignment: .leading, spacing: 3) {
-          titleLine(title, recommended: option.recommended && !off)
-            // VoiceOver reads the row once here and picks it from here; the
-            // "?" and the right-hand buttons stay their own elements.
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel([title, option.recommended && !off ? "Recommended" : nil, line.isEmpty ? nil : line]
-              .compactMap { $0 }.joined(separator: ". "))
-            .accessibilityAddTraits(off ? [] : (active ? [.isButton, .isSelected] : .isButton))
-            .accessibilityAction { select(option) }
-          if !line.isEmpty {
-            subtitleLine(line, option: option, title: title)
+        VStack(alignment: .leading, spacing: 4) {
+          VStack(alignment: .leading, spacing: 3) {
+            titleLine(title, recommended: option.recommended && !off)
+              // VoiceOver reads the row once here and picks it from here; the
+              // "?" and the cost line's buttons stay their own elements.
+              .accessibilityElement(children: .ignore)
+              .accessibilityLabel([title, option.recommended && !off ? "Recommended" : nil, line.isEmpty ? nil : line]
+                .compactMap { $0 }.joined(separator: ". "))
+              .accessibilityAddTraits(off ? [] : (active ? [.isButton, .isSelected] : .isButton))
+              .accessibilityAction { select(option) }
+            if !line.isEmpty {
+              subtitleLine(line, option: option, title: title)
+            }
           }
+          .opacity(off ? 0.6 : 1)
+          // A phone: cost and time under the words, not beside them.
+          if !regular { metaLine(option) }
         }
-        .opacity(off ? 0.6 : 1)
         .frame(maxWidth: .infinity, alignment: .leading)
-        costColumn(option)
         if regular {
+          costColumn(option)
           radio(active: active)
             .opacity(off ? 0 : 1)
         }
@@ -602,27 +626,9 @@ struct WorkApplePlanCard: View {
           .foregroundStyle(WorkApplePlanInk.warn)
           .multilineTextAlignment(.trailing)
           .fixedSize(horizontal: false, vertical: true)
-        let links = Group {
-          if !option.setup.isEmpty || !option.needs.isEmpty {
-            Button {
-              ADEHaptics.light()
-              setupOpen = setupOpen == option.id ? nil : option.id
-            } label: {
-              Text("Set it up")
-                .font(font(13, .semibold))
-                .underline(true, color: WorkApplePlanInk.live)
-                .foregroundStyle(WorkApplePlanInk.live)
-                .padding(.vertical, 2)
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(setupOpen == option.id ? "Open" : "Closed")
-          }
+        HStack(spacing: 12) {
+          setUpLink(option)
           checkAgainTextButton
-        }
-        if regular {
-          HStack(spacing: 12) { links }
-        } else {
-          VStack(alignment: .trailing, spacing: 4) { links }
         }
       } else if option.costOutside {
         if option.outsideReady == true {
@@ -655,9 +661,58 @@ struct WorkApplePlanCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
     }
-    // A phone gives the words the room: the right edge keeps one narrow column.
-    .frame(width: regular ? nil : 100, alignment: .trailing)
-    .fixedSize(horizontal: regular && !option.costOutside, vertical: false)
+    .frame(maxWidth: option.costOutside ? 132 : nil, alignment: .trailing)
+    .fixedSize(horizontal: !option.costOutside, vertical: false)
+  }
+
+  /// A phone's cost and time: one quiet line under the row's words
+  /// ("Free · About 1 min"), or why it isn't ready with Set it up.
+  @ViewBuilder
+  private func metaLine(_ option: WorkApplePlanOption) -> some View {
+    if let reason = option.unavailable {
+      WorkApplePlanFlowLayout(spacing: 14, lineSpacing: 4) {
+        Text(reason)
+          .font(font(13, .medium))
+          .foregroundStyle(WorkApplePlanInk.warn)
+        setUpLink(option)
+        checkAgainTextButton
+      }
+    } else {
+      let cost: Text = {
+        if option.costOutside, option.outsideReady == true {
+          return (Text(Image(systemName: "checkmark")).font(font(10.5, .bold)) + Text(" Apple account connected"))
+            .font(font(13, .semibold))
+            .foregroundStyle(WorkApplePlanInk.live)
+        }
+        if option.costOutside {
+          return Text(WorkApplePlanWords.costText(option)).font(font(13)).foregroundStyle(WorkApplePlanInk.ink2)
+        }
+        return Text(WorkApplePlanWords.costText(option))
+          .font(font(13, .semibold))
+          .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.lilac : WorkApplePlanInk.live)
+      }()
+      let eta = option.eta.map { Text("  ·  \($0)").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3) } ?? Text("")
+      (cost + eta)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  @ViewBuilder
+  private func setUpLink(_ option: WorkApplePlanOption) -> some View {
+    if !option.setup.isEmpty || !option.needs.isEmpty {
+      Button {
+        ADEHaptics.light()
+        setupOpen = setupOpen == option.id ? nil : option.id
+      } label: {
+        Text("Set it up")
+          .font(font(13, .semibold))
+          .underline(true, color: WorkApplePlanInk.live)
+          .foregroundStyle(WorkApplePlanInk.live)
+          .padding(.vertical, 2)
+      }
+      .buttonStyle(.plain)
+      .accessibilityValue(setupOpen == option.id ? "Open" : "Closed")
+    }
   }
 
   @ViewBuilder
@@ -825,13 +880,12 @@ struct WorkApplePlanCard: View {
           primaryLabel
         }
         .font(font(15, .semibold))
-        .foregroundStyle(Color.white)
+        .foregroundStyle(enabled ? Color.white : WorkApplePlanInk.offInk)
         .padding(.horizontal, 18)
         .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
-        .background(WorkApplePlanInk.violetInk, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+        .background(enabled ? WorkApplePlanInk.violetInk : WorkApplePlanInk.offFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(enabled ? 0.14 : 0), lineWidth: 0.5))
         .shadow(color: enabled ? planHex(0x6D4AFF, 0.45) : .clear, radius: 10, y: 6)
-        .opacity(enabled ? 1 : 0.45)
         .contentShape(Capsule())
       }
       .buttonStyle(.plain)

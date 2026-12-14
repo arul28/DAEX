@@ -607,9 +607,9 @@ extension WorkChatSessionView {
           }
         },
         fallbackProvider: chatSummaryContext.provider,
-        maxCardHeight: workInlinePendingInputMaxHeight(
-          transcriptViewportHeight: transcriptVisibleHeight
-        ),
+        maxCardHeight: question.applePlanCard == nil
+          ? workInlinePendingInputMaxHeight(transcriptViewportHeight: transcriptVisibleHeight)
+          : max(240, transcriptVisibleHeight * 0.85),
         answerError: errorMessage,
         onRefreshApplePlan: applePlanRefreshHandler(question.id)
       )
@@ -1406,7 +1406,7 @@ extension WorkChatSessionView {
         },
         onDismiss: pendingQuestionDismissHandler(model.id, dismissible: model.dismissible),
         fallbackProvider: chatSummaryContext.provider,
-        maxCardHeight: pendingInputMaxHeight,
+        maxCardHeight: model.applePlanCard == nil ? pendingInputMaxHeight : applePlanMaxHeight,
         answerError: errorMessage,
         onRefreshApplePlan: applePlanRefreshHandler(model.id)
       )
