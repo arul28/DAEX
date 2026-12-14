@@ -644,23 +644,25 @@ const physicalIphoneSetup = (mac: string) => [
   "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
   "Keep the phone unlocked, then tap Check again.",
 ];
-/** The same, for the person holding the phone the card is read on. */
-const physicalIphoneOnPhone = (mac: string, ready: boolean): ApplePlanOnPhone => ({
+/**
+ * The same, for a card read on a phone. That phone may not be the plugged-in
+ * one, so the copy names the ready phone by its device name, or says "your
+ * iPhone" when no name is known; it never claims "this iPhone".
+ */
+const physicalIphoneOnPhone = (mac: string, ready: boolean, deviceName: string | null = null): ApplePlanOnPhone => {
+  const named = deviceName?.trim();
+  const phone = named && !/^iphone$/i.test(named) ? named : "your iPhone";
   // Not ready yet: the cable is the next step. Ready: it's already paired.
-  label: ready ? `Install from ${mac}` : `Plug into ${mac}`,
-  subtitle: ready ? `${capitalized(mac)} installs it on this iPhone.` : `${capitalized(mac)} installs it on this iPhone over a cable.`,
-  needs: [
-    `${capitalized(mac)} installs the app on this iPhone directly, like Xcode does.`,
-    "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
-  ],
-  setup: [
-    `Plug this iPhone into ${mac} with a cable. After the first time, being on the same Wi‑Fi is enough.`,
-    "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
-    "First time only: open Settings › Privacy & Security on this iPhone, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep it plugged in for a minute, then look again.",
-    "This iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
-    "Keep this iPhone unlocked, then tap Check again.",
-  ],
-});
+  return {
+    label: ready ? `Install from ${mac}` : `Plug into ${mac}`,
+    subtitle: `${capitalized(mac)} installs it on ${phone} over a cable.`,
+    needs: [
+      `${capitalized(mac)} installs the app on ${phone} directly, like Xcode does.`,
+      "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
+    ],
+    setup: physicalIphoneSetup(mac),
+  };
+};
 
 /** Why no iPhone is ready for a direct install, in a word or two. */
 function phoneUnavailable(devices: readonly ApplePlanPhysicalIphone[]): string {
@@ -1454,9 +1456,9 @@ export function resolveMobilePlan(input: {
           id: `physical-iphone:${device.udid}`,
           label: phoneName(device, facts.physicalIphone.devices),
           subtitle: physicalIphoneSubtitle(mac),
-          // On the phone, one ready phone is the one in their hand.
-          // Several ready phones: the desktop's names tell them apart.
-          ...(ready.length === 1 ? { onPhone: physicalIphoneOnPhone(mac, true) } : {}),
+          // One ready phone gets phone words naming it; several keep the
+          // desktop's names, which tell them apart.
+          ...(ready.length === 1 ? { onPhone: physicalIphoneOnPhone(mac, true, device.name) } : {}),
           eta: "2–4 min",
           recommended: device.udid === facts.physicalIphone.savedUdid || ready.length === 1,
           cost: free,

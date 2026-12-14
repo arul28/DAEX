@@ -4486,17 +4486,17 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "costBadge": "Free",
         "onPhone": {
           "label": "Plug into your Mac Studio",
-          "subtitle": "Your Mac Studio installs it on this iPhone over a cable.",
+          "subtitle": "Your Mac Studio installs it on your iPhone over a cable.",
           "needs": [
-            "Your Mac Studio installs the app on this iPhone directly, like Xcode does.",
+            "Your Mac Studio installs the app on your iPhone directly, like Xcode does.",
             "Free. With a free Apple ID the app works for 7 days, then I reinstall it."
           ],
           "setup": [
-            "Plug this iPhone into your Mac Studio with a cable. After the first time, being on the same Wi‑Fi is enough.",
-            "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
-            "First time only: open Settings › Privacy & Security on this iPhone, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep it plugged in for a minute, then look again.",
-            "This iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
-            "Keep this iPhone unlocked, then tap Check again."
+            "Plug your iPhone into your Mac Studio with a cable. After the first time, being on the same Wi‑Fi is enough.",
+            "Unlock your iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
+            "First time only: on your iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep the phone plugged in for a minute, then look again.",
+            "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
+            "Keep the phone unlocked, then tap Check again."
           ]
         },
         "recommended": false,
@@ -5027,7 +5027,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
 };
 
 /**
- * Preview-only: `?adePendingInputMode=slow&adeApplePlanCard=preview|test|my-iphone|share|ship|ship-ready|ship-teams|receipt|replaced|waiting` makes
+ * Preview-only: `?adePendingInputMode=slow&adeApplePlanCard=preview|test|my-iphone|share|ship|ship-ready|ship-teams|receipt|replaced|waiting|phone-link` makes
  * the blocking card the Apple plan card (`daex apple plan … --ask`), so its
  * cloud-credit confirmation and two-team titles can be checked by eye.
  */
@@ -5036,6 +5036,26 @@ function browserMockApplePlanCardEvents(sessionId: string, at: string): any[] | 
   if (!variant) return null;
   // `waiting`: the open preview card and the agent's one waiting line.
   // `replaced`: an older card a newer one closed. `receipt`: a remembered pick.
+  // `phone-link`: the "Open on this iPhone" cards (`applePhoneLinkCard.ts`)
+  // after a share and a phone preview. Desktop shows their fallback line.
+  if (variant === "phone-link") {
+    const linkCard = (n: number, kind: "install_link" | "expo_go", fallbackText: string, phoneLink: Record<string, unknown>) => ({
+      sessionId,
+      timestamp: at,
+      sequence: 990_010 + n,
+      event: {
+        type: "ade_card", turnId: "mock-question-turn", cardId: `apple-phone-link:${kind}:mock`, variant: "apple_phone_link", state: "terminal",
+        title: "Habit Tracker is ready",
+        subtitle: kind === "install_link" ? "Tap to install it on this iPhone." : "Tap to open it in Expo Go.",
+        actions: [{ id: "open_on_phone", label: "Open on this iPhone", kind: "primary" }],
+        phoneLink, fallbackText,
+      },
+    });
+    return [
+      linkCard(1, "install_link", "Habit Tracker is ready to install: https://appdrop.example/i/habit-tracker", { kind: "install_link", url: "https://appdrop.example/i/habit-tracker", expiresAt: null }),
+      linkCard(2, "expo_go", `Habit Tracker is ready in Expo Go. Open it from ${BRAND.NAME} on your iPhone.`, { kind: "expo_go", laneId: "lane-mobile", expiresAt: null }),
+    ];
+  }
   const key = variant === "waiting" || variant === "replaced" ? "preview" : variant;
   const card = Object.hasOwn(BROWSER_MOCK_APPLE_PLAN_CARDS, key) ? BROWSER_MOCK_APPLE_PLAN_CARDS[key] : null;
   if (!card) return null;
