@@ -210,8 +210,10 @@ Beta is an update track of the normal install, not a separate app: same
   computer (Desktop, headless Brain, CLI) syncs the canonical track from
   `GET /updates/policy` into `~/.ade/update-track.json`, and DAEX Cloud follows
   it too (returning safely to Stable once Stable's version and `DB_COMPAT_LEVEL`
-  catch up to the persistent disk). When signed out, Settings and
-  `daex update track [stable|beta]` manage `~/.ade/update-track.json` locally.
+  catch up to the persistent disk). `daex update track [stable|beta]` on any
+  signed-in computer sets that same account choice. When signed out, Settings
+  and `daex update track [stable|beta]` manage `~/.ade/update-track.json` on
+  this computer only.
 - **Traffic Cop feed and instant kill switch**: packaged builds and CLI
   updaters query `/updates/feed/:track/:filename` (with Bearer auth when signed
   in, omitted when signed out; `Authorization` is strictly cleared before
@@ -544,7 +546,10 @@ Beta is an update track of the normal install, not a separate app: same
   after a timeout waits on the canary's install still landing instead of
   sending it twice.
 - `daex brain update` with `latest` follows the machine's track;
-  `daex update track [stable|beta]` inspects or updates the track.
+  `daex update track [stable|beta]` inspects or switches the account's one
+  choice when signed in (every signed-in computer and DAEX Cloud) and this
+  computer's saved choice when signed out. Each computer installs the chosen
+  track's build on its next update check.
 
 Beta builds come from `.github/workflows/beta.yml`.
 

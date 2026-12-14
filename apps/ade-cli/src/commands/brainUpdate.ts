@@ -2565,6 +2565,7 @@ export async function runBrainUpdateCommand(
       let accountTrack: UpdateTrack | null = null;
       let ring: string | null = null;
       let halted = false;
+      let accountTrackError: string | null = null;
       if (tc.baseUrl && tc.auth?.accessToken) {
         try {
           const policy = await (deps.fetchTrafficCopPolicy ?? fetchTrafficCopPolicy)({
@@ -2577,6 +2578,10 @@ export async function runBrainUpdateCommand(
           ring = policy.ring;
           halted = policy.halted;
         } catch (error) {
+          // The read still answers with this computer's saved choice; the line
+          // says why the account's choice is missing instead of reading "local"
+          // as "signed out".
+          accountTrackError = error instanceof Error ? error.message : String(error);
           captureError(error, {
             handled: true,
             level: "warning",
@@ -2591,6 +2596,7 @@ export async function runBrainUpdateCommand(
         runningTrack,
         localTrack,
         accountTrack,
+        ...(accountTrackError ? { accountTrackError } : {}),
         ring,
         halted,
         scope: accountTrack ? "account" : "local",
@@ -2637,13 +2643,16 @@ export async function runBrainUpdateCommand(
       ok: true,
       action: "update-track",
       track: target,
+      runningTrack,
+      localTrack: compatHold ? localTrack : target,
+      accountTrack: accountUpdated ? target : null,
       scope: accountUpdated ? "account" : "local",
       ...(compatHold ? { compatHold } : {}),
       message: compatHold
         ? `Account track set to ${updateTrackLabel(target)}. This machine stays safely on ${updateTrackLabel(runningTrack)} until ${updateTrackLabel(target)} catches up: ${compatHold}`
         : accountUpdated
-          ? `Account update track set to ${updateTrackLabel(target)} (applies to all signed-in computers and ${BRAND.CLOUD_NAME}). Run \`${BRAND.CLI} update\` to install.`
-          : `Local update track set to ${updateTrackLabel(target)}. Run \`${BRAND.CLI} update\` to install.`,
+          ? `Account update track set to ${updateTrackLabel(target)} for every signed-in computer and ${BRAND.CLOUD_NAME}. Each installs ${updateTrackLabel(target)}'s build on its next update check; run \`${BRAND.CLI} update\` here to install it on this computer now.`
+          : `This computer's update track set to ${updateTrackLabel(target)}. Run \`${BRAND.CLI} update\` to install it here.`,
     };
   }
 
