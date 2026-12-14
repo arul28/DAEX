@@ -97,13 +97,6 @@ type AccountBridgeOptions = {
     currentOwnerUserId: string | null,
     options?: AccountMachineReconciliationOptions,
   ) => AccountMachineReconciliationResult;
-  /**
-   * Clear a removed machine's Activity. Removal deletes one directory row, and
-   * nothing in that path has ever touched the Activity store, so the machine's
-   * items survive it. Injected rather than imported so the bridge keeps no
-   * dependency on the attention stack.
-   */
-  purgeMachineActivity?: (machineKey: string) => Promise<void>;
   /** Remove account-origin local credentials on sign-out or account switch. */
   purgeAccountCredentials?: () => void;
   /**
@@ -132,10 +125,8 @@ type AccountBridgeOptions = {
    *
    * Reported from here rather than from the IPC handler because only this
    * function knows WHICH half failed. The directory delete is the authoritative
-   * membership change; the Activity purge that follows it is a local cleanup
-   * that rethrows so the user can retry. From outside, that rethrow looks like a
-   * failed removal — the machine is off the account either way — and telemetry
-   * that said so would be wrong about the only thing it reports.
+   * membership change, and the account server clears the machine's Activity as
+   * part of it.
    *
    * Nothing about the machine travels: no key, no name, no account id. The
    * caller owns the event vocabulary, so this bridge keeps no analytics
@@ -403,7 +394,9 @@ export function createBrainRefreshBroker(
 ): AccountRefreshBroker | null {
   const call = createBrainAccountActionCaller(pool, timeoutMs);
   if (!call) return null;
-  return createAccountRefreshBroker({ requestToken: () => call("getToken") });
+  return createAccountRefreshBroker({
+    requestToken: (request) => call("getToken", request ? { ...request } : undefined),
+  });
 }
 
 /**
@@ -1212,9 +1205,14 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
     },
 
     removeMachine: async (machineKey: string): Promise<AdeAccountMachineRemovalResult> => {
-      // Directory removal first: it is the authoritative membership change, and
-      // a purge that landed against a machine still on the roster would just be
-      // refilled by its next publish.
+      // One call does it all: the account server takes the machine off the
+      // roster AND clears its Activity at the relay (with directory provenance),
+      // and answers `activity_purge_failed` (AccountMachineActivityPurgeError)
+      // when the second half did not land. A retry is safe: the server purges
+      // a key it no longer lists. There is no second, client-side purge: the
+      // removal signs the machine out, the relay then refuses every account
+      // token issued before it (`account_token_stale`), so a purge sent right
+      // after with this computer's token was refused every time.
       let result: AdeAccountMachineRemovalResult;
       try {
         result = await directoryService().deleteMachine(machineKey);
@@ -1234,21 +1232,6 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
         options.recordMachineRemoved?.("completed");
       } catch {
         // Same: the removal already happened and the caller must still see it.
-      }
-      try {
-        await options.purgeMachineActivity?.(machineKey);
-      } catch (error) {
-        options.logger?.warn("account.machine_activity_purge_failed", {
-          machineKey,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        // Surfaced, not swallowed: the machine is off the account but its work
-        // is still in Activity, and only the user can decide to retry. The
-        // purge is idempotent, so retrying removal is safe.
-        throw new Error(
-          `The machine was removed from your ${BRAND.NAME} account, but its Activity could not be cleared. `
-          + "Try removing it again to finish clearing it.",
-        );
       }
       return result;
     },
@@ -1285,20 +1268,7 @@ export function createAccountBridge(options: AccountBridgeOptions): AccountBridg
       } catch {
         // Telemetry never masks the result.
       }
-      try {
-        await options.purgeMachineActivity?.(machineKey);
-      } catch (error) {
-        options.logger?.warn("account.machine_activity_purge_failed", {
-          machineKey,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        // As removal says it: the computer is signed out and its wipe is
-        // recorded, only its Activity is left. Asking again is safe.
-        throw new Error(
-          `The computer was signed out and its wipe is recorded, but its Activity could not be cleared. `
-          + "Try Sign out and wipe again to finish clearing it.",
-        );
-      }
+      // The server cleared its Activity with the wipe request (as removal does).
       return result;
     },
 

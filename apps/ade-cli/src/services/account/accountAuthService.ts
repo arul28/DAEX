@@ -30,6 +30,7 @@ import { isFetchTransportFailure } from "../../../../desktop/src/shared/fetchTra
 import { createRotationJournal } from "./accountSessionRotationJournal";
 import { type DeviceLoginStartOptions, readDeviceStartRetryMs, requestDeviceCodeWithRetry } from "./deviceLoginStart";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { type AccountBrokeredTokenRequest, getBrokeredAccountToken } from "./brokeredAccountToken";
 
 export const ACCOUNT_SESSION_CREDENTIAL_KEY = "account.session.v1";
 /**
@@ -444,7 +445,7 @@ export type AccountActionDomainService = {
   status(): AccountAuthStatus;
   cancelLogin(args: { sessionId?: string }): void;
   signOut(): AccountAuthStatus;
-  getToken(): Promise<string>;
+  getToken(args?: AccountBrokeredTokenRequest): Promise<string>;
   createToken(): Promise<AccountTokenCreateResult>;
 };
 
@@ -1087,7 +1088,7 @@ export function createAccountActionDomainService(
       analytics?.resetAccountIdentity();
       return status;
     },
-    getToken: () => service.getAccessToken(),
+    getToken: (args) => getBrokeredAccountToken(service, args),
     createToken: () => service.createToken(),
   };
 }
@@ -1129,7 +1130,10 @@ export async function callAccountAction(args: {
   } else if (action === "signOut") {
     result = domain.signOut();
   } else if (action === "getToken") {
-    result = await domain.getToken();
+    result = await domain.getToken({
+      forceRefresh: actionArgs.forceRefresh === true,
+      rejectedTokenSha256: readNonEmptyString(actionArgs.rejectedTokenSha256) ?? undefined,
+    });
   } else {
     result = await domain.createToken();
   }
@@ -1150,7 +1154,12 @@ export type AccountRefreshBroker = {
    * broker sees only transport failures; it cannot observe the issuer, so it is
    * never entitled to condemn a session.
    */
-  getAccessToken(options: { forceRefresh: boolean; signal?: AbortSignal }): Promise<string | null>;
+  getAccessToken(options: {
+    forceRefresh: boolean;
+    signal?: AbortSignal;
+    /** The token this process sent and was refused; the broker replaces only that one. */
+    rejectedToken?: string;
+  }): Promise<string | null>;
 };
 
 /**
@@ -1304,6 +1313,13 @@ export function createAccountAuthService(args: {
   const pendingDeviceSessions = new Map<string, PendingDeviceLoginSession>();
   const devicePollsInFlight = new Map<string, Promise<AccountDeviceLoginPollResult>>();
   let refreshInFlight: Promise<AccountSessionRecord | null> | null = null;
+  /**
+   * The last token the brain handed this process. A stored token near expiry
+   * is not what gets sent: the brain's answer is, and it is not saved here. A
+   * forced refresh must name the token actually refused, or the brain's
+   * compare-and-refresh sees an older one and hands the refused token back.
+   */
+  let lastBrokeredAccessToken: string | null = null;
   let envRefreshInFlight: Promise<string> | null = null;
   let envSession: AccountSessionRecord | null = null;
   let envSessionCredential: string | null = null;
@@ -2928,6 +2944,13 @@ export function createAccountAuthService(args: {
         brokered = await refreshBroker.getAccessToken({
           forceRefresh: options.forceRefresh === true,
           signal,
+          ...(options.forceRefresh === true
+            ? {
+              rejectedToken: Number.isFinite(expiresAtMs) && expiresAtMs > now() + ACCESS_TOKEN_REFRESH_SKEW_MS
+                ? record.accessToken
+                : lastBrokeredAccessToken ?? record.accessToken,
+            }
+            : {}),
         });
       } catch (error) {
         signal?.throwIfAborted();
@@ -2949,6 +2972,7 @@ export function createAccountAuthService(args: {
             `The ${BRAND.NAME} brain returned an empty account token.`,
           );
         }
+        lastBrokeredAccessToken = token;
         return token;
       }
       // No brain was listening at this instant. The local exchange below is

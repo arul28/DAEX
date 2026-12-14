@@ -1,5 +1,5 @@
 import type { LayerTelemetryEvent } from "../shared/layers/types";
-import { captureError } from "../../../shared/sentry/capture";
+import { addSentryBreadcrumb, captureError, sendSentryLog } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 
@@ -12,6 +12,14 @@ import type { ProductAnalyticsService } from "../analytics/productAnalyticsServi
 const CLOSED_LAYER_REASON_RE = /^[a-z0-9_]{1,64}$/;
 /** Expected post-shell-upgrade retirement, not an actual boot failure. */
 const NON_FAILURE_LAYER_REASONS = new Set(["layer_not_newer_than_shell"]);
+/**
+ * Verifier declines that are the anti-downgrade floor doing its job: a layer
+ * older than what this machine already accepted (a newer layer or a shell
+ * update raised the floor). The layer is still refused; it is a Sentry log and
+ * breadcrumb, never an issue. A boot that had to fall back because of it still
+ * reports as `layer_boot_fallback`.
+ */
+const EXPECTED_VERIFICATION_REASONS = new Set(["seq_below_floor"]);
 const MAX_REPORTED_SENTRY_KEYS = 256;
 const reportedSentryKeys = new Set<string>();
 
@@ -48,6 +56,12 @@ export function reportLayerTelemetryToSentry(event: LayerTelemetryEvent): void {
   const reason = safeTagReason(event.reason);
   if (NON_FAILURE_LAYER_REASONS.has(reason)) return;
   const component = event.component;
+  if (event.kind === "verification_failed" && EXPECTED_VERIFICATION_REASONS.has(reason)) {
+    const attributes = { area: "auto_update", component, layer_event: event.kind, reason };
+    addSentryBreadcrumb("auto_update", `Layer ${event.kind} (${component}: ${reason})`, attributes);
+    sendSentryLog("info", "layer.expected_decline", attributes);
+    return;
+  }
   const dedupeKey = `${event.kind}:${component}:${event.layerId ?? ""}:${reason}`;
   if (reportedSentryKeys.has(dedupeKey)) return;
   if (reportedSentryKeys.size >= MAX_REPORTED_SENTRY_KEYS) {

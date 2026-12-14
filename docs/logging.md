@@ -529,7 +529,14 @@ Desktop events also carry common properties `platform`, `shell_version`
 (`layer_offer_rejected`, `layer_download_failed`, `layer_patch_fallback`,
 `layer_verify_failed`, `layer_stage_failed`, `layer_apply_failed`,
 `layer_revoked_revert`) and `reason` (including `file_lock_busy` on Windows)
-with stable fingerprints `["auto_update", step, reason]`. Every desktop
+with stable fingerprints `["auto_update", step, reason]`. Expected safety
+declines are never Sentry issues: an offer refused by a gate (`not_newer`,
+`skipped_version`, `quarantined`, `revoked`, `seq_below_floor`, or a
+shell/schema mismatch such as `schema_changed`) is logged as
+`fastLayer.offer_skipped` / `fastLayer.offer_incompatible_shell`, and a
+boot-time `verification_failed` for `seq_below_floor` is a breadcrumb plus a
+`layer.expected_decline` Sentry log. A `layer_boot_fallback`, a signature or
+hash failure, and any other verify/stage/apply failure stay issues. Every desktop
 event tagged `area: auto_update` also carries `ring` (the rollout ring
 Traffic Cop last named, `setSentryUpdateRingResolver`). A refused update
 health check-in (`POST /updates/health` non-2xx) is a warning with

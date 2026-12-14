@@ -61,7 +61,7 @@ async function connectQuietly(
  * The rotating refresh token is single-use, so exactly one process per machine
  * may exchange it, and that process is the brain. Mirrors
  * `createBrainRefreshBroker` in the desktop's accountBridge: same RPC
- * (`account.call` / `getToken`), same refusal to forward `forceRefresh`, same
+ * (`account.call` / `getToken`), same compare-and-refresh `forceRefresh`, same
  * `AccountRefreshUnavailableError` for a brain that answered badly.
  *
  * Its `getAccessToken` resolves to `null` when no brain is reachable. A
@@ -87,7 +87,7 @@ export async function createCliRefreshBroker(
 
   return createAccountRefreshBroker({
     isReachable: isBrainReachable,
-    requestToken: async () => {
+    requestToken: async (request) => {
       const client = await connectQuietly(deps.connect);
       if (!client) {
         throw new AccountRefreshUnavailableError(
@@ -97,7 +97,7 @@ export async function createCliRefreshBroker(
       try {
         return await client.request<unknown>(
           "account.call",
-          { action: "getToken", args: {} },
+          { action: "getToken", args: request ?? {} },
           { timeoutMs },
         );
       } finally {

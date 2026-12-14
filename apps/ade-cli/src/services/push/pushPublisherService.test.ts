@@ -1414,51 +1414,6 @@ describe("createPushRelayClient", () => {
     });
   });
 
-  it("purges one account machine's Activity through the encoded delete route", async () => {
-    const client = createPushRelayClient({
-      store: makeStore(),
-      logger,
-      baseUrl: "https://relay.test",
-      getAccountAccessToken: async () => "account-access-token",
-      getAccountUserId: () => "account-a",
-    });
-
-    await client.purgeAccountMachineActivity("account-a", "machine/a");
-
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe("https://relay.test/attention/account/machines/machine%2Fa");
-    expect(init.method).toBe("DELETE");
-    expect(init.headers.authorization).toBe("Bearer account-access-token");
-    // Account-scoped route: never machine-signed.
-    expect(init.headers["x-ade-push-signature"]).toBeUndefined();
-  });
-
-  it("treats an already-purged machine as done but propagates real purge failures", async () => {
-    const client = createPushRelayClient({
-      store: makeStore(),
-      logger,
-      baseUrl: "https://relay.test",
-      getAccountAccessToken: async () => "account-access-token",
-      getAccountUserId: () => "account-a",
-    });
-
-    fetchMock.mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({}) });
-    await expect(client.purgeAccountMachineActivity("account-a", "gone")).resolves.toBeUndefined();
-
-    // A failed purge must reach the user: the roster row is gone but the feed
-    // still lists that machine's agents.
-    fetchMock.mockResolvedValueOnce({
-      ok: false,
-      status: 500,
-      json: async () => ({ error: "purge failed" }),
-    });
-    await expect(client.purgeAccountMachineActivity("account-a", "machine-a"))
-      .rejects.toThrow(/purge failed/);
-
-    await expect(client.purgeAccountMachineActivity("account-a", "  "))
-      .rejects.toThrow(/machine key is required/);
-  });
-
   it("raises a revoked machine as a terminal error, not a publish failure", async () => {
     const client = createPushRelayClient({
       // Already claimed: the claim call would otherwise consume the mock.
