@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { isEmbeddedAdeRuntime } from "../shared/processExecution";
 import type { BridgeConfig } from "./sharedMcpBridge";
 
 // This exact source also ships as mcp-stdio-shim.cjs. Inline it when launching
@@ -72,7 +73,7 @@ export function mcpShimLaunch(config: BridgeConfig) {
   if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
   return {
     command: process.execPath,
-    args: process.getBuiltinModule("node:sea")?.isSea() ? ["--daex-mcp-stdio-shim"] : ["-e", nodeMcpShim],
+    args: isEmbeddedAdeRuntime() ? ["--daex-mcp-stdio-shim"] : ["-e", nodeMcpShim],
     env,
   };
 }

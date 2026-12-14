@@ -705,6 +705,7 @@ import { crossMachineRouteFor, crossMachineRouteNotice, launchRouteTransition, r
 import {
   DAEX_APPS_MCP_SERVER_NAME,
   daexAppsScope,
+  registryBridgeLaunch,
   buildRegistryBridgeContextEnv,
   daexAppsBridgeServer,
   mcpRegistryLaunchNotices,
@@ -713,7 +714,6 @@ import {
 } from "./mcpRegistryLaunch";
 import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
 import { mcpShimLaunch } from "./mcpStdioShim";
-import { createRegistryTargetResolver, createStaticTargetResolver, runMcpStdioBridge } from "../../../../../ade-cli/src/cliMcpBridge";
 import { hasActiveComposioApps } from "../composio/composioAppsCache";
 import { readLocalMachineKey } from "../mcp/mcpRegistryCache";
 import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatContextPreview, type AdeChatMainText } from "./adeChatContextPreview";
@@ -14359,13 +14359,18 @@ export function createAgentChatService(args: {
    * meter reads what this service's hosts report. Absent (tests) gets a private one.
    */
   museQuota?: MuseQuotaStore;
+  /** The owning runtime supplies its own connected-apps approval domain and transport. */
+  callAppsMcp?: (input: Record<string, unknown>) => Promise<unknown>;
+  pipeMcp?: (stream: import("node:stream").Duplex, target:
+    | { url: string; headers?: Record<string, string> }
+    | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean }
+  ) => Promise<void>;
   /**
    * One account-vault secret by key, or null when this machine does not hold
    * it. The MCP registry's env and header values are read through it at
    * launch. Absent (tests, the in-process desktop) launches registry servers
    * without their secret values.
    */
-  callAppsMcp?: (input: Record<string, unknown>) => Promise<unknown>;
   readAccountSecret?: ((vaultKey: string) => string | null) | null;
   /**
    * Add a preset a launch carried (`AgentChatCreateArgs.presetSnapshot`) to
@@ -15263,12 +15268,14 @@ export function createAgentChatService(args: {
   const callerMcpServersForRedaction = (managed: ManagedChatSession): CallerMcpServers | null => {
     const current = managed.session.mcpServers ?? null;
     const pending = managed.pendingCallerMcpReplacement?.servers ?? null;
-    if (!pending) return current;
+    const bridges = bridgeCredentials.get(managed);
+    if (!pending && !bridges) return current;
     return {
       ...(current ?? {}),
+      ...bridges,
       // Keyed apart from the live entries so a server present in both keeps
       // both sets of values; the keys are never shown.
-      ...Object.fromEntries(Object.entries(pending).map(([name, config]) => [`${name}\u0000pending`, config])),
+      ...Object.fromEntries(Object.entries(pending ?? {}).map(([name, config]) => [`${name}\u0000pending`, config])),
     };
   };
 
@@ -15315,6 +15322,7 @@ export function createAgentChatService(args: {
 
   // Keep transient loopback credentials out of session persistence and registry
   // diffs. Teardown also revokes leases still waiting for listen() to finish.
+  const bridgeCredentials = new WeakMap<ManagedChatSession, CallerMcpServers>();
   const bridgeLeases = new WeakMap<ManagedChatSession, Map<string, Promise<BridgeLease>>>();
   const chatBridge = async (managed: ManagedChatSession, key: string, open: () => Promise<BridgeLease>) => {
     const leases = bridgeLeases.get(managed) ?? new Map<string, Promise<BridgeLease>>();
@@ -15327,37 +15335,46 @@ export function createAgentChatService(args: {
     }
     const lease = await pending;
     if (bridgeLeases.get(managed) !== leases) throw new Error("MCP launch cancelled");
+    // Include both the header and bare bearer value in provider diagnostics redaction.
+    const credentials = bridgeCredentials.get(managed) ?? {};
+    credentials["\u0000" + key] = lease.config;
+    bridgeCredentials.set(managed, credentials);
     return lease.config;
   };
 
   const registryShim = async (managed: ManagedChatSession, name: string) => {
+    const pipe = args.pipeMcp;
+    const isPersonalChat = isPersonalSession(managed.session);
+    if (!pipe) return registryBridgeLaunch(name, {
+      adeHome: args.machineAdeHome, projectRoot: isPersonalChat ? null : args.projectRoot, isPersonalChat,
+    });
     const config = await chatBridge(managed, "registry/" + name, () => leaseMcpBridge({
-      pipe: stream => runMcpStdioBridge({
-        input: stream, output: stream,
-        targetResolver: createRegistryTargetResolver({
-          serverName: name, adeHome: args.machineAdeHome ?? undefined,
-          projectRoot: args.projectRoot, cwd: managed.laneWorktreePath,
-          isPersonalChat: isPersonalSession(managed.session),
-        }),
+      pipe: stream => pipe(stream, {
+        serverName: name, projectRoot: args.projectRoot, cwd: managed.laneWorktreePath, isPersonalChat,
       }),
     }));
     return mcpShimLaunch(config);
   };
 
-  const providerMcpServers = async (managed: ManagedChatSession): Promise<CallerMcpServers | null> => {
+  // Claude starts synchronously once the SDK is loaded. Do not introduce an
+  // extra await between session creation and prewarm for chats without apps.
+  const withAppsBridge = (managed: ManagedChatSession): CallerMcpServers | null | Promise<CallerMcpServers> => {
     const servers = callerMcpServersForLaunch(managed);
-    if (!servers) return null;
-    const out = { ...servers };
-    const apps = servers[DAEX_APPS_MCP_SERVER_NAME];
+    const apps = servers?.[DAEX_APPS_MCP_SERVER_NAME];
     const scope = apps && daexAppsScope(apps);
     const call = args.callAppsMcp;
-    if (scope && call) {
-      const subjectId = scoutIdOfSession(managed.session);
-      out[DAEX_APPS_MCP_SERVER_NAME] = await chatBridge(managed, "apps", () => leaseAppsBridge({
-        ...scope, subjectId, chatSessionId: managed.session.id,
-        trigger: process.env.ADE_TRIGGER_KIND || "person",
-      }, call));
-    }
+    if (!scope || !call) return servers;
+    const subjectId = scoutIdOfSession(managed.session);
+    return chatBridge(managed, "apps", () => leaseAppsBridge({
+      ...scope, subjectId, chatSessionId: managed.session.id,
+      trigger: process.env.ADE_TRIGGER_KIND || "person",
+    }, call)).then(config => ({ ...servers, [DAEX_APPS_MCP_SERVER_NAME]: config }));
+  };
+
+  const providerMcpServers = async (managed: ManagedChatSession): Promise<CallerMcpServers | null> => {
+    const servers = await withAppsBridge(managed);
+    if (!servers) return null;
+    const out = { ...servers };
     const unsupported = callerMcpSupport(managed.session.provider)?.unsupportedTransports;
     if (unsupported?.length) {
       for (const name of registryRemoteServerNamesFor(managed, servers)) {
@@ -36477,6 +36494,7 @@ export function createAgentChatService(args: {
   const closeHttpMcpServers = (managed: ManagedChatSession): void => {
     const bridges = bridgeLeases.get(managed);
     bridgeLeases.delete(managed);
+    bridgeCredentials.delete(managed);
     for (const pending of bridges?.values() ?? []) void pending.then(lease => lease.close(), () => {});
     for (const toolSet of HTTP_MCP_TOOL_SET_KEYS) {
       const lease = managed.httpMcpServers[toolSet];
@@ -45416,22 +45434,27 @@ export function createAgentChatService(args: {
       runtimeEnv.ADE_CLI_PATH?.trim() || runtimeEnv.DAEX_CLI_PATH?.trim(),
     );
     const apps = launchServers?.[DAEX_APPS_MCP_SERVER_NAME];
-    const ownedApps = apps?.type === "http" && bridgeLeases.get(managed)?.has("apps")
-      && !Object.hasOwn(managed.session.mcpServers ?? {}, DAEX_APPS_MCP_SERVER_NAME);
+    const ownedApps = apps?.type === "http" && apps === bridgeCredentials.get(managed)?.["\u0000apps"];
     const local = ownedApps
       ? [...leases, { serverName: DAEX_APPS_MCP_SERVER_NAME, url: apps.url, headers: apps.headers }]
       : leases;
+    const pipe = args.pipeMcp;
+    const epoch = runtimeTeardownEpoch(managed);
+    const assertLive = () => {
+      if (managed.deleted || runtimeTeardownEpoch(managed) !== epoch) throw new Error("MCP launch cancelled");
+    };
     const daexHttpMcpLeases = local.map((lease) => ({
       name: lease.serverName,
       url: lease.url,
       ...(lease.headers ? { headers: lease.headers } : {}),
       stdioBridgeCommand: cliCommand,
-      shim: async () => mcpShimLaunch(await chatBridge(managed, "stdio/" + lease.serverName, () => leaseMcpBridge({
-        pipe: stream => runMcpStdioBridge({
-          input: stream, output: stream,
-          targetResolver: createStaticTargetResolver({ url: new URL(lease.url), headers: lease.headers }),
-        }),
-      }))),
+      shim: pipe ? async () => {
+        assertLive();
+        const config = await chatBridge(managed, "stdio/" + lease.serverName, () => leaseMcpBridge({
+          pipe: stream => pipe(stream, { url: lease.url, headers: lease.headers }),
+        }));
+        return mcpShimLaunch(config);
+      } : undefined,
     }));
     const personal = isPersonalSession(managed.session);
     const bridgeEnv = buildRegistryBridgeContextEnv({
@@ -45442,7 +45465,13 @@ export function createAgentChatService(args: {
     return {
       mcpServers: callerServers,
       ...(registryRemoteNames.size
-        ? { registryMcpBridge: { names: registryRemoteNames, command: cliCommand, env: bridgeEnv, shim: (name: string) => registryShim(managed, name) } }
+        ? { registryMcpBridge: {
+          names: registryRemoteNames, command: cliCommand, env: bridgeEnv,
+          shim: pipe ? async (name: string) => {
+            assertLive();
+            return registryShim(managed, name);
+          } : undefined,
+        } }
         : {}),
       daexHttpMcpLeases,
       privateProcess: local.length > 0,
@@ -59670,7 +59699,8 @@ export function createAgentChatService(args: {
       claudeSdk = await claudeSdkLoad;
       assertCurrentStart();
     }
-    const servers = startsWarm ? null : await providerMcpServers(managed);
+    const launch = startsWarm ? null : withAppsBridge(managed);
+    const servers = launch instanceof Promise ? await launch : launch;
     assertCurrentStart();
     const options: ReturnType<typeof buildClaudeQueryOptions> = startsWarm
       ? { model: managed.session.model }
@@ -60215,7 +60245,8 @@ export function createAgentChatService(args: {
       // The query's own strict decision: it ignores ~/.claude.json, so there is nothing to prepare.
       ignoresUserMcp: resolveClaudeStrictMcpConfig(managed.session, isLightweightSession(managed.session)),
     });
-        const servers = await providerMcpServers(managed);
+        const launch = withAppsBridge(managed);
+        const servers = launch instanceof Promise ? await launch : launch;
         if (warmupStopped()) return;
         const options = buildClaudeQueryOptions(managed, servers, runtime);
         applyClaudeMcp(managed, options);
@@ -105323,7 +105354,9 @@ ${schedule.prompt}`
         });
         const own = providerOwnMcpServerNames(provider, { cwd });
         for (const [name, server] of Object.entries(registry.servers ?? {})) {
-          if (!own.has(name)) mcpServers.push({ name, type: server.type });
+          if (!own.has(name)) mcpServers.push({
+            name, type: args.callAppsMcp && daexAppsScope(server) ? "http" : server.type,
+          });
         }
       } catch (error) {
         logger.warn("agent_chat.context_preview_mcp_failed", { provider, error: getErrorMessage(error) });
