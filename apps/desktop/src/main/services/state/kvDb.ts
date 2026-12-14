@@ -121,7 +121,7 @@ const SYNC_RETIRED_TABLES = new Set([
  * Bump whenever `migrate()`, retired-table drops, PK/FK retrofits, or CRR
  * conversion rules change.
  */
-const KV_DB_SCHEMA_REVISION = 1;
+const KV_DB_SCHEMA_REVISION = 2;
 
 function packSchemaFastPathUserVersion(schemaVersion: number, crsqliteLoaded: boolean): number | null {
   if (!Number.isInteger(schemaVersion) || schemaVersion < 0 || schemaVersion > 0x00ff_ffff) return null;
@@ -4721,6 +4721,11 @@ function migrate(baseDb: MigrationDb, rawDb: DatabaseSyncType) {
   `);
   db.run("create index if not exists idx_automation_runs_project_started on automation_runs(project_id, started_at)");
   db.run("create index if not exists idx_automation_runs_project_automation on automation_runs(project_id, automation_id)");
+
+  // The rules list reads the newest run and counts active runs per rule.
+  // Keep both lookups independent of the rule's completed history.
+  db.run("create index if not exists idx_automation_runs_recent on automation_runs(project_id, automation_id, started_at desc)");
+  db.run("create index if not exists idx_automation_runs_active on automation_runs(project_id, automation_id) where status in ('queued', 'running')");
 
   ensureAutomationScheduleOccurrenceSchema(db);
 

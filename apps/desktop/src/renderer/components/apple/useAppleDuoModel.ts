@@ -1,3 +1,4 @@
+import { base64ToBytes } from "../../lib/base64";
 import { useEffect, useState, type MutableRefObject } from "react";
 import type { Group } from "three";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -23,9 +24,7 @@ function loadFor(key: string, pin: OpenProjectBinding | null): Promise<Group | n
         models.delete(key);
         return null;
       }
-      const binary = atob(result.base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const bytes = base64ToBytes(result.base64);
       const { loadDuoModel } = await import("./vendor/serve-sim/duoModel");
       return loadDuoModel(bytes.buffer);
     })().catch(() => {

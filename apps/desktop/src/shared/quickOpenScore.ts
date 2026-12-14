@@ -21,42 +21,40 @@ function scoreBrowseDepth(normalizedPath: string): number {
 }
 
 function scorePathForNeedle(normalized: string, needle: string): number {
-  if (normalized === needle) return 1000;
-  if (normalized.endsWith(`/${needle}`) || normalized.endsWith(`\\${needle}`)) return 900;
   const idx = normalized.indexOf(needle);
-  return idx < 0 ? -1 : 600 - idx;
+  if (idx < 0) return -1;
+  if (normalized.length === needle.length) return 1000;
+  if (normalized.endsWith(`/${needle}`) || normalized.endsWith(`\\${needle}`)) return 900;
+  return 600 - idx;
 }
 
-/** A path's score for a query; negative when it does not match. */
-export function scoreQuickOpenPath(pathValue: string, query: string, allowComposerPrefixFallback: boolean): number {
-  const normalized = pathValue.toLowerCase();
+/** Prepare one query for the whole index. Callers supply already lowercased paths. */
+export function createQuickOpenScorer(query: string, allowComposerPrefixFallback: boolean): (normalized: string) => number {
   const needle = query.toLowerCase().trim();
-  if (!needle) return scoreBrowseDepth(normalized);
-  const directScore = scorePathForNeedle(normalized, needle);
-  if (directScore >= 0) return directScore;
+  if (!needle) return scoreBrowseDepth;
 
-  if (!allowComposerPrefixFallback) return -1;
-
-  // Composer @-file queries can contain ordinary prose after an extensionless
-  // path whose filename or directory contains spaces. A path index cannot
-  // know that boundary from the string alone, so try progressively shorter
-  // space-delimited prefixes and keep the longest matching one. This is kept
-  // behind an explicit composer-only mode so generic quick-open searches keep
-  // their whole-query semantics.
-  const isRootLevelPath = !normalized.includes("/") && !normalized.includes("\\");
-  const words = needle.split(/[ \t]+/);
-  let best = -1;
-  for (let end = words.length - 1; end > 0; end -= 1) {
-    const prefix = words.slice(0, end).join(" ");
-    const score = isRootLevelPath
-      ? (normalized.startsWith(prefix) ? 600 : -1)
-      : scorePathForNeedle(normalized, prefix);
-    if (score < 0) continue;
-    // Prefer a longer path prefix when multiple indexed paths share the same
-    // beginning. The tiny fractional tie-break preserves existing score tiers.
-    best = Math.max(best, score + Math.min(prefix.length, 999) / 1000);
-  }
-  return best;
+  // Composer mentions may have prose after a path with spaces. Keep the
+  // original whitespace for direct matches and single spaces for fallbacks.
+  const words = allowComposerPrefixFallback ? needle.split(/[ \t]+/) : [];
+  const joined = words.join(" ");
+  return (normalized) => {
+    if (words.length > 1 && !normalized.includes(words[0])) return -1;
+    const directScore = scorePathForNeedle(normalized, needle);
+    if (directScore >= 0 || words.length < 2) return directScore;
+    const isRootLevelPath = !normalized.includes("/") && !normalized.includes("\\");
+    let best = -1;
+    for (let end = joined.lastIndexOf(" "); end > 0; end = joined.lastIndexOf(" ", end - 1)) {
+      const prefix = joined.slice(0, end);
+      const score = isRootLevelPath
+        ? (normalized.startsWith(prefix) ? 600 : -1)
+        : scorePathForNeedle(normalized, prefix);
+      if (score < 0) continue;
+      // Prefer a longer path prefix when multiple indexed paths share the same
+      // beginning. The tiny fractional tie-break preserves existing score tiers.
+      best = Math.max(best, score + Math.min(prefix.length, 999) / 1000);
+    }
+    return best;
+  };
 }
 
 /** Files, then folders when asked, ranked best first (equal scores by path). */
@@ -68,15 +66,15 @@ export function rankQuickOpenPaths(args: {
   allowComposerPrefixFallback?: boolean;
   includeDirectories?: boolean;
 }): FilesQuickOpenItem[] {
-  const fallback = Boolean(args.allowComposerPrefixFallback);
+  const scorePath = createQuickOpenScorer(args.query, Boolean(args.allowComposerPrefixFallback));
   const scored: FilesQuickOpenItem[] = [];
   for (const path of args.files) {
-    const score = scoreQuickOpenPath(path, args.query, fallback);
+    const score = scorePath(path.toLowerCase());
     if (score >= 0) scored.push({ path, score });
   }
   if (args.includeDirectories && args.directories) {
     for (const path of args.directories) {
-      const score = scoreQuickOpenPath(path, args.query, fallback);
+      const score = scorePath(path.toLowerCase());
       if (score >= 0) scored.push({ path, score, isDirectory: true });
     }
   }
