@@ -7955,11 +7955,38 @@ function codexSharedProcessEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return processEnv;
 }
 
+/**
+ * What the agent's `daex` needs to find itself and its brain, also sent with
+ * the thread. Codex can run a command with only its core env plus the
+ * thread's `set` (its Windows sandbox did: a fresh agent shell there had
+ * DAEX_WORKSPACE_ROOT and PATH but no DAEX_CLI_PATH or DAEX_PROJECT_ROOT).
+ * Paths and flags only: never a token (ADE_RPC_URL can carry one).
+ */
+const CODEX_THREAD_CLI_ENV_KEYS = [
+  "ADE_CLI_PATH",
+  "ADE_CLI_BIN_DIR",
+  "ADE_CLI_ENTRY_PATH",
+  "ADE_PROJECT_ROOT",
+  "ADE_DEFAULT_ROLE",
+  "ADE_HOME",
+  "ADE_RUNTIME_SOCKET_PATH",
+  "ADE_RPC_SOCKET_PATH",
+  "ADE_RUNTIME_BUILD_HASH",
+  "ADE_RUNTIME_PACKAGED",
+  "ADE_RUNTIME_PROFILE",
+  "ADE_AGENT_SKILLS_DIRS",
+  "ADE_BUNDLED_AGENT_SKILLS_DIR",
+] as const;
+
 function codexThreadIdentityEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   const identity: Record<string, string> = {};
-  for (const key of CODEX_THREAD_IDENTITY_ENV_KEYS) {
+  for (const key of [...CODEX_THREAD_IDENTITY_ENV_KEYS, ...CODEX_THREAD_CLI_ENV_KEYS]) {
     const value = env[key];
-    if (typeof value === "string") identity[key] = value;
+    if (typeof value !== "string") continue;
+    // A socket variable can name a TCP endpoint whose URL carries a token:
+    // only a local socket path or named pipe goes into the thread's settings.
+    if (key.endsWith("_SOCKET_PATH") && /^[a-z][a-z0-9+.-]*:\/\//i.test(value.trim())) continue;
+    identity[key] = value;
   }
   return identity;
 }
