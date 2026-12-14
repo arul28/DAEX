@@ -692,8 +692,55 @@
   :where([data-theme="light"]) :is(.text-muted-fg\/81, .text-muted-fg\/82, .text-muted-fg\/83, .text-muted-fg\/84) { color: color-mix(in srgb, var(--color-muted-fg) 92%, transparent); }
   :where([data-theme="light"]) :is(.text-muted-fg\/85) { color: color-mix(in srgb, var(--color-muted-fg) 93%, transparent); }
   /* Placeholders: every `placeholder:text-*` fade reads as one muted grey. The
-     repeated attribute outweighs the single `placeholder:` utility class. */
-  :where([data-theme="light"]) [class*="placeholder:text-"][class*="placeholder:text-"]::placeholder { color: color-mix(in srgb, var(--color-muted-fg) 78%, transparent); }
+     list is spelled out on purpose. A `[class*="placeholder:text-"]::placeholder`
+     selector (an attribute substring with a pseudo-element) makes Chromium
+     restyle an element's whole subtree on ANY class change of that element: a
+     class toggled on <html> restyled all ~3,000 elements (about 14 ms each time,
+     twice inside Cmd+Shift+N after a 10 s rest). Class selectors
+     invalidate only the element that carries them. The second `:is()` keeps
+     the old (0,2,1) specificity over the single `placeholder:` utility. Add a
+     new `placeholder:text-*` utility here too. */
+  :where([data-theme="light"]) :is(
+    .placeholder\:text-fg\/26,
+    .placeholder\:text-fg\/30,
+    .placeholder\:text-fg\/35,
+    .placeholder\:text-fg\/38,
+    .placeholder\:text-fg\/58,
+    .placeholder\:text-muted-fg\/25,
+    .placeholder\:text-muted-fg\/30,
+    .placeholder\:text-muted-fg\/35,
+    .placeholder\:text-muted-fg\/40,
+    .placeholder\:text-muted-fg\/45,
+    .placeholder\:text-muted-fg\/50,
+    .placeholder\:text-muted-fg\/55,
+    .placeholder\:text-muted-fg\/60,
+    .placeholder\:text-muted-fg\/70,
+    .placeholder\:text-white\/24,
+    .placeholder\:text-white\/45,
+    .placeholder\:text-\[color\:var\(--kit-text-3\)\],
+    .placeholder\:text-\[var\(--color-muted-fg\)\],
+    .placeholder\:text-\[var\(--color-muted-fg\)\]\/50
+  ):is(
+    .placeholder\:text-fg\/26,
+    .placeholder\:text-fg\/30,
+    .placeholder\:text-fg\/35,
+    .placeholder\:text-fg\/38,
+    .placeholder\:text-fg\/58,
+    .placeholder\:text-muted-fg\/25,
+    .placeholder\:text-muted-fg\/30,
+    .placeholder\:text-muted-fg\/35,
+    .placeholder\:text-muted-fg\/40,
+    .placeholder\:text-muted-fg\/45,
+    .placeholder\:text-muted-fg\/50,
+    .placeholder\:text-muted-fg\/55,
+    .placeholder\:text-muted-fg\/60,
+    .placeholder\:text-muted-fg\/70,
+    .placeholder\:text-white\/24,
+    .placeholder\:text-white\/45,
+    .placeholder\:text-\[color\:var\(--kit-text-3\)\],
+    .placeholder\:text-\[var\(--color-muted-fg\)\],
+    .placeholder\:text-\[var\(--color-muted-fg\)\]\/50
+  )::placeholder { color: color-mix(in srgb, var(--color-muted-fg) 78%, transparent); }
 }
 
 /* Accent as text on light pages. A theme's accent (and its lighter
