@@ -579,7 +579,7 @@ function peerUnavailable(peer: ApplePlanPeerMac): { unavailable: string; setup: 
   const place = `your ${peer.name}`;
   if (!peer.online) {
     return peer.sleeping || peer.asleepPersonalMac
-      ? { unavailable: "Asleep", setup: [`Wake ${place}.`, "Open the lid or press a key.", `Keep ${BRAND.NAME} open on it.`, "Then ask me again."] }
+      ? { unavailable: "Asleep", setup: [`Wake ${place}: press any key.`, `Keep ${BRAND.NAME} open on it.`, "Then ask me again."] }
       : { unavailable: "Offline", setup: [`Turn on ${place}.`, `Open ${BRAND.NAME} on it.`, "Then ask me again."] };
   }
   if (peer.xcodeVersion && !peer.xcodeMeetsProject) {
@@ -988,7 +988,11 @@ export function resolveMobilePlan(input: {
     // never one that can't be used yet or only fixes a readiness line.
     const recommendable = (opt: MobilePlanOption) => !opt.unavailable && !opt.fixes && opt.id !== "check-again";
     let seenRec = false;
-    const normalizedOptions = draft.options.map((opt) => {
+    // A card with Check again: a setup list ends by pointing at that button.
+    const checkable = draft.options.some((opt) => opt.id === "check-again");
+    const normalizedOptions = draft.options.map((raw) => {
+      const opt = checkable && raw.setup?.at(-1) === "Then ask me again."
+        ? { ...raw, setup: [...(raw.setup ?? []).slice(0, -1), "Then tap Check again."] } : raw;
       if (opt.recommended && !seenRec && recommendable(opt)) {
         seenRec = true;
         return opt;

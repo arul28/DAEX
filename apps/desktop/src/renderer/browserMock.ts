@@ -4355,8 +4355,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
         "setup": [
-          "Wake your Mac mini.",
-          "Open the lid or press a key.",
+          "Wake your Mac mini: press any key.",
           "Keep DAEX open on it.",
           "Then ask me again."
         ],
@@ -4448,8 +4447,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
         "setup": [
-          "Wake your Mac mini.",
-          "Open the lid or press a key.",
+          "Wake your Mac mini: press any key.",
           "Keep DAEX open on it.",
           "Then ask me again."
         ],
@@ -4730,8 +4728,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
         "setup": [
-          "Wake your Mac mini.",
-          "Open the lid or press a key.",
+          "Wake your Mac mini: press any key.",
           "Keep DAEX open on it.",
           "Then ask me again."
         ],
@@ -4845,8 +4842,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
         "setup": [
-          "Wake your Mac mini.",
-          "Open the lid or press a key.",
+          "Wake your Mac mini: press any key.",
           "Keep DAEX open on it.",
           "Then ask me again."
         ],
@@ -4952,8 +4948,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
         "setup": [
-          "Wake your Mac mini.",
-          "Open the lid or press a key.",
+          "Wake your Mac mini: press any key.",
           "Keep DAEX open on it.",
           "Then ask me again."
         ],
@@ -5037,8 +5032,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
         "setup": [
-          "Wake your Mac mini.",
-          "Open the lid or press a key.",
+          "Wake your Mac mini: press any key.",
           "Keep DAEX open on it.",
           "Then ask me again."
         ],
@@ -5098,7 +5092,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "setup": [
           "Turn on your Mac Studio.",
           "Open DAEX on it.",
-          "Then ask me again."
+          "Then tap Check again."
         ],
         "machineKey": "mock-mac-studio"
       },
@@ -5119,7 +5113,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "setup": [
           "Turn on your MacBook.",
           "Open DAEX on it.",
-          "Then ask me again."
+          "Then tap Check again."
         ],
         "machineKey": "mock-macbook"
       },
@@ -5138,10 +5132,9 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "requiresSpendConsent": false,
         "unavailable": "Asleep",
         "setup": [
-          "Wake your Mac mini.",
-          "Open the lid or press a key.",
+          "Wake your Mac mini: press any key.",
           "Keep DAEX open on it.",
-          "Then ask me again."
+          "Then tap Check again."
         ],
         "machineKey": "mock-mac-mini"
       },
@@ -5163,7 +5156,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
         "unavailable": "Out of credits",
         "setup": [
           "Add credits in Settings.",
-          "Then ask me again."
+          "Then tap Check again."
         ]
       },
       {
