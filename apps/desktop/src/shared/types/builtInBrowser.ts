@@ -1802,6 +1802,26 @@ export type BuiltInBrowserReadTextResult = {
   nextOffset: number | null;
 };
 
+export type BuiltInBrowserConsoleLogArgs = BuiltInBrowserTabTargetArgs & {
+  /** Filter by console level (`error`, `warning`, `info`, `debug`, `log`). */
+  level?: BuiltInBrowserDiagnostics["console"][number]["level"] | null;
+  /** Return only error-level entries. */
+  errorsOnly?: boolean;
+  /** Case-insensitive substring filter matched against message or sourceId. */
+  filter?: string | null;
+  /** Max entries to return from the tail of the captured console buffer. */
+  limit?: number | null;
+};
+
+export type BuiltInBrowserConsoleLogResult = {
+  tabId: string;
+  url: string | null;
+  recordedCount: number;
+  suppressedCount: number;
+  matchedCount: number;
+  entries: BuiltInBrowserDiagnostics["console"];
+};
+
 export type BuiltInBrowserExportHarArgs = BuiltInBrowserTabTargetArgs & {
   filter?: string | null;
   failedOnly?: boolean;

@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { resolvePathWithinRoot } from "../shared/utils";
 import { BRAND } from "../../../shared/brand";
+import { redactSecretTokens } from "../../../shared/secretTokenShapes";
 import {
   BUILT_IN_BROWSER_MAX_RECORDING_MS,
   BUILT_IN_BROWSER_RECORDING_FPS_OPTIONS,
@@ -198,13 +199,21 @@ export function createBuiltInBrowserNetworkLog(
 
 export type BuiltInBrowserNetworkLogStore = ReturnType<typeof createBuiltInBrowserNetworkLog>;
 
-export function normalizeNetworkLogLimit(value: unknown): number {
+function normalizeBoundedLogLimit(value: unknown, defaultLimit: number, maxLimit: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
-    return BUILT_IN_BROWSER_DEFAULT_NETWORK_LOG_LIMIT;
+    return defaultLimit;
   }
   const rounded = Math.floor(value);
-  if (rounded <= 0) return BUILT_IN_BROWSER_DEFAULT_NETWORK_LOG_LIMIT;
-  return Math.min(BUILT_IN_BROWSER_MAX_NETWORK_LOG_LIMIT, rounded);
+  if (rounded <= 0) return defaultLimit;
+  return Math.min(maxLimit, rounded);
+}
+
+export function normalizeNetworkLogLimit(value: unknown): number {
+  return normalizeBoundedLogLimit(
+    value,
+    BUILT_IN_BROWSER_DEFAULT_NETWORK_LOG_LIMIT,
+    BUILT_IN_BROWSER_MAX_NETWORK_LOG_LIMIT,
+  );
 }
 
 export function filterBuiltInBrowserNetworkLog(
@@ -223,6 +232,73 @@ export function filterBuiltInBrowserNetworkLog(
       entry.resourceType ?? "",
       entry.error ?? "",
     ].join(" ").toLowerCase();
+    return haystack.includes(needle);
+  });
+}
+
+export const BUILT_IN_BROWSER_DEFAULT_CONSOLE_LOG_LIMIT = 50;
+export const BUILT_IN_BROWSER_MAX_CONSOLE_LOG_LIMIT = 200;
+export const BUILT_IN_BROWSER_MAX_CONSOLE_MESSAGE_CHARS = 2_000;
+
+const CONSOLE_AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const CONSOLE_KV_SECRET_RE = /\b(cookie|set-cookie|authorization|access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret)\s*([=:])\s*([^\s"',;}{]{6,})/gi;
+const CONSOLE_URL_RE = /https?:\/\/[^\s"'<>)]+/gi;
+
+function redactUrlUserInfoAndQuery(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      return redactBuiltInBrowserUrl(parsed.toString());
+    }
+  } catch {
+    // Fall through to query-param redaction.
+  }
+  return redactBuiltInBrowserUrl(rawUrl);
+}
+
+export function redactBuiltInBrowserConsoleMessage(message: string): string {
+  let out = String(message ?? "").slice(0, BUILT_IN_BROWSER_MAX_CONSOLE_MESSAGE_CHARS);
+  out = redactSecretTokens(out, BUILT_IN_BROWSER_REDACTED_HEADER_VALUE);
+  out = out.replace(CONSOLE_AUTH_SCHEME_RE, (_match, scheme: string) => `${scheme} ${BUILT_IN_BROWSER_REDACTED_HEADER_VALUE}`);
+  out = out.replace(CONSOLE_KV_SECRET_RE, (_match, key: string, sep: string) => `${key}${sep}${BUILT_IN_BROWSER_REDACTED_HEADER_VALUE}`);
+  out = out.replace(CONSOLE_URL_RE, (url) => redactUrlUserInfoAndQuery(url));
+  return out;
+}
+
+export function normalizeConsoleLogLimit(value: unknown): number {
+  return normalizeBoundedLogLimit(
+    value,
+    BUILT_IN_BROWSER_DEFAULT_CONSOLE_LOG_LIMIT,
+    BUILT_IN_BROWSER_MAX_CONSOLE_LOG_LIMIT,
+  );
+}
+
+function normalizeConsoleLevelFilter(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "log") return "info";
+  if (lower === "warn") return "warning";
+  if (lower === "verbose") return "debug";
+  return lower;
+}
+
+export function filterBuiltInBrowserConsoleLog<
+  T extends { level: string; message: string; sourceId: string | null },
+>(
+  entries: readonly T[],
+  args: { level?: string | null; errorsOnly?: boolean; filter?: string | null } = {},
+): T[] {
+  const levelFilter = args.errorsOnly
+    ? "error"
+    : typeof args.level === "string" && args.level.trim()
+      ? normalizeConsoleLevelFilter(args.level)
+      : null;
+  const needle = typeof args.filter === "string" ? args.filter.trim().toLowerCase() : "";
+  return entries.filter((entry) => {
+    if (levelFilter && entry.level.toLowerCase() !== levelFilter) return false;
+    if (!needle) return true;
+    const haystack = `${entry.message} ${entry.sourceId ?? ""}`.toLowerCase();
     return haystack.includes(needle);
   });
 }

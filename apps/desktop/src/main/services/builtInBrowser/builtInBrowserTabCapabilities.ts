@@ -42,6 +42,8 @@ import type {
   BuiltInBrowserFindInPageResult,
   BuiltInBrowserReadTextArgs,
   BuiltInBrowserReadTextResult,
+  BuiltInBrowserConsoleLogArgs,
+  BuiltInBrowserConsoleLogResult,
   BuiltInBrowserHoverArgs,
   BuiltInBrowserNetworkLogArgs,
   BuiltInBrowserNetworkLogEntry,
@@ -98,10 +100,13 @@ import {
   resolveReadableBrowserFiles,
   clampBuiltInBrowserEmulationViewScale,
   clampBuiltInBrowserZoomFactor,
+  filterBuiltInBrowserConsoleLog,
   filterBuiltInBrowserNetworkLog,
   normalizeBuiltInBrowserHeaders,
   normalizeBuiltInBrowserRecordingFps,
+  normalizeConsoleLogLimit,
   normalizeNetworkLogLimit,
+  redactBuiltInBrowserConsoleMessage,
   redactBuiltInBrowserUrl,
 } from "./builtInBrowserCapabilities";
 import {
@@ -1001,6 +1006,33 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       enabled: tab.networkLoggingEnabled,
       entryCount: tab.networkLog.size,
       status: statusForInput(input),
+    };
+  }
+
+  async function getConsoleLog(
+    input: BuiltInBrowserConsoleLogArgs = {},
+  ): Promise<BuiltInBrowserConsoleLogResult> {
+    const tab = await prepareTabCapability(input, {
+      emptyMessage: "No active browser tab. Open a tab before reading its console log.",
+      consentReason: "The agent requested the console log for this browser tab.",
+    });
+    const rawEntries = tab.consoleDiagnostics.toArray();
+    const redactedEntries = rawEntries.map((entry) => ({
+      ...entry,
+      message: redactBuiltInBrowserConsoleMessage(entry.message),
+      sourceId: entry.sourceId ? redactBuiltInBrowserUrl(entry.sourceId) : null,
+    }));
+    const matched = filterBuiltInBrowserConsoleLog(redactedEntries, input);
+    const limit = normalizeConsoleLogLimit(input.limit);
+    const suppressedCount = tab.consoleFloodGate.suppressedCount + tab.consoleErrorFloodGate.suppressedCount;
+    const rawUrl = tab.webContents.isDestroyed() ? null : emptyToNull(tab.webContents.getURL());
+    return {
+      tabId: tab.id,
+      url: rawUrl ? redactBuiltInBrowserUrl(rawUrl) : null,
+      recordedCount: rawEntries.length,
+      suppressedCount,
+      matchedCount: matched.length,
+      entries: matched.slice(-limit),
     };
   }
 
@@ -2036,6 +2068,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     findInPage,
     stopFindInPage,
     readText,
+    getConsoleLog,
     setDevTools,
     setNetworkLogging,
     getNetworkLog,

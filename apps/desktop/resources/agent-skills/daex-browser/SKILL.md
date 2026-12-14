@@ -121,7 +121,9 @@ Start a lightweight browser session for repeated actions. Wait for a readiness
 selector or network idle after navigation. To read what a page says (an
 article, docs, a long thread), use `text`: it returns the rendered text of the
 page's main content, 20,000 characters at a time, with the `--offset` to read
-on; `--selector` reads one element. Observations do not carry prose. Use `find` to locate page text and
+on; `--selector` reads one element. Observations do not carry prose. To read
+recent captured console logs/errors (read-only, bounded and redacted), use
+`console` (`--errors`, `--level <lvl>`, `--filter <text>`, `--limit <n>`). Use `find` to locate page text and
 `find-stop` to clear its highlight; the first find result is usable immediately
 and later results may refine it. Turn on the per-tab network log with
 `network on`, inspect it with `network --failed --limit 20`, and turn it off
@@ -132,6 +134,7 @@ daex browser session start --tab <tab-id> --text
 daex browser observe --browser-session <session-id> --map --text
 daex browser session wait <session-id> --network-idle --text
 daex browser text --browser-session <session-id> --text
+daex browser console --browser-session <session-id> --errors --limit 20 --text
 daex browser find --browser-session <session-id> "checkout" --text
 daex browser network on --browser-session <session-id> --text
 daex browser network --browser-session <session-id> --failed --limit 20 --text

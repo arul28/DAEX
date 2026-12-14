@@ -981,4 +981,72 @@ describe("bootShim", () => {
       ],
     });
   });
+
+  it("resolves package.json exports subpaths (require and dynamic import) strictly inside locked shell node_modules", async () => {
+    const root = makeTempDir("ade-boot-exports-");
+    const layersRootDir = path.join(root, "layers");
+    const shellNodeModules = path.join(root, "app.asar", "node_modules");
+    const sdkRoot = path.join(shellNodeModules, "@scope", "exports-sdk");
+    fs.mkdirSync(path.join(sdkRoot, "dist", "cjs", "client"), { recursive: true });
+    fs.mkdirSync(path.join(sdkRoot, "dist", "esm", "client"), { recursive: true });
+    fs.writeFileSync(
+      path.join(sdkRoot, "package.json"),
+      JSON.stringify({
+        name: "@scope/exports-sdk",
+        version: "1.0.0",
+        type: "module",
+        exports: {
+          "./*": {
+            import: "./dist/esm/*",
+            require: "./dist/cjs/*",
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(path.join(sdkRoot, "dist", "cjs", "package.json"), JSON.stringify({ type: "commonjs" }));
+    fs.writeFileSync(path.join(sdkRoot, "dist", "cjs", "client", "index.js"), "exports.Client = 'cjs-client';\n");
+    fs.writeFileSync(path.join(sdkRoot, "dist", "esm", "package.json"), JSON.stringify({ type: "module" }));
+    fs.writeFileSync(path.join(sdkRoot, "dist", "esm", "client", "index.js"), "export const Client = 'esm-client';\n");
+
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    stageAndActivate({
+      layersRootDir,
+      id: "1-exports0001",
+      version: "1.2.101",
+      seq: 1,
+      files: {
+        "main.cjs": `
+          const cjs = require("@scope/exports-sdk/client/index.js");
+          module.exports = {
+            cjsClient: cjs.Client,
+            async loadDynamic() {
+              const mod = await import("@scope/exports-sdk/client/index.js");
+              return mod.Client ?? mod.default?.Client ?? null;
+            },
+          };
+        `,
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    const boot = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [shellNodeModules],
+      loadBuiltin: () => ({ builtin: true }),
+      relaunchAndExit: () => { throw new Error("unexpected relaunch"); },
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(boot.relaunched).toBe(false);
+    const modExports = boot.exports as { cjsClient: string; loadDynamic: () => Promise<string | null> };
+    expect(modExports.cjsClient).toBe("cjs-client");
+    expect(await modExports.loadDynamic()).toBe("cjs-client");
+  });
 });

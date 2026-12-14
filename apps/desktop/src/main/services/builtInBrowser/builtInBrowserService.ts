@@ -106,6 +106,8 @@ import type {
   BuiltInBrowserFindInPageResult,
   BuiltInBrowserReadTextArgs,
   BuiltInBrowserReadTextResult,
+  BuiltInBrowserConsoleLogArgs,
+  BuiltInBrowserConsoleLogResult,
   BuiltInBrowserHoverArgs,
   BuiltInBrowserNetworkLogArgs,
   BuiltInBrowserNetworkLogEntry,
@@ -2541,6 +2543,12 @@ export function createBuiltInBrowserService(args: {
       sourceWindow?: BrowserWindow | null,
     ): Promise<BuiltInBrowserReadTextResult> {
       return serviceForInput(input, sourceWindow).readText(input);
+    },
+    getConsoleLog(
+      input: BuiltInBrowserConsoleLogArgs = {},
+      sourceWindow?: BrowserWindow | null,
+    ): Promise<BuiltInBrowserConsoleLogResult> {
+      return serviceForInput(input, sourceWindow).getConsoleLog(input);
     },
     /**
      * Give the OS keyboard back to the window's own renderer.
@@ -9807,6 +9815,7 @@ function createBuiltInBrowserWindowService(args: {
     findInPage: tabCapabilities.findInPage,
     stopFindInPage: tabCapabilities.stopFindInPage,
     readText: tabCapabilities.readText,
+    getConsoleLog: tabCapabilities.getConsoleLog,
     setDevTools: tabCapabilities.setDevTools,
     setNetworkLogging: tabCapabilities.setNetworkLogging,
     getNetworkLog: tabCapabilities.getNetworkLog,
