@@ -4481,6 +4481,7 @@ const BROWSER_MOCK_APPLE_PLAN_CARDS: Record<string, any> = {
     "planId": "ap_72561e77e94d93b7",
     "intent": "my-iphone",
     "question": "How do you want to test the app on your phone?",
+    "questionNarrow": "How do you want to test on your phone?",
     "options": [
       {
         "id": "physical-iphone",

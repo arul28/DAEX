@@ -1967,6 +1967,11 @@ const QUESTION_TITLE_BY_INTENT: Record<MobilePlanIntent, string> = {
   test: "Where should I run the tests?",
 };
 
+/** The owner's title, shortened only for a card too narrow to show it whole. */
+const QUESTION_NARROW_BY_INTENT: Partial<Record<MobilePlanIntent, string>> = {
+  "my-iphone": "How do you want to test on your phone?",
+};
+
 /** One option as the card shows it. */
 function cardOption(opt: MobilePlanOption): ApplePlanCardMetadata["options"][number] {
   return {
@@ -2004,6 +2009,8 @@ export function buildApplePlanCardMetadata(plan: MobilePlan): ApplePlanCardMetad
     planId: plan.planId,
     intent: plan.intent,
     question,
+    ...(question === QUESTION_TITLE_BY_INTENT[plan.intent] && QUESTION_NARROW_BY_INTENT[plan.intent]
+      ? { questionNarrow: QUESTION_NARROW_BY_INTENT[plan.intent] } : {}),
     ...(plan.explainer ? { explainer: plan.explainer } : {}),
     ...(plan.checklist?.length
       ? {

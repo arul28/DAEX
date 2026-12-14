@@ -81,12 +81,22 @@
 
 .ade-apple-plan-question {
   margin: 0;
-  font-size: min(17px, calc(100cqw / (var(--q-len, 30) * 0.56)));
+  font-size: 17px;
   white-space: nowrap;
   font-weight: 650;
   line-height: 1.25;
   letter-spacing: -0.015em;
   color: var(--ap-ink);
+}
+
+/* Steps down from 17px to fit one line, never under 14px (the captions are 13px). */
+.ade-apple-plan-question > span { font-size: max(14px, min(17px, calc(100cqw / (var(--q-len, 30) * 0.56)))); }
+.ade-apple-plan-question-narrow { display: none; }
+
+/* Too narrow for the longest full question (47 characters) at 14px: the shorter one. */
+@container (max-width: 380px) {
+  .ade-apple-plan-question:has(.ade-apple-plan-question-narrow) .ade-apple-plan-question-full { display: none; }
+  .ade-apple-plan-question-narrow { display: inline; }
 }
 
 .ade-apple-plan-explainer {

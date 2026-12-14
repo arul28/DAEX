@@ -300,6 +300,7 @@ export function ApplePlanComposer({
   const rememberScopeValue = /project/i.test(card.rememberScopeLabel) ? "project" : "lane";
   const blockers = (card.checklist ?? []).filter((check) => !check.ok);
   const question = questionFor(card);
+  const narrowQuestion = card.questionNarrow && card.questionNarrow !== question ? card.questionNarrow : null;
   // The ship card keeps one line on what TestFlight is; the others are just the question.
   const explainer = card.intent === "ship" ? card.explainer : null;
   if (/plan expired|options have expired|plan_stale/i.test(error ?? "")) return <RefreshPlan card={card} onDecline={onDecline} responding={responding} />;
@@ -338,8 +339,14 @@ export function ApplePlanComposer({
     <div className="ade-apple-plan-card" data-testid="apple-plan-card" role="region" aria-label={question}>
       <div className="ade-apple-plan-head">
         {scoutName ? <div className="ade-apple-plan-asker">{scoutName} is asking</div> : null}
-        {/* The owner's words, never shortened: a narrow card steps the size down so it stays one line. */}
-        <h3 className="ade-apple-plan-question" style={{ "--q-len": question.length } as CSSProperties}>{question}</h3>
+        {/* One line at any width, never under 14px: a card too narrow for the full
+            question at 14px shows the brain's shorter one instead. */}
+        <h3 className="ade-apple-plan-question">
+          <span className="ade-apple-plan-question-full" style={{ "--q-len": question.length } as CSSProperties}>{question}</span>
+          {narrowQuestion ? (
+            <span className="ade-apple-plan-question-narrow" style={{ "--q-len": narrowQuestion.length } as CSSProperties}>{narrowQuestion}</span>
+          ) : null}
+        </h3>
         {explainer ? <p className="ade-apple-plan-explainer" title={explainer}>{explainer}</p> : null}
       </div>
 
