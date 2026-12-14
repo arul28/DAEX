@@ -39,6 +39,7 @@ const AGENT_WORK_ACTIONS: ReadonlySet<string> = new Set([
 
 let markerFile: string | null = null;
 let started = false;
+const listeners = new Set<() => void>();
 
 /**
  * Where this process keeps the marker: the brain and the desktop app set it to
@@ -55,6 +56,18 @@ export function chatStartedMarkerFile(adeDir: string): string {
   return path.join(adeDir, "account-chat-started.json");
 }
 
+/**
+ * Runs `listener` once this process first records the marker, so the brain
+ * can publish now rather than at its next heartbeat (a laptop closed right
+ * after a first prompt must not leave the directory saying "no").
+ */
+export function onChatStarted(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
 /** Records that an agent ran here. Free after the first call; never throws. */
 export function noteChatStarted(): void {
   if (started || !markerFile) return;
@@ -66,6 +79,13 @@ export function noteChatStarted(): void {
   } catch {
     // Already there (another process), or an unwritable home: this process
     // still answers yes until it restarts.
+  }
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch {
+      // A listener must never break the turn or the action that wrote the marker.
+    }
   }
 }
 

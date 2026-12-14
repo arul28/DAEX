@@ -239,7 +239,7 @@ import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
-import { chatStartedMarkerFile, setChatStartedMarkerFile } from "../../desktop/src/main/services/usage/chatStartedMarker";
+import { chatStartedMarkerFile, onChatStarted, setChatStartedMarkerFile } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
 import { captureError, captureProblem, flushSentry } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
@@ -36186,6 +36186,8 @@ async function runServe(
   sharedSyncListener?.onLoopbackStatusChanged(() => {
     accountMachinePublisher?.requestPublishAfterCurrentAttempt();
   });
+  // The first agent run here reaches the directory now, not at the next beat.
+  onChatStarted(() => accountMachinePublisher?.requestPublishAfterCurrentAttempt());
   /** Set below; a project scope took sync hosting over from the projectless brain. */
   let releaseProjectlessHostLease: () => void = () => {};
   /** Set below; starts hosting the newest project, with no repair override. */
