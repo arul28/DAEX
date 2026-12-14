@@ -57,6 +57,8 @@ export type TourStepDef = TourCopy & {
   skipIf?: () => boolean;
   /** Shows DAEX Cloud, with what the account gets there, under the line. */
   cloudOffer?: boolean;
+  /** Other controls the card must not cover (the composer around Run on). */
+  avoid?: readonly string[];
 };
 
 /** How many cards one person sees, the closing one included: "Send your first chat" and "Open a chat" never both apply. */
@@ -110,6 +112,8 @@ export const TOUR_STEPS: readonly TourStepDef[] = [
     },
     advance: "next",
     place: ["below", "above", "right"],
+    // Run on sits by the composer: the card goes beside it, never over the box.
+    avoid: ["composer"],
     goTo: "draft",
     where: "a new chat",
     cloudOffer: true,
@@ -120,7 +124,10 @@ export const TOUR_STEPS: readonly TourStepDef[] = [
     number: 2,
     anchors: ["composer"],
     title: "Send your first chat",
-    line: "Pick a model and press Send. Nothing runs until you do.",
+    // A model is already picked (free, or a cheap one the host chose), so
+    // the card asks only for Send. The host swaps in a line naming the model
+    // once it knows it (`firstChatLine`).
+    line: "Press Send to run your first prompt. Nothing runs until you do.",
     ask: { label: "Press Send", icon: "send" },
     advance: "action",
     place: ["above", "below"],

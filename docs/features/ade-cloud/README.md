@@ -1801,7 +1801,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   writes nothing, so a retry after a lost answer is safe.
 - **Invite through sign-up**: every sign-in screen (desktop gate, web app,
   iPhone sheet) has an invite box. It fills from the web app's `?invite=`, an
-  invite link on the desktop clipboard (the invite page copies it on download),
+  explicit Paste click on desktop (never reading the clipboard on focus),
   or `daex://invite/<CODE>` opened signed out. The code is held
   (`pendingInvite.ts`, iOS `PendingInvite`, 30 days) and entered right after
   sign-in (`PendingInviteRedeemer`, `redeemPendingInviteAfterSignIn`). No

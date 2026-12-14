@@ -1114,12 +1114,16 @@ to the next chat or terminal started there.
 - **Sign-in puts GitHub first** (`ClerkSignInPanel.tsx`, iOS
   `AccountSignInView.swift`) with a quiet "Recommended" tag: a GitHub sign-in
   turns on the free credits with no second step. **Choose your projects**
-  (`FirstRunGithubStrip.tsx`) shows one skippable Connect GitHub row only to a
-  computer GitHub doesn't reach at all (`githubReachable`: no `gh` login, no
-  token, no App sign-in), with "Or use the gh CLI · paste a token" on the line
-  under it. The screen shows no other device rows. Connect GitHub opens the account server's Install & Authorize flow
-  (`connectMode`, [account directory](../../../apps/account-directory/README.md#github-app-sign-in));
-  while it waits, Settings offers "Already installed? Sign in instead".
+  (`FirstRunGithubStrip.tsx`) sits at the top of the card in three states:
+  no GitHub access (Connect GitHub primary CTA plus inline `Use gh CLI` /
+  `Paste a token` links), local `gh` CLI / token only (Connect GitHub primary
+  CTA for DAEX Cloud with the redundant `gh`/token links hidden), and connected
+  (compact green connected badge). While Connect GitHub waits on Desktop, the
+  row renders inline **Cancel** and **Already installed? Sign in instead**
+  controls inside the gate itself. Clicking **Open from GitHub** while no
+  GitHub access exists pulses and highlights the top Connect GitHub row. The
+  screen shows no other device rows. Connect GitHub opens the account server's
+  Install & Authorize flow (`connectMode`, [account directory](../../../apps/account-directory/README.md#github-app-sign-in)).
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /

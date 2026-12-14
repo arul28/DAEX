@@ -29190,7 +29190,7 @@ function checkGitHubReadiness(projectRoot: string): ReadinessCheck {
     nextAction: ready
       ? undefined
       : hasGitHubRemote
-        ? "Run gh auth login or set DAEX_GITHUB_TOKEN/GITHUB_TOKEN for headless PR workflows."
+        ? `Connect GitHub in ${BRAND.NAME}, or run gh auth login or set DAEX_GITHUB_TOKEN/GITHUB_TOKEN for headless PR workflows.`
         : `Add a GitHub origin remote if this project should use ${BRAND.NAME} PR workflows.`,
     details: {
       ghInstalled,

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CaretDown, Check, GitBranch, GitFork } from "@phosphor-icons/react";
+import { CaretDown, Check, CircleNotch, GitBranch, GitFork, GithubLogo } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
+import { adeCloudBinding } from "../../../shared/adeCloud/binding";
+import { CLOUD_CONNECT_GITHUB_TITLE } from "../../../shared/adeCloud";
+import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
@@ -35,7 +38,12 @@ import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog }
 import { localBindingFromRecent } from "../app/projectTabGrouping";
 import { AgentChatComposer } from "../chat/AgentChatComposer";
 import { AdeCloudTray } from "../chat/AdeCloudComposerParts";
-import { adeCloudAccountBlock, runAdeCloudTrayAction } from "../chat/useAdeCloudDraft";
+import { adeCloudAccountBlock, runAdeCloudTrayAction, useGithubRepoAccessBlock } from "../chat/useAdeCloudDraft";
+import { GitHubAccessCard } from "../projects/GitHubAccessCard";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
+import { addRepoToAccount } from "../projects/useAddToAccount";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { extractError } from "../../lib/format";
 import { readAccountLaunchDefaults } from "../chat/accountLaunchDefaults";
 import { buildChatAppearanceRootStyle, ChatChromeTintContext } from "../chat/chatAppearance";
 import { chatAccentForRenderedChat, chatSurfaceVars } from "../chat/chatSurfaceTheme";
@@ -81,6 +89,13 @@ export type HomeComposerSubmitPayload = {
 };
 
 const NO_ATTACHMENTS: AgentChatFileRef[] = [];
+/** A failed model status read is tried this many times, this far apart (times the try). */
+const AI_STATUS_READ_ATTEMPTS = 3;
+const AI_STATUS_RETRY_MS = 1_500;
+/** Run on's DAEX Cloud row for a project that has no cloud pick yet (not on the account, or not on GitHub). */
+const HOME_CLOUD_OPTION_ID = "home-cloud";
+/** Run on's one row for a projectless chat: it runs on the person's own computer. */
+const HOME_PERSONAL_OPTION_ID = "home-personal";
 const NO_LANES: LaneSummary[] = [];
 const noop = () => {};
 const searchNothing = async () => [];
@@ -214,6 +229,10 @@ function resolveHomeDefaultModel(args: {
   isCloudTarget: boolean;
 }): string {
   const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget } = args;
+  // Until this computer's model status is read, there is no default: a
+  // made-up one (the app's default) would show a model nobody signed in to,
+  // and send it. The box says "Loading models…" meanwhile.
+  if (!aiStatus && !isCloudTarget) return "";
   const availableIds = aiStatus?.availableModelIds ?? [];
   const availableSet = availableIds.length > 0 ? new Set(availableIds) : null;
   const nothingSignedIn = aiStatus?.freeModels?.nothingSignedIn === true;
@@ -230,7 +249,8 @@ function resolveHomeDefaultModel(args: {
       );
       if (localFree) return localFree;
     }
-    return FREE_MODEL_FALLBACK_DEFAULT_ID;
+    // The fallback free model only when it is listed; else Work's free-model draft picks.
+    return listedIds.includes(FREE_MODEL_FALLBACK_DEFAULT_ID) ? FREE_MODEL_FALLBACK_DEFAULT_ID : "";
   }
 
   // The account's last launch: the model a new Work chat opens on.
@@ -359,8 +379,15 @@ export default function HomeComposer({
   }, [onAttachmentsChange]);
 
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  // Send pressed with nowhere to send: one line above the box, gone once a destination is picked.
+  const [sendHint, setSendHint] = useState<string | null>(null);
+  useEffect(() => {
+    if (selected) setSendHint(null);
+  }, [selected]);
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
+  // The destination whose model status could not be read after every try.
+  const [aiStatusFailedScope, setAiStatusFailedScope] = useState<string | null>(null);
   const [machine, setMachine] = useState<{ project: string; key: string } | null>(null);
   const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>("new-lane");
   const [modelChoice, setModelChoice] = useState<{
@@ -401,11 +428,67 @@ export default function HomeComposer({
     if (selected.kind === "project") return selected.picks;
     return [{ kind: "local", rootPath: selected.rootPath, binding: localBindingFromRecent(selected) }];
   }, [selected]);
-  const pick = machine && machine.project === selected?.id
-    ? picks.find((candidate) => homePickKey(candidate) === machine.key)
-    : picks[0];
-  const isCloudTarget = pick?.kind === "cloud";
+  // DAEX Cloud is always on Run on. A project the account doesn't list yet
+  // (a local folder with a GitHub origin) gets its cloud pick once it is
+  // added to the account; one not on GitHub picks the row and is offered
+  // Publish to GitHub instead.
+  const cloudPickOfProject = picks.find((candidate) => candidate.kind === "cloud") ?? null;
+  const projectOrigin = selected?.kind === "project"
+    ? selected.row.rp.gitOriginUrl ?? selected.row.rp.remote?.gitOriginUrl ?? null
+    : null;
+  const projectOnGithub = githubRepoOf(projectOrigin) != null;
+  const syntheticCloudChosen = selected != null
+    && selected.kind !== "personal"
+    && !cloudPickOfProject
+    && machine?.project === selected.id
+    && machine.key === HOME_CLOUD_OPTION_ID;
+  const [accountCloud, setAccountCloud] = useState<{
+    selectedId: string;
+    pick: HomeExecutionPick | null;
+    error: string | null;
+  } | null>(null);
+  const accountCloudForSelection = syntheticCloudChosen && accountCloud?.selectedId === selected?.id ? accountCloud : null;
+  const pick = syntheticCloudChosen
+    ? accountCloudForSelection?.pick ?? undefined
+    : machine && machine.project === selected?.id
+      ? picks.find((candidate) => homePickKey(candidate) === machine.key)
+      : picks[0];
+  const isCloudTarget = pick?.kind === "cloud" || syntheticCloudChosen;
   const personal = selected?.kind === "personal";
+  const github = useGithubAccountApp();
+  // A GitHub project picked for DAEX Cloud that the account doesn't list:
+  // add it (one account call), then run there. Not on GitHub: no call.
+  const selectedId = selected?.id ?? null;
+  useEffect(() => {
+    if (!syntheticCloudChosen || !selectedId || !projectOnGithub || !projectOrigin) return undefined;
+    // Settled for this project (added, or refused with a reason): no second call.
+    if (accountCloud?.selectedId === selectedId && (accountCloud.pick || accountCloud.error)) return undefined;
+    let cancelled = false;
+    const displayName = selected?.kind === "project" ? selected.displayName : "";
+    const iconDataUrl = selected?.kind === "project" ? selected.row.iconDataUrl : null;
+    setAccountCloud({ selectedId, pick: null, error: null });
+    void addRepoToAccount(projectOrigin).then(({ answer, accountChanged }) => {
+      if (cancelled || accountChanged) return;
+      if (!answer.ok) {
+        setAccountCloud({ selectedId, pick: null, error: answer.message });
+        return;
+      }
+      const binding = adeCloudBinding({
+        accountProjectId: answer.project.id,
+        displayName,
+        gitOriginUrl: projectOrigin,
+        iconDataUrl,
+      });
+      setAccountCloud({ selectedId, pick: { kind: "cloud", binding }, error: null });
+    }, (error: unknown) => {
+      if (!cancelled) setAccountCloud({ selectedId, pick: null, error: extractError(error) });
+    });
+    return () => {
+      cancelled = true;
+    };
+    // `selected` follows `selectedId`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectOnGithub, projectOrigin, selectedId, syntheticCloudChosen]);
   const cloudCatalog = useCloudModelCatalog(isCloudTarget).catalog;
   const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
@@ -472,16 +555,30 @@ export default function HomeComposer({
       return undefined;
     }
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     const requestedScopeKey = destinationScopeKey;
-    void getAiStatusCached({ projectRoot: destinationBinding?.rootPath ?? null, pin: destinationBinding })
-      .then((status) => {
-        if (!cancelled) setAiStatusEntry({ scopeKey: requestedScopeKey, status });
-      })
-      .catch(() => {
-        if (!cancelled) setAiStatusEntry((current) => (current?.scopeKey === requestedScopeKey ? null : current));
-      });
+    // A failed read is asked again a few times (not a poller: it stops once
+    // answered or after the last try), so the box never sits on "Loading".
+    const read = (attempt: number) => {
+      void getAiStatusCached({ projectRoot: destinationBinding?.rootPath ?? null, pin: destinationBinding })
+        .then((status) => {
+          if (!cancelled) setAiStatusEntry({ scopeKey: requestedScopeKey, status });
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setAiStatusEntry((current) => (current?.scopeKey === requestedScopeKey ? null : current));
+          if (attempt < AI_STATUS_READ_ATTEMPTS) {
+            retryTimer = setTimeout(() => read(attempt + 1), AI_STATUS_RETRY_MS * attempt);
+          } else {
+            setAiStatusFailedScope(requestedScopeKey);
+          }
+        });
+    };
+    setAiStatusFailedScope(null);
+    read(1);
     return () => {
       cancelled = true;
+      if (retryTimer != null) clearTimeout(retryTimer);
     };
   }, [destinationBinding, destinationScopeKey, isCloudTarget, pick, webMode]);
 
@@ -563,6 +660,18 @@ export default function HomeComposer({
     return auth;
   }, [aiStatus, cloudModels, destinationScopeKey, isCloudTarget]);
   const providerRuntimeMissing = useMemo(() => (aiStatus ? familiesWithoutRuntime(aiStatus) : undefined), [aiStatus]);
+  /** A model the destination lists as ready (signed in, or free): the only kind kept as a recent. */
+  const modelRunnable = (id: string): boolean => (
+    isCloudTarget
+      ? cloudModels.includes(id)
+      : aiStatus != null && aiStatus.freeModels?.nothingSignedIn !== true && (aiStatus.availableModelIds ?? []).includes(id)
+  );
+  // No default while the status read is out: the picker says so instead of "Select model".
+  const statusReadRuns = !isCloudTarget && !(webMode && (!pick || pick.needsConnection));
+  const statusUnsettled = statusReadRuns && aiStatus == null && !effectiveModelId;
+  const modelEmptyLabel = statusUnsettled
+    ? aiStatusFailedScope === destinationScopeKey ? "Select model" : "Loading models…"
+    : undefined;
 
   // Files save where the chat will run, as they do in a Work draft. With no
   // destination yet, desktop keeps them on this computer.
@@ -585,9 +694,9 @@ export default function HomeComposer({
     if (sendInFlightRef.current || locked) return;
     const text = draft;
     if (!text.trim() && attachments.length === 0) return;
-    // No destination yet: open the picker and keep the draft.
+    // No destination yet: say what to pick, and keep the draft.
     if (!selected || (!personal && !pick)) {
-      setProjectMenuOpen(true);
+      if (!selected) setSendHint(showChatWithoutProject ? "Pick a project or Projectless chat first." : "Pick a project first.");
       return;
     }
     // Files kept on this device for another destination have no copy on this
@@ -605,10 +714,10 @@ export default function HomeComposer({
       // Files saved on another computer (picked before the destination
       // changed) go as they are: Work's launch copies them to its computer once
       // that is connected, as it saves files Home kept on this device.
-      const remoteOrCloud = destinationBinding?.kind === "remote";
-      // A computer or Cloud whose catalog Home has not read picks its own default.
+      // A destination whose catalog Home has not read (this computer too)
+      // picks its own default in Work: nothing unread is sent as a choice.
       const submittedModelId = modelChoice?.id
-        ?? (!remoteOrCloud || aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
+        ?? (aiStatus != null || cloudModels.includes(effectiveModelId) ? (effectiveModelId || null) : null);
       const ok = await onSubmit({
         text,
         modelId: submittedModelId,
@@ -634,7 +743,9 @@ export default function HomeComposer({
       });
       if (ok) {
         captureHomePromptSent(personal || !pick ? "personal" : pick.kind);
-        if (submittedModelId) recordRecent(submittedModelId);
+        // Only a model that can run becomes a recent: an unauthenticated
+        // default must never follow the account to the next device.
+        if (submittedModelId && !modelChoice && modelRunnable(submittedModelId)) recordRecent(submittedModelId);
         setDraft("");
         setAttachments([]);
       }
@@ -649,14 +760,125 @@ export default function HomeComposer({
       ? "Ask anything"
       : `Ask anything about ${selected.displayName}`;
 
-  const machineOptions = useMemo<DraftMachineOption[]>(() => picks.map((candidate) => ({
-    id: homePickKey(candidate),
-    name: homePickLabel(candidate),
-    kind: candidate.kind === "cloud" ? "cloud" : "machine",
-    cloudProvider: candidate.kind === "cloud" ? "cloud" : undefined,
-    detail: candidate.kind === "cloud" ? "A cloud computer for each lane" : candidate.binding.rootPath,
-    separatorBefore: candidate.kind === "cloud" && picks.some((other) => other.kind !== "cloud"),
-  })), [picks]);
+  // Run on: the project's computers, then DAEX Cloud, always listed (as in
+  // Work). A projectless chat runs on the person's own computer, so DAEX
+  // Cloud shows there too, off, with why.
+  const machineOptions = useMemo<DraftMachineOption[]>(() => {
+    const computers: DraftMachineOption[] = personal
+      ? [{
+        id: HOME_PERSONAL_OPTION_ID,
+        name: webMode ? "Your computer" : "This computer",
+        kind: "machine",
+        detail: "Projectless chats run on your own computer",
+      }]
+      : picks.filter((candidate) => candidate.kind !== "cloud").map((candidate) => ({
+        id: homePickKey(candidate),
+        name: homePickLabel(candidate),
+        kind: "machine" as const,
+        detail: candidate.binding.rootPath,
+      }));
+    const cloudRow: DraftMachineOption = cloudPickOfProject
+      ? {
+        id: homePickKey(cloudPickOfProject),
+        name: BRAND.CLOUD_NAME,
+        kind: "cloud",
+        cloudProvider: "cloud",
+        detail: "A cloud computer for each lane",
+      }
+      : {
+        id: HOME_CLOUD_OPTION_ID,
+        name: BRAND.CLOUD_NAME,
+        kind: "cloud",
+        cloudProvider: "cloud",
+        detail: personal
+          ? null
+          : projectOnGithub
+            ? "A cloud computer for each lane"
+            : "Gets your code from GitHub",
+        unavailableReason: personal ? `Pick a GitHub repo for ${BRAND.CLOUD_NAME}` : null,
+      };
+    return [...computers, { ...cloudRow, separatorBefore: computers.length > 0 }];
+  }, [cloudPickOfProject, personal, picks, projectOnGithub, webMode]);
+  const selectedMachineOptionId = personal
+    ? HOME_PERSONAL_OPTION_ID
+    : syntheticCloudChosen
+      ? HOME_CLOUD_OPTION_ID
+      : pick
+        ? homePickKey(pick)
+        : null;
+
+  // Picked DAEX Cloud, and something stands before Send: the project isn't on
+  // GitHub yet (Publish), GitHub isn't connected (Connect), DAEX for GitHub
+  // can't reach the repository (Select or Install), or the account add runs.
+  const cloudRepoAccess = useGithubRepoAccessBlock(
+    projectOrigin,
+    isCloudTarget && projectOnGithub && github.connected,
+  );
+  const openProjectAndPublish = useCallback(async () => {
+    const local = picks.find((candidate) => candidate.kind === "local");
+    if (!local || local.kind !== "local") {
+      askToPublishToGitHub();
+      return;
+    }
+    try {
+      await useAppStore.getState().switchProjectToPath(local.rootPath);
+      navigate("/work");
+      askToPublishToGitHub();
+    } catch (error) {
+      showToast({ tone: "error", title: "Couldn't open the project", message: extractError(error) });
+    }
+  }, [navigate, picks]);
+  const githubHold = cloudNotice?.hold?.reason === "no_github";
+  const cloudGate = !isCloudTarget
+    ? null
+    : syntheticCloudChosen && !projectOnGithub
+      ? { kind: "publish" as const, blocked: `${BRAND.CLOUD_NAME} gets your code from GitHub. Publish this project first.` }
+      : githubHold || (github.loaded && github.supported && !github.connected && !cloudPickOfProject && syntheticCloudChosen)
+        ? { kind: "connect" as const, blocked: githubHold ? CLOUD_CONNECT_GITHUB_TITLE : null }
+        : cloudRepoAccess
+          ? { kind: "access" as const, blocked: `${BRAND.NAME} can't reach ${cloudRepoAccess.repo} yet.` }
+          : syntheticCloudChosen && accountCloudForSelection?.error
+            ? { kind: "add-failed" as const, blocked: accountCloudForSelection.error }
+            : syntheticCloudChosen && !pick
+              ? { kind: "preparing" as const, blocked: `Getting ${BRAND.CLOUD_NAME} ready for this project…` }
+              : null;
+  const cloudSlot = cloudGate?.kind === "publish" ? (
+    <div className="adec-tray flex items-center gap-2.5 px-3 py-2 text-[12px]" data-testid="home-cloud-publish">
+      <GithubLogo size={15} weight="fill" className="shrink-0 text-fg/80" aria-hidden />
+      <span className="min-w-0 flex-1 text-fg/85">{BRAND.CLOUD_NAME} gets your code from GitHub.</span>
+      <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => void openProjectAndPublish()}>
+        Publish to GitHub
+      </button>
+    </div>
+  ) : cloudGate?.kind === "connect" ? (
+    <GitHubAccessCard
+      compact
+      state="not_connected"
+      entry="home_composer"
+      title={CLOUD_CONNECT_GITHUB_TITLE}
+      description=""
+      className="adec-tray px-3 py-2"
+      testId="home-cloud-github"
+    />
+  ) : cloudGate?.kind === "access" && cloudRepoAccess ? (
+    <GitHubAccessCard
+      compact
+      state={cloudRepoAccess.state}
+      entry="home_composer"
+      repo={cloudRepoAccess.repo}
+      owner={cloudRepoAccess.owner}
+      manageUrl={cloudRepoAccess.manageUrl}
+      className="adec-tray px-3 py-2"
+      testId="home-cloud-github-access"
+    />
+  ) : cloudGate?.kind === "add-failed" || cloudGate?.kind === "preparing" ? (
+    <div className="adec-tray flex items-center gap-2.5 px-3 py-2 text-[12px] text-muted-fg" role="status">
+      {cloudGate.kind === "preparing" ? <CircleNotch size={13} className="shrink-0 animate-spin" aria-hidden /> : null}
+      <span className="min-w-0 flex-1">{cloudGate.blocked}</span>
+    </div>
+  ) : cloudNotice ? (
+    <AdeCloudTray notice={cloudNotice} onAction={(action) => runAdeCloudTrayAction(action, navigate, "home_composer")} />
+  ) : null;
 
   return (
     <ChatChromeTintContext.Provider value={chatChromeTint}>
@@ -673,6 +895,7 @@ export default function HomeComposer({
             focusRequest={focusRequest}
             shouldAutofocus={autoFocus}
             modelId={effectiveModelId}
+            modelEmptyLabel={modelEmptyLabel}
             availableModelIds={isCloudTarget ? cloudModels : aiStatus?.availableModelIds}
             skipRuntimeCatalogFilter={isCloudTarget}
             openCodeAssumed={isCloudTarget}
@@ -713,10 +936,12 @@ export default function HomeComposer({
             modelSelectionLocked={locked}
             effortSelectionLocked={locked}
             permissionModeLocked={locked}
-            sendBlockedReason={cloudNotice?.tone === "blocked" ? cloudNotice.message : null}
-            aboveComposerSlot={cloudNotice ? (
-              <AdeCloudTray notice={cloudNotice} onAction={(action) => runAdeCloudTrayAction(action, navigate, "home_composer")} />
-            ) : null}
+            sendBlockedReason={cloudGate?.blocked ?? (cloudNotice?.tone === "blocked" ? cloudNotice.message : null)}
+            aboveComposerSlot={cloudSlot ?? (sendHint ? (
+              <div className="adec-tray flex items-center gap-2 px-3 py-2 text-[12px] text-fg/80" role="status" data-testid="home-send-hint">
+                {sendHint}
+              </div>
+            ) : null)}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}
             claudePermissionMode={controls.claudePermissionMode}
@@ -790,21 +1015,24 @@ export default function HomeComposer({
             onProjectAction={onProjectAction}
             onClosed={() => setFocusRequest((current) => current + 1)}
           />
-          {selected && !personal && pick ? (
+          {selected && (personal || pick || syntheticCloudChosen) ? (
+            <DraftMachinePicker
+              machines={machineOptions}
+              selectedMachineId={selectedMachineOptionId}
+              onChange={(key) => {
+                if (personal || key === HOME_PERSONAL_OPTION_ID) return;
+                setMachine({ project: selected.id, key });
+                // Lanes belong to one computer's copy.
+                if (typeof laneChoice === "object") setLaneChoice("new-lane");
+              }}
+              disabled={locked}
+              side="bottom"
+              menuLabel="Run on"
+              showWhenSingle
+            />
+          ) : null}
+          {selected && !personal && (pick || syntheticCloudChosen) ? (
             <>
-              <DraftMachinePicker
-                machines={machineOptions}
-                selectedMachineId={homePickKey(pick)}
-                onChange={(key) => {
-                  setMachine({ project: selected.id, key });
-                  // Lanes belong to one computer's copy.
-                  if (typeof laneChoice === "object") setLaneChoice("new-lane");
-                }}
-                disabled={locked}
-                side="bottom"
-                menuLabel="Run on"
-                showWhenSingle
-              />
               <LanePicker
                 value={laneControlValue}
                 cloud={isCloudTarget}

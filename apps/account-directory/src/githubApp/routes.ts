@@ -285,6 +285,15 @@ async function handleSignInStart(request: Request, env: GithubAppEnv, rt: Github
     if (parsed === false) return badRequest("The return address must be a page of the DAEX web app.");
     returnTo = parsed;
   }
+  if (client === "ios") {
+    // The phone's link scheme: the Beta app registers `ade-beta`, not `ade`. Strictly
+    // these two; a phone that says nothing keeps `ade`. Kept in `return_to`, which a
+    // phone's row never used, so no new column.
+    if (body.clientScheme !== undefined && body.clientScheme !== null && !isIosClientScheme(body.clientScheme)) {
+      return badRequest("The client scheme must be ade or ade-beta.");
+    }
+    returnTo = body.clientScheme === "ade-beta" ? "ade-beta" : null;
+  }
   // No mode: a client from before the install flow, which keeps the sign-in it always had.
   const requested = body.mode === undefined || body.mode === null
     ? "authorize"
@@ -428,6 +437,12 @@ const redirect = (location: string, status: 302 | 303 = 302): Response => new Re
   headers: { location, "cache-control": "no-store", "referrer-policy": "no-referrer" },
 });
 
+const IOS_CLIENT_SCHEMES = ["ade", "ade-beta"] as const;
+type IosClientScheme = (typeof IOS_CLIENT_SCHEMES)[number];
+const isIosClientScheme = (raw: unknown): raw is IosClientScheme => IOS_CLIENT_SCHEMES.includes(raw as IosClientScheme);
+/** A phone row's `return_to` holds its link scheme (`ade-beta` for the Beta app); anything else is `ade`. */
+const iosSchemeOf = (row: SignInRow): IosClientScheme => (row.return_to === "ade-beta" ? "ade-beta" : "ade");
+
 /**
  * Where a phone or the web client goes after the callback. Null: show a page
  * (desktop, CLI). `setup`: GitHub's `setup_action`, after its install page.
@@ -438,7 +453,7 @@ function clientReturn(
   setup: GithubAppSetupAction | null = row.setup_action,
 ): string | null {
   if (row.client_kind === "ios") {
-    return `ade://github/connected?signIn=${encodeURIComponent(row.id)}&status=${status}${setup ? `&setup=${setup}` : ""}`;
+    return `${iosSchemeOf(row)}://github/connected?signIn=${encodeURIComponent(row.id)}&status=${status}${setup ? `&setup=${setup}` : ""}`;
   }
   if (row.client_kind === "web" && row.return_to) {
     const url = new URL(row.return_to);
@@ -452,7 +467,7 @@ function clientReturn(
 
 /** The one place `clientReturn` sends the browser, for the confirm page's `form-action`. */
 function returnTarget(row: SignInRow): string | null {
-  if (row.client_kind === "ios") return "ade:";
+  if (row.client_kind === "ios") return `${iosSchemeOf(row)}:`;
   if (row.client_kind === "web" && row.return_to) return new URL(row.return_to).origin;
   return null;
 }

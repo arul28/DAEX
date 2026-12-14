@@ -12,6 +12,8 @@ import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
 
 /** A repository GitHub doesn't share with the App yet is added on GitHub. */
 const MISSING_REPO_LABEL = "Missing one? Add it on GitHub";
+/** Desktop's repo list: the same way out, in the shared contract's words. */
+const DESKTOP_MISSING_REPO_LABEL = "Missing a repo? Choose repos on GitHub";
 
 /** The repository list gives up after 15 s, so a stalled GitHub call shows an error. */
 function withRepoListDeadline(promise: Promise<ListMyGitHubReposResult>): Promise<ListMyGitHubReposResult> {
@@ -318,6 +320,9 @@ function RepoList({ onPick }: { onPick: (repo: MyGitHubRepoSummary) => void }) {
       busy={loading}
       error={error ? { text: error, retry: () => setReload((value) => value + 1) } : null}
       empty={debounced ? "No repositories match." : "No repositories found."}
+      // The App sees only the repositories it was given: the way to add one sits where it's missed, as on the web.
+      emptyAction={{ label: debounced ? DESKTOP_MISSING_REPO_LABEL : "Choose repos on GitHub", onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
+      moreAction={debounced ? null : { label: DESKTOP_MISSING_REPO_LABEL, onClick: () => chooseGithubRepositoriesOnGithub("repo_picker") }}
     >
       {repos.map((repo) => (
         <RepoRow

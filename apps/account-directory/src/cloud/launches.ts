@@ -1159,8 +1159,12 @@ export async function startServerLaunch(
       // regression in the GitHub connect would multiply: Sentry sees one per
       // code an hour (`reportCloudFailure`), with the code as a tag only.
       reportCloudFailure(`cloud.launch_refused_git.${git.code}`, { userId, launchId, reason: git.code }, "cloud_git");
-      // `github_app_not_installed` carries the page that installs the App (`installUrl`).
-      return fail(git.code, git.message, 403, git.installUrl ? { installUrl: git.installUrl } : undefined);
+      // `github_app_not_installed` carries the page that fixes it (`installUrl`: the
+      // App's install page, or the installation's settings when only this repository
+      // is missing), why (`reason`) and the button's words (`actionLabel`).
+      return fail(git.code, git.message, 403, git.code === "github_app_not_installed"
+        ? { installUrl: git.installUrl, reason: git.reason, actionLabel: git.actionLabel }
+        : undefined);
     }
   }
 

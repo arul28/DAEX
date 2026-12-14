@@ -690,7 +690,9 @@ struct WorkNewChatScreen: View {
   /// Set when the chosen model has no account on the chosen machine.
   @State private var machineModelHint: String?
   @State var provider: String = "claude"
-  @State var modelId: String = "claude-sonnet-5"
+  /// Empty until a saved pick, the machine's defaults or a free default fills it:
+  /// a new person with no provider never sees Claude picked while catalogs load.
+  @State var modelId: String = ""
   /// The first message, kept here so the model picker's actions edit it.
   @StateObject private var firstMessage = WorkNewChatFirstMessage()
   @State var busy: Bool = false
@@ -820,7 +822,7 @@ struct WorkNewChatScreen: View {
     // (rather than assigning in onAppear) avoids the provider/model onChange
     // handlers firing and resetting runtimeMode back to the provider default.
     var restoredProvider = "claude"
-    var restoredModelId = "claude-sonnet-5"
+    var restoredModelId = ""
     if let saved = WorkComposerPreferences.load() {
       restoredProvider = saved.provider
       restoredModelId = saved.modelId
@@ -2201,6 +2203,8 @@ struct WorkNewChatScreen: View {
     case .noAccount:
       machineModelHint = "\(machineName) has no account for this model."
     case .fallback(let fallbackModelId, let fallbackProvider):
+      // No model yet (a fresh page): take the machine's quietly, no hint.
+      let hadModel = !modelId.isEmpty
       let previous = prettyNewChatModelName(modelId)
       // The machine cannot run the preset's model; a preset whose model no
       // longer matches must not ride along with the launch.
@@ -2208,7 +2212,7 @@ struct WorkNewChatScreen: View {
       selectedModelOption = nil
       modelId = fallbackModelId
       provider = sessionMode == .chat ? workNormalizedChatProvider(fallbackProvider) : fallbackProvider
-      machineModelHint = "\(machineName) has no account for \(previous). Using \(prettyNewChatModelName(fallbackModelId))."
+      machineModelHint = hadModel ? "\(machineName) has no account for \(previous). Using \(prettyNewChatModelName(fallbackModelId))." : nil
     }
   }
 

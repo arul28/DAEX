@@ -590,8 +590,8 @@ enum SyncDomain: String, CaseIterable, Hashable {
 
 enum SyncHydrationMessaging {
   static let initialData = "Syncing initial data..."
-  static let waitingForProjectData = "Waiting for the machine to sync project data..."
-  static let projectDataTimeout = "Timed out waiting for the machine to sync project data. Try reconnecting."
+  static let waitingForProjectData = "Waiting for the computer to sync project data..."
+  static let projectDataTimeout = "Timed out waiting for the computer to sync project data. Try reconnecting."
 
   /// A load that stopped only because the project's data has not arrived.
   static func isWait(_ message: String?) -> Bool {
@@ -655,8 +655,8 @@ extension SyncDomainStatus {
     }
     return SyncDomainFailureNotice(
       title: title,
-      message: "\(Brand.name) couldn't get fresh \(domain.contentNoun) from your machine. You're seeing the ones it loaded last.",
-      nextAction: "Tap Retry to load them again.\nIf it keeps failing, check the machine in Settings.",
+      message: "\(Brand.name) couldn't get fresh \(domain.contentNoun) from your computer. You're seeing the ones it loaded last.",
+      nextAction: "Tap Retry to load them again.\nIf it keeps failing, check the computer in Settings.",
       technicalDetail: normalized.isEmpty ? nil : normalized
     )
   }

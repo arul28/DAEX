@@ -65,9 +65,11 @@ function DesktopLaunchGate({ children }: LaunchGateProps) {
   const [launchStateLoading, setLaunchStateLoading] = useState(!initialResolved);
   const [resolved, setResolved] = useState(initialResolved);
   const setupResultRef = useRef<FirstRunResult | null>(null);
-  // What setup added opens once the gate does.
+  // What setup added opens once the gate does. Leaving with nothing chosen
+  // (Skip, or Continue with no project) is a skip in the funnel, not a finish.
   const keepSetupResult = useCallback((result: FirstRunResult) => {
-    captureOnboarding("onboarding_completed", { count_bucket: onboardingCountBucket(result.rootPaths.length) });
+    if (result.skipped) captureOnboarding("onboarding_skipped");
+    else captureOnboarding("onboarding_completed", { count_bucket: onboardingCountBucket(result.rootPaths.length) });
     setupResultRef.current = result;
   }, []);
   const reportSkipped = useCallback(() => captureOnboarding("onboarding_skipped"), []);

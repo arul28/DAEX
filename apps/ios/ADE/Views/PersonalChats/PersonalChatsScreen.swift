@@ -911,7 +911,9 @@ struct PersonalChatNewScreen: View {
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
   @State private var provider = "claude"
-  @State private var modelId = "claude-sonnet-5"
+  /// Empty until a saved pick, the machine's defaults or a free default fills it:
+  /// a new person with no provider never sees Claude picked while catalogs load.
+  @State private var modelId = ""
   @State private var runtimeMode = workDefaultRuntimeMode(provider: "claude")
   @State private var reasoningEffort = ""
   @State private var codexFastMode = false
@@ -931,7 +933,9 @@ struct PersonalChatNewScreen: View {
     // A DAEX Cloud computer belongs to one lane (or a CTO): a chat with no
     // project started there would strand when it sleeps, so it is no choice
     // here, as on desktop and the web. Chats already on one still list.
-    if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+    // No computer known or connected: no phantom "This machine" to pick.
+    if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
+       syncService.focusedMachineKey != nil || syncService.connectionState == .connected {
       options.append(WorkNewChatMachineOption(
         machineKey: nil,
         name: syncService.focusedMachineDisplayName,
@@ -1036,12 +1040,20 @@ struct PersonalChatNewScreen: View {
           .foregroundStyle(ADEColor.danger)
           .padding(.horizontal, 20)
           .padding(.bottom, 8)
+      } else if machineOptions.isEmpty {
+        // A projectless chat runs on a computer: say so instead of a Send that never lights.
+        Text("Connect a computer to start a projectless chat.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 20)
+          .padding(.bottom, 8)
       }
       composer
     }
     .adeScreenBackground()
     .navigationTitle("New chat")
     .navigationBarTitleDisplayMode(.inline)
+    .task(id: "\(selectedMachine?.id ?? "")|\(canCreateChat)") { await fillModelFromComputerIfNeeded() }
     .onChange(of: machineOptions.map(\.id)) { _, _ in
       if !machineOptions.contains(where: { $0.machineKey == selectedMachineKey }) {
         selectedMachineKey = machineOptions.first?.machineKey
@@ -1086,18 +1098,18 @@ struct PersonalChatNewScreen: View {
       attachments: $attachments,
       placeholder: "Message \(Brand.name)…",
       acceptsPastedImages: false,
-      sendEnabled: canCreateChat && !busy && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      sendEnabled: canCreateChat && !busy && !modelId.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       sending: busy,
       sendAccessibilityLabel: "Start chat",
-      disabledSendAccessibilityLabel: canCreateChat
-        ? "Enter a message to start"
-        : "Connect to a compatible \(Brand.name) machine to start a chat",
+      disabledSendAccessibilityLabel: !canCreateChat
+        ? "Connect a computer to start a projectless chat"
+        : modelId.isEmpty ? "Choose a model to start" : "Enter a message to start",
       dictationTargetId: "personal-new-chat",
       onSend: { Task { await create() } },
       menu: { startDictation in
         ADEMenu {
           Button { modelPickerPresented = true } label: {
-            Label("Model · \(workKnownModelDisplayName(modelId) ?? modelId)", systemImage: "cpu")
+            Label("Model · \(modelLabel)", systemImage: "cpu")
           }
           .disabled(!canChooseModel || busy)
           if SpeechDictationService.isAvailable {
@@ -1132,7 +1144,7 @@ struct PersonalChatNewScreen: View {
               tint: providerTint(provider),
               size: 15
             )
-            Text(workKnownModelDisplayName(modelId) ?? modelId)
+            Text(modelLabel)
               .font(.caption.weight(.semibold))
               .lineLimit(1)
             Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
@@ -1144,14 +1156,33 @@ struct PersonalChatNewScreen: View {
         }
         .buttonStyle(.plain)
         .disabled(!canChooseModel || busy)
-        .accessibilityLabel("Model, \(workKnownModelDisplayName(modelId) ?? modelId)")
+        .accessibilityLabel("Model, \(modelLabel)")
         .accessibilityHint(canChooseModel
           ? "Opens the model picker."
-          : "Connect to a compatible \(Brand.name) machine to choose a model.")
+          : "Connect a computer to choose a model.")
       }
     )
     .padding(.horizontal, 16)
     .padding(.bottom, 10)
+  }
+
+  /// The model chip's words: "Choose a model" until one is set.
+  private var modelLabel: String {
+    modelId.isEmpty ? "Choose a model" : workKnownModelDisplayName(modelId) ?? modelId
+  }
+
+  /// No saved pick: the connected computer's own launch defaults, so the chip
+  /// never shows a provider the person hasn't signed in to.
+  @MainActor
+  private func fillModelFromComputerIfNeeded() async {
+    guard modelId.isEmpty, selectedMachine?.machineKey == nil, canCreateChat else { return }
+    guard let defaults = await syncService.fetchChatLaunchDefaults(), modelId.isEmpty else { return }
+    let nextProvider = workNormalizedChatProvider(defaults.provider)
+    guard !defaults.modelId.isEmpty else { return }
+    provider = nextProvider
+    modelId = defaults.modelId
+    runtimeMode = workDefaultRuntimeMode(provider: nextProvider)
+    reasoningEffort = defaults.reasoningEffort ?? ""
   }
 
   @MainActor

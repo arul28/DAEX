@@ -953,7 +953,7 @@ final class CloudPaneStore: ObservableObject {
       limits = state.phoneLimits
       limitsRevision = state.revision
       ADEHaptics.success()
-    } catch CloudServerClient.Failure.refused(let code, _) where code == "limits_changed" {
+    } catch CloudServerClient.Failure.refused(let code, _, _) where code == "limits_changed" {
       actionError = "These limits changed on another device. Check them, then try again."
       if let state = try? await client.agentLimits() {
         limits = state.phoneLimits

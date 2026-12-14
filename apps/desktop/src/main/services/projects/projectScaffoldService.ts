@@ -601,7 +601,7 @@ export function createProjectScaffoldService({
     try {
       token = await githubService.getReadTokenOrThrowAsync();
     } catch (err) {
-      const wrapped = new Error("GitHub is not connected. Run gh auth login or add a PAT in Settings.") as Error & { code?: string };
+      const wrapped = new Error("GitHub is not connected. Connect GitHub in DAEX, or sign in with gh auth login or a token on this computer.") as Error & { code?: string };
       wrapped.code = "github_not_connected";
       (wrapped as any).cause = err;
       throw wrapped;

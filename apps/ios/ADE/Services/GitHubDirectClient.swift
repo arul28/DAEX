@@ -621,6 +621,17 @@ final class GitHubDirectClient {
     }
   }
 
+  /// One repository by its address, as the account's GitHub sign-in sees it.
+  /// A hidden one answers its access state (`appNotInstalled`, `repoNotReachable`),
+  /// so a typed address is never saved when DAEX can't clone it.
+  func lookUpRepository(_ repo: GitHubDirectRepoRef) async -> Result<GitHubDirectRepository, GitHubDirectError> {
+    await read(repo: repo, background: false) { token, scope in
+      let body = try await self.single(path: "/repos/\(repo.owner)/\(repo.name)", token: token, scope: scope, repo: repo)
+      guard let found = body.flatMap(Self.repository) else { return .failure(GitHubDirectError(kind: .notFound, owner: repo.owner, name: repo.name)) }
+      return .success(found)
+    }
+  }
+
   /// Checks which of the person's DAEX project repositories the GitHub App
   /// cannot work with due to missing installation, selection, permissions,
   /// org approval, or suspension. Reuses ETag and 5-minute TTL caches.

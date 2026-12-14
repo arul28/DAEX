@@ -157,7 +157,9 @@ export function FirstRunStep({ step, steps }: { step: FirstRunStepId; steps: Fir
         {step === "projects" ? (
           <FirstRunProjects
             onDone={steps.finish}
-            onSkip={() => steps.finish({ rootPaths: [] })}
+            // Skip closes setup like finishing with nothing (the tour still
+            // runs), but the funnel counts it as a skip.
+            onSkip={() => steps.finish({ rootPaths: [], skipped: true })}
           />
         ) : null}
       </Suspense>

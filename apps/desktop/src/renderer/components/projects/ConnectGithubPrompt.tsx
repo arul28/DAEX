@@ -1,25 +1,31 @@
 import { useCallback, useState } from "react";
-import { CircleNotch, GithubLogo, Key } from "@phosphor-icons/react";
+import { CircleNotch, Key } from "@phosphor-icons/react";
 import { extractError } from "../../lib/format";
 import { describeGithubPatVerification } from "../../lib/githubIntegrationStatus";
 import { isImeComposing } from "../../lib/imeComposition";
 import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { GitHubAccessCard } from "./GitHubAccessCard";
 import "./projectFlow.css";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 
 /**
- * Asks for GitHub access when the repository list cannot load: `gh auth
- * login`, or a personal access token saved on this computer.
+ * Asks for GitHub access when the repository list cannot load. Connect
+ * GitHub (the App's one-screen install and sign-in) comes first; the gh CLI
+ * and a token saved on this computer sit behind one quiet link, offered only
+ * while nothing is connected.
  */
 export function ConnectGithubPrompt({
   statusError,
   onConnected,
-  onCancel,
 }: {
   statusError: string | null;
   onConnected: () => void;
-  onCancel: () => void;
+  /** Kept for callers; Back returns to the Connect GitHub card. */
+  onCancel?: () => void;
 }) {
+  const github = useGithubAccountApp();
+  const [showToken, setShowToken] = useState(false);
   const [token, setToken] = useState("");
   const [pending, setPending] = useState(false);
 
@@ -48,36 +54,57 @@ export function ConnectGithubPrompt({
     }
   }, [onConnected, token]);
 
+  if (!showToken) {
+    return (
+      <div className="ade-project-form ade-project-connect">
+        <GitHubAccessCard
+          // The App is connected but the list still failed: no CLI detour, just retry.
+          state={github.connected ? "connected" : "not_connected"}
+          entry="repo_picker"
+          description="See your repositories here and get your free cloud computers."
+          onUseCli={() => setShowToken(true)}
+          onConnected={onConnected}
+        />
+        {github.connected ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "clone-github-list-retry",
+              tone: "warning",
+              report: false,
+              title: statusError ?? "Couldn't list your repositories.",
+              actions: [{ label: "Try again", onClick: onConnected }],
+            }}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className="ade-project-form ade-project-connect">
-      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-        <span className="ade-project-well">
-          <GithubLogo size={22} weight="fill" aria-hidden />
-        </span>
-        <div>
-          <div
-            style={{
-              fontFamily: SANS_FONT,
-              fontSize: 14,
-              fontWeight: 600,
-              color: COLORS.textPrimary,
-            }}
-          >
-            Connect GitHub
-          </div>
-          <div
-            style={{
-              fontFamily: SANS_FONT,
-              fontSize: 12,
-              color: COLORS.textMuted,
-              marginTop: 2,
-            }}
-          >
-            Run <code>gh auth login</code> and retry, or enter a token below.
-          </div>
+      <div>
+        <div
+          style={{
+            fontFamily: SANS_FONT,
+            fontSize: 14,
+            fontWeight: 600,
+            color: COLORS.textPrimary,
+          }}
+        >
+          Use the gh CLI or a token
+        </div>
+        <div
+          style={{
+            fontFamily: SANS_FONT,
+            fontSize: 12,
+            color: COLORS.textMuted,
+            marginTop: 2,
+          }}
+        >
+          Sign in with <code>gh auth login</code> on this computer and try again, or paste a token below.
         </div>
       </div>
-
       <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <span className="ade-project-label">
           Personal access token
@@ -116,10 +143,10 @@ export function ConnectGithubPrompt({
         <button
           type="button"
           className="kit-btn"
-          onClick={onCancel}
+          onClick={() => setShowToken(false)}
           disabled={pending}
         >
-          Cancel
+          Back
         </button>
         <button
           type="button"

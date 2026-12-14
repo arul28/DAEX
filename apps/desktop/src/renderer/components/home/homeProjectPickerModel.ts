@@ -199,6 +199,9 @@ export function defaultHomePickerSelection(args: {
   return best;
 }
 
+/** Desktop's name for a chat with no project: it reads as a choice, not an empty slot. */
+export const HOME_PROJECTLESS_CHAT_LABEL = "Projectless chat";
+
 export function homePickerPlaceholder(args: { webMode: boolean; hasOwnComputer: boolean }): string {
   return args.webMode && !args.hasOwnComputer ? "Pick a GitHub repo" : "Pick a project";
 }

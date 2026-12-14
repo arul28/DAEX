@@ -166,6 +166,10 @@ struct ProjectAccountGitHubRepoPicker: View {
   @State private var listedFor: String?
   /// A public repository added by its address: no GitHub sign-in needed.
   @State private var address = ""
+  /// The typed address is being checked on GitHub before it is saved.
+  @State private var checkingAddress = false
+  /// GitHub said DAEX can't reach the typed address: its state card, with the one-tap fix.
+  @State private var addressError: GitHubDirectError?
 
   private var shown: [GitHubDirectRepository] {
     let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -230,18 +234,26 @@ struct ProjectAccountGitHubRepoPicker: View {
             .keyboardType(.URL)
             .submitLabel(.done)
             .onSubmit(addAddress)
+            .onChange(of: address) { _, _ in addressError = nil }
+        }
+        if let addressError {
+          if let copy = githubDirectStateCopy(addressError, githubLogin: connection.state.login) {
+            GitHubStateCard(copy: copy)
+          } else {
+            InlineProjectNotice(message: "No repository at that address on GitHub.", tone: .muted)
+          }
         }
         Button {
           addAddress()
         } label: {
-          if isSubmitting && pickedId == "address" {
+          if checkingAddress || (isSubmitting && pickedId == "address") {
             ProgressView().controlSize(.small)
           } else {
             Text("Add")
           }
         }
         .buttonStyle(ProjectSecondaryButtonStyle())
-        .disabled(isSubmitting || Self.repoOfAddress(address) == nil)
+        .disabled(isSubmitting || checkingAddress || Self.repoOfAddress(address) == nil)
         .frame(maxWidth: .infinity, alignment: .trailing)
       }
       if let onCloneURL {
@@ -280,18 +292,44 @@ struct ProjectAccountGitHubRepoPicker: View {
   }
 
   private func addAddress() {
-    guard !isSubmitting, let repo = Self.repoOfAddress(address) else { return }
+    guard !isSubmitting, !checkingAddress, let repo = Self.repoOfAddress(address) else { return }
+    addressError = nil
+    // No GitHub connection: a public address is kept as typed, and the first chat clones it.
+    guard connection.state.isConnected, let ref = GitHubDirectRepoRef(owner: repo.owner, name: repo.name) else {
+      pickAddress(owner: repo.owner, name: repo.name, isPrivate: false, defaultBranch: nil)
+      return
+    }
+    checkingAddress = true
+    Task { @MainActor in
+      let answer = await GitHubDirectClient.shared.lookUpRepository(ref)
+      checkingAddress = false
+      // The person typed another address meanwhile: this answer is old.
+      guard Self.repoOfAddress(address).map({ $0.owner == repo.owner && $0.name == repo.name }) == true else { return }
+      switch answer {
+      case .success(let found):
+        pickAddress(owner: found.owner, name: found.name, isPrivate: found.isPrivate, defaultBranch: found.defaultBranch)
+      case .failure(let failure) where githubDirectIsPersonState(failure.kind) || failure.kind == .notFound:
+        // DAEX couldn't clone it: say why, with the one-tap fix, instead of saving it.
+        addressError = failure
+      case .failure:
+        // GitHub didn't answer (rate limit, outage): keep the address as typed.
+        pickAddress(owner: repo.owner, name: repo.name, isPrivate: false, defaultBranch: nil)
+      }
+    }
+  }
+
+  private func pickAddress(owner: String, name: String, isPrivate: Bool, defaultBranch: String?) {
     pickedId = "address"
     onPick(MobileGitHubRepoSummary(
-      owner: repo.owner,
-      name: repo.name,
-      fullName: "\(repo.owner)/\(repo.name)",
-      isPrivate: false,
+      owner: owner,
+      name: name,
+      fullName: "\(owner)/\(name)",
+      isPrivate: isPrivate,
       pushedAt: nil,
-      defaultBranch: "",
-      htmlUrl: "https://github.com/\(repo.owner)/\(repo.name)",
-      cloneUrl: "https://github.com/\(repo.owner)/\(repo.name).git",
-      sshUrl: "git@github.com:\(repo.owner)/\(repo.name).git"
+      defaultBranch: defaultBranch ?? "",
+      htmlUrl: "https://github.com/\(owner)/\(name)",
+      cloneUrl: "https://github.com/\(owner)/\(name).git",
+      sshUrl: "git@github.com:\(owner)/\(name).git"
     ))
   }
 

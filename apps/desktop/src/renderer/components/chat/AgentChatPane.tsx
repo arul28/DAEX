@@ -623,6 +623,7 @@ import type { CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { cloudLaneStartBlock, withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
 import { accountProjectForOrigin } from "../projects/useHomeAccountProjects";
+import { GitHubAccessCard } from "../projects/GitHubAccessCard";
 import { resolveAdeCloudLaneBinding } from "./adeCloudLaneBinding";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { autoPickSummary } from "../lanes/machineLoadText";
@@ -17875,7 +17876,16 @@ export function AgentChatPane({
       if (kind === "chat" && confirmCloudFreeModelSendRef.current) {
         const confirmed = await confirmCloudFreeModelSendRef.current(snapshot, {
           stillWanted: () => paneMountedRef.current,
-          onNoFreeModel: () => setError({ message: "Select a model first", kind: "hint" }),
+          onNoFreeModel: () => {
+            // No free model to fall back on: point at the two ways forward
+            // instead of a bare "Select a model" with nothing to select.
+            showToast({
+              tone: "info",
+              title: "No free model is open right now",
+              message: "Add an API key or sign in to a provider.",
+              actions: [{ label: "Open AI settings", onClick: openHarnessSettings }],
+            });
+          },
         });
         if (!confirmed) return;
         snapshot = confirmed;
@@ -18129,6 +18139,7 @@ export function AgentChatPane({
     modelId,
     onLaunchCliSession,
     onShowChatDraft,
+    openHarnessSettings,
     openLaunchedDraftSession,
     patchDraftLaunchJob,
     parallelLaunchBusy,
@@ -24050,7 +24061,19 @@ export function AgentChatPane({
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
   const composerAboveSlot = useMemo(() => {
-    const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} onAction={openAdeCloudSettings} /> : null;
+    // DAEX for GitHub can't reach this repository: its one-click fix, never "Connect GitHub".
+    const cloudTray = adeCloudNotice?.githubAccess ? (
+      <GitHubAccessCard
+        compact
+        state={adeCloudNotice.githubAccess.state}
+        entry="new_chat"
+        repo={adeCloudNotice.githubAccess.repo}
+        owner={adeCloudNotice.githubAccess.owner}
+        manageUrl={adeCloudNotice.githubAccess.manageUrl}
+        className="adec-tray px-3 py-2"
+        testId="work-cloud-github-access"
+      />
+    ) : adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
     const laneStatus = selectedSessionId && chatLaneJob ? <CloudLaneChatStatus job={chatLaneJob} /> : null;
     const tierRequests = selectedSessionId && cloudTierRequestCards.length > 0
@@ -24662,8 +24685,16 @@ export function AgentChatPane({
         });
       }
       if (!next) return laneReady;
+      // Home sent a model nobody here is signed in to: apply it as DAEX's
+      // pick, not a person's choice, so the free-model draft can still swap
+      // in a model that runs (no "Sign in first" dead end on a first send).
+      const handoffWithoutSignIn = aiStatus?.freeModels?.nothingSignedIn === true
+        && !isFreeModelId(next)
+        && !(aiStatus.availableModelIds ?? []).includes(next);
       const pick = latestPickHandlersRef.current.picker;
-      const applied = pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
+      const applied = handoffWithoutSignIn
+        ? adeModelChangeRef.current?.(next) ?? false
+        : pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
       if (applied !== true) return false;
       const permission = launch.permissionMode;
       if (permission) {
@@ -26469,7 +26500,11 @@ export function AgentChatPane({
             sdkSlashCommands={sdkSlashCommands}
             modelId={subagentComposerModel?.modelId ?? (modelId || (launchProvidesComposerFallback && chatLaunch?.modelId ? chatLaunch.modelId : ""))}
             // Only a new draft asks for a pick; an existing chat's model is still being read.
-            modelEmptyLabel={renderedSessionId ? "Loading model…" : undefined}
+            modelEmptyLabel={renderedSessionId
+              ? "Loading model…"
+              // A fresh draft whose model list is still being read: say so,
+              // not "Select model" with nothing to select yet.
+              : freeDefaultDraftOpen && !modelId && (!preferencesReady || loading) ? "Loading models…" : undefined}
             fastModeAllowed={fastModeAllowedForComposer}
             {...(!fastModeAllowedForComposer ? { onFastModeLocked: openFastModeSetting } : {})}
             // A chat launched from a saved preset is named by the preset in the

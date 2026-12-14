@@ -5,22 +5,19 @@ import {
   ChatCircleDots,
   Check,
   Folder,
-  FolderOpen,
-  FolderPlus,
   GithubLogo,
   MagnifyingGlass,
+  Plus,
 } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { isImeComposing } from "../../lib/imeComposition";
-import { extractError } from "../../lib/format";
-import { showToast } from "../app/toast/toastStore";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import {
+  HOME_PROJECTLESS_CHAT_LABEL,
   homePickerPlaceholder,
   homePickLabel,
   type HomePickerProjectItem,
@@ -65,7 +62,7 @@ function AddAction({
     <button
       type="button"
       data-testid={testId}
-      className="flex h-8 min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-muted-fg transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg focus-visible:outline-none"
+      className="flex h-8 w-full min-w-0 items-center justify-start gap-2 rounded-md px-2 text-[12px] text-muted-fg transition-colors hover:bg-fg/[0.06] hover:text-fg focus-visible:bg-fg/[0.06] focus-visible:text-fg focus-visible:outline-none"
       onClick={onClick}
     >
       {icon}
@@ -139,24 +136,12 @@ export function HomeProjectPicker({
     onProjectAction(intent);
   };
 
-  const handleOpenLocalFolder = useCallback(async () => {
-    onOpenChange(false);
-    try {
-      const folder = await window.ade?.project?.chooseDirectory?.({ title: "Open a project folder" });
-      if (!folder) return;
-      const displayName = basenameCrossPlatform(folder) || folder;
-      onSelect({ kind: "local-folder", id: `local-folder:${folder}`, rootPath: folder, displayName });
-    } catch (error) {
-      showToast({ tone: "error", title: "Couldn't open folder", message: extractError(error) });
-    }
-  }, [onOpenChange, onSelect]);
-
   const hasRemoteMachines = groups.machineItems.some((item) => !item.isLocal);
   // One group needs no heading, and a row needs no "This computer" when every row says it.
   const showGroupLabels = groups.cloudItems.length > 0 && groups.machineItems.length > 0;
   const showPlaces = hasRemoteMachines || webMode;
   const machineGroupLabel = webMode
-    ? "Your online machines"
+    ? "Your online computers"
     : hasRemoteMachines
       ? "Your computers"
       : "This computer";
@@ -165,7 +150,7 @@ export function HomeProjectPicker({
   const triggerLabel = selected == null
     ? placeholder
     : selected.kind === "personal"
-      ? "No project"
+      ? HOME_PROJECTLESS_CHAT_LABEL
       : selected.displayName;
 
   const triggerGlyph = selected == null ? (
@@ -260,7 +245,26 @@ export function HomeProjectPicker({
               </div>
             ) : null}
 
-            <div className={cn(MENU_SCROLL_CLASS, "min-h-[64px] flex-1 overflow-y-auto")}>
+            <div className={cn(MENU_SCROLL_CLASS, "flex-1 overflow-y-auto")}>
+              {/* A folder picked before it was a saved project stays listed, so it never vanishes. */}
+              {selected?.kind === "local-folder" && !needle ? (
+                <div className="py-0.5">
+                  <button
+                    type="button"
+                    data-project-result=""
+                    aria-pressed
+                    title={selected.rootPath}
+                    className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
+                    onClick={() => onOpenChange(false)}
+                  >
+                    <Folder size={14} className="shrink-0 text-muted-fg" aria-hidden />
+                    <span className="min-w-0 flex-1 truncate text-left">{selected.displayName}</span>
+                    <span className="shrink-0 text-[11px] text-muted-fg/70">This computer</span>
+                    <Check size={12} weight="bold" aria-hidden className="shrink-0 text-fg/80" />
+                  </button>
+                </div>
+              ) : null}
+
               {machineItems.length > 0 ? (
                 <div className="py-0.5">
                   {showGroupLabels ? <div className={MENU_LABEL_CLASS}>{machineGroupLabel}</div> : null}
@@ -279,11 +283,20 @@ export function HomeProjectPicker({
                 <div className="px-2.5 py-2 text-[11.5px] text-muted-fg">No projects match "{filter.trim()}".</div>
               ) : null}
 
+              {/* Web with no computer online: nothing can run a projectless chat, so point at GitHub. */}
+              {totalProjects === 0 && !showChatWithoutProject && selected?.kind !== "local-folder" ? (
+                <div className="flex items-start gap-2 px-2.5 py-2 text-[11.5px] leading-snug text-muted-fg" data-testid="home-project-picker-empty">
+                  <GithubLogo size={14} className="mt-px shrink-0" aria-hidden />
+                  <span>Add a GitHub repo to start working on {BRAND.CLOUD_NAME}.</span>
+                </div>
+              ) : null}
+
               {showChatWithoutProject && !needle ? (
                 <button
                   type="button"
                   aria-pressed={selected?.kind === "personal"}
                   data-testid="home-project-picker-no-project"
+                  title="Start a chat that isn't tied to a project"
                   className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
                   onClick={() => {
                     onSelect({ kind: "personal", id: "personal" });
@@ -291,33 +304,18 @@ export function HomeProjectPicker({
                   }}
                 >
                   <ChatCircleDots size={14} className="shrink-0 text-muted-fg" aria-hidden />
-                  <span className="min-w-0 flex-1 truncate text-left">No project</span>
+                  <span className="min-w-0 flex-1 truncate text-left">{HOME_PROJECTLESS_CHAT_LABEL}</span>
                   <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", selected?.kind === "personal" ? "visible" : "invisible")} />
                 </button>
               ) : null}
             </div>
 
-            {/* Adding a project: one row of buttons, not a second list. */}
-            <div className="mt-1 grid shrink-0 auto-cols-fr grid-flow-col gap-0.5 border-t border-fg/[0.06] pt-1">
-              {!webMode ? (
-                <AddAction
-                  testId="home-project-picker-open-folder"
-                  icon={<FolderOpen size={14} aria-hidden className="shrink-0" />}
-                  label="Open folder"
-                  onClick={() => void handleOpenLocalFolder()}
-                />
-              ) : null}
-              {!webMode ? (
-                <AddAction
-                  icon={<FolderPlus size={14} aria-hidden className="shrink-0" />}
-                  label="New project"
-                  onClick={() => openProjectDialog("project-create")}
-                />
-              ) : null}
+            {/* One way to add: the Add a project dialog has GitHub repo, Open folder and New project. */}
+            <div className="mt-1 shrink-0 border-t border-fg/[0.06] pt-1">
               <AddAction
-                testId="home-project-picker-add-github"
-                icon={<GithubLogo size={14} aria-hidden className="shrink-0" />}
-                label="From GitHub"
+                testId="home-project-picker-add-project"
+                icon={<Plus size={13} weight="bold" aria-hidden className="shrink-0" />}
+                label={webMode ? "Add a GitHub repo" : "Add project"}
                 onClick={() => openProjectDialog("project-add")}
               />
             </div>

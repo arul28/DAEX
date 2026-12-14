@@ -265,10 +265,12 @@ export function setPendingWorktreeHomeSend(entry: PendingWorktreeHomeSend | null
 
 export function consumePendingWorktreeHomeSend(activeRootPath: string | null): PendingWorktreeHomeSend | null {
   const pending = pendingWorktreeHomeSend;
-  pendingWorktreeHomeSend = null;
   if (!pending || !activeRootPath) return null;
   const matchesParent = Boolean(pending.parentRoot && arePathsEqual(activeRootPath, pending.parentRoot));
   const matchesWorktree = Boolean(pending.worktreeRoot && arePathsEqual(activeRootPath, pending.worktreeRoot));
+  // Another project opened first: keep the held prompt for its own project
+  // instead of dropping it unseen. Cancel clears it explicitly.
   if (!matchesParent && !matchesWorktree) return null;
+  pendingWorktreeHomeSend = null;
   return pending;
 }

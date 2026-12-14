@@ -580,7 +580,12 @@ export function CloudSetupCard({
               // text, so the notice hides its "›" line. The message rows above
               // already say "Not sent".
               detail: failureReason ?? `${BRAND.CLOUD_NAME} didn't say why.`,
-              actions: [{ label: "Retry", onClick: () => void retryAccountCloudLaunch(entry.launchId) }],
+              actions: [
+                ...(entry.startErrorAction
+                  ? [{ label: entry.startErrorAction.label, variant: "primary" as const, onClick: () => openExternalUrl(entry.startErrorAction!.url) }]
+                  : []),
+                { label: "Retry", onClick: () => void retryAccountCloudLaunch(entry.launchId) },
+              ],
               report: { surface: "cloud_setup_card", code: "launch_failed", technicalDetail: failureReason },
             }}
           />

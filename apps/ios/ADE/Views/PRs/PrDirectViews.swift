@@ -23,6 +23,9 @@ import UIKit
 enum GitHubDirectStateAction: Equatable {
   case connect(String)
   case link(String, URL)
+  /// Connect GitHub in install mode: an existing installation opens straight
+  /// on its repo picker, for a repository DAEX can't reach yet.
+  case install(String)
 
   var isConnect: Bool {
     if case .connect = self { return true }
@@ -113,10 +116,18 @@ func githubDirectStateCopy(
       return copy
     }
     let who = githubLogin.map { ", or check that @\($0) has access to it" } ?? ", or check that your GitHub account has access to it"
+    if error.reason == "installation_suspended" {
+      return GitHubDirectStateCopy(
+        title: "Repository not reachable",
+        body: "The \(Brand.name) GitHub App on \(ownerLabel) is suspended. Turn it back on to reach \(repo).",
+        primary: .link("Open on GitHub", installation(error.manageUrl))
+      )
+    }
     return GitHubDirectStateCopy(
-      title: "Repository not reachable",
-      body: "\(Brand.name) can't reach \(repo). Add it to the \(Brand.name) GitHub App's repositories\(who).",
-      primary: .link("Choose repositories", installation(error.manageUrl))
+      title: "Select the repo on GitHub",
+      body: "\(Brand.name) doesn't have access to \(repo) yet. Select it in the \(Brand.name) GitHub App's repositories\(who).",
+      // The installation's own page when GitHub named it; else the install flow finds it.
+      primary: error.manageUrl == nil ? .install("Select repo on GitHub") : .link("Select repo on GitHub", installation(error.manageUrl))
     )
   case .rateLimited:
     return GitHubDirectStateCopy(
@@ -222,6 +233,17 @@ struct GitHubStateCard: View {
         HStack(spacing: 6) {
           if connection.connecting { ProgressView().controlSize(.mini).tint(prominent ? .white : nil) }
           Text(connection.connecting ? "Connecting…" : label)
+        }
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: prominent))
+      .disabled(connection.connecting)
+    case .install(let label):
+      Button {
+        Task { await connection.connect(mode: .install) }
+      } label: {
+        HStack(spacing: 6) {
+          if connection.connecting { ProgressView().controlSize(.mini).tint(prominent ? .white : nil) }
+          Text(connection.connecting ? "Opening GitHub…" : label)
         }
       }
       .buttonStyle(ADEKitButtonStyle(prominent: prominent))

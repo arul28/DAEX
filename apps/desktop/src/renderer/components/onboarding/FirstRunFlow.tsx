@@ -27,7 +27,9 @@ import { ProviderLogo } from "../shared/ProviderLogos";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 import { PortalContainerContext } from "../ui/portalContainer";
 import { FirstRunChatPicker, type ChatListState } from "./FirstRunChatPicker";
-import { FirstRunGithubStrip } from "./FirstRunGithubStrip";
+import { FirstRunGithubStrip, useFirstRunGithub, type FirstRunGithubStripHandle } from "./FirstRunGithubStrip";
+import { accountInitials, useAccountStatus } from "../../lib/account";
+import type { AdeAccountStatus } from "../../../shared/types";
 import { firstRunAgents } from "./firstRunAgentModel";
 import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -156,8 +158,12 @@ export function folderCandidate(rootPath: string): OnboardingProjectCandidate {
   };
 }
 
-/** What setup added: every root, in the order shown. `fromGithub`: open Home's Add project window next. */
-export type FirstRunResult = { rootPaths: string[]; fromGithub?: boolean };
+/**
+ * What setup added: every root, in the order shown. `fromGithub`: open Home's
+ * Add project window next. `skipped`: the person left with nothing chosen
+ * (Skip, or Continue with no project), which the funnel counts as a skip.
+ */
+export type FirstRunResult = { rootPaths: string[]; fromGithub?: boolean; skipped?: boolean };
 
 /**
  * Adds the chosen projects to this computer's recent projects and queues the
@@ -242,6 +248,11 @@ export function FirstRunProjects({
 
   const [error, setError] = useState<{ message: string; kind: NoticeKind } | null>(null);
   const [discoveryRetry, setDiscoveryRetry] = useState(0);
+  const { status: accountStatus } = useAccountStatus();
+  const github = useFirstRunGithub({ signedUpWithGithub: accountStatus.provider === "github" });
+  const githubStripRef = useRef<FirstRunGithubStripHandle | null>(null);
+  /** "Open from GitHub" before GitHub is connected: the line that points up at Connect GitHub. */
+  const [githubCue, setGithubCue] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -394,7 +405,7 @@ export function FirstRunProjects({
   const finish = useCallback(async (fromGithub = false) => {
     const next = fromGithub ? { fromGithub } : {};
     if (!chosen.length && !importingInAde.length) {
-      onDone({ rootPaths: [], ...next });
+      onDone({ rootPaths: [], ...next, ...(fromGithub ? {} : { skipped: true }) });
       return;
     }
     setBusy(true);
@@ -414,6 +425,25 @@ export function FirstRunProjects({
     0,
   );
   const laneTotal = chosen.reduce((sum, project) => sum + project.laneCount, 0);
+  const hasWork = chosen.length > 0 || importingInAde.length > 0;
+  const anyRecentChats = projects.some((project) => project.recentChatCount > 0);
+  // One purple button per card: Connect GitHub leads while GitHub is missing
+  // and nothing is picked; otherwise the bottom button does.
+  const githubLeads = github.state === "not_connected" && !hasWork;
+
+  // Before GitHub is connected there are no repositories to open: stay on
+  // this card and point at Connect GitHub instead of leaving setup.
+  const openFromGithub = useCallback(() => {
+    if (github.state === "not_connected") {
+      setGithubCue(true);
+      githubStripRef.current?.cue();
+      return;
+    }
+    void finish(true);
+  }, [finish, github.state]);
+  useEffect(() => {
+    if (github.state !== "not_connected") setGithubCue(false);
+  }, [github.state]);
 
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
@@ -424,10 +454,13 @@ export function FirstRunProjects({
         <div>
           <h1 className="ade-fr-title">Choose your projects</h1>
           <p className="ade-fr-sub">
-            Add projects from {machineName || "this computer"}. Recent chats are optional.
+            Add projects from {machineName || "this computer"}.{anyRecentChats ? " Recent chats are optional." : ""}
           </p>
         </div>
+        {accountStatus.signedIn ? <SignedInPill status={accountStatus} /> : null}
       </header>
+
+      <FirstRunGithubStrip ref={githubStripRef} github={github} primary={githubLeads} />
 
       <section className="ade-fr-list" aria-label="Projects found on this computer">
         <div className="ade-fr-list-head">
@@ -481,14 +514,20 @@ export function FirstRunProjects({
             <Plus size={13} weight="bold" />
             Add a folder
           </button>
-          <button type="button" className="ade-fr-add" onClick={() => void finish(true)} disabled={busy}>
+          <button
+            type="button"
+            className="ade-fr-add"
+            onClick={openFromGithub}
+            disabled={busy || github.state === "loading"}
+          >
             <GithubLogo size={14} />
             Open from GitHub
           </button>
+          {githubCue ? (
+            <span className="ade-fr-github-cue" role="status">Connect GitHub above to browse your repos</span>
+          ) : null}
         </div>
       </section>
-
-      <FirstRunGithubStrip />
 
       {error ? (
         <Banner
@@ -504,28 +543,69 @@ export function FirstRunProjects({
       ) : null}
 
       <footer className="ade-fr-foot">
-        <button type="button" className="ade-glass-link" onClick={onSkip} disabled={busy}>
-          Skip for now
-        </button>
+        {/* Skip sits beside the primary only when that primary adds something. */}
+        {hasWork ? (
+          <button type="button" className="ade-glass-link" onClick={onSkip} disabled={busy}>
+            Skip for now
+          </button>
+        ) : null}
         <span className="ade-fr-summary" aria-live="polite">
           {[
             laneTotal ? pluralize(laneTotal, "lane", "lanes") : null,
             chatTotal ? `${pluralize(chatTotal, "chat", "chats")} to import` : null,
           ].filter(Boolean).join(" · ") || null}
         </span>
-        <button
-          type="button"
-          className="ade-glass-primary ade-fr-cta"
-          onClick={() => void finish()}
-          disabled={busy || discovery.phase === "loading"}
-        >
-          {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
-          {chosen.length ? `Add ${pluralize(chosen.length, "project", "projects")}` : `Open ${BRAND.NAME}`}
-          {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
-        </button>
+        {githubLeads ? (
+          <button
+            type="button"
+            className="ade-glass-secondary ade-fr-cta ade-fr-cta--quiet"
+            onClick={() => void finish()}
+            disabled={busy}
+          >
+            Continue to {BRAND.NAME}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="ade-glass-primary ade-fr-cta"
+            onClick={() => void finish()}
+            disabled={busy || discovery.phase === "loading"}
+          >
+            {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
+            {chosen.length ? `Open ${pluralize(chosen.length, "project", "projects")}` : `Continue to ${BRAND.NAME}`}
+            {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
+          </button>
+        )}
       </footer>
 
     </div>
+  );
+}
+
+/**
+ * Who is signed in, at the top right of "Choose your projects": the avatar
+ * (or initials), the name or email, and a green dot.
+ */
+function SignedInPill({ status }: { status: AdeAccountStatus }) {
+  const [imageFailed, setImageFailed] = useState(false);
+  const label = status.name?.trim() || status.email?.trim() || "Signed in";
+  const image = !imageFailed && status.imageUrl ? status.imageUrl : null;
+  return (
+    <span
+      className="ade-fr-account"
+      data-testid="first-run-account"
+      title={status.email ? `Signed in as ${status.email}` : "Signed in"}
+    >
+      <span className="ade-fr-account-avatar" aria-hidden="true">
+        {image ? (
+          <img src={image} alt="" draggable={false} referrerPolicy="no-referrer" onError={() => setImageFailed(true)} />
+        ) : (
+          accountInitials(status)
+        )}
+      </span>
+      <span className="ade-fr-account-name">{label}</span>
+      <span className="ade-fr-account-dot" aria-label="Signed in" role="img" />
+    </span>
   );
 }
 

@@ -1,5 +1,5 @@
 import "./projectFlow.css";
-import { ArrowRight, CheckCircle, Warning } from "@phosphor-icons/react";
+import { ArrowRight, CheckCircle, GithubLogo, Warning } from "@phosphor-icons/react";
 import {
   COLORS,
   MONO_FONT,
@@ -13,6 +13,8 @@ export type ProjectActionSuccessProps = {
   error?: string;
   onStay: () => void;
   onOpen: () => void;
+  /** A new local project with no GitHub repo yet: offer Publish to GitHub here. */
+  onPublish?: () => void;
 };
 
 export function ProjectActionSuccess({
@@ -22,6 +24,7 @@ export function ProjectActionSuccess({
   error,
   onStay,
   onOpen,
+  onPublish,
 }: ProjectActionSuccessProps) {
   return (
     <div
@@ -84,6 +87,12 @@ export function ProjectActionSuccess({
         <button type="button" className="kit-btn" onClick={onStay}>
           Stay here
         </button>
+        {onPublish ? (
+          <button type="button" className="kit-btn" onClick={onPublish} data-testid="project-success-publish">
+            <GithubLogo size={14} weight="fill" aria-hidden />
+            Publish to GitHub
+          </button>
+        ) : null}
         <button
           type="button"
           className="kit-btn ade-project-primary"

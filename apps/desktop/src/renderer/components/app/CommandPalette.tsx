@@ -147,7 +147,7 @@ import { focusShownLanesFilter } from "../../lib/lanesFilterFocus";
 import { useCommandPaletteLanePr } from "./commandPaletteLanePr";
 import { writeStoredProjectRoute } from "./projectRouteStorage";
 import { AddProjectWays } from "../projects/AddProjectWays";
-import { copyOpenedFolderTo, holdCopiesUntilPublished, localOriginOf, type CopyPlace } from "../projects/accountProjectCopies";
+import { askToPublishToGitHub, copyOpenedFolderTo, holdCopiesUntilPublished, localOriginOf, type CopyPlace } from "../projects/accountProjectCopies";
 import { AddProjectForm, openProjectCopy } from "../projects/AddProjectForm";
 import type { CopyOpenTarget } from "../projects/projectCopies";
 import { CreateProjectForm } from "../projects/CreateProjectForm";
@@ -482,7 +482,9 @@ export function CommandPalette({
     [remoteSnapshot],
   );
 
-  // Where Add project's Open folder and New project act: this computer or a connected one.
+  // Where Add project's Open folder and New project act: this computer or a
+  // connected one. A saved computer that is asleep or offline still shows, as
+  // a disabled "Offline" chip, so it never silently drops off the list.
   const addProjectPlaces = useMemo(
     () => [
       { key: LOCAL_PLACE_KEY, name: LOCAL_PROJECT_LOCATION.name, isLocal: true },
@@ -491,8 +493,16 @@ export function CommandPalette({
         name: location.name,
         isLocal: location.kind !== "remote",
       })),
+      ...(remoteSnapshot?.connections ?? [])
+        .filter((connection) => connection.state !== "connected")
+        .map((connection) => ({
+          key: connection.target.id,
+          name: connection.target.name,
+          isLocal: false,
+          offline: true,
+        })),
     ],
-    [remoteLocations],
+    [remoteLocations, remoteSnapshot],
   );
 
   const selectedPlaceDisconnected =
@@ -2385,16 +2395,33 @@ export function CommandPalette({
       onCreated={async (result) => {
         await handleProjectActionSuccess("Created", result);
         // Open now: Publish opens for it, and the other ticked computers clone it from GitHub.
-        if (extra.copyTo?.length) holdCopiesUntilPublished({ name: result.displayName, places: extra.copyTo });
+        if (extra.copyTo?.length) {
+          holdCopiesUntilPublished({ name: result.displayName, places: extra.copyTo });
+          return;
+        }
+        // A new project lives only here until it is on GitHub: offer Publish
+        // right away (DAEX Cloud and other computers get code from GitHub).
+        showToast({
+          tone: "success",
+          title: `Created ${result.displayName}`,
+          message: `Publish it to GitHub to use it on ${BRAND.CLOUD_NAME} and your other computers.`,
+          actions: [{ label: "Publish to GitHub", onClick: () => askToPublishToGitHub() }],
+        });
       }}
     />
   );
 
+  // A screen opened on its own (not from the chooser) has no chooser to go
+  // back to: its Back is hidden and its Cancel closes the dialog.
+  const addFlowEnteredDirectly =
+    (mode === "project-create" || mode === "project-clone" || mode === "project-remote")
+    && intent === mode;
   const showAddFlowBack =
-    mode === "project-create" ||
-    mode === "project-clone" ||
-    mode === "project-remote" ||
-    mode === "project-success";
+    !addFlowEnteredDirectly &&
+    (mode === "project-create" ||
+      mode === "project-clone" ||
+      mode === "project-remote" ||
+      mode === "project-success");
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -2607,7 +2634,12 @@ export function CommandPalette({
                         />
                       )
                     ) : mode === "project-create" ? (
-                      createProjectForm(() => setMode("project-add"), true)
+                      // Opened straight to New project (the Home picker, a
+                      // menu): Cancel closes. From the chooser, it goes back.
+                      createProjectForm(
+                        () => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")),
+                        true,
+                      )
                     ) : mode === "project-clone" ? (
                       <AddProjectForm
                         initialMachineIds={
@@ -2619,7 +2651,7 @@ export function CommandPalette({
                               ]
                             : undefined
                         }
-                        onCancel={() => setMode("project-add")}
+                        onCancel={() => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add"))}
                         onClose={() => onOpenChange(false)}
                         onOpenProject={openProjectCopyHere}
                       />
@@ -2635,6 +2667,11 @@ export function CommandPalette({
                         onOpen={() => {
                           void handleSuccessOpen();
                         }}
+                        onPublish={actionOutcome.verb === "Created" && actionOutcome.location.kind !== "remote"
+                          ? () => {
+                            void handleSuccessOpen().then(() => askToPublishToGitHub());
+                          }
+                          : undefined}
                       />
                     ) : null}
                   </div>

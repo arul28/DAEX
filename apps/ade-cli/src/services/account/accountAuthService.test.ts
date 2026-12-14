@@ -685,7 +685,7 @@ describe("AccountAuthService OAuth PKCE login", () => {
 
     expect(callback.status).toBe(200);
     expect(onSignedIn).toHaveBeenCalledTimes(1);
-    expect(html).toContain("You can close this tab — signed in to DAEX");
+    expect(html).toContain("You can close this tab and return to the app.");
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     const [tokenUrl, init] = fetchImpl.mock.calls[0]!;
     expect(tokenUrl).toBe("https://clerk.example.test/oauth/token");

@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { backgroundPath, dmgDSStore, volumeName } from "./dmg-ds-store.mjs";
+import { backgroundPath, dmgDSStore, verifyDmgDSStore, volumeName } from "./dmg-ds-store.mjs";
 import { retryTransient } from "./release-retry.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -82,7 +82,26 @@ async function addFinderLayout(stagingDir) {
     "-out", background,
   ]);
   await fs.copyFile(path.join(build, "icon.icns"), path.join(stagingDir, ".VolumeIcon.icns"));
-  await fs.writeFile(path.join(stagingDir, ".DS_Store"), dmgDSStore());
+  await fs.writeFile(path.join(stagingDir, ".DS_Store"), finderStore);
+}
+
+// The one Finder layout every DMG gets, checked once the way Finder reads it.
+const finderStore = dmgDSStore();
+verifyDmgDSStore(finderStore);
+
+/**
+ * The volume's `.DS_Store` must still be the one written above after the
+ * writable mount: nothing but Finder writes one, and -nobrowse keeps Finder
+ * away, but a changed store is exactly the blank DMG window, so it is put
+ * back (and checked again) instead of trusted.
+ */
+async function keepFinderStore(mount) {
+  const storePath = path.join(mount, ".DS_Store");
+  const onVolume = await fs.readFile(storePath).catch(() => null);
+  if (onVolume?.equals(finderStore)) return;
+  console.warn("[release:mac] The volume's .DS_Store changed while mounted; writing it again");
+  await fs.writeFile(storePath, finderStore);
+  verifyDmgDSStore(await fs.readFile(storePath));
 }
 
 async function markVolumeIcon(image) {
@@ -98,6 +117,7 @@ async function markVolumeIcon(image) {
       if (error.code !== "ENOENT") throw error;
       console.warn("[release:mac] SetFile unavailable, using the default volume icon");
     }
+    await keepFinderStore(mount);
   } finally {
     // An attach can fail after mounting. Only eject our own private path.
     const [root, parent] = await Promise.all([fs.stat(mount), fs.stat(path.dirname(mount))]);

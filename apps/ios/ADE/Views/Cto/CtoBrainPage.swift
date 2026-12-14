@@ -117,7 +117,7 @@ struct CtoBrainPage: View {
       Section {
         homeMachineRow
       } header: {
-        Text("Home machine")
+        Text("Home computer")
       } footer: {
         if !store.isFixture, syncPublishes.service.activeProjectGitOriginUrl == nil {
           Text(ctoHomeNeedsGitOriginMessage)
@@ -570,7 +570,7 @@ struct CtoBrainPage: View {
       }
       .buttonStyle(.plain)
       .disabled(!canChoose)
-      .accessibilityLabel("Home machine, \(ctoHomeRowName(sync))")
+      .accessibilityLabel("Home computer, \(ctoHomeRowName(sync))")
       .sheet(isPresented: $showingHomeChooser) {
         CtoHomeChooserSheet(
           look: live.look,

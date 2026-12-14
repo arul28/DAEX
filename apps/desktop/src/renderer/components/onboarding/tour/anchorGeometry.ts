@@ -160,7 +160,11 @@ export type CardSide = "above" | "below" | "right" | "left";
  * Where a card of `width` × `height` goes beside `ring`: the first side in
  * `order` it fits on, clamped inside the window. A card above or below a
  * small control centres on it; above or below a wide one starts at its left
- * edge. When no side fits, it takes `order`'s first and says so (`fitted`).
+ * edge. When no side fits, it takes the side (of all four, `order` breaking
+ * ties) whose clamped card covers the least of the control, so the card never
+ * sits on the composer or button it points at, and says so (`fitted`).
+ * `avoid` is a second box the card must stay off (the composer around a
+ * control inside it): a side that would cover it does not count as fitting.
  */
 export function placeCard(
   ring: Box,
@@ -168,6 +172,7 @@ export function placeCard(
   viewport: { vw: number; vh: number },
   order: readonly CardSide[],
   gap: number,
+  avoid?: Box | null,
 ): { x: number; y: number; side: CardSide; fitted: boolean } {
   const { width: w, height: h } = size;
   const { vw, vh } = viewport;
@@ -175,21 +180,51 @@ export function placeCard(
   const bottom = ring.top + ring.height;
   const alignX = ring.width > w ? ring.left : ring.left + ring.width / 2 - w / 2;
   const alignY = ring.top + ring.height / 2 - h / 2;
-  const sides: Record<CardSide, { x: number; y: number; fits: boolean }> = {
-    right: { x: right + gap, y: alignY, fits: right + gap + w <= vw - VIEWPORT_MARGIN },
-    below: { x: alignX, y: bottom + gap, fits: bottom + gap + h <= vh - VIEWPORT_MARGIN },
-    left: { x: ring.left - gap - w, y: alignY, fits: ring.left - gap - w >= VIEWPORT_MARGIN },
-    above: { x: alignX, y: ring.top - gap - h, fits: ring.top - gap - h >= VIEWPORT_MARGIN },
+  type Spot = { x: number; y: number; side: CardSide; fits: boolean };
+  const sides: Record<CardSide, Spot> = {
+    right: { x: right + gap, y: alignY, side: "right", fits: right + gap + w <= vw - VIEWPORT_MARGIN },
+    below: { x: alignX, y: bottom + gap, side: "below", fits: bottom + gap + h <= vh - VIEWPORT_MARGIN },
+    left: { x: ring.left - gap - w, y: alignY, side: "left", fits: ring.left - gap - w >= VIEWPORT_MARGIN },
+    above: { x: alignX, y: ring.top - gap - h, side: "above", fits: ring.top - gap - h >= VIEWPORT_MARGIN },
   };
-  const fitting = order.find((candidate) => sides[candidate].fits);
-  const side = fitting ?? order[0]!;
-  const pick = sides[side];
-  return {
-    x: clamp(pick.x, VIEWPORT_MARGIN, Math.max(VIEWPORT_MARGIN, vw - w - VIEWPORT_MARGIN)),
-    y: clamp(pick.y, VIEWPORT_MARGIN, Math.max(VIEWPORT_MARGIN, vh - h - VIEWPORT_MARGIN)),
-    side,
-    fitted: fitting != null,
+  const clampX = (x: number) => clamp(x, VIEWPORT_MARGIN, Math.max(VIEWPORT_MARGIN, vw - w - VIEWPORT_MARGIN));
+  const clampY = (y: number) => clamp(y, VIEWPORT_MARGIN, Math.max(VIEWPORT_MARGIN, vh - h - VIEWPORT_MARGIN));
+  const covers = (spot: Spot) => {
+    const box = { left: clampX(spot.x), top: clampY(spot.y), width: w, height: h };
+    return overlapArea(box, ring) + (avoid ? overlapArea(box, avoid) : 0);
   };
+  const preferred = order.map((side) => sides[side]);
+  // Clear of the box to avoid as well: just above or below it, still lined up with the control.
+  const clearOfAvoid: Spot[] = avoid
+    ? [
+      { x: alignX, y: avoid.top - gap - h, side: "above", fits: avoid.top - gap - h >= VIEWPORT_MARGIN },
+      { x: alignX, y: avoid.top + avoid.height + gap, side: "below", fits: avoid.top + avoid.height + gap + h <= vh - VIEWPORT_MARGIN },
+    ]
+    : [];
+  const rest = (["below", "above", "right", "left"] as const).filter((side) => !order.includes(side)).map((side) => sides[side]);
+  const candidates = [...preferred, ...clearOfAvoid, ...rest];
+  const fitting = candidates.find((spot) => spot.fits && covers(spot) === 0)
+    // Without a box to avoid, a side that fits the window wins as before.
+    ?? (avoid ? undefined : preferred.find((spot) => spot.fits));
+  if (fitting) {
+    return { x: clampX(fitting.x), y: clampY(fitting.y), side: fitting.side, fitted: true };
+  }
+  // Nothing fits: whichever clamped card covers the least of the control
+  // (and the box to avoid), the preferred sides first on a tie.
+  let best: { spot: Spot; covered: number } | null = null;
+  for (const spot of candidates) {
+    const covered = covers(spot);
+    if (!best || covered < best.covered) best = { spot, covered };
+  }
+  const pick = best!.spot;
+  return { x: clampX(pick.x), y: clampY(pick.y), side: pick.side, fitted: false };
+}
+
+/** How much of `b` the box `a` covers, in square pixels. */
+function overlapArea(a: Box, b: Box): number {
+  const width = Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left);
+  const height = Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top);
+  return width > 0 && height > 0 ? width * height : 0;
 }
 
 export function translate(x: number, y: number): string {

@@ -996,7 +996,7 @@ enum CloudLaneComputerDelete {
       guard try await client.deleteInstanceConfirmed(instanceId, keepChats: onlyChats != nil, onlyIfRestedAt: onlyIfRestedAt) else {
         return Outcome(failure: "\(Brand.cloudName) took the delete but the computer is still there. Check again in a minute; if it stays, delete it again.", chatsLeft: true)
       }
-    } catch CloudServerClient.Failure.refused(let code, let message) where CloudRefusalCode.deleteWaits.contains(code) {
+    } catch CloudServerClient.Failure.refused(let code, let message, _) where CloudRefusalCode.deleteWaits.contains(code) {
       return Outcome(failure: message, chatsLeft: true, checkAgain: true)
     } catch {
       return Outcome(failure: cloudServerFailureMessage(error), chatsLeft: true)

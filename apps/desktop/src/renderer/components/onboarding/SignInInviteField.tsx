@@ -3,18 +3,11 @@ import { parseCloudInviteCode } from "../../../../../account-directory/src/cloud
 import {
   clearPendingInvite,
   holdPendingInvite,
-  inviteCodeFromLinkText,
   pendingInviteCode,
   usePendingInviteCode,
 } from "../../lib/pendingInvite";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
-
-/**
- * Once the person types in the box, the clipboard never refills it (a deleted
- * invite stays deleted). Kept for the whole session across card remounts.
- */
-let editedThisSession = false;
 
 // Keep the three tiny invite marks local. Importing additional icons here
 // pulls shared workspace icon chunks into the signed-out web entry.
@@ -35,37 +28,14 @@ export function SignInInviteField() {
   const [pasteError, setPasteError] = useState(false);
   const [touched, setTouched] = useState(false);
 
-  // A code that arrives later (a link opened while this card shows, the clipboard read) fills the box.
+  // A code that arrives later (an invite link opened while this card shows)
+  // fills the box. The clipboard is read only when the person presses Paste.
   useEffect(() => {
     if (held) {
       setText((value) => parseCloudInviteCode(value) === held ? value : held);
       setPasteError(false);
     }
   }, [held]);
-
-  // Desktop: the website's invite page copies its link when you download or
-  // press "Open in DAEX". Read it when the card shows and each time the window
-  // comes back to the front, while the box is empty.
-  useEffect(() => {
-    if (isWebClientMode()) return;
-    const readClipboard = window.ade?.app?.readClipboardText;
-    if (typeof readClipboard !== "function") return;
-    let cancelled = false;
-    const check = () => {
-      if (editedThisSession || pendingInviteCode()) return;
-      void readClipboard().then((value) => {
-        if (cancelled || editedThisSession || pendingInviteCode()) return;
-        const code = inviteCodeFromLinkText(value);
-        if (code) holdPendingInvite(code);
-      }).catch(() => undefined);
-    };
-    check();
-    window.addEventListener("focus", check);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", check);
-    };
-  }, []);
 
   // Only an empty field can collapse. A link arriving in the background
   // reveals the code without taking focus away from Clerk.
@@ -75,7 +45,6 @@ export function SignInInviteField() {
   const invalid = touched && text.trim().length > 0 && !code;
 
   function edit(next: string) {
-    editedThisSession = true;
     setOpen(true);
     setPasteError(false);
     setText(next);

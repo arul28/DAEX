@@ -43,6 +43,8 @@ final class AccountCloudLaunchStore: ObservableObject {
     var record: CloudLaunchRecord?
     /// The start itself failed: the server refused, or it never got the start.
     var startError: String?
+    /// A GitHub access refusal's one-tap way out ("Select repo on GitHub"), shown under `startError`.
+    var startGitHubAction: CloudGitHubRefusalAction?
     /// Cancelled, but its computer's delete is owed: the server's sentence
     /// (it deletes it later, every minute, and charges nothing from the cancel).
     var deleteOwed: String?
@@ -607,6 +609,7 @@ final class AccountCloudLaunchStore: ObservableObject {
           case .object(var fields)? = entries[index].body ?? entries[index].record?.request else { return }
     if entries[index].record != nil { fields["retry"] = .bool(true) }
     entries[index].startError = nil
+    entries[index].startGitHubAction = nil
     entries[index].answerLost = nil
     await runStart(launchId, body: .object(fields), using: sync)
   }
@@ -652,6 +655,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       patch(launchId) {
         $0.record = record
         $0.startError = nil
+        $0.startGitHubAction = nil
         $0.answerLost = nil
         $0.startNeverReached = false
       }
@@ -684,8 +688,13 @@ final class AccountCloudLaunchStore: ObservableObject {
         return
       }
       let neverReached = refused && !startsMaybeMade.contains(launchId)
+      let githubAction: CloudGitHubRefusalAction? = {
+        if case .refused(_, _, let github)? = error as? CloudServerClient.Failure { return github }
+        return nil
+      }()
       patch(launchId) {
         $0.startError = message
+        $0.startGitHubAction = githubAction
         $0.answerLost = nil
         $0.startNeverReached = neverReached
       }
@@ -720,7 +729,7 @@ final class AccountCloudLaunchStore: ObservableObject {
         }
       }
       return nil
-    } catch CloudServerClient.Failure.refused(code: Self.deleteOwedCode, let message) {
+    } catch CloudServerClient.Failure.refused(code: Self.deleteOwedCode, let message, _) {
       // The cancel went through; only its computer's delete waits, and the
       // server keeps trying. Say so on the launch until a cancel sent again
       // finds the computer gone.
@@ -763,7 +772,7 @@ final class AccountCloudLaunchStore: ObservableObject {
       connectWhenReady(using: sync)
       poll(using: sync)
       return .started
-    } catch CloudServerClient.Failure.refused(let code, let message) {
+    } catch CloudServerClient.Failure.refused(let code, let message, _) {
       switch code {
       case "free_models_consent": return .needsConsent(message)
       case "launch_not_waiting":

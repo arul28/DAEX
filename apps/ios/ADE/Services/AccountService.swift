@@ -2691,7 +2691,7 @@ final class AccountService: ObservableObject {
     }
     guard let initialSession = await pairingSession() else {
       guard identity?.userId == requestedOwnerId, phase == .signedIn else { return }
-      machinesState = .unreachable("Sign in again to load your machines.")
+      machinesState = .unreachable("Sign in again to load your computers.")
       return
     }
     guard initialSession.authorization.ownerId == requestedOwnerId,
@@ -2789,7 +2789,7 @@ final class AccountService: ObservableObject {
       machinesState = .unreachable(error.localizedDescription)
     } catch {
       guard isPairingCommitAuthorized(initialSession.authorization), readOrder > machinesReadApplied else { return }
-      machinesState = .unreachable("Couldn't load your machines.")
+      machinesState = .unreachable("Couldn't load your computers.")
     }
   }
 

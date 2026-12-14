@@ -684,7 +684,7 @@ struct WorkCrossMachineHandoffSheet: View {
         if options == nil && loadError == nil {
           HStack(spacing: 10) {
             ProgressView().tint(ADEColor.accent)
-            Text("Checking your machines…")
+            Text("Checking your computers…")
               .font(.subheadline)
               .foregroundStyle(ADEColor.textSecondary)
           }
@@ -695,7 +695,7 @@ struct WorkCrossMachineHandoffSheet: View {
           Button("Try again") { Task { await loadOptions() } }
             .font(.caption.weight(.semibold))
         } else if machines.isEmpty {
-          Text("No other machine on your account can take this chat.")
+          Text("No other computer on your account can take this chat.")
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
         } else {

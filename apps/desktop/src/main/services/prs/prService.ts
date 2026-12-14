@@ -10795,7 +10795,7 @@ export function createPrService({
       return new Error(`${GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY.title}. ${GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY.detail}`);
     }
     if (!githubStatus.tokenStored) {
-      return new Error("GitHub auth missing. Run gh auth login or add a PAT in Settings to sync pull requests.");
+      return new Error("GitHub auth missing. Connect GitHub in DAEX, or sign in with gh auth login or a token on this computer, to sync pull requests.");
     }
     if (githubStatus.tokenDecryptionFailed) {
       return new Error("GitHub token could not be decrypted. Reconnect GitHub in Settings to sync pull requests.");
@@ -11385,6 +11385,24 @@ export function createPrService({
 
   const getGithubSnapshot = async (options: GithubSnapshotOptions = {}): Promise<GitHubPrSnapshot> => {
     const force = options?.force === true;
+    // A project with no origin remote at all (a new local folder) has no pull
+    // requests to read: answer the empty snapshot before asking for GitHub
+    // auth, so it reads as "not on GitHub yet", never as an auth failure. The
+    // origin read is local git, no GitHub call.
+    const origin = typeof githubService.getRemoteStatus === "function"
+      ? await githubService.getRemoteStatus().catch(() => null)
+      : null;
+    if (origin && !origin.hasOrigin && !origin.repo) {
+      return {
+        repo: null,
+        viewerLogin: null,
+        writeViewerLogin: null,
+        repoPullRequests: [],
+        externalPullRequests: [],
+        syncedAt: nowIso(),
+        history: null,
+      };
+    }
     const githubStatus = await requireGithubSnapshotAuth();
     // Git could not read the origin just now (a timeout on a loaded machine):
     // that is not "no repository". Nothing is dropped or replaced: the caller

@@ -53,7 +53,9 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
   var options: [WorkNewChatMachineOption] = []
   // An account project with no computer's copy: the focused computer does
   // not hold it, so it is no option.
-  if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+  // No computer known or connected: no phantom "This machine" to pick.
+  if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
+     syncService.focusedMachineKey != nil || syncService.connectionState == .connected {
     options.append(WorkNewChatMachineOption(
       machineKey: nil,
       name: primaryName,

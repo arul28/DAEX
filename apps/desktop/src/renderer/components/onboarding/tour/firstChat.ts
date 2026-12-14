@@ -1,4 +1,4 @@
-import type { AiSettingsStatus } from "../../../../shared/types";
+import type { AiSettingsStatus, LaneStatus } from "../../../../shared/types";
 import {
   BACKGROUND_UTILITY_CLAUDE_MODEL_ID,
   BACKGROUND_UTILITY_CODEX_MODEL_ID,
@@ -14,6 +14,20 @@ import { findModelUpgrade } from "../../../../shared/modelSuccessors";
  */
 
 export const FIRST_CHAT_PROMPT = "In one sentence, what is this project?";
+
+/** A brand-new empty project has nothing to describe: start it instead. */
+export const EMPTY_PROJECT_FIRST_CHAT_PROMPT = "Help me start this project. Ask me what I want to build first.";
+
+/**
+ * The first question for the project in front. Read from the primary lane's
+ * status the app already holds (no file reads): no commit yet (unborn HEAD)
+ * and no files in the worktree means an empty folder.
+ */
+export function firstChatPrompt(status: Pick<LaneStatus, "lastCommitAt" | "changedFileCount" | "untracked" | "trackedFileCount"> | null | undefined): string {
+  if (!status || status.lastCommitAt !== null) return FIRST_CHAT_PROMPT;
+  const files = (status.trackedFileCount ?? 0) + (status.changedFileCount ?? status.untracked ?? 0);
+  return files === 0 ? EMPTY_PROJECT_FIRST_CHAT_PROMPT : FIRST_CHAT_PROMPT;
+}
 
 /** The models ADE already uses for cheap background work, in the welcome card's provider order. */
 const UTILITY_MODEL_IDS = [

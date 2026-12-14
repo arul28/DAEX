@@ -1479,7 +1479,7 @@ const plusCreditsWords = (plusIncludedMilli: number, creditScale: number | null)
     : `Plus gives you ${Math.round((plusIncludedMilli * creditScale) / 1000).toLocaleString("en-US")} credits a month.`;
 
 /** What connecting GitHub gets a free account: the same line on every client, with no number to promise. */
-export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud machines";
+export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud computers";
 
 /**
  * The server's sentence for each GitHub rule that holds the free hours. The
@@ -2349,7 +2349,7 @@ export const isCloudRefusalCode = (code: unknown): code is CloudRefusalCode =>
 export const CLOUD_COMPUTER_UNAVAILABLE_SENTENCE = "This lane's computer isn't available right now, so DAEX can't wake it or send it messages. The lane, its work and its chats are kept.";
 
 /** `plan_past_due`: a paid plan whose last payment failed; its computers are suspended until the card works. */
-export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this machine because your last payment didn't go through, so DAEX can't wake it right now. Update your card in Manage billing.";
+export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer because your last payment didn't go through, so DAEX can't wake it right now. Update your card in Manage billing.";
 
 /**
  * The GET routes a blocked account still reads (`readOnly`): everything it

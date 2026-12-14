@@ -750,7 +750,7 @@ func cloudSaveFreeModelsConsent(_ consent: String, termsVersion: Int?) async -> 
       SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
     }
     switch error as? CloudServerClient.Failure {
-    case .refused(_, let message), .server(_, .some(let message)):
+    case .refused(_, let message, _), .server(_, .some(let message)):
       return .failure(CloudSponsoredSaveFailure(message: message))
     default:
       return .failure(CloudSponsoredSaveFailure(message: "\(Brand.name) couldn't save that. Try again."))
@@ -813,7 +813,7 @@ func cloudSaveSponsoredConsent(_ consent: String, confirmed: Bool = false, since
       SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
     }
     switch error as? CloudServerClient.Failure {
-    case .refused(_, let message), .server(_, .some(let message)):
+    case .refused(_, let message, _), .server(_, .some(let message)):
       return .failure(CloudSponsoredSaveFailure(message: message))
     default:
       return .failure(CloudSponsoredSaveFailure(message: "\(Brand.name) couldn't save that. Try again."))

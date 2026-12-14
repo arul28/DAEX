@@ -298,7 +298,11 @@ struct RemoteProjectAddSheet: View {
         title: "From GitHub",
         subtitle: hasComputer || canAddFromAccountGitHub
           ? "a repository you have on GitHub"
-          : "Connect a computer with GitHub to list your repositories.",
+          : governsAccount && accountGitHub.state == .unknown
+            ? "Checking GitHub…"
+            : accountGitHub.state == .signedOut
+              ? "Sign in to \(Brand.name) to list your repositories."
+              : "Connect a computer to list your GitHub repositories.",
         enabled: hasComputer || canAddFromAccountGitHub
       ) {
         if accountGitHub.state.isConnected && governsAccount || !hasComputer {
@@ -306,6 +310,11 @@ struct RemoteProjectAddSheet: View {
           actionError = nil
           gitHubDirect = true
           screen = .gitHub
+          // No computer and no GitHub yet: Connect GitHub starts at once, so
+          // the list is one step away instead of behind another card.
+          if !hasComputer, accountGitHub.state == .notConnected, !accountGitHub.connecting {
+            Task { await accountGitHub.connect() }
+          }
         } else {
           gitHubDirect = false
           begin(.gitHub)

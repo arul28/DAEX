@@ -117,11 +117,24 @@
   .ade-step[data-state="running"] .ade-step-mark-ring { animation: none; }
 }
 
-/* The Home card: at most 520px, above the widgets. */
+/* The Home card: the full width of the widget grid, above the widgets, so it
+   never leaves an empty hole beside it. */
 .ade-get-started {
   width: 100%;
-  max-width: 520px;
   flex: none;
+  box-sizing: border-box;
+}
+
+/* Wide enough: the three steps sit side by side as one checklist row. */
+.ade-get-started .ade-steps[data-layout="card"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 6px;
+}
+
+.ade-get-started .ade-steps[data-layout="card"] .ade-step {
+  align-items: start;
+  align-content: start;
 }
 
 .ade-get-started-chips {
