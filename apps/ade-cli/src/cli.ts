@@ -28863,6 +28863,12 @@ function buildCursorPlan(args: string[]): CliPlan {
   return { kind: "cursor-cloud", rest: args };
 }
 
+/** The OS temp folder itself (`os.tmpdir()`, and `/tmp` on macOS and Linux), by real path. */
+function isTempFolderRoot(dir: string): boolean {
+  const temps = [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"])];
+  return temps.some((temp) => pathsEqual(realpathIfExists(temp), realpathIfExists(dir)));
+}
+
 function findProjectRoots(startDir: string): {
   projectRoot: string;
   workspaceRoot: string;
@@ -28879,7 +28885,8 @@ function findProjectRoots(startDir: string): {
   while (true) {
     // A repo under a Windows profile from WSL or under a DAEX Cloud Mac's `~/drive`
     // (which holds `~/drive/.ade` and `~/drive/.daex/{boot,env}.sh`) must not resolve there.
-    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor)) {
+    // Nor the temp folder itself: a stray `.ade` there (a throwaway run) made all of it the project of an app in it.
+    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor) && !isTempFolderRoot(cursor)) {
       return { projectRoot: cursor, workspaceRoot: cursor };
     }
     const parent = path.dirname(cursor);

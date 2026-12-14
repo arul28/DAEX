@@ -503,7 +503,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     }
     if ((primary === "apple" || primary === "expo") && (flag === "--project-root" || flag === "--root") && appFolder === null) {
       const value = inline ?? command[index + 1];
-      if (value?.trim() && !value.startsWith("-") && isOutsideShellProject(value)) {
+      if (value?.trim() && !value.startsWith("-") && fs.existsSync(path.resolve(value)) && namesFolderForCopy(value)) {
         if (inline == null) index += 1;
         appFolder = value.trim();
         continue;
@@ -512,8 +512,13 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     kept.push(token);
   }
   // Read as the command's folder only on another Mac: the other cases keep it where it was typed.
-  const hoistAppFolder = appFolder !== null && Boolean(machine) && !isCloudLaneMachineSelector(machine) && !machine!.includes(",")
-    && !parsed.options.projectRoot?.trim() && !parsed.options.workspaceRoot?.trim();
+  const oneMac = Boolean(machine) && !isCloudLaneMachineSelector(machine) && !machine!.includes(",");
+  const hoistAppFolder = appFolder !== null && oneMac && !parsed.options.projectRoot?.trim() && !parsed.options.workspaceRoot?.trim();
+  // `daex --project-root <the person's own folder> expo preview --machine <Mac>`: the same folder, read the same way,
+  // so the shell keeps its own lane (where proof is filed) instead of leaving it for that folder.
+  const leadingRoot = parsed.options.projectRoot?.trim() ?? "";
+  const leadingAppFolder = !hoistAppFolder && oneMac && (primary === "apple" || primary === "expo") && !parsed.options.workspaceRoot?.trim()
+    && Boolean(leadingRoot) && fs.existsSync(path.resolve(leadingRoot)) && namesFolderForCopy(leadingRoot);
   if (appFolder !== null && !hoistAppFolder) {
     const fence = kept.indexOf("--");
     kept.splice(fence >= 0 ? fence : kept.length, 0, "--project-root", appFolder);
@@ -602,6 +607,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     options: {
       ...parsed.options,
       ...(hoistAppFolder ? { workspaceRoot: path.resolve(appFolder!) } : {}),
+      ...(leadingAppFolder ? { workspaceRoot: path.resolve(leadingRoot), projectRoot: null } : {}),
       machine,
       allMachines,
       machineProject: machineProject ?? projectAlias,
@@ -663,19 +669,38 @@ const APPLE_FOLDER_MACHINE_ACTIONS: ReadonlySet<string> = new Set([
   "getStatus", "runtimeList", "derivedDataList", "listDevices", "listPhysicalDevices", "deviceList", "getStreamStatus",
 ]);
 
+function realPathOf(target: string): string {
+  try {
+    return fs.realpathSync.native(path.resolve(target));
+  } catch {
+    return path.resolve(target);
+  }
+}
+
 /** A folder outside this shell's project (the person's own app folder), read by its real path. */
 function isOutsideShellProject(value: string): boolean {
-  const real = (target: string): string => {
-    try {
-      return fs.realpathSync.native(target);
-    } catch {
-      return path.resolve(target);
-    }
-  };
   const shellProject = process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot;
-  const folder = real(path.resolve(value));
-  const project = real(path.resolve(shellProject));
-  return !pathIsWithinRoot(project, folder);
+  return !pathIsWithinRoot(realPathOf(shellProject), realPathOf(value));
+}
+
+/**
+ * A named app folder that is not inside a git checkout of this shell's
+ * project with an origin (its lane, its primary checkout): another Mac can
+ * build only from a folder copy of it. Inside such a checkout the git work
+ * copy carries it, as before.
+ */
+function namesFolderForCopy(value: string): boolean {
+  if (isOutsideShellProject(value)) return true;
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot;
+  return !getGitRemote(shellProject);
+}
+
+/** A folder far too broad to send: a drive root, the home folder or above it, the temp folder or above it. */
+function isTooBroadToSend(root: string): boolean {
+  const real = realPathOf(root);
+  return real === path.parse(real).root
+    || pathIsWithinRoot(real, realPathOf(os.homedir()))
+    || pathIsWithinRoot(real, realPathOf(os.tmpdir()));
 }
 
 /**
@@ -695,7 +720,11 @@ function remoteFolderRootFor(
   // The `--workspace-root <folder>` a planned step for another computer carries (a lane names its checkout
   // there, so it wins over `--project-root`), or `--project-root <folder>`.
   const named = options.workspaceRoot?.trim() || options.projectRoot?.trim() || null;
-  if (!named) return localOriginUrl() && getGitRemote(roots.workspaceRoot) ? null : roots.workspaceRoot;
+  if (!named) {
+    if (localOriginUrl() && getGitRemote(roots.workspaceRoot)) return null;
+    // A project found above the app (a stray `.ade` in a broad folder) is never sent whole: the folder this runs in is.
+    return isTooBroadToSend(roots.workspaceRoot) ? process.cwd() : roots.workspaceRoot;
+  }
   const explicit = path.resolve(named);
   // A checkout of the shell's own repository (its lane, its primary checkout) goes as the git work copy, as before.
   const theirs = getGitRemote(explicit);
@@ -1103,6 +1132,19 @@ export async function createMachineRemoteConnection(
     return localPath;
   };
 
+  /**
+   * Where the drawer here authorizes filed proof from. A folder run names the
+   * person's app folder as its workspace, but its proof is the chat's: sent
+   * without that folder, the brain files it in the chat's own lane.
+   */
+  const proofRootArgs = (): JsonObject => {
+    const args: JsonObject = proofCallerRootArgs();
+    if (folderRoot && typeof args.callerRoot === "string" && samePathOnPlatform(realPathOf(args.callerRoot), realPathOf(folderRoot))) {
+      return { callerRootSource: "the chat's own lane (the command named the person's app folder)" };
+    }
+    return args;
+  };
+
   const fileRemoteCapturesHere = async (params: JsonObject): Promise<unknown> => {
     const toolArgs = isRecord(params.arguments) ? params.arguments : {};
     const inputs = Array.isArray(toolArgs.inputs) ? toolArgs.inputs.filter(isRecord) : [];
@@ -1123,7 +1165,7 @@ export async function createMachineRemoteConnection(
       }
       return await callLocalProject("ade/actions/call", {
         ...params,
-        arguments: { ...toolArgs, inputs: localInputs, ...proofCallerRootArgs() },
+        arguments: { ...toolArgs, inputs: localInputs, ...proofRootArgs() },
       });
     } finally {
       // The proof is filed (copied into the store) or it failed; either way the
@@ -1512,15 +1554,8 @@ export async function createMachineRemoteConnection(
   let folderChecked = false;
   const assertFolderMaySync = async (): Promise<void> => {
     if (folderChecked || !folderRoot) return;
-    const real = (value: string): string => {
-      try {
-        return fs.realpathSync.native(value);
-      } catch {
-        return path.resolve(value);
-      }
-    };
-    const root = real(folderRoot);
-    if (root === path.parse(root).root || pathIsWithinRoot(root, real(os.homedir()))) {
+    const root = realPathOf(folderRoot);
+    if (isTooBroadToSend(root)) {
       throw new CliUsageError(`Nothing was sent: ${folderRoot} is too broad; name the app's own folder.`);
     }
     if (isOutsideShellProject(folderRoot)) {
@@ -1605,7 +1640,6 @@ export async function createMachineRemoteConnection(
         process.stderr.write(`Edits you save in ${path.basename(folderRoot!)} reach ${folderMachineName ?? machine} as you go, so Fast Refresh shows them.\n`);
       }
     }
-    answer = withLocalFolderPath(answer, synced?.remotePath ?? null, folderRoot!);
     const record = appleActionResult(answer);
     // Dependencies went into the folder's copy there, not into the folder here.
     const installedThere = record && asString(record.dependenciesInstalledIn)
@@ -1614,7 +1648,9 @@ export async function createMachineRemoteConnection(
     const withFolder = record && synced
       ? withAppleActionResult(answer, { ...record, ...installedThere, folderSync: { sent: synced.sent, deleted: synced.deleted, bytes: synced.bytes, ms: synced.ms, followsEdits: follows } })
       : answer;
-    return copyTo ? await bringRemoteScreenshotHere(withFolder, copyTo) : withFolder;
+    // The shot is fetched by its path there; only then are the copy's paths there shown as the folder here.
+    const brought = copyTo ? await bringRemoteScreenshotHere(withFolder, copyTo) : withFolder;
+    return withLocalFolderPath(brought, synced?.remotePath ?? null, folderRoot!);
   };
 
   return {

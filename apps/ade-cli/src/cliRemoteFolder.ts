@@ -318,8 +318,15 @@ export function folderRemoteWork(folderId: string): JsonObject {
   return { folder: { id: folderId } };
 }
 
-/** A folder copy's path on the other Mac (`<DAEX home>/remote-work/folders/<key>/files`) inside a sentence or alone. */
-const FOLDER_COPY_PATH = /(^|[\s"'(])(\/[^\n"']*?\/remote-work\/folders\/[0-9a-f]{24}\/files)(?=$|[\/\s"'),.:;])/g;
+/**
+ * A folder copy's path on the other Mac (`<DAEX home>/remote-work/folders/<key>/files`) inside a sentence or alone;
+ * never one into DAEX's own data in it (a screenshot there is a file on that Mac only).
+ */
+const FOLDER_COPY_PATH = /(^|[\s"'(])(\/[^\n"']*?\/remote-work\/folders\/[0-9a-f]{24}\/files)(?=$|[\s"'),.:;]|\/(?!\.(?:daex|ade)\/))/g;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 /**
  * `value` with the other Mac's path of the folder copy shown as the person's
@@ -330,7 +337,11 @@ const FOLDER_COPY_PATH = /(^|[\s"'(])(\/[^\n"']*?\/remote-work\/folders\/[0-9a-f
 export function withLocalFolderPath<T>(value: T, remotePath: string | null, localRoot: string): T {
   const swap = (item: unknown): unknown => {
     if (typeof item === "string") {
-      if (remotePath) return item.includes(remotePath) ? item.split(remotePath).join(localRoot) : item;
+      if (remotePath) {
+        return item.includes(remotePath)
+          ? item.replace(new RegExp(`${escapeRegExp(remotePath)}(?!\\/\\.(?:daex|ade)\\/)`, "g"), () => localRoot)
+          : item;
+      }
       return item.includes("/remote-work/folders/") ? item.replace(FOLDER_COPY_PATH, (_match, lead: string) => `${lead}${localRoot}`) : item;
     }
     if (Array.isArray(item)) return item.map(swap);
