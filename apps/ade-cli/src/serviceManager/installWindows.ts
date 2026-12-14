@@ -27,11 +27,13 @@ import {
   resolveAdeServeCommand,
   resolveRuntimeServiceName,
   RUNTIME_SERVICE_YOUNG_BRAIN_MS,
+  runWindowsPowerShellAsync,
   runtimeServiceMutationRefusal,
   runtimeServiceMutationsDisabled,
   sameWindowsProcess,
   serviceManagerResultText,
   WINDOWS_HANDOVER_TIMEOUT_MS,
+  WINDOWS_PROCESS_QUERY_TIMEOUT_MS,
   terminatePidGracefullyAsync,
   type ServiceManagerResult,
   type ServiceManagerSpawnSync,
@@ -1033,11 +1035,17 @@ async function stopWindowsBrainGracefully(
   });
 }
 
-/** The PowerShell boundary for identity reads and verified kills, through this file's injected `spawnSync`. */
+/**
+ * The PowerShell boundary for identity reads and verified kills, through this
+ * file's injected `spawnSync`. The real one runs asynchronously instead: these
+ * calls can take many seconds on a cold PC, and a synchronous wait froze the
+ * desktop app's main process during an update's pre-install check.
+ */
 export function windowsPowerShellRunner(run: ServiceManagerSpawnSync): WindowsPowerShell {
+  if (run === spawnSync) return runWindowsPowerShellAsync;
   return (args) => run(windowsPowerShellCommand(), args, {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: WINDOWS_PROCESS_QUERY_TIMEOUT_MS,
     windowsHide: true,
   });
 }

@@ -162,15 +162,18 @@ struct MachineUpdateAttempt: Equatable {
   var pendingVersion: String?
   /// The machine's app is still downloading, which takes longer to land.
   var downloading: Bool
+  /// When the answer came back; every wait counts from here.
   var startedAt: Date
   var steps: [MachineUpdateStep] = []
   /// A Linux package the person installs by hand there.
   var manualDownloadURL: URL?
+  /// When the request left this phone; a refusal written after it is its answer.
+  var sentAt: Date?
 
   /// An app swap plus the brain restart behind it; a download first takes longer.
   var grace: TimeInterval { downloading ? 35 * 60 : 5 * 60 }
 
-  static func fromResult(_ raw: Any, name: String, now: Date) -> MachineUpdateAttempt {
+  static func fromResult(_ raw: Any, name: String, now: Date, sentAt: Date? = nil) -> MachineUpdateAttempt {
     let record = raw as? [String: Any] ?? [:]
     let ok = (record["ok"] as? Bool) == true
     let message = nonEmptyTrimmed(record["message"] as? String) ?? (ok ? "\(name) updated — reconnecting…" : "The update didn’t start.")
@@ -198,7 +201,8 @@ struct MachineUpdateAttempt: Equatable {
       downloading: ok && (route == "desktop_app" || route == "terminal") && updateApplied == false && pendingVersion != nil,
       startedAt: now,
       steps: steps,
-      manualDownloadURL: manualURL
+      manualDownloadURL: manualURL,
+      sentAt: sentAt
     )
   }
 
@@ -209,7 +213,9 @@ struct MachineUpdateAttempt: Equatable {
 
 /// The processes that held files in a Windows install folder open when an
 /// update could not replace it. `at` is the phone's clock, rebuilt from the
-/// age the machine sends.
+/// age the machine sends. `message` is set instead when the app on that
+/// machine stopped the update without a restart (agents started, the download
+/// failed): why, in plain words (`updateBlockReport.ts` on desktop).
 struct HostUpdateBlock: Equatable {
   struct Holder: Equatable {
     let pid: Int
@@ -218,6 +224,7 @@ struct HostUpdateBlock: Equatable {
   let at: Date
   let targetVersion: String?
   let holders: [Holder]
+  var message: String? = nil
 }
 
 /// What a machine's hello says about its last update: when its brain started
@@ -247,11 +254,32 @@ struct HostUpdateFacts: Equatable {
       block = HostUpdateBlock(
         at: now.addingTimeInterval(-ageMs / 1000),
         targetVersion: nonEmptyTrimmed(raw["targetVersion"] as? String),
-        holders: Array(holders.prefix(8))
+        holders: Array(holders.prefix(8)),
+        message: hostUpdateRefusalMessage(raw["message"] as? String)
       )
     }
     return HostUpdateFacts(brainStartedAt: startedAt, block: block)
   }
+
+  /// `facts` with the update report from a `brain_status` push, or nil when
+  /// the report did not change. The rest of the hello's facts stay as read.
+  static func withBlock(fromBrainStatus brain: [String: Any], over facts: HostUpdateFacts?, now: Date) -> HostUpdateFacts? {
+    let block = fromHello(brain, now: now).block
+    if sameHostUpdateBlock(block, facts?.block) { return nil }
+    var next = facts ?? HostUpdateFacts()
+    next.block = block
+    return next
+  }
+}
+
+/// The same report, read twice: `at` is rebuilt from an age each read, so it
+/// moves a little. Desktop: `sameUpdateBlock` in `shared/updateBlock.ts`.
+func sameHostUpdateBlock(_ a: HostUpdateBlock?, _ b: HostUpdateBlock?) -> Bool {
+  guard let a, let b else { return a == nil && b == nil }
+  return a.targetVersion == b.targetVersion
+    && a.message == b.message
+    && a.holders.count == b.holders.count
+    && abs(a.at.timeIntervalSince(b.at)) < 2
 }
 
 /// How long a brain that restarted after the update was sent must stay up on
@@ -263,6 +291,25 @@ private let machineUpdateRecheck: TimeInterval = 15
 /// A block's `at` is rebuilt from an age, so it can land a little before the
 /// attempt it belongs to.
 private let machineUpdateBlockClockSlack: TimeInterval = 30
+/// From when a machine's refusal can be this attempt's. A refusal's time is
+/// rebuilt from an age, which adds the reply's trip, so a refusal of this
+/// request always reads at or after its send, and the refusal of an earlier
+/// try reads before it. An attempt without its send time counts from its
+/// answer, less the slack. Same as `updateRefusalMatches` in
+/// `shared/updateBlock.ts`.
+private func machineUpdateRefusalSince(_ attempt: MachineUpdateAttempt) -> Date {
+  attempt.sentAt ?? attempt.startedAt.addingTimeInterval(-2)
+}
+
+/// A refusal's reason as one sentence, as `readUpdateBlockMessage` reads it on
+/// desktop; nil when absent or blank.
+func hostUpdateRefusalMessage(_ raw: String?) -> String? {
+  guard let raw else { return nil }
+  let collapsed = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+  guard !collapsed.isEmpty else { return nil }
+  let cut = String(collapsed.prefix(399))
+  return cut.hasSuffix(".") || cut.hasSuffix("!") || cut.hasSuffix("?") ? cut : cut + "."
+}
 
 /// "node.exe (PID 7292) had ADE’s files open." Follows "didn’t install: ".
 /// The desktop says the same (`describeUpdateBlock` in
@@ -297,6 +344,15 @@ func describeMachineUpdateAttempt(
   if live, let version = nonEmptyTrimmed(version), compareAdeVersions(version, pending) >= 0 {
     return MachineUpdateStatus(ok: true, message: "Updated to \(version).", inFlight: false)
   }
+  // The app there stopped this attempt after it answered and said why; no
+  // restart happened. The desktop says the same (`machineUpdateStatus.ts`).
+  if live, let refusal = facts?.block, let reason = refusal.message,
+     refusal.at >= machineUpdateRefusalSince(attempt),
+     refusal.targetVersion == nil || refusal.targetVersion == pending {
+    let saysRetry = reason.range(of: "\\b(retry|try again)\\b", options: [.regularExpression, .caseInsensitive]) != nil
+    let retry = saysRetry ? "" : " Tap Update to try again."
+    return MachineUpdateStatus(ok: false, message: "The update to \(pending) stopped: \(reason)\(retry)", inFlight: false)
+  }
   // Its brain restarted after the update was sent and has stayed up on the old
   // version: the install ran and failed. Say so now, not after the wait.
   let restartedAt = live ? facts?.brainStartedAt.flatMap { $0 > attempt.startedAt ? $0 : nil } : nil
@@ -306,7 +362,7 @@ func describeMachineUpdateAttempt(
   // report before it reopens the old ADE, so a brain that never restarted is
   // still reading the report of an earlier try.
   let block = restartedAt != nil
-    ? facts?.block.flatMap { $0.at >= attempt.startedAt.addingTimeInterval(-machineUpdateBlockClockSlack) ? $0 : nil }
+    ? facts?.block.flatMap { $0.message == nil && $0.at >= attempt.startedAt.addingTimeInterval(-machineUpdateBlockClockSlack) ? $0 : nil }
     : nil
   if block == nil, !restartedOnOldVersion, now.timeIntervalSince(attempt.startedAt) < attempt.grace {
     return MachineUpdateStatus(ok: true, message: attempt.message, inFlight: true)
@@ -634,6 +690,24 @@ final class MachineUpdateStore: ObservableObject {
     attempts[machineKey] = nil
   }
 
+  /// Whether "Stop waiting" shows: the update is still landing, this phone is
+  /// not sending it, and no canary-first rollout holds the machine back.
+  /// Desktop: `canStopWaitingForMachineUpdate`.
+  func canStopWaiting(machineKey: String, status: MachineUpdateStatus?) -> Bool {
+    guard status?.inFlight == true, !updatingKeys.contains(machineKey) else { return false }
+    if case .waiting = canaryRoles[machineKey] { return false }
+    return true
+  }
+
+  /// "Stop waiting" on a machine whose update is still landing: this phone
+  /// forgets the wait, so Update works again at once. It does not stop an
+  /// install already running there. A canary-first rollout that waits on it
+  /// stops too. Desktop: `stopWaitingForMachineUpdate` in `machineUpdates.ts`.
+  func stopWaiting(machineKey: String) {
+    if case .canary = canaryRoles[machineKey] { cancelCanaryRollout(canaryId: machineKey) }
+    attempts[machineKey] = nil
+  }
+
   // MARK: Ask, then update
 
   /// "Update" on a row, or "Update all": asks each machine what an update
@@ -863,6 +937,9 @@ final class MachineUpdateStore: ObservableObject {
     updatingKeys.insert(target.id)
     attempts[target.id] = nil
     let attempt: MachineUpdateAttempt
+    // Before the send: a refusal the machine writes while its answer travels
+    // back must still belong to this attempt. Waits count from the answer.
+    let sentAt = Date()
     do {
       let raw = try await send(
         machineUpdateAndRestartRemoteAction,
@@ -873,7 +950,7 @@ final class MachineUpdateStore: ObservableObject {
         machineKey: target.id,
         timeoutNanoseconds: Self.updateTimeoutNanoseconds
       )
-      attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: Date())
+      attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: Date(), sentAt: sentAt)
     } catch let error where Self.lostAnswer(error) {
       // Sent, and the answer lost to the restart or the link: wait for the
       // machine to come back on the version it was sent.
@@ -882,7 +959,8 @@ final class MachineUpdateStore: ObservableObject {
         message: "Lost touch with \(target.name) while it updated — checking when it’s back.",
         pendingVersion: target.targetVersion,
         downloading: false,
-        startedAt: Date()
+        startedAt: Date(),
+        sentAt: sentAt
       )
     } catch {
       attempt = .failed(Self.sendFailureMessage(error, name: target.name), now: Date())

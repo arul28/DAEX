@@ -2294,9 +2294,14 @@ export class RemoteConnectionPool {
    * dial to an ADE Cloud computer that went to sleep is a use of it.
    */
   pingOpenLink(targetId: string, params: Record<string, unknown>, options: { timeoutMs?: number }): Promise<unknown> {
+    return this.callOpenLink(targetId, "ping", params, options);
+  }
+
+  /** Any call on the machine's open connection only, as `pingOpenLink`: it never dials. */
+  callOpenLink(targetId: string, method: string, params: Record<string, unknown>, options: { timeoutMs?: number }): Promise<unknown> {
     const client = this.entries.has(targetId) ? this.clientByTargetId.get(targetId) : undefined;
     if (!client || client.isClosed()) return Promise.reject(new Error(`Remote ${BRAND.NAME} service connection closed.`));
-    return client.call("ping", params, options);
+    return client.call(method, params, options);
   }
 
   /** The machine's connection when one is open right now; null while none is, or one is still opening. */

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
-import { CircleNotch } from "@phosphor-icons/react";
+import { CaretDown, CaretRight, CircleNotch } from "@phosphor-icons/react";
 import { SANS_FONT } from "../lanes/laneDesignTokens";
 import { machineErrorText } from "../../lib/machineErrorText";
 import { formatSubagentDurationMs } from "../../lib/format";
@@ -20,6 +20,7 @@ import { HostReachabilitySection } from "./HostReachabilityCheck";
 import { HOST_STALL_NOTE_WINDOW_MS, HostStallNote } from "./HostStallNote";
 import { recentHostStalls, recordHostStall } from "../../lib/hostStallToast";
 import { BRAND } from "../../../shared/brand";
+import "./connections.css";
 
 const wrapStyle: CSSProperties = { gap: 14, padding: "14px 16px" };
 
@@ -71,6 +72,9 @@ function formatStallTime(endedAt: number): string {
   return at.toLocaleString(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { weekday: "short", hour: "numeric", minute: "2-digit" });
 }
 
+/** The Connections list's own "Older" toggle, flush with the rows of this card. */
+const unreachableToggleStyle: CSSProperties = { width: "auto", minHeight: 0, padding: "2px 0", justifySelf: "start" };
+
 const DIAGNOSIS_STATE: Record<NonNullable<RemoteRuntimeDoctorResult["diagnosis"]>["tone"], DiagnosisState> = {
   success: "ok",
   warning: "warning",
@@ -108,9 +112,12 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
   const [result, setResult] = useState<RemoteRuntimeDoctorResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // Routes that failed while another one works: folded away until asked for.
+  const [showUnreachable, setShowUnreachable] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
+    setShowUnreachable(false);
     setLoading(true);
     setError(null);
     setResult(null);
@@ -137,12 +144,16 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
   const noted = result?.hostStall && Date.now() - result.hostStall.endedAt <= HOST_STALL_NOTE_WINDOW_MS ? result.hostStall : null;
   const pastStalls = recentHostStalls(machineId, { except: noted });
   const checks = result?.checks ?? null;
-  const sortedChecks = checks
-    ? [...checks].sort((left, right) => Number(right.ok) - Number(left.ok))
-    : [];
+  // Working routes first.
+  const okChecks = checks?.filter((check) => check.ok) ?? [];
+  const failedChecks = checks?.filter((check) => !check.ok) ?? [];
+  // With a working route, the failed ones are noise; with none, they are the
+  // whole story, so they stay open.
+  const foldUnreachable = okChecks.length > 0 && failedChecks.length > 0;
+  const shownChecks = foldUnreachable && !showUnreachable ? okChecks : [...okChecks, ...failedChecks];
   const verdictState: DiagnosisState = result?.diagnosis
     ? DIAGNOSIS_STATE[result.diagnosis.tone]
-    : sortedChecks.some((check) => check.ok) ? "ok" : "failed";
+    : okChecks.length > 0 ? "ok" : "failed";
 
   return (
     <div className="kit-card" style={wrapStyle}>
@@ -184,13 +195,13 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
       {!loading && !error && checks && (checks.length > 0 || !result?.diagnosis) ? (
         <div style={{ display: "grid", gap: 8 }}>
           <DiagnosisSectionHead label="Ways to reach it from here" />
-          {sortedChecks.length === 0 ? (
+          {shownChecks.length === 0 ? (
             <span style={{ color: "var(--kit-text-3)", fontFamily: SANS_FONT, fontSize: 12 }}>
               No routes to test for this machine.
             </span>
           ) : (
             <DiagnosisList label="Routes">
-              {sortedChecks.map((check, index) => {
+              {shownChecks.map((check, index) => {
                 const failure = failureLabel(check.failure);
                 return (
                   <DiagnosisRow
@@ -207,6 +218,20 @@ export function ConnectionDoctorPanel({ machineId, machineName = null, connected
               })}
             </DiagnosisList>
           )}
+          {foldUnreachable ? (
+            <button
+              type="button"
+              className="ade-cx-older-toggle"
+              aria-expanded={showUnreachable}
+              onClick={() => setShowUnreachable((open) => !open)}
+              style={unreachableToggleStyle}
+            >
+              {showUnreachable ? <CaretDown size={11} weight="bold" aria-hidden /> : <CaretRight size={11} weight="bold" aria-hidden />}
+              {showUnreachable
+                ? "Hide unreachable routes"
+                : `Show ${failedChecks.length} unreachable ${failedChecks.length === 1 ? "route" : "routes"}`}
+            </button>
+          ) : null}
         </div>
       ) : null}
 

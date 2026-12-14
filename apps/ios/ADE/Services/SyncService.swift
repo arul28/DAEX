@@ -27507,6 +27507,16 @@ final class SyncService: ObservableObject {
           profile.hostName = brain["deviceName"] as? String
           profile.lastHostDeviceId = brain["deviceId"] as? String
         }
+        // An update this phone sent that the machine stopped without a
+        // restart says why here, while the link stays up.
+        if let identity = syncNonEmpty(brain["deviceId"] as? String) {
+          let machineKey = HiddenMachineStore.fleetKey(deviceId: identity)
+          if let facts = HostUpdateFacts.withBlock(
+            fromBrainStatus: brain, over: hostUpdateFactsByMachineKey[machineKey], now: Date()
+          ) {
+            hostUpdateFactsByMachineKey[machineKey] = facts
+          }
+        }
 
         if let peer = (dict["connectedPeers"] as? [[String: Any]])?.first(where: { $0["deviceId"] as? String == deviceId }) {
           let latencyMs = (peer["latencyMs"] as? NSNumber)?.intValue

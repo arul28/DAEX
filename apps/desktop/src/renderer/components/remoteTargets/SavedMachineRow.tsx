@@ -12,6 +12,7 @@ import {
   Trash,
   Warning,
   X,
+  XCircle,
 } from "@phosphor-icons/react";
 import type {
   RemoteRuntimeConnectResult,
@@ -66,7 +67,7 @@ import {
 } from "./remoteTargetListStyles";
 import { adeCloudMachineLabel, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { BRAND } from "../../../shared/brand";
-import { cancelCanaryRollout, type MachineCanaryLine } from "./machineUpdates";
+import { cancelCanaryRollout, STOP_WAITING_FOR_UPDATE_TITLE, type MachineCanaryLine } from "./machineUpdates";
 
 const CONNECTING_STALE_MS = 20_000;
 
@@ -186,6 +187,14 @@ type SavedMachineRowProps = {
   accountMachine?: AdeAccountMachine | null;
   onUpdateAndRestart?: (targetVersion: string | null) => void;
   /**
+   * Present while this computer waits on an update it sent here: forgets the
+   * wait so Update works again (it does not stop an install already running
+   * there). In the row's menu always; beside the row once the wait is slow.
+   */
+  onStopWaitingForUpdate?: () => void;
+  /** The wait above is past its usual time: "Stop waiting" shows on the row too. */
+  updateWaitSlow?: boolean;
+  /**
    * Canary-first "Update all": this machine is the canary (its step), or waits
    * for one (with Cancel for every machine still waiting).
    */
@@ -263,6 +272,8 @@ export function SavedMachineRow({
   updateAttempt = null,
   accountMachine = null,
   onUpdateAndRestart,
+  onStopWaitingForUpdate,
+  updateWaitSlow = false,
   canaryLine = null,
   hostKeyTrust,
   trustingHostKey,
@@ -515,6 +526,16 @@ export function SavedMachineRow({
                 Cancel
               </button>
             ) : null}
+            {onStopWaitingForUpdate && updateWaitSlow ? (
+              <button
+                type="button"
+                title={STOP_WAITING_FOR_UPDATE_TITLE}
+                onClick={onStopWaitingForUpdate}
+                style={{ ...outlineButton({ height: 28, padding: "0 11px", fontSize: 11.5 }), marginRight: 4 }}
+              >
+                Stop waiting
+              </button>
+            ) : null}
             {behind && onUpdateAndRestart && !updatePhase && !canaryLine ? (
               <button
                 type="button"
@@ -585,6 +606,14 @@ export function SavedMachineRow({
                       icon: <Plugs size={14} />,
                       disabled: busy || updating,
                       onSelect: () => onDisconnect(target.id),
+                    }]
+                  : []),
+                ...(onStopWaitingForUpdate
+                  ? [{
+                      key: "stop-waiting-for-update",
+                      label: "Stop waiting for update",
+                      icon: <XCircle size={14} />,
+                      onSelect: onStopWaitingForUpdate,
                     }]
                   : []),
                 ...extraActions,

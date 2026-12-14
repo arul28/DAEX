@@ -703,6 +703,15 @@ final class MachineConnection {
     case "provider_logins_changed":
       // The account's sign-ins are account-wide: a change seen on any machine reads them again.
       syncService?.noteProviderLoginsChanged()
+    case "brain_status":
+      // Every few seconds: an update this phone sent that the machine stopped
+      // without a restart (agents started, the download failed) says why here,
+      // while the link stays up. The rest of the hello's facts stay as read.
+      if let brain = (payload as? [String: Any])?["brain"] as? [String: Any],
+         let facts = HostUpdateFacts.withBlock(fromBrainStatus: brain, over: hostUpdateFacts, now: Date()) {
+        hostUpdateFacts = facts
+        onChange?()
+      }
     case "host_health":
       // The machine announces an install or an intentional sleep/stop in the
       // last frame before it stops.

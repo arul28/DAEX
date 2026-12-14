@@ -14,6 +14,10 @@ import {
   isMachineUpdateBusy,
   machineCanaryLine,
   requestMachineUpdates,
+  canStopWaitingForMachineUpdate,
+  machineUpdateAttemptInFlight,
+  stopWaitingForMachineUpdate,
+  STOP_WAITING_FOR_UPDATE_TITLE,
   useKnownAdeVersions,
   useMachineUpdates,
   machineUpdateIsManual,
@@ -145,6 +149,8 @@ function MachineUpdateRow({
   let target: string | null = null;
   let action: ReactNode = null;
   let status: { ok: boolean; message: string } | null = null;
+  // This computer still waits on an update it sent there (the call answered).
+  let waitingOnUpdate = false;
   const cloudBox = machine.isThisMachine ? null : cloud.boxFor(fact?.colorKey ?? machine.machineId);
   if (cloudBox) {
     // It updates itself when idle or asleep: the line, not an Update button.
@@ -199,6 +205,7 @@ function MachineUpdateRow({
       : null;
     status = described ? { ok: described.ok, message: described.message } : null;
     const updating = updates.updatingIds.has(machine.machineId) || described?.inFlight === true;
+    waitingOnUpdate = canStopWaitingForMachineUpdate(updates, machine.machineId, described);
     const checking = updates.checkingIds.has(machine.machineId);
     target = updating && attempt?.pendingVersion ? attempt.pendingVersion : machineUpdateTargetVersion(connected, known);
     if (target && machineUpdateIsManual(connected, attempt)) {
@@ -218,6 +225,15 @@ function MachineUpdateRow({
         </button>
       );
     }
+  } else {
+    // Offline mid-update (an install restarts it): the wait still runs, so it
+    // can still be forgotten here.
+    const attempt = updates.attempts[machine.machineId];
+    waitingOnUpdate = canStopWaitingForMachineUpdate(
+      updates,
+      machine.machineId,
+      attempt ? { inFlight: machineUpdateAttemptInFlight(attempt, updates.nowMs) } : null,
+    );
   }
   // Canary-first "Update all": the canary's step (also while it is offline,
   // restarting), or the canary this one waits for.
@@ -240,6 +256,23 @@ function MachineUpdateRow({
       >
         Cancel
       </button>
+    );
+  }
+  // Never a row locked for the whole grace: forget the wait and Update again.
+  if (waitingOnUpdate) {
+    action = (
+      <>
+        {action}
+        <button
+          type="button"
+          className="ade-modern-btn"
+          data-size="sm"
+          title={STOP_WAITING_FOR_UPDATE_TITLE}
+          onClick={() => stopWaitingForMachineUpdate(machine.machineId)}
+        >
+          Stop waiting
+        </button>
+      </>
     );
   }
   if (!action && !canary) {

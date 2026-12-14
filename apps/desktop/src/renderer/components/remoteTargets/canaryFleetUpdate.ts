@@ -1,9 +1,8 @@
 import type { UpdateImpact } from "../../../shared/types";
-import { machineUpdateDisconnectMaskMs } from "../../../shared/machineUpdating";
+import { MACHINE_UPDATE_DOWNLOAD_GRACE_MS, machineUpdateDisconnectMaskMs } from "../../../shared/machineUpdating";
 import {
   describeMachineUpdateAttempt,
   machineMatchesUpdateTarget,
-  MACHINE_UPDATE_DOWNLOAD_GRACE_MS,
   MACHINE_UPDATE_OLD_BRAIN_SETTLE_MS,
   machineUpdateGraceMs,
   type MachineUpdateAttempt,

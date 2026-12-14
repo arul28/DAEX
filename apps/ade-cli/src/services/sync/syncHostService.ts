@@ -426,7 +426,7 @@ import {
 import { tryRouteAppleStreamSocket } from "./appleStreamListenerRoute";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import { readInstalledDesktopAppVersion } from "../../../../desktop/src/main/services/native/nativeHelperPaths";
-import { hostUpdateFacts } from "../../lib/hostUpdateFacts";
+import { hostUpdateFacts, readMachineUpdateBlock } from "../../lib/hostUpdateFacts";
 import { PRODUCT_NAME_PATTERN } from "../../../../desktop/src/shared/brandNames";
 import { BOTS_EVENT_ENVELOPE, botChatPayload, isBotChatPayload } from "./botRemoteCommands";
 export { selectChangesetBatchChunk } from "./changesetPump";
@@ -6157,6 +6157,21 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   const stopHostGoingAwayListener = onHostGoingAwayChange(broadcastHostHealth);
 
   /**
+   * The update report's part of a status fingerprint, read at `nowMs`. The
+   * report's time is in it, so a second refusal with the same words still
+   * counts as news. The read is the cached one, and it never reads the app
+   * version: a report for a version that landed stays in the key, unchanged.
+   */
+  function brainStatusUpdateBlockKey(nowMs: number): string {
+    const block = readMachineUpdateBlock(() => null, nowMs);
+    if (!block) return "";
+    // A report dated ahead of this clock reads age 0 on every tick; its time
+    // would change each tick, so it is left out.
+    const reportedAtMs = block.ageMs > 0 ? nowMs - block.ageMs : "";
+    return `${block.targetVersion ?? ""}|${block.message ?? ""}|${block.holders.length}|${reportedAtMs}`;
+  }
+
+  /**
    * `periodic` is the 5 s timer. It paces relay peers: a frame through the
    * relay is not free, and a change reaches them through the other callers.
    */
@@ -6168,21 +6183,25 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     // that connects is sent a fresh status by its own handshake, so an idle
     // host should not pay for the build every five seconds.
     const sentAtMs = Date.now();
-    const recipients = [...peers].filter(
-      (peer) => peer.authenticated
-        && peer.ws.readyState === WebSocket.OPEN
-        && !(
-          options.periodic
-          && peer.transportOrigin === "relay-bridge"
-          && sentAtMs - peer.lastBrainStatusAtMs < RELAY_PEER_BRAIN_STATUS_INTERVAL_MS
-        ),
+    const openPeers = [...peers].filter((peer) => peer.authenticated && peer.ws.readyState === WebSocket.OPEN);
+    if (openPeers.length === 0) return;
+    // A new update report (a stopped update) goes to every peer on this tick,
+    // relay peers too: the asker waits on it.
+    const updateBlockKey = brainStatusUpdateBlockKey(sentAtMs);
+    const recipients = openPeers.filter(
+      (peer) => !(
+        options.periodic
+        && peer.transportOrigin === "relay-bridge"
+        && peer.lastBrainStatusFingerprint?.startsWith(`${updateBlockKey}:`)
+        && sentAtMs - peer.lastBrainStatusAtMs < RELAY_PEER_BRAIN_STATUS_INTERVAL_MS
+      ),
     );
     if (recipients.length === 0) return;
     // Runs from timers and event handlers alike; a failed build (the device
     // row write hit a disk I/O error) skips this status, never the process.
     try {
       const payload = buildBrainStatus();
-      const fingerprint = `${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
+      const fingerprint = `${updateBlockKey}:${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
       for (const peer of recipients) {
         if (
           options.periodic
