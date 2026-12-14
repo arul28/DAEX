@@ -61,6 +61,35 @@ const TONE_TAG: Record<ErrorSurfaceTone, "ok" | "warn" | "crit" | undefined> = {
 };
 
 /**
+ * The screen a failure card sits on, filling its pane: the card centred, at
+ * most 520px wide. A min-height row rather than `items-center` on the
+ * scroller, so a card taller than the pane scrolls instead of being clipped
+ * at the top.
+ */
+const SCREEN_FILL = {
+  pane: { box: "h-full w-full", padding: "p-8" },
+  window: { box: "h-screen w-screen bg-bg", padding: "px-6 py-10" },
+} as const;
+
+export function ErrorSurfaceScreen({
+  fill = "pane",
+  children,
+}: {
+  /** `pane` fills its parent; `window` is the whole-window fallback. */
+  fill?: keyof typeof SCREEN_FILL;
+  children: ReactNode;
+}) {
+  const { box, padding } = SCREEN_FILL[fill];
+  return (
+    <div className={`${box} overflow-y-auto text-fg`}>
+      <div className={`flex min-h-full items-center justify-center ${padding}`}>
+        <div className="w-full max-w-[520px]">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+/**
  * The card every full-screen failure state sits in: a `.kit-card` whose 40px
  * head names what it is about (`label`) and its status as a tinted tag — the
  * only colour on the card — with an optional action on the right. Anything below the headline
@@ -69,30 +98,6 @@ const TONE_TAG: Record<ErrorSurfaceTone, "ok" | "warn" | "crit" | undefined> = {
  * `hero` replaces the headline/body pair for the rare state that needs a richer
  * lede (the repair success report).
  */
-/**
- * The screen a failure card sits on, filling its pane: the card centred, at
- * most 520px wide. A min-height row rather than `items-center` on the
- * scroller, so a card taller than the pane scrolls instead of being clipped
- * at the top.
- */
-export function ErrorSurfaceScreen({
-  className = "h-full w-full",
-  padding = "p-8",
-  children,
-}: {
-  className?: string;
-  padding?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className={`${className} overflow-y-auto text-fg`}>
-      <div className={`flex min-h-full items-center justify-center ${padding}`}>
-        <div className="w-full max-w-[520px]">{children}</div>
-      </div>
-    </div>
-  );
-}
-
 export function ErrorSurfaceCard({
   tone = "warning",
   icon,

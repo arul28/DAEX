@@ -804,10 +804,13 @@ Chat drawing errors stay in the smallest piece that broke
 throws would otherwise break Work on every launch. A markdown body that throws
 shows its text unformatted (`MarkdownBody`, `ChatMarkdown`), and a transcript
 row that throws shows its message text (`EventRow`). A chat pane that throws
-shows a card in that pane (`AgentChatPane`, every host), so the session list and
-the rest of the route keep working. Opening another chat resets it. Each layer
-reports once per surface and message to Sentry, tagged
-`boundary: chat_markdown | chat_row | chat_pane`.
+shows a card in that pane (`AgentChatPane`, every host), so whatever the host
+draws around the pane (the Work sidebar and session list) keeps working. Opening
+another chat resets it. A failed lazy chunk load is not caught here; it goes up
+to the page boundary, which reloads into the new build. Each layer reports once
+per surface and throw site to Sentry, tagged
+`boundary: chat_markdown | chat_row | chat_pane`, with the message kept out of
+the fingerprint.
 
 ### Entities an agent's reply names
 

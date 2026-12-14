@@ -2,6 +2,7 @@ import React from "react";
 import { WarningCircle } from "@phosphor-icons/react";
 import { captureError } from "../../../shared/sentry/capture";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { isChunkLoadFailure } from "../../lib/staleChunkReload";
 import { ERROR_PRIMARY_BUTTON, ErrorSurfaceCard, ErrorSurfaceScreen, TechnicalDetailsFold } from "../app/errorSurfaceKit";
 import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
 
@@ -15,7 +16,7 @@ import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
  * - `row`: one transcript row shows its message text, or a one-line notice.
  * - `pane`: one chat pane shows a card; whatever surrounds the pane keeps working.
  */
-export type ChatRenderSurface = "markdown" | "row" | "pane";
+type ChatRenderSurface = "markdown" | "row" | "pane";
 
 /**
  * One Sentry event per surface and throw site per renderer: a long chat would
@@ -53,7 +54,7 @@ type ChatRenderBoundaryProps = {
 /** `failed` rather than `error != null`: a thrown value can be null. */
 type ChatRenderBoundaryState = { error: unknown; failed: boolean };
 
-export class ChatRenderBoundary extends React.Component<ChatRenderBoundaryProps, ChatRenderBoundaryState> {
+class ChatRenderBoundary extends React.Component<ChatRenderBoundaryProps, ChatRenderBoundaryState> {
   state: ChatRenderBoundaryState = { error: null, failed: false };
 
   static getDerivedStateFromError(error: unknown): ChatRenderBoundaryState {
@@ -61,6 +62,8 @@ export class ChatRenderBoundary extends React.Component<ChatRenderBoundaryProps,
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    // Rethrown in render below; the page boundary reports it.
+    if (isChunkLoadFailure(error)) return;
     reportChatRenderFailure(this.props.surface, error, info.componentStack ?? null);
   }
 
@@ -75,7 +78,13 @@ export class ChatRenderBoundary extends React.Component<ChatRenderBoundaryProps,
   };
 
   render(): React.ReactNode {
-    if (this.state.failed) return this.props.fallback(this.state.error, this.retry);
+    if (this.state.failed) {
+      // A lazy chunk that failed to load (the web client after a deploy) is
+      // not this message's fault, and a retry here reuses the failed import.
+      // Hand it up to the page boundary, which reloads into the new build.
+      if (isChunkLoadFailure(this.state.error)) throw this.state.error;
+      return this.props.fallback(this.state.error, this.retry);
+    }
     return this.props.children;
   }
 }
@@ -105,8 +114,7 @@ function rowFallbackText(event: ChatTranscriptGroupedEnvelope["event"]): string 
     return event.metadata?.hideFullPrompt === true ? null : event.text;
   }
   if (event.type === "reasoning") return null;
-  const text = (event as { text?: unknown }).text;
-  return typeof text === "string" ? text : null;
+  return "text" in event && typeof event.text === "string" ? event.text : null;
 }
 
 /** A transcript row that throws while drawing shows its text, or a quiet notice. */

@@ -93,7 +93,7 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
   render() {
     if (this.state.hasError) {
       return (
-        <ErrorSurfaceScreen className="h-screen w-screen bg-bg" padding="px-6 py-10">
+        <ErrorSurfaceScreen fill="window">
             <ErrorSurfaceCard
               icon={<WarningCircle size={14} weight="bold" aria-hidden="true" />}
               headline={RENDERER_CRASH_HEADLINE}
