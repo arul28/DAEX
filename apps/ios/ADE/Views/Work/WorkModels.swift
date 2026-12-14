@@ -1478,6 +1478,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
   /// A person's hold on one of the chat's tools (`tool_handoff`,
   /// `browser_login_handoff`); nil for every other card.
   var toolHold: WorkToolHoldFacts? = nil
+  /// `apple_phone_link`: the checked link "Open on this iPhone" opens; nil otherwise.
+  var phoneLink: WorkApplePhoneLink? = nil
 
   var isKnownVariant: Bool {
     Self.knownVariants.contains(variant.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1527,7 +1529,8 @@ struct WorkAdeCardModel: Identifiable, Hashable {
       turnId: incoming.turnId ?? turnId,
       timestamp: timestamp,
       wakeText: incoming.wakeText ?? wakeText,
-      toolHold: incoming.toolHold ?? toolHold
+      toolHold: incoming.toolHold ?? toolHold,
+      phoneLink: incoming.phoneLink ?? phoneLink
     )
   }
 }

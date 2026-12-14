@@ -6226,6 +6226,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var rowsTruncated: Int? = nil
   /// `tool_handoff` / `browser_login_handoff`: the hold the card is about.
   var toolHold: AgentChatAdeCardToolHold? = nil
+  /// `apple_phone_link`: the link the phone opens ("Open on this iPhone").
+  var phoneLink: AgentChatAdeCardPhoneLink? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -6233,7 +6235,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated, toolHold
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink
   }
 
   init() {}
@@ -6257,12 +6259,31 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     stale = try? container.decodeIfPresent(Bool.self, forKey: .stale)
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
     toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
+    phoneLink = try? container.decodeIfPresent(AgentChatAdeCardPhoneLink.self, forKey: .phoneLink)
   }
 }
 
 /// A person's hold on one of the chat's tools (`AdeCardToolHold` in
 /// `shared/adeCard.ts`). Field by field, so a newer host's extra or retyped
 /// field drops that field, never the card.
+/// `apple_phone_link`'s link, raw. `WorkApplePhoneLink` checks it before use.
+struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
+  var kind: String? = nil
+  var url: String? = nil
+  var laneId: String? = nil
+  var expiresAt: String? = nil
+
+  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try? container.decodeIfPresent(String.self, forKey: .kind)
+    url = try? container.decodeIfPresent(String.self, forKey: .url)
+    laneId = try? container.decodeIfPresent(String.self, forKey: .laneId)
+    expiresAt = try? container.decodeIfPresent(String.self, forKey: .expiresAt)
+  }
+}
+
 struct AgentChatAdeCardToolHold: Decodable, Equatable {
   var holdId: String?
   var kind: String?

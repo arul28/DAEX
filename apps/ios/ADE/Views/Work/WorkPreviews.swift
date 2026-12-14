@@ -2307,6 +2307,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case applePlanLegacy = "apple-plan-legacy"
   /// The preview card after the brain refused an answer: its options expired.
   case applePlanExpired = "apple-plan-expired"
+  case applePlanLink = "apple-plan-link"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2908,6 +2909,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
     case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
     case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
+    case .applePlanLink: WorkApplePhoneLinkPreview()
     }
   }
 }
@@ -5301,6 +5303,30 @@ struct WorkApplePlanCardPreview: View {
     if error != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
     chatView.onSteerPlainText = { _ in true }
     return NavigationStack { chatView }
+  }
+}
+#endif
+
+#if DEBUG
+/// `apple-plan-link`: the links a computer posts back after a plan card was
+/// answered on this iPhone, decoded through the real `ade_card` path.
+struct WorkApplePhoneLinkPreview: View {
+  private static func card(_ json: String) -> WorkAdeCardModel {
+    let payload = (try? JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(json.utf8))) ?? .empty
+    return makeWorkAdeCardModel(from: payload)
+  }
+
+  var body: some View {
+    let install = Self.card(#"{"cardId":"apple-phone-link:install_link:mock-1","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to install it on this iPhone.","phoneLink":{"kind":"install_link","url":"https://appdrop.example/i/abc123"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Pulse is ready to install: https://appdrop.example/i/abc123"}"#)
+    let expo = Self.card(#"{"cardId":"apple-phone-link:expo_go:mock-2","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to open it in Expo Go.","phoneLink":{"kind":"expo_go","laneId":"lane-preview-1","expiresAt":"2099-01-01T00:00:00Z"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Your preview is ready in Expo Go. Open it from DAEX on your iPhone."}"#)
+    let transcript = [
+      WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Put it on my phone.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "Building the install link now.", turnId: "turn-1", itemId: "a1")),
+      WorkPreviewData.envelope(sequence: 3, event: .adeCard(install)),
+      WorkPreviewData.envelope(sequence: 4, event: .assistantText(text: "The Expo preview is up too.", turnId: "turn-1", itemId: "a2")),
+      WorkPreviewData.envelope(sequence: 5, event: .adeCard(expo)),
+    ]
+    return NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: nil) }
   }
 }
 #endif

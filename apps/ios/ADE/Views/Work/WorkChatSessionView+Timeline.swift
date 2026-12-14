@@ -428,6 +428,9 @@ extension WorkChatSessionView {
         // An MCP App: the page a server ships with a tool, run in a web view
         // of its own. Where this phone cannot run it, its fallback text stands.
         WorkMcpAppCardView(card: card)
+      } else if let link = card.phoneLink {
+        // The link a plan card answered here came back with: one tap opens it.
+        WorkApplePhoneLinkCard(card: card, link: link)
       } else if card.toolHold != nil {
         // A person's hold on one of the chat's tools: Take over / Done — hand back.
         WorkToolHandoffCard(card: card, sessionId: session.id, canAct: providerSignInAllowed)
