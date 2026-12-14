@@ -4603,7 +4603,12 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       projectTransition: transition,
       projectTransitionError: null,
       // A first open veils the window: no warm tab's open is pending any more.
-      ...(warmBinding ? {} : { remoteOpenPendingKey: null }),
+      ...(warmBinding
+        ? options?.carryWorkView ? {} : {
+            ...remoteFrontState(prev, warmBinding, outgoingProjectKey),
+            remoteOpenPendingKey: warmBinding.key,
+          }
+        : { remoteOpenPendingKey: null }),
       ...(outgoingProjectKey
         ? {
             laneSelectionByProject: {
@@ -4613,8 +4618,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
           }
         : {}),
     }));
-    if (warmBinding) {
-      if (options?.carryWorkView) carryWorkViewToCopy(outgoingBinding, warmBinding);
+    // Carry needs the outgoing selection stashed before copying the view.
+    if (warmBinding && options?.carryWorkView) {
+      carryWorkViewToCopy(outgoingBinding, warmBinding);
       set((prev) => ({
         ...remoteFrontState(prev, warmBinding, outgoingProjectKey),
         remoteOpenPendingKey: warmBinding.key,

@@ -726,6 +726,8 @@ import { getProjectConfigCached, onProjectConfigChanged } from "../../lib/projec
 import {
   clearCachedBundledSummary,
   consumePendingOpenBundleSummary,
+  hasFreshRemoteHistory,
+  shareOpeningHistory,
   invalidateRecentChatHistoryEvents,
   publishRecentChatHistoryEvents,
   readChatHistoryWithRemoteOpenBundle,
@@ -11220,6 +11222,7 @@ export function AgentChatPane({
       ? options.pin ?? null
       : chatRuntimePinRef.current;
     const historyRouteKey = historyPin?.key ?? activeProjectBindingKeyRef.current;
+    const connectionMark = historyPin?.kind === "remote" ? remoteConnectionMarkNow(historyPin.targetId) : "";
     // Dedupe concurrent non-forced history reads (and deferred mount reconcile
     // timers via `skipIfInFlight`) while an `openBundle` / `getEventHistory`
     // RPC is already in flight for the same session and machine. Explicit
@@ -11334,11 +11337,20 @@ export function AgentChatPane({
               },
             }),
           );
-          // Diagnostics: the last read's ask and answer, for a probe of a chat
-          // open (counts only; each read replaces the previous pair).
-          markChatHistoryRead("asked", { resume: resume !== null });
-          let snapshot: AgentChatEventHistorySnapshot = await readSnapshot(resume);
-          markChatHistoryRead("answered", { resume: resume !== null, events: snapshot?.events?.length ?? 0 });
+          const read = async () => {
+            markChatHistoryRead("asked", { resume: resume !== null });
+            const snapshot = await readSnapshot(resume);
+            markChatHistoryRead("answered", { resume: resume !== null, events: snapshot?.events?.length ?? 0 });
+            return { snapshot, summary: bundledSummarySeen ? bundledSummaryValue : undefined };
+          };
+          const result = historyPin?.kind === "remote" && options?.skipIfInFlight
+            ? await shareOpeningHistory(JSON.stringify([historyRouteKey, connectionMark, sessionId, resume]), read)
+            : await read();
+          if (result.summary !== undefined) {
+            bundledSummarySeen = true;
+            bundledSummaryValue = result.summary;
+          }
+          let snapshot: AgentChatEventHistorySnapshot = result.snapshot;
           if (resume && snapshot?.sessionId === sessionId && snapshot.resumedFromOffset === resume.offset) {
             // The delta opens with the last event this pane already had; if that
             // seam is gone (the view was trimmed or replaced meanwhile), read
@@ -11473,7 +11485,7 @@ export function AgentChatPane({
       setOlderHistoryErrorBySession((prev) => (
         prev[sessionId] ? { ...prev, [sessionId]: null } : prev
       ));
-      const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged);
+      const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
@@ -12839,7 +12851,11 @@ export function AgentChatPane({
     // When `adopted` is true alongside a cached view, run one forced reconcile
     // immediately instead of two back-to-back history reads on the same tick.
     const singleForceReconcile = restoredFromCache && adopted;
-    const initialRefreshOptions = { force: !restoredFromCache || singleForceReconcile };
+    const pin = chatRuntimePinRef.current;
+    if (restoredFromCache && pin?.kind === "remote" && hasFreshRemoteHistory(
+      pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
+    )) return;
+    const initialRefreshOptions = { force: !restoredFromCache || singleForceReconcile, skipIfInFlight: true };
     // `mergeChatHistorySnapshot` dedupes, so this can never blank the view.
     const reconcileDelayMs = 650;
     let cancelled = false;

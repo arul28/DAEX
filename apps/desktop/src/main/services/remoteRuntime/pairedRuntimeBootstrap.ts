@@ -62,9 +62,9 @@ export type PairedRuntimeBootstrapResult = {
   result: RemoteRuntimeConnectResult;
 };
 
-export const HAPPY_EYEBALLS_LAN_STAGGER_MS = 400;
-export const HAPPY_EYEBALLS_TAILNET_STAGGER_MS = 1_000;
-export const HAPPY_EYEBALLS_RELAY_STAGGER_MS = 1_500;
+export const HAPPY_EYEBALLS_LAN_STAGGER_MS = 160;
+export const HAPPY_EYEBALLS_TAILNET_STAGGER_MS = 160;
+export const HAPPY_EYEBALLS_RELAY_STAGGER_MS = 160;
 
 const HAPPY_EYEBALLS_STAGGER_BY_KIND: Record<PairedRuntimeEndpointCandidate["kind"], number> = {
   lan: HAPPY_EYEBALLS_LAN_STAGGER_MS,
@@ -114,10 +114,10 @@ type OpenRaceWinner = {
 
 /**
  * Staggered Happy Eyeballs (RFC 8305): give each direct route a short head
- * start (400 ms LAN, 1,000 ms Tailnet) before launching the next candidate
+ * start (160 ms) before launching the next candidate
  * concurrently with per-attempt AbortControllers. Healthy direct routes win
  * alone without ever dialing fallback tiers; off-LAN/blackholed routes fall
- * through in ~400–800 ms instead of 3–8 s. Losing attempts are aborted and
+ * through in ~160–320 ms instead of 3–8 s. Losing attempts are aborted and
  * any late-resolving loser transport is closed immediately before handshake.
  */
 async function raceNextPairedTransport(args: {
@@ -470,9 +470,13 @@ export async function bootstrapPairedRuntime(args: {
   // A route whose socket and hello went through but whose runtime never
   // answered `ade/initialize`: the final message names that step.
   let handshakeTimedOut = false;
-  // Keep the phases explicit even if a future candidate-builder change
-  // accidentally reorders endpoints.
   const orderedCandidates = orderPairedCandidates(candidates);
+  // Persisted per peer. Never promote a route still in failure backoff.
+  const last = orderedCandidates.filter((candidate) => !candidate.failing && candidate.lastSucceededAt != null)
+    .sort((a, b) => b.lastSucceededAt! - a.lastSucceededAt!)[0];
+  if (last) orderedCandidates.unshift(...orderedCandidates.splice(orderedCandidates.indexOf(last), 1));
+  const relay = orderedCandidates.findIndex((candidate) => !candidate.failing && candidate.kind === "relay");
+  if (relay > 2) orderedCandidates.splice(2, 0, ...orderedCandidates.splice(relay, 1));
   // The user can remove (or re-pair) the machine while a dial is still running,
   // and the route bookkeeping below then finds no record to update. That ends
   // the connect: there is nothing left to connect to, and the answer says so

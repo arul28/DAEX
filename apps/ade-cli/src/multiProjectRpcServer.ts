@@ -1755,7 +1755,6 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
   projectRecords: MachineProjectRecords | null = null,
 ): Promise<Array<T & { icon: ResolvedProjectIcon }>> {
   const icons = new Map<number, ResolvedProjectIcon>();
-  let count = 0;
   let bytes = 0;
   const startedAt = Date.now();
   const byRecency = records
@@ -1777,34 +1776,35 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
       icons.set(index, decision.icon);
     }
   }
-  for (const { record, index } of byRecency) {
-    // A record icon past the byte budget stays empty: the local file is not the answer.
-    if (icons.has(index) || decisions.get(index)?.use === "record") continue;
-    const elapsedMs = Date.now() - startedAt;
-    if (
-      count >= LIST_ICON_COUNT_BUDGET
-      || bytes >= LIST_ICON_BYTE_BUDGET
-      || elapsedMs >= resolveBudgetMs
-    ) break;
-    const icon = await resolveIconBeforeDeadline(
+  // Validate cached icon signatures in bounded batches. Commit in recency
+  // order so a slow filesystem cannot change which icons fit the byte cap.
+  const pending = byRecency.filter(({ index }) => decisions.get(index)?.use !== "record")
+    .slice(0, LIST_ICON_COUNT_BUDGET);
+  const batchSize = 4;
+  for (let start = 0; start < pending.length; start += batchSize) {
+    if (bytes >= LIST_ICON_BYTE_BUDGET || Date.now() - startedAt >= resolveBudgetMs) break;
+    const batch = pending.slice(start, start + batchSize);
+    const resolved = await Promise.all(batch.map(({ record, index }) => resolveIconBeforeDeadline(
       resolveIcon,
       record.rootPath,
-      resolveBudgetMs - elapsedMs,
+      resolveBudgetMs - (Date.now() - startedAt),
       projectIconRecordRequest(record, decisions.get(index) ?? null, projectRecords),
-    );
-    count += 1;
-    const iconBytes = icon.dataUrl
-      ? Buffer.byteLength(icon.dataUrl, "utf8")
-      : 0;
-    if (
-      iconBytes > REMOTE_ICON_MAX_DATA_URL_BYTES
-      || bytes + iconBytes > LIST_ICON_BYTE_BUDGET
-    ) {
-      icons.set(index, EMPTY_PROJECT_ICON);
-      continue;
+    )));
+    for (const [offset, icon] of resolved.entries()) {
+      const { index } = batch[offset];
+      const iconBytes = icon.dataUrl
+        ? Buffer.byteLength(icon.dataUrl, "utf8")
+        : 0;
+      if (
+        iconBytes > REMOTE_ICON_MAX_DATA_URL_BYTES
+        || bytes + iconBytes > LIST_ICON_BYTE_BUDGET
+      ) {
+        icons.set(index, EMPTY_PROJECT_ICON);
+        continue;
+      }
+      bytes += iconBytes;
+      icons.set(index, icon);
     }
-    bytes += iconBytes;
-    icons.set(index, icon);
   }
   return records.map((record, index) => ({
     ...record,
