@@ -225,7 +225,8 @@ export function createComposioAccountClient(deps: ComposioAccountClientDeps) {
       isPersonalChat?: boolean;
     }): Promise<ComposioMcpGatewayResult> {
       const headers: Record<string, string> = {};
-      if (input.includeTools && input.rpcBody.method === "initialize") headers["x-ade-include-tools"] = "1";
+      const includeTools = input.includeTools && input.rpcBody.method === "initialize";
+      if (includeTools) headers["x-ade-include-tools"] = "1";
       if (input.chatSessionId) headers["x-ade-chat-session-id"] = input.chatSessionId;
       if (input.subjectId) headers["x-ade-subject-id"] = input.subjectId;
       if (input.askedBy) headers["x-ade-asked-by"] = input.askedBy;
@@ -240,7 +241,8 @@ export function createComposioAccountClient(deps: ComposioAccountClientDeps) {
       const { status, data } = await request<Record<string, unknown>>(
         "POST",
         COMPOSIO_PATHS.mcp,
-        { body: input.rpcBody, headers, timeoutMs: 42_000 },
+        // Preserve the transport margin above the 40s upstream budget plus optional 2s discovery.
+        { body: input.rpcBody, headers, timeoutMs: includeTools ? 44_000 : 42_000 },
       );
       if (status === 202 && data && typeof data === "object" && data.daexApprovalRequired === true && data.approval) {
         return {

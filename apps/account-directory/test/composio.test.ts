@@ -122,6 +122,7 @@ describe("Composio connections security and MCP gateway contract", () => {
         { id: "gmail_blue-river", user_info: { email: "sam@home.test", name: "Sam" } },
       ],
     }];
+    let discoveryFailure: "timeout" | "failure" | null = null;
     const forwardedMcpBodies: Array<Record<string, unknown>> = [];
     const realFetch = globalThis.fetch;
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -160,6 +161,14 @@ describe("Composio connections security and MCP gateway contract", () => {
           });
         }
         forwardedMcpBodies.push(body);
+        if (body.method === "tools/list") {
+          if (discoveryFailure === "timeout") throw new DOMException("Discovery timed out", "TimeoutError");
+          if (discoveryFailure === "failure") return new Response(null, { status: 503 });
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "COMPOSIO_SEARCH_TOOLS" }] } });
+        }
+        if (body.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { capabilities: { tools: {} } } });
+        }
         return new Response(JSON.stringify({
           jsonrpc: "2.0",
           id: body.id ?? 1,
@@ -352,6 +361,17 @@ describe("Composio connections security and MCP gateway contract", () => {
       daexInitialize: { id: 20 }, daexToolsList: { id: "list" },
     });
     expect(forwardedMcpBodies.slice(-2).map(body => body.method)).toEqual(["initialize", "tools/list"]);
+    for (const failure of ["timeout", "failure"] as const) {
+      discoveryFailure = failure;
+      const retry = mcpReq({ jsonrpc: "2.0", id: 21, method: "initialize" });
+      retry.headers.set("x-ade-include-tools", "1");
+      const fallback = await handleComposioRequest(retry, env);
+      expect(fallback.status).toBe(200);
+      expect(await fallback.json()).toEqual({ jsonrpc: "2.0", id: 21, result: { capabilities: { tools: {} } } });
+      discoveryFailure = null;
+      const list = await handleComposioRequest(mcpReq({ jsonrpc: "2.0", id: 22, method: "tools/list" }), env);
+      expect(await list.json()).toMatchObject({ id: 22, result: { tools: [{ name: "COMPOSIO_SEARCH_TOOLS" }] } });
+    }
     const pending = mcpReq(sendCall);
     pending.headers.set("x-ade-include-tools", "1");
     expect((await handleComposioRequest(pending, env)).status).toBe(202);
