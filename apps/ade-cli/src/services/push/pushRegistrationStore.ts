@@ -295,12 +295,15 @@ export function createPushRegistrationStore(args: PushRegistrationStoreArgs) {
         try {
           await fs.promises.mkdir(path.dirname(args.filePath), { recursive: true });
           // 0o600 at temp-file creation so the secrets never exist world-readable.
+          // `shouldCommit` re-checks `writeGeneration` immediately before the
+          // rename so an in-flight async write can never replace a newer
+          // synchronous durable mutation (e.g. `upsertDevice`, `removeDevice`).
           await writeFileAtomicAsync(
             args.filePath,
             `${JSON.stringify(next.value, null, 2)}\n`,
-            { mode: 0o600 },
+            { mode: 0o600, shouldCommit: () => next.generation === writeGeneration },
           );
-          if (process.platform !== "win32") {
+          if (process.platform !== "win32" && next.generation === writeGeneration) {
             await fs.promises.chmod(args.filePath, 0o600).catch(() => {});
           }
           asyncWriteFailures.clear();

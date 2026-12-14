@@ -95631,9 +95631,10 @@ export function createAgentChatService(args: {
             if (stateAfterWait !== "runtime-failed" || !hasLiveAcpModelCatalog(provider)) return [];
           }
         } else {
-          // The provider's live list is the picker once it exists; refresh it in
-          // the background when missing or old (never blocks this read, and
-          // only from a copy already here).
+          // Load any saved live list before reading the registry so the first
+          // cold passive read returns saved provider models instead of fallback
+          // rows, while any stale refresh still runs in the background.
+          await applyPersistedAcpModelCatalogsAsync();
           warmAcpModelCatalog(provider, { logger });
         }
         return await listAcpModelInfos(provider);

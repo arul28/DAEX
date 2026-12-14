@@ -446,11 +446,13 @@ function readCopilotModelCatalogDiskCache(filePath: string, filePathKey: string)
 }
 
 async function readCopilotModelCatalogDiskCacheAsync(filePath: string, filePathKey: string): Promise<CopilotModelCatalogCache | null> {
+  const genAtStart = copilotInvalidationGeneration;
   const invalidated = invalidatedDiskStates.get(filePathKey);
   if (invalidated?.kind === "until-write") {
     return null;
   }
   const stampResult = await diskCacheStampAsync(filePath);
+  if (copilotInvalidationGeneration !== genAtStart) return null;
   if (stampResult.status !== "ok") {
     if (stampResult.status === "missing" && diskCopilotModelsMemo?.filePathKey === filePathKey) {
       diskCopilotModelsMemo = null;
@@ -470,6 +472,7 @@ async function readCopilotModelCatalogDiskCacheAsync(filePath: string, filePathK
   } catch {
     return null;
   }
+  if (copilotInvalidationGeneration !== genAtStart) return null;
   return parseCopilotModelCatalogDiskCache(raw, filePathKey, stamp);
 }
 
@@ -534,7 +537,9 @@ export async function writeCopilotModelCatalogCacheAsync(
   const run = prev.catch(() => {}).then(async () => {
     if (copilotInvalidationGeneration !== genAtStart) return;
     await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-    await writeFileAtomicAsync(filePath, payload);
+    await writeFileAtomicAsync(filePath, payload, {
+      shouldCommit: () => copilotInvalidationGeneration === genAtStart,
+    });
   });
   copilotDiskWriteChains.set(filePathKey, run);
   try {
@@ -548,8 +553,12 @@ export async function writeCopilotModelCatalogCacheAsync(
     copilotCacheInvalidationGen.set(next, genAtStart);
     return next;
   }
-  invalidatedDiskStates.delete(filePathKey);
   const stampResult = await diskCacheStampAsync(filePath);
+  if (copilotInvalidationGeneration !== genAtStart) {
+    copilotCacheInvalidationGen.set(next, genAtStart);
+    return next;
+  }
+  invalidatedDiskStates.delete(filePathKey);
   if (stampResult.status === "ok") {
     diskCopilotModelsMemo = { filePathKey, stamp: stampResult.stamp, cache: next };
   } else if (diskCopilotModelsMemo?.filePathKey === filePathKey) {

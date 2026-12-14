@@ -49,6 +49,7 @@ type WorkerMessage =
   | { type: "spawned"; id: number; pid: number | null }
   | { type: "stdout" | "stderr"; id: number; chunk: Uint8Array }
   | { type: "error"; id: number; code: string | null; message: string }
+  | { type: "exit"; id: number; code: number | null; signal: NodeJS.Signals | null }
   | { type: "close"; id: number; code: number | null; signal: NodeJS.Signals | null };
 
 export type OffThreadSpawnOptions = {
@@ -127,7 +128,9 @@ export class OffThreadChild extends EventEmitter {
   readonly stdout = new OffThreadStream();
   readonly stderr = new OffThreadStream();
   readonly stdin: OffThreadStdin;
-  /** Set once the worker has reported the process gone (or never started). */
+  /** Set once the worker has reported the process exited. */
+  private exited = false;
+  /** Set once the worker has reported the process closed (or never started). */
   private finished = false;
 
   constructor(
@@ -136,11 +139,11 @@ export class OffThreadChild extends EventEmitter {
     sendStdin: (text: string, end: boolean) => void,
   ) {
     super();
-    this.stdin = new OffThreadStdin(sendStdin, () => this.finished);
+    this.stdin = new OffThreadStdin(sendStdin, () => this.exited || this.finished);
   }
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
-    if (this.finished) return false;
+    if (this.exited || this.finished) return false;
     return this.killHandler(signal, false);
   }
 
@@ -162,6 +165,7 @@ export class OffThreadChild extends EventEmitter {
         }
         return;
       case "error": {
+        this.exited = true;
         this.finished = true;
         if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
         if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
@@ -170,13 +174,23 @@ export class OffThreadChild extends EventEmitter {
         this.emit("error", error);
         return;
       }
-      case "close":
-        this.finished = true;
+      case "exit":
+        if (this.exited) return;
+        this.exited = true;
         this.exitCode = message.code;
         this.signalCode = message.signal;
+        this.emit("exit", message.code, message.signal);
+        return;
+      case "close":
+        this.finished = true;
+        if (this.exitCode === null) this.exitCode = message.code;
+        if (this.signalCode === null) this.signalCode = message.signal;
         if (!this.stdout.destroyed && !this.stdout.writableEnded) this.stdout.end();
         if (!this.stderr.destroyed && !this.stderr.writableEnded) this.stderr.end();
-        this.emit("exit", message.code, message.signal);
+        if (!this.exited) {
+          this.exited = true;
+          this.emit("exit", message.code, message.signal);
+        }
         this.emit("close", message.code, message.signal);
         return;
     }
@@ -184,7 +198,7 @@ export class OffThreadChild extends EventEmitter {
 
   /** @internal Tree kill, run in the worker against the live child. */
   killTree(signal: NodeJS.Signals): boolean {
-    if (this.finished) return false;
+    if (this.exited || this.finished) return false;
     return this.killHandler(signal, true);
   }
 }
@@ -266,6 +280,11 @@ const WORKER_SOURCE = String.raw`
         children.delete(message.id);
         flush();
         post({ type: "error", id: message.id, code: error && error.code ? String(error.code) : null, message: String(error && error.message || error) });
+      });
+      child.on("exit", (code, signal) => {
+        if (failed) return;
+        flush();
+        post({ type: "exit", id: message.id, code, signal });
       });
       child.on("close", (code, signal) => {
         children.delete(message.id);

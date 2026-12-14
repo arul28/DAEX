@@ -129,7 +129,9 @@ function writeDiskModelsAsync(
     const filePath = resolveAdeCacheFile(DISK_CACHE_FILE);
     try {
       await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-      await writeFileAtomicAsync(filePath, JSON.stringify(entry));
+      await writeFileAtomicAsync(filePath, JSON.stringify(entry), {
+        shouldCommit: () => generation === cacheGeneration,
+      });
     } catch {
       // Without the file the next brain asks droid again; nothing else changes.
     }
@@ -138,13 +140,19 @@ function writeDiskModelsAsync(
   return nextWrite;
 }
 
-function clearDiskModels(): void {
+function clearDiskModels(expectedGeneration: number): void {
   const filePath = resolveAdeCacheFile(DISK_CACHE_FILE);
   try {
     fs.rmSync(filePath, { force: true });
   } catch {
     // Best effort, as the write.
   }
+  // Order an async removal behind any in-flight write so a write that was
+  // mid-rename when clear ran cannot leave a stale file behind.
+  droidDiskWriteChain = droidDiskWriteChain.catch(() => {}).then(async () => {
+    if (cacheGeneration !== expectedGeneration) return;
+    await fs.promises.rm(filePath, { force: true }).catch(() => {});
+  });
 }
 
 const CANONICAL_DROID_ANTHROPIC_CAPABILITIES: Partial<ModelCapabilities> = {
@@ -402,7 +410,7 @@ async function listDroidModelsFromSdk(droidPath: string): Promise<DroidExecHelpM
 
 export function clearDroidCliModelsCache(): void {
   cacheGeneration += 1;
-  clearDiskModels();
+  clearDiskModels(cacheGeneration);
   cached = null;
   inflight = null;
   warmInFlight = false;
@@ -446,6 +454,10 @@ async function getCachedDroidModelsAsync(droidPathForRevalidate?: string | null)
   // A new process: the last answer for this same droid and settings file.
   const generationAtStart = cacheGeneration;
   const fromDisk = !cached && droidPathForRevalidate ? await readDiskModelsAsync(droidPathForRevalidate) : null;
+  if (cached) {
+    // A concurrent live probe installed newer rows while we awaited disk I/O.
+    return cached.models;
+  }
   if (fromDisk && generationAtStart === cacheGeneration) {
     cached = { at: Date.now(), models: fromDisk };
     return fromDisk;

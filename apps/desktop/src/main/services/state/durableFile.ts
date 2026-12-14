@@ -17,6 +17,13 @@ export type AtomicWriteOptions = {
    * one (saved credentials), which the previous version keeps whole.
    */
   renameOnly?: boolean;
+  /**
+   * Optional predicate checked by {@link writeFileAtomicAsync} immediately
+   * before replacing the target. When it returns false, the temp file is
+   * unlinked and the target is left untouched (used to prevent a stale async
+   * write from replacing a newer synchronous mutation or invalidation).
+   */
+  shouldCommit?: () => boolean;
 };
 
 /**
@@ -356,6 +363,10 @@ export async function writeFileAtomicAsync(
     }
     await handle.close();
     handle = null;
+    if (opts.shouldCommit && !opts.shouldCommit()) {
+      await bestEffortUnlinkAsync(tempPath);
+      return;
+    }
     await replaceViaRenameAsync(tempPath, filePath, mode, opts.renameOnly);
 
     if (opts.fsync && process.platform !== "win32") {
