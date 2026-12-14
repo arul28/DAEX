@@ -841,7 +841,7 @@
       ],
       "owner": "apps/account-directory/src/lifecycleEmail/engine.ts",
       "source": "server",
-      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_computer_day3, weekly_digest, first_success_next_step, winback_whats_new or launch_live. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed; launch_live has no holdout), so a return within 7 days can be compared between the two.",
+      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_computer_day1, no_chat_day1, no_computer_day3, weekly_digest, first_success_next_step, winback_whats_new or launch_live. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed; launch_live has no holdout), so a return within 7 days can be compared between the two.",
       "properties": [
         "campaign_id",
         "category",
@@ -1009,6 +1009,23 @@
         "billed_minutes",
         "provider",
         "route"
+      ]
+    },
+    {
+      "name": "ade_free_models_refused",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "A DAEX Free Models call the account server refused with a 403, 424 or 429 (apps/account-directory/src/cloud/freeModels.ts), on the account's distinct id, so the desktop's coarse ade_error rate_limit can be split by cause. code: free_models_off, free_models_consent, free_models_country, free_models_not_watched, free_models_limit, free_models_unavailable, free_models_locked, free_models_no_cards or provider_rate_limited. scope: gate, paused, slowed, account_minute, global_minute, daily or upstream (with upstream: gravity or fallback). plan when the account row was read. Closed values only, never a prompt, chat, address or IP. At most 6 per account, code and scope a UTC day.",
+      "properties": [
+        "client",
+        "code",
+        "http_status",
+        "scope",
+        "upstream",
+        "plan"
       ]
     },
     {

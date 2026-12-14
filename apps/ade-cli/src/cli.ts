@@ -239,6 +239,7 @@ import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
+import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
 import { captureError, captureProblem, flushSentry } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
@@ -34964,6 +34965,14 @@ async function runServe(
     // prompt it had. Signed out, or an account with no saved answer: withheld.
     // `createCloudBrainAccess` replaces this hook with the one that asks.
     useCloudAccessMemory(path.join(layout.adeDir, "cloud-access.json"));
+    // Read by the account publisher below; written when an agent runs here.
+    // "No agent yet" only on an install this build sees from a fresh start:
+    // no project and no personal chat. One used before stays unknown.
+    startChatStartedMarker(chatStartedMarkerFile(layout.adeDir), () => {
+      const personalChatsState = layout.personalChatsStateRoot ?? path.join(layout.adeDir, "personal-chats", "state");
+      return projectRegistry.list().length === 0
+        && (!fs.existsSync(personalChatsState) || fs.readdirSync(personalChatsState).length === 0);
+    });
     let rememberedDirectory: string | null | undefined;
     setAgentSkillAccessRefresh(() => {
       const status = brainAccountAuthService.getStatus();
@@ -36198,6 +36207,8 @@ async function runServe(
   sharedSyncListener?.onLoopbackStatusChanged(() => {
     accountMachinePublisher?.requestPublishAfterCurrentAttempt();
   });
+  // The first agent run here reaches the directory now, not at the next beat.
+  onChatStarted(() => accountMachinePublisher?.requestPublishAfterCurrentAttempt());
   /** Set below; a project scope took sync hosting over from the projectless brain. */
   let releaseProjectlessHostLease: () => void = () => {};
   /** Set below; starts hosting the newest project, with no repair override. */

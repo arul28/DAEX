@@ -70,8 +70,9 @@ Switches:
 
 Lifecycle emails (apps/account-directory/src/lifecycleEmail/; every campaign starts off):
   lifecycle-status                       every campaign, on or off, and its send log by outcome
-  lifecycle-set <campaign> <on|off>      turns a campaign on or off (winback, no_computer_day3,
-                                         weekly_digest, first_success_next_step, winback_whats_new, launch_live)
+  lifecycle-set <campaign> <on|off>      turns a campaign on or off (winback, no_computer_day1, no_chat_day1,
+                                         no_computer_day3, weekly_digest, first_success_next_step,
+                                         winback_whats_new, launch_live)
   winback <recipients.csv> [--confirm]   the win-back email for the CSV's user_id column, 50 accounts a request.
                                          A dry run unless --confirm: answers what each account would get
                                          and sends nothing. --confirm needs: lifecycle-set winback on

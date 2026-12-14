@@ -11558,6 +11558,95 @@ describe("ADE Free Models", () => {
     expect(inference).toHaveLength(1);
   });
 
+  describe("refusal events (ade_free_models_refused)", () => {
+    const PROMPT = "fix the login bug in src/auth.ts";
+    let captured: Row[];
+    let posthogDown: boolean;
+    beforeEach(() => {
+      captured = [];
+      posthogDown = false;
+      Object.assign(harness.env, { POSTHOG_PROJECT_TOKEN: "phc_test_token" });
+      const inner = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("/i/v0/e/")) {
+          if (posthogDown) throw new TypeError("PostHog unreachable");
+          const body = JSON.parse(String(init?.body)) as Row;
+          if (body.event === "ade_free_models_refused") captured.push(body);
+          return new Response("{}");
+        }
+        return inner(input as RequestInfo, init);
+      });
+    });
+    /** One call, then the work it left for after the answer (`waitUntil`). */
+    const refusedCall = async () => {
+      const work: Array<Promise<unknown>> = [];
+      const response = await handleCloudRequest(new Request(`https://directory.test${CHAT}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tokens[OWNER]}`, "content-type": "application/json", "x-ade-chat-id": "chat-1", "cf-connecting-ip": MACHINE_IP },
+        body: JSON.stringify({ model: "ade-free/deepseek-v4.1-flash", messages: [{ role: "user", content: PROMPT }], stream: true }),
+      }), harness.env, (promise) => { work.push(promise); });
+      const answer = [response.status, ((await response.json()) as { error: Row }).error.code];
+      await Promise.all(work);
+      return answer;
+    };
+    const minute = Math.floor(NOW / 60_000) * 60_000;
+    const gravityAnswers = (status: number, code: string) => () => new Response(JSON.stringify({ error: { code, message: "no" } }), { status, headers: { "content-type": "application/json" } });
+
+    it.each<[string, () => void, number, string, Row]>([
+      ["paused: no card asked for in too long", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards", { scope: "paused" }],
+      ["slowed past its 2 calls a minute", () => {
+        harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW });
+        harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models_slowed", window_start: minute, count: 2 });
+      }, 429, "free_models_no_cards", { scope: "slowed" }],
+      ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 50 }); }, 429, "free_models_limit", { scope: "account_minute" }],
+      ["every account's minute together", () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 }); }, 429, "free_models_limit", { scope: "global_minute" }],
+      ["the account's day", () => { harness.insert("cloud_sponsored_days", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, kind: "fm_request", count: 2900 }); }, 403, "free_models_limit", { scope: "daily" }],
+      ["Gravity is busy", () => { upstream = gravityAnswers(429, "provider_rate_limited"); }, 429, "provider_rate_limited", { scope: "upstream", upstream: "gravity" }],
+      ["the person's limit at Gravity", () => { upstream = gravityAnswers(429, "rate_limit_error"); }, 403, "free_models_limit", { scope: "upstream", upstream: "gravity" }],
+      ["Gravity fails", () => { upstream = gravityAnswers(503, "upstream_error"); }, 424, "free_models_unavailable", { scope: "upstream", upstream: "gravity" }],
+      ["a held Free account (the GitHub rule)", () => { harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_too_new'"); }, 403, "free_models_locked", { scope: "gate", plan: "free" }],
+      ["no yes to the sheet", () => { harness.exec("delete from cloud_free_model_consent"); }, 403, "free_models_consent", { scope: "gate" }],
+      ["nobody watching the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 11 * 60_000); }, 403, "free_models_not_watched", { scope: "gate" }],
+      ["watched from outside the US and Canada", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, 403, "free_models_country", { scope: "gate" }],
+    ])("%s: one event with the closed code and scope, nothing else", async (_label, arrange, status, code, expected) => {
+      arrange();
+      expect(await refusedCall()).toEqual([status, code]);
+      expect(captured).toHaveLength(1);
+      const event = captured[0]!;
+      expect(event.distinct_id).toMatch(/^ade_user_[0-9a-f]{32}$/);
+      expect(event.properties).toEqual({ client: "account", code, http_status: status, plan: "pro", $geoip_disable: true, ...expected });
+      // No prompt, chat, account id, address or IP.
+      const sent = JSON.stringify(event);
+      for (const secret of [PROMPT, "chat-1", OWNER, PERSON_IP, MACHINE_IP, "e".repeat(64)]) expect(sent).not.toContain(secret);
+    });
+
+    it("a retry loop sends at most 6 a day per code and scope, and PostHog failing never changes the answer", async () => {
+      harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 50 });
+      for (let call = 0; call < 9; call += 1) expect(await refusedCall()).toEqual([429, "free_models_limit"]);
+      expect(captured).toHaveLength(6);
+      // Another scope has its own room.
+      harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 });
+      harness.exec("delete from cloud_request_windows where user_id = ?", OWNER);
+      expect(await refusedCall()).toEqual([429, "free_models_limit"]);
+      expect(captured.map((event) => (event.properties as Row).scope)).toEqual([...Array(6).fill("account_minute"), "global_minute"]);
+      // Every refusal still counts under the account (the day-1 emails read it as a sign of work).
+      const accountCount = (kind: string) => harness.row("select count from cloud_sponsored_days where user_id = ? and kind = ?", OWNER, kind)?.count;
+      expect(accountCount("fm_refused:free_models_limit:account_minute")).toBe(9);
+      // PostHog unreachable: the refusal is the same, and nothing throws.
+      posthogDown = true;
+      harness.exec("delete from cloud_free_model_consent");
+      expect(await refusedCall()).toEqual([403, "free_models_consent"]);
+      expect(captured).toHaveLength(7);
+      // No PostHog token: no event, and the account's count still moves.
+      delete (harness.env as unknown as Row).POSTHOG_PROJECT_TOKEN;
+      posthogDown = false;
+      expect(await refusedCall()).toEqual([403, "free_models_consent"]);
+      expect(captured).toHaveLength(7);
+      expect(accountCount("fm_refused:free_models_consent:gate")).toBe(2);
+    });
+  });
+
   it("sends the call with the chat's ad session, the watching person's address and the usage asked for, and keeps the usage for the chat's next card", async () => {
     harness.exec("delete from cloud_free_model_viewers");
     // The person opens the chat at home; the chat runs on another machine, elsewhere.
