@@ -193,6 +193,47 @@ struct AccountSignInView: View {
   private var identifierStep: some View {
     VStack(spacing: 12) {
       VStack(spacing: 10) {
+        Text("Recommended")
+          .font(.caption2.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 8)
+          .padding(.vertical, 3)
+          .background(ADEKit.track, in: Capsule())
+          .padding(.bottom, -4)
+        AccountProviderButton(
+          label: "Continue with GitHub",
+          identifier: "account-sign-in-github",
+          asset: "ProviderGitHub",
+          foreground: ADEColor.textPrimary,
+          isBusy: busy == .github
+        ) {
+          await signIn(.github) { try await account.signInWithOAuth(.github) }
+        }
+
+        AccountProviderButton(
+          label: "Continue with Apple",
+          identifier: "account-sign-in-apple",
+          system: "apple.logo",
+          foreground: ADEColor.textPrimary,
+          isBusy: busy == .apple
+        ) {
+          await signIn(.apple) { try await account.signInWithApple() }
+        }
+
+        AccountProviderButton(
+          label: "Continue with Google",
+          identifier: "account-sign-in-google",
+          glyph: .google,
+          foreground: ADEColor.textPrimary,
+          isBusy: busy == .google
+        ) {
+          await signIn(.google) { try await account.signInWithOAuth(.google) }
+        }
+      }
+
+      dividerLabel
+
+      VStack(spacing: 10) {
         HStack(spacing: 10) {
           Image(systemName: "envelope")
             .font(.body.weight(.medium))
@@ -225,40 +266,6 @@ struct AccountSignInView: View {
           disabled: !emailLooksValid
         ) {
           await continueWithEmail()
-        }
-      }
-
-      dividerLabel
-
-      VStack(spacing: 10) {
-        AccountProviderButton(
-          label: "Continue with Apple",
-          identifier: "account-sign-in-apple",
-          system: "apple.logo",
-          foreground: ADEColor.textPrimary,
-          isBusy: busy == .apple
-        ) {
-          await signIn(.apple) { try await account.signInWithApple() }
-        }
-
-        AccountProviderButton(
-          label: "Continue with Google",
-          identifier: "account-sign-in-google",
-          glyph: .google,
-          foreground: ADEColor.textPrimary,
-          isBusy: busy == .google
-        ) {
-          await signIn(.google) { try await account.signInWithOAuth(.google) }
-        }
-
-        AccountProviderButton(
-          label: "Continue with GitHub",
-          identifier: "account-sign-in-github",
-          asset: "ProviderGitHub",
-          foreground: ADEColor.textPrimary,
-          isBusy: busy == .github
-        ) {
-          await signIn(.github) { try await account.signInWithOAuth(.github) }
         }
       }
 

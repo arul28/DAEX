@@ -2,6 +2,7 @@
 // Git types
 // ---------------------------------------------------------------------------
 
+import type { GithubAppConnectMode, GithubAppSetupAction } from "../../../../account-directory/src/githubApp/contract";
 import type { GitHubServiceHealth } from "../githubServiceHealth";
 import { BRAND } from "../brand";
 import type { LaneType } from "./lanes";
@@ -609,12 +610,35 @@ export type GitHubAccountAppAccountStatus = {
   origin: "web_flow" | "adopted_device_flow" | null;
 };
 
+/**
+ * Which GitHub page a connect opens: `install_and_auth` is GitHub's one
+ * screen that installs DAEX for GitHub on the repositories the person picks
+ * and authorizes it; `oauth_reauth` is the sign-in alone (the App is already
+ * installed). The account server picks for `mode: "auto"`.
+ */
+export type GitHubAccountAppConnectMode = GithubAppConnectMode;
+/** GitHub's `setup_action` after its install page; `request`: an organization's owners must approve. */
+export type GitHubAccountAppSetupAction = GithubAppSetupAction;
+
+export type GitHubAccountAppSignInStartArgs = {
+  /** `install`: GitHub's Install & Authorize page. `authorize`: sign in only. `auto`: the server picks. Left out: sign in only (an older client's flow). */
+  mode?: "auto" | "install" | "authorize";
+};
+
 export type GitHubAccountAppSignInStartResult =
-  | { ok: true; signInId: string; expiresAt: number }
+  | { ok: true; signInId: string; expiresAt: number; connectMode?: GitHubAccountAppConnectMode | null }
   | { ok: false; error: string; message: string | null };
 
 export type GitHubAccountAppSignInReadResult =
-  | { ok: true; status: "pending" | "done" | "failed" | "expired"; resultCode: "ok" | "denied" | "error" | null; githubLogin: string | null }
+  | {
+    ok: true;
+    status: "pending" | "done" | "failed" | "expired";
+    /** `requested`: an organization's owners must approve the install first (`status: "failed"`, nothing connected). */
+    resultCode: "ok" | "denied" | "error" | "requested" | null;
+    githubLogin: string | null;
+    setupAction?: GitHubAccountAppSetupAction | null;
+    connectMode?: GitHubAccountAppConnectMode | null;
+  }
   | { ok: false; error: string };
 
 export type GitHubAccountAppSignOutResult =

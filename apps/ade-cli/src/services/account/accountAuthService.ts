@@ -23,7 +23,7 @@ import {
 import {
   supportsAtomicCredentialUpdate,
   updateCredentialKeySync,
-} from "../credentials/updateCredentialKey";
+} from "../../../../desktop/src/shared/updateCredentialKey";
 import { runWithAbortSignal } from "../sync/abortSignal";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { isFetchTransportFailure } from "../../../../desktop/src/shared/fetchTransportFailure";

@@ -1,3 +1,4 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { captureError } from "../../../shared/sentry/capture";
 import {
@@ -32,7 +33,11 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, adeCloudSettingsRoute } from "../settings/settingsHash";
 import { isAutoCreateLaneOptionId } from "../terminals/LaneCombobox";
 import { AUTO_CREATE_DRAFT_LANE_OPTION as AUTO_CREATE_LANE_OPTION, type RoutedDraftLane } from "./useDraftMachineRouting";
-import { connectGithubForCloud, freePlanGithubHold, type CloudFreeGithubHoldFacts } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import {
+  CONNECT_GITHUB_FOR_CLOUD_TITLE,
+  freePlanGithubHold,
+  type CloudFreeGithubHoldFacts,
+} from "../settings/cloudDashboard/CloudFreeGithubNotice";
 
 const NO_MACHINES: readonly CloudMachine[] = [];
 
@@ -87,6 +92,9 @@ export function adeCloudAccountBlock(
   if (!account || !block) return null;
   // Out of hours because the GitHub rule holds the free plan's: the hold, not "out of credits".
   const hold = block.code === "out_of_hours" ? freePlanGithubHold(account) : null;
+  if (hold?.reason === "no_github") {
+    return { tone: "blocked", message: CONNECT_GITHUB_FOR_CLOUD_TITLE, short: "Connect GitHub", actions: [], hold };
+  }
   if (hold) return { tone: "blocked", message: block.message, short: block.short, actions: [], hold };
   const upgrade: AdeCloudTrayAction[] = account.rules === "free" ? ["upgrade"] : [];
   // Out of credits with ads off where they're shown: with ads on, a message starts a Small for free.
@@ -119,7 +127,11 @@ export function adeCloudTrayActionRoute(action: AdeCloudTrayAction): string {
  * Runs a tray action: the computer limit card opens in place (the account
  * read gives its facts); every other action opens its Settings route.
  */
-export function runAdeCloudTrayAction(action: AdeCloudTrayAction, navigate: (route: string) => void): void {
+export function runAdeCloudTrayAction(
+  action: AdeCloudTrayAction,
+  navigate: (route: string) => void,
+  entry: "new_chat" | "home_composer" = "new_chat",
+): void {
   if (action === "computer-limit") {
     openCloudComputerLimitCard();
     return;
@@ -131,7 +143,8 @@ export function runAdeCloudTrayAction(action: AdeCloudTrayAction, navigate: (rou
     return;
   }
   if (action === "github") {
-    connectGithubForCloud(() => navigate(adeCloudTrayActionRoute("github")));
+    // GitHub opens in place: the typed draft stays, and Send unlocks when the account reads again.
+    connectGithubForCloud(entry);
     return;
   }
   navigate(adeCloudTrayActionRoute(action));

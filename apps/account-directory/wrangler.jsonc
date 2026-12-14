@@ -468,6 +468,9 @@
         // GitHub App sign-in, restated for the same reason. The two secrets
         // are set with `wrangler secret put … --env production`.
         "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+        // The App's first callback URL's origin: GitHub's install page returns only there (GITHUB_APP_INSTALL_CALLBACK_ORIGIN,
+        // src/githubApp/routes.ts). The workers.dev hostname every client calls, so the sign-in's own callback (already registered) is it.
+        "GITHUB_APP_INSTALL_CALLBACK_ORIGIN": "https://ade-account-directory-production.arulsharma1028.workers.dev",
         "GITHUB_WEB_BASE_URL": "https://github.com",
         "GITHUB_API_BASE_URL": "https://api.github.com"
       },

@@ -1,3 +1,4 @@
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { AppleLogo, CaretDown, Check, Info, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useSponsoredCardOnScreen } from "./sponsored/sponsoredOnScreen";
@@ -311,6 +312,7 @@ export function AdeCloudTray({
 function AdeCloudGithubHoldTray({ hold, onAction }: { hold: CloudFreeGithubHoldFacts; onAction: (action: AdeCloudTrayAction) => void }) {
   const plusIncludedMilli = useCloudAccount(true)?.catalog?.plans?.plus?.includedMilli ?? null;
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits" });
+  const { connecting } = useGithubAccountApp();
   return (
     <div className="adec-hold-tray" data-ade-cloud-tray data-ade-cloud-hold={hold.reason}>
       <CloudFreeGithubHold
@@ -321,6 +323,7 @@ function AdeCloudGithubHoldTray({ hold, onAction }: { hold: CloudFreeGithubHoldF
           addCard: () => void addCard(),
           cardBusy: busy,
           connectGithub: () => onAction("github"),
+          connecting,
           seePlans: () => onAction("upgrade"),
           checkAgain: refreshCloudAccount,
         })}

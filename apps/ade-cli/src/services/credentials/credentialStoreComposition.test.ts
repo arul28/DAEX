@@ -14,7 +14,7 @@ import {
   supportsAtomicCredentialUpdate,
   updateCredentialKeySync,
   type UpdatableCredentialStore,
-} from "./updateCredentialKey";
+} from "../../../../desktop/src/shared/updateCredentialKey";
 
 // One suite for the three facets of composing credential stores over one
 // secrets directory: per-key routing, the one-time adoption migration, and the

@@ -9,13 +9,12 @@ import { takeCloudLink, type WebCloudLink } from "./cloudPlanLink";
 import {
   clearGithubCloudConnectIntent,
   hasGithubCloudConnectIntent,
-  setGithubCloudReady,
   takeGithubReturn,
   type GithubOAuthReturn,
 } from "../../lib/githubCloudReturn";
-import { refreshGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { refreshCloudAccount } from "../../state/cloudAccountStore";
-import { freePlanGithubHold } from "../../components/settings/cloudDashboard/CloudFreeGithubNotice";
+import { finishGithubConnect, showOrgApprovalToast } from "../../lib/useGithubAccountApp";
+import { offerSignInAfterUnfinishedInstall } from "../../lib/githubConnect";
+import { settleGithubConnect } from "../../onboarding/onboardingAnalytics";
 import { BRAND } from "../../../shared/brand";
 
 /** What the web app says when Stripe sends the person back (the account server's own page says the same). */
@@ -46,41 +45,35 @@ export function WebCloudPlanLink({ accountClient }: { accountClient: BrowserAcco
     const link = takeCloudLink();
     if (link) void finishCloudLink(link, createWebCloudBilling(accountClient), accountClient);
     const githubReturn = takeGithubReturn();
-    if (githubReturn) void finishGithubReturn(githubReturn, createWebCloudBilling(accountClient));
+    if (githubReturn) void finishGithubReturn(githubReturn);
+    else void offerSignInAfterUnfinishedInstall();
   }, [accountClient]);
   return null;
 }
 
-async function finishGithubReturn(returned: GithubOAuthReturn, billing: WebCloudBilling): Promise<void> {
-  const hadCloudIntent = hasGithubCloudConnectIntent();
+/**
+ * Back from GitHub on the web (a full page load): settle the connect for the
+ * funnel with how it ended, then, after a grant, the same reads and words as
+ * Desktop's (`finishGithubConnect`): the credits and the repositories at
+ * once, never "ready" before the account says so.
+ */
+async function finishGithubReturn(returned: GithubOAuthReturn): Promise<void> {
+  const cloudIntent = hasGithubCloudConnectIntent();
   clearGithubCloudConnectIntent();
+  const setupAction = returned.setupAction ?? null;
   if (returned.status === "ok") {
-    void refreshGithubAccountApp();
-    refreshCloudAccount();
-    if (hadCloudIntent) {
-      const account = await billing.readAccount().catch(() => null);
-      if (account && freePlanGithubHold(account) == null) {
-        setGithubCloudReady(true);
-        showToast({
-          tone: "success",
-          title: "GitHub connected — your free cloud computer is ready",
-          message: `Pick a project on Home to launch your free ${BRAND.CLOUD_NAME} computer.`,
-          durationMs: READABLE_TOAST_DURATION_MS,
-        });
-      } else {
-        showToast({
-          tone: "success",
-          title: "GitHub connected",
-          message: `Your ${BRAND.NAME} account is now linked to GitHub.`,
-        });
-      }
-    } else {
-      showToast({
-        tone: "success",
-        title: "GitHub connected",
-        message: `Your ${BRAND.NAME} account is now linked to GitHub.`,
-      });
-    }
+    const settled = settleGithubConnect({ signInId: returned.signInId, returnStatus: "ok", setupAction });
+    await finishGithubConnect({ settled, setupAction, cloudIntent });
+    return;
+  }
+  settleGithubConnect({
+    signInId: returned.signInId,
+    returnStatus: returned.status,
+    failure: returned.status === "error" ? "refused" : returned.status,
+    setupAction,
+  });
+  if (returned.status === "requested") {
+    showOrgApprovalToast();
     return;
   }
   if (returned.status === "denied") {
@@ -94,7 +87,7 @@ async function finishGithubReturn(returned: GithubOAuthReturn, billing: WebCloud
     tone: "warning",
     title: "GitHub didn't finish connecting",
     message: returned.status === "expired"
-      ? "The GitHub sign-in link expired. Connect GitHub again to try once more."
+      ? "The GitHub link expired. Connect GitHub again to try once more."
       : "Try connecting GitHub again in a moment.",
     durationMs: READABLE_TOAST_DURATION_MS,
   });

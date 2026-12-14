@@ -176,6 +176,21 @@
 :is(.ade-project-list-note, .ade-project-error, .ade-project-preview) svg { flex: none; }
 .ade-project-list-note { padding: 17px 13px; }
 .ade-project-error { color: var(--kit-crit); }
+/* The repo list's one quiet way to a repository GitHub doesn't share with the App yet. */
+.ade-project-more-repos {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 8px 13px;
+  border: 0;
+  border-top: 1px solid var(--project-edge);
+  background: none;
+  text-align: left;
+  font-size: 11.5px;
+  color: var(--kit-text-3);
+  cursor: pointer;
+}
+.ade-project-more-repos:hover { color: var(--project-accent); }
 .ade-project-preview svg { color: var(--project-accent); }
 .ade-project-form.ade-project-connect {
   gap: 14px;

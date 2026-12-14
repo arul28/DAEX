@@ -3,9 +3,9 @@ import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, Lo
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
 import { extractError, relativeWhen } from "../../lib/format";
-import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
-import { startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { chooseGithubRepositoriesOnGithub, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { Banner } from "../ui/notice";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
@@ -111,14 +111,11 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     const needle = search.trim().toLowerCase();
     return needle ? repos.repositories.filter((repo) => repo.fullName.toLowerCase().includes(needle)) : repos.repositories;
   }, [repos.repositories, search]);
-  const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
+  const connecting = github.connecting;
   const signInFailed = github.phase.kind === "failed"
     ? github.phase.message || (github.phase.reason === "denied" ? "GitHub sign-in was cancelled." : "GitHub sign-in didn't finish.")
     : null;
-  const connect = () => {
-    markGithubCloudConnectIntent();
-    void startGithubAccountAppSignIn(() => void github.refresh());
-  };
+  const connect = () => connectGithubForCloud("repo_picker");
 
   if (!github.connected) {
     return signInFailed ? (
@@ -130,7 +127,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
           // The person's own cancel or GitHub's answer: nothing to report, and Try again must stay.
           report: false,
           title: signInFailed,
-          actions: [{ label: connecting ? "Waiting for GitHub…" : "Try again", onClick: connect, disabled: connecting }],
+          actions: [{ label: connecting ? "Finish on GitHub…" : "Try again", onClick: connect, disabled: connecting }],
         }}
       />
     ) : (
@@ -139,7 +136,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
           <GithubLogo size={17} weight="fill" aria-hidden />
           <span style={{ flex: 1 }}>Connect GitHub to see your repositories.</span>
           <button type="button" className="kit-btn" disabled={connecting} onClick={connect}>
-            {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+            {connecting ? "Finish on GitHub…" : "Connect GitHub"}
           </button>
         </div>
       </div>
@@ -156,7 +153,12 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
       error={repos.error && repos.repositories.length === 0
         ? { text: githubDirectStateCopy(repos.error)?.title ?? "Couldn't load your repositories.", retry: () => void repos.refresh() }
         : null}
-      empty={search.trim() ? "No repositories match." : "No repositories found."}
+      empty={search.trim() ? "No repositories match." : "GitHub shares no repositories yet."}
+      // GitHub shows the App only the repositories it was given: the way to add one sits where it's missed.
+      action={search.trim() && shown.length > 0 ? null : {
+        label: shown.length === 0 && !search.trim() ? "Choose repos on GitHub" : "Missing one? Add it on GitHub",
+        onClick: () => chooseGithubRepositoriesOnGithub("repo_picker"),
+      }}
       footer={repos.truncated && repos.repositories.length > 0
         // One page of the most recently pushed: say so, and how to add any other.
         ? `Your ${repos.repositories.length} most recent. For another, type owner/repo above.`
@@ -176,7 +178,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
 }
 
 /** A filter box over a list of repositories, with its loading, error and empty notes. */
-function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer = null, children }: {
+function RepoListFrame({ search, onSearch, loading, busy, error, empty, action = null, footer = null, children }: {
   search: string;
   onSearch: (value: string) => void;
   /** Nothing to show yet. */
@@ -185,6 +187,8 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer =
   busy: boolean;
   error: { text: string; retry?: () => void } | null;
   empty: string;
+  /** One quiet way to get a repository the list doesn't have. */
+  action?: { label: string; onClick: () => void } | null;
   footer?: string | null;
   children: ReactNode[];
 }) {
@@ -221,11 +225,15 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer =
         ) : children.length === 0 ? (
           <div className="ade-project-list-note" role="status">
             <GithubLogo size={17} weight="fill" aria-hidden />
-            {empty}
+            <span style={{ flex: 1 }}>{empty}</span>
+            {action ? <button type="button" className="kit-btn" onClick={action.onClick}>{action.label}</button> : null}
           </div>
         ) : children}
       </div>
       {footer ? <div className="ade-project-list-note" role="note">{footer}</div> : null}
+      {action && children.length > 0 && !loading && !error ? (
+        <button type="button" className="ade-project-more-repos" onClick={action.onClick}>{action.label}</button>
+      ) : null}
     </div>
   );
 }

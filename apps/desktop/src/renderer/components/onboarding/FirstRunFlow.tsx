@@ -33,6 +33,7 @@ import { Dialog } from "../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 import { PortalContainerContext } from "../ui/portalContainer";
 import { FirstRunChatPicker, type ChatListState } from "./FirstRunChatPicker";
+import { FirstRunGithubStrip } from "./FirstRunGithubStrip";
 import { firstRunAgents } from "./firstRunAgentModel";
 import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -495,6 +496,8 @@ export function FirstRunProjects({
           </button>
         </div>
       </section>
+
+      <FirstRunGithubStrip />
 
       <DevicesStrip onExpandQr={openQr} />
 

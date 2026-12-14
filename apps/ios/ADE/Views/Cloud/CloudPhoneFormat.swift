@@ -1051,6 +1051,16 @@ func cloudCapitalized(_ phrase: String) -> String {
 }
 
 extension CloudPhoneAccount {
+  var needsGitHubForFreeCredits: Bool { freeRulesApply && freePlan?.github?.state == "no_github" }
+
+  /// The period total stays constant as invite credits are spent.
+  var totalHoursMilli: Int {
+    max(0, hours.includedMilli) + max(0, earnedHours?.leftMilli ?? 0) + max(0, earnedHours?.usedThisPeriodMilli ?? 0)
+  }
+
+  var hidesHeldBalance: Bool { needsGitHubForFreeCredits && hoursLeftMilli <= 0 }
+  var displayHoursLeftMilli: Int? { hidesHeldBalance ? nil : hoursLeftMilli }
+
   /// The credits the person can spend, the plan's and invites', as every "hours left" and "minutes left" counts them (desktop `cloudHoursLeftMilli`).
   var hoursLeftMilli: Int { hours.leftMilli + max(0, earnedHours?.leftMilli ?? 0) }
 }

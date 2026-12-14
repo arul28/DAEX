@@ -99,9 +99,8 @@ func cloudCostTiles(
     let value = words.amount(usedMilli)
     tiles.append(CloudTelemetryMeter(key: "run", label: "This period", value: value, detail: "by this computer", spoken: "This period: \(value) by this computer"))
   }
-  if let account {
-    let left = account.hoursLeftMilli
-    let included = max(1, account.hours.includedMilli)
+  if let account, let left = account.displayHoursLeftMilli {
+    let included = max(1, account.totalHoursMilli)
     let share = Double(left) / Double(included)
     let runway = live?.runCost?.rateMilliPerHour.flatMap { cloudRunway(leftMilli: Double(left), rateMilliPerHour: $0) }
     let sub = runway.map { "\($0) at this rate" } ?? cloudPeriodChipText(account)

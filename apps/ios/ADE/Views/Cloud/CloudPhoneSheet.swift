@@ -92,6 +92,9 @@ struct CloudIphoneSheet: View {
   }
 
   private var words: CloudBalanceWords { CloudBalanceWords(accountStore.account) }
+  private var minutesLeft: CloudIphoneStatus.Minutes? {
+    accountStore.account?.hidesHeldBalance == true ? nil : model.status?.minutes
+  }
 
   /// Pricing v3: the iPhone's two prices from the catalog, or nil (today's one rate).
   private var phoneRatePair: String? {
@@ -223,7 +226,7 @@ struct CloudIphoneSheet: View {
           CloudPhoneProviderPicker(account: account, syncService: model.syncService)
             .adeKitCard()
         }
-        CloudIphoneInspector(status: status, words: words)
+        CloudIphoneInspector(status: status, minutes: minutesLeft, words: words)
         Spacer(minLength: 0)
       }
       .padding(16)
@@ -396,7 +399,7 @@ struct CloudIphoneSheet: View {
   private func header(_ status: CloudIphoneStatus) -> some View {
     VStack(alignment: .leading, spacing: 10) {
       let reason = status.phone != nil ? phonePriceNow?.reason : nil
-      let creditsLeft = status.minutes.map { words.phoneLeft($0).text }
+      let creditsLeft = minutesLeft.map { words.phoneLeft($0).text }
       if !status.isReady {
         CloudMachineHeroCard(hero: cloudIphoneHero(status, reason: reason, creditsLeft: creditsLeft))
       }
@@ -408,7 +411,11 @@ struct CloudIphoneSheet: View {
           // The hero's "Up …" and the grid share one clock.
           VStack(alignment: .leading, spacing: 10) {
             CloudMachineHeroCard(hero: cloudIphoneHero(status, reason: reason, creditsLeft: creditsLeft, perMinuteMilli: phoneRateMilliPerMinute, words: words, now: context.date))
-            CloudIphoneRunGrid(status: status, phone: phone, now: context.date, perMinuteMilli: phoneRateMilliPerMinute, creditsLeft: accountStore.account.map { words.amount($0.hoursLeftMilli) }, words: words)
+            CloudIphoneRunGrid(
+              status: status, minutes: minutesLeft, phone: phone, now: context.date,
+              perMinuteMilli: phoneRateMilliPerMinute,
+              creditsLeft: accountStore.account?.displayHoursLeftMilli.map(words.amount), words: words
+            )
           }
         }
       }

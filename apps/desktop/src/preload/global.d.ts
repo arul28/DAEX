@@ -777,6 +777,7 @@ import type {
   GitHubAppUserAuthStatus,
   GitHubAccountAppAccountStatus,
   GitHubAccountAppSignInReadResult,
+  GitHubAccountAppSignInStartArgs,
   GitHubAccountAppSignInStartResult,
   GitHubAccountAppSignOutResult,
   GithubDirectClientState,
@@ -5430,7 +5431,7 @@ declare global {
          * ADE, and the web client before it has them, do not.
          */
         getAccountAppStatus?: () => Promise<GitHubAccountAppAccountStatus>;
-        startAccountAppSignIn?: () => Promise<GitHubAccountAppSignInStartResult>;
+        startAccountAppSignIn?: (args?: GitHubAccountAppSignInStartArgs) => Promise<GitHubAccountAppSignInStartResult>;
         readAccountAppSignIn?: (args: { signInId: string }) => Promise<GitHubAccountAppSignInReadResult>;
         signOutAccountApp?: () => Promise<GitHubAccountAppSignOutResult>;
         // Optional: an older remote runtime does not implement the budget read.

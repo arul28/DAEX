@@ -1,3 +1,4 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { GearSix, Gift } from "@phosphor-icons/react";
 import {
   cloudAccountComputers,
@@ -14,6 +15,19 @@ import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { openInviteDialog } from "../../lib/invitePill";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { CloudMark } from "../remoteTargets/cloudBrand";
+import {
+  CloudFreeGithubHold,
+  cloudCreditsWaitingForGithubMilli,
+  cloudFreeCreditsHoldActions,
+  cloudFreeGithubHoldTitle,
+  cloudFreeGithubHoldTone,
+  freePlanGithubHold,
+  useCloudFreeUnlock,
+  type CloudFreeGithubHoldFacts,
+} from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { NoticeActions } from "../ui/notice";
+import { refreshCloudAccount } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT, usageLeftLevel, usageLeftLevelColor } from "./usageDesign";
 import { BRAND } from "../../../shared/brand";
@@ -38,16 +52,37 @@ const BRAND_FILL = "linear-gradient(90deg, var(--adec-500), var(--adec-rose))";
  * start (left now plus used this period), so the total holds still while
  * earned hours are used.
  */
+/** No GitHub yet, the free plan's credits count in (a full ring, never "0 of 0"), with the note to connect under them. */
 function hoursOf(state: CloudAccountState): { leftMilli: number; totalMilli: number; earnedMilli: number } {
   const earned = cloudEarnedHoursOf(state);
   const includedMilli = typeof state.hours?.includedMilli === "number" && Number.isFinite(state.hours.includedMilli)
     ? state.hours.includedMilli
     : 0;
+  const pending = cloudCreditsWaitingForGithubMilli(state);
   return {
-    leftMilli: cloudHoursLeftMilli(state),
-    totalMilli: Math.max(0, includedMilli) + earned.leftMilli + earned.usedThisPeriodMilli,
+    leftMilli: cloudHoursLeftMilli(state) + pending,
+    totalMilli: Math.max(0, includedMilli) + pending + earned.leftMilli + earned.usedThisPeriodMilli,
     earnedMilli: earned.leftMilli,
   };
+}
+
+/** No GitHub yet: the credits show as usual, with this note under them. */
+function connectGithubNote(state: CloudAccountState): CloudFreeGithubHoldFacts | null {
+  const hold = freePlanGithubHold(state);
+  return hold?.reason === "no_github" ? hold : null;
+}
+
+/**
+ * A GitHub rule other than "connect GitHub" (a new GitHub account, one whose
+ * free plan is someone else's, a check still running) holds the free credits
+ * with none to show: the server sends 0 of 0 then. The meter says why instead
+ * of a red empty ring. Null when the meter has credits to show.
+ */
+function heldWithNothing(state: CloudAccountState): CloudFreeGithubHoldFacts | null {
+  const hold = freePlanGithubHold(state);
+  if (!hold || hold.reason === "no_github") return null;
+  // Nothing LEFT to use (invite credits spent count as nothing), the rule Settings and the phone use too.
+  return hoursOf(state).leftMilli <= 0 ? hold : null;
 }
 
 function hoursLeftPct(state: CloudAccountState): number {
@@ -57,15 +92,20 @@ function hoursLeftPct(state: CloudAccountState): number {
 
 /** "ADE Cloud 43.8 of 100 credits left" for the control's title. */
 export function headerCloudTitle(state: CloudAccountState): string {
+  const held = heldWithNothing(state);
+  if (held) return `${BRAND.CLOUD_NAME}: ${cloudFreeGithubHoldTitle(held, "credits")}`;
   const { leftMilli, totalMilli } = hoursOf(state);
   const words = cloudUnitWords(state);
-  return `${BRAND.CLOUD_NAME} ${words.num(leftMilli)} of ${words.num(totalMilli)} credits left`;
+  const note = connectGithubNote(state);
+  return `${BRAND.CLOUD_NAME} ${words.num(leftMilli)} of ${words.num(totalMilli)} credits left${note ? `. ${cloudFreeGithubHoldTitle(note, "credits")}` : ""}`;
 }
 
 /** The ring: credits left in ADE Cloud's violet, amber at 20% left, red at 5%; the pale arc is what's used. */
 export function HeaderCloudRing({ state }: { state: CloudAccountState }) {
-  const left = Math.max(0, Math.min(100, Math.round(hoursLeftPct(state))));
-  const color = usageLeftLevelColor(usageLeftLevel(left), CLOUD_RING_COLOR);
+  // Held with nothing to show: a calm, whole violet ring (nothing used, nothing low), never red.
+  const held = heldWithNothing(state) != null;
+  const left = held ? 100 : Math.max(0, Math.min(100, Math.round(hoursLeftPct(state))));
+  const color = held ? CLOUD_RING_COLOR : usageLeftLevelColor(usageLeftLevel(left), CLOUD_RING_COLOR);
   const used = 100 - left;
   const center = RING_SIZE / 2;
   const radius = (RING_SIZE - RING_STROKE) / 2;
@@ -78,7 +118,8 @@ export function HeaderCloudRing({ state }: { state: CloudAccountState }) {
       style={{ width: RING_SIZE, height: RING_SIZE }}
       title={headerCloudTitle(state)}
       data-usage-provider="ade-cloud"
-      data-usage-left={String(left)}
+      data-usage-left={held ? undefined : String(left)}
+      data-usage-held={held ? "github" : undefined}
     >
       <svg width={RING_SIZE} height={RING_SIZE} viewBox={`0 0 ${RING_SIZE} ${RING_SIZE}`} aria-hidden="true">
         <circle cx={center} cy={center} r={radius} fill="none" stroke={color} strokeWidth={RING_STROKE} />
@@ -125,6 +166,8 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
     ...(state.extraHours?.available ? [`${words.extra} ${state.extraHours.enabled ? "on" : "off"}`] : []),
   ];
   const level = usageLeftLevel(pct);
+  const held = heldWithNothing(state);
+  const note = connectGithubNote(state);
   return (
     <section className="usage-cloud-deck" aria-label={BRAND.CLOUD_NAME}>
       <div className="usage-cloud-head">
@@ -155,6 +198,10 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
           </button>
         </span>
       </div>
+      {held ? (
+        <HeldCloudCredits hold={held} state={state} onNavigate={onNavigate} />
+      ) : (
+      <>
       <div className="usage-cloud-metric">
         <span className={cn("usage-cloud-hero-num", USAGE_NUMERIC_CLASS)}>
           {words.num(hours.leftMilli)}
@@ -172,6 +219,43 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
       <div className={cn("truncate text-muted-fg", USAGE_TEXT.micro)} title={metaParts.join(" · ")}>
         {metaParts.join(" · ")}
       </div>
+      {note ? <div className="mt-1"><HeldCloudCredits hold={note} state={state} onNavigate={onNavigate} /></div> : null}
+      </>
+      )}
     </section>
+  );
+}
+
+/**
+ * A GitHub hold on the free credits, drawn as everywhere else
+ * (`CloudFreeGithubHold`), with its one click: under the credits while GitHub
+ * isn't connected, in their place for the other holds. Connecting opens
+ * GitHub in the browser, so the popover closes.
+ */
+function HeldCloudCredits({ hold, state, onNavigate }: { hold: CloudFreeGithubHoldFacts; state: CloudAccountState; onNavigate: () => void }) {
+  const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits" });
+  const { connecting } = useGithubAccountApp();
+  // The popover is narrow: the actions go under the hold, so its one line stays one line.
+  return (
+    <div data-testid="header-cloud-held" data-hold={hold.reason} className="flex flex-col gap-2">
+      <CloudFreeGithubHold hold={hold} purpose="credits" plusIncludedMilli={state.catalog?.plans?.plus?.includedMilli ?? null} />
+      <NoticeActions
+        tone={cloudFreeGithubHoldTone(hold, "credits")}
+        actions={cloudFreeCreditsHoldActions(hold, {
+          addCard: () => void addCard(),
+          cardBusy: busy,
+          connectGithub: () => {
+            onNavigate();
+            connectGithubForCloud("header_meter");
+          },
+          connecting,
+          seePlans: () => {
+            onNavigate();
+            navigateToAppTarget({ kind: "settings", tab: "ade-cloud" });
+          },
+          checkAgain: refreshCloudAccount,
+        })}
+      />
+    </div>
   );
 }

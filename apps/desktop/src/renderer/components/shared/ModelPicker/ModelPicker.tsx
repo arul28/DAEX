@@ -353,7 +353,8 @@ export const ModelPicker = memo(function ModelPicker({
   const adeFreeLock = useMemo<AdeFreeRowLock | null>(() => {
     if (adeFreeBlocked) return { line: ADE_FREE_MODELS_REPORTING_ROW_LINE, dimmed: true };
     if (!adeFreeLocked) return null;
-    const line = adeFreeState?.locked?.reason === "checking" ? "Checking your GitHub account…" : "Add a card to unlock";
+    const reason = adeFreeState?.locked?.reason;
+    const line = reason === "checking" ? "Checking your GitHub account…" : reason === "no_github" ? "Connect GitHub to unlock" : "Add a card to unlock";
     return { line, dimmed: false };
   }, [adeFreeBlocked, adeFreeLocked, adeFreeState?.locked?.reason]);
   /**

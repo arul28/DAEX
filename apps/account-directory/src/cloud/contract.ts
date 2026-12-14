@@ -1487,7 +1487,7 @@ const plusCreditsWords = (plusIncludedMilli: number, creditScale: number | null)
 export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
   switch (state) {
     case "no_github":
-      return "Free credits need a GitHub account. Connect GitHub to start; DAEX Cloud uses it to get your code.";
+      return "Connect GitHub to get your free cloud machines. DAEX Cloud uses it to get your code.";
     case "too_new":
       return facts.oldEnoughAt != null
         ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`

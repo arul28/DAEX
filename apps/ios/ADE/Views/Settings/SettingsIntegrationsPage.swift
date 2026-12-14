@@ -333,6 +333,11 @@ struct SettingsIntegrationsPage: View {
           .buttonStyle(ADEKitButtonStyle(prominent: true, brand: ADEColor.accentDeep))
           .disabled(accountGitHub.connecting)
         }
+        GitHubSignInInsteadButton {
+          if connected { await loadGitHub() }
+          await loadRepoDiagnostics(force: true)
+        }
+        .padding(.horizontal, ADEKit.inset)
       case .unavailable:
         SettingsInlineNotice(message: "Couldn't check your GitHub account.", actionTitle: "Retry", action: {
           Task { await accountGitHub.refreshStatus(force: true) }

@@ -259,7 +259,7 @@ struct GitHubDirectRepositoriesDiagnosis: Equatable {
   let incomplete: Bool
 }
 
-let githubAppInstallURLString = "https://github.com/apps/daex/installations/new"
+let githubAppInstallURLString = "https://github.com/apps/\(Brand.githubAppSlug)/installations/new"
 let githubInstallationsSettingsURLString = "https://github.com/settings/installations"
 
 /// Checks a batch of repositories against the App's installations and, for

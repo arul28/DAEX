@@ -343,7 +343,7 @@ struct WorkCloudTierRequestCard: View {
     let line = CloudAdPriceWords(accountCloud.account)?
       .changeRates(nowMilli: pricing?.computer(facts.instanceId)?.rateMilli, to: to, words: words)
       ?? words.changeRates(from: from?.atPriceNow(pricing), to: to.atPriceNow(pricing))
-    let hours = accountCloud.account.flatMap { words.hoursOn(to.atPriceNow(pricing), leftMilli: $0.hoursLeftMilli) }
+    let hours = accountCloud.account?.displayHoursLeftMilli.flatMap { words.hoursOn(to.atPriceNow(pricing), leftMilli: $0) }
     return hours.map { "\(line). \($0)" } ?? line
   }
 

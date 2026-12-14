@@ -1091,6 +1091,15 @@ to the next chat or terminal started there.
   requested one before `git remote add`.
 - **How GitHub connects** is an account setting: **GitHub CLI only** uses
   `gh auth login`; **App, token or CLI** restores every choice.
+- **Sign-in puts GitHub first** (`ClerkSignInPanel.tsx`, iOS
+  `AccountSignInView.swift`) with a quiet "Recommended" tag: a GitHub sign-in
+  turns on the free credits with no second step. **Choose your projects**
+  (`FirstRunGithubStrip.tsx`) shows one skippable Connect GitHub row only to a
+  computer GitHub doesn't reach at all (`githubReachable`: no `gh` login, no
+  token, no App sign-in), with `gh` CLI and a pasted token as the quiet other
+  ways. Connect GitHub opens the account server's Install & Authorize flow
+  (`connectMode`, [account directory](../../../apps/account-directory/README.md#github-app-sign-in));
+  while it waits, Settings offers "Already installed? Sign in instead".
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /

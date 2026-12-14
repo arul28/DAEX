@@ -1,3 +1,5 @@
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { CloudGitChangedFile, CloudGitSummary, CloudGitSummaryCounts, CloudSessionRow } from "../../../../../account-directory/src/cloud/contract";
 import { cloudCatalogOf, cloudOutOfHours, cloudSmallUsesHours, type CloudMachine } from "../../../shared/adeCloud";
@@ -18,7 +20,6 @@ import { savedAgoLabel } from "../../lib/adeCloudAccountRead";
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
-  connectGithubForCloud,
   freePlanGithubHold,
   useCloudFreeUnlock,
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
@@ -643,6 +644,7 @@ export function CloudToolGate({
   // on) is its own proof of use, so the gate offers it; the server decides.
   const pressWakes = outOfHours && hold == null && box?.os !== "mac" && account != null && tier != null && freeWithAdsNow(account, tier);
   const { busy: cardBusy, addCard } = useCloudFreeUnlock({ purpose: "credits", onUnlocked: refresh });
+  const { connecting: githubConnecting } = useGithubAccountApp();
   const instanceId = box?.instanceId ?? null;
   // A computer the server can't wake now, or a Mac whose drive is lost: no wake to offer, its sentence instead.
   const unwakeable = box?.unavailable != null || (box?.os === "mac" && cloudMacPhaseOf(box.mac, box.status) === "drive_lost");
@@ -720,7 +722,8 @@ export function CloudToolGate({
         actions={cloudFreeCreditsHoldActions(hold, {
           addCard: () => void addCard(),
           cardBusy,
-          connectGithub: () => connectGithubForCloud(),
+          connectGithub: () => connectGithubForCloud("tool_gate"),
+          connecting: githubConnecting,
           seePlans: openCloudPlanSettings,
           checkAgain: refresh,
         })}

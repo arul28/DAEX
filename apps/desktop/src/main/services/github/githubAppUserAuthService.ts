@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { updateCredentialKeySync } from "../../../../../ade-cli/src/services/credentials/updateCredentialKey";
+import { updateCredentialKeySync } from "../../../shared/updateCredentialKey";
 import type {
   GitHubAppDeviceAuthPollResult,
   GitHubAppDeviceAuthStartResult,

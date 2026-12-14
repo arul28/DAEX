@@ -114,7 +114,21 @@ export function useAccountGithubRepositories(enabled: boolean) {
     () => (read.data ?? []).slice().sort((a, b) => Date.parse(b.pushedAt ?? "") - Date.parse(a.pushedAt ?? "") || a.fullName.localeCompare(b.fullName)),
     [read.data],
   );
-  return { ...read, repositories };
+  // Read, and the sign-in sees none (none picked on GitHub's install page): "Choose repos on GitHub", never an empty list.
+  const empty = read.fetchedAt != null && !read.loading && !read.error && repositories.length === 0;
+  return { ...read, repositories, empty };
+}
+
+/**
+ * Reads the account's repositories again now (after a GitHub connect, which
+ * changes what its sign-in sees) and answers how many there are, or null when
+ * the read failed or this window has no direct GitHub reads.
+ */
+export async function refreshAccountGithubRepositories(): Promise<number | null> {
+  if (typeof window === "undefined" || !window.ade?.githubDirect) return null;
+  await store.refresh(REPOSITORIES_REQUEST);
+  const snapshot = store.snapshot<"listRepositories">(REPOSITORIES_REQUEST);
+  return snapshot.error || !snapshot.data ? null : snapshot.data.length;
 }
 
 /** The branches of one repository (up to three pages). */
