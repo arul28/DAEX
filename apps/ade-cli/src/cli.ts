@@ -19428,7 +19428,12 @@ function buildIosSimulatorPlan(
       kind: "execute",
       label: "expo follow",
       minTimeoutMs: 24 * 60 * 60_000,
-      steps: [actionCallStep("result", "work_copy_file", { op: "folder_follow", path: readValue(args, ["--path"]) ?? null })],
+      steps: [actionCallStep("result", "work_copy_file", {
+        op: "folder_follow",
+        // `/` on the wire, as for a preview: a Mac reads `apps\\mobile` as one name.
+        path: readValue(args, ["--path"])?.split(path.sep).join("/") ?? null,
+        mode: readValue(args, ["--mode"]) ?? null,
+      })],
       formatText: (result: unknown) => {
         const record = isRecord(result) ? result : {};
         const syncs = typeof record.syncs === "number" ? record.syncs : 0;
@@ -51751,6 +51756,7 @@ export {
   buildCliPlan,
   resolveSnoozeUntilIso,
   checkLinearReadiness,
+  callerAppFolderOutsideLane,
   findProjectRoots,
   formatDiagnosticError,
   formatOutput,

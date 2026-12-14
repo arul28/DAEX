@@ -164,13 +164,17 @@ the temp folder a project (`findProjectRoots`).
 
 - **What travels.** The cloud iPhone's packer lists and hashes the folder
   (`prepareNomacDeltaSync` in `cloudPhonePack.ts`): never `.env` files, keys,
-  `node_modules`, a repository inside it or a link; its `.gitignore` holds.
+  `node_modules`, a repository inside it or a link (also from a git
+  repository, whose listing keeps tracked links and submodules); its
+  `.gitignore` holds. A file saved again between its hash and its packing
+  makes the sync plan again.
   Only files whose hash differs from the copy there go, as one `.tar.gz`
   pushed in chunks (`work_copy_file` ops `folder_state`, then the push
   steps, each with `folder`, then `folder_apply`), so the usual wake,
   keep-awake and permission rules apply. The first folder call goes to any
   project there; the CLI saves which one took it (a file in the temp folder,
-  per folder and Mac), and every later call of the folder (a stop, the
+  per folder and Mac account key, so a name and the key match), and every
+  later call of the folder (a stop, the
   follower, a read) goes to that project, where its preview runs, until it
   is gone there.
   A warm run with nothing changed sends nothing. Every apply names the
@@ -197,9 +201,11 @@ the temp folder a project (`findProjectRoots`).
   failed syncs in a row, and `daex expo stop` stops it. It also syncs once
   when it starts, for saves made while the preview built. The copy records
   a fingerprint of the package lists its last install used
-  (`folder_installed`); while the folder's differs, a preview or a save
-  installs again there (`expoPreview` with `reinstall`; after a failed
-  install the follower waits a minute, then installs the latest lists).
+  (`folder_installed`), cleared before each install (one that fails partway
+  still changes the packages); while the folder's differs, a preview or a
+  save installs again there, one install per folder at a time (`expoPreview` with `reinstall`; after a failed
+  install the follower tries again a minute later with the latest lists).
+  The follower keeps the preview's mode (`--expo-go`, `--build`).
 - **Reads.** `apple status` and the device list name the folder's copy
   (`remoteWorkFolder`), else the machine's; a capture is read back from the
   project there that made it. Proof files in the chat's own lane here.

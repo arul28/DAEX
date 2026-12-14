@@ -46,7 +46,7 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { readGitOriginUrlFromConfigOrGit } from "../projects/recentProjectSummary";
 import { gitRemoteIdentity } from "../github/githubSshAlias";
 import { resolveDefaultAdeHome, resolveProjectAdeDir } from "../../../shared/adeDirNames";
-import { findRemoteFolderCopyForLane } from "./remoteWorkFolders";
+import { findRemoteFolderCopyForLane, remoteFolderLaneState } from "./remoteWorkFolders";
 
 /** What the calling chat sends with each command. */
 export type RemoteWorkSource = {
@@ -228,7 +228,9 @@ function readRegistryAt(projectRoot: string): Registry {
 export function remoteWorkLaneState(projectRoot: string, laneId: string): "live" | "gone" | "unknown" {
   if (!isRemoteWorkLaneId(laneId)) return "gone";
   // A person's own folder from another machine (remoteWorkFolders.ts): kept per machine, not per project.
-  if (findRemoteFolderCopyForLane(laneId)) return "live";
+  // An unreadable copy record is "unknown", never "gone": gone frees the lane's simulator.
+  const folder = remoteFolderLaneState(laneId);
+  if (folder !== "absent") return folder;
   try {
     const copy = readRegistryAt(projectRoot).copies.find((entry) => remoteWorkLaneIdFor(entry.owner) === laneId);
     if (!copy) return "gone";

@@ -30,7 +30,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { isPathInside } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot, writeTextAtomic } from "../shared/utils";
-import { workCopyRelativeSegments } from "./remoteWorkFiles";
 import { defaultAdeHome, remoteWorkLaneIdFor, type RemoteWorkCopy, type RemoteWorkLogger } from "./remoteWorkCopyService";
 
 /** A copy no sync touched for this long goes in the sweep. */
@@ -38,7 +37,8 @@ export const REMOTE_FOLDER_COPY_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 /** The most files one sync may list (the caller's whole folder). */
 const MAX_MANIFEST_ENTRIES = 200_000;
 const FOLDER_ID = /^[0-9a-f]{64}$/;
-const ENTRY_HASH = /^(file|executable|symlink):[0-9a-f]{64}$/;
+/** A file or an executable: a folder sync carries no link. */
+const ENTRY_HASH = /^(file|executable):[0-9a-f]{64}$/;
 const META_FILE = "folder.json";
 
 export class RemoteFolderError extends Error {
@@ -100,8 +100,23 @@ export function isRemoteFolderId(value: unknown): value is string {
 }
 
 function readMeta(dir: string): FolderMeta | null {
+  return readMetaOrError(dir).meta;
+}
+
+/** A copy's record, or null with whether it could not be read (rather than missing or not a record). */
+function readMetaOrError(dir: string): { meta: FolderMeta | null; unreadable: boolean } {
+  let text: string;
   try {
-    const parsed = JSON.parse(fs.readFileSync(path.join(dir, META_FILE), "utf8")) as Partial<FolderMeta>;
+    text = fs.readFileSync(path.join(dir, META_FILE), "utf8");
+  } catch (error) {
+    return { meta: null, unreadable: (error as NodeJS.ErrnoException)?.code !== "ENOENT" };
+  }
+  return { meta: parseMeta(text), unreadable: false };
+}
+
+function parseMeta(text: string): FolderMeta | null {
+  try {
+    const parsed = JSON.parse(text) as Partial<FolderMeta>;
     if (parsed.version !== 1 || typeof parsed.key !== "string" || typeof parsed.laneId !== "string") return null;
     const manifest: Record<string, string> = {};
     if (parsed.manifest && typeof parsed.manifest === "object") {
@@ -198,22 +213,37 @@ export function findRemoteFolderCopy(peerDeviceId: string, folderId: unknown, ad
   return meta && fs.existsSync(path.join(dir, "files")) ? toCopy(dir, meta) : null;
 }
 
-function listCopies(adeHome: string): Array<{ dir: string; meta: FolderMeta | null }> {
+function listCopies(adeHome: string): { copies: Array<{ dir: string; meta: FolderMeta | null }>; unreadable: boolean } {
   let names: string[];
   try {
     names = fs.readdirSync(foldersRoot(adeHome));
-  } catch {
-    return [];
+  } catch (error) {
+    return { copies: [], unreadable: (error as NodeJS.ErrnoException)?.code !== "ENOENT" };
   }
-  return names.filter((name) => /^[0-9a-f]{24}$/.test(name)).map((name) => {
+  let unreadable = false;
+  const copies = names.filter((name) => /^[0-9a-f]{24}$/.test(name)).map((name) => {
     const dir = path.join(foldersRoot(adeHome), name);
-    return { dir, meta: readMeta(dir) };
+    const read = readMetaOrError(dir);
+    unreadable ||= read.unreadable;
+    return { dir, meta: read.meta };
   });
+  return { copies, unreadable };
+}
+
+/**
+ * Whether a `remote-work-…` lane id is a folder copy's here: `unknown` when
+ * a copy's record could not be read (a disk error), so nothing that frees
+ * the lane's simulator takes it for gone.
+ */
+export function remoteFolderLaneState(laneId: string, adeHome: string = defaultAdeHome()): "live" | "absent" | "unknown" {
+  const { copies, unreadable } = listCopies(adeHome);
+  if (copies.some(({ dir, meta }) => meta?.laneId === laneId && fs.existsSync(path.join(dir, "files")))) return "live";
+  return unreadable ? "unknown" : "absent";
 }
 
 /** The folder copy a `remote-work-…` lane id names, as a work copy record, or null. */
 export function findRemoteFolderCopyForLane(laneId: string, adeHome: string = defaultAdeHome()): RemoteWorkCopy | null {
-  for (const { dir, meta } of listCopies(adeHome)) {
+  for (const { dir, meta } of listCopies(adeHome).copies) {
     if (!meta || meta.laneId !== laneId || !fs.existsSync(path.join(dir, "files"))) continue;
     return {
       owner: `folder:${meta.key}`,
@@ -257,13 +287,19 @@ function readManifest(value: unknown): Record<string, string> {
   return manifest;
 }
 
-/** A caller's path as `/`-separated segments inside the copy, or a refusal. */
+/**
+ * A caller's `/`-separated path inside the copy, exactly as named (a name
+ * may start with a space, as tar keeps it), or a refusal: never absolute,
+ * never `.` or `..`, never empty.
+ */
 function safeRelative(name: unknown): string {
-  try {
-    return workCopyRelativeSegments(name).join("/");
-  } catch (error) {
-    throw new RemoteFolderError("invalid_path", error instanceof Error ? error.message : String(error));
+  const value = typeof name === "string" ? name : "";
+  const segments = value.split("/");
+  if (!value || value.length > 4096 || value.includes("\0") || value.startsWith("/")
+    || segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw new RemoteFolderError("invalid_path", `${value || "A name"} is not a path inside the folder copy.`);
   }
+  return value;
 }
 
 /**
@@ -396,16 +432,21 @@ function forgetTouched(dir: string, touched: string[]): void {
   writeMeta(dir, { ...meta, manifest, revision: meta.revision + 1 });
 }
 
-/** Records the package lists an install here used (the caller's fingerprint of them). */
+/**
+ * Records the package lists an install here used (the caller's fingerprint
+ * of them), or with null that the installed packages are unknown (an
+ * install is starting, and one that fails partway still changes them).
+ */
 export async function markRemoteFolderInstalled(copy: RemoteFolderCopy, installedDeps: unknown): Promise<void> {
-  if (typeof installedDeps !== "string" || !/^[0-9a-f]{64}$/.test(installedDeps)) {
+  if (installedDeps !== null && (typeof installedDeps !== "string" || !/^[0-9a-f]{64}$/.test(installedDeps))) {
     throw new RemoteFolderError("invalid_manifest", "The install mark has no valid fingerprint.");
   }
+  const mark = installedDeps as string | null;
   await serialized(copy.key, async () => {
     const dir = path.dirname(copy.path);
     const meta = readMeta(dir);
-    if (meta) writeMeta(dir, { ...meta, installedDeps });
-    copy.installedDeps = installedDeps;
+    if (meta) writeMeta(dir, { ...meta, installedDeps: mark });
+    copy.installedDeps = mark;
   });
 }
 
@@ -438,7 +479,7 @@ export function sweepRemoteFolderCopies(input: {
   const adeHome = input.adeHome ?? defaultAdeHome();
   const cutoff = (input.now?.() ?? Date.now()) - REMOTE_FOLDER_COPY_MAX_AGE_MS;
   const removed: string[] = [];
-  for (const { dir, meta } of listCopies(adeHome)) {
+  for (const { dir, meta } of listCopies(adeHome).copies) {
     let lastUsed = meta ? Date.parse(meta.lastUsedAt) : NaN;
     if (!Number.isFinite(lastUsed)) {
       try {

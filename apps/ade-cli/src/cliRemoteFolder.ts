@@ -33,9 +33,23 @@ export function realPathOf(target: string): string {
   }
 }
 
+/*
+ * The shell's own project and lane, read when the CLI starts: a command that
+ * names an app folder runs with that folder as its workspace
+ * (`ADE_WORKSPACE_ROOT` is swapped for the run), and a folder must never
+ * vouch for itself as the shell's lane.
+ */
+const SHELL_PROJECT_ROOT = process.env.ADE_PROJECT_ROOT?.trim() || null;
+const SHELL_LANE_ROOT = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
+
 /** The project this shell runs in: the chat's (`ADE_PROJECT_ROOT`), else the one found above the working folder. */
 export function shellProjectRoot(): string {
-  return process.env.ADE_PROJECT_ROOT?.trim() || findProjectRoots(process.cwd()).projectRoot;
+  return SHELL_PROJECT_ROOT || findProjectRoots(process.cwd()).projectRoot;
+}
+
+/** The shell's own lane worktree (`ADE_WORKSPACE_ROOT` as the CLI started), or null. */
+export function shellLaneRoot(): string | null {
+  return SHELL_LANE_ROOT;
 }
 
 /** A folder outside this shell's project (the person's own app folder), read by its real path. */
@@ -119,12 +133,15 @@ async function syncFolderOnce(call: WorkCopyFileCall, root: string, started: num
   const { prepareNomacDeltaSync } = await import("../../desktop/src/main/services/adeCloud/cloudPhonePack");
   const plan = await prepareNomacDeltaSync(root);
   const folder = { id: remoteFolderId(root), name: path.basename(path.resolve(root)) };
+  // What the folder route promises never travels, also from a git repository (whose listing keeps
+  // tracked links and checked-out submodules): no link, nothing inside a repository nested in it.
+  const entries = plan.entries.filter((entry) => entry.kind !== "symlink" && !insideNestedRepository(root, entry.path));
   const state = await call({ op: "folder_state", folder });
   const remote = isRecord(state) && isRecord(state.manifest) ? state.manifest : {};
   const archiveName = isRecord(state) && typeof state.archiveName === "string" ? state.archiveName : null;
   const manifest: Record<string, string> = {};
   const changed: string[] = [];
-  for (const entry of plan.entries) {
+  for (const entry of entries) {
     const hash = `${entry.kind}:${entry.sha256}`;
     manifest[entry.path] = hash;
     if (remote[entry.path] !== hash) changed.push(entry.path);
@@ -136,6 +153,9 @@ async function syncFolderOnce(call: WorkCopyFileCall, root: string, started: num
     if (!archiveName) throw new Error("The other Mac did not say where to put the folder's files.");
     const packed = await plan.packSubset(changed);
     try {
+      // A file saved again between its hash and its packing would leave the copy there with the new
+      // bytes under the old hash: plan the sync again.
+      if (changed.some((name) => !sameFileHash(root, name, manifest[name]!))) return null;
       const pushed = await pushFileToWorkCopy(call, { localPath: packed.file, remotePath: archiveName, folder: { id: folder.id } });
       bytes = pushed.bytes;
       archive = archiveName;
@@ -167,6 +187,33 @@ async function syncFolderOnce(call: WorkCopyFileCall, root: string, started: num
   };
 }
 
+/** Whether `relative` (a `/` path in `root`) sits inside a folder of `root` holding its own `.git`. */
+function insideNestedRepository(root: string, relative: string): boolean {
+  const parts = relative.split("/").slice(0, -1);
+  for (let depth = 1; depth <= parts.length; depth += 1) {
+    if (fs.existsSync(path.join(root, ...parts.slice(0, depth), ".git"))) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether the file at `relative` in `root` still has the manifest's
+ * `<kind>:<sha256>`: of its bytes, or (a git checkout with Windows line
+ * endings, which the packer hashes and sends as `\n`) of its bytes with
+ * `\r\n` read as `\n`.
+ */
+function sameFileHash(root: string, relative: string, hash: string): boolean {
+  try {
+    const bytes = fs.readFileSync(path.join(root, ...relative.split("/")));
+    const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+    if (hash.endsWith(`:${digest(bytes)}`)) return true;
+    return bytes.includes(13) && hash.endsWith(`:${digest(Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1"))}`);
+  } catch {
+    // Gone since it was listed: plan again.
+    return false;
+  }
+}
+
 /** One hash of every package list and lockfile in the folder, with its path. */
 function dependencyFingerprint(manifest: Record<string, string>): string {
   const lines = Object.keys(manifest)
@@ -176,8 +223,12 @@ function dependencyFingerprint(manifest: Record<string, string>): string {
   return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
-/** Tells the other Mac its copy's packages now match `dependencies` (after an install there). */
-export async function markFolderInstalled(call: WorkCopyFileCall, root: string, dependencies: string): Promise<void> {
+/**
+ * Tells the other Mac its copy's packages now match `dependencies` (after an
+ * install there), or with null that they are unknown (before an install,
+ * which can change them even when it fails).
+ */
+export async function markFolderInstalled(call: WorkCopyFileCall, root: string, dependencies: string | null): Promise<void> {
   await call({ op: "folder_installed", folder: { id: remoteFolderId(root) }, installedDeps: dependencies });
 }
 
@@ -282,7 +333,15 @@ function takeFollowLock(lock: string): boolean {
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException)?.code !== "EEXIST" || lockHolder(lock) !== null) return false;
-      // Left by a follower that is gone.
+      // Left by a follower that is gone. Removed only while it is still that same stale lock, so a
+      // starter that recovered it first and wrote its own live lock keeps it.
+      let stale: string;
+      try {
+        stale = fs.readFileSync(lock, "utf8");
+      } catch {
+        continue;
+      }
+      if (lockHolder(lock) !== null || fs.readFileSync(lock, "utf8") !== stale) return false;
       fs.rmSync(lock, { force: true });
     }
   }
@@ -307,6 +366,8 @@ export function startFolderFollower(input: {
   machine: string;
   root: string;
   appPath?: string | null;
+  /** The preview's mode (`expo-go`, `build`), kept for a reinstall after a package change. */
+  mode?: string | null;
   socketPath?: string | null;
   noWake?: boolean;
 }): { started: boolean; pid: number | null } {
@@ -324,6 +385,7 @@ export function startFolderFollower(input: {
     "--machine", input.machine,
     ...(input.noWake ? ["--no-wake"] : []),
     ...(input.appPath ? ["--path", input.appPath] : []),
+    ...(input.mode && input.mode !== "auto" ? ["--mode", input.mode] : []),
   ], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
   child.on("error", () => undefined);
   child.unref();
@@ -386,6 +448,8 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
     let syncs = 0;
     let failures = 0;
     let dirty = false;
+    // Set when the follower ends: the sync in flight finishes, and nothing starts after it.
+    let stopping = false;
     let syncing: Promise<void> | null = null;
     let finish!: (reason: "idle" | "failing") => void;
     const done = new Promise<"idle" | "failing">((resolve) => { finish = resolve; });
@@ -394,17 +458,17 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
       idle = setTimeout(() => finish("idle"), idleMs);
     };
     const runSync = async (): Promise<void> => {
-      while (dirty) {
+      while (dirty && !stopping) {
         dirty = false;
         try {
           const result = await syncFolderToMachine(call, input.root);
           syncs += 1;
           failures = 0;
           // A failed follow-up (a package install there) never stops the edits.
-          await Promise.resolve(input.onSync?.(result)).catch(() => undefined);
+          if (!stopping) await Promise.resolve(input.onSync?.(result)).catch(() => undefined);
         } catch {
           failures += 1;
-          if (failures >= FOLLOW_MAX_FAILURES) {
+          if (failures >= FOLLOW_MAX_FAILURES || stopping) {
             finish("failing");
             return;
           }
@@ -420,7 +484,7 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
       armIdle();
       if (debounce) clearTimeout(debounce);
       debounce = setTimeout(() => {
-        if (syncing) return;
+        if (syncing || stopping) return;
         syncing = runSync().finally(() => { syncing = null; });
       }, FOLLOW_DEBOUNCE_MS);
     };
@@ -431,6 +495,9 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
     dirty = true;
     syncing = runSync().finally(() => { syncing = null; });
     const reason = await done;
+    stopping = true;
+    watcher.close();
+    await syncing;
     return { syncs, reason };
   } finally {
     watcher?.close();

@@ -257,6 +257,9 @@ function pickScheme(listJson: string, containerPath: string): string | null {
   return schemes.find((scheme) => scheme === named) ?? schemes.find((scheme) => !scheme.startsWith("Pods") && !scheme.startsWith("React")) ?? null;
 }
 
+/** Installs running per app folder, across every project's preview service in this process. */
+const installsByFolder = new Map<string, Promise<unknown>>();
+
 export function createExpoPreviewService(deps: ExpoPreviewDeps) {
   const metro = createExpoMetroService({ logger: deps.logger });
   /**
@@ -286,6 +289,18 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
 
   const metroKey = (laneId: string | null, projectDir: string) => `expo:${laneId ?? "-"}:${projectDir}`;
   const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+  /** Runs `install` after any install of `appDir` already running: two package managers in one folder break it. */
+  async function oneInstallAt<T>(appDir: string, install: () => Promise<T>): Promise<T> {
+    const previous = installsByFolder.get(appDir) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(install);
+    installsByFolder.set(appDir, next);
+    try {
+      return await next;
+    } finally {
+      if (installsByFolder.get(appDir) === next) installsByFolder.delete(appDir);
+    }
+  }
 
   async function installDependencies(appDir: string, root: string, node: ExpoNodeRuntime): Promise<string> {
     const plan = installPlanFor(appDir, root);
@@ -456,7 +471,11 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     const nodeRuntime = async () => (node ??= await resolveExpoNodeRuntime());
     let installedIn: string | null = null;
     if (args.install && (args.reinstall || !resolveExpoCliScript(appDir))) {
-      installedIn = await installDependencies(appDir, root, await nodeRuntime());
+      // One install per folder at a time (two previews of one folder at once): a second one that
+      // waited finds the packages in place, unless it was asked to install them again.
+      installedIn = await oneInstallAt(appDir, async () => (args.reinstall || !resolveExpoCliScript(appDir))
+        ? await installDependencies(appDir, root, await nodeRuntime())
+        : null);
       mark("install");
     }
     const cliScript = resolveExpoCliScript(appDir);

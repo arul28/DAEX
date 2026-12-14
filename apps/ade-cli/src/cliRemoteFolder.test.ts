@@ -19,7 +19,7 @@ describe("the follower of a person's own folder", () => {
     const machine = "Mac Studio";
     const lock = followLock(machine, root);
     // Stands in for a follower, and later for an unrelated process that got a dead follower's pid.
-    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore" });
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1 << 30)"], { stdio: "ignore", windowsHide: true });
     await once(other, "spawn");
     try {
       fs.writeFileSync(lock, JSON.stringify({ pid: other.pid, startedAt: new Date().toISOString() }));
