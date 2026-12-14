@@ -62,8 +62,13 @@ export const SNAPSHOT_MAX_CONCURRENT_BUILDS = 2;
 /** Unused snapshots older than this are deleted automatically by the cleanup sweep. */
 export const SNAPSHOT_STALE_DAYS = 14;
 export const SNAPSHOT_STALE_MS = SNAPSHOT_STALE_DAYS * 24 * 60 * 60_000;
-/** Maximum `ade@N` build drift still allowed to boot from a warm snapshot before falling back. */
-export const SNAPSHOT_MAX_TEMPLATE_DRIFT = 10;
+/**
+ * Maximum `ade@N` build drift still allowed to boot from a warm snapshot before falling back,
+ * per channel. This is a freshness ceiling, not the compatibility gate: Beta ships many builds
+ * a day, so it gets more room. A breaking VM image change raises `snapshot_min_template_build`.
+ */
+export const SNAPSHOT_MAX_TEMPLATE_DRIFT_STABLE = 10;
+export const SNAPSHOT_MAX_TEMPLATE_DRIFT_BETA = 50;
 /** Minimum interval between background refreshes of the same ready snapshot. */
 export const SNAPSHOT_REFRESH_MIN_INTERVAL_MS = 60 * 60_000;
 
@@ -116,19 +121,23 @@ export function parseAdeTemplateBuild(template: string | null | undefined): numb
 
 /**
  * Whether a snapshot built from `snapshotBase` is still compatible with the
- * active channel's `activeTemplate` (within `SNAPSHOT_MAX_TEMPLATE_DRIFT` builds
- * and never below `LAUNCH_BOOT_MIN_BUILD`).
+ * active channel's `activeTemplate`: never below the VM-compatibility floor
+ * (`max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)`), and within the
+ * channel's drift ceiling (`SNAPSHOT_MAX_TEMPLATE_DRIFT_STABLE` / `_BETA`).
  */
 export function isSnapshotBaseCompatible(
   snapshotBase: string | null | undefined,
   activeTemplate: string | null | undefined,
+  options?: { channel?: CloudUpdateChannel; minBuild?: number | null },
 ): boolean {
   const snapBuild = parseAdeTemplateBuild(snapshotBase);
   const activeBuild = parseAdeTemplateBuild(activeTemplate);
   if (snapBuild == null || activeBuild == null) return false;
-  if (snapBuild < LAUNCH_BOOT_MIN_BUILD) return false;
+  const effectiveMinBuild = Math.max(LAUNCH_BOOT_MIN_BUILD, options?.minBuild ?? LAUNCH_BOOT_MIN_BUILD);
+  if (snapBuild < effectiveMinBuild) return false;
   if (snapBuild > activeBuild) return true;
-  return activeBuild - snapBuild <= SNAPSHOT_MAX_TEMPLATE_DRIFT;
+  const maxDrift = options?.channel === "beta" ? SNAPSHOT_MAX_TEMPLATE_DRIFT_BETA : SNAPSHOT_MAX_TEMPLATE_DRIFT_STABLE;
+  return activeBuild - snapBuild <= maxDrift;
 }
 
 /**
@@ -206,6 +215,8 @@ export async function resolveLaunchSnapshot(
     instanceType: "default" | "vm";
     channel: CloudUpdateChannel;
     activeTemplateVersion: string | null;
+    /** `snapshot_min_template_build` (`readUpdateTargets`); clamped to `LAUNCH_BOOT_MIN_BUILD`. */
+    minTemplateBuild?: number | null;
     maxDiskGb: number;
     region?: string | null;
     enabled?: boolean;
@@ -231,7 +242,7 @@ export async function resolveLaunchSnapshot(
   for (const row of rows) {
     if (row.channel !== args.channel) continue;
     if (row.disk_gb > args.maxDiskGb) continue;
-    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion)) continue;
+    if (!isSnapshotBaseCompatible(row.base_template_version, args.activeTemplateVersion, { channel: args.channel, minBuild: args.minTemplateBuild })) continue;
     return {
       id: row.id,
       snapshotName: row.snapshot_name,

@@ -26,6 +26,11 @@ import {
  *   credits, and ALWAYS deleted in `finally`, `undo`, and `sweepRepoSnapshots`.
  * - A failed clean-room gate aborts immediately, deletes the fork, and NEVER calls
  *   `/snapshot`.
+ * - A transient `/snapshot` error (busy, unreachable, timeout, 5xx) keeps the scrubbed
+ *   fork and retries for `SNAPSHOT_CREATE_RETRY_MAX_MS`; each retry first reads the
+ *   template and adopts a revision an earlier errored call already published, so a
+ *   build never publishes twice. A cancel between retries comes only from a snapshot
+ *   delete, which marks the row `deleting` and removes the template by name.
  * - Refreshing an existing `ready` snapshot keeps `status = 'ready'` and its live
  *   `base_template_version`/`channel`/`disk_gb` untouched until `/snapshot` actually
  *   publishes rev N+1, so concurrent launches stay warm and failed refreshes leave
@@ -42,6 +47,35 @@ const FORK_READY_MAX_MS = 5 * 60_000;
 const SCRUB_EXEC_TIMEOUT_MS = 180_000;
 const SNAPSHOT_POLL_DELAY_MS = 15_000;
 const SNAPSHOT_POLL_RETRY_MS = 20_000;
+/**
+ * How long `stepSnapshot` keeps the scrubbed fork alive and retries `/snapshot` after a
+ * transient provider error (e.g. Agent 37's "busy changing state"), measured from step start.
+ */
+export const SNAPSHOT_CREATE_RETRY_MAX_MS = 3 * 60_000;
+const SNAPSHOT_CREATE_RETRY_DELAY_MS = 15_000;
+
+const RETRYABLE_SNAPSHOT_CREATE_CODES = new Set([
+  "try_again",
+  "wake_failed",
+  "wake_timeout",
+  "container_unreachable",
+  "upstream_unreachable",
+  "host_mesh_not_ready",
+  "rate_limited",
+  "timeout",
+  "network",
+]);
+
+/**
+ * Whether a `snapshotInstance`/`getTemplate` failure is the provider's transient trouble
+ * (busy, unreachable, timed out, 5xx) rather than a refusal that a retry cannot fix.
+ */
+export function isRetryableSnapshotCreateError(error: unknown): boolean {
+  if (!(error instanceof CloudProviderError)) return false;
+  if (RETRYABLE_SNAPSHOT_CREATE_CODES.has(error.code)) return true;
+  if (error.code === "bad_response" || error.code === "not_found" || error.code === "invalid_request") return false;
+  return error.status >= 500;
+}
 
 export type SnapshotJobParams = {
   snapshotId: string;
@@ -69,6 +103,8 @@ type SnapshotJobFacts = {
   revision?: number;
   snapshotCreatedAt?: number;
   publishedNewRevision?: boolean;
+  /** Set before each `/snapshot` call, so a retry checks whether an earlier call already published. */
+  snapshotAttempted?: boolean;
 };
 
 function paramsOf(job: JobRow): SnapshotJobParams | null {
@@ -484,21 +520,75 @@ async function stepSnapshot(env: CloudEnv, job: JobRow, ctx: JobContext, params:
     };
   }
 
-  let created: Awaited<ReturnType<CloudProvider["snapshotInstance"]>>;
-  try {
-    created = await ctx.provider.snapshotInstance(forkId, {
-      name: params.snapshotName,
-      description: `DAEX warm repo snapshot (${params.baseTemplateVersion})`,
-    });
-  } catch (error) {
+  const failCreate = async (code: string, message: string): Promise<StepResult> => {
     await cleanupFork("snapshot_failed");
-    const message = error instanceof Error ? error.message.slice(0, 200) : "Snapshot API call failed.";
-    reportCloudFailure("cloud.repo_snapshot_create_failed", {
-      snapshotId: params.snapshotId,
-      code: providerErrorCode(error, "snapshot_create_failed"),
-      message,
-    });
+    reportCloudFailure("cloud.repo_snapshot_create_failed", { snapshotId: params.snapshotId, code, message });
     return { kind: "fail", error: message, code: "snapshot_create_failed" };
+  };
+  const errorMessage = (error: unknown): string =>
+    error instanceof Error ? error.message.slice(0, 200) : "Snapshot API call failed.";
+  const retryWait = (error: unknown, phase: "create" | "lookup"): StepResult => {
+    logCloud("cloud.repo_snapshot_create_retry", {
+      snapshotId: params.snapshotId,
+      forkId,
+      phase,
+      code: providerErrorCode(error, "unknown"),
+      elapsedMs: ctx.now - (job.step_started_at ?? job.created_at),
+    });
+    return {
+      kind: "wait",
+      delayMs: SNAPSHOT_CREATE_RETRY_DELAY_MS,
+      patch: { facts_json: withFacts(job, { snapshotAttempted: true }) },
+    };
+  };
+  const retryBudgetLeft = ctx.now - (job.step_started_at ?? job.created_at) <= SNAPSHOT_CREATE_RETRY_MAX_MS;
+
+  let created: Awaited<ReturnType<CloudProvider["snapshotInstance"]>> | null = null;
+  if (facts.snapshotAttempted) {
+    // An earlier `/snapshot` in this step answered with an error (or the isolate died mid-call),
+    // but Agent 37 may still have published the new revision: adopt it instead of publishing twice.
+    let existing: Awaited<ReturnType<CloudProvider["getTemplate"]>>;
+    try {
+      existing = await ctx.provider.getTemplate(params.snapshotName);
+    } catch (error) {
+      if (isRetryableSnapshotCreateError(error) && retryBudgetLeft) return retryWait(error, "lookup");
+      return await failCreate(providerErrorCode(error, "snapshot_lookup_failed"), errorMessage(error));
+    }
+    // A first build's name is new (opaque nonce), so any revision there is this build's.
+    const published = existing != null && (existing.revision != null
+      ? existing.revision > params.priorRevision
+      : params.priorRevision === 0);
+    if (existing && published) {
+      if (existing.status === "failed" || existing.status === "error") {
+        await cleanupFork("snapshot_failed");
+        return failSnapshotStep(params.snapshotId, "snapshot", "snapshot_provider_failed", "Agent 37 reported snapshot build failed.");
+      }
+      logCloud("cloud.repo_snapshot_create_adopted", {
+        snapshotId: params.snapshotId,
+        forkId,
+        revision: existing.revision,
+        status: existing.status,
+      });
+      created = existing;
+    } else if (!retryBudgetLeft) {
+      return await failCreate("snapshot_create_retry_exhausted", "DAEX Cloud stayed busy and could not save the snapshot in time.");
+    }
+  }
+
+  if (!created) {
+    // Noted before the call (outside the try: a lost lease throws to the runner, never fails the build).
+    if (!facts.snapshotAttempted) await ctx.save({ facts_json: withFacts(job, { snapshotAttempted: true }) });
+    try {
+      created = await ctx.provider.snapshotInstance(forkId, {
+        name: params.snapshotName,
+        description: `DAEX warm repo snapshot (${params.baseTemplateVersion})`,
+      });
+    } catch (error) {
+      // Keep the scrubbed fork: the next run first checks whether this call published anyway,
+      // then retries while the budget lasts.
+      if (isRetryableSnapshotCreateError(error)) return retryWait(error, "create");
+      return await failCreate(providerErrorCode(error, "snapshot_create_failed"), errorMessage(error));
+    }
   }
 
   // Post-publish deletion guard: if the snapshot was deleted while snapshotInstance was in flight,

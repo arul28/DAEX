@@ -24,6 +24,7 @@ import {
   SNAPSHOT_MAX_PER_ACCOUNT,
   SNAPSHOT_STALE_MS,
   enqueueRepoSnapshotBuild,
+  isSnapshotBaseCompatible,
   sweepRepoSnapshots,
 } from "../src/cloud/repoSnapshots";
 import {
@@ -70,6 +71,11 @@ type FakeA37State = {
   failAllForks?: boolean;
   execResult?: { exit_code: number; stdout: string; stderr: string };
   posthogEvents?: Array<Record<string, unknown>>;
+  /** Every `POST /instances/:id/snapshot`, answered or not. */
+  snapshotPosts?: number;
+  /** Queued `/snapshot` errors; `publish` publishes the revision before answering with the error. */
+  snapshotFailures?: Array<{ status: number; code: string; publish?: boolean }>;
+  snapshotFailAlways?: { status: number; code: string; publish?: boolean };
 };
 
 function installFakeAgent37Fetch(state: FakeA37State): void {
@@ -189,6 +195,16 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
       }
       if (method === "POST" && sub === "snapshot") {
         const name = String(body.name ?? "");
+        state.snapshotPosts = (state.snapshotPosts ?? 0) + 1;
+        const failure = state.snapshotFailures?.shift() ?? state.snapshotFailAlways;
+        if (failure) {
+          if (failure.publish) {
+            const prior = state.templates.get(name);
+            const rev = (prior?.revision ?? 0) + 1;
+            state.templates.set(name, { name, status: "saving", revision: rev, snapshotId: `snap_${rev}`, sizeBytes: 2_100_000_000 });
+          }
+          return jsonRes({ error: { code: failure.code, message: "The computer is busy changing state. Try again in a moment." } }, failure.status);
+        }
         state.snapshots.push({ id, name, description: typeof body.description === "string" ? body.description : undefined });
         const prev = state.templates.get(name);
         const revision = (prev?.revision ?? 0) + 1;
@@ -1046,5 +1062,114 @@ describe("Agent37 per-repo cloud snapshots", () => {
         tags: expect.objectContaining({ area: "cloud", failure_step: "fork", failure_code: "fork_timeout" }),
       }),
     );
+  });
+
+  it("retries a transient /snapshot error on the kept fork and adopts a revision an errored call already published", async () => {
+    const h = await setupHarness();
+    const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222231"));
+    const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
+    let tick = NOW;
+    const runAt = async (t: number) => { tick = t; await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick }); };
+    const enqueue = async (baseTemplateVersion: string) => await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A, sourceInstanceId: srcId, repoOrigin: "github.com/acme/webapp", instanceType: "default",
+      region: "us-west", channel: "stable", baseTemplateVersion, diskGb: 8, now: tick,
+    });
+    const jobOf = (jobId: string) => h.rows("select step, state, facts_json from cloud_jobs where job_id = ?", jobId)[0]!;
+    const rowOf = (id: string) => h.rows("select status, revision, base_template_version from cloud_repo_snapshots where id = ?", id)[0]!;
+
+    // First build: Agent 37 answers the first /snapshot with "busy changing state".
+    h.state.snapshotFailures = [{ status: 409, code: "try_again" }];
+    const first = await enqueue("ade@170");
+    await runAt(NOW); // fork + scrub
+    await runAt(NOW + 1_000); // snapshot -> try_again
+    const forkId = h.state.forks[0]!.id;
+    expect(h.state.snapshotPosts).toBe(1);
+    expect(h.state.deletedInstances).not.toContain(forkId);
+    expect(jobOf(first.jobId!)).toMatchObject({ step: "snapshot", state: "running" });
+    expect(JSON.parse(String(jobOf(first.jobId!).facts_json)).snapshotAttempted).toBe(true);
+
+    await runAt(NOW + 20_000); // retry: nothing published yet -> publishes rev 1
+    expect(h.state.snapshotPosts).toBe(2);
+    expect(h.state.deletedInstances).toContain(forkId);
+    expect(rowOf(first.snapshotId!)).toMatchObject({ status: "saving", revision: 1 });
+    for (const tpl of h.state.templates.values()) tpl.status = "ready";
+    await runAt(NOW + 60_000);
+    expect(rowOf(first.snapshotId!)).toMatchObject({ status: "ready", revision: 1 });
+
+    // Refresh: a /snapshot that publishes rev 2 but answers 504 is adopted, never published twice.
+    tick = NOW + 3 * 60 * 60_000;
+    h.state.snapshotFailures = [{ status: 504, code: "timeout", publish: true }];
+    const refresh = await enqueue("ade@171");
+    await runAt(tick);
+    await runAt(tick + 1_000);
+    const refreshFork = h.state.forks[1]!.id;
+    expect(h.state.snapshotPosts).toBe(3);
+    expect(h.state.deletedInstances).not.toContain(refreshFork);
+    expect(rowOf(refresh.snapshotId!)).toMatchObject({ status: "ready", revision: 1, base_template_version: "ade@170" });
+
+    await runAt(tick + 20_000);
+    expect(h.state.snapshotPosts).toBe(3);
+    expect(h.state.deletedInstances).toContain(refreshFork);
+    expect(rowOf(refresh.snapshotId!)).toMatchObject({ status: "saving", revision: 2, base_template_version: "ade@171" });
+    expect(jobOf(refresh.jobId!).step).toBe("poll");
+  });
+
+  it("deletes the fork and fails once the /snapshot retry budget runs out, and at once on a non-retryable error", async () => {
+    const h = await setupHarness();
+    const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222232"));
+    const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
+    let tick = NOW;
+    const runAt = async (t: number) => { tick = t; await runCloudJobs(h.env, { ...h.jobDeps, clock: () => tick }); };
+    const enqueue = async (repoOrigin: string) => await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A, sourceInstanceId: srcId, repoOrigin, instanceType: "default",
+      region: "us-west", channel: "stable", baseTemplateVersion: "ade@170", diskGb: 8, now: tick,
+    });
+
+    h.state.snapshotFailAlways = { status: 503, code: "upstream_unreachable" };
+    const busy = await enqueue("github.com/acme/webapp");
+    for (let t = NOW; t <= NOW + 5 * 60_000; t += 60_000) await runAt(t);
+    const busyFork = h.state.forks[0]!.id;
+    expect(h.state.snapshotPosts).toBeGreaterThan(1);
+    expect(h.state.deletedInstances).toContain(busyFork);
+    expect(h.state.templates.size).toBe(0);
+    expect(h.rows("select state from cloud_jobs where job_id = ?", busy.jobId)[0]?.state).toBe("failed");
+    expect(h.rows("select status from cloud_repo_snapshots where id = ?", busy.snapshotId)[0]?.status).toBe("failed");
+
+    h.state.snapshotFailAlways = { status: 400, code: "invalid_request" };
+    const postsBefore = h.state.snapshotPosts ?? 0;
+    const refused = await enqueue("github.com/acme/other");
+    await runAt(tick + 1_000);
+    await runAt(tick + 1_000);
+    expect(h.state.snapshotPosts).toBe(postsBefore + 1);
+    expect(h.state.deletedInstances).toContain(h.state.forks[1]!.id);
+    expect(h.rows("select state from cloud_jobs where job_id = ?", refused.jobId)[0]?.state).toBe("failed");
+  });
+
+  it("gates warm snapshots on snapshot_min_template_build (never below LAUNCH_BOOT_MIN_BUILD) and a per-channel drift ceiling", async () => {
+    expect(isSnapshotBaseCompatible("ade@52", "ade@55", { minBuild: 10 })).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@172", { minBuild: 171 })).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@171", "ade@172", { minBuild: 171 })).toBe(true);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@181", { channel: "stable" })).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@180", { channel: "stable" })).toBe(true);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@220", { channel: "beta" })).toBe(true);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@221", { channel: "beta" })).toBe(false);
+
+    // The D1 floor reaches the launch: a ready ade@170 snapshot boots warm until the floor passes it.
+    const h = await setupHarness();
+    const snapName = "ade-rs-cccccccccccccccccccccccc";
+    h.exec(
+      `insert into cloud_repo_snapshots (
+        id, user_id, repo_key, setup_fingerprint, instance_type, region, channel,
+        snapshot_name, revision, base_template_version, disk_gb, status, last_used_at, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "snap_floor", OWNER_A, "github.com/acme/webapp", "", "default", "us-west", "stable",
+      snapName, 1, "ade@170", 8, "ready", NOW, NOW, NOW,
+    );
+    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "171", NOW);
+    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222233"))).status).toBe(201);
+    expect(h.state.creates.at(-1)!.template).toBe("ade@170");
+    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "170", NOW);
+    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222234"))).status).toBe(201);
+    expect(h.state.creates.at(-1)!.template).toBe(snapName);
   });
 });
