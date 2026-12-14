@@ -41,18 +41,18 @@ describe.skipIf(process.platform === "win32")("a person's own folder copied from
     expect(openRemoteFolderCopy({ peerDeviceId: "device-b", folderId, adeHome }).path).not.toBe(copy.path);
     expect(findRemoteFolderCopy("device-c", folderId, adeHome)).toBeNull();
 
-    const first = { "App.tsx": "v1", "src/a.ts": "a" };
-    const manifest = { "App.tsx": `file:${sha("v1")}`, "src/a.ts": `file:${sha("a")}` };
+    const first = { "app.txt": "v1", "lib/a.txt": "a" };
+    const manifest = { "app.txt": `file:${sha("v1")}`, "lib/a.txt": `file:${sha("a")}` };
     await applyRemoteFolderSync(copy, { archive: archive(copy.incoming, first), deletes: [], manifest });
-    expect(fs.readFileSync(path.join(copy.path, "App.tsx"), "utf8")).toBe("v1");
+    expect(fs.readFileSync(path.join(copy.path, "app.txt"), "utf8")).toBe("v1");
     expect(fs.readdirSync(copy.incoming)).toEqual([]);
     // What the Mac made itself (installed packages) stays through a sync that deletes a listed file.
     fs.mkdirSync(path.join(copy.path, "node_modules"));
     fs.writeFileSync(path.join(copy.path, "node_modules", "x.js"), "dep");
-    await applyRemoteFolderSync(copy, { archive: null, deletes: ["src/a.ts"], manifest: { "App.tsx": manifest["App.tsx"] } });
-    expect(fs.existsSync(path.join(copy.path, "src/a.ts"))).toBe(false);
+    await applyRemoteFolderSync(copy, { archive: null, deletes: ["lib/a.txt"], manifest: { "app.txt": manifest["app.txt"] } });
+    expect(fs.existsSync(path.join(copy.path, "lib/a.txt"))).toBe(false);
     expect(fs.existsSync(path.join(copy.path, "node_modules", "x.js"))).toBe(true);
-    expect(findRemoteFolderCopy("device-a", folderId, adeHome)?.manifest).toEqual({ "App.tsx": manifest["App.tsx"] });
+    expect(findRemoteFolderCopy("device-a", folderId, adeHome)?.manifest).toEqual({ "app.txt": manifest["app.txt"] });
     expect(findRemoteFolderCopyForLane(copy.laneId, adeHome)?.path).toBe(copy.path);
 
     // A name that leaves the copy, or one the sync did not list, changes nothing.
@@ -60,11 +60,11 @@ describe.skipIf(process.platform === "win32")("a person's own folder copied from
     fs.writeFileSync(outside, "keep");
     await expect(applyRemoteFolderSync(copy, { archive: null, deletes: ["../../outside.txt"], manifest: {} })).rejects.toMatchObject({ code: "invalid_path" });
     await expect(applyRemoteFolderSync(copy, { archive: null, deletes: [], manifest: { "/etc/x": `file:${sha("x")}` } })).rejects.toMatchObject({ code: "invalid_path" });
-    const sneaky = archive(copy.incoming, { "App.tsx": "v2", "extra.sh": "x" });
-    await expect(applyRemoteFolderSync(copy, { archive: sneaky, deletes: [], manifest: { "App.tsx": `file:${sha("v2")}` } }))
+    const sneaky = archive(copy.incoming, { "app.txt": "v2", "extra.sh": "x" });
+    await expect(applyRemoteFolderSync(copy, { archive: sneaky, deletes: [], manifest: { "app.txt": `file:${sha("v2")}` } }))
       .rejects.toMatchObject({ code: "invalid_archive" });
     expect(fs.readFileSync(outside, "utf8")).toBe("keep");
-    expect(fs.readFileSync(path.join(copy.path, "App.tsx"), "utf8")).toBe("v1");
+    expect(fs.readFileSync(path.join(copy.path, "app.txt"), "utf8")).toBe("v1");
     expect(fs.existsSync(path.join(copy.path, "extra.sh"))).toBe(false);
     await expect(applyRemoteFolderSync(copy, { archive: "../../x.tar.gz", deletes: [], manifest: {} })).rejects.toMatchObject({ code: "invalid_archive" });
   });
