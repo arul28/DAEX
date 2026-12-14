@@ -21,7 +21,13 @@ extension FilesRootScreen {
   }
 
   var canUseLiveFileActions: Bool {
-    filesStatus.phase == .ready && syncService.connectionState == .connected
+    if let workspace = selectedWorkspace, workspace.machineName != nil {
+      if let parsed = workParseRemoteLaneId(workspace.id) {
+        return syncService.machineFleet?.isLive(parsed.machineKey) == true
+      }
+      return true
+    }
+    return syncService.connectionState == .connected && syncService.projectHostIsLive
   }
 
   var needsRepairing: Bool {

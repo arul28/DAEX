@@ -108,12 +108,15 @@ struct PrDetailView: View {
   /// On screen rather than covered by a pushed page: the live checks poll
   /// only runs while someone can see it.
   @State private var isOnScreen = false
+  /// Tracks the last `prsRemoteRevision` observed by this view so a live
+  /// `prs_updated` webhook invalidates the 25s warm freshness window.
+  @State private var lastObservedPrsRemoteRevision = -1
 
   /// How often checks are re-read while CI runs and the PR is on screen. A
   /// read is two GitHub calls on the host; CI that is still running after
   /// `liveChecksSlowAfter` is likely queued or stuck, so it is asked less.
-  private static let liveChecksInterval: Duration = .seconds(45)
-  private static let liveChecksSlowInterval: Duration = .seconds(120)
+  private static let liveChecksInterval: Duration = .seconds(15)
+  private static let liveChecksSlowInterval: Duration = .seconds(60)
   private static let liveChecksSlowAfter: Duration = .seconds(600)
 
   /// How long a warm detail cache entry is considered fresh. Within this window
@@ -142,7 +145,7 @@ struct PrDetailView: View {
   }
 
   private var isLive: Bool {
-    prsStatus.phase == .ready && syncService.connectionState == .connected
+    syncService.connectionState == .connected && syncService.projectHostIsLive
   }
 
   private var canRunPrActions: Bool {
@@ -552,12 +555,23 @@ struct PrDetailView: View {
       // reload from, and a reload would replace it with "unavailable".
       if WorkRootPreviewFixture.active != nil, hasSeededFromWarmCache, hasPrDetailData { return }
       #endif
-      // Webhooks bump the projection revision; once the freshness window lapses
-      // (or when a cached snapshot is still missing its detail), refresh live.
-      let needLiveSidecars = shouldFetchPrDetailLiveSidecars(
-        hasLoadedLiveSidecars: hasLoadedLiveSidecars,
-        refreshRemote: false
-      ) || snapshot?.detail == nil || !syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
+      // A real `prs_updated` webhook while this detail is mounted bypasses the
+      // 25s freshness window (after a brief 250ms burst coalesce) so check
+      // completions and review comments land in real time.
+      let currentRemoteRev = syncService.prsRemoteRevision
+      let remoteWebhookArrived = lastObservedPrsRemoteRevision >= 0 && currentRemoteRev != lastObservedPrsRemoteRevision
+      lastObservedPrsRemoteRevision = currentRemoteRev
+      if remoteWebhookArrived {
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled else { return }
+      }
+      let needLiveSidecars = remoteWebhookArrived
+        || shouldFetchPrDetailLiveSidecars(
+          hasLoadedLiveSidecars: hasLoadedLiveSidecars,
+          refreshRemote: false
+        )
+        || snapshot?.detail == nil
+        || !syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
       await reload(includeLiveSidecars: needLiveSidecars)
     }
     .modifier(PrDetailPresentations(view: self))
@@ -575,18 +589,18 @@ struct PrDetailView: View {
       }
   }
 
-  /// "#1304 · Open · arul28", the pane header's line under its title.
+  /// "#1304 · arul28", the pane header's compact line beside "Pull Request"
+  /// (state rides as a colored `PrStatePill` with the title directly below).
   private var embeddedStatus: String? {
     guard !isAwaitingInitialPrDetail, !isPrDetailUnavailable else { return nil }
     var parts: [String] = []
     if let number = displayedPrNumber ?? (currentPr.githubPrNumber > 0 ? currentPr.githubPrNumber : nil) {
       parts.append("#\(number)")
     }
-    parts.append(lanePrStateLabel(displayedState))
     if let author = snapshot?.detail?.author.login ?? githubItem?.author, !author.isEmpty {
       parts.append(author)
     }
-    return parts.joined(separator: " · ")
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
   /// The sheets and confirmations both layouts present. A modifier so the
@@ -1467,33 +1481,45 @@ struct PrDetailView: View {
   private func seedFromWarmCacheIfNeeded() {
     guard !hasSeededFromWarmCache, !hasPrDetailData else { return }
     hasSeededFromWarmCache = true
-    guard
-      let entry = syncService.prDetailWarmEntry(for: prId),
-      prDetailWarmEntryMatchesRequestedScope(entry, requestedRepoScope: requestedRepoScope)
-    else { return }
-    pr = entry.pr
-    githubItem = entry.githubItem
-    snapshot = entry.snapshot
-    reviewThreads = entry.reviewThreads
-    actionRuns = entry.actionRuns
-    activityEvents = entry.activityEvents
-    deployments = entry.deployments
-    capabilities = entry.capabilities
-    unavailableDetailParts = entry.unavailableParts
-    // Treat the cache as a successful prior load so the UI shows content (not
-    // the skeleton/unavailable states) while the background refresh runs.
-    hasAttemptedInitialLoad = true
-    // Only suppress the cold sidecar fan-out when the cached entry is still
-    // FRESH and complete (has a real detail and no unavailable parts). A stale
-    // or partial entry seeds the visuals for an instant render but leaves
-    // `hasLoadedLiveSidecars == false`, so `.task` performs a full refresh.
-    if entry.snapshot?.detail != nil,
-      entry.unavailableParts.isEmpty,
-      syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
-    {
-      hasLoadedLiveSidecars = true
+    if let entry = syncService.prDetailWarmEntry(for: prId),
+       prDetailWarmEntryMatchesRequestedScope(entry, requestedRepoScope: requestedRepoScope) {
+      pr = entry.pr
+      githubItem = entry.githubItem
+      snapshot = entry.snapshot
+      reviewThreads = entry.reviewThreads
+      actionRuns = entry.actionRuns
+      activityEvents = entry.activityEvents
+      deployments = entry.deployments
+      capabilities = entry.capabilities
+      unavailableDetailParts = entry.unavailableParts
+      // Treat the cache as a successful prior load so the UI shows content (not
+      // the skeleton/unavailable states) while the background refresh runs.
+      hasAttemptedInitialLoad = true
+      // Only suppress the cold sidecar fan-out when the cached entry is still
+      // FRESH and complete (has a real detail and no unavailable parts). A stale
+      // or partial entry seeds the visuals for an instant render but leaves
+      // `hasLoadedLiveSidecars == false`, so `.task` performs a full refresh.
+      if entry.snapshot?.detail != nil,
+        entry.unavailableParts.isEmpty,
+        syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
+      {
+        hasLoadedLiveSidecars = true
+      }
+      recomputeDerivedModels()
+      return
     }
-    recomputeDerivedModels()
+    // Cold open fallback: seed title, state, author, branches, and diff stats
+    // from the cached GitHub PR list so frame 0 renders real metadata instead
+    // of a blank skeleton while `prs.getMobileGithubDetail` is in flight.
+    if let cachedItem = syncService.cachedGitHubPrItem(
+      prId: prId,
+      repoOwner: requestedRepoScope?.repoOwner,
+      repoName: requestedRepoScope?.repoName,
+      prNumber: routedPrNumber
+    ) {
+      githubItem = cachedItem
+      recomputeDerivedModels()
+    }
   }
 
   /// Snapshot the current fully-loaded detail state into the service warm cache.
@@ -1813,7 +1839,11 @@ struct PrDetailView: View {
           canLinkLane: canMapCurrentPr,
           onCreateLane: presentCreateLane,
           onLinkLane: { if let githubItem { laneLinkItem = githubItem } },
-          showsTitle: false
+          showsTitle: context == .pane,
+          state: context == .pane ? displayedState : nil,
+          additions: currentPr.additions,
+          deletions: currentPr.deletions,
+          compact: context == .pane
         )
       },
       overflow: { moreMenuItems }
@@ -2188,6 +2218,14 @@ struct PrDuoDetailModel {
   var failingChecks: Int {
     checks.filter { prCheckConclusionKind($0) == .failure }.count
   }
+
+  var pendingChecks: Int {
+    checks.filter { prCheckConclusionKind($0) == .pending }.count
+  }
+
+  var passingChecks: Int {
+    checks.filter { prCheckConclusionKind($0) == .success }.count
+  }
 }
 
 struct PrDuoNotice: Identifiable, Equatable {
@@ -2505,27 +2543,102 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     }
   }
 
-  /// Overview / Files / Checks. Checks carries its failing count.
+  /// Desktop-grade compact pill tab strip: Overview, Files + count, and Checks
+  /// with color-coded live CI status (red failing count, amber running progress,
+  /// or green passing count).
   private var tabPicker: some View {
-    Picker("Section", selection: Binding(
-      get: { tab == .activity ? .overview : tab },
-      set: { next in
-        guard next != tab else { return }
-        ADEHaptics.light()
-        dock = nil
-        tab = next
+    let activeTab: PrDetailTab = tab == .activity ? .overview : tab
+    return HStack(spacing: 4) {
+      prTabButton(.overview, isSelected: activeTab == .overview) {
+        Text(PrDetailTab.overview.title)
       }
-    )) {
-      Text(PrDetailTab.overview.title).tag(PrDetailTab.overview)
-      Text(model.files.isEmpty ? PrDetailTab.files.title : "\(PrDetailTab.files.title) \(model.files.count)")
-        .tag(PrDetailTab.files)
-      Text(model.failingChecks > 0 ? "\(PrDetailTab.checks.title) · \(model.failingChecks)" : PrDetailTab.checks.title)
-        .tag(PrDetailTab.checks)
+      prTabButton(.files, isSelected: activeTab == .files) {
+        HStack(spacing: 4) {
+          Text(PrDetailTab.files.title)
+          if !model.files.isEmpty {
+            Text(verbatim: "\(model.files.count)")
+              .font(.adeMono(10.5, weight: .semibold))
+              .foregroundStyle(activeTab == .files ? ADEColor.textPrimary.opacity(0.75) : ADEColor.textMuted)
+          }
+        }
+      }
+      prTabButton(.checks, isSelected: activeTab == .checks) {
+        HStack(spacing: 4) {
+          Text(PrDetailTab.checks.title)
+          checksTabBadge
+        }
+      }
     }
-    .pickerStyle(.segmented)
-    // Across the column, like Lanes' Overview | Git: one style for a
-    // detail's sections.
+    .padding(3)
+    .background(ADEColor.textPrimary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .stroke(ADEFlat.hairline.opacity(0.65), lineWidth: 0.6)
+    )
     .frame(maxWidth: .infinity)
+  }
+
+  private func prTabButton<Label: View>(
+    _ target: PrDetailTab,
+    isSelected: Bool,
+    @ViewBuilder label: () -> Label
+  ) -> some View {
+    Button {
+      guard target != tab else { return }
+      ADEHaptics.light()
+      dock = nil
+      withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+        tab = target
+      }
+    } label: {
+      label()
+        .font(.footnote.weight(isSelected ? .semibold : .medium))
+        .foregroundStyle(isSelected ? ADEColor.textPrimary : ADEColor.textSecondary)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity)
+        .frame(height: 30)
+        .background(
+          isSelected
+            ? AnyShapeStyle(ADEColor.cardBackground)
+            : AnyShapeStyle(Color.clear),
+          in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+            .stroke(isSelected ? ADEColor.textPrimary.opacity(0.08) : .clear, lineWidth: 0.6)
+        )
+        .shadow(color: isSelected ? .black.opacity(0.14) : .clear, radius: 3, y: 1)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+  }
+
+  @ViewBuilder
+  private var checksTabBadge: some View {
+    if model.failingChecks > 0 {
+      HStack(spacing: 2) {
+        Circle()
+          .fill(ADEColor.danger)
+          .frame(width: 6, height: 6)
+        Text(verbatim: "\(model.failingChecks)")
+          .font(.adeMono(10.5, weight: .bold))
+          .foregroundStyle(ADEColor.danger)
+      }
+    } else if model.pendingChecks > 0 {
+      HStack(spacing: 2) {
+        Circle()
+          .fill(ADEColor.warning)
+          .frame(width: 6, height: 6)
+        Text(verbatim: "\(model.passingChecks)/\(model.checks.count)")
+          .font(.adeMono(10, weight: .semibold))
+          .foregroundStyle(ADEColor.warning)
+      }
+    } else if model.passingChecks > 0 && model.overallChecksStatus?.lowercased() != "not_run" {
+      Image(systemName: "checkmark.circle.fill")
+        .font(.system(size: 10.5, weight: .semibold))
+        .foregroundStyle(ADEColor.success)
+    }
   }
 
   @ViewBuilder
@@ -3049,8 +3162,16 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     }
     .adeFlatList()
     .listSectionSpacing(.compact)
-    .contentMargins(.bottom, 24, for: .scrollContent)
+    .contentMargins(.bottom, showsRowDock && !selecting ? 84 : 24, for: .scrollContent)
     .refreshable { await actions.refresh() }
+    .overlay(alignment: .bottom) {
+      if showsRowDock && !selecting {
+        rowDock
+          .duoEdgeBarAlignedBottom(contentBottomPadding: 8)
+          .padding(.bottom, compactEdgeRail && !duo.hasEdgeBar ? DuoEdgeBar.bottomInset - 8 : 0)
+          .ignoresSafeArea(.container, edges: compactEdgeRail && !duo.hasEdgeBar ? .bottom : [])
+      }
+    }
   }
 
   @ViewBuilder

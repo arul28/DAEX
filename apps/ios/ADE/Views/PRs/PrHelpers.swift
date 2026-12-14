@@ -338,6 +338,25 @@ func prGitHubCoordinates(fromRouteId routeId: String) -> (repoOwner: String, rep
   return (owner, repo, number)
 }
 
+/// Extracts `(repoOwner, repoName, githubPrNumber)` from a GitHub pull request URL
+/// (`https://github.com/<owner>/<repo>/pull/<number>`), using the same strict segment
+/// validation as `prGitHubCoordinates(fromRouteId:)`.
+func prGitHubCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let host = url.host?.lowercased(),
+        host == "github.com" || host == "www.github.com"
+  else { return nil }
+  let parts = url.pathComponents.filter { $0 != "/" }
+  guard parts.count >= 4, parts[2] == "pull" else { return nil }
+  let owner = parts[0]
+  let repo = parts[1]
+  let numberText = parts[3]
+  guard prIsValidGitHubOwner(owner), prIsValidGitHubRepo(repo) else { return nil }
+  guard !numberText.isEmpty, numberText.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+  guard let number = Int(numberText), number > 0 else { return nil }
+  return (owner, repo, number)
+}
+
 /// Title for the close-PR confirmation, matching the desktop dialog.
 func prCloseConfirmationTitle(prNumber: Int?) -> String {
   guard let prNumber, prNumber > 0 else { return "Close pull request?" }

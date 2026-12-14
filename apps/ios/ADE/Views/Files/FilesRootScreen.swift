@@ -43,6 +43,11 @@ struct FilesRootScreen: View {
   @State var suppressNextWorkspaceNavigationReset = false
   @State var hasLoadedWorkspaces = false
 
+  var filesLiveReloadKey: String? {
+    guard isTabActive else { return nil }
+    return "\(syncService.activeProjectId ?? "")|\(syncService.connectionState == .connected)|\(syncService.projectHostIsLive)"
+  }
+
   var filesProjectionReloadKey: Int? {
     isTabActive ? syncService.filesProjectionRevision : nil
   }
@@ -113,7 +118,9 @@ struct FilesRootScreen: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
-      let isDisconnected = needsPairing || filesStatus.phase == .disconnected || syncService.connectionState.isHostUnreachable
+      let isDisconnected = needsPairing
+        || syncService.connectionState.isHostUnreachable
+        || (!canUseLiveFileActions && filesStatus.phase == .disconnected)
       let failure = errorMessage ?? filesStatus.lastError
       let actionTitle = needsPairing ? "Open Settings" : (isDisconnected ? "Reconnect" : "Refresh Files")
       ADEEmptyStateView(
@@ -253,10 +260,23 @@ struct FilesRootScreen: View {
     }
     .sensoryFeedback(.selection, trigger: selectedWorkspaceId)
     .sensoryFeedback(.success, trigger: refreshFeedbackToken)
-    // Opening the tab: paint the cached workspaces, then ask the machines.
-    .task(id: isTabActive) {
-      guard isTabActive else { return }
+    // Opening the tab, switching projects, or coming online: paint the cached
+    // workspaces first, then ask the machines.
+    .task(id: filesLiveReloadKey) {
+      guard filesLiveReloadKey != nil else { return }
       await reload()
+    }
+    .onChange(of: syncService.activeProjectId) { _, _ in
+      localWorkspaces = []
+      localLanes = []
+      remoteWorkspaces = []
+      remoteLanes = []
+      workspaces = []
+      lanes = []
+      selectedWorkspaceId = nil
+      hasLoadedWorkspaces = false
+      errorMessage = nil
+      navigationPath = []
     }
     // A projection bump (often this tab's own cache writes) re-reads the
     // phone's cache only; it never asks the machine again, so it cannot loop.

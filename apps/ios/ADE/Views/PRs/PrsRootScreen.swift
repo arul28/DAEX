@@ -79,7 +79,7 @@ struct PRsTabView: View, Equatable {
   }
 
   private var isLive: Bool {
-    prsStatus.phase == .ready && syncService.connectionState == .connected && syncService.projectHostIsLive
+    syncService.connectionState == .connected && syncService.projectHostIsLive
   }
 
   /// The repository read straight from GitHub: the computer is not
@@ -91,8 +91,11 @@ struct PRsTabView: View, Equatable {
   /// Skeletons only stand in for rows the phone has never had: cached rows
   /// show (and refresh in place) while a sync runs.
   var isLoadingSkeleton: Bool {
-    (prsStatus.phase == .hydrating || prsStatus.phase == .syncingInitialData)
-      && prs.isEmpty && githubSnapshot == nil
+    prs.isEmpty && githubSnapshot == nil && (
+      prsStatus.phase == .hydrating
+        || prsStatus.phase == .syncingInitialData
+        || (isLive && lastHandledPrsProjectionKey == nil)
+    )
   }
 
   private var selectedGitHubCategory: Binding<PrGitHubCategory> {
@@ -235,7 +238,7 @@ struct PRsTabView: View, Equatable {
 
   private var prsProjectionReloadKey: String? {
     guard isActive else { return nil }
-    return "\(inputs.activeProjectId ?? "")|\(syncService.prsProjectionRevision)"
+    return "\(inputs.activeProjectId ?? "")|\(syncService.prsProjectionRevision)|\(isLive)"
   }
 
   private var prsRemoteReloadKey: Int? {
@@ -325,7 +328,7 @@ struct PRsTabView: View, Equatable {
     .sensoryFeedback(.success, trigger: refreshFeedbackToken)
     .task(id: prsProjectionReloadKey) {
       guard let reloadKey = prsProjectionReloadKey else { return }
-      guard lastHandledPrsProjectionKey != reloadKey || prs.isEmpty else { return }
+      guard lastHandledPrsProjectionKey != reloadKey || (prs.isEmpty && githubSnapshot == nil) else { return }
       let now = Date()
       if !prs.isEmpty || githubSnapshot != nil || mobileSnapshot != nil {
         let elapsed = now.timeIntervalSince(lastPrsLocalProjectionReload)
@@ -368,14 +371,14 @@ struct PRsTabView: View, Equatable {
       }
     }
     .onChange(of: syncService.activeProjectId) { _, _ in
-      // The tab stays mounted across a project switch: drop the previous
-      // project's rows so they never show (or hide the skeleton) while the
-      // new project loads.
+      // The tab stays mounted across a project switch: swap in the new
+      // project's cached GitHub snapshot immediately (or clear if uncached)
+      // so the previous project's rows never bleed across.
       remotePrs.reset()
       prs = []
       lanes = []
       mobileSnapshot = nil
-      githubSnapshot = nil
+      githubSnapshot = syncService.cachedGitHubPullRequestSnapshot()
       lastHandledPrsProjectionKey = nil
       githubExternalHistoryLoaded = false
       githubHistoryPageLimit = 2
@@ -414,7 +417,12 @@ struct PRsTabView: View, Equatable {
     .onChange(of: githubCategoryRawValue) { _, _ in recomputeGitHubDerived() }
     .onChange(of: githubScopeFilterRawValue) { _, _ in recomputeGitHubDerived() }
     .onChange(of: githubSortRawValue) { _, _ in recomputeGitHubDerived() }
-    .onAppear { recomputeGitHubDerived() }
+    .onAppear {
+      if githubSnapshot == nil, let cached = syncService.cachedGitHubPullRequestSnapshot() {
+        githubSnapshot = cached
+      }
+      recomputeGitHubDerived()
+    }
     .sheet(isPresented: $createPresented, onDismiss: {
       createInitialLaneId = nil
     }) {
@@ -736,9 +744,10 @@ struct PRsTabView: View, Equatable {
   @ViewBuilder
   var noticeRows: some View {
     let hydrationNotice: SyncDomainFailureNotice? = (!syncService.connectionState.isHostUnreachable
-      && !syncService.shouldSuppressDomainHydrationNotices)
+      && !syncService.shouldSuppressDomainHydrationNotices
+      && !(isLive && githubSnapshot != nil))
       ? prsStatus.inlineHydrationFailureNotice(for: .prs) : nil
-    let viewError = (prsStatus.phase == .ready && !syncService.connectionState.isHostUnreachable) ? errorMessage : nil
+    let viewError = (isLive && !syncService.connectionState.isHostUnreachable) ? errorMessage : nil
     let rateLimitNotice = isLive ? githubRateLimitNotice : nil
     if hydrationNotice != nil || viewError != nil || rateLimitNotice != nil || rootActionInFlightLabel != nil || laneContextLaneId != nil {
       Section {
@@ -787,7 +796,7 @@ struct PRsTabView: View, Equatable {
   // confuse an empty search over the cache with a missing connection.
   private var showsDisconnectedPrState: Bool {
     guard directRepo == nil, filteredGitHubPrs.isEmpty,
-          syncService.connectionState.isHostUnreachable || prsStatus.phase == .disconnected
+          syncService.connectionState.isHostUnreachable || (!isLive && prsStatus.phase == .disconnected)
     else { return false }
     let filtering = !searchText.isEmpty || selectedGitHubScopeFilter.wrappedValue != .all
     return githubDerived.allCount == 0 || !filtering
@@ -855,7 +864,7 @@ struct PRsTabView: View, Equatable {
   var githubSurfaceRows: some View {
     Section {
       if filteredGitHubPrs.isEmpty, !isLoadingExternalHistory,
-         prsStatus.phase == .ready || githubDerived.allCount > 0 {
+         isLive || prsStatus.phase == .ready || githubSnapshot != nil || githubDerived.allCount > 0 {
         emptyPrResults
           .adeFlatRow(separator: .hidden)
       } else if filteredGitHubPrs.isEmpty && isLoadingExternalHistory {
@@ -1109,6 +1118,10 @@ struct PRsTabView: View, Equatable {
         lanes = loadedLanes
       }
 
+      if githubSnapshot == nil, let cached = syncService.cachedGitHubPullRequestSnapshot() {
+        githubSnapshot = cached
+      }
+
       let now = Date()
       let missingLiveSnapshot = mobileSnapshot == nil || githubSnapshot == nil
       let shouldAttemptLiveSnapshots = isLive
@@ -1151,10 +1164,8 @@ struct PRsTabView: View, Equatable {
         if mobileSnapshot != nil {
           mobileSnapshot = nil
         }
-        if githubSnapshot != nil {
-          githubSnapshot = nil
-        }
-        githubExternalHistoryLoaded = false
+        // Keep `githubSnapshot` cached on screen while offline or reconnecting
+        // so the PRs tab never blanks out on a transient drop.
         isLoadingExternalHistory = false
       }
       if let nextMobileSnapshot {
