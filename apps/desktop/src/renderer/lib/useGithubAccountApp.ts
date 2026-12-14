@@ -14,7 +14,7 @@ import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCl
 import { refreshAccountGithubRepositories } from "./useAccountGithubReads";
 import { openExternalUrl } from "./openExternal";
 import { captureError, captureProblem } from "../../shared/sentry/capture";
-import { READABLE_TOAST_DURATION_MS, showToast } from "../components/app/toast/toastStore";
+import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../components/app/toast/toastStore";
 import { BRAND } from "../../shared/brand";
 import {
   captureGithubConnectFallback,
@@ -174,7 +174,8 @@ export function refreshGithubAccountApp(): Promise<GitHubAccountAppAccountStatus
         if (holdSignInId) {
           // The web's return page settles a flow first (`finishGithubReturn`); this catches a return whose address lost its query.
           void api.read({ signInId: holdSignInId }).then((read) => {
-            if (store.generation !== generation) return;
+            // A newer connect started meanwhile, or the return page settled this one: neither is this read's.
+            if (store.generation !== generation || store.phase.kind !== "idle" || peekGithubConnectFlow()?.signInId !== holdSignInId) return;
             if (read?.ok && read.status !== "pending") {
               const settled = settleFromSignInRead(read, holdSignInId);
               if (read.status === "done") {
@@ -440,6 +441,9 @@ async function readAfterGrant<T>(stage: string, read: () => Promise<T | null>, n
   }
 }
 
+/** The web's "Didn't finish on GitHub?" offer; a connect that finishes takes it away. */
+export const GITHUB_UNFINISHED_TOAST_ID = "github-connect-unfinished";
+
 /**
  * After GitHub sent the person back with a grant (Desktop's poll, the web's
  * return page, a status read that found the grant): read again at once
@@ -458,6 +462,7 @@ export async function finishGithubConnect(input: {
     if (finishedSignIns.has(input.signInId)) return;
     finishedSignIns.add(input.signInId);
   }
+  dismissToast(GITHUB_UNFINISHED_TOAST_ID);
   const generation = store.generation;
   const [, freshAccount, reposCount] = await Promise.all([
     refreshGithubAccountApp().catch(() => null),

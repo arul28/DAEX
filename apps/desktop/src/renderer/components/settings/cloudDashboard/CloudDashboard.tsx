@@ -488,7 +488,8 @@ function CloudHero({
   const freePlan = cloudFreePlanOf(account);
   const blockedSentence = account.rules === "free" ? cloudFreePlanRefusedText(account, isWebClientMode() ? "browser" : "app") : null;
   // The free plan's GitHub rules hold its hours: one line here, the plan card says what to do.
-  const githubLine = account.rules === "free" && freePlan.github ? cloudFreeGithubHeroLine(freePlan.github) : null;
+  // Not on a refused plan: GitHub doesn't lift the refusal, its sentence says why.
+  const githubLine = account.rules === "free" && freePlan.state !== "refused" && freePlan.github ? cloudFreeGithubHeroLine(freePlan.github) : null;
   const period = heroPeriodChip(account);
   const held = hours.includedMilli <= 0 && (githubLine || blockedSentence) && account.rules === "free";
   // Held credits aren't spent ones: no amber or red "running low" on a balance nobody used.

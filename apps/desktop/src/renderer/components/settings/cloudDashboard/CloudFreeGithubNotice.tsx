@@ -54,10 +54,16 @@ export type CloudFreeGithubHoldFacts = {
 /** What the hold keeps: the free plan's credits (Settings, ADE Cloud) or ADE Free Models (the model picker). */
 export type CloudFreeGithubHoldPurpose = "credits" | "free-models";
 
-/** The free plan's GitHub hold on its credits, or null when nothing is held (or the account isn't on the free rules). */
+/**
+ * The free plan's GitHub hold on its credits, or null when nothing is held
+ * (or the account isn't on the free rules). Null too for a refused free plan:
+ * connecting GitHub doesn't lift a refusal, so its own banner says why.
+ */
 export function freePlanGithubHold(account: CloudAccountState | null | undefined): CloudFreeGithubHoldFacts | null {
   if (!account || account.rules !== "free") return null;
-  const github = cloudFreePlanOf(account).github;
+  const plan = cloudFreePlanOf(account);
+  if (plan.state === "refused") return null;
+  const github = plan.github;
   if (!github || github.state === "ok") return null;
   return {
     reason: github.state,
@@ -224,7 +230,7 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
   addCard: () => void;
   cardBusy: boolean;
   connectGithub: () => void;
-  /** A connect is open on GitHub: the button says where to finish. */
+  /** A connect is open on GitHub: the button says where to finish, and brings back its Cancel and Sign in instead. */
   connecting?: boolean;
   seePlans: () => void;
   checkAgain: () => void;
@@ -237,7 +243,6 @@ export function cloudFreeCreditsHoldActions(hold: CloudFreeGithubHoldFacts, hand
       label: handlers.connecting ? "Finish on GitHub…" : "Connect GitHub",
       variant: "primary",
       icon: <GithubLogo />,
-      busy: handlers.connecting,
       onClick: handlers.connectGithub,
     });
   }

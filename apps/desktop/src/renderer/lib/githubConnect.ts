@@ -12,6 +12,7 @@ import {
   githubAccountAppPhase,
   githubConnectInProgress,
   githubSignInFailureDetail,
+  GITHUB_UNFINISHED_TOAST_ID,
   refreshGithubAccountApp,
   restartGithubAccountAppSignInAsAuthorize,
   startGithubAccountAppSignIn,
@@ -158,8 +159,10 @@ export async function offerSignInAfterUnfinishedInstall(): Promise<void> {
   const read = window.ade?.github?.readAccountAppSignIn;
   if (!flow?.signInId || flow.connectMode !== "install_and_auth" || typeof read !== "function") return;
   const answer = await read({ signInId: flow.signInId }).catch(() => null);
-  if (!answer?.ok || answer.status !== "pending") return;
+  // Still this connect, still waiting: a status read may have finished it meanwhile.
+  if (!answer?.ok || answer.status !== "pending" || peekGithubConnectFlow()?.signInId !== flow.signInId) return;
   showToast({
+    id: GITHUB_UNFINISHED_TOAST_ID,
     title: "Didn't finish on GitHub?",
     message: `If ${BRAND.NAME} for GitHub is already on your account, sign in instead.`,
     durationMs: READABLE_TOAST_DURATION_MS,

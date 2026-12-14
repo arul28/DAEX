@@ -1057,7 +1057,12 @@ func cloudPhoneMinutesShown(_ minutes: CloudIphoneStatus.Minutes?, account: Clou
 }
 
 extension CloudPhoneAccount {
-  var needsGitHubForFreeCredits: Bool { freeRulesApply && freePlan?.github?.state == "no_github" }
+  /// A GitHub hold is what stands between this account and its free credits.
+  /// Not for a refused free plan: connecting GitHub doesn't lift a refusal,
+  /// so its explanation shows instead.
+  var needsGitHubForFreeCredits: Bool {
+    freeRulesApply && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
+  }
 
   /// The period total stays constant as invite credits are spent.
   var totalHoursMilli: Int {
@@ -1072,7 +1077,7 @@ extension CloudPhoneAccount {
   /// for a refused free plan, which gets nothing back (desktop
   /// `cloudCreditsWaitingForGithub`).
   var creditsWaitingForGitHub: (leftMilli: Int, totalMilli: Int) {
-    guard needsGitHubForFreeCredits, freePlan?.state != "refused", hours.includedMilli <= 0,
+    guard needsGitHubForFreeCredits, hours.includedMilli <= 0,
           let total = catalog?.plans.free.includedMilli, total > 0 else { return (0, 0) }
     let planUsed = max(0, (hours.usedMilli ?? 0) - max(0, earnedHours?.usedThisPeriodMilli ?? 0))
     return (max(0, total - planUsed), total)
