@@ -435,6 +435,8 @@ import {
   cloudPhoneHolder,
   noteCloudPhoneChatTurn,
   watchCloudPhoneHolder,
+} from "../../desktop/src/main/services/adeActions/cloudChatHooks";
+import {
   appStoreConnectServiceFor,
   createAutomationAdeActionLookup,
   getAdeActionDomainServices,
@@ -450,7 +452,7 @@ import {
   isDefaultBranchMerge,
 } from "../../desktop/src/main/services/lanes/defaultBranchAutoPull";
 import { parseWorktreeStatusPorcelainV2 } from "../../desktop/src/main/services/lanes/laneBranchDrift";
-import { createHeadlessLinearServices } from "./headlessLinearServices";
+import { createHeadlessLinearServices } from "./headlessProjectServices";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { watchCredentialsForRelayRepair } from "./services/credentials/credentialChangeRelayRepair";
 import {

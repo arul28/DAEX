@@ -317,6 +317,11 @@
         "to": "ade-cli/cli-impl.cjs"
       },
       {
+        "from": "../ade-cli/dist",
+        "to": "ade-cli",
+        "filter": ["lazy-*.cjs"]
+      },
+      {
         "from": "../ade-cli/dist/cliFast.cjs",
         "to": "ade-cli/cli-fast.cjs"
       },

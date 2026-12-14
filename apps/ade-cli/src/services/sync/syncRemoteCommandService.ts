@@ -461,7 +461,8 @@ import {
 import type { createLaneService } from "../../../../desktop/src/main/services/lanes/laneService";
 import type { createLaneTemplateService } from "../../../../desktop/src/main/services/lanes/laneTemplateService";
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
-import { buildProviderInstancesDomainService, createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/registry";
+import { buildProviderInstancesDomainService } from "../providerInstances/providerInstancesDomain";
+import { createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/sessionBoardMove";
 import { isApplePlanPrefSlot, isAppleSpendConsentResource } from "../../../../desktop/src/shared/applePlan";
 import { revokeAppleSpendGrant } from "../../../../desktop/src/main/services/apple/appleSpendRevocation";
 import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";

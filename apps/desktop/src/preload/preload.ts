@@ -6406,6 +6406,9 @@ const adeBridge = {
       accountReadEpoch += 1;
       clearProjectScopedReadCaches();
     },
+    // A speculative boot read must not publish a delayed binding over a
+    // newer project switch. Only the normal session read owns that update.
+    getBootWindowSession: () => ipcRenderer.invoke(IPC.appGetWindowSession),
     getWindowSession: async (): Promise<{
       windowId: number | null;
       project: ProjectInfo | null;

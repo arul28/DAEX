@@ -1,3 +1,5 @@
+import { releaseBootShell } from "./bootShell";
+
 /**
  * Signals Electron main that this window's initial interactive surface has
  * committed and painted, so a window created with `show: false` reveals only
@@ -13,6 +15,7 @@ let fallbackTimer: number | null = null;
 function sendNow(): void {
   if (notified) return;
   notified = true;
+  releaseBootShell();
   if (pendingTimer != null) {
     window.clearTimeout(pendingTimer);
     pendingTimer = null;

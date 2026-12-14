@@ -1,3 +1,4 @@
+import { takeBootInput } from "../../lib/bootShell";
 import React from "react";
 import { createPortal, flushSync } from "react-dom";
 import { useLocation } from "react-router-dom";
@@ -174,6 +175,13 @@ function EarlyNewChatScreen({
       if (!field.hasAttribute(name)) field.setAttribute(name, value);
     }
     activateEarlyComposer(projectRoot);
+    const boot = takeBootInput(projectRoot);
+    if (boot) {
+      field.value = boot.text;
+      field.setSelectionRange(boot.selectionStart, boot.selectionEnd);
+      noteEarlyComposerText(boot.text, boot.selectionStart, boot.selectionEnd);
+      if (boot.pendingKey) noteEarlyComposerPendingKey(boot.pendingKey);
+    }
     const active = document.activeElement;
     if (!active || active === document.body || active === document.documentElement) {
       field.focus({ preventScroll: true });

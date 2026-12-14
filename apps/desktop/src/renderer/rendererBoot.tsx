@@ -1,3 +1,4 @@
+import { commitBootShell } from "./lib/bootShell";
 /**
  * The renderer's startup, loaded by `main.tsx` once `window.ade` exists (the
  * Electron preload's, or the browser mock's in a Vite-only preview).
@@ -221,7 +222,10 @@ function LayerHealthyPing() {
  * app's, as the last sibling. Diagnostics only; it draws nothing.
  */
 function BootCommitMark() {
-  useLayoutEffect(() => markBoot("first-commit"), []);
+  useLayoutEffect(() => {
+    markBoot("first-commit");
+    commitBootShell();
+  }, []);
   return null;
 }
 

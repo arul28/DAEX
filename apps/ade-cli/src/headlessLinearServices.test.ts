@@ -83,7 +83,8 @@ afterAll(() => {
 
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { resolveMachineAdeLayout } from "./services/projects/machineLayout";
-import { createHeadlessGitHubService, createHeadlessLinearServices } from "./headlessLinearServices";
+import { createHeadlessGitHubService } from "./headlessLinearServices";
+import { createHeadlessLinearServices } from "./headlessProjectServices";
 import {
   clearGithubCredentialHealth,
   githubCredentialCooldown,

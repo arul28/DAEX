@@ -145,7 +145,8 @@ export function bootChunks(): { groups: Array<{ name: GroupName; priority: numbe
       }
       const mock = staticClosure(this, ids.find((id) => normalize(id).endsWith(MOCK_ROOT)));
       for (const id of staticClosure(this, bootRoot)) {
-        if (!isAppModule(id) || id === bootRoot) continue;
+        // Shared by the entry and the React handoff, without React or app dependencies.
+        if (!isAppModule(id) || id === bootRoot || isBootShellModule(id)) continue;
         (mock.has(id) ? shared : boot).add(id);
       }
     },
@@ -197,9 +198,14 @@ export function bootChunks(): { groups: Array<{ name: GroupName; priority: numbe
 
   return {
     groups: [
+      { name: (id) => (isBootShellModule(id) ? "boot-shell" : null), priority: 4 },
       { name: (id) => (shared.has(id) ? "app-boot-shared" : null), priority: 2 },
       { name: (id) => (boot.has(id) ? "app-boot" : null), priority: 1 },
     ],
     plugin,
   };
+}
+
+function isBootShellModule(id: string): boolean {
+  return /\/(?:renderer\/lib\/(?:bootShell|zoomLevel|storedComposerDraft)|shared\/displayZoom)\.ts$/.test(normalize(id));
 }

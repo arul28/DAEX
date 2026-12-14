@@ -1,3 +1,5 @@
+import { createChatRuntimeBudget } from "./services/chat/chatRuntimeBudget";
+import { createAndroidStreamHub } from "./services/android/androidStream";
 /**
  * Lazy-loaded barrel for modules used only by the in-process project runtime
  * (`__ADE_IN_PROCESS_PROJECT_RUNTIME__`). Keeping them in one dynamically
@@ -92,3 +94,50 @@ export { createGithubPollingService } from "./services/automations/githubPolling
 export { createWebhookRemoteSource } from "./services/automations/webhookAutomationFactory";
 export { createCtoStateService } from "./services/cto/ctoStateService";
 export { createCtoMemoryService } from "./services/cto/ctoMemoryService";
+
+/** One Android stream hub (the emulators' live pictures) for every project context in this process. */
+export const androidStreamHub = createAndroidStreamHub();
+
+/** One warm-runtime budget for every project context in this process. */
+export const chatRuntimeBudget = createChatRuntimeBudget();
+
+export { createLaneRuntimeEnvResolver, createSessionLinearEnvResolver } from "./services/pty/terminalSessionEnv";
+export { createLinearClient } from "./services/cto/linearClient";
+export { createLinearIssueTracker } from "./services/cto/linearIssueTracker";
+export { createLinearLiveStatusService } from "./services/cto/linearLiveStatusService";
+export { createLinearChatLinkPublisher, publishLinearLaneCard } from "./services/cto/linearLaneCardService";
+export { createComputerUseArtifactBrokerService } from "./services/computerUse/computerUseArtifactBrokerService";
+export { createIosSimulatorService } from "./services/ios/iosSimulatorService";
+export { createMacDesktopService } from "./services/macDesktop/macDesktopService";
+export { createAndroidEmulatorService } from "./services/android/androidEmulatorService";
+export { sqlAndroidLaneDeviceRepo } from "./services/android/androidLaneRelease";
+export { resolveScrcpyServerJarPath } from "./services/android/scrcpyServer";
+export { createMacDesktopLogger } from "./services/macDesktop/macDesktopLogger";
+export { createWindowsDesktopSeatAdapter } from "./services/windowsDesktop/windowsDesktopSeatProvider";
+export { createLinuxDesktopSeatAdapter } from "./services/linuxDesktop/linuxDesktopSeatProvider";
+export { feedDemoTrackFromChatEvent } from "./services/demoVideo/demoTrackRegistry";
+export { createAppleStreamRelayForService } from "./services/ios/appleStreamRelayForService";
+export { hasAppleLocalViewer } from "./services/ios/appleLocalViewers";
+export { createAppControlService } from "./services/appControl/appControlService";
+export { createDemoEngineSet } from "./services/demoVideo/demoEngines";
+export { staleLaneDays } from "../shared/laneCleanup";
+export { createRegisteredSyncPeerGate } from "./services/state/syncPeerCompactionGate";
+export { terminalShellPreferenceStoreFor } from "./services/pty/terminalShells";
+export { createSupervisedPtyLoader } from "./services/pty/supervisedPtyHost";
+export { appControlFrameEventLaneId } from "../shared/appControlFrameDemand";
+export { createProcessRegistryService } from "./services/runtime/processRegistryService";
+export { readHeadShaViaFs } from "./services/git/gitHeadFs";
+export { createJobEngine } from "./services/jobs/jobEngine";
+export { consumeFirstOpenStabilityMarker } from "./services/projects/projectLocalDatabase";
+export { createTerminalWatchService } from "./services/pty/terminalWatchService";
+export { openExternalUrl } from "./services/shared/externalLinks";
+export { createAdeProjectService } from "./services/projects/adeProjectService";
+export { createConfigReloadService } from "./services/projects/configReloadService";
+export { createKeybindingsService } from "./services/keybindings/keybindingsService";
+export { createAgentToolsService } from "./services/agentTools/agentToolsService";
+export { createOnboardingService } from "./services/onboarding/onboardingService";
+export { createProjectSecretService } from "./services/secrets/projectSecretService";
+export { createBudgetCapService } from "./services/usage/budgetCapService";
+export { getSessionWithChatProjection } from "./services/sessions/chatSessionProjection";
+export { DEFAULT_APPLE_REMOTE_BITRATE_KBPS } from "../shared/appleDeviceSettings";
+export { resolveSessionLaneId } from "./services/lanes/resolveSessionLaneId";

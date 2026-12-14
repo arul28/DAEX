@@ -1,4 +1,3 @@
-import { normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { isProfileProvider } from "../../../shared/providerCapabilities";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
@@ -33,6 +32,8 @@ import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallback
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
 import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPartStore } from "../chat/chatAttachmentParts";
 import { createHash } from "node:crypto";
+import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
+export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import { ingestSceneSnapshot } from "../scenes/sceneSnapshotIngest";
 import {
@@ -149,7 +150,6 @@ import type {
   AgentChatFileSearchResult,
   AgentChatGetTurnFileDiffArgs,
   AgentChatLaunchCliArgs,
-  AgentChatEventEnvelope,
   AgentChatLaunchCliResult,
   AgentChatParallelLaunchState,
   AgentChatSetParallelLaunchStateArgs,
@@ -263,8 +263,8 @@ import { resolveLaneOverlayContext } from "../lanes/laneOverlayContext";
 import { hideLaneTemplateSecrets } from "../lanes/laneTemplateSecrets";
 import { appendDiffTruncationNotice, MAX_DIFF_SIDE_TEXT_BYTES } from "../diffs/diffService";
 import { isPathInside } from "../shared/pathCompare";
-import { getMachineProviderInstanceStore, resolveChatInstanceId } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import { buildProviderInstancesDomainService, resolveChatInstanceId } from "../../../../../ade-cli/src/services/providerInstances/providerInstancesDomain";
+export { buildProviderInstancesDomainService };
 import { buildUsageLimitsReport } from "../../../shared/usageLimitsReport";
 import { runGit } from "../git/git";
 // The turn diff is shared with the local ipcMain handler; see chat/turnFileDiff.ts.
@@ -294,9 +294,6 @@ import { getSourceFaviconService, type ResolveSourceFaviconsArgs } from "../chat
 import { resolveSmartLinkImage } from "../chat/smartLinkPreviewService";
 import { assertCursorCloudRenameAllowed } from "../../../shared/cursorCloudNaming";
 import { deleteSessionRowWithRuntimeCleanup } from "../sessions/deleteTerminalSession";
-import { getMachineProviderLoginRunner } from "../providerAccounts/machineProviderLoginRunner";
-import { refreshProviderAccounts } from "../providerAccounts/refreshProviderAccounts";
-import { removeProviderAccount, signOutProviderAccount } from "../providerAccounts/signOutProviderAccount";
 import { settleTerminalSession } from "../sessions/settleTerminalSession";
 import {
   getSessionLifecycleSettings,
@@ -318,7 +315,6 @@ import {
   capturePasswordsAnalytics,
   captureGhAccountSharingAnalytics,
   captureAutomationTestAnalytics,
-  captureProviderAccountSettingsChange,
   providerAccountAnalyticsCapture,
 } from "../analytics/featureProductAnalytics";
 
@@ -427,7 +423,6 @@ import { listMcpRegistry, mcpRegistryVaultFromStore, requestMcpServer, requestMc
 import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { readLocalDeviceId } from "../mcp/mcpRegistryCache";
 import { machineSecretTempFiles } from "../secrets/secretTempFiles";
-import { isClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
 import { BRAND } from "../../../shared/brand";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 
@@ -4933,189 +4928,6 @@ function buildExternalSessionsDomainService(runtime: AdeRuntime): OpaqueService 
   } as OpaqueService;
 }
 
-export function buildProviderInstancesDomainService(
-  runtime: Pick<AdeRuntime, "productAnalyticsService" | "usageTrackingService">
-    & Partial<Pick<AdeRuntime, "aiIntegrationService" | "logger">>,
-): OpaqueService {
-  // Machine-local by nature: the registry names directories on THIS machine, so
-  // the store is reached through its own ADE-home accessor rather than through
-  // the runtime graph. The runtime is used only for the brain-owned analytics
-  // sink; every machine still has at least its own default account.
-  const store = getMachineProviderInstanceStore();
-  const capture = providerAccountAnalyticsCapture(runtime.productAnalyticsService, "api");
-  const withAccountUsage = (instances: ReturnType<typeof store.list>) => {
-    const usage = runtime.usageTrackingService;
-    if (!usage) return instances;
-
-    const report = buildUsageLimitsReport(usage.getUsageSnapshot(), { nowMs: Date.now() });
-    const byInstanceId = new Map<string, (typeof report.accounts)[number]>();
-    for (const account of report.accounts) {
-      if (account.instanceId) byInstanceId.set(account.instanceId, account);
-    }
-
-    return instances.map((instance) => {
-      const account = byInstanceId.get(instance.id);
-      if (!account) return instance;
-      return {
-        ...instance,
-        usage: {
-          state: account.state,
-          readAt: account.readAt,
-          note: account.note,
-          windows: account.windows.map((window) => ({
-            type: window.type,
-            label: window.label,
-            percentLeft: window.percentLeft,
-            resetsAt: window.resetsAt,
-            ...(window.unlimited === true ? { unlimited: true as const } : {}),
-            ...(typeof window.countLeft === "number" ? { countLeft: window.countLeft } : {}),
-            ...(typeof window.countTotal === "number" ? { countTotal: window.countTotal } : {}),
-          })),
-        },
-      };
-    });
-  };
-  // The registry file caches each account's email and plan from its last
-  // refresh. A brain that has never refreshed would list every account as
-  // "not signed in" until something else asked, which is what the Accounts
-  // panel shows on first open. Refresh once per process on the first list;
-  // later lists stay synchronous reads and explicit refreshes stay explicit.
-  let accountsRefreshedOnce = false;
-  return {
-    async list(args: unknown) {
-      const provider = isRecord(args) && isProviderInstanceProvider(args.provider) ? args.provider : undefined;
-      if (!accountsRefreshedOnce) {
-        accountsRefreshedOnce = true;
-        await store.refreshAccounts().catch(() => {
-          // A failed identity read must not hide the accounts themselves; the
-          // list below still returns them, marked not signed in.
-        });
-      }
-      return { instances: withAccountUsage(store.list(provider)) };
-    },
-    create(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      const result = store.create({
-        provider: input.provider,
-        label: input.label,
-        accentColor: input.accentColor,
-      });
-      capture("account_created", "completed", result.instance.provider);
-      return result;
-    },
-    async remove(args: unknown) {
-      const id = String((isRecord(args) ? args.id : "") ?? "");
-      const provider = store.get(id)?.provider;
-      const result = await removeProviderAccount(id);
-      capture("account_removed", "completed", provider);
-      return result;
-    },
-    async signOut(args: unknown) {
-      const id = String((isRecord(args) ? args.id : "") ?? "");
-      const instance = await signOutProviderAccount(id, runtime.usageTrackingService);
-      capture("account_signed_out", "completed", instance?.provider);
-      return { instance };
-    },
-    rename(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      return { instance: store.rename(String(input.id ?? ""), input.label) };
-    },
-    setDefault(args: unknown) {
-      const instance = store.setDefault(String((isRecord(args) ? args.id : "") ?? ""));
-      capture("default_selected", "completed", instance.provider);
-      return { instance };
-    },
-    loginStart(args: unknown) {
-      return {
-        login: getMachineProviderLoginRunner().start(String((isRecord(args) ? args.id : "") ?? ""), {
-          deviceAuth: isRecord(args) && args.deviceAuth === true,
-        }),
-      };
-    },
-    loginStatus(args: unknown) {
-      // A sign-in that succeeded already dropped that provider's cached
-      // answers, the signed-out mark a failed turn left included (the
-      // runner's `verify`), so the next send is not refused.
-      const login = getMachineProviderLoginRunner().status(String((isRecord(args) ? args.loginId : "") ?? ""));
-      return { login };
-    },
-    loginSubmitCode(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      return { login: getMachineProviderLoginRunner().submitCode(String(input.loginId ?? ""), String(input.code ?? "")) };
-    },
-    loginCancel(args: unknown) {
-      return { login: getMachineProviderLoginRunner().cancel(String((isRecord(args) ? args.loginId : "") ?? "")) };
-    },
-    dismissReplaced(args: unknown) {
-      return { instance: store.dismissReplaced(String((isRecord(args) ? args.id : "") ?? "")) };
-    },
-    async removeOwnLogin(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      const result = await store.removeOwnLogin({ provider: input.provider, email: input.email });
-      capture("own_login_removed", "completed", input.provider);
-      return result;
-    },
-    async restoreOwnLogin(args: unknown) {
-      const provider = isRecord(args) ? args.provider : undefined;
-      const instances = await store.restoreOwnLogin({ provider });
-      capture("own_login_restored", "completed", provider);
-      return { instances };
-    },
-    setAccent(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      const accent = input.accentColor;
-      return {
-        instance: store.setAccent(
-          String(input.id ?? ""),
-          typeof accent === "string" ? accent : null,
-        ),
-      };
-    },
-    getSettings(args: unknown) {
-      const provider = isRecord(args) ? args.provider : undefined;
-      if (!isProviderInstanceProvider(provider)) {
-        throw new Error('A provider is required: "claude" or "codex".');
-      }
-      return { settings: store.getProviderSettings(provider) };
-    },
-    setSettings(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      if (!isProviderInstanceProvider(input.provider)) {
-        throw new Error('A provider is required: "claude" or "codex".');
-      }
-      const requestedSettings = isRecord(input.settings) ? input.settings : {};
-      const settings = store.setProviderSettings(input.provider, {
-        ...(Object.hasOwn(requestedSettings, "compaction") ? { compaction: requestedSettings.compaction === null ? null : normalizeCompactionSettings(requestedSettings.compaction) } : {}),
-        ...(Object.hasOwn(requestedSettings, "subagentPromptCacheTtl") ? { subagentPromptCacheTtl: requestedSettings.subagentPromptCacheTtl === "1h" ? "1h" as const : null } : {}),
-        ...(Object.hasOwn(requestedSettings, "mainPromptCacheTtl") ? { mainPromptCacheTtl: isClaudePromptCacheTtl(requestedSettings.mainPromptCacheTtl) ? requestedSettings.mainPromptCacheTtl : null } : {}),
-        ...(Object.hasOwn(requestedSettings, "onExtraUsage") ? { onExtraUsage: requestedSettings.onExtraUsage === "stop" ? "stop" as const : null } : {}),
-        ...(typeof requestedSettings.smartBalance === "boolean" ? { smartBalance: requestedSettings.smartBalance } : {}),
-        ...(typeof requestedSettings.autoStartWindows === "boolean"
-          ? { autoStartWindows: requestedSettings.autoStartWindows }
-          : {}),
-      }, typeof input.instanceId === "string" ? input.instanceId : undefined);
-      captureProviderAccountSettingsChange(capture, {
-        settings: requestedSettings,
-        provider: input.provider,
-        instanceId: typeof input.instanceId === "string" ? input.instanceId : undefined,
-      });
-      return { settings };
-    },
-    loginCommand(args: unknown) {
-      return { loginCommand: store.loginCommand(String((isRecord(args) ? args.id : "") ?? "")) };
-    },
-    async refresh(args: unknown) {
-      const provider = isRecord(args) && isProviderInstanceProvider(args.provider) ? args.provider : undefined;
-      const instanceId = isRecord(args) && typeof args.instanceId === "string" ? args.instanceId : undefined;
-      return {
-        instances: withAccountUsage(
-          await refreshProviderAccounts({ provider, instanceId }, runtime.usageTrackingService),
-        ),
-      };
-    },
-  } as OpaqueService;
-}
-
 /**
  * The project secret service, plus `request`: ask the person in a chat for a
  * secret through the private secret card. `request` needs the chat service,
@@ -5390,16 +5202,14 @@ function cloudLaneLaunchHostFor(runtime: AccountDomainRuntime, machines: ReturnT
  * The ADE Cloud iPhone (`cloud_phone`): one per brain process, since every
  * runtime of a brain is the same account and NoMac keeps one phone per account.
  */
-let cloudPhoneServiceSingleton: CloudPhoneService | null = null;
-
 export function disposeCloudPhoneService(): void {
-  cloudPhoneServiceSingleton?.dispose();
-  cloudPhoneServiceSingleton = null;
+  cloudPhone.service?.dispose();
+  cloudPhone.service = null;
   cloudPhoneCapRuntimes.clear();
 }
 
 export async function stopCloudExpoForLane(laneId: string): Promise<void> {
-  await cloudPhoneServiceSingleton?.expoStop({ laneId, allSlots: true });
+  await cloudPhone.service?.expoStop({ laneId, allSlots: true });
 }
 /**
  * The project runtime each recent phone-calling chat belongs to: the phone is
@@ -5490,7 +5300,7 @@ function hasActiveCloudIphoneSpendCapInDb(
 function allowCloudPhoneAutoExtend(phone: { slot?: string }): boolean {
   // First scope auto-extend to the owning chat's project when known, so a cap on project A never disables
   // auto-extension for an unrelated uncapped project B.
-  const ownerChatId = cloudPhoneServiceSingleton?.holder(phone.slot)?.chatSessionId ?? null;
+  const ownerChatId = cloudPhone.service?.holder(phone.slot)?.chatSessionId ?? null;
   if (ownerChatId) {
     const ownerRuntime = cloudPhoneChatRuntimes.get(ownerChatId);
     if (ownerRuntime?.db) {
@@ -5547,10 +5357,10 @@ function rememberCloudPhoneChat(args: unknown, runtime: AccountDomainRuntime): v
 }
 function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService {
   registerCloudPhoneCapRuntime(runtime);
-  if (cloudPhoneServiceSingleton) return cloudPhoneServiceSingleton;
+  if (cloudPhone.service) return cloudPhone.service;
   const credentials = cloudAccessDeps(runtime);
   const auth = runtime.accountAuthService;
-  cloudPhoneServiceSingleton = createCloudPhoneService({
+  cloudPhone.service = createCloudPhoneService({
     provider: () => getCloudProvider(credentials),
     watchAccount: auth ? (changed) => {
       const offSignIn = auth.onSignedIn(() => {
@@ -5571,17 +5381,7 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
     },
   });
   process.once("exit", disposeCloudPhoneService);
-  return cloudPhoneServiceSingleton;
-}
-
-/**
- * The chat that holds this brain's live cloud iPhone, or null (no phone call
- * made the service yet, no live run, or no known chat). Read by every
- * project's tool-use record (`sessionToolUseRecord.ts`): the chat id names a
- * session of one of them.
- */
-export function cloudPhoneHolder(): { chatSessionId: string; phoneId: string; since: string } | null {
-  return cloudPhoneServiceSingleton?.holder() ?? null;
+  return cloudPhone.service;
 }
 
 /** Exposes the machine's cloud unsigned `.ipa` builder for cross-platform `apple.shareApp` fallback. */
@@ -5597,48 +5397,12 @@ export function buildCloudUnsignedIpaForRuntime(
 }
 
 /**
- * A chat's turn started or ended (its `status` started or `done` event): an
- * agent's cloud iPhone with nobody at its controls stops shortly after its
- * turn ends (`agentTurnEnded`). No phone service yet: nothing to stop.
- */
-export function noteCloudPhoneChatTurn(event: Pick<AgentChatEventEnvelope, "sessionId" | "event">): void {
-  const service = cloudPhoneServiceSingleton;
-  if (!service) return;
-  if (event.event.type === "done") service.agentTurnEnded(event.sessionId);
-  else if (event.event.type === "status" && event.event.turnStatus === "started") service.agentTurnStarted(event.sessionId);
-}
-
-/**
- * The tool-use records of every open project, told when the cloud iPhone's
- * holder may have moved. The phone is the machine's, so a call from one
- * project's chat can take it from, or stop it under, another project's chat.
- */
-const cloudPhoneHolderWatchers = new Set<() => void>();
-
-/** Calls `onChange` each time the cloud iPhone's holder may have moved. Answers the unwatch. */
-export function watchCloudPhoneHolder(onChange: () => void): () => void {
-  cloudPhoneHolderWatchers.add(onChange);
-  return () => cloudPhoneHolderWatchers.delete(onChange);
-}
-
-/** A cloud iPhone call ran: every open project checks which rows the holder moved off or onto. */
-export function noteCloudPhoneHolderMayHaveMoved(): void {
-  for (const onChange of cloudPhoneHolderWatchers) {
-    try {
-      onChange();
-    } catch (error) {
-      captureError(error, { level: "warning", tags: { area: "session_tool_use", step: "cloud_phone_holder_moved" }, fingerprint: ["session_tool_use", "cloud_phone_holder_moved"] });
-    }
-  }
-}
-
-/**
  * Whether this brain's live cloud iPhone keeps its cloud computer awake
  * (`CloudPhoneService.keepsComputerAwake`): the computer's keep-awake asks
  * once a minute. False with no read at all until a phone call made the service.
  */
 export async function cloudPhoneKeepsComputerAwake(): Promise<boolean> {
-  const service = cloudPhoneServiceSingleton;
+  const service = cloudPhone.service;
   if (!service) return false;
   const holderBefore = service.holder()?.chatSessionId ?? null;
   try {
@@ -6211,32 +5975,6 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
  * brain answers the same; making a machine goes to the desktop attached to
  * this brain.
  */
-type CloudCardChatService = NonNullable<AdeRuntime["agentChatService"]>;
-export type CloudCardChatTarget = {
-  chat: CloudCardChatService;
-  projectRoot?: string | null;
-  projectScoutId?: string | null;
-  projectId?: string | null;
-};
-
-/**
- * The brain's way to find the runtime that holds a chat
- * (`crossScopeChats.locateChat`), set once it runs; null in the desktop and
- * the CLI's in-process fallback, which hold one project. A cloud card an agent
- * asks with `--project-root` for another project or over machine-scoped
- * `cloud.call` runs without the asking chat's own service.
- */
-let cloudCardChatLocator: ((chatSessionId: string) => Promise<CloudCardChatTarget | CloudCardChatService | null>) | null = null;
-
-export function setCloudCardChatLocator(
-  locator: (chatSessionId: string) => Promise<CloudCardChatTarget | CloudCardChatService | null>,
-): () => void {
-  cloudCardChatLocator = locator;
-  return () => {
-    if (cloudCardChatLocator === locator) cloudCardChatLocator = null;
-  };
-}
-
 function normalizeChatTarget(
   value: CloudCardChatTarget | CloudCardChatService | null | undefined,
 ): CloudCardChatTarget | null {
