@@ -50405,7 +50405,10 @@ function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
   if (!head.some((token) => token.toLowerCase() === "plan")) return null;
   const own = readValue([...head], ["--project-root", "--root", "--workspace-root"]);
   const global = parsed.options.projectRoot;
-  if (Boolean(own?.trim()) === Boolean(global)) return null;
+  if (!own?.trim() && !global) return null;
+  // Both at once: the leading one names the project, the plan's own one the
+  // app folder; the command stays as typed (never a second app-folder flag).
+  if (own?.trim() && global) return parsed;
   // A leading folder that is a project of its own (or a project id, already
   // its folder) still names the project the command runs in.
   if (global && !isNetworkPath(global) && isRegisteredProjectRoot(global)) return null;
