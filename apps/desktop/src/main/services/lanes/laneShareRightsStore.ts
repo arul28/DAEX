@@ -46,12 +46,18 @@ export const LANE_SHARE_LINK_RIGHTS_TABLE = "lane_share_link_rights";
  */
 export const LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 /**
- * How long a one-use link takes claims (the account directory's link
- * lifetime). Past it an unclaimed link can no longer bring a guest, though its
- * row stays {@link LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS} for a claim that came in
- * time.
+ * The shares a guest may still reach this machine for: every stored grant,
+ * plus every link row still kept (younger than
+ * {@link LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS}, bound to `links`' one parameter;
+ * the row stays until revoked or adopted, and a claim made in time is adopted
+ * only while this machine is on). The brain's clean idle exit holds while
+ * their sum is above zero (`headlessHostedLaneShares.ts`, which reads them off
+ * the main thread).
  */
-export const LANE_SHARE_LINK_CLAIM_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const LANE_SHARE_HOSTED_COUNT_SQL = {
+  grants: `select count(*) as n from ${LANE_SHARE_RIGHTS_TABLE}`,
+  links: `select count(*) as n from ${LANE_SHARE_LINK_RIGHTS_TABLE} where created_at > ?`,
+} as const;
 
 /** `chat`: a chat the guest created, whose settings it may change. */
 export type LaneShareGuestItemKind = "draft" | "comment" | "steer" | "turn" | "chat";
@@ -276,23 +282,6 @@ export function createLaneShareRightsStore(options: {
 
     list(): LaneShareRightsRecord[] {
       return db.all<RightsRow>(`select * from ${LANE_SHARE_RIGHTS_TABLE} order by created_at desc`).map(toRecord);
-    },
-
-    /**
-     * Shares a guest may still reach this machine for: every stored grant,
-     * plus every link still taking claims ({@link LANE_SHARE_LINK_CLAIM_WINDOW_MS};
-     * a claim made in it is adopted while this machine is on). The brain's
-     * clean idle exit holds while this is above zero. Throws when the database
-     * cannot answer.
-     */
-    countHosted(): number {
-      const grants = Number(db.get<{ n: number }>(`select count(*) as n from ${LANE_SHARE_RIGHTS_TABLE}`)?.n);
-      const links = Number(db.get<{ n: number }>(
-        `select count(*) as n from ${LANE_SHARE_LINK_RIGHTS_TABLE} where created_at > ?`,
-        [now() - LANE_SHARE_LINK_CLAIM_WINDOW_MS],
-      )?.n);
-      if (!Number.isFinite(grants) || !Number.isFinite(links)) throw new Error("lane share count unreadable");
-      return grants + links;
     },
 
     /**

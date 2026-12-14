@@ -170,7 +170,7 @@ export type BrainCleanIdleExitFacts = {
   accountOtherMachines: number | null;
   /**
    * Lane shares and share links this machine hosts in any registered project,
-   * open or not (`countHosted`): their guests reach it over the relay. 0 also
+   * open or not (`LANE_SHARE_HOSTED_COUNT_SQL`): their guests reach it over the relay. 0 also
    * when never read (an earlier fact already holds the brain).
    */
   laneShares: number | null;
@@ -222,8 +222,8 @@ export function brainIdleExitAnalyticsOutcome(blocker: BrainCleanIdleExitBlocker
 function recheckDelayMs(blocker: BrainCleanIdleExitBlocker, recheckMs: number): number {
   // An account that could not be read (the directory offline or slow, the
   // stored session unreadable) is read again rarely: a directory look is a
-  // network request. A hosted share changes over hours (a link's claim
-  // window), and each look reads every project's database.
+  // network request. A hosted share changes over days (a link row ageing
+  // out), and each look reads every project's database.
   return blocker === "scheduled_wake" || blocker === "account_unknown" || blocker === "lane_shares"
     ? Math.max(recheckMs, BRAIN_CLEAN_IDLE_EXIT_SLOW_RECHECK_MS)
     : recheckMs;
@@ -286,8 +286,8 @@ export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainC
     if (facts.accountOtherMachines !== 0) return hold("account_other_devices", false);
   }
   if (facts.pairedDevices !== 0) return hold("paired_devices", facts.pairedDevices == null);
-  // Always looked at again: a share link stops counting once its claim window
-  // passes, with no client event to wake the check.
+  // Always looked at again: a link row ages out (or is adopted) with no
+  // client event to wake the check.
   if (facts.laneShares !== 0) return hold("lane_shares");
   if (facts.syncPeersConnected !== false) return hold("sync_peer_connected");
   // What would stop running.

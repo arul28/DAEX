@@ -761,9 +761,9 @@ it. Every condition fails closed (an unreadable one holds the brain):
   (`account_other_devices`);
 - no paired phone or computer (`sync-paired-devices.json`); no device on a sync
   host; no lane share or share link a guest can still claim in any registered
-  project, open or not (`headlessHostedLaneShares.ts`: read-only, the folder
-  probed off the event loop first, read only when it decides; a link counts
-  for its one-day claim window);
+  project, open or not (`headlessHostedLaneShares.ts`: read-only, on a worker
+  thread with a 5 s deadline, read only when it decides; a link counts while
+  its row is kept: 30 days, or until revoked or adopted);
 - no enabled automation that runs here, no Linear rule or agent wanting events,
   no scout, in any booted project, personal chats or the scouts scope;
 - idle activity (no turn, pending approval, terminal, CLI session, lane setup,

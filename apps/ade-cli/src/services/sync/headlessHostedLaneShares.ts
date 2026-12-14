@@ -1,70 +1,116 @@
-import fs from "node:fs";
-import path from "node:path";
-import { createRequire } from "node:module";
-import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
-import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { Worker } from "node:worker_threads";
+import { ADE_DIR_NAMES } from "../../../../desktop/src/shared/adeDirNames";
 import {
-  createLaneShareRightsStore,
+  LANE_SHARE_HOSTED_COUNT_SQL,
+  LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS,
   LANE_SHARE_RIGHTS_TABLE,
 } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
-import type { AdeDb, SqlValue } from "../../../../desktop/src/main/services/state/kvDb";
 import { assertStorageAnswering } from "../../../../desktop/src/main/services/state/unansweringRoots";
 
-// The same cheap cross-project read as `headlessProjectLaneCount.ts`: each
-// project's `.ade/ade.db` opened read-only with `node:sqlite`, no cr-sqlite and
-// no runtime boot, so a project that is not open still answers.
-type DatabaseSyncConstructor = new (
-  dbPath: string,
-  options?: { readOnly?: boolean },
-) => DatabaseSyncType;
-const require = createRequire(path.join(process.cwd(), "ade-runtime.cjs"));
-const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: DatabaseSyncConstructor };
-
-/** The database's folder must answer a stat this fast before any synchronous read. */
-const STORAGE_PROBE_MS = 1_000;
-
 /**
- * Lane shares and share links a project hosts (`countHosted`), read off disk.
- * A project with no database (its folder gone, or never used), or one from
- * before lane shares, hosts none. Rejects when the database cannot answer
- * (locked, corrupt, no permission) or its folder has stopped answering: the
- * folder is probed off the event loop first, so a stalled drive is never
- * opened natively here.
+ * Lane shares and share links hosted across the machine's registered
+ * projects, open or not (a guest's claim opens a closed one), for the brain's
+ * clean idle exit (`brainCleanIdleExit.ts`).
+ *
+ * Each project's database is read read-only with `node:sqlite` (no cr-sqlite,
+ * no runtime boot), and the whole read, stat, open and query alike, runs on a
+ * short-lived worker thread with a deadline: a project on a stalled drive can
+ * neither block the brain's event loop nor its file-worker pool. One scan runs
+ * at a time; a worker past its deadline is given up on, and no new scan starts
+ * until it has exited, so at most one thread waits on a stalled drive.
  */
-export async function countHostedLaneSharesOnDisk(projectRoot: string): Promise<number> {
-  assertStorageAnswering(projectRoot);
-  const dbPath = resolveAdeLayout(projectRoot).dbPath;
-  let probeTimer: ReturnType<typeof setTimeout> | undefined;
-  const stat = await Promise.race([
-    fs.promises.stat(dbPath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
-      throw error;
-    }),
-    new Promise<never>((_, reject) => {
-      probeTimer = setTimeout(() => reject(new Error("project storage did not answer")), STORAGE_PROBE_MS);
-      probeTimer.unref?.();
-    }),
-  ]).finally(() => clearTimeout(probeTimer));
-  if (!stat) return 0;
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    db.exec("PRAGMA busy_timeout = 1000");
-    const hasTable = db
-      .prepare("select 1 as present from sqlite_master where type = 'table' and name = ? limit 1")
-      .get(LANE_SHARE_RIGHTS_TABLE);
-    if (!hasTable) return 0;
-    const readOnlyDb: Pick<AdeDb, "get" | "all" | "run"> = {
-      get: <T extends Record<string, unknown>>(sql: string, params: SqlValue[] = []) =>
-        (db.prepare(sql).get(...params) as T | undefined) ?? null,
-      all: <T extends Record<string, unknown>>(sql: string, params: SqlValue[] = []) =>
-        db.prepare(sql).all(...params) as T[],
-      run: () => {
-        throw new Error("read only");
-      },
-    };
-    const store = createLaneShareRightsStore({ db: readOnlyDb });
-    return store.countHosted();
-  } finally {
-    db.close();
+
+/** The whole scan gives up after this, and the count is unknown. */
+const SCAN_DEADLINE_MS = 5_000;
+
+// A string, not a function's source: the bundle is minified, and a function
+// stringified into a worker loses the names it reached outside itself.
+// Both data-folder names are read (`.daex`, legacy `.ade`), deduplicated by
+// real path (`.ade` is often a link to `.daex`): only a missing database
+// counts as none, so an unreadable one never hides behind the other name.
+const WORKER_SOURCE = `
+const { parentPort, workerData } = require("node:worker_threads");
+const fs = require("node:fs");
+const path = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
+const { roots, dirNames, rightsTable, grantsSql, linksSql, linksSince } = workerData;
+try {
+  const seen = new Set();
+  let total = 0;
+  for (const root of roots) {
+    for (const dir of dirNames) {
+      let dbPath = path.join(root, dir, "ade.db");
+      try {
+        fs.statSync(dbPath);
+        dbPath = fs.realpathSync(dbPath);
+      } catch (error) {
+        if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) continue;
+        throw error;
+      }
+      if (seen.has(dbPath)) continue;
+      seen.add(dbPath);
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        db.exec("PRAGMA busy_timeout = 1000");
+        const hasTable = db.prepare("select 1 as present from sqlite_master where type = 'table' and name = ? limit 1").get(rightsTable);
+        if (!hasTable) continue;
+        const grants = Number(db.prepare(grantsSql).get().n);
+        const links = Number(db.prepare(linksSql).get(linksSince).n);
+        if (!Number.isFinite(grants) || !Number.isFinite(links)) throw new Error("lane share count unreadable");
+        total += grants + links;
+      } finally {
+        db.close();
+      }
+    }
   }
+  parentPort.postMessage({ ok: true, total });
+} catch (error) {
+  parentPort.postMessage({ ok: false, error: String((error && error.message) || error) });
+}
+`;
+
+let stuckWorker: Worker | null = null;
+
+/** Rejects when any project cannot answer (no permission, corrupt, a stalled or unanswering folder): unknown. */
+export function countHostedLaneSharesOnDisk(projectRoots: readonly string[]): Promise<number> {
+  for (const root of projectRoots) assertStorageAnswering(root);
+  if (projectRoots.length === 0) return Promise.resolve(0);
+  if (stuckWorker) return Promise.reject(new Error("an earlier hosted-share read is still waiting on storage"));
+  return new Promise<number>((resolve, reject) => {
+    const worker = new Worker(WORKER_SOURCE, {
+      eval: true,
+      workerData: {
+        roots: [...projectRoots],
+        dirNames: [...ADE_DIR_NAMES],
+        rightsTable: LANE_SHARE_RIGHTS_TABLE,
+        grantsSql: LANE_SHARE_HOSTED_COUNT_SQL.grants,
+        linksSql: LANE_SHARE_HOSTED_COUNT_SQL.links,
+        linksSince: Date.now() - LANE_SHARE_LINK_RIGHTS_MAX_AGE_MS,
+      },
+    });
+    worker.unref();
+    let settled = false;
+    const done = (error: Error | null, total?: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      void worker.terminate().catch(() => undefined);
+      if (error) reject(error);
+      else resolve(total ?? 0);
+    };
+    const deadline = setTimeout(() => {
+      if (settled) return;
+      // `terminate` cannot interrupt a native call stuck on the drive.
+      stuckWorker = worker;
+      worker.once("exit", () => {
+        if (stuckWorker === worker) stuckWorker = null;
+      });
+      done(new Error("project storage did not answer"));
+    }, SCAN_DEADLINE_MS);
+    deadline.unref();
+    worker.once("message", (answer: { ok: boolean; total?: number; error?: string }) =>
+      done(answer.ok ? null : new Error(answer.error ?? "hosted share read failed"), answer.total));
+    worker.once("error", (error) => done(error instanceof Error ? error : new Error(String(error))));
+    worker.once("exit", () => done(new Error("hosted share read stopped")));
+  });
 }

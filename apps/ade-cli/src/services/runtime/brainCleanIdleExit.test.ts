@@ -107,7 +107,7 @@ describe("brain clean idle exit", () => {
     for (const [patch, blocker] of holds) {
       expect(decideBrainCleanIdleExit({ ...CLEAR, ...patch }), JSON.stringify(patch)).toMatchObject({ exit: false, blocker });
     }
-    // A share link's claim window passes with no client event: a share is always looked at again.
+    // A link row ages out with no client event: a share is always looked at again.
     expect(decideBrainCleanIdleExit({ ...CLEAR, laneShares: 1 })).toMatchObject({ blocker: "lane_shares", retry: true });
     // A confirmed setting stops the polling; one that could not be read is looked at again.
     for (const [confirmed, unknown] of [
