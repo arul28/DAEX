@@ -1,0 +1,51 @@
+---
+title: "v1.2.145"
+description: "Release notes for DAEX v1.2.145, December 14, 2026"
+---
+
+DAEX 1.2.145 adds a chat-first home screen and a faster new-user sign-in, turns on automatic updates with canary-first rollouts, puts a lane's Expo preview on your phone in one tap, and makes DAEX faster across the desktop, the brain and the iPhone app.
+
+## New
+
+- A chat-first home screen and streamlined onboarding let you start a chat the moment DAEX opens (#3210).
+- New-user sign-in is GitHub-first, with one screen to install and authorize GitHub access and a free DAEX Cloud connect step (#3383, #3414).
+- Automatic updates are on by default, install when DAEX is idle, and show quiet drift for your other machines (#3277, #3264).
+- Update all updates one machine first, then the rest, and health check-ins can brake or promote a rollout by themselves (#3343, #3347, #3379).
+- Put a lane's running Expo preview on your phone from DAEX Mobile or the desktop, with a 1-tap Expo Go preview and AppDrop sharing (#3260, #3346).
+- One `daex apple release` and `daex apple plan` cover your own Mac, another Mac and DAEX Cloud, and pick the right build, device and sharing route in one step (#3258, #3259, #3279).
+- App Store Connect has its own home and one shared integration page (#3364).
+- Antigravity usage pools across several accounts and syncs live quota between machines (#3267).
+- daex.dev has a new homepage, pricing and product pages, now served on Cloudflare with a choice of installer (#3300, #3367).
+
+## Improved
+
+- DAEX is faster almost everywhere: remote chat opens, long chats, typing, wide folders, streaming text, cold start and idle CPU (#3274, #3290, #3385, #3388, #3389, #3392, #3393, #3404).
+- The brain uses less memory: it gives back finished agents, rests when it is the only device, skips idle probes, and exits to 0 MB when nothing needs it (#3362, #3363, #3387).
+- Claude chats start faster with connected apps, which now share one MCP server in the brain, and send shorter first-turn instructions (#3360, #3384, #3395).
+- Plan cards for Apple work show every real option in plain words, and agents wait for your pick (#3348, #3377, #3408).
+- AI providers are up to date, and sign-in, approvals and usage stay correct when you switch models or accounts (#3354, #3378).
+- Preview your own app folder free on your other Macs, and your own app folder gets every route: phone, install link, cloud iPhone and TestFlight (#3370, #3405).
+- The `daex` CLI starts faster and gives clearer refusals, did-you-mean hints and update track answers (#3368, #3397, #3400).
+- Cloud computers recover faster after a wake, and warm snapshots retry short publish errors (#3302, #3415).
+
+## Fixed
+
+- Remote updates protect active chats, and a refused remote update reaches the asking computer in seconds with a Stop waiting option (#3285, #3399, #3417).
+- A bare drive letter in inline code no longer crashes chat drawing, and a render error stays inside its message (#3413).
+- A scrolled-up reader stays in place, and Jump to latest takes the click (#3380).
+- Upgraded projects keep working when the home move left both `.ade` and `.daex` (#3355).
+- Codex honors Full access for file changes, shows when a computer needs sign-in, and refuses Windows path spellings that escape command auto-approval (#3352, #3353, #3361).
+- Scouts resume after restarts, OpenCode stops servers no chat can reuse, and a just-expired provider sign-in stays visible in Usage (#3265, #3345, #3357).
+- Update feeds stay up through GitHub rate limits, and the version pill reports the active fast layer (#3403, #3410).
+- Audit fixes harden secret redaction, sync, providers, Workers, PRs and cloud iPhone installs across 13 providers (#3284, #3291, #3292, #3294, #3295, #3296, #3269, #3261, #3275).
+
+## Windows
+
+- Brain child processes and hot sync file reads no longer block the Windows brain (#3412).
+- Windows apple plan folders and the Windows lane lock key work correctly (#3356, #3400).
+
+## iOS
+
+- A new DAEX Mobile design with multi-device layouts, workstream groups, lane state groups and a full-width chat (#3278, #3301).
+- The plan card matches the desktop card, and PR lists, details and checks load fast with caching (#3396, #3416).
+- The Hub, Work list and roster stay fast with several computers streaming, and weak cellular links stay steady (#3297, #3394).

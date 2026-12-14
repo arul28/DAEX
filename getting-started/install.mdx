@@ -105,7 +105,7 @@ Behind a company proxy, set `HTTPS_PROXY` (and `NO_PROXY` for hosts that skip it
 Open DAEX and you land on the welcome screen, then the sign-in card. DAEX needs a free account: it is what connects your machines, DAEX Cloud, your phone and the web to each other.
 
 - Select **Sign in or create account** to sign in in the browser of this machine.
-- Select **Sign in with your phone or another device** to get a QR code and a short code. Scan the QR code with your phone, or enter the code on a different computer. Your password is never typed on this machine, which is what you want on a VM or a shared computer.
+- Select **Sign in from your phone or another device** to get a QR code and a short code. Scan the QR code with your phone, or enter the code on a different computer. Your password is never typed on this machine, which is what you want on a VM or a shared computer.
 
 After you sign in, a short setup shows which coding agents can run here (with sign-in for the ones that can't), then offers to bring in the Git projects your agents already worked in on this computer, with their recent chats if you want them.
 
@@ -115,7 +115,7 @@ The brain and the `daex` CLI work on the machine itself with no account. Run `da
 
 ## Updates
 
-DAEX keeps itself current: it downloads new releases in the background and applies them on relaunch. Installed with Homebrew? Run `brew upgrade --cask daex` instead.
+DAEX keeps itself current: it downloads new releases in the background and installs them by itself when DAEX is idle. To install only when you choose, turn off **Install updates automatically** in **Settings › General**. Installed with Homebrew? Run `brew upgrade --cask daex` instead.
 
 Want new builds every few hours? Switch this machine to the **Beta** track with **Update track** in **Settings › General**. Beta builds come from `main`, show an orange icon, and use the same install, data and `daex` CLI; stable releases promote a beta that has already run. See [DAEX Beta](/getting-started/daex-beta).
 
