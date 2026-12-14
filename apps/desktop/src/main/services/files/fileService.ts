@@ -807,7 +807,24 @@ export function createFileService({
     }
 
     if (unresolved.length === 0) return;
-    const ignoredSet = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: unresolved });
+    // check-ignore scans the index for each input. For wide sibling batches,
+    // ask Git once which exact paths are tracked. Keep the guest --no-index
+    // checks separate: even tracked files can be private there.
+    let candidates = unresolved;
+    if (unresolved.length >= 128) {
+      const parent = unresolved[0].slice(0, unresolved[0].lastIndexOf("/") + 1);
+      if (unresolved.every((file) => file.startsWith(parent) && file.lastIndexOf("/") === parent.length - 1)) {
+        const listed = await runGit(["--literal-pathspecs", "ls-files", "-z", "--", parent || "."], {
+          cwd: rootPath,
+          timeoutMs: 7_000,
+        });
+        if (listed.exitCode === 0 && !listed.stdoutTruncated) {
+          const tracked = new Set(listed.stdout.split("\0"));
+          candidates = unresolved.filter((file) => !tracked.has(file));
+        }
+      }
+    }
+    const ignoredSet = await runGitCheckIgnoreBatch({ cwd: rootPath, paths: candidates });
     if (!ignoredSet) return;
     for (const normalized of unresolved) {
       const cacheKey = `${rootPath}::${normalized}`;

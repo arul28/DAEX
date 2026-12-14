@@ -160,6 +160,8 @@ export function shellRunTerminalTitle(script: string): string {
  * state.
  */
 function plainTerminalOutput(raw: string): string {
+  // Plain logs need no escape processing or per-line redraw handling.
+  if (!raw.includes("\x1b") && !raw.includes("\r") && !raw.includes("\b")) return raw.replace(/\n+$/, "");
   return stripAnsiWithOptions(raw, { preserveCarriageReturns: true })
     .replace(/\r+\n/g, "\n")
     .split("\n")

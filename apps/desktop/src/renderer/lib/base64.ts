@@ -14,6 +14,16 @@ export { bytesToBase64 };
 
 /** Decode base64 into a fresh byte array (no shared or offset buffer). */
 export function base64ToBytes(value: string): Uint8Array<ArrayBuffer> {
+  const native = (Uint8Array as typeof Uint8Array & {
+    fromBase64?: (encoded: string) => Uint8Array<ArrayBuffer>;
+  }).fromBase64;
+  if (native) {
+    try {
+      return native.call(Uint8Array, value);
+    } catch {
+      // Preserve atob's handling of padding and invalid input.
+    }
+  }
   const binary = atob(value);
   const bytes = new Uint8Array(new ArrayBuffer(binary.length));
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);

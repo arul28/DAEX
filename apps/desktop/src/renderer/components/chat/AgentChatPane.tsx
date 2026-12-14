@@ -1,3 +1,4 @@
+import { base64ToBytes } from "../../lib/base64";
 import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
@@ -5174,7 +5175,7 @@ async function readMachineFile(filePath: string, pin: OpenProjectBinding | null)
   if (!match) throw new Error(`${BRAND.NAME} couldn't read the file on this machine`);
   const body = match[3] ?? "";
   const bytes = match[2]
-    ? Uint8Array.from(atob(body), (char) => char.charCodeAt(0))
+    ? base64ToBytes(body)
     : new TextEncoder().encode(decodeURIComponent(body));
   return { bytes, contentType: match[1] || "application/octet-stream" };
 }

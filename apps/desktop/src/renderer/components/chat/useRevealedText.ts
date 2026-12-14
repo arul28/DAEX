@@ -228,7 +228,7 @@ export function useSplitRevealed(
   let segments: readonly string[];
   if (previous && settled === previous.settled) {
     segments = previous.segments;
-  } else if (resumable && previous && settled.startsWith(previous.settled)) {
+  } else if (resumable && previous && settled.slice(0, previous.settled.length) === previous.settled) {
     segments = [...previous.segments, settled.slice(previous.settled.length)];
   } else {
     segments = settled.length > 0 ? [settled] : [];

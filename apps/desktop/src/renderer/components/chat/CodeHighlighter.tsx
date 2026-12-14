@@ -443,7 +443,7 @@ function HighlightedCodeInner({
     && state.language === language
     && state.themeKey === codeTheme.key
     && state.code.length > 0
-    && code.startsWith(state.code),
+    && code.slice(0, state.code.length) === state.code,
   );
   const canAppendStreamingLines = Boolean(
     hasHighlightedPrefix
