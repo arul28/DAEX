@@ -2752,11 +2752,25 @@ func isQuestionInputToolName(_ tool: String) -> Bool {
 /// Memo for pure `String -> Value` functions the timeline builders call once
 /// per envelope (a regex per tool call or per subagent progress row added up
 /// to milliseconds per rebuild). Exact: it stores the function's own result
-/// for the exact input. Bounded by clearing, and lock-guarded because the
-/// builders run on thread-engine actors and the main actor alike.
+/// for the exact input, down to its UTF-8 bytes — `String` equality treats
+/// canonically equivalent spellings as one, and a redaction pattern does not.
+/// Bounded by clearing, and lock-guarded because the builders run on
+/// thread-engine actors and the main actor alike.
 final class WorkPureStringMemo<Value>: @unchecked Sendable {
+  private struct ExactKey: Hashable {
+    let text: String
+
+    static func == (lhs: ExactKey, rhs: ExactKey) -> Bool {
+      lhs.text.utf8.elementsEqual(rhs.text.utf8)
+    }
+
+    func hash(into hasher: inout Hasher) {
+      for byte in text.utf8 { hasher.combine(byte) }
+    }
+  }
+
   private let lock = NSLock()
-  private var values: [String: Value] = [:]
+  private var values: [ExactKey: Value] = [:]
   private let capacity: Int
   private let compute: (String) -> Value
 
@@ -2766,8 +2780,9 @@ final class WorkPureStringMemo<Value>: @unchecked Sendable {
   }
 
   func callAsFunction(_ input: String) -> Value {
+    let key = ExactKey(text: input)
     lock.lock()
-    if let cached = values[input] {
+    if let cached = values[key] {
       lock.unlock()
       return cached
     }
@@ -2775,7 +2790,7 @@ final class WorkPureStringMemo<Value>: @unchecked Sendable {
     let value = compute(input)
     lock.lock()
     if values.count >= capacity { values.removeAll(keepingCapacity: true) }
-    values[input] = value
+    values[key] = value
     lock.unlock()
     return value
   }

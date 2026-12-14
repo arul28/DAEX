@@ -901,13 +901,16 @@ private let hubProjectPresentationMemo = WorkKeyedLastValueMemo<
 
 /// A value derived from chats whose board state also reads the clock: a
 /// snooze ends or a scheduled wake passes (`hubChatBoardState`). It is
-/// fresh until the earliest such moment still ahead when it was made.
+/// fresh from when it was made until the earliest such moment still ahead
+/// then; a clock set back before it was made also makes it stale.
 struct HubClockBoundValue<Value> {
   let value: Value
+  let madeAt: Date
   let validUntil: Date?
 
   init(value: Value, chats: [RemoteRosterChat], now: Date) {
     self.value = value
+    madeAt = now
     var earliest: Date?
     for chat in chats {
       // Matching `isSessionSnoozed` and `workScheduledWakeIsPending`.
@@ -921,7 +924,7 @@ struct HubClockBoundValue<Value> {
   }
 
   func isFresh(at now: Date) -> Bool {
-    validUntil.map { now < $0 } ?? true
+    now >= madeAt && validUntil.map { now < $0 } ?? true
   }
 }
 
