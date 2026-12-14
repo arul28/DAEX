@@ -298,13 +298,13 @@ describe("lifecycle email guards", () => {
     const HOUR = 60 * 60_000;
     const data = sqliteD1();
     const env = environment(data.DB);
-    const [bare, bareOptedOut, bareCategoryOut, bareWelcomed, bareTooOld, bareTooNew, bareWorked] = await pickIds("b", false, 7, "no_computer_day1");
+    const [bare, bareOptedOut, bareCategoryOut, bareWelcomed, bareTooOld, bareTooNew, bareWorked, removedComputer] = await pickIds("b", false, 8, "no_computer_day1");
     const [bareHeld] = await pickIds("bh", true, 1, "no_computer_day1");
     const [cloud, project, cloudChatted, desktopOld, freeModels, laned, paidTurn, launched, cloudInternal, refusedOnly, desktopIdle, desktopChatted] = await pickIds("c", false, 12, "no_chat_day1");
     const signup = (id: string, ageMs: number, welcome?: "sent") =>
       data.exec("insert into welcome_emails (user_id, signed_up_at, due_at, finished_at, outcome) values (?, ?, ?, ?, ?)",
         id, tick - ageMs, tick - ageMs + DAY, welcome ? tick - ageMs + DAY : null, welcome ?? null);
-    for (const id of [bare, bareOptedOut, bareCategoryOut, bareHeld, bareWorked, cloud, project, cloudChatted, desktopOld, freeModels, laned, paidTurn, launched, cloudInternal, refusedOnly, desktopIdle, desktopChatted]) signup(id!, 20 * HOUR);
+    for (const id of [bare, bareOptedOut, bareCategoryOut, bareHeld, bareWorked, removedComputer, cloud, project, cloudChatted, desktopOld, freeModels, laned, paidTurn, launched, cloudInternal, refusedOnly, desktopIdle, desktopChatted]) signup(id!, 20 * HOUR);
     signup(bareWelcomed!, 20 * HOUR, "sent");
     signup(bareTooOld!, 37 * HOUR);
     signup(bareTooNew!, 17 * HOUR);
@@ -328,6 +328,8 @@ describe("lifecycle email guards", () => {
     data.exec("insert into machines (user_id, machine_key, last_seen_at, created_at) values (?, 'mk-laptop', ?, ?)", desktopOld, tick, tick - HOUR);
     data.exec("insert into machines (user_id, machine_key, last_seen_at, created_at, chat_started) values (?, 'mk-laptop', ?, ?, 0)", desktopIdle, tick, tick - HOUR);
     data.exec("insert into machines (user_id, machine_key, last_seen_at, created_at, chat_started) values (?, 'mk-laptop', ?, ?, 1)", desktopChatted, tick, tick - HOUR);
+    // A computer removed from the account: its row (and its answer) is gone, a revocation stays.
+    data.exec("insert into revoked_machines (user_id, machine_key, revoked_at, reason) values (?, 'mk-laptop', ?, 'removed')", removedComputer, tick - HOUR);
     // The work the server sees.
     data.exec("insert into cloud_chat_copies (user_id, machine_key, chat_id, r2_key, updated_at) values (?, ?, 'chat-1', 'r2/chat-1', ?)", cloudChatted, `mk-${cloudChatted}`, tick - HOUR);
     data.exec("insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at) values (?, 'chat-2', ?, ?)", freeModels, tick - HOUR, tick - HOUR);

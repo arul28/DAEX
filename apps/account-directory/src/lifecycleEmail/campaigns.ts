@@ -198,7 +198,8 @@ const winback: LifecycleCampaign = {
 // day mostly comes back; one who doesn't mostly never does, so day 3 is late.
 //
 // - `no_computer_day1`: nothing set up: no computer of its own (`machines`,
-//   `forgotten_machines`), no DAEX Cloud computer (any row, deleted too) and
+//   `forgotten_machines`, removed ones in `revoked_machines`), no DAEX Cloud
+//   computer (any row, deleted too) and
 //   no project (`account_projects`, removed too).
 // - `no_chat_day1`: set up (a computer, a DAEX Cloud computer or a project)
 //   but no work anywhere (`accountWorkSql`). Chats on a person's own computer
@@ -227,6 +228,7 @@ const DAY1_RETRY_AFTER_MS = 2 * HOUR_MS;
 const anySetupSql = (alias: string): string => `(
   exists (select 1 from machines m where m.user_id = ${alias}.user_id)
   or exists (select 1 from forgotten_machines f where f.user_id = ${alias}.user_id)
+  or exists (select 1 from revoked_machines r where r.user_id = ${alias}.user_id)
   or exists (select 1 from cloud_computers c where c.user_id = ${alias}.user_id)
   or exists (select 1 from account_projects p where p.user_id = ${alias}.user_id))`;
 
@@ -235,12 +237,15 @@ const anySetupSql = (alias: string): string => `(
  * the server cannot read: a machine that is no DAEX Cloud computer of the
  * account's (a DAEX Cloud computer's brain signs in as a machine with the
  * computer's key) and has never said whether an agent ran on it (an older
- * build), or a forgotten machine (its row, and its answer, are gone).
+ * build), or one forgotten or removed from the account ("Remove" deletes the
+ * row and leaves a revocation): its row, and its answer, are gone.
  */
 const unknownComputerSql = (alias: string): string => `(
   exists (select 1 from machines m where m.user_id = ${alias}.user_id and m.chat_started is null
     and not exists (select 1 from cloud_computers c where c.user_id = m.user_id and lower(c.machine_key) = lower(m.machine_key)))
-  or exists (select 1 from forgotten_machines f where f.user_id = ${alias}.user_id))`;
+  or exists (select 1 from forgotten_machines f where f.user_id = ${alias}.user_id)
+  or exists (select 1 from revoked_machines r where r.user_id = ${alias}.user_id
+    and not exists (select 1 from cloud_computers c where c.user_id = r.user_id and lower(c.machine_key) = lower(r.machine_key))))`;
 
 /**
  * SQL: any work the server sees for the account `alias.user_id`: a DAEX Cloud
