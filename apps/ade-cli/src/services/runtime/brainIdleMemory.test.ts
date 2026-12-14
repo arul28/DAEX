@@ -203,4 +203,49 @@ describe("unattended agent release", () => {
     noteUserClientOpened("desktop");
     noteUserClientClosed("desktop", null);
   });
+
+  it("gives back a kept turn's provider within seconds of its end after a quit, unless a client returns first", async () => {
+    vi.useFakeTimers();
+    // A fresh module: the wake hold an earlier test set runs on the real monotonic clock.
+    vi.resetModules();
+    const { noteAgentTurnSettled, noteDesktopQuitting, noteUserClientClosed, noteUserClientOpened, onDesktopQuitNoted } = await import("./brainIdleMemory");
+    // At quit the turn still runs: its runtime is kept.
+    let turnRunning = true;
+    const releaseUnattendedRuntimes = vi.fn((_idleMs: number) => (turnRunning ? { released: 0, kept: 1 } : { released: 1, kept: 0 }));
+    const runtime = {
+      agentChatService: { hasActiveWorkloads: () => turnRunning, releaseUnattendedRuntimes },
+      ptyService: { list: () => [] },
+    } as unknown as AdeRuntime;
+    const sources = { listRuntimes: vi.fn(() => [runtime]) };
+    const exitLooks = vi.fn();
+    const unsubscribe = onDesktopQuitNoted(exitLooks);
+
+    noteUserClientOpened("desktop");
+    expect(noteDesktopQuitting(sources)).toMatchObject({ releasedAgents: 0, keptAgents: 1 });
+    noteUserClientClosed("desktop", sources);
+    exitLooks.mockClear();
+
+    // The turn ends: its provider goes well before the 15 s unattended pass,
+    // and the clean idle exit looks again at once.
+    turnRunning = false;
+    noteAgentTurnSettled();
+    await vi.advanceTimersByTimeAsync(2_000);
+    const quick = releaseUnattendedRuntimes.mock.calls.filter(([idleMs]) => idleMs < 15_000);
+    expect(quick.length).toBe(2);
+    expect(exitLooks).toHaveBeenCalled();
+
+    // Another quit with a turn kept; a desktop reconnects before it ends: nothing goes.
+    turnRunning = true;
+    noteUserClientOpened("desktop");
+    noteDesktopQuitting(sources);
+    noteUserClientClosed("desktop", sources);
+    turnRunning = false;
+    noteAgentTurnSettled();
+    noteUserClientOpened("desktop");
+    const before = releaseUnattendedRuntimes.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(releaseUnattendedRuntimes.mock.calls.length).toBe(before);
+
+    unsubscribe();
+  });
 });

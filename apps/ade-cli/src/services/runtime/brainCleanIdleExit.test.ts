@@ -124,7 +124,9 @@ describe("brain clean idle exit", () => {
   it("counts a signed-in machine as alone only from a good directory list naming nothing else, and asks only when it decides", async () => {
     const row = (machineKey: string) => ({ machineKey }) as AdeAccountMachine;
     expect(countOtherAccountMachines({ state: "ok", machines: [row(" MK_Local ")] }, "mk_local")).toBe(0);
-    expect(countOtherAccountMachines({ state: "ok", machines: [] }, "mk_local")).toBe(0);
+    // An empty or partial reply that leaves this machine out proves nothing.
+    expect(countOtherAccountMachines({ state: "ok", machines: [] }, "mk_local")).toBeNull();
+    expect(countOtherAccountMachines({ state: "ok", machines: [row("mk_cloud")] }, "mk_local")).toBeNull();
     expect(countOtherAccountMachines({ state: "ok", machines: [row("mk_local"), row("mk_cloud")] }, "mk_local")).toBe(1);
     expect(countOtherAccountMachines({ state: "unavailable", machines: [] }, "mk_local")).toBeNull();
     expect(countOtherAccountMachines({ state: "ok", machines: [row("mk_local")] }, null)).toBeNull();
@@ -143,6 +145,7 @@ describe("brain clean idle exit", () => {
       pairedDevices: () => patch.pairedDevices ?? 0,
       accountSignedIn: () => true,
       accountOtherMachines: patch.machines ?? accountOtherMachines,
+      hostedLaneShares: () => 0,
       scouts: () => 0,
       updateInFlight: () => false,
     });

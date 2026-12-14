@@ -9,9 +9,12 @@ const OTHER_MACHINES_DEADLINE_MS = 5_000;
 
 /**
  * The account's machines other than this one in a directory answer: 0 only
- * for a good list that names nothing but this machine (or nothing at all);
- * null for any other answer, or when this machine's key is unknown. Machines
- * the person forgot are not counted: they hid them from the account's list.
+ * for a good list that names this machine and nothing else. null for any
+ * other answer, when this machine's key is unknown, or when the list leaves
+ * this machine out: a signed-in machine is always on its account's list, so
+ * a list without it (an empty or partial reply the parser turned into `[]`)
+ * proves nothing. Machines the person forgot are not counted: they hid them
+ * from the account's list.
  */
 export function countOtherAccountMachines(
   listed: Pick<AdeAccountMachinesResult, "state" | "machines">,
@@ -20,7 +23,8 @@ export function countOtherAccountMachines(
   if (listed.state !== "ok") return null;
   const local = localMachineKey?.trim().toLowerCase();
   if (!local) return null;
-  return listed.machines.filter((machine) => machine.machineKey.trim().toLowerCase() !== local).length;
+  const others = listed.machines.filter((machine) => machine.machineKey.trim().toLowerCase() !== local).length;
+  return others === listed.machines.length ? null : others;
 }
 
 /**
@@ -57,7 +61,8 @@ export function createAccountOtherMachinesReader(args: {
         deadline.unref?.();
       }),
     ]).finally(() => clearTimeout(deadline));
-    if (!listed) return null;
+    // The account changed while the directory answered: that list is not this account's.
+    if (!listed || (args.account.getStatus().userId ?? null) !== userId) return null;
     const count = countOtherAccountMachines(listed, localKey);
     if (count != null) answer = { at: now, userId, count };
     return count;

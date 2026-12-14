@@ -40051,12 +40051,14 @@ async function runServe(
       { activeRemoteRunCount },
       { isMachineUpdateInFlight },
       { createAccountOtherMachinesReader },
+      { countHostedLaneSharesOnDisk },
     ] = await Promise.all([
       import("./serviceManager"),
       import("./services/runtime/brainIdleMemory"),
       import("./services/remoteMcp/remoteMcpRunner"),
       import("./services/runtime/machineUpdateInFlight"),
       import("./services/account/accountOtherMachines"),
+      import("./services/sync/headlessHostedLaneShares"),
     ]);
     try {
       serviceSupervised = isRuntimeServiceMainProcess();
@@ -40115,6 +40117,9 @@ async function runServe(
       accountSignedIn: () => accountSessionRetainsMachineOwnership(brainAccountAuthService.getStatus())
         || brainAccountUserId() != null,
       accountOtherMachines: readAccountOtherMachines,
+      // Every registered project, open or not: a guest's claim opens a closed one.
+      hostedLaneShares: () => projectRegistry.list()
+        .reduce((total, record) => total + countHostedLaneSharesOnDisk(record.rootPath), 0),
       // `scouts` is null here only when their optional start failed: unknown, not none.
       scouts: () => (scouts ? scouts.registry.read().bots.length : null),
       updateInFlight: isMachineUpdateInFlight,

@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import type { AdeRuntime } from "../../bootstrap";
 import type { RuntimeActivitySummary } from "../../../../desktop/src/shared/types/core";
-import { createLaneShareRightsStore } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import { writeJsonAtomic } from "./atomicJson";
 
 /**
@@ -169,7 +168,11 @@ export type BrainCleanIdleExitFacts = {
    * or an earlier fact already holds the brain (that fact is the one reported).
    */
   accountOtherMachines: number | null;
-  /** Lane shares and share links this machine hosts in any booted project (`countHosted`): their guests reach it over the relay. */
+  /**
+   * Lane shares and share links this machine hosts in any registered project,
+   * open or not (`countHosted`): their guests reach it over the relay. 0 also
+   * when never read (an earlier fact already holds the brain).
+   */
   laneShares: number | null;
   /** Enabled automation rules that run here, in any booted project, personal chats or the scouts scope. */
   automations: number | null;
@@ -316,6 +319,8 @@ export type BrainCleanIdleExitFactSources = {
    * every local fact is clear, so a held exit makes no request.
    */
   accountOtherMachines: () => Promise<number | null>;
+  /** Lane shares and share links hosted across every registered project (`headlessHostedLaneShares.ts`); throws when unknown. Read only when it decides. */
+  hostedLaneShares: () => number;
   /** Null when the scouts could not be started (unknown). */
   scouts: () => number | null;
   updateInFlight: () => boolean;
@@ -375,15 +380,18 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     accountSignedIn: readOrNull("account", sources.accountSignedIn),
     // Filled in below, and only when it decides the exit.
     accountOtherMachines: 0,
-    laneShares: perRuntime("lane_shares", (runtime) => createLaneShareRightsStore({ db: runtime.db }).countHosted()),
+    // Filled in below, and only when it decides the exit.
+    laneShares: 0,
     automations: perRuntime("automations", (runtime) => (runtime.automationService?.list() ?? [])
       .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
     linearIngress: linear == null ? null : linear > 0,
     scouts: readOrNull("scouts", sources.scouts),
     updateInFlight: sources.updateInFlight(),
   };
-  // The account directory is a network request: asked only when it is the one
-  // fact left, so a held exit (a turn running, a paired phone) never asks.
+  // Hosted shares are a database read per registered project, and the account
+  // directory a network request: each is asked only when it decides the exit,
+  // so a held exit (a turn running, a paired phone) asks neither.
+  if (decideBrainCleanIdleExit(facts).exit) facts.laneShares = readOrNull("lane_shares", sources.hostedLaneShares);
   if (facts.accountSignedIn === true && decideBrainCleanIdleExit(facts).exit) {
     facts.accountOtherMachines = await sources.accountOtherMachines().catch((error: unknown) => {
       sources.onReadFailed?.("account_machines", error);
