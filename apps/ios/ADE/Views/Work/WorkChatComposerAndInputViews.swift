@@ -1446,7 +1446,8 @@ struct WorkStructuredQuestionCard: View {
           onDecline: { await onDecline() },
           answerError: answerError,
           onRefresh: onRefreshApplePlan,
-          requestId: question.id
+          requestId: question.id,
+          macName: SyncService.shared.flatMap { $0.focusedMachineAccountName ?? $0.hostName }
         )
       } else {
         standardQuestionBody

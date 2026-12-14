@@ -192,9 +192,11 @@ struct WorkApplePlanCard: View {
     onDecline: @escaping @MainActor () async -> Bool,
     answerError: String? = nil,
     onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil,
-    requestId: String? = nil
+    requestId: String? = nil,
+    macName: String? = nil
   ) {
-    self.card = card
+    // The person is holding the iPhone the card talks about.
+    self.card = UIDevice.current.userInterfaceIdiom == .phone ? card.onThisIphone(macName: macName) : card
     self.busy = busy
     self.maxCardHeight = maxCardHeight
     self.onAnswer = onAnswer

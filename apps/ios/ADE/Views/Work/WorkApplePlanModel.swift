@@ -8,8 +8,8 @@ import Foundation
 
 struct WorkApplePlanOption: Hashable, Identifiable {
   let id: String
-  let label: String
-  let subtitle: String
+  var label: String
+  var subtitle: String
   /// "What you'll need", step by step. Empty from an older brain.
   var needs: [String] = []
   /// Roughly how long it takes ("About a minute"). Nil from an older brain.
@@ -30,6 +30,17 @@ struct WorkApplePlanOption: Hashable, Identifiable {
   var outsideReady: Bool? = nil
   /// The account machine this option runs on, for its usual icon and color.
   var machineKey: String? = nil
+  /// The brain's words for the person holding the iPhone (`onPhone`). Nil
+  /// from an older brain: the card then derives them from the row's kind.
+  var onPhone: WorkApplePlanPhoneText? = nil
+}
+
+/// A row's words when the person answers on the iPhone itself.
+struct WorkApplePlanPhoneText: Hashable {
+  var label: String?
+  var subtitle: String?
+  var needs: [String] = []
+  var setup: [String] = []
 }
 
 /// One "Before you can send it" line on a ship card.
@@ -48,7 +59,7 @@ struct WorkApplePlanCardModel: Hashable {
   var explainer: String? = nil
   /// What must be true first; the main button stays off while a line is not ok.
   var checklist: [WorkApplePlanCheck] = []
-  let options: [WorkApplePlanOption]
+  var options: [WorkApplePlanOption]
   let canRemember: Bool
   let rememberScopeLabel: String
 }
@@ -118,7 +129,16 @@ func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? 
       unavailable: planText(entry["unavailable"]),
       setup: planSteps(entry["setup"], limit: 10),
       outsideReady: planFlag(entry["outsideReady"]),
-      machineKey: planText(entry["machineKey"])
+      machineKey: planText(entry["machineKey"]),
+      onPhone: (entry["onPhone"] as? [String: Any]).flatMap { phone in
+        let text = WorkApplePlanPhoneText(
+          label: planText(phone["label"]),
+          subtitle: planText(phone["subtitle"]),
+          needs: planSteps(phone["needs"], limit: 8),
+          setup: planSteps(phone["setup"], limit: 10)
+        )
+        return text == WorkApplePlanPhoneText() ? nil : text
+      }
     )
   }
   guard !options.isEmpty else { return nil }
@@ -155,6 +175,78 @@ enum WorkApplePlanPicks {
   static func key(requestId: String?, planId: String) -> String { "\(requestId ?? ""):\(planId)" }
 }
 
+// MARK: - On this iPhone
+
+extension WorkApplePlanCardModel {
+  /// The card as the person holding the iPhone reads it: "this iPhone", the
+  /// Mac by name, no code to scan. The brain's `onPhone` words win; an older
+  /// brain's rows get words from their kind.
+  func onThisIphone(macName: String?) -> WorkApplePlanCardModel {
+    var card = self
+    let phones = options.filter { WorkApplePlanWords.tileKind($0) == .phone && $0.id != "physical-iphone" }.count
+    card.options = options.map { option in
+      var option = option
+      if let phone = option.onPhone {
+        option.label = phone.label ?? option.label
+        option.subtitle = phone.subtitle ?? option.subtitle
+        if !phone.needs.isEmpty { option.needs = phone.needs }
+        if !phone.setup.isEmpty { option.setup = phone.setup }
+        return option
+      }
+      WorkApplePlanPhoneWords.derive(&option, intent: intent, mac: macName, onlyPhone: phones <= 1)
+      return option
+    }
+    return card
+  }
+}
+
+/// Phone words for an older brain's rows, by kind.
+enum WorkApplePlanPhoneWords {
+  static func derive(_ option: inout WorkApplePlanOption, intent: String, mac: String?, onlyPhone: Bool) {
+    // "Arul's Mac Studio" reads as is; "Mac Studio" becomes "your Mac Studio".
+    let place = mac.map { $0.range(of: #"['’]s\b"#, options: .regularExpression) == nil ? "your \($0)" : $0 } ?? "your Mac"
+    let placeTitle = place.prefix(1).uppercased() + place.dropFirst()
+    switch WorkApplePlanWords.tileKind(option) {
+    case .phone:
+      // A ready phone keeps its name when there are two; one is this iPhone.
+      let ready = option.id.hasPrefix("physical-iphone:")
+      option.label = ready && !onlyPhone ? "Install on \(WorkApplePlanWords.cleanTitle(option.label))" : "Install on this iPhone"
+      option.subtitle = "\(placeTitle) installs it straight onto this iPhone. The quickest way to try changes."
+      option.needs = [
+        "\(placeTitle) installs the app on this iPhone directly, like Xcode does.",
+        "Free. With a free Apple ID the app works for 7 days, then I reinstall it.",
+      ]
+      if option.unavailable != nil, !option.setup.isEmpty {
+        option.setup = [
+          "Plug this iPhone into \(place) with a cable. After the first time, being on the same Wi‑Fi is enough.",
+          "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
+          "First time only: on this iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep it plugged in for a minute, then look again.",
+          "This iPhone asks to restart. After it restarts, unlock it, tap Turn On, then enter your passcode.",
+          "Keep this iPhone unlocked, then tap Check again.",
+        ]
+      }
+    case .link where intent == "my-iphone":
+      option.label = "Tap to install on this iPhone"
+      option.subtitle = "Opens an install link right here in Safari."
+      option.needs = [
+        "First time only: turn on Developer Mode on this iPhone (it restarts).",
+        "Install AppDrop’s VPN profile when Safari asks. It stays on this iPhone and is only used to install the app.",
+        "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days.",
+      ]
+    case .expo:
+      option.label = "Open in Expo Go on this iPhone"
+      option.subtitle = "Opens right here in the Expo Go app. Changes show up instantly."
+      option.needs = [
+        "Install Expo Go from the App Store (free).",
+        "Your app opens in Expo Go on this iPhone. There's no code to scan.",
+        "Your computer sends the app to this iPhone, so it works while your computer is on.",
+      ]
+    default:
+      break
+    }
+  }
+}
+
 // MARK: - Words (desktop `ApplePlanCard.tsx`)
 
 enum WorkApplePlanTileKind {
@@ -172,7 +264,7 @@ enum WorkApplePlanWords {
     if id.contains("testflight") || id.hasPrefix("release-") { return .flight }
     if id.hasPrefix("share-static-proof") { return .shot }
     if id.hasPrefix("expo-go") { return .expo }
-    return id.hasPrefix("physical-iphone:") ? .phone : .mac
+    return id == "physical-iphone" || id.hasPrefix("physical-iphone:") ? .phone : .mac
   }
 
   /// The brain refused an answer because the plan changed under the card.
@@ -243,11 +335,11 @@ enum WorkApplePlanWords {
     case .setup: verb = option.id == "connect-asc" ? "Connect Apple account" : title
     case _ where option.costOutside && option.outsideReady == false: verb = "Connect Apple account"
     case _ where intent == "ship": verb = "Send to TestFlight"
-    case .link: verb = "Create install link"
+    case .link: verb = title.hasPrefix("Tap to install") ? "Install with a link" : "Create install link"
     case .flight: verb = "Send to TestFlight"
     case .expo: verb = "Open in Expo Go"
     case .shot: verb = "Make screenshots"
-    case .phone: verb = "Install on my iPhone"
+    case .phone: verb = title.hasPrefix("Install on ") ? title : "Install on my iPhone"
     case .cloud where intent == "preview": verb = "Open on \(Brand.cloudName) iPhone"
     case _ where intent == "test": verb = "Run tests on \(where_)"
     case _ where title.range(of: #"^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b"#, options: .regularExpression) != nil:
@@ -314,7 +406,17 @@ enum WorkApplePlanCardFixtures {
       ]]
     case "my-iphone":
       card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How do you want to test the app on your phone?", "options": [
-        opt(["id": "physical-iphone:arul", "label": "Plug in your iPhone", "subtitle": "Installs straight from your Mac. The quickest way to try changes.",
+        // The brain's own phone words (`onPhone`); the other rows are derived on the phone.
+        opt(["id": "physical-iphone", "label": "Plug in your iPhone",
+             "onPhone": ["label": "Install on this iPhone",
+                         "subtitle": "Your Mac Studio installs it straight onto this iPhone. The quickest way to try changes.",
+                         "setup": [
+                           "Plug this iPhone into your Mac Studio with a cable. After the first time, being on the same Wi‑Fi is enough.",
+                           "Unlock this iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
+                           "First time only: on this iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode.",
+                           "This iPhone asks to restart. After it restarts, unlock it, tap Turn On, then enter your passcode.",
+                           "Keep this iPhone unlocked, then tap Check again.",
+                         ]], "subtitle": "Installs straight from your Mac. The quickest way to try changes.",
              "needs": ["Your Mac installs the app on your iPhone directly, like Xcode does.", "Free. With a free Apple ID the app works for 7 days, then I reinstall it."],
              "unavailable": "Not connected",
              "setup": [
@@ -327,7 +429,7 @@ enum WorkApplePlanCardFixtures {
         opt(["id": "appdrop", "label": "Install link", "subtitle": "Open a link, add a VPN profile, and the app installs on your phone.",
              "needs": ["First time only: turn on Developer Mode on the phone (needs a restart).", "Install AppDrop’s VPN profile when it asks. It stays on the phone and is only used to install the app.", "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days."],
              "eta": "5–10 min the first time", "recommended": true]),
-        opt(["id": "expo-go", "label": "Expo Go", "subtitle": "Scan a code to open it in the Expo Go app. Changes show up instantly.",
+        opt(["id": "expo-go-phone", "label": "Expo Go", "subtitle": "Scan a code to open it in the Expo Go app. Changes show up instantly.",
              "needs": ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera.", "Your computer sends the app to your phone, so it works while your computer is on. It isn’t installed as its own app."],
              "eta": "About 1 min"]),
         opt(["id": "testflight", "label": "TestFlight", "subtitle": "Install from Apple’s TestFlight app. Lasts 90 days and is easy to share.",
@@ -339,6 +441,10 @@ enum WorkApplePlanCardFixtures {
         opt(["id": "appdrop", "label": "Install link", "subtitle": "Send a link. Each friend sets up their iPhone once.",
              "needs": ["Each friend turns on Developer Mode and installs AppDrop’s VPN profile the first time.", "With a free Apple ID, the app needs refreshing every 7 days."],
              "eta": "5–10 min per friend", "recommended": true]),
+        // The resolver's own Expo Go row (the desktop mock leaves it out).
+        opt(["id": "expo-go-phone", "label": "Expo Go", "subtitle": "Scan a code to open it in the Expo Go app. Changes show up instantly.",
+             "needs": ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera.", "Your computer sends the app to your phone, so it works while your computer is on. It isn’t installed as its own app."],
+             "eta": "About 1 min"]),
         opt(["id": "testflight", "label": "TestFlight", "subtitle": "Friends install from Apple’s TestFlight app. No setup on their phones.",
              "needs": testflightNeeds, "eta": "15–30 min", "costBadge": "Needs paid Apple account", "costOutside": true, "outsideReady": true]),
       ]]
