@@ -249,14 +249,19 @@ the repo.
 The day-1 nudges (`no_computer_day1`, `no_chat_day1`, category `onboarding`)
 run from the cron, 18 to 36 hours after sign-up, for accounts the day-2
 welcome email hasn't reached. `no_computer_day1`: no computer of its own, no
-DAEX Cloud computer and no project. `no_chat_day1`: a DAEX Cloud computer or a
-project, no computer of its own running DAEX (its chats never reach the
-server, so an active desktop user can't be told from an idle one), and no
-work the server sees (a DAEX Cloud chat, message, session or chat launch, a
-DAEX Free Models chat, a pay-per-use turn, a lane beyond the primary one, an
-automation, or any of the account's own ad, card or DAEX Free Models day
-counts since sign-up, refused calls included). One that goes first holds the welcome email back
-through the shared cap; a held-out account still gets the welcome email.
+DAEX Cloud computer and no project. `no_chat_day1`: a computer, a DAEX Cloud
+computer or a project, and no work anywhere: no computer of the account's
+saying an agent ran on it (`machines.chat_started`, sent on every heartbeat by
+builds that know it, from the brain's `chatStartedMarker.ts`; desktop chats
+never reach the server otherwise), and none the server sees (a DAEX Cloud
+chat, message, session or chat launch, a DAEX Free Models chat, a pay-per-use
+turn, a lane beyond the primary one, an automation, or any of the account's
+own ad, card or DAEX Free Models day counts since sign-up, refused calls
+included). A computer of its own that says nothing (a build from before the
+field, or a removed one) keeps the account out. One that goes first holds the
+welcome email back through the shared cap; a held-out account still gets the
+welcome email. The welcome email itself skips an account with any of that
+work (`skipped_active`).
 
 ## Testing ads end to end
 

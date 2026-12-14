@@ -14,7 +14,8 @@
  * while DAEX runs, so it says "DAEX was running", not "the person used it"),
  * DAEX Cloud computers and their metered days, saved chat copies of DAEX
  * Cloud chats (`cloud_chat_copies`), the lane index (`account_lane_index`),
- * projects (`account_projects`) and the work the server sees (`serverWorkSql`).
+ * projects (`account_projects`) and all the work it knows of (`accountWorkSql`,
+ * with each computer's "an agent ran here", `machines.chat_started`).
  * The exceptions: `winback`'s recipient list, imported once from PostHog by
  * the owner (`scripts/cloud-owner.mjs winback`), and `launch_live`, which
  * pages through every Clerk account (`scripts/cloud-owner.mjs launch-live`).
@@ -199,12 +200,14 @@ const winback: LifecycleCampaign = {
 // - `no_computer_day1`: nothing set up: no computer of its own (`machines`,
 //   `forgotten_machines`), no DAEX Cloud computer (any row, deleted too) and
 //   no project (`account_projects`, removed too).
-// - `no_chat_day1`: set up on DAEX Cloud or the web (a DAEX Cloud computer or
-//   a project) but no work the server can see (`SERVER_WORK_SQL`). An account
-//   with a computer of its own running DAEX is never a recipient: chats on a
-//   person's own computer never reach the server (only pay-per-use turns and
-//   DAEX Free Models calls do), so the server cannot tell an active desktop
-//   user from an idle one, and an active user must never get this email.
+// - `no_chat_day1`: set up (a computer, a DAEX Cloud computer or a project)
+//   but no work anywhere (`accountWorkSql`). Chats on a person's own computer
+//   never reach the server, so each computer says on its heartbeat whether an
+//   agent has run on it (`machines.chat_started`, the brain's
+//   `chatStartedMarker.ts`). A computer that says nothing (a build from before
+//   it could, or a removed one) keeps the account out: the server cannot tell
+//   an active person there from an idle one, and an active person must never
+//   get this email.
 //
 // With the welcome email: it is due a day after sign-up. These start at 18
 // hours, so when one goes first, its claim holds the welcome email back (the
@@ -228,12 +231,14 @@ const anySetupSql = (alias: string): string => `(
   or exists (select 1 from account_projects p where p.user_id = ${alias}.user_id))`;
 
 /**
- * SQL: the account `alias.user_id` has a computer of its own: a signed-in or
- * forgotten machine that is no DAEX Cloud computer of the account's (a DAEX
- * Cloud computer's brain signs in as a machine with the computer's key).
+ * SQL: the account `alias.user_id` has a computer of its own whose activity
+ * the server cannot read: a machine that is no DAEX Cloud computer of the
+ * account's (a DAEX Cloud computer's brain signs in as a machine with the
+ * computer's key) and has never said whether an agent ran on it (an older
+ * build), or a forgotten machine (its row, and its answer, are gone).
  */
-const ownComputerSql = (alias: string): string => `(
-  exists (select 1 from machines m where m.user_id = ${alias}.user_id
+const unknownComputerSql = (alias: string): string => `(
+  exists (select 1 from machines m where m.user_id = ${alias}.user_id and m.chat_started is null
     and not exists (select 1 from cloud_computers c where c.user_id = m.user_id and lower(c.machine_key) = lower(m.machine_key)))
   or exists (select 1 from forgotten_machines f where f.user_id = ${alias}.user_id))`;
 
@@ -260,6 +265,16 @@ const serverWorkSql = (alias: string): string => `(
   or exists (select 1 from cloud_automations w9 where w9.user_id = ${alias}.user_id))`;
 
 /**
+ * SQL: any work at all for the account `alias.user_id`: the work the server
+ * sees (`serverWorkSql`), or a computer of the account's (its own or a DAEX
+ * Cloud one) saying an agent has run on it. Also the welcome email's
+ * "already active" check (`welcomeEmail.ts`).
+ */
+export const accountWorkSql = (alias: string): string => `(
+  ${serverWorkSql(alias)}
+  or exists (select 1 from machines wm where wm.user_id = ${alias}.user_id and wm.chat_started = 1))`;
+
+/**
  * SQL: the UTC days (`YYYY-MM-DD`, as `cloud_sponsored_days.day`) from the
  * sign-up of `alias` to 2 days later, which hold the 36-hour window: exact
  * lookups on that table's `(day, user_id, kind)` key, never a scan.
@@ -272,12 +287,12 @@ const welcomedSql = (alias: string): string =>
   `exists (select 1 from welcome_emails we where we.user_id = ${alias}.user_id and we.outcome = 'sent')`;
 
 /** What the day-1 nudges re-check at send time, in one read. */
-type Day1State = { signed_up_at: number; has_setup: number; own_computer: number; has_work: number; welcomed: number };
+type Day1State = { signed_up_at: number; has_setup: number; unknown_computer: number; has_work: number; welcomed: number };
 
 async function day1State(db: D1Database, userId: string): Promise<Day1State | null> {
   return db.prepare(`
-    select w.signed_up_at, ${anySetupSql("w")} as has_setup, ${ownComputerSql("w")} as own_computer,
-      ${serverWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed
+    select w.signed_up_at, ${anySetupSql("w")} as has_setup, ${unknownComputerSql("w")} as unknown_computer,
+      ${accountWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed
     from welcome_emails w where w.user_id = ?
   `).bind(userId).first<Day1State>();
 }
@@ -326,7 +341,7 @@ const noComputerDay1: LifecycleCampaign = {
   idempotencyKey: idempotencyFor("lifecycle-no-computer-day1", "no_computer_day1"),
   runsAt: () => true,
   retryAfterMs: DAY1_RETRY_AFTER_MS,
-  candidates: (db, now, limit) => day1Candidates(db, "no_computer_day1", `not ${anySetupSql("w")} and not ${serverWorkSql("w")}`, now, limit),
+  candidates: (db, now, limit) => day1Candidates(db, "no_computer_day1", `not ${anySetupSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName }) {
     const state = await day1State(db, userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
@@ -339,7 +354,7 @@ const noComputerDay1: LifecycleCampaign = {
 
 const NO_CHAT_DAY1_UTM = "no_chat_day1";
 
-/** The day-1 letter for an account set up on DAEX Cloud or the web that hasn't sent a prompt. */
+/** The day-1 letter for an account set up (a computer, DAEX Cloud or the web) that hasn't sent a prompt. */
 export function noChatDay1Letter(firstName: string | null, signedUpAtMs: number): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
   return {
     kind: "letter",
@@ -366,13 +381,13 @@ const noChatDay1: LifecycleCampaign = {
   runsAt: () => true,
   retryAfterMs: DAY1_RETRY_AFTER_MS,
   candidates: (db, now, limit) =>
-    day1Candidates(db, "no_chat_day1", `${anySetupSql("w")} and not ${ownComputerSql("w")} and not ${serverWorkSql("w")}`, now, limit),
+    day1Candidates(db, "no_chat_day1", `${anySetupSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName }) {
     const state = await day1State(db, userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
     if (!state.has_setup) return { kind: "skip", reason: "no_setup" };
-    if (state.own_computer) return { kind: "skip", reason: "own_computer" };
+    if (state.unknown_computer) return { kind: "skip", reason: "computer_unknown" };
     if (state.has_work) return { kind: "skip", reason: "has_work" };
     return { kind: "send", content: noChatDay1Letter(firstName, state.signed_up_at) };
   },

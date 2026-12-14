@@ -1412,6 +1412,29 @@ describe("machine install", () => {
     );
   });
 
+  // The getting-started emails read it to never tell an active desktop person
+  // to send a first prompt (`lifecycleEmail/campaigns.ts`).
+  it("stores whether an agent ran on the computer, keeps a yes for good, and leaves an older host unknown", async () => {
+    // The real schema: the sticky yes is the upsert's SQL.
+    const data = sqliteD1();
+    const env = makeEnv({ DB: data.DB as never });
+    const token = await mintToken({ sub: "user_1" });
+    const beat = async (machineKey: string, chatStarted?: unknown) => {
+      const body = chatStarted === undefined ? registerBody(machineKey) : { ...registerBody(machineKey), chatStarted };
+      expect((await handleRequest(request("POST", "/account/machines/register", token, body), env)).status).toBe(200);
+      return data.rows("select chat_started from machines where machine_key = ?", machineKey)[0]?.chat_started;
+    };
+
+    expect(await beat("new-build", false)).toBe(0);
+    expect(await beat("new-build", true)).toBe(1);
+    // A reinstall's fresh marker, or a beat from an older build, never makes it unused again.
+    expect(await beat("new-build", false)).toBe(1);
+    expect(await beat("new-build")).toBe(1);
+    // Too old to say, or an odd value: unknown, and the heartbeat still lands.
+    expect(await beat("old-build")).toBeNull();
+    expect(await beat("odd-build", "yes")).toBeNull();
+  });
+
   it("drops an unknown channel and an empty home rather than refusing the heartbeat", async () => {
     const env = makeEnv();
     const token = await mintToken({ sub: "user_1" });

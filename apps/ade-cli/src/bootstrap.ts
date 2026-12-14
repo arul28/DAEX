@@ -149,6 +149,7 @@ import {
   setPathEnvValue,
 } from "../../desktop/src/main/services/ai/cliExecutableResolver";
 import { resolveAdeLayout } from "../../desktop/src/shared/adeLayout";
+import { noteChatStarted } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { createAgentChatService, flushAllQueuedTranscriptWrites, listMachineProviderAccountChatLoad, writeSessionLinearIssueContextFile } from "../../desktop/src/main/services/chat/agentChatService";
 import { waitForPiSdkCredentialWrites } from "../../desktop/src/main/services/chat/piSdkPool";
 import { createLaneRuntimeEnvResolver, createSessionLinearEnvResolver } from "../../desktop/src/main/services/pty/terminalSessionEnv";
@@ -4042,6 +4043,8 @@ export async function createAdeRuntime(args: {
           // process as soon as it ends (`brainIdleMemory.ts`); first, so an
           // analytics failure cannot skip it.
           noteAgentTurnSettled();
+          // Any turn, automations and phone sends included: an agent ran here.
+          noteChatStarted();
           captureAgentTurnSettledAnalytics({
             analytics: productAnalyticsService,
             projectId,

@@ -473,6 +473,7 @@ import {
   type AccountRollupFetcher,
 } from "./services/usage/usageTrackingService";
 import { PENDING_FOLLOW_UP_MS } from "./services/usage/peerLiveQuota";
+import { chatStartedMarkerFile, noteChatStarted, setChatStartedMarkerFile } from "./services/usage/chatStartedMarker";
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
 import {
@@ -844,6 +845,9 @@ initMainSentry({
 // `reg` per launch, off the main thread, and only when something reports;
 // events sent before it answers go without the tag.
 const telemetryAdeDir = resolveMachineAdeDir();
+// The same file the brain's account publisher reads (`chatStartedMarker.ts`):
+// a turn this process runs in-process still reaches the account directory.
+setChatStartedMarkerFile(chatStartedMarkerFile(telemetryAdeDir));
 setSentryMachineIdResolver(() => peekMachineTelemetryId(telemetryAdeDir));
 if (isMainSentryStarted() || Boolean(resolveProductAnalyticsEndpoint())) {
   void loadMachineTelemetryId(telemetryAdeDir);
@@ -7065,11 +7069,14 @@ app.whenReady().then(async () => {
         feedDemoTrackFromChatEvent(event);
         emitProjectEvent(projectRoot, IPC.agentChatEvent, event);
       },
-      onTurnSettled: (event) => captureAgentTurnSettledAnalytics({
-        analytics: productAnalyticsService,
-        projectId,
-        event,
-      }),
+      onTurnSettled: (event) => {
+        noteChatStarted();
+        captureAgentTurnSettledAnalytics({
+          analytics: productAnalyticsService,
+          projectId,
+          event,
+        });
+      },
       requestSessionAttention: (request) =>
         requestSessionAttentionForRuntime(buildAdeActionRuntimeForAutomations(), request),
       onClaudeHooksIgnored: (event) => captureClaudeHooksIgnoredAnalytics({
