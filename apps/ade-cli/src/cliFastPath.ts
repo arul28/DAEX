@@ -5,6 +5,7 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
 import { isForeignUncPath } from "../../desktop/src/main/services/shared/utils";
+import { isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
 import type { MobilePlan } from "../../desktop/src/shared/applePlan";
 import { applePlanActionArgs, formatApplePlanText, parseApplePlanArgs } from "./cliApplePlan";
 import { looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
@@ -280,7 +281,7 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
   // A folder that is not there (or a project id) is the full CLI's to word.
   const namedRaw = plan.projectRoot ?? leadingProjectRoot;
   // A network folder is never read here (reading one can start an SMB sign-in).
-  if (namedRaw && /^[\\/]{2}(?![?.][\\/][A-Za-z]:[\\/])/.test(namedRaw)) return { handled: false };
+  if (namedRaw && isNetworkPath(namedRaw)) return { handled: false };
   const namedFolder = namedRaw ? resolveCliPathArg(namedRaw) : null;
   if (namedFolder && (!path.isAbsolute(namedFolder) || !fs.existsSync(namedFolder))) return { handled: false };
 

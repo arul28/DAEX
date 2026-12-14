@@ -50382,10 +50382,11 @@ function targetsAnotherMachine(parsed: ParsedCli): boolean {
 /**
  * `apple plan` (and `expo plan`) reads `--project-root <folder>` as its app
  * folder wherever it is typed: before `apple` or after `plan`. The folder goes
- * to the plan, and the command runs in the project that holds it (else the
- * shell's own project, else the one the shell stands in), so
- * `--project-root apps\ios` before `apple` no longer stops at "not a project".
- * A folder that is not there is said so here, before any brain is asked.
+ * to the plan, which runs in the shell's own project (as the trailing flag
+ * always did), so `--project-root apps\ios` before `apple` no longer stops at
+ * "not a project". A folder that is not there is said so here, before any
+ * brain is asked. Both placements at once keep their old meanings (project,
+ * then app folder).
  */
 function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
   const primary = (parsed.command[0] ?? "").toLowerCase();
@@ -50403,10 +50404,10 @@ function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
   if (!head.some((token) => token.toLowerCase() === "plan")) return null;
   const own = readValue([...head], ["--project-root", "--root", "--workspace-root"]);
   const global = parsed.options.projectRoot;
-  if (!own?.trim() && !global) return null;
-  const command = own?.trim() || !global
+  if (Boolean(own?.trim()) === Boolean(global)) return null;
+  const command = own?.trim()
     ? [...parsed.command]
-    : [...head, "--project-root", global, ...(fence >= 0 ? parsed.command.slice(fence) : [])];
+    : [...head, "--project-root", global!, ...(fence >= 0 ? parsed.command.slice(fence) : [])];
   const named = own?.trim() ? resolveCliPathArg(own.trim()) : global!;
   if (!isNetworkPath(named) && !fs.existsSync(named)) {
     throw new CliUsageError(
