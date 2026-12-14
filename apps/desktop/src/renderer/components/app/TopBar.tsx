@@ -77,7 +77,7 @@ import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { findMachineProject, remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { captureError } from "../../../shared/sentry/capture";
-import { rememberProjectOriginSummaries } from "../lanes/laneMachines";
+import { rememberProjectOriginSummaries, rememberPublishedOrigin } from "../lanes/laneMachines";
 import { resetAppZoom, zoomAppIn, zoomAppOut } from "../../lib/appZoom";
 import { consumeAppMenuCommand, installFindKeyBridge } from "../../lib/appMenuCommands";
 import { consumeAppZoomCommand } from "../../lib/appZoomCommands";
@@ -3631,6 +3631,8 @@ export function TopBar({
             copyToNames={copiesAwaitingPublish?.places.map((place) => place.name)}
             onPublished={(result) => {
               refreshRemote();
+              // DAEX Cloud and copies read the origin from memory: lift "Publish to GitHub first" now.
+              if (projectBinding) rememberPublishedOrigin(projectBinding, result.htmlUrl);
               const copies = releaseCopiesAfterPublish();
               if (copies) copyPublishedProjectTo(result.htmlUrl, copies.places);
             }}

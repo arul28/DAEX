@@ -1,5 +1,5 @@
 import { useAccountProjectList } from "../../state/accountProjectListStore";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { LaneSummary, OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
@@ -9,7 +9,9 @@ import {
   canCreateLaneOnMachine,
   deriveLaneMachineOptions,
   originUrlForBinding,
+  projectOriginMemoryVersion,
   rememberProjectOriginSummaries,
+  subscribeProjectOriginMemory,
   withoutAdeCloudLaneComputers,
   type LaneMachineOption,
   type LaneMachineProjectRef,
@@ -130,6 +132,8 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
     };
   }, [open]);
 
+  // Publish to GitHub records the new origin in the shared memory; read it again then.
+  const originMemory = useSyncExternalStore(subscribeProjectOriginMemory, projectOriginMemoryVersion, projectOriginMemoryVersion);
   /** `origin` of the bound checkout: stamped, from the snapshot, or from this computer's recents. */
   const repoOriginUrl = useMemo(() => {
     const known = originUrlForBinding(projectBinding);
@@ -145,7 +149,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
     const rootPath = projectBinding?.rootPath ?? project?.rootPath ?? null;
     if (!rootPath) return null;
     return localProjects?.find((candidate) => candidate.rootPath === rootPath)?.gitOriginUrl ?? null;
-  }, [localProjects, project, projectBinding, remoteSnapshot]);
+  }, [localProjects, originMemory, project, projectBinding, remoteSnapshot]);
 
   // A lane's own ADE Cloud computer is never a place for a new lane (one lane per computer).
   const { computers: adeCloudLaneComputers } = useAdeCloudLaneComputers();

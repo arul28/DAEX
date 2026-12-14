@@ -401,6 +401,13 @@ export function cloudLaneLaunchStartRefusal(input: { args: ChatLaunchArgs; origi
   }
   if (!args.cloud?.sizeId) return { message: `Pick a size for the ${BRAND.CLOUD_NAME} computer.`, short: "Pick a size first." };
   if (!isGithubOrigin(input.originUrl)) {
+    // Another host's origin: Publish can't add a second one, so no way through here.
+    if (input.originUrl?.trim()) {
+      return {
+        message: `${BRAND.CLOUD_NAME} gets your code from GitHub, and this project's repository is somewhere else.`,
+        short: "Its repo isn't on GitHub.",
+      };
+    }
     return {
       message: `${BRAND.CLOUD_NAME} gets your code from GitHub, and this project isn't on GitHub yet.`,
       short: "Publish to GitHub first.",
