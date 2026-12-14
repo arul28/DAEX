@@ -453,13 +453,15 @@ describe("appDropShareProvider: saved links across stores", () => {
     device.data.set("other", seed("drop654321"));
     const provider = createAppDropShareProvider({
       origin: "https://appdrop.test",
-      vault: { ...account.store, listKeys: () => [...account.data.keys()] },
+      vault: { ...account.store, listKeys: () => ({ keys: [...account.data.keys()], incomplete: false }) },
       deviceVault: device.store,
       fetchImpl: async () => new Response(null, { status: 204 }),
     });
     const scope = { vaultScopeKey: "here" };
     expect((await provider.revoke({ ...scope, all: true })).revoked).toEqual([]);
     expect((await provider.revoke({ ...scope, linkOrId: "drop654321" })).revoked[0]?.remote).toBe("no-key");
+    account.data.set("unreadable", "{");
+    await expect(provider.revoke({ ...scope, linkOrId: "drop654321" })).rejects.toMatchObject({ code: "api_error" });
     const result = await provider.revoke({ ...scope, linkOrId: "https://appdrop.test/d/drop123456" });
     expect(result.revoked[0]).toMatchObject({ remote: "deleted", forgotten: true });
     expect(account.data.get("other")).not.toContain("fixture");

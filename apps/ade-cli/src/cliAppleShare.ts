@@ -310,7 +310,7 @@ export function formatAppleShareRevokeText(value: unknown): string {
     kept: "AppDrop did not delete it (still live)",
     "would-delete": "would be deleted",
     // Without the key nothing was asked of AppDrop, so whether the link still works is unknown.
-    "no-key": "no key on this computer to delete it, so it wasn't checked (open the link to see if it still works)",
+    "no-key": "no saved key found",
   };
   const lines = items.map((item) => `  • ${String(item.shareUrl ?? item.dropId)}${item.appName ? ` (${String(item.appName)})` : ""}: ${said[String(item.remote)] ?? String(item.remote)}${item.forgotten ? "; DAEX key removed" : ""}`);
   return [...lines, ...(lines.length ? [""] : []), String(rec.note ?? "")].join("\n").trim();

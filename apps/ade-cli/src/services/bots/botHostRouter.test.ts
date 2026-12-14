@@ -123,7 +123,30 @@ describe("where a scout's calls go", () => {
 
   it.each(["deleted", "moved"])("refreshes a refused route once when the scout was %s", async (change) => {
     const { router, bridgeCall, registry, bots, deleted } = setup([{ id: SCOUT, home: machineHome(THERE) }]);
-    bridgeCall.mockRejectedValueOnce(new BotCallError("Moved", "bot_not_hosted_here"));
+    const { createMachineConnectionPool } = await import("../account/machineBridge");
+    const pool = createMachineConnectionPool({
+      poolId: "scout-test", pairedStoreFile: "unused", deviceName: () => "Studio",
+      initializeParams: () => ({}), appVersion: "test", projectRoots: () => [],
+      who: "agent", requestNoun: "call", logPrefix: "test",
+    });
+    // Exercise the real bridge wrapper, which carries the wire refusal as cause.
+    bridgeCall.mockImplementationOnce(async () => {
+      const peer = { machineKey: "machine-there", name: "Mac mini" } as Parameters<typeof pool.request>[0];
+      const entry = {
+        hostDeviceId: THERE, machineKey: peer.machineKey, capabilities: null, projects: null,
+        idleTimer: null, inFlight: 0, heartbeat: null,
+        client: {
+          call: async () => { throw Object.assign(new Error("Moved"), { code: "bot_not_hosted_here" }); },
+          isClosed: () => false,
+        } as unknown as Parameters<typeof pool.request>[1]["client"],
+      };
+      try {
+        await pool.request(peer, entry, "bots.call", "bots.call", {}, 5000);
+        throw new Error("Expected a refusal");
+      } finally {
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+      }
+    });
     registry.synced.mockImplementationOnce(async () => {
       if (change === "deleted") deleted.add(SCOUT);
       else bots.get(SCOUT)!.home = cloudHome({ instanceId: "i-1", deviceId: "device-cloud", machineKey: "machine-cloud" });

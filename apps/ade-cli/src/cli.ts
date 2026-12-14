@@ -30648,24 +30648,25 @@ function projectNotRegisteredMessage(input: {
  */
 function inheritedProjectRootConflict(
   options: Pick<GlobalOptions, "projectRoot">,
-  cwd = process.cwd(),
-  argv: readonly string[] = process.argv.slice(2),
+  explicitSocket: boolean,
 ): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
-  // The command names its own folder (`apple … --project-root <dir>`), or it
-  // is an Apple or Expo command, which plans the app folder it runs in itself:
-  // the shell's project is not "instead of this folder" for either.
-  if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
-  try {
-    const primary = (parseCliArgs([...argv]).command[0] ?? "").toLowerCase();
-    if (primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple") return null;
-  } catch {
-    // Unparseable here: the note below as before.
+  // Only parsed project options confirm an explicit socket. For a socket
+  // inherited from the shell, keep the existing advisory behavior.
+  if (!explicitSocket) {
+    const argv = process.argv.slice(2);
+    if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
+    try {
+      const primary = (parseCliArgs(argv).command[0] ?? "").toLowerCase();
+      if (primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple") return null;
+    } catch {
+      // Still warn when raw arguments are unavailable.
+    }
   }
   const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
   if (!envRoot) return null;
   const inherited = path.resolve(envRoot);
-  const here = findProjectRoots(cwd).projectRoot;
+  const here = findProjectRoots(process.cwd()).projectRoot;
   return pathsEqual(realpathIfExists(here), realpathIfExists(inherited)) ? null : { inherited, here };
 }
 
@@ -31496,13 +31497,13 @@ async function createConnection(
   const legacySocketPath = explicitEndpoint || layout.socketPath;
   const autoRegisterProject = args.autoRegisterProject ?? true;
   // Refuse before opening either socket, including the legacy fallback.
-  if (socketPathOverride && autoRegisterProject && !options.headless) {
-    const conflict = inheritedProjectRootConflict(options);
-    if (conflict && fs.existsSync(conflict.inherited)) {
-      throw new CliUsageError(
-        `--socket inherited ADE_PROJECT_ROOT=${conflict.inherited}. Confirm the project with --project-root <folder> (here: ${conflict.here}).`,
-      );
-    }
+  const conflict = explicitEndpoint && autoRegisterProject && !options.headless
+    ? inheritedProjectRootConflict(options, Boolean(socketPathOverride)) : null;
+  if (socketPathOverride && conflict && fs.existsSync(conflict.inherited)) {
+    throw new CliToolError(
+      `--socket inherited ADE_PROJECT_ROOT=${conflict.inherited}. Confirm the project with --project-root <folder> (here: ${conflict.here}).`,
+      conflict,
+    );
   }
   /** Why the machine brain was not used, for a live-only call that then has nowhere to go. */
   let machineConnectError: unknown = null;
@@ -31543,7 +31544,6 @@ async function createConnection(
       if (autoRegisterProject) {
         // `--socket` at another brain with an inherited root that is not this
         // folder's project: say which one the command uses.
-        const conflict = explicitEndpoint ? inheritedProjectRootConflict(options) : null;
         if (conflict) {
           process.stderr.write(
             `daex: using ADE_PROJECT_ROOT=${conflict.inherited} (inherited), not this folder's ${conflict.here}. `

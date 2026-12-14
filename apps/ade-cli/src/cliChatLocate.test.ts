@@ -15,9 +15,9 @@ it("routes a bare parent UUID without consuming its piped message as a selector"
     expect(chatIdForLookup(parsed)).toBe(id);
     const routed = await routedFromForeignChatId(parsed);
     expect(routed.options.machine).toBe("device-a");
-    read.mockImplementationOnce((_fd, buffer) => Buffer.from(message).copy(buffer)).mockReturnValueOnce(0);
+    read.mockImplementationOnce((_fd, buffer) => Buffer.from(message).copy(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength))).mockReturnValueOnce(0);
     expect(buildCliPlan(routed.command, routed.options)).toMatchObject({
-      steps: [{ params: { arguments: { action: "messageSession", args: { sessionId: id, text: message } } } }],
+      steps: [{ params: { arguments: { action: "messageSession", args: { sessionId: id, text: message.trimEnd() } } } }],
     });
   } finally {
     read.mockRestore();

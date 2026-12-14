@@ -2417,8 +2417,8 @@ describe("createAutoUpdateService", () => {
     await vi.waitFor(() => expect(updater.quitAndInstall).toHaveBeenCalledTimes(2));
     expect(rollbackQuitAndInstall).toHaveBeenCalledWith("handoff_stale_archive");
     expect(beforeQuitAndInstall).toHaveBeenCalledTimes(2);
-    // The retry is the same request: continue the chats, from the same machine.
-    expect(beforeQuitAndInstall).toHaveBeenLastCalledWith(true, { closeAfterInstall: false });
+    // The retry must carry remote safety through to the service stop.
+    expect(beforeQuitAndInstall).toHaveBeenLastCalledWith(true, { closeAfterInstall: false, requestedRemotely: true });
     expect(readState(globalStatePath).pendingInstallUpdate).toMatchObject({
       requestedRemotely: true,
       resumedChats: [chatAtWork],

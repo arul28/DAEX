@@ -184,6 +184,8 @@ export type ShareDryRunResult = {
 };
 
 export type RevokeShareInput = {
+  /** Recheck the account after asynchronous discovery, before any deletion. */
+  beforeRevoke?: () => void;
   linkOrId?: string | null;
   vaultScopeKey?: string | null;
   legacyVaultScopeKeys?: readonly string[] | null;
@@ -229,7 +231,7 @@ export interface ShareProvider {
 /** Narrow encrypted vault storage adapter (wired to DAEX's `accountVaultStore`). */
 export type AppDropVaultStore = {
   /** Only the signed-in account's AppDrop store exposes discovery. */
-  listKeys?(): string[];
+  listKeys?(): { keys: string[]; incomplete: boolean };
   get(key: string): Promise<string | null> | string | null;
   set(key: string, value: string): Promise<unknown> | unknown;
 };
@@ -328,9 +330,13 @@ const APPDROP_UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const APPDROP_CRASH_DOWNLOAD_TIMEOUT_MS = 60_000;
 
 /** Serializes concurrent shares per vault scope across all provider instances. */
-const shareLocksByScope = new Map<string, Promise<unknown>>();
+// Revocation by link can rewrite another scope or a legacy key. Serialize
+// the short vault read-modify-writes separately, never overlapping network I/O
+// under this lock or acquiring a second lane lock in the opposite order.
+const vaultMutation = Symbol("AppDrop vault mutation");
+const shareLocksByScope = new Map<string | symbol, Promise<unknown>>();
 
-async function withScopeLock<T>(scopeKey: string | null | undefined, work: () => Promise<T>): Promise<T> {
+async function withScopeLock<T>(scopeKey: string | symbol | null | undefined, work: () => Promise<T>): Promise<T> {
   if (!scopeKey) return work();
   const previous = shareLocksByScope.get(scopeKey) ?? Promise.resolve();
   let release!: () => void;
@@ -1787,7 +1793,8 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         // The key is never put in the result: an agent's output is kept in its transcript.
         let storage: ManageKeyStorage = { savedIn: null, warning: null };
         if (input.vaultScopeKey && manageKey) {
-          storage = await persistManageKey(stores, input.vaultScopeKey, input.legacyVaultScopeKeys ?? [], {
+          const scopeKey = input.vaultScopeKey;
+          const record = {
             dropId,
             manageKey,
             shareUrl,
@@ -1795,7 +1802,9 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
             appName: uploaded.name ?? summary.name,
             revision,
             updatedAt: new Date(now()).toISOString(),
-          });
+          };
+          storage = await withScopeLock(vaultMutation, () =>
+            persistManageKey(stores, scopeKey, input.legacyVaultScopeKeys ?? [], record));
         }
 
         return {
@@ -1884,12 +1893,16 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         const saved = read.found;
         // Only an explicit id can reach another scope. Never enumerate device keys.
         const parsed = input.linkOrId?.trim() ? parseAppDropLink(input.linkOrId) : null;
+        let incomplete = false;
         if (parsed && stores.vault?.listKeys) {
+          const listing = stores.vault.listKeys();
+          incomplete = listing.incomplete;
           const localKeys = new Set(saved.filter((entry) => entry.store === stores.vault).map((entry) => entry.key));
-          for (const key of stores.vault.listKeys()) {
+          for (const key of listing.keys) {
             if (localKeys.has(key)) continue;
             const other = await readEveryScoped({ vault: stores.vault, deviceVault: null }, [key]);
-            if (other.status === "ok") {
+            if (other.status === "error") incomplete = true;
+            else {
               saved.push(...other.found.filter((entry) =>
                 Object.values(entry.envelope.records).some((record) => record.dropId === parsed.id)));
             }
@@ -1904,6 +1917,9 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         if (parsed) {
           const match = allRecords.filter((rec) => rec.dropId === parsed.id)
             .reduce<SavedAppDropVaultRecord | undefined>((best, rec) => newerRecord(best, rec), undefined) ?? null;
+          if (incomplete && !parsed.key && !match?.manageKey) {
+            throw new AppDropShareError("Some account links are unavailable. Retry from the original device.", "api_error");
+          }
           targets.set(parsed.id, { record: match, manageKey: parsed.key ?? match?.manageKey ?? null, shareUrl: match?.shareUrl ?? `${origin}/d/${parsed.id}` });
         } else {
           // The latest is the most recently shared app across every store and key.
@@ -1929,6 +1945,7 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           let remote: RevokedShare["remote"] = "no-key";
           let httpStatus: number | null = null;
           let reason: string | undefined;
+          input.beforeRevoke?.();
           if (target.manageKey) {
             try {
               const response = await fetchImpl(`${origin}/api/drops/${encodeURIComponent(dropId)}`, {
@@ -1957,7 +1974,8 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           for (const entry of saved) {
             const dropping = Object.values(entry.envelope.records).filter((rec) => forgetIds.has(rec.dropId)).map((rec) => rec.dropId);
             if (dropping.length === 0) continue;
-            const written = await rewriteWithout(entry.store, entry.key, (rec) => forgetIds.has(rec.dropId));
+            const written = await withScopeLock(vaultMutation, () =>
+              rewriteWithout(entry.store, entry.key, (rec) => forgetIds.has(rec.dropId)));
             if (written === false) for (const id of dropping) failedIds.add(id);
           }
         }
@@ -1971,9 +1989,11 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         const live = kept.length === 1 ? "this link; it still works for anyone who has it" : `${kept.length} links; they still work for anyone who has them`;
         let note: string;
         if (input.dryRun) note = "Dry run: nothing was sent to AppDrop and no saved key was removed.";
-        else if (kept.length === 0) note = "AppDrop no longer serves these links, and DAEX no longer holds their management keys.";
+        else if (kept.length === 0) note = "AppDrop no longer serves these links.";
+        else if (kept.every((item) => item.remote === "no-key")) note = "Use the original device or delete the link on appdrop.app/account.";
         else if (input.forget) note = `AppDrop did not delete ${live}. DAEX dropped its saved keys anyway; delete the link on appdrop.app/account.`;
         else note = `AppDrop did not delete ${live}. DAEX kept the saved keys so you can retry; pass --forget to drop them, or delete the link on appdrop.app/account.`;
+        if (incomplete) note += " Some account keys were unavailable and could not be checked.";
         note += unsaved;
         return { provider: "appdrop", dryRun: input.dryRun === true, revoked, note };
       });

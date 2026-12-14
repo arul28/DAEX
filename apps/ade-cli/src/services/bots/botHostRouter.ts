@@ -1235,7 +1235,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       } catch (error) {
         // Only a typed refusal before dispatch permits a retry. A transport
         // failure may have happened after the remote operation completed.
-        if (refreshed || !isRecord(error) || error.code !== "bot_not_hosted_here") throw error;
+        // machineBridge.request adds the peer name and retains the RPC error as cause.
+        const refusal = error instanceof Error && isRecord(error.cause) ? error.cause : error;
+        if (refreshed || !isRecord(refusal) || refusal.code !== "bot_not_hosted_here") throw error;
         await registry.synced().catch(() => false);
         const next = resolve(req.botId);
         if ((next.kind === "machine" || next.kind === "cloud")

@@ -98,7 +98,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
     const pin = (store: AppDropVaultStore | null | undefined, prefix: string): AppDropVaultStore | null => (store
       ? {
         ...(!prefix && startAccountId && store.listKeys
-          ? { listKeys: () => isSameAccount() ? store.listKeys!() : [] }
+          ? { listKeys: () => isSameAccount() ? store.listKeys!() : { keys: [], incomplete: true } }
           : {}),
         get: (key) => (isSameAccount() ? store.get(`${prefix}${key}`) : null),
         set: (key, value) => (writable && isSameAccount() ? store.set(`${prefix}${key}`, value) : false),
@@ -148,7 +148,7 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
         throw markExpected(new Error(`${flag} ${path.relative(scopedRoot, inside)} is inside ${BRAND.NAME}'s own data, where other lanes work; nothing was built or shared. Name the app's own folder.`), "user");
       }
     }
-    if (!ipaPath) {
+    if (!ipaPath && !/\.(xcodeproj|xcworkspace)$/i.test(safeSubPath ?? "")) {
       const supplied = safeSubPath ?? scopedRoot;
       const { detectAppleAppFact } = await import("./applePlanAppDetect");
       const { candidateTargets } = await detectAppleAppFact({ rootPath: supplied });
@@ -287,8 +287,11 @@ export function createAppDropShareService(deps: AppDropShareServiceDeps) {
 
   /** `daex apple share revoke`: ask AppDrop to delete a link and drop DAEX's saved key for it. */
   async function revoke(revokeArgs: { laneId?: string | null; projectRoot?: string | null; agentCaller?: boolean; localCaller?: boolean; link?: string | null; all?: boolean; forget?: boolean; dryRun?: boolean } = {}) {
-    const { provider } = providerFor(revokeArgs.dryRun !== true);
+    const { provider, isSameAccount } = providerFor(revokeArgs.dryRun !== true);
     const result = await provider.revoke({
+      beforeRevoke: () => {
+        if (disposed || !isSameAccount()) throw markExpected(new Error("AppDrop account changed. Retry revocation."), "user");
+      },
       linkOrId: revokeArgs.link ?? null,
       ...(await scopeForRoot(revokeArgs)),
       all: revokeArgs.all === true,

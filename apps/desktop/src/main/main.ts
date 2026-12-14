@@ -5249,8 +5249,14 @@ app.whenReady().then(async () => {
     // The same gate as the update checks themselves: a development or channel
     // build has no feed of its own, so the brain updates its standalone runtime.
     supported: hasUpdateFeed,
-    // Only a service-managed app uninstalls its service before installing.
-    preflightInstall: shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable : undefined,
+    // Tell the peer why we cannot restart before acknowledging the request.
+    // The install transaction checks again in case a turn starts meanwhile.
+    preflightInstall: async () => {
+      const activity = await readUpdateActivity().catch(() => null);
+      if (!activity) return { ok: false, message: "Could not check active chats. Try again." };
+      if (updateHasRunningAgents(activity)) return { ok: false, message: "Agents are working. Retry when they finish." };
+      return shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable() : { ok: true };
+    },
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
     checkTrackSwitch: async (target) => checkTrackSwitch({
       target,
