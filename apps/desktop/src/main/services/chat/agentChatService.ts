@@ -60245,6 +60245,7 @@ export function createAgentChatService(args: {
       // The query's own strict decision: it ignores ~/.claude.json, so there is nothing to prepare.
       ignoresUserMcp: resolveClaudeStrictMcpConfig(managed.session, isLightweightSession(managed.session)),
     });
+        if (warmupStopped()) return;
         const launch = withAppsBridge(managed);
         const servers = launch instanceof Promise ? await launch : launch;
         if (warmupStopped()) return;

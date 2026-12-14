@@ -739,7 +739,6 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
     if (duplex) input.off("close", onDisconnect);
     onDisconnect();
     await Promise.allSettled([...inFlight]);
-    output.off("error", onOutputError);
     for (const entry of pendingSseRequests.values()) clearTimeout(entry.timer);
     pendingSseRequests.clear();
 
@@ -775,5 +774,7 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
         clearTimeout(timer);
       }
     }
+    // Buffered responses can still hit EPIPE while session teardown awaits DELETE.
+    output.off("error", onOutputError);
   }
 }
