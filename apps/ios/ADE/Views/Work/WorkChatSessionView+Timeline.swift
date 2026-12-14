@@ -609,7 +609,9 @@ extension WorkChatSessionView {
         fallbackProvider: chatSummaryContext.provider,
         maxCardHeight: workInlinePendingInputMaxHeight(
           transcriptViewportHeight: transcriptVisibleHeight
-        )
+        ),
+        answerError: errorMessage,
+        onRefreshApplePlan: applePlanRefreshHandler(question.id)
       )
       .id("pending-question-\(question.id)")
     case .pendingPermission(let permission):
@@ -1248,6 +1250,17 @@ extension WorkChatSessionView {
     }
   }
 
+  /// The Apple plan card's Refresh options after its choices expired: close
+  /// the open request (the host takes no message while it is open), then ask
+  /// the chat for fresh choices. Desktop twin: `RefreshPlan` in `ApplePlanCard.tsx`.
+  private func applePlanRefreshHandler(_ itemId: String) -> @MainActor (String) async -> Bool {
+    { intent in
+      guard await dispatchPendingInputAnswer(itemId: itemId, { await onDeclineQuestion(itemId) }) else { return false }
+      let text = "Please refresh the Apple \(intent) options for this request. Show me the choices before continuing."
+      return await onSend(text, [], .inline)
+    }
+  }
+
   /// An agent card's answer that carries a picked choice or a Deny's typed
   /// reason (`chat.respondToInput`, the same wire as a question's answers).
   /// Nil when this screen cannot send one; the strip then offers only the
@@ -1391,7 +1404,9 @@ extension WorkChatSessionView {
         },
         onDismiss: pendingQuestionDismissHandler(model.id, dismissible: model.dismissible),
         fallbackProvider: chatSummaryContext.provider,
-        maxCardHeight: pendingInputMaxHeight
+        maxCardHeight: pendingInputMaxHeight,
+        answerError: errorMessage,
+        onRefreshApplePlan: applePlanRefreshHandler(model.id)
       )
     case .modelSelection(let model):
       WorkModelSelectionPendingCard(

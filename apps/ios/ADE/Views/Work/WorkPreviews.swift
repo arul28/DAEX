@@ -2305,6 +2305,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case applePlanShare = "apple-plan-share"
   case applePlanShip = "apple-plan-ship"
   case applePlanLegacy = "apple-plan-legacy"
+  /// The preview card after the brain refused an answer: its options expired.
+  case applePlanExpired = "apple-plan-expired"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2905,6 +2907,7 @@ struct ADEPreviewScreenHost: View {
     case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
     case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
     case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
+    case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
     }
   }
 }
@@ -5284,6 +5287,7 @@ struct HubComposerPreviewHost: View {
 /// (`WorkApplePlanCardFixtures`), through the real parser and strip.
 struct WorkApplePlanCardPreview: View {
   let variant: String
+  var expired = false
 
   var body: some View {
     let (question, detail) = WorkApplePlanCardFixtures.detailText(variant)
@@ -5292,7 +5296,10 @@ struct WorkApplePlanCardPreview: View {
       WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "It builds. Pick where you want it.", turnId: "turn-1", itemId: "a1")),
       WorkPreviewData.envelope(sequence: 3, event: .approvalRequest(description: question, detail: detail, itemId: "apple-plan-1", turnId: "turn-1")),
     ]
-    return NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: []) }
+    let error = expired ? "These options have expired. That choice isn't available any more." : nil
+    var chatView = workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: error)
+    if error != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
+    return NavigationStack { chatView }
   }
 }
 #endif

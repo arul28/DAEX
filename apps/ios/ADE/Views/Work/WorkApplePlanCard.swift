@@ -6,237 +6,8 @@ import UIKit
 // `ApplePlanCard.tsx` + `applePlanCard.css`: the question, one grouped list of
 // places to run, real app-style tiles, cost and time on the right, and one
 // violet button that names what it does. User-only on every surface: the
-// answer this card sends is the person's own pick.
-
-// MARK: - Model
-
-struct WorkApplePlanOption: Hashable, Identifiable {
-  let id: String
-  let label: String
-  let subtitle: String
-  /// "What you'll need", step by step. Empty from an older brain.
-  var needs: [String] = []
-  /// Roughly how long it takes ("About a minute"). Nil from an older brain.
-  var eta: String? = nil
-  /// "free" or "credits".
-  let costKind: String
-  let costBadge: String
-  /// The badge names a paid outside account (Apple's developer membership).
-  var costOutside = false
-  let recommended: Bool
-  let requiresSpendConsent: Bool
-  /// Shown but not pickable yet, with why in plain words ("Not connected").
-  var unavailable: String? = nil
-  /// Step-by-step setup for an unavailable option, behind "Set it up".
-  var setup: [String] = []
-  /// The outside account the badge names is already connected.
-  var outsideReady = false
-  /// The account machine this option runs on, for its usual icon and color.
-  var machineKey: String? = nil
-}
-
-/// One "Before you can send it" line on a ship card.
-struct WorkApplePlanCheck: Hashable {
-  let label: String
-  let ok: Bool
-  var fixOptionId: String? = nil
-  var fixLabel: String? = nil
-}
-
-struct WorkApplePlanCardModel: Hashable {
-  let planId: String
-  let intent: String
-  let question: String
-  /// One plain sentence on what this is. Only the ship card shows it.
-  var explainer: String? = nil
-  /// What must be true first; the main button stays off while a line is not ok.
-  var checklist: [WorkApplePlanCheck] = []
-  let options: [WorkApplePlanOption]
-  let canRemember: Bool
-  let rememberScopeLabel: String
-}
-
-/// The answer keys the brain reads (`APPLE_PLAN_*_QUESTION_ID` in `shared/applePlan.ts`).
-enum WorkApplePlanAnswerKey {
-  static let option = "apple_plan_option"
-  static let remember = "apple_plan_remember"
-  static let spendConfirm = "apple_plan_spend_confirm"
-  static let spendConfirmValue = "confirm"
-}
-
-private let workApplePlanIntents: Set<String> = ["preview", "my-iphone", "share", "ship", "test"]
-
-private func planText(_ value: Any?) -> String? {
-  guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
-  return text
-}
-
-private func planSteps(_ value: Any?, limit: Int) -> [String] {
-  Array(((value as? [Any]) ?? []).compactMap(planText).prefix(limit))
-}
-
-/// Parses `providerMetadata.applePlanChoice`, as `readApplePlanCard` does on
-/// the desktop. Every field the v2 card added is optional, so an older brain's
-/// card still draws.
-func workReadApplePlanCard(_ request: [String: Any]) -> WorkApplePlanCardModel? {
-  guard let metadata = request["providerMetadata"] as? [String: Any],
-        let raw = metadata["applePlanChoice"] as? [String: Any],
-        (raw["v"] as? NSNumber)?.intValue == 1,
-        let planId = planText(raw["planId"]),
-        let intent = planText(raw["intent"]), workApplePlanIntents.contains(intent),
-        let question = planText(raw["question"])
-  else { return nil }
-
-  let options: [WorkApplePlanOption] = ((raw["options"] as? [Any]) ?? []).compactMap { item in
-    guard let entry = item as? [String: Any],
-          let id = planText(entry["id"]),
-          let label = planText(entry["label"]) else { return nil }
-    let kindRaw = entry["costKind"] as? String
-    guard kindRaw == "free" || kindRaw == "credits" else { return nil }
-    let costKind = kindRaw ?? "free"
-    return WorkApplePlanOption(
-      id: id,
-      label: label,
-      subtitle: planText(entry["subtitle"]) ?? "",
-      needs: planSteps(entry["needs"], limit: 8),
-      eta: planText(entry["eta"]),
-      costKind: costKind,
-      costBadge: planText(entry["costBadge"]) ?? (costKind == "free" ? "Free" : "Uses credits"),
-      costOutside: workBoolValue(entry["costOutside"]) == true,
-      recommended: workBoolValue(entry["recommended"]) == true,
-      requiresSpendConsent: workBoolValue(entry["requiresSpendConsent"]) == true,
-      unavailable: planText(entry["unavailable"]),
-      setup: planSteps(entry["setup"], limit: 10),
-      outsideReady: workBoolValue(entry["outsideReady"]) == true,
-      machineKey: planText(entry["machineKey"])
-    )
-  }
-  guard !options.isEmpty else { return nil }
-
-  let checklist: [WorkApplePlanCheck] = ((raw["checklist"] as? [Any]) ?? []).prefix(8).compactMap { item in
-    guard let entry = item as? [String: Any], let label = planText(entry["label"]) else { return nil }
-    return WorkApplePlanCheck(
-      label: label,
-      ok: workBoolValue(entry["ok"]) == true,
-      fixOptionId: planText(entry["fixOptionId"]),
-      fixLabel: planText(entry["fixLabel"])
-    )
-  }
-
-  return WorkApplePlanCardModel(
-    planId: planId,
-    intent: intent,
-    question: question,
-    explainer: planText(raw["explainer"]),
-    checklist: checklist,
-    options: options,
-    canRemember: workBoolValue(raw["canRemember"]) == true,
-    rememberScopeLabel: planText(raw["rememberScopeLabel"]) ?? "Remember for this workspace"
-  )
-}
-
-// MARK: - Words (desktop `ApplePlanCard.tsx`)
-
-enum WorkApplePlanTileKind {
-  case mac, cloud, flight, link, expo, phone, shot, setup
-}
-
-enum WorkApplePlanWords {
-  static func tileKind(_ option: WorkApplePlanOption) -> WorkApplePlanTileKind {
-    let id = option.id
-    if id == "appdrop" { return .link }
-    if id.hasPrefix("peer-mac:") || id.hasPrefix("local") || id.hasPrefix("release-local") { return .mac }
-    if id == "cloud-iphone" || id.hasPrefix("cloud-mac:") || id == "release-cloud" { return .cloud }
-    if id.contains("testflight") || id.hasPrefix("release-") { return .flight }
-    if id.hasPrefix("share-static-proof") { return .shot }
-    if id == "check-again" || id == "connect-asc" || id.hasPrefix("fix-") { return .setup }
-    if id.hasPrefix("expo-go") { return .expo }
-    return id.hasPrefix("physical-iphone:") ? .phone : .mac
-  }
-
-  /// Agent-only words never reach the person.
-  static func friendly(_ text: String?, fallback: String = "") -> String {
-    guard let text, !text.isEmpty else { return fallback }
-    let agentOnly = #"\b(?:kind\s*[ab]|argv|slot|planId|Revyl|NoMac)\b|daex apple plan"#
-    return text.range(of: agentOnly, options: [.regularExpression, .caseInsensitive]) == nil ? text : fallback
-  }
-
-  /// `"Mac Studio · Free"` -> `"Mac Studio"`, so the price never shows twice.
-  static func cleanTitle(_ label: String) -> String {
-    let first = label.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces) ?? ""
-    return first.isEmpty ? "Device" : first
-  }
-
-  /// "On your Mac Studio" -> "Mac Studio".
-  static func place(_ title: String) -> String {
-    title.replacingOccurrences(of: #"^On (?:your )?"#, with: "", options: [.regularExpression, .caseInsensitive])
-  }
-
-  static func subtitle(_ option: WorkApplePlanOption) -> String {
-    let text = friendly(option.subtitle)
-    if text == option.costBadge || text.range(of: "^Bind this project", options: [.regularExpression, .caseInsensitive]) != nil { return "" }
-    if text.contains("daex proof") { return "Capture screenshots for review" }
-    return text
-  }
-
-  static func question(_ card: WorkApplePlanCardModel) -> String {
-    // An older brain's simulator question, in the person's words.
-    if card.question == "Where should I run the iPhone Simulator?" { return "Where should I open your app so you can try it?" }
-    return friendly(card.question, fallback: "Which option would you like to use?")
-  }
-
-  static func costText(_ option: WorkApplePlanOption) -> String {
-    friendly(option.costBadge, fallback: option.costKind == "free" ? "Free" : "Uses credits")
-  }
-
-  static func isPaid(_ option: WorkApplePlanOption) -> Bool {
-    option.requiresSpendConsent || option.costKind == "credits"
-  }
-
-  /// Choices that publish never start remembered; the person ticks it themselves.
-  static func publishes(_ option: WorkApplePlanOption?, intent: String) -> Bool {
-    guard let option else { return false }
-    let kind = tileKind(option)
-    return intent == "ship" || kind == .flight || kind == .link
-  }
-
-  /// The main button: what happens, plus the price when it costs credits.
-  static func actionLabel(_ option: WorkApplePlanOption, intent: String) -> String {
-    isPaid(option) ? "\(actionVerb(option, intent: intent)) · \(costText(option))" : actionVerb(option, intent: intent)
-  }
-
-  /// What the main button does, without the price.
-  static func actionVerb(_ option: WorkApplePlanOption, intent: String) -> String {
-    let title = cleanTitle(option.label)
-    let where_ = place(title)
-    let verb: String
-    switch tileKind(option) {
-    case _ where option.costOutside && !option.outsideReady: verb = "Connect Apple account"
-    case _ where intent == "ship": verb = "Send to TestFlight"
-    case .link: verb = "Create install link"
-    case .flight: verb = "Send to TestFlight"
-    case .expo: verb = "Open in Expo Go"
-    case .shot: verb = "Make screenshots"
-    case .phone: verb = "Install on my iPhone"
-    case .cloud where intent == "preview": verb = "Open on \(Brand.cloudName) iPhone"
-    case _ where intent == "test": verb = "Run tests on \(where_)"
-    case _ where title.range(of: #"^(?:Upload|Run|Open|Create|Send|Check|Connect|Build|Install|Scan)\b"#, options: .regularExpression) != nil:
-      verb = title
-    default: verb = "Open on \(where_)"
-    }
-    return verb
-  }
-
-  /// A Mac's shape from its name, as the desktop's `machineFormFactor` reads it.
-  static func macSymbol(_ name: String) -> String {
-    let lower = name.lowercased()
-    if lower.contains("macbook") || lower.contains("laptop") { return "laptopcomputer" }
-    if lower.range(of: #"mac\s*studio"#, options: .regularExpression) != nil { return "macstudio" }
-    if lower.range(of: #"mac\s*mini"#, options: .regularExpression) != nil { return "macmini" }
-    if lower.range(of: #"mac\s*pro\b"#, options: .regularExpression) != nil { return "macpro.gen3" }
-    return "desktopcomputer"
-  }
-}
+// answer this card sends is the person's own pick. The model, parser and
+// words live in `WorkApplePlanModel.swift`.
 
 // MARK: - Palette (desktop `--ap-*`)
 
@@ -379,21 +150,53 @@ struct WorkApplePlanCard: View {
   /// Sends the answers (`chat.respondToInput`). Returns whether it was taken.
   let onAnswer: @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool
   let onDecline: @MainActor () async -> Bool
+  /// The chat's last error. An expired-options refusal swaps the choices for
+  /// Dismiss and Refresh options, as desktop's `RefreshPlan` does.
+  var answerError: String? = nil
+  /// Closes this card, then asks the chat for fresh options. Nil when this
+  /// screen cannot send.
+  var onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
   @Environment(\.ctoLiveModel) private var scoutLive
   @Environment(\.horizontalSizeClass) private var sizeClass
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   @State private var selectedId: String?
   /// Nil until the person touches the box: then the pick's own default holds.
   @State private var rememberChoice: Bool?
+  @State private var refreshState: RefreshState = .ready
   @State private var setupOpen: String?
   @State private var tipOpen: String?
   /// The option being sent, or `decline`.
   @State private var sending: String?
   @State private var measuredBody: CGFloat?
   @State private var footerHeight: CGFloat = 104
+
+  private enum RefreshState { case ready, asking, sent, failed }
+
+  init(
+    card: WorkApplePlanCardModel,
+    busy: Bool,
+    maxCardHeight: CGFloat = 0,
+    onAnswer: @escaping @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool,
+    onDecline: @escaping @MainActor () async -> Bool,
+    answerError: String? = nil,
+    onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil
+  ) {
+    self.card = card
+    self.busy = busy
+    self.maxCardHeight = maxCardHeight
+    self.onAnswer = onAnswer
+    self.onDecline = onDecline
+    self.answerError = answerError
+    self.onRefresh = onRefresh
+    // Minimizing the card or a refused send remounts it: the pick holds.
+    let kept = WorkApplePlanPicks.kept[card.planId]
+    _selectedId = State(initialValue: kept?.optionId)
+    _rememberChoice = State(initialValue: kept?.remember)
+  }
 
   private static let padding: CGFloat = 16
   private static let footerGap: CGFloat = 14
@@ -414,12 +217,20 @@ struct WorkApplePlanCard: View {
 
   private var bodyHeight: CGFloat {
     let budget = maxCardHeight > 0 ? maxCardHeight : 520
-    let cap = max(140, budget - footerHeight - Self.footerGap - Self.padding * 2)
+    let cap = max(64, budget - footerHeight - Self.footerGap - Self.padding * 2)
     guard let measuredBody else { return cap }
     return max(1, min(measuredBody, cap))
   }
 
   var body: some View {
+    if WorkApplePlanWords.isExpiredError(answerError) {
+      refreshPanel
+    } else {
+      choices
+    }
+  }
+
+  private var choices: some View {
     VStack(alignment: .leading, spacing: Self.footerGap) {
       ScrollView {
         content
@@ -447,6 +258,68 @@ struct WorkApplePlanCard: View {
     .shadow(color: colorScheme == .dark ? Color.black.opacity(0.4) : planHex(0x14111F, 0.12), radius: 18, y: 12)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(question)
+    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+  }
+
+  /// The person's text size, for sizes the card sets by hand.
+  private func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+    let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize))
+    return .system(size: UIFontMetrics(forTextStyle: .body).scaledValue(for: size, compatibleWith: traits), weight: weight)
+  }
+
+  /// The plan the card showed changed underneath it: close it and ask again.
+  private var refreshPanel: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("These options have expired.")
+        .font(font(15, .semibold))
+        .foregroundStyle(WorkApplePlanInk.ink)
+      if refreshState == .failed {
+        Text("Couldn’t request new options. Try again.")
+          .font(font(13))
+          .foregroundStyle(WorkApplePlanInk.warn)
+      }
+      HStack(spacing: 8) {
+        Button {
+          ADEHaptics.light()
+          Task { _ = await onDecline() }
+        } label: {
+          Text("Dismiss")
+            .font(font(15, .semibold))
+            .foregroundStyle(WorkApplePlanInk.ink)
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .overlay(Capsule().strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy || refreshState == .asking)
+        if let onRefresh {
+          Button {
+            ADEHaptics.light()
+            refreshState = .asking
+            Task { refreshState = await onRefresh(card.intent) ? .sent : .failed }
+          } label: {
+            Text(refreshState == .sent ? "Refresh requested" : refreshState == .asking ? "Requesting…" : "Refresh options")
+              .font(font(15, .semibold))
+              .foregroundStyle(Color.white)
+              .padding(.horizontal, 18)
+              .frame(maxWidth: .infinity, minHeight: 44)
+              .background(WorkApplePlanInk.violetInk, in: Capsule())
+              .contentShape(Capsule())
+          }
+          .buttonStyle(.plain)
+          .disabled(busy || refreshState == .asking || refreshState == .sent)
+        } else {
+          Text("Ask your agent to check availability again.")
+            .font(font(13))
+            .foregroundStyle(WorkApplePlanInk.ink2)
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(Self.padding)
+    .background(cardBackground)
+    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
   }
 
   private var cardBackground: some View {
@@ -471,6 +344,11 @@ struct WorkApplePlanCard: View {
       VStack(alignment: .leading, spacing: 8) {
         if !card.checklist.isEmpty { sectionTitle("Where should I build it?") }
         optionList
+        // A card whose rows are all ready still offers the rescan it was sent with.
+        if checkAgain != nil, !rows.contains(where: { $0.unavailable != nil }) {
+          checkAgainTextButton
+            .padding(.leading, 4)
+        }
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -482,11 +360,11 @@ struct WorkApplePlanCard: View {
     VStack(alignment: .leading, spacing: 6) {
       if scoutAvatar != nil, let name = scoutLive?.name, !name.isEmpty {
         Text("\(name) is asking")
-          .font(.system(size: 12.5))
+          .font(font(12.5))
           .foregroundStyle(WorkApplePlanInk.ink3)
       }
       Text(question)
-        .font(.system(size: 17, weight: .semibold))
+        .font(font(17, .semibold))
         .tracking(-0.25)
         .foregroundStyle(WorkApplePlanInk.ink)
         .fixedSize(horizontal: false, vertical: true)
@@ -494,7 +372,7 @@ struct WorkApplePlanCard: View {
       // The ship card keeps one line on what TestFlight is; the others are just the question.
       if card.intent == "ship", let explainer = card.explainer {
         Text(explainer)
-          .font(.system(size: 13.5))
+          .font(font(13.5))
           .foregroundStyle(WorkApplePlanInk.ink2)
           .lineLimit(2)
           .fixedSize(horizontal: false, vertical: true)
@@ -504,7 +382,7 @@ struct WorkApplePlanCard: View {
 
   private func sectionTitle(_ text: String) -> some View {
     Text(text)
-      .font(.system(size: 13, weight: .semibold))
+      .font(font(13, .semibold))
       .foregroundStyle(WorkApplePlanInk.ink2)
       .accessibilityAddTraits(.isHeader)
   }
@@ -527,14 +405,14 @@ struct WorkApplePlanCard: View {
                   .background(WorkApplePlanInk.checkGreen, in: Circle())
               } else {
                 Image(systemName: "exclamationmark.triangle.fill")
-                  .font(.system(size: 13))
+                  .font(font(13))
                   .foregroundStyle(WorkApplePlanInk.warn)
                   .frame(width: 20, height: 20)
               }
             }
             .accessibilityHidden(true)
             Text(check.label)
-              .font(.system(size: 13.5))
+              .font(font(13.5))
               .foregroundStyle(WorkApplePlanInk.ink)
               .lineSpacing(2)
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -623,14 +501,14 @@ struct WorkApplePlanCard: View {
   /// only when the title leaves no room.
   @ViewBuilder
   private func titleLine(_ title: String, recommended: Bool) -> some View {
-    let font = Font.system(size: 14.5, weight: .semibold)
+    let titleFont = font(14.5, .semibold)
     if recommended {
       WorkApplePlanFlowLayout(spacing: 5, lineSpacing: 3) {
         ForEach(Array(title.split(separator: " ").enumerated()), id: \.offset) { _, word in
-          Text(String(word)).font(font).foregroundStyle(WorkApplePlanInk.ink)
+          Text(String(word)).font(titleFont).foregroundStyle(WorkApplePlanInk.ink)
         }
         Text("Recommended")
-          .font(.system(size: 11.5, weight: .semibold))
+          .font(font(11.5, .semibold))
           .foregroundStyle(WorkApplePlanInk.lilac)
           .padding(.horizontal, 8)
           .padding(.vertical, 1.5)
@@ -639,7 +517,7 @@ struct WorkApplePlanCard: View {
       }
     } else {
       Text(title)
-        .font(font)
+        .font(titleFont)
         .foregroundStyle(WorkApplePlanInk.ink)
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -647,10 +525,10 @@ struct WorkApplePlanCard: View {
 
   @ViewBuilder
   private func subtitleLine(_ line: String, option: WorkApplePlanOption, title: String) -> some View {
-    let font = Font.system(size: 13)
+    let lineFont = font(13)
     if option.needs.isEmpty {
       Text(line)
-        .font(font)
+        .font(lineFont)
         .foregroundStyle(WorkApplePlanInk.ink2)
         .lineSpacing(2)
         .fixedSize(horizontal: false, vertical: true)
@@ -660,10 +538,10 @@ struct WorkApplePlanCard: View {
       let words = line.split(separator: " ").map(String.init)
       WorkApplePlanFlowLayout(spacing: 3.6, lineSpacing: 2.5) {
         ForEach(Array(words.dropLast().enumerated()), id: \.offset) { _, word in
-          Text(word).font(font).foregroundStyle(WorkApplePlanInk.ink2).accessibilityHidden(true)
+          Text(word).font(lineFont).foregroundStyle(WorkApplePlanInk.ink2).accessibilityHidden(true)
         }
         HStack(spacing: 6) {
-          Text(words.last ?? "").font(font).foregroundStyle(WorkApplePlanInk.ink2).accessibilityHidden(true)
+          Text(words.last ?? "").font(lineFont).foregroundStyle(WorkApplePlanInk.ink2).accessibilityHidden(true)
           infoTip(option, title: title)
         }
       }
@@ -700,7 +578,7 @@ struct WorkApplePlanCard: View {
               .foregroundStyle(WorkApplePlanInk.ink2)
               .fixedSize(horizontal: false, vertical: true)
           }
-          .font(.system(size: 13.5))
+          .font(font(13.5))
         }
       }
       .padding(16)
@@ -715,7 +593,7 @@ struct WorkApplePlanCard: View {
     VStack(alignment: .trailing, spacing: 3) {
       if let reason = option.unavailable {
         Text(reason)
-          .font(.system(size: 13, weight: .medium))
+          .font(font(13, .medium))
           .foregroundStyle(WorkApplePlanInk.warn)
           .multilineTextAlignment(.trailing)
           .fixedSize(horizontal: false, vertical: true)
@@ -726,7 +604,7 @@ struct WorkApplePlanCard: View {
               setupOpen = setupOpen == option.id ? nil : option.id
             } label: {
               Text("Set it up")
-                .font(.system(size: 13, weight: .semibold))
+                .font(font(13, .semibold))
                 .underline(true, color: WorkApplePlanInk.live)
                 .foregroundStyle(WorkApplePlanInk.live)
                 .padding(.vertical, 2)
@@ -744,14 +622,14 @@ struct WorkApplePlanCard: View {
       } else if option.costOutside {
         if option.outsideReady {
           // One run of text, so the check stays with its words when they wrap.
-          (Text(Image(systemName: "checkmark")).font(.system(size: 11, weight: .bold)) + Text(" Apple account connected"))
-          .font(.system(size: 13, weight: .semibold))
+          (Text(Image(systemName: "checkmark")).font(font(11, .bold)) + Text(" Apple account connected"))
+          .font(font(13, .semibold))
           .foregroundStyle(WorkApplePlanInk.live)
           .multilineTextAlignment(.trailing)
           .fixedSize(horizontal: regular, vertical: true)
         } else {
           Text(WorkApplePlanWords.costText(option))
-            .font(.system(size: 13))
+            .font(font(13))
             .foregroundStyle(WorkApplePlanInk.ink2)
             .multilineTextAlignment(.trailing)
             .frame(maxWidth: regular ? 116 : nil, alignment: .trailing)
@@ -759,14 +637,14 @@ struct WorkApplePlanCard: View {
         }
       } else {
         Text(WorkApplePlanWords.costText(option))
-          .font(.system(size: 13.5, weight: .semibold))
+          .font(font(13.5, .semibold))
           .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.lilac : WorkApplePlanInk.live)
           .lineLimit(1)
           .minimumScaleFactor(0.85)
       }
       if let eta = option.eta, option.unavailable == nil {
         Text(eta)
-          .font(.system(size: 12.5))
+          .font(font(12.5))
           .foregroundStyle(WorkApplePlanInk.ink3)
           .multilineTextAlignment(.trailing)
           .fixedSize(horizontal: false, vertical: true)
@@ -787,11 +665,11 @@ struct WorkApplePlanCard: View {
           if sending == checkAgain.id {
             ProgressView().controlSize(.mini)
           } else {
-            Image(systemName: "arrow.clockwise").font(.system(size: 11, weight: .bold))
+            Image(systemName: "arrow.clockwise").font(font(11, .bold))
           }
           Text("Check again")
         }
-        .font(.system(size: 13, weight: .semibold))
+        .font(font(13, .semibold))
         .foregroundStyle(WorkApplePlanInk.ink2)
         .padding(.vertical, 2)
       }
@@ -807,11 +685,11 @@ struct WorkApplePlanCard: View {
         ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
           HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text("\(index + 1).")
-              .font(.system(size: 13, weight: .semibold))
+              .font(font(13, .semibold))
               .foregroundStyle(WorkApplePlanInk.ink3)
               .frame(minWidth: 16, alignment: .trailing)
             Text(step)
-              .font(.system(size: 13))
+              .font(font(13))
               .foregroundStyle(WorkApplePlanInk.ink)
               .lineSpacing(2)
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -850,11 +728,11 @@ struct WorkApplePlanCard: View {
         if spinning {
           ProgressView().controlSize(.mini).tint(WorkApplePlanInk.lilac)
         } else if let symbol {
-          Image(systemName: symbol).font(.system(size: 11, weight: .bold))
+          Image(systemName: symbol).font(font(11, .bold))
         }
         Text(title).lineLimit(1)
       }
-      .font(.system(size: 12.5, weight: .semibold))
+      .font(font(12.5, .semibold))
       .foregroundStyle(WorkApplePlanInk.lilac)
       .padding(.horizontal, 12)
       .frame(minHeight: 30)
@@ -887,13 +765,14 @@ struct WorkApplePlanCard: View {
       Button {
         ADEHaptics.light()
         rememberChoice = !remember
+        keep()
       } label: {
         HStack(spacing: 8) {
           Image(systemName: remember ? "checkmark.square.fill" : "square")
-            .font(.system(size: 18))
+            .font(font(18))
             .foregroundStyle(remember ? WorkApplePlanInk.violet : WorkApplePlanInk.ink3)
           Text("Use this next time")
-            .font(.system(size: 13.5))
+            .font(font(13.5))
             .foregroundStyle(WorkApplePlanInk.ink2)
         }
         .frame(minHeight: 32)
@@ -917,7 +796,7 @@ struct WorkApplePlanCard: View {
         }
       } label: {
         Text("Not now")
-          .font(.system(size: 15, weight: .semibold))
+          .font(font(15, .semibold))
           .foregroundStyle(WorkApplePlanInk.ink)
           .padding(.horizontal, 16)
           .frame(minHeight: 44)
@@ -940,7 +819,7 @@ struct WorkApplePlanCard: View {
           }
           primaryLabel
         }
-        .font(.system(size: 15, weight: .semibold))
+        .font(font(15, .semibold))
         .foregroundStyle(Color.white)
         .padding(.horizontal, 18)
         .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
@@ -957,10 +836,15 @@ struct WorkApplePlanCard: View {
   }
 
   private func select(_ option: WorkApplePlanOption) {
-    guard option.unavailable == nil, !locked else { return }
+    guard option.unavailable == nil, !locked, option.id != selected?.id else { return }
     ADEHaptics.light()
     selectedId = option.id
     rememberChoice = nil
+    keep()
+  }
+
+  private func keep() {
+    WorkApplePlanPicks.kept[card.planId] = .init(optionId: selectedId, remember: rememberChoice)
   }
 
   /// The button's words on one line; on a narrow phone a price that does not
@@ -975,7 +859,7 @@ struct WorkApplePlanCard: View {
           VStack(spacing: 0) {
             Text(verb).lineLimit(1).minimumScaleFactor(0.8)
             Text(WorkApplePlanWords.costText(selected))
-              .font(.system(size: 12, weight: .semibold))
+              .font(font(12, .semibold))
               .opacity(0.85)
           }
           .accessibilityElement(children: .combine)
@@ -1026,7 +910,9 @@ private struct WorkApplePlanFlowLayout: Layout {
     var lines: [[(index: Int, size: CGSize)]] = [[]]
     var x: CGFloat = 0
     for (index, subview) in subviews.enumerated() {
-      let size = subview.sizeThatFits(.unspecified)
+      var size = subview.sizeThatFits(.unspecified)
+      // A word wider than the column (a long machine name) wraps in its own width.
+      if size.width > width { size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
       if x > 0, x + size.width > width {
         lines.append([])
         x = 0
@@ -1067,134 +953,3 @@ private struct WorkApplePlanFlowLayout: Layout {
     }
   }
 }
-
-#if DEBUG
-// MARK: - Preview fixtures (`-adePreviewScreen apple-plan-<variant>`)
-
-/// Apple plan cards from the desktop browser mock's
-/// payloads (`BROWSER_MOCK_APPLE_PLAN_CARDS`), so every card is checked by eye
-/// through the real parser and strip. `legacy` is an older brain's card, with
-/// none of the v2 fields.
-enum WorkApplePlanCardFixtures {
-
-  private static let studio = "654f9f8e6933298be41587ea2f0d657b"
-  private static let macbook = "625c203c74de93e0065074ae90a8cb2c"
-
-  private static func opt(_ fields: [String: Any]) -> [String: Any] {
-    ["costKind": "free", "costBadge": "Free", "recommended": false, "requiresSpendConsent": false, "subtitle": ""]
-      .merging(fields) { _, new in new }
-  }
-
-  private static let cloudIphone = opt([
-    "id": "cloud-iphone",
-    "label": "\(Brand.cloudName) iPhone",
-    "subtitle": "A virtual iPhone in the cloud, for when your Macs are busy or off.",
-    "needs": [
-      "Charges only while it runs: 5 credits a minute, so 10 minutes is about 50 credits.",
-      "It stops by itself after a couple of minutes with nothing happening.",
-      "Your agent stops it when it's done.",
-    ],
-    "eta": "1–2 min",
-    "costKind": "credits",
-    "costBadge": "5 credits/min",
-    "requiresSpendConsent": true,
-  ])
-
-  private static let testflightNeeds = ["Needs a paid Apple Developer account. Yours is connected.", "Apple checks each build first, usually 15–30 minutes."]
-
-  static func card(_ variant: String) -> [String: Any] {
-    let base: [String: Any] = ["v": 1, "canRemember": true, "rememberScopeLabel": "Remember for this project", "defaultSpendCapMinutes": 60]
-    var card: [String: Any]
-    switch variant {
-    case "test":
-      card = ["planId": "ap_mock_test", "intent": "test", "question": "Where should I run your app’s tests?", "options": [
-        opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Runs the tests on your Mac Studio and shows the results here.", "eta": "2–4 min", "recommended": true]),
-        opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs the tests on your MacBook.", "eta": "2–4 min"]),
-        cloudIphone.merging(["id": "cloud-mac:test", "label": "\(Brand.cloudName) Mac", "subtitle": "Runs the tests on a Mac in the cloud.", "eta": "3–5 min"]) { _, new in new },
-      ]]
-    case "my-iphone":
-      card = ["planId": "ap_mock_phone", "intent": "my-iphone", "question": "How do you want to test the app on your phone?", "options": [
-        opt(["id": "physical-iphone:arul", "label": "Plug in your iPhone", "subtitle": "Installs straight from your Mac. The quickest way to try changes.",
-             "needs": ["Your Mac installs the app on your iPhone directly, like Xcode does.", "Free. With a free Apple ID the app works for 7 days, then I reinstall it."],
-             "unavailable": "Not connected",
-             "setup": [
-               "Plug your iPhone into this Mac with a cable. After the first time, being on the same Wi‑Fi is enough.",
-               "Unlock your iPhone. If it asks “Trust This Computer?”, tap Trust and enter your passcode.",
-               "First time only: on your iPhone open Settings › Privacy & Security, scroll to the bottom, and turn on Developer Mode. If you don’t see it, keep the phone plugged in for a minute, then look again.",
-               "Your iPhone asks to restart. After it restarts, unlock it and tap Turn On, then enter your passcode.",
-               "Keep the phone unlocked, then tap Check again.",
-             ]]),
-        opt(["id": "appdrop", "label": "Install link", "subtitle": "Open a link, add a VPN profile, and the app installs on your phone.",
-             "needs": ["First time only: turn on Developer Mode on the phone (needs a restart).", "Install AppDrop’s VPN profile when it asks. It stays on the phone and is only used to install the app.", "Sign in with any Apple ID. With a free one, the app needs refreshing every 7 days."],
-             "eta": "5–10 min the first time", "recommended": true]),
-        opt(["id": "expo-go", "label": "Expo Go", "subtitle": "Scan a code to open it in the Expo Go app. Changes show up instantly.",
-             "needs": ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera.", "Your computer sends the app to your phone, so it works while your computer is on. It isn’t installed as its own app."],
-             "eta": "About 1 min"]),
-        opt(["id": "testflight", "label": "TestFlight", "subtitle": "Install from Apple’s TestFlight app. Lasts 90 days and is easy to share.",
-             "needs": testflightNeeds, "eta": "15–30 min", "costBadge": "Needs paid Apple account", "costOutside": true, "outsideReady": true]),
-        opt(["id": "check-again", "label": "Check again", "subtitle": "Looks for your iPhone again."]),
-      ]]
-    case "share":
-      card = ["planId": "ap_mock_share", "intent": "share", "question": "How do you want to share your app?", "options": [
-        opt(["id": "appdrop", "label": "Install link", "subtitle": "Send a link. Each friend sets up their iPhone once.",
-             "needs": ["Each friend turns on Developer Mode and installs AppDrop’s VPN profile the first time.", "With a free Apple ID, the app needs refreshing every 7 days."],
-             "eta": "5–10 min per friend", "recommended": true]),
-        opt(["id": "testflight", "label": "TestFlight", "subtitle": "Friends install from Apple’s TestFlight app. No setup on their phones.",
-             "needs": testflightNeeds, "eta": "15–30 min", "costBadge": "Needs paid Apple account", "costOutside": true, "outsideReady": true]),
-      ]]
-    case "ship":
-      card = ["planId": "ap_mock_ship", "intent": "ship", "question": "Send your app to TestFlight",
-              "explainer": "TestFlight is Apple’s app for installing test builds before they’re on the App Store.",
-              "checklist": [
-                ["label": "Your Apple Developer account is connected", "ok": true],
-                ["label": "Your app needs its own ID. It still has the placeholder one.", "ok": false, "fixOptionId": "fix-bundle-id", "fixLabel": "Fix it for me"],
-                ["label": "Your app isn’t in App Store Connect yet.", "ok": false, "fixOptionId": "fix-asc-app", "fixLabel": "Set it up for me"],
-              ],
-              "options": [
-                opt(["id": "release-local:studio", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Your Mac builds it and sends it to Apple. Keep it on until it’s done.",
-                     "needs": ["About 15–30 minutes, then Apple checks it before it shows up."], "eta": "15–30 min", "recommended": true]),
-                opt(["id": "release-cloud", "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud. Nothing needed from your Macs.", "needs": ["Included in your plan."], "eta": "20–40 min", "costBadge": "Included"]),
-              ]]
-    case "legacy":
-      // An older brain: no needs, eta, unavailable, setup, checklist or machine key.
-      card = ["planId": "ap_mock_legacy", "intent": "preview", "question": "Where should I run the iPhone Simulator?", "options": [
-        ["id": "peer-mac:studio", "label": "Mac Studio · Free", "subtitle": "Runs on your Mac Studio.", "costKind": "free", "costBadge": "Free", "recommended": true, "requiresSpendConsent": false],
-        ["id": "cloud-iphone", "label": "\(Brand.cloudName) iPhone", "subtitle": "A virtual iPhone in the cloud.", "costKind": "credits", "costBadge": "5 credits/min", "recommended": false, "requiresSpendConsent": true],
-      ]]
-    default:
-      card = ["planId": "ap_mock_preview", "intent": "preview", "question": "Where should I open your app?", "options": [
-        opt(["id": "peer-mac:studio", "machineKey": studio, "label": "Mac Studio", "subtitle": "Runs on an iPhone simulator on your Mac Studio. You’ll see it here, live.",
-             "needs": ["Your app opens on an iPhone simulator on your Mac Studio and streams here, so you can tap around.", "Your Mac Studio just needs to be on. Nothing to install."],
-             "eta": "About 1 min", "recommended": true]),
-        opt(["id": "peer-mac:macbook", "machineKey": macbook, "label": "MacBook", "subtitle": "Runs on an iPhone simulator on your MacBook.",
-             "needs": ["Your app opens on an iPhone simulator on your MacBook and streams here.", "Your MacBook just needs to be on and awake."], "eta": "About 1 min"]),
-        opt(["id": "expo-go", "label": "Your iPhone, with Expo Go", "subtitle": "Scan a code to open it in the Expo Go app.",
-             "needs": ["Install Expo Go from the App Store (free).", "Scan the code with your iPhone camera and your app opens in Expo Go.", "Your computer sends the app to your phone, so it works while your computer is on. Changes show up on your phone right away."],
-             "eta": "About 1 min"]),
-        cloudIphone,
-      ]]
-    }
-    return base.merging(card) { _, new in new }
-  }
-
-  /// The open card's `approval_request` detail, as the brain sends it.
-  static func detailText(_ variant: String) -> (question: String, detail: String?) {
-    let card = Self.card(variant)
-    let question = card["question"] as? String ?? ""
-    let options = (card["options"] as? [[String: Any]] ?? []).map { ["label": $0["label"] ?? "", "value": $0["id"] ?? "", "description": $0["subtitle"] ?? ""] }
-    let detail: [String: Any] = ["request": [
-      "requestId": "apple-plan-1",
-      "itemId": "apple-plan-1",
-      "source": "ade",
-      "kind": "structured_question",
-      "title": question,
-      "description": question,
-      "blocking": true,
-      "allowsFreeform": false,
-      "providerMetadata": ["applePlanChoice": card],
-      "questions": [["id": WorkApplePlanAnswerKey.option, "header": "Apple target", "question": question, "allowsFreeform": false, "options": options]],
-    ]]
-    return (question, (try? JSONSerialization.data(withJSONObject: detail)).flatMap { String(data: $0, encoding: .utf8) })
-  }
-}
-#endif
