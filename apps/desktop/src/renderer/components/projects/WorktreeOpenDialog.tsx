@@ -78,6 +78,7 @@ export function WorktreeOpenDialog() {
       modelId: pending.modelId,
       launch,
       laneId: explicitLaneId,
+      ...(pending.action ? { action: pending.action } : {}),
       attachments: pending.attachments,
       target: { kind: "project", rootPath: activeRoot, bindingKey: activeBindingKey },
     });

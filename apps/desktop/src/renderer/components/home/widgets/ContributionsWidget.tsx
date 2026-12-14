@@ -133,13 +133,13 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
           <div className="ade-home-empty"><span>Activity history is unavailable here.</span></div>
         ) : !any ? (
           showGithubConnect ? (
-            <div className="flex flex-1 items-center justify-center px-4 py-3">
+            <div className="flex flex-1 items-center justify-center px-6 py-4">
               <GitHubAccessCard
                 state="not_connected"
                 entry="home_card"
                 title="Connect GitHub"
-                description={`See your contributions and unlock free ${BRAND.CLOUD_NAME} computers.`}
-                className="w-full"
+                description={`Your chats start the map. Connect GitHub for your repos and free ${BRAND.CLOUD_NAME} computers.`}
+                className="w-full max-w-[290px]"
                 testId="contributions-github-card"
               />
             </div>

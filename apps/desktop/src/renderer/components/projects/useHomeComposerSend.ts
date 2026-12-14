@@ -234,7 +234,7 @@ export function useHomeComposerSend(args: {
             ...prompt,
             parentRoot: wtPrompt.inspection.parent?.rootPath ?? null,
             worktreeRoot: wtPrompt.inspection.worktreeRoot ?? rootPath,
-            onConsumed: onWorktreeSendConsumed,
+            ...(payload.action ? {} : { onConsumed: onWorktreeSendConsumed }),
           });
         }
         return opened;

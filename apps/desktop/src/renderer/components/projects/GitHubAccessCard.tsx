@@ -264,29 +264,27 @@ export function GitHubAccessCard({
 
   return (
     <div
-      className={cn("flex flex-col gap-3", className)}
+      className={cn("flex items-start gap-3", className)}
       data-testid={testId}
       data-state={state}
       role="group"
       aria-label={title ?? copy.title}
     >
-      <div className="flex items-start gap-3">
-        <span className="ade-project-well" aria-hidden>
-          <GithubLogo size={20} weight="fill" />
-        </span>
-        <div className="min-w-0 flex-1">
-          <div className="text-[13.5px] font-semibold leading-snug text-fg">{title ?? copy.title}</div>
-          {(description ?? copy.description) ? (
-            <div className="mt-0.5 text-[12px] leading-snug text-muted-fg">{description ?? copy.description}</div>
-          ) : null}
-        </div>
+      <span className="ade-project-well shrink-0" aria-hidden>
+        <GithubLogo size={20} weight="fill" />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="text-[13.5px] font-semibold leading-snug text-fg">{title ?? copy.title}</div>
+        {(description ?? copy.description) ? (
+          <div className="mt-0.5 text-[12px] leading-snug text-muted-fg">{description ?? copy.description}</div>
+        ) : null}
+        {primary || state === "needs_approval" || onUseCli || onDismiss ? (
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            {primary}
+            {secondary}
+          </div>
+        ) : null}
       </div>
-      {primary || state === "needs_approval" || onUseCli || onDismiss ? (
-        <div className="flex flex-wrap items-center gap-3">
-          {primary}
-          {secondary}
-        </div>
-      ) : null}
     </div>
   );
 }

@@ -259,6 +259,7 @@ export type PendingWorktreeHomeSend = {
   text: string;
   modelId: string | null;
   launch: HomePromptLaunch;
+  action?: HomePromptHandoffAction;
   attachments: readonly AgentChatFileRef[];
   onConsumed?: () => void;
 };
