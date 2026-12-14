@@ -16,10 +16,16 @@
  * getting-started email that account does not get.
  *
  * A small file in the DAEX home, so it survives restarts and every process on
- * the install (the brain, and the desktop's in-process runtime) agrees. Once
- * true it stays true in memory; a false read looks at the file again (at most
- * once a heartbeat), so a turn another process ran is picked up. Only fs and
- * path here, like `cloudAccessMemory.ts`.
+ * the install (the brain, and the desktop's in-process runtime) agrees. It
+ * holds `chatStarted`: true, false, or null for unknown.
+ *
+ * "No" only counts when this build saw the install from its start. The brain
+ * makes the file the first time it runs this build (`startChatStartedMarker`):
+ * false on a fresh install (no project, no personal chat yet), null on one
+ * that was used before this build (its past chats were never recorded, so
+ * "no" would be a guess). Unknown keeps the account out of the "send a first
+ * prompt" emails until an agent runs and it becomes true. Only fs and path
+ * here, like `cloudAccessMemory.ts`.
  */
 
 import fs from "node:fs";
@@ -56,6 +62,33 @@ export function chatStartedMarkerFile(adeDir: string): string {
   return path.join(adeDir, "account-chat-started.json");
 }
 
+function writeMarker(file: string, chatStarted: boolean | null, flag: "w" | "wx"): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify({ chatStarted })}\n`, { flag });
+}
+
+/**
+ * The brain, at start: makes the file the first time this build runs on the
+ * install, false only when `freshInstall` (see the header). An existing file
+ * is left alone. Never throws.
+ */
+export function startChatStartedMarker(file: string, freshInstall: () => boolean): void {
+  setChatStartedMarkerFile(file);
+  if (fs.existsSync(file)) return;
+  let fresh = false;
+  try {
+    fresh = freshInstall();
+  } catch {
+    // Unreadable: treat it as used before, which only keeps it unknown.
+  }
+  try {
+    // `wx`: a turn that wrote yes a moment ago wins.
+    writeMarker(file, fresh ? false : null, "wx");
+  } catch {
+    // Already there, or an unwritable home: the read answers unknown.
+  }
+}
+
 /**
  * Runs `listener` once this process first records the marker, so the brain
  * can publish now rather than at its next heartbeat (a laptop closed right
@@ -73,12 +106,9 @@ export function noteChatStarted(): void {
   if (started || !markerFile) return;
   started = true;
   try {
-    fs.mkdirSync(path.dirname(markerFile), { recursive: true });
-    // `wx`: the first writer wins and a second process finds it there.
-    fs.writeFileSync(markerFile, `${JSON.stringify({ chatStarted: true })}\n`, { flag: "wx" });
+    writeMarker(markerFile, true, "w");
   } catch {
-    // Already there (another process), or an unwritable home: this process
-    // still answers yes until it restarts.
+    // An unwritable home: this process still answers yes until it restarts.
   }
   for (const listener of [...listeners]) {
     try {
@@ -94,14 +124,20 @@ export function noteChatStartedForUsageAction(action: string): void {
   if (AGENT_WORK_ACTIONS.has(action)) noteChatStarted();
 }
 
-/** Whether an agent has run on this install; null when this process keeps no marker. */
+/**
+ * Whether an agent has run on this install: true, false when this build has
+ * watched it from a fresh start and none has, null when unknown (no marker
+ * kept here, a file from before this build's first start, or unreadable).
+ */
 export function readChatStarted(): boolean | null {
   if (!markerFile) return null;
   if (started) return true;
   try {
-    started = fs.existsSync(markerFile);
+    const parsed = JSON.parse(fs.readFileSync(markerFile, "utf8")) as { chatStarted?: unknown } | null;
+    const value = parsed?.chatStarted;
+    if (value === true) started = true;
+    return value === true || value === false ? value : null;
   } catch {
-    started = false;
+    return null;
   }
-  return started;
 }
