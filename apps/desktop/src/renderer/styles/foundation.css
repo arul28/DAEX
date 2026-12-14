@@ -699,7 +699,8 @@
      twice inside Cmd+Shift+N after a 10 s rest). Class selectors
      invalidate only the element that carries them. The second `:is()` keeps
      the old (0,2,1) specificity over the single `placeholder:` utility. Add a
-     new `placeholder:text-*` utility here too. */
+     new `placeholder:text-*` utility to both lists
+     (`scripts/check-repo-invariants.mjs` fails until you do). */
   :where([data-theme="light"]) :is(
     .placeholder\:text-fg\/26,
     .placeholder\:text-fg\/30,
