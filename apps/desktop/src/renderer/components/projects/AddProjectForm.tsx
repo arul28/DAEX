@@ -209,6 +209,8 @@ export function AddProjectForm({
   /** The machine whose copy opens once its clone ends (no project tab to open). */
   const [waitingOnId, setWaitingOnId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
+  /** A copy is opening: the form closes once it is open. */
+  const [openingCopy, setOpeningCopy] = useState(false);
   /** Connects of chosen machines that were not connected, by account key. */
   const { states: connectStates, connect: connectKey } = useAccountMachineConnects();
   /** Add waits for chosen machines to connect. */
@@ -443,12 +445,14 @@ export function AddProjectForm({
 
   /** `notice` is said once the copy opens: the form closes with it, so the person keeps it. */
   const openTarget = async (target: CopyOpenTarget, notice?: () => void) => {
+    setOpeningCopy(true);
     try {
       await onOpenProject(target);
     } catch (error) {
       const message = extractError(error);
       if (mountedRef.current) {
         setWaitingOnId(null);
+        setOpeningCopy(false);
         setOpenError(message);
       } else {
         showToast({ tone: "error", title: "Couldn't open the project", message });
@@ -607,7 +611,9 @@ export function AddProjectForm({
   });
   // The add was handed off, or a clone still runs: the form only closes now.
   const handedOff = submitted || jobs.some((job) => job.status === "cloning");
-  const addPending = busy || submitted;
+  // Only what can still close the form: the account add, the wait for a
+  // clone, a connect, a copy opening. A failed add leaves none of them.
+  const addPending = busy || openingCopy;
   useEffect(() => {
     onBusyChange?.(addPending);
   }, [addPending, onBusyChange]);
