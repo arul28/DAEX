@@ -871,6 +871,62 @@ func buildHubProjectPresentation(
   isSwitching: Bool
 ) -> HubProjectPresentation {
   guard let roster else {
+    return makeHubProjectPresentation(project: project, roster: nil, isActive: isActive, isSwitching: isSwitching)
+  }
+  // Rows' "2m ago" labels are minute-bucketed (`hubRelativeTimestamp`), so a
+  // card built from the same inputs in the same minute is the same card.
+  let key = HubProjectPresentationMemoKey(
+    project: project,
+    roster: roster,
+    isActive: isActive,
+    isSwitching: isSwitching,
+    minuteBucket: Int(Date().timeIntervalSince1970 / 60)
+  )
+  let cacheKey = project.id as NSString
+  if let cached = hubProjectPresentationMemo.object(forKey: cacheKey), cached.key == key {
+    return cached.presentation
+  }
+  let presentation = makeHubProjectPresentation(project: project, roster: roster, isActive: isActive, isSwitching: isSwitching)
+  hubProjectPresentationMemo.setObject(
+    HubProjectPresentationMemoEntry(key: key, presentation: presentation),
+    forKey: cacheKey
+  )
+  return presentation
+}
+
+/// Every Hub rebuild (each roster delta from any computer) rebuilt every
+/// card's rows; most cards' rosters did not change. Keyed by card id.
+private let hubProjectPresentationMemo: NSCache<NSString, HubProjectPresentationMemoEntry> = {
+  let cache = NSCache<NSString, HubProjectPresentationMemoEntry>()
+  cache.countLimit = 256
+  return cache
+}()
+
+private struct HubProjectPresentationMemoKey: Equatable {
+  let project: MobileProjectSummary
+  let roster: RemoteRosterProject
+  let isActive: Bool
+  let isSwitching: Bool
+  let minuteBucket: Int
+}
+
+private final class HubProjectPresentationMemoEntry: NSObject {
+  let key: HubProjectPresentationMemoKey
+  let presentation: HubProjectPresentation
+
+  init(key: HubProjectPresentationMemoKey, presentation: HubProjectPresentation) {
+    self.key = key
+    self.presentation = presentation
+  }
+}
+
+private func makeHubProjectPresentation(
+  project: MobileProjectSummary,
+  roster: RemoteRosterProject?,
+  isActive: Bool,
+  isSwitching: Bool
+) -> HubProjectPresentation {
+  guard let roster else {
     return HubProjectPresentation(
       project: project,
       isActive: isActive,

@@ -27148,7 +27148,7 @@ final class SyncService: ObservableObject {
       if let dict = payload as? [String: Any], (dict["kind"] as? String) == "ping" {
         sendEnvelope(type: "heartbeat", requestId: requestId, payload: [
           "kind": "pong",
-          "sentAt": dict["sentAt"] as? String ?? ISO8601DateFormatter().string(from: Date()),
+          "sentAt": dict["sentAt"] as? String ?? syncHeartbeatSentAt(),
           "dbVersion": database.currentDbVersion(),
         ])
       }
@@ -27424,7 +27424,7 @@ final class SyncService: ObservableObject {
         }
         self.sendEnvelope(type: "heartbeat", requestId: nil, payload: [
           "kind": "ping",
-          "sentAt": ISO8601DateFormatter().string(from: Date()),
+          "sentAt": syncHeartbeatSentAt(),
           "dbVersion": self.database.currentDbVersion(),
         ])
       }
@@ -28398,7 +28398,7 @@ final class SyncService: ObservableObject {
     )
     sendEnvelope(type: "heartbeat", requestId: nil, payload: [
       "kind": "ping",
-      "sentAt": ISO8601DateFormatter().string(from: Date()),
+      "sentAt": syncHeartbeatSentAt(),
       "dbVersion": database.currentDbVersion(),
     ])
     let probeTimeoutNanoseconds = syncTransportProbeTimeoutNanoseconds(
@@ -31770,16 +31770,15 @@ extension SyncService {
 
   func applyRosterDelta(_ delta: RemoteRosterDeltaPayload) {
     if !rosterSupported { rosterSupported = true }
-    switch rosterApplyDelta(current: rosterProjects, currentSeq: rosterSeq, delta: delta) {
+    switch rosterHubApplyDelta(current: rosterProjects, currentSeq: rosterSeq, delta: delta) {
     case .needsSnapshot:
       // No baseline or a seq gap — re-request a full snapshot rather than apply
       // onto an unknown baseline (mirrors the chat_event sinceSeq discipline).
       requestRosterSnapshot()
     case .dropped:
       break // duplicate / out-of-order replay
-    case let .applied(projects, seq):
+    case let .applied(nextProjects, seq):
       if !rosterLiveOnConnection { rosterLiveOnConnection = true }
-      let nextProjects = sortRosterProjects(projects.map { $0.excludingIdentityChats() })
       // A delta already carries its changed/removed project ids. Avoid a deep
       // all-project chat-array comparison on the MainActor every 250 ms.
       let changedProjectIds = delta.touchedProjectIds
@@ -32020,19 +32019,7 @@ extension SyncService {
   }
 
   private func sortRosterProjects(_ projects: [RemoteRosterProject]) -> [RemoteRosterProject] {
-    // Attention first, then most-recently-active, then name — so the projects
-    // that need the user float to the top of the hub.
-    projects.sorted { lhs, rhs in
-      if (lhs.attentionCount > 0) != (rhs.attentionCount > 0) {
-        return lhs.attentionCount > 0
-      }
-      let lhsActivity = lhs.chats.compactMap { $0.lastActivityAt }.max() ?? lhs.lastOpenedAt ?? ""
-      let rhsActivity = rhs.chats.compactMap { $0.lastActivityAt }.max() ?? rhs.lastOpenedAt ?? ""
-      if lhsActivity != rhsActivity {
-        return lhsActivity > rhsActivity
-      }
-      return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
-    }
+    rosterHubOrdered(projects)
   }
 
   // MARK: Persistence (App Group UserDefaults — instant offline hub render)

@@ -18,6 +18,15 @@ private let machineConnectionLog = Logger(subsystem: "com.ade.ios", category: "f
 /// - The hello says `syncRole: "roster"`. A host that does not advertise the
 ///   `rosterPeer` feature would replicate its database to this socket, so the
 ///   connection closes at once and the machine shows "update ADE".
+
+/// The `sentAt` of a heartbeat ping or pong: one formatter shared by every
+/// machine's pings instead of a new `ISO8601DateFormatter` per ping.
+private nonisolated(unsafe) let syncHeartbeatFormatter = ISO8601DateFormatter()
+
+func syncHeartbeatSentAt() -> String {
+  syncHeartbeatFormatter.string(from: Date())
+}
+
 @MainActor
 final class MachineConnection {
   enum Phase: Equatable {
@@ -260,7 +269,7 @@ final class MachineConnection {
     let timeout = syncService?.transportProbeTimeoutNanoseconds ?? SyncSocketTiming.transportProbeTimeoutNanoseconds
     send(type: "heartbeat", requestId: nil, payload: [
       "kind": "ping",
-      "sentAt": ISO8601DateFormatter().string(from: Date()),
+      "sentAt": syncHeartbeatSentAt(),
       "dbVersion": 0,
     ])
     linkProbeTask = Task { @MainActor [weak self] in
@@ -644,7 +653,7 @@ final class MachineConnection {
       if let dict = payload as? [String: Any], (dict["kind"] as? String) == "ping" {
         send(type: "heartbeat", requestId: pre.requestId, payload: [
           "kind": "pong",
-          "sentAt": dict["sentAt"] as? String ?? ISO8601DateFormatter().string(from: Date()),
+          "sentAt": dict["sentAt"] as? String ?? syncHeartbeatSentAt(),
           "dbVersion": 0,
         ])
       }
@@ -1048,7 +1057,7 @@ final class MachineConnection {
         if silence >= interval {
           self.send(type: "heartbeat", requestId: nil, payload: [
             "kind": "ping",
-            "sentAt": ISO8601DateFormatter().string(from: Date()),
+            "sentAt": syncHeartbeatSentAt(),
             "dbVersion": 0,
           ])
         }

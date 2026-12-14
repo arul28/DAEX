@@ -564,6 +564,15 @@ A screen hides the tab bar with `.adeRootTabBarHidden()`.
 - **Personal chats** (Hub card → `PersonalChatsScreen`) merge every live
   machine that advertises `personalChats.list`; every action goes to the chat's
   machine.
+- **Roster traffic under load.** Every machine sends a roster delta about every
+  250 ms while agents run. Roster-driven Hub rebuilds run at most once per
+  250 ms (`HubRosterRebuildThrottle`: the first runs at once, later ones fold
+  into one trailing rebuild); rebuilds the person causes run at once. A rebuild
+  reuses each machine project's merge slice, each card's merged roster and
+  each card (`buildHubProjectPresentation`, minute-keyed like its labels) while
+  their inputs are unchanged. The Work list's other-machine repos are memoized
+  per machine. `ADETests/HeavyLoadBenchTests` times these paths (opt-in,
+  `TEST_RUNNER_ADE_PERF_BENCH=1`).
 - **Roster over the local cache.** Local rows win by id, except turn liveness:
   `RemoteRosterChatStatus.applyingTurnState(to:)` lays the roster's
   running/waiting/idle over the local row.

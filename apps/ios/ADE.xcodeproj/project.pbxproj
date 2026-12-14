@@ -202,6 +202,7 @@
 		E1000000000000000000BB13 /* WorkChatTranscriptViewport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000BB13 /* WorkChatTranscriptViewport.swift */; };
 		E20000000000000000000C25 /* ChatThreadPresentationBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000C25 /* ChatThreadPresentationBuilder.swift */; };
 		E20000000000000000000C26 /* ChatThreadTimelineFold.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000C26 /* ChatThreadTimelineFold.swift */; };
+		B5A200000000000000000002 /* HeavyLoadBenchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5A200000000000000000001 /* HeavyLoadBenchTests.swift */; };
 		D30000000000000000000F72 /* ChatThreadEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000F62 /* ChatThreadEngineTests.swift */; };
 		D30000000000000000000F73 /* WorkThreadEntityCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */; };
 		28CFE3D489EA1B208D231519 /* SyncService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66B5024B0A05F3D9754101F1 /* SyncService.swift */; };
@@ -1142,6 +1143,7 @@
 		D1000000000000000000BB13 /* WorkChatTranscriptViewport.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatTranscriptViewport.swift; path = ADE/Views/Work/WorkChatTranscriptViewport.swift; sourceTree = "<group>"; };
 		D20000000000000000000C25 /* ChatThreadPresentationBuilder.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatThreadPresentationBuilder.swift; path = ADE/Services/ChatThread/ChatThreadPresentationBuilder.swift; sourceTree = "<group>"; };
 		D20000000000000000000C26 /* ChatThreadTimelineFold.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatThreadTimelineFold.swift; path = ADE/Services/ChatThread/ChatThreadTimelineFold.swift; sourceTree = "<group>"; };
+		B5A200000000000000000001 /* HeavyLoadBenchTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HeavyLoadBenchTests.swift; path = ADETests/HeavyLoadBenchTests.swift; sourceTree = "<group>"; };
 		D30000000000000000000F62 /* ChatThreadEngineTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatThreadEngineTests.swift; path = ADETests/ChatThreadEngineTests.swift; sourceTree = "<group>"; };
 		D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkThreadEntityCacheTests.swift; path = ADETests/WorkThreadEntityCacheTests.swift; sourceTree = "<group>"; };
 		5EE4D463D21266B62B422D11 /* PRsTabView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PRsTabView.swift; path = ADE/Views/PRsTabView.swift; sourceTree = "<group>"; };
@@ -2314,6 +2316,7 @@
 				D30000000000000000000008 /* PrMergeMergeStateTests.swift */,
 				D30000000000000000000F61 /* ChatLogStoreTests.swift */,
 				D30000000000000000000F62 /* ChatThreadEngineTests.swift */,
+				B5A200000000000000000001 /* HeavyLoadBenchTests.swift */,
 				D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */,
 				D30000000000000000F60003 /* WorkApprovalTextTests.swift */,
 				D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */,
@@ -3248,6 +3251,7 @@
 				D30000000000000000000018 /* PrMergeMergeStateTests.swift in Sources */,
 				D30000000000000000000F71 /* ChatLogStoreTests.swift in Sources */,
 				D30000000000000000000F72 /* ChatThreadEngineTests.swift in Sources */,
+				B5A200000000000000000002 /* HeavyLoadBenchTests.swift in Sources */,
 				D30000000000000000000F73 /* WorkThreadEntityCacheTests.swift in Sources */,
 				E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */,
 				E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */,

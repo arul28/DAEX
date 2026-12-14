@@ -64,6 +64,8 @@ struct HubScreen: View {
   /// several computers reconnect (`HubResumeSettle`).
   @State private var resumeSettle = HubResumeSettle()
   @State private var resumeSettleTask: Task<Void, Never>?
+  /// Folds the rebuilds roster traffic asks for (`HubRosterRebuildThrottle`).
+  @State private var rosterRebuildThrottle = HubRosterRebuildThrottle()
   /// The app went to the background since it was last in front.
   @State private var wasInBackground = false
   @State private var personalChatsPresented = false
@@ -498,7 +500,7 @@ struct HubScreen: View {
     }
     .task(id: hubPresentationKey) {
       guard hubPresentationKey != nil else { return }
-      rebuildHubProjectPresentations()
+      requestRosterRebuild()
     }
     .task(id: rosterRequestKey) {
       guard rosterRequestKey != nil, canShowProjects else { return }
@@ -522,8 +524,8 @@ struct HubScreen: View {
         try? await Task.sleep(nanoseconds: 3_000_000_000)
       }
     }
-    .task(id: machineFleet.machines) { rebuildHubProjectPresentations() }
-    .onChange(of: machineFleet.restingCloudMachines) { _, _ in rebuildHubProjectPresentations() }
+    .task(id: machineFleet.machines) { requestRosterRebuild() }
+    .onChange(of: machineFleet.restingCloudMachines) { _, _ in requestRosterRebuild() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in rebuildHubProjectPresentations() }
     .task(id: accountRebuildKey) {
       guard accountRebuildKey != nil else { return }
@@ -1513,7 +1515,18 @@ struct HubScreen: View {
     rebuildHubProjectPresentations()
   }
 
+  /// A rebuild that roster traffic asked for: a delta from any computer, or
+  /// the fleet republishing its machines. Each one rebuilt the whole Hub on
+  /// the main actor; with several computers streaming that was many full
+  /// rebuilds a second. The first runs at once; the rest within
+  /// `HubRosterRebuildThrottle.interval` fold into one trailing rebuild.
+  private func requestRosterRebuild() {
+    rosterRebuildThrottle.request { rebuildHubProjectPresentations() }
+  }
+
   private func rebuildHubProjectPresentations() {
+    // Any rebuild covers what a pending trailing one would have done.
+    rosterRebuildThrottle.didRebuild()
     let focusedProjects = hubProjects
     // A machine whose work is not listed (offline past its reconnect window,
     // parked, disconnected) keeps its project cards but adds no chats or
@@ -1776,5 +1789,71 @@ struct HubScreen: View {
   private func persistHubLayout() {
     guard let connectionKey = layoutConnectionKey else { return }
     HubLayoutStore.save(HubLayoutState(order: projectOrder), for: connectionKey)
+  }
+}
+
+/// At most one roster-driven Hub rebuild per `interval`: a request with none
+/// in the window runs at once, later ones coalesce into a single trailing
+/// rebuild at the window's end. A reference, so stamping it never re-renders
+/// the Hub.
+@MainActor
+final class HubRosterRebuildThrottle {
+  static let interval: TimeInterval = 0.25
+
+  private var window = HubRebuildWindow(interval: HubRosterRebuildThrottle.interval)
+  private var trailing: Task<Void, Never>?
+
+  func request(_ rebuild: @escaping @MainActor () -> Void) {
+    switch window.request(now: ProcessInfo.processInfo.systemUptime) {
+    case .runNow:
+      rebuild()
+    case .runAfter(let delay):
+      trailing = Task { @MainActor [weak self] in
+        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+        guard !Task.isCancelled, self?.trailing != nil else { return }
+        self?.trailing = nil
+        rebuild()
+      }
+    case .coalesced:
+      break
+    }
+  }
+
+  /// A rebuild ran (throttled or not): it starts the window and replaces any
+  /// trailing one.
+  func didRebuild() {
+    trailing?.cancel()
+    trailing = nil
+    window.ran(now: ProcessInfo.processInfo.systemUptime)
+  }
+}
+
+/// The decision half of `HubRosterRebuildThrottle`, on plain times.
+struct HubRebuildWindow {
+  enum Action: Equatable {
+    case runNow
+    case runAfter(TimeInterval)
+    /// A trailing rebuild is already due and covers this request.
+    case coalesced
+  }
+
+  let interval: TimeInterval
+  private(set) var lastRunAt: TimeInterval?
+  private(set) var trailingDue = false
+
+  init(interval: TimeInterval) {
+    self.interval = interval
+  }
+
+  mutating func request(now: TimeInterval) -> Action {
+    if trailingDue { return .coalesced }
+    guard let lastRunAt, now - lastRunAt < interval else { return .runNow }
+    trailingDue = true
+    return .runAfter(interval - (now - lastRunAt))
+  }
+
+  mutating func ran(now: TimeInterval) {
+    lastRunAt = now
+    trailingDue = false
   }
 }
