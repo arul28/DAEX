@@ -24,7 +24,7 @@ export default function IphoneAppsAnnouncement({ close }: AnnouncementPageProps)
         { spot: "left", icon: <PaperPlaneTilt weight="fill" />, tint: TINT.sky, title: "TestFlight", detail: `From any Mac or ${BRAND.CLOUD_NAME}` },
         { spot: "bottom-right", icon: <Cloud weight="fill" />, title: "An iPhone in the cloud", detail: "Even from Windows or Linux" },
       ]}
-      action={{ tipId: "ios-simulator", label: "Try it" }}
+      action={{ tipId: "ios-simulator", label: "Open Apple Development" }}
       picture={{ src: picture, width: 1600, height: 1200, alt: "An agent asks how to get the app onto your iPhone: Expo Go, your own iPhone, an install link or TestFlight, each with its cost and time" }}
     />
   );

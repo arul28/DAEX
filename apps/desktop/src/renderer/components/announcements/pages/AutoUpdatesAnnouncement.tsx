@@ -7,7 +7,8 @@ import { BRAND } from "../../../../shared/brand";
 /**
  * Automatic updates on by default, only while idle and never over a running
  * chat (#3277, #3285), and Update all one computer first (#3343). The statuses
- * are `canaryFleetUpdate.ts`'s own. Beta (was `ade-beta`) is one note.
+ * are `canaryFleetUpdate.ts`'s own. Beta (was `ade-beta`) is one note. Says
+ * "can": Linux installs outside AppImage still update by hand.
  */
 export default function AutoUpdatesAnnouncement({ close }: AnnouncementPageProps) {
   return (
@@ -15,8 +16,8 @@ export default function AutoUpdatesAnnouncement({ close }: AnnouncementPageProps
       close={close}
       place={{ icon: <ArrowsClockwise weight="bold" />, name: "Updates" }}
       headline="Updates that *look after themselves*."
-      sentence={`${BRAND.NAME} now updates by itself while your computer is idle, and never in the middle of a running chat. Update all tries one computer first, and stops if it fails.`}
-      action={{ setting: "general.auto-updates", hint: "Automatic updates are on. Turn them off for this computer here.", label: "Update settings" }}
+      sentence={`${BRAND.NAME} can now update by itself while your computer is idle, and never in the middle of a running chat. Update all tries one computer first, and stops if it fails.`}
+      action={{ setting: "general.auto-updates", hint: "Choose whether this computer installs updates by itself.", label: "Update settings" }}
       scene={(
         <RolloutScene
           title="Update all"
