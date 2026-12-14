@@ -18,7 +18,7 @@ import type {
 } from "../../../shared/types/iosSimulator";
 import { KNOWN_LOCKFILE_NAMES } from "../lanes/depTreeManifest";
 import { lockfileInstallCommand } from "../lanes/laneDependencyStatus";
-import { isPathInside } from "../shared/pathCompare";
+import { isPathInside, pathComparisonKey } from "../shared/pathCompare";
 import type { Logger } from "../logging/logger";
 import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoGoCache";
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
@@ -290,15 +290,27 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
   const metroKey = (laneId: string | null, projectDir: string) => `expo:${laneId ?? "-"}:${projectDir}`;
   const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-  /** Runs `install` after any install of `appDir` already running: two package managers in one folder break it. */
-  async function oneInstallAt<T>(appDir: string, install: () => Promise<T>): Promise<T> {
-    const previous = installsByFolder.get(appDir) ?? Promise.resolve();
+  /**
+   * Runs `install` after any install already running in the folder where
+   * `appDir`'s install runs (two apps sharing a workspace lockfile install at
+   * its top): two package managers in one folder break it. Keyed by that
+   * folder's real path, as this platform compares paths.
+   */
+  async function oneInstallAt<T>(appDir: string, root: string, install: () => Promise<T>): Promise<T> {
+    let installDir = installPlanFor(appDir, root).dir;
+    try {
+      installDir = fs.realpathSync.native(installDir);
+    } catch {
+      // A folder that is gone fails in the install with its own sentence.
+    }
+    const key = pathComparisonKey(installDir);
+    const previous = installsByFolder.get(key) ?? Promise.resolve();
     const next = previous.catch(() => undefined).then(install);
-    installsByFolder.set(appDir, next);
+    installsByFolder.set(key, next);
     try {
       return await next;
     } finally {
-      if (installsByFolder.get(appDir) === next) installsByFolder.delete(appDir);
+      if (installsByFolder.get(key) === next) installsByFolder.delete(key);
     }
   }
 
@@ -470,18 +482,21 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     let node: ExpoNodeRuntime | null = null;
     const nodeRuntime = async () => (node ??= await resolveExpoNodeRuntime());
     let installedIn: string | null = null;
+    let packagesChanged = false;
     if (args.install && (args.reinstall || !resolveExpoCliScript(appDir))) {
       // One install per folder at a time (two previews of one folder at once): a second one that
       // waited finds the packages in place, unless it was asked to install them again.
-      installedIn = await oneInstallAt(appDir, async () => (args.reinstall || !resolveExpoCliScript(appDir))
+      installedIn = await oneInstallAt(appDir, root, async () => (args.reinstall || !resolveExpoCliScript(appDir))
         ? await installDependencies(appDir, root, await nodeRuntime())
         : null);
+      // Installed here or by the preview it waited for: either way the packages may be new.
+      packagesChanged = true;
       mark("install");
     }
     const cliScript = resolveExpoCliScript(appDir);
     if (!cliScript) throw depsMissing(appDir);
     // The install can settle the SDK a version range left open.
-    if (installedIn) detection = await detectExpoProject(appDir);
+    if (packagesChanged) detection = await detectExpoProject(appDir);
 
     const reasons = [...detection.reasons];
     let route: AppleExpoPreviewRoute = mode === "build" || (mode === "auto" && detection.likelyNeedsDevBuild) ? "dev-build" : "expo-go";

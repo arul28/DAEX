@@ -10040,8 +10040,8 @@ async function runTool(args: {
         }
         case "folder_installed": {
           const copy = requireCallerFolderCopy(owner, toolArgs.folder);
-          await markRemoteFolderInstalled(copy, toolArgs.installedDeps);
-          return { installedDeps: copy.installedDeps };
+          const marked = await markRemoteFolderInstalled(copy, toolArgs.installedDeps, toolArgs.epoch);
+          return { installedDeps: copy.installedDeps, epoch: marked.epoch, recorded: marked.recorded };
         }
         case "push_begin": {
           if (isRecord(toolArgs.folder)) {

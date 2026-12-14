@@ -225,11 +225,23 @@ function dependencyFingerprint(manifest: Record<string, string>): string {
 
 /**
  * Tells the other Mac its copy's packages now match `dependencies` (after an
- * install there), or with null that they are unknown (before an install,
- * which can change them even when it fails).
+ * install there, given the `epoch` its start answered), or with null that
+ * they are unknown (before an install, which can change them even when it
+ * fails). Answers the install's epoch.
  */
-export async function markFolderInstalled(call: WorkCopyFileCall, root: string, dependencies: string | null): Promise<void> {
-  await call({ op: "folder_installed", folder: { id: remoteFolderId(root) }, installedDeps: dependencies });
+export async function markFolderInstalled(
+  call: WorkCopyFileCall,
+  root: string,
+  dependencies: string | null,
+  epoch?: number | null,
+): Promise<number | null> {
+  const answer = await call({
+    op: "folder_installed",
+    folder: { id: remoteFolderId(root) },
+    installedDeps: dependencies,
+    ...(typeof epoch === "number" ? { epoch } : {}),
+  });
+  return isRecord(answer) && typeof answer.epoch === "number" ? answer.epoch : null;
 }
 
 /** One line for stderr after a sync, in plain words. */
@@ -325,9 +337,9 @@ export function runningFollower(machine: string, root: string): number | null {
 }
 
 /** Takes the follower lock for this process; false when a live follower holds it. */
-function takeFollowLock(lock: string): boolean {
-  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() });
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+function takeFollowLock(lock: string, mode: string | null): boolean {
+  const body = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), mode });
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       fs.writeFileSync(lock, body, { flag: "wx" });
       return true;
@@ -341,7 +353,14 @@ function takeFollowLock(lock: string): boolean {
       } catch {
         continue;
       }
-      if (lockHolder(lock) !== null || fs.readFileSync(lock, "utf8") !== stale) return false;
+      let still: string;
+      try {
+        still = fs.readFileSync(lock, "utf8");
+      } catch {
+        // Removed by another starter meanwhile: try to take it again.
+        continue;
+      }
+      if (lockHolder(lock) !== null || still !== stale) return false;
       fs.rmSync(lock, { force: true });
     }
   }
@@ -372,7 +391,12 @@ export function startFolderFollower(input: {
   noWake?: boolean;
 }): { started: boolean; pid: number | null } {
   const running = runningFollower(input.machine, input.root);
-  if (running) return { started: false, pid: running };
+  const mode = input.mode && input.mode !== "auto" ? input.mode : null;
+  if (running) {
+    // Started for another preview mode (a build, now Expo Go): a package change must reinstall in this one.
+    if (followerMode(input.machine, input.root) === mode) return { started: false, pid: running };
+    stopFolderFollower(input.machine, input.root);
+  }
   const script = process.argv[1];
   if (!script) return { started: false, pid: null };
   // The folder and socket are global flags: before the command, where they are read as such.
@@ -385,11 +409,21 @@ export function startFolderFollower(input: {
     "--machine", input.machine,
     ...(input.noWake ? ["--no-wake"] : []),
     ...(input.appPath ? ["--path", input.appPath] : []),
-    ...(input.mode && input.mode !== "auto" ? ["--mode", input.mode] : []),
+    ...(mode ? ["--mode", mode] : []),
   ], { detached: true, stdio: "ignore", windowsHide: true, env: process.env });
   child.on("error", () => undefined);
   child.unref();
   return { started: true, pid: child.pid ?? null };
+}
+
+/** The preview mode the follower of this folder and Mac keeps (null: the default), as its lock says. */
+function followerMode(machine: string, root: string): string | null {
+  try {
+    const held = JSON.parse(fs.readFileSync(followLockPath(machine, remoteFolderId(root)), "utf8")) as { mode?: unknown };
+    return typeof held.mode === "string" && held.mode ? held.mode : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Stops the follower of this folder and Mac (`daex expo stop`), if one runs. */
@@ -417,12 +451,14 @@ export async function followFolderEdits(call: WorkCopyFileCall, input: {
   machine: string;
   root: string;
   idleMs?: number;
+  /** The preview mode it keeps for a reinstall (written in its lock, so a preview in another mode replaces it). */
+  mode?: string | null;
   /** Runs after each sync, before the next one starts. */
   onSync?: (result: RemoteFolderSyncResult) => Promise<void> | void;
 }): Promise<{ syncs: number; reason: "idle" | "failing" | "already_running" }> {
   const folderId = remoteFolderId(input.root);
   const lock = followLockPath(input.machine, folderId);
-  if (!takeFollowLock(lock)) return { syncs: 0, reason: "already_running" };
+  if (!takeFollowLock(lock, input.mode && input.mode !== "auto" ? input.mode : null)) return { syncs: 0, reason: "already_running" };
   // Stopped by a signal: the lock goes with this process.
   const onSignal = () => {
     releaseFollowLock(lock);

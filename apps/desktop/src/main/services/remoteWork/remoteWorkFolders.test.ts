@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { applyRemoteFolderSync, findRemoteFolderCopy, findRemoteFolderCopyForLane, openRemoteFolderCopy } from "./remoteWorkFolders";
+import { applyRemoteFolderSync, findRemoteFolderCopy, findRemoteFolderCopyForLane, markRemoteFolderInstalled, openRemoteFolderCopy } from "./remoteWorkFolders";
 
 const dirs: string[] = [];
 const tempDir = (prefix: string): string => {
@@ -98,5 +98,15 @@ describe.skipIf(process.platform === "win32")("a person's own folder copied from
     expect(saved).not.toHaveProperty("lib/b.txt");
     expect(saved).not.toHaveProperty("lib");
     expect(saved).toEqual(srcFile);
+
+    // Two installs at once: the first one's success never records its packages after a later one
+    // started (that one may fail partway over them); the later one's success does.
+    const earlier = await markRemoteFolderInstalled(copy, null);
+    const second = await markRemoteFolderInstalled(copy, null);
+    expect(second.epoch).toBeGreaterThan(earlier.epoch);
+    await expect(markRemoteFolderInstalled(copy, sha("deps-a"), earlier.epoch)).resolves.toMatchObject({ recorded: false });
+    expect(findRemoteFolderCopy("device-a", folderId, adeHome)?.installedDeps).toBeNull();
+    await expect(markRemoteFolderInstalled(copy, sha("deps-b"), second.epoch)).resolves.toMatchObject({ recorded: true });
+    expect(findRemoteFolderCopy("device-a", folderId, adeHome)?.installedDeps).toBe(sha("deps-b"));
   });
 });

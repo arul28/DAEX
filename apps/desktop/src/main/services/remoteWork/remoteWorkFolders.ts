@@ -65,6 +65,8 @@ type FolderMeta = {
   revision: number;
   /** The caller's fingerprint of the package lists the last install here used, or null. */
   installedDeps: string | null;
+  /** Counts installs started (each clears `installedDeps`): an install records its result only if none started after it. */
+  installEpoch: number;
 };
 
 export type RemoteFolderCopy = {
@@ -134,6 +136,7 @@ function parseMeta(text: string): FolderMeta | null {
       manifest,
       revision: typeof parsed.revision === "number" && Number.isSafeInteger(parsed.revision) ? parsed.revision : 0,
       installedDeps: typeof parsed.installedDeps === "string" ? parsed.installedDeps : null,
+      installEpoch: typeof parsed.installEpoch === "number" && Number.isSafeInteger(parsed.installEpoch) ? parsed.installEpoch : 0,
     };
   } catch {
     return null;
@@ -200,6 +203,7 @@ export function openRemoteFolderCopy(input: {
     manifest: existing?.manifest ?? {},
     revision: existing?.revision ?? 0,
     installedDeps: existing?.installedDeps ?? null,
+    installEpoch: existing?.installEpoch ?? 0,
   };
   writeMeta(dir, meta);
   return toCopy(dir, meta);
@@ -433,20 +437,36 @@ function forgetTouched(dir: string, touched: string[]): void {
 }
 
 /**
- * Records the package lists an install here used (the caller's fingerprint
- * of them), or with null that the installed packages are unknown (an
- * install is starting, and one that fails partway still changes them).
+ * With null: an install is starting, so the installed packages are unknown
+ * (one that fails partway still changes them); answers the install's
+ * `epoch`. With the caller's fingerprint of the package lists: that install
+ * succeeded. Given the `epoch` its start answered, the fingerprint is kept
+ * only when no install started after it (one that started later may have
+ * failed partway over it); `recorded` says whether it was kept.
  */
-export async function markRemoteFolderInstalled(copy: RemoteFolderCopy, installedDeps: unknown): Promise<void> {
+export async function markRemoteFolderInstalled(
+  copy: RemoteFolderCopy,
+  installedDeps: unknown,
+  epoch?: unknown,
+): Promise<{ epoch: number; recorded: boolean }> {
   if (installedDeps !== null && (typeof installedDeps !== "string" || !/^[0-9a-f]{64}$/.test(installedDeps))) {
     throw new RemoteFolderError("invalid_manifest", "The install mark has no valid fingerprint.");
   }
   const mark = installedDeps as string | null;
-  await serialized(copy.key, async () => {
+  return await serialized(copy.key, async () => {
     const dir = path.dirname(copy.path);
     const meta = readMeta(dir);
-    if (meta) writeMeta(dir, { ...meta, installedDeps: mark });
+    if (!meta) return { epoch: 0, recorded: false };
+    if (mark === null) {
+      const next = meta.installEpoch + 1;
+      writeMeta(dir, { ...meta, installedDeps: null, installEpoch: next });
+      copy.installedDeps = null;
+      return { epoch: next, recorded: true };
+    }
+    if (typeof epoch === "number" && epoch !== meta.installEpoch) return { epoch: meta.installEpoch, recorded: false };
+    writeMeta(dir, { ...meta, installedDeps: mark });
     copy.installedDeps = mark;
+    return { epoch: meta.installEpoch, recorded: true };
   });
 }
 

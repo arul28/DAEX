@@ -912,12 +912,13 @@ export async function createMachineRemoteConnection(
   /**
    * A folder copy is the machine's, not a project's: any project there may take it. Once
    * one has, every call of the folder goes to that same project (its preview runs there).
+   * Kept in memory once read or picked (undefined: not read yet; null: none), so a project
+   * picked again after the saved one went away is used by later calls, saved or not.
    */
-  // The project there that took the folder went away during this command: pick one again, once.
-  let folderRouteGone = false;
+  let folderRoute: string | null | undefined;
   const folderScope = async (): Promise<JsonObject> => {
-    const projectId = folderId && !folderRouteGone ? folderRouteProject(await folderMachine(), folderId) : null;
-    return projectId ? { kind: "project", selector: projectId } : { kind: "anyProject", originUrl: null };
+    if (folderRoute === undefined) folderRoute = folderId ? folderRouteProject(await folderMachine(), folderId) : null;
+    return folderRoute ? { kind: "project", selector: folderRoute } : { kind: "anyProject", originUrl: null };
   };
   /**
    * The Mac's account key: the folder's follower and project there are kept
@@ -984,14 +985,18 @@ export async function createMachineRemoteConnection(
       }, { timeoutMs: Math.max(options.timeoutMs, outerMs) });
       const machineName = isRecord(answer) && isRecord(answer.machine) ? asString(answer.machine.name) : null;
       const projectThere = isRecord(answer) && isRecord(answer.project) ? asString(answer.project.projectId) : null;
-      if (asFolder && scope.kind === "anyProject" && projectThere) rememberFolderRouteProject(await folderMachine(), folderId!, projectThere);
+      if (asFolder && scope.kind === "anyProject" && projectThere) {
+        folderRoute = projectThere;
+        rememberFolderRouteProject(await folderMachine(), folderId!, projectThere);
+      }
       return { result: isRecord(answer) && "result" in answer ? answer.result : answer, machineName };
     } catch (error) {
       // The project there that took the folder is gone (closed, removed): pick one again.
       if (!(asFolder && scope.kind === "project" && /has no project/.test(error instanceof Error ? error.message : String(error)))) {
         throw machineRefusal(error, machine);
       }
-      folderRouteGone = true;
+      // Next call asks any project (so this retry happens at most once).
+      folderRoute = null;
       rememberFolderRouteProject(await folderMachine(), folderId!, null);
     } finally {
       progress?.();
@@ -1605,9 +1610,14 @@ export async function createMachineRemoteConnection(
   };
 
   /** Tells the other Mac its copy's packages match the folder's package lists now (null: unknown, an install starts). */
-  const markInstalled = async (dependencies: string | null): Promise<void> => {
-    await markFolderInstalled(folderFileCall, folderRoot!, dependencies).catch(() => undefined);
+  const markInstalled = async (dependencies: string, epoch?: number | null): Promise<void> => {
+    await markFolderInstalled(folderFileCall, folderRoot!, dependencies, epoch).catch(() => undefined);
   };
+  /**
+   * Marks the copy's packages unknown before an install there starts, and answers the install's
+   * epoch. Throws when the mark fails: an install must not start over packages still marked current.
+   */
+  const markInstallStarting = async (): Promise<number | null> => await markFolderInstalled(folderFileCall, folderRoot!, null);
 
   /**
    * An Apple call for a person's own folder there: a build verb syncs the
@@ -1645,7 +1655,14 @@ export async function createMachineRemoteConnection(
     // Packages added here since the copy's last install are installed there too.
     const reinstall = action === "expoPreview" && synced?.dependenciesStale ? { install: true, reinstall: true } : {};
     // An install that fails partway still changes the packages there: unknown until one succeeds.
-    if ("reinstall" in reinstall) await markInstalled(null);
+    let installEpoch: number | null = null;
+    if ("reinstall" in reinstall) {
+      try {
+        installEpoch = await markInstallStarting();
+      } catch (error) {
+        throw new CliToolError(`Nothing was installed: ${error instanceof Error ? error.message : String(error)}`, { machine });
+      }
+    }
     const folderParams: JsonObject = { ...params, arguments: { ...toolArgs, args: { ...args, ...reinstall, remoteWork: folderRemoteWork(folderId!) } } };
     const { params: appleCall, copyTo } = takeScreenshotCopyTarget(folderParams);
     const proofAction = appleActionFiledAsProof(appleCall);
@@ -1658,7 +1675,7 @@ export async function createMachineRemoteConnection(
       throw new CliToolError(error instanceof Error ? error.message : String(error), { machine });
     }
     const failed = isRecord(answer) && (answer.isError === true || answer.ok === false);
-    if (!failed && synced && asString(appleActionResult(answer)?.dependenciesInstalledIn)) await markInstalled(synced.dependencies);
+    if (!failed && synced && asString(appleActionResult(answer)?.dependenciesInstalledIn)) await markInstalled(synced.dependencies, installEpoch);
     let follows = false;
     // `--code as-is` sends nothing, so nothing follows either.
     if (action === "expoPreview" && !failed && builds) {
@@ -1716,17 +1733,19 @@ export async function createMachineRemoteConnection(
         // one folder break it). A failed install (no network) is tried again a minute later with the
         // newest package lists; a change saved during that minute waits for it.
         let retryAt = 0;
-        let waiting: string | null = null;
         let retry: ReturnType<typeof setTimeout> | null = null;
         let stopped = false;
         let installs: Promise<void> = Promise.resolve();
         let installedNow: string | null = null;
+        // The package lists the newest sync asks for (null: the copy's already match). An install
+        // queued or retried for older lists is dropped, so it never records them over newer ones.
+        let wanted: string | null = null;
         const install = async (dependencies: string): Promise<void> => {
-          if (dependencies === installedNow) return;
+          if (dependencies !== wanted || dependencies === installedNow) return;
           // An install that fails partway still changes the packages there: unknown until one succeeds.
           installedNow = null;
-          await markInstalled(null);
-          const answer = await callRemote("ade/actions/call", {
+          const epoch = await markInstallStarting().catch(() => undefined);
+          const answer = epoch === undefined ? null : await callRemote("ade/actions/call", {
             name: "run_ade_action",
             arguments: {
               domain: "ios_simulator",
@@ -1742,36 +1761,32 @@ export async function createMachineRemoteConnection(
           }).catch(() => null);
           if (!answer || (isRecord(answer) && (answer.isError === true || answer.ok === false))) {
             retryAt = Date.now() + 60_000;
-            installLater(dependencies);
+            installLater();
             return;
           }
           retryAt = 0;
           installedNow = dependencies;
-          await markInstalled(dependencies);
+          await markInstalled(dependencies, epoch);
         };
         const queueInstall = (dependencies: string): Promise<void> => (installs = installs.then(() => install(dependencies)));
         /** Installs the newest package lists asked for once the minute after a failed install is up. */
-        const installLater = (dependencies: string): void => {
-          waiting = dependencies;
+        const installLater = (): void => {
           if (retry || stopped) return;
           retry = setTimeout(() => {
             retry = null;
-            const next = waiting;
-            waiting = null;
-            if (next && !stopped) void queueInstall(next);
+            if (wanted && !stopped) void queueInstall(wanted);
           }, Math.max(0, retryAt - Date.now()));
         };
         const followed = await followFolderEdits(folderFileCall, {
           machine: await folderMachine(),
           root: folderRoot,
+          mode,
           // A changed package list: install it there and reload the preview on the running Metro.
           onSync: async (synced) => {
-            if (!synced.dependenciesStale) {
-              waiting = null;
-              return;
-            }
-            if (retryAt <= Date.now()) return await queueInstall(synced.dependencies);
-            installLater(synced.dependencies);
+            wanted = synced.dependenciesStale ? synced.dependencies : null;
+            if (!wanted) return;
+            if (retryAt <= Date.now()) return await queueInstall(wanted);
+            installLater();
           },
         });
         stopped = true;
