@@ -246,10 +246,14 @@ function MarkdownFencePreview({
 
 const MarkdownBody = React.memo(function MarkdownBody({
   markdown,
+  source,
   components,
   remarkPlugins,
 }: {
+  /** Parser input (`prepareMarkdown` output). */
   markdown: string;
+  /** The text as written; the fallback shows this, without the doubled path backslashes. */
+  source: string;
   components: MarkdownComponents;
   remarkPlugins: React.ComponentProps<typeof ReactMarkdown>["remarkPlugins"];
 }) {
@@ -257,7 +261,7 @@ const MarkdownBody = React.memo(function MarkdownBody({
   // A plugin or component that throws on this text shows the text plain,
   // instead of taking the row, the chat and the Work route down with it.
   return (
-    <MarkdownRenderBoundary markdown={markdown}>
+    <MarkdownRenderBoundary markdown={source}>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
         urlTransform={chatMarkdownUrlTransform}
@@ -296,7 +300,7 @@ const SettledMarkdownSegment = React.memo(function SettledMarkdownSegment({
   math: boolean;
 }) {
   const mathMarkdown = useMemo(() => prepareMarkdown(markdown, math), [markdown, math]);
-  return <MarkdownBody markdown={mathMarkdown} components={components} remarkPlugins={remarkPlugins} />;
+  return <MarkdownBody markdown={mathMarkdown} source={markdown} components={components} remarkPlugins={remarkPlugins} />;
 });
 
 export const MarkdownBlock = React.memo(function MarkdownBlock({
@@ -735,10 +739,10 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
         ? pieces.map((segment, index) => (
           <SettledMarkdownSegment key={index} markdown={segment} components={components} remarkPlugins={tailRemarkPlugins} math={math} />
         ))
-        : <MarkdownBody markdown={mathMarkdown} components={components} remarkPlugins={remarkPlugins} />}
+        : <MarkdownBody markdown={mathMarkdown} source={markdown} components={components} remarkPlugins={remarkPlugins} />}
       {openFenceTail
         ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming />
-        : mathTail ? <MarkdownBody markdown={mathTail} components={components} remarkPlugins={tailRemarkPlugins} /> : null}
+        : mathTail ? <MarkdownBody markdown={mathTail} source={tailMarkdown ?? ""} components={components} remarkPlugins={tailRemarkPlugins} /> : null}
       {linkContextMenu}
     </div>
   );

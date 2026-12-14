@@ -3,6 +3,7 @@ import { WarningCircle } from "@phosphor-icons/react";
 import { captureError } from "../../../shared/sentry/capture";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { isChunkLoadFailure } from "../../lib/staleChunkReload";
+import { userMessageHasPastedPrompt } from "./userMessageBody";
 import { ERROR_PRIMARY_BUTTON, ErrorSurfaceCard, ErrorSurfaceScreen, TechnicalDetailsFold } from "../app/errorSurfaceKit";
 import type { ChatTranscriptGroupedEnvelope } from "./chatTranscriptRows";
 
@@ -105,13 +106,15 @@ export function MarkdownRenderBoundary({ markdown, children }: { markdown: strin
 /**
  * What a row that cannot draw may show. A person's message shows what its
  * bubble shows: `displayText`, never a full prompt the chat hides
- * (`hideFullPrompt`: handoff briefs, side-chat role prompts). Reasoning stays
+ * (`hideFullPrompt`: handoff briefs, side-chat role prompts; or a pasted prompt). Reasoning stays
  * folded, as it is when the row draws.
  */
 function rowFallbackText(event: ChatTranscriptGroupedEnvelope["event"]): string | null {
   if (event.type === "user_message") {
     if (event.displayText?.trim()) return event.displayText;
-    return event.metadata?.hideFullPrompt === true ? null : event.text;
+    // A hidden brief or a pasted prompt stays folded, as the bubble keeps it.
+    if (event.metadata?.hideFullPrompt === true || userMessageHasPastedPrompt(event)) return null;
+    return event.text;
   }
   if (event.type === "reasoning") return null;
   return "text" in event && typeof event.text === "string" ? event.text : null;
