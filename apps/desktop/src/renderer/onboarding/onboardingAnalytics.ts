@@ -314,12 +314,16 @@ export function peekGithubConnectFlow(): GithubConnectFlow | null {
 /** What a settled connect knew, for the follow-up event after the reads (`captureGithubConnectResult`). */
 export type SettledGithubConnect = { entry?: GithubConnectEntrySurface; connectMode?: GithubConnectMode };
 
+/** The last connect settled with a sign-in id: the web's return page and the status read may both settle it. */
+let lastSettled: { signInId: string; settled: SettledGithubConnect } | null = null;
+
 /**
  * Settles the active connect. `returnStatus`: GitHub sent the person back,
  * and how (`returned`). `failure`: it ended without a grant (`failed`, coarse
  * reason); a cancel, a refusal, a link that ran out or an org approval is a
  * return first, then a failure. No-op outside a connect or when superseded
- * (`signInId`). Returns what the flow knew.
+ * (`signInId`). Returns what the flow knew; settling the same sign-in again
+ * returns the same, with no second event.
  */
 export function settleGithubConnect(input: {
   signInId?: string | null;
@@ -329,7 +333,7 @@ export function settleGithubConnect(input: {
   connectMode?: GithubConnectMode | null;
 }): SettledGithubConnect | null {
   const active = readGithubConnectFlow();
-  if (!active) return null;
+  if (!active) return input.signInId && lastSettled?.signInId === input.signInId ? lastSettled.settled : null;
   if (input.signInId && active.signInId !== input.signInId) return null;
   writeGithubConnectFlow(null);
   const connectMode = input.connectMode ?? active.connectMode;
@@ -356,7 +360,9 @@ export function settleGithubConnect(input: {
       minimumIntervalMs: 60_000,
     });
   }
-  return { entry: active.entry, connectMode: connectMode ?? undefined };
+  const settled: SettledGithubConnect = { entry: active.entry, connectMode: connectMode ?? undefined };
+  lastSettled = active.signInId ? { signInId: active.signInId, settled } : null;
+  return settled;
 }
 
 /**

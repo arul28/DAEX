@@ -114,7 +114,7 @@ export function useAccountGithubRepositories(enabled: boolean) {
     () => (read.data ?? []).slice().sort((a, b) => Date.parse(b.pushedAt ?? "") - Date.parse(a.pushedAt ?? "") || a.fullName.localeCompare(b.fullName)),
     [read.data],
   );
-  // Read, and the sign-in sees none (none picked on GitHub's install page): "Choose repos on GitHub", never an empty list.
+  // Read, and the sign-in sees none (GitHub shares no repository with the App yet).
   const empty = read.fetchedAt != null && !read.loading && !read.error && repositories.length === 0;
   return { ...read, repositories, empty };
 }

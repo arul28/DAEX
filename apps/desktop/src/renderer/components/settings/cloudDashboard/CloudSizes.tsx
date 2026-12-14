@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AppleLogo, Cpu } from "@phosphor-icons/react";
-import { cloudCatalogOf, cloudHoursLeftMilli, type CloudAccountState } from "../../../../shared/adeCloud";
+import { cloudCatalogOf, cloudHoursShownMilli, type CloudAccountState } from "../../../../shared/adeCloud";
 import { cloudTierFacts, cloudTierHoursAt, cloudTiers } from "../../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf, cloudRateNumber, cloudTierRatePair, type CloudRatePair } from "../../../../shared/cloudAdPriceWords";
@@ -9,7 +9,6 @@ import { pickCloudDefaultTier } from "../../../lib/cloudDefaultTier";
 import { rootAppStoreApi, useRootAppStore } from "../../../state/appStore";
 import { CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import { BRAND } from "../../../../shared/brand";
-import { cloudCreditsWaitingForGithubMilli } from "./CloudFreeGithubNotice";
 import "./cloudSizeCards.css";
 
 type Column = "ad" | "full" | "one";
@@ -55,7 +54,7 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
   const defaultOs = useRootAppStore((state) => state.cloudDefaultOs);
   const onMac = macOffer != null && defaultOs === "mac";
   // No GitHub yet: the time the free credits give once it's connected, never "0 h".
-  const leftMilli = cloudHoursLeftMilli(account) + cloudCreditsWaitingForGithubMilli(account);
+  const leftMilli = cloudHoursShownMilli(account);
   const words = cloudUnitWords(account);
   const view = cloudPricingOf(account) ? cloudAdsViewOf(account) : null;
   const name = useId();

@@ -63,7 +63,7 @@ func cloudFreeGithubLine(_ account: CloudPhoneAccount) -> String? {
   let words = CloudBalanceWords(account)
   switch state {
   case "no_github":
-    return "\(words.freeTitle) need a GitHub account at least 30 days old. Connect GitHub to start."
+    return "Connect GitHub to get your free cloud machines."
   case "too_new":
     if let at = github.oldEnoughAt {
       return "Your GitHub account is new, so \(words.free) start on \(cloudFreeGithubDay(at))."
@@ -692,8 +692,6 @@ struct CloudBalanceWords: Equatable {
   var cloudUnit: String { "\(Brand.cloudName) \(unit)" }
   /// "free credits".
   var free: String { "free \(unit)" }
-  /// "Free credits".
-  var freeTitle: String { "Free \(unit)" }
   /// "free cloud credits".
   var freeCloud: String { "free cloud \(unit)" }
   /// "Extra credits": past the plan, on a paid plan.

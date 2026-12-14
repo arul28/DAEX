@@ -686,19 +686,36 @@ const REDIRECT_DRAFT_TTL_MS = 20 * 60_000;
 
 type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; at: number };
 
-/** Takes the draft a redirect kept for `userId` (once), or null. */
+/**
+ * Takes the draft a redirect kept for `userId` (once), or null. Another
+ * account's live draft stays for that account; an unreadable or expired one
+ * is dropped.
+ */
 function takeRedirectDraft(userId: string | null): RedirectDraft | null {
+  if (!userId) return null;
   try {
     const raw = window.sessionStorage.getItem(REDIRECT_DRAFT_KEY);
     if (!raw) return null;
+    const kept = liveRedirectDraft(raw);
+    if (kept && kept.userId !== userId) return null;
     window.sessionStorage.removeItem(REDIRECT_DRAFT_KEY);
-    const parsed = JSON.parse(raw) as Partial<RedirectDraft> | null;
-    if (!parsed || !userId || parsed.userId !== userId || typeof parsed.draft !== "string" || typeof parsed.at !== "number") return null;
-    if (Date.now() - parsed.at > REDIRECT_DRAFT_TTL_MS) return null;
-    return { userId, draft: parsed.draft, attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [], at: parsed.at };
+    return kept;
   } catch {
     return null;
   }
+}
+
+/** The stored redirect draft if it reads and hasn't run out, else null. */
+function liveRedirectDraft(raw: string): RedirectDraft | null {
+  let parsed: Partial<RedirectDraft> | null;
+  try {
+    parsed = JSON.parse(raw) as Partial<RedirectDraft> | null;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed.userId !== "string" || typeof parsed.draft !== "string" || typeof parsed.at !== "number") return null;
+  if (Date.now() - parsed.at > REDIRECT_DRAFT_TTL_MS) return null;
+  return { userId: parsed.userId, draft: parsed.draft, attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [], at: parsed.at };
 }
 
 /**

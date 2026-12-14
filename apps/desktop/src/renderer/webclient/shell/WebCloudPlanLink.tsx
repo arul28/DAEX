@@ -13,7 +13,7 @@ import {
   type GithubOAuthReturn,
 } from "../../lib/githubCloudReturn";
 import { finishGithubConnect, showOrgApprovalToast } from "../../lib/useGithubAccountApp";
-import { offerSignInAfterUnfinishedInstall } from "../../lib/githubConnect";
+import { offerSignInAfterUnfinishedInstall, resumeAfterBackFromGithub } from "../../lib/githubConnect";
 import { settleGithubConnect } from "../../onboarding/onboardingAnalytics";
 import { BRAND } from "../../../shared/brand";
 
@@ -48,6 +48,14 @@ export function WebCloudPlanLink({ accountClient }: { accountClient: BrowserAcco
     if (githubReturn) void finishGithubReturn(githubReturn);
     else void offerSignInAfterUnfinishedInstall();
   }, [accountClient]);
+  useEffect(() => {
+    // Back from GitHub restores this page from the browser's cache, not a fresh load.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) resumeAfterBackFromGithub();
+    };
+    window.addEventListener("pageshow", onPageShow);
+    return () => window.removeEventListener("pageshow", onPageShow);
+  }, []);
   return null;
 }
 
@@ -63,7 +71,7 @@ async function finishGithubReturn(returned: GithubOAuthReturn): Promise<void> {
   const setupAction = returned.setupAction ?? null;
   if (returned.status === "ok") {
     const settled = settleGithubConnect({ signInId: returned.signInId, returnStatus: "ok", setupAction });
-    await finishGithubConnect({ settled, setupAction, cloudIntent });
+    await finishGithubConnect({ signInId: returned.signInId, settled, setupAction, cloudIntent });
     return;
   }
   settleGithubConnect({

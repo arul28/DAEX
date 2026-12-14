@@ -12,6 +12,7 @@ import {
   githubAccountAppPhase,
   githubConnectInProgress,
   githubSignInFailureDetail,
+  refreshGithubAccountApp,
   restartGithubAccountAppSignInAsAuthorize,
   startGithubAccountAppSignIn,
   subscribeGithubAccountApp,
@@ -157,4 +158,19 @@ export async function offerSignInAfterUnfinishedInstall(): Promise<void> {
       { label: "Try again", variant: "secondary", onClick: () => connectGithubForCloud(flow.entry ?? "home_card") },
     ],
   });
+}
+
+/**
+ * The web page came back from the browser's page cache (Back from GitHub
+ * without finishing): it still thinks it is waiting on GitHub, with Connect
+ * held. Stop waiting, drop the draft kept for a reload that didn't happen,
+ * pick up a grant made meanwhile, and offer the sign-in alone if the install
+ * can't finish.
+ */
+export function resumeAfterBackFromGithub(): void {
+  if (!githubConnectInProgress()) return;
+  cancelGithubAccountAppSignIn();
+  dropHomeComposerDraftForRedirect();
+  void refreshGithubAccountApp();
+  void offerSignInAfterUnfinishedInstall();
 }

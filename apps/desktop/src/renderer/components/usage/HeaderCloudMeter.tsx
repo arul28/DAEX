@@ -3,8 +3,9 @@ import { GearSix, Gift } from "@phosphor-icons/react";
 import {
   cloudAccountComputers,
   cloudCatalogOf,
+  cloudCreditsWaitingForGithub,
   cloudEarnedHoursOf,
-  cloudHoursLeftMilli,
+  cloudHoursShownMilli,
   cloudPlanLabelOf,
   cloudReferralOf,
   cloudSmallUsesHours,
@@ -17,7 +18,6 @@ import { navigateToAppTarget } from "../../lib/openExternal";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import {
   CloudFreeGithubHold,
-  cloudCreditsWaitingForGithubMilli,
   cloudFreeCreditsHoldActions,
   cloudFreeGithubHoldTitle,
   cloudFreeGithubHoldTone,
@@ -50,39 +50,42 @@ const BRAND_FILL = "linear-gradient(90deg, var(--adec-500), var(--adec-rose))";
  * Hours left now and the period's total, both counting earned hours: the
  * plan's included hours plus the earned hours there were at the period's
  * start (left now plus used this period), so the total holds still while
- * earned hours are used.
+ * earned hours are used. No GitHub yet, the free plan's credits count in
+ * (`cloudCreditsWaitingForGithub`): a full ring, never "0 of 0".
  */
-/** No GitHub yet, the free plan's credits count in (a full ring, never "0 of 0"), with the note to connect under them. */
 function hoursOf(state: CloudAccountState): { leftMilli: number; totalMilli: number; earnedMilli: number } {
   const earned = cloudEarnedHoursOf(state);
-  const includedMilli = typeof state.hours?.includedMilli === "number" && Number.isFinite(state.hours.includedMilli)
-    ? state.hours.includedMilli
-    : 0;
-  const pending = cloudCreditsWaitingForGithubMilli(state);
+  const includedMilli = includedMilliOf(state);
   return {
-    leftMilli: cloudHoursLeftMilli(state) + pending,
-    totalMilli: Math.max(0, includedMilli) + pending + earned.leftMilli + earned.usedThisPeriodMilli,
+    leftMilli: cloudHoursShownMilli(state),
+    totalMilli: Math.max(0, includedMilli) + cloudCreditsWaitingForGithub(state).totalMilli + earned.leftMilli + earned.usedThisPeriodMilli,
     earnedMilli: earned.leftMilli,
   };
 }
 
-/** No GitHub yet: the credits show as usual, with this note under them. */
-function connectGithubNote(state: CloudAccountState): CloudFreeGithubHoldFacts | null {
-  const hold = freePlanGithubHold(state);
-  return hold?.reason === "no_github" ? hold : null;
+/** The plan's credits as the server sent them (0 while a GitHub rule holds them). */
+function includedMilliOf(state: CloudAccountState): number {
+  const included = state.hours?.includedMilli;
+  return typeof included === "number" && Number.isFinite(included) ? Math.max(0, included) : 0;
 }
 
 /**
- * A GitHub rule other than "connect GitHub" (a new GitHub account, one whose
- * free plan is someone else's, a check still running) holds the free credits
- * with none to show: the server sends 0 of 0 then. The meter says why instead
- * of a red empty ring. Null when the meter has credits to show.
+ * A GitHub hold on the free credits and where the meter draws it: "under" the
+ * credits while GitHub isn't connected (they show as usual, with the note to
+ * connect first), "instead" of them only when the server held the plan's
+ * credits (sent 0 of them) and nothing else is left, since a red empty ring
+ * would read as "no free credits at all". Credits the server did send (a
+ * paid plan used up with an old hold) keep their real ring. Null when
+ * there's nothing to say.
  */
-function heldWithNothing(state: CloudAccountState): CloudFreeGithubHoldFacts | null {
+function githubHoldOf(state: CloudAccountState): { hold: CloudFreeGithubHoldFacts; placement: "under" | "instead" } | null {
   const hold = freePlanGithubHold(state);
-  if (!hold || hold.reason === "no_github") return null;
-  // Nothing LEFT to use (invite credits spent count as nothing), the rule Settings and the phone use too.
-  return hoursOf(state).leftMilli <= 0 ? hold : null;
+  if (!hold) return null;
+  if (hold.reason === "no_github" && cloudCreditsWaitingForGithub(state).totalMilli > 0) return { hold, placement: "under" };
+  // Spent invite credits count as nothing left, the rule Settings and the phone use too.
+  if (includedMilliOf(state) <= 0 && hoursOf(state).leftMilli <= 0) return { hold, placement: "instead" };
+  // Credits still to show: connecting GitHub stays the note under them.
+  return hold.reason === "no_github" ? { hold, placement: "under" } : null;
 }
 
 function hoursLeftPct(state: CloudAccountState): number {
@@ -92,18 +95,18 @@ function hoursLeftPct(state: CloudAccountState): number {
 
 /** "ADE Cloud 43.8 of 100 credits left" for the control's title. */
 export function headerCloudTitle(state: CloudAccountState): string {
-  const held = heldWithNothing(state);
-  if (held) return `${BRAND.CLOUD_NAME}: ${cloudFreeGithubHoldTitle(held, "credits")}`;
+  const github = githubHoldOf(state);
+  const title = github ? cloudFreeGithubHoldTitle(github.hold, "credits") : null;
+  if (github?.placement === "instead") return `${BRAND.CLOUD_NAME}: ${title}`;
   const { leftMilli, totalMilli } = hoursOf(state);
   const words = cloudUnitWords(state);
-  const note = connectGithubNote(state);
-  return `${BRAND.CLOUD_NAME} ${words.num(leftMilli)} of ${words.num(totalMilli)} credits left${note ? `. ${cloudFreeGithubHoldTitle(note, "credits")}` : ""}`;
+  return `${BRAND.CLOUD_NAME} ${words.num(leftMilli)} of ${words.num(totalMilli)} credits left${title ? `. ${title}` : ""}`;
 }
 
 /** The ring: credits left in ADE Cloud's violet, amber at 20% left, red at 5%; the pale arc is what's used. */
 export function HeaderCloudRing({ state }: { state: CloudAccountState }) {
   // Held with nothing to show: a calm, whole violet ring (nothing used, nothing low), never red.
-  const held = heldWithNothing(state) != null;
+  const held = githubHoldOf(state)?.placement === "instead";
   const left = held ? 100 : Math.max(0, Math.min(100, Math.round(hoursLeftPct(state))));
   const color = held ? CLOUD_RING_COLOR : usageLeftLevelColor(usageLeftLevel(left), CLOUD_RING_COLOR);
   const used = 100 - left;
@@ -166,8 +169,7 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
     ...(state.extraHours?.available ? [`${words.extra} ${state.extraHours.enabled ? "on" : "off"}`] : []),
   ];
   const level = usageLeftLevel(pct);
-  const held = heldWithNothing(state);
-  const note = connectGithubNote(state);
+  const github = githubHoldOf(state);
   return (
     <section className="usage-cloud-deck" aria-label={BRAND.CLOUD_NAME}>
       <div className="usage-cloud-head">
@@ -198,8 +200,8 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
           </button>
         </span>
       </div>
-      {held ? (
-        <HeldCloudCredits hold={held} state={state} onNavigate={onNavigate} />
+      {github?.placement === "instead" ? (
+        <HeldCloudCredits hold={github.hold} state={state} onNavigate={onNavigate} />
       ) : (
       <>
       <div className="usage-cloud-metric">
@@ -219,7 +221,7 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
       <div className={cn("truncate text-muted-fg", USAGE_TEXT.micro)} title={metaParts.join(" · ")}>
         {metaParts.join(" · ")}
       </div>
-      {note ? <div className="mt-1"><HeldCloudCredits hold={note} state={state} onNavigate={onNavigate} /></div> : null}
+      {github ? <div className="mt-1"><HeldCloudCredits hold={github.hold} state={state} onNavigate={onNavigate} /></div> : null}
       </>
       )}
     </section>
@@ -229,8 +231,9 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
 /**
  * A GitHub hold on the free credits, drawn as everywhere else
  * (`CloudFreeGithubHold`), with its one click: under the credits while GitHub
- * isn't connected, in their place for the other holds. Connecting opens
- * GitHub in the browser, so the popover closes.
+ * isn't connected, in their place when the server held them all
+ * (`githubHoldOf`). Connecting opens GitHub in the browser, so the popover
+ * closes.
  */
 function HeldCloudCredits({ hold, state, onNavigate }: { hold: CloudFreeGithubHoldFacts; state: CloudAccountState; onNavigate: () => void }) {
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits" });

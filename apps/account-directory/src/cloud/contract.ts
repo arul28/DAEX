@@ -1478,6 +1478,9 @@ const plusCreditsWords = (plusIncludedMilli: number, creditScale: number | null)
     ? "Pick a plan in Settings › DAEX Cloud › Plans for credits every month."
     : `Plus gives you ${Math.round((plusIncludedMilli * creditScale) / 1000).toLocaleString("en-US")} credits a month.`;
 
+/** What connecting GitHub gets a free account: the same line on every client, with no number to promise. */
+export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud machines";
+
 /**
  * The server's sentence for each GitHub rule that holds the free hours. The
  * same words go in the out-of-credits refusal, which any app reads, so `used`
@@ -1487,7 +1490,7 @@ const plusCreditsWords = (plusIncludedMilli: number, creditScale: number | null)
 export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
   switch (state) {
     case "no_github":
-      return "Connect GitHub to get your free cloud machines. DAEX Cloud uses it to get your code.";
+      return `${CLOUD_CONNECT_GITHUB_TITLE}. ${BRAND.CLOUD_NAME} clones your code from GitHub.`;
     case "too_new":
       return facts.oldEnoughAt != null
         ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`

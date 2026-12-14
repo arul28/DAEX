@@ -1764,7 +1764,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   and `used` (`freeModelsLockOf`).
 - **Connect GitHub to get your free cloud machines** (`no_github`): every
   surface says "Connect GitHub to get your free cloud machines"
-  (`CONNECT_GITHUB_FOR_CLOUD_TITLE`, no number to promise), never "0 of 0
+  (`CLOUD_CONNECT_GITHUB_TITLE` in the cloud contract, also the server's sentence; no number to promise), never "0 of 0
   credits", a red ring or "waiting". The top-bar meter still shows the free
   plan's credits (the catalog's, since the server sends 0 until GitHub is
   connected) with the note under them. It shows on the meter (`HeaderCloudMeter.tsx`), Settings' hero and

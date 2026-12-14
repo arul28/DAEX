@@ -137,21 +137,18 @@ export function refreshCloudAccount(): void {
 /**
  * Fetches a fresh cloud account snapshot directly from the server, updates
  * this store, and returns it (or null if unavailable, signed out, or the
- * account changed mid-request).
+ * account changed mid-request). Rejects when the read itself fails, for the
+ * caller to report.
  */
 export async function refreshCloudAccountNow(): Promise<CloudAccountState | null> {
   const listMachines = window.ade?.cloud?.listMachines;
   if (!listMachines) return null;
   const current = generation;
-  try {
-    const result = await listMachines();
-    if (current !== generation) return null;
-    take(result);
-    refreshCloudAccount();
-    return result?.state === "ok" && hasCloudAccountHours(result.account) ? result.account : null;
-  } catch {
-    return null;
-  }
+  const result = await listMachines();
+  if (current !== generation) return null;
+  take(result);
+  refreshCloudAccount();
+  return result?.state === "ok" && hasCloudAccountHours(result.account) ? result.account : null;
 }
 
 export async function setCloudSponsoredConsent(consent: CloudSponsoredChoice, confirmed = false, since = generation, noticeSeen = false): Promise<void> {

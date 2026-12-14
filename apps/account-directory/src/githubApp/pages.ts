@@ -96,7 +96,8 @@ const APPROVAL_PENDING_NOTE = "Your organization's owners need to approve DAEX f
 export function connectedPage(identity: PageIdentity, replacedLogin: string | null, approvalPending = false): Response {
   const replaced = replacedLogin && replacedLogin.toLowerCase() !== identity.githubLogin.toLowerCase()
     ? `<p class="note">This replaced GitHub @${escapeHtml(replacedLogin)}. If you did not want that, disconnect GitHub in DAEX Settings and connect again.</p>`
-    : approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
+    : "";
+  const approval = approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
   const document = brandDocument({
     title: "GitHub is connected",
     card: `<p class="sub">DAEX can use GitHub for you on every device where you use this DAEX account.</p>
@@ -106,6 +107,7 @@ ${identityChain({
     state: "linked",
   })}
 ${replaced}
+${approval}
 <p class="stop"><strong>Not you?</strong> Disconnect GitHub in DAEX Settings.</p>`,
     foot: "You can close this page and go back to DAEX.",
   });

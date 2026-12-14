@@ -176,7 +176,12 @@ export function refreshGithubAccountApp(): Promise<GitHubAccountAppAccountStatus
           void api.read({ signInId: holdSignInId }).then((read) => {
             if (store.generation !== generation) return;
             if (read?.ok && read.status !== "pending") {
-              settleFromSignInRead(read, holdSignInId);
+              const settled = settleFromSignInRead(read, holdSignInId);
+              if (read.status === "done") {
+                const cloudIntent = hasGithubCloudConnectIntent();
+                clearGithubCloudConnectIntent();
+                void finishGithubConnect({ signInId: holdSignInId, settled, setupAction: read.setupAction ?? null, cloudIntent });
+              }
             } else if (read?.ok === false && (read.error === "not_found" || read.error === "signed_out")) {
               settleGithubConnect({ signInId: holdSignInId, failure: read.error === "not_found" ? "expired" : "signed_out" });
             } else if (!read?.ok && status.connected) {
@@ -225,7 +230,7 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
     const result = await api.read({ signInId }).catch(() => null);
     if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
     if (result?.ok && result.status === "done") {
-      await completeConnect(settleFromSignInRead(result, signInId), result.githubLogin, result.setupAction ?? null, onDone);
+      await completeConnect(signInId, settleFromSignInRead(result, signInId), result.githubLogin, result.setupAction ?? null, onDone);
       return;
     }
     // Ended without a grant from this sign-in. Another one of this connect may
@@ -239,7 +244,7 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
     const lookNow = ended || (restartedSince != null && (pollTick += 1) % RESTARTED_GRANT_CHECK_EVERY === 0);
     if (lookNow && await grantMadeSince(restartedSince ?? until - SIGN_IN_MAX_MS)) {
       if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
-      await completeConnect(settleGithubConnect({ signInId, returnStatus: "ok" }), store.status?.githubLogin ?? null, null, onDone);
+      await completeConnect(signInId, settleGithubConnect({ signInId, returnStatus: "ok" }), store.status?.githubLogin ?? null, null, onDone);
       return;
     }
     if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
@@ -283,6 +288,7 @@ async function grantMadeSince(since: number): Promise<boolean> {
 
 /** A connect that made the grant: done, then the reads and words after it (`finishGithubConnect`). */
 async function completeConnect(
+  signInId: string,
   settled: SettledGithubConnect | null,
   githubLogin: string | null,
   setupAction: GitHubAccountAppSetupAction | null,
@@ -291,7 +297,7 @@ async function completeConnect(
   setPhase({ kind: "done", githubLogin });
   const cloudIntent = hasGithubCloudConnectIntent();
   clearGithubCloudConnectIntent();
-  await finishGithubConnect({ settled, setupAction, cloudIntent });
+  await finishGithubConnect({ signInId, settled, setupAction, cloudIntent });
   onDone();
 }
 
@@ -409,29 +415,45 @@ export function chooseGithubRepositoriesOnGithub(entry?: GithubConnectEntrySurfa
 /** A GitHub rule's hold, as the funnel's closed failure reasons. */
 const HELD_REASONS = { no_github: "github_missing", too_new: "github_too_new", used: "github_used", checking: "github_checking" } as const;
 
+/** Sign-ins whose grant was already followed up (the web's return page and the status read can both see it). */
+const finishedSignIns = new Set<string>();
+
+/** A read after a grant: a throw (or a null that means the read failed) is reported, then counts as unknown. */
+async function readAfterGrant<T>(stage: string, read: () => Promise<T | null>, nullIsFailure: boolean): Promise<T | null> {
+  try {
+    const value = await read();
+    if (value === null && nullIsFailure) reportGithubConnectError(stage, null);
+    return value;
+  } catch (error) {
+    reportGithubConnectError(stage, error);
+    return null;
+  }
+}
+
 /**
  * After GitHub sent the person back with a grant (Desktop's poll, the web's
- * return page): read again at once everything a connect changes (the
- * account's GitHub sign-in, the free credits, the repositories it now sees),
- * then say what is true, never more. The funnel's last step
- * (`captureGithubConnectResult`) carries how many repositories it sees.
+ * return page, a status read that found the grant): read again at once
+ * everything a connect changes (the account's GitHub sign-in, the free
+ * credits, the repositories it now sees), then say what is true, never more.
+ * Once per `signInId`. The funnel's last step (`captureGithubConnectResult`)
+ * carries how many repositories it sees.
  */
 export async function finishGithubConnect(input: {
+  signInId?: string | null;
   settled: SettledGithubConnect | null;
   setupAction: GitHubAccountAppSetupAction | null;
   cloudIntent: boolean;
 }): Promise<void> {
+  if (input.signInId) {
+    if (finishedSignIns.has(input.signInId)) return;
+    finishedSignIns.add(input.signInId);
+  }
   const generation = store.generation;
   const [, freshAccount, reposCount] = await Promise.all([
     refreshGithubAccountApp().catch(() => null),
-    refreshCloudAccountNow().catch((error: unknown) => {
-      reportGithubConnectError("account_refresh_failed", error);
-      return null;
-    }),
-    refreshAccountGithubRepositories().catch((error: unknown) => {
-      reportGithubConnectError("repos_refresh_failed", error);
-      return null;
-    }),
+    // No cloud account (no access, signed out) is a state, not a failure; a repository read that ends with nothing failed.
+    readAfterGrant("account_refresh_failed", refreshCloudAccountNow, false),
+    readAfterGrant("repos_refresh_failed", refreshAccountGithubRepositories, Boolean(window.ade?.githubDirect)),
   ]);
   if (store.generation !== generation) return;
   const hold = freshAccount?.rules === "free" ? cloudFreePlanOf(freshAccount).github : null;

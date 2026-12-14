@@ -1,8 +1,8 @@
 import { useCallback, useState, type CSSProperties } from "react";
 import { CreditCard, GithubLogo } from "@phosphor-icons/react";
 import {
+  CLOUD_CONNECT_GITHUB_TITLE,
   CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
-  cloudCatalogOf,
   cloudFreeGithubSentence,
   cloudFreePlanOf,
   formatCloudFreeGithubDay,
@@ -18,14 +18,11 @@ import { BRAND } from "../../../../shared/brand";
 import { connectGithubForCloud } from "../../../lib/githubConnect";
 import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 
-/** The one line every no-GitHub surface shows: what connecting gets, with no number to promise. */
-export const CONNECT_GITHUB_FOR_CLOUD_TITLE = "Connect GitHub to get your free cloud machines";
-
 /** The hero's one short line while the GitHub rules hold the free hours; the plan card's notice says why and what to do. */
 export function cloudFreeGithubHeroLine(github: CloudFreePlanGithub): string | null {
   switch (github.state) {
     case "no_github":
-      return `${CONNECT_GITHUB_FOR_CLOUD_TITLE}.`;
+      return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
     case "too_new":
       return github.oldEnoughAt != null
         ? `Free credits start ${formatCloudFreeGithubDay(github.oldEnoughAt)}.`
@@ -71,19 +68,6 @@ export function freePlanGithubHold(account: CloudAccountState | null | undefined
   };
 }
 
-/**
- * No GitHub yet: the server sends the free plan's credits as 0 until GitHub is
- * connected. The credits a surface still shows then (the catalog's free
- * amount, beside the note to connect first); 0 for every other account.
- */
-export function cloudCreditsWaitingForGithubMilli(account: CloudAccountState | null | undefined): number {
-  if (!account || freePlanGithubHold(account)?.reason !== "no_github") return 0;
-  const included = account.hours?.includedMilli;
-  if (typeof included === "number" && included > 0) return 0;
-  const free = cloudCatalogOf(account).plans.free?.includedMilli;
-  return typeof free === "number" && Number.isFinite(free) ? Math.max(0, free) : 0;
-}
-
 /** ADE Free Models' lock as a hold. */
 export function freeModelsLockHold(lock: CloudFreeModelsLock): CloudFreeGithubHoldFacts {
   return {
@@ -100,7 +84,7 @@ export function cloudFreeGithubHoldTitle(hold: CloudFreeGithubHoldFacts, purpose
   const who = hold.githubLogin ? `Your GitHub account ${hold.githubLogin}` : "Your GitHub account";
   switch (hold.reason) {
     case "no_github":
-      return purpose === "credits" ? CONNECT_GITHUB_FOR_CLOUD_TITLE : `Connect GitHub to unlock ${BRAND.NAME} Free Models`;
+      return purpose === "credits" ? CLOUD_CONNECT_GITHUB_TITLE : `Connect GitHub to unlock ${BRAND.NAME} Free Models`;
     case "too_new":
       return `${who} is new`;
     case "used":
@@ -139,8 +123,8 @@ export function cloudFreeGithubHoldTone(hold: CloudFreeGithubHoldFacts, purpose:
   return hold.reason === "used" && purpose === "credits" ? "warning" : "info";
 }
 
-/** The detail under `CONNECT_GITHUB_FOR_CLOUD_TITLE`. */
-const NO_GITHUB_DETAIL = "Pick your repos on GitHub once to turn them on.";
+/** The detail under `CLOUD_CONNECT_GITHUB_TITLE`. */
+const NO_GITHUB_DETAIL = "Pick your repos on GitHub once, and your free credits turn on.";
 
 /**
  * The GitHub hold, drawn one way everywhere it shows: Settings' plan card,

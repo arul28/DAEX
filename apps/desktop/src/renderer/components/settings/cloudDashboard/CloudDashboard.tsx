@@ -11,6 +11,7 @@ import {
   type CloudAccountBanner,
   cloudAccountComputers,
   cloudEarnedHoursOf,
+  cloudCreditsWaitingForGithub,
   cloudExtraHourCentsOf,
   cloudFreePlanOf,
   cloudFreePlanRefusedText,
@@ -492,9 +493,10 @@ function CloudHero({
   const held = hours.includedMilli <= 0 && (githubLine || blockedSentence) && account.rules === "free";
   // Held credits aren't spent ones: no amber or red "running low" on a balance nobody used.
   const level = held ? null : usageLeftLevel(hoursPct);
-  // No GitHub yet: the plan's free credits, and the one click that turns them on (never "0 of 500").
-  // With invite credits left, the held view shows them (they still run computers).
-  const noGithub = Boolean(held) && freePlan.github?.state === "no_github" && earned <= 0;
+  // No GitHub yet: the plan's free credits waiting for it (never "0 of 500"), and the one click that turns them on.
+  // Invite credits keep their own line below (they run computers now).
+  const waitingForGithub = cloudCreditsWaitingForGithub(account);
+  const noGithub = waitingForGithub.totalMilli > 0;
   const scrollTo = (id: string) => {
     const element = document.getElementById(id);
     element?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
@@ -514,7 +516,9 @@ function CloudHero({
   // Small never uses credits (unless the catalog rates it), so only the bigger sizes pause.
   // Free credits held (GitHub rules, or another account used them here) don't come back at the reset, and nothing runs.
   const pauseLine = noGithub
-    ? "Once GitHub is connected, cloud computers run on your free credits."
+    ? earned > 0
+      ? "Your credits from invites run your computers now. Once GitHub is connected, the free credits do too."
+      : "Once GitHub is connected, cloud computers run on your free credits."
     : held
     ? earned > 0
       ? "Your credits from invites run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
@@ -537,13 +541,13 @@ function CloudHero({
         <div className="adecd-hero-part adecd-hero-balance" role="group" aria-label={leftLabel} data-level={level}>
           <span className="adecd-label" title={`${cloudSmallHoursSentence(catalog, words)} ${words.unitSentence}`.trim()}>{leftLabel}</span>
           <div className="adecd-hours-num">
-            <b className="kit-num" data-face="ui">{words.num(noGithub ? planTotal : hours.leftMilli)}</b>
+            <b className="kit-num" data-face="ui">{words.num(noGithub ? waitingForGithub.leftMilli : hours.leftMilli)}</b>
             {/* Free hours held (GitHub rules, or another account used them here): the plan's own number, on hold, never "of 0". */}
             <span>{noGithub ? `free ${words.noun} with GitHub` : held ? `of ${words.num(planTotal)}, on hold` : `of ${words.num(planTotal)}`}</span>
             {/* The plan's lit windows, as art: the computers' count lives in the lanes card's head. */}
             <ComputerWindows total={computers.total} limit={computers.limit} awake={account.computers.awake} />
           </div>
-          {/* No GitHub yet: nothing is used or left, so no bar or "Left 0" legend under the free credits. */}
+          {/* No GitHub yet: the free credits aren't on, so no bar or legend under them; the number above is what connecting turns on. */}
           {noGithub ? null : (
             <>
               <div className="adecd-bar" role="img" aria-label={barAria}>
@@ -560,17 +564,19 @@ function CloudHero({
           )}
           <ul className="adecd-hours-notes">
             {blockedSentence ? <li data-tone="warn">{blockedSentence}</li> : null}
-            {githubLine && noGithub ? (
-              <li>{githubLine} <button type="button" className="adecd-linkish" onClick={() => connectGithubForCloud("cloud_dashboard")}>Connect GitHub</button></li>
-            ) : githubLine ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
+            {/* No GitHub yet: the line about it is the "when" line below, with its Connect GitHub link (the plan card's banner says the rest). */}
+            {githubLine && !noGithub ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
-            {earned > 0 ? <li data-tone="lamp">{`${words.milli(earned)} from invites, used after your plan's. They never expire.`}</li> : null}
+            {/* No GitHub yet: invite credits run computers first (the "when" line says so). */}
+            {earned > 0 ? <li data-tone="lamp">{`${words.milli(earned)} from invites${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}
             <li className="adecd-hero-when" data-on={keepsGoing || undefined}>
               {keepsGoing
                 ? `When credits run out, computers keep going on extra credits at ${words.scale === 1 ? `${formatCloudCentsPerHour(extraCents)} each` : words.extraPrice(extraCents)}, billed after use.${extra.usedMilli > 0 ? ` ${words.milli(extra.usedMilli)} extra this month.` : ""}`
                 : `${pauseLine}${account.plan === "free" && !held ? ` Paid plans can keep going ${words.scale === 1 ? `for ${formatCloudCentsPerHour(catalog.extraHourCents)} ${words.perUnit}` : `at ${words.extraPrice(catalog.extraHourCents)}`}.` : ""}`}
-              {extra.available ? (
+              {noGithub ? (
+                <> <button type="button" className="adecd-linkish" onClick={() => connectGithubForCloud("cloud_dashboard")}>Connect GitHub</button></>
+              ) : extra.available ? (
                 <> <button type="button" className="adecd-linkish" onClick={toExtra}>{extra.enabled ? "Change" : "Turn on extra credits"}</button></>
               ) : account.plan === "free" ? (
                 <> <button type="button" className="adecd-linkish" onClick={toPlans}>See paid plans</button></>

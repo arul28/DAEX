@@ -4,7 +4,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { ArrowClockwise, CircleNotch, EyeSlash, GitBranch, Sun, UserCirclePlus } from "@phosphor-icons/react";
 import {
   cloudAccountBanner,
-  cloudHoursLeftMilli,
+  cloudHoursShownMilli,
   type CloudAccountState,
   cloudMachineSelfUpdating,
   cloudOutOfHours,
@@ -360,7 +360,7 @@ export function AdeCloudMachineRow({
   ];
   const awake = cloudGroupTotals(boxes).running;
   const words = cloudUnitWords(account);
-  const hoursLeft = account ? words.short(cloudHoursLeftMilli(account)) : null;
+  const hoursLeft = account ? words.short(cloudHoursShownMilli(account)) : null;
   // Parts of one line, each its own phrase: a sentence never gets the hours
   // joined onto it with a comma ("…start one., 0 h left").
   const line = adeCloudMachineLine({ known, laneIds, awake });

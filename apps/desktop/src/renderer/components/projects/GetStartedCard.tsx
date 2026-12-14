@@ -231,7 +231,7 @@ export function GithubCloudReadyCard({
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
 
   // Only show once GitHub is connected and a fresh cloud account confirms no policy hold blocks free credits.
-  // GitHub shares no repositories yet: no card. The repo picker says how to add one when it's opened.
+  // GitHub shares no repositories yet: no card. The connect toast offers "Choose repositories", and the web repo list says how to add one when it's opened.
   if (!ready || !githubDone || !account || hold != null || (!projectDone && repos.empty)) return null;
 
   const firstProject = projects[0] ?? null;
@@ -288,35 +288,20 @@ export function GithubCloudReadyCard({
           </button>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {firstProject ? (
-            <button
-              type="button"
-              className="kit-btn kit-btn-primary"
-              data-size="sm"
-              data-testid="ade-github-cloud-ready-launch"
-              onClick={() => {
-                setGithubCloudReady(false);
-                openAccountProject(firstProject);
-              }}
-            >
-              <Cloud size={14} weight="fill" aria-hidden />
-              Start your free cloud computer
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="kit-btn kit-btn-primary"
-              data-size="sm"
-              data-testid="ade-github-cloud-ready-launch"
-              onClick={() => {
-                setGithubCloudReady(false);
-                onAddProject();
-              }}
-            >
-              <Cloud size={14} weight="fill" aria-hidden />
-              Start your free cloud computer
-            </button>
-          )}
+          <button
+            type="button"
+            className="kit-btn kit-btn-primary"
+            data-size="sm"
+            data-testid="ade-github-cloud-ready-launch"
+            onClick={() => {
+              setGithubCloudReady(false);
+              if (firstProject) openAccountProject(firstProject);
+              else onAddProject();
+            }}
+          >
+            <Cloud size={14} weight="fill" aria-hidden />
+            Start your free cloud computer
+          </button>
         </div>
         {!firstProject && recentRepos.length > 0 ? (
           <div className="ade-get-started-chips" aria-label="Quick-start repositories">

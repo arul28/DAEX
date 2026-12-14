@@ -10,6 +10,9 @@ import { isWebClientMode } from "../../lib/webClientMode";
 import { Banner } from "../ui/notice";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
 
+/** A repository GitHub doesn't share with the App yet is added on GitHub. */
+const MISSING_REPO_LABEL = "Missing one? Add it on GitHub";
+
 /** The repository list gives up after 15 s, so a stalled GitHub call shows an error. */
 function withRepoListDeadline(promise: Promise<ListMyGitHubReposResult>): Promise<ListMyGitHubReposResult> {
   return new Promise((resolve, reject) => {
@@ -116,6 +119,9 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     ? github.phase.message || (github.phase.reason === "denied" ? "GitHub sign-in was cancelled." : "GitHub sign-in didn't finish.")
     : null;
   const connect = () => connectGithubForCloud("repo_picker");
+  const chooseRepos = () => chooseGithubRepositoriesOnGithub("repo_picker");
+  // One page of the most recently pushed repositories.
+  const truncated = repos.truncated && repos.repositories.length > 0;
 
   if (!github.connected) {
     return signInFailed ? (
@@ -155,11 +161,10 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
         : null}
       empty={search.trim() ? "No repositories match." : "GitHub shares no repositories yet."}
       // GitHub shows the App only the repositories it was given: the way to add one sits where it's missed.
-      action={search.trim() && shown.length > 0 ? null : {
-        label: shown.length === 0 && !search.trim() ? "Choose repos on GitHub" : "Missing one? Add it on GitHub",
-        onClick: () => chooseGithubRepositoriesOnGithub("repo_picker"),
-      }}
-      footer={repos.truncated && repos.repositories.length > 0
+      emptyAction={{ label: search.trim() ? MISSING_REPO_LABEL : "Choose repos on GitHub", onClick: chooseRepos }}
+      // Under the list, unless a search narrows it or the footer already says how to reach the rest.
+      moreAction={search.trim() || truncated ? null : { label: MISSING_REPO_LABEL, onClick: chooseRepos }}
+      footer={truncated
         // One page of the most recently pushed: say so, and how to add any other.
         ? `Your ${repos.repositories.length} most recent. For another, type owner/repo above.`
         : null}
@@ -177,8 +182,10 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
   );
 }
 
+type RepoListAction = { label: string; onClick: () => void };
+
 /** A filter box over a list of repositories, with its loading, error and empty notes. */
-function RepoListFrame({ search, onSearch, loading, busy, error, empty, action = null, footer = null, children }: {
+function RepoListFrame({ search, onSearch, loading, busy, error, empty, emptyAction = null, moreAction = null, footer = null, children }: {
   search: string;
   onSearch: (value: string) => void;
   /** Nothing to show yet. */
@@ -187,8 +194,10 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, action =
   busy: boolean;
   error: { text: string; retry?: () => void } | null;
   empty: string;
-  /** One quiet way to get a repository the list doesn't have. */
-  action?: { label: string; onClick: () => void } | null;
+  /** In the empty note: the way to get a repository there. */
+  emptyAction?: RepoListAction | null;
+  /** Under a list with rows: one quiet way to get a repository it doesn't have. */
+  moreAction?: RepoListAction | null;
   footer?: string | null;
   children: ReactNode[];
 }) {
@@ -226,13 +235,13 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, action =
           <div className="ade-project-list-note" role="status">
             <GithubLogo size={17} weight="fill" aria-hidden />
             <span style={{ flex: 1 }}>{empty}</span>
-            {action ? <button type="button" className="kit-btn" onClick={action.onClick}>{action.label}</button> : null}
+            {emptyAction ? <button type="button" className="kit-btn" onClick={emptyAction.onClick}>{emptyAction.label}</button> : null}
           </div>
         ) : children}
       </div>
       {footer ? <div className="ade-project-list-note" role="note">{footer}</div> : null}
-      {action && children.length > 0 && !loading && !error ? (
-        <button type="button" className="ade-project-more-repos" onClick={action.onClick}>{action.label}</button>
+      {moreAction && children.length > 0 ? (
+        <button type="button" className="ade-project-more-repos" onClick={moreAction.onClick}>{moreAction.label}</button>
       ) : null}
     </div>
   );

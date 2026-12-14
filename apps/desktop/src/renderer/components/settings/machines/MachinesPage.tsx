@@ -25,7 +25,7 @@ import { MachineSettings } from "./MachineSettings";
 import { machineLabelForMachine, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "../../../state/adeCloudLaneIndex";
 import { useAdeCloudAccess, type AdeCloudAccess } from "../../../state/cloudAccess";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
-import { cloudHoursLeftMilli } from "../../../../shared/adeCloud";
+import { cloudHoursShownMilli } from "../../../../shared/adeCloud";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { adeCloudMachineLine } from "../../remoteTargets/cloudMachineModel";
 import { cloudLaneLifeAvailable } from "../../cloudLane/cloudLaneActions";
@@ -163,7 +163,7 @@ function AdeCloudListRow({ access, onOpen }: { access: AdeCloudAccess; onOpen: (
     : computers.filter((computer) => computer.state === "running" || computer.state === "starting").length;
   const laneIds = [...computers.map((computer) => computer.laneId), ...kept.map((lane) => lane.laneId)];
   const line = blocked && access.reason ? access.reason : adeCloudMachineLine({ known, laneIds, awake });
-  const left = account ? cloudUnitWords(account).short(cloudHoursLeftMilli(account)) : null;
+  const left = account ? cloudUnitWords(account).short(cloudHoursShownMilli(account)) : null;
   return (
     <button
       type="button"
