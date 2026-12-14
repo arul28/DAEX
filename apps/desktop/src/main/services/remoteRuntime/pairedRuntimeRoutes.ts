@@ -29,7 +29,7 @@ export type PairedRuntimeEndpointCandidate = {
   afterRelay?: boolean;
 };
 
-export const ROUTE_STAGGER_MS = 160;
+export const ROUTE_STAGGER_MS = 60;
 
 /** Keep the caller's trust and failure ordering, with a head start for the
  * last working route and a two-stagger ceiling for a healthy relay. */

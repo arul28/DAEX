@@ -11234,7 +11234,7 @@ export function AgentChatPane({
     // Dedupe concurrent non-forced history reads (and deferred mount reconcile
     // timers via `skipIfInFlight`) while an `openBundle` / `getEventHistory`
     // RPC is already in flight for the same session and machine. Explicit
-    // `force: true` recovery/reconnect reads always run a fresh request.
+    // forced reads for navigation or invalidation still start a fresh request.
     const existingInFlight = inFlightHistoryBySessionRef.current.get(sessionId);
     if ((!options?.force || options?.skipIfInFlight) && existingInFlight
       && existingInFlight.routeKey === historyRouteKey && existingInFlight.connectionMark === connectionMark
@@ -11329,7 +11329,7 @@ export function AgentChatPane({
       };
       try {
         if (typeof agentChatApiRef.current.getEventHistory === "function") {
-          const resolvedPin = chatApiPin(historyPin, isBoundScopePaneRef.current);
+          const resolvedPin = requireChatPin(chatApiPin(historyPin, isBoundScopePaneRef.current));
           // At the bottom, draw a local tile from a tail. Keep the same
           // window on a quick return so the refresh doesn't prepend history
           // before paint. Larger windows, scroll restores, remote reads and
@@ -11342,10 +11342,10 @@ export function AgentChatPane({
             && (heldCount === 0 || (heldCount === LOCAL_CHAT_OPEN_TAIL_EVENTS && olderHistoryCursorRef.current[sessionId] != null))
             && typeof agentChatApiRef.current.getEventHistoryPage === "function"
             && chatOpensAtTail(sessionId);
-          const readSnapshot = (resumeFrom: typeof resume) => withChatPin(resolvedPin, (chatPin) =>
+          const readSnapshot = (resumeFrom: typeof resume) =>
             readChatHistoryWithRemoteOpenBundle({
               api: agentChatApiRef.current,
-              chatPin,
+              chatPin: resolvedPin,
               sessionId,
               laneId,
               projectRoot,
@@ -11357,16 +11357,15 @@ export function AgentChatPane({
                 bundledSummarySeen = true;
                 bundledSummaryValue = summary;
               },
-            }),
-          );
+            });
           const read = async () => {
             markChatHistoryRead("asked", { resume: resume !== null });
             const snapshot = await readSnapshot(resume);
             markChatHistoryRead("answered", { resume: resume !== null, events: snapshot?.events?.length ?? 0 });
             return { snapshot, summary: bundledSummarySeen ? bundledSummaryValue : undefined };
           };
-          const result = historyPin?.kind === "remote" && options?.skipIfInFlight
-            ? await shareOpeningHistory(JSON.stringify([historyRouteKey, connectionMark, sessionId, resume]), read)
+          const result = historyPin?.kind === "remote" && !isBoundScopePane && options?.skipIfInFlight
+            ? await shareOpeningHistory(JSON.stringify([account?.generation, historyRouteKey, connectionMark, sessionId, resume]), read)
             : await read();
           if (!stillCurrent()) return false;
           if (result.summary !== undefined) {
@@ -12859,6 +12858,9 @@ export function AgentChatPane({
     setHandoffReasoningEffort((prev) => clampHandoffReasoningToModel(prev, handoffTargetDescriptor));
   }, [handoffFormActive, handoffModelId, handoffTargetDescriptor]);
 
+  // A pin can resolve after the selection. Treat it as part of the open,
+  // so pin resolution and the connection effect cannot force separate reads.
+  const historyPinRef = useRef({ sessionId: readableSessionId, pinKey: chatRuntimePinKey });
   useEffect(() => {
     if (!isTileVisible && !preloadHistory) return;
     // Null while there is no chat to read (or a launching chat has no
@@ -12869,6 +12871,11 @@ export function AgentChatPane({
     // while this pane was hidden, so the reconcile below is gap insurance
     // against the remote pump's epoch resets / `replay:false` rebinds rather
     // than the primary catch-up — fire it immediately and only once.
+    const previous = historyPinRef.current;
+    const moved = previous.sessionId === readableSessionId && previous.pinKey !== chatRuntimePinKey;
+    // A hidden preload can stop at the cached view. Leave the move for
+    // the visible pane to reconcile against the destination machine.
+    if (isTileVisible) historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
     const adopted = isTileVisible && adoptRetainedSession(readableSessionId);
     const restoredFromCache = applyCachedSessionView(readableSessionId);
     // A hidden scout needs at most the first transcript read. Leave a retained
@@ -12876,11 +12883,11 @@ export function AgentChatPane({
     if (!isTileVisible && restoredFromCache) return;
     // When `adopted` is true alongside a cached view, run one forced reconcile
     // immediately instead of two back-to-back history reads on the same tick.
-    const singleForceReconcile = restoredFromCache && adopted;
+    const singleForceReconcile = restoredFromCache && (adopted || moved);
     const pin = chatRuntimePinRef.current;
-    // An evicted retention subscription leaves a gap even if the connection
-    // never dropped and the last event still matches. Keep its catch-up read.
-    if (singleForceReconcile && pin?.kind === "remote") {
+    // Adoption is consumable. An effect replay must still honor a matching
+    // snapshot, and schedule the same bounded catch-up for a silent gap.
+    if (restoredFromCache && pin?.kind === "remote" && !isBoundScopePane) {
       const remaining = () => remoteHistoryFreshMs(
         pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
       );
@@ -12968,7 +12975,7 @@ export function AgentChatPane({
       if (handle != null) window.clearTimeout(handle);
       cancelDeferredReconcile();
     };
-  }, [applyCachedSessionView, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
+  }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
 
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
@@ -12997,26 +13004,15 @@ export function AgentChatPane({
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
   })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
-  const lastChatConnectionMarkRef = useRef(chatConnectionMark);
+  const lastChatConnectionMarkRef = useRef({ pinKey: chatRuntimePinKey, mark: chatConnectionMark });
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
-    lastChatConnectionMarkRef.current = chatConnectionMark;
-    if (!chatConnectionMark || previous === chatConnectionMark) return;
+    lastChatConnectionMarkRef.current = { pinKey: chatRuntimePinKey, mark: chatConnectionMark };
+    // A changed pin is handled by the open effect, including its freshness check.
+    if (!chatConnectionMark || previous.pinKey !== chatRuntimePinKey || previous.mark === chatConnectionMark) return;
     if (!isTileVisible || !readableSessionId) return;
-    void loadHistory(readableSessionId, { force: true });
-  }, [chatConnectionMark, isTileVisible, loadHistory, readableSessionId]);
-  // The chat on screen moved to another machine with the same chat selected (a
-  // new computer continued it after its own was deleted, and the account's
-  // lists now place its lane there): its transcript there is read once. The
-  // read above runs once per chat, whatever its machine.
-  const historyPinRef = useRef({ sessionId: readableSessionId, pinKey: chatRuntimePinKey });
-  useEffect(() => {
-    if (!isTileVisible || !readableSessionId) return;
-    const previous = historyPinRef.current;
-    historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
-    if (previous.sessionId !== readableSessionId || previous.pinKey === chatRuntimePinKey) return;
-    void loadHistory(readableSessionId, { force: true });
-  }, [chatRuntimePinKey, isTileVisible, loadHistory, readableSessionId]);
+    void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
+  }, [chatConnectionMark, chatRuntimePinKey, isTileVisible, loadHistory, readableSessionId]);
   // The visible pane reads the chat's provider status (models, sign-ins)
   // again when it shows, on a turn's start and end, on the chat's machine's
   // sign-in events, and on a new connection to that machine.
@@ -13125,7 +13121,7 @@ export function AgentChatPane({
         && lastEventReceivedAtMsRef.current > 0
         && Date.now() - lastEventReceivedAtMsRef.current < ACTIVE_TURN_RECOVERY_INTERVAL_MS
       ) return;
-      void loadHistory(readableSessionId, { force: true });
+      void loadHistory(readableSessionId, { force: true, skipIfInFlight: chatRuntimePinRef.current?.kind === "remote" });
     };
 
     // A newly-created headless chat can become visible before its first
@@ -13171,7 +13167,7 @@ export function AgentChatPane({
         // The live subscription is delivering, so the re-read is skipped.
         delayMs = baseIntervalMs;
       } else {
-        if (!viewDetached()) void loadHistory(readableSessionId, { force: true });
+        if (!viewDetached()) void loadHistory(readableSessionId, { force: true, skipIfInFlight: chatRuntimePinRef.current?.kind === "remote" });
         delayMs = Math.min(
           delayMs * 2,
           isTileActive ? ACTIVE_TURN_RECOVERY_MAX_INTERVAL_MS : BACKGROUND_TURN_RECOVERY_MAX_INTERVAL_MS,

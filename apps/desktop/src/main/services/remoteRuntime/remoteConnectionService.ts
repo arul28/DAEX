@@ -3954,7 +3954,9 @@ export class RemoteConnectionService {
     const lastBroadcastLatencyMs = this.lastBroadcastLatencyMsByTargetId.get(targetId);
     const lastBroadcastSlowLinkRttMs = this.lastBroadcastSlowLinkRttMsByTargetId.get(targetId);
     const meaningful = Object.entries(next).some(([key, value]) => {
-      if (key === "lastAttemptedAt") return false;
+      // A healthy call often changes only its timestamp. Avoid rebuilding
+      // route, slow-link and diagnostic objects for untouched fields.
+      if (key === "lastAttemptedAt" || previous[key] === value) return false;
       if (key === "lastErrorInfo") return !sameStatusValue(errorInfoForCompare(previous[key]), errorInfoForCompare(value));
       if (key === "route") return isMeaningfulRouteBroadcastChange(current.route, next.route, lastBroadcastLatencyMs);
       if (key === "slowLink") return isMeaningfulSlowLinkBroadcastChange(current.slowLink, next.slowLink, lastBroadcastSlowLinkRttMs);

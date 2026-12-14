@@ -628,7 +628,7 @@ Each machine connection measures itself; nothing is global.
   out its full connect timeout, aborting and closing losing transports before
   RPC open. Account adoption races only through host verification, then
   sends one authenticated hello. Both paths prefer the last successful
-  endpoint for that peer, stagger alternatives by 160 ms and give a healthy
+  endpoint for that peer, stagger alternatives by 60 ms and give a healthy
   relay one of the first three slots. Consecutive adoption relays allow
   400 ms for the readiness negotiation.
 - **A slow connect says so.** A connect that has not finished in 150 s reads

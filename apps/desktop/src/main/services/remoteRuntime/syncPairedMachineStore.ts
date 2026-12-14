@@ -1124,6 +1124,7 @@ export class DesktopPairedMachineStore {
     const correlationId = randomUUID();
     const failures: AccountMachineAdoptionFailure[] = [];
     const hasRelayRoute = accountAuthenticationRoutes.some((route) => route.kind === "relay");
+    const raceStartedAt = Date.now();
     const started = new Map<AccountMachineAdoptionRoute, number>();
     const recordFailure = (route: AccountMachineAdoptionRoute, error: unknown) => {
       if (error instanceof AccountHostIdentityVerificationError) throw error;
@@ -1158,6 +1159,7 @@ export class DesktopPairedMachineStore {
         createWebSocket: options.createWebSocket,
         ...(route.kind === "relay" ? { correlationId } : {}),
       });
+      const connectedAt = Date.now();
       try {
         throwIfAborted(signal);
         let adoptSessionKey: Buffer | null = null;
@@ -1273,7 +1275,7 @@ export class DesktopPairedMachineStore {
             "Refusing to send plaintext account authentication over a direct route.",
           );
         }
-        return { route, connection, adoptSessionKey, adoptAead, clientSupportedAeads };
+        return { route, connection, adoptSessionKey, adoptAead, clientSupportedAeads, connectedAt, verifiedAt: Date.now() };
       } catch (error) {
         connection.close(1000, "Account verification finished.");
         throw error;
@@ -1451,6 +1453,10 @@ export class DesktopPairedMachineStore {
         });
         options.logger?.info("account.pair.route_ok", {
           route: route.kind,
+          launchDelayMs: routeStartedAt - raceStartedAt,
+          transportMs: winner.connectedAt - routeStartedAt,
+          verificationMs: winner.verifiedAt - winner.connectedAt,
+          adoptionMs: Date.now() - winner.verifiedAt,
           durationMs: Date.now() - routeStartedAt,
         });
         return saved;
