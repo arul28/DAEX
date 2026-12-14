@@ -80,7 +80,7 @@ class OffThreadStream extends PassThrough {}
 
 class OffThreadStdin extends EventEmitter {
   private ended = false;
-  private destroyed = false;
+  private isDestroyed = false;
 
   constructor(
     private readonly send: (text: string, end: boolean) => void,
@@ -89,8 +89,12 @@ class OffThreadStdin extends EventEmitter {
     super();
   }
 
+  get destroyed(): boolean {
+    return this.isDestroyed;
+  }
+
   get writable(): boolean {
-    return !this.ended && !this.destroyed && !this.isFinished();
+    return !this.ended && !this.isDestroyed && !this.isFinished();
   }
 
   get writableEnded(): boolean {
@@ -104,13 +108,13 @@ class OffThreadStdin extends EventEmitter {
   }
 
   end(text?: string): void {
-    if (this.ended || this.destroyed) return;
+    if (this.ended || this.isDestroyed) return;
     this.ended = true;
     this.send(text ?? "", true);
   }
 
   destroy(): this {
-    this.destroyed = true;
+    this.isDestroyed = true;
     this.ended = true;
     return this;
   }
