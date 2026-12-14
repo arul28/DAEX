@@ -115,9 +115,13 @@ See also [internal architecture](internal-architecture.md) and
   `installLaunchdWatchdog.ts`; `windowsSupervisor.ts`.
 - `apps/ade-cli/src/services/runtime/` — `brainHeartbeat.ts`,
   `brainWatchdogCheck.ts`, `brainCleanIdleExit.ts` (the clean idle exit: gate,
-  exit codes, record, monitor), `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
+  exit codes, record, monitor), `brainIdleMemory.ts` (quit-time and
+  quit-turn agent release), `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
   `awaitRuntimeServiceEndpoint.ts`, `machineUpdateAndRestart.ts`,
   `machineUpdateInFlight.ts`, `desktopAppUpdateBridge.ts`, `hostStallRecord.ts`.
+- `apps/ade-cli/src/services/account/accountOtherMachines.ts` and
+  `apps/ade-cli/src/services/sync/headlessHostedLaneShares.ts` — the clean idle
+  exit's account-machines and hosted-shares reads.
 - `apps/ade-cli/src/services/projects/` — machine project registry, lazy
   per-project scopes (startup boots only the sync-host project),
   `projectIconResolver.ts`.
@@ -737,10 +741,10 @@ could reach it exits, so an idle machine pays 0 MB for DAEX
 then: the quitting app can still hold a probe socket that closes a moment
 later. It waits 8 s (`BRAIN_CLEAN_IDLE_EXIT_GRACE_MS`; any client that connects
 disarms it), then needs zero clients. The last client leaving wakes it at once;
-otherwise it looks again every 30 s while work holds it (5 min for a schedule).
-A confirmed setting that holds it (an account, a pairing, an automation, a
-scout) stops the polling until the next quit; one that could not be read is
-retried. Only the desktop app's own connection can arm
+otherwise it looks again every 30 s while work holds it (5 min for a schedule
+or an account it could not read). A confirmed setting that holds it (another
+machine on the account, a pairing, an automation, a scout) stops the polling
+until the next quit; one that could not be read is retried. Only the desktop app's own connection can arm
 it. Every condition fails closed (an unreadable one holds the brain):
 
 - started by this channel's launchd job, systemd unit or Windows supervisor
@@ -748,9 +752,17 @@ it. Every condition fails closed (an unreadable one holds the brain):
   DAEX Cloud computer;
 - no desktop or remote client and no open connection; no cloud wake hold; no
   update in flight;
-- not signed in to a DAEX account (the phone, the web app and the account's
-  other computers reach a signed-in machine); no paired phone or computer
-  (`sync-paired-devices.json`); no device on a sync host;
+- signed out, or signed in with no other machine on the account: the account
+  directory (`accountOtherMachines.ts`, asked last and only when every other
+  fact says exit, 5 s deadline, a good answer reused for a minute) must list
+  this machine and nothing else. No machine key, a directory error, a reply
+  that leaves this machine out, or the account changing mid-read holds it
+  (`account_unknown`); another computer or DAEX Cloud computer holds it
+  (`account_other_devices`);
+- no paired phone or computer (`sync-paired-devices.json`); no device on a sync
+  host; no lane share or share link a guest can still claim in any registered
+  project, open or not (`headlessHostedLaneShares.ts`, read-only, read only when
+  it decides);
 - no enabled automation that runs here, no Linear rule or agent wanting events,
   no scout, in any booted project, personal chats or the scouts scope;
 - idle activity (no turn, pending approval, terminal, CLI session, lane setup,
@@ -771,6 +783,13 @@ if it cannot, it stays) and caps the teardown at 10 s
 `0` on a restart request still comes back. The macOS watchdog leaves a brain
 with that record stopped (`idle_exited`) and runs `launchctl kickstart` for any
 other stopped brain, since launchd no longer restarts an exit `0` itself.
+
+A turn the quit kept running gives back its provider process (and its MCP
+servers) about 1.5 s after it ends (`noteAgentTurnSettled` in
+`brainIdleMemory.ts`, retried at 4 s and 10 s), and the exit looks again then.
+Only a runtime quiet since that settle goes: a send that arrived after it, a
+turn start in flight, a pending approval or background work keeps it, and a
+client that connects first cancels it.
 
 The next desktop launch (`installServiceBestEffort`), `daex` command
 (`repairMachineRuntimeServiceConnection`) or deeplink starts it again through
