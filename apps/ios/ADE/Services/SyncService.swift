@@ -7140,10 +7140,11 @@ final class SyncService: ObservableObject {
   func readDatabaseOffMain<T>(_ read: @escaping (DatabaseService) -> T) async -> T {
     let database = self.database
     let accountGeneration = accountDataGeneration
+    let projectId = activeProjectId
     let value = await withCheckedContinuation { continuation in
       Self.offMainDatabaseQueue.async { continuation.resume(returning: read(database)) }
     }
-    if accountGeneration != accountDataGeneration {
+    if accountGeneration != accountDataGeneration || projectId != activeProjectId {
       return await withCheckedContinuation { continuation in
         Self.offMainDatabaseQueue.async { continuation.resume(returning: read(database)) }
       }

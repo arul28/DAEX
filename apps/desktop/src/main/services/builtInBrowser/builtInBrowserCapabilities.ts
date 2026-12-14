@@ -241,6 +241,7 @@ export const BUILT_IN_BROWSER_MAX_CONSOLE_LOG_LIMIT = 200;
 export const BUILT_IN_BROWSER_MAX_CONSOLE_MESSAGE_CHARS = 2_000;
 
 const CONSOLE_AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const CONSOLE_COOKIE_HEADER_RE = /(["']?)\b(cookie|set-cookie)\b\1\s*:\s*(["']?)([^\r\n"']+?)\3(?=$|[\r\n"'])/gi;
 const CONSOLE_KV_SECRET_RE = /(["']?)\b(cookie|set-cookie|authorization|access_token|refresh_token|id_token|api[_-]?key|client_secret|password|passwd|secret)\b\1\s*([=:])\s*(["']?)([^\s"',;}{]{6,})\4/gi;
 const CONSOLE_URL_RE = /https?:\/\/[^\s"'<>)]+/gi;
 
@@ -262,6 +263,11 @@ export function redactBuiltInBrowserConsoleMessage(message: string): string {
   let out = String(message ?? "").slice(0, BUILT_IN_BROWSER_MAX_CONSOLE_MESSAGE_CHARS);
   out = redactSecretTokens(out, BUILT_IN_BROWSER_REDACTED_HEADER_VALUE);
   out = out.replace(CONSOLE_AUTH_SCHEME_RE, (_match, scheme: string) => `${scheme} ${BUILT_IN_BROWSER_REDACTED_HEADER_VALUE}`);
+  out = out.replace(
+    CONSOLE_COOKIE_HEADER_RE,
+    (_match, keyQuote: string, key: string, valQuote: string) =>
+      `${keyQuote}${key}${keyQuote}: ${valQuote}${BUILT_IN_BROWSER_REDACTED_HEADER_VALUE}${valQuote}`,
+  );
   out = out.replace(
     CONSOLE_KV_SECRET_RE,
     (_match, keyQuote: string, key: string, sep: string, valQuote: string) =>
