@@ -14470,13 +14470,15 @@ final class SyncService: ObservableObject {
           as: [FilesWorkspace].self
         )
         try requireCurrentHydrationProjectScope(scope)
-        return try await performDatabaseOffMain { database in
+        let workspaces = try await performDatabaseOffMain { database in
           try database.replaceFilesWorkspaces(
             live,
             expectedProjectId: scope.projectId
           )
           return database.listWorkspaces()
         }
+        try requireCurrentHydrationProjectScope(scope)
+        return workspaces
       } catch is CancellationError {
         throw CancellationError()
       } catch {

@@ -376,11 +376,12 @@ describe("built-in browser console log redaction and bounds", () => {
     const fakeKey = `sk-proj-${"a".repeat(20)}`;
     const fakeJwt = `eyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}`;
     const fakeBearer = `tok_${"z".repeat(20)}`;
-    const raw = `Auth failed: Bearer ${fakeBearer} key=${fakeKey} jwt=${fakeJwt} url=https://user:pass@app.test/cb?code=secret99&page=1`;
+    const raw = `Auth failed: Bearer ${fakeBearer} key=${fakeKey} jwt=${fakeJwt} {"access_token":"opaque-session-value"} url=https://user:pass@app.test/cb?code=secret99&page=1`;
     const redacted = redactBuiltInBrowserConsoleMessage(raw);
     expect(redacted).not.toContain(fakeBearer);
     expect(redacted).not.toContain(fakeKey);
     expect(redacted).not.toContain(fakeJwt);
+    expect(redacted).not.toContain("opaque-session-value");
     expect(redacted).not.toContain("user:pass");
     expect(redacted).not.toContain("secret99");
     expect(redacted).toContain("page=1");
