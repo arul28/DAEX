@@ -845,8 +845,12 @@ export function TopBar({
   }, [copiesAwaitingPublish]);
   // An action that needs GitHub (a new DAEX Cloud computer) asked for Publish.
   const publishAsks = usePublishAsks();
+  // Only a new ask opens it: a header that mounts again must not replay an old one.
+  const seenPublishAsks = useRef(publishAsks);
   useEffect(() => {
-    if (publishAsks > 0) setPublishOpen(true);
+    if (publishAsks === seenPublishAsks.current) return;
+    seenPublishAsks.current = publishAsks;
+    setPublishOpen(true);
   }, [publishAsks]);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
   const setOpenProjectTabRoots = useAppStore((s) => s.setOpenProjectTabRoots);
