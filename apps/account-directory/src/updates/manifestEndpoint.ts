@@ -62,7 +62,9 @@ import {
 } from "./types";
 import {
   fetchUpstreamOnce,
+  reportUpdatesFailure,
   sharedUpstreamFeedCache,
+  upstreamAnswer,
   type UpstreamFeedCache,
   type UpstreamFeedRead,
   type UpstreamFetchResult,
@@ -76,7 +78,6 @@ export type UpdatesEnv = CallerTokenEnv & WebClientOriginEnv & {
   CLERK_SECRET_KEY?: string;
 };
 
-export type { UpstreamFetchResult } from "./upstreamFeedCache";
 
 export type UpdatesRequestOptions = UpdatesAdminOptions & {
   /** Optional upstream fetcher (injected in tests so unit tests never touch the network). */
@@ -86,7 +87,7 @@ export type UpdatesRequestOptions = UpdatesAdminOptions & {
    * fetcher is the default; an injected `fetchUpstream` reads uncached unless
    * a cache is passed too.
    */
-  upstreamCache?: UpstreamFeedCache | null;
+  upstreamCache?: UpstreamFeedCache;
   /** Host callback resolving the upstream fallback URL for `(appId, track, filename)`. */
   resolveUpstreamUrl?: (appId: string, track: UpdateTrack, filename: string) => string | null;
   /** Host callback resolving the versioned release download base URL (for absolutizing relative `.yml` asset refs). */
@@ -123,16 +124,16 @@ export type UpdateFailureReport = Omit<UpdateHealthReportInput, "appId"> & { rin
  */
 function readUpstream(url: string, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
   const fetchUpstream = options.fetchUpstream ?? ((u: string) => fetchUpstreamOnce(u, options.onFailure));
-  const cache = options.upstreamCache !== undefined
-    ? options.upstreamCache
-    : options.fetchUpstream ? null : sharedUpstreamFeedCache;
+  const cache = options.upstreamCache ?? (options.fetchUpstream ? null : sharedUpstreamFeedCache);
   if (cache) return cache.read(url, fetchUpstream);
-  return fetchUpstream(url).then((answer) => (answer ? { ...answer, served: "upstream" as const } : null));
+  return fetchUpstream(url).then((answer) => (answer ? upstreamAnswer(answer) : null));
 }
 
-function reportUpstreamStatus(options: UpdatesRequestOptions, event: string, payload: Record<string, unknown>): void {
-  if (options.onFailure) options.onFailure(event, payload);
-  else console.warn(event, JSON.stringify(payload));
+/** A rate-limited (or resting) feed with no kept copy: busy, with when to come back. */
+function upstreamBusy(retryAfterS: number | undefined): Response {
+  const busy = fail("upstream_busy", "The release feed is busy right now. Try again in a few minutes.", 503);
+  busy.headers.set("retry-after", String(retryAfterS ?? 60));
+  return busy;
 }
 
 export function isUpdatesRequest(url: URL): boolean {
@@ -187,8 +188,7 @@ export function ringLayerOffer(
   if (resolution.resolvedRing !== resolution.requestedRing || resolution.row.ring_name !== resolution.requestedRing) return null;
   const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
     const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
-    if (onFailure) onFailure("updates.layer_offer_invalid", payload);
-    else console.warn("updates.layer_offer_invalid", JSON.stringify(payload));
+    reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
   });
   if (!offer) return null;
   const revoked = findRevocation(resolution.revokedList, offer.version, platform, {
@@ -360,20 +360,29 @@ async function handleFeedRequest(
   if (!upstream) {
     return withNoStoreCorsHeaders(fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502), auth.authenticated, corsOrigin);
   }
+  // Resting after a failure a moment ago (already reported): upstream was not asked.
+  if (upstream.kind === "resting") {
+    return withNoStoreCorsHeaders(
+      upstream.rateLimited
+        ? upstreamBusy(upstream.retryAfterS)
+        : fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502),
+      auth.authenticated,
+      corsOrigin,
+    );
+  }
   if (upstream.status === 404) {
     return withNoStoreCorsHeaders(fail("not_found", "Release manifest not found.", 404), auth.authenticated, corsOrigin);
   }
   if (upstream.status < 200 || upstream.status >= 300) {
-    // A rate limit (or a feed resting after one) with no kept copy: busy, with
-    // when to come back, never a gateway error. The rest is a real upstream fault.
-    if (upstream.status === 429) {
-      if (upstream.served !== "backoff") reportUpstreamStatus(options, "updates.upstream_feed_status", { appId, track, filename, code: "http_429" });
-      const busy = fail("upstream_busy", "The release feed is busy right now. Try again in a few minutes.", 503);
-      busy.headers.set("retry-after", String(upstream.retryAfterS ?? 60));
-      return withNoStoreCorsHeaders(busy, auth.authenticated, corsOrigin);
-    }
-    reportUpstreamStatus(options, "updates.upstream_feed_status", { appId, track, filename, code: `http_${upstream.status}` });
-    return withNoStoreCorsHeaders(fail("upstream_unavailable", `Release feed answered HTTP ${upstream.status}.`, 502), auth.authenticated, corsOrigin);
+    reportUpdatesFailure(options.onFailure, "updates.upstream_feed_status", { appId, track, filename, code: `http_${upstream.status}` });
+    // A rate limit is busy, never a gateway error; anything else is a real upstream fault.
+    return withNoStoreCorsHeaders(
+      upstream.status === 429
+        ? upstreamBusy(upstream.retryAfterS)
+        : fail("upstream_unavailable", `Release feed answered HTTP ${upstream.status}.`, 502),
+      auth.authenticated,
+      corsOrigin,
+    );
   }
 
   const upstreamVersion = spec.format === "yml"
@@ -402,8 +411,7 @@ async function handleFeedRequest(
     const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
     if (!rewritten.ok) {
       const payload = { appId, track, filename, reason: rewritten.reason };
-      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
-      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
+      reportUpdatesFailure(options.onFailure, "updates.upstream_yml_absolutize_failed", payload);
       return withNoStoreCorsHeaders(fail("upstream_unavailable", "Upstream update manifest could not be rewritten safely.", 502), auth.authenticated, corsOrigin);
     }
     responseBody = rewritten.yml;
@@ -578,9 +586,9 @@ async function handleManifestRequest(
   const spec = defaultFeedFileSpecFor(track, platform);
   const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, spec.filename) ?? null;
   const upstream = upstreamUrl ? await readUpstream(upstreamUrl, options) : null;
-  if (!upstream || upstream.status < 200 || upstream.status >= 300) {
-    if (upstream && upstream.status !== 404 && upstream.served !== "backoff") {
-      reportUpstreamStatus(options, "updates.upstream_manifest_status", { appId, track, filename: spec.filename, code: `http_${upstream.status}` });
+  if (!upstream || upstream.kind === "resting" || upstream.status < 200 || upstream.status >= 300) {
+    if (upstream?.kind === "answer" && upstream.status !== 404) {
+      reportUpdatesFailure(options.onFailure, "updates.upstream_manifest_status", { appId, track, filename: spec.filename, code: `http_${upstream.status}` });
     }
     return buildManifest({});
   }
@@ -607,8 +615,7 @@ async function handleManifestRequest(
     const rewritten = absolutizeElectronBuilderYml(upstream.body, releaseBaseUrl);
     if (!rewritten.ok) {
       const payload = { appId, track, filename: spec.filename, reason: rewritten.reason };
-      if (options.onFailure) options.onFailure("updates.upstream_yml_absolutize_failed", payload);
-      else console.warn("updates.upstream_yml_absolutize_failed", JSON.stringify(payload));
+      reportUpdatesFailure(options.onFailure, "updates.upstream_yml_absolutize_failed", payload);
       return buildManifest({});
     }
     manifestYml = rewritten.yml;

@@ -55,15 +55,12 @@ export type LatestByTrackReadArgs = {
 };
 
 /**
- * One read of both tracks, with no state: an answer replaces `previous`, no
- * answer keeps it. Never rejects. A Cloudflare Worker calls this per request
- * and keeps only the settled result (a Worker must never hand one request a
- * Promise another request started).
+ * One read of both tracks, with no state: null for a track with no answer.
+ * Never rejects. The caller merges with what it keeps, after the await. A
+ * Cloudflare Worker calls this per request and keeps only the settled result
+ * (a Worker must never hand one request a Promise another request started).
  */
-export async function readLatestByTrack(
-  args: LatestByTrackReadArgs,
-  previous: AutoUpdateLatestByTrack = { stable: null, beta: null },
-): Promise<AutoUpdateLatestByTrack> {
+export async function readLatestByTrack(args: LatestByTrackReadArgs): Promise<AutoUpdateLatestByTrack> {
   async function readTrack(track: UpdateTrack): Promise<string | null> {
     try {
       const raw = await args.fetchJson(TRACK_MANIFEST_URLS[track]);
@@ -82,7 +79,7 @@ export async function readLatestByTrack(
     }
   }
   const [stable, beta] = await Promise.all([readTrack("stable"), readTrack("beta")]);
-  return { stable: stable ?? previous.stable, beta: beta ?? previous.beta };
+  return { stable, beta };
 }
 
 /**
@@ -102,7 +99,9 @@ export function createLatestByTrackReader(args: LatestByTrackReadArgs & {
   let inFlight: Promise<AutoUpdateLatestByTrack> | null = null;
 
   async function readBoth(): Promise<AutoUpdateLatestByTrack> {
-    latest = await readLatestByTrack(args, latest);
+    const answered = await readLatestByTrack(args);
+    // An answer replaces the old value; no answer keeps it.
+    latest = { stable: answered.stable ?? latest.stable, beta: answered.beta ?? latest.beta };
     lastReadAtMs = nowMs();
     return latest;
   }

@@ -453,13 +453,16 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 - **Public upstream cache** (`src/updates/upstreamFeedCache.ts`): unpinned
   GitHub feed and manifest files are kept by URL, as public data only, in the
   isolate (2 minutes fresh) and the colo's Cache API (up to 6 hours). A GitHub
-  `429`, `5xx` or timeout serves the last good copy and rests that URL for a
-  jittered 30 s–5 min (longer when GitHub sends `Retry-After`). Revocations,
+  `429`, `5xx` or timeout serves the last good (`2xx`) copy and rests that URL
+  for a jittered 30 s–5 min, never shorter than GitHub's `Retry-After` (up to
+  an hour). A kept `404` answers only while fresh. Revocations,
   halts and the account's ring are checked against the kept body on every
   read, so a revoked build is never served from the cache. With no copy, the
-  feed answers `503 upstream_busy` with `Retry-After` for a `429` (other
-  failures stay `502 upstream_unavailable`), and `/updates/manifest` answers an
-  empty manifest. Signed-out `/updates/*` and
+  feed answers `503 upstream_busy` with `Retry-After` for a `429` and while
+  the URL rests after one (a `5xx` or a timeout stays `502
+  upstream_unavailable`), and `/updates/manifest` answers an empty manifest.
+  The `/releases/latest` reads (including the GitHub API fallback for an old
+  Stable release) go through the same cache. Signed-out `/updates/*` and
   `/client/minimum` responses use `Cache-Control: no-store` +
   `Vary: Authorization` so instant kill switches apply immediately.
 - **Health check-ins, auto-brake and auto-promotion** (migration

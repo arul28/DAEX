@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { eraseAccountData } from "../accountErasure";
 import { handleClientMinimumRequest } from "../clientMinimum";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../directory";
-import { handleLatestReleasesRequest, readPublicLatestReleases } from "../latestReleases";
+import { createPublicLatestReader, handleLatestReleasesRequest } from "../latestReleases";
 import {
   ROLLBACK_BLOCKED_DB_COMPAT,
   accountOnBeta,
@@ -19,11 +19,11 @@ import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "../../test/jwk
 import { registerBody, request as directoryRequest } from "../../test/helpers";
 import { sqliteD1 } from "../../test/sqliteD1";
 import { daexUpdatesOptions } from "../daexUpdatesHost";
-import { handleUpdatesRequest, type UpdatesEnv, type UpstreamFetchResult } from "./manifestEndpoint";
+import { handleUpdatesRequest, type UpdatesEnv } from "./manifestEndpoint";
 import { syncAutoRingRelease } from "./ringLayerOffers";
 import { runUpdateRolloutCron } from "./rolloutGuard";
 import { setAccountUpdateTrack } from "./rolloutRings";
-import { createUpstreamFeedCache, UPSTREAM_FRESH_MS, type UpstreamFeedCache } from "./upstreamFeedCache";
+import { createUpstreamFeedCache, UPSTREAM_FRESH_MS, type UpstreamFeedCache, type UpstreamFetchResult } from "./upstreamFeedCache";
 
 const NOW = Date.UTC(2026, 11, 9, 14, 0, 0);
 const OWNER_TOKEN = "owner_secret_rollout_rings_test_token";
@@ -420,25 +420,25 @@ describe("Traffic Cop rollout rings, caching isolation, and kill switch", () => 
   });
 
   it("keeps only settled public releases: overlapping reads never share one, and a late failure never wipes a newer answer", async () => {
-    const later = Date.now() + 365 * 24 * 60 * 60_000;
-    const failFirst: Array<(error: Error) => void> = [];
-    const first = readPublicLatestReleases({
-      fetchJson: () => new Promise((_resolve, reject) => { failFirst.push(reject); }),
-    }, () => later);
-    const second = await readPublicLatestReleases({
-      fetchJson: async (url) => (url.includes("beta")
-        ? { version: "1.2.150-beta.1", tag: "v1.2.150-beta.1", track: "beta" }
-        : { version: "1.2.149", tag: "v1.2.149", track: "stable" }),
-    }, () => later);
-    expect(second).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
-    expect(failFirst).toHaveLength(2);
-
-    for (const fail of failFirst) fail(new Error("The operation was aborted"));
+    let clock = NOW;
+    const reads: Array<{ resolve: (value: { stable: string | null; beta: string | null }) => void }> = [];
+    const reader = createPublicLatestReader({
+      read: () => new Promise((resolve) => { reads.push({ resolve }); }),
+      nowMs: () => clock,
+    });
+    const first = reader.refresh();
+    const second = reader.refresh();
+    // Each overlapping request does its own read: no Promise crosses requests.
+    expect(reads).toHaveLength(2);
+    reads[1]!.resolve({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    expect(await second).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    // The first read settles late with an older Stable and no Beta: the newer answer stays.
+    reads[0]!.resolve({ stable: "1.2.148", beta: null });
     expect(await first).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
     // Within the interval the settled answer serves with no read at all.
-    expect(await readPublicLatestReleases({
-      fetchJson: async () => { throw new Error("must not read"); },
-    }, () => later + 1)).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    clock += 60_000;
+    expect(await reader.refresh()).toEqual({ stable: "1.2.149", beta: "1.2.150-beta.1" });
+    expect(reads).toHaveLength(2);
   });
 
   it("enforces instant platform-scoped revocation, ring-scoped halts, and blocks promoting revoked versions", async () => {

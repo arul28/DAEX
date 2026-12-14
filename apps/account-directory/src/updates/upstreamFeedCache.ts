@@ -9,15 +9,18 @@
  *
  * Two layers, both plain settled data (never a Promise, so no Worker request
  * ever waits on I/O another request started):
- *   - this isolate's memory, for `FRESH_MS`;
+ *   - this isolate's memory, for `UPSTREAM_FRESH_MS`;
  *   - this colo's Cache API (a named cache under a host nobody can request),
- *     kept up to `STALE_MS`, so other isolates share one read.
+ *     kept up to `UPSTREAM_STALE_MS`, so other isolates share one read.
  *
- * Past `FRESH_MS` a read goes upstream again. When upstream fails (429, 5xx,
- * a timeout), the last good copy younger than `STALE_MS` answers instead, and
- * the URL rests for a jittered backoff (longer when upstream sends
- * `Retry-After`) so the isolate does not keep asking a feed that refused it.
- * With no copy at all, the failure goes back to the caller with `retryAfterS`.
+ * Past `UPSTREAM_FRESH_MS` a read goes upstream again. When upstream fails
+ * (429, 5xx, a timeout), the last good copy younger than `UPSTREAM_STALE_MS`
+ * answers instead, and the URL rests for a jittered backoff (never shorter
+ * than upstream's `Retry-After`) so the isolate does not keep asking a feed
+ * that refused it. Only a 2xx copy answers for a failure: a kept 404 counts
+ * only while fresh, so a briefly missing file never outlives a GitHub outage.
+ * With no copy at all, the failure goes back to the caller, and a read during
+ * the rest is `resting`, with when to come back.
  */
 
 export type UpstreamFetchResult = {
@@ -28,10 +31,25 @@ export type UpstreamFetchResult = {
   retryAfterS?: number;
 };
 
-/** Where a read came from: `stale` and `backoff` mean upstream was not usable just now. */
-export type UpstreamFeedRead = UpstreamFetchResult & {
-  served: "upstream" | "cache" | "stale" | "backoff";
-};
+/**
+ * An `answer` is upstream's own (or a kept copy of it); `resting` means the
+ * URL failed a moment ago, no copy exists, and upstream was not asked.
+ */
+export type UpstreamFeedRead =
+  | ({ kind: "answer" } & UpstreamFetchResult)
+  | { kind: "resting"; retryAfterS: number; /** The failure that started the rest was a 429. */ rateLimited: boolean };
+
+export const upstreamAnswer = (result: UpstreamFetchResult): UpstreamFeedRead => ({ kind: "answer", ...result });
+
+/** `onFailure` when the host gave one, else the Worker log. */
+export function reportUpdatesFailure(
+  onFailure: ((event: string, meta: Record<string, unknown>) => void) | undefined,
+  event: string,
+  payload: Record<string, unknown>,
+): void {
+  if (onFailure) onFailure(event, payload);
+  else console.warn(event, JSON.stringify(payload));
+}
 
 export type UpstreamFeedCache = {
   read(
@@ -43,9 +61,11 @@ export type UpstreamFeedCache = {
 /** A copy this young answers without asking upstream. */
 export const UPSTREAM_FRESH_MS = 2 * 60_000;
 /** A copy this young still answers while upstream refuses or fails. */
-export const UPSTREAM_STALE_MS = 6 * 60 * 60_000;
+const UPSTREAM_STALE_MS = 6 * 60 * 60_000;
 const BACKOFF_BASE_MS = 30_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
+/** The longest `Retry-After` honored. */
+const RETRY_AFTER_MAX_MS = 60 * 60_000;
 const MAX_MEMORY_ENTRIES = 64;
 const UPSTREAM_TIMEOUT_MS = 8_000;
 
@@ -57,6 +77,7 @@ type KeptCopy = { status: number; body: string; contentType?: string; fetchedAtM
 
 /** Only a definite answer is kept: the file, or "no such file". */
 const keepable = (status: number): boolean => (status >= 200 && status < 300) || status === 404;
+const isGood = (status: number): boolean => status >= 200 && status < 300;
 
 const errorName = (error: unknown): string => (error instanceof Error ? error.name : "unknown");
 
@@ -99,11 +120,10 @@ async function writeEdgeCopy(cache: Cache, url: string, copy: KeptCopy): Promise
   });
 }
 
-const toRead = (copy: KeptCopy, served: UpstreamFeedRead["served"]): UpstreamFeedRead => ({
+const toRead = (copy: KeptCopy): UpstreamFeedRead => upstreamAnswer({
   status: copy.status,
   body: copy.body,
   ...(copy.contentType ? { contentType: copy.contentType } : {}),
-  served,
 });
 
 export function createUpstreamFeedCache(deps: {
@@ -116,9 +136,12 @@ export function createUpstreamFeedCache(deps: {
   const random = deps.random ?? Math.random;
   const openCache = deps.openCache ?? openDefaultCache;
   const memory = new Map<string, KeptCopy>();
-  const restUntil = new Map<string, number>();
+  const restUntil = new Map<string, { untilMs: number; rateLimited: boolean }>();
 
-  const remember = (url: string, copy: KeptCopy) => {
+  /** Keeps `copy` unless memory already holds one from a later read. Returns whether it was kept. */
+  const remember = (url: string, copy: KeptCopy): boolean => {
+    const held = memory.get(url);
+    if (held && held.fetchedAtMs > copy.fetchedAtMs) return false;
     memory.delete(url);
     memory.set(url, copy);
     while (memory.size > MAX_MEMORY_ENTRIES) {
@@ -126,60 +149,80 @@ export function createUpstreamFeedCache(deps: {
       if (oldest === undefined) break;
       memory.delete(oldest);
     }
+    return true;
   };
 
+  /** A jittered 30 s–5 min, never shorter than upstream's `Retry-After` (up to an hour). */
   const backoffMs = (retryAfterS: number | undefined): number => {
-    const base = Math.min(BACKOFF_MAX_MS, Math.max(BACKOFF_BASE_MS, (retryAfterS ?? 0) * 1000));
-    return Math.round(base * (0.75 + random() * 0.5));
+    const retryAfterMs = Math.min(RETRY_AFTER_MAX_MS, (retryAfterS ?? 0) * 1000);
+    const base = Math.min(BACKOFF_MAX_MS, Math.max(BACKOFF_BASE_MS, retryAfterMs));
+    return Math.max(retryAfterMs, Math.round(base * (0.75 + random() * 0.5)));
   };
+
+  /** The newest 2xx copy young enough to answer for a failure. */
+  const newestGood = (copies: Array<KeptCopy | null | undefined>, at: number): KeptCopy | null =>
+    copies
+      .filter((copy): copy is KeptCopy => copy != null && isGood(copy.status) && at - copy.fetchedAtMs < UPSTREAM_STALE_MS)
+      .sort((a, b) => b.fetchedAtMs - a.fetchedAtMs)[0] ?? null;
 
   return {
     async read(url, fetchUpstream) {
       const startedAt = now();
       const inMemory = memory.get(url) ?? null;
-      if (inMemory && startedAt - inMemory.fetchedAtMs < UPSTREAM_FRESH_MS) return toRead(inMemory, "cache");
+      if (inMemory && startedAt - inMemory.fetchedAtMs < UPSTREAM_FRESH_MS) return toRead(inMemory);
 
       const cache = await openCache();
       const atEdge = cache ? await readEdgeCopy(cache, url) : null;
       if (atEdge && startedAt - atEdge.fetchedAtMs < UPSTREAM_FRESH_MS) {
         remember(url, atEdge);
-        return toRead(atEdge, "cache");
+        return toRead(atEdge);
       }
-      const newest = [inMemory, atEdge]
-        .filter((copy): copy is KeptCopy => copy != null && startedAt - copy.fetchedAtMs < UPSTREAM_STALE_MS)
-        .sort((a, b) => b.fetchedAtMs - a.fetchedAtMs)[0] ?? null;
-
-      const restingUntil = restUntil.get(url) ?? 0;
-      if (restingUntil > startedAt) {
-        if (newest) return toRead(newest, "stale");
-        return { status: 429, body: "", retryAfterS: Math.ceil((restingUntil - startedAt) / 1000), served: "backoff" };
+      const rest = restUntil.get(url);
+      if (rest && rest.untilMs > startedAt) {
+        const kept = newestGood([inMemory, atEdge], startedAt);
+        if (kept) return toRead(kept);
+        return { kind: "resting", retryAfterS: Math.ceil((rest.untilMs - startedAt) / 1000), rateLimited: rest.rateLimited };
       }
 
       const answer = await fetchUpstream(url);
       if (answer && keepable(answer.status)) {
         restUntil.delete(url);
+        // Dated from when the read started, so a slower, older read never
+        // replaces a newer one; and a 404 never replaces a good copy (it may be
+        // a brief GitHub miss, and the good copy must outlive a later outage).
+        const replacesGood = !isGood(answer.status) && newestGood([memory.get(url), atEdge], now()) != null;
         const copy: KeptCopy = {
           status: answer.status,
           body: answer.body,
           ...(answer.contentType ? { contentType: answer.contentType } : {}),
-          fetchedAtMs: now(),
+          fetchedAtMs: startedAt,
         };
-        remember(url, copy);
-        if (cache) await writeEdgeCopy(cache, url, copy);
-        return { ...answer, served: "upstream" };
+        if (!replacesGood && remember(url, copy) && cache) await writeEdgeCopy(cache, url, copy);
+        return upstreamAnswer(answer);
       }
 
+      const failedAt = now();
       const restMs = backoffMs(answer?.retryAfterS);
-      restUntil.set(url, now() + restMs);
-      if (newest) return toRead(newest, "stale");
+      restUntil.set(url, { untilMs: failedAt + restMs, rateLimited: answer?.status === 429 });
+      // Read memory again: an overlapping request may have kept a good copy while this one waited.
+      const newest = newestGood([memory.get(url), atEdge], failedAt);
+      if (newest) {
+        // Logged once per rest: the kept copy hides the failure from callers.
+        console.warn("updates.upstream_stale_served", JSON.stringify({
+          code: answer ? `http_${answer.status}` : "unreachable",
+          ageS: Math.round((failedAt - newest.fetchedAtMs) / 1000),
+          restS: Math.ceil(restMs / 1000),
+        }));
+        return toRead(newest);
+      }
       if (!answer) return null;
-      return { ...answer, retryAfterS: Math.ceil(restMs / 1000), served: "upstream" };
+      return upstreamAnswer({ ...answer, retryAfterS: Math.ceil(restMs / 1000) });
     },
   };
 }
 
 /** `Retry-After` as seconds: a number, or an HTTP date. */
-export function parseRetryAfterSeconds(value: string | null, nowMs = Date.now()): number | undefined {
+function parseRetryAfterSeconds(value: string | null, nowMs = Date.now()): number | undefined {
   if (!value) return undefined;
   const trimmed = value.trim();
   if (/^\d+$/.test(trimmed)) return Number(trimmed);
@@ -192,9 +235,11 @@ export function parseRetryAfterSeconds(value: string | null, nowMs = Date.now())
 export async function fetchUpstreamOnce(
   url: string,
   onFailure?: (event: string, meta: Record<string, unknown>) => void,
+  headers?: Record<string, string>,
 ): Promise<UpstreamFetchResult | null> {
   try {
     const response = await fetch(url, {
+      ...(headers ? { headers } : {}),
       redirect: "follow",
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
@@ -211,8 +256,7 @@ export async function fetchUpstreamOnce(
       code: error instanceof Error ? error.name : "fetch_failed",
       message: error instanceof Error ? error.message : String(error),
     };
-    if (onFailure) onFailure("updates.upstream_fetch_failed", payload);
-    else console.warn("updates.upstream_fetch_failed", JSON.stringify(payload));
+    reportUpdatesFailure(onFailure, "updates.upstream_fetch_failed", payload);
     return null;
   }
 }

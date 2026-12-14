@@ -234,8 +234,8 @@ export function routeForNeeds(
   }
   const order = capable.filter((provider) => provider !== "revyl" || revylOpen);
   if (!order.length) {
-    // Plain words only, no commands: this text reaches people. A CLI caller keys its own hint off the code.
-    return fail("phone_busy", `The DAEX Cloud iPhone that can ${asked} is busy right now. Try again in a few minutes.`, 503);
+    // People read this busy answer in chat and on the phone: plain words, no commands. A caller that wants a hint keys it off the code.
+    return fail("phone_busy", `The DAEX Cloud iPhone that can ${asked} is busy for this account right now. Try again later.`, 503);
   }
   // A paid start that goes past the preferred/default provider for a need: a refusal there is the provider's own answer, never the busy one.
   return { order, reason: order[0] === route.order[0] ? route.reason : "need", busy: order.includes("nomac") ? route.busy : null };
