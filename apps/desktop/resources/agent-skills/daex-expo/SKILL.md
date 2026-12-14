@@ -119,7 +119,7 @@ automatically.
   that Mac's simulator (add `--install` the first time). For the person's own
   folder (`--project-root <folder>`, no repo needed) only changed files are
   sent, and a background `daex expo follow` sends each save after it, so Fast
-  Refresh works; it stops after 2 hours with no edit. A changed
+  Refresh works; it stops after 2 hours with no edit or with `daex expo stop`. A changed
   `package.json` or lockfile is installed there on the next save or preview.
 
 ## When Expo Go cannot run the app
