@@ -5,6 +5,8 @@ import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
 import { subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
 import { showToast } from "../app/toast/toastStore";
+import { onAccountScope } from "../../state/accountScopedStorage";
+import { heldAttachmentsToCarry, restoreCarriedHeldAttachments, type CarriedHeldAttachment } from "../chat/heldChatAttachments";
 
 /**
  * The home page's widget layout: which widgets, in what order, at what size,
@@ -680,10 +682,60 @@ type HomeComposerDraftStore = {
   syncOwner: (userId: string | null) => void;
 };
 
+/** The Home draft kept across a same-tab redirect (the web's GitHub connect): this tab only, minutes only, its account only. */
+const REDIRECT_DRAFT_KEY = "ade.home.composerDraft.redirect.v1";
+const REDIRECT_DRAFT_TTL_MS = 20 * 60_000;
+/** Base64 characters of held files the redirect carries: well under a tab's session storage. */
+const REDIRECT_HELD_MAX_CHARS = 3_000_000;
+
+/** `held`: the bytes of files kept on this device, which the web holds in memory only. */
+type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; at: number };
+
+/**
+ * Takes the draft a redirect kept for `userId` (once), or null. Another
+ * account's live draft stays for that account; an unreadable or expired one
+ * is dropped.
+ */
+function takeRedirectDraft(userId: string | null): RedirectDraft | null {
+  if (!userId) return null;
+  try {
+    const raw = window.sessionStorage.getItem(REDIRECT_DRAFT_KEY);
+    if (!raw) return null;
+    const kept = liveRedirectDraft(raw);
+    if (kept && kept.userId !== userId) return null;
+    window.sessionStorage.removeItem(REDIRECT_DRAFT_KEY);
+    return kept;
+  } catch {
+    return null;
+  }
+}
+
+/** The stored redirect draft if it reads and hasn't run out, else null. */
+function liveRedirectDraft(raw: string): RedirectDraft | null {
+  let parsed: Partial<RedirectDraft> | null;
+  try {
+    parsed = JSON.parse(raw) as Partial<RedirectDraft> | null;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed.userId !== "string" || typeof parsed.draft !== "string" || typeof parsed.at !== "number") return null;
+  if (Date.now() - parsed.at > REDIRECT_DRAFT_TTL_MS) return null;
+  return {
+    userId: parsed.userId,
+    draft: parsed.draft,
+    attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
+    held: Array.isArray(parsed.held) ? parsed.held : [],
+    at: parsed.at,
+  };
+}
+
 /**
  * Keeps an unsent Home prompt and attached files alive if Home temporarily
  * unmounts (e.g., creating or cloning a project via the picker), while still
  * clearing automatically when the signed-in account changes or signs out.
+ * A same-tab redirect (the web's GitHub connect) keeps it through the reload
+ * (`keepHomeComposerDraftForRedirect`); the first owner read after the reload
+ * takes it back for the same account only.
  */
 export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) => ({
   ownerUserId: null,
@@ -695,7 +747,12 @@ export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) =>
   })),
   syncOwner: (userId) => set((state) => {
     if (state.ownerUserId === userId) return state;
-    if (state.ownerUserId === null) return { ownerUserId: userId };
+    if (state.ownerUserId === null) {
+      const kept = state.draft || state.attachments.length ? null : takeRedirectDraft(userId);
+      if (!kept) return { ownerUserId: userId };
+      restoreCarriedHeldAttachments(kept.held);
+      return { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments };
+    }
     return { ownerUserId: userId, draft: "", attachments: [] };
   }),
 }));
@@ -717,3 +774,37 @@ subscribeHomePromptHandoffExpired((handoff) => {
   });
 });
 
+// A sign-out or another account drops the kept draft and its file bytes. The
+// first account read after the reload (from unknown, or from signed out) keeps
+// it for that account to take back.
+onAccountScope((_next, previous) => {
+  if (previous) dropHomeComposerDraftForRedirect();
+});
+
+/** The redirect didn't happen after all: nothing to bring back. */
+export function dropHomeComposerDraftForRedirect(): void {
+  try {
+    window.sessionStorage.removeItem(REDIRECT_DRAFT_KEY);
+  } catch {
+    // Nothing kept.
+  }
+}
+
+/** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
+export function keepHomeComposerDraftForRedirect(): void {
+  const { ownerUserId, draft, attachments } = useHomeComposerDraftStore.getState();
+  if (!ownerUserId || (!draft.trim() && attachments.length === 0)) return;
+  const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, held: [], at: Date.now() };
+  const held = heldAttachmentsToCarry(attachments.map((attachment) => attachment.path), REDIRECT_HELD_MAX_CHARS);
+  try {
+    window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify({ ...kept, held }));
+    return;
+  } catch {
+    // Too big with the files' bytes: keep the rest, and those files say to attach them again.
+  }
+  try {
+    if (held.length > 0) window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify(kept));
+  } catch {
+    // No session storage: the draft can't outlive the redirect.
+  }
+}

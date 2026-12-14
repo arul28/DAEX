@@ -568,6 +568,18 @@ account (so retries dedupe):
   `launch_live` letter has no holdout). Never the address.
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
+- `ade_github_app_connect` for each step of the account's GitHub App connect
+  (`src/githubApp/routes.ts`, captured in `src/cloud/analytics.ts`):
+  `started`, `returned` and `connected`, with `client`, `connect_mode`
+  (`install_and_auth` | `oauth_reauth`), `status` (`ok` | `denied` | `error` |
+  `expired` | `requested`) and `setup_action` (`install` | `update` |
+  `request`). One per account, step and sign-in (the sign-in id only seeds the
+  uuid). Never a GitHub login, an installation id, a repository or a token. A
+  failed callback is also a Sentry warning tagged with its kind, client,
+  connect mode and setup action. The apps add the person's side of the same
+  funnel on `ade_feature_used` (`free_plan_github_connect`: `entry_surface`,
+  `return_status`, `repos_visible_count_bucket`; closed lists in
+  `apps/desktop/src/shared/githubConnectFunnel.ts`).
 - `ade_update_control` for every Traffic Cop change (`src/updates/`, through
   `src/daexUpdatesHost.ts`): `action` is one of the closed values in
   `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
@@ -638,7 +650,10 @@ than Sentry did. Release builds upload source maps with
 
 With analytics on, both the desktop window and the hosted web client (`app.daex.dev`)
 record a session replay (`renderer/lib/sessionReplay.ts`, posthog-js pinned, nothing
-loaded from a CDN). In Electron it loads only when `analytics.getReplayConfig`
+loaded from a CDN). The SDK, its extensions and the rrweb recorder load as one
+lazy module (`renderer/lib/sessionReplaySdk.ts`); importing the side-effect-only
+recorder chunk on its own made the web build export an undefined binding, which
+threw before the SDK started (no web recordings, no `$session_id`). In Electron it loads only when `analytics.getReplayConfig`
 (`registerSessionReplayIpc.ts`) returns a config; on the hosted web client it loads
 lazily after first paint when `getWebClientReplayConfig` (`webclient/preConnectAnalytics.ts`)
 returns a config (honoring opt-out, Do Not Track, bot/human gating, internal markers,

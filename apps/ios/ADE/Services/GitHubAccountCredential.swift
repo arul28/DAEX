@@ -47,11 +47,14 @@ private struct GitHubAppTokenAnswer: Decodable {
 private struct GitHubAppSignInStartAnswer: Decodable {
   let signInId: String
   let authorizeUrl: String
+  let connectMode: String?
 }
 
 private struct GitHubAppSignInReadAnswer: Decodable {
   let status: String
   let resultCode: String?
+  let setupAction: String?
+  let connectMode: String?
   let githubLogin: String?
 }
 
@@ -210,6 +213,8 @@ final class GitHubAccountConnection: ObservableObject {
   @Published private(set) var state: GitHubAccountState = .unknown
   /// A sign-in is open in the web sheet.
   @Published private(set) var connecting = false
+  /// GitHub can show installation settings without returning an authorization code.
+  @Published private(set) var offersSignInInstead = false
   /// The last connect or disconnect failure, in one sentence.
   @Published private(set) var problem: String?
   /// Bumps when the App's installations may have changed (the person came
@@ -375,6 +380,7 @@ final class GitHubAccountConnection: ObservableObject {
     negative = nil
     lastStatusAt = nil
     problem = nil
+    offersSignInInstead = false
     state = .unknown
     cloudLaunchReadyAfterConnect = false
     pendingHubCloudLaunch = false
@@ -438,6 +444,7 @@ final class GitHubAccountConnection: ObservableObject {
     } else {
       // A connected grant clears an old "not connected" answer at once.
       negative = nil
+      offersSignInInstead = false
       state = .connected(login: status.githubLogin ?? record?.githubLogin ?? "GitHub")
     }
   }
@@ -602,18 +609,21 @@ final class GitHubAccountConnection: ObservableObject {
     return true
   }
 
+  enum ConnectMode: String { case auto, authorize }
+
   /// Starts the GitHub sign-in in the web sheet and waits for its end.
-  func connect(forCloudLaunch: Bool = false) async {
+  func connect(forCloudLaunch: Bool = false, mode: ConnectMode = .auto) async {
     guard !connecting else { return }
     connecting = true
+    offersSignInInstead = false
     problem = nil
-    let hadFreePlanHold = AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
+    let hadFreePlanHold = AccountCloudStore.shared.account?.needsGitHubForFreeCredits == true
     let wantsCloudLaunch = forCloudLaunch || hadFreePlanHold
     defer { connecting = false }
     let requestedUserId = userId
     let authorizeURL: URL
-    let startSignInId: String
-    switch await call("POST", path: "github/app/sign-in", body: ["client": "ios"]) {
+    let start: GitHubAppSignInStartAnswer
+    switch await call("POST", path: "github/app/sign-in", body: ["client": "ios", "mode": mode.rawValue]) {
     case .failure(.accountChanged):
       return
     case .failure(let failure):
@@ -634,7 +644,7 @@ final class GitHubAccountConnection: ObservableObject {
         return
       }
       authorizeURL = url
-      startSignInId = decoded.signInId
+      start = decoded
     }
     let callback = await presentWebSheet(url: authorizeURL)
     guard userId == requestedUserId else { return }
@@ -642,21 +652,22 @@ final class GitHubAccountConnection: ObservableObject {
     // The sheet closed. Read the sign-in once: the person may have finished
     // even when the callback did not arrive (a closed sheet after approval).
     await finishSignIn(
-      id: parsed?.signInId ?? startSignInId,
-      callbackStatus: parsed?.status,
+      id: parsed?.signInId ?? start.signInId,
+      connectMode: start.connectMode,
+      callback: parsed,
       wantsCloudLaunch: wantsCloudLaunch
     )
   }
 
   /// `ade://github/connected?signIn=…&status=…` reached the app outside the
   /// web sheet (a sign-in started on this phone and finished in Safari).
-  func handleConnectedLink(signInId: String?, status: String?) async {
-    guard let signInId, !connecting else {
+  func handleConnectedLink(_ callback: GitHubConnectCallback?) async {
+    guard let signInId = callback?.signInId, !connecting else {
       await refreshStatus(force: true)
       return
     }
-    let hadFreePlanHold = AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
-    await finishSignIn(id: signInId, callbackStatus: status, wantsCloudLaunch: hadFreePlanHold)
+    let hadFreePlanHold = AccountCloudStore.shared.account?.needsGitHubForFreeCredits == true
+    await finishSignIn(id: signInId, callback: callback, wantsCloudLaunch: hadFreePlanHold)
   }
 
   /// `ade://github/installed`: the person installed or updated the App on
@@ -667,42 +678,72 @@ final class GitHubAccountConnection: ObservableObject {
     await refreshStatus(force: true)
   }
 
-  private func finishSignIn(id: String, callbackStatus: String?, wantsCloudLaunch: Bool) async {
+  private func finishSignIn(id: String, connectMode: String? = nil, callback: GitHubConnectCallback?, wantsCloudLaunch: Bool) async {
     guard GitHubConnectCallback.isSignInId(id) else {
       await refreshStatus(force: true)
       return
     }
+    let read: GitHubAppSignInReadAnswer?
     switch await call("GET", path: "github/app/sign-in/\(id)") {
+    case .failure(.accountChanged):
+      return
     case .failure:
-      await refreshStatus(force: true)
+      read = nil
     case .success(let answer):
-      let read = answer.status == 200 ? try? JSONDecoder().decode(GitHubAppSignInReadAnswer.self, from: answer.data) : nil
-      switch read?.status {
-      case "done":
-        negative = nil
-        dropToken()
-        GitHubDirectClient.shared.clear()
-        githubAccountLog.info("github_account.connected")
-        ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
-        await refreshStatus(force: true)
-        let shouldPromptCloudLaunch = wantsCloudLaunch
-          || AccountCloudStore.shared.account?.freePlan?.github?.state == "no_github"
-        await SyncService.shared?.refreshCloudServerInstances()
-        if shouldPromptCloudLaunch,
-           let freshAccount = AccountCloudStore.shared.account,
-           cloudFreeGithubHoldLine(freshAccount) == nil {
-          cloudLaunchReadyAfterConnect = true
-        }
-      case "failed":
-        problem = read?.resultCode == "denied" ? nil : "GitHub did not finish the sign-in. Try again."
-        ProductAnalytics.shared.captureFeature(.githubConnect, outcome: read?.resultCode == "denied" ? .cancelled : .failed)
-      case "expired":
-        problem = "The GitHub sign-in ran out of time. Try again."
-      default:
-        // Pending: the sheet closed before GitHub sent the person back.
-        if callbackStatus != nil { problem = "GitHub did not finish the sign-in. Try again." }
-        await refreshStatus(force: true)
+      read = answer.status == 200 ? try? JSONDecoder().decode(GitHubAppSignInReadAnswer.self, from: answer.data) : nil
+    }
+    let requested = callback?.status == "requested" || callback?.setup == "request"
+      || read?.resultCode == "requested" || read?.setupAction == "request"
+    if requested {
+      offersSignInInstead = false
+      problem = nil
+      CloudLaneActions.shared.toast = ADEToastMessage(
+        text: "Request sent to your organization", kind: .info,
+        detail: read?.status == "done"
+          ? "Its owners need to approve \(Brand.name) for GitHub. The repositories show up here once they do."
+          : "Its owners need to approve \(Brand.name) for GitHub. Connect GitHub again once they do."
+      )
+      guard read?.status == "done" else { return }
+    }
+    // Closing GitHub's installation settings can leave the sign-in pending.
+    // A late grant discovered by the status read clears the fallback again.
+    // Only a sign-in still pending (or unread, with no callback): an expired
+    // or failed one keeps its own message below.
+    if (connectMode ?? read?.connectMode) == "install_and_auth",
+       read?.status == "pending" || (read == nil && callback == nil) {
+      offersSignInInstead = true
+      problem = nil
+      await refreshStatus(force: true)
+      return
+    }
+    switch read?.status {
+    case "done":
+      offersSignInInstead = false
+      problem = nil
+      negative = nil
+      dropToken()
+      GitHubDirectClient.shared.clear()
+      installationsRevision &+= 1
+      githubAccountLog.info("github_account.connected")
+      ProductAnalytics.shared.captureFeature(.githubConnect, outcome: .completed)
+      await refreshStatus(force: true)
+      let shouldPromptCloudLaunch = wantsCloudLaunch
+        || AccountCloudStore.shared.account?.needsGitHubForFreeCredits == true
+      await SyncService.shared?.refreshCloudServerInstances()
+      if shouldPromptCloudLaunch,
+         let freshAccount = AccountCloudStore.shared.account,
+         cloudFreeGithubHoldLine(freshAccount) == nil {
+        cloudLaunchReadyAfterConnect = true
       }
+    case "failed":
+      problem = read?.resultCode == "denied" ? nil : "GitHub did not finish the sign-in. Try again."
+      ProductAnalytics.shared.captureFeature(.githubConnect, outcome: read?.resultCode == "denied" ? .cancelled : .failed)
+    case "expired":
+      problem = "The GitHub sign-in ran out of time. Try again."
+    default:
+      // Pending: the sheet closed before GitHub sent the person back.
+      if read != nil, callback?.status != nil { problem = "GitHub did not finish the sign-in. Try again." }
+      await refreshStatus(force: true)
     }
   }
 
@@ -710,6 +751,7 @@ final class GitHubAccountConnection: ObservableObject {
   /// can also revoke the App on GitHub (which ends every old machine token).
   @discardableResult
   func disconnect() async -> URL? {
+    offersSignInInstead = false
     problem = nil
     switch await call("DELETE", path: "github/app/grant") {
     case .failure:
@@ -786,10 +828,11 @@ final class GitHubAccountConnection: ObservableObject {
 #endif
 }
 
-/// `ade://github/connected?signIn=gs_…&status=ok|denied|error|expired`.
+/// `ade://github/connected?signIn=gs_…&status=ok|denied|error|expired|requested&setup=…`.
 struct GitHubConnectCallback: Equatable {
   let signInId: String?
   let status: String?
+  let setup: String?
 
   init?(url: URL) {
     guard ADEDeepLinkURLParsing.isADELinkScheme(url.scheme), url.host?.lowercased() == "github" else { return nil }
@@ -797,7 +840,8 @@ struct GitHubConnectCallback: Equatable {
     func value(_ name: String) -> String? { items.first { $0.name == name }?.value }
     let id = value("signIn")
     signInId = id.flatMap { Self.isSignInId($0) ? $0 : nil }
-    status = value("status")
+    status = value("status").flatMap { ["ok", "denied", "error", "expired", "requested"].contains($0) ? $0 : nil }
+    setup = value("setup").flatMap { ["install", "update", "request"].contains($0) ? $0 : nil }
   }
 
   /// The server's sign-in ids: `gs_` and 32 hex characters.

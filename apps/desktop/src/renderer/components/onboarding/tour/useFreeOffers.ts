@@ -1,5 +1,6 @@
+import { connectGithubForCloud } from "../../../lib/githubConnect";
 import { useMemo } from "react";
-import { cloudCatalogOf, cloudFreePlanRefusedText, formatCloudFreeGithubDay, type CloudAccountState } from "../../../../shared/adeCloud";
+import { CLOUD_CONNECT_GITHUB_TITLE, cloudCatalogOf, cloudFreePlanRefusedText, formatCloudFreeGithubDay, type CloudAccountState } from "../../../../shared/adeCloud";
 import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { navigateToAppTarget } from "../../../lib/openExternal";
 import { refreshCloudAccount, useCloudAccount } from "../../../state/cloudAccountStore";
@@ -9,7 +10,6 @@ import {
   cloudFreeCreditsHoldActions,
   cloudFreeGithubHoldDetail,
   freePlanGithubHold,
-  openGithubSettings,
   useCloudFreeUnlock,
   type CloudFreeGithubHoldFacts,
 } from "../../settings/cloudDashboard/CloudFreeGithubNotice";
@@ -40,7 +40,7 @@ export type FreeOffers = {
 /** The lock's sentence, worded as what the person gets. */
 function holdLine(hold: CloudFreeGithubHoldFacts, credits: string | null, plusIncludedMilli: number | undefined): string {
   const what = credits ?? "your free credits";
-  if (hold.reason === "no_github") return `Connect GitHub to get ${what}.`;
+  if (hold.reason === "no_github") return `${CLOUD_CONNECT_GITHUB_TITLE}.`;
   if (hold.reason === "too_new" && hold.oldEnoughAt != null) {
     const day = formatCloudFreeGithubDay(hold.oldEnoughAt);
     return hold.canUnlockWithCard
@@ -75,7 +75,8 @@ function freeOffersOf(
       actions: cloudFreeCreditsHoldActions(hold, {
         addCard: () => void unlock.addCard(),
         cardBusy: unlock.busy,
-        connectGithub: openGithubSettings,
+        // GitHub opens in place, so the tour stays where it is.
+        connectGithub: () => connectGithubForCloud("onboarding"),
         seePlans: openCloudPlans,
         checkAgain: refreshCloudAccount,
       }),

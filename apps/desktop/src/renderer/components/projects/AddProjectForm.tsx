@@ -40,6 +40,7 @@ import {
   type CopyJob,
 } from "./projectCopyJobs";
 import { BRAND } from "../../../shared/brand";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 
 /**
  * Opens a copy in this window. Its repository tab shows that copy; nothing
@@ -57,7 +58,7 @@ export async function openProjectCopy(target: CopyOpenTarget): Promise<void> {
 export type AddProjectFormProps = {
   /** Fills the repository, e.g. for another copy of a project that is open. */
   initialUrl?: string;
-  /** Machines ticked at first. Nothing is ticked by default. */
+  /** Machines ticked at first. Left out: this computer on the desktop, none on the web. */
   initialMachineIds?: readonly string[];
   /**
    * Adding a copy of a project that is already open: the form opens the
@@ -69,8 +70,8 @@ export type AddProjectFormProps = {
   onClose: () => void;
   /** Opens one copy of the project, once it is there. */
   onOpenProject: (target: CopyOpenTarget) => Promise<void>;
-  /** The other ways to add a project (open a folder, a new empty project), under the form. */
-  moreActions?: React.ReactNode;
+  /** True from Add until the add is done: it may still open a copy and close the host. */
+  onBusyChange?: (busy: boolean) => void;
 };
 
 type RowState =
@@ -192,15 +193,15 @@ export function AddProjectForm({
   onCancel,
   onClose,
   onOpenProject,
-  moreActions = null,
+  onBusyChange,
 }: AddProjectFormProps) {
   const webMode = isWebClientMode();
   const { snapshot } = useRemoteConnectionSnapshot(true);
   const { status: accountStatus, loading: accountLoading } = useAccountStatus();
   const [recents, setRecents] = useState<RecentProjectSummary[] | null>(null);
   const [urlInput, setUrlInput] = useState(initialUrl ?? "");
-  /** By `rowKey` (or a row id from `initialMachineIds`). */
-  const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? []));
+  /** By `rowKey` (or a row id from `initialMachineIds`). The desktop starts with this computer ticked; it can be unticked. */
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? (webMode ? [] : [THIS_MACHINE_ID])));
   /** The parent folder of each row's copy, by `rowKey`. */
   const [parentByMachine, setParentByMachine] = useState<Record<string, string>>({});
   /** The `rowKey` of the row whose folder field is open. */
@@ -209,6 +210,8 @@ export function AddProjectForm({
   /** The machine whose copy opens once its clone ends (no project tab to open). */
   const [waitingOnId, setWaitingOnId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
+  /** A copy is opening: the form closes once it is open. */
+  const [openingCopy, setOpeningCopy] = useState(false);
   /** Connects of chosen machines that were not connected, by account key. */
   const { states: connectStates, connect: connectKey } = useAccountMachineConnects();
   /** Add waits for chosen machines to connect. */
@@ -443,12 +446,14 @@ export function AddProjectForm({
 
   /** `notice` is said once the copy opens: the form closes with it, so the person keeps it. */
   const openTarget = async (target: CopyOpenTarget, notice?: () => void) => {
+    setOpeningCopy(true);
     try {
       await onOpenProject(target);
     } catch (error) {
       const message = extractError(error);
       if (mountedRef.current) {
         setWaitingOnId(null);
+        setOpeningCopy(false);
         setOpenError(message);
       } else {
         showToast({ tone: "error", title: "Couldn't open the project", message });
@@ -607,6 +612,12 @@ export function AddProjectForm({
   });
   // The add was handed off, or a clone still runs: the form only closes now.
   const handedOff = submitted || jobs.some((job) => job.status === "cloning");
+  // Only what can still close the form: the account add, the wait for a
+  // clone, a connect, a copy opening. A failed add leaves none of them.
+  const addPending = busy || openingCopy;
+  useEffect(() => {
+    onBusyChange?.(addPending);
+  }, [addPending, onBusyChange]);
   let addLabel = opensCopy ? "Add copy" : "Add project";
   if (connectingForAdd) addLabel = "Connecting…";
   else if (addingToAccount) addLabel = "Adding…";
@@ -723,7 +734,6 @@ export function AddProjectForm({
           {addLabel}
         </button>
       </div>
-      {moreActions}
     </div>
   );
 }

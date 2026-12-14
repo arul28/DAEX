@@ -1,3 +1,4 @@
+import { GITHUB_CONNECT_FUNNEL_KEYS, GITHUB_CONNECT_FUNNEL_VALUES } from "../../../shared/githubConnectFunnel";
 import {
   CHAT_PANE_BUCKETS,
   HEAP_MB_BUCKETS,
@@ -715,10 +716,15 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // - `cloud_computer_create` (feature "connections"): cloud computer creation
   //   started (clicked) or failed (with coarse `reason`/`error_code`).
   // - `free_plan_github_connect` (feature "onboarding"): GitHub connect
-  //   started, returned, or failed from the free-plan hold flow (with coarse `reason`).
+  //   started (`entry_surface`, `connect_mode`), returned (`return_status`,
+  //   `setup_action`), then unlocked | held | connected
+  //   (`repos_visible_count_bucket`), or failed (with coarse `reason`).
+  // - `github_connect_fallback_used` (feature "onboarding"): the `gh` CLI, a
+  //   pasted token, or GitHub's install page again for repositories.
   "provider_setup",
   "cloud_computer_create",
   "free_plan_github_connect",
+  "github_connect_fallback_used",
 ]);
 
 const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>> = {
@@ -744,6 +750,8 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "failure_kind",
     // Closed fast-path launch telemetry on `new_lane_launch` / `cloud_lane_launch`.
     "hot_spare", "background_setup", "cloud_snapshot",
+    // The GitHub connect funnel (`free_plan_github_connect`): closed values only.
+    ...GITHUB_CONNECT_FUNNEL_KEYS,
   ]),
   ade_work_session_started: new Set(["feature", "action", "outcome", "source", "mode", "provider"]),
   // `trigger`: what started a chat's first settled turn (`TURN_TRIGGERS`).
@@ -882,6 +890,8 @@ export const PROVIDER_VALUES: ReadonlySet<string> = new Set([
 ]);
 
 const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
+  // The GitHub connect funnel (`free_plan_github_connect`, `github_connect_fallback_used`).
+  ...Object.fromEntries(Object.entries(GITHUB_CONNECT_FUNNEL_VALUES).map(([key, values]) => [key, new Set(values)])),
   screen: new Set([
     "project", "hub", "lanes", "files", "work", "prs", "history", "automations",
     "cto", "settings", "chats", "attention", "onboarding", "other", "terminal_control", "drawer_lanes", "drawer_chats",
@@ -937,6 +947,11 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   outcome: new Set([
     "success", "started", "completed", "failure", "timeout", "opened", "cancelled", "approved", "denied",
     "shown", "returned",
+    // The GitHub connect funnel after the reads (`free_plan_github_connect`):
+    // the free credits on, still held by a GitHub rule, or no free rules at all.
+    "unlocked", "held", "connected",
+    // Other ways to connect GitHub (`github_connect_fallback_used`).
+    "gh_cli", "pat", "grant_repos_retry",
     "partial", "failed", "idle_only", "immediate",
     // An account sign-in the app quit in the middle of, reported by the next
     // launch (`accountSignInAnalytics.ts`): the browser was open, no end came.
@@ -1245,7 +1260,7 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "rate_limited", "unavailable", "unsupported", "signed_out", "out_of_hours",
   "github_missing", "github_too_new", "github_used", "github_checking",
   "computer_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
-  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "other",
+  "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress", "other",
 ]);
 
 function safeStringProperty(

@@ -257,6 +257,23 @@ export function rememberProjectOriginSummaries(
   }
 }
 
+/**
+ * Publish to GitHub just gave the open checkout its origin. Remember it now so
+ * every surface that said "Publish to GitHub first" lets DAEX Cloud through
+ * without waiting for the next recents read.
+ */
+export function rememberPublishedOrigin(binding: OpenProjectBinding, originUrl: string): void {
+  const origin = originUrl.trim();
+  if (!origin) return;
+  const before = originMemorySignature();
+  if (binding.kind === "remote") originByRemoteKey.set(binding.key, origin);
+  else originByLocalRoot.set(binding.rootPath, origin);
+  if (originMemorySignature() !== before) {
+    originMemoryVersion += 1;
+    for (const listener of originMemoryListeners) listener();
+  }
+}
+
 function originMemorySignature(): string {
   return JSON.stringify([[...originByLocalRoot], [...originByRemoteKey]]);
 }

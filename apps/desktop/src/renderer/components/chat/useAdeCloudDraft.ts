@@ -1,6 +1,9 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { captureError } from "../../../shared/sentry/capture";
 import {
+  CLOUD_CONNECT_GITHUB_TITLE,
   cloudCatalogOf,
   cloudHoursLeftMilli,
   cloudOutOfHours,
@@ -32,7 +35,10 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, adeCloudSettingsRoute } from "../settings/settingsHash";
 import { isAutoCreateLaneOptionId } from "../terminals/LaneCombobox";
 import { AUTO_CREATE_DRAFT_LANE_OPTION as AUTO_CREATE_LANE_OPTION, type RoutedDraftLane } from "./useDraftMachineRouting";
-import { connectGithubForCloud, freePlanGithubHold, type CloudFreeGithubHoldFacts } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import {
+  freePlanGithubHold,
+  type CloudFreeGithubHoldFacts,
+} from "../settings/cloudDashboard/CloudFreeGithubNotice";
 
 const NO_MACHINES: readonly CloudMachine[] = [];
 
@@ -52,7 +58,7 @@ export { ADE_CLOUD_MACHINE_ID };
  * (all the plan's cloud computers in use: free one up, delete a lane, or a
  * bigger plan), or the ads answer itself (`ads-on`, the Settings switch's yes).
  */
-export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on";
+export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on" | "publish";
 
 /**
  * The label above the prompt box while ADE Cloud is picked and Send can't go:
@@ -87,6 +93,9 @@ export function adeCloudAccountBlock(
   if (!account || !block) return null;
   // Out of hours because the GitHub rule holds the free plan's: the hold, not "out of credits".
   const hold = block.code === "out_of_hours" ? freePlanGithubHold(account) : null;
+  if (hold?.reason === "no_github") {
+    return { tone: "blocked", message: CLOUD_CONNECT_GITHUB_TITLE, short: "Connect GitHub", actions: [], hold };
+  }
   if (hold) return { tone: "blocked", message: block.message, short: block.short, actions: [], hold };
   const upgrade: AdeCloudTrayAction[] = account.rules === "free" ? ["upgrade"] : [];
   // Out of credits with ads off where they're shown: with ads on, a message starts a Small for free.
@@ -119,7 +128,11 @@ export function adeCloudTrayActionRoute(action: AdeCloudTrayAction): string {
  * Runs a tray action: the computer limit card opens in place (the account
  * read gives its facts); every other action opens its Settings route.
  */
-export function runAdeCloudTrayAction(action: AdeCloudTrayAction, navigate: (route: string) => void): void {
+export function runAdeCloudTrayAction(
+  action: AdeCloudTrayAction,
+  navigate: (route: string) => void,
+  entry: "new_chat" | "home_composer" = "new_chat",
+): void {
   if (action === "computer-limit") {
     openCloudComputerLimitCard();
     return;
@@ -130,8 +143,14 @@ export function runAdeCloudTrayAction(action: AdeCloudTrayAction, navigate: (rou
     void setCloudAdsOn(true, cloudAccountNow() ?? {}).catch((error: unknown) => showCloudAdsAnswerFailure(error, "Couldn't turn on ads"));
     return;
   }
+  if (action === "publish") {
+    // Publish to GitHub opens over this screen, for the open project; Send unlocks once it has a GitHub origin.
+    askToPublishToGitHub();
+    return;
+  }
   if (action === "github") {
-    connectGithubForCloud(() => navigate(adeCloudTrayActionRoute("github")));
+    // GitHub opens in place: the typed draft stays, and Send unlocks when the account reads again.
+    connectGithubForCloud(entry);
     return;
   }
   navigate(adeCloudTrayActionRoute(action));
@@ -255,7 +274,7 @@ export function useAdeCloudDraft({
     // Pricing v3: free with ads on here (Free's Small), whatever credits are left.
     if (startView?.available && startView.on && tier.adMultiplierMilli === 0) return `${tier.label} · free with ads`;
     if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `${tier.label} · no ${words.noun} left`;
-    // Time at the price this start pays now (Settings' "Left at this size" for a chat).
+    // Time at the price this start pays now, from the credits it can spend (Settings' "Left at this size" also counts free credits that wait on GitHub).
     return `${tier.label} · ${cloudTierHoursAt({ multiplierMilli: cloudTierRateNowMilli(tier, startView) }, hoursLeftMilli ?? 0)} left at this size`;
   }, [account, hoursLeftMilli, macOffer, os, startView, tierId, tiers, words]);
 
@@ -625,7 +644,8 @@ export function useAdeCloudComposer(input: {
       },
       originUrl,
     });
-    if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: [] };
+    // Not on GitHub: Publish is the way through, right where Send stopped (the desktop's header owns it).
+    if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: problem.code === "no_github" && !isWebClientMode() ? ["publish"] : [] };
     if (gitRefusal) {
       return {
         tone: "blocked",

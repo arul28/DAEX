@@ -171,13 +171,32 @@ Renderer components are under `renderer/components/`.
   send displaced is kept (`chat/homeHandoffDraftStash.ts`, account-scoped).
   `homeGridPack.ts` fits widgets without scroll. Main side
   `main/services/home/` behind `ade.home.*`.
-- `projects/AddProjectForm.tsx`, `AddProjectMoreActions.tsx`,
-  `projectCopyJobs.ts`: **Add project** puts the project on the account and
-  opens its tab at once; each ticked computer clones in the background. The
-  list holds connected computers and every computer the account directory
-  sees awake (`copyMachines` with `fetchAccountMachines`); ticking one that is
-  not connected connects it (`window.ade.machines.connect`), and Add waits for
-  that connect. Desktop and web share this form.
+- `projects/AddProjectWays.tsx`, `AddProjectForm.tsx`,
+  `accountProjectCopies.ts`, `projectCopyJobs.ts`: **Add project** is one
+  screen: first what to add (a GitHub repo, a folder already on a computer,
+  or a new project), then the computers to have it on, ticked like copies.
+  The desktop starts with this computer ticked; it can be unticked. A GitHub
+  repo goes on the account and its tab opens at once; each ticked computer
+  clones in the background. That list holds connected computers and every
+  computer the account directory sees awake (`copyMachines` with
+  `fetchAccountMachines`); ticking one that is not connected connects it
+  (`window.ade.machines.connect`), and Add waits for that connect. A folder
+  and a new project first name the computer that has it ("Open folder from" /
+  "Create on"), then list the other computers ("Copy folder to" / "Copy
+  project to"), each ticked to get a copy. A folder with a GitHub origin
+  goes on the account and the ticked computers clone it; a folder with no
+  origin opens Publish to GitHub and they clone it once it is published
+  (`holdCopiesUntilPublished`); a folder whose origin is on another host opens
+  on its computer only and a toast says why. A new project is made on its
+  computer (the create form starts over when that computer changes); with
+  copies ticked, Publish to GitHub opens and they clone it once it is
+  published. DAEX Web shows the GitHub repo way only.
+- `projects/accountProjectCopies.ts` (`askToPublishToGitHub`): DAEX copies
+  GitHub repos only, so every place that needs a copy offers Publish to
+  GitHub when the project has no origin: the DAEX Cloud notice in the prompt
+  box, the DAEX Cloud row in the lane menus ("Publish to GitHub first"), and
+  another computer without a copy in the prompt box's Run on menu. The top
+  bar owns the Publish dialog and opens it on each ask.
 - `projects/ProjectCopiesMenu.tsx`, `useProjectCopiesMenu.ts`,
   `projectCopies.ts`: a project's copies, one row per machine.
 - `projects/RemoveProjectDialog.tsx`, `shared/projectRemoval.ts`,
@@ -1091,6 +1110,15 @@ to the next chat or terminal started there.
   requested one before `git remote add`.
 - **How GitHub connects** is an account setting: **GitHub CLI only** uses
   `gh auth login`; **App, token or CLI** restores every choice.
+- **Sign-in puts GitHub first** (`ClerkSignInPanel.tsx`, iOS
+  `AccountSignInView.swift`) with a quiet "Recommended" tag: a GitHub sign-in
+  turns on the free credits with no second step. **Choose your projects**
+  (`FirstRunGithubStrip.tsx`) shows one skippable Connect GitHub row only to a
+  computer GitHub doesn't reach at all (`githubReachable`: no `gh` login, no
+  token, no App sign-in), with "Or use the gh CLI · paste a token" on the line
+  under it. The screen shows no other device rows. Connect GitHub opens the account server's Install & Authorize flow
+  (`connectMode`, [account directory](../../../apps/account-directory/README.md#github-app-sign-in));
+  while it waits, Settings offers "Already installed? Sign in instead".
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /

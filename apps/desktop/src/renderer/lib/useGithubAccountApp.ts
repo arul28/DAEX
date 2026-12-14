@@ -1,15 +1,28 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import type { GitHubAccountAppAccountStatus } from "../../shared/types";
+import type {
+  GitHubAccountAppAccountStatus,
+  GitHubAccountAppConnectMode,
+  GitHubAccountAppSetupAction,
+  GitHubAccountAppSignInReadResult,
+} from "../../shared/types";
 import { cloudFreePlanOf } from "../../shared/adeCloud";
+import type { GithubConnectEntrySurface } from "../../shared/githubConnectFunnel";
+import { GITHUB_APP_INSTALL_URL } from "../../shared/github/githubAppIdentity";
 import { registerAccountOwnedCache } from "../state/accountOwnedCaches";
-import { refreshCloudAccount, refreshCloudAccountNow } from "../state/cloudAccountStore";
+import { refreshCloudAccountNow } from "../state/cloudAccountStore";
 import { clearGithubCloudConnectIntent, hasGithubCloudConnectIntent, setGithubCloudReady } from "./githubCloudReturn";
-import { showToast } from "../components/app/toast/toastStore";
+import { refreshAccountGithubRepositories } from "./useAccountGithubReads";
+import { openExternalUrl } from "./openExternal";
+import { captureError, captureProblem } from "../../shared/sentry/capture";
+import { READABLE_TOAST_DURATION_MS, dismissToast, showToast } from "../components/app/toast/toastStore";
 import { BRAND } from "../../shared/brand";
 import {
-  peekFreePlanGithubHoldFlow,
-  recordFreePlanGithubHoldSignInId,
-  settleFreePlanGithubHold,
+  captureGithubConnectFallback,
+  captureGithubConnectResult,
+  peekGithubConnectFlow,
+  recordGithubConnectSignInId,
+  settleGithubConnect,
+  type SettledGithubConnect,
 } from "../onboarding/onboardingAnalytics";
 
 /**
@@ -38,11 +51,19 @@ const SIGN_IN_MAX_MS = 21 * 60_000;
  * and this window hears of it only by asking.
  */
 const STATUS_STALE_AFTER_MS = 30_000;
+/** After "Sign in instead": every this many reads, ask whether the first tab made the grant. */
+const RESTARTED_GRANT_CHECK_EVERY = 5;
+/** When the connect that "Sign in instead" replaced began; null for a plain connect. */
+let restartedSince: number | null = null;
+/** The grant the account had when this connect began (its `connectedAt`): a grant after it must differ. */
+let grantBefore: number | null = null;
+let pollTick = 0;
 
 export type GithubAccountAppSignInPhase =
   | { kind: "idle" }
   | { kind: "starting" }
-  | { kind: "waiting"; signInId: string; until: number }
+  /** `connectMode`: which GitHub page opened (null from an older server). */
+  | { kind: "waiting"; signInId: string; until: number; connectMode: GitHubAccountAppConnectMode | null }
   | { kind: "done"; githubLogin: string | null }
   | {
     kind: "failed";
@@ -50,9 +71,10 @@ export type GithubAccountAppSignInPhase =
      * - `denied`: the person cancelled on GitHub.
      * - `refused`: GitHub ended the sign-in with an error after it started.
      * - `expired`: the link ran out, or ten minutes passed.
+     * - `requested`: an organization's owners must approve the install first.
      * - `error`: the sign-in could not start.
      */
-    reason: "denied" | "refused" | "expired" | "error" | "unsupported" | "signed_out" | "rate_limited";
+    reason: "denied" | "refused" | "expired" | "requested" | "error" | "unsupported" | "signed_out" | "rate_limited";
     message: string | null;
   };
 
@@ -148,24 +170,25 @@ export function refreshGithubAccountApp(): Promise<GitHubAccountAppAccountStatus
       // On hosted web, GitHub OAuth navigates away and returns to a fresh page
       // load with `phase: idle`. Settle any pending free-plan hold flow here.
       if (store.phase.kind === "idle") {
-        const holdFlow = peekFreePlanGithubHoldFlow();
-        const holdSignInId = holdFlow?.signInId;
+        const holdSignInId = peekGithubConnectFlow()?.signInId;
         if (holdSignInId) {
-          if (status.connected) {
-            settleFreePlanGithubHold("returned", null, holdSignInId);
-          } else {
-            void api.read({ signInId: holdSignInId }).then((read) => {
-              if (store.generation !== generation) return;
-              if (read?.ok && read.status === "done") {
-                settleFreePlanGithubHold("returned", null, holdSignInId);
-              } else if (read?.ok && (read.status === "failed" || read.status === "expired")) {
-                const reason = read.status === "expired" ? "expired" : read.resultCode === "denied" ? "denied" : "refused";
-                settleFreePlanGithubHold("failed", reason, holdSignInId);
-              } else if (read && !read.ok && (read.error === "not_found" || read.error === "signed_out")) {
-                settleFreePlanGithubHold("failed", read.error === "not_found" ? "expired" : "signed_out", holdSignInId);
+          // The web's return page settles a flow first (`finishGithubReturn`); this catches a return whose address lost its query.
+          void api.read({ signInId: holdSignInId }).then((read) => {
+            // A newer connect started meanwhile, or the return page settled this one: neither is this read's.
+            if (store.generation !== generation || store.phase.kind !== "idle" || peekGithubConnectFlow()?.signInId !== holdSignInId) return;
+            if (read?.ok && read.status !== "pending") {
+              const settled = settleFromSignInRead(read, holdSignInId);
+              if (read.status === "done") {
+                const cloudIntent = hasGithubCloudConnectIntent();
+                clearGithubCloudConnectIntent();
+                void finishGithubConnect({ signInId: holdSignInId, settled, setupAction: read.setupAction ?? null, cloudIntent });
               }
-            }).catch(() => undefined);
-          }
+            } else if (read?.ok === false && (read.error === "not_found" || read.error === "signed_out")) {
+              settleGithubConnect({ signInId: holdSignInId, failure: read.error === "not_found" ? "expired" : "signed_out" });
+            } else if (!read?.ok && status.connected) {
+              settleGithubConnect({ signInId: holdSignInId, returnStatus: "ok" });
+            }
+          }).catch(() => undefined);
         }
       }
       return status;
@@ -208,57 +231,45 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
     const result = await api.read({ signInId }).catch(() => null);
     if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
     if (result?.ok && result.status === "done") {
-      settleFreePlanGithubHold("returned", null, signInId);
-      setPhase({ kind: "done", githubLogin: result.githubLogin });
-      // Not an "issues" find: most people connect the GitHub app for pull requests, not issues.
-      const generation = store.generation;
-      await refreshGithubAccountApp();
-      if (store.generation !== generation) return;
-      if (hasGithubCloudConnectIntent()) {
-        clearGithubCloudConnectIntent();
-        const freshAccount = await refreshCloudAccountNow();
-        if (store.generation !== generation) return;
-        const githubHold = freshAccount?.rules === "free" ? cloudFreePlanOf(freshAccount).github : null;
-        if (freshAccount != null && (!githubHold || githubHold.state === "ok")) {
-          setGithubCloudReady(true);
-          showToast({
-            tone: "success",
-            title: "GitHub connected — your free cloud computer is ready",
-            message: `Open any project to start your free ${BRAND.CLOUD_NAME} computer.`,
-          });
-        } else {
-          showToast({
-            tone: "success",
-            title: "GitHub connected",
-            message: `Your ${BRAND.NAME} account is now linked to GitHub.`,
-          });
-        }
-      } else {
-        refreshCloudAccount();
-      }
-      onDone();
+      await completeConnect(signInId, settleFromSignInRead(result, signInId), result.githubLogin, result.setupAction ?? null, onDone);
       return;
     }
+    // Ended without a grant from this sign-in. Another one of this connect may
+    // have made it meanwhile (the install tab left open after "Sign in
+    // instead" was confirmed after all): a grant made since this connect began
+    // is this connect's.
+    const ended = (result?.ok && (result.status === "failed" || result.status === "expired"))
+      || (result && !result.ok && (result.error === "not_found" || result.error === "signed_out"))
+      || Date.now() >= until;
+    // After "Sign in instead" the first tab may still finish: look every few reads, not only at the end.
+    const lookNow = ended || (restartedSince != null && (pollTick += 1) % RESTARTED_GRANT_CHECK_EVERY === 0);
+    if (lookNow && await grantMadeSince(restartedSince ?? until - SIGN_IN_MAX_MS)) {
+      if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
+      await completeConnect(signInId, settleGithubConnect({ signInId, returnStatus: "ok" }), store.status?.githubLogin ?? null, null, onDone);
+      return;
+    }
+    if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
     if (result?.ok && (result.status === "failed" || result.status === "expired")) {
-      const reason = result.status === "expired" ? "expired" : result.resultCode === "denied" ? "denied" : "refused";
-      settleFreePlanGithubHold("failed", reason, signInId);
+      const reason = failedSignInReason(result);
+      settleFromSignInRead(result, signInId);
       setPhase({
         kind: "failed",
         reason,
         message: null,
       });
+      if (reason === "requested") showOrgApprovalToast(false);
       return;
     }
     // The server no longer knows the sign-in (it ran out), or this window
     // left the ADE account: polling longer cannot end differently.
     if (result && !result.ok && (result.error === "not_found" || result.error === "signed_out")) {
       const reason = result.error === "not_found" ? "expired" : "signed_out";
-      settleFreePlanGithubHold("failed", reason, signInId);
+      settleGithubConnect({ signInId, failure: reason });
       setPhase({ kind: "failed", reason, message: null });
       return;
     }
     if (Date.now() >= until) {
-      settleFreePlanGithubHold("failed", "expired", signInId);
+      settleGithubConnect({ signInId, failure: "expired" });
       setPhase({ kind: "failed", reason: "expired", message: null });
       return;
     }
@@ -266,30 +277,264 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
   }, SIGN_IN_POLL_MS);
 }
 
+/** Room for this computer's clock against the server's, which stamps the grant. */
+const GRANT_CLOCK_MARGIN_MS = 2 * 60_000;
+
+/** The account's grant was made at or after `since` (re-read now; the server's clock, so with a margin). */
+async function grantMadeSince(since: number): Promise<boolean> {
+  const status = await refreshGithubAccountApp().catch(() => null);
+  return Boolean(status?.available && status.connected && status.state === "active" && status.connectedAt != null
+    && status.connectedAt !== grantBefore && status.connectedAt >= since - GRANT_CLOCK_MARGIN_MS);
+}
+
+/** A connect that made the grant: done, then the reads and words after it (`finishGithubConnect`). */
+async function completeConnect(
+  signInId: string,
+  settled: SettledGithubConnect | null,
+  githubLogin: string | null,
+  setupAction: GitHubAccountAppSetupAction | null,
+  onDone: () => void,
+): Promise<void> {
+  setPhase({ kind: "done", githubLogin });
+  const cloudIntent = hasGithubCloudConnectIntent();
+  clearGithubCloudConnectIntent();
+  await finishGithubConnect({ signInId, settled, setupAction, cloudIntent });
+  onDone();
+}
+
+/** A start that another account, or a Cancel, ended while it awaited. */
+function startCancelled(generation: number): boolean {
+  return store.generation !== generation || githubConnectInProgress()?.kind !== "starting";
+}
+
 export type GithubAccountAppSignInStartOutcome = "started" | "in_progress" | "failed";
 
-/** Opens GitHub's sign-in in the browser and follows it until it ends. */
-export async function startGithubAccountAppSignIn(onDone: () => void): Promise<GithubAccountAppSignInStartOutcome> {
+/**
+ * Opens GitHub in the browser and follows the sign-in until it ends. `mode`:
+ * `install` for GitHub's Install & Authorize page, `authorize` for the
+ * sign-in alone; left out, the account server picks (install for a first
+ * connect).
+ */
+export async function startGithubAccountAppSignIn(
+  onDone: () => void,
+  options: { mode?: "auto" | "install" | "authorize" } = {},
+): Promise<GithubAccountAppSignInStartOutcome> {
   const api = accountAppApi();
   if (store.phase.kind === "starting" || store.phase.kind === "waiting") return "in_progress";
   if (!api) return "failed";
+  restartedSince = null;
+  pollTick = 0;
   const generation = store.generation;
   setPhase({ kind: "starting" });
-  const result = await api.start().catch(() => ({ ok: false as const, error: "unavailable", message: null }));
-  if (store.generation !== generation) return "failed";
+  // The grant to tell a new one from is the account's now, not a cached read
+  // (another device may have replaced it since); "starting" holds off a second start meanwhile.
+  const before = (await refreshGithubAccountApp().catch(() => null)) ?? store.status;
+  // Cancelled (or another account) while the grant was read: GitHub never opens.
+  if (startCancelled(generation)) return "failed";
+  grantBefore = before?.connected ? before.connectedAt : null;
+  // `auto`: the account server picks GitHub's Install & Authorize for a first connect (no mode is the old sign-in only).
+  const result = await api.start({ mode: options.mode ?? "auto" }).catch((error: unknown) => {
+    reportGithubConnectError("start_threw", error);
+    return { ok: false as const, error: "unavailable", message: null };
+  });
+  // Cancelled while GitHub was opening: nothing waits on it.
+  if (startCancelled(generation)) return "failed";
   if (!result.ok) {
     const reason = result.error === "unsupported" || result.error === "signed_out" || result.error === "rate_limited"
       ? result.error
       : "error";
-    settleFreePlanGithubHold("failed", reason === "error" ? "start_failed" : reason);
+    settleGithubConnect({ failure: reason === "error" ? "start_failed" : reason });
+    // Signed out and an older server are states, not faults; anything else the person can't act on is reported.
+    if (reason === "error") reportGithubConnectError(`start_${safeCode(result.error)}`, null);
     setPhase({ kind: "failed", reason, message: result.message });
     return "failed";
   }
-  recordFreePlanGithubHoldSignInId(result.signInId);
+  const connectMode = result.connectMode ?? null;
+  recordGithubConnectSignInId(result.signInId, connectMode);
   const until = Date.now() + SIGN_IN_MAX_MS;
-  setPhase({ kind: "waiting", signInId: result.signInId, until });
+  setPhase({ kind: "waiting", signInId: result.signInId, until, connectMode });
   schedulePoll(result.signInId, until, onDone);
   return "started";
+}
+
+/**
+ * While waiting on GitHub's install page: "Already installed? Sign in
+ * instead" ends this one and opens the sign-in alone. GitHub's install page
+ * shows settings, not a way back, to someone whose account has the App
+ * installed already.
+ */
+export async function restartGithubAccountAppSignInAsAuthorize(onDone: () => void): Promise<GithubAccountAppSignInStartOutcome> {
+  const firstStartedAt = store.phase.kind === "waiting" ? store.phase.until - SIGN_IN_MAX_MS : Date.now();
+  const firstGrantBefore = grantBefore;
+  stopPolling();
+  setPhase({ kind: "idle" });
+  const outcome = await startGithubAccountAppSignIn(onDone, { mode: "authorize" });
+  if (outcome === "started") {
+    restartedSince = firstStartedAt;
+    grantBefore = firstGrantBefore;
+  }
+  return outcome;
+}
+
+type SignInRead = Extract<GitHubAccountAppSignInReadResult, { ok: true }>;
+
+function failedSignInReason(read: Pick<SignInRead, "status" | "resultCode">): "expired" | "denied" | "requested" | "refused" {
+  if (read.status === "expired") return "expired";
+  if (read.resultCode === "denied") return "denied";
+  return read.resultCode === "requested" ? "requested" : "refused";
+}
+
+/** Settles the active connect from how the server says a sign-in ended (`done`, `failed` or `expired`). */
+function settleFromSignInRead(read: SignInRead, signInId: string) {
+  const details = { signInId, setupAction: read.setupAction ?? null, connectMode: read.connectMode ?? null };
+  if (read.status === "done") return settleGithubConnect({ ...details, returnStatus: "ok" });
+  const reason = failedSignInReason(read);
+  return settleGithubConnect({ ...details, returnStatus: reason === "refused" ? "error" : reason, failure: reason });
+}
+
+const safeCode = (value: unknown): string => (typeof value === "string" && /^[a-z0-9_]{1,32}$/.test(value) ? value : "other");
+
+/**
+ * An unexpected failure on the way to GitHub or back, to error tracking with
+ * a closed `stage` only: never a token, a sign-in id, a login or a repository.
+ */
+function reportGithubConnectError(stage: string, error: unknown): void {
+  const code = safeCode(stage);
+  const context = { level: "warning" as const, tags: { area: "github_connect", "github_connect.stage": code }, fingerprint: ["github_connect", code] };
+  try {
+    if (error instanceof Error) captureError(error, context);
+    else captureProblem(`github_connect: ${code}`, context);
+  } catch {
+    // Reporting never blocks a connect.
+  }
+}
+
+/**
+ * An organization's owners must approve the install: said the same on
+ * Desktop and the web. `connected`: the sign-in saved a grant, so the
+ * repositories show up once they approve; without one, connect again then.
+ */
+export function showOrgApprovalToast(connected: boolean): void {
+  showToast({
+    title: "Request sent to your organization",
+    message: connected
+      ? `Its owners need to approve ${BRAND.NAME} for GitHub. Its repositories show up in ${BRAND.NAME} once they do.`
+      : `Its owners need to approve ${BRAND.NAME} for GitHub. Connect GitHub again once they do.`,
+    durationMs: READABLE_TOAST_DURATION_MS,
+  });
+}
+
+/** Opens GitHub's install page for more repositories (the App's own page lists the accounts it can go on). */
+export function chooseGithubRepositoriesOnGithub(entry?: GithubConnectEntrySurface): void {
+  captureGithubConnectFallback("grant_repos_retry", entry);
+  openExternalUrl(GITHUB_APP_INSTALL_URL);
+}
+
+/** A GitHub rule's hold, as the funnel's closed failure reasons. */
+const HELD_REASONS = { no_github: "github_missing", too_new: "github_too_new", used: "github_used", checking: "github_checking" } as const;
+
+/** Sign-ins whose grant was already followed up (the web's return page and the status read can both see it). */
+const finishedSignIns = new Set<string>();
+
+/** A read after a grant: a throw (or a null that means the read failed) is reported, then counts as unknown. */
+async function readAfterGrant<T>(stage: string, read: () => Promise<T | null>, nullIsFailure: boolean): Promise<T | null> {
+  try {
+    const value = await read();
+    if (value === null && nullIsFailure) reportGithubConnectError(stage, null);
+    return value;
+  } catch (error) {
+    reportGithubConnectError(stage, error);
+    return null;
+  }
+}
+
+/** The web's "Didn't finish on GitHub?" offer; a connect that finishes takes it away. */
+export const GITHUB_UNFINISHED_TOAST_ID = "github-connect-unfinished";
+
+/**
+ * After GitHub sent the person back with a grant (Desktop's poll, the web's
+ * return page, a status read that found the grant): read again at once
+ * everything a connect changes (the account's GitHub sign-in, the free
+ * credits, the repositories it now sees), then say what is true, never more.
+ * Once per `signInId`. The funnel's last step (`captureGithubConnectResult`)
+ * carries how many repositories it sees.
+ */
+export async function finishGithubConnect(input: {
+  signInId?: string | null;
+  settled: SettledGithubConnect | null;
+  setupAction: GitHubAccountAppSetupAction | null;
+  cloudIntent: boolean;
+}): Promise<void> {
+  if (input.signInId) {
+    if (finishedSignIns.has(input.signInId)) return;
+    finishedSignIns.add(input.signInId);
+  }
+  dismissToast(GITHUB_UNFINISHED_TOAST_ID);
+  const generation = store.generation;
+  const [, freshAccount, reposCount] = await Promise.all([
+    refreshGithubAccountApp().catch(() => null),
+    // No cloud account (no access, signed out) is a state, not a failure; a repository read that ends with nothing failed.
+    readAfterGrant("account_refresh_failed", refreshCloudAccountNow, false),
+    readAfterGrant("repos_refresh_failed", refreshAccountGithubRepositories, Boolean(window.ade?.githubDirect)),
+  ]);
+  if (store.generation !== generation) return;
+  const hold = freshAccount?.rules === "free" ? cloudFreePlanOf(freshAccount).github : null;
+  const stillHeld = hold != null && hold.state !== "ok";
+  // `cloudIntent`: a GitHub rule held the free credits when the connect started (`connectGithubForCloud`).
+  const unlocked = freshAccount?.rules === "free" && !stillHeld && input.cloudIntent;
+  if (freshAccount) {
+    captureGithubConnectResult({
+      settled: input.settled,
+      result: stillHeld ? "held" : unlocked ? "unlocked" : "connected",
+      heldReason: stillHeld ? HELD_REASONS[hold.state as Exclude<typeof hold.state, "ok">] : undefined,
+      reposCount,
+    });
+  }
+  if (input.setupAction === "request") {
+    showOrgApprovalToast(true);
+    return;
+  }
+  const noRepos = reposCount === 0;
+  const chooseRepos = noRepos
+    ? [{ label: "Choose repositories", variant: "secondary" as const, onClick: () => chooseGithubRepositoriesOnGithub(input.settled?.entry) }]
+    : undefined;
+  if (unlocked && freshAccount) {
+    setGithubCloudReady(true);
+    showToast({
+      tone: "success",
+      title: "GitHub connected",
+      message: noRepos
+        ? `Your free cloud machines are ready. Choose which repositories ${BRAND.NAME} can use on GitHub.`
+        : "Your free cloud machines are ready.",
+      actions: chooseRepos,
+      durationMs: READABLE_TOAST_DURATION_MS,
+    });
+    return;
+  }
+  showToast({
+    tone: "success",
+    title: "GitHub connected",
+    message: noRepos
+      ? `Choose which repositories ${BRAND.NAME} can use on GitHub.`
+      : `Your ${BRAND.NAME} account is linked to GitHub.`,
+    actions: chooseRepos,
+    ...(chooseRepos ? { durationMs: READABLE_TOAST_DURATION_MS } : {}),
+  });
+}
+
+/** Where the account's GitHub sign-in stands now (outside React). */
+export function githubAccountAppPhase(): GithubAccountAppSignInPhase {
+  return store.phase;
+}
+
+/** The connect in progress (starting, or waiting on GitHub), or null. */
+export function githubConnectInProgress(): Extract<GithubAccountAppSignInPhase, { kind: "starting" | "waiting" }> | null {
+  return store.phase.kind === "starting" || store.phase.kind === "waiting" ? store.phase : null;
+}
+
+/** Runs `listener` on every sign-in change; returns the unsubscribe. */
+export function subscribeGithubAccountApp(listener: () => void): () => void {
+  return subscribe(listener);
 }
 
 /** Stops following a sign-in (the person closed the browser tab and gave up). */
@@ -346,6 +591,8 @@ export function useGithubAccountApp() {
     connected: Boolean(status?.available && status.connected && status.state === "active"),
     needsReauth: Boolean(status?.available && status.connected && status.state === "needs_reauth"),
     phase: snapshot.phase,
+    /** A connect is starting or waiting on GitHub. */
+    connecting: snapshot.phase.kind === "starting" || snapshot.phase.kind === "waiting",
     refresh,
   };
 }
@@ -383,6 +630,8 @@ export function resetGithubAccountAppForTests(): void {
 export function githubSignInFailureDetail(phase: Extract<GithubAccountAppSignInPhase, { kind: "failed" }>): string {
   return phase.reason === "denied"
     ? "The sign-in was cancelled on GitHub, so nothing changed. Connect again to try once more."
+    : phase.reason === "requested"
+      ? "Request sent to your organization's owners. Connect again once they approve."
     : phase.reason === "refused"
       ? "GitHub didn't finish the sign-in, so nothing changed. Connect again to try once more."
     : phase.reason === "expired"

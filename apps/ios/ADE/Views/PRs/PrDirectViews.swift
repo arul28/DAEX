@@ -23,6 +23,11 @@ import UIKit
 enum GitHubDirectStateAction: Equatable {
   case connect(String)
   case link(String, URL)
+
+  var isConnect: Bool {
+    if case .connect = self { return true }
+    return false
+  }
 }
 
 struct GitHubDirectStateCopy: Equatable {
@@ -32,7 +37,7 @@ struct GitHubDirectStateCopy: Equatable {
   var secondary: GitHubDirectStateAction?
 }
 
-let adeGitHubAppInstallURL = URL(string: "https://github.com/apps/\(Brand.githubAppSlug)/installations/new")!
+let adeGitHubAppInstallURL = URL(string: githubAppInstallURLString)!
 private let githubInstallationsURL = URL(string: "https://github.com/settings/installations")!
 
 /// The words for each state a direct read can end in (spec section 5, the
@@ -142,6 +147,28 @@ func githubDirectIsPersonState(_ kind: GitHubDirectErrorKind) -> Bool {
 
 // MARK: - State card
 
+/// An existing installation can leave the web sheet on GitHub's settings page.
+struct GitHubSignInInsteadButton: View {
+  @ObservedObject private var connection = GitHubAccountConnection.shared
+  var forCloudLaunch = false
+  var onConnected: @MainActor () async -> Void = {}
+
+  var body: some View {
+    if connection.offersSignInInstead && !connection.connecting {
+      Button("Already installed? Sign in instead") {
+        Task { @MainActor in
+          await connection.connect(forCloudLaunch: forCloudLaunch, mode: .authorize)
+          if connection.state.isConnected { await onConnected() }
+        }
+      }
+      .buttonStyle(.plain)
+      .font(.footnote.weight(.medium))
+      .foregroundStyle(.secondary)
+      .padding(.vertical, 6)
+    }
+  }
+}
+
 /// One state from `githubDirectStateCopy`, with its buttons. "Connect GitHub"
 /// starts the sign-in here; a link opens GitHub.
 struct GitHubStateCard: View {
@@ -174,6 +201,9 @@ struct GitHubStateCard: View {
           Spacer(minLength: 0)
         }
         .padding(.top, 2)
+        if copy.primary?.isConnect == true || copy.secondary?.isConnect == true {
+          GitHubSignInInsteadButton()
+        }
       }
     }
     .padding(14)

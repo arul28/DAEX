@@ -3,6 +3,7 @@ import {
   CLOUD_PLAN_LABELS,
   cloudCatalogOf,
   cloudHoursLeftMilli,
+  cloudHoursShownMilli,
   cloudPlanIdOf,
   formatCloudDate,
   type CloudAccountState,
@@ -314,8 +315,8 @@ export function heroBalanceParts(account: CloudAccountState): HeroBarPart[] {
  * credits left buy. The iPhone part only for an account that has it.
  */
 export function heroCreditsWorth(account: CloudAccountState, words: CloudUnitWords = cloudUnitWords(account)): string | null {
-  // Every credit the person can spend (the plan's and invites'), as "Left at this size" counts them (`cloudHoursLeftMilli`).
-  const left = Math.max(0, cloudHoursLeftMilli(account));
+  // Every credit the person can spend (the plan's and invites', and the free ones waiting for GitHub), as "Left at this size" counts them.
+  const left = Math.max(0, cloudHoursShownMilli(account));
   const medium = cloudTiers(cloudCatalogOf(account)).find((tier) => tier.id === "medium");
   const mediumHours = medium ? cloudTierHoursAt(medium, left).replace(/ h$/, "") : null;
   // "About 0 hours" says nothing: with (nearly) nothing left the hero's own notice says what stops.

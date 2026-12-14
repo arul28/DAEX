@@ -354,12 +354,6 @@
     "apps/desktop/src/main/services/git/git.ts": {
       "ade-ui/no-cross-app-relative-import": 1
     },
-    "apps/desktop/src/main/services/github/githubAccountAppCredential.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
-    "apps/desktop/src/main/services/github/githubAppUserAuthService.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
-    },
     "apps/desktop/src/main/services/github/githubGhAccountSync.ts": {
       "ade-ui/no-cross-app-relative-import": 2
     },
@@ -378,9 +372,6 @@
     },
     "apps/desktop/src/main/services/github/githubShellShim.ts": {
       "ade-ui/no-cross-app-relative-import": 2
-    },
-    "apps/desktop/src/main/services/github/registerGithubAccountAppIpc.ts": {
-      "ade-ui/no-cross-app-relative-import": 1
     },
     "apps/desktop/src/main/services/home/homeMachine.ts": {
       "ade-ui/no-cross-app-relative-import": 1
@@ -813,9 +804,6 @@
     "apps/desktop/src/renderer/components/files/v2/ContextMenu.tsx": {
       "ade-ui/no-fixed-overlay": 1,
       "ade-ui/no-raw-z-index": 1
-    },
-    "apps/desktop/src/renderer/components/github/GitHubAppInstallPanel.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 4
     },
     "apps/desktop/src/renderer/components/history/CommitHistoryView.tsx": {
       "ade-ui/no-pin-object-effect-dep": 4

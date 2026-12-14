@@ -53,11 +53,14 @@ export function confirmPage(input: {
   signInId: string;
   confirm: string;
   returnTarget: string | null;
+  /** GitHub's install page said an organization's owners must approve the install first. */
+  approvalPending?: boolean;
 }): Response {
   const { identity, replacedLogin } = input;
   const replaced = replacedLogin && replacedLogin.toLowerCase() !== identity.githubLogin.toLowerCase()
     ? `<p class="note">This replaces GitHub @${escapeHtml(replacedLogin)}, which is connected to this DAEX account now.</p>`
     : "";
+  const approval = input.approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
   const formAction = ["'self'", input.returnTarget].filter(Boolean).join(" ");
   const document = brandDocument({
     title: "Connect GitHub to DAEX?",
@@ -72,6 +75,7 @@ ${identityChain({
     state: "pending",
   })}
 ${replaced}
+${approval}
 <form method="post" action="${escapeHtml(input.action)}">
 <input type="hidden" name="signIn" value="${escapeHtml(input.signInId)}">
 <input type="hidden" name="confirm" value="${escapeHtml(input.confirm)}">
@@ -85,11 +89,17 @@ ${replaced}
     `default-src 'none'; style-src 'unsafe-inline'; ${BRAND_IMG_SRC}; base-uri 'none'; form-action ${formAction}; frame-ancestors 'none'`);
 }
 
+/** The organization's owners approve an install a member asked for; until then DAEX sees none of its repositories. */
+const APPROVAL_PENDING_NOTE = "Your organization's owners need to approve DAEX for GitHub. Its repositories show up in DAEX once they do.";
+/** The same request with no grant saved (GitHub sent no code): nothing connected, so the person connects again after. */
+const REQUEST_SENT_NOTE = "Your organization's owners need to approve DAEX for GitHub. Nothing is connected yet: once they approve, connect GitHub again in DAEX.";
+
 /** Desktop and CLI: the grant is saved. `replacedLogin`: the account was connected to another GitHub user before. */
-export function connectedPage(identity: PageIdentity, replacedLogin: string | null): Response {
+export function connectedPage(identity: PageIdentity, replacedLogin: string | null, approvalPending = false): Response {
   const replaced = replacedLogin && replacedLogin.toLowerCase() !== identity.githubLogin.toLowerCase()
     ? `<p class="note">This replaced GitHub @${escapeHtml(replacedLogin)}. If you did not want that, disconnect GitHub in DAEX Settings and connect again.</p>`
     : "";
+  const approval = approvalPending ? `<p class="note">${APPROVAL_PENDING_NOTE}</p>` : "";
   const document = brandDocument({
     title: "GitHub is connected",
     card: `<p class="sub">DAEX can use GitHub for you on every device where you use this DAEX account.</p>
@@ -99,6 +109,7 @@ ${identityChain({
     state: "linked",
   })}
 ${replaced}
+${approval}
 <p class="stop"><strong>Not you?</strong> Disconnect GitHub in DAEX Settings.</p>`,
     foot: "You can close this page and go back to DAEX.",
   });
@@ -185,7 +196,27 @@ ${copy.connectionKnown === false ? "" : identityChain({
   return page(document, copy.status);
 }
 
-/** The App's Setup URL. It ignores `installation_id`, which anyone can change (GitHub docs). */
+/**
+ * Desktop and CLI, after GitHub's install page with `setup_action=request`
+ * and no code: a member asked an organization's owners to install the App.
+ * Nothing connected yet.
+ */
+export function installRequestedPage(): Response {
+  const document = brandDocument({
+    title: "Request sent",
+    heading: "Request sent to your organization",
+    card: `<p class="sub">${REQUEST_SENT_NOTE}</p>
+<p class="next">To use your own repositories now, go back to DAEX and connect GitHub again with your personal account.</p>`,
+    foot: "You can close this page and go back to DAEX.",
+  });
+  return page(document, 200);
+}
+
+/**
+ * The App's Setup URL, and the callback for an install DAEX did not start
+ * (GitHub's own pages). It ignores `installation_id`, which anyone can change
+ * (GitHub docs).
+ */
 export function installedPage(): Response {
   const document = brandDocument({
     title: "DAEX GitHub App installed",

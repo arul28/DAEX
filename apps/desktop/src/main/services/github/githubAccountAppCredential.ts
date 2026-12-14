@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../../../ade-cli/src/services/credentials/updateCredentialKey";
+import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import {
   createAccountAppTokenClient,
   GITHUB_ACCOUNT_APP_TOKEN_KEY,

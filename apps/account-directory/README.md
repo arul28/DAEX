@@ -1523,15 +1523,54 @@ token only. The refresh token and the client secret never leave the Worker.
 
 | Route | Who calls it | What it does |
 | --- | --- | --- |
-| `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a web-flow sign-in (state + PKCE S256) and returns the GitHub authorize URL. 10 per account per 10 minutes. |
-| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 10 minutes), exchanges the code, saves the grant. Desktop and CLI get a page; the phone gets `ade://github/connected?...`; the web gets its `returnTo`. |
-| `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`. Another account gets 404. |
+| `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a connect and returns the GitHub URL and its `connectMode` (below). 10 per account per 10 minutes. |
+| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 10 minutes), exchanges the code, then asks the person to confirm (`POST`). Desktop and CLI get a page; the phone gets `ade://github/connected?signIn&status[&setup]`; the web gets its `returnTo` with `githubSignIn`, `status` and `setup`. |
+| `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`, with `setupAction` and `connectMode`. Another account gets 404. |
 | `POST /github/app/token` | every signed-in client | The access token and `useForSec`. Renews it when due. 120 per account per hour. |
 | `GET /github/app/status` | every signed-in client | Connected or not, the state, and the GitHub login. No token. |
 | `DELETE /github/app/grant` | every signed-in client | Deletes the token at GitHub and the grant. |
 | `POST /github/app/adopt` | machines only | Moves a machine's device-flow token to the account when the account has none. |
 | `POST /github/app/retire` | machines only | Deletes a machine's old token at GitHub. Refuses the account's live token. |
-| `GET /github/app/installed` | the browser | The App's Setup URL page. Ignores `installation_id`. |
+| `GET /github/app/installed` | the browser | The App's Setup URL page (unused while the App asks for OAuth during installation: GitHub sends the browser to the callback). Ignores `installation_id`. |
+
+Which GitHub page a connect opens (`connectMode`):
+
+- `install_and_auth`: GitHub's one screen that installs DAEX for GitHub on the
+  repositories the person picks and authorizes it
+  (`/apps/daex-for-github/installations/new?state=`, the App's "Request user
+  authorization (OAuth) during installation" setting). A user token sees only
+  repositories the App is installed on, so a sign-in alone left new accounts
+  with none (the "connected, then 404" trap). GitHub takes no PKCE on this
+  page, so the code is exchanged with neither a verifier nor a
+  `redirect_uri`. The state, its 10 minutes, the constant-time redirect check
+  and the confirm page stay the same.
+- `oauth_reauth`: the sign-in alone (`/login/oauth/authorize`, PKCE S256),
+  when the account's grant already reaches an installation.
+- The body's `mode` picks one: `install`, `authorize`, or `auto` (what
+  current clients send): install unless the active grant reaches an
+  installation (`GET /user/installations`); a grant that needs signing in
+  again only signs in. No `mode` (a client from before the install flow) is
+  `authorize`, so an older app keeps the sign-in it always had.
+- GitHub's install page returns to the App's **first** callback URL, not to a
+  `redirect_uri`, so only that Worker may offer it: the var
+  `GITHUB_APP_INSTALL_CALLBACK_ORIGIN` (production: its `workers.dev`
+  hostname, which every client calls) names it; an install-mode sign-in
+  expects its callback there whichever hostname started it. Unset (a dev
+  Worker sharing the App), every mode signs in only. Change it with the App's callback URLs. GitHub shows an account
+  that already has the App its installation settings, not a way back, so
+  clients offer "Already installed? Sign in instead" (`mode: authorize`)
+  while they wait; turning on the App's "Redirect on update" also brings
+  that person back.
+- GitHub's `setup_action` comes back on the callback: `install`, `update`, or
+  `request` (an organization's owners must approve). A `request` with no code
+  connects nothing: the sign-in ends `failed` with `resultCode: "requested"`
+  and the client says a request went out. An install DAEX did not start (no
+  state, or an unknown one, with a `setup_action`) gets the "installed" page
+  and its code is never exchanged. `installation_id` is never trusted.
+- Each step is one server-side `ade_github_app_connect` (`started`,
+  `returned`, `connected`; `connect_mode`, `status`, `setup_action`). A failed
+  callback is a Sentry warning tagged with its kind, client, connect mode and
+  setup action, never a code, state or token.
 
 Renewal with one writer:
 

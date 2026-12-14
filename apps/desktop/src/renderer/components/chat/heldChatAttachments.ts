@@ -25,7 +25,9 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
  * no bytes in memory reads them back (`hydrateHeldAttachment`). The hosted web
  * client keeps no such copy (it saves no account data on the browser), so
  * there, as when the stored copy was evicted, the preview and the send say to
- * attach the file again. The bytes belong to the account: a sign-out or a
+ * attach the file again. One exception: the web's same-tab GitHub connect
+ * carries a Home draft's held files through the reload in that tab's session
+ * storage, for that account and minutes only (`heldAttachmentsToCarry`). The bytes belong to the account: a sign-out or a
  * change of account drops both copies. Bounded: when the files held fill
  * `MAX_HELD_CHARS`, the next one is copied to the computer at once, as before.
  */
@@ -317,6 +319,41 @@ export async function heldAttachmentImageDataUrl(path: string): Promise<{ dataUr
 function heldAttachmentGoneMessage(path: string): string {
   const name = path.split("/").pop() || "a file";
   return `"${name}" was kept on this device until you sent, and its file isn't here anymore. Remove it and attach it again.`;
+}
+
+/** A held file's bytes, carried across a same-tab redirect (the web keeps no stored copy). */
+export type CarriedHeldAttachment = { path: string; data: string; filename: string; mimeType: string | null };
+
+/** The held files among `paths` with bytes in memory, up to `maxChars` in all; the rest are left out. */
+export function heldAttachmentsToCarry(paths: readonly string[], maxChars: number): CarriedHeldAttachment[] {
+  const carried: CarriedHeldAttachment[] = [];
+  let chars = 0;
+  for (const path of paths) {
+    const entry = isHeldAttachmentPath(path) ? held.get(path) : undefined;
+    if (!entry || chars + entry.data.length > maxChars) continue;
+    chars += entry.data.length;
+    carried.push({ path, data: entry.data, filename: entry.filename, mimeType: entry.mimeType });
+  }
+  return carried;
+}
+
+/**
+ * Puts carried bytes back under their stand-in paths, within the budget. A
+ * file that doesn't come back says to attach it again, as any held file whose
+ * bytes are gone.
+ */
+export function restoreCarriedHeldAttachments(carried: readonly CarriedHeldAttachment[]): void {
+  for (const item of carried) {
+    if (typeof item?.path !== "string" || !isHeldAttachmentPath(item.path) || typeof item.data !== "string" || !item.data) continue;
+    if (held.has(item.path) || heldChars + item.data.length > MAX_HELD_CHARS) continue;
+    held.set(item.path, {
+      data: item.data,
+      filename: typeof item.filename === "string" && item.filename ? item.filename : "attachment",
+      mimeType: typeof item.mimeType === "string" ? item.mimeType : null,
+      staged: new Map(),
+    });
+    heldChars += item.data.length;
+  }
 }
 
 /**

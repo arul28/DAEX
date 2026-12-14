@@ -250,7 +250,7 @@ final class DeepLinkRouter {
       switch pathComponents.first?.lowercased() {
       case "connected":
         let callback = GitHubConnectCallback(url: url)
-        Task { await GitHubAccountConnection.shared.handleConnectedLink(signInId: callback?.signInId, status: callback?.status) }
+        Task { await GitHubAccountConnection.shared.handleConnectedLink(callback) }
       case "installed":
         Task { await GitHubAccountConnection.shared.handleInstalledLink() }
       default:

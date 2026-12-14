@@ -3,12 +3,15 @@ import { CaretDown, CaretUp, CheckCircle, CircleNotch, GitBranch, GithubLogo, Lo
 import type { ListMyGitHubReposResult, MyGitHubRepoSummary } from "../../../shared/types";
 import { githubDirectStateCopy } from "../../../shared/github/githubDirectStateCopy";
 import { extractError, relativeWhen } from "../../lib/format";
-import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
-import { startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { chooseGithubRepositoriesOnGithub, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { Banner } from "../ui/notice";
 import { ConnectGithubPrompt } from "./ConnectGithubPrompt";
+
+/** A repository GitHub doesn't share with the App yet is added on GitHub. */
+const MISSING_REPO_LABEL = "Missing one? Add it on GitHub";
 
 /** The repository list gives up after 15 s, so a stalled GitHub call shows an error. */
 function withRepoListDeadline(promise: Promise<ListMyGitHubReposResult>): Promise<ListMyGitHubReposResult> {
@@ -111,14 +114,14 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
     const needle = search.trim().toLowerCase();
     return needle ? repos.repositories.filter((repo) => repo.fullName.toLowerCase().includes(needle)) : repos.repositories;
   }, [repos.repositories, search]);
-  const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
+  const connecting = github.connecting;
   const signInFailed = github.phase.kind === "failed"
     ? github.phase.message || (github.phase.reason === "denied" ? "GitHub sign-in was cancelled." : "GitHub sign-in didn't finish.")
     : null;
-  const connect = () => {
-    markGithubCloudConnectIntent();
-    void startGithubAccountAppSignIn(() => void github.refresh());
-  };
+  const connect = () => connectGithubForCloud("repo_picker");
+  const chooseRepos = () => chooseGithubRepositoriesOnGithub("repo_picker");
+  // One page of the most recently pushed repositories.
+  const truncated = repos.truncated && repos.repositories.length > 0;
 
   if (!github.connected) {
     return signInFailed ? (
@@ -130,7 +133,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
           // The person's own cancel or GitHub's answer: nothing to report, and Try again must stay.
           report: false,
           title: signInFailed,
-          actions: [{ label: connecting ? "Waiting for GitHub…" : "Try again", onClick: connect, disabled: connecting }],
+          actions: [{ label: connecting ? "Finish on GitHub…" : "Try again", onClick: connect, disabled: connecting }],
         }}
       />
     ) : (
@@ -139,7 +142,7 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
           <GithubLogo size={17} weight="fill" aria-hidden />
           <span style={{ flex: 1 }}>Connect GitHub to see your repositories.</span>
           <button type="button" className="kit-btn" disabled={connecting} onClick={connect}>
-            {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+            {connecting ? "Finish on GitHub…" : "Connect GitHub"}
           </button>
         </div>
       </div>
@@ -156,8 +159,12 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
       error={repos.error && repos.repositories.length === 0
         ? { text: githubDirectStateCopy(repos.error)?.title ?? "Couldn't load your repositories.", retry: () => void repos.refresh() }
         : null}
-      empty={search.trim() ? "No repositories match." : "No repositories found."}
-      footer={repos.truncated && repos.repositories.length > 0
+      empty={search.trim() ? "No repositories match." : "GitHub shares no repositories yet."}
+      // GitHub shows the App only the repositories it was given: the way to add one sits where it's missed.
+      emptyAction={{ label: search.trim() ? MISSING_REPO_LABEL : "Choose repos on GitHub", onClick: chooseRepos }}
+      // Under the list, unless a search narrows it or the footer already says how to reach the rest.
+      moreAction={search.trim() || truncated ? null : { label: MISSING_REPO_LABEL, onClick: chooseRepos }}
+      footer={truncated
         // One page of the most recently pushed: say so, and how to add any other.
         ? `Your ${repos.repositories.length} most recent. For another, type owner/repo above.`
         : null}
@@ -175,8 +182,10 @@ function AccountRepoList({ onPick }: { onPick: (url: string) => void }) {
   );
 }
 
+type RepoListAction = { label: string; onClick: () => void };
+
 /** A filter box over a list of repositories, with its loading, error and empty notes. */
-function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer = null, children }: {
+function RepoListFrame({ search, onSearch, loading, busy, error, empty, emptyAction = null, moreAction = null, footer = null, children }: {
   search: string;
   onSearch: (value: string) => void;
   /** Nothing to show yet. */
@@ -185,6 +194,10 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer =
   busy: boolean;
   error: { text: string; retry?: () => void } | null;
   empty: string;
+  /** In the empty note: the way to get a repository there. */
+  emptyAction?: RepoListAction | null;
+  /** Under a list with rows: one quiet way to get a repository it doesn't have. */
+  moreAction?: RepoListAction | null;
   footer?: string | null;
   children: ReactNode[];
 }) {
@@ -201,7 +214,8 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer =
           aria-label="Filter your repositories"
         />
       </div>
-      <div role="listbox" aria-label="Your repositories" aria-busy={busy} style={{ maxHeight: 220, overflowY: "auto" }}>
+      {/* Four rows and half of the next, so a longer list reads as one that scrolls. */}
+      <div role="listbox" aria-label="Your repositories" aria-busy={busy} style={{ maxHeight: 172, overflowY: "auto" }}>
         {loading ? (
           <div className="ade-project-list-note" role="status">
             <CircleNotch size={15} weight="bold" className="animate-spin" aria-hidden />
@@ -221,11 +235,15 @@ function RepoListFrame({ search, onSearch, loading, busy, error, empty, footer =
         ) : children.length === 0 ? (
           <div className="ade-project-list-note" role="status">
             <GithubLogo size={17} weight="fill" aria-hidden />
-            {empty}
+            <span style={{ flex: 1 }}>{empty}</span>
+            {emptyAction ? <button type="button" className="kit-btn" onClick={emptyAction.onClick}>{emptyAction.label}</button> : null}
           </div>
         ) : children}
       </div>
       {footer ? <div className="ade-project-list-note" role="note">{footer}</div> : null}
+      {moreAction && children.length > 0 ? (
+        <button type="button" className="ade-project-more-repos" onClick={moreAction.onClick}>{moreAction.label}</button>
+      ) : null}
     </div>
   );
 }

@@ -42,6 +42,8 @@ export type CreateProjectFormProps = {
   createProject?: (
     input: CreateProjectInput,
   ) => Promise<CreateProjectResult & { projectId?: string }>;
+  /** Says while Create runs (until the project opens or the create fails). */
+  onBusyChange?: (busy: boolean) => void;
 };
 
 type NameValidation = { ok: true } | { ok: false; reason: string };
@@ -67,12 +69,20 @@ export function CreateProjectForm({
   browseDirectories,
   chooseDirectory,
   createProject,
+  onBusyChange,
 }: CreateProjectFormProps) {
   const [name, setName] = useState("");
   const [parentDir, setParentDir] = useState<string>("");
   const [parentDirLoading, setParentDirLoading] = useState(true);
   const [pending, setPending] = useState(false);
   const [opening, setOpening] = useState(false);
+  const onBusyChangeRef = useRef(onBusyChange);
+  onBusyChangeRef.current = onBusyChange;
+  useEffect(() => {
+    onBusyChangeRef.current?.(pending);
+  }, [pending]);
+  // Removed mid-create (its computer disconnected): the parent must not stay locked.
+  useEffect(() => () => onBusyChangeRef.current?.(false), []);
   const [error, setError] = useState<string | null>(null);
   const [pathExists, setPathExists] = useState(false);
   const [pickerPending, setPickerPending] = useState(false);
@@ -87,10 +97,15 @@ export function CreateProjectForm({
       ? window.ade.project.chooseDirectory
       : chooseDirectory;
   const create = createProject ?? window.ade.project.createLocal;
+  // The form is keyed by its computer, so the default folder is read once per
+  // mount: a parent render (another computer ticked for a copy) passes a new
+  // loader but must not overwrite a folder the person chose.
+  const loadDefaultParentDirRef = useRef(loadDefaultParentDir);
+  loadDefaultParentDirRef.current = loadDefaultParentDir;
 
   useEffect(() => {
     let cancelled = false;
-    void loadDefaultParentDir()
+    void loadDefaultParentDirRef.current()
       .then((value) => {
         if (cancelled) return;
         setParentDir(value);
@@ -105,7 +120,7 @@ export function CreateProjectForm({
     return () => {
       cancelled = true;
     };
-  }, [loadDefaultParentDir]);
+  }, []);
 
   const validation = useMemo(() => validateName(name), [name]);
   const trimmedName = name.trim();

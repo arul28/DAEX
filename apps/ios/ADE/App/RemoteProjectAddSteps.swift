@@ -10,6 +10,20 @@ enum RemoteProjectChoiceIcon {
   case asset(String)
 }
 
+private struct EmptyGitHubRepositories: View {
+  let search: String
+
+  var body: some View {
+    if search.isEmpty {
+      InlineProjectNotice(message: "No repositories on that GitHub sign-in.", tone: .muted)
+      Link("Choose repos on GitHub", destination: adeGitHubAppInstallURL)
+        .buttonStyle(ProjectSecondaryButtonStyle())
+    } else {
+      InlineProjectNotice(message: "No repository matches \"\(search)\".", tone: .muted)
+    }
+  }
+}
+
 /// The repositories one computer can list through its GitHub sign-in. A pick
 /// adds the repository to the ADE account; copies come after.
 struct ProjectGitHubRepoPicker: View {
@@ -30,7 +44,9 @@ struct ProjectGitHubRepoPicker: View {
 
   @State private var repos: [MobileGitHubRepoSummary] = []
   @State private var search = ""
-  @State private var loading = false
+  @State private var loading = true
+  /// The newest read: a late answer from an older one changes nothing.
+  @State private var requestId = 0
   @State private var errorMessage: String?
   @State private var pickedId: String?
 
@@ -57,6 +73,7 @@ struct ProjectGitHubRepoPicker: View {
             }
           }
         )
+        GitHubSignInInsteadButton { onAccountConnected?() }
       }
       if loading && repos.isEmpty {
         ProgressView("Loading repositories…")
@@ -67,7 +84,7 @@ struct ProjectGitHubRepoPicker: View {
         InlineProjectNotice(message: errorMessage, tone: .danger)
       }
       if !loading && errorMessage == nil && repos.isEmpty {
-        InlineProjectNotice(message: search.isEmpty ? "No repositories on that GitHub sign-in." : "No repository matches \"\(search)\".", tone: .muted)
+        EmptyGitHubRepositories(search: search)
       }
       ADESettingsRows {
         ForEach(repos) { repo in
@@ -98,7 +115,9 @@ struct ProjectGitHubRepoPicker: View {
         .disabled(isSubmitting)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
-    .task(id: search) {
+    // A new search, or repositories picked on GitHub (an App install or
+    // update), reads the list again.
+    .task(id: "\(search)#\(accountGitHub.installationsRevision)") {
       // A pause while typing, so one search sends one request.
       if !search.isEmpty {
         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -110,16 +129,20 @@ struct ProjectGitHubRepoPicker: View {
 
   private func load() async {
     let query = search
+    requestId += 1
+    let request = requestId
     loading = true
     errorMessage = nil
-    // Only the current search ends the spinner or shows an error.
-    defer { if query == search { loading = false } }
+    // Only the newest read ends the spinner or shows an error: a new search
+    // or a new install reads again, and an older answer arriving late is dropped.
+    defer { if request == requestId { loading = false } }
     do {
       let next = try await syncService.listMachineGitHubRepos(search: query, onMachine: machineKey)
-      guard query == search else { return }
+      // A newer search may still be in its typing pause (no new request yet): its text wins too.
+      guard request == requestId, query == search, !Task.isCancelled else { return }
       repos = next
     } catch {
-      guard query == search, !Task.isCancelled, !(error is CancellationError) else { return }
+      guard request == requestId, query == search, !Task.isCancelled, !(error is CancellationError) else { return }
       errorMessage = SyncUserFacingError.message(for: error)
     }
   }
@@ -175,7 +198,7 @@ struct ProjectAccountGitHubRepoPicker: View {
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
         } else if shown.isEmpty {
-          InlineProjectNotice(message: search.isEmpty ? "No repositories on that GitHub sign-in." : "No repository matches \"\(search)\".", tone: .muted)
+          EmptyGitHubRepositories(search: search)
         }
         ADESettingsRows {
           ForEach(shown) { repo in

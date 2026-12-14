@@ -412,7 +412,10 @@ export function logGithubApp(args: {
     | "github_app.disconnected"
     | "github_app.keepalive"
     | "github_app.abandoned_confirms_dropped"
-    | "github_app.account_age_save_failed";
+    | "github_app.account_age_save_failed"
+    | "github_app.install_requested"
+    | "github_app.installed_elsewhere"
+    | "github_app.auto_mode_unknown";
   userId: string;
   [field: string]: string | number | boolean | undefined;
 }): void {
@@ -441,6 +444,8 @@ export function logGithubApp(args: {
         "github_app.kind": kind,
         ...(oauthError ? { "github_app.oauth_error": oauthError } : {}),
         ...(typeof fields.client === "string" ? { "github_app.client": fields.client.slice(0, 16) } : {}),
+        ...(typeof fields.connectMode === "string" ? { "github_app.connect_mode": fields.connectMode.slice(0, 24) } : {}),
+        ...(typeof fields.setupAction === "string" ? { "github_app.setup_action": fields.setupAction.slice(0, 16) } : {}),
       },
       extra: {
         ...(typeof fields.attempts === "number" ? { attempts: fields.attempts } : {}),

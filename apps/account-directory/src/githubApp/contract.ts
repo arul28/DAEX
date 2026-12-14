@@ -71,10 +71,42 @@ export const GITHUB_APP_MAX_BODY_BYTES = 16 * 1024;
 /** Where a person revokes the whole App authorization (all tokens, every machine). */
 export const GITHUB_APP_REVOKE_URL = "https://github.com/settings/apps/authorizations";
 
+/**
+ * Which GitHub page a sign-in opens.
+ *
+ * - `install_and_auth`: GitHub's one screen that installs the App on the
+ *   repositories the person picks and authorizes it
+ *   (`/apps/<slug>/installations/new`, the App's "Request user
+ *   authorization (OAuth) during installation" setting). A user token sees
+ *   only repositories the App is installed on, so a first connect must
+ *   install it. GitHub takes no PKCE here.
+ * - `oauth_reauth`: the sign-in alone (`/login/oauth/authorize`, PKCE), for an
+ *   account whose grant already reaches an installation.
+ */
+export const GITHUB_APP_CONNECT_MODES = ["install_and_auth", "oauth_reauth"] as const;
+export type GithubAppConnectMode = (typeof GITHUB_APP_CONNECT_MODES)[number];
+export const isGithubAppConnectMode = (value: unknown): value is GithubAppConnectMode =>
+  (GITHUB_APP_CONNECT_MODES as readonly unknown[]).includes(value);
+
+/** GitHub's `setup_action` on the way back from its install page. `request`: an organization's owners must approve the install. */
+export const GITHUB_APP_SETUP_ACTIONS = ["install", "update", "request"] as const;
+export type GithubAppSetupAction = (typeof GITHUB_APP_SETUP_ACTIONS)[number];
+export const isGithubAppSetupAction = (value: unknown): value is GithubAppSetupAction =>
+  (GITHUB_APP_SETUP_ACTIONS as readonly unknown[]).includes(value);
+
 export type GithubAppSignInStartRequest = {
   client: GithubAppClientKind;
   /** Web only: must start with `WEB_CLIENT_ORIGIN + "/"`. Ignored for other clients. */
   returnTo?: string;
+  /**
+   * `install`: GitHub's Install & Authorize page. `authorize`: the sign-in
+   * only. `auto`: the server installs unless the account's grant already
+   * reaches an installation of the App. Left out: `authorize`, what a client
+   * from before the install flow always got. Install needs the Worker to name
+   * the App's first callback URL (`GITHUB_APP_INSTALL_CALLBACK_ORIGIN`), where
+   * the install-mode sign-in expects GitHub back; unset, every mode signs in only.
+   */
+  mode?: "auto" | "install" | "authorize";
 };
 
 export type GithubAppSignInStartResponse = {
@@ -83,6 +115,8 @@ export type GithubAppSignInStartResponse = {
   authorizeUrl: string;
   /** Epoch ms. */
   expiresAt: number;
+  /** Which page `authorizeUrl` is. Left out by a server from before the install flow (it always authorized). */
+  connectMode?: GithubAppConnectMode;
 };
 
 /**
@@ -94,9 +128,21 @@ export type GithubAppSignInStatus = "pending" | "done" | "failed" | "expired";
 
 export type GithubAppSignInReadResponse = {
   status: GithubAppSignInStatus;
-  resultCode: "ok" | "denied" | "error" | null;
+  /** `requested`: an organization's owners must approve the install first; nothing was connected (`status: "failed"`). */
+  resultCode: "ok" | "denied" | "error" | "requested" | null;
   githubLogin: string | null;
+  /** GitHub's `setup_action` when the person came back from the install page; null after a plain sign-in. */
+  setupAction?: GithubAppSetupAction | null;
+  connectMode?: GithubAppConnectMode;
 };
+
+/**
+ * Where the callback sends a phone (`ade://github/connected`) or the web
+ * client (its `returnTo`): `signIn`, `status` and, after GitHub's install
+ * page, `setup`. Clients ignore a `setup` or `status` they don't know.
+ */
+export const GITHUB_APP_CLIENT_RETURN_STATUSES = ["ok", "denied", "error", "expired", "requested"] as const;
+export type GithubAppClientReturnStatus = (typeof GITHUB_APP_CLIENT_RETURN_STATUSES)[number];
 
 /**
  * `expired`: the cached token passed its `useForSec`. `rejected`: GitHub

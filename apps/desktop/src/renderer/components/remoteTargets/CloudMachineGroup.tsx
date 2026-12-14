@@ -1,8 +1,10 @@
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useEffect, useRef, type ReactNode } from "react";
 import { ArrowClockwise, CircleNotch, EyeSlash, GitBranch, Sun, UserCirclePlus } from "@phosphor-icons/react";
 import {
   cloudAccountBanner,
-  cloudHoursLeftMilli,
+  cloudHoursShownMilli,
   type CloudAccountState,
   cloudMachineSelfUpdating,
   cloudOutOfHours,
@@ -19,7 +21,6 @@ import { refreshCloudAccount, useCloudAccount } from "../../state/cloudAccountSt
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
-  connectGithubForCloud,
   freePlanGithubHold,
   useCloudFreeUnlock,
 } from "../settings/cloudDashboard/CloudFreeGithubNotice";
@@ -152,6 +153,7 @@ function CloudBoxOutOfHours({ error, onDismissError, onOpenSettings }: {
   const account = useCloudAccount(true);
   const hold = freePlanGithubHold(account);
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits", onUnlocked: onDismissError });
+  const { connecting } = useGithubAccountApp();
   if (!hold) {
     return (
       <Banner
@@ -168,7 +170,8 @@ function CloudBoxOutOfHours({ error, onDismissError, onOpenSettings }: {
       actions={cloudFreeCreditsHoldActions(hold, {
         addCard: () => void addCard(),
         cardBusy: busy,
-        connectGithub: () => connectGithubForCloud(),
+        connectGithub: () => connectGithubForCloud("new_chat"),
+        connecting,
         seePlans: () => onOpenSettings?.(),
         checkAgain: refreshCloudAccount,
       })}
@@ -357,7 +360,7 @@ export function AdeCloudMachineRow({
   ];
   const awake = cloudGroupTotals(boxes).running;
   const words = cloudUnitWords(account);
-  const hoursLeft = account ? words.short(cloudHoursLeftMilli(account)) : null;
+  const hoursLeft = account ? words.short(cloudHoursShownMilli(account)) : null;
   // Parts of one line, each its own phrase: a sentence never gets the hours
   // joined onto it with a comma ("…start one., 0 h left").
   const line = adeCloudMachineLine({ known, laneIds, awake });

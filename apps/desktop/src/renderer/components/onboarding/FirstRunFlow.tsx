@@ -1,14 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
-  ArrowsOut,
   CaretDown,
   Check,
   CircleNotch,
-  Desktop,
   FolderSimple,
   Plus,
-  X,
   GithubLogo,
 } from "@phosphor-icons/react";
 import {
@@ -19,7 +16,6 @@ import {
 } from "../../../shared/types";
 import { ONBOARDING_CHAT_WINDOW_DAYS, ONBOARDING_CHAT_WINDOW_MS } from "../../../shared/onboardingChatWindow";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
-import { DAEX_IPHONE_APP_URL } from "../../../shared/productLinks";
 import { extractError, relativeWhen } from "../../lib/format";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
@@ -28,11 +24,10 @@ import { chatImportKey, queueChatImports } from "../../onboarding/pendingChatImp
 import { requestAddProject } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
 import { ProviderLogo } from "../shared/ProviderLogos";
-import { AdeQrCode } from "../ui/AdeQrCode";
-import { Dialog } from "../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 import { PortalContainerContext } from "../ui/portalContainer";
 import { FirstRunChatPicker, type ChatListState } from "./FirstRunChatPicker";
+import { FirstRunGithubStrip } from "./FirstRunGithubStrip";
 import { firstRunAgents } from "./firstRunAgentModel";
 import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -360,9 +355,6 @@ export function FirstRunProjects({
     loadChats(rootPath);
   }, [loadChats]);
   const closePicker = useCallback(() => setPickerRoot(null), []);
-  const [qrOpen, setQrOpen] = useState(false);
-  const openQr = useCallback(() => setQrOpen(true), []);
-  const closeQr = useCallback(() => setQrOpen(false), []);
 
   const allSelected = addable.length > 0 && chosen.length === addable.length;
   const toggleAll = useCallback(() => {
@@ -496,7 +488,7 @@ export function FirstRunProjects({
         </div>
       </section>
 
-      <DevicesStrip onExpandQr={openQr} />
+      <FirstRunGithubStrip />
 
       {error ? (
         <Banner
@@ -533,7 +525,6 @@ export function FirstRunProjects({
         </button>
       </footer>
 
-      <PhoneQrLightbox open={qrOpen} onClose={closeQr} container={gateEl} />
     </div>
   );
 }
@@ -747,96 +738,3 @@ function useProjectIcon(rootPath: string): string | null {
   return icon;
 }
 
-const PHONE_QR_TITLE = `Install ${BRAND.NAME} on your iPhone`;
-
-/**
- * The cross-machine half of tier one, shown to everyone: ADE is the same on
- * every device you sign in to. A QR for the phone (click for a bigger one),
- * one line for a computer.
- */
-function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
-  return (
-    <section className="ade-fr-devices" aria-label="Your other devices">
-      <div className="ade-fr-device">
-        <button
-          type="button"
-          className="ade-fr-qr"
-          aria-label={`Show a larger QR code for ${BRAND.NAME} on iPhone`}
-          title="Show larger"
-          onClick={onExpandQr}
-        >
-          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={40} />
-          <span className="ade-fr-qr-zoom" aria-hidden="true">
-            <ArrowsOut size={11} weight="bold" />
-          </span>
-        </button>
-        <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">{BRAND.NAME} for iPhone</span>
-          <span className="ade-fr-device-sub">Scan to install.</span>
-        </span>
-      </div>
-      <div className="ade-fr-device">
-        <span className="ade-fr-device-glyph">
-          <Desktop size={20} weight="duotone" />
-        </span>
-        <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">Another computer</span>
-          <span className="ade-fr-device-sub">Sign in there to sync.</span>
-        </span>
-      </div>
-    </section>
-  );
-}
-
-/**
- * The phone QR, big enough to scan from across a desk, in a pane of the
- * gate's own glass. The shared `Dialog` (portalled into the gate, so it draws
- * over the card with the gate's tokens) owns the scrim, the focus trap and
- * Escape; setup's Escape-to-skip leaves keys from an open dialog alone.
- */
-function PhoneQrLightbox({
-  open,
-  onClose,
-  container,
-}: {
-  open: boolean;
-  onClose: () => void;
-  /** The gate root. */
-  container: HTMLElement | null;
-}) {
-  const closeRef = useRef<HTMLButtonElement | null>(null);
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) onClose();
-      }}
-      title={`${BRAND.NAME} for iPhone`}
-      hideHeader
-      hideClose
-      container={container}
-      initialFocusRef={closeRef}
-      width={292}
-      bodyPadding={false}
-      scrollBody={false}
-      panelClassName="ade-fr-qr-panel"
-      // The gate's glass pane (`firstRunDevices.css`) instead of the dialog's card material.
-      material="none"
-      panelStyle={{ overflow: "visible" }}
-      bodyStyle={{ overflow: "visible" }}
-    >
-      <div className="ade-fr-qr-content">
-        <button ref={closeRef} type="button" className="ade-fr-qr-close" aria-label="Close" onClick={onClose}>
-          <X size={13} weight="bold" />
-        </button>
-        <span className="ade-fr-qr-big">
-          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={196} />
-        </span>
-        <span className="ade-fr-qr-caption">
-          <span className="ade-fr-device-title">{BRAND.NAME} for iPhone</span>
-          <span className="ade-fr-device-sub">Point your iPhone camera at the code to install it.</span>
-        </span>
-      </div>
-    </Dialog>
-  );
-}

@@ -77,7 +77,7 @@ struct NewChatCloudPick {
           sizePicked: sizePicked,
           menuOpen: menuOpen,
           words: CloudBalanceWords(account),
-          leftMilli: account?.hoursLeftMilli,
+          leftMilli: account?.displayHoursLeftMilli,
           refusal: macRefusal,
           ad: CloudAdPriceWords(account),
           loading: account == nil

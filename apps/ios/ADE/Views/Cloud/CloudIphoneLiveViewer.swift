@@ -209,6 +209,9 @@ struct CloudIphoneLiveViewer: View {
   }
   private var drawnAspect: CGFloat { turned ? (1.0 / baseAspect) : baseAspect }
   private var words: CloudBalanceWords { CloudBalanceWords(accountStore.account) }
+  private var minutesLeft: CloudIphoneStatus.Minutes? {
+    cloudPhoneMinutesShown(status?.minutes, account: accountStore.account)
+  }
 
   private var phonePriceNow: (short: String, reason: String?)? {
     guard let adWords = CloudAdPriceWords(accountStore.account), let price = adWords.pricing.phone,
@@ -488,7 +491,7 @@ struct CloudIphoneLiveViewer: View {
             .font(.headline)
             .foregroundStyle(.white)
           Spacer()
-          if let minutes = status.minutes {
+          if let minutes = minutesLeft {
             let left = words.phoneLeft(minutes)
             Text(left.text)
               .font(.caption.monospacedDigit())
@@ -751,7 +754,7 @@ struct CloudIphoneLiveViewer: View {
     }
     if let price = phonePriceNow?.short {
       parts.append(price)
-    } else if let minutes = status?.minutes {
+    } else if let minutes = minutesLeft {
       parts.append(words.phoneLeft(minutes).text)
     }
     parts.append("\(cloudIphoneIdleMinutes(status?.phone))m idle")

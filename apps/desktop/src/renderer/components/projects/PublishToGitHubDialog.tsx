@@ -28,7 +28,10 @@ export type PublishToGitHubDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   defaultRepoName: string;
-  onPublished: () => void;
+  /** Runs once the repository exists (before the person closes the done screen). */
+  onPublished: (result: PublishProjectResult) => void;
+  /** The computers that clone the project once it is published: the description names them. */
+  copyToNames?: readonly string[];
 };
 
 type PublishError = { code: string; message: string };
@@ -94,8 +97,8 @@ function publishLogin(status: { connected: boolean; userLogin: string | null; wr
 }
 
 const VISIBILITY = [
-  { value: true, label: "Private", detail: "Only you and people you invite", icon: LockSimple },
-  { value: false, label: "Public", detail: "Anyone on the internet can see it", icon: GlobeHemisphereWest },
+  { value: true, label: "Private", detail: "Only you and people you add", icon: LockSimple },
+  { value: false, label: "Public", detail: "Anyone can see it", icon: GlobeHemisphereWest },
 ] as const;
 
 /** GitHub's avatar for a login, or the GitHub mark while the owner is blank or not a login yet. */
@@ -126,6 +129,7 @@ export function PublishToGitHubDialog({
   onOpenChange,
   defaultRepoName,
   onPublished,
+  copyToNames = [],
 }: PublishToGitHubDialogProps) {
   // Publish is offered for a project with no GitHub remote, which has one
   // copy: the tab's. Every call goes to that copy's machine.
@@ -202,6 +206,7 @@ export function PublishToGitHubDialog({
       }, pin);
       setPublishedPrivate(isPrivate);
       setSuccess(result);
+      onPublished(result);
     } catch (err) {
       const code = extractCodeFromMessage(err);
       if (code === "github_not_connected") {
@@ -228,7 +233,7 @@ export function PublishToGitHubDialog({
     } finally {
       setPending(false);
     }
-  }, [description, isPrivate, ownerValidation.ok, pending, pin, trimmedName, trimmedOwner, validation.ok]);
+  }, [description, isPrivate, onPublished, ownerValidation.ok, pending, pin, trimmedName, trimmedOwner, validation.ok]);
 
   const handleSaveToken = useCallback(async () => {
     const token = tokenDraft.trim();
@@ -266,9 +271,8 @@ export function PublishToGitHubDialog({
   }, [error, pending]);
 
   const handleDone = useCallback(() => {
-    onPublished();
     onOpenChange(false);
-  }, [onOpenChange, onPublished]);
+  }, [onOpenChange]);
 
   // The repair lives in the Connections panel, which is a header popover — this
   // modal has to get out of its way first.
@@ -446,7 +450,9 @@ export function PublishToGitHubDialog({
       open={open}
       onOpenChange={onOpenChange}
       title="Publish to GitHub"
-      description="Create a repository and push this project to it."
+      description={copyToNames.length > 0
+        ? `Push it to GitHub so ${copyToNames.join(", ")} can get a copy.`
+        : "Create a repository and push this project to it."}
       icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
       size="md"
       focusKey="form"

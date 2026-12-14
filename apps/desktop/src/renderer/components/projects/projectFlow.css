@@ -67,7 +67,7 @@
 .ade-project-form {
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
   width: 100%;
   min-width: 0;
 }
@@ -134,7 +134,7 @@
   gap: 8px;
   border-radius: 10px;
 }
-.ade-project-repos, .ade-project-destinations, .ade-project-connect, .ade-project-link {
+.ade-project-repos, .ade-project-destinations, .ade-project-connect {
   overflow: hidden;
   border: 1px solid var(--project-edge);
   border-radius: 12px;
@@ -176,6 +176,21 @@
 :is(.ade-project-list-note, .ade-project-error, .ade-project-preview) svg { flex: none; }
 .ade-project-list-note { padding: 17px 13px; }
 .ade-project-error { color: var(--kit-crit); }
+/* The repo list's one quiet way to a repository GitHub doesn't share with the App yet. */
+.ade-project-more-repos {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 8px 13px;
+  border: 0;
+  border-top: 1px solid var(--project-edge);
+  background: none;
+  text-align: left;
+  font-size: 11.5px;
+  color: var(--kit-text-3);
+  cursor: pointer;
+}
+.ade-project-more-repos:hover { color: var(--project-accent); }
 .ade-project-preview svg { color: var(--project-accent); }
 .ade-project-form.ade-project-connect {
   gap: 14px;
@@ -238,42 +253,96 @@
   background: color-mix(in srgb, var(--project-focus) 12%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--project-focus) 40%, transparent);
 }
-.ade-project-more {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding-top: 18px;
-  border-top: 1px solid var(--kit-rule);
+/* What to add, first: a GitHub repo, a folder on a computer, or a new project. */
+.ade-project-ways {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--project-edge);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
 }
-.ade-project-more label {
+.ade-project-ways > button {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--kit-text-2);
+  justify-content: center;
+  gap: 9px;
   min-width: 0;
-}
-.ade-project-more select { max-width: 168px; min-width: 0; }
-.ade-project-link {
-  display: flex;
-  flex: 1 1 220px;
-  align-items: center;
-  gap: 11px;
-  padding: 12px;
-  font-size: 13px;
-  font-weight: 600;
-  text-align: left;
-  color: var(--color-fg);
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  font: 600 13px/1 var(--font-sans);
+  letter-spacing: -.01em;
+  color: var(--kit-text-2);
+  white-space: nowrap;
   cursor: pointer;
-  box-shadow: inset 0 1px color-mix(in srgb, var(--project-glint) 44%, transparent);
 }
-.ade-project-link small { display: block; margin-top: 2px; font-size: 11.5px; font-weight: 400; color: var(--kit-text-2); }
-.ade-project-link > svg { margin-left: auto; flex: none; color: var(--kit-text-3); }
-.ade-project-link:hover, .ade-project-form .ade-project-browse:hover {
-  border-color: color-mix(in srgb, var(--project-focus) 55%, transparent);
-  background: color-mix(in srgb, var(--project-focus) 8%, transparent);
+.ade-project-ways > button:hover:enabled { color: var(--color-fg); background: color-mix(in srgb, var(--color-fg) 4%, transparent); }
+.ade-project-ways > button:disabled { opacity: .45; cursor: default; }
+.ade-project-ways > button[aria-selected="true"] {
+  color: var(--color-fg);
+  background: color-mix(in srgb, var(--project-focus) 12%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--project-focus) 40%, transparent);
 }
-.ade-project-link:hover > svg { color: var(--project-accent); }
+.ade-project-ways .ade-project-well { width: 24px; height: 24px; border-radius: 7px; }
+/* Where a folder or new project is, and where copies go: two quiet lines,
+   a label column and its controls, no boxed list. */
+.ade-project-route {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: center;
+  gap: 10px 18px;
+  padding: 2px 0 6px;
+}
+.ade-project-source { position: relative; display: inline-flex; align-items: center; justify-self: start; min-width: 0; color: var(--project-blue); }
+.ade-project-source select {
+  appearance: none;
+  max-width: 260px;
+  height: 30px;
+  padding: 0 30px 0 31px;
+  border: 1px solid var(--project-edge);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
+  font: 500 12.5px/1 var(--font-sans);
+  color: var(--color-fg);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.ade-project-source select:hover:enabled { background: color-mix(in srgb, var(--color-fg) 6%, transparent); }
+.ade-project-source select:disabled { opacity: .5; cursor: default; }
+.ade-project-source-icon { position: absolute; left: 10px; pointer-events: none; }
+.ade-project-source-caret { position: absolute; right: 11px; pointer-events: none; color: var(--kit-text-3); }
+.ade-project-route-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.ade-project-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 220px;
+  height: 30px;
+  padding: 0 12px 0 10px;
+  border: 1px dashed var(--project-edge);
+  border-radius: 8px;
+  background: transparent;
+  font: 500 12.5px/1 var(--font-sans);
+  color: var(--kit-text-2);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color .15s var(--project-ease), border-color .15s var(--project-ease), color .15s var(--project-ease);
+}
+.ade-project-chip:hover:enabled { color: var(--color-fg); border-color: color-mix(in srgb, var(--color-fg) 26%, transparent); }
+.ade-project-chip[aria-pressed="true"] {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--project-focus) 60%, transparent);
+  background: color-mix(in srgb, var(--project-focus) 20%, transparent);
+  color: var(--color-fg);
+}
+.ade-project-chip:disabled { opacity: .5; cursor: default; }
+.ade-project-chip > svg { flex: none; }
+.ade-project-chip-mark { color: var(--project-accent); }
+.ade-project-route-note { font-size: 12px; color: var(--kit-text-3); }
 
 .ade-project-cloud.kit-card {
   background: var(--kit-card-bg);
@@ -337,8 +406,6 @@
       transition: transform 190ms var(--project-ease);
     }
     :is(.ade-project-flow, .ade-dialog-panel.ade-project-panel, .ade-project-cloud) button:enabled:active { transform: scale(.98); }
-    .ade-project-link > svg { transition: transform 240ms var(--project-ease); }
-    .ade-project-link:hover > svg { transform: translateX(2px); }
     .ade-project-title, .ade-project-repos, .ade-project-connect, .ade-project-view > :first-child, .ade-dialog-body > .ade-gh-publish-body {
       animation: project-enter 270ms var(--project-ease) backwards;
     }

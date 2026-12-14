@@ -21,6 +21,8 @@ import SwiftUI
 ///   each state (on, waiting for a Mac, stopped, couldn't start, drive lost);
 /// - `duo-cloud-mac-machine`: a stopped Mac's own page; `duo-cloud-mac-plans`:
 ///   the plans and sizes with the Mac's line and row.
+/// - `duo-cloud-no-github`: the page for a Free account whose free credits
+///   wait on GitHub (the server sends 0 of them): the connect card.
 enum CloudPreviews {
   static let names: Set<String> = [
     "duo-cloud", "duo-cloud-plans", "duo-cloud-sizes", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request",
@@ -28,7 +30,7 @@ enum CloudPreviews {
     "duo-cloud-sponsored-ad-below", "duo-cloud-sponsored-ad-above-prompt", "duo-cloud-sponsored-ad-inline",
     "duo-cloud-sponsored-ad-question", "duo-cloud-sponsored-ad-midturn",
     "duo-cloud-sponsored-asleep-question", "duo-cloud-sponsored-asleep-approval",
-    "duo-cloud-mac", "duo-cloud-mac-machine", "duo-cloud-mac-plans",
+    "duo-cloud-mac", "duo-cloud-mac-machine", "duo-cloud-mac-plans", "duo-cloud-no-github",
     "duo-cloud-lane-approval", "duo-cloud-lane-approval-mac", "duo-cloud-lane-approval-iphone",
   ]
 
@@ -73,6 +75,7 @@ enum CloudPreviews {
     let smallCosts = ["duo-cloud-sponsored-settings-gpc", "duo-cloud-sponsored-settings-lapsed", "duo-cloud-sponsored-settings-abroad"].contains(name)
     var json = smallCosts ? listJSON().replacingOccurrences(of: #""multiplierMilli":0,"tier":"small""#, with: #""multiplierMilli":500,"tier":"small""#) : listJSON()
     if name.hasPrefix("duo-cloud-mac") { json = withMacJSON(json) }
+    if name == "duo-cloud-no-github" { json = withNoGitHubJSON(json) }
     guard let list = try? JSONDecoder().decode(CloudPhoneList.self, from: Data(json.utf8)) else { return nil }
     let limits = CloudPhoneLimits(
       unattendedSpend: true,
@@ -593,6 +596,18 @@ enum CloudPreviews {
 
   /// The fixture with the DAEX Cloud Mac offered (`catalog.mac`, sample words
   /// as the server sends them) and one Mac lane in each state.
+  /// `duo-cloud-no-github`: the fixture account on Free, its free credits held for GitHub (0 of them sent, no invite credits).
+  private static func withNoGitHubJSON(_ json: String) -> String {
+    let swaps: [(String, String)] = [
+      (#""account":{"plan":"paid","planId":"pro","rules":"paid","#, #""account":{"plan":"free","planId":"free","rules":"free","#),
+      (#""hours":{"includedMilli":600000,"usedMilli":117500,"leftMilli":482500,"percentUsed":19.6,"state":"none"}"#,
+       #""hours":{"includedMilli":0,"usedMilli":0,"leftMilli":0,"percentUsed":0,"state":"none"}"#),
+      (#""earnedHours":{"leftMilli":40000,"usedThisPeriodMilli":0,"grantedMilli":40000}"#, #""earnedHours":{"leftMilli":0,"usedThisPeriodMilli":0,"grantedMilli":0}"#),
+      (#""freePlan":{"state":"claimed","sentence":null}"#, #""freePlan":{"state":"claimed","sentence":null,"github":{"state":"no_github"}}"#),
+    ]
+    return swaps.reduce(json) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+  }
+
   private static func withMacJSON(_ json: String) -> String {
     let minute = 60_000.0
     let unsupported = #""unsupported":["resize","disk_grow","copy","move","update","backup","public_ports","signed_url","auto_sleep","machine_launch"]"#

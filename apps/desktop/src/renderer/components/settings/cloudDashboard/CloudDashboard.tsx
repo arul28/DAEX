@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
+import { githubConnectInProgress, subscribeGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { AppleLogo, ArrowsOutLineVertical, Cpu, Desktop, MagnifyingGlass, Stop, Trash } from "@phosphor-icons/react";
 import { CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText, cloudMachineAllows, type CloudComputerAction } from "../../../../shared/cloudMac";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
@@ -10,6 +12,7 @@ import {
   type CloudAccountBanner,
   cloudAccountComputers,
   cloudEarnedHoursOf,
+  cloudCreditsWaitingForGithub,
   cloudExtraHourCentsOf,
   cloudFreePlanOf,
   cloudFreePlanRefusedText,
@@ -465,12 +468,13 @@ function CloudHero({
 }) {
   const heroRef = useRef<HTMLElement | null>(null);
   useStillWhenHidden(heroRef);
+  // A connect still opening GitHub: the link waits, so a second press can't race it.
+  const githubStarting = useSyncExternalStore(subscribeGithubAccountApp, () => githubConnectInProgress()?.kind === "starting");
   const words = cloudUnitWords(account);
   const catalog = cloudCatalogOf(account);
   const hours = account.hours;
   const earned = cloudEarnedHoursOf(account).leftMilli;
   const hoursPct = hours.includedMilli > 0 ? (hours.leftMilli / hours.includedMilli) * 100 : 0;
-  const level = usageLeftLevel(hoursPct);
   // Small is free unless the account's catalog rates it (Free, sponsored cards off): then its time left shows too.
   const smallRateMilli = cloudSmallRateMilli(catalog);
   // Under Pricing v3, Free's Small with ads on is free: a message still starts it at 0 credits.
@@ -487,9 +491,16 @@ function CloudHero({
   const freePlan = cloudFreePlanOf(account);
   const blockedSentence = account.rules === "free" ? cloudFreePlanRefusedText(account, isWebClientMode() ? "browser" : "app") : null;
   // The free plan's GitHub rules hold its hours: one line here, the plan card says what to do.
-  const githubLine = account.rules === "free" && freePlan.github ? cloudFreeGithubHeroLine(freePlan.github) : null;
+  // Not on a refused plan: GitHub doesn't lift the refusal, its sentence says why.
+  const githubLine = account.rules === "free" && freePlan.state !== "refused" && freePlan.github ? cloudFreeGithubHeroLine(freePlan.github) : null;
   const period = heroPeriodChip(account);
   const held = hours.includedMilli <= 0 && (githubLine || blockedSentence) && account.rules === "free";
+  // Held credits aren't spent ones: no amber or red "running low" on a balance nobody used.
+  const level = held ? null : usageLeftLevel(hoursPct);
+  // No GitHub yet: the plan's free credits waiting for it (never "0 of 500"), and the one click that turns them on.
+  // Invite credits keep their own line below (they run computers now).
+  const waitingForGithub = cloudCreditsWaitingForGithub(account);
+  const noGithub = waitingForGithub.totalMilli > 0;
   const scrollTo = (id: string) => {
     const element = document.getElementById(id);
     element?.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
@@ -508,7 +519,11 @@ function CloudHero({
   const keepsGoing = extra.available && extra.enabled;
   // Small never uses credits (unless the catalog rates it), so only the bigger sizes pause.
   // Free credits held (GitHub rules, or another account used them here) don't come back at the reset, and nothing runs.
-  const pauseLine = held
+  const pauseLine = noGithub
+    ? earned > 0
+      ? "Your credits from invites run your computers now. Once GitHub is connected, the free credits do too."
+      : "Once GitHub is connected, cloud computers run on your free credits."
+    : held
     ? earned > 0
       ? "Your credits from invites run your computers. Once they're used, cloud computers wait until the free plan's check clears, or you pick a paid plan."
       : "Cloud computers wait until the free plan's check clears, or you pick a paid plan."
@@ -530,33 +545,42 @@ function CloudHero({
         <div className="adecd-hero-part adecd-hero-balance" role="group" aria-label={leftLabel} data-level={level}>
           <span className="adecd-label" title={`${cloudSmallHoursSentence(catalog, words)} ${words.unitSentence}`.trim()}>{leftLabel}</span>
           <div className="adecd-hours-num">
-            <b className="kit-num" data-face="ui">{words.num(hours.leftMilli)}</b>
+            <b className="kit-num" data-face="ui">{words.num(noGithub ? waitingForGithub.leftMilli : hours.leftMilli)}</b>
             {/* Free hours held (GitHub rules, or another account used them here): the plan's own number, on hold, never "of 0". */}
-            <span>{held ? `of ${words.num(planTotal)}, on hold` : `of ${words.num(planTotal)}`}</span>
+            <span>{noGithub ? `free ${words.noun} with GitHub` : held ? `of ${words.num(planTotal)}, on hold` : `of ${words.num(planTotal)}`}</span>
             {/* The plan's lit windows, as art: the computers' count lives in the lanes card's head. */}
             <ComputerWindows total={computers.total} limit={computers.limit} awake={account.computers.awake} />
           </div>
-          <div className="adecd-bar" role="img" aria-label={barAria}>
-            {barParts.map((part) => (
-              <span key={part.key} data-part={part.key} style={{ flexGrow: part.milli / barTotal }} />
-            ))}
-          </div>
-          <ul className="adecd-legend" aria-hidden="true">
-            {parts.map((part) => (
-              <li key={part.key} data-part={part.key}><i />{part.label} <b className="kit-num">{words.num(part.shownMilli)}</b></li>
-            ))}
-          </ul>
+          {/* No GitHub yet: the free credits aren't on, so no bar or legend under them; the number above is what connecting turns on. */}
+          {noGithub ? null : (
+            <>
+              <div className="adecd-bar" role="img" aria-label={barAria}>
+                {barParts.map((part) => (
+                  <span key={part.key} data-part={part.key} style={{ flexGrow: part.milli / barTotal }} />
+                ))}
+              </div>
+              <ul className="adecd-legend" aria-hidden="true">
+                {parts.map((part) => (
+                  <li key={part.key} data-part={part.key}><i />{part.label} <b className="kit-num">{words.num(part.shownMilli)}</b></li>
+                ))}
+              </ul>
+            </>
+          )}
           <ul className="adecd-hours-notes">
             {blockedSentence ? <li data-tone="warn">{blockedSentence}</li> : null}
-            {githubLine ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
+            {/* No GitHub yet: the line about it is the "when" line below, with its Connect GitHub link (the plan card's banner says the rest). */}
+            {githubLine && !noGithub ? <li data-tone="warn">{githubLine} <button type="button" className="adecd-linkish" onClick={toPlans}>See how</button></li> : null}
             {worth || forecast ? <li>{[worth, forecast].filter(Boolean).join(" ")}</li> : null}
-            {earned > 0 ? <li data-tone="lamp">{`${words.milli(earned)} from invites, used after your plan's. They never expire.`}</li> : null}
+            {/* No GitHub yet: invite credits run computers first (the "when" line says so). */}
+            {earned > 0 ? <li data-tone="lamp">{`${words.milli(earned)} from invites${noGithub ? "" : ", used after your plan's"}. They never expire.`}</li> : null}
             {/* What happens at zero: one line, with the same link the old card had. */}
             <li className="adecd-hero-when" data-on={keepsGoing || undefined}>
               {keepsGoing
                 ? `When credits run out, computers keep going on extra credits at ${words.scale === 1 ? `${formatCloudCentsPerHour(extraCents)} each` : words.extraPrice(extraCents)}, billed after use.${extra.usedMilli > 0 ? ` ${words.milli(extra.usedMilli)} extra this month.` : ""}`
                 : `${pauseLine}${account.plan === "free" && !held ? ` Paid plans can keep going ${words.scale === 1 ? `for ${formatCloudCentsPerHour(catalog.extraHourCents)} ${words.perUnit}` : `at ${words.extraPrice(catalog.extraHourCents)}`}.` : ""}`}
-              {extra.available ? (
+              {noGithub ? (
+                <> <button type="button" className="adecd-linkish" disabled={githubStarting} onClick={() => connectGithubForCloud("cloud_dashboard")}>Connect GitHub</button></>
+              ) : extra.available ? (
                 <> <button type="button" className="adecd-linkish" onClick={toExtra}>{extra.enabled ? "Change" : "Turn on extra credits"}</button></>
               ) : account.plan === "free" ? (
                 <> <button type="button" className="adecd-linkish" onClick={toPlans}>See paid plans</button></>

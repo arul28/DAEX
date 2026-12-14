@@ -821,7 +821,7 @@ struct WorkIosDeviceToolTabView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       #endif
     } else {
-      let minsHint = cloudStatus?.minutes.map { words.phoneLeft($0).text }
+      let minsHint = cloudPhoneMinutesShown(cloudStatus?.minutes, account: accountStore.account).map { words.phoneLeft($0).text }
       WorkToolStateView(
         tab: .ios,
         title: isStarting ? "Starting \(Brand.cloudName) iPhone…" : "\(Brand.cloudName) iPhone",

@@ -3,7 +3,7 @@ import {
   credentialPathKey,
   type SyncCredentialStore,
 } from "./credentialStore";
-import { updateCredentialKeySync } from "./updateCredentialKey";
+import { updateCredentialKeySync } from "../../../../desktop/src/shared/updateCredentialKey";
 
 /**
  * The one-way migration that moves file-backed credentials out of the
