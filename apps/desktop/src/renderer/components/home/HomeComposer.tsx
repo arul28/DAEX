@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CaretDown, Check, CircleNotch, GitBranch, GitFork, GithubLogo } from "@phosphor-icons/react";
+import { ArrowUpRight, CaretDown, Check, GitBranch, GitFork } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useNavigate } from "react-router-dom";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
-import { adeCloudBinding } from "../../../shared/adeCloud/binding";
-import { CLOUD_CONNECT_GITHUB_TITLE } from "../../../shared/adeCloud";
-import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
@@ -37,11 +34,8 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { localBindingFromRecent } from "../app/projectTabGrouping";
 import { AgentChatComposer } from "../chat/AgentChatComposer";
-import { AdeCloudTray } from "../chat/AdeCloudComposerParts";
-import { adeCloudAccountBlock, runAdeCloudTrayAction, useGithubRepoAccessBlock } from "../chat/useAdeCloudDraft";
-import { GitHubAccessCard } from "../projects/GitHubAccessCard";
+import { adeCloudAccountBlock, runAdeCloudTrayAction, type AdeCloudTrayAction } from "../chat/useAdeCloudDraft";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
-import { addRepoToAccount } from "../projects/useAddToAccount";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { extractError } from "../../lib/format";
 import { readAccountLaunchDefaults } from "../chat/accountLaunchDefaults";
@@ -65,11 +59,13 @@ import { cn } from "../ui/cn";
 import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_CLASS } from "../ui/paneMenuTokens";
 import { Z_LAYERS } from "../ui/zLayers";
 import { HomeProjectPicker, type HomeProjectAction } from "./HomeProjectPicker";
+import { HOME_CLOUD_OPTION_ID, HomeCloudSlot, homeCloudGate, useHomeCloudRepoAccess, useHomeCloudTarget, type HomeMachineChoice } from "./homeCloudTarget";
 import { captureHomePromptSent } from "./homeAnalytics";
 import { HOME_SHELF_TRIGGER_CLASS } from "./homeShelfStyles";
 import { isHeldAttachmentPath } from "../chat/heldChatAttachments";
 import { showToast } from "../app/toast/toastStore";
 import {
+  HOME_PROJECTLESS_CHAT_LABEL,
   homePickerPlaceholder,
   homePickKey,
   homePickLabel,
@@ -92,8 +88,6 @@ const NO_ATTACHMENTS: AgentChatFileRef[] = [];
 /** A failed model status read is tried this many times, this far apart (times the try). */
 const AI_STATUS_READ_ATTEMPTS = 3;
 const AI_STATUS_RETRY_MS = 1_500;
-/** Run on's DAEX Cloud row for a project that has no cloud pick yet (not on the account, or not on GitHub). */
-const HOME_CLOUD_OPTION_ID = "home-cloud";
 /** Run on's one row for a projectless chat: it runs on the person's own computer. */
 const HOME_PERSONAL_OPTION_ID = "home-personal";
 const NO_LANES: LaneSummary[] = [];
@@ -325,6 +319,7 @@ export default function HomeComposer({
   groups,
   selected,
   onSelectTarget,
+  onOpenTarget,
   webMode,
   hasOwnComputer,
   showChatWithoutProject,
@@ -341,6 +336,7 @@ export default function HomeComposer({
   groups: HomeProjectPickerGroups;
   selected: HomePickerSelection | null;
   onSelectTarget: (selection: HomePickerSelection) => void;
+  onOpenTarget?: (selection: HomePickerSelection) => void;
   webMode: boolean;
   hasOwnComputer: boolean;
   showChatWithoutProject: boolean;
@@ -381,14 +377,11 @@ export default function HomeComposer({
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   // Send pressed with nowhere to send: one line above the box, gone once a destination is picked.
   const [sendHint, setSendHint] = useState<string | null>(null);
-  useEffect(() => {
-    if (selected) setSendHint(null);
-  }, [selected]);
   const [focusRequest, setFocusRequest] = useState(() => (autoFocus ? 1 : 0));
   const [aiStatusEntry, setAiStatusEntry] = useState<{ scopeKey: string; status: AiSettingsStatus } | null>(null);
   // The destination whose model status could not be read after every try.
   const [aiStatusFailedScope, setAiStatusFailedScope] = useState<string | null>(null);
-  const [machine, setMachine] = useState<{ project: string; key: string } | null>(null);
+  const [machine, setMachine] = useState<HomeMachineChoice | null>(null);
   const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>("new-lane");
   const [modelChoice, setModelChoice] = useState<{
     id: string;
@@ -428,67 +421,22 @@ export default function HomeComposer({
     if (selected.kind === "project") return selected.picks;
     return [{ kind: "local", rootPath: selected.rootPath, binding: localBindingFromRecent(selected) }];
   }, [selected]);
-  // DAEX Cloud is always on Run on. A project the account doesn't list yet
-  // (a local folder with a GitHub origin) gets its cloud pick once it is
-  // added to the account; one not on GitHub picks the row and is offered
-  // Publish to GitHub instead.
-  const cloudPickOfProject = picks.find((candidate) => candidate.kind === "cloud") ?? null;
-  const projectOrigin = selected?.kind === "project"
-    ? selected.row.rp.gitOriginUrl ?? selected.row.rp.remote?.gitOriginUrl ?? null
-    : null;
-  const projectOnGithub = githubRepoOf(projectOrigin) != null;
-  const syntheticCloudChosen = selected != null
-    && selected.kind !== "personal"
-    && !cloudPickOfProject
-    && machine?.project === selected.id
-    && machine.key === HOME_CLOUD_OPTION_ID;
-  const [accountCloud, setAccountCloud] = useState<{
-    selectedId: string;
-    pick: HomeExecutionPick | null;
-    error: string | null;
-  } | null>(null);
-  const accountCloudForSelection = syntheticCloudChosen && accountCloud?.selectedId === selected?.id ? accountCloud : null;
-  const pick = syntheticCloudChosen
-    ? accountCloudForSelection?.pick ?? undefined
-    : machine && machine.project === selected?.id
-      ? picks.find((candidate) => homePickKey(candidate) === machine.key)
-      : picks[0];
-  const isCloudTarget = pick?.kind === "cloud" || syntheticCloudChosen;
+  const {
+    cloudPickOfProject,
+    projectOrigin,
+    projectOnGithub,
+    syntheticCloudChosen,
+    pick,
+    isCloudTarget,
+    accountAddError,
+    retryAccountAdd,
+  } = useHomeCloudTarget({ selected, picks, machine, setMachine });
   const personal = selected?.kind === "personal";
-  const github = useGithubAccountApp();
-  // A GitHub project picked for DAEX Cloud that the account doesn't list:
-  // add it (one account call), then run there. Not on GitHub: no call.
-  const selectedId = selected?.id ?? null;
+  const pickKey = pick ? homePickKey(pick) : null;
   useEffect(() => {
-    if (!syntheticCloudChosen || !selectedId || !projectOnGithub || !projectOrigin) return undefined;
-    // Settled for this project (added, or refused with a reason): no second call.
-    if (accountCloud?.selectedId === selectedId && (accountCloud.pick || accountCloud.error)) return undefined;
-    let cancelled = false;
-    const displayName = selected?.kind === "project" ? selected.displayName : "";
-    const iconDataUrl = selected?.kind === "project" ? selected.row.iconDataUrl : null;
-    setAccountCloud({ selectedId, pick: null, error: null });
-    void addRepoToAccount(projectOrigin).then(({ answer, accountChanged }) => {
-      if (cancelled || accountChanged) return;
-      if (!answer.ok) {
-        setAccountCloud({ selectedId, pick: null, error: answer.message });
-        return;
-      }
-      const binding = adeCloudBinding({
-        accountProjectId: answer.project.id,
-        displayName,
-        gitOriginUrl: projectOrigin,
-        iconDataUrl,
-      });
-      setAccountCloud({ selectedId, pick: { kind: "cloud", binding }, error: null });
-    }, (error: unknown) => {
-      if (!cancelled) setAccountCloud({ selectedId, pick: null, error: extractError(error) });
-    });
-    return () => {
-      cancelled = true;
-    };
-    // `selected` follows `selectedId`.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectOnGithub, projectOrigin, selectedId, syntheticCloudChosen]);
+    if (selected) setSendHint(null);
+  }, [selected, pickKey]);
+  const github = useGithubAccountApp();
   const cloudCatalog = useCloudModelCatalog(isCloudTarget).catalog;
   const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
@@ -696,7 +644,10 @@ export default function HomeComposer({
     if (!text.trim() && attachments.length === 0) return;
     // No destination yet: say what to pick, and keep the draft.
     if (!selected || (!personal && !pick)) {
-      if (!selected) setSendHint(showChatWithoutProject ? "Pick a project or Projectless chat first." : "Pick a project first.");
+      if (!selected) setSendHint(showChatWithoutProject ? `Pick a project or ${HOME_PROJECTLESS_CHAT_LABEL} first.` : "Pick a project first.");
+      // DAEX Cloud says why above the box while it adds the project; a Run-on
+      // choice that went away (its computer left) says nothing on its own.
+      else if (!syntheticCloudChosen) setSendHint("Pick where it runs first.");
       return;
     }
     // Files kept on this device for another destination have no copy on this
@@ -807,13 +758,8 @@ export default function HomeComposer({
         ? homePickKey(pick)
         : null;
 
-  // Picked DAEX Cloud, and something stands before Send: the project isn't on
-  // GitHub yet (Publish), GitHub isn't connected (Connect), DAEX for GitHub
-  // can't reach the repository (Select or Install), or the account add runs.
-  const cloudRepoAccess = useGithubRepoAccessBlock(
-    projectOrigin,
-    isCloudTarget && projectOnGithub && github.connected,
-  );
+  // Picked DAEX Cloud, and something stands before Send (`homeCloudGate`).
+  const cloudRepoAccess = useHomeCloudRepoAccess(projectOrigin, isCloudTarget && projectOnGithub && github.connected);
   const openProjectAndPublish = useCallback(async () => {
     const local = picks.find((candidate) => candidate.kind === "local");
     if (!local || local.kind !== "local") {
@@ -828,57 +774,21 @@ export default function HomeComposer({
       showToast({ tone: "error", title: "Couldn't open the project", message: extractError(error) });
     }
   }, [navigate, picks]);
-  const githubHold = cloudNotice?.hold?.reason === "no_github";
-  const cloudGate = !isCloudTarget
-    ? null
-    : syntheticCloudChosen && !projectOnGithub
-      ? { kind: "publish" as const, blocked: `${BRAND.CLOUD_NAME} gets your code from GitHub. Publish this project first.` }
-      : githubHold || (github.loaded && github.supported && !github.connected && !cloudPickOfProject && syntheticCloudChosen)
-        ? { kind: "connect" as const, blocked: githubHold ? CLOUD_CONNECT_GITHUB_TITLE : null }
-        : cloudRepoAccess
-          ? { kind: "access" as const, blocked: `${BRAND.NAME} can't reach ${cloudRepoAccess.repo} yet.` }
-          : syntheticCloudChosen && accountCloudForSelection?.error
-            ? { kind: "add-failed" as const, blocked: accountCloudForSelection.error }
-            : syntheticCloudChosen && !pick
-              ? { kind: "preparing" as const, blocked: `Getting ${BRAND.CLOUD_NAME} ready for this project…` }
-              : null;
-  const cloudSlot = cloudGate?.kind === "publish" ? (
-    <div className="adec-tray flex items-center gap-2.5 px-3 py-2 text-[12px]" data-testid="home-cloud-publish">
-      <GithubLogo size={15} weight="fill" className="shrink-0 text-fg/80" aria-hidden />
-      <span className="min-w-0 flex-1 text-fg/85">{BRAND.CLOUD_NAME} gets your code from GitHub.</span>
-      <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => void openProjectAndPublish()}>
-        Publish to GitHub
-      </button>
-    </div>
-  ) : cloudGate?.kind === "connect" ? (
-    <GitHubAccessCard
-      compact
-      state="not_connected"
-      entry="home_composer"
-      title={CLOUD_CONNECT_GITHUB_TITLE}
-      description=""
-      className="adec-tray px-3 py-2"
-      testId="home-cloud-github"
-    />
-  ) : cloudGate?.kind === "access" && cloudRepoAccess ? (
-    <GitHubAccessCard
-      compact
-      state={cloudRepoAccess.state}
-      entry="home_composer"
-      repo={cloudRepoAccess.repo}
-      owner={cloudRepoAccess.owner}
-      manageUrl={cloudRepoAccess.manageUrl}
-      className="adec-tray px-3 py-2"
-      testId="home-cloud-github-access"
-    />
-  ) : cloudGate?.kind === "add-failed" || cloudGate?.kind === "preparing" ? (
-    <div className="adec-tray flex items-center gap-2.5 px-3 py-2 text-[12px] text-muted-fg" role="status">
-      {cloudGate.kind === "preparing" ? <CircleNotch size={13} className="shrink-0 animate-spin" aria-hidden /> : null}
-      <span className="min-w-0 flex-1">{cloudGate.blocked}</span>
-    </div>
-  ) : cloudNotice ? (
-    <AdeCloudTray notice={cloudNotice} onAction={(action) => runAdeCloudTrayAction(action, navigate, "home_composer")} />
-  ) : null;
+  const cloudGate = homeCloudGate({
+    isCloudTarget,
+    syntheticCloudChosen,
+    projectOnGithub,
+    hasPick: pick != null,
+    githubHold: cloudNotice?.hold?.reason === "no_github",
+    githubNeedsConnect: github.loaded && github.supported && !github.connected && !cloudPickOfProject && syntheticCloudChosen,
+    access: cloudRepoAccess,
+    accountAddError,
+  });
+  const onCloudTrayAction = (action: AdeCloudTrayAction) => {
+    if (action === "publish") void openProjectAndPublish();
+    else if (action === "retry") retryAccountAdd();
+    else runAdeCloudTrayAction(action, navigate, "home_composer");
+  };
 
   return (
     <ChatChromeTintContext.Provider value={chatChromeTint}>
@@ -937,11 +847,9 @@ export default function HomeComposer({
             effortSelectionLocked={locked}
             permissionModeLocked={locked}
             sendBlockedReason={cloudGate?.blocked ?? (cloudNotice?.tone === "blocked" ? cloudNotice.message : null)}
-            aboveComposerSlot={cloudSlot ?? (sendHint ? (
-              <div className="adec-tray flex items-center gap-2 px-3 py-2 text-[12px] text-fg/80" role="status" data-testid="home-send-hint">
-                {sendHint}
-              </div>
-            ) : null)}
+            aboveComposerSlot={(
+              <HomeCloudSlot gate={cloudGate} accountNotice={cloudNotice} sendHint={sendHint} onAction={onCloudTrayAction} />
+            )}
             sessionProvider={provider}
             interactionMode={controls.interactionMode}
             claudePermissionMode={controls.claudePermissionMode}
@@ -1009,6 +917,7 @@ export default function HomeComposer({
               setLaneChoice("new-lane");
               onSelectTarget(target);
             }}
+            onOpenTarget={onOpenTarget}
             webMode={webMode}
             hasOwnComputer={hasOwnComputer}
             showChatWithoutProject={showChatWithoutProject}
@@ -1047,6 +956,19 @@ export default function HomeComposer({
                 onChange={setLaneChoice}
               />
             </>
+          ) : null}
+          {selected && onOpenTarget ? (
+            <button
+              type="button"
+              disabled={locked}
+              data-testid="home-open-project-btn"
+              title={personal ? "Open projectless chats" : `Open ${selected.displayName}`}
+              className={cn(HOME_SHELF_TRIGGER_CLASS, "ml-auto text-fg/80 hover:text-fg")}
+              onClick={() => onOpenTarget(selected)}
+            >
+              <span>{personal ? "Open chats" : "Open project"}</span>
+              <ArrowUpRight size={12} weight="bold" aria-hidden />
+            </button>
           ) : null}
         </div>
       </div>

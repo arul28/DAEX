@@ -5,7 +5,7 @@ import { createRepeatedFailureGate } from "../logging/repeatedFailure";
 import { appGrantAllowsCapability, diagnoseGitTransportMissingReason, gateAppCandidates } from "../../../shared/github/githubAppGrant";
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { GITHUB_CLI_SIGN_IN_REQUIRED, githubCliCredentialInventory, githubCliLoginEnv, githubCliOnlyFromCache } from "./githubConnectMode";
+import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE, githubCliCredentialInventory, githubCliLoginEnv, githubCliOnlyFromCache } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
 import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "./gitConfigOrigin";
 import type { GitHubIssueLike, GitHubIssuePatch } from "../../../shared/laneGitHubIssue";
@@ -1356,7 +1356,10 @@ export function createGithubService({
   // for ANY `origin` remote (GitLab/Bitbucket/etc.), while `repo` is populated
   // only when origin parses as GitHub. Callers use `hasOrigin` to hide the
   // Publish-to-GitHub CTA on projects with non-GitHub remotes.
-  const detectOrigin = async (): Promise<{ repo: GitHubRepoRef | null; hasOrigin: boolean }> => {
+  // `originUnknown` marks a failed read (a timeout, a broken repo) rather than
+  // git's own "No such remote" answer (exit 2), so no caller mistakes it for a
+  // project that is not on GitHub.
+  const detectOrigin = async (): Promise<{ repo: GitHubRepoRef | null; hasOrigin: boolean; originUnknown?: boolean }> => {
     const configOriginUrl = readOriginUrlFromGitConfig(projectRoot);
     if (configOriginUrl) {
       const repo = parseGitHubRepoFromRemoteUrl(configOriginUrl);
@@ -1368,7 +1371,11 @@ export function createGithubService({
       return { repo: await resolveGithubRepoRef(res.stdout), hasOrigin: true };
     }
     const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-    if (res.exitCode !== 0) return { repo: null, hasOrigin: false };
+    if (res.exitCode !== 0) {
+      return res.exitCode === 2 && !res.timedOut
+        ? { repo: null, hasOrigin: false }
+        : { repo: null, hasOrigin: false, originUnknown: true };
+    }
     const url = res.stdout.trim();
     if (!url) return { repo: null, hasOrigin: false };
     return { repo: await resolveGithubRepoRef(url), hasOrigin: true };
@@ -1637,7 +1644,7 @@ export function createGithubService({
     accountingFetchImpl: fetchGitHub,
     userAgent: "ade-desktop",
     defaultHeaders: { "x-github-api-version": GITHUB_REST_API_VERSION },
-    authMissingMessage: cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Connect GitHub in DAEX, or sign in with `gh auth login` or a personal access token on this computer.",
+    authMissingMessage: cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE,
     onFallback: ({ capability, fromSource, toSource }) => {
       logger.info("github.credential_fallback_used", {
         capability,
@@ -1693,7 +1700,7 @@ export function createGithubService({
       })
       : [...candidatePool];
     if (candidates.length === 0) {
-      throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Connect GitHub in DAEX, or sign in with `gh auth login` or a personal access token on this computer.");
+      throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
     }
 
     const baseUrl = "https://api.github.com";
@@ -2860,7 +2867,7 @@ export function createGithubService({
       if (!appOnly) {
         const err = new Error(cliOnly()
           ? GITHUB_CLI_SIGN_IN_REQUIRED
-          : "GitHub isn't connected. Connect GitHub in DAEX, or sign in with the gh CLI or a personal access token on this computer.") as Error & { code?: string };
+          : GITHUB_NOT_CONNECTED_MESSAGE) as Error & { code?: string };
         err.code = "github_not_connected";
         throw err;
       }
@@ -2870,7 +2877,7 @@ export function createGithubService({
       const existing = appLogin ? await getRepository(appLogin, args.name).catch(() => null) : null;
       if (!existing || existing.size > 0 || existing.isPrivate !== args.isPrivate) {
         const err = new Error(
-          "DAEX for GitHub can't create new repositories. Create an empty one with this name on GitHub and publish again, or sign in with the gh CLI or a token on this computer.",
+          `${BRAND.NAME} for GitHub can't create new repositories. Create an empty one with this name on GitHub and publish again, or sign in with the gh CLI or a token on this computer.`,
         ) as Error & { code?: string };
         err.code = "github_app_cannot_create_repo";
         throw err;
@@ -3210,7 +3217,7 @@ export function createGithubService({
 
     getTokenOrThrow(): string {
       const token = readAuthTokenSync().token;
-      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Connect GitHub in DAEX, or sign in with `gh auth login` or a personal access token on this computer.");
+      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
       return token;
     },
 
@@ -3222,7 +3229,7 @@ export function createGithubService({
 
     async getReadTokenOrThrowAsync(): Promise<string> {
       const token = (await readAuthToken("read")).token;
-      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Connect GitHub in DAEX, or sign in with `gh auth login` or a personal access token on this computer.");
+      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
       return token;
     },
 
@@ -3233,7 +3240,7 @@ export function createGithubService({
         const error = new Error(
           cliOnly()
             ? GITHUB_CLI_SIGN_IN_REQUIRED
-            : "GitHub auth missing. Connect GitHub in DAEX, or sign in with `gh auth login` or a personal access token on this computer.",
+            : GITHUB_AUTH_MISSING_MESSAGE,
         ) as Error & { code?: string };
         error.code = "GITHUB_AUTH_MISSING";
         throw error;

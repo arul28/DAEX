@@ -13,6 +13,7 @@ import { markPrivacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
+import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 
 // The notice system (popover, issue report), brain repair (confirm dialog,
 // issue report), and another-device QR panel load only when shown. Imported
@@ -45,18 +46,6 @@ function LegalLink({ href, children }: { href: string; children: string }) {
 
 /** After this long in the browser, the card also offers the link to copy. */
 const OFFER_LINK_AFTER_MS = 30_000;
-
-/** Through the main process on desktop: `navigator.clipboard` is not reliable there. */
-async function writeClipboard(value: string): Promise<boolean> {
-  const writeClipboardText = window.ade?.app?.writeClipboardText;
-  if (writeClipboardText) {
-    await writeClipboardText(value);
-    return true;
-  }
-  if (!navigator.clipboard?.writeText) return false;
-  await navigator.clipboard.writeText(value);
-  return true;
-}
 
 function LegalAgreementLine() {
   return (
@@ -124,7 +113,7 @@ export function GlassSignInCard({
     const timer = window.setTimeout(() => setLinkOffered(true), OFFER_LINK_AFTER_MS);
     return () => window.clearTimeout(timer);
   }, [phase]);
-  const { copy, copied } = useCopyToClipboard({ write: writeClipboard });
+  const { copy, copied } = useCopyToClipboard({ write: copyTextToClipboard });
   const browserFailed = phase === "awaiting" && !browser.opened;
   const offerCopy = Boolean(browser.authorizeUrl) && (browserFailed || linkOffered);
   const primaryLabel = phase === "starting"
@@ -225,14 +214,14 @@ export function GlassSignInCard({
           {otherDevice.available ? (
             <button
               type="button"
-              className="ade-glass-secondary ade-glass-device"
+              className="ade-glass-link ade-glass-device"
               disabled={!configured || otherDevice.starting}
               onClick={() => void otherDevice.begin()}
             >
               {otherDevice.starting
-                ? <CircleNotch size={16} weight="bold" className="animate-spin" />
-                : <DeviceMobile size={17} weight="regular" />}
-              Sign in from your phone or another device
+                ? <CircleNotch size={14} weight="bold" className="animate-spin" />
+                : <DeviceMobile size={15} weight="regular" />}
+              <span>Sign in from your phone or another device</span>
             </button>
           ) : null}
         </div>

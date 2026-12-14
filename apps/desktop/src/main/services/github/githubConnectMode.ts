@@ -1,4 +1,5 @@
 import type { GitHubCredentialSource } from "../../../shared/types/git";
+import { BRAND } from "../../../shared/brand";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { GITHUB_CONNECT_MODE_SETTING_KEY } from "../../../shared/githubConnectMode";
 import { accountSettingsCacheValue, readAccountSettingsCacheRows } from "../account/accountSettingsCacheFile";
@@ -22,6 +23,10 @@ export function githubCliOnlyFromCache(adeDir: string, getAccountUserId?: () => 
 }
 
 export const GITHUB_CLI_SIGN_IN_REQUIRED = "Sign in with the GitHub CLI on this computer. Run `gh auth login -h github.com -s repo -s workflow`.";
+/** No GitHub credential here. Starts "GitHub auth missing." (`expectedFailure.ts`, `prReadCache.ts` match it). */
+export const GITHUB_AUTH_MISSING_MESSAGE = `GitHub auth missing. Connect GitHub in ${BRAND.NAME}, or sign in with \`gh auth login\` or a personal access token on this computer.`;
+/** No credential that can write (`github_not_connected`). */
+export const GITHUB_NOT_CONNECTED_MESSAGE = `GitHub isn't connected. Connect GitHub in ${BRAND.NAME}, or sign in with the gh CLI or a personal access token on this computer.`;
 
 /** Only existing gh logins participate in credential selection in CLI-only mode. */
 export function githubCliCredentialInventory(

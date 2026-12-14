@@ -1368,7 +1368,7 @@ struct CloudGitHubRefusalAction: Equatable {
     } else {
       defaultLabel = "Connect GitHub"
     }
-    let url = installUrl.flatMap { URL(string: $0) }.flatMap { $0.scheme == "https" ? $0 : nil } ?? adeGitHubAppInstallURL
+    let url = installUrl.flatMap { URL(string: $0) }.flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil } ?? adeGitHubAppInstallURL
     self.init(label: actionLabel ?? defaultLabel, url: url)
   }
 }

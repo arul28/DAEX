@@ -201,6 +201,7 @@ export function PublishToGitHubDialog({
   const canSubmit = ownerValidation.ok && validation.ok && !pending && pin != null;
 
   const handleSubmit = useCallback(async () => {
+    const pin = pinRef.current;
     if (!ownerValidation.ok || !validation.ok || pending || !pin) return;
     setPending(true);
     setError(null);
@@ -245,7 +246,7 @@ export function PublishToGitHubDialog({
     } finally {
       setPending(false);
     }
-  }, [description, isPrivate, onPublished, ownerValidation.ok, pending, pin, trimmedName, trimmedOwner, validation.ok]);
+  }, [description, isPrivate, onPublished, ownerValidation.ok, pending, trimmedName, trimmedOwner, validation.ok]);
 
   const handleSaveToken = useCallback(async () => {
     const token = tokenDraft.trim();
@@ -253,6 +254,7 @@ export function PublishToGitHubDialog({
       setTokenError({ message: "Paste a personal access token first.", kind: "hint" });
       return;
     }
+    const pin = pinRef.current;
     setTokenSaving(true);
     setTokenError(null);
     try {
@@ -273,7 +275,7 @@ export function PublishToGitHubDialog({
     } finally {
       setTokenSaving(false);
     }
-  }, [pin, tokenDraft]);
+  }, [tokenDraft]);
 
   // After a failed publish, put the cursor where the fix goes. The fields are
   // disabled while publishing, so this waits for `pending` to clear.
@@ -392,21 +394,22 @@ export function PublishToGitHubDialog({
           actions={[{ label: "Back", variant: "secondary", onClick: back }]}
         >
           <div className="ade-gh-publish-body">
-            <GitHubAccessCard
-              state={github.connected ? "connected" : "not_connected"}
-              entry="repo_picker"
-              description="Connect GitHub to publish and get your free cloud computers."
-              onUseCli={() => setShowTokenForm(true)}
-              onConnected={() => {
-                setConnectMode(false);
-                if (!pinRef.current) return;
-                void window.ade.github.getStatus({ forceRefresh: true }, pinRef.current).then((status) => {
-                  const login = publishLogin(status);
-                  if (login) setOwner((current) => (current.trim() ? current : login));
-                }).catch(() => {});
-              }}
-            />
-            {github.connected ? (
+            {!github.connected ? (
+              <GitHubAccessCard
+                state="not_connected"
+                entry="repo_picker"
+                description="Connect GitHub to publish and get your free cloud computers."
+                onUseCli={() => setShowTokenForm(true)}
+                onConnected={() => {
+                  setConnectMode(false);
+                  if (!pinRef.current) return;
+                  void window.ade.github.getStatus({ forceRefresh: true }, pinRef.current).then((status) => {
+                    const login = publishLogin(status);
+                    if (login) setOwner((current) => (current.trim() ? current : login));
+                  }).catch(() => {});
+                }}
+              />
+            ) : (
               <Banner
                 layout="inline"
                 model={{
@@ -417,7 +420,7 @@ export function PublishToGitHubDialog({
                   actions: [{ label: "Use gh CLI · Paste a token", onClick: () => setShowTokenForm(true) }],
                 }}
               />
-            ) : null}
+            )}
           </div>
         </Dialog>
       );

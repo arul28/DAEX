@@ -53,33 +53,7 @@ export type AppInstallationGrant = {
   suspended: boolean;
   /** Where an owner reviews and approves the App's permission request. */
   manageUrl: string | null;
-  /**
-   * Lower-case `owner/name` of each repository a `selected` installation was
-   * given, when a surface read them (`GET /user/installations/{id}/repositories`).
-   * Absent or null: not read, so nothing is assumed either way.
-   */
-  repositories?: readonly string[] | null;
 };
-
-/** A repository as `owner/name`, or its parts. */
-export type AppGrantRepo = string | { owner: string; name: string };
-
-/**
- * Whether the installation includes `repo`: `covered` (installed on all
- * repositories, or the read list has it), `not_selected` (installed on
- * selected repositories and the read list doesn't have it) or `unknown`
- * (not installed, or the list wasn't read).
- */
-export function appGrantRepoCoverage(
-  grant: AppInstallationGrant | null | undefined,
-  repo: AppGrantRepo,
-): "covered" | "not_selected" | "unknown" {
-  if (!grant?.installed) return "unknown";
-  if (grant.repositorySelection === "all") return "covered";
-  if (grant.repositorySelection !== "selected" || !Array.isArray(grant.repositories)) return "unknown";
-  const fullName = (typeof repo === "string" ? repo : `${repo.owner}/${repo.name}`).trim().toLowerCase();
-  return grant.repositories.some((name) => name.toLowerCase() === fullName) ? "covered" : "not_selected";
-}
 
 /** What a request needs from the installation. `git` is git push, pull and fetch over https. */
 export type AppGrantCapability = "read" | "write" | "issue-write" | "git";
@@ -162,19 +136,11 @@ export function appGrantNeedsApproval(grant: AppInstallationGrant | null | undef
   return appGrantMissingPermissions(grant).length > 0;
 }
 
-/**
- * Whether the account App may serve a request that needs `capability` on this
- * owner. With `repo`, a write, an issue edit or git is also refused when the
- * installation is known to leave that repository out (`appGrantRepoCoverage`),
- * so an unselected repository never passes as granted. Reads still pass: a
- * public repository answers without the installation.
- */
+/** Whether the account App may serve a request that needs `capability` on this owner. */
 export function appGrantAllowsCapability(
   grant: AppInstallationGrant | null | undefined,
   capability: AppGrantCapability,
-  repo?: AppGrantRepo | null,
 ): boolean {
-  if (capability !== "read" && repo && appGrantRepoCoverage(grant, repo) === "not_selected") return false;
   switch (capability) {
     case "read":
       return true;
@@ -271,13 +237,7 @@ const isAppSource = (source: GitHubCredentialSource): boolean => source === "app
  */
 export async function gateAppCandidates<T extends { source: GitHubCredentialSource; token: string }>(
   candidates: readonly T[],
-  args: {
-    capability: AppGrantCapability;
-    owner: string | null;
-    readGrant: AppGrantReader;
-    /** The repository's name on `owner`, when known: a known-unselected repository skips the account App. */
-    repo?: string | null;
-  },
+  args: { capability: AppGrantCapability; owner: string | null; readGrant: AppGrantReader },
 ): Promise<T[]> {
   const out: T[] = [];
   let accountAppWithoutOwner: T | null = null;
@@ -301,7 +261,7 @@ export async function gateAppCandidates<T extends { source: GitHubCredentialSour
         continue;
       }
       const grant = await args.readGrant(args.owner, candidate.token, { identity: "account_app" });
-      if (appGrantAllowsCapability(grant, args.capability, args.repo ? { owner: args.owner, name: args.repo } : null)) out.push(candidate);
+      if (appGrantAllowsCapability(grant, args.capability)) out.push(candidate);
       continue;
     }
     out.push(candidate);

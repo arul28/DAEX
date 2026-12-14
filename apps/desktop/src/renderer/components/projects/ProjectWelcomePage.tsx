@@ -61,6 +61,7 @@ import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
   buildHomeProjectPickerGroups,
   defaultHomePickerSelection,
+  sameLocalFolder,
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
 import type { HomeProjectAction } from "../home/HomeProjectPicker";
@@ -783,6 +784,22 @@ export function ProjectWelcomePage() {
     syncComposerDraftOwner(accountStatus.userId ?? null);
   }, [accountStatus.userId, syncComposerDraftOwner]);
 
+  const handleOpenComposerTarget = useCallback(
+    (target: HomePickerSelection) => {
+      if (target.kind === "personal") {
+        if (webMode) void openWebChats();
+        else navigate("/bots");
+        return;
+      }
+      if (target.kind === "local-folder") {
+        void switchProjectToPath(target.rootPath);
+        return;
+      }
+      handleOpen(target.row.rp);
+    },
+    [handleOpen, navigate, openWebChats, switchProjectToPath, webMode],
+  );
+
   const handleSelectComposerTarget = useCallback((next: HomePickerSelection) => {
     setManualSelection(next);
   }, []);
@@ -799,7 +816,9 @@ export function ProjectWelcomePage() {
         );
         return saved ?? manualSelection;
       }
-      const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id);
+      // The same folder under a new row (the account list took it in) stays picked.
+      const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id)
+        ?? pickerGroups.allProjectItems.find((item) => sameLocalFolder(item, manualSelection));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
       if (updated) return updated;
     }
@@ -1132,6 +1151,7 @@ export function ProjectWelcomePage() {
                   groups={pickerGroups}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
+                  onOpenTarget={handleOpenComposerTarget}
                   webMode={webMode}
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
@@ -1272,6 +1292,7 @@ export function ProjectWelcomePage() {
                     groups={pickerGroups}
                     selected={selectedComposerTarget}
                     onSelectTarget={handleSelectComposerTarget}
+                    onOpenTarget={handleOpenComposerTarget}
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}

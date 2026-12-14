@@ -326,10 +326,23 @@
   padding: 0 4px;
 }
 
-/* Phone or another device: a real outlined control under the one primary. */
-.ade-glass-device {
-  margin-top: 2px;
+/* Phone or another device: plain underlined text link under the one primary. */
+.ade-glass-link.ade-glass-device {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--gate-text-2);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--color-fg) 42%, transparent);
+}
+
+.ade-glass-link.ade-glass-device:hover:not(:disabled) {
   color: var(--color-fg);
+  text-decoration-color: var(--color-fg);
 }
 
 .ade-glass-device svg {
@@ -694,7 +707,7 @@ html[data-motion="reduced"] .ade-gate *::after {
   from { opacity: .4; }
 }
 
-.ade-gate :is(.ade-glass-awaiting button, .ade-fr-add, .ade-fr-text-btn):focus-visible {
+.ade-gate :is(.ade-fr-add, .ade-fr-text-btn):focus-visible {
   outline: 2px solid currentColor;
   outline-offset: -2px;
 }
@@ -813,14 +826,14 @@ html[data-motion="reduced"] .ade-gate *::after {
 /* Who is signed in, at the header's right. */
 .ade-fr-account {
   margin-left: auto;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
-  max-width: 200px;
+  max-width: 280px;
   display: inline-flex;
   align-items: center;
   gap: 8px;
   height: 30px;
-  padding: 0 11px 0 4px;
+  padding: 0 9px 0 4px;
   border-radius: 999px;
   border: 1px solid var(--gate-glass-edge);
   background: var(--gate-chip-fill);
@@ -857,138 +870,21 @@ html[data-motion="reduced"] .ade-gate *::after {
   text-overflow: ellipsis;
 }
 
-.ade-fr-account-dot {
+.ade-fr-account-check {
   flex: 0 0 auto;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--color-success, #22c55e);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-success, #22c55e) 22%, transparent);
+  color: var(--color-success, #22c55e);
 }
 
 @media (max-width: 560px) {
   .ade-fr-account { display: none; }
 }
 
-/* The row sits right under the header now, above the projects list. */
-.ade-fr-projects .ade-fr-github {
-  margin-top: 18px;
-  padding: 12px;
-  border-radius: 14px;
-  border: 1px solid var(--gate-rule);
-  background: color-mix(in srgb, var(--color-bg) 14%, transparent);
-  transition: border-color 220ms ease, box-shadow 220ms ease;
-}
-
-.ade-fr-projects .ade-fr-github + .ade-fr-list {
-  margin-top: 12px;
-}
-
-/* The description wraps; the title stays one line. */
-.ade-fr-github .ade-fr-device-sub.ade-fr-github-sub {
-  white-space: normal;
-  overflow: visible;
-}
-
-.ade-fr-projects .ade-fr-github.ade-fr-github--loading {
-  min-height: 72px;
-  background: color-mix(in srgb, var(--color-bg) 8%, transparent);
-}
-
-/* Connected: one quiet line, no nag. */
-.ade-fr-projects .ade-fr-github.ade-fr-github--done {
-  gap: 7px;
-  padding: 8px 12px;
-  font-size: 12px;
-  color: var(--gate-text-2);
-}
-
-.ade-fr-github--done strong {
-  font-weight: 600;
-  color: var(--color-fg);
-}
-
-.ade-fr-github-done-mark {
-  flex-shrink: 0;
-  color: var(--color-success, #22c55e);
-}
-
-/* "Open from GitHub" before GitHub is connected draws the eye here once. */
-.ade-fr-projects .ade-fr-github[data-cue="true"] {
-  border-color: color-mix(in srgb, var(--gate-accent-text) 70%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--gate-violet) 22%, transparent);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  html:not([data-motion="reduced"]) .ade-fr-projects .ade-fr-github[data-cue="true"] {
-    animation: ade-fr-github-cue 700ms ease-out 2;
-  }
-}
-
-@keyframes ade-fr-github-cue {
-  0%, 100% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--gate-violet) 22%, transparent); }
-  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--gate-violet) 10%, transparent); }
-}
-
-/* The quiet Connect (another button on the card is the primary). */
-.ade-fr-github .ade-fr-github-connect.ade-glass-secondary {
-  flex: 0 0 auto;
-  width: auto;
-  height: 32px;
-  padding: 0 14px;
-  border-radius: 9px;
-  font-size: 12.5px;
-}
-
-/* While GitHub's page is open: where to finish, and the ways out beside it. */
-.ade-fr-github-waiting {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-}
-
-.ade-fr-github-finish {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--color-fg);
-}
-
-.ade-fr-github-waiting-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.ade-fr-github-waiting-actions .ade-fr-text-btn {
-  padding: 1px 4px;
-  font-size: 11.5px;
-  color: var(--gate-accent-text);
-}
-
-.ade-fr-github-cue {
-  align-self: center;
-  margin-left: auto;
-  padding: 0 14px;
-  font-size: 11.5px;
-  color: var(--gate-accent-text);
-}
-
 /* The footer's quiet exit while Connect GitHub is the card's primary. */
 .ade-glass-secondary.ade-fr-cta--quiet {
   width: auto;
-  height: 38px;
+  height: 36px;
   margin-left: auto;
-  padding: 0 18px;
+  padding: 0 16px;
+  border-radius: 10px;
   font-size: 13px;
-}
-
-@media (max-width: 560px) {
-  .ade-fr-github-waiting { align-items: flex-start; }
-  .ade-fr-github-cue { margin-left: 0; padding: 0 10px 8px; }
 }

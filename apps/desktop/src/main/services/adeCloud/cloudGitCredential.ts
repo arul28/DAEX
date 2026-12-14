@@ -175,16 +175,34 @@ async function githubRepoVisibility(
 
 /**
  * The launch's preflight: can a new cloud computer clone this repository?
- * The account's credential first (no network), then, only without one, the
- * repository's visibility. Never throws.
+ * The account's credential first (no network), then, only without one (or
+ * with `publicWithApp`), the repository's visibility. Never throws.
  */
 export async function cloudGitPreflight(
-  deps: AccountGitCredentialDeps & { fetch?: typeof fetch; timeoutMs?: number },
+  deps: AccountGitCredentialDeps & {
+    fetch?: typeof fetch;
+    timeoutMs?: number;
+    /**
+     * With the App as the only credential, also ask whether the repository
+     * is public (one more read). The composer sets it before it asks for an
+     * install; the launch does not wait on it, since the server lets a public
+     * repository through either way.
+     */
+    publicWithApp?: boolean;
+  },
   originUrl: string | null,
 ): Promise<CloudGitPreflight> {
   const credential = await accountGitCredential(deps);
-  if (credential.ok) return { ok: true, via: credential.source };
   const repo = githubRepoOf(originUrl);
+  if (credential.ok) {
+    // The App's token reaches only the repositories it was given; a public
+    // one clones without it, as the server's own check lets it through
+    // (`serverGitCheck`). So the composer never asks for an install there.
+    if (deps.publicWithApp && credential.source === "app" && repo && (await githubRepoVisibility(repo, deps)) === "public") {
+      return { ok: true, via: "public" };
+    }
+    return { ok: true, via: credential.source };
+  }
   // Not a GitHub origin: the launch's own refusal speaks for it.
   if (!repo) return { ok: true, via: "unknown", warning: `${BRAND.NAME} couldn't check this repository on GitHub.` };
   const visibility = await githubRepoVisibility(repo, deps);

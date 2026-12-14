@@ -145,6 +145,11 @@ let firstChatSetup: FirstChatSetup = null;
 /** Waits before reading the AI status again after a read failed. */
 const STATUS_RETRY_MS = [1_500, 4_000, 10_000] as const;
 
+/** Whether the tools cache says the free agent's (opencode) download failed. */
+function opencodeDownloadFailed(snapshot: { tools: { tool: string; status: string }[] }): boolean {
+  return snapshot.tools.some((tool) => tool.tool === "opencode" && tool.status === "failed");
+}
+
 /**
  * The first-chat step: once Work shows an empty chats list, start a new chat
  * in the primary lane with the first question in its composer and a cheap
@@ -203,8 +208,9 @@ function useFirstChatPrefill(active: boolean): {
           if (!cancelled) setSetup(firstChatSetup);
           if (model) await setOpenDraftModel({ modelId: model.id, rememberLaunchDefaults: false });
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           // Not kept: the step reads the status again in a moment.
+          console.warn("[tour] AI status read failed", error);
           firstChatSetup = null;
           const wait = STATUS_RETRY_MS[statusAttempt];
           if (cancelled || wait == null) return;
@@ -229,16 +235,15 @@ function useFirstChatPrefill(active: boolean): {
     });
     // The download can fail (network, disk): say so and offer a retry.
     const ai = window.ade?.ai;
-    const readFailed = (snapshot: { tools: { tool: string; status: string }[] }) =>
-      snapshot.tools.some((tool) => tool.tool === "opencode" && tool.status === "failed");
     let cancelled = false;
     void ai?.getToolsCache?.()
       .then((snapshot) => {
-        if (!cancelled) setInstallFailed(readFailed(snapshot));
+        if (!cancelled) setInstallFailed(opencodeDownloadFailed(snapshot));
       })
-      .catch(() => undefined);
+      // The tools event below still reports a failed download.
+      .catch((error: unknown) => console.warn("[tour] tools cache read failed", error));
     const stopFailed = typeof ai?.onToolsCacheEvent === "function"
-      ? ai.onToolsCacheEvent((snapshot) => setInstallFailed(readFailed(snapshot)))
+      ? ai.onToolsCacheEvent((snapshot) => setInstallFailed(opencodeDownloadFailed(snapshot)))
       : () => undefined;
     return () => {
       cancelled = true;
@@ -251,7 +256,7 @@ function useFirstChatPrefill(active: boolean): {
     setInstallFailed(false);
     void window.ade?.ai?.ensureToolsCache?.()
       .then((snapshot) => {
-        if (snapshot.tools.some((tool) => tool.tool === "opencode" && tool.status === "failed")) setInstallFailed(true);
+        if (opencodeDownloadFailed(snapshot)) setInstallFailed(true);
       })
       .catch(() => setInstallFailed(true));
   }, []);

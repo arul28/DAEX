@@ -10795,7 +10795,7 @@ export function createPrService({
       return new Error(`${GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY.title}. ${GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY.detail}`);
     }
     if (!githubStatus.tokenStored) {
-      return new Error("GitHub auth missing. Connect GitHub in DAEX, or sign in with gh auth login or a token on this computer, to sync pull requests.");
+      return new Error(`GitHub auth missing. Connect GitHub in ${BRAND.NAME}, or sign in with gh auth login or a token on this computer, to sync pull requests.`);
     }
     if (githubStatus.tokenDecryptionFailed) {
       return new Error("GitHub token could not be decrypted. Reconnect GitHub in Settings to sync pull requests.");
@@ -11392,7 +11392,7 @@ export function createPrService({
     const origin = typeof githubService.getRemoteStatus === "function"
       ? await githubService.getRemoteStatus().catch(() => null)
       : null;
-    if (origin && !origin.hasOrigin && !origin.repo) {
+    if (origin && !origin.hasOrigin && !origin.repo && !origin.originUnknown) {
       return {
         repo: null,
         viewerLogin: null,

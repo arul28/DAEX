@@ -1,3 +1,4 @@
+import { trustedGithubPageUrl } from "../../shared/github/githubDirectStateCopy";
 import { sameRepositoryNow } from "./accountProjectListStore";
 import { useSyncExternalStore } from "react";
 import {
@@ -525,16 +526,11 @@ function startErrorActionOf(error: unknown): { label: string; url: string } | nu
   const detail = (error as { detail?: unknown }).detail;
   if (!detail || typeof detail !== "object") return null;
   const rawUrl = (detail as { installUrl?: unknown }).installUrl;
-  if (typeof rawUrl !== "string") return null;
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "https:" || parsed.hostname !== "github.com") return null;
-    const rawLabel = (detail as { actionLabel?: unknown }).actionLabel;
-    const label = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : "Open on GitHub";
-    return { label, url: parsed.toString() };
-  } catch {
-    return null;
-  }
+  const url = typeof rawUrl === "string" ? trustedGithubPageUrl(rawUrl) : null;
+  if (!url) return null;
+  const rawLabel = (detail as { actionLabel?: unknown }).actionLabel;
+  const label = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : "Open on GitHub";
+  return { label, url };
 }
 
 async function runStart(launchId: string, request: CloudLaunchStartRequest, retry = false): Promise<void> {

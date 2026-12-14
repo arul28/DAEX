@@ -3,6 +3,7 @@ import {
   ArrowRight,
   CaretDown,
   Check,
+  CheckCircle,
   CircleNotch,
   FolderSimple,
   Plus,
@@ -584,12 +585,13 @@ export function FirstRunProjects({
 
 /**
  * Who is signed in, at the top right of "Choose your projects": the avatar
- * (or initials), the name or email, and a green dot.
+ * (or initials), the name or email, and a green check.
  */
 function SignedInPill({ status }: { status: AdeAccountStatus }) {
-  const [imageFailed, setImageFailed] = useState(false);
+  // The URL that failed to load, so a new picture is tried again.
+  const [failedImage, setFailedImage] = useState<string | null>(null);
   const label = status.name?.trim() || status.email?.trim() || "Signed in";
-  const image = !imageFailed && status.imageUrl ? status.imageUrl : null;
+  const image = status.imageUrl && status.imageUrl !== failedImage ? status.imageUrl : null;
   return (
     <span
       className="ade-fr-account"
@@ -598,13 +600,13 @@ function SignedInPill({ status }: { status: AdeAccountStatus }) {
     >
       <span className="ade-fr-account-avatar" aria-hidden="true">
         {image ? (
-          <img src={image} alt="" draggable={false} referrerPolicy="no-referrer" onError={() => setImageFailed(true)} />
+          <img src={image} alt="" draggable={false} referrerPolicy="no-referrer" onError={() => setFailedImage(image)} />
         ) : (
           accountInitials(status)
         )}
       </span>
       <span className="ade-fr-account-name">{label}</span>
-      <span className="ade-fr-account-dot" aria-label="Signed in" role="img" />
+      <CheckCircle size={15} weight="fill" className="ade-fr-account-check" aria-label="Signed in" />
     </span>
   );
 }

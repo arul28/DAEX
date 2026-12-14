@@ -58,7 +58,7 @@ export { ADE_CLOUD_MACHINE_ID };
  * (all the plan's cloud computers in use: free one up, delete a lane, or a
  * bigger plan), or the ads answer itself (`ads-on`, the Settings switch's yes).
  */
-export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on" | "publish";
+export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on" | "publish" | "retry";
 
 /**
  * The label above the prompt box while ADE Cloud is picked and Send can't go:

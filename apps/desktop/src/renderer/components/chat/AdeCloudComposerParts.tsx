@@ -24,6 +24,8 @@ import { usePortalContainer } from "../ui/portalContainer";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { Z_LAYERS } from "../ui/zLayers";
 import type { AdeCloudTrayAction, AdeCloudTrayNotice } from "./useAdeCloudDraft";
+import type { GithubConnectEntrySurface } from "../../../shared/githubConnectFunnel";
+import { GitHubAccessCard } from "../projects/GitHubAccessCard";
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
@@ -287,6 +289,7 @@ export const TRAY_ACTION_LABEL: Record<AdeCloudTrayAction, string> = {
   "computer-limit": "See your options",
   "ads-on": "Turn on ads",
   publish: "Publish to GitHub",
+  retry: "Try again",
 };
 
 /**
@@ -296,12 +299,30 @@ export const TRAY_ACTION_LABEL: Record<AdeCloudTrayAction, string> = {
  */
 export function AdeCloudTray({
   notice,
+  entry,
   onAction,
 }: {
   notice: AdeCloudTrayNotice;
+  /** Where a GitHub fix was clicked, for the connect funnel. */
+  entry: GithubConnectEntrySurface;
   onAction: (action: AdeCloudTrayAction) => void;
 }) {
   if (notice.hold) return <AdeCloudGithubHoldTray hold={notice.hold} onAction={onAction} />;
+  // DAEX for GitHub can't reach this repository: its one-click fix, never "Connect GitHub".
+  if (notice.githubAccess) {
+    return (
+      <GitHubAccessCard
+        compact
+        state={notice.githubAccess.state}
+        entry={entry}
+        repo={notice.githubAccess.repo}
+        owner={notice.githubAccess.owner}
+        manageUrl={notice.githubAccess.manageUrl}
+        className="adec-tray px-3 py-2"
+        testId="cloud-github-access"
+      />
+    );
+  }
   return <AdeCloudTrayLine notice={notice} onAction={onAction} />;
 }
 

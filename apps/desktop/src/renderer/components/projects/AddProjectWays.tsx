@@ -100,7 +100,7 @@ export function AddProjectWays({
       copyLabel={kind === "folder" ? "Copy folder to" : "Copy project to"}
       copyNote={kind === "folder" ? null : "after Publish"}
       places={places}
-      sourceKey={source?.key ?? null}
+      source={source}
       onSource={chooseSource}
       copyKeys={copyKeys}
       onToggleCopy={toggleCopy}
@@ -157,7 +157,7 @@ function SourceAndCopies({
   copyLabel,
   copyNote,
   places,
-  sourceKey,
+  source,
   onSource,
   copyKeys,
   onToggleCopy,
@@ -168,17 +168,15 @@ function SourceAndCopies({
   /** Muted words after the chips (a new project's copies wait for Publish). */
   copyNote: string | null;
   places: readonly AddProjectPlace[];
-  sourceKey: string | null;
+  /** The online place it starts from (the parent's choice, with its fallback). */
+  source: AddProjectPlace | null;
   onSource: (key: string) => void;
   copyKeys: ReadonlySet<string>;
   onToggleCopy: (key: string, on: boolean) => void;
   disabled: boolean;
 }) {
-  if (places.length < 2) return null;
+  if (places.length < 2 || !source) return null;
   const iconOf = (place: AddProjectPlace) => (place.isLocal ? Desktop : HardDrives);
-  const source = places.find((place) => place.key === sourceKey && !place.offline)
-    ?? places.find((place) => !place.offline)
-    ?? places[0]!;
   const SourceIcon = iconOf(source);
   const others = places.filter((place) => place.key !== source.key);
   const anyCopy = others.some((place) => !place.offline && copyKeys.has(place.key));

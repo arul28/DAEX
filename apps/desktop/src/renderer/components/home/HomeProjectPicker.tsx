@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
+  ArrowUpRight,
   CaretDown,
   ChatCircleDots,
   Check,
@@ -79,6 +80,7 @@ export function HomeProjectPicker({
   groups,
   selected,
   onSelect,
+  onOpenTarget,
   webMode,
   hasOwnComputer,
   showChatWithoutProject,
@@ -91,6 +93,7 @@ export function HomeProjectPicker({
   groups: HomeProjectPickerGroups;
   selected: HomePickerSelection | null;
   onSelect: (selection: HomePickerSelection) => void;
+  onOpenTarget?: (selection: HomePickerSelection) => void;
   webMode: boolean;
   hasOwnComputer: boolean;
   showChatWithoutProject: boolean;
@@ -173,27 +176,42 @@ export function HomeProjectPicker({
     const cloud = item.group === "cloud";
     const detail = item.repository || item.row.rp.rootPath;
     return (
-      <button
-        key={item.id}
-        type="button"
-        data-project-result=""
-        disabled={!item.online}
-        aria-pressed={isSelected}
-        title={detail}
-        className={cn(MENU_ITEM_CLASS, "w-full text-[12px]")}
-        onClick={() => {
-          onSelect(item);
-          onOpenChange(false);
-        }}
-      >
-        <ProjectGlyph iconDataUrl={item.row.iconDataUrl} rootPath={item.isLocal ? item.row.rp.rootPath : null} />
-        <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
-        <span className="flex max-w-[45%] shrink-0 items-center gap-1.5 text-[11px] text-muted-fg/70">
-          {cloud ? <CloudMark size={12} brand /> : null}
-          {!item.online ? <span>Offline</span> : showPlaces && !cloud && item.place ? <span className="truncate">{item.place}</span> : null}
-        </span>
-        <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", isSelected ? "visible" : "invisible")} />
-      </button>
+      <div key={item.id} className="group/row flex items-center gap-0.5">
+        <button
+          type="button"
+          data-project-result=""
+          disabled={!item.online}
+          aria-pressed={isSelected}
+          title={detail}
+          className={cn(MENU_ITEM_CLASS, "min-w-0 flex-1 text-[12px]")}
+          onClick={() => {
+            onSelect(item);
+            onOpenChange(false);
+          }}
+        >
+          <ProjectGlyph iconDataUrl={item.row.iconDataUrl} rootPath={item.isLocal ? item.row.rp.rootPath : null} />
+          <span className="min-w-0 flex-1 truncate text-left">{item.displayName}</span>
+          <span className="flex max-w-[45%] shrink-0 items-center gap-1.5 text-[11px] text-muted-fg/70">
+            {cloud ? <CloudMark size={12} brand /> : null}
+            {!item.online ? <span>Offline</span> : showPlaces && !cloud && item.place ? <span className="truncate">{item.place}</span> : null}
+          </span>
+          <Check size={12} weight="bold" aria-hidden className={cn("shrink-0 text-fg/80", isSelected ? "visible" : "invisible")} />
+        </button>
+        {item.online && onOpenTarget ? (
+          <button
+            type="button"
+            aria-label={`Open ${item.displayName}`}
+            title={`Open ${item.displayName}`}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-fg/65 opacity-0 transition-all hover:bg-fg/[0.08] hover:text-fg focus-visible:opacity-100 focus-visible:outline-none group-hover/row:opacity-100"
+            onClick={() => {
+              onOpenChange(false);
+              onOpenTarget(item);
+            }}
+          >
+            <ArrowUpRight size={13} weight="bold" aria-hidden />
+          </button>
+        ) : null}
+      </div>
     );
   };
 

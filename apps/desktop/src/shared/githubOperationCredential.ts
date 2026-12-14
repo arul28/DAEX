@@ -76,8 +76,8 @@ export type GithubOperationCredentialCapability = GitHubCredentialCapability | "
  * Administration right (`APP_REQUIRED_PERMISSIONS` in `githubAppGrant.ts`),
  * so `POST /user/repos` refuses it. Publish (a new repository) therefore needs
  * `environment`, `gh`, `pat` or `account_gh`; an App-only person gets
- * `githubNotConnectedCopy({ purpose: "publish" })` (`githubAccess.ts`), never a
- * failed request.
+ * `github_app_cannot_create_repo`, which Publish words plainly
+ * (`PublishToGitHubDialog`).
  */
 export const GITHUB_OPERATION_CREDENTIALS = [
   { source: "environment", capabilities: ["read", "write", "issue-write"] },

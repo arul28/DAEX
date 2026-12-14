@@ -149,7 +149,13 @@ Renderer components are under `renderer/components/`.
   `chat` while existing stored layouts stay on `dashboard`. `HomeComposer.tsx`
   renders the Work New Chat composer itself (`AgentChatComposer`) and the Work
   launch shelf under it (project, Run on, lane: New lane, Main checkout, or one of
-  the project's lanes on that computer). `HomeProjectPicker.tsx` and
+  the project's lanes on that computer). `homeCloudTarget.tsx` owns its DAEX
+  Cloud pick: a local folder with a GitHub origin is added to the account
+  when Run on picks DAEX Cloud (the row keeps that choice once the account
+  list takes the folder in), and the one line above the box says what stands
+  before Send (Publish, Connect GitHub, Select or Install DAEX for GitHub
+  only when the clone would need the App, or the add still running).
+  `HomeProjectPicker.tsx` and
   `homeProjectPickerModel.ts` give the Desktop/Mesh/DAEX Cloud project list;
   its Open folder, New project and From GitHub buttons open the same dialogs
   as the command palette. Hybrid has no title: the prompt box heads the page.

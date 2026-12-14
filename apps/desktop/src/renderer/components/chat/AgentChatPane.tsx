@@ -623,7 +623,6 @@ import type { CloudAccountState } from "../../../shared/adeCloud";
 import type { CloudLaneJobSnapshot, CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { cloudLaneStartBlock, withCloudLaneColor } from "../../../shared/cloudLaneLaunch";
 import { accountProjectForOrigin } from "../projects/useHomeAccountProjects";
-import { GitHubAccessCard } from "../projects/GitHubAccessCard";
 import { resolveAdeCloudLaneBinding } from "./adeCloudLaneBinding";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { autoPickSummary } from "../lanes/machineLoadText";
@@ -24061,19 +24060,7 @@ export function AgentChatPane({
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
   const composerAboveSlot = useMemo(() => {
-    // DAEX for GitHub can't reach this repository: its one-click fix, never "Connect GitHub".
-    const cloudTray = adeCloudNotice?.githubAccess ? (
-      <GitHubAccessCard
-        compact
-        state={adeCloudNotice.githubAccess.state}
-        entry="new_chat"
-        repo={adeCloudNotice.githubAccess.repo}
-        owner={adeCloudNotice.githubAccess.owner}
-        manageUrl={adeCloudNotice.githubAccess.manageUrl}
-        className="adec-tray px-3 py-2"
-        testId="work-cloud-github-access"
-      />
-    ) : adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} onAction={openAdeCloudSettings} /> : null;
+    const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
     const laneStatus = selectedSessionId && chatLaneJob ? <CloudLaneChatStatus job={chatLaneJob} /> : null;
     const tierRequests = selectedSessionId && cloudTierRequestCards.length > 0

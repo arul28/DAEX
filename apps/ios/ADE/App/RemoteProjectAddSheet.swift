@@ -774,3 +774,51 @@ struct RemoteProjectAddSheet: View {
     dismiss()
   }
 }
+
+struct RemoteProjectSuccessView: View {
+  let title: String
+  let detail: String?
+  let notice: String?
+  let canOpen: Bool
+  let onStay: () -> Void
+  let onOpen: () -> Void
+
+  var body: some View {
+    VStack(spacing: 18) {
+      Image(systemName: "checkmark.circle.fill")
+        .font(.system(size: 44, weight: .semibold))
+        .foregroundStyle(ADEColor.success)
+      VStack(spacing: 6) {
+        Text(title)
+          .font(.system(.title3, design: .rounded).weight(.bold))
+          .foregroundStyle(ADEColor.textPrimary)
+          .multilineTextAlignment(.center)
+        if let detail, !detail.isEmpty {
+          Text(detail)
+            .font(projectTextIsPath(detail) ? .system(.caption, design: .monospaced) : .system(size: 13.5))
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(3)
+            .multilineTextAlignment(.center)
+        }
+      }
+      if let notice {
+        InlineProjectNotice(message: notice, tone: .muted)
+      }
+      HStack(spacing: 10) {
+        Button("Done", action: onStay)
+          .buttonStyle(ProjectSecondaryButtonStyle())
+        if canOpen {
+          Button("Open", action: onOpen)
+            .buttonStyle(ProjectPrimaryButtonStyle())
+        }
+      }
+    }
+    .padding(24)
+    .frame(maxWidth: .infinity)
+    .background(ADEColor.cardBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .stroke(ADEColor.success.opacity(0.38), lineWidth: 1)
+    )
+  }
+}

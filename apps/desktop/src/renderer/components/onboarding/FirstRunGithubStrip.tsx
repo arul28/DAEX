@@ -52,7 +52,11 @@ export function useFirstRunGithub({ signedUpWithGithub = false }: { signedUpWith
       setRead("failed");
       return null;
     }
-    const next = await getStatus({ forceRefresh }).catch(() => null);
+    const next = await getStatus({ forceRefresh }).catch((error: unknown) => {
+      // Retried below; the strip says so once every try failed.
+      console.warn("[onboarding] GitHub status read failed", error);
+      return null;
+    });
     if (next) {
       setStatus(next);
       setRead("ok");
@@ -186,10 +190,8 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
   const installing = account.phase.kind === "waiting" && account.phase.connectMode === "install_and_auth";
   const title = appOnly ? "Connect GitHub App" : "Connect GitHub";
   const sub = appOnly
-    ? `GitHub works here. Add the app for free ${BRAND.CLOUD_NAME} computers and sync to web and phone.`
-    : github.signedUpWithGithub
-      ? `Install ${BRAND.NAME} on GitHub to access your repositories and free cloud computers.`
-      : `Your repositories, pull requests and free ${BRAND.CLOUD_NAME} computers.`;
+    ? "GitHub works here. Add the app for Cloud and mobile."
+    : `Access your repos and free ${BRAND.CLOUD_NAME} computers.`;
 
   const backButton = (
     <button
@@ -219,7 +221,7 @@ export const FirstRunGithubStrip = forwardRef<FirstRunGithubStripHandle, {
         <span className="ade-fr-device-sub ade-fr-github-sub">{sub}</span>
         {account.connecting ? (
           <span className="ade-fr-github-panel" role="status">
-            <span>{installing ? "Pick your repositories and authorize in your browser." : "Finish signing in to GitHub in your browser."}</span>
+            <span>{installing ? "Pick your repos and authorize in your browser." : "Finish signing in to GitHub in your browser."}</span>
           </span>
         ) : appOnly ? null : mode === "gh" ? (
           <span className="ade-fr-github-panel">

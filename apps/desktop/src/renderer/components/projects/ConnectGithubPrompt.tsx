@@ -21,8 +21,6 @@ export function ConnectGithubPrompt({
 }: {
   statusError: string | null;
   onConnected: () => void;
-  /** Kept for callers; Back returns to the Connect GitHub card. */
-  onCancel?: () => void;
 }) {
   const github = useGithubAccountApp();
   const [showToken, setShowToken] = useState(false);
@@ -57,15 +55,16 @@ export function ConnectGithubPrompt({
   if (!showToken) {
     return (
       <div className="ade-project-form ade-project-connect">
-        <GitHubAccessCard
-          // The App is connected but the list still failed: no CLI detour, just retry.
-          state={github.connected ? "connected" : "not_connected"}
-          entry="repo_picker"
-          description="See your repositories here and get your free cloud computers."
-          onUseCli={() => setShowToken(true)}
-          onConnected={onConnected}
-        />
-        {github.connected ? (
+        {/* The App is connected but the list still failed: no CLI detour, just retry. */}
+        {!github.connected ? (
+          <GitHubAccessCard
+            state="not_connected"
+            entry="repo_picker"
+            description="See your repositories here and get your free cloud computers."
+            onUseCli={() => setShowToken(true)}
+            onConnected={onConnected}
+          />
+        ) : (
           <Banner
             layout="inline"
             model={{
@@ -76,7 +75,7 @@ export function ConnectGithubPrompt({
               actions: [{ label: "Try again", onClick: onConnected }],
             }}
           />
-        ) : null}
+        )}
       </div>
     );
   }

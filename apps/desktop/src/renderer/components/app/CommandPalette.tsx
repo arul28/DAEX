@@ -2667,11 +2667,6 @@ export function CommandPalette({
                         onOpen={() => {
                           void handleSuccessOpen();
                         }}
-                        onPublish={actionOutcome.verb === "Created" && actionOutcome.location.kind !== "remote"
-                          ? () => {
-                            void handleSuccessOpen().then(() => askToPublishToGitHub());
-                          }
-                          : undefined}
                       />
                     ) : null}
                   </div>

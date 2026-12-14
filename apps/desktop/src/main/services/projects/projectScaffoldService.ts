@@ -36,6 +36,7 @@ import { initializeOrRepairAdeProject } from "./adeProjectService";
 import { ensureProjectLocalDatabase } from "./projectLocalDatabase";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
+import { GITHUB_NOT_CONNECTED_MESSAGE } from "../github/githubConnectMode";
 import { cloneArgsFor, finishLeanClone, PARTIAL_CLONE_FILTER, syncSnapshotCheckout, type SnapshotDeltaSyncResult, type SnapshotSyncInput } from "./cloudPartialClone";
 
 type GithubService = ReturnType<typeof createGithubService>;
@@ -601,7 +602,7 @@ export function createProjectScaffoldService({
     try {
       token = await githubService.getReadTokenOrThrowAsync();
     } catch (err) {
-      const wrapped = new Error("GitHub is not connected. Connect GitHub in DAEX, or sign in with gh auth login or a token on this computer.") as Error & { code?: string };
+      const wrapped = new Error(GITHUB_NOT_CONNECTED_MESSAGE) as Error & { code?: string };
       wrapped.code = "github_not_connected";
       (wrapped as any).cause = err;
       throw wrapped;

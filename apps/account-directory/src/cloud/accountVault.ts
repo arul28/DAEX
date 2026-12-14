@@ -465,6 +465,7 @@ async function installationManageUrl(apiBase: string, accessToken: string, owner
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      logCloud("cloud.git_check_installations_refused", { status: response.status });
       return null;
     }
     const body = await response.json().catch(() => null) as { installations?: unknown } | null;

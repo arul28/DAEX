@@ -122,13 +122,15 @@ const PROVISIONED_ACCOUNT_TOKEN_PREFIX = "ade_account_v1.";
 /**
  * The browser tab a loopback sign-in lands on: DAEX's shared glass-card page
  * (`brandDocument`, the account server's own pages), no script. "Open DAEX"
- * brings the app forward (`daex://` activates it; the desktop also focuses
- * its window once the poll reads `signed_in`).
+ * brings the app forward: the OS activates it for the link, which parses
+ * (`open/<place>`) and does nothing more from outside a chat
+ * (`protocolHandler`). The desktop also focuses its window once the poll
+ * reads `signed_in`.
  */
 const SUCCESS_HTML = brandDocument({
   title: `Signed in to ${BRAND.NAME}`,
   card: `<p class="sub">You can close this tab and return to the app.</p>
-<a class="primary" href="${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://open">Open ${BRAND.NAME}</a>`,
+<a class="primary" href="${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://open/home">Open ${BRAND.NAME}</a>`,
 });
 const FAILURE_HTML = brandDocument({
   title: `${BRAND.NAME} sign-in failed`,

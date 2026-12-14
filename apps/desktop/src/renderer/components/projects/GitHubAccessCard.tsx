@@ -2,15 +2,34 @@ import { useState } from "react";
 import { ArrowSquareOut, CircleNotch, GithubLogo } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { GITHUB_APP_INSTALL_URL } from "../../../shared/github/githubAppIdentity";
-import type { GithubAccessState } from "../../../shared/githubAccess";
+import { trustedGithubPageUrl } from "../../../shared/github/githubDirectStateCopy";
 import type { GithubConnectEntrySurface } from "../../../shared/githubConnectFunnel";
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { openExternalUrl } from "../../lib/openExternal";
 import { refreshGithubAccountApp, useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { cn } from "../ui/cn";
 
-/** Alias of the shared `GithubAccessState` contract (`shared/githubAccess.ts`). */
-export type GithubAccessCardState = GithubAccessState;
+/**
+ * Every GitHub gap the card words, each with one action:
+ * - `not_connected`: no App sign-in, no `gh` login, no token. Connect GitHub.
+ * - `cli_only`: `gh` or a token works here; the account has no App sign-in.
+ * - `app_not_installed`: the App isn't on the repository's owner. Install.
+ * - `repo_not_selected`: installed on the owner without this repository.
+ *   Select it on the installation's page, never "Connect GitHub".
+ * - `needs_approval`: an organization owner still has to approve.
+ * - `sso`: the organization needs its SAML sign-in.
+ * - `rate_limited`: GitHub asked to slow down. Try again.
+ * - `connected`: nothing to fix (the card draws nothing).
+ */
+export type GithubAccessCardState =
+  | "not_connected"
+  | "cli_only"
+  | "app_not_installed"
+  | "repo_not_selected"
+  | "needs_approval"
+  | "sso"
+  | "rate_limited"
+  | "connected";
 
 export const GITHUB_APP_DISPLAY_NAME = `${BRAND.NAME} for GitHub`;
 
@@ -157,13 +176,13 @@ export function GitHubAccessCard({
         connectGithubForCloud(entry, { onDone: onConnected });
         return;
       case "app_not_installed":
-        openExternalUrl(installUrl || GITHUB_APP_INSTALL_URL);
+        openExternalUrl(trustedGithubPageUrl(installUrl) ?? GITHUB_APP_INSTALL_URL);
         return;
       case "repo_not_selected":
-        openExternalUrl(manageUrl || installUrl || GITHUB_APP_INSTALL_URL);
+        openExternalUrl(trustedGithubPageUrl(manageUrl) ?? trustedGithubPageUrl(installUrl) ?? GITHUB_APP_INSTALL_URL);
         return;
       case "sso":
-        openExternalUrl(manageUrl || (ownerName ? `https://github.com/orgs/${encodeURIComponent(ownerName)}/sso` : "https://github.com/settings/applications"));
+        openExternalUrl(trustedGithubPageUrl(manageUrl) ?? (ownerName ? `https://github.com/orgs/${encodeURIComponent(ownerName)}/sso` : "https://github.com/settings/applications"));
         return;
       case "rate_limited":
         checkAgain();

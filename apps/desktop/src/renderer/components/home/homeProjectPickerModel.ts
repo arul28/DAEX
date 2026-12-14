@@ -202,6 +202,19 @@ export function defaultHomePickerSelection(args: {
 /** Desktop's name for a chat with no project: it reads as a choice, not an empty slot. */
 export const HOME_PROJECTLESS_CHAT_LABEL = "Projectless chat";
 
+function localRootOf(selection: HomePickerSelection | null): string | null {
+  if (selection?.kind !== "project") return null;
+  const local = selection.picks.find((candidate) => candidate.kind === "local");
+  return local?.kind === "local" ? local.rootPath : null;
+}
+
+/** Whether two picker rows are the same folder on this computer (a local row the account list then took in). */
+export function sameLocalFolder(a: HomePickerSelection | null, b: HomePickerSelection | null): boolean {
+  const left = localRootOf(a);
+  const right = localRootOf(b);
+  return left != null && right != null && arePathsEqual(left, right);
+}
+
 export function homePickerPlaceholder(args: { webMode: boolean; hasOwnComputer: boolean }): string {
   return args.webMode && !args.hasOwnComputer ? "Pick a GitHub repo" : "Pick a project";
 }
