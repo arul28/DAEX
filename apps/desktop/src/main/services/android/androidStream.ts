@@ -201,6 +201,7 @@ type DeviceStream = {
   /** The display's size in its natural orientation, from `wm size`. */
   displaySize: { width: number; height: number } | null;
   displayRevision: number;
+  displayRead?: Promise<void>;
   starting: Promise<AndroidStreamTransport> | null;
   restartTimer: ReturnType<typeof setTimeout> | null;
   restarts: number[];
@@ -266,13 +267,36 @@ export function createAndroidStreamHub() {
   const setDisplay = (device: DeviceStream, size: DeviceStream["displaySize"]) => {
     device.preview?.stop();
     device.displaySize = size;
+    device.displayRead = undefined;
     return ++device.displayRevision;
   };
-  const refreshDisplay = async (device: DeviceStream) => {
+  const refreshDisplay = (device: DeviceStream) => {
     const revision = setDisplay(device, null);
     const { serial, adbPath } = device.args;
-    const text = await runAdbText(adbPath, ["shell", "wm", "size"], { serial, timeoutMs: 10_000 }).catch(() => "");
-    if (revision === device.displayRevision && devices.get(serial) === device) device.displaySize = parseWmSize(text);
+    device.displayRead = runAdbText(adbPath, ["shell", "wm", "size"], { serial, timeoutMs: 10_000 })
+      .catch(() => "")
+      .then((text) => {
+        if (revision !== device.displayRevision || devices.get(serial) !== device) return;
+        device.displaySize = parseWmSize(text);
+        device.displayRead = undefined;
+      });
+    return device.displayRead;
+  };
+
+  // Frames and touches must agree on the same device-to-video transform.
+  // wm can switch screens before scrcpy. Allow encoder block rounding only.
+  const geometry = (device: DeviceStream) => {
+    const display = device.displaySize;
+    const video = device.builder.currentConfig();
+    if (!display || !video || !(display.width > 0 && display.height > 0)) return null;
+    const long = Math.max(display.width, display.height);
+    const short = Math.min(display.width, display.height);
+    const videoShort = Math.min(video.width, video.height);
+    const videoLong = Math.max(video.width, video.height);
+    if (Math.abs(videoShort - videoLong * short / long) > 16) return null;
+    return video.width > video.height
+      ? { video, width: long, height: short }
+      : { video, width: short, height: long };
   };
 
   const openSession = async (device: DeviceStream): Promise<void> => {
@@ -558,29 +582,18 @@ export function createAndroidStreamHub() {
     async previewFrame(serial: string, laneId: string): Promise<Buffer | null> {
       const device = devices.get(serial);
       if (!device?.session || device.stopped || device.args.laneId !== laneId) return null;
-      const display = device.displaySize;
-      if (!display || display.width <= 0 || display.height <= 0 || display.width * display.height > 16_777_216) return null;
-      // wm can switch screens before scrcpy delivers a new config. Allow
-      // encoder block rounding, but never stretch the previous screen to fit.
-      const config = device.builder.currentConfig();
-      if (!config) return null;
-      const long = Math.max(display.width, display.height);
-      const short = Math.min(display.width, display.height);
-      const videoShort = Math.min(config.width, config.height);
-      const videoLong = Math.max(config.width, config.height);
-      if (Math.abs(videoShort - videoLong * short / long) > 16) return null;
+      const screen = geometry(device);
+      if (!screen || screen.width * screen.height > 16_777_216) return null;
       const checked = async (decoder: ReturnType<typeof previewDecoder>, timeout: number) => {
         const image = await decoder.read(timeout);
-        const video = device.builder.currentConfig();
-        if (!image || !video || device.preview !== decoder) return null;
+        if (!image || device.preview !== decoder) return null;
         const size = jpegDimensions(image);
-        const landscape = video.width > video.height;
-        return size?.width === (landscape ? long : short) && size.height === (landscape ? short : long) ? image : null;
+        return size?.width === screen.width && size.height === screen.height ? image : null;
       };
       if (device.preview) return checked(device.preview, 100);
       const binary = resolveExecutableFromKnownLocations("ffmpeg");
       if (!binary) return null;
-      const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; }, display);
+      const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; }, screen);
       device.preview = decoder;
       if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
       void device.session.control.send([encodeResetVideo()]).catch((error) => decoder.stop(error));
@@ -588,7 +601,8 @@ export function createAndroidStreamHub() {
     },
 
     hasDisplaySize(serial: string): boolean {
-      return devices.get(serial)?.displaySize != null;
+      const device = devices.get(serial);
+      return !!device && geometry(device) !== null;
     },
 
     /**
@@ -598,21 +612,18 @@ export function createAndroidStreamHub() {
      */
     async sendTouch(serial: string, event: AndroidTouchEvent): Promise<void> {
       const { device, session } = runningDevice(serial);
-      const video = device.builder.currentConfig();
-      if (!video) throw new AndroidStreamError("ANDROID_NOT_RUNNING", `The stream for ${serial} has no picture yet.`);
-      let scaleX = 1;
-      let scaleY = 1;
-      if (device.displaySize) {
-        // The video follows the display's rotation, so the display's long side
-        // lies along the video's long side.
-        const long = Math.max(device.displaySize.width, device.displaySize.height);
-        const short = Math.min(device.displaySize.width, device.displaySize.height);
-        const landscape = video.width > video.height;
-        scaleX = video.width / (landscape ? long : short);
-        scaleY = video.height / (landscape ? short : long);
+      if (device.displayRead) {
+        const revision = device.displayRevision;
+        await device.displayRead;
+        if (devices.get(serial) !== device || device.session !== session || revision !== device.displayRevision) {
+          throw new AndroidStreamError("ANDROID_STREAM_FAILED", "The display changed while preparing the touch.");
+        }
       }
-      const x = Math.min(video.width - 1, Math.max(0, event.x * scaleX));
-      const y = Math.min(video.height - 1, Math.max(0, event.y * scaleY));
+      const screen = geometry(device);
+      if (!screen) throw new AndroidStreamError("ANDROID_STREAM_FAILED", "Touch needs matching display and video dimensions.");
+      const { video, width, height } = screen;
+      const x = Math.min(video.width - 1, Math.max(0, event.x * video.width / width));
+      const y = Math.min(video.height - 1, Math.max(0, event.y * video.height / height));
       device.preview?.invalidate();
       await session.control.send([
         encodeInjectTouch({

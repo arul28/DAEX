@@ -7195,7 +7195,8 @@ export function readCuaSteps(args: string[]): unknown[] {
   const raw = value === "-" ? readAllStdinSync({ maxBytes: 1_048_576, label: "Batch JSON" }) : value;
   if (raw) {
     try {
-      const steps: unknown = JSON.parse(raw);
+      // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
+      const steps: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
       if (Array.isArray(steps) && steps.length && steps.length <= 32) return steps;
     } catch {
       throw new CliUsageError("batch --steps requires a JSON array.");

@@ -607,7 +607,7 @@ describe("ADE CLI", () => {
     expect(localIpcListenOptions("/tmp/ade.sock")).toBe("/tmp/ade.sock");
   });
 
-  it.skipIf(process.platform !== "win32")("preserves batch JSON piped through PowerShell and the shipped daex.cmd", () => {
+  it("preserves piped batch JSON through the CLI reader and, on Windows, PowerShell and daex.cmd", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-steps-"));
     try {
       const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
@@ -621,14 +621,21 @@ describe("ADE CLI", () => {
         process.stdout.write(JSON.stringify(readCuaSteps(process.argv.slice(2))));
       `);
       const steps = [{ action: "type", text: 'a "quoted" value & more' }, { action: "key", key: "Enter" }];
-      const run = spawnSync(resolveTrustedWindowsTool("powershell"), [
-        "-NoProfile", "-NonInteractive", "-Command",
-        "$env:DAEX_TEST_STEPS | & $env:DAEX_TEST_CMD browser batch --steps -; exit $LASTEXITCODE",
-      ], {
-        cwd: path.dirname(path.dirname(cli)), encoding: "utf8", timeout: 45_000,
+      const options = {
+        cwd: path.dirname(path.dirname(cli)), encoding: "utf8" as const, timeout: 45_000,
         env: { ...process.env, ADE_HOME: root, DAEX_HOME: root, ADE_CLI_JS: entry, ADE_CLI_NODE: process.execPath,
           DAEX_TEST_CMD: shim, DAEX_TEST_STEPS: JSON.stringify(steps), NODE_OPTIONS: withTsxNodeOptions(process.env.NODE_OPTIONS) },
-      });
+      };
+      // Exercise the shipped shim on Windows. Elsewhere feed the same reader
+      // a PowerShell-style UTF-8 preamble and CRLF through a real stdin pipe.
+      const run = process.platform === "win32"
+        ? spawnSync(resolveTrustedWindowsTool("powershell"), [
+          "-NoProfile", "-NonInteractive", "-Command",
+          "$env:DAEX_TEST_STEPS | & $env:DAEX_TEST_CMD browser batch --steps -\nexit $LASTEXITCODE",
+        ], options)
+        : spawnSync(process.execPath, [entry, "browser", "batch", "--steps", "-"], {
+          ...options, input: `\uFEFF${JSON.stringify(steps)}\r\n`,
+        });
       expect(run.status, run.error?.message ?? run.stderr).toBe(0);
       expect(JSON.parse(run.stdout)).toEqual(steps);
     } finally {
