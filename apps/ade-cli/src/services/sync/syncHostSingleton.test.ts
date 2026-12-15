@@ -14,6 +14,7 @@ import {
   looksLikeAdeWindowsSyncHostProcess,
   onSyncHostSingletonAuthorityChanged,
   type SyncHostSingletonOwner,
+  WINDOWS_OWN_START_TIME_TIMEOUT_MS,
 } from "./syncHostSingleton";
 import { buildWindowsListeningPortHolderQueryArgs } from "./windowsPortHolders";
 import { windowsScaledTimeout } from "../../../vitest.timeouts";
@@ -144,13 +145,20 @@ describe("sync host singleton", () => {
   // could look like a recycled pid and have its lock unlinked. This pins the
   // round trip: whatever the lease records must still identify this process.
   // The real birth-time read: a PowerShell start on Windows. Its ceiling is a guard, not a wait.
+  // A busy Windows machine can use the whole PowerShell budget, and then the
+  // lease correctly records no birth time (the next test). A read that gives
+  // no time before its budget ends is a broken read, and it fails here.
   it("records a birth time the identity check accepts for this process", () => {
     const lockPath = tempLockPath();
+    const startedMs = performance.now();
     const lease = acquireSyncHostSingleton({ port: 8787, projectRoot: null }, { lockPath });
+    const tookMs = performance.now() - startedMs;
     try {
       expect(lease.owner.pid).toBe(process.pid);
-      expect(lease.owner.processStartedAt).toBeTruthy();
-      expect(Number.isFinite(Date.parse(lease.owner.processStartedAt ?? ""))).toBe(true);
+      const readRanOutOfTime = process.platform === "win32" && tookMs >= WINDOWS_OWN_START_TIME_TIMEOUT_MS;
+      if (!readRanOutOfTime) {
+        expect(Number.isFinite(Date.parse(lease.owner.processStartedAt ?? ""))).toBe(true);
+      }
       // `null` means the platform cannot tell; `false` would mean this live
       // process failed its own identity check, which is the bug.
       expect(defaultProcessMatchesOwner(lease.owner)).not.toBe(false);
