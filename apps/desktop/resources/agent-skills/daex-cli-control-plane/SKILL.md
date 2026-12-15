@@ -149,8 +149,11 @@ daex new chat --mode chat --provider <p> --model <m> --prompt "<task>"
 ```
 
 From an agent this is your subagent. It runs in your lane, under your chat,
-and reports back after every turn it finishes: DAEX steers you if you are busy
-and wakes you if you are idle. Two opt-outs, used only when the user asks:
+and reports back after every turn by default. Give it the overall goal, its
+deliverable, decisions it can make, when you need to hear from it and who takes
+the next step. Adapt those instructions if the user changes course. Keep
+responsibility for delivery while the person collaborates in a child chat.
+Two launch options apply only when the user asks:
 
 - `--no-report`: linked to you, but it does not report back. Nothing is posted
   to you when it finishes.
@@ -167,18 +170,24 @@ Stop a chat with `daex chat interrupt <session>`. A chat with no parent can be
 made your subagent with `daex chat set-parent <session> --parent
 $DAEX_CHAT_SESSION_ID`.
 
-For persistent Work chats, a subagent turn reports back with its child turn id
-and latest assistant summary whenever the parent still owns the child's
-mission — including turns the child's own scheduled wakeups start, so a long
-self-paced mission still reports when it actually finishes. DAEX steers an active
-parent or wakes an idle parent. Once a human messages the child directly,
-ownership moves to the human and completions become quiet notes until the parent
-dispatches again. The persisted parent link and
-turn metadata survive brain restarts; a missing parent is noted once in the
-child and stops the report channel. A delivery failure against a parent that
-still exists retries and then becomes one visible warning in the child. Every
-child receives `DAEX_PARENT_CHAT_SESSION_ID` and direct-report guidance while
-that parent is reachable.
+For a managed Work chat, DAEX delivers the final reply to its parent and
+normally steers a busy parent or wakes an idle one. For routine progress
+where the parent needs no action and you already have a PR watch or scheduled
+wake to continue this work, add `--quiet-report` to an already planned
+`daex chat note`. Never make an extra call just to silence a report. Give a short final reply
+with what changed and what will resume the work. DAEX saves that reply in the
+parent chat. If the continuation is missing, the normal report goes out.
+Never create a timer just to keep a report quiet. Report decisions, blockers,
+failures, handoffs, final results and requested check-ins normally. When in
+doubt, use normal reporting.
+
+Talking directly to a child leaves reporting on. When the user explicitly
+takes over or says to stop reporting, use `daex chat demote <child-session>`.
+Respect that even if the parent sends another message. When the person asks
+to hand back, use `daex chat promote <child-session>` and include the current
+state and next step in the next report. A takeover never grants permission
+to answer a user-only question. Keep the original question open for the person.
+A missing parent or failed delivery is surfaced in the child.
 
 A `--mode cli` child reports after every turn it finishes, like a chat child
 (DAEX reads the CLI's closing message), and it is also told to send its own

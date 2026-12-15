@@ -2895,6 +2895,7 @@ export function createPrService({
         comment?: {
           id?: unknown;
           databaseId?: unknown;
+          pullRequestReview?: { submittedAt?: string | null; author?: { login?: string | null } | null } | null;
           body?: unknown;
           url?: unknown;
           createdAt?: unknown;
@@ -2909,6 +2910,7 @@ export function createPrService({
             comment {
               id
               databaseId
+              pullRequestReview { submittedAt author { login } }
               body
               url
               createdAt
@@ -2930,6 +2932,12 @@ export function createPrService({
     // ADE posted it for an agent: a PR watch must not wake that agent with
     // its own reply.
     recordAdeCommentForPr(args.prId, asString(comment.id));
+    // GitHub can also emit an empty "commented" review for this reply.
+    // Match both its author and timestamp, never just the time of our post.
+    const review = comment.pullRequestReview;
+    if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
+      recordAdeCommentForPr(args.prId, `reply-review:${review.submittedAt}:${review.author.login}`);
+    }
     return {
       id: asString(comment.id) || String(randomUUID()),
       author: asString(comment.author?.login) || "unknown",

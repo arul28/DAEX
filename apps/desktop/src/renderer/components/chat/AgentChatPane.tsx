@@ -8,7 +8,7 @@ import { clearActiveSponsoredChatContext, setActiveSponsoredChatContext } from "
 import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from "./sponsored/sponsoredTurn";
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
-import { ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
+import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { cloudChatFreeDefaultModelId, isFreeModelId } from "../../../shared/freeModels";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -258,6 +258,7 @@ import {
   type AgentChatPromptHistoryEntry,
 } from "./chatPromptHistory";
 import { ChatLifecyclePill } from "./ChatLifecyclePill";
+import { ChatReportingMenu } from "./ChatReportingMenu";
 import { ChatSubagentTakeoverBanner } from "./ChatSubagentTakeoverBanner";
 import { resolveModelDescriptorWithRuntimeCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { latestContextUsageInput, toUsageViewModel, type ContextUsageViewModel } from "./usage/contextUsageModel";
@@ -9786,27 +9787,29 @@ function AgentChatPaneContent({
     return { parentId, parentTitle };
   }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, sessions, sessionTitleById]);
   // Where a chat that reports back reports: its parent chat, or the CTO (or a
-  // scout), which lives on its own page and is in no session list. A chat that
-  // does not report back (a peer) gets no parent link: its Work row's hover
-  // card says who started it.
+  // scout), which lives on its own page. A peer keeps its link for handback.
   const reportingParentBotId = selectedSession?.parentIdentityKey === "cto"
     ? selectedSession.parentBotId ?? null
     : null;
   const reportingParentBot = useBot(reportingParentBotId);
   const reportingTo = useMemo((): {
+    name: string;
     label: string;
     title: string;
     target: { kind: "chat"; parentId: string } | { kind: "page"; route: string };
     unavailableReason: string | null;
   } | null => {
-    if (!spawnLineage || selectedSession?.spawnKind !== "subagent") return null;
+    if (!spawnLineage || (selectedSession?.spawnKind !== "subagent" && selectedSession?.spawnKind !== "peer")) return null;
+    const reporting = selectedSession.spawnKind === "subagent";
+    const prefix = reporting ? "Reporting to" : "Started by";
     if (selectedSession.parentIdentityKey === "cto") {
       const name = reportingParentBotId
         ? reportingParentBot?.name ?? `the ${BRAND.BOT_NOUN}`
         : "the CTO";
       return {
-        label: `Reporting to ${name}`,
-        title: `This chat reports back to ${name}. Open ${name}.`,
+        name,
+        label: `${prefix} ${name}`,
+        title: `Open ${name}`,
         target: { kind: "page", route: reportingParentBotId ? scoutRoute(reportingParentBotId) : "/cto" },
         unavailableReason: null,
       };
@@ -9818,12 +9821,12 @@ function AgentChatPaneContent({
     const parentKnown = Boolean(spawnLineage.parentTitle)
       || parseForeignCallerSessionId(spawnLineage.parentId) != null;
     const unavailableReason = selectedSession.orchestrationParentReachable === false && !parentKnown
-      ? "The chat it reports to is no longer available."
+      ? "The parent chat is no longer available."
       : null;
     return {
-      label: `Reporting to ${name}`,
-      title: unavailableReason
-        ?? (spawnLineage.parentTitle ? `This chat reports back to "${spawnLineage.parentTitle}". Open it.` : "This chat reports back to its parent chat. Open it."),
+      name,
+      label: `${prefix} ${name}`,
+      title: unavailableReason ?? `Open ${spawnLineage.parentTitle ?? "parent chat"}`,
       target: { kind: "chat", parentId: spawnLineage.parentId },
       unavailableReason,
     };
@@ -25805,6 +25808,32 @@ function AgentChatPaneContent({
       ) : null}
     </>
   ));
+  const changeReporting = (spawnKind: "peer" | "subagent") => {
+    if (!composerSessionId || !selectedSession) return;
+    const sessionId = composerSessionId;
+    const previousShownAt = selectedSession.subagentTakeoverPromptShownAt ?? null;
+    const shownAt = new Date().toISOString();
+    patchSessionSummary(sessionId, {
+      spawnKind,
+      subagentTakeoverPromptShownAt: shownAt,
+    });
+    void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
+      sessionId,
+      spawnKind,
+    }, chatPin)).then((updated) => {
+      patchSessionSummary(sessionId, {
+        spawnKind: updated.spawnKind ?? spawnKind,
+        subagentTakeoverPromptShownAt: updated.subagentTakeoverPromptShownAt ?? shownAt,
+      });
+      void refreshSessions({ force: true }).catch(() => {});
+    }).catch((err) => {
+      patchSessionSummary(sessionId, {
+        spawnKind: selectedSession.spawnKind,
+        subagentTakeoverPromptShownAt: previousShownAt,
+      });
+      setError(plainErrorText(err, `${BRAND.NAME} couldn't change reporting.`));
+    });
+  };
   // One way back from what covers the chat: a member's transcript goes back to
   // the team board it came from, a subagent's or the board itself to this
   // chat, and a spawned chat to the chat that started it.
@@ -25824,12 +25853,28 @@ function AgentChatPaneContent({
     subagentView,
     teamBoard.open,
     reportingTo,
+    composerSessionId,
+    selectedSession?.title,
+    freeModelChat,
+    selectedSession?.subagentTakeoverPromptShownAt,
     chatActionsOpen,
     chatRuntimePin,
-  ], () => headerBack ? (
+  ], () => headerBack?.reporting && reportingTo && selectedSession && composerSessionId ? (
+    <ChatReportingMenu
+      key={composerSessionId}
+      parentName={reportingTo.name}
+      handBackBlocked={freeModelChat ? ADE_FREE_MODELS_REPORTING_CHANGE_SHORT : null}
+      chatName={selectedSession.title?.trim() || "Untitled chat"}
+      reporting={selectedSession.spawnKind === "subagent"}
+      label={headerBack.label}
+      title={headerBack.title}
+      onOpen={headerBack.onBack}
+      onChange={() => changeReporting(selectedSession.spawnKind === "subagent" ? "peer" : "subagent")}
+    />
+  ) : headerBack ? (
     <button
       type="button"
-      data-testid={headerBack.reporting ? "chat-header-reporting-to" : "chat-header-back"}
+      data-testid="chat-header-back"
       onClick={headerBack.onBack ?? undefined}
       disabled={!headerBack.onBack}
       aria-disabled={!headerBack.onBack}
@@ -26123,31 +26168,7 @@ function AgentChatPaneContent({
         style={layoutVariant === "grid-tile"
           ? { width: "100%" }
           : { width: "100%", maxWidth: "var(--chat-column,52rem)", marginLeft: "auto", marginRight: "auto" }}
-        onTakeOver={() => {
-          const sessionId = composerSessionId;
-          const previousShownAt = selectedSession.subagentTakeoverPromptShownAt ?? null;
-          const shownAt = new Date().toISOString();
-          patchSessionSummary(sessionId, {
-            spawnKind: "peer",
-            subagentTakeoverPromptShownAt: shownAt,
-          });
-          void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
-            sessionId,
-            spawnKind: "peer",
-          }, chatPin)).then((updated) => {
-            patchSessionSummary(sessionId, {
-              spawnKind: updated.spawnKind ?? "peer",
-              subagentTakeoverPromptShownAt: updated.subagentTakeoverPromptShownAt ?? shownAt,
-            });
-            void refreshSessions({ force: true }).catch(() => {});
-          }).catch((err) => {
-            patchSessionSummary(sessionId, {
-              spawnKind: "subagent",
-              subagentTakeoverPromptShownAt: previousShownAt,
-            });
-            setError(plainErrorText(err, `${BRAND.NAME} couldn't take over the subagent.`));
-          });
-        }}
+        onTakeOver={() => changeReporting("peer")}
         onKeepReporting={() => {
           const sessionId = composerSessionId;
           const shownAt = new Date().toISOString();

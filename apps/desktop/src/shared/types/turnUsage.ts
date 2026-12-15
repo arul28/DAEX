@@ -1,9 +1,16 @@
-import type { AgentChatPlanUsage, AgentChatUsageAccount, AgentChatUsageConfidence } from "./chat";
+import type { AgentChatHostContinuationReason, AgentChatPlanUsage, AgentChatUsageAccount, AgentChatUsageConfidence } from "./chat";
 import type { UsageSpeed } from "./usage";
 
 // ---------------------------------------------------------------------------
 // Per-turn usage ledger (machine-local; the router's input)
 // ---------------------------------------------------------------------------
+
+/** What started a turn, independent of whether its session has a parent. */
+export type TurnUsageTrigger =
+  | AgentChatHostContinuationReason
+  | "pr_watch" | "pr_ship" | "terminal_watch" | "scheduled" | "automation"
+  | "child_report" | "parent_dispatch" | "agent_relay" | "bot_reply"
+  | "board_move" | "usage_limit_resume" | "remote_mcp" | "helper" | "prompt" | "unknown";
 
 /**
  * One finished chat turn as the machine-local usage ledger records it.
@@ -26,6 +33,8 @@ export type AdeTurnUsageRecord = {
   startedAt: string | null;
   sessionId: string;
   turnId: string;
+  /** Absent on older rows. A prompt has no recognized automatic trigger. */
+  trigger?: TurnUsageTrigger;
   projectRoot: string | null;
   laneId: string | null;
   surface: string | null;

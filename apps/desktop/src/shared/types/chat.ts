@@ -612,6 +612,8 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
  * detail — one shape both producer and every renderer consumer narrow off.
  */
 export type AgentChatSpawnCompletion = {
+  /** A child explicitly left routine progress in a chat parent's transcript. */
+  quietProgress?: true;
   childSessionId: string;
   childTitle: string;
   spawnKind: AgentChatSpawnKind;

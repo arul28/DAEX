@@ -604,6 +604,10 @@ is kept in the kv too.
 
 ### Stuck children and "Waiting on you"
 
+The stall judge checks current reporting ownership on each pass. Taking over
+or moving the child to another parent stops the old Scout's stall nudges even
+when its original list still includes that chat.
+
 The stall judge (`ctoStallJudge.ts`) calls a child stuck after: 2 minutes on a
 question or permission card; 3 minutes idle (with a PR needing work, ready, or no
 PR); 20 minutes mid-turn with no output. Children quiet on purpose (settled,
@@ -613,9 +617,9 @@ with no PR work, whose last turn completed and whose report for that turn woke
 the CTO, is not nudged: the report was the news. The proof is in the CTO's
 in-memory events (`ctoChildReports.ts`): the `cto_child_report` wake for that
 child turn, and its `spawn_completed` notice (status `completed`, newer than
-the child's last move). A notice alone is not proof: a peer child, a quietly
-routed subagent and a CTO that moved to another machine get the notice with no
-wake, so those children are still nudged. One notice is proof alone: the quiet
+the child's last move). A notice alone is not proof: a quiet progress update
+or a local notice for a moved CTO can be recorded without a wake. If an armed
+continuation disappears, a managed child can become eligible for nudges again. One notice is proof alone: the quiet
 line of a chat the CTO did not start (`ctoQuiet: "orphan"`, see
 [Reports from a chat the CTO did not start](#reports-from-a-chat-the-cto-did-not-start)),
 so an orphan that goes idle after such a turn is not nudged; its PR, card and

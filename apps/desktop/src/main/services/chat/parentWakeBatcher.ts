@@ -116,6 +116,20 @@ export function createParentWakeBatcher(deps: {
         }
       });
     },
+    /** A takeover retires this child's pending wake without retrying it or losing siblings. */
+    withdraw(parentSessionId: string, childSessionId: string): void {
+      const batch = pending.get(parentSessionId);
+      if (!batch) return;
+      batch.entries = batch.entries.filter((entry) => {
+        if (entry.childSessionId !== childSessionId) return true;
+        entry.resolve();
+        return false;
+      });
+      if (!batch.entries.length) {
+        if (batch.timer) clearTimeout(batch.timer);
+        pending.delete(parentSessionId);
+      }
+    },
     /** Drop every held batch; each child's delivery fails through its normal path. */
     dispose(): void {
       for (const [parentSessionId, batch] of pending) {

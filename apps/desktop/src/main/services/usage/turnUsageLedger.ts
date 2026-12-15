@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { hostContinuationReasonLabel } from "../../../shared/types/chat";
 import type {
   AdeQuotaSample,
   AdeTurnUsageAmendment,
@@ -10,6 +11,8 @@ import type {
   AdeTurnUsageRecord,
   AdeTurnUsageSummaryRow,
   AgentChatEvent,
+  AgentChatEventMetadata,
+  TurnUsageTrigger,
   AgentChatPlanUsage,
   AgentChatSession,
   AgentChatSubagentUsage,
@@ -74,8 +77,33 @@ type TokenSplit = {
   reasoningTokens: number | null;
 };
 
+// Use the host's structured provenance only. Never copy message text, tool
+// arguments, or a reason from a newer host into the usage file.
+export function turnUsageTrigger(metadata?: AgentChatEventMetadata | null): TurnUsageTrigger {
+  if (metadata?.prWatchWake) return metadata.prWatchWake.mode === "ship" ? "pr_ship" : "pr_watch";
+  if (metadata?.terminalWatchWake) return "terminal_watch";
+  if (metadata?.scheduledWake) return "scheduled";
+  if (metadata?.automationRun) return "automation";
+  if (metadata?.hostContinuation) {
+    const { reason } = metadata.hostContinuation;
+    return typeof reason === "string" && hostContinuationReasonLabel(reason) ? reason : "unknown";
+  }
+  if (metadata?.spawnCompletion) return "child_report";
+  if (metadata?.spawnDispatch) return "parent_dispatch";
+  if (metadata?.botReply) return "bot_reply";
+  if (metadata?.agentRelay || metadata?.sentBy) return "agent_relay";
+  if (metadata?.ctoReactionAction) return "cto_reaction_action";
+  if (metadata?.ctoResend) return "continuity_recovery";
+  if (metadata?.boardMove) return "board_move";
+  if (metadata?.usageLimitResume) return "usage_limit_resume";
+  if (metadata?.remoteMcp) return "remote_mcp";
+  if (metadata?.pendingInputAnswer) return "card_answer";
+  return "prompt";
+}
+
 /** What the ledger saw of one turn before its `done` arrived. */
 export type TurnUsageObservation = {
+  trigger?: TurnUsageTrigger;
   firstSeenAtMs: number;
   /**
    * The model the session asked for when the turn began. A model switch while
@@ -229,6 +257,11 @@ export function observeTurnEvent(
   turns.delete(key);
   turns.set(key, observation);
   evictOldestEntries(turns, MAX_OPEN_TURNS);
+  // A steer can arrive during a long turn. It did not start that turn and
+  // should never move the entire bill to a child report or a later prompt.
+  if (event.type === "user_message" && (!event.deliveryState || event.deliveryState === "delivered")) {
+    observation.trigger ??= turnUsageTrigger(event.metadata);
+  }
   if (event.type === "codex_token_usage") {
     const total = event.usage?.total ?? null;
     const last = event.usage?.last ?? null;
@@ -463,6 +496,7 @@ export function buildTurnUsageRecord(input: {
     startedAt: startedAtMs != null ? new Date(startedAtMs).toISOString() : null,
     sessionId: session.id,
     turnId: event.turnId,
+    trigger: observation?.trigger ?? "unknown",
     projectRoot: input.projectRoot ?? null,
     laneId: toOptionalString(session.laneId),
     surface: toOptionalString(session.surface),
@@ -561,6 +595,7 @@ export function buildSideCallRecord(call: TurnUsageSideCall, nowMs: number, id: 
     ...(toOptionalString(call.session.identityKey) ? { identityKey: toOptionalString(call.session.identityKey) } : {}),
     ...(toOptionalString(call.session.botId) ? { botId: toOptionalString(call.session.botId) } : {}),
     helperTask: task,
+    trigger: "helper",
     provider,
     status: call.status ?? "completed",
     requestedModel: model,

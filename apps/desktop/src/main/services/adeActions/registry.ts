@@ -2597,6 +2597,10 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       if (!sessionService.setStatusNote(sessionId, record.note || null)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
       }
+      if (record.quietReport === true) {
+        const quietReportRequested = runtime.agentChatService?.requestQuietReport?.(sessionId) ?? false;
+        return { ok: true, sessionId, quietReportRequested };
+      }
       return { ok: true, sessionId };
     },
     setSessionActivity: (args?: unknown) => {

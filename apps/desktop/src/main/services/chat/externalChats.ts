@@ -803,6 +803,8 @@ export function readExternalParentWake(
       ...(typeof completion.summary === "string" ? { summary: cutTextAtCodePoint(completion.summary, 4_000) } : {}),
       ...(failureKind ? { failureKind } : {}),
       ...(typeof completion.humanMessageCount === "number" ? { humanMessageCount: completion.humanMessageCount } : {}),
+      ...(record.routeQuietly === true && status === "completed" && spawnKind === "subagent"
+        && completion.quietProgress === true ? { quietProgress: true as const } : {}),
       ...(completion.ctoQuiet === "orphan" ? { ctoQuiet: "orphan" as const } : {}),
       // Where the child ran, when a forwarding machine names a third one.
       ...(typeof completion.childMachineName === "string" && completion.childMachineName.trim()

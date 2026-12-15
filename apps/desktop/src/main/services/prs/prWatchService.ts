@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import {
   adeReviewRemarkKey,
   buildPrWatchWakeCard,
   buildPrWatchWakeText,
   evaluatePrWatch,
   holdPrWatchChanges,
+  isAgentReviewer,
   PR_SHIP_REVIEW_BOT_GRACE_MS,
   PR_WATCH_NO_CHECKS_GRACE_MS,
   summarizePrWatchChanges,
@@ -212,6 +214,7 @@ function toRemarks(comments: PrComment[] | null, reviews: PrReview[] | null, ign
   for (const review of reviews ?? []) {
     if (!review.submittedAt || review.state === "pending") continue;
     const id = `review:${review.submittedAt}:${review.reviewer}`;
+    if (review.state === "commented" && !review.body?.trim() && ignored.has(`reply-${id}`)) continue;
     if (ignored.has(adeReviewRemarkKey(review.submittedAt))) ignoredWithReviews.add(id);
     out.push({
       id,
@@ -448,6 +451,20 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
     }
 
     const { remarks, ignored } = toRemarks(comments, reviews, store.adeCommentIds(pr.id));
+    // Some review bots touch the same top-level summary repeatedly. A new
+    // timestamp alone carries no news. Keep edits with different content,
+    // inline findings, actual reviews and everything on a new head.
+    const botSummaryDigests: Record<string, string> = {};
+    if (pr.headSha && comments !== null) {
+      for (const remark of remarks ?? []) {
+        if (remark.kind !== "comment" || !remark.body || !isAgentReviewer(remark)) continue;
+        const digest = createHash("sha256").update(remark.author).update("\0").update(remark.body).digest("hex");
+        botSummaryDigests[remark.id] = digest;
+        if (pr.headSha === record.state.headSha && record.state.botSummaryDigests?.[remark.id] === digest) {
+          ignored.add(remark.id);
+        }
+      }
+    }
     const evaluated = evaluatePrWatch({
       mode: record.mode,
       state: record.state,
@@ -460,6 +477,10 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
       permanentlyUnreadable,
       nowMs,
     });
+
+    evaluated.next.botSummaryDigests = comments !== null && pr.headSha
+      ? botSummaryDigests
+      : evaluated.next.headSha === record.state.headSha ? record.state.botSummaryDigests : undefined;
 
     // A chat in the middle of a turn cannot take this yet. Handed over anyway,
     // the wake waits in the queue beside every other update and each one runs

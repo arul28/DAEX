@@ -72,6 +72,20 @@ describe("createParentWakeBatcher", () => {
     expect(secondWakes[0].text).toContain("C done");
   });
 
+  it("withdraws a taken-over child's pending wake without losing a sibling's report", async () => {
+    const { batcher, running, wakes } = setup({ runningSiblings: new Set(["c"]) });
+    const a = batcher.wake("parent", "a", "A done", completion("a"));
+    const b = batcher.wake("parent", "b", "B done", completion("b"));
+    batcher.withdraw("parent", "a");
+    running.clear();
+    const c = batcher.wake("parent", "c", "C done", completion("c"));
+    await Promise.all([a, b, c]);
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].lead.childSessionId).toBe("b");
+    expect(wakes[0].text).not.toContain("A done");
+    expect(wakes[0].text).toContain("C done");
+  });
+
   it("fails every held child when the wake fails or the service shuts down, recording none", async () => {
     const failing = setup({ failWake: true, runningSiblings: new Set(["a", "b"]) });
     const first = failing.batcher.wake("parent", "a", "A done", completion("a"));

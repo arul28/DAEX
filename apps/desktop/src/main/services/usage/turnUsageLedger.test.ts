@@ -135,7 +135,13 @@ describe("settling a turn", () => {
     ledger.observe("s1", { type: "activity", activity: "thinking" });
     clock = T0;
     ledger.observe("s1", { type: "activity", activity: "thinking", turnId: "t1" });
+    ledger.observe("s1", { type: "user_message", text: "queued", deliveryState: "queued", turnId: "t1" });
+    ledger.observe("s1", {
+      type: "user_message", text: "check", turnId: "t1", deliveryState: "delivered",
+      metadata: { hostContinuation: { reason: "cto_stall_nudge" } },
+    });
     clock = T0 + 3_000;
+    ledger.observe("s1", { type: "user_message", text: "later steer", deliveryState: "inline", turnId: "t1" });
     ledger.observe("s1", { type: "activity", activity: "editing_file", turnId: "t1" });
     clock = T0 + 5_000;
 
@@ -160,6 +166,7 @@ describe("settling a turn", () => {
 
     expect(record).toMatchObject({
       key: "s1:t1",
+      trigger: "cto_stall_nudge",
       sessionId: "s1",
       turnId: "t1",
       at: new Date(T0 + 5_000).toISOString(),

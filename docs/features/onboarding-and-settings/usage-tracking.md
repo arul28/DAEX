@@ -433,6 +433,13 @@ does.
   provider cost, plan units, compactions, and `apiEquivalentUsd` (the turn at
   list price, the one currency comparing plan and API turns). Unknown fields are
   null.
+- Each new row records a `trigger` from the first delivered message, such as
+  `pr_watch`, `child_report`, `cto_stall_nudge` or `scheduled`. Later steers do
+  not shift the cost. `prompt` means no recognized automatic source, `unknown`
+  means no matching start or an unfamiliar continuation, and older rows lack
+  this field. Helper calls use `helper` alongside `helperTask`. This records
+  why a turn started, without judging whether it was useful or sending
+  transcripts or costs to the agent issue ledger.
 - `inputTokens` is uncached input for every provider. OpenCode bills reasoning
   separately (`reasoningBilledSeparately` in `tokenSplit.ts`).
 - **Observe only**: the chat service calls `observe` and `settle`; a ledger
