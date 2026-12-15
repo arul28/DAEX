@@ -459,8 +459,13 @@ export async function kickstartLaunchdServiceImmediateAsync(
         graceTimeoutMs: LAUNCHD_FAST_RESTART_GRACE_MS,
         ...options.terminateDeps,
       });
-    } catch {
+    } catch (error) {
       // `kickstart -k` below still replaces the brain.
+      captureError(error, {
+        level: "warning",
+        tags: { area: "service_manager", platform: "darwin", step: "fast_restart_stop" },
+        fingerprint: ["service_manager", "launchd_fast_restart_stop_failed"],
+      });
     }
     const current = await readRunningJob();
     if (current && current.pid !== previous.pid) return { ok: true, domain: current.domain, error: null };
