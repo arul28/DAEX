@@ -35,6 +35,7 @@ export type AgentElementSnapshot = {
   testId: string | null;
   href: string | null;
   disabled: boolean | null;
+  checked?: boolean | null;
   frame: AgentFrame;
   center: { x: number; y: number };
 };

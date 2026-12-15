@@ -29,6 +29,8 @@ export type CuaTargetFingerprint = {
 };
 
 export type CuaFlowStep = {
+  /** Reflex will not replay a legacy step with no validated risk score. */
+  risky?: number;
   target: CuaTargetFingerprint;
   /** What the caller should see after the step. `label` is dropped once text was typed: it may repeat it. */
   expect?: { kind: CuaStepExpectation; label?: string };

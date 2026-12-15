@@ -29,6 +29,7 @@ In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Build only when r
 ```bash
 "$A" android launch --gradle --text
 "$A" android snapshot --text
+# daex android do "<goal>" — see references/guide.md
 # Guarded batch and snapshot --diff in references/guide.md
 "$A" android tap-element --label "Sign in" --text
 "$A" android fill-element --identifier email --value ada@example.com --text

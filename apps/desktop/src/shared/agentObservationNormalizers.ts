@@ -115,6 +115,7 @@ export function normalizeAgentElementSnapshot(value: unknown): AgentElementSnaps
     selector: stringOrNull(value.selector),
     testId: stringOrNull(value.testId),
     href: stringOrNull(value.href),
+    ...(typeof value.checked === "boolean" ? { checked: value.checked } : {}),
     disabled: typeof value.disabled === "boolean" ? value.disabled : null,
     frame,
     center: {
@@ -169,6 +170,7 @@ export function agentDomEffectFingerprint(
         value: element.value,
         text: element.text,
         disabled: element.disabled,
+        checked: element.checked,
         frame: element.frame,
       })),
     truncated: snapshot.elements.length < snapshot.elementCount,

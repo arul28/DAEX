@@ -1,5 +1,6 @@
 // Shared text renderers for the normal CLI and lane-local single actions.
 // Keep this module independent of the full CLI and its runtime dependencies.
+import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
 import { IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON } from "../../desktop/src/shared/types/iosSimulator";
@@ -631,4 +632,95 @@ function builtInBrowserHostLine(value: unknown): string {
     return `browser: on ${machine}, whose browser holds this tab. The user does not send this chat's messages from there.\n`;
   }
   return "";
+}
+
+export function formatBrainStatus(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const runtime = isRecord(result.runtime) ? result.runtime : result;
+  const service = isRecord(result.service) ? result.service : null;
+  const starting = result.starting === true || runtime.starting === true;
+  // The readiness snapshot the phone's recovery card reads. Rendered here so a
+  // terminal on the wedged machine is told WHY phone sync has no port, instead
+  // of being shown a blank `port` row and left to guess.
+  const projectHost = isRecord(result.projectHost) ? result.projectHost : null;
+  const hostState = projectHost ? asString(projectHost.state) : null;
+  const hostConflict = projectHost && isRecord(projectHost.conflict)
+    ? projectHost.conflict
+    : null;
+  const hostOwner = hostConflict
+    ? [asString(hostConflict.ownerLabel), asString(hostConflict.projectLabel)]
+      .filter((entry): entry is string => Boolean(entry))
+      .join(" \u00b7 ")
+    : null;
+  const rendered = renderKeyValues(`${BRAND.NAME} brain`, [
+    ["ok", result.ok],
+    [
+      "endpoint",
+      runtime.running === true
+        ? "running"
+        : typeof runtime.unreachableBrainPid === "number"
+          ? `brain pid ${runtime.unreachableBrainPid} is running on a pipe name this daex does not know`
+          : "not responding",
+    ],
+    ["socket", runtime.socketPath],
+    ["endpoint note", runtime.endpointNote],
+    ["version", runtime.version],
+    // Only when it differs: one version normally, both when they drift.
+    [
+      "desktop app",
+      machineVersionsDrift({ brainVersion: asString(runtime.version), appVersion: asString(runtime.desktopAppVersion) })
+        ? asString(runtime.desktopAppVersion)
+        : null,
+    ],
+    ["pid", runtime.pid],
+    [
+      "starting",
+      starting
+        ? "yes \u00b7 the background service is up and its brain is coming up; nothing to repair"
+        : null,
+    ],
+    ["channel", runtime.packageChannel],
+    ["build", runtime.buildHash],
+    ["role", runtime.defaultRole],
+    ["project", runtime.projectRoot],
+    ["service", service ? service.message : null],
+    ["port", result.port],
+    ["connected peers", result.connectedPeers],
+    [
+      "project host",
+      hostState
+        ? `${hostState}${projectHost?.headline ? ` \u00b7 ${asString(projectHost.headline) ?? ""}` : ""}`
+        : null,
+    ],
+    ["blocking runtime", hostOwner || null],
+    [
+      "recovery",
+      hostConflict
+        ? hostConflict.recoveryEligible === true
+          ? "a paired device can stop the blocking runtime"
+          : "not eligible for a one-tap stop"
+        : null,
+    ],
+    ["last failure", result.lastFailure],
+    // The endpoint note is a sentence to read whole; it already says what the
+    // message would repeat when the brain sits on a name this ade cannot reach.
+    ["message", starting || result.message === runtime.endpointNote ? null : result.message],
+  ], ["endpoint note"]);
+  // `technicalDetail` is multi-line (pid, port, socket, command line) and would
+  // be truncated to one 96-column cell by the key/value renderer, so it gets
+  // its own block — the same shape `formatGithubAppUserAuth` uses.
+  if (!projectHost || hostState === "ready") return rendered;
+  const detailLines = [
+    asString(projectHost.body),
+    ...(asString(hostConflict?.technicalDetail) ?? "").split(/\r?\n/),
+  ]
+    .map((line) => line?.trim() ?? "")
+    .filter(Boolean);
+  if (detailLines.length === 0) return rendered;
+  return [
+    rendered,
+    "",
+    "Project host",
+    ...detailLines.map((line) => `  ${line}`),
+  ].join("\n");
 }

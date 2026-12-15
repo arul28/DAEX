@@ -323,7 +323,9 @@ function cleanStep(input: unknown, textWasTyped: boolean, typed: readonly string
     const label = textWasTyped || action === "fill" ? "" : normalizeName(text);
     expect = label ? { kind, label } : { kind };
   }
-  const step = { target: target.value, ...(expect ? { expect } : {}) };
+  const { risky } = input;
+  if (risky != null && (typeof risky !== "number" || !(risky >= 0 && risky <= 1))) return refuse("invalid_flow");
+  const step = { ...(typeof risky === "number" ? { risky } : {}), target: target.value, ...(expect ? { expect } : {}) };
   if (action === "toggle") {
     return typeof input.to === "boolean" ? { ok: true, value: { ...step, action, to: input.to } } : refuse("invalid_flow");
   }

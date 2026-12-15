@@ -385,7 +385,10 @@ function(inputArg) {
       selector: selectorFor(node),
       testId: testIdFor(node),
       href: tagName === "a" ? node.href : null,
-      disabled: disabledFor(node),
+      disabled: disabledFor(node) || node.getAttribute("aria-disabled") === "true",
+      checked: ["true", "false"].includes(node.getAttribute("aria-checked"))
+        ? node.getAttribute("aria-checked") === "true"
+        : ["checkbox", "radio"].includes(node.type) ? node.checked : null,
       frame: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
       center: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
     };
@@ -1123,6 +1126,7 @@ export function agentEffectElementKey(element: {
   value?: string | null;
   text?: string | null;
   disabled?: boolean | null;
+  checked?: boolean | null;
   frame?: { x: number; y: number; width: number; height: number } | null;
 }): AgentEffectElementKey {
   const role = effectText(element.role);
@@ -1132,7 +1136,7 @@ export function agentEffectElementKey(element: {
   return {
     name: label ? `${role} "${label.slice(0, 40)}"` : role,
     content: hashEffectString(
-      [role, effectText(element.label), value, effectText(element.text), element.disabled === true ? "d" : ""].join("\u0000"),
+      [role, effectText(element.label), value, effectText(element.text), element.checked ?? "", element.disabled === true ? "d" : ""].join("\u0000"),
     ),
     layout: frame
       ? hashEffectString([frame.x, frame.y, frame.width, frame.height].map(onEffectGrid).join(","))

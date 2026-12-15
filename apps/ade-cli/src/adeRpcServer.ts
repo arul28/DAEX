@@ -11399,7 +11399,12 @@ export function createAdeRpcRequestHandler(args: {
       const caller = JSON.stringify([identity, isSyntheticCallerId(callerId) ? session.clientName : callerId, trustedChatSessionId]);
       return runCuaAction(runtime, caller, actionArgs,
         (toolArgs) => runTool({ runtime, session, name: actionName, toolArgs, trustedChatSessionId }),
-        session.connectionSignal);
+        session.connectionSignal, {
+          projectId: runtime.projectId, scout: runtime.projectId === BOTS_SCOPE_PROJECT_ID,
+          jev: runtime.jevService ?? undefined,
+          fallback: runtime.agentChatService?.reflexModelFallback,
+          chatId: trustedChatSessionId ?? session.identity.chatSessionId,
+        });
     }
     if (READ_ONLY_TOOLS.has(actionName)) {
       return await runTool({ runtime, session, name: actionName, toolArgs: actionArgs, trustedChatSessionId });

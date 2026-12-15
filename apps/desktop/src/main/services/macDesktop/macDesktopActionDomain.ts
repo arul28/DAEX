@@ -313,6 +313,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
     click: (args?: unknown) => gated(() => service.click({
       laneId: requiredLaneId(args, "click"),
       ...requiredTargetOf(args, "a target", "click"),
+      guardedPress: optionalBoolean(args, "guardedPress") === true,
       mode: inputMode(args, "click"),
       button: enumOf(args, "button", ["left", "right"] as const, "click"),
       count: optionalNumber(args, "count"),

@@ -62,6 +62,21 @@ Capturing is not proof: only an explicit proof call files a record.
 - `apps/ade-cli/src/services/builtInBrowser/userBrowserRouting.ts`: routes the
   runtime's page commands to the attachment.
 
+### Reflex goals
+
+`daex <surface> do "<goal>"` runs in the brain through the existing action bus.
+Choose `browser` (pin `--tab`), `app-control`, `screen` (macOS, Windows or Linux),
+`apple` or `android`. The CLI supports `--max-steps 1..32` (default 8),
+`--no-replay`, `--json` and `--text`. Exact control paths use `Settings -> Appearance`.
+Free-form goals can send control labels to Jev or the chat’s utility model, and
+vision can send a frame to Jev. Analytics receive only closed categories and numbers.
+
+The adapter in `apps/ade-cli/src/services/cuaGoal.ts` pins the observed target,
+checks the live revision and routes each input through the ordinary caller and
+hold checks. An unexpected dialog, ambiguous action or stale observation stops
+the run. Check the live result before resuming. The cache records a whole flow
+only after success and stores a validated risk score per step.
+
 ### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
 
 - `cuaMuscleMemory.ts`: flows an agent finished once, kept to replay without a

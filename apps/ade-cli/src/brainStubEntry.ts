@@ -91,7 +91,7 @@ function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   }
   if (argv[0] === "runtime" && argv[1] === "status") return true;
   if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
-    && ["observe", "snapshot", "click", "tap", "tap-element", "batch"].includes(argv[1] ?? "")) return true;
+    && ["observe", "snapshot", "click", "tap", "tap-element", "batch", "do"].includes(argv[1] ?? "")) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 

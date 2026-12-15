@@ -31,7 +31,7 @@ import { BRAND } from "../../../shared/brand";
 
 /** A cached UI tree serves this long, while no input came and the focused window is the same. */
 const UI_CACHE_TTL_MS = 5_000;
-const UI_DUMP_TIMEOUT_MS = 30_000;
+const UI_DUMP_TIMEOUT_MS = 6_000;
 /** After a failed `android layout`, uiautomator serves for this long before the CLI is tried again. */
 const ANDROID_CLI_RETRY_MS = 60_000;
 /** The package of the server `android layout` installs and leaves running on the device. */
@@ -81,15 +81,18 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
    * `android layout` starts it again.
    */
   const stopAndroidCliServer = async (booted: BootedDevice) => {
-    await runDeviceScript(booted, `am force-stop ${ANDROID_CLI_LAYOUT_PACKAGE}`, { timeoutMs: 10_000, signal }).catch(() => null);
+    await runDeviceScript(booted, `am force-stop ${ANDROID_CLI_LAYOUT_PACKAGE}`, { timeoutMs: 1_000, signal }).catch(() => null);
   };
 
   const dumpWithUiautomator = async (booted: BootedDevice): Promise<ParsedUiTree> => {
+    // Share one deadline across direct, file and reconnect attempts.
+    const deadline = Date.now() + UI_DUMP_TIMEOUT_MS;
+    const remaining = () => Math.max(1, deadline - Date.now());
     let lastText = "";
     let freedCliServer = false;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (attempt > 0) await sleep(500);
-      const direct = await runAdbOutput(booted, ["exec-out", "uiautomator", "dump", "/dev/tty"], { timeoutMs: UI_DUMP_TIMEOUT_MS, signal });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await sleep(150);
+      const direct = await runAdbOutput(booted, ["exec-out", "uiautomator", "dump", "/dev/tty"], { timeoutMs: remaining(), signal });
       lastText = direct.text;
       let xml = extractUiXml(lastText);
       if (!xml && !/idle state/iu.test(lastText) && !isKilled(lastText)) {
@@ -97,12 +100,13 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
         const viaFile = await runDeviceScript(
           booted,
           "uiautomator dump /data/local/tmp/ade-ui.xml >/dev/null && cat /data/local/tmp/ade-ui.xml",
-          { timeoutMs: UI_DUMP_TIMEOUT_MS, signal },
+          { timeoutMs: remaining(), signal },
         );
         lastText = viaFile.text;
         xml = extractUiXml(viaFile.stdout);
       }
       if (xml) return parseUiautomatorXml(xml);
+      if (/idle state/iu.test(lastText)) break;
       if (isKilled(lastText) && !freedCliServer) {
         // Another UiAutomation client holds the device: most often the CLI's layout server.
         freedCliServer = true;
@@ -125,7 +129,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
 
   const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot> => {
     const booted = await deps.requireBooted(laneId);
-    const foreground = await readAndroidForeground(booted, signal);
+    const foreground = await readAndroidForeground(booted, signal, 2_000);
     const cached = cache.get(laneId);
     if (!options.fresh && cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.window === foreground.window) {
       return { ...cached.snapshot, cached: true };
@@ -135,7 +139,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     let source: AndroidUiTreeSource = "uiautomator";
     if (Date.now() - (androidCliFailedAt.get(booted.serial) ?? 0) > ANDROID_CLI_RETRY_MS) {
       const root = await deps.sdkRoot().catch(() => null);
-      const cli = root ? await locateAndroidCli({ sdkRoot: root, env: deps.env, platform: deps.platform, forLayout: true }) : null;
+      const cli = root ? await locateAndroidCli({ sdkRoot: root, env: deps.env, platform: deps.platform, forLayout: true, wait: false }) : null;
       if (cli && root) {
         try {
           try {
@@ -147,7 +151,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
               throw error;
             }
             await stopAndroidCliServer(booted);
-            tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal, timeoutMs: 8_000 });
+            tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal, timeoutMs: 2_500 });
           }
           androidCliFailedAt.delete(booted.serial);
           source = "android-cli";

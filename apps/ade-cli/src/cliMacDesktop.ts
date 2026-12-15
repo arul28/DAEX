@@ -30,6 +30,7 @@ import {
   proofCallerRootArgs,
   readFlag,
   readCuaSteps,
+  readCuaGoal,
   batchExitCode,
   readNumberOption,
   readProofOwnerBase,
@@ -360,6 +361,8 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
     ...extra,
   });
 
+  if (sub === "do") return desktopAction("screen do", "do",
+    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), ...readCuaGoal(args) }, undefined, { exitCodeFromResult: batchExitCode });
   if (sub === "batch") return desktopAction("screen batch", "batch",
     { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args) }, undefined, { exitCodeFromResult: batchExitCode });
   if (sub === "status")

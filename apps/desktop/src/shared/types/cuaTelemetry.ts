@@ -29,7 +29,7 @@ export const CUA_EFFECT_STATUSES = ["observed", "unconfirmed", "not_checked", "w
 export type CuaEffectStatus = (typeof CUA_EFFECT_STATUSES)[number];
 
 /** Who decided the action, cheapest first. */
-export const CUA_EXECUTION_TIERS = ["replay", "jev_text", "jev_ocr", "jev_vision", "cheap_model", "main_model"] as const;
+export const CUA_EXECUTION_TIERS = ["local", "replay", "jev_text", "jev_ocr", "jev_vision", "cheap_model", "main_model"] as const;
 export type CuaExecutionTier = (typeof CUA_EXECUTION_TIERS)[number];
 
 export const CUA_CONFIDENCE_BUCKETS = ["under_50", "50_80", "80_95", "over_95"] as const;

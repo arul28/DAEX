@@ -498,6 +498,8 @@ export type MacDesktopElement = {
 };
 
 export type MacDesktopObservation = {
+  /** Mac driver checks the live button and window before a batch press. */
+  guardedPress?: boolean;
   /** Sample of the live capture, absent without a matching stream. */
   frameHash?: string;
   id: string;
@@ -659,6 +661,8 @@ export type MacDesktopSilentArgs = {
 };
 
 export type MacDesktopClickArgs = MacDesktopTarget & MacDesktopControllerArgs & MacDesktopSilentArgs & {
+  /** Mac driver checks the live button and window before a batch press. */
+  guardedPress?: boolean;
   laneId: string;
   mode?: MacDesktopInputMode | null;
   button?: "left" | "right" | null;

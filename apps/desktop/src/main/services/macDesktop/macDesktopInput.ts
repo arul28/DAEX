@@ -294,6 +294,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       : [];
     const warnings = [...replyWarnings, ...strayWarnings];
     const observation: MacDesktopObservation = {
+      ...(reply.guardedPress === true ? { guardedPress: true } : {}),
       ...(typeof reply.frameHash === "string" ? { frameHash: reply.frameHash } : {}),
       id: asNullableString(reply.id) ?? `obs-${Math.random().toString(36).slice(2, 10)}`,
       laneId,
@@ -931,6 +932,8 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       const laneId = args.laneId.trim();
       const target = resolveTarget(laneId, args);
       const mode = resolveMode(laneId, args.mode, target.needsPointer);
+      if (args.guardedPress && (!target.element || mode !== "accessibility" || !observations.latest(laneId)?.guardedPress
+          || args.button || args.count)) throw new Error("Guarded press requires an observed Mac button.");
       const label = target.element?.title ?? target.element?.label ?? args.text ?? "point";
       return await runAction({
         laneId,
@@ -938,7 +941,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         windowId: args.windowId,
         command: "click",
         mode,
+        skipObservation: args.guardedPress,
         payload: {
+          ...(args.guardedPress ? { guardedPress: true } : {}),
           ...target.payload,
           button: args.button ?? "left",
           count: Math.max(1, Math.min(3, Math.round(args.count ?? 1))),

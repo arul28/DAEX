@@ -8,6 +8,7 @@ export type ReflexElement = {
   role?: string;
   bounds?: ReflexRect;
   disabled?: boolean;
+  checked?: boolean;
 };
 
 export type ReflexObservation = {
@@ -46,9 +47,11 @@ export type ReflexStep = {
 
 export interface ReflexMuscleMemoryAdapter {
   /** Only return hits revalidated against this observation. Carry the recorded risk head. */
-  match(step: ReflexStep): { status: "miss" | "mismatch" } | {
+  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "done" } | {
     status: "hit"; ref: string; label: string; risky: number;
   };
+  /** Buffer confirmed actions until completion of the entire goal. */
+  recordStep?(step: ReflexStep, action: ReflexAction, risky: number): void;
   recordHealedStep(step: ReflexStep, action: ReflexAction, label: string, risky: number): void | Promise<void>;
 }
 
@@ -61,7 +64,7 @@ export type ReflexOcrHit = {
 };
 
 export interface ReflexPerceptionAdapter {
-  /** Local only. Boxes and centers are in source pixels. */
+  /** Local only. Centers are in source pixels, bounds normalized to 0..1. */
   ocr(frame: ReflexFrame, mode: "fast"): Promise<readonly ReflexOcrHit[]>;
   /** Return exactly this source region, scaled without padding. */
   cropZoomRegion?(frame: ReflexFrame, region: ReflexRect): Promise<ReflexFrame | null>;
