@@ -37,8 +37,9 @@ const EMPTY_GRID_SETS: WorkGridSet[] = [];
 const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
-// xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { isWebClientMode } from "../../lib/webClientMode";
+import { useStableBinding } from "../../state/laneMachineRouting";
+// xterm loads with the first terminal, not with the Work page (LazyTerminalView).
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
 import { ToolLogo } from "./ToolLogos";
 import { AgentChatPane, type AgentChatPaneComposerHandle, type AgentChatSessionCreatedOptions } from "../chat/AgentChatPane";
@@ -421,6 +422,7 @@ function WorkCliContinuationComposer({
     launch: TerminalResumeLaunchConfig | null,
   ) => Promise<void> | void;
 }) {
+  const stableBinding = useStableBinding(runtimePin);
   const provider = continuationProviderForSession(session);
   const providerLabel = continuationProviderLabel(provider);
   // Mirror the active chat composer's model pill: resolve the model the session was
@@ -493,8 +495,8 @@ function WorkCliContinuationComposer({
     };
     // Native provider history is machine-local: the lookup reads the session's
     // own machine. With no machine known, the stored launch stands.
-    const request = runtimePin
-      ? recoverImportedContinuationLaunch(provider, importedProvider, importedTargetId, runtimePin)
+    const request = stableBinding
+      ? recoverImportedContinuationLaunch(provider, importedProvider, importedTargetId, stableBinding)
       : null;
     if (!request) return () => {
       cancelled = true;
@@ -508,7 +510,7 @@ function WorkCliContinuationComposer({
     return () => {
       cancelled = true;
     };
-  }, [importedProvider, importedTargetId, provider, recoveryIdentity, runtimePin]);
+  }, [importedProvider, importedTargetId, provider, recoveryIdentity, stableBinding]);
 
   useEffect(() => {
     let cancelled = false;
@@ -517,7 +519,7 @@ function WorkCliContinuationComposer({
       cancelled = true;
     };
     const args = { laneId: session.laneId, provider };
-    void (withChatPin(runtimePin, (chatPin) => window.ade.agentChat.slashCommands(args, chatPin)))
+    void (withChatPin(stableBinding, (chatPin) => window.ade.agentChat.slashCommands(args, chatPin)))
       .then((commands) => {
         if (!cancelled) {
           setSlashCommands(commands.filter((command) => command.source !== "local"));
@@ -529,7 +531,7 @@ function WorkCliContinuationComposer({
     return () => {
       cancelled = true;
     };
-  }, [provider, runtimePin, session.laneId]);
+  }, [provider, stableBinding, session.laneId]);
 
   const updateDraft = useCallback((next: string, element: HTMLTextAreaElement | null) => {
     setDraft(next);
@@ -700,6 +702,7 @@ function ClosedCliSessionSurface({
   onToggleToolsPane?: () => void;
   toolsPaneOpen?: boolean;
 }) {
+  const stableBinding = useStableBinding(runtimePin);
   const [preview, setPreview] = useState<ChatTerminalPreviewResult | null>(null);
   // undefined while the transcript replay runs; null when it gave no rows.
   const [replayedRows, setReplayedRows] = useState<TerminalSnapshotRow[] | null | undefined>(undefined);
@@ -732,8 +735,8 @@ function ClosedCliSessionSurface({
     setReplayedRows(undefined);
     setError(null);
     const args = { terminalId: session.id, maxBytes: 160_000 };
-    void (runtimePin
-      ? window.ade.terminal.preview(args, runtimePin)
+    void (stableBinding
+      ? window.ade.terminal.preview(args, stableBinding)
       : Promise.reject(noChatMachineError()))
       .then(async (result) => {
         if (cancelled) return;
@@ -752,7 +755,7 @@ function ClosedCliSessionSurface({
     return () => {
       cancelled = true;
     };
-  }, [runtimePin, session.id, session.endedAt, session.status]);
+  }, [stableBinding, session.id, session.endedAt, session.status]);
 
   const useSnapshotPreview = previewShowsSnapshot(preview);
   const needsReplay = useMemo(() => previewNeedsReplay(preview), [preview]);
