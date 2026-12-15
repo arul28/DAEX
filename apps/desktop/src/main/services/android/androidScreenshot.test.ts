@@ -37,6 +37,6 @@ it("keeps lossless captures independent when two emulators share a service and r
     }
     expect(attempts).toEqual([a, b]);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

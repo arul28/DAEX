@@ -278,7 +278,7 @@ it("uses enabled iOS refs in order and stops after the Electron status confirms 
 it("rebinds a mobile tap after a clock tick only when the same control is uniquely actionable", async () => {
   const target = { ref: "row:1", role: "Switch", text: "Wi-Fi", identifier: "wifi", enabled: true, checked: false };
   const live = { ...target, ref: "row:2" };
-  const clock = { role: "TextView", text: "10:00" };
+  const clock = { role: "TextView", packageName: "com.android.systemui", identifier: "clock", text: "10:00" };
   const run = async (rows: object[], app = "settings") => {
     let reads = 0;
     const taps: unknown[] = [];
@@ -304,23 +304,25 @@ it("rebinds a mobile tap after a clock tick only when the same control is unique
   expect(await run([live], "other")).toMatchObject(blocked);
 });
 
-it("binds a recycled Android Open button to the document beside it", async () => {
-  for (const changed of [true, false]) {
+it("binds a recycled Android Open button to the item outside its Actions wrapper", async () => {
+  for (const [before, after] of [["Document A", "Document B"], ["12:00", "13:00"], ["Document A", "Document A"]]) {
+    const changed = before !== after;
     let reads = 0;
     const taps: unknown[] = [];
-    const result = await drive("android_emulator", "Open Document A", (method, args) => {
+    const result = await drive("android_emulator", "Open " + before, (method, args) => {
       if (method === "getForegroundApp") return { packageName: "files" };
       if (method === "tapElement") {
         taps.push((args.query as Fields).ref);
         return { ok: true };
       }
-      if (taps.length) return { elements: [{ role: "TextView", text: "Document A opened" }] };
+      if (taps.length) return { elements: [{ role: "TextView", text: before + " opened" }] };
       const fresh = ++reads > 1;
       const row = fresh ? "0.2" : "0.1";
       return { elements: [
-        { role: "TextView", path: "0.0", text: fresh ? "87%" : "88%" },
-        { role: "TextView", path: row + ".0", text: changed && fresh ? "Document B" : "Document A" },
-        { role: "Button", path: row + ".1", identifier: "open", text: "Open", ref: fresh ? "live" : "old" },
+        { role: "TextView", path: "0.0", packageName: "com.android.systemui", identifier: "battery", text: fresh ? "87%" : "88%" },
+        { role: "TextView", path: row + ".0", packageName: "files", text: fresh ? after : before },
+        { role: "ViewGroup", path: row + ".1", label: "Actions" },
+        { role: "Button", path: row + ".1.0", identifier: "open", text: "Open", ref: fresh ? "live" : "old" },
       ] };
     }, () => ({ choice: "e1", done: taps.length ? 1 : 0 }));
     expect(taps).toEqual(changed ? [] : ["live"]);

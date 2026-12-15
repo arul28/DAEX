@@ -74,6 +74,6 @@ it("confirms a canvas repaint with the default-only CommonJS codec shipped by th
     expect(await service.compareTarget(before, after, 140, 140)).toBe("changed");
   } finally {
     service?.dispose();
-    rmSync(outdir, { recursive: true, force: true });
+    rmSync(outdir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

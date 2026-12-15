@@ -37,23 +37,18 @@ const text = (...values: unknown[]) => values.find((v): v is string => typeof v 
 const roleOf = (node: Fields) => text(node.role, node.elementType, node.tagName);
 const labelOf = (node: Fields) => text(node.label, node.title, node.text, node.ariaLabel, node.identifier);
 
-// A list can recycle the same "Open" control for a different document.
-// Android paths locate the containing group, but its position isn't identity.
-// With a flat tree, conservatively bind the surrounding window's labels.
+// A list can recycle the same "Open" control for a different item. Its parent
+// may be just an Actions wrapper. Bind the window's ordered content, excluding
+// positions and transient refs. An appointment time is application content.
 function itemContext(nodes: Fields[], target: Fields) {
-  const parent = text(target.path).split(".").slice(0, -1).join(".");
-  const windowNodes = nodes.filter((node) => node.windowId === target.windowId);
-  const group = parent ? windowNodes.filter((node) =>
-    node.path === parent || text(node.path).startsWith(parent + ".")) : [];
-  // An unlabelled wrapper around the button gives no evidence about its item.
-  const labelled = group.some((node) => node !== target && text(node.label, node.title, node.text, node.value));
-  return (labelled ? group : windowNodes).filter((node) => {
-    if (node === target || (labelled && node.packageName !== "com.android.systemui")) return true;
-    // Exclude passive status readings, never an actionable time or percentage.
-    return node.clickable || !/^(?:textview|(?:ax)?statictext|status|text)$/i.test(roleOf(node)) ||
-      !/^(?:\d{1,2}:\d\d(?::\d\d)?(?:\s*[ap]m)?|\d{1,3}\s*%)$/i.test(text(node.text, node.value, labelOf(node)));
-  }).map((node) => [node === target, roleOf(node), node.identifier, node.resourceId, node.testId,
-    labelOf(node), node.text, node.value]);
+  return nodes.filter((node) => {
+    if (node.windowId !== target.windowId) return false;
+    if (node === target || node.packageName !== "com.android.systemui" || node.clickable ||
+        node.longClickable || node.focusable || node.checked != null) return true;
+    const id = text(node.identifier, node.resourceId).split(":id/").pop()!;
+    return !/^(?:clock|battery|battery_level|battery_percentage)$/i.test(id);
+  }).map((node) => [node === target, roleOf(node), node.packageName, node.identifier, node.resourceId,
+    node.testId, node.selector, node.label, node.title, node.ariaLabel, node.text, node.value]);
 }
 
 function visibleText(nodes: Fields[], dom?: Fields | null) {
