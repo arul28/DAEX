@@ -304,6 +304,30 @@ it("rebinds a mobile tap after a clock tick only when the same control is unique
   expect(await run([live], "other")).toMatchObject(blocked);
 });
 
+it("binds a recycled Android Open button to the document beside it", async () => {
+  for (const changed of [true, false]) {
+    let reads = 0;
+    const taps: unknown[] = [];
+    const result = await drive("android_emulator", "Open Document A", (method, args) => {
+      if (method === "getForegroundApp") return { packageName: "files" };
+      if (method === "tapElement") {
+        taps.push((args.query as Fields).ref);
+        return { ok: true };
+      }
+      if (taps.length) return { elements: [{ role: "TextView", text: "Document A opened" }] };
+      const fresh = ++reads > 1;
+      const row = fresh ? "0.2" : "0.1";
+      return { elements: [
+        { role: "TextView", path: "0.0", text: fresh ? "87%" : "88%" },
+        { role: "TextView", path: row + ".0", text: changed && fresh ? "Document B" : "Document A" },
+        { role: "Button", path: row + ".1", identifier: "open", text: "Open", ref: fresh ? "live" : "old" },
+      ] };
+    }, () => ({ choice: "e1", done: taps.length ? 1 : 0 }));
+    expect(taps).toEqual(changed ? [] : ["live"]);
+    expect(result).toMatchObject({ result: { status: changed ? "blocked_safety" : "done" } });
+  }
+});
+
 it("keeps Electron context optional while refusing a changed target before the next click", async () => {
   for (const changed of [false, true]) {
     const clicks: unknown[] = [];

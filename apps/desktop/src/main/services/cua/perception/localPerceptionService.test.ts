@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { build } from "esbuild";
 import { decode } from "jpeg-js";
 import { PNG } from "pngjs";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { LocalPerceptionService, mapCropPointToOriginal } from "./localPerceptionService";
 
 it("keeps concurrent frame pixels paired with their original click coordinates across JPEG padding", async () => {
@@ -43,9 +47,22 @@ it("keeps concurrent frame pixels paired with their original click coordinates a
 });
 
 it("confirms a canvas repaint with the default-only CommonJS codec shipped by the CLI", async () => {
-  vi.doMock("jpeg-js", () => ({ default: { decode }, decode: undefined }));
-  const service = new LocalPerceptionService();
+  const plugin = "../../../../../../../scripts/build/lazyCommonJs";
+  const { lazyCommonJs } = await import(plugin);
+  const outdir = mkdtempSync(join(tmpdir(), "perception-cjs-"));
+  let service: LocalPerceptionService | undefined;
   try {
+    const bundle = await build({
+      entryPoints: { perception: join(__dirname, "localPerceptionService.ts") },
+      platform: "node", format: "cjs", bundle: true, minify: true, target: "node22",
+      outdir, outExtension: { ".js": ".cjs" }, write: false, metafile: true,
+      plugins: [lazyCommonJs(["perception"], /localPerceptionService$/)],
+    });
+    for (const file of bundle.outputFiles) writeFileSync(file.path, file.contents);
+    // The portable image worker resolves installed codecs beside the CLI.
+    symlinkSync(resolve("node_modules"), join(outdir, "node_modules"), "junction");
+    const bundled: { localPerceptionService: LocalPerceptionService } = require(join(outdir, "perception.cjs"));
+    service = bundled.localPerceptionService;
     const png = new PNG({ width: 280, height: 280 });
     png.data.fill(255);
     const before = PNG.sync.write(png);
@@ -56,7 +73,7 @@ it("confirms a canvas repaint with the default-only CommonJS codec shipped by th
     expect(await service.compareTarget(before, after, 40, 40)).toBe("stable");
     expect(await service.compareTarget(before, after, 140, 140)).toBe("changed");
   } finally {
-    service.dispose();
-    vi.doUnmock("jpeg-js");
+    service?.dispose();
+    rmSync(outdir, { recursive: true, force: true });
   }
 });
