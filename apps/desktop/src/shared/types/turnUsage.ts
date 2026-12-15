@@ -9,6 +9,7 @@ import type { UsageSpeed } from "./usage";
 export type TurnUsageTrigger =
   | AgentChatHostContinuationReason
   | "pr_watch" | "pr_ship" | "terminal_watch" | "scheduled" | "automation"
+  | "claude_idle" | "resume_turn"
   | "child_report" | "parent_dispatch" | "agent_relay" | "bot_reply"
   | "board_move" | "usage_limit_resume" | "remote_mcp" | "helper" | "prompt" | "unknown";
 

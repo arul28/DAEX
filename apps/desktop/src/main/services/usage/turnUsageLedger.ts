@@ -262,6 +262,9 @@ export function observeTurnEvent(
   if (event.type === "user_message" && (!event.deliveryState || event.deliveryState === "delivered")) {
     observation.trigger ??= turnUsageTrigger(event.metadata);
   }
+  if (event.type === "status" && event.turnStatus === "started" && event.resumedFromTurnId) {
+    observation.trigger ??= "resume_turn";
+  }
   if (event.type === "codex_token_usage") {
     const total = event.usage?.total ?? null;
     const last = event.usage?.last ?? null;
@@ -496,7 +499,10 @@ export function buildTurnUsageRecord(input: {
     startedAt: startedAtMs != null ? new Date(startedAtMs).toISOString() : null,
     sessionId: session.id,
     turnId: event.turnId,
-    trigger: observation?.trigger ?? "unknown",
+    // The Claude idle reader opens its own host-prefixed turn for SDK
+    // background events. An attached scheduled wake always takes priority.
+    trigger: observation?.trigger
+      ?? (provider === "claude" && event.turnId.startsWith("claude-idle-") ? "claude_idle" : "unknown"),
     projectRoot: input.projectRoot ?? null,
     laneId: toOptionalString(session.laneId),
     surface: toOptionalString(session.surface),

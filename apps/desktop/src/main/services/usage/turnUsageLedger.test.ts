@@ -199,6 +199,17 @@ describe("settling a turn", () => {
     clock += 1_000;
     expect(ledger.settle({ session: session(), event: done({ usage: { inputTokens: 1 } }) })).toBeNull();
     expect(await store.readTurns()).toEqual([record]);
+
+    // A native background result is a separate charge. Only an explicit
+    // schedule on that turn moves it into scheduled work.
+    const idle = "claude-idle-1";
+    expect(ledger.settle({ session: session(), event: done({ turnId: idle }) })?.trigger).toBe("claude_idle");
+    const scheduled = "claude-idle-2";
+    ledger.observe("s1", {
+      type: "user_message", turnId: scheduled, text: "wake",
+      metadata: { scheduledWake: { scheduleId: "wake", kind: "wakeup", firedAt: new Date(T0).toISOString(), reason: "check" } },
+    });
+    expect(ledger.settle({ session: session(), event: done({ turnId: scheduled }) })?.trigger).toBe("scheduled");
   });
 
   it("keys the account by instance id, then lower-cased email, then the provider alone", () => {
