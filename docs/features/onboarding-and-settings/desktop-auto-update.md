@@ -461,7 +461,9 @@ Beta is an update track of the normal install, not a separate app: same
     menu's install dialog, or the update-required screen), as a manual full
     update does. Automatic applies, the one-click apply and reload, remote
     requests (`requestedRemotely`) and CLI/action requests (the action
-    passes no options) keep the hold. A track switch shipped as a layer
+    passes no options) keep the hold. Running chats hold only automatic
+    installs: a remote `Update` lists them before the person confirms, and
+    they continue after the restart. A track switch shipped as a layer
     follows the layer's path (`via` in `updateRestartAction`): a
     renderer-only switch reloads on the click, a fast-layer switch always
     opens the dialog. The top banner never shows for a fast layer.
