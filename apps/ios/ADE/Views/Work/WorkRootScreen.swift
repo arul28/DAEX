@@ -295,7 +295,6 @@ struct WorkRootSyncInputs: Equatable {
     if WorkRootPreviewFixture.active?.forcesLive == true { isLive = true }
     #endif
     hostUnreachable = sync.connectionState.isHostUnreachable
-    hostConnecting = sync.connectionState == .connecting
     liveMachineKeys = Set(fleet?.liveMachineKeys ?? [])
     activeProjectId = sync.activeProjectId
     activeProjectRootPath = sync.activeProjectRootPath
@@ -304,6 +303,7 @@ struct WorkRootSyncInputs: Equatable {
     workSessionNavigationRequestId = sync.requestedWorkSessionNavigation?.id
     workLaneNavigationRequestId = sync.requestedWorkLaneNavigation?.id
     guard listVisible else { return }
+    hostConnecting = sync.connectionState == .connecting
     suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
     workStatus = sync.status(for: .work)
     workProjectionRevision = sync.workProjectionRevision

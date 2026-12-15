@@ -1237,6 +1237,7 @@ final class MachineConnection {
       rosterRevision &+= 1
       onChange?()
     }
+    RosterChatLiveMetaStore.shared.ingest(next)
     if next != rosterProjects {
       rosterProjects = next
       rosterRevision &+= 1
@@ -1260,13 +1261,26 @@ final class MachineConnection {
       var next: [RemoteRosterProject] = rosterProjects.compactMap { byId[$0.projectId] }
       let known = Set(next.map(\.projectId))
       next.append(contentsOf: projects.filter { !known.contains($0.projectId) })
+      let delivered = delta.deliveredChatRows(in: next)
+      RosterChatLiveMetaStore.shared.ingest(delivered)
       if next != rosterProjects {
+        // A streaming chat's preview or activity time alone: keep the rows
+        // without a revision or a fleet rebuild (`MachineFleet.machines`
+        // publishes on it). Those rows read the fields from
+        // `RosterChatLiveMetaStore`, fed above.
+        let liveMetaOnly = rosterChangeIsLiveMetaOnly(
+          previous: rosterProjects,
+          next: next,
+          changedProjectIds: delta.touchedProjectIds
+        )
         rosterProjects = next
-        rosterRevision &+= 1
         schedulePersistRoster()
-        onChange?()
+        if !liveMetaOnly {
+          rosterRevision &+= 1
+          onChange?()
+        }
       }
-      applyRosterFreshness(delta.deliveredChatRows(in: next))
+      applyRosterFreshness(delivered)
     }
   }
 

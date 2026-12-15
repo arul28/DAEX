@@ -996,6 +996,27 @@ struct WorkSessionListRow: View {
     workSnoozeOptions()
   }
 
+  private func rowContent(_ rowSession: TerminalSessionSummary, status rowStatus: String) -> some View {
+    WorkSessionRow(
+      session: rowSession,
+      lane: lane,
+      pullRequest: pullRequest,
+      chatSummary: chatSummary,
+      status: rowStatus,
+      isArchived: isArchived,
+      isMuted: isMuted,
+      transitionNamespace: transitionNamespace,
+      isSelectedTransitionSource: selectedSessionId == session.id,
+      compact: compact,
+      subagentMark: subagentMark,
+      showsLaneIdentity: showsLaneIdentity,
+      waitingOnSubagent: waitingOnSubagent,
+      boardCard: boardCard,
+      duoRow: duoRow
+    )
+    .equatable()
+  }
+
   var body: some View {
     let rowStatus = normalizedWorkChatSessionStatus(session: session, summary: chatSummary)
     Button {
@@ -1012,24 +1033,15 @@ struct WorkSessionListRow: View {
             .foregroundStyle(isChecked ? ADEColor.accent : ADEColor.textSecondary.opacity(0.6))
             .accessibilityLabel(isChecked ? "Selected" : "Not selected")
         }
-        WorkSessionRow(
-          session: session,
-          lane: lane,
-          pullRequest: pullRequest,
-          chatSummary: chatSummary,
-          status: rowStatus,
-          isArchived: isArchived,
-          isMuted: isMuted,
-          transitionNamespace: transitionNamespace,
-          isSelectedTransitionSource: selectedSessionId == session.id,
-          compact: compact,
-          subagentMark: subagentMark,
-          showsLaneIdentity: showsLaneIdentity,
-          waitingOnSubagent: waitingOnSubagent,
-          boardCard: boardCard,
-          duoRow: duoRow
-        )
-        .equatable()
+        if workParseRemoteLaneId(session.laneId) != nil {
+          // Another computer's chat: its row comes from that computer's
+          // roster, whose streaming preview arrives without a roster publish.
+          WorkRosterLiveSessionRow(sessionId: session.id) { live in
+            rowContent(live.applying(to: session), status: rowStatus)
+          }
+        } else {
+          rowContent(session, status: rowStatus)
+        }
       }
     }
     .buttonStyle(.plain)
@@ -2676,5 +2688,21 @@ struct WorkLaneFocusDot: View {
     case .waiting: return ADEColor.textMuted
     case .done: return ADEColor.success
     }
+  }
+}
+
+/// Draws a roster chat's Work row with its newest live meta
+/// (`RosterChatLiveMetaStore`), observing only that chat's box.
+struct WorkRosterLiveSessionRow<Content: View>: View {
+  @ObservedObject private var live: RosterChatLiveMetaBox
+  private let content: (RosterChatLiveMetaBox) -> Content
+
+  init(sessionId: String, @ViewBuilder content: @escaping (RosterChatLiveMetaBox) -> Content) {
+    _live = ObservedObject(wrappedValue: RosterChatLiveMetaStore.shared.box(for: sessionId))
+    self.content = content
+  }
+
+  var body: some View {
+    content(live)
   }
 }

@@ -498,8 +498,12 @@ struct HubScreen: View {
     // change or the active project switches.
     .task(id: rebuildKey) {
       guard rebuildKey != nil else { return }
-      activeRoster = syncService.buildActiveProjectLocalRoster()
-      activeRosterProjectId = syncService.activeProjectId
+      // Read off the main actor: a full sessions + lanes read on every change.
+      let projectId = syncService.activeProjectId
+      let roster = await syncService.buildActiveProjectLocalRosterOffMain()
+      guard !Task.isCancelled, syncService.activeProjectId == projectId else { return }
+      activeRoster = roster
+      activeRosterProjectId = projectId
       rebuildHubProjectPresentations()
     }
     .task(id: hubPresentationKey) {

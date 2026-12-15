@@ -6,17 +6,129 @@ struct FilesProofArtifactsReloadKey: Hashable {
   let revision: Int
 }
 
+/// Every `SyncService` value the Files browser draws from or keys work on.
+/// `FilesRootContent` re-renders for nothing else the service publishes, so a
+/// value its body (or a helper the body calls) reads must be here too. While
+/// the tab is hidden only the project and the deep link are tracked.
+struct FilesRootInputs: Equatable {
+  var activeProjectId: String?
+  var requestedFilesNavigationId: String?
+  // Tracked only while the browser is on screen.
+  var connectionState: RemoteConnectionState = .disconnected
+  var projectHostIsLive = false
+  var suppressHydrationNotices = false
+  var filesStatus = SyncDomainStatus.disconnected
+  var filesProjectionRevision = 0
+  var proofArtifactsProjectionRevision = 0
+  var projectIconDataUrl: String?
+  var hasHostProfile = false
+  var needsRelayAuthorization = false
+  /// Another computer's workspace is usable while that computer is live
+  /// (`canUseLiveFileActions`).
+  var liveMachineKeys: [String] = []
+
+  @MainActor
+  init(_ sync: SyncService, isActive: Bool) {
+    activeProjectId = sync.activeProjectId
+    requestedFilesNavigationId = sync.requestedFilesNavigation?.id
+    guard isActive else { return }
+    connectionState = sync.connectionState
+    projectHostIsLive = sync.projectHostIsLive
+    suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
+    filesStatus = sync.status(for: .files)
+    filesProjectionRevision = sync.filesProjectionRevision
+    proofArtifactsProjectionRevision = sync.proofArtifactsProjectionRevision
+    projectIconDataUrl = sync.projects.first { $0.id == sync.activeProjectId }?.iconDataUrl
+    hasHostProfile = sync.activeHostProfile != nil
+    needsRelayAuthorization = sync.relayAuthorizationRequirement != nil
+    liveMachineKeys = sync.machineFleet?.liveMachineKeys ?? []
+  }
+}
+
+/// The Files browser: a thin shell over `FilesRootInputs`; the screen behind
+/// it is `.equatable()` on them (the Work tab's pattern).
 struct FilesRootScreen: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  private let isTabActive: Bool
+  private let preferredLaneId: String?
+  private let embeddedInPane: Bool
+  // Where a fixture opens the browser; read once, when it first mounts.
+  private let initialWorkspaceId: String?
+  private let initialNavigationPath: [FilesRoute]
+  private let initialTransitionPath: String?
+
+  init(
+    isTabActive: Bool = true,
+    preferredLaneId: String? = nil,
+    embeddedInPane: Bool = false,
+    selectedWorkspaceId: String? = nil,
+    navigationPath: [FilesRoute] = [],
+    selectedFileTransitionPath: String? = nil
+  ) {
+    self.isTabActive = isTabActive
+    self.preferredLaneId = preferredLaneId
+    self.embeddedInPane = embeddedInPane
+    initialWorkspaceId = selectedWorkspaceId
+    initialNavigationPath = navigationPath
+    initialTransitionPath = selectedFileTransitionPath
+  }
+
+  var body: some View {
+    let syncService = syncPublishes.service
+    FilesRootContent(
+      syncService: syncService,
+      inputs: FilesRootInputs(syncService, isActive: isTabActive),
+      isTabActive: isTabActive,
+      preferredLaneId: preferredLaneId,
+      embeddedInPane: embeddedInPane,
+      selectedWorkspaceId: initialWorkspaceId,
+      navigationPath: initialNavigationPath,
+      selectedFileTransitionPath: initialTransitionPath
+    )
+    .equatable()
+  }
+}
+
+struct FilesRootContent: View, Equatable {
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.duoLayout) var duoLayout
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  var syncService: SyncService { syncPublishes.service }
+  /// Deliberately not observed: what the body reads from it is in `inputs`.
+  let syncService: SyncService
+  let inputs: FilesRootInputs
   @Namespace var fileTransitionNamespace
-  var isTabActive = true
+  let isTabActive: Bool
   /// Set by the Work tools pane: the same browser, scoped to a chat's lane
   /// workspace, in one column with no claim on the Files tab's deeplinks.
-  var preferredLaneId: String? = nil
-  var embeddedInPane = false
+  let preferredLaneId: String?
+  let embeddedInPane: Bool
+
+  init(
+    syncService: SyncService,
+    inputs: FilesRootInputs,
+    isTabActive: Bool,
+    preferredLaneId: String?,
+    embeddedInPane: Bool,
+    selectedWorkspaceId: String?,
+    navigationPath: [FilesRoute],
+    selectedFileTransitionPath: String?
+  ) {
+    self.syncService = syncService
+    self.inputs = inputs
+    self.isTabActive = isTabActive
+    self.preferredLaneId = preferredLaneId
+    self.embeddedInPane = embeddedInPane
+    _selectedWorkspaceId = State(initialValue: selectedWorkspaceId)
+    _navigationPath = State(initialValue: navigationPath)
+    _selectedFileTransitionPath = State(initialValue: selectedFileTransitionPath)
+  }
+
+  nonisolated static func == (lhs: FilesRootContent, rhs: FilesRootContent) -> Bool {
+    lhs.isTabActive == rhs.isTabActive
+      && lhs.preferredLaneId == rhs.preferredLaneId
+      && lhs.embeddedInPane == rhs.embeddedInPane
+      && lhs.inputs == rhs.inputs
+      && lhs.syncService === rhs.syncService
+  }
 
   @StateObject var treeModel = FilesTreeModel()
   @State var workspaces: [FilesWorkspace] = []
@@ -251,6 +363,7 @@ struct FilesRootScreen: View {
   }
 
   var body: some View {
+    let _ = ScrollDiagnostics.shared.count(.filesBody)
     Group {
       // Wide windows (the Duo's inner display, an iPad) put the tree beside
       // the viewer; embedded inside Work Tools uses a dedicated stack-free
