@@ -382,6 +382,10 @@ export type LaunchdKickstartRestartResult = {
 };
 
 const LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS = 10_000;
+const LAUNCHD_PRINT_ASYNC_TIMEOUT_MS = 2_000;
+/** The brain records its planned stop first in its SIGTERM handler, so a slow teardown may be cut here. */
+const LAUNCHD_FAST_RESTART_GRACE_MS = 2_500;
+const LAUNCHD_FORCED_EXIT_WAIT_MS = 500;
 
 /**
  * Intentionally restarts a loaded launchd service immediately using
@@ -414,12 +418,20 @@ export function kickstartLaunchdServiceImmediate(
   return { ok: false, domain: null, error: firstError };
 }
 
-/** Non-blocking variant of `kickstartLaunchdServiceImmediate` for callers on Electron's main thread. */
+/**
+ * Non-blocking restart for callers on Electron's main thread.
+ *
+ * `kickstart -k` alone kills the brain before it can record its planned stop,
+ * so the chats at work are recovered as after a crash. This asks the running
+ * brain to stop first (SIGTERM, a short wait, then SIGKILL), then starts the
+ * next one. `-k` is only for a brain that is still there.
+ */
 export async function kickstartLaunchdServiceImmediateAsync(
   options: {
     label?: string;
     timeoutMs?: number;
     runAsync?: typeof runServiceCommandAsync;
+    terminateDeps?: TerminatePidDeps;
   } = {},
 ): Promise<LaunchdKickstartRestartResult> {
   if (!options.runAsync && runtimeServiceMutationsDisabled()) {
@@ -429,11 +441,46 @@ export async function kickstartLaunchdServiceImmediateAsync(
   const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
   const timeoutMs = options.timeoutMs ?? LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS;
   const runAsync = options.runAsync ?? runServiceCommandAsync;
+  const domains = [`gui/${uid}`, `user/${uid}`];
+  const readRunningPid = async (): Promise<number | null> => {
+    for (const domain of domains) {
+      const print = await runAsync("launchctl", ["print", `${domain}/${label}`], LAUNCHD_PRINT_ASYNC_TIMEOUT_MS);
+      if (print.status === 0) return parseLaunchdPrintPid(launchdPrintOutputText(print));
+    }
+    return null;
+  };
+  const alive = options.terminateDeps?.pidAlive ?? pidAlive;
+  let previousGone = false;
+  const previousPid = await readRunningPid();
+  // A brain that restarts itself cannot wait for its own exit.
+  if (previousPid && previousPid !== process.pid) {
+    try {
+      const outcome = await terminatePidGracefullyAsync(previousPid, {
+        platform: "darwin",
+        graceTimeoutMs: LAUNCHD_FAST_RESTART_GRACE_MS,
+        ...options.terminateDeps,
+      });
+      const deadline = Date.now() + LAUNCHD_FORCED_EXIT_WAIT_MS;
+      while (outcome === "killed" && alive(previousPid) && Date.now() < deadline) await serviceHandoverSleep(25);
+    } catch (error) {
+      // `kickstart -k` below still replaces the brain.
+      captureError(error, {
+        level: "warning",
+        tags: { area: "service_manager", platform: "darwin", step: "fast_restart_stop" },
+        fingerprint: ["service_manager", "launchd_fast_restart_stop_failed"],
+      });
+    }
+    previousGone = !alive(previousPid);
+  }
+  // With the old brain gone, KeepAlive may start the next one at any moment.
+  // `-k` would kill it; plain `kickstart` starts the job now, or does nothing
+  // when it already runs.
+  const kickstart = previousGone ? ["kickstart"] : ["kickstart", "-k"];
   let firstError: string | null = null;
-  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
-    const result = await runAsync("launchctl", ["kickstart", "-k", `${domain}/${label}`], timeoutMs);
+  for (const domain of domains) {
+    const result = await runAsync("launchctl", [...kickstart, `${domain}/${label}`], timeoutMs);
     if (result.status === 0) return { ok: true, domain, error: null };
-    firstError ??= serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`;
+    firstError ??= serviceManagerResultText(result) || `launchctl ${kickstart.join(" ")} exited with status ${result.status ?? "unknown"}.`;
   }
   return { ok: false, domain: null, error: firstError };
 }
