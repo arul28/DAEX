@@ -117,29 +117,50 @@ function nameOf(action: CuaStepAction, element: CuaLiveElement, role: string): s
 /** Editors whose children are their content. A combo box's are its choices, and a document can be a whole web page. */
 const RICH_EDITOR_ROLE = /^(?:edit|entry|textview)$|textarea|textbox|textfield|edittext|documenttext/;
 
+/** The element's parents, nearest first. */
+function* parentsOf(element: CuaLiveElement, elements: readonly CuaLiveElement[]): Generator<CuaLiveElement> {
+  let index = element.parentIndex;
+  while (index != null) {
+    const parent = elements[index];
+    if (!parent) return;
+    yield parent;
+    // A parent comes before its children; anything else is a damaged list.
+    index = parent.parentIndex != null && parent.parentIndex < index ? parent.parentIndex : null;
+  }
+}
+
 /** What sits inside an editor is what the user typed, whatever its own role says. A button there is the app's. */
 function isInsideEditor(element: CuaLiveElement, role: string, elements: readonly CuaLiveElement[]): boolean {
   if (role === "button") return false;
   const isText = role === "statictext" || role === "text";
-  let index = element.parentIndex;
-  while (index != null) {
-    const parent = elements[index];
-    if (!parent) return false;
+  for (const parent of parentsOf(element, elements)) {
     const parentRole = roleOf(parent);
     if (mayHoldTypedText(parent, parentRole) && (isText || RICH_EDITOR_ROLE.test(parentRole))) return true;
-    // A parent comes before its children; anything else is a damaged list.
-    index = parent.parentIndex != null && parent.parentIndex < index ? parent.parentIndex : null;
   }
   return false;
 }
 
-/** Whether both fill the same box: Windows lists a dialog's contents under its owner and again on its own. */
 function sameBox(a: CuaLiveElement, b: CuaLiveElement): boolean {
   const first = a.frame ?? a.bounds;
   const second = b.frame ?? b.bounds;
   // macOS gives an element it cannot place a box of zeros.
   return !!first && !!second && first.width > 0 && first.height > 0
     && first.x === second.x && first.y === second.y && first.width === second.width && first.height === second.height;
+}
+
+/** Windows lists an owned dialog twice: nested in its owner, and on its own. Whether these are the two entries of one. */
+const isDialogTwice = (a: CuaLiveElement, b: CuaLiveElement): boolean =>
+  (a.parentIndex == null) !== (b.parentIndex == null) && sameBox(a, b) && roleOf(a) === roleOf(b)
+  && plain(firstText(a.title, a.label)) === plain(firstText(b.title, b.label));
+
+/**
+ * Whether two elements that fit are one control in a dialog that is listed
+ * twice. The same box is not enough: two maximized windows fill the same one.
+ */
+function isListedTwice(a: CuaLiveElement, b: CuaLiveElement, elements: readonly CuaLiveElement[]): boolean {
+  if (!sameBox(a, b)) return false;
+  const others = [...parentsOf(b, elements)];
+  return [...parentsOf(a, elements)].some((parent) => others.some((other) => isDialogTwice(parent, other)));
 }
 
 /** What iOS says about an element: in its metadata, or one level down when two sources were merged. */
@@ -181,8 +202,7 @@ function openDialogs(elements: readonly CuaLiveElement[], opts: CuaMatchOptions)
   for (const element of elements) {
     if (!isDialog(element, roleOf(element))) continue;
     // One copy under the owner, one on its own. Two of a kind are two dialogs.
-    const copy = dialogs.find((known) => !doubled.has(known)
-      && (known.parentIndex == null) !== (element.parentIndex == null) && sameBox(known, element));
+    const copy = dialogs.find((known) => !doubled.has(known) && isDialogTwice(known, element));
     if (copy) doubled.add(copy);
     else dialogs.push(element);
   }
@@ -366,7 +386,7 @@ function findTarget<E extends CuaLiveElement>(
     // A name or a row the recording did not have also means another control.
     if (!isNamed(nameOf(action, element, role), target.label ?? "")) continue;
     if (!isNamed(element.context, target.context ?? "")) continue;
-    if (found && !sameBox(found, element)) return { ok: false, reason: "ambiguous_target" };
+    if (found && !isListedTwice(found, element, liveElements)) return { ok: false, reason: "ambiguous_target" };
     found ??= element;
   }
   return found && !isDisabled(found) ? { ok: true, element: found } : { ok: false, reason: "missing_target" };

@@ -107,17 +107,24 @@ describe("cua muscle memory", () => {
   });
 
   it("tells dialogs, long names and doubled Windows elements apart", () => {
-    const ok = button("OK", { frame: { x: 10, y: 10, width: 80, height: 24 } });
-    const confirm: CuaLiveElement = { role: "Window", title: "Confirm", parentIndex: 0, frame: { x: 0, y: 0, width: 300, height: 200 } };
+    const box = { x: 0, y: 0, width: 300, height: 200 };
+    const app: CuaLiveElement = { role: "Window", title: "Editor", parentIndex: null, frame: { x: 0, y: 0, width: 1920, height: 1080 } };
+    const confirm: CuaLiveElement = { role: "Window", title: "Confirm", parentIndex: 0, frame: box };
+    const ok = button("OK", { parentIndex: 1, frame: { x: 10, y: 10, width: 80, height: 24 } });
     // The driver lists an owned dialog under its owner and on its own.
-    const made = fingerprintElement("click", ok, [confirm, ok, { ...confirm, subrole: "dialog", parentIndex: null }, { ...ok }], opts);
+    const twice = [app, confirm, ok, { ...confirm, subrole: "dialog", parentIndex: null }, { ...ok, parentIndex: 3 }];
+    const made = fingerprintElement("click", ok, twice, opts);
     if (!made.ok) throw new Error(made.reason);
     const step = { action: "click", target: made.fingerprint } as const;
-    expect(matchStep(step, [confirm, ok], opts).matched).toBe(true);
+    expect(matchStep(step, [app, confirm, ok], opts).matched).toBe(true);
     const second = { ...confirm, frame: { x: 40, y: 40, width: 300, height: 200 } };
-    expect(matchStep(step, [confirm, ok, second], opts)).toEqual({ matched: false, reason: "unexpected_modal" });
-    expect(matchStep(step, [confirm, ok, { ...confirm }], opts)).toEqual({ matched: false, reason: "unexpected_modal" });
+    expect(matchStep(step, [app, confirm, ok, second], opts)).toEqual({ matched: false, reason: "unexpected_modal" });
+    expect(matchStep(step, [app, confirm, ok, { ...confirm }], opts)).toEqual({ matched: false, reason: "unexpected_modal" });
     expect(matchStep(step, [ok], opts)).toEqual({ matched: false, reason: "missing_target" });
+    // Two maximized windows fill the same box, and each has its own button.
+    const okInApp = { action: "click", target: { role: "button", label: "ok" } } as const;
+    const maximized = [app, { ...ok, parentIndex: 0 }, { ...app }, { ...ok, parentIndex: 2 }];
+    expect(matchStep(okInApp, maximized, opts)).toEqual({ matched: false, reason: "ambiguous_target" });
     // A web page's list leaves dialogs out, so silence there is not "none".
     expect(matchStep(step, [ok], { surface: "browser" })).toEqual({ matched: false, reason: "dialogs_unknown" });
     expect(matchStep(step, [ok], { surface: "browser", dialogs: ["Confirm"] }).matched).toBe(true);

@@ -96,6 +96,7 @@ export type CuaLiveElement = {
   password?: boolean | null;
   /** The user can type into it. Guessed from the role when absent. */
   editable?: boolean | null;
+  /** Where the parent is in the same list, so pass the list whole. */
   parentIndex?: number | null;
   frame?: CuaLiveFrame | null;
   bounds?: CuaLiveFrame | null;
