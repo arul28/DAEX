@@ -4,6 +4,8 @@ export const WINDOWS_OCR = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
+Add-Type -AssemblyName System.Web.Extensions
+$json = [Web.Script.Serialization.JavaScriptSerializer]::new()
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime]
@@ -16,7 +18,36 @@ function Await($operation, $type) {
   return $task.GetAwaiter().GetResult()
 }
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if (!$engine) { exit 0 }
+
+# Use GDI+ for JPEG output, independent of the installed OCR languages.
+function Prepare-Jpeg($source, $plan) {
+  $c = $plan.crop
+  if ($source.Width -ne $c.origW -or $source.Height -ne $c.origH) { throw 'size' }
+  $src = [Drawing.Rectangle]::new($c.clipX, $c.clipY, $c.clipW, $c.clipH)
+  $codec = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
+  $params = [Drawing.Imaging.EncoderParameters]::new(1)
+  try {
+    $params.Param[0] = [Drawing.Imaging.EncoderParameter]::new([Drawing.Imaging.Encoder]::Quality, [long]82)
+    foreach ($size in $plan.sizes) {
+      $output = $graphics = $dest = $null
+      try {
+        $dest = [Drawing.Bitmap]::new($size.width, $size.height)
+        $graphics = [Drawing.Graphics]::FromImage($dest)
+        $graphics.Clear([Drawing.Color]::White)
+        $rect = [Drawing.Rectangle]::new($size.x, $size.y, $size.drawW, $size.drawH)
+        $graphics.DrawImage($source, $rect, $src, [Drawing.GraphicsUnit]::Pixel)
+        $output = [IO.MemoryStream]::new()
+        $dest.Save($output, $codec, $params)
+        if ($output.Length -lt 512000) { return [Convert]::ToBase64String($output.ToArray()) }
+      } finally {
+        if ($output) { $output.Dispose() }
+        if ($graphics) { $graphics.Dispose() }
+        if ($dest) { $dest.Dispose() }
+      }
+    }
+    throw 'size'
+  } finally { $params.Dispose() }
+}
 $reader = [IO.BinaryReader]::new([Console]::OpenStandardInput())
 while ($true) {
   $header = ''
@@ -24,13 +55,28 @@ while ($true) {
     while (($b = $reader.ReadByte()) -ne 10) { $header += [char]$b }
   } catch { break }
   $req = ConvertFrom-Json -InputObject $header
-  if ($req.op -eq 'probe') { [Console]::WriteLine('{"ok":true}'); continue }
+  if ($req.op -eq 'probe') {
+    if ($engine) { [Console]::WriteLine('{"ok":true}') }
+    else { [Console]::WriteLine('{"ok":false,"reason":"unavailable"}') }
+    continue
+  }
   $bytes = $reader.ReadBytes($req.byteCount)
   if ($bytes.Length -ne $req.byteCount) { break }
   $clock = [Diagnostics.Stopwatch]::StartNew()
-  $stream = $bitmap = $raw = $null
+  $stream = $bitmap = $raw = $source = $null
   $failure = 'invalid_image'
   try {
+    if ($req.op -eq 'ocr' -and !$engine) {
+      [Console]::WriteLine('{"ok":false,"reason":"unavailable"}')
+      continue
+    }
+    if ($req.op -eq 'jpeg') {
+      if (!$drawingReady) { Add-Type -AssemblyName System.Drawing; $drawingReady = $true }
+      if (!$req.width) {
+        $stream = [IO.MemoryStream]::new($bytes)
+        $source = [Drawing.Bitmap]::new($stream)
+      }
+    }
     $format = [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8
     $alpha = [Windows.Graphics.Imaging.BitmapAlphaMode]::Ignore
     if ($req.width) {
@@ -38,11 +84,24 @@ while ($true) {
         [Windows.Graphics.Imaging.BitmapPixelFormat]::Rgba8, $req.width, $req.height, $alpha)
       $raw.CopyFromBuffer([System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes))
       $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($raw, $format, $alpha)
-    } else {
+      if ($req.op -eq 'jpeg') {
+        $bitmap.CopyToBuffer([System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes))
+        $source = [Drawing.Bitmap]::new($req.width, $req.height)
+        $rect = [Drawing.Rectangle]::new(0, 0, $req.width, $req.height)
+        $bits = $source.LockBits($rect, [Drawing.Imaging.ImageLockMode]::WriteOnly, [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+        try { [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $bits.Scan0, $bytes.Length) }
+        finally { $source.UnlockBits($bits) }
+      }
+    } elseif (!$source) {
       $stream = [IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream([IO.MemoryStream]::new($bytes))
       $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
       if ([long]$decoder.PixelWidth * $decoder.PixelHeight -gt 25000000) { throw 'size' }
       $bitmap = Await ($decoder.GetSoftwareBitmapAsync($format, $alpha)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    }
+    if ($source) {
+      $jpeg = Prepare-Jpeg $source $req
+      [Console]::WriteLine($json.Serialize(@{ok=$true; jpeg=$jpeg}))
+      continue
     }
     $w = $bitmap.PixelWidth
     $h = $bitmap.PixelHeight
@@ -56,14 +115,15 @@ while ($true) {
       }
     })
     $reply = @{ok=$true; imgW=$w; imgH=$h; boxes=$boxes; ocrMs=$clock.Elapsed.TotalMilliseconds}
-    [Console]::WriteLine((ConvertTo-Json -InputObject $reply -Compress -Depth 5))
+    [Console]::WriteLine($json.Serialize($reply))
   } catch {
-    [Console]::WriteLine((ConvertTo-Json -InputObject @{ok=$false; reason=$failure} -Compress))
+    [Console]::WriteLine($json.Serialize(@{ok=$false; reason=$failure}))
   } finally {
+    if ($source) { $source.Dispose() }
     if ($bitmap) { $bitmap.Dispose() }
     if ($raw) { $raw.Dispose() }
     if ($stream) { $stream.Dispose() }
-    $bytes = $result = $reply = $boxes = $decoder = $null
+    $bytes = $result = $reply = $boxes = $decoder = $jpeg = $line = $word = $stream = $null
   }
 }
 `;

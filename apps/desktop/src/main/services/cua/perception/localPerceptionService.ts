@@ -1,8 +1,9 @@
 import type { JevImage, LocalOcrResult, OcrBox, PerceptionInput } from "../../../../shared/types/cuaPerception";
 import type { CuaSurface } from "../../../../shared/types/cuaTelemetry";
+import { isAdeCloudComputer } from "../../adeCloud/cloudComputerRules";
 import { recordCuaError, recordCuaFallback } from "../../analytics/cuaProductAnalytics";
-import { nativeJpeg, portableJpeg, readFrame, side } from "./image";
-import { PerceptionWorker, type Region } from "./worker";
+import { checkedJpeg, planJpeg, portableJpeg, readFrame, type Region } from "./image";
+import { PerceptionWorker } from "./worker";
 
 export { mapCropPointToOriginal } from "./image";
 
@@ -21,8 +22,9 @@ export class LocalPerceptionService {
 
   constructor(options: Options = {}) {
     this.worker = new PerceptionWorker(options);
-    this.surface = options.surface ?? (process.platform === "darwin" ? "mac_desktop"
-      : process.platform === "win32" ? "windows_desktop" : "linux_desktop");
+    const cloud = isAdeCloudComputer();
+    this.surface = options.surface ?? (process.platform === "darwin" ? (cloud ? "cloud_mac" : "mac_desktop")
+      : process.platform === "win32" ? "windows_desktop" : (cloud ? "cloud_linux" : "linux_desktop"));
   }
 
   dispose(): void {
@@ -35,8 +37,9 @@ export class LocalPerceptionService {
 
   private failure(reason: Failure["reason"]): Failure {
     const fact = { surface: this.surface, backend: "ocr" } as const;
-    if (reason !== "unavailable") recordCuaError({ ...fact, errorCode: "ocr_" + reason });
-    recordCuaFallback({ ...fact, kind: "tree", reason: "ocr_" + reason });
+    if (reason === "timeout" || reason === "ocr_failed") {
+      recordCuaError({ ...fact, errorCode: "ocr_" + reason });
+    }
     return { ok: false, reason, available: reason === "invalid_image" || reason === "ocr_failed" };
   }
 
@@ -49,7 +52,7 @@ export class LocalPerceptionService {
       return this.failure(reason === "timeout" || reason === "invalid_image" || reason === "ocr_failed"
         ? reason : "unavailable");
     }
-    if (typeof imgW !== "number" || typeof imgH !== "number" || typeof ocrMs !== "number"
+    if (imgW !== frame.width || imgH !== frame.height || typeof ocrMs !== "number" || !Number.isFinite(ocrMs)
       || !Array.isArray(boxes) || !boxes.every(isBox)) return this.failure("ocr_failed");
     return { ok: true, available: true, imgW, imgH, ocrMs, boxes };
   }
@@ -65,20 +68,21 @@ export class LocalPerceptionService {
   private async jpeg(input: PerceptionInput, maxSide: number, region?: Region): Promise<JevImage> {
     const start = performance.now();
     const fact = { surface: this.surface, backend: "screenshot" } as const;
+    const frame = await readFrame(input).catch(() => null);
+    if (!frame) throw new Error("invalid_image");
+    const plan = planJpeg(frame, maxSide, region);
     try {
-      maxSide = side(maxSide);
-      if (region) {
-        if (![region.centerX, region.centerY].every(Number.isFinite)) throw new Error("invalid_center");
-        region.targetW = side(region.targetW);
-        region.targetH = side(region.targetH);
-      }
-      const frame = await readFrame(input);
-      if (process.platform === "darwin") {
-        const reply = await this.worker.send({ op: "jpeg", maxSide, ...region }, frame);
-        if (reply.ok) return { ...nativeJpeg(reply), cropMs: performance.now() - start };
+      if (process.platform === "darwin" || process.platform === "win32") {
+        const reply = await this.worker.send({ op: "jpeg", ...plan }, frame);
+        if (reply.ok && typeof reply.jpeg === "string") {
+          const jpeg = checkedJpeg(plan, Buffer.from(reply.jpeg, "base64"), start);
+          if (jpeg) return jpeg;
+        }
         recordCuaFallback({ ...fact, kind: "capture", reason: "crop_helper_failed" });
       }
-      return { ...await portableJpeg(frame, maxSide, region), cropMs: performance.now() - start };
+      const jpeg = checkedJpeg(plan, await portableJpeg(frame, plan), start);
+      if (!jpeg) throw new Error("invalid_image");
+      return jpeg;
     } catch {
       recordCuaError({ ...fact, errorCode: "crop_failed" });
       throw new Error("crop_failed");

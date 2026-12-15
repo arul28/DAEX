@@ -11,8 +11,10 @@ final class PerceptionWorker {
         let op: String
         let byteCount: Int
         let width, height: Int?
-        let centerX, centerY: Double?
-        let targetW, targetH, maxSide: Int?
+        struct Crop: Decodable { let origW, origH, clipX, clipY, clipW, clipH: Int }
+        struct Size: Decodable { let width, height, x, y, drawW, drawH: Int }
+        let crop: Crop?
+        let sizes: [Size]?
     }
 
     private let request: VNRecognizeTextRequest = {
@@ -83,27 +85,22 @@ final class PerceptionWorker {
     }
 
     private func prepare(_ image: CGImage, _ header: Header) -> [String: Any]? {
-        let w = min(image.width, header.targetW ?? image.width)
-        let h = min(image.height, header.targetH ?? image.height)
-        guard w > 0, h > 0 else { return nil }
-        let x = Int(min(Double(image.width - w), max(0, (header.centerX ?? 0) - Double(w) / 2)).rounded())
-        let y = Int(min(Double(image.height - h), max(0, (header.centerY ?? 0) - Double(h) / 2)).rounded())
-        guard let crop = image.cropping(to: CGRect(x: x, y: y, width: w, height: h)) else { return nil }
-
-        // Keep q82 even on high-entropy frames. Only the JPEG dimensions
-        // change on retry, never the source rectangle used for mapping.
-        let long = max(w, h), short = min(w, h)
-        var edge = min(header.maxSide ?? 1568, max(long, Int(ceil(280 * Double(long) / Double(short)))))
-        while edge >= 280 {
-            let width = max(280, Int((Double(w * edge) / Double(long)).rounded()))
-            let height = max(280, Int((Double(h * edge) / Double(long)).rounded()))
+        guard let c = header.crop, let sizes = header.sizes,
+              image.width == c.origW, image.height == c.origH,
+              let crop = image.cropping(to: CGRect(x: c.clipX, y: c.clipY, width: c.clipW, height: c.clipH))
+        else { return nil }
+        for size in sizes {
+            let width = size.width, height = size.height
+            guard (280...1568).contains(width), (280...1568).contains(height) else { return nil }
             guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                           bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                           bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
             let rect = CGRect(x: 0, y: 0, width: width, height: height)
             context.setFillColor(gray: 1, alpha: 1)
             context.fill(rect)
-            context.draw(crop, in: rect)
+            // CGContext draws from the bottom left. Plans use top-left pixels.
+            context.draw(crop, in: CGRect(x: size.x, y: height - size.y - size.drawH,
+                                          width: size.drawW, height: size.drawH))
             let data = NSMutableData()
             guard let output = context.makeImage(),
                   let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
@@ -111,11 +108,8 @@ final class PerceptionWorker {
             CGImageDestinationAddImage(dest, output, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { return nil }
             if data.length < 512_000 {
-                return ["ok": true, "jpeg": data.base64EncodedString(), "width": width, "height": height,
-                        "origW": image.width, "origH": image.height, "clipX": x, "clipY": y, "clipW": w, "clipH": h]
+                return ["ok": true, "jpeg": data.base64EncodedString()]
             }
-            if edge == 280 { break }
-            edge = max(280, edge * 3 / 4)
         }
         return nil
     }

@@ -24,6 +24,8 @@ export type CropMeta = {
   clipY: number;
   clipW: number;
   clipH: number;
+  /** Unpadded image area in the encoded JPEG, when padding was needed. */
+  content?: { x: number; y: number; width: number; height: number; jpegW: number; jpegH: number };
 };
 
 export type JevImage = CropMeta & {
