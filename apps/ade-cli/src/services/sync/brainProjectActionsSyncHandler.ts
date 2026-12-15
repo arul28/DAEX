@@ -1844,6 +1844,38 @@ export function createBrainProjectActionsSyncHandler(
       lifecycle.initialize(initial);
       peer.relayAuthorization = lifecycle;
     };
+    // Verifies the peer's account owner still matches this machine's signed-in
+    // account. Uses `getPeriodicAccountLeaseUserId` (in-memory cached for
+    // `pollIntervalMs`, invalidated immediately on account-auth generation
+    // changes) so fast tails cost 0 ms when valid while never delivering rows
+    // to a revoked or superseded account.
+    const ensurePeerAccountOwnerCurrent = async (lifecycleGeneration: number): Promise<boolean> => {
+      if (!isPeerCurrent(lifecycleGeneration)) return false;
+      const expectedOwner = optionalString(peer.pairingRecord?.accountOwnerUserId)
+        ?? peer.relayAuthorization?.snapshot()?.ownerUserId
+        ?? null;
+      if (!expectedOwner) return true;
+      const { userId: currentOwner, ownerUnknown } = await getPeriodicAccountLeaseUserId();
+      if (!isPeerCurrent(lifecycleGeneration)) return false;
+      // Unknown ownership is not a mismatch — `null` there means "no
+      // answer", not "nobody".
+      if (currentOwner !== expectedOwner && !ownerUnknown) {
+        pairingStore.revokeAccountOwnedExcept(currentOwner);
+        peer.authenticated = false;
+        peer.metadata = null;
+        peer.authKind = null;
+        peer.pairingRecord = null;
+        peer.relayAuthorization?.dispose();
+        peer.relayAuthorization = null;
+        try {
+          peer.ws.close(SYNC_RELAY_AUTHORIZATION_CLOSE_CODE, `${BRAND.NAME} account session changed`);
+        } catch {
+          // ignore close failures
+        }
+        return false;
+      }
+      return true;
+    };
     // Tails every chat this socket subscribed to (personal, project and
     // scout). A transcript change on disk tails at once (`kickChatPump`); the
     // timer is the safety net and does nothing while nothing is subscribed.
@@ -1858,7 +1890,10 @@ export function createBrainProjectActionsSyncHandler(
       chatTailRunning = true;
       chatTailAgain = false;
       const lifecycleGeneration = peer.lifecycleGeneration;
-      void chatSubscriptions.pump(peer, () => isPeerCurrent(lifecycleGeneration))
+      void (async () => {
+        if (!(await ensurePeerAccountOwnerCurrent(lifecycleGeneration))) return;
+        await chatSubscriptions.pump(peer, () => isPeerCurrent(lifecycleGeneration));
+      })()
         .catch((error: unknown) => {
           args.logger.warn("sync_brain.chat_tail_failed", {
             peerDeviceId: peer.metadata?.deviceId ?? null,
@@ -1873,37 +1908,13 @@ export function createBrainProjectActionsSyncHandler(
     peer.kickChatPump = runChatTail;
     const chatTailTimer = setInterval(runChatTail, Math.min(pollIntervalMs, BRAIN_CHAT_TAIL_INTERVAL_MS));
     chatTailTimer.unref?.();
-    // Re-checks the account owner on its own, slower beat.
+    // Re-checks the account owner on its own, slower beat even with no open chat subscriptions.
     let chatSubscriptionPumpRunning = false;
     const chatSubscriptionPump = setInterval(() => {
       if (!peer.authenticated || peer.ws.readyState !== WS_OPEN || chatSubscriptionPumpRunning) return;
       const lifecycleGeneration = peer.lifecycleGeneration;
-      const expectedOwner = optionalString(peer.pairingRecord?.accountOwnerUserId)
-        ?? peer.relayAuthorization?.snapshot()?.ownerUserId
-        ?? null;
-      if (!expectedOwner) return;
       chatSubscriptionPumpRunning = true;
-      void (async () => {
-        const { userId: currentOwner, ownerUnknown } = await getPeriodicAccountLeaseUserId();
-        if (!isPeerCurrent(lifecycleGeneration)) return;
-        // Unknown ownership is not a mismatch — `null` there means "no
-        // answer", not "nobody".
-        if (currentOwner !== expectedOwner && !ownerUnknown) {
-          pairingStore.revokeAccountOwnedExcept(currentOwner);
-          peer.authenticated = false;
-          peer.metadata = null;
-          peer.authKind = null;
-          peer.pairingRecord = null;
-          peer.relayAuthorization?.dispose();
-          peer.relayAuthorization = null;
-          try {
-            peer.ws.close(SYNC_RELAY_AUTHORIZATION_CLOSE_CODE, `${BRAND.NAME} account session changed`);
-          } catch {
-            // ignore close failures
-          }
-          return;
-        }
-      })().finally(() => {
+      void ensurePeerAccountOwnerCurrent(lifecycleGeneration).finally(() => {
         chatSubscriptionPumpRunning = false;
       });
     }, pollIntervalMs);

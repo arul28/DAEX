@@ -8229,8 +8229,19 @@ final class SyncService: ObservableObject {
       self.endInPlaceProjectSwitch()
     }
     defer { timeout.cancel() }
-    return await withCheckedContinuation { continuation in
-      inPlaceProjectSwitch?.waiter = continuation
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if Task.isCancelled || inPlaceProjectSwitch?.requestId != requestId {
+          continuation.resume(returning: false)
+          return
+        }
+        inPlaceProjectSwitch?.waiter = continuation
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        guard let self, self.inPlaceProjectSwitch?.requestId == requestId else { return }
+        self.endInPlaceProjectSwitch()
+      }
     }
   }
 
@@ -8278,6 +8289,10 @@ final class SyncService: ObservableObject {
         with: NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "Switching project."]),
         connectionGeneration: connectionGeneration
       )
+      // The new project host does not carry open scout chat subscriptions:
+      // notify BotChatStreams so any visible scout chat resubscribes on the
+      // new handoff generation.
+      BotChatStreams.shared.linksChanged()
     }
 
     if inPlaceProjectSwitch?.accepted == true {
@@ -10830,7 +10845,7 @@ final class SyncService: ObservableObject {
         await self?.reconnectIfPossible(replaceSuspendedSession: replaceZombie)
       }
     }
-    if let machineFleet {
+    if let machineFleet, focusedStale || machineFleet.hasWaitingConnections {
       machineFleet.resumeGivenUpConnections()
       machineFleet.reconcile()
     }

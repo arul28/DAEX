@@ -256,16 +256,29 @@ final class DatabaseService {
       closeReadConnectionOnReadQueue()
       var opened: OpaquePointer?
       let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
-      guard sqlite3_open_v2(dbURL.path, &opened, flags, nil) == SQLITE_OK, let opened else {
+      let openCode = sqlite3_open_v2(dbURL.path, &opened, flags, nil)
+      guard openCode == SQLITE_OK, let opened else {
+        let detail = sqliteMessage(opened)
+        CrashReporting.breadcrumb("database.read_connection", message: "read-only open failed; falling back to writer", data: [
+          "code": String(openCode),
+          "detail": detail,
+        ])
         sqlite3_close(opened)
         return
       }
       sqlite3_busy_timeout(opened, 5000)
       // The schema must be readable (WAL mode set by the writer); otherwise
       // keep every read on the read-write connection.
-      guard sqlite3_exec(opened, "pragma query_only = on", nil, nil, nil) == SQLITE_OK,
-            sqlite3_exec(opened, "select count(*) from sqlite_master", nil, nil, nil) == SQLITE_OK
-      else {
+      let queryOnlyCode = sqlite3_exec(opened, "pragma query_only = on", nil, nil, nil)
+      let probeCode = queryOnlyCode == SQLITE_OK
+        ? sqlite3_exec(opened, "select count(*) from sqlite_master", nil, nil, nil)
+        : queryOnlyCode
+      guard probeCode == SQLITE_OK else {
+        let detail = sqliteMessage(opened)
+        CrashReporting.breadcrumb("database.read_connection", message: "read-only probe failed; falling back to writer", data: [
+          "code": String(probeCode),
+          "detail": detail,
+        ])
         sqlite3_close(opened)
         return
       }

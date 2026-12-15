@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import SwiftUI
 import UIKit
 
@@ -1642,10 +1643,22 @@ final class BotsStore: ObservableObject {
   // MARK: This phone's copy of the list
 
   private static let cacheFileName = "daex-scouts-registry.v1.json"
+  /// Serializes every disk write and sign-out deletion so an in-flight save
+  /// can never outlive `reset()` or overwrite a newer snapshot.
+  private static let cacheQueue = DispatchQueue(label: "com.ade.scouts.registry.cache", qos: .utility)
+  /// Bumped synchronously in `reset()` (and checked on `cacheQueue` before any
+  /// write) so an in-flight save is dropped before touching disk.
+  private static let cacheEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
 
   private static var cacheURL: URL? {
     FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
       .appendingPathComponent(cacheFileName)
+  }
+
+  private static func isFileNotFound(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    return nsError.domain == NSCocoaErrorDomain
+      && (nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError)
   }
 
   /// The last list this account read on this phone, so the Scouts list and a
@@ -1660,8 +1673,30 @@ final class BotsStore: ObservableObject {
     let owner = AccountService.shared.identity?.userId
       ?? UserDefaults.standard.string(forKey: AccountService.localDataOwnerKey)
     guard rows.isEmpty, !loaded, let owner, !owner.isEmpty,
-          let url = Self.cacheURL, let data = try? Data(contentsOf: url),
-          let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let url = Self.cacheURL else { return }
+    let data: Data
+    do {
+      data = try Self.cacheQueue.sync { try Data(contentsOf: url) }
+    } catch {
+      if !Self.isFileNotFound(error) {
+        CrashReporting.breadcrumb("scouts.cache", message: "cache read failed", data: [
+          "domain": (error as NSError).domain,
+          "code": String((error as NSError).code),
+        ])
+      }
+      return
+    }
+    let decoded: Any
+    do {
+      decoded = try JSONSerialization.jsonObject(with: data)
+    } catch {
+      CrashReporting.breadcrumb("scouts.cache", message: "cache decode failed", data: [
+        "domain": (error as NSError).domain,
+        "code": String((error as NSError).code),
+      ])
+      return
+    }
+    guard let object = decoded as? [String: Any],
           object["owner"] as? String == owner,
           let raw = object["rows"] as? [[String: Any]] else { return }
     let cached: [BotRegistryRowInput] = raw.compactMap { row in
@@ -1687,6 +1722,7 @@ final class BotsStore: ObservableObject {
     guard let owner = AccountService.shared.identity?.userId else { return }
     cacheSaveTask?.cancel()
     let started = generation
+    let epoch = Self.cacheEpoch.withLock { $0 }
     cacheSaveTask = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: 1_000_000_000)
       guard let self, !Task.isCancelled, started == self.generation, let url = Self.cacheURL else { return }
@@ -1699,18 +1735,50 @@ final class BotsStore: ObservableObject {
           return out
         },
       ]
-      guard JSONSerialization.isValidJSONObject(payload),
-            let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-      await Task.detached(priority: .utility) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-      }.value
+      guard JSONSerialization.isValidJSONObject(payload) else {
+        CrashReporting.breadcrumb("scouts.cache", message: "cache payload invalid for JSON serialization")
+        return
+      }
+      let data: Data
+      do {
+        data = try JSONSerialization.data(withJSONObject: payload)
+      } catch {
+        CrashReporting.breadcrumb("scouts.cache", message: "cache encode failed", data: [
+          "domain": (error as NSError).domain,
+          "code": String((error as NSError).code),
+        ])
+        return
+      }
+      Self.cacheQueue.async {
+        guard Self.cacheEpoch.withLock({ $0 == epoch }) else { return }
+        do {
+          try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+          CrashReporting.breadcrumb("scouts.cache", message: "cache write failed", data: [
+            "domain": (error as NSError).domain,
+            "code": String((error as NSError).code),
+          ])
+        }
+      }
     }
   }
 
   private static func removeCache() {
+    cacheEpoch.withLock { $0 &+= 1 }
     guard let url = cacheURL else { return }
-    try? FileManager.default.removeItem(at: url)
+    cacheQueue.async {
+      do {
+        try FileManager.default.removeItem(at: url)
+      } catch {
+        if !isFileNotFound(error) {
+          CrashReporting.breadcrumb("scouts.cache", message: "cache remove failed", data: [
+            "domain": (error as NSError).domain,
+            "code": String((error as NSError).code),
+          ])
+        }
+      }
+    }
   }
 
   /// One registry write with the desktop's rules, then the rows written are
@@ -1997,7 +2065,9 @@ final class BotChatStreams {
   private var streams: [String: Stream] = [:]
   private weak var sync: SyncService?
   private var activeObserver: NSObjectProtocol?
-  private static let subscribeAnswerWaitNanoseconds: UInt64 = 3_000_000_000
+  /// Gives slow relay/cellular 256 KB snapshots room to land before falling back
+  /// to temporary polling; a single timeout no longer marks the host unsupported.
+  private static let subscribeAnswerWaitNanoseconds: UInt64 = 6_000_000_000
   /// The safety net while a chat waits for its home: a new or returning link
   /// wakes it at once (`linksChanged`), so this only covers a missed signal.
   private static let homeWaitSafetyNanoseconds: UInt64 = 15_000_000_000
@@ -2168,12 +2238,23 @@ final class BotChatStreams {
       return
     }
     stream.mode = .subscribing(link)
-    // No answer at all: the home does not serve the scope.
+    // On a first timeout, fall back to temporary polling rather than
+    // permanently marking a slow relay host unsupported; a late snapshot still
+    // upgrades straight to live, and only a second timeout marks unsupported.
     stream.task = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: Self.subscribeAnswerWaitNanoseconds)
-      guard let self, !Task.isCancelled, self.streams[sessionId]?.mode == .subscribing(link) else { return }
-      self.streams[sessionId]?.task = nil
-      self.markScopeUnsupported(sessionId, link: link)
+      guard let self, !Task.isCancelled,
+            var current = self.streams[sessionId],
+            current.mode == .subscribing(link) else { return }
+      current.task = nil
+      if current.resubscribeOnActivity {
+        self.streams[sessionId] = current
+        self.markScopeUnsupported(sessionId, link: link)
+      } else {
+        current.resubscribeOnActivity = true
+        self.streams[sessionId] = current
+        self.startPolling(sessionId, link: link)
+      }
     }
     streams[sessionId] = stream
   }
@@ -2216,6 +2297,10 @@ final class BotChatStreams {
     switch (type, stream.mode) {
     case ("chat_subscribe", .subscribing(let link)) where link.machineKey == machineKey && link.generation == generation:
       await receiveSnapshot(dict, sessionId: sessionId, link: link)
+    case ("chat_subscribe", .polling(let link)) where link.machineKey == machineKey && link.generation == generation && stream.resubscribeOnActivity:
+      // A slow snapshot that arrived after the subscribe wait timed out into
+      // temporary polling: upgrade straight back to live streaming.
+      await receiveSnapshot(dict, sessionId: sessionId, link: link)
     case ("chat_event", .live(let link)) where link.machineKey == machineKey && link.generation == generation:
       await receiveEvent(dict, sessionId: sessionId, link: link)
     default:
@@ -2234,7 +2319,9 @@ final class BotChatStreams {
     let decoded = await Task.detached(priority: .userInitiated) {
       chatThreadDecodeSnapshot(dict, hostSupportsChatLogV2: link.chatLogV2)
     }.value
-    guard var stream = streams[sessionId], stream.mode == .subscribing(link) else { return }
+    guard var stream = streams[sessionId],
+          stream.mode == .subscribing(link)
+            || (stream.mode == .polling(link) && stream.resubscribeOnActivity) else { return }
     stream.task?.cancel()
     stream.task = nil
     guard let decoded else {
@@ -2245,17 +2332,10 @@ final class BotChatStreams {
     let emptyAnswer = decoded.events.isEmpty && decoded.pinnedEvents.isEmpty
     // A resume with nothing new, or a scout that has not replied yet: the home
     // follows the chat (it keeps a subscription on a transcript that is not
-    // written yet), so it streams from here with no polling.
+    // written yet), so it streams from here with no polling — and still routes
+    // the empty snapshot so ChatThreadEngine clears its loading skeleton.
     let expectsNoRows = (bot(stream.botId)?.status?.lastReplySeq ?? 0) == 0
-    if emptyAnswer && !decoded.resumed && expectsNoRows {
-      stream.mode = .live(link)
-      stream.stalled = false
-      stream.resubscribeOnActivity = false
-      stream.legacySeq = nil
-      streams[sessionId] = stream
-      return
-    }
-    if emptyAnswer && !decoded.resumed {
+    if emptyAnswer && !decoded.resumed && !expectsNoRows {
       // A chat that has replies answered empty: an older home that did not
       // serve the scope. Never applied: an empty snapshot would blank a chat
       // that has rows.

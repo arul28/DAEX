@@ -170,17 +170,43 @@ export function createBrainChatSubscriptions(args: {
       ? subscription.transcriptPath.slice(0, -3)
       : subscription.transcriptPath;
     const baseName = path.basename(plainPath);
+    const foldCase = process.platform === "win32" || process.platform === "darwin";
+    const expectedPrefix = foldCase ? baseName.toLowerCase() : baseName;
     try {
       const watcher = fs.watch(path.dirname(plainPath), { persistent: false }, (_event, filename) => {
-        if (filename != null && !String(filename).startsWith(baseName)) return;
+        if (filename != null) {
+          const observedName = path.basename(String(filename));
+          const comparable = foldCase ? observedName.toLowerCase() : observedName;
+          if (!comparable.startsWith(expectedPrefix)) return;
+        }
         if (peer.chatSubscriptions.get(sessionId) !== subscription) return;
         args.onTranscriptChanged?.(peer);
       });
-      watcher.on("error", () => stopWatching(subscription));
+      watcher.on("error", (error) => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code ?? null;
+        if (code !== "ENOENT") {
+          args.logger.warn("sync_brain.chat_watch_error", {
+            sessionId,
+            code,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        stopWatching(subscription);
+      });
       watcher.unref?.();
       subscription.watcher = watcher;
-    } catch {
-      // A missing or unwatchable folder: the timer tails it.
+    } catch (error) {
+      // A missing folder is expected before a brand-new chat's first turn; the
+      // safety timer still tails it. Unexpected setup failures (EACCES, EMFILE)
+      // are logged so degraded latency is visible.
+      const code = (error as NodeJS.ErrnoException | undefined)?.code ?? null;
+      if (code !== "ENOENT") {
+        args.logger.warn("sync_brain.chat_watch_setup_failed", {
+          sessionId,
+          code,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       subscription.watcher = null;
     }
   };

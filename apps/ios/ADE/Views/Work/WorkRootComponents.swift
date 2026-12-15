@@ -2410,7 +2410,8 @@ struct WorkActivityRailButton: View {
 /// - while the socket is connecting: a refusal then is the reconnect itself;
 /// - while cached rows are on screen and the failure is only "no live
 ///   connection": the rows stay, the header shows the reconnect.
-/// A genuine host or decode failure, or an empty screen, keeps the notice.
+/// A genuine host or decode failure keeps the notice (offline/disconnected
+/// screens use `hostUnreachable` and the header connection indicator instead).
 func adeVisibleHydrationNotice(
   _ notice: SyncDomainFailureNotice?,
   statusError: String?,

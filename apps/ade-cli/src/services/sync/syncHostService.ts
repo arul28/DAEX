@@ -4534,7 +4534,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         if (supportsProjectSwitchInPlace(peer) && !sendProjectHostChanged(peer)) {
           // The client would credit this database to the previous one. Its
           // reconnect gets a hello_ok that names the right one.
-          ws.close(4002, "Sync host changed projects");
+          peer.relayAuthorization?.dispose();
+          peer.relayAuthorization = null;
+          peers.delete(peer);
+          try {
+            ws.close(4002, "Sync host changed projects");
+          } catch {
+            // ignore close failures
+          }
           continue;
         }
         // Restore live subscriptions so streaming does not silently stop for

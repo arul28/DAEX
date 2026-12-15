@@ -1218,15 +1218,20 @@ final class RosterChatLiveMetaBox: ObservableObject {
 final class RosterChatLiveMetaStore {
   static let shared = RosterChatLiveMetaStore()
 
+  private final class WeakBox {
+    weak var value: RosterChatLiveMetaBox?
+    init(_ value: RosterChatLiveMetaBox) { self.value = value }
+  }
+
   private var metas: [String: RosterChatLiveMeta] = [:]
-  private var boxes: [String: RosterChatLiveMetaBox] = [:]
+  private var boxes: [String: WeakBox] = [:]
 
   init() {}
 
   func box(for sessionId: String) -> RosterChatLiveMetaBox {
-    if let box = boxes[sessionId] { return box }
+    if let box = boxes[sessionId]?.value { return box }
     let box = RosterChatLiveMetaBox(meta: metas[sessionId])
-    boxes[sessionId] = box
+    boxes[sessionId] = WeakBox(box)
     return box
   }
 
@@ -1242,7 +1247,13 @@ final class RosterChatLiveMetaStore {
         let next = RosterChatLiveMeta(preview: chat.preview, lastActivityAt: chat.lastActivityAt)
         guard metas[chat.id] != next else { continue }
         metas[chat.id] = next
-        if let box = boxes[chat.id] { box.meta = next }
+        if let entry = boxes[chat.id] {
+          if let box = entry.value {
+            box.meta = next
+          } else {
+            boxes.removeValue(forKey: chat.id)
+          }
+        }
       }
     }
   }
@@ -1250,7 +1261,13 @@ final class RosterChatLiveMetaStore {
   /// Forget everything (an account left the phone): rows fall back to their own values.
   func removeAll() {
     metas.removeAll()
-    for box in boxes.values where box.meta != nil { box.meta = nil }
+    for (id, entry) in boxes {
+      if let box = entry.value {
+        if box.meta != nil { box.meta = nil }
+      } else {
+        boxes.removeValue(forKey: id)
+      }
+    }
   }
 }
 

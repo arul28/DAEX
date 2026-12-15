@@ -256,8 +256,15 @@ final class MachineFleet: ObservableObject {
   /// before the project's machines, so it never waits parked. Not saved.
   private var requestedKey: String?
   /// Machines something on screen needs live right now (`ensureLive`): wanted
-  /// for this app run without joining the user's saved connected set.
-  private var demandedKeys: Set<String> = []
+  /// for this app run without joining the user's saved connected set. Bounded
+  /// MRU (most recent first) so opening scouts across machines cannot evict
+  /// the user's open project or pinned machines permanently.
+  private var demandedKeys: [String] = []
+  private static let demandedKeyLimit = 2
+  /// Machine keys whose connection phase changed since the last `publish()`,
+  /// delivered to `SyncService` after `machines` updates so observers reading
+  /// `liveMachineKeys` never capture the previous turn's state.
+  private var pendingPhaseChangedKeys: [String] = []
   /// Counts the user's Connect and Disconnect choices. A failed connect
   /// undoes its swap only while no newer choice came after it.
   private var keepLiveChoices = 0
@@ -548,7 +555,11 @@ final class MachineFleet: ObservableObject {
       syncService.recoverConnectionsIfStale(reason: "ensure_live")
       return
     }
-    demandedKeys.insert(key)
+    demandedKeys.removeAll { $0 == key }
+    demandedKeys.insert(key, at: 0)
+    if demandedKeys.count > Self.demandedKeyLimit {
+      demandedKeys = Array(demandedKeys.prefix(Self.demandedKeyLimit))
+    }
     wakeCellularDialWaiter(for: key)
     if let connection = connections[key] {
       if case .needsAttention = connection.phase {
@@ -609,6 +620,7 @@ final class MachineFleet: ObservableObject {
     projectMachineKeys = []
     requestedKey = nil
     demandedKeys = []
+    pendingPhaseChangedKeys = []
     // The last account's asleep ADE Cloud rows and the saved chats behind them.
     syncService?.clearCloudServerCache()
     restingCloudMachines = []
@@ -830,7 +842,7 @@ final class MachineFleet: ObservableObject {
     keepLiveChoices += 1
     pinnedKeys.removeAll { $0 == machineKey }
     if requestedKey == machineKey { requestedKey = nil }
-    demandedKeys.remove(machineKey)
+    demandedKeys.removeAll { $0 == machineKey }
     persistPins()
     // The open project does not connect it again behind the user's back.
     if userDisconnectedKeys.insert(machineKey).inserted { persistUserDisconnected() }
@@ -943,6 +955,7 @@ final class MachineFleet: ObservableObject {
       pinnedKeys = prunedPins
       persistPins()
     }
+    demandedKeys.removeAll { !profileKeys.contains($0) }
 
     let others = profiles.filter { $0.machineKey != focusedKey }
     var added: [String] = []
@@ -974,7 +987,7 @@ final class MachineFleet: ObservableObject {
     // limit parks; the one the user asked for never does.
     let order = liveOrder(
       candidates: others.map(\.machineKey),
-      pinnedFirst: (requestedKey.map { [$0] } ?? []) + demandedKeys.sorted() + projectMachineKeys + pinnedKeys
+      pinnedFirst: (requestedKey.map { [$0] } ?? []) + demandedKeys + projectMachineKeys + pinnedKeys
     )
     if !UserDefaults.standard.bool(forKey: Self.connectedSetMigratedKey), !others.isEmpty {
       pinnedKeys = Array(order.prefix(liveOtherMachineLimit))
@@ -1026,7 +1039,9 @@ final class MachineFleet: ObservableObject {
     }
     if lastPublishedPhase[connection.machineKey] != connection.phase {
       lastPublishedPhase[connection.machineKey] = connection.phase
-      syncService?.fleetConnectionPhaseChanged(machineKey: connection.machineKey)
+      if !pendingPhaseChangedKeys.contains(connection.machineKey) {
+        pendingPhaseChangedKeys.append(connection.machineKey)
+      }
     }
     schedulePublish()
   }
@@ -1137,6 +1152,13 @@ final class MachineFleet: ObservableObject {
       if let syncService, !syncService.focusedMachineListsWork,
          next.contains(where: { $0.state == .live }) {
         syncService.attemptOfflineFailoverIfNeeded(now: now)
+      }
+    }
+    if !pendingPhaseChangedKeys.isEmpty {
+      let changedKeys = pendingPhaseChangedKeys
+      pendingPhaseChangedKeys = []
+      for key in changedKeys {
+        syncService?.fleetConnectionPhaseChanged(machineKey: key)
       }
     }
   }

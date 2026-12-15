@@ -434,8 +434,7 @@ extension LanesTabView {
   func laneListRow(
     _ snapshot: LaneListSnapshot,
     pullRequest: LanePrTag?,
-    chips: LaneMachineChips,
-    isFirst: Bool
+    chips: LaneMachineChips
   ) -> some View {
     let laneId = snapshot.lane.id
     let pinned = pinnedLaneIds.contains(laneId)
@@ -651,15 +650,12 @@ extension LanesTabView {
          !laneListPresentation.stateGrouping.groups.isEmpty {
         stateGroupedLaneSections(chips: chips)
       } else {
-        let firstLocalId = showsFocusedMachineLanes ? orderedSnapshots.first?.id : nil
-        let firstLaneId = firstLocalId ?? remoteSections.first?.snapshots.first?.id
         if showsFocusedMachineLanes, !orderedSnapshots.isEmpty {
           ForEach(orderedSnapshots) { snapshot in
             laneListRow(
               snapshot,
               pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
-              chips: chips,
-              isFirst: snapshot.id == firstLaneId
+              chips: chips
             )
           }
         }
@@ -668,8 +664,7 @@ extension LanesTabView {
             laneListRow(
               snapshot,
               pullRequest: nil,
-              chips: chips,
-              isFirst: snapshot.id == firstLaneId
+              chips: chips
             )
           }
         }
@@ -726,18 +721,13 @@ extension LanesTabView {
   @ViewBuilder
   func stateGroupedLaneSections(chips: LaneMachineChips) -> some View {
     let grouping = laneListPresentation.stateGrouping
-    // The first row on screen carries the top wash: never one inside a folded
-    // group, which is not drawn.
-    let firstLaneId = grouping.primary.first?.id
-      ?? grouping.groups.first { !laneStateGroupIsCollapsed($0.id) }?.snapshots.first?.id
     if !grouping.primary.isEmpty {
       Section {
         ForEach(grouping.primary) { snapshot in
           laneListRow(
             snapshot,
             pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
-            chips: chips,
-            isFirst: snapshot.id == firstLaneId
+            chips: chips
           )
         }
       }
@@ -752,8 +742,7 @@ extension LanesTabView {
               pullRequest: workParseRemoteLaneId(snapshot.lane.id) == nil
                 ? lanePrTagsByLaneId[snapshot.lane.id]
                 : nil,
-              chips: chips,
-              isFirst: snapshot.id == firstLaneId
+              chips: chips
             )
           }
         }
