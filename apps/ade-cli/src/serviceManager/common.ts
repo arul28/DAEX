@@ -336,12 +336,18 @@ export function packagedCliNodeModulePaths(
  * compiles the bundle before any of its code runs, so nothing inside it can
  * reach the entry file. Node writes the cache when the brain exits gracefully,
  * not when it is killed, and it ignores a directory it cannot use.
+ *
+ * A brain that runs from TypeScript source gets no cache. Node writes one file
+ * for each loaded module, on the main thread, and the source is thousands of
+ * modules: on Windows that write stopped a new brain for 5 to 47 seconds just
+ * after it opened its socket, with the first client already waiting.
  */
-function runtimeCompileCacheEnv(env: Record<string, string>): Record<string, string> {
+function runtimeCompileCacheEnv(env: Record<string, string>, entry?: string): Record<string, string> {
   // Node disables the cache when this variable is set at all, even to an empty value.
   if (process.env.NODE_DISABLE_COMPILE_CACHE !== undefined) return {};
   const explicit = process.env.NODE_COMPILE_CACHE?.trim();
   if (explicit) return { NODE_COMPILE_CACHE: explicit };
+  if (entry?.endsWith(".ts")) return {};
   return { NODE_COMPILE_CACHE: defaultRuntimeCompileCacheDir(env) };
 }
 
@@ -361,7 +367,7 @@ function runtimeEnvironment(entry?: string): Record<string, string> | undefined 
       env[key] = value;
     }
   }
-  Object.assign(env, runtimeCompileCacheEnv(env));
+  Object.assign(env, runtimeCompileCacheEnv(env, entry));
   // A service started from a process without NODE_PATH (the desktop, a
   // Windows task) still has to load the packaged CLI's externals.
   const packagedPaths = entry ? packagedCliNodeModulePaths(entry) : [];
