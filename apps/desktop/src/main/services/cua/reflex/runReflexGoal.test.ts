@@ -39,7 +39,7 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
   type RequestBody = {
     questions: { target: { criteria: Record<string, string> } };
     assets: Record<string, { format: string }>;
-    state: { screen: string };
+    state: string | { screen: string };
   };
   const calls: Array<{ url: string; headers: Headers; body: RequestBody }> = [];
   const replies = [
@@ -64,7 +64,7 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
   };
   expect(await runReflexGoal(args)).toMatchObject({ status: "done", steps: 1, tier: "jev_vision" });
   expect(Object.keys(calls[0]!.body.questions.target.criteria)).toHaveLength(181);
-  expect(calls[1]!.body.questions.target.criteria.e1).toBe("Bark");
+  expect(calls[1]!.body.state).toContain("Bark");
   expect(calls).toHaveLength(4);
   for (const call of calls.slice(0, 2)) {
     expect(call.url).toContain("opencode.ai/");
@@ -75,6 +75,7 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
     expect(call.url).toBe("https://directory.test/jev/systemone");
     expect(call.headers.get("TypeSafe-Danger-Zone-Images")).toBe("true");
     expect(call.body).toMatchObject({ model: "jev-latest", questions: { target: { type: "box" }, visible: { type: "noul" }, risky: { type: "noul" } } });
+    if (typeof call.body.state === "string") throw new Error("Image reference missing");
     expect(call.body.assets[call.body.state.screen].format).toBe("png");
   }
   expect(cropZoomRegion).toHaveBeenCalledWith(expect.anything(), { x: 420, y: 260, width: 360, height: 280 });

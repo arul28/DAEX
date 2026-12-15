@@ -288,6 +288,7 @@ type JevPayload = {
 async function callJev<T>(args: {
   route: Route;
   payload: JevPayload;
+  reflex?: boolean;
   parse: (body: unknown) => T | null;
   timeoutMs: number;
   userAgent: string;
@@ -296,8 +297,9 @@ async function callJev<T>(args: {
   const { route } = args;
   const breaker = breakers[route.id];
   const vision = Boolean(args.payload.assets);
-  const bodyJson = JSON.stringify({ model: route.model, ...args.payload });
-  if ((vision && route.id !== "bonus") || Buffer.byteLength(bodyJson) > (vision ? 512 : 128) * 1024) {
+  const { state, questions, assets } = args.payload;
+  const bodyJson = JSON.stringify({ model: route.model, state, questions, assets });
+  if ((vision && route.id !== "bonus") || (args.reflex && Buffer.byteLength(bodyJson) > (vision ? 512 : 128) * 1024)) {
     return { ok: false, reason: "invalid_request" };
   }
   const controller = new AbortController();
@@ -319,7 +321,7 @@ async function callJev<T>(args: {
           "User-Agent": args.userAgent,
         },
         body: bodyJson,
-        redirect: "error",
+        ...(args.reflex ? { redirect: "error" as const } : {}),
         signal: controller.signal,
       });
       status = response.status;
@@ -716,7 +718,7 @@ export function createJevService(deps: JevServiceDeps): JevService {
         }
         if ("skip" in route) return route;
         return await callJev({
-          route, payload, userAgent, timeoutMs: Math.max(1, deadline - Date.now()),
+          route, payload, userAgent, reflex: true, timeoutMs: Math.max(1, deadline - Date.now()),
           parse: (body) => asRecord(asRecord(body)?.answers),
         });
       } finally {
