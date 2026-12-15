@@ -208,18 +208,36 @@ static std::string fingerprint(const Frame& frame) {
   return hex;
 }
 
+// Never trust a hash collision for identity. Compare first so unchanged
+// fallback frames need only a memcmp, and hash just the changed frames.
+bool StillCapture::accept(HWND target, bool reused) {
+  changedTiles = 0;
+  const bool changed = !reused && (target != window || next.width != latest.width ||
+                                   next.height != latest.height || next.bgra != latest.bgra);
+  if (!changed) return false;
+  // DXGI's rectangles describe this frame against the one before it, which
+  // is `latest` only when that was a whole-lane frame too.
+  const bool hint = nextDirtyValid && !target && !window && !tiles.empty();
+  std::swap(latest, next);
+  window = target;
+  hash.clear();
+  png.clear();
+  if (!target) changedTiles = tiles.update(latest, hint ? &nextDirty : nullptr);
+  nextDirtyValid = false;
+  return true;
+}
+
+bool StillCapture::adopt(HWND target, bool reused, Json& metrics) {
+  const int64_t start = nowMs();
+  const bool changed = accept(target, reused);
+  metrics["hashMs"] = nowMs() - start;
+  return changed;
+}
+
 bool StillCapture::save(HWND target, bool reused, const std::wstring& path, Json& metrics, std::string& error) {
   int64_t start = nowMs();
-  // Never trust a hash collision for identity. Compare first so unchanged
-  // fallback frames need only a memcmp, and hash just the changed frames.
-  bool changed = !reused && (target != window || next.width != latest.width ||
-                              next.height != latest.height || next.bgra != latest.bgra);
-  if (changed) {
-    std::swap(latest, next);
-    window = target;
-    hash = fingerprint(latest);
-    png.clear();
-  }
+  const bool changed = accept(target, reused);
+  if (hash.empty() && !latest.empty()) hash = fingerprint(latest);
   metrics["hashMs"] = nowMs() - start;
   metrics["frameHash"] = hash;
   metrics["frameChanged"] = changed;

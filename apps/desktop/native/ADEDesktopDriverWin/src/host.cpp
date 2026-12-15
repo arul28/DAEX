@@ -241,7 +241,7 @@ class Host {
       output_.write(okReply(req["id"].str(), Json::Object{{"permissions", Json::Object{{"screenRecording", "granted"}, {"accessibility", "granted"}}}}));
       return true;
     }
-    if (op != "window.list" && op != "observe" && op != "capture.screenshot") return false;
+    if (op != "window.list" && op != "observe" && op != "capture.screenshot" && op != "frame.sample") return false;
     const auto lane = req["laneId"].str();
     bool sharedLane = false, hasShared = false;
     Json result = Json::Object{{"windows", Json::array()}};
@@ -353,7 +353,9 @@ class Host {
         return result;
       }
       if (consoleLocked()) fail(code::kLocked, "This PC is locked. Unlock it to continue.");
-      activeUntil_ = nowMs() + 120'000;
+      // A frame-ring sample is not activity: it must not keep the private
+      // session awake on its own.
+      if (op != "frame.sample") activeUntil_ = nowMs() + 120'000;
       auto result = childRequest(req);
       if (op == "record.start") recording_ = true;
       if (op == "record.stop") recording_ = false;
@@ -415,8 +417,17 @@ class Host {
       TerminateProcess(GetCurrentProcess(), kRetireExitCode);
     });
     executing_ = true;
-    logLine(op + ": request begin");
-    try { auto result = handle(req); refreshStatus(); output_.write(okReply(id, result)); logLine(op + ": request complete"); }
+    // The frame ring samples up to ten times a second and changes no host
+    // state: no stderr lines (each one reaches the brain's log) and no status
+    // rebuild (registry and credential reads) for a successful sample.
+    const bool quiet = op == "frame.sample";
+    if (!quiet) logLine(op + ": request begin");
+    try {
+      auto result = handle(req);
+      if (!quiet) refreshStatus();
+      output_.write(okReply(id, result));
+      if (!quiet) logLine(op + ": request complete");
+    }
     catch (const DriverError& e) { logLine(op + ": failed code=" + e.code + " message=" + e.message); refreshStatus(); output_.write(errorReply(id, e)); }
     catch (const std::exception& e) { logLine(op + ": native exception=" + std::string(e.what())); refreshStatus(); output_.write(errorReply(id, {code::kInternalError, e.what(), Json()})); }
     executing_ = false;

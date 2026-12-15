@@ -92,6 +92,7 @@ class Engine {
   Json setLease(const Json& req);
   Json clearLease(const Json& req);
   Json screenshot(const Json& req);
+  Json frameSample(const Json& req);
   Json startStream(const Json& req);
   Json setStreamRate(const Json& req);
   Json setStreamCursor(const Json& req);

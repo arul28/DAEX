@@ -2,6 +2,7 @@
 #include "parkedwindows.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 
 namespace ade {
@@ -38,7 +39,7 @@ const std::set<std::string>& engineOps() {
       "window.unpark",  "app.launch",      "app.quit",          "present",       "observe",
       "input",          "lease.set",       "lease.clear",       "capture.screenshot", "stream.start",
       "stream.setRate", "stream.setCursorVisible", "stream.stop", "record.start", "record.stop",
-      "window.focus",   "window.minimize", "window.close",
+      "window.focus",   "window.minimize", "window.close", "frame.sample",
   };
   return ops;
 }
@@ -271,6 +272,7 @@ Json Engine::handle(const Json& req) {
   if (op == "lease.set") return setLease(req);
   if (op == "lease.clear") return clearLease(req);
   if (op == "capture.screenshot") return screenshot(req);
+  if (op == "frame.sample") return frameSample(req);
   if (op == "stream.start") return startStream(req);
   if (op == "stream.setRate") return setStreamRate(req);
   if (op == "stream.setCursorVisible") return setStreamCursor(req);
@@ -924,6 +926,64 @@ Json Engine::screenshot(const Json& req) {
   out["height"] = lane->still.latest.height;
   out["capturedAt"] = isoNow();
   return out;
+}
+
+// One frame-ring sample: the newest whole-lane frame's 64x64 tile hashes.
+//
+// On the private screen DXGI answers "nothing drawn" with a zero-wait timeout,
+// so an idle sample does no readback and no hashing; a changed frame rehashes
+// only the tiles DXGI's dirty and move rectangles touch. The shared desktop
+// composites the lane's windows (PrintWindow) and hashes every tile, and the
+// caller spaces those samples out by their cost. Sampling is not use: it does
+// not touch the lane, so the idle sweep still sees an unused screen.
+Json Engine::frameSample(const Json& req) {
+  auto lane = requireLane(requireString(req, "laneId"));
+  auto& still = lane->still;
+  const int64_t start = nowMs();
+  Json out = Json::object();
+  std::string error;
+  bool reused = false;
+  bool ok;
+  if (mode_ == Mode::Private) {
+    ok = still.screen(lane->area, lane->cursorVisible, reused, out, error);
+  } else {
+    still.resetDesktop();
+    out["captureBackend"] = "printwindow";
+    ok = captureLane(*lane, still.next, nullptr, &error);
+  }
+  if (!ok) throw DriverError{code::kDisplayUnavailable, "No frame from the Windows screen: " + error, out};
+  const bool hinted = still.nextDirtyValid;
+  const auto dirty = still.nextDirty;
+  const bool changed = still.adopt(nullptr, reused, out) && still.changedTiles > 0;
+  Json result = Json::object();
+  result["laneId"] = lane->laneId;
+  result["capturedAtMs"] = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  result["width"] = still.latest.width;
+  result["height"] = still.latest.height;
+  result["tileSize"] = kTileSize;
+  result["cols"] = still.tiles.cols;
+  result["rows"] = still.tiles.rows;
+  result["changed"] = changed;
+  result["changedTiles"] = changed ? still.changedTiles : 0;
+  result["source"] = out["captureBackend"];
+  if (out["fallbackReason"].isString()) result["fallbackReason"] = out["fallbackReason"];
+  if (changed) {
+    result["tiles"] = still.tiles.base64();
+    if (hinted) {
+      Json rects = Json::array();
+      for (size_t i = 0; i < dirty.size() && i < 64; ++i) {
+        const RECT& r = dirty[i];
+        rects.push(Json::Object{{"x", static_cast<int>(r.left)}, {"y", static_cast<int>(r.top)},
+                                {"width", static_cast<int>(r.right - r.left)},
+                                {"height", static_cast<int>(r.bottom - r.top)}});
+      }
+      result["dirtyRects"] = rects;
+    }
+  }
+  result["hashMs"] = out["hashMs"];
+  result["costMs"] = nowMs() - start;
+  return result;
 }
 
 // ---------------------------------------------------------------------------

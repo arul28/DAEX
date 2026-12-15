@@ -546,6 +546,7 @@ final class DriverRuntime: NSObject {
         case .stopStream: return try stopStream(request)
         case .startRecording: return try startRecording(request)
         case .stopRecording: return try stopRecording(request)
+        case .frameSample: return try frameSample(request)
         }
     }
 
@@ -1092,6 +1093,42 @@ final class DriverRuntime: NSObject {
     // -----------------------------------------------------------------------
     // Capture
     // -----------------------------------------------------------------------
+
+    /// One frame-ring sample. Not use: it does not `touch` the lane, so the
+    /// idle sweep still sees a screen nobody drives.
+    private func frameSample(_ request: DriverRequest) throws -> [String: JSONValue] {
+        let laneId = try request.requireString("laneId")
+        guard let handle = displays.handle(forLane: laneId), handle.displayId != 0 else {
+            throw DriverError(
+                code: DriverErrorCode.noDisplay,
+                message: "Lane \(laneId) has no display."
+            )
+        }
+        let started = Date()
+        let sample = try capture.frameSample(laneId: laneId, displayId: handle.displayId)
+        var result: [String: JSONValue] = [
+            "laneId": .string(laneId),
+            "capturedAtMs": .double((Date().timeIntervalSince1970 * 1000).rounded()),
+            "width": .int(sample.grid.width),
+            "height": .int(sample.grid.height),
+            "tileSize": .int(FrameTileGrid.tileSize),
+            "cols": .int(sample.grid.cols),
+            "rows": .int(sample.grid.rows),
+            "changed": .bool(sample.changedTiles > 0),
+            "changedTiles": .int(sample.changedTiles),
+            "source": .string(sample.source),
+            "costMs": .double((Date().timeIntervalSince(started) * 1000).rounded()),
+        ]
+        if sample.changedTiles > 0 {
+            result["tiles"] = .string(sample.grid.base64())
+            if let dirty = sample.dirtyRects {
+                result["dirtyRects"] = .array(dirty.prefix(FrameDirtyRects.limit).map { (rect: TileRect) -> JSONValue in
+                    .object(["x": .int(rect.x), "y": .int(rect.y), "width": .int(rect.width), "height": .int(rect.height)])
+                })
+            }
+        }
+        return result
+    }
 
     private func screenshot(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
