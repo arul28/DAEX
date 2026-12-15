@@ -737,6 +737,7 @@ Work chats
                                                     --step "<model>[:effort][@account|@auto]" (repeat, in order),
                                                     --end wait|stop, --return-when-reset, --on <triggers>.
                                                     Session defaults to your own chat. See: daex chat fallback --help
+    $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for 6 words or fewer; truncated past 72 characters)
     $ daex chat activity debugging                   Name what this turn is doing when DAEX's own detection (from tool calls) cannot tell; use clear to remove it
                                                     Values: planning | exploring | implementing | testing | debugging | reviewing | shipping | monitoring. Agent callers need a bound DAEX Work chat; --session may target that chat or a tracked terminal it owns. CTO callers may target sessions explicitly.

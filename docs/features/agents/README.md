@@ -140,7 +140,9 @@ session). The child inherits `orchestrationParentSessionId` from the caller's
 `--no-report`. Plain shells record no lineage.
 
 - **Subagent** (default): reports to the parent after every turn, steering an
-  active parent or waking an idle one.
+  active parent or waking an idle one. A managed chat waiting on a PR watch
+  or scheduled wake can leave routine progress quietly for that turn
+  with `daex chat note --quiet-report "Waiting on CI"`.
 - **`--no-report`** (stored `spawnKind: "peer"`; `--type peer` still works;
   the UI never says "peer"): posts nothing to the parent. `none` is rejected.
 - **`--no-parent`**: an independent session; the launcher is recorded as
@@ -157,8 +159,9 @@ child still wakes its parent at the end): `scheduledWake`, `spawnCompletion`,
 "queued"`. A human message on a subagent does not take over the report
 channel; taking over is explicit (**Stop reports to <parent>** in the session
 menu, `daex chat demote`, `/session demote`), and **Report back to <parent>**
-or `daex chat promote` restores it. A later parent dispatch auto-promotes a
-peer child.
+or `daex chat promote` restores it. A parent dispatch can restore reporting
+for a launch-time `--no-report` peer. Explicit takeovers stay in effect until
+handback.
 
 A missing parent is noted once and closes the channel; a delivery failure to a
 reachable parent becomes one warning after bounded retries. For a CLI child

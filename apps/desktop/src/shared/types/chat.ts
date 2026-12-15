@@ -612,6 +612,8 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
  * detail — one shape both producer and every renderer consumer narrow off.
  */
 export type AgentChatSpawnCompletion = {
+  /** A child explicitly left routine progress in a chat parent's transcript. */
+  quietProgress?: true;
   childSessionId: string;
   childTitle: string;
   spawnKind: AgentChatSpawnKind;
@@ -3565,6 +3567,8 @@ export type SpawnLineageSessionFields = {
    * so desktop and iOS do not re-show it. Absent means not shown yet.
    */
   subagentTakeoverPromptShownAt?: string | null;
+  /** True only for an explicit takeover. Older peers lack this distinction. */
+  reportingTakenOver?: boolean;
   /**
    * False when the parent is gone, or is neither a chat nor a tracked agent
    * CLI (a CLI parent is woken at its prompt). Renderers hide
@@ -5790,6 +5794,8 @@ export type AgentChatCrossMachineHandoffCapsule = {
      */
     orchestrationParentSessionId?: string;
     spawnKind?: AgentChatSpawnKind;
+    /** Preserve explicit takeover when the parent link moves. */
+    reportingTakenOver?: true;
   };
   /** Original source lane identity. Optional for compatibility with v1 peers. */
   sourceLane?: {

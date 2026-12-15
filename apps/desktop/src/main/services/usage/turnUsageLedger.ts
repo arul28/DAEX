@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { hostContinuationReasonLabel } from "../../../shared/types/chat";
 import type {
   AdeQuotaSample,
   AdeTurnUsageAmendment,
@@ -10,6 +11,8 @@ import type {
   AdeTurnUsageRecord,
   AdeTurnUsageSummaryRow,
   AgentChatEvent,
+  AgentChatEventMetadata,
+  TurnUsageTrigger,
   AgentChatPlanUsage,
   AgentChatSession,
   AgentChatSubagentUsage,
@@ -74,8 +77,33 @@ type TokenSplit = {
   reasoningTokens: number | null;
 };
 
+// Use the host's structured provenance only. Never copy message text, tool
+// arguments, or a reason from a newer host into the usage file.
+export function turnUsageTrigger(metadata?: AgentChatEventMetadata | null): TurnUsageTrigger {
+  if (metadata?.prWatchWake) return metadata.prWatchWake.mode === "ship" ? "pr_ship" : "pr_watch";
+  if (metadata?.terminalWatchWake) return "terminal_watch";
+  if (metadata?.scheduledWake) return "scheduled";
+  if (metadata?.automationRun) return "automation";
+  if (metadata?.hostContinuation) {
+    const { reason } = metadata.hostContinuation;
+    return typeof reason === "string" && hostContinuationReasonLabel(reason) ? reason : "unknown";
+  }
+  if (metadata?.spawnCompletion) return "child_report";
+  if (metadata?.spawnDispatch) return "parent_dispatch";
+  if (metadata?.botReply) return "bot_reply";
+  if (metadata?.agentRelay || metadata?.sentBy) return "agent_relay";
+  if (metadata?.ctoReactionAction) return "cto_reaction_action";
+  if (metadata?.ctoResend) return "continuity_recovery";
+  if (metadata?.boardMove) return "board_move";
+  if (metadata?.usageLimitResume) return "usage_limit_resume";
+  if (metadata?.remoteMcp) return "remote_mcp";
+  if (metadata?.pendingInputAnswer) return "card_answer";
+  return "prompt";
+}
+
 /** What the ledger saw of one turn before its `done` arrived. */
 export type TurnUsageObservation = {
+  trigger?: TurnUsageTrigger;
   firstSeenAtMs: number;
   /**
    * The model the session asked for when the turn began. A model switch while
@@ -1252,6 +1280,8 @@ export type TurnUsageLedger = {
 };
 
 export function createTurnUsageLedger(args: {
+  /** Local diagnostics only. Off unless the host explicitly opts in. */
+  recordTriggers?: boolean;
   store: TurnUsageLedgerStore;
   logger?: Pick<Logger, "warn"> | null;
   nowMs?: () => number;
@@ -1308,6 +1338,14 @@ export function createTurnUsageLedger(args: {
         const observation = observeTurnEvent(openTurns, sessionId, event, now(), sessionModel ?? null);
         const turnId = toOptionalString((event as { turnId?: unknown }).turnId);
         if (observation && turnId) rememberTurnStart(sessionId, turnId, observation.firstSeenAtMs);
+        if (args.recordTriggers && observation && !observation.trigger) {
+          // Inline steers and queued messages do not start a new turn.
+          if (event.type === "user_message" && (!event.deliveryState || event.deliveryState === "delivered")) {
+            observation.trigger = turnUsageTrigger(event.metadata);
+          } else if (event.type === "status" && event.turnStatus === "started" && event.resumedFromTurnId) {
+            observation.trigger = "resume_turn";
+          }
+        }
       } catch {
         // Observation is advisory; a malformed event must not reach the chat.
       }
@@ -1324,6 +1362,11 @@ export function createTurnUsageLedger(args: {
         // A turn that sent no event before `done` started no later than now.
         rememberTurnStart(session.id, event.turnId, observation?.firstSeenAtMs ?? nowMs);
         const record = buildTurnUsageRecord({ session, event, observation, projectRoot, nowMs });
+        if (args.recordTriggers) {
+          // The idle reader creates these IDs. An attached scheduled wake wins.
+          record.trigger = observation?.trigger
+            ?? (session.provider === "claude" && event.turnId.startsWith("claude-idle-") ? "claude_idle" : "unknown");
+        }
         args.store.appendTurn(record);
         if (record.account) setBounded(chatAccounts, session.id, record.account, MAX_TURN_START_SESSIONS);
         return record;
@@ -1342,6 +1385,7 @@ export function createTurnUsageLedger(args: {
       try {
         if (!toOptionalString(call.session?.id) || !toOptionalString(call.provider)) return null;
         const record = buildSideCallRecord({ ...call, account: sideCallAccount(call) }, now(), randomUUID());
+        if (args.recordTriggers) record.trigger = "helper";
         args.store.appendTurn(record);
         return record;
       } catch (error) {
@@ -1385,7 +1429,11 @@ export function getSharedTurnUsageLedger(adeDir: string, logger?: Pick<Logger, "
   const dir = path.join(path.resolve(adeDir), LEDGER_DIR_NAME);
   const existing = sharedLedgers.get(dir);
   if (existing) return existing;
-  const ledger = createTurnUsageLedger({ store: createTurnUsageLedgerStore({ dir, logger }), logger });
+  const ledger = createTurnUsageLedger({
+    store: createTurnUsageLedgerStore({ dir, logger }),
+    logger,
+    recordTriggers: process.env.DAEX_USAGE_TRIGGERS === "1",
+  });
   sharedLedgers.set(dir, ledger);
   return ledger;
 }

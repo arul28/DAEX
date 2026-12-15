@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { suffixedKv } from "./ctoStallJudgeHost";
+import type { AgentChatSessionSummary } from "../../../shared/types/chat";
+import { createCtoStallJudgeHost, suffixedKv, type CtoStallJudgeHostDeps } from "./ctoStallJudgeHost";
 import { ctoChildReportRecorded, recordCtoChildReportDelivered } from "./ctoChildReports";
 import {
   CTO_DUPLICATE_SPAWN_WINDOW_MS,
@@ -178,6 +179,38 @@ describe("CTO child report markers", () => {
 });
 
 describe("CTO stall judge unattended circuit breaker", () => {
+  it("rechecks supervision after a takeover even when the judge cached the original parent link", async () => {
+    const db = memoryKv();
+    db.setJson("cto:stall-nudges:v1", []);
+    const idle = new Date(Date.now() - 10 * 60_000).toISOString();
+    const seeded = { sessionId: "worker", orchestrationParentSessionId: CTO, spawnKind: "subagent" } as AgentChatSessionSummary;
+    let current = { ...seeded, spawnKind: "peer" } as AgentChatSessionSummary;
+    const wakes: string[] = [];
+    const host = createCtoStallJudgeHost({
+      db, logger: { info() {}, warn() {} },
+      listCtoChats: async () => [{ sessionId: CTO } as AgentChatSessionSummary],
+      listChats: async () => [seeded],
+      loadedChat: () => null, loadedChatIds: () => [], pendingRequests: () => [],
+      sessionRow: () => ({ lastActivityAt: idle, startedAt: idle }) as ReturnType<CtoStallJudgeHostDeps["sessionRow"]>,
+      summary: async () => current,
+      prForLane: () => null, childReportDelivered: () => false,
+      ownedByAnotherBrain: () => false, ctoBusy: () => false,
+      defaultTitle: () => "Worker",
+      wakeCto: async (id) => { wakes.push(id); },
+    });
+    try {
+      await host.judge.checkNow();
+      current = { ...seeded, orchestrationParentSessionId: "other" };
+      await host.judge.checkNow();
+      expect(wakes).toEqual([]);
+      current = seeded;
+      await host.judge.checkNow();
+      expect(wakes).toEqual([CTO]);
+    } finally {
+      host.judge.dispose();
+    }
+  });
+
   it("stops waking the CTO after the unattended cap, survives restart, and resumes when the person writes", async () => {
     const db = memoryKv();
     db.setJson("cto:stall-nudges:v1", []); // not a first run: no baseline pass

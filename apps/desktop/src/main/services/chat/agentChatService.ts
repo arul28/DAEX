@@ -3498,6 +3498,7 @@ type PersistedChatState = {
   crossMachineOrigin?: AgentChatCrossMachineHandoffOrigin | null;
   crossMachineArrival?: AgentChatCrossMachineArrival | null;
   subagentTakeoverPromptShownAt?: string | null;
+  reportingTakenOver?: boolean;
   /** See SpawnLineageSessionFields.sideChatParentSessionId. */
   sideChatParentSessionId?: string;
   /** See SpawnLineageSessionFields.sideChatSessionId. */
@@ -6784,6 +6785,9 @@ type ManagedChatSession = {
   restartContinuingTurnId?: string | null;
   /** The stop report recovery held back; sent if the resume is not armed after all. */
   restartHeldStopTurnId?: string | null;
+  // A child may leave progress in the parent's transcript for one live turn.
+  // Forget this on restart, a new message or any change of ownership.
+  quietReport?: { turnId: string; parentId: string; continuation: string };
   /**
    * The failed turn's report a pending fallback-chain move is holding back.
    * The chain continues the same task on the next model, so the parent must
@@ -13145,6 +13149,7 @@ const SPAWN_LINEAGE_FIELD_NAMES = [
   "crossMachineOrigin",
   "crossMachineArrival",
   "subagentTakeoverPromptShownAt",
+  "reportingTakenOver",
   "sideChatParentSessionId",
   "sideChatSessionId",
   "sideChatTurnsBehind",
@@ -13201,6 +13206,7 @@ function hydrateSpawnLineageFields(
       };
     }
   }
+  if (typeof record.reportingTakenOver === "boolean") out.reportingTakenOver = record.reportingTakenOver;
   const shownAt = record.subagentTakeoverPromptShownAt;
   if (typeof shownAt === "string" && shownAt.trim().length) {
     out.subagentTakeoverPromptShownAt = shownAt.trim();
@@ -13264,11 +13270,16 @@ function buildSpawnSelfReportGuidance(
   }
   const selfReportCommandGuidance = ADE_PARENT_REPORT_COMMAND_GUIDANCE;
   if (session.spawnKind === "subagent") {
-    return `You are a subagent of another chat. Your final reply each turn is sent to that parent chat automatically, so end each turn with a clear report. If you need a decision, put the question and your recommendation in that report instead of asking the user; the parent asks the user when it cannot decide. Only an approval or consent that the user alone can give goes to the user. To send something mid-turn, or if a report failed to arrive: ${selfReportCommandGuidance} Do not read the parent's transcript to coordinate.`;
+    return [
+      "Your parent automatically receives your final reply each turn. Report decisions, blockers, handoffs, requested check-ins and results normally.",
+      'For routine progress with a live PR watch or scheduled wake and no action needed, add `--quiet-report` to an already planned `daex chat note`. Never make an extra call for this.',
+      "Ask the parent for decisions with your recommendation. Only the person can grant user-only approvals. Direct collaboration leaves reporting on. If the person explicitly takes over, run `daex chat demote`.",
+      `Mid-turn updates or failed delivery: ${selfReportCommandGuidance} Do not read the parent's transcript to coordinate.`,
+    ].join(" ");
   }
   // `peer` is the stored name of a chat that does not report back.
   if (session.spawnKind === "peer") {
-    return `Chat ${session.orchestrationParentSessionId.trim()} started you. Nobody waits for your result. If that chat needs it, report it with \`daex chat message\`. ${selfReportCommandGuidance}`;
+    return `Chat ${session.orchestrationParentSessionId.trim()} started you. Automatic reporting is off. Only send updates when the person asks. If they hand work back, run \`daex chat promote\` and summarize the next step.`;
   }
   return "This chat has a parent chat but no spawn type. Report your result directly to `$DAEX_PARENT_CHAT_SESSION_ID`.";
 }
@@ -32562,6 +32573,7 @@ export function createAgentChatService(args: {
     // A draft warmup has no chat to show an event in, and an event would put
     // an empty chat in every client's list.
     if (managed.draftWarm) return;
+    if (event.type === "user_message") delete managed.quietReport;
     // agy's goal markers (`<!-- GOAL_COMPLETE -->`) settle the goal and never
     // show, live or in the saved transcript.
     if (managed.session.provider === "antigravity") {
@@ -61597,6 +61609,12 @@ export function createAgentChatService(args: {
     }
   };
 
+  // Older peers recorded only the banner timestamp. Protect a live link,
+  // but let another coordinator adopt a legacy orphan whose parent is gone.
+  const reportingTakenOver = (session: AgentChatSession, parentLive = true): boolean =>
+    session.spawnKind === "peer"
+    && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
+
   const applySpawnKindChange = ({
     sessionId,
     spawnKind,
@@ -61611,7 +61629,8 @@ export function createAgentChatService(args: {
     if (!parentSessionId || parentSessionId === sessionId) {
       throw new Error("This chat is not a child of another chat.");
     }
-    if (spawnKind === "subagent" && source !== "parent_dispatch" && !parentSessionReachableHere(parentSessionId)) {
+    if (spawnKind === "subagent" && source !== "parent_dispatch"
+      && !parentSessionReachableHere(parentSessionId) && !externalParentReachable(parentSessionId)) {
       throw new Error("The parent chat is gone, so this chat cannot report back.");
     }
     // A chat on an ADE Free Model never reports (`chatReportsToParent`):
@@ -61620,9 +61639,11 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError(ADE_FREE_MODELS_REPORTING_CHANGE_MESSAGE, "user");
     }
     const previous = managed.session.spawnKind;
+    delete managed.quietReport;
     if (source === "takeover" || source === "orphan") {
       managed.session.subagentTakeoverPromptShownAt = managed.session.subagentTakeoverPromptShownAt ?? nowIso();
     }
+    managed.session.reportingTakenOver = source === "takeover";
     managed.session.spawnKind = spawnKind;
     persistChatState(managed);
     emitSpawnKindMeta(managed);
@@ -61634,6 +61655,20 @@ export function createAgentChatService(args: {
       source,
     });
     if (spawnKind === "peer" && previous !== "peer" && source === "takeover") {
+      parentWakes.withdraw(parentSessionId, sessionId);
+      ctoChildReportWakes.withdraw(parentSessionId, sessionId);
+      const held = ctoHeldChildReports.get(parentSessionId);
+      if (held?.some((item) => item.childSessionId === sessionId)) {
+        const remaining = held.filter((item) => item.childSessionId !== sessionId);
+        if (remaining.length) ctoHeldChildReports.set(parentSessionId, remaining);
+        else {
+          ctoHeldChildReports.delete(parentSessionId);
+          clearHeldCtoChildReportTimer(parentSessionId);
+          ctoHeldChildReportRetryCount.delete(parentSessionId);
+          ctoChildReportCapNoticed.delete(parentSessionId);
+        }
+        saveHeldCtoChildReports();
+      }
       if (parentChatStillExists(parentSessionId)) {
         postSpawnTakeoverNote(managed, parentSessionId);
       }
@@ -61658,6 +61693,41 @@ export function createAgentChatService(args: {
       spawnKind: "peer",
       source: "orphan",
     });
+  };
+
+  // Only use an existing, independently armed continuation. Never create
+  // a timer to save a wake. A failed lookup costs a normal report.
+  const reportContinuation = (sessionId: string): string | null => {
+    try {
+      const watch = args.listActivePrWatches?.().get(sessionId);
+      if (watch?.count === 1 && watch.githubPrNumber != null) {
+        return `pr:${watch.githubPrNumber}:${watch.startedAt}`;
+      }
+      if (!scheduledWorkScheduler || scheduledWorkScheduler.isSessionPaused(sessionId)
+        || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true) return null;
+      const now = Date.now();
+      const wake = scheduledWorkScheduler.list(sessionId).find((row) =>
+        row.kind === "wakeup" && row.status === "scheduled" && !row.pausedFlag && !row.source
+        && row.fireAt != null && row.fireAt > now && (row.expiresAt == null || row.expiresAt > row.fireAt));
+      return wake ? `wake:${wake.id}:${wake.fireAt}` : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const requestQuietReport = (sessionId: string, requested = true): boolean => {
+    const child = managedSessions.get(sessionId);
+    if (!child) return false;
+    // The latest status note wins, even if the new request cannot be armed.
+    delete child.quietReport;
+    if (!requested || child.deleted || child.session.spawnKind !== "subagent") return false;
+    const parentId = child.session.orchestrationParentSessionId?.trim();
+    const turnId = activeTurnIdForManaged(child);
+    if (!parentId || !turnId || isTrackedAgentCliSession(parentId)) return false;
+    const continuation = reportContinuation(sessionId);
+    if (!continuation) return false;
+    child.quietReport = { turnId, parentId, continuation };
+    return true;
   };
 
   const setSpawnKind = ({ sessionId, spawnKind }: AgentChatSetSpawnKindArgs): AgentChatSession => {
@@ -61690,6 +61760,7 @@ export function createAgentChatService(args: {
     const childId = managed.session.id;
     const previousParent = managed.session.orchestrationParentSessionId?.trim() || null;
     const previousSpawnKind = managed.session.spawnKind ?? null;
+    delete managed.quietReport;
     if (parentSessionId === undefined) throw new Error("parentSessionId is required (null detaches the chat).");
     const nextParent = typeof parentSessionId === "string" ? parentSessionId.trim() : "";
     const previousParentLive = previousParent !== null
@@ -61699,6 +61770,9 @@ export function createAgentChatService(args: {
     // coordinator's child).
     const actor = actingAgentSessionId?.trim();
     if (actor && actor !== childId) {
+      if (reportingTakenOver(managed.session, previousParentLive)) {
+        throw new Error("The user took over this chat. They can hand it back from the chat header.");
+      }
       const releasesOwnChild = !nextParent && previousParent === actor;
       const adoptsFreeChat = nextParent === actor && (!previousParentLive || previousParent === actor);
       if (!releasesOwnChild && !adoptsFreeChat) {
@@ -61712,6 +61786,7 @@ export function createAgentChatService(args: {
       delete managed.session.orchestrationParentSessionId;
       delete managed.session.spawnKind;
       delete managed.session.subagentTakeoverPromptShownAt;
+      managed.session.reportingTakenOver = false;
     } else {
       if (nextParent === childId) throw new Error("A chat cannot be its own parent.");
       if (!parentSessionReachableHere(nextParent) && !externalParentReachable(nextParent)) {
@@ -61740,6 +61815,7 @@ export function createAgentChatService(args: {
       }
       managed.session.orchestrationParentSessionId = nextParent;
       managed.session.spawnKind = nextSpawnKind;
+      if (nextSpawnKind === "subagent") managed.session.reportingTakenOver = false;
       // Only an unparented chat records who launched it.
       delete managed.session.launchedBySessionId;
     }
@@ -62452,7 +62528,10 @@ export function createAgentChatService(args: {
     const childTurnId = spawnCompletion.childTurnId ?? "";
     const deliveryKey = spawnDeliveryKey(parentSessionId, childSessionId, childTurnId);
     if (spawnCompletionDeliveriesInFlight.has(deliveryKey)) return;
-    const parentShouldWake = spawnKind === "subagent" && delivery.routeQuietly !== true;
+    // A remote child cannot know that a tracked CLI parent has no transcript.
+    // Deliver its progress normally there. Other quiet routes stay quiet.
+    const progressToCli = spawnCompletion.quietProgress && isTrackedAgentCliSession(parentSessionId);
+    const parentShouldWake = spawnKind === "subagent" && (delivery.routeQuietly !== true || progressToCli === true);
     // This turn's report as the outbox and a forward to a moved parent carry it.
     const parentWake: ExternalParentWake = {
       parentSessionId,
@@ -62530,14 +62609,14 @@ export function createAgentChatService(args: {
       }
       spawnCompletionDeliveriesInFlight.add(deliveryKey);
       void parentWakes.wake(parentSessionId, childSessionId, delivery.wakeText, spawnCompletion)
-        .then(() => {
+        .then((delivered) => {
           logger.info("agent_chat.spawn_completion_routed", {
             childSessionId,
             parentSessionId,
             childTurnId,
             spawnKind,
             status: resultStatus,
-            routedTo: "cli_wake",
+            routedTo: delivered ? "cli_wake" : "withdrawn",
           });
           delivery.onDelivered?.();
         })
@@ -62646,7 +62725,8 @@ export function createAgentChatService(args: {
     // tries again.
     const reportToMovedAwayParent = (parent: ManagedChatSession, lock: CrossMachineMoveLock, noted: boolean): boolean => {
       const isBotAsk = Boolean(parseBotAskChildSessionId(childSessionId));
-      const forwarded = parentShouldWake ? forwardToMovedParent(parentSessionId, lock, parentWake) : "not_forwardable";
+      const forwarded = parentShouldWake || spawnCompletion.quietProgress
+        ? forwardToMovedParent(parentSessionId, lock, parentWake) : "not_forwardable";
       if (forwarded === "unsaved") return false;
       if (isBotAsk) {
         if (forwarded === "not_forwardable" && !noted) {
@@ -62701,6 +62781,18 @@ export function createAgentChatService(args: {
             noteBotAskChildSettled(parentSessionId, childSessionId);
             if (!woken) settleHeldBotAskIfIdle(parent);
           };
+          // A persisted outbox entry may predate a local takeover. Check again
+          // after the async transcript read, before routing or starting a turn.
+          const finishIfWithdrawn = (): boolean => {
+            const localChild = managedSessions.get(childSessionId)?.session;
+            if (spawnKind !== "subagent" || localChild?.spawnKind !== "peer"
+              || localChild.orchestrationParentSessionId?.trim() !== parentSessionId) return false;
+            emitSubagentResultCard(parent);
+            settleAskChildAfterWake(false);
+            delivery.onDelivered?.();
+            return true;
+          };
+          if (finishIfWithdrawn()) return;
           const botAsk = parseBotAskChildSessionId(childSessionId);
           const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
           if (moveLock) {
@@ -62762,7 +62854,7 @@ export function createAgentChatService(args: {
           // notice below carries the same `spawnCompletion` so the delivery
           // dedupe still anchors on it.
           const parentIsCto = parent.session.identityKey === "cto";
-          const ctoReportLine = parentIsCto
+          const ctoReportLine = parentIsCto && spawnKind !== "peer"
             ? formatCtoChildReportLine({
                 childTitle,
                 provider: delivery.childProvider as AgentChatProvider,
@@ -62800,6 +62892,7 @@ export function createAgentChatService(args: {
               );
             }
             const alreadyCtoWoken = parentShouldWake && !ctoWakeCapped && (await parentDeliveryState(parent)).ctoWake;
+            if (finishIfWithdrawn()) return;
             if (alreadyCtoWoken) {
               parentWoken = true;
             } else if (parentShouldWake && !ctoWakeCapped) {
@@ -62816,6 +62909,9 @@ export function createAgentChatService(args: {
                 ctoProofLines = await ctoChildProofForWakeBounded({ parentSessionId, childSessionId, spawnCompletion });
                 if (parent.deleted) throw new Error("Parent session was deleted.");
               }
+              // Copying proof can outlast a takeover. Recheck before draining
+              // discoveries or starting a new Scout turn.
+              if (finishIfWithdrawn()) return;
               const discoveries = scoutServicesForManaged(parent).memory?.readNewDiscoveries() ?? null;
               // A failed child is a lesson: the CTO fixes its cause (the brief,
               // a rule, a skill) in this turn, not just the work.
@@ -62837,9 +62933,14 @@ export function createAgentChatService(args: {
               // must not land on it, and it must not clear "Needs you".
               // Batched with sibling reports (`ctoChildReportWakes`).
               try {
-                await ctoChildReportWakes.wake(parentSessionId, childSessionId, wakeText, spawnCompletion);
-                parentWoken = true;
+                parentWoken = await ctoChildReportWakes.wake(parentSessionId, childSessionId, wakeText, spawnCompletion);
+                if (!parentWoken) {
+                  settleAskChildAfterWake(false);
+                  delivery.onDelivered?.();
+                  return;
+                }
               } catch (wakeError) {
+                if (finishIfWithdrawn()) return;
                 if (wakeError instanceof CtoChildReportDeferredError) {
                   noteCtoChildReportWakeCapped(parent);
                   enqueueHeldCtoChildReport(
@@ -62861,20 +62962,20 @@ export function createAgentChatService(args: {
               noticeKind: resultStatus === "failed" ? "warning" : "info",
               status: "spawn_completed",
               message: ctoReportLine,
-              detail: { spawnCompletion: { ...spawnCompletion, summary: ctoReportLine } },
+              detail: { spawnCompletion: spawnCompletion.quietProgress
+                ? spawnCompletion : { ...spawnCompletion, summary: ctoReportLine } },
             });
           } else if (parentShouldWake) {
-            await parentWakes.wake(parent.session.id, childSessionId, delivery.wakeText, spawnCompletion);
-            parentWoken = true;
+            parentWoken = await parentWakes.wake(parent.session.id, childSessionId, delivery.wakeText, spawnCompletion);
           } else if (spawnKind !== "peer") {
-            // A subagent routed quietly (stopped by the parent's own Stop) gets
+            // A quiet progress report or the parent's own Stop gets
             // the line. A chat that does not report back (`peer`) gets none:
             // the `subagent_result` above closes its card, and nobody waits.
             emitChatEvent(parent, {
               type: "system_notice",
               noticeKind: "info",
               status: "spawn_completed",
-              message: spawnCompletedNoticeMessage(childTitle),
+              message: spawnCompletion.quietProgress ? `${childTitle} · ${summary}` : spawnCompletedNoticeMessage(childTitle),
               detail: { spawnCompletion },
             });
           }
@@ -62890,7 +62991,7 @@ export function createAgentChatService(args: {
             childTurnId,
             spawnKind,
             status: resultStatus,
-            routedTo: parentShouldWake ? "wake" : spawnKind === "peer" ? "card_only" : "quiet_notice",
+            routedTo: parentWoken ? "wake" : parentShouldWake ? (ctoReportLine ? "held" : "withdrawn") : spawnKind === "peer" ? "card_only" : "quiet_notice",
           });
           delivery.onDelivered?.();
           return;
@@ -63258,7 +63359,7 @@ export function createAgentChatService(args: {
     rememberRelayed();
     const childTitle = sessionService.get(child.session.id)?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
-    void childChatWhereabouts(child).then((where) => !childCardStillOpen(child, itemId) ? undefined : messageSession({
+    void childChatWhereabouts(child).then((where) => !childCardStillReportable(child, itemId, parentSessionId) ? undefined : messageSession({
       sessionId: parentSessionId,
       kind: "wake",
       text: [
@@ -63316,13 +63417,16 @@ export function createAgentChatService(args: {
     if (accountMachineNameForNotices == null) void refreshNoticeMachineName();
     return { link: childChatLink(child), machine: accountMachineNameForNotices ?? shortHostName() };
   };
+  // A takeover, reparenting or an answer can land while we look up the machine.
+  const childCardStillReportable = (child: ManagedChatSession, itemId: string, parentId: string): boolean =>
+    !child.deleted && child.session.spawnKind === "subagent"
+    && child.session.orchestrationParentSessionId?.trim() === parentId
+    && collectPendingInputRequests(child).some((open) => pendingInputRequestItemId(open) === itemId);
+
   /**
    * The account's name for this computer, waited on briefly the first time:
    * the host name ("Mac.lan") is not what the person calls it.
    */
-  /** Whether the child still waits on this card: one answered meanwhile needs no notice. */
-  const childCardStillOpen = (child: ManagedChatSession, itemId: string): boolean =>
-    collectPendingInputRequests(child).some((open) => pendingInputRequestItemId(open) === itemId);
   const childChatWhereabouts = async (child: ManagedChatSession): Promise<{ link: string; machine: string }> => {
     if (accountMachineNameForNotices == null) {
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -63412,7 +63516,7 @@ export function createAgentChatService(args: {
       // In this process there is time to read the account's name for this computer first.
       void childChatWhereabouts(child).then((at) => {
         // Answered during the lookup: nothing waits any more.
-        if (!childCardStillOpen(child, itemId)) return undefined;
+        if (!childCardStillReportable(child, itemId, parentSessionId)) return undefined;
         // The parent started moving meanwhile: the outbox holds the notice and passes it on.
         if (chatMoveHoldsDelivery(parentSessionId)) {
           const late = { ...notice, summary: summaryAt(at), wakeText: textAt(at) };
@@ -63647,11 +63751,7 @@ export function createAgentChatService(args: {
     const deliveryKey = spawnDeliveryKey(parentSessionId, childSessionId, resolvedTurnId);
     if (spawnCompletionDeliveriesInFlight.has(deliveryKey)) return;
 
-    // Subagent completions always wake the parent. Human messages no longer
-    // steal that channel — only an explicit demote to peer does. Peers skip
-    // the transcript read because they never wake.
-    const parentShouldWake = spawnKind === "subagent";
-    const humanMessageCount = parentShouldWake
+    const humanMessageCount = spawnKind === "subagent"
       ? countHumanChildMessagesForTurn(readChildHistory(), resolvedTurnId)
       : 0;
     const humanAnnotation = formatHumanChildMessageAnnotation(humanMessageCount);
@@ -63681,7 +63781,10 @@ export function createAgentChatService(args: {
       : null;
     // The notes stand apart from the child's own words, which may end in a list or code.
     const notes = [humanAnnotation, raisedHandAnnotation].filter(Boolean).join("\n");
-    const summary = notes ? `${baseSummary}\n\n${notes}` : baseSummary;
+    // After takeover only settle the existing card. Keep the person's
+    // subsequent conversation out of the former parent's transcript/outbox.
+    const takenOver = reportingTakenOver(child.session);
+    const summary = takenOver ? "Reporting stopped." : notes ? `${baseSummary}\n\n${notes}` : baseSummary;
     const childTitle = childRow?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
     const spawnCompletion: AgentChatSpawnCompletion = {
@@ -63702,8 +63805,17 @@ export function createAgentChatService(args: {
     const stoppedByParent = resultStatus === "stopped"
       && child.stoppedByParentStopAt !== undefined
       && Date.now() - child.stoppedByParentStopAt < STOPPED_BY_PARENT_QUIET_MS;
+    const quiet = child.quietReport;
+    const quietProgress = quiet?.turnId === resolvedTurnId && quiet.parentId === parentSessionId
+      && source === "done" && resultStatus === "completed" && spawnKind === "subagent"
+      && !relinkNote && Boolean(assistantFinal?.trim()) && !raisedHandAnnotation
+      && !childRow?.attentionRequestedAt && child.asyncQuestions.size === 0
+      && collectPendingInputRequests(child).length === 0
+      && reportContinuation(childSessionId) === quiet.continuation;
+    if (quietProgress) spawnCompletion.quietProgress = true;
+    if (quiet?.turnId === resolvedTurnId) delete child.quietReport;
     const wakeText = composeChildWakeText({ childTitle, childSessionId, relinkNote, summary });
-    const ctoPrNumber = readChildPullRequestNumber(child.session.completion, summary);
+    const ctoPrNumber = takenOver ? null : readChildPullRequestNumber(child.session.completion, summary);
     const wake = routeCtoOrphanReport(child, {
       parentSessionId,
       childSessionId,
@@ -63715,7 +63827,7 @@ export function createAgentChatService(args: {
       spawnCompletion,
       wakeText,
       childProjectRoot: projectRoot,
-      ...(stoppedByParent ? { routeQuietly: true } : {}),
+      ...(stoppedByParent || quietProgress ? { routeQuietly: true } : {}),
       ...(ctoPrNumber != null ? { ctoPrNumber } : {}),
     }, readChildHistory);
     const router = getExternalParentRouter();
@@ -63858,6 +63970,14 @@ export function createAgentChatService(args: {
     wake: Omit<ExternalParentWake, "childProjectRoot"> & { giveUpAt?: number | null },
   ): Promise<ExternalWakeDeliveryResult> => {
     if (serviceDisposed) return Promise.resolve("failed");
+    // A local notice can outlive its reporting relationship in the outbox.
+    // Leave the original user card in the child regardless of parent delivery.
+    if (wake.notice === "awaiting_user") {
+      const localChild = managedSessions.get(wake.childSessionId)?.session;
+      if (localChild?.spawnKind === "peer" && localChild.orchestrationParentSessionId?.trim() === wake.parentSessionId) {
+        return Promise.resolve("delivered");
+      }
+    }
     // A tracked agent CLI on this machine can be a parent too: it started the
     // child on another machine with `ade chat create --machine …`.
     const cliParent = !parentChatStillExists(wake.parentSessionId) && isTrackedAgentCliSession(wake.parentSessionId);
@@ -67545,6 +67665,7 @@ export function createAgentChatService(args: {
           ? {
             orchestrationParentSessionId: managed.session.orchestrationParentSessionId.trim(),
             ...(managed.session.spawnKind ? { spawnKind: managed.session.spawnKind } : {}),
+            ...(reportingTakenOver(managed.session) ? { reportingTakenOver: true as const } : {}),
           }
           : {}),
       },
@@ -69549,6 +69670,12 @@ export function createAgentChatService(args: {
       crossMachineDestination.persistHandoffRecord(record);
 
       const destinationManaged = ensureManagedSession(session.id);
+      // A moved peer must still resist automatic promotion by dispatch.
+      // Never override a later hand-back when retrying this arrival.
+      if (capsule.source.spawnKind === "peer" && capsule.source.reportingTakenOver === true
+        && destinationManaged.session.reportingTakenOver == null) {
+        destinationManaged.session.reportingTakenOver = true;
+      }
       // One line before the first turn: which sign-in this chat uses here.
       const noteCarriedRoute = (): void => {
         if (!carriedRoute) return;
@@ -71832,13 +71959,13 @@ export function createAgentChatService(args: {
     const parentMessageRefusal = adeFreeModelDispatchRefusal(managed, metadata);
     if (parentMessageRefusal) throw new AdeExpectedError(parentMessageRefusal, "user");
     const dispatchParentId = metadata?.spawnDispatch?.parentSessionId?.trim();
-    // The parent sending more work to a chat that stopped reporting takes it
-    // back as a subagent. Not the chat's opening message: that is the launch
-    // itself, and a chat launched to not report back (`daex new chat
-    // --no-report --prompt …`) keeps that.
+    // Only a launch-time --no-report peer can be reclaimed by a later dispatch.
+    // An explicit takeover is independent of whether the banner was opened.
+    // The person must explicitly return that chat to reporting.
     if (
       dispatchParentId
       && managed.session.spawnKind === "peer"
+      && !reportingTakenOver(managed.session)
       && managed.session.orchestrationParentSessionId?.trim() === dispatchParentId
       && readTranscriptEnvelopes(managed, { includeBuffered: true }).some((envelope) => envelope.event.type === "user_message")
     ) {
@@ -106492,6 +106619,7 @@ ${schedule.prompt}`
       return cli ? agentCliActions.regenerateSessionMetadata(cli, args) : regenerateSessionMetadata(args);
     },
     setSpawnKind,
+    requestQuietReport,
     setParent,
     dismissSubagentTakeoverPrompt,
     reconcileThreadPointerFromRedundantSources,

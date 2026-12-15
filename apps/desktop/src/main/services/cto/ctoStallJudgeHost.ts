@@ -326,7 +326,9 @@ export function createCtoStallJudgeHost(deps: CtoStallJudgeHostDeps): CtoStallJu
       deps.logger.warn("cto.stall_judge.child_read_failed", { childSessionId, error: getErrorMessage(error) });
       return null;
     }
-    if (!summary) return null;
+    // The seed list outlives takeovers and reparenting. Lineage alone
+    // does not mean this Scout is still supervising the chat.
+    if (!summary || summary.spawnKind === "peer" || summary.orchestrationParentSessionId?.trim() !== ctoSessionId) return null;
     const basics = childBasics(childSessionId, row, summary);
     const snoozedUntilMs = row.snoozedUntil ? Date.parse(row.snoozedUntil) : Number.NaN;
     const pr = deps.prForLane(summary.laneId);

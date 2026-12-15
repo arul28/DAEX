@@ -1403,7 +1403,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       modelId: z.string().describe("Full model ID (e.g. 'anthropic/claude-sonnet-5'). Required."),
       reasoningEffort: z.string().nullable().optional().describe("Reasoning effort advertised by the model, including 'max' or Codex 'ultra' when supported."),
       title: z.string().optional().describe("Display title for the chat session."),
-      initialPrompt: z.string().optional().describe("Task description to seed the chat. The agent starts working immediately."),
+      initialPrompt: z.string().optional().describe("Give the overall goal, this chat’s deliverable, what it can decide and when to check back. Mention any requested check-ins and who owns the next step. The agent starts working immediately."),
       permissionMode: z
         .enum(AGENT_CHAT_PERMISSION_MODE_VALUES)
         .optional()
