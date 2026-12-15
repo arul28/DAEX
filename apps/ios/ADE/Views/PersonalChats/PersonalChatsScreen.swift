@@ -559,8 +559,8 @@ struct PersonalChatsScreen: View {
           .buttonStyle(ADEKitButtonStyle(tone: .accent))
       }
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 10)
+    .padding(.horizontal, ScoutsRailStyle.inset)
+    .padding(.vertical, 8)
   }
 
   @MainActor
@@ -723,6 +723,27 @@ private struct PersonalChatRow: View {
     normalizedWorkChatSessionStatus(session: nil, summary: summary)
   }
 
+  /// The same attention test the list uses for ordering: a summary can say
+  /// `awaiting-input` without the boolean helper being set.
+  private var isAwaiting: Bool {
+    summary.awaitingInput == true || summary.status == "awaiting-input" || status == "awaiting-input"
+  }
+
+  /// The normalized status, so the stale seven-day check still applies to saved chats.
+  private var isActive: Bool {
+    status == "active"
+  }
+
+  /// The rail's plain states: an active turn or a wait on the person.
+  private var statusWord: String? {
+    if isAwaiting { return "Needs you" }
+    if isActive { return "Working" }
+    return nil
+  }
+
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  private var stacksText: Bool { dynamicTypeSize.isAccessibilitySize }
+
   private var title: String {
     let value = summary.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return value.isEmpty ? "New chat" : value
@@ -749,13 +770,8 @@ private struct PersonalChatRow: View {
     return "\(providerLabel(summary.provider)) · \(modelLabel)"
   }
 
-  /// The model, when the preview line does not already say it. A row never
-  /// names its machine.
-  private var metaLine: String? {
-    subtitle == modelContext ? nil : modelContext
-  }
-
   private var accessibilityStatus: String {
+    if isAwaiting { return "Needs you" }
     switch status {
     case "active": return "Working"
     // "Needs you", not "Needs your input": the shared status vocabulary
@@ -784,64 +800,64 @@ private struct PersonalChatRow: View {
   }
 
   var body: some View {
-    HStack(spacing: 13) {
+    HStack(spacing: ScoutsRailStyle.avatarGap) {
       ZStack(alignment: .bottomTrailing) {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
           .fill(ADEKit.track)
-          .frame(width: 40, height: 40)
+          .frame(width: ScoutsRailStyle.avatar, height: ScoutsRailStyle.avatar)
           .overlay(
             WorkProviderBareLogo(
               provider: summary.provider,
               fallbackSymbol: providerIcon(summary.provider),
               tint: providerTint(summary.provider),
-              size: 19
+              size: 13
             )
           )
-        Circle()
-          .fill(workChatStatusTint(status))
-          .frame(width: 9, height: 9)
-          .overlay(Circle().stroke(ADEKit.surface, lineWidth: 2))
+        if statusWord != nil {
+          Circle()
+            .fill(isAwaiting ? ADEColor.warning : workChatStatusTint(status))
+            .frame(width: ScoutsRailStyle.dot, height: ScoutsRailStyle.dot)
+            .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 1.5))
+        }
       }
 
-      VStack(alignment: .leading, spacing: 4) {
-        // The title gets the row: the time never wraps, and the machine moves
-        // to the quiet meta line, where a narrow column cannot squeeze both.
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
           Text(title)
-            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+            .font(.subheadline.weight(isAwaiting ? .semibold : .medium))
             .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(2)
+            .lineLimit(stacksText ? 2 : 1)
             .layoutPriority(1)
+          if pinned { BotsPinMark() }
           if summary.archivedAt != nil {
             Image(systemName: "archivebox.fill")
-              .font(.caption2)
+              .font(.system(size: 9))
               .foregroundStyle(ADEColor.textMuted)
               .accessibilityLabel("Archived")
           }
-          Spacer(minLength: 8)
-          if pinned { BotsPinMark() }
+          Spacer(minLength: 4)
           Text(prCompactRelativeTime(summary.lastActivityAt))
             .font(.caption2.monospacedDigit())
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(1)
             .fixedSize()
         }
-        Text(subtitle)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-        if let metaLine {
-          Text(metaLine)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
+        HStack(spacing: 4) {
+          if let statusWord {
+            Text(statusWord)
+              .font(.caption.weight(.medium))
+              .foregroundStyle(isAwaiting ? ADEColor.warning : ADEColor.accent)
+              .fixedSize()
+          }
+          Text(subtitle)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(stacksText ? 2 : 1)
         }
       }
-
-      ADESettingsChevron()
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 11)
+    .padding(.horizontal, ScoutsRailStyle.inset)
+    .padding(.vertical, ScoutsRailStyle.rowVertical)
     .contentShape(Rectangle())
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(accessibilityLabel)
