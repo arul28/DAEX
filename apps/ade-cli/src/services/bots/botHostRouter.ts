@@ -65,6 +65,7 @@ import {
   type BotsCallCaller,
 } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import type { BotHostPort } from "../../../../desktop/src/main/services/chat/botHostPort";
+import { noteSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
 import { botAskChildSessionId } from "../../../../desktop/src/main/services/chat/botAskRelay";
 import { listWebhookAutomations } from "../../../../desktop/src/main/services/automations/webhookAutomationFactory";
 import type { AutomationWebhookListEntry } from "../../../../desktop/src/shared/types/automations";
@@ -284,7 +285,7 @@ async function primaryLaneId(runtime: AdeRuntime): Promise<string> {
  * the host-only resume markers, as `personalChats.call` strips them.
  */
 function untrustedArgs(args: Record<string, unknown>): Record<string, unknown> {
-  const { runtimeActor: _actor, metadata, ...rest } = args;
+  const { runtimeActor: _actor, inputOrigin: _noted, metadata, ...rest } = args;
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return rest;
   const sanitized: Record<string, unknown> = { ...(metadata as Record<string, unknown>) };
   stripHostAuthoredMessageProvenance(sanitized);
@@ -319,8 +320,16 @@ function personStartMessageId(botId: BotId, requestId?: string | null): string {
 }
 
 /** Who a `bots.call` came from, as far as the router needs: the person's own client or not. */
-type LocalCaller = { userClient: boolean };
+type LocalCaller = { userClient: boolean; thisDesktop?: boolean };
 const AGENT_CALLER: LocalCaller = { userClient: false };
+
+/**
+ * Where the person is who sent this. Only the DAEX app of this computer says
+ * "here"; a message from anyone else makes it unknown again.
+ */
+function noteSender(sessionId: string, args: Record<string, unknown>, caller: LocalCaller): void {
+  noteSessionInputOrigin(sessionId, caller.thisDesktop ? args.inputOrigin : null);
+}
 
 export function createBotHostRouter(deps: BotHostRouterDeps) {
   const { registry, logger } = deps;
@@ -726,7 +735,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         if (!text) throw new BotCallError(`A new ${BRAND.BOT_NOUN}'s first message can't be empty.`, "invalid_params", "params");
         // Person-only by the policy; checked again here, since only the person's own client makes it their words.
         if (!caller.userClient) throw new BotCallError(`Only the user can give a new ${BRAND.BOT_NOUN} its first message. Ask it instead.`, "policy_refused", "policy");
-        return await startScoutHere(botId, host, text);
+        const started = await startScoutHere(botId, host, text);
+        if (started.started) noteSender(started.sessionId, args, caller);
+        return started;
       }
       case "streamEvents": {
         // The `personalChats.streamEvents` drain, kept to this scout's chat:
@@ -777,9 +788,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "slashCommands":
         return await chat.getSlashCommands({ sessionId, laneId: await host.laneId() } as never);
       case "send":
+        noteSender(sessionId, args, caller);
         // A turn may have started since the caller last looked: the message then joins it, as `chat.send` does.
         return await chat.sendMessage({ ...fromCaller(untrustedArgs(args), caller), sessionId } as never, { routeActiveToSteer: true });
       case "steer":
+        noteSender(sessionId, args, caller);
         return await chat.steer({ ...fromCaller(untrustedArgs(args), caller), sessionId } as never);
       case "interrupt":
         return await chat.interrupt({ sessionId } as never);
@@ -1189,7 +1202,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       throw new BotCallError(message, resolution.kind === "deleted" ? "bot_deleted" : "bot_not_hosted_here");
     }
     const host = await localHost(req.botId, resolution);
-    return await runLocal(req.botId, host, req.method, req.args, { userClient: caller.userClient });
+    return await runLocal(req.botId, host, req.method, req.args, { userClient: caller.userClient, thisDesktop: caller.thisDesktop });
   };
 
   /* ── The way out (`BotHostPort`) ── */

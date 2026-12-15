@@ -3,7 +3,9 @@
 import PackageDescription
 
 // The notch helper: DAEX's peeks and the quick prompt's notch frame, drawn
-// natively over the menu bar. Plan: docs/plans/daex-notch.md.
+// natively over the menu bar. Plan: docs/plans/daex-notch.md. With
+// `--copilot-stage-v1` the same binary is the Live Screen Co-Pilot's overlay
+// and guarded input (docs/features/computer-use/copilot.md).
 let package = Package(
     name: "ADENotchHelper",
     platforms: [
@@ -17,5 +19,6 @@ let package = Package(
     targets: [
         .target(name: "ADENotchHelperCore"),
         .executableTarget(name: "ADENotchHelper", dependencies: ["ADENotchHelperCore"]),
+        .testTarget(name: "ADENotchHelperCoreTests", dependencies: ["ADENotchHelperCore"]),
     ]
 )

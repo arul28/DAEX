@@ -8,7 +8,7 @@ import { JEV_KEY_SKIP_REASONS } from "./jev";
  */
 export const CUA_SURFACES = [
   "mac_desktop", "windows_desktop", "linux_desktop", "cloud_linux", "cloud_mac", "scout_screen",
-  "browser", "app_control", "ios_sim", "cloud_iphone", "android",
+  "browser", "app_control", "ios_sim", "cloud_iphone", "android", "own_screen",
 ] as const;
 export type CuaSurface = (typeof CUA_SURFACES)[number];
 
