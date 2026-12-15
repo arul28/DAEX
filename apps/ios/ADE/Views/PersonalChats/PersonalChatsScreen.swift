@@ -729,8 +729,9 @@ private struct PersonalChatRow: View {
     summary.awaitingInput == true || summary.status == "awaiting-input" || status == "awaiting-input"
   }
 
+  /// The normalized status, so the stale seven-day check still applies to saved chats.
   private var isActive: Bool {
-    status == "active" || summary.status == "active"
+    status == "active"
   }
 
   /// The rail's plain states: an active turn or a wait on the person.
@@ -771,7 +772,6 @@ private struct PersonalChatRow: View {
 
   private var accessibilityStatus: String {
     if isAwaiting { return "Needs you" }
-    if isActive { return "Working" }
     switch status {
     case "active": return "Working"
     // "Needs you", not "Needs your input": the shared status vocabulary
@@ -815,7 +815,7 @@ private struct PersonalChatRow: View {
           )
         if statusWord != nil {
           Circle()
-            .fill(isAwaiting ? ADEColor.warning : workChatStatusTint("active"))
+            .fill(isAwaiting ? ADEColor.warning : workChatStatusTint(status))
             .frame(width: ScoutsRailStyle.dot, height: ScoutsRailStyle.dot)
             .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 1.5))
         }
