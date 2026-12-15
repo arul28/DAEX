@@ -122,6 +122,10 @@ describe("cua muscle memory", () => {
     expect(matchStep(step, [ok], { surface: "browser" })).toEqual({ matched: false, reason: "dialogs_unknown" });
     expect(matchStep(step, [ok], { surface: "browser", dialogs: ["Confirm"] }).matched).toBe(true);
 
+    const row = (who: string) => button("Delete", { context: `${who} ${"invoice ".repeat(400)}` });
+    expect(fingerprintElement("click", row("Alice"), [row("Alice")], opts).ok).toBe(false);
+    expect(matchStep({ action: "click", target: { role: "button", label: "delete" } }, [row("Bob")], opts).matched).toBe(false);
+
     const long = "Quarterly report ".repeat(20);
     const longName = fingerprintElement("click", button(`${long}A`), [button(`${long}A`)], opts);
     if (!longName.ok) throw new Error(longName.reason);
@@ -153,6 +157,8 @@ describe("cua muscle memory", () => {
     const web = { surface: "browser", dialogs: [] } as const;
     const note: CuaLiveElement = { tagName: "h1", role: null, label: secret, text: secret, testId: "note" };
     expect(fingerprintElement("click", note, [note], web)).toEqual({ ok: true, fingerprint: { role: "h1", identifier: "note" } });
+    const labelled: CuaLiveElement = { tagName: "div", role: null, label: `Note ${secret}`, text: secret };
+    expect(fingerprintElement("click", labelled, [labelled], web).ok).toBe(false);
     const editor: CuaLiveElement = { role: "AXTextArea", title: "Note", value: secret };
     const typed: CuaLiveElement = { role: "AXStaticText", value: secret, parentIndex: 0 };
     const keyDialog: CuaLiveElement = { role: "AXSheet", title: `Your key AKIA${"ABCD".repeat(4)}` };
@@ -170,6 +176,14 @@ describe("cua muscle memory", () => {
     }
 
     const leaky = { action: "fill", target: { role: "input", label: "City", value: secret }, value: secret, text: secret, expect: { kind: "appears", label: secret } };
+    const message = "Please move my appointment with the doctor to next Tuesday ".repeat(3);
+    for (const [label, typed] of [[message, message], [`${message.slice(0, 60)}…`, message.repeat(20)], ["(555) 123-4567", "5551234567"]] as const) {
+      const row = { role: "listitem", title: label };
+      const made = fingerprintElement("click", row, [row], opts);
+      if (!made.ok) throw new Error(made.reason);
+      expect(fingerprintElement("click", row, [row], { ...opts, typed: [typed] }).ok).toBe(false);
+      expect(recordFlow({ ...key, steps: [{ action: "click", target: made.fingerprint }], typed: [typed] }).recorded).toBe(false);
+    }
     const result = { action: "click", target: { role: "listitem", label: `Results for ${secret}` } } as const;
     expect(recordFlow({ ...key, steps: [result], typed: [secret] })).toEqual({ recorded: false, reason: "sensitive_input" });
     const saved = saveFlow(`Log in with ${secret}`, [

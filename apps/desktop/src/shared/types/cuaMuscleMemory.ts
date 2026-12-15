@@ -45,8 +45,9 @@ export type CuaFlowStepInput = CuaFlowStep & { sensitive?: boolean };
 
 /**
  * The text typed during the run. Only compared, never stored: a step whose
- * label repeats it (the search result that was clicked) refuses the flow. Pass
- * it whenever a step is a `fill`, or such a label is saved.
+ * label repeats it (the search result that was clicked) refuses the flow. When
+ * a step is a `fill`, pass it to `fingerprintElement` and `recordFlow`, or such
+ * a label is saved.
  */
 export type CuaTypedText = { typed?: readonly string[] };
 

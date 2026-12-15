@@ -23,6 +23,7 @@ import {
   type CuaStepAction,
   type CuaStepMatch,
   type CuaTargetFingerprint,
+  type CuaTypedText,
 } from "../../../../shared/types/cuaMuscleMemory";
 
 const MAX_STEPS = 40;
@@ -32,9 +33,12 @@ const MAX_DIALOGS = 4;
 
 // ── Normal forms ───────────────────────────────────────────────────────────
 
-/** Text as it is compared. A whole document is no name, and not worth the time. */
+/** A whole document is no name: it is never saved, never matches, and is not worth the time. */
+const isTooLong = (value: unknown): boolean => typeof value === "string" && value.length > MAX_TEXT_CHARS;
+
+/** Text as it is compared. */
 const plain = (value: unknown): string =>
-  typeof value === "string" && value.length <= MAX_TEXT_CHARS ? value.replace(/\s+/g, " ").trim().toLowerCase() : "";
+  typeof value === "string" && !isTooLong(value) ? value.replace(/\s+/g, " ").trim().toLowerCase() : "";
 
 const startOf = (text: string): string => `${text.slice(0, 100).trimEnd()}#`;
 
@@ -49,6 +53,7 @@ const normalizeName = (value: unknown): string => fit(plain(value));
 
 /** `normalizeName(value) === stored`, without a hash for each long text on the screen. */
 function isNamed(value: unknown, stored: string): boolean {
+  if (isTooLong(value)) return false;
   const text = plain(value);
   return text.length <= MAX_NAME_CHARS ? text === stored : stored.startsWith(startOf(text)) && fit(text) === stored;
 }
@@ -63,7 +68,7 @@ function normalizeRole(value: unknown): string {
 const RENDER_ID = /^(?:[a-z-]+-)?(?::r[0-9a-z]*:|«r[0-9a-z]*»|_r_[0-9a-z]+_)|^(?:radix|headlessui|mui|ember|react-aria)-?\d/i;
 
 function normalizeIdentifier(value: unknown): string {
-  if (typeof value !== "string" || value.length > MAX_TEXT_CHARS) return "";
+  if (typeof value !== "string" || isTooLong(value)) return "";
   const identifier = value.trim();
   return RENDER_ID.test(identifier) ? "" : fit(identifier);
 }
@@ -74,7 +79,7 @@ const identifierOf = (element: CuaLiveElement): string => normalizeIdentifier(el
 
 const EDITABLE_ROLE = /^(?:input|edit|entry|document|combobox|spinbutton)$|textarea|textbox|textfield|textinput|searchbox|searchfield|edittext|autocomplete|passwordtext|documenttext/;
 /** What a web page lists that is surely not `contenteditable`, by tag or role. */
-const WEB_CONTROL = /^(?:a|button|summary|label|img|link|tab|switch|radio|checkbox|option|treeitem|menuitem(?:checkbox|radio)?)$/;
+const WEB_CONTROL = /^(?:a|button|summary|select|label|img|link|tab|switch|radio|checkbox|option|treeitem|menuitem(?:checkbox|radio)?)$/;
 
 /** Whether the element's text may be something the user typed. */
 function mayHoldTypedText(element: CuaLiveElement, role: string): boolean {
@@ -86,7 +91,14 @@ function mayHoldTypedText(element: CuaLiveElement, role: string): boolean {
   return !!element.tagName && !WEB_CONTROL.test(role);
 }
 
-const firstText = (...texts: Array<string | null | undefined>): string => texts.find((text) => text && text.length <= MAX_TEXT_CHARS && text.trim()) ?? "";
+const firstText = (...texts: Array<string | null | undefined>): string => texts.find((text) => text?.trim()) ?? "";
+
+/** Whether a field's name repeats what is in the field. The start is enough: surfaces cut long text. */
+function repeatsContent(name: string, content: string | null | undefined): boolean {
+  const start = plain(content?.slice(0, 200)).slice(0, 40).trimEnd();
+  const text = plain(name.slice(0, MAX_TEXT_CHARS));
+  return start.length < 3 ? start !== "" && text === start : text.includes(start);
+}
 
 /**
  * The element's accessible name, as the surface wrote it. A field's own content
@@ -98,8 +110,7 @@ function nameOf(action: CuaStepAction, element: CuaLiveElement, role: string): s
     // macOS keeps the words of a plain text in its value.
     return name || firstText(element.text, role === "statictext" ? element.value : null);
   }
-  const text = plain(name);
-  const isContent = text !== "" && (text === plain(element.value) || text === plain(element.text));
+  const isContent = repeatsContent(name, element.value) || repeatsContent(name, element.text);
   return isContent ? firstText(element.placeholder) : firstText(name, element.placeholder);
 }
 
@@ -207,8 +218,7 @@ function isCardNumber(text: string): boolean {
 
 /** Text that holds a secret itself, such as a button that shows an API key. */
 function holdsSecret(text: unknown): boolean {
-  // Longer text is never stored.
-  if (typeof text !== "string" || !text || text.length > MAX_TEXT_CHARS) return false;
+  if (typeof text !== "string" || !text || isTooLong(text)) return false;
   return containsSecretToken(text) || redactSecrets(text) !== text || SSN.test(text)
     || (text.match(LONG_NUMBER) ?? []).some(isCardNumber);
 }
@@ -230,18 +240,35 @@ const PASTE_KEY = /\+(?:v|insert)$/i;
 type Cleaned<T> = { ok: true; value: T } | { ok: false; reason: CuaRecordRefusal };
 const refuse = (reason: CuaRecordRefusal): { ok: false; reason: CuaRecordRefusal } => ({ ok: false, reason });
 
+/** Letters and digits only, without the hash of a name `fit` cut: "(555) 123-4567" is still the number typed. */
+const squash = (text: string): string => text.replace(/#[0-9a-f]{16}$/, "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+
+/** A name this long that is part of the typed text is a cut copy of it. "Save" in a typed sentence is not. */
+const MIN_COPY_CHARS = 12;
+
+/** Whether a name repeats typed text, whole or cut. Very short text counts only as the whole name. */
+function repeatsTyped(name: unknown, typed: readonly string[]): boolean {
+  if (typeof name !== "string" || !typed.length) return false;
+  const copy = squash(name);
+  return typed.map(squash).some((text) => text !== "" && (
+    text === copy || (text.length >= 3 && copy.includes(text)) || (copy.length >= MIN_COPY_CHARS && text.includes(copy))
+  ));
+}
+
 /**
  * A fingerprint rebuilt from the signals this cache knows, so nothing else the
  * caller passed (a value, a whole element) reaches the disk. Secrets are looked
  * for in the text as given: lowercase hides the shape of some keys.
  */
-function cleanFingerprint(action: CuaStepAction, input: unknown): Cleaned<CuaTargetFingerprint> {
+function cleanFingerprint(action: CuaStepAction, input: unknown, typed: readonly string[]): Cleaned<CuaTargetFingerprint> {
   if (!isRecord(input)) return refuse("invalid_flow");
   const dialogsIn: unknown[] = Array.isArray(input.dialogs) ? input.dialogs : [];
   if (dialogsIn.length > MAX_DIALOGS) return refuse("invalid_flow");
   const names = [input.label, input.identifier, input.context];
+  if ([...names, ...dialogsIn].some(isTooLong)) return refuse("unidentifiable_target");
   const role = normalizeRole(input.role);
-  if (SECURE_ROLE.test(role) || [...names, ...dialogsIn].some(holdsSecret)) return refuse("sensitive_input");
+  const isSecret = (text: unknown): boolean => holdsSecret(text) || repeatsTyped(text, typed);
+  if (SECURE_ROLE.test(role) || [...names, ...dialogsIn].some(isSecret)) return refuse("sensitive_input");
   if ((action === "fill" || EDITABLE_ROLE.test(role))
     && names.some((name) => typeof name === "string" && SENSITIVE_NAME.test(spacedWords(name)))) return refuse("sensitive_input");
   const label = normalizeName(input.label);
@@ -260,19 +287,19 @@ function cleanFingerprint(action: CuaStepAction, input: unknown): Cleaned<CuaTar
   };
 }
 
-function cleanStep(input: unknown, textWasTyped: boolean): Cleaned<CuaFlowStep> {
+function cleanStep(input: unknown, textWasTyped: boolean, typed: readonly string[]): Cleaned<CuaFlowStep> {
   if (!isRecord(input)) return refuse("invalid_flow");
   const action = CUA_STEP_ACTIONS.find((known) => known === input.action);
   if (!action) return refuse("invalid_flow");
   if (input.sensitive === true) return refuse("sensitive_input");
-  const target = cleanFingerprint(action, input.target);
+  const target = cleanFingerprint(action, input.target, typed);
   if (!target.ok) return target;
   let expect: CuaFlowStep["expect"];
   if (input.expect != null) {
     const { kind: expected, label: text } = isRecord(input.expect) ? input.expect : {};
     const kind = CUA_STEP_EXPECTATIONS.find((known) => known === expected);
     if (!kind) return refuse("invalid_flow");
-    if (holdsSecret(text)) return refuse("sensitive_input");
+    if (holdsSecret(text) || repeatsTyped(text, typed)) return refuse("sensitive_input");
     const label = textWasTyped || action === "fill" ? "" : normalizeName(text);
     expect = label ? { kind, label } : { kind };
   }
@@ -290,12 +317,6 @@ function cleanStep(input: unknown, textWasTyped: boolean): Cleaned<CuaFlowStep> 
   return { ok: true, value: { ...step, action } };
 }
 
-/** Whether a name that would be stored repeats typed text. Very short text counts only as the whole name. */
-function repeats(typed: readonly string[], names: readonly unknown[]): boolean {
-  const texts = typed.map(plain).filter(Boolean);
-  return names.map(plain).some((name) => name && texts.some((text) => (text.length < 3 ? name === text : name.includes(text))));
-}
-
 /**
  * The steps as they may be stored. One that cannot be refuses the whole flow: a
  * replay with a hole in it would act on the wrong screen. A flow read back from
@@ -306,13 +327,9 @@ export function cleanSteps(inputs: readonly unknown[], typed: readonly string[] 
   const steps: CuaFlowStep[] = [];
   let textWasTyped = false;
   for (const input of inputs) {
-    const step = cleanStep(input, textWasTyped);
+    const step = cleanStep(input, textWasTyped, typed);
     if (!step.ok) return step;
     const { value } = step;
-    // As given, where a long name is not yet a hash.
-    const given = isRecord(input) && isRecord(input.target) ? input.target : {};
-    const names = [given.label, given.identifier, given.context, ...(Array.isArray(given.dialogs) ? given.dialogs : [])];
-    if (repeats(typed, [...names, value.expect?.label])) return refuse("sensitive_input");
     steps.push(value);
     textWasTyped ||= value.action === "fill" || (value.action === "press" && PASTE_KEY.test(value.key));
   }
@@ -332,8 +349,8 @@ function findTarget<E extends CuaLiveElement>(
 ): Found<E> {
   // Counted, not only named: a second "Confirm" is a new dialog.
   const missing = [...(target.dialogs ?? [])];
-  for (const name of open.map(normalizeName)) {
-    const index = missing.indexOf(name);
+  for (const name of open) {
+    const index = missing.findIndex((expected) => isNamed(name, expected));
     if (index < 0) return { ok: false, reason: "unexpected_modal" };
     missing.splice(index, 1);
   }
@@ -384,7 +401,7 @@ export function fingerprintElement(
   action: CuaStepAction,
   element: CuaLiveElement,
   liveElements: readonly CuaLiveElement[],
-  opts: CuaMatchOptions,
+  opts: CuaMatchOptions & CuaTypedText,
 ): CuaFingerprintResult {
   const role = roleOf(element);
   const roles = [element.subrole, element.elementType, ...metadataOf(element, "role_description")].map(normalizeRole);
@@ -398,7 +415,7 @@ export function fingerprintElement(
     identifier: identifierOf(element),
     context: element.context,
     dialogs,
-  });
+  }, opts.typed ?? []);
   if (!cleaned.ok) return cleaned;
   const found = findTarget(action, cleaned.value, liveElements, dialogs);
   if (!found.ok && found.reason === "ambiguous_target") return refuse("ambiguous_target");
