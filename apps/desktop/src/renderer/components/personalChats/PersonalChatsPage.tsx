@@ -60,7 +60,7 @@ import { useToolHoldFeed } from "../../state/toolHoldStore";
 import { BRAND } from "../../../shared/brand";
 import { botChatPinId } from "../../../shared/botRegistry";
 import { removeBotGroupItems, replaceBotGroupMember } from "../../../shared/botGroups";
-import { refreshBots, updateBotGroups, updateBotPins, useBotPins } from "../../state/botsStore";
+import { botsSnapshot, refreshBots, updateBotGroups, updateBotPins, useBotPins, useBotsById } from "../../state/botsStore";
 import type { BotId } from "../../../shared/types/bots";
 
 /** A hand-off card's Take over opens the browser beside a personal chat. */
@@ -362,23 +362,42 @@ export function PersonalChatsPage({
     (session: PersonalChatRow) => botChatPinId(machineKeyById.get(session.machineId) ?? null, session.sessionId),
     [machineKeyById],
   );
-  // A chat that became a scout: its pin (if any) now names the scout, and its
-  // machine is read again. Done once per adopted chat.
+  // A chat that became a scout: its pin and group slot (if any) now name the
+  // scout, and its machine is read again. Wait until the registry read includes
+  // the new scout before writing, or pin/group cleanup would drop its unknown id.
+  const knownBots = useBotsById();
   const adoptedHandledRef = useRef(new Set<string>());
+  const adoptedInFlightRef = useRef(new Set<string>());
   useEffect(() => {
     for (const entry of adopted) {
-      if (adoptedHandledRef.current.has(entry.rowId)) continue;
-      adoptedHandledRef.current.add(entry.rowId);
+      if (adoptedHandledRef.current.has(entry.rowId) || adoptedInFlightRef.current.has(entry.rowId)) continue;
       const session = listedSessions.find((row) => row.rowId === entry.rowId);
       const pinId = session ? pinIdOf(session) : null;
-      if (pinId) {
-        // After the registry is read again: a pin for a scout not listed yet would be dropped.
-        void refreshBots()
-          .then(() => Promise.all([
-            updateBotPins((current) => current.map((id) => (id === pinId ? entry.botId : id))),
-            updateBotGroups((current) => replaceBotGroupMember(current, pinId, entry.botId)),
-          ]))
-          .catch(() => undefined);
+      if (!pinId) {
+        adoptedHandledRef.current.add(entry.rowId);
+      } else {
+        adoptedInFlightRef.current.add(entry.rowId);
+        void (async () => {
+          let present = knownBots.has(entry.botId) || botsSnapshot().byId.has(entry.botId);
+          for (let attempt = 0; !present && attempt < 3; attempt += 1) {
+            await refreshBots();
+            present = botsSnapshot().byId.has(entry.botId);
+          }
+          if (!present) {
+            adoptedInFlightRef.current.delete(entry.rowId);
+            return;
+          }
+          adoptedHandledRef.current.add(entry.rowId);
+          adoptedInFlightRef.current.delete(entry.rowId);
+          try {
+            await Promise.all([
+              updateBotPins((current) => current.map((id) => (id === pinId ? entry.botId : id))),
+              updateBotGroups((current) => replaceBotGroupMember(current, pinId, entry.botId)),
+            ]);
+          } catch (reason) {
+            setError(`Couldn't move the chat's pin to its new ${BRAND.BOT_NOUN}: ${errorDetail(reason)}`);
+          }
+        })();
       }
       const target = parseMachineScopedId(entry.rowId);
       if (target) void refreshMachine(target.machineId);
@@ -386,7 +405,7 @@ export function PersonalChatsPage({
       // must not show the old chat again from the remembered selection.
       if (selectedIdRef.current === entry.rowId) selectSession(null);
     }
-  }, [adopted, listedSessions, pinIdOf, refreshMachine, selectSession]);
+  }, [adopted, knownBots, listedSessions, pinIdOf, refreshMachine, selectSession]);
 
   const sessionsById = useMemo(
     () => new Map(sessions.map((session) => [session.rowId, session] as const)),
