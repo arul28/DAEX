@@ -234,7 +234,12 @@ final class CopilotStage {
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                if let epoch = self.gate?.takeStop() { self.tookOver(epoch) }
+                if let epoch = self.gate?.takeStop() {
+                    self.tookOver(epoch)
+                } else if self.gate?.isOpen != true {
+                    self.watch?.cancel()
+                    self.watch = nil
+                }
             }
         }
         timer.resume()

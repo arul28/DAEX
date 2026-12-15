@@ -410,7 +410,7 @@ final class CopilotCanvas {
 }
 
 /// The countdown's floating pill: the ring that empties, the words, and the
-/// two buttons. Drawn here; `CopilotReviewPanel` gives it a window.
+/// two buttons. Drawn here; `CopilotStage` gives it a window.
 @MainActor
 struct CopilotReviewCard {
     let layer = CALayer()

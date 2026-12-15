@@ -49,6 +49,8 @@ public final class CopilotGate: @unchecked Sendable {
         lock.withLock { openEpoch = nil }
     }
 
+    public var isOpen: Bool { lock.withLock { openEpoch != nil } }
+
     /// The open epoch if the brake has just stopped it; closes the gate.
     public func takeStop() -> UInt64? {
         lock.withLock {

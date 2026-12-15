@@ -126,7 +126,7 @@ try {
       "-o", temporaryOutput,
       // `#pragma comment(lib, ...)` is MSVC-only, so the mingw path has to name
       // every import library itself.
-      "-lgdiplus", "-lgdi32", "-luser32", "-ldwmapi", "-lole32",
+      "-lgdiplus", "-lgdi32", "-luser32", "-ldwmapi", "-lole32", "-loleaut32", "-luiautomationcore", "-lwinmm",
       "-static",
     ], { stdio: "inherit", cwd: scratchDir, windowsHide: true, env: compilerEnv });
   }
