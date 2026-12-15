@@ -639,8 +639,8 @@ public actor DeviceSession {
 
     // MARK: - Screenshot
 
-    func frameHash() async -> Int? {
-        await engine?.frameCapture.frameHash()
+    func frameStamp() async -> FrameCapture.FrameStamp? {
+        await engine?.frameCapture.frameStamp()
     }
 
     /// A headless read needs neither an HTTP server nor an H.264/JPEG round trip.

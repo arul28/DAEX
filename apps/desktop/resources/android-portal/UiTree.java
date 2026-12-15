@@ -1,6 +1,7 @@
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiAutomation;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.HandlerThread;
 import android.os.Looper;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -52,7 +53,10 @@ public final class UiTree {
                     AccessibilityNodeInfo root = null;
                     for (int attempt = 0; attempt < 4 && root == null; attempt++) {
                         if (attempt > 0) Thread.sleep(30);
-                        ui.clearCache();
+                        // On older images setServiceInfo clears this connection's
+                        // accessibility cache before applying the same flags.
+                        if (Build.VERSION.SDK_INT >= 34) ui.clearCache();
+                        else ui.setServiceInfo(info);
                         root = ui.getRootInActiveWindow();
                     }
                     remaining = 10000;

@@ -278,7 +278,11 @@ export function createAndroidInstrumentationTests(deps: AndroidInstrumentationTe
         if (result.total > 0) deps.captureAnalytics?.("tests_run");
         return result;
       } finally {
-        running.delete(laneId);
+        try {
+          await deps.releaseUi(laneId);
+        } finally {
+          running.delete(laneId);
+        }
       }
     },
   };

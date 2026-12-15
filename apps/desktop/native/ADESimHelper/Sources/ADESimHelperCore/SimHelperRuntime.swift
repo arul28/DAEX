@@ -278,7 +278,7 @@ public actor SimHelperRuntime {
 
             case let .checkedTap(_, udid, point):
                 let session = try session(for: udid)
-                let before = await session.frameHash()
+                let before = await session.frameStamp()?.hash
                 try await session.touch(phase: .begin, point: point)
                 try await session.touch(phase: .end, point: point)
                 // Never replay input when there is no stream. Observe the
@@ -286,7 +286,7 @@ public actor SimHelperRuntime {
                 var payload: [String: Any] = [:]
                 if let before {
                     let deadline = ContinuousClock.now + .milliseconds(180)
-                    while let after = await session.frameHash() {
+                    while let after = await session.frameStamp()?.hash {
                         if before != after || ContinuousClock.now >= deadline {
                             payload["changed"] = before != after
                             break
@@ -301,8 +301,8 @@ public actor SimHelperRuntime {
                 if case let .axFind(_, _, criteria) = command { query = criteria } else { query = nil }
                 // Match pixels before doing even the CoreDevice display lookups.
                 // Only rigid devices cache. Limit reuse for AX-only changes.
-                let hash = await sessions[udid]?.frameHash()
-                if let cached = trees[udid], cached.hash == hash,
+                let stamp = await sessions[udid]?.frameStamp()
+                if let cached = trees[udid], cached.hash == stamp?.hash,
                    cached.query == nil || cached.query == query,
                    ContinuousClock.now - cached.captured < .seconds(1) {
                     emit(.ok(id: id, payload: cached.payload))
@@ -340,9 +340,9 @@ public actor SimHelperRuntime {
                     payload["pointHeight"] = size.height
                     payload["scale"] = metrics.scale
                     // A walk across a transition belongs to neither frame.
-                    if let hash, description.populated, description.truncatedBy.isEmpty,
-                       !description.unplaced, await sessions[udid]?.frameHash() == hash {
-                        trees[udid] = CachedTree(hash: hash, query: query, payload: payload)
+                    if let stamp, description.populated, description.truncatedBy.isEmpty,
+                       !description.unplaced, await sessions[udid]?.frameStamp() == stamp {
+                        trees[udid] = CachedTree(hash: stamp.hash, query: query, payload: payload)
                     }
                 }
                 emit(.ok(id: id, payload: payload))

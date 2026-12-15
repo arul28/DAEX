@@ -6556,6 +6556,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    if (disposed) throw new Error("iOS simulator service has been disposed.");
     // Capture errors must propagate. Treating them as an empty AX tree
     // could incorrectly satisfy a wait for a visible element to disappear.
     if (refreshShot) shot = await takeShot();

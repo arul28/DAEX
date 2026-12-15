@@ -244,8 +244,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   };
 
   const screenSize = async (laneId: string): Promise<{ width: number; height: number }> => {
-    const cached = ui.cachedSize(laneId);
-    if (cached) return cached;
+    // The focused window can occupy only part of a split display.
     const booted = await deps.requireBooted(laneId);
     const text = (await runDeviceScript(booted, "wm size", { timeoutMs: 15_000, signal })).text;
     const size = parseWmSize(text);

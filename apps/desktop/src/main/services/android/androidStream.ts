@@ -127,6 +127,7 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
   // video into a fresh observation just by producing output now.
   const arrivals: number[] = [];
   let latestAt = 0;
+  let needKeyframe = true;
   let submitted = 0;
   let decoded = 0;
   let discardThrough = 0;
@@ -174,8 +175,14 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
     invalidate,
     push(packet: ScrcpyVideoPacket) {
       if (stopped) return;
-      if (packet.config) invalidate();
-      else {
+      if (packet.config) {
+        invalidate();
+        needKeyframe = true;
+      } else {
+        // A decoder joining mid-GOP drops leading deltas. Counting them
+        // would date all subsequent JPEGs against the wrong packets.
+        if (needKeyframe && !packet.keyframe) return;
+        needKeyframe = false;
         if (arrivals.length >= 60) return stop(new Error("Preview decoder stopped producing images"));
         arrivals.push(performance.now());
         submitted++;

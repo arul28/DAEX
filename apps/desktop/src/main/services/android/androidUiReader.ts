@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { terminateProcessTree } from "../shared/processExecution";
 import type { BootedDevice } from "./androidDeviceShell";
 import { parseAndroidCliLayout, type ParsedUiTree } from "./androidUiTree";
 import { UI_TREE_DEX } from "./uiTreeDex";
@@ -32,7 +33,7 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
     if (!stopping) {
       stopping = true;
       clearTimeout(timer);
-      timer = setTimeout(() => child.kill(), 500);
+      timer = setTimeout(() => terminateProcessTree(child), 500);
       child.stdin.end("Q");
     }
     return done;

@@ -77,6 +77,12 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   const { signal, logger, now } = deps;
   const cache = new Map<string, UiCacheEntry>();
   const readers = createAndroidUiReaders(signal);
+  // A read begun before a release or input cannot repopulate its old cache.
+  const generations = new Map<string, symbol>();
+  const invalidate = (laneId: string) => {
+    generations.delete(laneId);
+    cache.delete(laneId);
+  };
   const assertAvailable = (laneId: string) => {
     if (deps.isTesting(laneId)) throw new AndroidEmulatorFailure("ANDROID_TESTS_RUNNING", "Instrumentation tests are using UI automation on this emulator.");
   };
@@ -132,6 +138,8 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   };
 
   const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot> => {
+    const generation = generations.get(laneId) ?? Symbol();
+    generations.set(laneId, generation);
     const booted = await deps.requireBooted(laneId);
     const startedAt = Date.now();
     assertAvailable(laneId);
@@ -139,17 +147,17 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     assertAvailable(laneId);
     signal.throwIfAborted();
     if (live) {
+      invalidate(laneId);
       // The root belongs to the active window. No dumpsys or cache reuse
       // is needed, even for an element action immediately after input.
-      const snapshot: AndroidUiSnapshot = {
+      return {
         laneId, source: "ui-automation", capturedAt: now().toISOString(),
         durationMs: Date.now() - startedAt, cached: false,
         foregroundPackage: live.elements[0]?.packageName ?? null, ...live,
       };
-      cache.set(laneId, { at: Date.now(), window: null, snapshot });
-      return snapshot;
     }
     const foreground = await readAndroidForeground(booted, signal, 4_000);
+    assertAvailable(laneId);
     const cached = cache.get(laneId);
     if (!options.fresh && foreground.window && foreground.window !== "null" && cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.window === foreground.window) {
       return { ...cached.snapshot, cached: true };
@@ -197,7 +205,10 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       foregroundPackage: foreground.foregroundPackage,
       elements: tree.elements,
     };
-    cache.set(laneId, { at: Date.now(), window: foreground.window, snapshot: result });
+    assertAvailable(laneId);
+    if (generation === generations.get(laneId)) {
+      cache.set(laneId, { at: Date.now(), window: foreground.window, snapshot: result });
+    }
     return result;
   };
 
@@ -234,20 +245,12 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       if (!deps.isTesting(laneId)) void readers.read(laneId, device).catch(() => null);
     },
     async release(laneId: string) {
-      cache.delete(laneId);
+      invalidate(laneId);
       await readers.release(laneId);
     },
 
     /** Anything that changes the screen ends the lane's cached tree. */
-    invalidate(laneId: string): void {
-      cache.delete(laneId);
-    },
-
-    /** The size of the lane's cached tree, when there is one. */
-    cachedSize(laneId: string): { width: number; height: number } | null {
-      const cached = cache.get(laneId)?.snapshot;
-      return cached?.width && cached.height ? { width: cached.width, height: cached.height } : null;
-    },
+    invalidate,
 
     /** Machine capability. Per-device fallback is reported on each snapshot. */
     async source(sdk: AndroidSdkStatus, adb: boolean): Promise<{
@@ -265,6 +268,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
 
     async clear() {
       await readers.clear();
+      generations.clear();
       cache.clear();
       retryCliAfter.clear();
     },

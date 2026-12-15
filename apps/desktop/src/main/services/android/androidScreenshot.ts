@@ -200,6 +200,7 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   input.signal.throwIfAborted();
   if (scratch && !preview) recordCuaFallback({ surface: "android", backend: "screenshot", kind: "capture", reason: "cua_preview_failed" });
   const image = preview ?? await capture(false);
+  input.signal.throwIfAborted();
   if (!image) throw new Error("The emulator did not return a PNG.");
   const { bytes, size } = image;
   const capturedAt = input.now();

@@ -174,7 +174,7 @@ final class AccessibilityBridge: NSObject {
         // placed, with its own small elements to decide between readings,
         // and every frame is moved onto the screen.
         // Window placement needs the entire tree. On a full screen an
-        // actionable match ends the search before grid discovery. Continue
+        // actionable match can skip the grid if no region hides controls. Continue
         // serializing siblings so the normal matcher can rank duplicates.
         let search = placement.enabled ? nil : query.map(AccessibilitySearch.init)
         guard var root = serialize(
@@ -212,7 +212,10 @@ final class AccessibilityBridge: NSObject {
         //    screen and ask the translator what's under each — anything
         //    that's still a real accessibility element shows up here. Same
         //    technique as idb's processRemoteContent path.
-        if search?.found != true, screenFrame.width > 1, screenFrame.height > 1 {
+        // Hidden siblings can outrank the first walked match. Preserve
+        // discovery for partial collections, hollow bars and sparse trees.
+        let needsGrid = search?.found != true || coverage.mayHideControls(in: screenFrame)
+        if needsGrid, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
             // framebuffer for the hit-test; a foldable's panel keeps its own
@@ -404,20 +407,29 @@ final class AccessibilityBridge: NSObject {
         guard let macIMP = translator.method(for: macSel) else { return [] }
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
+        let step: CGFloat = 32
         // In populated trees skip background outside the content containers.
         // Sparse trees still need discovery across the screen.
         let populated = coverage.hasVisibleLeaves(in: bounds)
-        let step: CGFloat = 32
-        let batchSize = populated && placement?.enabled != true ? 4 : 1
         var pointBudget = Self.maxProbePoints
         var discovered: [[String: Any]] = []
 
-        /// Records the result of a grid point. True when the
+        /// Asks what is under one grid point and records it. True when the
         /// point landed on a hollow bar (ADE patch): a gap between the items
         /// of a container whose items only hit-tests find.
-        func record(_ point: CGPoint, _ translation: NSObject) -> Bool {
-            // An earlier hit in the same batch may have covered this point.
-            if coverage.contains(toFrame(point)) { return false }
+        func probe(_ point: CGPoint) -> Bool {
+            // Skip points already enclosed by a known element — this
+            // is the load-bearing optimization. Once a card's text
+            // element is cataloged, every other grid point that falls
+            // inside the same text frame avoids an XPC round-trip.
+            let target = toFrame(point)
+            if coverage.contains(target) { return false }
+            if populated && !coverage.needsDiscovery(at: target) { return false }
+            pointBudget -= 1
+
+            guard let translation = objectAtPoint(translator, pointSel, toProbe(point), displayId, token as NSString) as? NSObject else {
+                return false
+            }
             translation.setValue(token, forKey: "bridgeDelegateToken")
             guard let element = toMacElement(translator, macSel, translation) as? NSObject else {
                 return false
@@ -463,53 +475,17 @@ final class AccessibilityBridge: NSObject {
             return coverage.isHollow(frame)
         }
 
-        // Only the tokenized point lookups can overlap. Each request owns
-        // its reply slot. After the join, convert and serialize in scan
-        // order so coverage, element limits and duplicate ranking stay serial.
-        final class Lookup {
-            let point: CGPoint
-            let location: CGPoint
-            var reply: NSObject?
-            init(_ point: CGPoint, at location: CGPoint) {
-                self.point = point
-                self.location = location
-            }
-        }
-        var batch: [Lookup] = []
         var gaps: [CGPoint] = []
-        func flush(collectGaps: Bool) {
-            guard !batch.isEmpty else { return }
-            let jobs = batch
-            DispatchQueue.concurrentPerform(iterations: jobs.count) { index in
-                let job = jobs[index]
-                job.reply = objectAtPoint(translator, pointSel, job.location, displayId, token as NSString) as? NSObject
-            }
-            for job in jobs where remainingElements > 0 {
-                guard let reply = job.reply else { continue }
-                let hollow = record(job.point, reply)
-                if collectGaps && hollow { gaps.append(job.point) }
-            }
-            batch.removeAll(keepingCapacity: true)
-        }
-        func probe(_ point: CGPoint, collectGaps: Bool) {
-            let target = toFrame(point)
-            if coverage.contains(target) { return }
-            if populated && !coverage.needsDiscovery(at: target) { return }
-            pointBudget -= 1
-            batch.append(Lookup(point, at: toProbe(point)))
-            if batch.count == batchSize { flush(collectGaps: collectGaps) }
-        }
         var y = bounds.minY + step / 2
         while y < bounds.maxY, pointBudget > 0, remainingElements > 0 {
             var x = bounds.minX + step / 2
             while x < bounds.maxX, pointBudget > 0, remainingElements > 0 {
                 let point = CGPoint(x: x, y: y)
                 x += step
-                probe(point, collectGaps: true)
+                if probe(point) { gaps.append(point) }
             }
             y += step
         }
-        flush(collectGaps: true)
         // ADE patch: a row shorter than the grid's step (a 28 pt button, a
         // one-line title) can sit between two rows of points. Inside a bar,
         // where only hit-tests find the items, each point that fell in a gap
@@ -527,11 +503,10 @@ final class AccessibilityBridge: NSObject {
                     let point = CGPoint(x: gap.x + dx, y: gap.y + dy)
                     guard bounds.contains(point),
                           asked.insert("\(Int(point.x)),\(Int(point.y))").inserted else { continue }
-                    probe(point, collectGaps: false)
+                    _ = probe(point)
                 }
             }
         }
-        flush(collectGaps: false)
         // A cap reached: the rest of the screen was never asked about (ADE
         // patch: said, not silent).
         if pointBudget <= 0 { truncatedBy.insert("probe-points") }
@@ -849,6 +824,10 @@ struct AccessibilityCoverage {
 
     func hasVisibleLeaves(in bounds: NSRect) -> Bool {
         leafRects.lazy.filter { !$0.isEmpty && $0.intersects(bounds) }.prefix(4).count == 4
+    }
+
+    func mayHideControls(in bounds: NSRect) -> Bool {
+        !hasVisibleLeaves(in: bounds) || !contentRects.isEmpty || !hollowKeys.isEmpty
     }
 
     func needsDiscovery(at point: CGPoint) -> Bool {
