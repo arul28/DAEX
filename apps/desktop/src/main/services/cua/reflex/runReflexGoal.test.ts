@@ -275,6 +275,88 @@ it("uses enabled iOS refs in order and stops after the Electron status confirms 
   expect(states.at(-1)).not.toContain("private-input");
 });
 
+it("rebinds a mobile tap after a clock tick only when the same control is uniquely actionable", async () => {
+  const target = { ref: "row:1", role: "Switch", text: "Wi-Fi", identifier: "wifi", enabled: true, checked: false };
+  const live = { ...target, ref: "row:2" };
+  const clock = { role: "TextView", packageName: "com.android.systemui", identifier: "clock", text: "10:00" };
+  const run = async (rows: object[], app = "settings") => {
+    let reads = 0;
+    const taps: unknown[] = [];
+    const reply = await drive("android_emulator", "Turn on Wi-Fi", (method, args) => {
+      if (method === "getForegroundApp") return { packageName: reads === 1 ? "settings" : app };
+      if (method === "tapElement") {
+        taps.push((args.query as Fields).ref);
+        return { ok: true };
+      }
+      const elements = ++reads === 1 ? [target, clock] : reads === 2
+        ? [{ ...clock, text: "10:01" }, ...rows] : [{ ...live, checked: true }];
+      return { elements };
+    }, () => ({ choice: "e1", done: taps.length ? 1 : 0 }));
+    return { taps, reply };
+  };
+  expect(await run([live])).toMatchObject({ taps: ["row:2"], reply: { result: { steps: 1, status: "done" } } });
+  const blocked = { taps: [], reply: { result: { status: "blocked_safety", steps: 0 } } };
+  for (const rows of [
+    [], [live, target], [live, { role: "Modal" }], [live, { role: "Sheet" }], [live, { ...clock, ref: live.ref }],
+    [{ ...live, identifier: "other" }], [{ ...live, role: "Button" }], [{ ...live, text: "Delete" }],
+    [{ ...live, enabled: false }], [{ ...live, checked: true }], [{ ...live, visible: false }],
+  ]) expect(await run(rows)).toMatchObject(blocked);
+  expect(await run([live], "other")).toMatchObject(blocked);
+});
+
+it("binds a recycled Android Open button to the item outside its Actions wrapper", async () => {
+  for (const [before, after] of [["Document A", "Document B"], ["12:00", "13:00"], ["Document A", "Document A"]]) {
+    const changed = before !== after;
+    let reads = 0;
+    const taps: unknown[] = [];
+    const result = await drive("android_emulator", "Open " + before, (method, args) => {
+      if (method === "getForegroundApp") return { packageName: "files" };
+      if (method === "tapElement") {
+        taps.push((args.query as Fields).ref);
+        return { ok: true };
+      }
+      if (taps.length) return { elements: [{ role: "TextView", text: before + " opened" }] };
+      const fresh = ++reads > 1;
+      const row = fresh ? "0.2" : "0.1";
+      return { elements: [
+        { role: "TextView", path: "0.0", packageName: "com.android.systemui", identifier: "battery", text: fresh ? "87%" : "88%" },
+        { role: "TextView", path: row + ".0", packageName: "files", text: fresh ? after : before },
+        { role: "ViewGroup", path: row + ".1", label: "Actions" },
+        { role: "Button", path: row + ".1.0", identifier: "open", text: "Open", ref: fresh ? "live" : "old" },
+      ] };
+    }, () => ({ choice: "e1", done: taps.length ? 1 : 0 }));
+    expect(taps).toEqual(changed ? [] : ["live"]);
+    expect(result).toMatchObject({ result: { status: changed ? "blocked_safety" : "done" } });
+  }
+});
+
+it("keeps Electron context optional while refusing a changed target before the next click", async () => {
+  for (const changed of [false, true]) {
+    const clicks: unknown[] = [];
+    let switched = false;
+    const url = "https://app.test";
+    const reply = await drive("app_control", "Open settings and view details", (method, args) => {
+      if (method === "getSnapshot") {
+        if (!changed) throw new Error("Renderer temporarily unavailable");
+        switched = true;
+        return { session: { id: "s", cdpTargetId: "other" }, url };
+      }
+      if (method === "agentClick") {
+        clicks.push(args.handle);
+        return { ok: true };
+      }
+      const label = ["Settings", "Details", "Back"][clicks.length];
+      return {
+        sessionId: "s", cdpTargetId: switched ? "other" : "window", url,
+        batchGuard: JSON.stringify([1, url, []]),
+        dom: { elements: [{ handle: label, label, role: "button", selector: "#open" }] },
+      };
+    }, () => ({ choice: "e1", done: clicks.length === 2 ? 1 : 0 }));
+    expect(clicks).toEqual(changed ? ["Settings"] : ["Settings", "Details"]);
+    expect(reply).toMatchObject({ result: changed ? { status: "blocked_safety" } : { status: "done", steps: 2 } });
+  }
+});
+
 it("rechecks a cached Android switch before replay can skip the only tap", async () => {
   const home = mkdtempSync(join(tmpdir(), "reflex-toggle-"));
   vi.stubEnv("ADE_HOME", home);
@@ -362,7 +444,10 @@ it("backs off both capped routes, keeps fallback on the session provider and sen
     urls.push(url);
     return new Response("private-error", { status: 429, headers: { "retry-after": "3600" } });
   });
-  const runPrompt = vi.fn(async () => ({ text: JSON.stringify({ choice: "e1", confidence: 0.82, done: 0, risky: 0 }), inputTokens: 57 }));
+  const answer = JSON.stringify({ choice: "e1", confidence: 0.82, done: 0, risky: 0 });
+  const runPrompt = vi.fn(async () => ({ text: answer, inputTokens: 57 }))
+    .mockResolvedValueOnce({ text: "Here is my pick:\n```json\n" + answer + "\n```", inputTokens: 57 })
+    .mockResolvedValueOnce({ text: answer + "\nThis matches the goal.", inputTokens: 57 });
   const act = vi.fn<Parameters<ReflexSurfaceDriver["act"]>, ReturnType<ReflexSurfaceDriver["act"]>>().mockResolvedValue("done");
   const args: ReflexGoal = {
     ...base, jev, goal: "Open private-goal", surface: "windows_desktop",
@@ -372,6 +457,11 @@ it("backs off both capped routes, keeps fallback on the session provider and sen
     },
   };
   for (let i = 0; i < 5; i++) expect(await runReflexGoal(args)).toMatchObject({ status: "done", tier: "cheap_model" });
+  for (const invalid of [answer.replace("0.82", "1.1"), answer.replace("e1", "e9"), "[" + answer + "]", answer + answer]) {
+    runPrompt.mockResolvedValueOnce({ text: "```json\n" + invalid + "\n```", inputTokens: 57 });
+    expect(await runReflexGoal(args)).toMatchObject({ status: "escalate", reason: "uncertain" });
+  }
+  expect(act).toHaveBeenCalledTimes(5);
   expect(urls).toEqual(["https://opencode.ai/inference/systemone/v1/systemone", "https://directory.test/jev/systemone"]);
   expect(runPrompt).toHaveBeenCalledWith(expect.objectContaining({ modelId: BACKGROUND_UTILITY_CODEX_MODEL_ID }));
   expect(act).toHaveBeenCalledWith({ kind: "click", ref: "private-ref" }, "private-revision");

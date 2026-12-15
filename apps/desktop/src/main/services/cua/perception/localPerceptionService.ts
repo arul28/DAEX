@@ -72,7 +72,10 @@ export class LocalPerceptionService {
     const a = await this.jpeg(before, 280, region);
     const b = await this.jpeg(after, 280, region);
     if (a.origW !== b.origW || a.origH !== b.origH || a.clipX !== b.clipX || a.clipY !== b.clipY) return "uncertain";
-    const { decode } = await import("jpeg-js");
+    // The minified CLI can expose this CommonJS codec only under default.
+    const jpeg = await import("jpeg-js");
+    const decode = jpeg.decode ?? jpeg.default?.decode;
+    if (!decode) return "uncertain";
     const left = decode(a.jpegBuffer).data;
     const right = decode(b.jpegBuffer).data;
     const box = a.content ?? { x: 0, y: 0, width: a.width, height: a.height };

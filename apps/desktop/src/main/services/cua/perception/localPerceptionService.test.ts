@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { build } from "esbuild";
 import { decode } from "jpeg-js";
 import { PNG } from "pngjs";
 import { expect, it } from "vitest";
@@ -39,5 +43,37 @@ it("keeps concurrent frame pixels paired with their original click coordinates a
     }
   } finally {
     service.dispose();
+  }
+});
+
+it("confirms a canvas repaint with the default-only CommonJS codec shipped by the CLI", async () => {
+  const plugin = "../../../../../../../scripts/build/lazyCommonJs";
+  const { lazyCommonJs } = await import(plugin);
+  const outdir = mkdtempSync(join(tmpdir(), "perception-cjs-"));
+  let service: LocalPerceptionService | undefined;
+  try {
+    const bundle = await build({
+      entryPoints: { perception: join(__dirname, "localPerceptionService.ts") },
+      platform: "node", format: "cjs", bundle: true, minify: true, target: "node22",
+      outdir, outExtension: { ".js": ".cjs" }, write: false, metafile: true,
+      plugins: [lazyCommonJs(["perception"], /localPerceptionService$/)],
+    });
+    for (const file of bundle.outputFiles) writeFileSync(file.path, file.contents);
+    // The portable image worker resolves installed codecs beside the CLI.
+    symlinkSync(resolve("node_modules"), join(outdir, "node_modules"), "junction");
+    const bundled: { localPerceptionService: LocalPerceptionService } = require(join(outdir, "perception.cjs"));
+    service = bundled.localPerceptionService;
+    const png = new PNG({ width: 280, height: 280 });
+    png.data.fill(255);
+    const before = PNG.sync.write(png);
+    for (let y = 120; y < 160; y++) {
+      for (let x = 120; x < 160; x++) png.data[4 * (y * png.width + x)] = 0;
+    }
+    const after = PNG.sync.write(png);
+    expect(await service.compareTarget(before, after, 40, 40)).toBe("stable");
+    expect(await service.compareTarget(before, after, 140, 140)).toBe("changed");
+  } finally {
+    service?.dispose();
+    rmSync(outdir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

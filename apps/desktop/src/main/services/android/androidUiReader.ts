@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { recordCuaFallback } from "../analytics/cuaProductAnalytics";
 import { terminateProcessTree } from "../shared/processExecution";
 import type { BootedDevice } from "./androidDeviceShell";
 import { parseAndroidCliLayout, type ParsedUiTree } from "./androidUiTree";
@@ -25,6 +26,7 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
   let timer: NodeJS.Timeout | undefined;
   let stopping = false;
   let failed = false;
+  let reason = "cua_ui_reader_exit";
   let finish!: () => void;
   const done = new Promise<void>((resolve) => { finish = resolve; });
   // Q lets the device call disconnect() before the shell exits. A broken
@@ -47,13 +49,18 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
   child.once("close", () => {
     signal.removeEventListener("abort", stop);
     clearTimeout(timer);
-    closed(failed || !stopping);
+    const unexpected = failed || !stopping;
+    if (unexpected && !signal.aborted) recordCuaFallback({ surface: "android", kind: "tree", reason });
+    closed(unexpected);
     stopping = true;
     pending?.(null);
     finish();
   });
   child.stdin.on("error", fail);
-  child.stderr.on("error", fail).resume();
+  // Android may only report "Killed" here. Never log shell or screen text.
+  child.stderr.on("error", fail).on("data", () => {
+    if (!stopping) reason = "cua_ui_reader_stderr";
+  });
   child.stdout.on("error", fail);
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
     if (stopping) return;
@@ -70,6 +77,7 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
       timer = setTimeout(stop, 60_000);
       timer.unref();
     } catch {
+      reason = "cua_ui_reader_invalid";
       fail();
     }
   });
@@ -78,7 +86,6 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
   // Queue each request separately. A fresh read after input must not join
   // an earlier read, nor can a late reply be delivered to a new request.
   let tail: Promise<ParsedUiTree | null> = Promise.resolve(null);
-  let first = true;
   return {
     stop,
     read() {
@@ -90,8 +97,13 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
         return new Promise<ParsedUiTree | null>((resolve) => {
           clearTimeout(timer);
           pending = resolve;
-          timer = setTimeout(fail, first ? 4_000 : 1_000);
-          first = false;
+          // Both connect and a root lookup during an activity transition
+          // can take five seconds. Dropping the pipe early makes the slower
+          // CLI fallback claim the only automation slot for subsequent reads.
+          timer = setTimeout(() => {
+            reason = "cua_ui_reader_timeout";
+            fail();
+          }, 6_000);
           child.stdin.write("T");
         });
       });
