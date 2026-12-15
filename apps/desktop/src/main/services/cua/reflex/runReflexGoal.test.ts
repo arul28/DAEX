@@ -275,6 +275,39 @@ it("uses enabled iOS refs in order and stops after the Electron status confirms 
   expect(states.at(-1)).not.toContain("private-input");
 });
 
+it("rechecks a cached Android switch before replay can skip the only tap", async () => {
+  const home = mkdtempSync(join(tmpdir(), "reflex-toggle-"));
+  vi.stubEnv("ADE_HOME", home);
+  try {
+    let checked = false, enabled = true, taps = 0;
+    const model = vi.fn(() => ({ choice: "e1", done: checked ? 1 : 0 }));
+    const run = () => drive("android_emulator", "Turn on Dark Mode", (method, args) => {
+      if (method === "getForegroundApp") return { packageName: "settings" };
+      if (method === "getScreenSnapshot") {
+        const cached = taps > 0 && !args.fresh;
+        return { cached, elements: [{ ref: "dark", role: "switch", label: "Dark Mode",
+          enabled: cached || enabled, checked: cached || checked }] };
+      }
+      if (method !== "tapElement") throw new Error(method);
+      checked = !checked;
+      taps++;
+      return { ok: true };
+    }, model, true);
+    expect(await run()).toMatchObject({ result: { status: "done", steps: 1 } });
+    model.mockClear();
+    checked = false;
+    expect(await run()).toMatchObject({ result: { status: "done", tier: "replay", steps: 1 } });
+    expect(await run()).toMatchObject({ result: { status: "done", tier: "replay", steps: 0 } });
+    enabled = false;
+    expect(await run()).toMatchObject({ result: { status: "escalate", steps: 0 } });
+    expect(taps).toBe(2);
+    expect(model).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it("chains confirmed AX buttons with native checks and stops the chain on a sheet", async () => {
   const home = mkdtempSync(join(tmpdir(), "reflex-chain-"));
   vi.stubEnv("ADE_HOME", home);

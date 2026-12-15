@@ -56,6 +56,7 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
   };
   return {
     memory,
+    startsWithToggle: flow?.steps[0]?.action === "toggle",
     confirmsFinalClick(hash: string) {
       return expectedClickHash === hash;
     },

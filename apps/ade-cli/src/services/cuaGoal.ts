@@ -111,6 +111,7 @@ export async function runCuaGoal(call: GoalCall) {
     const start = performance.now();
     const result = await call.read(capture, fresh);
     recordCuaObserve({ surface, durationMs: performance.now() - start, cached: result.cached === true });
+    if (mobile && fresh && result.cached === true) throw new Error("Expected a fresh mobile observation.");
     return result;
   };
   const initial = await read(false, false);
@@ -291,6 +292,9 @@ export async function runCuaGoal(call: GoalCall) {
   // shared by fingerprinting, healing and recording as more verbs are added.
   const typed: string[] = [];
   const cache = noReplay || !app ? null : reflexMemory({ surface, scopeKey, goalKey: goal }, () => current, typed);
+  // A satisfied toggle can advance or finish replay without going through
+  // act's fresh guard. Use the cache for scope only in that case.
+  if (mobile && initial.cached === true && cache?.startsWithToggle) pending = undefined;
   const result = await runReflexGoal({
     surface, scopeKey, goal, maxSteps, driver, memory: cache?.memory, perception: reflexPerception,
     jev: services?.jev, modelFallback: services?.chatId && services.fallback
