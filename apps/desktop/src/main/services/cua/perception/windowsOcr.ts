@@ -80,6 +80,8 @@ while ($true) {
     $format = [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8
     $alpha = [Windows.Graphics.Imaging.BitmapAlphaMode]::Ignore
     if ($req.width) {
+      # Preserve straight RGBA until Graphics.DrawImage blends it onto white.
+      if ($req.op -eq 'jpeg') { $alpha = [Windows.Graphics.Imaging.BitmapAlphaMode]::Straight }
       $raw = [Windows.Graphics.Imaging.SoftwareBitmap]::new(
         [Windows.Graphics.Imaging.BitmapPixelFormat]::Rgba8, $req.width, $req.height, $alpha)
       $raw.CopyFromBuffer([System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes))
@@ -88,7 +90,7 @@ while ($true) {
         $bitmap.CopyToBuffer([System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes))
         $source = [Drawing.Bitmap]::new($req.width, $req.height)
         $rect = [Drawing.Rectangle]::new(0, 0, $req.width, $req.height)
-        $bits = $source.LockBits($rect, [Drawing.Imaging.ImageLockMode]::WriteOnly, [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+        $bits = $source.LockBits($rect, [Drawing.Imaging.ImageLockMode]::WriteOnly, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
         try { [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $bits.Scan0, $bytes.Length) }
         finally { $source.UnlockBits($bits) }
       }

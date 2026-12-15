@@ -18,6 +18,8 @@ it("keeps concurrent frame pixels paired with their original click coordinates a
         rgba[offset + (x < width / 2 ? 2 : 0)] = 0;
       }
     }
+    // A transparent band inside the image must blend onto white, not black.
+    rgba.fill(0, 16 * width * 4, 24 * width * 4);
     const [left, right] = await Promise.all([
       service.cropZoomRegion({ rgba, width, height }, 0, 0),
       service.cropZoomRegion(PNG.sync.write(png), width, height),
@@ -29,6 +31,7 @@ it("keeps concurrent frame pixels paired with their original click coordinates a
       expect(top).toBeGreaterThan(0);
       expect(channel(top + 10, index * 2)).toBeGreaterThan(220);
       expect(channel(top + 10, 2 - index * 2)).toBeLessThan(35);
+      expect(channel(image.height / 2, 1)).toBeGreaterThan(235);
       const quarter = (image.height - 2 * top) / 4;
       const point = mapCropPointToOriginal(crop, 0.5, (top + quarter) / image.height);
       expect(point.x).toBe(index === 0 ? 180 : 540);
