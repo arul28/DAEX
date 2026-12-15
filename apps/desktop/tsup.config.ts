@@ -92,7 +92,7 @@ export default defineConfig({
     // Watch mode rewrites files in place. Keep it single-file so a running
     // window cannot request a previous build's now-deleted chunk.
     ...(devMainReadyMarker || process.argv.includes("--watch") ? [] : [
-      lazyCommonJs(["main/main"], /\/(chromiumDemoEngine|mcpOAuthRenewal|messages|scenePreviewRenderer|diagnosticReportService|prBodyProofStaging|storageInsightsService|cursorSdkPool|inProcessProjectRuntimeModules|projectHealthService|adeRpcServer|freeModelsRelay|ascProcess|projectBrowserService|tempCleanupService|orphanedAgentProcessReaper)$/),
+      lazyCommonJs(["main/main"], /\/(chromiumDemoEngine|mcpOAuthRenewal|messages|scenePreviewRenderer|diagnosticReportService|prBodyProofStaging|storageInsightsService|cursorSdkPool|inProcessProjectRuntimeModules|projectHealthService|adeRpcServer|freeModelsRelay|ascProcess|projectBrowserService|museSettingsService)$/),
     ]),
   ],
   // The plugin strips `node:` itself; tsup's own plugin would run first and claim those imports.

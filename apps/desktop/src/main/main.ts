@@ -1422,13 +1422,8 @@ async function createWindow(args: {
 
   const wcId = win.webContents.id;
   let revealed = !deferRevealUntilRendererReady;
-  let revealFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let revealHardCapTimer: ReturnType<typeof setTimeout> | null = null;
   const clearRevealTimers = (): void => {
-    if (revealFallbackTimer) {
-      clearTimeout(revealFallbackTimer);
-      revealFallbackTimer = null;
-    }
     if (revealHardCapTimer) {
       clearTimeout(revealHardCapTimer);
       revealHardCapTimer = null;
@@ -1493,10 +1488,9 @@ async function createWindow(args: {
     });
     win.once("ready-to-show", () => {
       markMainBoot("firstReadyToShowMs");
-      if (revealed || revealFallbackTimer) return;
-      revealFallbackTimer = setTimeout(showWindowOnce, 1_600);
-      revealFallbackTimer.unref?.();
     });
+    // ready-to-show can be just the splash. Let the renderer signal once
+    // its input is live, retaining the hard cap for a failed startup.
     revealHardCapTimer = setTimeout(showWindowOnce, 3_000);
     revealHardCapTimer.unref?.();
     win.once("closed", () => {

@@ -38,6 +38,7 @@ const NEW_CHAT_PAGE_MENU: ContextMenuEntry[] = [
   { kind: "item", key: "edit-page", label: "Edit page", icon: SlidersHorizontal, onSelect: () => useProjectDashboardStore.getState().setEditing(true) },
 ];
 // xterm loads with the first terminal, not with the Work page (LazyTerminalView).
+import { isWebClientMode } from "../../lib/webClientMode";
 import { scheduleTerminalViewPreload, TerminalView } from "./LazyTerminalView";
 import { ToolLogo } from "./ToolLogos";
 import { AgentChatPane, type AgentChatPaneComposerHandle, type AgentChatSessionCreatedOptions } from "../chat/AgentChatPane";
@@ -1678,9 +1679,11 @@ export function WorkViewArea({
   // focuses its own active tile (`shouldAutofocus`).
   const workAreaBodyRef = useRef<HTMLDivElement>(null);
   useWorkInputFocusOnChatSwitch(workAreaBodyRef, activeItemId ?? null, pageActive && workAreaMode !== "grid", workAreaMode);
-  // The terminal code loads once the person stops for a moment, so the first
-  // terminal they open does not wait for it (LazyTerminalView).
-  useEffect(() => scheduleTerminalViewPreload(), []);
+  // On desktop a shell or CLI draft signals intent to open a terminal.
+  // A chat-only window need never evaluate xterm or its add-ons.
+  useEffect(() => {
+    if (draftKind !== "chat" || isWebClientMode()) return scheduleTerminalViewPreload();
+  }, [draftKind]);
   const tabBody = (
     <div ref={workAreaBodyRef} className="relative min-h-0 flex-1" style={{ background: workAreaMode === "empty" ? "transparent" : "var(--chat-canvas-bg)" }}>
       {singleLayerContent ? (

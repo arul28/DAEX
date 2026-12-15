@@ -35,7 +35,65 @@ function setBootComposing(value: boolean) {
   for (const listener of compositionListeners) listener();
 }
 
-let committed = false;
+let restoring: Promise<void> | undefined;
+let mounting = false;
+// Same pause as the Work composer handoff. A paint can precede the
+// first keyboard event, so measure from focus as well as each edit.
+const INPUT_QUIET_MS = 140;
+let lastInput = -Infinity;
+
+// A session reply can be queued behind the module evaluation that just
+// finished. Let it resolve before deciding which field gets the keyboard.
+// A slow or missing IPC reply must never hold up the normal Work route.
+export function mountAfterBootInput(mount: () => void): void {
+  if (!restoring || owner) {
+    mountWhenQuiet(mount);
+    return;
+  }
+  const resume = () => {
+    if (mounting) return;
+    window.clearTimeout(timeout);
+    mountWhenQuiet(mount);
+  };
+  const timeout = window.setTimeout(resume, 100);
+  void restoring.then(resume);
+}
+
+// React's first commit is synchronous on the same thread as this field.
+// Keep native editing responsive through the opening burst. Submission or
+// leaving the box immediately gives control to the full app.
+function mountWhenQuiet(mount: () => void): void {
+  mounting = true;
+  const field = document.getElementById("boot-input");
+  if (!owner || !(field instanceof HTMLTextAreaElement) || pendingKey || document.activeElement !== field) {
+    mount();
+    return;
+  }
+  let timer: number;
+  const finish = () => {
+    window.clearTimeout(timer);
+    window.clearTimeout(limit);
+    field.removeEventListener("keydown", onKey);
+    field.removeEventListener("blur", finish);
+    mount();
+  };
+  const onKey = () => {
+    if (pendingKey) finish();
+  };
+  const check = () => {
+    const remaining = INPUT_QUIET_MS - (performance.now() - lastInput);
+    if (composing || remaining > 0) {
+      timer = window.setTimeout(check, composing ? INPUT_QUIET_MS : Math.ceil(remaining));
+    } else {
+      finish();
+    }
+  };
+  // A missing compositionend must not leave the app on its splash forever.
+  const limit = window.setTimeout(finish, 4_000);
+  field.addEventListener("keydown", onKey);
+  field.addEventListener("blur", finish);
+  check();
+}
 
 export function showBootShell() {
   const shell = document.getElementById("boot-shell");
@@ -58,8 +116,8 @@ export function showBootShell() {
   }
   // Main owns the active repository and gate. A remembered layout alone
   // must never restore a closed project, a remote tab or a signed-out chat.
-  void app.getBootWindowSession?.().then(({ binding, repositoryTabs }) => {
-    if (committed || binding?.kind === "remote") return;
+  restoring = app.getBootWindowSession?.().then(({ binding, repositoryTabs }) => {
+    if (mounting || binding?.kind === "remote") return;
     const tab = repositoryTabs?.tabs.find(item => item.id === repositoryTabs.activeId);
     // Home has no active tab, even when a local project is still bound.
     if (repositoryTabs && (!tab || tab.copy?.kind !== "local")) return;
@@ -104,6 +162,7 @@ export function showBootShell() {
       // Let the browser commit its final input before React swaps fields.
       compositionEnd = window.setTimeout(() => setBootComposing(false), 0);
     });
+    field.addEventListener("input", () => { lastInput = performance.now(); });
     field.onkeydown = event => {
       if (event.key !== "Enter" || event.shiftKey || event.altKey || event.isComposing || composing || event.keyCode === 229) return;
       event.preventDefault();
@@ -113,13 +172,13 @@ export function showBootShell() {
     owner = project;
     field.hidden = false;
     field.focus({ preventScroll: true });
+    lastInput = performance.now();
     performance.mark("ade:boot:shell-interactive");
     app.notifyRendererReady?.();
   }).catch(() => { /* Storage or IPC unavailable. React owns the normal reveal. */ });
 }
 
 export function commitBootShell() {
-  committed = true;
   const shell = document.getElementById("boot-shell");
   if (owner) shell?.classList.add("committed");
   else shell?.remove();

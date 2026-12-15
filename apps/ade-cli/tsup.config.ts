@@ -146,7 +146,7 @@ export default defineConfig([
               /[\\/]cliEntry\.ts$/.test(args.importer) ? { path: "./lazy-cliMain.cjs", external: true } : undefined);
           },
         },
-        lazyCommonJs(["cli", "lazy-cliMain", "bootstrap", "adeRpcServer"], /\/(bootstrap|adeRpcServer|initBrain|registry|projectDeviceServices|cliCloudIphone|cliDevices|proofPublish|syncService|macDesktopService|ctoOperatorTools|remoteMcpRunner)$/),
+        lazyCommonJs(["cli", "lazy-cliMain", "bootstrap", "adeRpcServer"], /\/(bootstrap|adeRpcServer|initBrain|registry|projectDeviceServices|cliCloudIphone|cliDevices|syncService|macDesktopService|ctoOperatorTools|androidEmulatorService)$/),
       ]),
     ],
     removeNodeProtocol: false,
