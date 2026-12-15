@@ -1,5 +1,5 @@
 import { memo, useCallback, useRef } from "react";
-import { Star, Clock, Gift } from "@phosphor-icons/react";
+import { Star, Clock } from "@phosphor-icons/react";
 import type { ProviderFamily } from "../../../../shared/modelRegistry";
 import { ProviderLogo } from "../ProviderLogos";
 import { providerLabel } from "./modelFacts";
@@ -126,6 +126,37 @@ export const ModelPickerRail = memo(function ModelPickerRail({
   );
 });
 
+/**
+ * The Free models page's mark: a promo seal reading FREE, drawn like the icons
+ * around it (one color, outlined, filled when selected). Larger than their
+ * 16-18px so the word reads. The button's own label already says it.
+ */
+function FreeSeal({ filled }: { filled: boolean }) {
+  return (
+    <svg viewBox="0 0 30 30" width={30} height={30} aria-hidden className="text-sky-300">
+      <path
+        d="M15.0 1.8L17.9 4.1L21.6 3.6L23.0 7.0L26.4 8.4L25.9 12.1L28.2 15.0L25.9 17.9L26.4 21.6L23.0 23.0L21.6 26.4L17.9 25.9L15.0 28.2L12.1 25.9L8.4 26.4L7.0 23.0L3.6 21.6L4.1 17.9L1.8 15.0L4.1 12.1L3.6 8.4L7.0 7.0L8.4 3.6L12.1 4.1Z"
+        fill={filled ? "currentColor" : "none"}
+        stroke="currentColor"
+        strokeWidth={1.3}
+        strokeLinejoin="round"
+      />
+      <text
+        x={15}
+        y={17.8}
+        textAnchor="middle"
+        textLength={17}
+        lengthAdjust="spacingAndGlyphs"
+        fill={filled ? "var(--work-popover-bg)" : "currentColor"}
+        fontSize={7.8}
+        fontWeight={700}
+      >
+        FREE
+      </text>
+    </svg>
+  );
+}
+
 const RailButton = memo(function RailButton({
   entry,
   selectionKey,
@@ -164,7 +195,7 @@ const RailButton = memo(function RailButton({
     ) : entry.kind === "recents" ? (
       <Clock size={16} weight={isSelected ? "fill" : "regular"} className="text-fg/80" />
     ) : entry.kind === "free" ? (
-      <Gift size={16} weight={isSelected ? "fill" : "regular"} className="text-sky-300" />
+      <FreeSeal filled={isSelected} />
     ) : (
       <ProviderLogo family={entry.family} size={18} />
     );

@@ -14,7 +14,8 @@ import { textOnly, withAttachmentNotes } from "./freeModelsContent";
  * every rule of `freeModels.ts` and that Gravity then couldn't answer
  * (Gravity's retry-safe `provider_rate_limited`, DAEX's own minute for every
  * account together, a call still uncovered after the server's card request,
- * Gravity unreachable or a 5xx), or first (the switch at `only`, or a chat
+ * Gravity unreachable or slow to start, and every refusal `gravityFailed`
+ * names: a 5xx, a limit, DAEX's key or account, a dropped model), or first (the switch at `only`, or a chat
  * inside its stretch here). It reads text only: after Gravity, a chat's
  * images and PDFs go as short notes. The person sees the same model name and the same ads;
  * a call the fallback answered counts in the meter and the account's counts
@@ -36,17 +37,26 @@ import { textOnly, withAttachmentNotes } from "./freeModelsContent";
  * Each alias on the fallback: OpenRouter's model id, and the highest price
  * per million tokens a host may charge (`provider.max_price`, dollars). The
  * ceiling also sets the call's worst case, and prices a call whose answer
- * carries no cost. An alias not listed never goes to the fallback: its calls
- * get the answer they get without it.
+ * carries no cost. Every DAEX Free Model is listed; an alias that isn't never
+ * goes to the fallback: its calls get the answer they get without it.
+ *
+ * `hosts` go first, in order; the rest follow by `FALLBACK_ROUTING`. That
+ * sorts by list price alone, and an agent's steps are mostly cached input:
+ * the host with the lowest list price gives little or no discount on it.
+ * Measured 2026-12-15 on an 8-step turn of 25K tokens: DeepSeek 1017 $0.0033
+ * by list price, $0.0015 to $0.0020 on these; 1214 $0.0062 and $0.0018. GLM's
+ * lowest list price was also its cheapest turn.
  */
-type FallbackPrices = { model: string; prompt: number; completion: number };
+type FallbackPrices = { model: string; prompt: number; completion: number; hosts?: readonly string[] };
 const FALLBACK_MODELS: Record<string, FallbackPrices> = {
-  "deepseek-v4.1-flash": { model: "deepseek/deepseek-v4.1-flash-1017", prompt: 0.15, completion: 0.6 },
+  "deepseek-v4.1-flash-1214": { model: "deepseek/deepseek-v4.1-flash-1214", prompt: 0.15, completion: 0.6, hosts: ["pearl-research/fp4", "wafer/us", "inferact-vllm"] },
+  "deepseek-v4.1-flash": { model: "deepseek/deepseek-v4.1-flash-1017", prompt: 0.15, completion: 0.6, hosts: ["cohere/fp8", "modelrun/fp4", "tenstorrent/fp8", "sail-research/fp4", "pearl-research/fp4"] },
+  "glm-5.3-flash": { model: "z-ai/glm-5.3-flash", prompt: 0.15, completion: 0.5 },
 };
 
 /**
- * How OpenRouter picks the host, as a model id suffix: `:floor`, the lowest
- * price first (flex tiers included), the next cheapest when one is down.
+ * How OpenRouter picks the host past an alias's own `hosts`, as a model id
+ * suffix: `:floor`, the lowest price first (flex tiers included), the next cheapest when one is down.
  */
 const FALLBACK_ROUTING = ":floor";
 
@@ -224,7 +234,7 @@ function fallbackRequest(body: Record<string, unknown>, model: AdeFreeModel, pri
   out.stream = stream;
   if (stream) out.stream_options = { include_usage: true };
   out.model = `${prices.model}${FALLBACK_ROUTING}`;
-  out.provider = { data_collection: "deny", max_price: { prompt: prices.prompt, completion: prices.completion } };
+  out.provider = { data_collection: "deny", max_price: { prompt: prices.prompt, completion: prices.completion }, ...(prices.hosts ? { order: prices.hosts } : {}) };
   const json = JSON.stringify(out);
   const bytes = new TextEncoder().encode(json).byteLength;
   return bytes > FALLBACK_MAX_REQUEST_BYTES ? null : { json, bytes, stream, maxTokens };
@@ -303,8 +313,8 @@ export type FallbackCall = {
   /**
    * What Gravity did with the call, which the model never got. `untried`: the fallback goes first (the switch
    * at `only`, or a chat inside its stretch). `busy`: Gravity's capacity or DAEX's minute for it; a call with
-   * an attachment waits for Gravity, which reads it. `failed`: still uncovered, unreachable, or a 5xx; its
-   * attachments go as notes.
+   * an attachment waits for Gravity, which reads it. `failed`: still uncovered, unreachable, slow to
+   * start, or a refusal `gravityFailed` names; its attachments go as notes.
    */
   gravity: "untried" | "busy" | "failed";
   /** Counts the call (meter, days, the chat's row), once the fallback answered; a no-op when Gravity counted it. */

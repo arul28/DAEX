@@ -50,7 +50,7 @@ import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, type FreeModel
 import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
 import { fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
-import { readRefusal, relayHeaders, relayPlain, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
+import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
 import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
@@ -89,8 +89,8 @@ import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type 
  * then goes to Gravity once more.
  *
  * A call that passed all of them and that Gravity couldn't answer (ADE's
- * minute, Gravity's retry-safe busy answer, a call still uncovered, Gravity
- * unreachable or failing with a 5xx) may go to the paid fallback
+ * minute, Gravity's retry-safe busy answer, or any failure that is Gravity's
+ * and not the call's: `gravityFailed`, unreachable, no start in time) may go to the paid fallback
  * (`freeModelsFallback.ts`) instead, under its own dollar limits; a chat it
  * served stays there for a few minutes. With no room there, the call gets
  * the same answer it gets without it.
@@ -103,6 +103,7 @@ import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type 
 
 /** Gravity's own id for each ADE Free Model. A model can move here without an app release. */
 const GRAVITY_MODELS: Record<string, string> = {
+  "deepseek-v4.1-flash-1214": "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   "deepseek-v4.1-flash": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
   "glm-5.3-flash": "@cf/zai-org/glm-5.3-flash",
 };
@@ -111,6 +112,22 @@ const DEFAULT_INFERENCE_BASE = "https://inference.trygravity.ai/v1";
 /** Gravity's refusal of a call that no recent card request in the chat's session covers. */
 const GRAVITY_UNCOVERED = "gravity_turn_uncovered";
 const isUncovered = (refusal: UpstreamRefusal): boolean => refusal.status === 403 && refusal.code === GRAVITY_UNCOVERED;
+const GRAVITY_COUNTRY = "unsupported_country_region_territory";
+/** Gravity's retry-safe answer when its own provider is at capacity, for seconds: any other 429 is a limit of its own. */
+const atCapacity = (refusal: UpstreamRefusal): boolean => refusal.status === 429 && refusal.code === "provider_rate_limited";
+/** A model Gravity no longer serves: a 400 with no code ("Unsupported model.", seen live 2026-12-15). */
+const modelGone = ({ status, code, message }: UpstreamRefusal): boolean =>
+  status === 404 || (status === 400 && (code === "model_not_found" || /\b(unsupported|unknown) model\b/i.test(message)));
+/**
+ * Gravity can't serve the call, and no model ran: its failure (a 5xx), DAEX's key or account refused there
+ * (401, 402, 403, 423), a limit of its own (a 429 but the capacity one), a model it dropped, or a call still
+ * uncovered. Never the person's country, a request that is itself wrong, or a 424 (the model answered).
+ */
+const gravityFailed = (refusal: UpstreamRefusal): boolean =>
+  refusal.status >= 500 || [401, 402, 423].includes(refusal.status) || (refusal.status === 403 && refusal.code !== GRAVITY_COUNTRY)
+  || (refusal.status === 429 && !atCapacity(refusal)) || modelGone(refusal);
+/** A stream Gravity hasn't started to answer in this long has failed: the call goes to the fallback. */
+const GRAVITY_STREAM_START_MS = 60_000;
 /** Gravity's request size limit. */
 const GRAVITY_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 /**
@@ -504,18 +521,30 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   await countCall();
 
-  const askGravityModel = (): Promise<Response> =>
-    fetch(`${(env.GRAVITY_INFERENCE_BASE?.trim() || DEFAULT_INFERENCE_BASE).replace(/\/+$/, "")}/chat/completions`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${env.GRAVITY_INFERENCE_KEY!.trim()}`,
-        "content-type": "application/json",
-        accept: outgoing.stream === true ? "text/event-stream" : "application/json",
-      },
-      body: JSON.stringify(outgoing),
-      // The person stopped the turn: Gravity stops too.
-      signal: request.signal,
-    });
+  const askGravityModel = async (): Promise<Response> => {
+    // Only the wait for a stream's first data is bounded: a plain call answers once the model is done.
+    const late = new AbortController();
+    const timer = outgoing.stream === true
+      ? setTimeout(() => late.abort(new Error("Gravity didn't start its answer in time.")), GRAVITY_STREAM_START_MS)
+      : undefined;
+    // The person stopped the turn: Gravity stops too.
+    const signal = AbortSignal.any([request.signal, late.signal]);
+    try {
+      const answer = await fetch(`${(env.GRAVITY_INFERENCE_BASE?.trim() || DEFAULT_INFERENCE_BASE).replace(/\/+$/, "")}/chat/completions`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.GRAVITY_INFERENCE_KEY!.trim()}`,
+          "content-type": "application/json",
+          accept: outgoing.stream === true ? "text/event-stream" : "application/json",
+        },
+        body: JSON.stringify(outgoing),
+        signal,
+      });
+      return await startedStream(answer, signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   // A Gravity call that never reached the model may go to the fallback, once, already counted: after Gravity
   // was tried first, or after a fallback-first call the fallback left to Gravity only for its attachments (it
   // reads text only, and a failed Gravity lets them go as notes). Any other fallback-first call that came here
@@ -549,15 +578,16 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   if (refused || !upstream.ok) {
     refused ??= await readRefusal(upstream);
-    // A refusal that reached no model: Gravity's capacity (its retry-safe busy answer), a call still uncovered,
-    // or Gravity's own failure (a 5xx). Never a 424: there the model answered and only Gravity's count failed.
     // Counted, as a call Gravity's capacity refused is: the 429 OpenCode waits out, as that one's.
     if (minuteFull) return (await fallbackAfterGravity("busy")) ?? busy();
-    const atCapacity = refused.status === 429 && refused.code === "provider_rate_limited";
-    const failed = isUncovered(refused) || refused.status >= 500;
-    if (atCapacity || failed) {
+    const failed = gravityFailed(refused);
+    if (failed || atCapacity(refused)) {
       const answer = await fallbackAfterGravity(failed ? "failed" : "busy");
-      if (answer) return answer;
+      if (answer) {
+        // The fallback took the call, and DAEX pays for it: the owner still hears what is wrong at Gravity.
+        if (failed && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", { status: refused.status, code: refused.code || `http_${refused.status}`, fallback: answer.ok });
+        return answer;
+      }
     }
     return upstreamRefusal(refused, model, refuse, note, "gravity");
   }
@@ -734,20 +764,21 @@ const CONTEXT_ERROR = /context[\s_-]*(length|window)|maximum context|too many to
  * they come).
  */
 function upstreamRefusal(
-  { status, code, message }: UpstreamRefusal,
+  refusal: UpstreamRefusal,
   model: AdeFreeModel,
   refuseAny: Refuse,
   note: (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail) => void,
   upstream: "gravity" | "fallback",
 ): Response {
+  const { status, code, message } = refusal;
   const detail: RefusalDetail = { scope: "upstream", upstream };
   const refuse = (refusedCode: CloudFreeModelsErrorCode, words?: string, refusedStatus?: number): Response => refuseAny(refusedCode, words, refusedStatus, detail);
-  if (status === 429 && code === "provider_rate_limited") {
+  if (atCapacity(refusal)) {
     note("provider_rate_limited", 429, detail);
     return openAiError("provider_rate_limited", "The model's provider is busy. Try again in a moment.", 429, "rate_limit_error");
   }
   if (status === 429) return refuse("free_models_limit", "You've reached DAEX Free Models' limit for now. Try again later.");
-  if (status === 403 && code === "unsupported_country_region_territory") return refuse("free_models_country");
+  if (status === 403 && code === GRAVITY_COUNTRY) return refuse("free_models_country");
   if (status === 413) return refuse("free_models_too_large");
   if ((status === 400 || status === 422) && CONTEXT_ERROR.test(`${code} ${message}`)) {
     return openAiError(
@@ -759,7 +790,7 @@ function upstreamRefusal(
   // A field ADE should have sent is ADE's to fix; so is any status but a request Gravity found wrong
   // (a key refused, the account suspended, 424's do-not-retry, Gravity down).
   const ours = /^(session_id|email_hash|user_ip)_required$/.test(code);
-  if (ours || (status !== 400 && status !== 422)) {
+  if (ours || modelGone(refusal) || (status !== 400 && status !== 422)) {
     reportCloudFailure(`cloud.free_models.${upstream}_refused`, { status, code: code || `http_${status}` });
     return refuse("free_models_unavailable");
   }

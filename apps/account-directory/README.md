@@ -1258,13 +1258,14 @@ Missing any key, the account state leaves `freeModels` out and the routes
 answer `free_models_off`.
 
 The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
-serves `deepseek-v4.1-flash` only, and only for an account whose yes is to
+serves every DAEX Free Model, and only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
-`glm-5.3-flash` call Gravity refuses, or an older yes's, gets the
+call Gravity refuses under an older yes gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
 stretch), any refusal there sends the call on to Gravity; after Gravity
 couldn't answer the call (its capacity, a call still uncovered after the
-server's card request, unreachable, or a 5xx), only a refusal of the request
+server's card request, unreachable or no stream within 60 s, a 5xx, a limit
+of its own, DAEX's key refused, or a model it dropped), only a refusal of the request
 itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var

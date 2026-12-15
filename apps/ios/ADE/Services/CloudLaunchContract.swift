@@ -443,16 +443,22 @@ extension CloudServerClient {
   /// The query field `CLOUD_LAUNCH_ZEN_QUERY` in the server's contract.
   static let cloudLaunchZenQuery = "zenFreeModel"
 
+  /// The query field `CLOUD_KNOWN_FREE_MODELS_QUERY` in the server's contract:
+  /// the DAEX Free Models this app knows. The server leaves any other out.
+  private static var knownFreeModels: URLQueryItem {
+    URLQueryItem(name: "knownFreeModels", value: workAdeFreeModels.map(\.alias).joined(separator: ","))
+  }
+
   /// A launch call's query: every launch call says this app knows OpenCode
   /// Zen's free model at the sign-in step (`cloudLaunchZenQuery`), so the
-  /// server may offer it there.
+  /// server may offer it there, and names the DAEX Free Models it knows.
   private static func launchQuery(_ extra: URLQueryItem...) -> [URLQueryItem] {
-    extra + [URLQueryItem(name: cloudLaunchZenQuery, value: "1")]
+    extra + [URLQueryItem(name: cloudLaunchZenQuery, value: "1"), knownFreeModels]
   }
 
   func modelCatalog() async throws -> CloudModelCatalog {
     // This app knows free models (their Free page and consent): the server lists them only for an app that says so.
-    try decode(CloudModelCatalog.self, from: try await send("GET", "cloud/models", query: [URLQueryItem(name: "freeModels", value: "1")]))
+    try decode(CloudModelCatalog.self, from: try await send("GET", "cloud/models", query: [URLQueryItem(name: "freeModels", value: "1"), Self.knownFreeModels]))
   }
 
   /// A file the first message names, sent before the start (raw bytes). The

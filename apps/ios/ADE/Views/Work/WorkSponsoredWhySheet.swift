@@ -134,7 +134,7 @@ struct WorkSponsoredWhySheet: View {
   }
 
   private var privacyLine: String {
-    if case .freeModels = context { return CloudFreeModelsState.sheetReceives }
+    if case .freeModels = context { return CloudFreeModelsState.whyReceives }
     return CloudAdPriceWords.dataLine
   }
 

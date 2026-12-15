@@ -203,6 +203,35 @@ export function fallbackStream(source: ReadableStream<Uint8Array>, ended: (usage
   });
 }
 
+/**
+ * A streamed answer once its first data is here, that data included: headers alone are no answer. Throws when
+ * `signal` stops the wait, or the stream ends with nothing in it. Anything but a good stream is passed back as it is.
+ */
+export async function startedStream(answer: Response, signal: AbortSignal): Promise<Response> {
+  if (!answer.ok || !relayHeaders(answer).streams) return answer;
+  const reader = answer.body!.getReader();
+  let first: ReadableStreamReadResult<Uint8Array>;
+  try {
+    signal.throwIfAborted();
+    const stopped = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason as Error), { once: true }));
+    first = await Promise.race([reader.read(), stopped]);
+    if (first.done) throw new Error("The stream ended before its answer began.");
+  } catch (error) {
+    void reader.cancel(error).catch(() => undefined);
+    throw error;
+  }
+  const start = first.value;
+  return new Response(new ReadableStream<Uint8Array>({
+    start: (controller) => controller.enqueue(start),
+    async pull(controller) {
+      const next = await reader.read();
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    cancel: (reason) => reader.cancel(reason),
+  }), { status: answer.status, headers: answer.headers });
+}
+
 /** The headers an upstream's answer is passed on with, and whether it streams. */
 export function relayHeaders(answer: Response): { headers: Record<string, string>; streams: boolean } {
   const headers = { "content-type": answer.headers.get("content-type") ?? "application/json", "cache-control": "no-store" };

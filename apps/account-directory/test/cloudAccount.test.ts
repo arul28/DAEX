@@ -4967,6 +4967,19 @@ describe("ADE Cloud server launcher", () => {
       else expect(code).toBe("free_models_not_watched");
     });
 
+    // The web app and this server deploy before computers get the release that adds 1214: a computer that
+    // doesn't name it would answer "Unknown model" and lose the person's first message.
+    it.each<[string, string, string]>([
+      ["a computer from before 1214 starts the chat on 1017", "?zenFreeModel=1", "opencode/ade-free/deepseek-v4.1-flash"],
+      ["a computer that names 1214 runs it", "?zenFreeModel=1&knownFreeModels=deepseek-v4.1-flash-1214%2Cglm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash-1214"],
+    ])("a launch on DeepSeek 1214: %s", async (_label, query, modelId) => {
+      freeModelsOn();
+      const chat = { ...launchBody.chat, provider: "opencode", modelId: "opencode/ade-free/deepseek-v4.1-flash-1214" };
+      expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, chat })).status).toBe(201);
+      const record = (await (await harness.send(OWNER, "GET", `/cloud/launches/${LAUNCH}${query}`)).json()) as { request: { chat: Row } };
+      expect(record.request.chat).toMatchObject({ modelId, prompt: launchBody.chat.prompt });
+    });
+
     it("the move to a free model: only the person, once, the same message on the same computer", async () => {
       freeModelsOn();
       await startWaiting();
@@ -11708,7 +11721,7 @@ describe("ADE Free Models", () => {
     const state = async () => ((await (await fromPerson("GET", "/cloud/account")).json()) as CloudAccountState).freeModels;
     const code = async (response: Response) => ((await response.json()) as { error: Row }).error.code;
     expect(await code(await chat())).toBe("free_models_locked");
-    expect(await state()).toMatchObject({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash", "opencode/ade-free/glm-5.3-flash"], consent: "granted", locked: { reason: "no_github", canUnlockWithCard: true } });
+    expect(await state()).toMatchObject({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/glm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash"], consent: "granted", locked: { reason: "no_github", canUnlockWithCard: true } });
     // The card is asked for in the browser even with no GitHub (it unlocks these models, not the free credits).
     harness.net.once.push(
       { match: /GET .*\/customers\/cus_1\/payment_methods/, reply: harness.net.reply({ data: [] }) },
@@ -11891,12 +11904,14 @@ describe("ADE Free Models", () => {
 
   // The model list a DAEX Cloud draft picks from: an app released before free models
   // (no `?freeModels=1`) gets the list it always had; DAEX Free Models only where their switch reaches.
-  it.each<[string, string, string, boolean, boolean]>([
-    ["switch off, an older app", "off", "", false, false],
-    ["switch off, an app that knows free models", "off", "?freeModels=1", true, false],
-    ["switch on, an older app", "all", "", false, false],
-    ["switch on, an app that knows free models", "all", "?freeModels=1", true, true],
-  ])("the model list: %s", async (_label, mode, query, zenRows, adeFreeRows) => {
+  // A DAEX Free Model the app doesn't name is left out: that app would list it with no consent step.
+  it.each<[string, string, string, boolean, string[]]>([
+    ["switch off, an older app", "off", "", false, []],
+    ["switch off, an app that knows free models", "off", "?freeModels=1", true, []],
+    ["switch on, an older app", "all", "", false, []],
+    ["switch on, an app from before 1214", "all", "?freeModels=1", true, ["glm-5.3-flash", "deepseek-v4.1-flash"]],
+    ["switch on, an app that names 1214", "all", "?freeModels=1&knownFreeModels=deepseek-v4.1-flash-1214%2Cglm-5.3-flash%2Cdeepseek-v4.1-flash", true, ["deepseek-v4.1-flash-1214", "glm-5.3-flash", "deepseek-v4.1-flash"]],
+  ])("the model list: %s", async (_label, mode, query, zenRows, adeFreeAliases) => {
     setting("gravity_inference", mode);
     const catalog = (await (await fromPerson("GET", `/cloud/models${query}`)).json()) as CloudModelCatalog;
     const opencode = catalog.providers.find((provider) => provider.provider === "opencode")!;
@@ -11904,9 +11919,9 @@ describe("ADE Free Models", () => {
     // Free rows (Zen's, the fallback free model) carry `free`; an older app gets none of them.
     expect([
       opencode.models.some((model) => model.free?.badge === "free"),
-      ids.some((id) => id.startsWith("opencode/ade-free/")),
+      ids.filter((id) => id.startsWith("opencode/ade-free/")),
       opencode.models.some((model) => model.free?.badge === "ad-supported"),
-    ]).toEqual([zenRows, adeFreeRows, adeFreeRows]);
+    ]).toEqual([zenRows, adeFreeAliases.map((alias) => `opencode/ade-free/${alias}`), adeFreeAliases.length > 0]);
     // Antigravity ships curated fallback rows so DAEX Cloud drafts on desktop, web, and iOS can pick it.
     const antigravity = catalog.providers.find((provider) => provider.provider === "antigravity")!;
     expect(antigravity.defaultModelId).toBe("antigravity/gemini-4-neon");
@@ -11915,7 +11930,7 @@ describe("ADE Free Models", () => {
 
   it("the account state has them only while the switch and keys reach the account; a no on one machine stops them and forgets where the person watched from", async () => {
     const state = async (cf?: Row) => ((await (await fromPerson("GET", "/cloud/account", undefined, cf)).json()) as CloudAccountState).freeModels;
-    expect(await state()).toEqual({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash", "opencode/ade-free/glm-5.3-flash"], available: true, consent: "granted", format: "below_reply", test: false });
+    expect(await state()).toEqual({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/glm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash"], available: true, consent: "granted", format: "below_reply", test: false });
     expect(await state({ country: "BR" })).toMatchObject({ available: false, reason: "country" });
     expect((await fromPerson("PUT", "/cloud/free-models/consent", { consent: "declined" })).status).toBe(200);
     expect([harness.row("select consent, email_hash from cloud_free_model_consent where user_id = ?", OWNER), harness.rows("select * from cloud_free_model_viewers")]).toEqual([{ consent: "declined", email_hash: null }, []]);
@@ -11979,7 +11994,8 @@ describe("ADE Free Models", () => {
 
     it.each<[string, () => void, number, string | null, Row?]>([
       ["nothing refused it: the fallback takes it", () => undefined, 200, null],
-      ["the alias is one the fallback doesn't serve", () => undefined, 429, "provider_rate_limited", { model: "ade-free/glm-5.3-flash" }],
+      ["GLM: the fallback takes it too", () => undefined, 200, null, { model: "ade-free/glm-5.3-flash" }],
+      ["DeepSeek 1214: the fallback takes it too", () => undefined, 200, null, { model: "ade-free/deepseek-v4.1-flash-1214" }],
       ["the switch is off", () => { setting("free_models_fallback", "off"); }, 429, "provider_rate_limited"],
       ["the deploy variable is unset", () => { delete (harness.env as unknown as Row).FREE_MODELS_FALLBACK; }, 429, "provider_rate_limited"],
       ["the key is missing", () => { delete (harness.env as unknown as Row).OPENROUTER_FREE_MODELS_KEY; }, 429, "provider_rate_limited"],
@@ -12006,7 +12022,9 @@ describe("ADE Free Models", () => {
       }
       // Nothing of the account or the person goes, and no host that keeps or trains on prompts.
       const sent = fallback[0]!.body;
-      expect([sent.model, sent.provider, sent.max_tokens]).toEqual(["deepseek/deepseek-v4.1-flash-1017:floor", { data_collection: "deny", max_price: { prompt: 0.15, completion: 0.6 } }, 32_000]);
+      const model = body.model === "ade-free/glm-5.3-flash" ? "z-ai/glm-5.3-flash:floor" : body.model ? "deepseek/deepseek-v4.1-flash-1214:floor" : "deepseek/deepseek-v4.1-flash-1017:floor";
+      expect([sent.model, sent.max_tokens]).toEqual([model, 32_000]);
+      expect(sent.provider).toMatchObject({ data_collection: "deny", max_price: { prompt: 0.15, completion: model.startsWith("z-ai/") ? 0.5 : 0.6 } });
       expect(Object.keys(sent).filter((key) => ["session_id", "email_hash", "user_ip", "user"].includes(key))).toEqual([]);
       expect(JSON.stringify(sent)).not.toContain(OWNER);
     });
@@ -12014,6 +12032,8 @@ describe("ADE Free Models", () => {
     // Gravity's refusal when no recent card request in the chat's session covers the call (a launch's first
     // message, one from the CLI or an agent, a long run): the server asks for a card, then Gravity once more.
     const UNCOVERED = () => new Response(JSON.stringify({ error: { code: "gravity_turn_uncovered", message: "Request an ad for this turn, then retry." } }), { status: 403, headers: { "content-type": "application/json" } });
+    const GRAVITY_SAYS = (status: number, message: string, code: string | null = null) => () =>
+      new Response(JSON.stringify({ error: { message, param: null, code } }), { status, headers: { "content-type": "application/json" } });
     const IMAGE_TURN = { messages: [{ role: "user", content: [{ type: "text", text: "what is this?" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }] }] };
     it.each<[string, Array<() => Response>, () => void, { gravity: number; cards: number; fallback: number; status: number }, Row?]>([
       ["uncovered: the server's card request covers it and Gravity answers", [UNCOVERED, streamed], () => undefined, { gravity: 2, cards: 1, fallback: 0, status: 200 }],
@@ -12028,6 +12048,17 @@ describe("ADE Free Models", () => {
         setting("free_models_fallback", "only");
       }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      // Headers alone are no answer: the start limit holds until the stream's first data.
+      ["Gravity opens a stream and sends nothing for a minute: the fallback answers", [() => new Response(new ReadableStream({
+        pull: () => { vi.advanceTimersByTime(60_000); vi.useRealTimers(); return new Promise<void>(() => undefined); },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })], () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
+      ["Gravity ends a stream with nothing in it: the fallback answers", [() => new Response(new ReadableStream({ start: (controller) => controller.close() }), { headers: { "content-type": "text/event-stream" } })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
+      // Gravity's own refusals as it sends them (live 2026-12-15): no code, the status and the message say it.
+      ["Gravity's limit for the person or the account: the fallback answers", [GRAVITY_SAYS(429, "Rate limit exceeded.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity refuses DAEX's key: the fallback answers", [GRAVITY_SAYS(401, "Invalid inference API key.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity dropped the model: the fallback answers", [GRAVITY_SAYS(400, "Unsupported model.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["a request that is itself wrong: never the fallback", [GRAVITY_SAYS(400, "Invalid tool schema.")], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 400 }],
+      ["the person's country isn't served: never the fallback", [GRAVITY_SAYS(403, "Not available.", "unsupported_country_region_territory")], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 403 }],
       ["Gravity's 424 (the model answered, its count failed): never the fallback", [() => new Response("{}", { status: 424 })], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 424 }],
       ["an image turn Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       // Busy is not failed: Gravity reads the image once it has room, so the call waits for it (a 429 OpenCode retries).
@@ -12075,7 +12106,6 @@ describe("ADE Free Models", () => {
       ["the deploy variable allows only `on`", () => { (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "on"; }, "gravity"],
       ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, "gravity"],
       ["no room on the account's day", () => { harness.insert("cloud_free_model_spend", { day, user_id: OWNER, micros: 1_000_000, calls: 9 }); }, "gravity"],
-      ["the alias is one the fallback doesn't serve", () => undefined, "gravity", { model: "ade-free/glm-5.3-flash" }],
     ])("switch at `only`, Gravity open, %s", async (_label, arrange, goes, body = {}) => {
       (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "only";
       setting("free_models_fallback", "only");
@@ -12094,7 +12124,8 @@ describe("ADE Free Models", () => {
     it.each<[string, Array<number | undefined>, number]>([
       ["an app that states no version", [undefined], 1],
       ["an app that showed version 2", [2], 2],
-      ["an app that showed terms newer than the server knows", [99], 2],
+      ["an app that showed version 3", [3], 3],
+      ["an app that showed terms newer than the server knows", [99], 3],
       ["an older app after a yes to version 2", [2, undefined], 2],
     ])("a yes from %s is stored with the terms it showed", async (_label, versions, stored) => {
       harness.exec("delete from cloud_free_model_consent");

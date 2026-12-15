@@ -266,11 +266,23 @@ struct WorkModelPickerSheet: View {
     scoped = PickerCatalog(groups: groups, freeGroups: freeGroups(scopedMain: groups))
   }
 
+  /// The DAEX version of the computer the chat's free model runs on. Nil when not known.
+  private var freeModelsHostVersion: String? {
+    if let connection = freeModelsHost as? MachineConnection { return connection.hostAppVersion }
+    guard freeModelsHost === syncService else { return nil }
+    return syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
+  }
+
+  /// The account's DAEX Free Models, without one the chat's computer is too old to run.
+  private var offeredAdeFree: CloudFreeModelsState? {
+    accountStore.account?.freeModels?.runnable(onVersion: freeModelsHostVersion)
+  }
+
   /// The Free page lists the free machine's models only. Until that machine
   /// answers, it lists none, never the main catalog's machine's.
   private func freeGroups(scopedMain: [WorkModelCatalogGroup]) -> [WorkFreeModelGroup] {
     // The ADE Free Models come from the account: any machine, never a CLI launch.
-    let adeFree = accountStore.account?.freeModels
+    let adeFree = offeredAdeFree
     let include = cursorAvailabilityMode != .cli
     let fill = modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil
     guard separateFreeModelsHost != nil else {
@@ -282,7 +294,7 @@ struct WorkModelPickerSheet: View {
   /// Drops the ADE Free Models the account doesn't list (or that can't run in
   /// a CLI launch) from every page, so none is picked around the account's answer.
   private func gatingAdeFreeModels(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
-    let adeFree = accountStore.account?.freeModels
+    let adeFree = offeredAdeFree
     let allowed = cursorAvailabilityMode != .cli
     return groups.compactMap { group -> WorkModelCatalogGroup? in
       let providers = group.providers.compactMap { provider -> WorkModelProvider? in
@@ -564,8 +576,8 @@ struct WorkModelPickerSheet: View {
     // survives, so neither can be assumed constant for the sheet's lifetime.
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
-    // The account's ADE Free Models answer (a consent, a country) moves their rows.
-    .onChange(of: accountStore.account?.freeModels) { _, _ in rescopeCatalog() }
+    // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
+    .onChange(of: offeredAdeFree) { _, _ in rescopeCatalog() }
     .alert("This model is not available in this chat", isPresented: $blockedFreeModelNotice) {
       Button("OK", role: .cancel) {}
     } message: {
@@ -1200,6 +1212,11 @@ struct WorkModelPickerSheet: View {
   /// In a chat that reports to its parent, an ADE Free Model says why and
   /// opens no sheet.
   private func opensFreeModelsLock(_ model: WorkModelOption) -> Bool {
+    // The computer's version arrived after the row was listed: the list drops the row, and nothing is picked.
+    if !workComputerRunsAdeFreeModel(model.id, version: freeModelsHostVersion) {
+      rescopeCatalog()
+      return true
+    }
     if adeFreeModelsBlockedInChat, workIsAdeFreeModel(model.id) {
       blockedFreeModelNotice = true
       return true
@@ -1342,6 +1359,46 @@ enum ModelPickerRailEntry: Identifiable, Equatable {
   }
 }
 
+/// The Free models page's mark: a promo seal reading FREE, drawn like the icons
+/// around it, outlined and filled when selected (the desktop's `FreeSeal`).
+/// The button's own label already says it.
+private struct ModelPickerFreeSeal: View {
+  let filled: Bool
+
+  private var tint: Color { filled ? ADEColor.successText : ADEColor.textSecondary }
+
+  var body: some View {
+    Text("FREE")
+      .font(.system(size: 8, weight: .bold))
+      .foregroundStyle(filled ? ADEKit.surface : tint)
+      .fixedSize()
+      .frame(width: 30, height: 30)
+      .background {
+        if filled { ModelPickerSealShape().fill(tint) }
+        ModelPickerSealShape().stroke(tint, style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
+      }
+      .accessibilityHidden(true)
+  }
+}
+
+/// A round seal with twelve points.
+private struct ModelPickerSealShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let points = 12
+    let outer = min(rect.width, rect.height) / 2
+    let inner = outer * 0.84
+    var path = Path()
+    for step in 0..<(points * 2) {
+      let radius = step.isMultiple(of: 2) ? outer : inner
+      let angle = Double.pi * Double(step) / Double(points) - Double.pi / 2
+      let point = CGPoint(x: rect.midX + radius * CGFloat(cos(angle)), y: rect.midY + radius * CGFloat(sin(angle)))
+      if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
+    }
+    path.closeSubpath()
+    return path
+  }
+}
+
 struct ModelPickerRail: View {
   let entries: [ModelPickerRailEntry]
   let selected: ModelPickerRailSelection
@@ -1418,9 +1475,7 @@ struct ModelPickerRail: View {
         .font(.system(size: 16, weight: .medium))
         .foregroundStyle(isActive ? ADEColor.textPrimary : ADEColor.textSecondary)
     case .free:
-      Image(systemName: isActive ? "gift.fill" : "gift")
-        .font(.system(size: 16, weight: .medium))
-        .foregroundStyle(isActive ? ADEColor.successText : ADEColor.textSecondary)
+      ModelPickerFreeSeal(filled: isActive)
     case .providerGroup(let key, _):
       WorkProviderBareLogo(
         provider: workRailLogoProvider(for: key),
