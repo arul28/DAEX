@@ -640,6 +640,10 @@ public actor DeviceSession {
     // MARK: - Screenshot
 
     /// A headless read needs neither an HTTP server nor an H.264/JPEG round trip.
+    func frameHash() async -> Int? {
+        await engine?.frameCapture.frameHash()
+    }
+
     public func screenshot(path: String) async throws -> (width: Int, height: Int) {
         await followLivePanel()
         let capture = engine?.frameCapture ?? FrameCapture()

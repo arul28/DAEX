@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { PNG } from "pngjs";
 import type { AndroidScreenshot } from "../../../shared/types/androidEmulator";
 import { isPathInside } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
@@ -18,6 +19,46 @@ import { BRAND } from "../../../shared/brand";
 
 const SCREENSHOT_TIMEOUT_MS = 5_000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** One raw capture: RGBA pixels, row by row. */
+export type RawFrame = { width: number; height: number; rgba: Buffer };
+
+/**
+ * Parses `screencap`'s raw output: width, height, format (and, from Android
+ * 9, a colour space), then RGBA_8888 pixels. The header size is what is left
+ * after the pixels.
+ */
+export function parseRawScreencap(data: Buffer): RawFrame {
+  if (data.length < 12) throw new Error("The emulator returned no screen capture.");
+  const width = data.readUInt32LE(0);
+  const height = data.readUInt32LE(4);
+  const format = data.readUInt32LE(8);
+  const pixels = width * height * 4;
+  const header = data.length - pixels;
+  if (!width || !height || (header !== 12 && header !== 16)) {
+    throw new Error(`The emulator's screen capture has an unexpected size (${width}x${height}, ${data.length} bytes).`);
+  }
+  if (format !== 1 && format !== 2) throw new Error(`The emulator's screen capture is in pixel format ${format}, not RGBA.`);
+  return { width, height, rgba: data.subarray(header, header + pixels) };
+}
+
+// Proof and named PNGs need the physical display. scrcpy normally carries
+// a downscaled, lossy image. Move PNG compression off the emulator instead.
+async function encodeScreenshot(data: Buffer): Promise<Buffer> {
+  const { width, height, rgba } = parseRawScreencap(data);
+  if (data.readUInt32LE(8) !== 1 || (data.length - rgba.length === 16 && data.readUInt32LE(12) > 1)) {
+    throw new Error("Use device PNG encoding for this color format");
+  }
+  const png = new PNG({ width, height, filterType: 0, deflateLevel: 1, deflateStrategy: 0 });
+  png.data = rgba;
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    png.on("data", (chunk: Buffer) => chunks.push(chunk));
+    png.once("error", reject);
+    png.once("end", () => resolve(Buffer.concat(chunks)));
+    png.pack();
+  });
+}
 
 /** Width and height from a PNG's IHDR chunk (bytes 16–23), or null for anything else. */
 function readPngSize(buffer: Buffer): { width: number; height: number } | null {
@@ -128,6 +169,18 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   let device: Awaited<ReturnType<TakeAndroidScreenshotInput["requireBooted"]>> | undefined;
   const capture = async (jpeg: boolean) => {
     const { serial, adbPath } = device ??= await input.requireBooted();
+    if (!jpeg && serial.startsWith("emulator-")) {
+      try {
+        const raw = await runAdb(adbPath, ["exec-out", "screencap 2>/dev/null"], {
+          serial, timeoutMs: 1_000, signal: input.signal,
+        });
+        const bytes = await encodeScreenshot(raw.stdout);
+        return { bytes, size: readPngSize(bytes)!, extension: "png" };
+      } catch {
+        // A fold, wide-gamut display or older image can use device encoding.
+        input.signal.throwIfAborted();
+      }
+    }
     const result = await runAdb(adbPath, ["exec-out", "screencap", jpeg ? "--jpeg" : "-p"], {
       serial, timeoutMs: jpeg ? 2_500 : SCREENSHOT_TIMEOUT_MS, signal: input.signal, allowFailure: jpeg,
     });

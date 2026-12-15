@@ -97,7 +97,8 @@ final class AccessibilityBridge: NSObject {
         displayId: UInt32 = 0,
         displayOrientation: String? = nil,
         displaySize: CGSize? = nil,
-        screenTurn: ScreenTurn? = nil
+        screenTurn: ScreenTurn? = nil,
+        query: [String: String]? = nil
     ) throws -> Description {
         try ensureLoaded()
         currentTurn = screenTurn
@@ -172,6 +173,9 @@ final class AccessibilityBridge: NSObject {
         // a window) and notes each element's window; then each window is
         // placed, with its own small elements to decide between readings,
         // and every frame is moved onto the screen.
+        // Window placement needs the entire tree. On a full screen an
+        // actionable match can stop the walk, including any grid discovery.
+        let search = placement.enabled ? nil : query.map(AccessibilitySearch.init)
         guard var root = serialize(
             element: rootElement,
             token: token,
@@ -180,7 +184,8 @@ final class AccessibilityBridge: NSObject {
             remainingElements: &remainingElements,
             truncatedBy: &truncatedBy,
             depth: 0,
-            recordContext: placement.enabled
+            recordContext: placement.enabled,
+            search: search
         ) else {
             throw AccessibilityError.noFrontmostApplication
         }
@@ -206,7 +211,7 @@ final class AccessibilityBridge: NSObject {
         //    screen and ask the translator what's under each — anything
         //    that's still a real accessibility element shows up here. Same
         //    technique as idb's processRemoteContent path.
-        if screenFrame.width > 1, screenFrame.height > 1 {
+        if search?.found != true, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
             // framebuffer for the hit-test; a foldable's panel keeps its own
@@ -222,9 +227,26 @@ final class AccessibilityBridge: NSObject {
                 visited: &visited,
                 remainingElements: &remainingElements,
                 truncatedBy: &truncatedBy,
-                placement: placement
+                placement: placement,
+                search: search
             )
             children.append(contentsOf: discovered)
+            // A coarse miss cannot establish absence or a unique prefix.
+            // Fill the remaining gaps at normal resolution on the same walk.
+            if let search, !search.found, remainingElements > 0 {
+                children.append(contentsOf: discoverByGrid(
+                    token: token,
+                    bounds: screenFrame,
+                    displayId: displayId,
+                    toFrame: rigid == nil ? Self.probeToFrame(orientation: displayOrientation, bounds: screenFrame) : { $0 },
+                    toProbe: rigid.map { turn in { turn.toFrame($0) } } ?? { $0 },
+                    coverage: &coverage,
+                    visited: &visited,
+                    remainingElements: &remainingElements,
+                    truncatedBy: &truncatedBy,
+                    placement: placement
+                ))
+            }
             root["children"] = children
         }
 
@@ -256,6 +278,8 @@ final class AccessibilityBridge: NSObject {
         let json: [Any] = [root]
         return Description(
             json: try JSONSerialization.data(withJSONObject: json),
+            populated: !(root["children"] as? [[String: Any]] ?? []).isEmpty,
+            partial: search?.found == true,
             truncatedBy: truncatedBy.sorted(),
             unplaced: Self.anyUnplaced(root)
         )
@@ -383,7 +407,8 @@ final class AccessibilityBridge: NSObject {
         visited: inout Set<ObjectIdentifier>,
         remainingElements: inout Int,
         truncatedBy: inout Set<String>,
-        placement: WindowPlacement? = nil
+        placement: WindowPlacement? = nil,
+        search: AccessibilitySearch? = nil
     ) -> [[String: Any]] {
         guard let translator = translator else { return [] }
 
@@ -397,7 +422,7 @@ final class AccessibilityBridge: NSObject {
         guard let macIMP = translator.method(for: macSel) else { return [] }
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
-        let step: CGFloat = 32
+        let step: CGFloat = search == nil ? 32 : 56
         // In populated trees skip background outside the content containers.
         // Sparse trees still need discovery across the screen.
         let populated = coverage.hasVisibleLeaves(in: bounds)
@@ -458,7 +483,8 @@ final class AccessibilityBridge: NSObject {
                 truncatedBy: &truncatedBy,
                 depth: 0,
                 placement: placement,
-                seed: point
+                seed: point,
+                search: search
             ) {
                 discovered.append(serialized)
             }
@@ -473,6 +499,7 @@ final class AccessibilityBridge: NSObject {
                 let point = CGPoint(x: x, y: y)
                 x += step
                 if probe(point) { gaps.append(point) }
+                if search?.found == true { return discovered }
             }
             y += step
         }
@@ -494,6 +521,7 @@ final class AccessibilityBridge: NSObject {
                     guard bounds.contains(point),
                           asked.insert("\(Int(point.x)),\(Int(point.y))").inserted else { continue }
                     _ = probe(point)
+                    if search?.found == true { return discovered }
                 }
             }
         }
@@ -552,7 +580,8 @@ final class AccessibilityBridge: NSObject {
         depth: Int,
         placement: WindowPlacement? = nil,
         seed: CGPoint? = nil,
-        recordContext: Bool = false
+        recordContext: Bool = false,
+        search: AccessibilitySearch? = nil
     ) -> [String: Any]? {
         guard remainingElements > 0 else {
             truncatedBy.insert("elements")
@@ -644,6 +673,11 @@ final class AccessibilityBridge: NSObject {
         dict["role_description"] = stringValue(element, key: "accessibilityRoleDescription") ?? ""
         dict["enabled"] = boolValue(element, key: "accessibilityEnabled") ?? true
 
+        if let search, frame.width > 0, frame.height > 0, search.matches(dict) {
+            search.found = true
+            return dict
+        }
+
         // Children — NSAccessibilityElement exposes accessibilityChildren()
         // returning [Any]?. Each child's translation needs the same token.
         var childDicts: [[String: Any]] = []
@@ -669,9 +703,11 @@ final class AccessibilityBridge: NSObject {
                     truncatedBy: &truncatedBy,
                     depth: depth + 1,
                     placement: placement,
-                    recordContext: recordContext
+                    recordContext: recordContext,
+                    search: search
                 ) {
                     childDicts.append(childDict)
+                    if search?.found == true { break }
                 }
             }
         }

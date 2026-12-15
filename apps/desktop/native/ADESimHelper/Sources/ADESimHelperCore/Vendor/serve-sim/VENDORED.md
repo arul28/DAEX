@@ -160,3 +160,6 @@ When re-vendoring, reapply those hooks and access changes; the extension file ne
 - `AccessibilityCoverage` keeps `hollowKeys`; `insertBar(_:hollow:)` and `isHollow(_:)` are ADE's. `insert(_:hasWalkedChildren:role:)` (in `AccessibilityPlacement.swift`) now takes the element's role: a large text, heading, button, link or text field is a leaf (before, a 300 pt wide paragraph counted as a bar, so every point over it cost a hit-test), and a large image is a bar that is not hollow. Measured on the sponsored-cards preview: 13 elements instead of 10, about 12% slower; other screens list the same elements and most read slightly faster.
 
 - `AccessibilityBridge.swift` skips background outside content containers after the tree walk finds four visible leaves. Partially walked collections and groups retain uncovered grid probes even when their frame matches the window. Hollow bars retain the grid and gap passes, and sparse trees retain full discovery.
+
+- `AccessibilityBridge.swift` passes an optional `AccessibilitySearch` through serialization and grid discovery for `ax-find`. It stops on an actionable match. The full describe keeps its original probe spacing.
+- `FrameCapture.swift` hashes the live IOSurface on demand for tree reuse and tap feedback.

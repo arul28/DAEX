@@ -27,6 +27,7 @@ actor FrameCapture {
     private(set) var capturedHeight: Int = 0
     private var idleTimer: Task<Void, Never>?
     private var lastCaptureTime: ContinuousClock.Instant = .now
+    private var fingerprint: (surface: IOSurfaceID, seed: UInt32, hash: Int)?
     private var lastSeeds: [ObjectIdentifier: UInt32] = [:]
     private var rewireTickCount: Int = 0
     /// Interval at which the idle timer re-emits the current frame even when
@@ -69,6 +70,32 @@ actor FrameCapture {
             throw makeError(3, "Failed to get device IO")
         }
         return io
+    }
+
+    /// Hash the actual pixels feeding the stream on demand. H.264 packets
+    /// change even when the screen is still. Never retain a recycled surface.
+    func frameHash() -> Int? {
+        guard let descriptor = pickBestDescriptor(),
+              let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
+        else { return nil }
+        let surface = unsafeBitCast(raw, to: IOSurface.self)
+        let id = IOSurfaceGetID(surface)
+        let seed = IOSurfaceGetSeed(surface)
+        if let fingerprint, fingerprint.surface == id, fingerprint.seed == seed {
+            return fingerprint.hash
+        }
+        guard IOSurfaceLock(surface, .readOnly, nil) == 0 else { return nil }
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        let height = IOSurfaceGetHeight(surface)
+        let size = height * IOSurfaceGetBytesPerRow(surface)
+        guard size > 0, size <= IOSurfaceGetAllocSize(surface) else { return nil }
+        var hash = Hasher()
+        hash.combine(IOSurfaceGetWidth(surface))
+        hash.combine(height)
+        hash.combine(bytes: UnsafeRawBufferPointer(start: IOSurfaceGetBaseAddress(surface), count: size))
+        let digest = hash.finalize()
+        fingerprint = (id, seed, digest)
+        return digest
     }
 
     /// Read the current IOSurface, even on a still device with no encoder or viewer.
@@ -126,6 +153,7 @@ actor FrameCapture {
             }
         }
         callbackUUIDs.removeAll()
+        fingerprint = nil
         lastSeeds.removeAll()
         descriptors = candidates
 
@@ -331,6 +359,7 @@ actor FrameCapture {
         }
         callbackUUIDs.removeAll()
         descriptors.removeAll()
+        fingerprint = nil
         lastSeeds.removeAll()
         ioClient = nil
     }
