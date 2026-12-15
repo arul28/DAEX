@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { captureProblem } from "../../../../shared/sentry/capture";
 import type { SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
 import type { ReflexResult, ReflexSurfaceDriver } from "../../../../shared/types/cuaReflex";
 import type { LocalOcrResult } from "../../../../shared/types/cuaPerception";
@@ -69,6 +70,7 @@ type Session = {
   stopped: number;
   look: Look | null;
   looks: number;
+  unreadReported: boolean;
   lastPoint: Point | null;
   drawings: number;
   windowIds: number[];
@@ -323,7 +325,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
           : new CopilotError("copilot_native_failed", "The co-pilot's helper ended while it started.");
       }
       session = {
-        chat, mode: input.mode, native, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0,
+        chat, mode: input.mode, native, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
         lastPoint: null, drawings: 0, windowIds: [], steps: 0, arming: null, review: null, lesson: null, relax: null, tail: Promise.resolve(),
         telemetry: deps.telemetry ?? null,
       };
@@ -368,6 +370,15 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return NATIVE_PROBLEMS[code ?? ""]?.() ?? new CopilotError("copilot_native_failed", `The co-pilot's helper could not do it (${code ?? "unknown"}).`);
   }
 
+  /** The Scout hears it from `textsRead`; DAEX hears it once a session. Never the picture or a text. */
+  function reportUnreadTexts(session: Session, reason: string): void {
+    if (session.unreadReported) return;
+    session.unreadReported = true;
+    captureProblem("cua.copilot: the texts of a look were not read", {
+      level: "warning", fingerprint: ["cua", "copilot", "ocr", reason], tags: { reason },
+    });
+  }
+
   async function takeLook(session: Session, displayId: number | null, generation: number): Promise<Look> {
     const file = path.join(session.native.folder, `look-${(session.looks += 1)}.png`);
     const reply = await session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(displayId != null ? { displayId } : {}) }, 15_000);
@@ -376,6 +387,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     // Keep the one before it: the Scout may still compare them.
     void rm(path.join(session.native.folder, `look-${session.looks - 2}.png`), { force: true }).catch(() => undefined);
     const read = await ocr(file).catch(() => null);
+    if (!read?.ok) reportUnreadTexts(session, read?.reason ?? "failed");
     check(session, generation);
     const look: Look = {
       screenshotPath: file,
