@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 type Fields = Record<string, unknown>;
 type Invoke = (args: Fields) => Promise<unknown>;
+type CuaRuntime = { sessionService?: { get(id: string): { laneId?: string | null } | null | undefined } };
 const record = (value: unknown): value is Fields => !!value && typeof value === "object" && !Array.isArray(value);
 // Native JSON encoders need not preserve dictionary order between walks.
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value, (_, item: unknown) =>
@@ -165,7 +166,7 @@ function targetScope(domain: string, observation: Fields): Fields {
 
 /** The callback is the normal RPC path, including per-step authorization,
  * session holds, trace, proof ownership and usage. Never retry a write. */
-export async function runCuaAction(runtime: object, caller: string, call: Fields, invoke: Invoke, signal?: AbortSignal, services?: ReflexServices): Promise<unknown> {
+export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fields, invoke: Invoke, signal?: AbortSignal, services?: ReflexServices): Promise<unknown> {
   const { domain, action } = call;
   if (typeof domain !== "string" || !Object.hasOwn(methods, domain) || typeof action !== "string") return invoke(call);
   const input = record(call.args) ? call.args : {};
@@ -232,13 +233,17 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
   };
   if (goal) {
     const { runCuaGoal } = await import("./cuaGoal");
+    // iOS snapshots carry a device id but no lane. RPC pins the device
+    // independently, and the fallback runner requires the bound chat's lane.
+    const chatLane = domain === "ios_simulator" && !input.laneId && services?.chatId
+      ? runtime.sessionService?.get(services.chatId)?.laneId : undefined;
     const result = await runCuaGoal({
       domain, input, services, web, mobile, signal,
       send: (method, args) => send(method, { ...base, ...args }),
       read: async (capture, fresh) => {
         const observation = await read(capture, fresh);
         Object.assign(base, targetScope(domain, observation));
-        return observation;
+        return chatLane && !observation.laneId ? { ...observation, laneId: chatLane } : observation;
       },
       canGuardPress: (observation, node) => domain === "mac_desktop" && !!guardedButtons(observation)?.includes(node),
       describe: (observation) => {
@@ -246,8 +251,9 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
         // detection, but bind coordinate dispatch to the tree and a local patch.
         const frameHash = domain === "mac_desktop" ? observation.frameHash : undefined;
         const tree = frameHash == null ? observation : { ...observation, frameHash: undefined };
+        const dom = record(observation.dom) ? observation.dom : undefined;
         const treeRevision = hash([screen(tree).baseline.frameHash, observation.revision, observation.batchGuard,
-          observation.foreground, observation.screen, observation.viewport, observation.display,
+          observation.foreground, observation.screen, observation.viewport, observation.display, dom?.text, dom?.textPreview,
           mobile && [observation.width, observation.height]]);
         return { treeRevision, revision: hash([treeRevision, frameHash]),
           elements: elements(observation), guard: guard(observation, web, true) };

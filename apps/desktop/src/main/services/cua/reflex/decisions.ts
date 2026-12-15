@@ -55,6 +55,7 @@ function readPick(answers: Record<string, unknown>, criteria: Record<string, str
   const heads = readHeads(answers);
   if (!heads) return null;
   const target = asRecord(answers.target);
+  if (target?.type === "choice" && target.choice === "none") return { ...heads, choice: "none", confidence: 0 };
   if (target?.type === "choice" && typeof target.choice === "string" && Object.hasOwn(criteria, target.choice)
     && probability(target.confidence)) {
     return { ...heads, choice: target.choice, confidence: target.confidence };

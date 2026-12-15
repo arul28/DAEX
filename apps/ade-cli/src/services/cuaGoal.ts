@@ -34,21 +34,29 @@ type GoalCall = {
 
 const text = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "";
 const roleOf = (node: Fields) => text(node.role, node.elementType, node.tagName);
-const labelOf = (node: Fields) => text(node.label, node.title, node.text, node.ariaLabel,
-  /statictext/i.test(roleOf(node)) ? node.value : null, node.identifier);
+const labelOf = (node: Fields) => text(node.label, node.title, node.text, node.ariaLabel, node.identifier);
 
 function visibleText(nodes: Fields[], dom?: Fields | null) {
+  const messages = new Set<string>();
   const lines = new Set<string>();
+  const plain = new Set<string>();
   for (const node of nodes) {
     if (node.password || node.editable || node.hidden || node.visible === false) continue;
-    if (/^(?:ax)?(?:status|alert|heading|banner|display|statictext|h[1-6])$/i.test(roleOf(node))) {
-      const value = text(node.value, node.text, node.label, node.title);
-      if (value) lines.add(redactSecrets(value).slice(0, 180));
+    const role = roleOf(node);
+    if (/^(?:ax)?(?:status|alert|heading|banner|display|statictext|h[1-6])$/i.test(role)) {
+      const value = /statictext|display/i.test(role)
+        ? text(node.value, node.text, node.label, node.title)
+        : text(node.text, node.label, node.title);
+      const group = /status|alert|banner/i.test(role) ? messages : lines;
+      if (value) group.add(redactSecrets(value).slice(0, 180));
+    } else if (!node.role && /^(?:div|span|p)$/i.test(role) && node.value == null && !node.handle) {
+      const label = text(node.label, node.text);
+      if (label) plain.add(redactSecrets(label).slice(0, 180));
     }
   }
   const preview = text(dom?.text, dom?.textPreview);
   if (preview) lines.add(redactSecrets(preview));
-  return [...lines].join(" ").replace(/\s+/g, " ").slice(0, 600);
+  return [...messages, ...lines, ...plain].join(" ").replace(/\s+/g, " ").slice(0, 600);
 }
 
 function inlineImage(value: unknown) {
@@ -70,7 +78,8 @@ function rectangle(value: unknown): ReflexRect | undefined {
 // Match visible state across sessions, excluding transient handles, window IDs
 // and document generations. Only the digest enters the local flow cache.
 function stateHash(observation: Fields, elements: Fields[]) {
-  const state = [observation.url, observation.title, asRecord(observation.dom)?.textKey,
+  const dom = asRecord(observation.dom);
+  const state = [observation.url, observation.title, dom?.textKey ?? dom?.text ?? dom?.textPreview,
     Array.isArray(observation.foreground) ? observation.foreground[1] : null,
     elements.map((node) => [roleOf(node), labelOf(node), node.identifier, node.text, node.value,
       node.checked, node.selected, node.expanded, node.disabled, node.enabled])];
@@ -104,15 +113,19 @@ export async function runCuaGoal(call: GoalCall) {
     recordCuaObserve({ surface, durationMs: performance.now() - start, cached: result.cached === true });
     return result;
   };
-  let pending: Fields | undefined = await read(false, false);
-  const app = application(pending);
-  const lane = text(pending.laneId, pending.ownerLaneId, input.laneId);
-  const scopeKey = JSON.stringify([services?.projectId, lane, app, pending.deviceUdid]);
+  const initial = await read(false, false);
+  const app = application(initial);
+  const lane = text(initial.laneId, initial.ownerLaneId, input.laneId);
+  const scopeKey = JSON.stringify([services?.projectId, lane, app, initial.deviceUdid]);
+  const sameTarget = (o: Fields) => application(o) === app && o.deviceUdid === initial.deviceUdid &&
+    o.tabId === initial.tabId && o.sessionId === initial.sessionId && o.cdpTargetId === initial.cdpTargetId;
+  let pending: Fields | undefined = initial;
   let lastClickHash: string | undefined;
   let current: ReplayScreen = { nodes: [], dialogs: [] };
   let view: ReflexObservation;
   let observed: Fields;
-  let treeRevision: string;
+  let snapshot: ReturnType<GoalCall["describe"]>;
+  let pendingSnapshot: typeof snapshot | undefined;
   let acted = false;
   let frame: ReflexFrame | null = null;
   let viewport: ReflexRect | undefined;
@@ -121,8 +134,8 @@ export async function runCuaGoal(call: GoalCall) {
     switches: view.elements.filter((el) => el.checked != null && el.label).slice(0, 12)
       .map((el) => [redactSecrets(el.label).slice(0, 60), el.checked]),
   });
-  const valid = (observation: Fields, snapshot = describe(observation)) =>
-    snapshot.treeRevision === treeRevision && !snapshot.guard.dialogs.length && application(observation) === app;
+  const valid = (observation: Fields, live = describe(observation)) =>
+    live.treeRevision === snapshot.treeRevision && !live.guard.dialogs.length && sameTarget(observation);
   const captureFrame = async (revision: string) => {
     signal?.throwIfAborted();
     if (input.windowId != null || revision !== view.revision || !viewport) return null;
@@ -162,7 +175,9 @@ export async function runCuaGoal(call: GoalCall) {
       if (session?.id !== observed.sessionId || session?.cdpTargetId !== observed.cdpTargetId || extra.url !== observed.url) {
         throw new Error("App Control target changed during observation.");
       }
-      const labels = Array.isArray(extra.elements) ? visibleText(extra.elements) : "";
+      const interactive = new Set(snapshot.elements.map((el) => el.selector).filter(Boolean));
+      const labels = Array.isArray(extra.elements)
+        ? visibleText(extra.elements.filter((el) => !interactive.has(el.selector))) : "";
       return labels ? context(labels) : view.context!;
     },
     async observe() {
@@ -170,22 +185,22 @@ export async function runCuaGoal(call: GoalCall) {
       observed = observation;
       pending = undefined;
       frame = null;
-      const snapshot = describe(observation);
-      treeRevision = snapshot.treeRevision;
+      snapshot = pendingSnapshot ?? describe(observation);
+      pendingSnapshot = undefined;
       const { elements, revision, guard } = snapshot;
       const dialogs = guard.dialogs.map((d) => Array.isArray(d) ? text(web ? d[2] : d[1]) : text(d));
       current = { nodes: elements, dialogs };
       const screen = asRecord(observation.screen) ?? observation;
       const dom = asRecord(observation.dom);
-      viewport = rectangle(dom?.viewport) ?? rectangle(asRecord(observation.display)?.bounds)
+      viewport = rectangle({ x: 0, y: 0, ...asRecord(dom?.viewport) }) ?? rectangle(asRecord(observation.display)?.bounds)
         ?? rectangle({ x: 0, y: 0, ...asRecord(observation.viewport) })
         ?? rectangle(screen.bounds) ?? rectangle({ x: 0, y: 0, width: screen.width, height: screen.height });
       view = {
         revision,
-        blocked: dialogs.length > 0 || application(observation) !== app,
+        blocked: dialogs.length > 0 || !sameTarget(observation),
         elements: elements.map((node, index) => {
           const role = roleOf(node);
-          const label = labelOf(node);
+          const label = labelOf(node) || (mobile && /statictext/i.test(role) ? text(node.value) : "");
           const toggle = /switch|toggle|checkbox/i.test(role + " " + text(node.elementType)) || typeof node.checked === "boolean";
           const checked = toggle ? checkedOf(node) ?? undefined : undefined;
           const metadata = asRecord(node.metadata);
@@ -207,7 +222,7 @@ export async function runCuaGoal(call: GoalCall) {
       const guardedPress = consecutiveReplay && button && view.elements[index]?.checked == null &&
         call.canGuardPress(observed, button);
       const before = guardedPress ? observed : await read();
-      const fresh = describe(before);
+      const fresh = guardedPress ? snapshot : describe(before);
       if (!valid(before, fresh) || ("ref" in action && revision !== fresh.revision)) return "blocked";
       let args: Fields;
       let method = mobile ? "tapElement" : web && domain === "app_control" ? "agentClick" : "click";
@@ -226,11 +241,13 @@ export async function runCuaGoal(call: GoalCall) {
         const original = frame;
         const live = await captureFrame(revision);
         if (!live || original.width !== live.width || original.height !== live.height ||
-            !await localPerceptionService.targetStable(original.bytes, live.bytes, point.x, point.y) ||
+            await localPerceptionService.compareTarget(original.bytes, live.bytes, point.x, point.y) !== "stable" ||
             !valid(await read())) return "blocked";
         if (mobile) method = "tap";
-        args = { x: Math.round(viewport.x + point.x * viewport.width / live.width),
-          y: Math.round(viewport.y + point.y * viewport.height / live.height) };
+        const x = Math.round(viewport.x + point.x * viewport.width / live.width);
+        const y = Math.round(viewport.y + point.y * viewport.height / live.height);
+        if (x < viewport.x || y < viewport.y || x >= viewport.x + viewport.width || y >= viewport.y + viewport.height) return "blocked";
+        args = { x, y };
         if (domain === "app_control") args.coordinateSpace = "viewport";
       }
       signal?.throwIfAborted();
@@ -241,8 +258,19 @@ export async function runCuaGoal(call: GoalCall) {
       pending = (!mobile && asRecord(result.observation)) || await read();
       acted = true;
       const after = describe(pending);
-      if (after.guard.dialogs.length || application(pending) !== app) return "blocked";
-      if (revision === after.revision) return "unconfirmed";
+      pendingSnapshot = after;
+      if (after.guard.dialogs.length || !sameTarget(pending)) return "blocked";
+      if ("point" in action && snapshot.treeRevision === after.treeRevision) {
+        // A canvas can repaint without changing a single accessibility node.
+        // Only a clear change at the dispatched point confirms the tap.
+        const beforeTap = frame;
+        const painted = await captureFrame(revision);
+        if (!beforeTap || !painted || beforeTap.width !== painted.width || beforeTap.height !== painted.height ||
+            await localPerceptionService.compareTarget(beforeTap.bytes, painted.bytes, action.point.x, action.point.y) !== "changed") {
+          return "unconfirmed";
+        }
+        if (mobile && !valid(await read())) return "blocked";
+      } else if (revision === after.revision) return "unconfirmed";
       lastClickHash = undefined;
       if (toggle != null) {
         const was = fresh.elements[index]!;

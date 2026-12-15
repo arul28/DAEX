@@ -67,31 +67,36 @@ export class LocalPerceptionService {
 
   // Use the native worker for the full-resolution decode. Only a small
   // 1:1 crop needs to cross the pipe for comparison, even on a 4K display.
-  async targetStable(before: Uint8Array, after: Uint8Array, x: number, y: number): Promise<boolean> {
+  async compareTarget(before: Uint8Array, after: Uint8Array, x: number, y: number): Promise<"stable" | "changed" | "uncertain"> {
     const region = { centerX: x, centerY: y, targetW: 280, targetH: 280 };
     const a = await this.jpeg(before, 280, region);
     const b = await this.jpeg(after, 280, region);
-    if (a.origW !== b.origW || a.origH !== b.origH || a.clipX !== b.clipX || a.clipY !== b.clipY) return false;
+    if (a.origW !== b.origW || a.origH !== b.origH || a.clipX !== b.clipX || a.clipY !== b.clipY) return "uncertain";
     const { decode } = await import("jpeg-js");
     const left = decode(a.jpegBuffer).data;
     const right = decode(b.jpegBuffer).data;
     const box = a.content ?? { x: 0, y: 0, width: a.width, height: a.height };
     const cx = box.x + Math.floor((x - a.clipX) * box.width / a.clipW);
     const cy = box.y + Math.floor((y - a.clipY) * box.height / a.clipH);
-    // Allow small JPEG rounding differences, never a changed glyph or icon.
-    let total = 0, count = 0;
+    // A tiny difference may block dispatch without being strong enough to
+    // confirm an effect. Don't let one noisy pixel prove a canvas changed.
+    let total = 0, count = 0, peak = 0, changedPixels = 0;
     for (let row = Math.max(0, cy - 32); row < Math.min(a.height, cy + 32); row++) {
       for (let col = Math.max(0, cx - 32); col < Math.min(a.width, cx + 32); col++) {
         const i = 4 * (row * a.width + col);
+        let pixel = 0;
         for (let channel = i; channel < i + 3; channel++) {
           const delta = Math.abs(left[channel] - right[channel]);
-          if (delta > 12) return false;
+          pixel = Math.max(pixel, delta);
           total += delta;
           count++;
         }
+        peak = Math.max(peak, pixel);
+        if (pixel > 32) changedPixels++;
       }
     }
-    return count > 0 && total <= 2 * count;
+    if (count > 0 && peak <= 12 && total <= 2 * count) return "stable";
+    return changedPixels >= 16 ? "changed" : "uncertain";
   }
 
   private async jpeg(input: PerceptionInput, maxSide: number, region?: Region): Promise<JevImage> {

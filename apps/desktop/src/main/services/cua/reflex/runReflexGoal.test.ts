@@ -159,10 +159,12 @@ it.each([
 type Fields = Record<string, unknown>;
 function drive(domain: string, goal: string, invoke: (method: string, args: Fields) => unknown,
   decide?: (state: string) => { choice: string; confidence?: number; done?: number }, replay = false) {
-  return runCuaAction({}, "caller", { domain, action: "do", args: { goal, noReplay: !replay, laneId: "lane" } },
+  const runtime = { sessionService: { get: () => ({ laneId: "lane" }) } };
+  const args = { goal, noReplay: !replay, laneId: domain === "ios_simulator" ? undefined : "lane" };
+  return runCuaAction(runtime, "caller", { domain, action: "do", args },
     async ({ action, args }) => ({ action, result: invoke(String(action), args as Fields) }), undefined, {
       projectId: "fixture", chatId: "chat", scout: false,
-      fallback: decide && (async () => ({ provider: "codex", availableModels: [], runPrompt: async ({ prompt }) => ({
+      fallback: decide && (async (_, lane) => lane !== "lane" ? null : ({ provider: "codex", availableModels: [], runPrompt: async ({ prompt }) => ({
         text: JSON.stringify({ confidence: 1, risky: 0, done: 0, ...decide(JSON.parse(prompt).state) }),
       }) })),
     });
@@ -172,12 +174,14 @@ it("grounds a missing canvas control in mobile pixels and stops on unsafe OCR or
   const image = (width: number, marker: number, jpeg: boolean) => {
     const png = new PNG({ width, height: 360 });
     png.data.fill(255);
-    for (let row = marker; row < marker + 10; row++) png.data.fill(0, (row * width + marker) * 4, (row * width + marker + 10) * 4);
+    for (let row = marker; row < marker + 10; row++) {
+      for (let col = marker; col < marker + 10; col++) png.data.writeUInt32BE(0x000000ff, (row * width + col) * 4);
+    }
     const bytes = jpeg ? encode(png, 85).data : PNG.sync.write(png);
     return "data:image/" + (jpeg ? "jpeg" : "png") + ";base64," + bytes.toString("base64");
   };
   const ocr = vi.spyOn(localPerceptionService, "ocr");
-  for (const mode of ["ios", "android", "risk", "low", "moved", "resized", "dialog", "app", "revision", "viewport"]) {
+  for (const mode of ["ios", "android", "canvas", "no-effect", "risk", "low", "moved", "resized", "dialog", "app", "revision", "viewport"]) {
     const android = mode === "android";
     const original = image(360, 4, android);
     const live = image(mode === "resized" ? 380 : 360, mode === "moved" ? 180 : 40, android);
@@ -197,9 +201,13 @@ it("grounds a missing canvas control in mobile pixels and stops on unsafe OCR or
         reads.push(args.fresh);
         return { deviceUdid: "device", viewport: { width: late && mode === "viewport" ? 320 : 180, height: 180 },
           revision: late && mode === "revision" ? 2 : 1,
-          elements: [{ role: late && mode === "dialog" ? "Alert" : "Button", ref: "tab", label: taps.length ? "Drawn" : "Canvas" }] };
+          elements: [{ role: late && mode === "dialog" ? "Alert" : "Button", ref: "tab",
+            label: taps.length && mode !== "canvas" && mode !== "no-effect" ? "Drawn" : "Canvas" }] };
       }
-      if (method === "frame") return { dataUrl: captures++ ? live : original, width: 1, height: 1 };
+      if (method === "frame") {
+        const dataUrl = taps.length && mode === "canvas" ? image(360, 180, false) : captures++ ? live : original;
+        return { dataUrl, width: 1, height: 1 };
+      }
       taps.push({ method, ...args });
       return { ok: true };
     }, (state) => {
@@ -211,8 +219,9 @@ it("grounds a missing canvas control in mobile pixels and stops on unsafe OCR or
     expect(states[1]).not.toMatch(/Noise|Unscored|Delete workspace/);
     expect(reads[0]).toBeUndefined();
     expect(reads.slice(1).every((read) => read === true)).toBe(true);
-    if (mode === "ios" || android) {
-      expect(output).toMatchObject({ result: { status: "done", steps: 1 } });
+    if (mode === "ios" || android || mode === "canvas" || mode === "no-effect") {
+      const outcome = mode === "no-effect" ? { status: "escalate", reason: "unconfirmed" } : { status: "done" };
+      expect(output).toMatchObject({ result: { ...outcome, steps: 1 } });
       expect(taps).toEqual([expect.objectContaining({ method: "tap", x: 90, y: 90 })]);
     } else {
       expect(taps, mode).toEqual([]);
@@ -251,7 +260,8 @@ it("uses enabled iOS refs in order and stops after the Electron status confirms 
   const saved = await drive("app_control", "Save Appearance", (method) => {
     if (method === "observe") return observation();
     if (method === "getSnapshot") return { url, session, elements: [
-      { role: "textbox", value: "private-input" }, { role: "status", label: "Saved: Dark Mode On" },
+      { role: "textbox", value: "private-input" }, { role: "status", label: "Appearance updated" },
+      { role: null, tagName: "div", value: null, label: "Saved: Dark Mode On" },
     ] };
     saves++;
     return { ok: true, observation: observation() };
@@ -261,6 +271,7 @@ it("uses enabled iOS refs in order and stops after the Electron status confirms 
   });
   expect(saved).toMatchObject({ result: { status: "done", steps: 1 } });
   expect(saves).toBe(1);
+  expect(states.at(-1)).toContain("Appearance updated");
   expect(states.at(-1)).not.toContain("private-input");
 });
 
@@ -272,7 +283,7 @@ it("chains confirmed AX buttons with native checks and stops the chain on a shee
     const presses: Fields[] = [];
     const model = vi.fn(() => ({ choice: "e" + (value + 1), done: value === 3 ? 1 : 0 }));
     const observe = () => ({
-      guardedPress: true, windows: [{ id: 7, bundleId: "calc" }],
+      id: ++reads, guardedPress: true, windows: [{ id: 7, bundleId: "calc" }],
       elements: [...["Eight", "Plus", "Four"].map((label) => ({
         label, handle: label, windowId: 7, enabled: true, role: "AXButton", actions: ["AXPress"],
       })), { role: sheet && value === 2 ? "AXSheet" : "AXStaticText", value: String(value) }],
@@ -280,19 +291,20 @@ it("chains confirmed AX buttons with native checks and stops the chain on a shee
     const run = () => {
       value = reads = presses.length = 0;
       return drive("mac_desktop", "Click Eight, Plus and Four", (method, args) => {
-        if (method === "observe") { reads++; return observe(); }
+        if (method === "observe") return observe();
         presses.push(args);
         value++;
         return args.guardedPress ? { silent: true } : { observation: observe() };
       }, model, true);
     };
     expect(await run()).toMatchObject({ result: { status: "done", steps: 3 } });
+    expect(reads).toBe(7);
     model.mockClear();
     expect(await run()).toMatchObject({ result: { status: "done", tier: "replay", steps: 3 } });
     expect(presses.map(({ handle, guardedPress }) => [handle, guardedPress])).toEqual([
       ["Eight", undefined], ["Plus", true], ["Four", true],
     ]);
-    expect(reads).toBe(4);
+    expect(reads).toBe(5);
     sheet = true;
     expect(await run()).toMatchObject({ result: { status: "blocked_safety" } });
     expect(presses).toHaveLength(2);
