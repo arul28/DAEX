@@ -1,3 +1,4 @@
+import { notCheckedEffect } from "../../../shared/agentObservation";
 import { findRemoteWorkCopyForLane, isRemoteWorkLaneId, onRemoteWorkCopyReleased, registerRemoteWorkDeviceCheck } from "../remoteWork/remoteWorkCopyService";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { externalChatContext } from "../chat/externalChats";
@@ -3289,7 +3290,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         },
         resolveDevice: (deviceUdid) => resolveDevice(deviceUdid, runtime),
         resolveControlDeviceUdid: (deviceUdid) => resolveControlDeviceUdid(deviceUdid, runtime),
-        getScreenSnapshot: (snapshotArgs) => getScreenSnapshot({ ...snapshotArgs, laneId: snapshotArgs.laneId ?? runtime.laneId }),
+        getScreenSnapshot: (snapshotArgs, query) => getScreenSnapshot({ ...snapshotArgs, laneId: snapshotArgs.laneId ?? runtime.laneId }, query),
+        tapWithEffect: async (tapArgs) => {
+          const result = await tap({ ...tapArgs, laneId: runtime.laneId }, true);
+          return result.effect ?? notCheckedEffect("no live simulator frame was available");
+        },
         // `proof: false`: this dep serves `captureProofBundle`, whose `screen.png`
         // is already the artifact. Filing it again would put two rows in the
         // drawer for one capture.
@@ -6298,6 +6303,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return { ...shot, proofArtifactId: fileScreenshotAsProof(shot, arg, runtime) };
   };
 
+  const inspectorContainers = new WeakMap<IosSimulatorSession, { device: IosSimulatorDevice; containerPath: string }>();
   const getAppContainerPath = async (
     deviceUdid: string | null | undefined,
     runtime: LaneRuntime,
@@ -6306,12 +6312,15 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!session) {
       throw new Error("Launch an iOS app before reading inspector context.");
     }
+    const cached = inspectorContainers.get(session);
+    if (cached && cached.device.udid === (deviceUdid ?? session.deviceUdid) && fs.existsSync(cached.containerPath)) return cached;
     const device = await resolveDevice(deviceUdid ?? session.deviceUdid, runtime);
     const { stdout } = await run("xcrun", ["simctl", "get_app_container", device.udid, session.bundleId, "data"], { timeoutMs: 20_000 });
     const containerPath = stdout.trim();
     if (!containerPath) {
       throw new Error(`${session.appName ?? session.bundleId} data container was not found. Launch the app in the simulator first.`);
     }
+    inspectorContainers.set(session, { device, containerPath });
     return { device, containerPath };
   };
 
@@ -6381,7 +6390,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * downstream (`scaleAccessibilityElementsToScreenshot`) finds the scale, so
    * nothing here converts.
    */
-  const readAccessibilityElements = async (deviceUdid: string): Promise<{
+  const readAccessibilityElements = async (deviceUdid: string, query?: IosSimulatorFindElementArgs["query"]): Promise<{
     elements: IosScreenElement[];
     screen: IosInspectableScreen | null;
     /** The helper's walk stopped at a cap (`truncatedBy` names which), so elements may be missing. */
@@ -6391,7 +6400,19 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /** An iPadOS window could not be placed on the screen; its elements say `ADEUnplaced`. */
     unplaced: boolean;
   }> => {
-    const payload = await helper().send({ type: "ax-describe", udid: deviceUdid });
+    // Positional refs and indexed queries require the complete ranked set.
+    const criteria = query && !query.ref && query.index == null ? Object.fromEntries(
+      Object.entries({ label: query.label, identifier: query.identifier, text: query.text, type: query.role })
+        .filter((pair): pair is [string, string] => typeof pair[1] === "string" && !!pair[1].trim())
+        .map(([key, value]) => [key, value.trim()]),
+    ) : {};
+    const describe = () => helper().send({ type: "ax-describe", udid: deviceUdid });
+    const payload = Object.keys(criteria).length
+      ? await helper().send({ type: "ax-find", udid: deviceUdid, query: criteria }).catch((error: unknown) => {
+        if (error instanceof SimHelperError && error.code === "unknown-command") return describe();
+        throw error;
+      })
+      : await describe();
     const tree = payload.tree;
     if (typeof tree !== "string" || !tree.trim()) {
       throw new Error("The simulator helper returned no accessibility tree. Is an app in the foreground?");
@@ -6451,10 +6472,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     snapshotArgs: Omit<IosScreenSnapshotArgs, "projectRoot" | "laneId">,
     projectRoot: string,
     runtime: LaneRuntime,
+    tapQuery?: IosSimulatorFindElementArgs["query"],
   ): Promise<IosScreenSnapshot> => {
     const hitX = snapshotArgs.x == null ? null : normalizeCoordinate(snapshotArgs.x, "x");
     const hitY = snapshotArgs.y == null ? null : normalizeCoordinate(snapshotArgs.y, "y");
-    const device = await resolveDevice(snapshotArgs.deviceUdid ?? runtime.activeSession?.deviceUdid, runtime);
+    const requested = snapshotArgs.deviceUdid ?? runtime.activeSession?.deviceUdid ?? laneDevices.get(runtime.key)?.udid;
+    // The running helper already owns this device. Avoid spawning simctl
+    // again just because the device list's short polling TTL expired.
+    const live = runtime.streamStatus;
+    const streamed = live.running && live.helperPid != null && live.helperPid === helperClient?.pid()
+      && live.deviceUdid === requested ? cachedDevices.value.find((entry) => entry.udid === requested) : null;
+    const device = streamed ?? await resolveDevice(requested, runtime);
     const deviceUdid = device.udid;
     const providers: IosScreenSnapshot["providers"] = [];
     const takeShot = async () => {
@@ -6493,7 +6521,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     try {
       // Freshly booted simulators can take a moment after app launch before
       // accessibilityd answers `ax-describe` (either throwing transiently or
-      // returning an empty tree); retry once when the helper is healthy and
+      // returning an empty tree). Retry while the helper is healthy and
       // refresh the screenshot so image and elements match the same frame.
       const helperHealthy = () => !disposed && inspectorElements.length === 0
         && helperToolInfo().present && helperClient?.refusedProtocol() == null;
@@ -6504,25 +6532,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         }
         return true;
       };
-      const retryAccessibilityAfterWarmup = async (reason: string): Promise<Awaited<ReturnType<typeof readAccessibilityElements>>> => {
-        args.logger.debug("apple.snapshot_ax_retry", { deviceUdid, reason });
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
+      // Short, bounded retries while accessibilityd publishes its first tree.
+      const deadline = Date.now() + 1_000;
+      let backoff = 50;
+      for (;;) {
+        try {
+          accessibilityRead = await readAccessibilityElements(deviceUdid, inspectorElements.length ? undefined : tapQuery);
+          if (accessibilityRead.elements.length || !helperHealthy() || Date.now() >= deadline) break;
+        } catch (error) {
+          accessibilityRead = null;
+          if (!canRetryAccessibilityError(error) || Date.now() >= deadline) throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(backoff, Math.max(0, deadline - Date.now()))));
+        backoff = Math.min(100, backoff + 25);
         if (disposed) throw new Error("iOS simulator service has been disposed.");
         refreshShot = Boolean(shot);
-        return await readAccessibilityElements(deviceUdid);
-      };
-      accessibilityRead = await (async () => {
-        let retryReason: string | null = null;
-        try {
-          const initial = await readAccessibilityElements(deviceUdid);
-          if (initial.elements.length > 0 || !helperHealthy()) return initial;
-          retryReason = "empty_tree";
-        } catch (firstError) {
-          if (!canRetryAccessibilityError(firstError)) throw firstError;
-          retryReason = firstError instanceof Error ? firstError.message : String(firstError);
-        }
-        return await retryAccessibilityAfterWarmup(retryReason);
-      })();
+      }
     } catch (error) {
       providers.push({
         source: "accessibility",
@@ -6531,6 +6556,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    if (disposed) throw new Error("iOS simulator service has been disposed.");
     // Capture errors must propagate. Treating them as an empty AX tree
     // could incorrectly satisfy a wait for a visible element to disappear.
     if (refreshShot) shot = await takeShot();
@@ -6613,7 +6639,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * snapshot of the primary checkout while it believed it was looking at the
    * tree it named.
    */
-  const getScreenSnapshot = async (snapshotArgs: IosScreenSnapshotArgs = {}): Promise<IosScreenSnapshot> => {
+  const getScreenSnapshot = async (snapshotArgs: IosScreenSnapshotArgs = {}, tapQuery?: IosSimulatorFindElementArgs["query"]): Promise<IosScreenSnapshot> => {
     assertDarwin();
     const runtime = resolveRuntime(snapshotArgs);
     const snapshot = await captureScreenSnapshot(
@@ -6623,6 +6649,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         laneId: snapshotArgs.laneId,
       }, runtime),
       runtime,
+      tapQuery,
     );
     // Each element carries the ref `tap-element --ref` matches, so a caller
     // never has to pass the tree-position `id`, which moves with the layout.
@@ -7348,12 +7375,24 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * the same unit idb's `ui tap` took — so no call site had to change its
    * coordinates when the engine did.
    */
-  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace): Promise<void> => {
-    await helperGesture(async (send) => {
+  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false) =>
+    helperGesture(async (send) => {
+      if (compare) {
+        try {
+          const { changed } = await send({ type: "checked-tap", udid: deviceUdid, x, y, space });
+          if (typeof changed !== "boolean") return undefined;
+          return changed
+            ? { status: "observed" as const, reason: "the screen image changed" }
+            : { status: "unconfirmed" as const, reason: "no screen change during the tap check" };
+        } catch (error) {
+          // Only an older helper that rejected the verb is safe to retry.
+          if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
+        }
+      }
       await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
       await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+      return undefined;
     });
-  };
 
   /** `paceMs`: the pause between keys while a recording runs, so the video shows typing. */
   const helperType = async (deviceUdid: string, text: string, paceMs?: number): Promise<void> => {
@@ -7419,7 +7458,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     readAccessibilityElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
     enqueueControl: (action, runControl, timeoutMs) => enqueueControl(action, runControl, timeoutMs),
     helperGesture: (gesture) => helperGesture(gesture),
-    helperTap: (deviceUdid, x, y, space) => helperTap(deviceUdid, x, y, space),
+    helperTap: async (deviceUdid, x, y, space) => { await helperTap(deviceUdid, x, y, space); },
     helperSwipe: (deviceUdid, input, space) => helperSwipe(deviceUdid, input, space),
     helperHold: (deviceUdid, x, y, durationMs, space) => helperHold(deviceUdid, x, y, durationMs, space),
     getScreenSnapshot: (snapshotArgs) => getScreenSnapshot(snapshotArgs),
@@ -7443,7 +7482,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     chatSessionId?: string | null;
     source?: AppleInputSource;
     noRecord?: boolean | null;
-  }): Promise<{ ok: true }> => {
+  }, compare = false) => {
     assertDarwin();
     const runtime = resolveRuntime(point);
     const deviceUdid = await resolveControlDeviceUdid(point.deviceUdid, runtime);
@@ -7452,10 +7491,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return enqueueControl("tap", async () => {
       // Whoever taps now, a live finger still held on this lane comes up first.
       await liftLiveTouch(runtime.key, "tap", runtime.laneId);
-      await helperTap(deviceUdid, x, y, inputPointSpace(point.source));
+      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare);
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "tap", x, y, source: point.source, noRecord: point.noRecord, chatSessionId: point.chatSessionId });
-      return { ok: true };
+      return { ok: true as const, ...(effect ? { effect } : {}) };
     });
   };
 

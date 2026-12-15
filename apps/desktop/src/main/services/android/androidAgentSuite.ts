@@ -166,6 +166,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
 
   // P3: instrumentation tests, on the same Gradle runner as `install --gradle`.
   const instrumentation = createAndroidInstrumentationTests({
+    releaseUi: (laneId) => ui.release(laneId),
     requireBooted: deps.requireBooted,
     assertWorkCopyLive: deps.assertWorkCopyLive,
     laneRootOrRefuse: apps.laneRootOrRefuse,
@@ -178,6 +179,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   const appState = createAndroidAppState({ requireBooted: deps.requireBooted, assertPackageName, signal, now });
 
   const ui = createAndroidUiSnapshots({
+    isTesting: (laneId): boolean => instrumentation.isRunning(laneId),
     requireBooted: deps.requireBooted,
     sdkRoot,
     platform,
@@ -242,8 +244,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
   };
 
   const screenSize = async (laneId: string): Promise<{ width: number; height: number }> => {
-    const cached = ui.cachedSize(laneId);
-    if (cached) return cached;
+    // The focused window can occupy only part of a split display.
     const booted = await deps.requireBooted(laneId);
     const text = (await runDeviceScript(booted, "wm size", { timeoutMs: 15_000, signal })).text;
     const size = parseWmSize(text);
@@ -795,13 +796,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
     autoRecord,
 
     /** P3: `ade android test`. The run leaves the screen changed, so the UI tree is read again after it. */
-    async runInstrumentationTests(args: Parameters<typeof instrumentation.runInstrumentationTests>[0]) {
-      try {
-        return await instrumentation.runInstrumentationTests(args);
-      } finally {
-        if (typeof args?.laneId === "string") ui.invalidate(args.laneId.trim());
-      }
-    },
+    runInstrumentationTests: instrumentation.runInstrumentationTests,
 
     /** Files a screenshot into the calling chat's proof drawer; null without a drawer. */
     fileScreenshot(laneId: string, shot: AndroidScreenshot, chatSessionId: string | null, caption: string | null): string | null {
@@ -851,10 +846,14 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
         return { chat, acquiredAt, target: avdName ? androidAvdDisplayName(avdName) : null };
       }),
     /** The lane's emulator booted: per-boot device setup (Chrome's first run) runs again. */
-    onDeviceBooted: (laneId: string): void => apps.forgetBoot(laneId),
+    onDeviceBooted: (laneId: string, device?: BootedDevice): void => {
+      apps.forgetBoot(laneId);
+      void ui.release(laneId).then(() => { if (device) ui.warm(laneId, device); });
+    },
 
     /** The lane's stream is about to stop (the device stopped or crashed): end its recording first. */
     async onStreamEnding(laneId: string): Promise<void> {
+      await ui.release(laneId);
       await sessions.finishQuietly(laneId, "device-off", "android.recording_device_off_failed");
     },
 
@@ -865,7 +864,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
      */
     async beforeRelease(laneId: string): Promise<void> {
       await sessions.finishQuietly(laneId, "released", "android.recording_release_failed", { waitForStart: true });
-      ui.invalidate(laneId);
+      await ui.release(laneId);
       const device = deps.laneDevices.get(laneId);
       if (!device || device.origin !== "attached" || device.adeInstalledPackages.length === 0) return;
       const removed = await apps.uninstallAdePackages(laneId, device.adeInstalledPackages).catch((error: unknown) => {
@@ -902,7 +901,7 @@ export function createAndroidAgentSuite(deps: AndroidAgentSuiteDeps) {
       autoRecord.dispose();
       await sessions.dispose();
       leases.dispose();
-      ui.clear();
+      await ui.clear();
     },
   };
 }

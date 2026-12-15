@@ -370,9 +370,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     emitDeviceState,
     stopLaneStream,
     isDisposed: () => disposed,
-    onBooted: (laneId) => {
+    onBooted: (laneId, booted) => {
       maintenance.started(laneId);
-      agent.onDeviceBooted(laneId);
+      agent.onDeviceBooted(laneId, booted);
     },
   });
 
@@ -427,7 +427,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     preferJpeg,
     previewFrame: async () => {
       // A headless capture must never wait for a new scrcpy session.
-      // A live decoder already bounds the first frame to 600 ms.
+      // The decoder bounds its own wait for a fresh access unit.
       const serial = liveStreamSerial(laneId);
       const device = deps.laneDevices.get(laneId);
       if (!serial || !device || runningFor(device.avdName)?.serial !== serial) return null;

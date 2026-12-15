@@ -22,6 +22,7 @@ extension AccessibilityBridge {
     /// hit-tests). Empty when the walk saw everything it was looking for.
     struct Description {
         let json: Data
+        let populated: Bool
         let truncatedBy: [String]
         /// A window could not be placed on the screen (ADE patch, see
         /// `WindowPlacement`), so some frames stayed relative to it.
@@ -497,5 +498,36 @@ extension AccessibilityCoverage {
         } else {
             insertLeaf(frame)
         }
+    }
+}
+
+/// A hint for an unindexed tap. Stop testing the predicate on the first
+/// actionable match. The service still ranks the whole walked tree.
+final class AccessibilitySearch {
+    let query: [String: String]
+    var found = false
+
+    init(_ query: [String: String]) { self.query = query }
+
+    func matches(_ node: [String: Any]) -> Bool {
+        func read(_ key: String) -> String {
+            (node[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let role = read("type").lowercased()
+        // A text child can be enclosed by a higher-priority button.
+        guard ["button", "link", "switch", "textfield", "securetextfield", "checkbox", "slider"].contains(role) else { return false }
+        if let type = query["type"], role != type.lowercased() { return false }
+        if let id = query["identifier"], read("AXUniqueId") != id { return false }
+        if let label = query["label"], read("AXLabel").lowercased() != label.lowercased() { return false }
+        if let text = query["text"] {
+            func normalized(_ value: String) -> String {
+                value.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            }
+            let needle = normalized(text)
+            let value = read("AXValueDescription")
+            return normalized(read("AXLabel")).contains(needle)
+                || normalized(value.isEmpty ? read("AXValue") : value).contains(needle)
+        }
+        return true
     }
 }

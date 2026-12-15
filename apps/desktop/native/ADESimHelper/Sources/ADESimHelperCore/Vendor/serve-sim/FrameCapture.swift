@@ -27,6 +27,15 @@ actor FrameCapture {
     private(set) var capturedHeight: Int = 0
     private var idleTimer: Task<Void, Never>?
     private var lastCaptureTime: ContinuousClock.Instant = .now
+    struct FrameStamp: Equatable {
+        let surface: IOSurfaceID
+        let seed: UInt32
+        let revision: UInt64
+        let hash: Int
+    }
+    private var revision: UInt64 = 0
+    private var lastSurface: IOSurfaceID?
+    private var fingerprint: FrameStamp?
     private var lastSeeds: [ObjectIdentifier: UInt32] = [:]
     private var rewireTickCount: Int = 0
     /// Interval at which the idle timer re-emits the current frame even when
@@ -69,6 +78,32 @@ actor FrameCapture {
             throw makeError(3, "Failed to get device IO")
         }
         return io
+    }
+
+    /// Hash the actual pixels feeding the stream on demand. H.264 packets
+    /// change even when the screen is still. Never retain a recycled surface.
+    func frameStamp() -> FrameStamp? {
+        guard let descriptor = pickBestDescriptor(),
+              let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
+        else { return nil }
+        let surface = unsafeBitCast(raw, to: IOSurface.self)
+        let id = IOSurfaceGetID(surface)
+        let seed = IOSurfaceGetSeed(surface)
+        if let fingerprint, fingerprint.surface == id, fingerprint.seed == seed, fingerprint.revision == revision {
+            return fingerprint
+        }
+        guard IOSurfaceLock(surface, .readOnly, nil) == 0 else { return nil }
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+        let height = IOSurfaceGetHeight(surface)
+        let size = height * IOSurfaceGetBytesPerRow(surface)
+        guard size > 0, size <= IOSurfaceGetAllocSize(surface) else { return nil }
+        var hash = Hasher()
+        hash.combine(IOSurfaceGetWidth(surface))
+        hash.combine(height)
+        hash.combine(bytes: UnsafeRawBufferPointer(start: IOSurfaceGetBaseAddress(surface), count: size))
+        let digest = hash.finalize()
+        fingerprint = FrameStamp(surface: id, seed: seed, revision: revision, hash: digest)
+        return fingerprint
     }
 
     /// Read the current IOSurface, even on a still device with no encoder or viewer.
@@ -126,6 +161,8 @@ actor FrameCapture {
             }
         }
         callbackUUIDs.removeAll()
+        revision &+= 1
+        fingerprint = nil
         lastSeeds.removeAll()
         descriptors = candidates
 
@@ -285,7 +322,13 @@ actor FrameCapture {
         let key = ObjectIdentifier(desc)
         let seed = IOSurfaceGetSeed(surface)
         let seedChanged = lastSeeds[key] != seed
-        if frameCount > 0, !seedChanged, !force { return }
+        let surfaceID = IOSurfaceGetID(surface)
+        // Idle repeats do not invalidate a walk. A changed frame that
+        // later returns to the same pixels must still invalidate it.
+        if seedChanged || lastSurface != surfaceID {
+            revision &+= 1
+            lastSurface = surfaceID
+        } else if frameCount > 0, !force { return }
         lastSeeds[key] = seed
 
         let w = IOSurfaceGetWidth(surface)
@@ -331,6 +374,8 @@ actor FrameCapture {
         }
         callbackUUIDs.removeAll()
         descriptors.removeAll()
+        revision &+= 1
+        fingerprint = nil
         lastSeeds.removeAll()
         ioClient = nil
     }
