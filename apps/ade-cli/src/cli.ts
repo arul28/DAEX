@@ -1646,7 +1646,7 @@ export type CliPlan =
   | { kind: "pty-host-worker" }
   | { kind: "usage-ledger-worker" }
   | { kind: "sdk-worker"; worker: SdkWorkerName }
-  | { kind: "project-icon-worker"; rootPath: string; recordMode?: Exclude<RemoteProjectIconRecordMode, "off"> }
+  | { kind: "project-icon-worker"; rootPath: string; additionalRoots?: string[]; recordMode?: Exclude<RemoteProjectIconRecordMode, "off"> }
   | { kind: "init"; targetPath: string | null }
   | { kind: "cursor-cloud"; rest: string[] }
   | { kind: "deeplink"; rest: string[] }
@@ -28393,6 +28393,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return {
       kind: "project-icon-worker",
       rootPath: rest[0] ?? "",
+      ...(rest[2] === "batch" ? { additionalRoots: rest.slice(3, 8) } : {}),
       ...(recordMode ? { recordMode } : {}),
     };
   }
@@ -51090,8 +51091,14 @@ async function runParsedCli(
       exitCode: 0,
     };
   if (plan.kind === "project-icon-worker") {
+    const resolve = (root: string) => resolveRemoteProjectIconForRecord(root, plan.recordMode ?? "off");
+    const answer = plan.additionalRoots
+      ? [plan.rootPath, ...plan.additionalRoots].map((root) => {
+          try { return resolve(root); } catch { return null; }
+        })
+      : resolve(plan.rootPath);
     return {
-      output: `${JSON.stringify(resolveRemoteProjectIconForRecord(plan.rootPath, plan.recordMode ?? "off"))}\n`,
+      output: `${JSON.stringify(answer)}\n`,
       exitCode: 0,
     };
   }

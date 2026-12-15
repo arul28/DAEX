@@ -1,3 +1,4 @@
+import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import fs from "node:fs";
 import {
   BOTS_EVENT_ENVELOPE,
@@ -2392,6 +2393,19 @@ export function createBrainProjectActionsSyncHandler(
             closeSocketQuietly(ws, 4003, "Pairing revoked");
             return;
           }
+          // Adoption has committed, but this socket has no RPC rights yet.
+          // Keep the auth deadline and require the normal paired proof, relay
+          // authorization and arbitration before registering a peer.
+          if (sealedAdoption && transportOrigin === "relay-bridge" && hello.peer.capabilities?.includes(SYNC_ADOPTION_HANDOFF)) {
+            adoptChallengeFailures.clearAfterSuccess({ ip: remoteAddress ?? null });
+            send(ws, "hello_ok", sealAdoptHelloOk(sealedAdoption, {
+              brain: brainMetadata(),
+              cloudRelayWssUrl: accountAuthService.getStatus().signedIn ? args.getCloudRelayWssUrl?.() ?? null : null,
+              ...(accountPairing ? { accountPairing } : {}),
+              pairedHelloAfterAdoption: true,
+            }), envelope.requestId);
+            return;
+          }
           peer.authenticated = true;
           ensureBotsEvents();
           if (sealedAdoption) adoptChallengeFailures.clearAfterSuccess({ ip: remoteAddress ?? null });
@@ -2417,7 +2431,8 @@ export function createBrainProjectActionsSyncHandler(
                 }
               : null,
           );
-          const catalog = await projectCatalog(args.projectCatalogProvider, args.logger);
+          const omitProjectCatalog = isRosterSyncPeer(hello.peer) || hello.peer.capabilities?.includes(SYNC_RPC_PROJECT_LIST) === true;
+          const catalog = omitProjectCatalog ? { projects: [] } : await projectCatalog(args.projectCatalogProvider, args.logger);
           if (!isPeerCurrent(lifecycleGeneration)) return;
           const brain = brainMetadata();
           const personalDescriptors = [
@@ -2502,7 +2517,7 @@ export function createBrainProjectActionsSyncHandler(
               syncHostRecoveryAuthorized,
             ),
             knownCommandRoutingDigest: hello.commandRoutingDigest ?? null,
-            omitProjectCatalog: isRosterSyncPeer(hello.peer),
+            omitProjectCatalog,
           });
           // Framing follows the peer's declared capability from hello_ok on,
           // exactly as on the project host.

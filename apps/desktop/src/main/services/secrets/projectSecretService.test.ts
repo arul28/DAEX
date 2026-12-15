@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedFileCredentialStore, type CredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
+import { provideAccountProjectPublishNow } from "../../../../../ade-cli/src/services/projects/accountProjectAdd";
 import { createPasswordService, type PasswordsRelay } from "../../../../../ade-cli/src/services/passwords/passwordService";
 import type { PasswordRelayItem, PasswordRelayWrite } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";
@@ -391,6 +392,35 @@ describe("a project's secrets across its repository's addresses", () => {
   }
 
   const renamed = [project("ap_1", 42, NEW, [OLD, NEW])];
+
+  it.each([
+    { oldId: 42, empty: true },
+    { oldId: 42, empty: false },
+    { oldId: 77, empty: false },
+    { oldId: null, empty: false },
+  ])("cold list and process reads share a refresh and require matching proof ($oldId, empty=$empty)", async ({ oldId, empty }) => {
+    const home = accountProjectList(renamed, { lookups: { [NEW]: 42 } });
+    if (empty) fs.unlinkSync(path.join(home, "account-projects.json"));
+    vi.stubEnv("ADE_HOME", home);
+    const mac = computer({ now: sharedClock() });
+    await mac.passwords.saveSecret({ name: "DEPLOY_TOKEN", value: "fixture", projectScope: OLD });
+    const service = createProjectSecretService(makeProjectRoot("git@github.com:acme/renamed.git"), {
+      getPasswordService: () => mac.passwords,
+    });
+    const publish = vi.fn(async () => {
+      const refreshed = accountProjectList(renamed, { lookups: { [NEW]: 42, ...(oldId ? { [OLD]: oldId } : {}) } });
+      fs.renameSync(path.join(refreshed, "account-projects.json"), path.join(home, "account-projects.json"));
+    });
+    provideAccountProjectPublishNow(publish);
+    try {
+      const [list, env] = await Promise.all([service.listFresh(), service.valuesForProcessFresh()]);
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(list.secrets.map((row) => row.name)).toEqual(oldId === 42 ? ["DEPLOY_TOKEN"] : []);
+      expect(env).toEqual(oldId === 42 ? { DEPLOY_TOKEN: "fixture" } : {});
+    } finally {
+      provideAccountProjectPublishNow(null);
+    }
+  });
 
   afterEach(() => {
     vi.unstubAllEnvs();

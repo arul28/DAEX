@@ -5027,8 +5027,10 @@ function remoteFrontState(
 ): Partial<AppState> {
   const binding = reuseTabBinding([prev.projectBinding, ...prev.openRemoteProjectTabs], incomingBinding);
   const projectKey = normalizeProjectKey(binding.key);
+  const surface = _projectSurfaceStores.get(projectKey)?.getState();
   const cachedLanes =
-    prev.laneCacheByProject[projectKey]
+    surface?.laneCacheByProject[projectKey]
+    ?? prev.laneCacheByProject[projectKey]
     ?? readPersistedLaneCache(projectKey);
   const restoredSelection =
     selections[projectKey]
@@ -5047,10 +5049,10 @@ function remoteFrontState(
   // so nothing that reads the open tabs renders again for the switch.
   const openRemoteProjectTabs = withTabEntry(prev.openRemoteProjectTabs, binding);
   // The same copy in front already (a warm switch confirming itself): its project object stays.
-  const project = prev.projectBinding?.key === binding.key
-    && prev.project?.rootPath === binding.rootPath
-    && prev.project.displayName === binding.displayName
-    ? prev.project
+  const existingProject = surface?.project ?? (prev.projectBinding?.key === binding.key ? prev.project : null);
+  const project = existingProject?.rootPath === binding.rootPath
+    && existingProject.displayName === binding.displayName
+    ? existingProject
     : { rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" };
   return {
     project,

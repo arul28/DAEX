@@ -22,6 +22,7 @@ import {
   registerPendingProjectConfigSeed,
   seedProjectConfigCache,
 } from "../../lib/projectConfigCache";
+import { agentChatEventIdentityKey } from "../../../shared/chatHistoryMerge";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { isReadStillOwned, registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { accountReadStamp } from "../../state/accountScopedStorage";
@@ -101,9 +102,22 @@ export function remoteHistoryFreshMs(
   events: readonly AgentChatEventEnvelope[],
 ): number {
   const entry = recentChatHistoryByKey.get(bundledKey(pinKey, sessionId));
-  if (!connectionMark || entry?.connectionMark !== connectionMark
-    || !events.length || entry.events.at(-1) !== events.at(-1)) return 0;
-  return Math.max(0, entry.freshUntil - Date.now());
+  if (!connectionMark || entry?.connectionMark !== connectionMark || !events.length) return 0;
+  const remaining = entry.freshUntil - Date.now();
+  if (remaining <= 0) return 0;
+  if (entry.events.at(-1) === events.at(-1)) return remaining;
+  // A restored transcript can be a structured clone. In that case require
+  // the entire shared tail to match, including payloads (sequence numbers
+  // restart across provider runs). A shorter window can hide a gap.
+  const start = events.length - entry.events.length;
+  if (start < 0 || !entry.events.length) return 0;
+  for (let i = entry.events.length - 1; i >= 0; i--) {
+    const held = entry.events[i]!;
+    const restored = events[start + i]!;
+    if (held !== restored && (held.sessionId !== restored.sessionId
+      || agentChatEventIdentityKey(held) !== agentChatEventIdentityKey(restored))) return 0;
+  }
+  return remaining;
 }
 
 type OpeningHistory = { snapshot: AgentChatEventHistorySnapshot; summary?: AgentChatSessionSummary | null };

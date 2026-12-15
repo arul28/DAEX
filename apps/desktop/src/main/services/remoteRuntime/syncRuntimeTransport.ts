@@ -4,6 +4,7 @@ import {
   randomUUID,
   sign,
 } from "node:crypto";
+import { SYNC_RPC_PROJECT_LIST } from "../../../shared/types/sync";
 import { markExpected } from "../../../shared/expectedError";
 import { WebSocket, type RawData } from "ws";
 import {
@@ -544,7 +545,7 @@ async function openInternalSyncEnvelopeConnection(
 
 export async function openSyncEnvelopeConnection(
   options: OpenSyncEnvelopeConnectionOptions,
-): Promise<SyncEnvelopeConnection> {
+): Promise<InternalSyncEnvelopeConnection> {
   return await openInternalSyncEnvelopeConnection(options);
 }
 
@@ -611,6 +612,7 @@ export function buildDesktopPairedHello(
         SYNC_CHUNKED_ENVELOPES_CAPABILITY,
         SYNC_BINARY_ENVELOPES_CAPABILITY,
         SYNC_RUNTIME_ONLY_CAPABILITY,
+        SYNC_RPC_PROJECT_LIST,
       ],
       ...(appVersion?.trim() ? { appVersion: appVersion.trim() } : {}),
       ...(purpose ? { connectionPurpose: purpose } : {}),
@@ -709,13 +711,53 @@ function helloError(payload: unknown): Error {
   );
 }
 
+// Process-local, one-shot handoff. Never persist a socket or retain the
+// account token. Only the exact saved pairing may claim it.
+const adoptedRelays = new Map<string, () => InternalSyncEnvelopeConnection>();
+function adoptionKey(endpoint: string, credentials: DesktopPairedMachineCredentials): string {
+  return JSON.stringify([normalizeSyncEndpoint(endpoint), credentials.hostIdentity.deviceId, credentials.deviceId,
+    credentials.accountOwnerUserId, credentials.dpopPublicKey, sha256Hex(credentials.secret)]);
+}
+
+export function parkAdoptedRelay(
+  connection: InternalSyncEnvelopeConnection,
+  credentials: DesktopPairedMachineCredentials,
+  signal?: AbortSignal,
+): void {
+  const key = adoptionKey(connection.endpoint, credentials);
+  adoptedRelays.get(key)?.().close();
+  const take = () => {
+    adoptedRelays.delete(key);
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", discard);
+    removeClose();
+    removeError();
+    return connection;
+  };
+  const discard = () => {
+    if (adoptedRelays.get(key) === take) take().close();
+  };
+  const removeClose = connection.onClose(discard);
+  const removeError = connection.onError(discard);
+  const timer = setTimeout(discard, 5_000);
+  timer.unref?.();
+  adoptedRelays.set(key, take);
+  signal?.addEventListener("abort", discard, { once: true });
+  if (signal?.aborted) discard();
+}
+
 export async function openPairedSyncConnection(
   options: OpenPairedSyncConnectionOptions,
 ): Promise<AuthenticatedSyncConnection> {
-  const connection = await openInternalSyncEnvelopeConnection(options);
+  if (options.signal?.aborted) throw abortError(options.signal);
+  const take = !options.purpose && options.relayAccountToken
+    ? adoptedRelays.get(adoptionKey(options.endpoint, options.credentials))
+    : undefined;
+  const connection = take ? take() : await openInternalSyncEnvelopeConnection(options);
   const requestId = `hello-${randomUUID()}`;
   let response: Promise<ParsedSyncEnvelope> | null = null;
   try {
+    if (take) options.onSocketOpen?.();
     const helloPayload = buildDesktopPairedHello(options.credentials, {
       appVersion: options.appVersion,
       relayAccountToken: options.relayAccountToken,

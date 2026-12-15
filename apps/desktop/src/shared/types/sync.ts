@@ -153,6 +153,11 @@ export type SyncApplicationCompressionCodec =
   (typeof SYNC_APPLICATION_COMPRESSION_CODECS)[number];
 export const SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES = 512;
 export const SYNC_CHUNKED_ENVELOPES_CAPABILITY = "chunkedEnvelopes";
+
+/** Sealed adoption can leave the relay open for a separate paired hello. */
+export const SYNC_ADOPTION_HANDOFF = "pairedHelloAfterAdoptionV1";
+/** Desktop runtime loads its catalog through projects.list. */
+export const SYNC_RPC_PROJECT_LIST = "rpcProjectListV1";
 /**
  * Hello capability a client declares when it can decode compressed envelopes
  * delivered as binary websocket frames instead of base64 inside JSON text.

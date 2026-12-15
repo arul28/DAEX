@@ -149,6 +149,7 @@ export type PairedRuntimeFeatureFlags = {
 };
 
 export type PairedRuntimeHelloOkPayload = Omit<SyncHelloOkPayload, "features"> & {
+  pairedHelloAfterAdoption?: boolean;
   features: SyncHelloOkPayload["features"] & PairedRuntimeFeatureFlags;
 };
 

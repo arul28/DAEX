@@ -1,3 +1,4 @@
+import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import { cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
@@ -8812,6 +8813,19 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         }
         return;
       }
+      // Adoption has committed, but this socket has no RPC rights yet.
+      // Keep the auth deadline and require the normal paired proof, relay
+      // authorization and arbitration before registering a peer.
+      if (sealedAdoption && peer.transportOrigin === "relay-bridge" && hello.peer.capabilities?.includes(SYNC_ADOPTION_HANDOFF)) {
+        clearAdoptChallengeIssuancesAfterSuccessfulAuth(peer.remoteAddress);
+        send(peer.ws, "hello_ok", sealAdoptHelloOk(sealedAdoption, {
+          brain: readBrainMetadata(),
+          cloudRelayWssUrl: args.getCloudRelayWssUrl?.() ?? null,
+          ...(accountPairing ? { accountPairing } : {}),
+          pairedHelloAfterAdoption: true,
+        }), envelope.requestId);
+        return;
+      }
       peer.authenticated = true;
       ensureBotsEvents();
       peer.helloAcceptedAtMs = Date.now();
@@ -8875,7 +8889,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           lastPort: peer.remotePort,
         });
       }
-      const projectCatalog = await buildProjectCatalogPayload();
+      const omitProjectCatalog = rosterPeer || hello.peer.capabilities?.includes(SYNC_RPC_PROJECT_LIST) === true;
+      const projectCatalog = omitProjectCatalog ? { projects: [] } : await buildProjectCatalogPayload();
       if (!isPeerLifecycleCurrent(peer, lifecycleGeneration)) return;
       const projectActionsEnabled = Boolean(
         args.projectCatalogProvider?.browseDirectories
@@ -8920,7 +8935,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           isRecordBackedSyncAuthKind(auth.kind) && isRuntimeHostPairingRecord(authenticatedPairingRecord),
         accountPairing,
         knownCommandRoutingDigest: hello.commandRoutingDigest ?? null,
-        omitProjectCatalog: rosterPeer,
+        omitProjectCatalog,
         // A sealed (account adoption) hello is a one-off socket: run nothing.
         pipelinedHelloAccepted: sealedAdoption ? 0 : (hello.pipelined?.length ?? 0),
         knownProjectCatalogDigest: hello.projectCatalogDigest ?? null,

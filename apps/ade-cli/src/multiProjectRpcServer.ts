@@ -1435,7 +1435,8 @@ const EMPTY_PROJECT_ICON: ResolvedProjectIcon = Object.freeze({
 // artwork — projects past the budget fall back to a null icon.
 const LIST_ICON_COUNT_BUDGET = 24;
 const LIST_ICON_BYTE_BUDGET = 512 * 1024;
-const LIST_ICON_RESOLVE_BUDGET_MS = 750;
+const LIST_ICON_RESOLVE_BUDGET_MS = 175;
+const SINGLE_ICON_RESOLVE_BUDGET_MS = 750;
 /**
  * After a set or remove, one icon is resolved for one caller who is waiting
  * on it, so a cold worker start (slow on Windows) must not turn a saved icon
@@ -1503,51 +1504,90 @@ function isResolvedProjectIcon(value: unknown): value is ResolvedProjectIcon {
 // failed or ran out of time, which is not an answer worth keeping.
 type ProjectIconWorkerAnswer = { icon: ResolvedProjectIcon; recordValue: ProjectRecordIconValue | null | undefined };
 
-function runProjectIconWorker(
-  rootPath: string,
-  timeoutMs: number,
-  mode: RemoteProjectIconRecordMode,
-): Promise<ProjectIconWorkerAnswer | null> {
-  const invocation = projectIconWorkerInvocation(rootPath, mode);
-  return new Promise((resolve) => {
-    execFile(
-      invocation.command,
-      invocation.args,
-      {
-        timeout: Math.max(1, Math.floor(timeoutMs)),
+function decodeIconAnswer(parsed: unknown): ProjectIconWorkerAnswer | null {
+  if (!isResolvedProjectIcon(parsed)) return null;
+  const recordValue = (parsed as { recordValue?: unknown }).recordValue;
+  const decoded = recordValue === undefined
+    ? undefined
+    : recordValue && typeof recordValue === "object" && "dataUrl" in recordValue && typeof recordValue.dataUrl === "string"
+      ? projectRecordIconValue(recordValue.dataUrl)
+      : null;
+  return {
+    icon: { dataUrl: parsed.dataUrl, sourcePath: parsed.sourcePath, mimeType: parsed.mimeType },
+    recordValue: decoded,
+  };
+}
+
+// One CLI startup per six roots, with at most four processes across all
+// concurrent lists. A batch shares one record mode and preserves input order.
+type IconJob = {
+  root: string;
+  mode: RemoteProjectIconRecordMode;
+  current: () => boolean;
+  done: (answer: ProjectIconWorkerAnswer | null) => void;
+};
+const iconQueue: IconJob[] = [];
+let iconWorkers = 0;
+let pendingLaunch: ReturnType<typeof setTimeout> | null = null;
+
+function launchIconWorkers(): void {
+  while (iconWorkers < 4 && iconQueue.length) {
+    const first = iconQueue.shift()!;
+    if (!first.current()) {
+      first.done(null);
+      continue;
+    }
+    const batch = [first];
+    let size = first.root.length;
+    // Leave room for quoting and the executable on Windows.
+    while (batch.length < 6 && iconQueue[0]?.mode === first.mode && size + iconQueue[0].root.length < 12_000) {
+      const job = iconQueue.shift()!;
+      if (!job.current()) {
+        job.done(null);
+        continue;
+      }
+      size += job.root.length;
+      batch.push(job);
+    }
+    const invocation = projectIconWorkerInvocation(first.root, first.mode);
+    if (batch.length > 1) {
+      if (first.mode === "off") invocation.args.push("record:off");
+      invocation.args.push("batch", ...batch.slice(1).map((job) => job.root));
+    }
+    iconWorkers++;
+    const finish = (stdout: string | null) => {
+      let answers: unknown[] = [];
+      try {
+        const parsed: unknown = stdout ? JSON.parse(stdout) : null;
+        if (batch.length === 1) answers = [parsed];
+        else if (Array.isArray(parsed) && parsed.length === batch.length) answers = parsed;
+      } catch { /* Treat malformed output as a failed worker. */ }
+      iconWorkers--;
+      batch.forEach((job, index) => job.done(decodeIconAnswer(answers[index])));
+      launchIconWorkers();
+    };
+    try {
+      execFile(invocation.command, invocation.args, {
+        timeout: PROJECT_ICON_WORKER_TIMEOUT_MS,
         killSignal: "SIGKILL",
-        maxBuffer: REMOTE_ICON_MAX_DATA_URL_BYTES + PROJECT_RECORD_ICON_MAX_VALUE_BYTES + 16 * 1024,
+        maxBuffer: batch.length * (REMOTE_ICON_MAX_DATA_URL_BYTES + PROJECT_RECORD_ICON_MAX_VALUE_BYTES + 16 * 1024),
         encoding: "utf8",
         windowsHide: true,
-      },
-      (error, stdout) => {
-        if (error) {
-          resolve(null);
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout.trim()) as unknown;
-          if (!isResolvedProjectIcon(parsed)) {
-            resolve(null);
-            return;
-          }
-          // Only the icon goes to callers; the record copy is for this brain.
-          const recordValue = (parsed as { recordValue?: unknown }).recordValue;
-          const decoded = recordValue === undefined
-            ? undefined
-            : recordValue && typeof recordValue === "object"
-                && typeof (recordValue as { dataUrl?: unknown }).dataUrl === "string"
-              ? projectRecordIconValue((recordValue as { dataUrl: string }).dataUrl)
-              : null;
-          resolve({
-            icon: { dataUrl: parsed.dataUrl, sourcePath: parsed.sourcePath, mimeType: parsed.mimeType },
-            recordValue: decoded,
-          });
-        } catch {
-          resolve(null);
-        }
-      },
-    );
+      }, (error, stdout) => finish(error ? null : stdout));
+    } catch {
+      finish(null);
+    }
+  }
+}
+
+function runProjectIconWorker(root: string, mode: RemoteProjectIconRecordMode, current: () => boolean): Promise<ProjectIconWorkerAnswer | null> {
+  return new Promise((done) => {
+    iconQueue.push({ root, mode, current, done });
+    // Gather sibling signature reads finishing in nearby event-loop turns.
+    pendingLaunch ??= setTimeout(() => {
+      pendingLaunch = null;
+      launchIconWorkers();
+    }, 5);
   });
 }
 
@@ -1574,7 +1614,7 @@ function runProjectIconWorker(
 const PROJECT_ICON_ANSWER_TTL_MS = 60 * 60_000;
 /**
  * How long a worker may run. The list's caller stops waiting at its own
- * budget (750 ms) and shows no icon, as before, but the worker finishes and
+ * budget and shows no icon, as before, but the worker finishes and
  * its answer serves the next list. Killed at the caller's budget, a worker
  * whose cold start alone took longer (775 ms on a loaded Mac, longer on
  * Windows) never answered, so the icon never came and every list paid for
@@ -1627,8 +1667,10 @@ async function resolveRemoteProjectIconInWorker(
   record: ProjectIconRecordRequest = { mode: "off" },
 ): Promise<ResolvedProjectIcon> {
   if (timeoutMs <= 0) return EMPTY_PROJECT_ICON;
-  const kept = projectIconAnswers.get(projectIconAnswerKey(rootPath, record.mode));
-  if (kept && kept.signature === await projectIconSignature(rootPath, kept.icon.sourcePath)) {
+  const key = projectIconAnswerKey(rootPath, record.mode);
+  const kept = projectIconAnswers.get(key);
+  if (kept && kept.signature === await projectIconSignature(rootPath, kept.icon.sourcePath)
+    && projectIconAnswers.get(key) === kept) {
     if (kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, timeoutMs, record);
     return kept.icon;
   }
@@ -1645,10 +1687,16 @@ function startProjectIconResolve(
   const existing = projectIconResolves.get(key);
   if (existing) return existing;
   const self: { promise: Promise<ResolvedProjectIcon | null> | null } = { promise: null };
+  const deadline = Date.now() + Math.max(timeoutMs, SINGLE_ICON_RESOLVE_BUDGET_MS);
   const resolving = (async () => {
     // Taken before the worker reads, so a change while it runs is not hidden.
     const folders = await projectIconSignature(rootPath, null);
-    const answer = await runProjectIconWorker(rootPath, Math.max(timeoutMs, PROJECT_ICON_WORKER_TIMEOUT_MS), record.mode);
+    let started = false;
+    const answer = await runProjectIconWorker(rootPath, record.mode, () => {
+      started = projectIconResolves.get(key) === self.promise && Date.now() < deadline;
+      return started;
+    });
+    if (!started) return null;
     const icon = answer?.icon ?? null;
     // A worker that failed (it crashed, ran out of time, or printed more than
     // it may) is kept as "no icon" for a minute. Not keeping it made every
@@ -1722,7 +1770,7 @@ async function decorateProjectWithIcon<T extends { rootPath: string; gitOriginUr
     icon: await resolveIconBeforeDeadline(
       resolveRemoteProjectIconInWorker,
       record.rootPath,
-      LIST_ICON_RESOLVE_BUDGET_MS,
+      SINGLE_ICON_RESOLVE_BUDGET_MS,
       projectIconRecordRequest(record, decision, projectRecords),
     ),
   };
@@ -1774,22 +1822,20 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
       icons.set(index, decision.icon);
     }
   }
-  // Validate cached icon signatures in bounded batches. Commit in recency
-  // order so a slow filesystem cannot change which icons fit the byte cap.
+  // Start the async signature reads together. One slow folder must not
+  // hold up the next four. Only the expensive worker misses need a cap.
+  // Commit in recency order regardless of completion order.
   const pending = byRecency.filter(({ index }) => decisions.get(index)?.use !== "record")
     .slice(0, LIST_ICON_COUNT_BUDGET);
-  const batchSize = 4;
-  for (let start = 0; start < pending.length; start += batchSize) {
-    if (bytes >= LIST_ICON_BYTE_BUDGET || Date.now() - startedAt >= resolveBudgetMs) break;
-    const batch = pending.slice(start, start + batchSize);
-    const resolved = await Promise.all(batch.map(({ record, index }) => resolveIconBeforeDeadline(
+  if (bytes < LIST_ICON_BYTE_BUDGET) {
+    const resolved = await Promise.all(pending.map(({ record, index }) => resolveIconBeforeDeadline(
       resolveIcon,
       record.rootPath,
       resolveBudgetMs - (Date.now() - startedAt),
       projectIconRecordRequest(record, decisions.get(index) ?? null, projectRecords),
     )));
     for (const [offset, icon] of resolved.entries()) {
-      const { index } = batch[offset];
+      const { index } = pending[offset];
       const iconBytes = icon.dataUrl
         ? Buffer.byteLength(icon.dataUrl, "utf8")
         : 0;
@@ -2275,7 +2321,7 @@ export function createMultiProjectRpcRequestHandler(
   const registerAccountConfigRoot = options.registerAccountConfigRoot
     ?? registerAccountConfigProjectRoot;
   const registerAccountProjects = (): void => {
-    for (const project of projectRegistry.list()) {
+    for (const project of projectRegistry.list({ skipOrigins: true })) {
       registerAccountConfigRoot(project.rootPath);
     }
   };
@@ -3984,7 +4030,7 @@ export function createMultiProjectRpcRequestHandler(
         },
         adeDir: layout.adeDir,
         socketPath: layout.socketPath,
-        projectCount: projectRegistry.list().length,
+        projectCount: projectRegistry.list({ skipOrigins: true }).length,
         capabilities: sdkCapabilities(),
       };
     }
@@ -5639,7 +5685,7 @@ export function createMultiProjectRpcRequestHandler(
     };
 
     if (method === "projects.list") {
-      const records = projectRegistry.list();
+      const records = await projectRegistry.listForRpc();
       const [decorated, presence] = await Promise.all([
         decorateProjectListWithIcons(records, undefined, undefined, projectRecords),
         readProjectFolderPresence(records),
