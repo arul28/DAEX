@@ -41,6 +41,9 @@ const COUNTDOWN_SECONDS = 3;
 /** Nobody touched the computer for this long: silence is not a yes. */
 const AWAY_MS = 5 * 60_000;
 const ALLOW_SECONDS = 60;
+/** Longer than any step takes. A new line takes the helpers 60 ms, and other characters less. */
+const ACT_TIMEOUT_MS = 60_000;
+const ACT_TIMEOUT_PER_CHARACTER_MS = 100;
 const LOOK_MAX_AGE_MS = 60_000;
 const LOOK_MAX_SIDE = 1_568;
 const MAX_TEXTS = 200;
@@ -580,12 +583,18 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     }
     const { op, text, key, button, count, modifiers, dx, dy } = input;
     session.native.stage({ type: "gate", epoch: armed.epoch });
-    const reply = await session.native.ask({ type: "act", epoch: armed.epoch, op, ...(point ?? {}), text, key, button, count, modifiers, dx, dy }, 60_000);
+    const reply = await session.native.ask({ type: "act", epoch: armed.epoch, op, ...(point ?? {}), text, key, button, count, modifiers, dx, dy }, ACT_TIMEOUT_MS + (text?.length ?? 0) * ACT_TIMEOUT_PER_CHARACTER_MS);
     session.native.stage({ type: "clear", id: "next" });
     if (session.look) session.look.acted = true;
     // The stage can read the stop before the brake's own line arrives.
     if (reply.code === "human_hold_active" && session.generation === generation && machine.session === session) onHumanTakeover(session, "latch", null);
     check(session, generation);
+    if (reply.code === "timeout") {
+      // The helper may still type. This epoch's gate never opens again, so a second try cannot mix with it.
+      session.native.stage({ type: "gate_close" });
+      session.armed = null;
+      throw new CopilotError("copilot_native_failed", "The step took too long, so DAEX stopped it. A part of it may be done: look before you try again.");
+    }
     if (!reply.ok) throw nativeProblem(reply.code);
     session.steps += 1;
     if (point) session.lastPoint = point;

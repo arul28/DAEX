@@ -247,6 +247,23 @@ describe("what the co-pilot may do", () => {
     expect(native.posts).toEqual([]);
   });
 
+  it("ends a step that takes too long, so a second try cannot mix with it", async () => {
+    await service.start(call, { mode: "drive" });
+    const ask = native.ask.bind(native);
+    let late: Promise<unknown> = Promise.resolve();
+    native.ask = async (command) => {
+      if (command.type !== "act") return ask(command);
+      native.ask = ask;
+      late = ask(command);
+      while (native.posts.length < 4) await new Promise((resolve) => setImmediate(resolve));
+      return { ok: false, code: "timeout" };
+    };
+    await expect(service.input(call, { op: "type", text: "twelve chars" })).rejects.toThrow("copilot_native_failed");
+    await service.input(call, { op: "type", text: "ok" });
+    await expect(late).resolves.toMatchObject({ ok: false });
+    expect(native.posts.join("")).toBe("twelok");
+  });
+
   it("sends keys only to the control it checked", async () => {
     await service.start(call, { mode: "drive" });
     for (const step of [{ op: "type", text: "a" }, { op: "press", key: "tab" }] as const) {
