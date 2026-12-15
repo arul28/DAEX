@@ -134,6 +134,8 @@ import { runLaneEnvironmentSetup } from "../../desktop/src/main/services/lanes/l
 import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desktop/src/main/services/adeActions/actionArgs";
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
 import { captureAppControlAnalytics } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
+import { trackCuaCall } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
+import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
@@ -11658,6 +11660,11 @@ export function createAdeRpcRequestHandler(args: {
       const stopTrackingCommand = trackBrainLoopWatchdogCommand(
         domain && domainAction ? `${domain}.${domainAction}` : actionName,
       );
+      // Computer-use telemetry: only what an agent drives, so a person's pane and
+      // its polls stay out. A batch is one call here.
+      const noteCuaCall = actionName === "run_ade_action" && activityCaller(session) === "agent"
+        ? trackCuaCall({ domain, action: domainAction, args: actionArgs.args, scout: runtime.projectId === BOTS_SCOPE_PROJECT_ID })
+        : null;
       try {
         const trustedChatSessionId = TRUSTED_CTO_CHAT_SESSION_BY_REQUEST.get(request) ?? null;
         // Only a read stops when its caller stops waiting (`callerScope.ts`);
@@ -11666,8 +11673,10 @@ export function createAdeRpcRequestHandler(args: {
           ? callAction(actionName, actionArgs, trustedChatSessionId)
           : runWithCaller({ signal: null }, () => callAction(actionName, actionArgs, trustedChatSessionId)));
         noteFileWatchAction(actionName, actionArgs, result);
+        noteCuaCall?.({ result });
         return result;
       } catch (error) {
+        noteCuaCall?.({ error });
         const rawMessage = error instanceof Error ? error.message : String(error);
         // undici's bare `fetch failed` keeps its reason only in the cause
         // chain, which does not cross the wire: name it in the text, so the

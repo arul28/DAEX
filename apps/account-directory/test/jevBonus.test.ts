@@ -1,30 +1,44 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanupJevBonusDays, handleJevBonusRequest, type JevBonusEnv } from "../src/jevBonus";
-import { FakeD1Database } from "./fakeD1";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { sqliteD1 } from "./sqliteD1";
 
 const URL_ = "https://directory.test/jev/systemone";
 const NOW = Date.UTC(2026, 9, 21, 20, 0, 0);
 const QUESTION = { state: "fix the login bug", questions: { pick: { type: "noul", instructions: "Is it a bug?" } } };
 const ANSWER = { model: "jev-1.14.0", answers: { pick: { type: "noul", noul: 0.9 } }, usage: { input_tokens: 300, output_tokens: 20 } };
 
-function makeEnv(overrides: Partial<JevBonusEnv> = {}): JevBonusEnv & { DB: FakeD1Database } {
+/** 1x1 is enough: the Worker reads the format, TypeSafe the size. */
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+const VISION = {
+  state: { screen: "img-a3f1c2e8" },
+  questions: { icon: { type: "noul", instructions: "Is `screen` a gear icon?" } },
+  assets: { "img-a3f1c2e8": { type: "image", format: "png", data_base64: PNG.toString("base64") } },
+};
+const IMAGES_ON = { "TypeSafe-Danger-Zone-Images": "true" };
+
+type TestEnv = JevBonusEnv & { count: (row: string, day?: string) => number };
+
+function makeEnv(overrides: Partial<JevBonusEnv> = {}): TestEnv {
+  const db = sqliteD1();
   return {
     CLERK_JWKS_URL: jwksEndpoint(),
     CLERK_ISSUER: ISSUER,
     CLERK_OAUTH_CLIENT_ID: OAUTH_CLIENT_ID,
-    DB: new FakeD1Database(),
+    DB: db.DB,
+    count: (row: string, day = "2026-10-21") =>
+      Number(db.rows("select count from jev_bonus_days where day = ? and user_id = ?", day, row)[0]?.count ?? 0),
     JEV_API_KEY: "ts-test-key",
     ...overrides,
-  } as JevBonusEnv & { DB: FakeD1Database };
+  } as TestEnv;
 }
 
-async function post(env: JevBonusEnv, args: { body?: unknown; sub?: string; signedIn?: boolean; method?: string } = {}): Promise<Response> {
-  const headers: Record<string, string> = { "content-type": "application/json" };
+async function post(env: JevBonusEnv, args: { body?: unknown; sub?: string; signedIn?: boolean; method?: string; headers?: Record<string, string>; form?: FormData } = {}): Promise<Response> {
+  const headers: Record<string, string> = { ...(args.form ? {} : { "content-type": "application/json" }), ...args.headers };
   if (args.signedIn !== false) headers.authorization = `Bearer ${await mintToken({ sub: args.sub ?? "user_1" })}`;
   const method = args.method ?? "POST";
   return handleJevBonusRequest(
-    new Request(URL_, { method, headers, body: method === "POST" ? JSON.stringify(args.body ?? QUESTION) : undefined }),
+    new Request(URL_, { method, headers, body: method === "POST" ? args.form ?? JSON.stringify(args.body ?? QUESTION) : undefined }),
     env,
     NOW,
   );
@@ -55,7 +69,7 @@ function upstreamBodyFails() {
 }
 
 /** The account claim succeeds; the fleet-wide claim right after it throws. */
-function failSecondClaim(env: JevBonusEnv & { DB: FakeD1Database }) {
+function failSecondClaim(env: TestEnv) {
   const prepare = env.DB.prepare.bind(env.DB);
   let claims = 0;
   env.DB.prepare = ((sql: string) => {
@@ -112,6 +126,62 @@ describe("POST /jev/systemone", () => {
     expect(calls).toHaveLength(3);
   });
 
+  it("gives a paid plan its own cap, and a past-due one the free cap", async () => {
+    quiet();
+    upstream();
+    const env = makeEnv({ JEV_BONUS_DAILY_LIMIT: "1", JEV_BONUS_DAILY_LIMIT_PRO: "3" });
+    for (const [user, status] of [["user_pro", "active"], ["user_late", "past_due"]]) {
+      await env.DB.prepare(`insert into cloud_accounts (user_id, plan, paid_plan, stripe_status, included_milli, period_start, period_end, created_at, updated_at)
+        values (?, 'paid', 'pro', ?, 0, 0, 0, 0, 0)`).bind(user, status).run();
+    }
+    expect((await post(env, { sub: "user_pro" })).headers.get("x-ade-jev-remaining")).toBe("2");
+    expect((await post(env, { sub: "user_late" })).headers.get("x-ade-jev-remaining")).toBe("0");
+    expect((await post(env, { sub: "user_late" })).status).toBe(429);
+  });
+
+  it("stops the fleet once the day's input tokens are spent, however few the calls", async () => {
+    quiet();
+    const calls = upstream();
+    const env = makeEnv({ JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT: "300" });
+    expect((await post(env, { sub: "user_1" })).status).toBe(200);
+    expect(env.count("__input_tokens__")).toBe(300);
+    expect((await post(env, { sub: "user_2" })).status).toBe(429);
+    expect(env.count("user_2")).toBe(0);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("forwards an opted-in image as checked base64, from JSON or multipart alike", async () => {
+    quiet();
+    const calls = upstream();
+    const env = makeEnv();
+    expect((await post(env, { body: { ...VISION, webhook: "x" }, headers: IMAGES_ON })).status).toBe(200);
+    const form = new FormData();
+    form.append("request", JSON.stringify({ ...VISION, assets: { "img-a3f1c2e8": { part: "shot" } } }));
+    form.append("shot", new Blob([PNG], { type: "image/png" }), "shot.png");
+    expect((await post(env, { form, headers: IMAGES_ON })).status).toBe(200);
+    for (const [, init] of calls) {
+      expect((init!.headers as Record<string, string>)["TypeSafe-Danger-Zone-Images"]).toBe("true");
+      expect(JSON.parse(String(init!.body))).toEqual({ model: "jev-latest", ...VISION });
+    }
+    expect(calls).toHaveLength(2);
+  });
+
+  const asset = VISION.assets["img-a3f1c2e8"];
+  it.each([
+    ["an image with no opt-in header", VISION, {}, {}, 400],
+    ["bytes that are not PNG or JPEG", { ...VISION, assets: { "img-a3f1c2e8": { ...asset, data_base64: Buffer.from("GIF89a, not a png at all").toString("base64") } } }, IMAGES_ON, {}, 400],
+    ["an image no question names", { ...VISION, state: "nothing here" }, IMAGES_ON, {}, 400],
+    ["one image named many times", { ...VISION, state: Array(9).fill("img-a3f1c2e8").join(" ") }, IMAGES_ON, {}, 400],
+    ["a body past the image cap", VISION, IMAGES_ON, { JEV_BONUS_MAX_IMAGE_BODY_BYTES: "100" }, 413],
+  ] as const)("refuses %s, with no call made or counted", async (_label, body, headers, overrides, status) => {
+    quiet();
+    const calls = upstream();
+    const env = makeEnv(overrides);
+    expect((await post(env, { body, headers })).status).toBe(status);
+    expect(calls).toHaveLength(0);
+    expect(env.count("user_1")).toBe(0);
+  });
+
   it("stops every account at the fleet ceiling", async () => {
     quiet();
     upstream();
@@ -119,7 +189,7 @@ describe("POST /jev/systemone", () => {
     expect((await post(env, { sub: "user_1" })).status).toBe(200);
     expect((await post(env, { sub: "user_2" })).status).toBe(429);
     // The refused account's own slot was given back.
-    expect(env.DB.jevBonusDays.get("2026-10-21|user_2")).toBe(0);
+    expect(env.count("user_2")).toBe(0);
   });
 
   it.each([
@@ -130,8 +200,10 @@ describe("POST /jev/systemone", () => {
     ["a Jev outage", () => upstream(500, { error: "nope" }), 502],
     // One request refused, not an outage: a 400 keeps the brain's breaker closed.
     ["a request Jev refuses (451)", () => upstream(451, { error: "nope" }), 400],
+    // An image past TypeSafe's limits: the caller's, not an outage.
+    ["an image Jev finds too large (413)", () => upstream(413, { error: "nope" }), 400],
     ["a reply body that fails to read", () => upstreamBodyFails(), 502],
-    ["a fleet count that cannot be written", (env: JevBonusEnv & { DB: FakeD1Database }) => {
+    ["a fleet count that cannot be written", (env: TestEnv) => {
       upstream();
       failSecondClaim(env);
     }, 503],
@@ -140,15 +212,16 @@ describe("POST /jev/systemone", () => {
     const env = makeEnv({ JEV_BONUS_DAILY_LIMIT: "1" });
     arrange(env);
     expect((await post(env)).status).toBe(status);
-    expect(env.DB.jevBonusDays.get("2026-10-21|user_1")).toBe(0);
-    expect(env.DB.jevBonusDays.get("2026-10-21|__all__") ?? 0).toBe(0);
+    expect(env.count("user_1")).toBe(0);
+    expect(env.count("__all__")).toBe(0);
   });
 
   it("sweeps day rows older than a week", async () => {
     const env = makeEnv();
-    env.DB.jevBonusDays.set("2026-10-10|user_1", 5);
-    env.DB.jevBonusDays.set("2026-10-20|user_1", 5);
+    for (const day of ["2026-10-10", "2026-10-20"]) {
+      await env.DB.prepare("insert into jev_bonus_days (day, user_id, count) values (?, 'user_1', 5)").bind(day).run();
+    }
     await cleanupJevBonusDays(env, NOW);
-    expect([...env.DB.jevBonusDays.keys()]).toEqual(["2026-10-20|user_1"]);
+    expect([env.count("user_1", "2026-10-10"), env.count("user_1", "2026-10-20")]).toEqual([0, 5]);
   });
 });

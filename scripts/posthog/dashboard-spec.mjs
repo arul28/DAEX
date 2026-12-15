@@ -29,6 +29,11 @@ export const EVENTS = Object.freeze({
   ACCOUNT_SESSION_UNREADABLE: "ade_account_session_unreadable",
   // One per resource-pressure episode, from the machine brain's five-minute sample.
   RESOURCE_PRESSURE: "ade_resource_pressure",
+  // Computer use: half-hour rollups, so every sum weighs by `call_count`.
+  CUA_OBSERVE: "cua_observe",
+  CUA_ACTION: "cua_action",
+  CUA_REPLAY: "cua_replay",
+  CUA_JEV_ROUTE: "cua_jev_route",
   // Recorded server-side by the account-directory Worker's Clerk webhook.
   SIGNED_UP: "ade_signed_up",
   ACCOUNT_DELETED: "ade_account_deleted",
@@ -47,6 +52,7 @@ export const EVENTS = Object.freeze({
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
   FREE_MODELS_REFUSED: "ade_free_models_refused",
+  JEV_BONUS: "ade_jev_bonus",
   UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
@@ -166,6 +172,19 @@ export const PROPERTIES = Object.freeze({
   KIND: "kind",
   SEVERITY: "severity",
   EXCEPTION_FINGERPRINT: "$exception_fingerprint",
+  // Computer use (`cua_*`): the screen an agent drove, not the DAEX client (`surface`).
+  CUA_SURFACE: "cua_surface",
+  ACTION_KIND: "action_kind",
+  SAFETY_BLOCKED: "safety_blocked",
+  CALL_COUNT: "call_count",
+  DURATION_MS: "duration_ms",
+  P95_MS: "p95_ms",
+  EST_TOKENS: "est_tokens",
+  // `ade_jev_bonus`: answered calls are sampled, so counts sum the weight.
+  RESULT: "result",
+  REASON: "reason",
+  SAMPLE_WEIGHT: "sample_weight",
+  PLAN: "plan",
 });
 
 /**
@@ -230,6 +249,7 @@ const BACKGROUND_EVENT_NAMES = Object.freeze([
   EVENTS.BRAIN_RECOVERED, EVENTS.RENDERER_RECOVERED, EVENTS.PUBLISH_FAILING, EVENTS.RELAY_SUPPRESSED,
   EVENTS.ACCOUNT_SESSION_UNREADABLE, EVENTS.TOOL_FETCHED, EVENTS.BRAIN_ACTION_FAILED,
   EVENTS.RESOURCE_PRESSURE,
+  EVENTS.CUA_OBSERVE, EVENTS.CUA_ACTION, EVENTS.CUA_REPLAY, EVENTS.CUA_JEV_ROUTE,
   EVENTS.MOBILE_ERROR, EVENTS.EXCEPTION, "$identify",
 ]);
 /**
@@ -368,7 +388,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
   EVENTS.GITHUB_APP_CONNECT,
-  EVENTS.FREE_MODELS_REFUSED,
+  EVENTS.FREE_MODELS_REFUSED, EVENTS.JEV_BONUS,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -1640,6 +1660,61 @@ export const dashboardSpec = Object.freeze({
             display: "ActionsBarValue",
             breakdownLimit: 30,
           }),
+        ),
+      ],
+    },
+    {
+      key: "computer-use",
+      name: "ADE · Computer use",
+      description: "How fast and how reliable each screen is that agents read and drive (`cua_observe`, `cua_action`), and who the Jev bonus refuses. Each event is a half hour of calls, so every figure weighs by `call_count`.",
+      pinned: false,
+      insights: [
+        insight(
+          "cua-calls-by-surface",
+          "Computer use speed and failures by screen",
+          "Reads and actions per screen over the last 14 days: calls, mean time, the worst half hour's p95, tokens a read costs the agent, and the share of calls that failed.",
+          hogqlTable([
+            `select event, properties.${PROPERTIES.CUA_SURFACE} as screen, sum(toFloat(properties.${PROPERTIES.CALL_COUNT})) as calls,`,
+            `  round(sum(toFloat(properties.${PROPERTIES.DURATION_MS}) * toFloat(properties.${PROPERTIES.CALL_COUNT})) / calls) as mean_ms,`,
+            `  max(toFloat(properties.${PROPERTIES.P95_MS})) as worst_p95_ms,`,
+            `  round(avg(toFloat(properties.${PROPERTIES.EST_TOKENS}))) as tokens_per_read,`,
+            `  round(100 * sumIf(toFloat(properties.${PROPERTIES.CALL_COUNT}), isNotNull(properties.${PROPERTIES.ERROR_CODE})) / calls, 1) as failed_pct`,
+            "from events",
+            `where event in ('${EVENTS.CUA_OBSERVE}', '${EVENTS.CUA_ACTION}') and timestamp > now() - interval 14 day and {filters}`,
+            "group by event, screen",
+            "order by calls desc",
+            "limit 50",
+          ].join("\n")),
+        ),
+        insight(
+          "cua-failures-by-code",
+          "Computer use failures by screen and code",
+          "What failed on each screen over the last 14 days, by action and authored error code. `uncoded` is a failure the service gave no code.",
+          hogqlTable([
+            `select properties.${PROPERTIES.CUA_SURFACE} as screen, ifNull(properties.${PROPERTIES.ACTION_KIND}, 'read') as action,`,
+            `  properties.${PROPERTIES.ERROR_CODE} as code, properties.${PROPERTIES.SAFETY_BLOCKED} as safety_blocked,`,
+            `  sum(toFloat(properties.${PROPERTIES.CALL_COUNT})) as calls, count(distinct coalesce(properties.${PROPERTIES.MACHINE_ID}, distinct_id)) as machines`,
+            "from events",
+            `where event in ('${EVENTS.CUA_OBSERVE}', '${EVENTS.CUA_ACTION}') and timestamp > now() - interval 14 day`,
+            `  and isNotNull(properties.${PROPERTIES.ERROR_CODE}) and {filters}`,
+            "group by screen, action, code, safety_blocked",
+            "order by calls desc",
+            "limit 50",
+          ].join("\n")),
+        ),
+        insight(
+          "jev-bonus-by-result",
+          "Jev bonus calls and refusals",
+          "Jev calls on DAEX's key over the last 14 days, by plan, text or vision, and why one was refused. Answered calls are sampled, so `calls` is an estimate; a refusal counts once per account, reason and hour.",
+          hogqlTable([
+            `select properties.${PROPERTIES.RESULT} as result, properties.${PROPERTIES.REASON} as reason, properties.${PROPERTIES.PLAN} as plan, properties.${PROPERTIES.MODE} as mode,`,
+            `  sum(toFloat(properties.${PROPERTIES.SAMPLE_WEIGHT})) as calls, count(distinct distinct_id) as accounts`,
+            "from events",
+            `where event = '${EVENTS.JEV_BONUS}' and timestamp > now() - interval 14 day and {filters}`,
+            "group by result, reason, plan, mode",
+            "order by calls desc",
+            "limit 50",
+          ].join("\n")),
         ),
       ],
     },

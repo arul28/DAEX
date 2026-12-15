@@ -37,6 +37,7 @@ import {
   sanitizeProductAnalyticsProperties,
   SEPARATE_ALLOWANCE_EVENTS,
 } from "./productAnalyticsPolicy";
+import { flushCuaAnalytics } from "./cuaProductAnalytics";
 import { sanitizeAiGenerationProperties } from "./aiGenerationPolicy";
 import { sanitizeExceptionProperties } from "./exceptionPolicy";
 import { sanitizeSurveyEventProperties } from "./surveyAnalyticsPolicy";
@@ -1477,6 +1478,7 @@ export function createProductAnalyticsService(args: ProductAnalyticsServiceArgs)
   };
 
   const shutdown = async (): Promise<void> => {
+    flushCuaAnalytics();
     activeReplaySessionId = null;
     activeReplayDistinctId = null;
     stopOptOutWatcher();

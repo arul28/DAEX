@@ -6,7 +6,7 @@ properties it may carry (beyond the common ones listed at the top of the file).
 `docs/logging.md` holds the privacy rules, consent, budgets and architecture;
 this folder is the catalog.
 
-Event names (`ade_*`), survey prefixes (`[ade:pmf]`), and the names of PostHog
+Event names (`ade_*`, `cua_*` for computer use), survey prefixes (`[ade:pmf]`), and the names of PostHog
 objects (dashboards `ADE · …`, transformations, scouts) keep the old product
 name on purpose: renaming them would break every series and saved query.
 

@@ -631,3 +631,60 @@ export function captureUpdateControl(
     });
   })());
 }
+
+/* ---- The Jev bonus (`jevBonus.ts`) ---- */
+
+/** Answered calls sent to PostHog: one in this many, carried as `sample_weight`. */
+const JEV_SAMPLE_WEIGHT = 100;
+const JEV_REFUSAL_KEYS_MAX = 1_000;
+/** Refusals this isolate already sent this hour: a client that retries in a loop costs one event. */
+const jevRefusalsSent = new Set<string>();
+
+export type JevBonusCall = {
+  status: number;
+  /** Why the call got no answer; absent on an answer. */
+  reason?: string;
+  plan?: CloudPlanId;
+  mode?: "text" | "vision";
+  inputTokens?: number;
+  durationMs: number;
+};
+
+/**
+ * One `ade_jev_bonus` per account, reason and hour for a call with no answer,
+ * and a sample of the answered ones: at the fleet's daily ceiling, one event a
+ * call would be the largest event ADE sends. Sum `sample_weight` to count calls.
+ */
+export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, call: JevBonusCall, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const refusalKey = call.reason
+    ? `${userId}:${call.reason}:${call.mode ?? ""}:${Math.floor(now / HOUR_MS)}`
+    : null;
+  if (refusalKey) {
+    if (jevRefusalsSent.has(refusalKey)) return;
+    if (jevRefusalsSent.size >= JEV_REFUSAL_KEYS_MAX) jevRefusalsSent.clear();
+    jevRefusalsSent.add(refusalKey);
+  } else if (Math.random() * JEV_SAMPLE_WEIGHT >= 1) {
+    return;
+  }
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_jev_bonus",
+      distinct_id: await accountDistinctId(userId),
+      uuid: refusalKey ? await uuidFromSeed(`ade-jev-bonus-v1:${refusalKey}`) : crypto.randomUUID(),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        result: call.reason ? "refused" : "answered",
+        status: call.status,
+        ...(call.reason ? { reason: call.reason } : {}),
+        ...(call.plan ? { plan: call.plan } : {}),
+        ...(call.mode ? { mode: call.mode } : {}),
+        ...(call.inputTokens !== undefined ? { input_tokens: call.inputTokens } : {}),
+        latency_ms: call.durationMs,
+        sample_weight: refusalKey ? 1 : JEV_SAMPLE_WEIGHT,
+        $geoip_disable: true,
+      },
+    });
+  })());
+}

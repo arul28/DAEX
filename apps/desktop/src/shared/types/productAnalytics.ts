@@ -30,6 +30,12 @@ export const PRODUCT_ANALYTICS_EVENTS = [
   // write-ahead log or the brain's own CPU), from the brain's five-minute
   // sample (`resourcePressureMonitor.ts`). Brain only; never accepted over IPC.
   "ade_resource_pressure",
+  // Computer use, per screen DAEX drives: rollups from `cuaProductAnalytics.ts`.
+  // Main-process and brain only; never accepted over IPC.
+  "cua_observe",
+  "cua_action",
+  "cua_replay",
+  "cua_jev_route",
   // PostHog's own survey events, spelled exactly as PostHog's survey results
   // read them. Main-process only (`surveyService.ts`).
   "survey shown",

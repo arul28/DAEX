@@ -22,6 +22,19 @@ import {
   RENDERER_GONE_UNKNOWN_REASON,
 } from "../../rendererCrashRecovery";
 import type { ToolErrorKind } from "../../../shared/types";
+import {
+  CUA_ACTION_KINDS,
+  CUA_BACKENDS,
+  CUA_CONFIDENCE_BUCKETS,
+  CUA_DIFF_MODES,
+  CUA_EFFECT_STATUSES,
+  CUA_EXECUTION_TIERS,
+  CUA_JEV_CAP_REASONS,
+  CUA_JEV_MODES,
+  CUA_JEV_ROUTES,
+  CUA_REPLAY_OUTCOMES,
+  CUA_SURFACES,
+} from "../../../shared/types/cuaTelemetry";
 import { JEV_FEATURES, JEV_KEY_SKIP_REASONS } from "../../../shared/types/jev";
 import { ADE_ACTION_DOMAIN_NAMES } from "../adeActions/domains";
 import { APPLE_DEVICE_ANALYTICS_OUTCOMES } from "../../../shared/types/iosSimulator";
@@ -62,6 +75,8 @@ export const INTERNAL_ONLY_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_tool_fetched",
   "ade_brain_action_failed",
   "ade_resource_pressure",
+  // Rolled up from agents' calls in the brain or main.
+  "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
   // Survey events come only from the main process's survey service, which
   // checks every answer against the survey it showed.
   "survey shown", "survey dismissed", "survey sent",
@@ -81,6 +96,9 @@ export const SEPARATE_ALLOWANCE_EVENTS: ReadonlySet<ProductAnalyticsEventName> =
   "$ai_generation",
   // Billed against error tracking (100,000 exceptions a month free).
   "$exception",
+  // Rollups of agents' calls: a long computer-use day must not spend what the
+  // facts about people share. Their own daily budgets below still bound them.
+  "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
 ]);
 
 export const EVENT_DAILY_BUDGETS: Record<ProductAnalyticsEventName, number> = {
@@ -118,6 +136,12 @@ export const EVENT_DAILY_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   // One per episode, and the brain dedupes per kind for six hours, so a machine
   // that stays short of memory all day sends at most four.
   ade_resource_pressure: 4,
+  // One per distinct set of dimensions per half hour (`cuaProductAnalytics.ts`),
+  // whatever the number of calls in it.
+  cua_observe: 150,
+  cua_action: 250,
+  cua_replay: 100,
+  cua_jev_route: 100,
   // At most one survey shows per 21 days; these caps only stop a broken
   // renderer from repeating one.
   "survey shown": 3,
@@ -165,6 +189,11 @@ export const EVENT_MINUTE_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   // ceiling is what stops the first minute of an outage from spending the day.
   ade_brain_action_failed: 3,
   ade_resource_pressure: 1,
+  // A window is sent at once; what does not fit waits for the next one.
+  cua_observe: 30,
+  cua_action: 50,
+  cua_replay: 20,
+  cua_jev_route: 20,
   "survey shown": 2,
   "survey dismissed": 2,
   "survey sent": 2,
@@ -182,6 +211,8 @@ const STRING_PROPERTIES = new Set([
   "kind", "severity", "emulator_count", "top_table", "ram_gb_bucket",
   "heap_mb_bucket", "heap_pct_bucket", "transcript_bucket", "chat_pane_bucket",
   "hot_spare", "background_setup", "cloud_snapshot",
+  "cua_surface", "backend", "diff_mode", "action_kind", "effect_status", "execution_tier", "confidence_bucket",
+  "route", "cap_hit_reason",
 ]);
 const NUMBER_PROPERTIES = new Set([
   "sent_count", "dropped_count", "interaction_count", "session_count", "chat_session_count",
@@ -192,11 +223,14 @@ const NUMBER_PROPERTIES = new Set([
   "failing_minutes", "attempt",
   "time_since_install_seconds",
   "available_pct", "ade_mb", "ade_pct_of_ram",
+  "p95_ms", "element_count", "payload_bytes", "est_tokens", "settle_ms", "batch_size", "step_count", "saved_ms", "heal_ms",
+  "latency_ms", "input_tokens",
   ...JEV_DAILY_PROPERTIES,
 ]);
 const BOOLEAN_PROPERTIES = new Set([
   "recoverable", "recovered", "paired", "cached_data", "is_packaged", "native_staging_completed",
   "dev_brain_running", "replay_active", "layer_applied",
+  "unchanged", "cached", "safety_blocked",
 ]);
 
 // Actions emitted only by daemon services (not user-mutation ledger rows) that
@@ -818,6 +852,21 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     // and how much of it ADE's own processes held. Numbers and one closed enum.
     "ram_gb_bucket", "available_pct", "ade_mb", "ade_pct_of_ram",
   ]),
+  // `cua_surface` is the screen an agent drove (`surface` is the DAEX client).
+  // Closed words, an authored error code and means of numbers; never screen
+  // text, labels, URLs, titles or app names.
+  cua_observe: new Set([
+    "cua_surface", "backend", "diff_mode", "unchanged", "cached", "error_code",
+    "call_count", "duration_ms", "p95_ms", "element_count", "payload_bytes", "est_tokens",
+  ]),
+  cua_action: new Set([
+    "cua_surface", "backend", "action_kind", "effect_status", "execution_tier", "confidence_bucket", "safety_blocked",
+    "error_code", "call_count", "duration_ms", "p95_ms", "settle_ms", "batch_size",
+  ]),
+  cua_replay: new Set(["cua_surface", "outcome", "call_count", "step_count", "saved_ms", "heal_ms"]),
+  cua_jev_route: new Set([
+    "cua_surface", "route", "mode", "cap_hit_reason", "call_count", "latency_ms", "p95_ms", "input_tokens",
+  ]),
   // Survey properties are PostHog's `$survey_*` set, built from the survey
   // payload by `sanitizeSurveyEventProperties`, never from `properties`.
   "survey shown": new Set(),
@@ -1131,6 +1180,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "prompt_third", "from_pill", "from_dashboard",
     "accepted", "refused_invalid_code", "refused_unknown_code", "refused_own_code", "refused_already_referred",
     "refused_mutual", "refused_too_late", "refused_rate_limited", "refused_unavailable",
+    // What a saved computer-use sequence did (`cua_replay`).
+    ...CUA_REPLAY_OUTCOMES,
   ]),
   provider: PROVIDER_VALUES,
   model_family: new Set([
@@ -1157,7 +1208,7 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "browser", "device_code",
   ]),
   // `cloud` | `own_machine`: which kind of machine a remote connect was to (action "remote_connect").
-  mode: new Set(["direct", "relay", "local", "remote", "manual", "automatic", "attached", "embedded", "cloud", "own_machine"]),
+  mode: new Set(["direct", "relay", "local", "remote", "manual", "automatic", "attached", "embedded", "cloud", "own_machine", ...CUA_JEV_MODES]),
   entry_point: new Set([
     "project_file", "environment", "app_icon", "machine_runtime", "project_runtime", "hosted_web_client",
     "local", "remote",
@@ -1217,6 +1268,15 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   hot_spare: new Set<string>(HOT_SPARE_ANALYTICS_VALUES),
   background_setup: new Set<string>(BACKGROUND_SETUP_ANALYTICS_VALUES),
   cloud_snapshot: new Set<string>(CLOUD_SNAPSHOT_ANALYTICS_VALUES),
+  cua_surface: new Set<string>(CUA_SURFACES),
+  backend: new Set<string>(CUA_BACKENDS),
+  diff_mode: new Set<string>(CUA_DIFF_MODES),
+  action_kind: new Set<string>(CUA_ACTION_KINDS),
+  effect_status: new Set<string>(CUA_EFFECT_STATUSES),
+  execution_tier: new Set<string>(CUA_EXECUTION_TIERS),
+  confidence_bucket: new Set<string>(CUA_CONFIDENCE_BUCKETS),
+  route: new Set<string>(CUA_JEV_ROUTES),
+  cap_hit_reason: new Set<string>(CUA_JEV_CAP_REASONS),
 };
 
 export function safeProductAnalyticsString(value: ProductAnalyticsPropertyValue): string | null {
@@ -1279,11 +1339,7 @@ function safeStringProperty(
     const frame = value.trim();
     return BRAIN_FRAME_VALUE.test(frame) ? frame : null;
   }
-  if (key === "error_code") {
-    if (typeof value !== "string" || value.length > 256) return null;
-    const normalized = value.trim().toLowerCase();
-    return ERROR_CODE_VALUE.test(normalized) ? normalized : null;
-  }
+  if (key === "error_code") return safeErrorCode(value);
   const safe = safeProductAnalyticsString(value);
   if (!safe) return null;
   if (key === "reason" && event === "ade_feature_used") {
@@ -1291,6 +1347,13 @@ function safeStringProperty(
   }
   const allowlist = SAFE_STRING_VALUES[key];
   return !allowlist || allowlist.has(safe) ? safe : null;
+}
+
+/** An error code in its sendable shape, or null for anything that is not one. */
+export function safeErrorCode(value: unknown): string | null {
+  if (typeof value !== "string" || value.length > 256) return null;
+  const normalized = value.trim().toLowerCase();
+  return ERROR_CODE_VALUE.test(normalized) ? normalized : null;
 }
 
 /**
@@ -1305,6 +1368,7 @@ const BACKGROUND_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_brain_recovered", "ade_renderer_recovered", "ade_publish_failing", "ade_relay_suppressed",
   "ade_account_session_unreadable", "ade_tool_fetched", "ade_brain_action_failed",
   "ade_resource_pressure",
+  "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
   "$exception",
 ]);
 

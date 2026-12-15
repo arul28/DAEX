@@ -200,6 +200,8 @@ export function logModelRegistryRequest(args: {
 export function logJevBonusRequest(args: {
   status: number;
   reason?: string;
+  plan?: string;
+  mode?: "text" | "vision";
   upstreamStatus?: number;
   inputTokens?: number;
   outputTokens?: number;
@@ -211,6 +213,8 @@ export function logJevBonusRequest(args: {
     kind: "jev_bonus_request",
     status: args.status,
     ...(args.reason ? { reason: args.reason } : {}),
+    ...(args.plan ? { plan: args.plan } : {}),
+    ...(args.mode ? { mode: args.mode } : {}),
     ...(args.upstreamStatus != null ? { upstreamStatus: args.upstreamStatus } : {}),
     ...(args.inputTokens != null ? { inputTokens: args.inputTokens } : {}),
     ...(args.outputTokens != null ? { outputTokens: args.outputTokens } : {}),

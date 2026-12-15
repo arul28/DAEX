@@ -116,7 +116,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isMusicDeveloperTokenRequest(url)) return handleMusicDeveloperTokenRequest(request, env);
   // The Jev bonus: account bearer, POST only, no CORS — the ADE brain is the
   // only caller. It forwards to TypeSafe with ADE's key under a daily cap.
-  if (isJevBonusRequest(url)) return handleJevBonusRequest(request, env);
+  if (isJevBonusRequest(url)) return handleJevBonusRequest(request, env, Date.now(), held.waitUntil);
   // The newest ADE build on each track, for the phone's and the web's
   // "Update & restart" on other machines: account bearer, GET only, the
   // directory's exact-origin CORS for the web client.
