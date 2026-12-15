@@ -37,20 +37,25 @@ import {
 } from "../../../shared/types/cuaTelemetry";
 import type { ProductAnalyticsCapture, ProductAnalyticsCaptureResult, ProductAnalyticsSurface } from "../../../shared/types/productAnalytics";
 
-type CuaAnalytics = { captureInternal(input: ProductAnalyticsCapture): ProductAnalyticsCaptureResult };
+type CuaAnalytics = {
+  captureInternal(input: ProductAnalyticsCapture): ProductAnalyticsCaptureResult;
+  getExportConsentSince(): string | null;
+};
 type CuaEventName = "cua_observe" | "cua_action" | "cua_replay" | "cua_jev_route";
 type Dimensions = Record<string, string | boolean | undefined>;
 type Numbers = Record<string, number | null | undefined>;
 
 const ROLLUP_WINDOW_MS = 30 * 60_000;
 const MAX_ROLLUPS = 100;
-const MAX_LATENCIES = 500;
+const MAX_LATENCIES = 200;
 
 type Rollup = {
   event: CuaEventName;
+  startedAt: number;
   dimensions: Dimensions;
   count: number;
   sums: Map<string, { total: number; count: number }>;
+  /** An even sample of the window's calls. */
   latencies: number[];
 };
 
@@ -73,7 +78,7 @@ function add(event: CuaEventName, dimensions: Dimensions, numbers: Numbers): voi
     if (rollups.size >= MAX_ROLLUPS) flushCuaAnalytics();
     // Still full: PostHog refuses to take more right now, and the oldest are the least useful.
     if (rollups.size >= MAX_ROLLUPS) rollups.clear();
-    rollup = { event, dimensions, count: 0, sums: new Map(), latencies: [] };
+    rollup = { event, startedAt: Date.now(), dimensions, count: 0, sums: new Map(), latencies: [] };
     rollups.set(key, rollup);
   }
   rollup.count += 1;
@@ -83,7 +88,9 @@ function add(event: CuaEventName, dimensions: Dimensions, numbers: Numbers): voi
     sum.total += value;
     sum.count += 1;
     rollup.sums.set(name, sum);
-    if ((name === "duration_ms" || name === "latency_ms") && rollup.latencies.length < MAX_LATENCIES) rollup.latencies.push(value);
+    if (name !== "duration_ms" && name !== "latency_ms") continue;
+    const slot = rollup.latencies.length < MAX_LATENCIES ? rollup.latencies.length : Math.floor(Math.random() * sum.count);
+    if (slot < MAX_LATENCIES) rollup.latencies[slot] = value;
   }
   if (!timer) {
     timer = setTimeout(flushCuaAnalytics, ROLLUP_WINDOW_MS);
@@ -112,7 +119,11 @@ export function flushCuaAnalytics(): void {
   timer = null;
   const window = rollups;
   rollups = new Map();
+  if (!window.size) return;
+  // Calls made while analytics was off stay here, also when it is on again by now.
+  const consentSince = Date.parse(sink?.getExportConsentSince() ?? "");
   for (const [key, rollup] of window) {
+    if (!(rollup.startedAt >= consentSince)) continue;
     // Refused only for this minute (a budget, or another process held the state file): try again next window.
     if (send(rollup)?.reason === "rate_limited") rollups.set(key, rollup);
   }
@@ -415,7 +426,8 @@ export function trackCuaCall(
       const backend: CuaBackend = result?.source === "android-cli" ? "android_cli" : target.backend;
       const fact = { surface: target.surface, backend, durationMs };
       const observation = kind ? fields(result?.observation) : result;
-      if (observation && (typeof observation.screenshotUnavailable === "string" || typeof result?.observationError === "string")) {
+      // After an action, a failed read is `observation: null` with the reason beside it.
+      if (typeof observation?.screenshotUnavailable === "string" || typeof result?.observationError === "string") {
         recordCuaFallback({ ...fact, kind: "capture" });
       }
       if (observation?.truncatedReason === "timeout" || observation?.truncatedReason === "stalled") {

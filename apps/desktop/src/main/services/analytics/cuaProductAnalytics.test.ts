@@ -11,13 +11,16 @@ import { connectCuaAnalytics, flushCuaAnalytics, resetCuaAnalyticsForTesting, tr
 import { sanitizeProductAnalyticsProperties } from "./productAnalyticsPolicy";
 
 const SECRET = "Pay_Jane_Doe_4111";
+let consentSince: string | null;
 let sent: Array<{ event: string; properties: Record<string, unknown> }>;
 
 beforeEach(() => {
   resetCuaAnalyticsForTesting();
   captureProblem.mockReset();
   sent = [];
+  consentSince = new Date(0).toISOString();
   connectCuaAnalytics({
+    getExportConsentSince: () => consentSince,
     captureInternal: (input: ProductAnalyticsCapture) => {
       sent.push({ event: input.event, properties: sanitizeProductAnalyticsProperties(input.event, input.properties) });
       return { accepted: true, reason: "accepted" };
@@ -48,6 +51,14 @@ describe("computer-use telemetry at the action endpoint", () => {
       { event: "cua_action", properties: expect.objectContaining({ error_code: "mac_desktop_user_has_control", safety_blocked: true }) },
       { event: "cua_action", properties: expect.objectContaining({ cua_surface: "app_control", action_kind: "batch", batch_size: 3, error_code: "batch_guard" }) },
     ]);
+  });
+
+  it("never sends what happened while analytics was off, even once it is on", () => {
+    consentSince = null;
+    call("cloud_phone", "look", {}, { result: {} });
+    consentSince = new Date(Date.now() + 1_000).toISOString();
+    flushCuaAnalytics();
+    expect(sent).toEqual([]);
   });
 
   it("opens one Sentry issue for a driver that keeps failing, and none for an agent's own misses", () => {
