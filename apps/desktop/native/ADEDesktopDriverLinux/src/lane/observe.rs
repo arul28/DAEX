@@ -116,18 +116,23 @@ impl Lane {
         } else {
             None
         };
-        let shot = screenshot_path.clone().unwrap_or_else(|| self.dir.join(format!("observe-{obs_id}.png")).display().to_string());
-        let (w, h, mut rgb) = self.x.lock().unwrap().capture_rgb()?;
-        write_png(Path::new(&shot), w, h, &rgb)?;
-        if let Some(mp) = map_path.as_ref() {
-            let mut canvas = Canvas { w: w as i32, h: h as i32, rgb: &mut rgb };
-            for (i, e) in elements.iter().enumerate() {
-                let c = PALETTE[i % PALETTE.len()];
-                canvas.rect(e.x, e.y, e.width, e.height, c);
-                canvas.label(e.x, (e.y - 14).max(0), i, c);
+        let shot = if req.bool_field("skipScreenshot") && map_path.is_none() {
+            None
+        } else {
+            let shot = screenshot_path.clone().unwrap_or_else(|| self.dir.join(format!("observe-{obs_id}.png")).display().to_string());
+            let (w, h, mut rgb) = self.x.lock().unwrap().capture_rgb()?;
+            write_png(Path::new(&shot), w, h, &rgb)?;
+            if let Some(mp) = map_path.as_ref() {
+                let mut canvas = Canvas { w: w as i32, h: h as i32, rgb: &mut rgb };
+                for (i, e) in elements.iter().enumerate() {
+                    let c = PALETTE[i % PALETTE.len()];
+                    canvas.rect(e.x, e.y, e.width, e.height, c);
+                    canvas.label(e.x, (e.y - 14).max(0), i, c);
+                }
+                write_png(Path::new(mp), w, h, &rgb)?;
             }
-            write_png(Path::new(mp), w, h, &rgb)?;
-        }
+            Some(shot)
+        };
         {
             let mut obs = self.observations.lock().unwrap();
             obs.push_back((obs_id.clone(), elements));

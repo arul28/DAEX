@@ -77,6 +77,9 @@ Native helper: `apps/desktop/native/ADEDesktopDriver/` (SwiftPM). Below, `Core/`
 - **One capture start per lane.** `CaptureStartReservations` refuses a nested
   second start; a stop during the wait cancels it. The service's
   `streamGenerations` tears down a start that resumes after a newer stop.
+- A walk reads node attributes together and skips empty wrappers while
+  retaining their descendants. Ordinary observations omit frame capture.
+  Request `screen observe --screenshot` or `--map` when pixels matter.
 - **AX walks are on a clock** (`AXWalkBudget`): 1 s per element read, 2 s
   outside a walk, 5 s per `observe` walk, 2 s per `wait` poll, and an app that
   times out is skipped for 5 s.

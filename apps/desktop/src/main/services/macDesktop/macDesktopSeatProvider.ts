@@ -268,6 +268,7 @@ export function createSeatProvider(
       windowId: args.windowId,
       limit: args.limit,
       map: args.map,
+      skipScreenshot: !args.screenshotPath,
       screenshotPath: args.screenshotPath,
       ...(args.mapPath ? { mapPath: args.mapPath } : {}),
       ...(args.caption ? { caption: args.caption } : {}),

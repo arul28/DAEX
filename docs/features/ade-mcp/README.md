@@ -12,6 +12,12 @@ Every CLI command is available with no per-command MCP work. Beside it,
 [typed tools](#typed-tools) take named inputs, and tools with a view return an
 [MCP App](#mcp-apps).
 
+For computer use, the `daex` tool can read controls with `screen observe`,
+`browser observe --tab <id>`, `app-control observe` or `apple snapshot`.
+Add `--text` for a compact list. Add `--screenshot` when you need an image
+file on the computer running the command. Apple snapshot JSON omits inline
+image bytes.
+
 Settings › DAEX MCP shows the account's state; its **Computers** card shows
 which computers answer (with **Check again**).
 

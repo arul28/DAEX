@@ -260,9 +260,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   snapshot: `${ADE_BANNER}
   iOS Simulator: snapshot
 
-  Captures screenshot + ADEInspector/accessibility elements for the current
-  simulator screen. Use this before asking an agent to find the current screen
-  in SwiftUI code. Aliases: look, screen, elements.
+  Reads ADEInspector and accessibility elements from the simulator.
+  Add --screenshot for a scratch PNG path. Aliases: look, screen, elements.
 
     $ daex apple snapshot --text
 

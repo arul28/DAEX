@@ -3,12 +3,9 @@
  * stop and delete formatters, the lease answer shapers and the element-miss
  * exit code the plan builder uses.
  *
- * Split from `cli.ts`, which keeps the plan builder and the formatter switch.
- * The import cycle rule of `cliMacDesktopFormat.ts` applies to `./cli`:
- *
- *   NEITHER FILE MAY USE THE OTHER'S IMPORTS AS A VALUE AT MODULE SCOPE.
+ * Shared with the fast path. Keep imports independent of the full CLI.
  */
-import { asString, isRecord, renderKeyValues, unwrapActionEnvelope } from "./cli";
+import { asString, isRecord, renderKeyValues, unwrapActionEnvelope } from "./cliObservationFormat";
 import { describeAppleWindowOffScreen } from "../../desktop/src/main/services/ios/appleWindowLayout";
 import { BRAND } from "../../desktop/src/shared/brand";
 

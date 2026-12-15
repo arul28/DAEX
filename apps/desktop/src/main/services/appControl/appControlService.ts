@@ -529,7 +529,8 @@ export function createAppControlService(serviceArgs: CreateAppControlServiceArgs
     if (!args.ingestArtifacts) {
       throw new Error(`App Control proof is unavailable: this ${BRAND.NAME} host has no proof store.`);
     }
-    const shot = await controller.observe({ includeDom: false, includeDiagnostics: false });
+    const shot = await controller.observe({ includeDom: false, includeDiagnostics: false, includeScreenshot: true });
+    if (!shot.filePath || shot.width == null || shot.height == null) throw new Error("App Control did not capture a proof frame.");
     // The page title and the lane, never the launch command.
     const caption = proofArgs.caption?.trim() || appControlProofCaption(
       shot.title?.trim() || await controller.getTargetTitle().catch(() => null),

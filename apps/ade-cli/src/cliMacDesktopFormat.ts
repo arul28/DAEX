@@ -2,12 +2,7 @@
  * `ade screen` text output: the status, observation, action and recording
  * formatters, the host-aware title, and the error-hint table.
  *
- * Split from `cliMacDesktop.ts`, which keeps the plan builder. The same import
- * cycle rule applies to `./cli`:
- *
- *   NEITHER FILE MAY USE THE OTHER'S IMPORTS AS A VALUE AT MODULE SCOPE.
- *
- * The hint table is built at module scope from the shared contract only.
+ * Shared with the fast path. Keep imports independent of the full CLI.
  */
 import { formatProofDuration, proofIdleCutLabel } from "../../desktop/src/shared/proofProvenance";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
@@ -58,7 +53,7 @@ import {
   renderKeyValues,
   renderTable,
   type JsonObject,
-} from "./cli";
+} from "./cliObservationFormat";
 import { BRAND } from "../../desktop/src/shared/brand";
 
 /**

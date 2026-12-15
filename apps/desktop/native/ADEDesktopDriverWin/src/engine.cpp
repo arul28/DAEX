@@ -925,14 +925,15 @@ Json Engine::observe(const Json& req) {
     }
   }
   std::wstring shotPath = widen(req["screenshotPath"].str());
-  if (shotPath.empty()) {
+  const bool wantsImage = !req["skipScreenshot"].asBool() || req["map"].asBool();
+  if (wantsImage && shotPath.empty()) {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     shotPath = joinPath(tmp, L"ade-observe-" + std::to_wstring(nowMs()) + L".png");
   }
   Frame frame;
   std::string captureError;
-  bool captured = captureLane(*lane, frame, nullptr, &captureError);
+  bool captured = wantsImage && captureLane(*lane, frame, nullptr, &captureError);
   if (captured) {
     std::string err;
     if (!savePng(frame, shotPath, &err)) {
@@ -940,7 +941,7 @@ Json Engine::observe(const Json& req) {
       captureError = err;
     }
   }
-  if (!captured) logLine("observe on lane " + laneId + " captured no frame: " + captureError);
+  if (wantsImage && !captured) logLine("observe on lane " + laneId + " captured no frame: " + captureError);
 
   UiaObservation obs = uia_.observe(windows, limit, 6000);
   uia_.remember(laneId, obs);
@@ -965,7 +966,7 @@ Json Engine::observe(const Json& req) {
   out["id"] = obs.id;
   out["laneId"] = laneId;
   out["capturedAt"] = isoNow();
-  out["screenshotPath"] = narrow(shotPath);
+  out["screenshotPath"] = captured ? Json(narrow(shotPath)) : Json();
   out["mapPath"] = mapPath;
   Json display = Json::object();
   display["width"] = frame.width > 0 ? frame.width : lane->width;
@@ -987,7 +988,7 @@ Json Engine::observe(const Json& req) {
   out["stalledApps"] = stalled;
   out["walkMs"] = obs.walkMs;
   out["caption"] = req["caption"].isString() ? req["caption"] : Json();
-  if (!captured) out["captureError"] = captureError;
+  if (wantsImage && !captured) out["captureError"] = captureError;
   return out;
 }
 

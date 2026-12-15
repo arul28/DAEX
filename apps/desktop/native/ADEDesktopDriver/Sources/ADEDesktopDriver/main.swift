@@ -946,20 +946,23 @@ final class DriverRuntime: NSObject {
             ?? Self.scratchPath(laneId: laneId, suffix: "observe", extension: "png")
         var size = (width: 0, height: 0)
         var captureFailure: String?
-        do {
-            size = try capture.screenshot(
-                laneId: laneId,
-                displayId: handle.displayId,
-                windowId: requestedWindowId ?? (handle.displayId == 0 ? parked.first?.id : nil),
-                path: screenshotPath,
-                budget: CaptureEngine.observeScreenshotBudget
-            )
-        } catch {
-            // An observation without a frame is still worth returning: the
-            // element tree is the half an agent acts on, and a missing Screen
-            // Recording grant must not make the whole feature unusable.
-            captureFailure = "\(error)"
-            log("observe on lane \(laneId) captured no frame: \(error)")
+        let wantsImage = request.bool("skipScreenshot") != true || request.bool("map") == true
+        if wantsImage {
+            do {
+                size = try capture.screenshot(
+                    laneId: laneId,
+                    displayId: handle.displayId,
+                    windowId: requestedWindowId ?? (handle.displayId == 0 ? parked.first?.id : nil),
+                    path: screenshotPath,
+                    budget: CaptureEngine.observeScreenshotBudget
+                )
+            } catch {
+                // An observation without a frame is still worth returning: the
+                // element tree is the half an agent acts on, and a missing Screen
+                // Recording grant must not make the whole feature unusable.
+                captureFailure = "\(error)"
+                log("observe on lane \(laneId) captured no frame: \(error)")
+            }
         }
 
         // A modal panel blocks its app, so it is what the agent has to read
@@ -1009,11 +1012,11 @@ final class DriverRuntime: NSObject {
             "id": .string(observation.id),
             "laneId": .string(laneId),
             "capturedAt": .string(ISO8601.string(capturedAt)),
-            "screenshotPath": .string(screenshotPath),
+            "screenshotPath": wantsImage && captureFailure == nil ? .string(screenshotPath) : .null,
             "mapPath": mapPath,
             "display": .object([
-                "width": .int(size.width > 0 ? size.width : Int(handle.placement.width)),
-                "height": .int(size.height > 0 ? size.height : Int(handle.placement.height)),
+                "width": .int(size.width > 0 ? size.width : handle.placement.pixelWidth),
+                "height": .int(size.height > 0 ? size.height : handle.placement.pixelHeight),
                 "scale": .double(Double(handle.placement.scale)),
                 // Where the display sits on the global plane, in points. Every
                 // point an agent sends is global, so the picture's (0,0) is

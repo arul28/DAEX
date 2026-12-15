@@ -846,12 +846,18 @@ export function createWorkToolsStateService(
     if (disposed) return;
     if (event.type === "observation") {
       const observation = event.observation;
-      macDesktopObservationByLane.set(event.laneId, {
-        id: observation.id,
-        capturedAt: observation.capturedAt,
-        caption: observation.caption,
-        screenshotPath: observation.screenshotPath,
-      });
+      // A DOM/AX-only observation supersedes the frame. Its file can be
+      // evicted independently before the next viewer subscribes.
+      if (!observation.screenshotPath) {
+        if (!macDesktopObservationByLane.delete(event.laneId)) return;
+      } else {
+        macDesktopObservationByLane.set(event.laneId, {
+          id: observation.id,
+          capturedAt: observation.capturedAt,
+          caption: observation.caption,
+          screenshotPath: observation.screenshotPath,
+        });
+      }
     } else if (event.type === "display-destroyed") {
       macDesktopObservationByLane.delete(event.laneId);
       bumpMacDesktopDisplayEpoch(event.laneId);

@@ -20,8 +20,8 @@ import { ANDROID_HARDWARE_KEYCODES } from "./scrcpyControl";
 /*
  * Input to the lane's emulator: touch, tap, swipe, keys, text and rotation.
  *
- * While a viewer's stream runs, input goes through its scrcpy control socket.
- * With no stream (an agent and no viewer), it goes through `adb shell input`.
+ * Headless bursts hold the same scrcpy control socket as a viewer.
+ * When scrcpy cannot start, fall back to `adb shell input`.
  * The live finger (`sendTouch`) needs the stream.
  *
  * Node built-ins and relative imports only, so it runs under `tsx`.
@@ -40,6 +40,7 @@ type AndroidInputDeps = {
   requireBooted: (laneId: string) => Promise<{ serial: string; adbPath: string }>;
   /** The serial of the lane's live stream, when one runs. */
   liveStreamSerial: (laneId: string) => string | null;
+  inputSerial: (laneId: string) => Promise<string | null>;
   /** Ends every adb call on dispose. */
   signal: AbortSignal;
 };
@@ -103,12 +104,12 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const laneId = requireLaneId(args.laneId);
       const x = finiteNumber(args.x, "x");
       const y = finiteNumber(args.y, "y");
-      const serial = liveStreamSerial(laneId);
-      if (serial) {
+      const serial = await deps.inputSerial(laneId);
+      // Without device geometry a reduced video would clamp device pixels.
+      if (serial && streams.hasDisplaySize(serial)) {
         await touch(serial, [{ action: "down", x, y }, { action: "up", x, y }]);
         return;
       }
-      // No viewer is open: an agent's tap goes through `adb shell input`.
       const booted = await requireBooted(laneId);
       await adbInput(booted.adbPath, booted.serial, ["tap", String(Math.round(x)), String(Math.round(y))]);
     },
@@ -120,8 +121,8 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const toX = finiteNumber(args.toX, "toX");
       const toY = finiteNumber(args.toY, "toY");
       const durationMs = Math.min(10_000, Math.max(0, typeof args.durationMs === "number" && Number.isFinite(args.durationMs) ? args.durationMs : SWIPE_DEFAULT_MS));
-      const serial = liveStreamSerial(laneId);
-      if (!serial) {
+      const serial = await deps.inputSerial(laneId);
+      if (!serial || !streams.hasDisplaySize(serial)) {
         const booted = await requireBooted(laneId);
         await adbInput(booted.adbPath, booted.serial, [
           "swipe",
@@ -149,7 +150,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const laneId = requireLaneId(args.laneId);
       const key: unknown = args.key;
       if (!isAndroidHardwareKey(key)) throw new Error(`Unknown Android key ${String(key)}.`);
-      const serial = liveStreamSerial(laneId);
+      const serial = await deps.inputSerial(laneId);
       if (serial) {
         await streams.sendKey(serial, key).catch(asStreamFailure);
         return;
@@ -163,7 +164,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const text = typeof args.text === "string" ? args.text : "";
       const submit = args.submit === true;
       if (!text && !submit) return;
-      const serial = liveStreamSerial(laneId);
+      const serial = await deps.inputSerial(laneId);
       if (serial) {
         if (text) await streams.sendText(serial, text).catch(asStreamFailure);
         if (submit) await streams.sendKeyCombo(serial, KEYCODE_ENTER, []).catch(asStreamFailure);
@@ -177,7 +178,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
     async pressKey(args) {
       const laneId = requireLaneId(args.laneId);
       const press = readAndroidKeyPress(args.key, args.modifiers);
-      const serial = liveStreamSerial(laneId);
+      const serial = await deps.inputSerial(laneId);
       if (serial) {
         await streams.sendKeyCombo(serial, press.keycode, press.modifiers).catch(asStreamFailure);
         return { ok: true, key: press.label, via: "scrcpy" };

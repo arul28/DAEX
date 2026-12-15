@@ -134,10 +134,15 @@ same broker.
   stamps `metadata.proofSource`. In-process recorders pass `provenance` and skip
   both; a CLI capture counts as DAEX's only if `adeCaptureRegistry` still holds
   it with the same hash.
-- **Hidden browser tabs have no compositor surface.** `observe`, `screenshot`,
-  `proof` and `record` take a capture hold: the tab is parked attached just past
+- CLI observations and action follow-ups read elements by default. Request
+  `--screenshot` for pixels or `--map` for a numbered overlay on browser,
+  App Control and lane desktop observations. Handles still resolve against
+  recent observations. Browser actions that start a new main document wait
+  for DOM readiness and paint within a bounded budget.
+- **Hidden browser tabs have no compositor surface.** Image observations,
+  `screenshot`, `proof` and `record` park the tab attached just past
   every display for the capture (warmed ~120 ms if never shown), then detached.
-  With the window minimized or no window open, `observe` and action follow-ups
+  With the window minimized or no window open, optional image requests
   answer with the DOM and `screenshotUnavailable`; `screenshot` and `proof`
   (`requireScreenshot: true`) fail.
 - **Videos stream from main's loopback server**, not `protocol.handle`, which

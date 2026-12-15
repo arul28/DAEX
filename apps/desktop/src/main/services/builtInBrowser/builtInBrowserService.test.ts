@@ -1077,6 +1077,13 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     }
   });
 
+  function savedTabUrls(stateFilePath: string): string[] {
+    const persisted = JSON.parse(fs.readFileSync(stateFilePath, "utf8")) as {
+      collections: Record<string, { tabs: Array<{ url: string }> }>;
+    };
+    return Object.values(persisted.collections).flatMap((col) => col.tabs.map((tab) => tab.url));
+  }
+
   it("keeps a restored tab's saved URL persisted when initial load pauses on HTTP sign-in", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-restore-auth-"));
     const stateFilePath = path.join(tempDir, "browser-state.json");
@@ -1130,11 +1137,7 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
       expect(status.tabs.map((tab) => tab.url)).toEqual(["https://auth-restore.test/protected"]);
       expect(status.tabs[0]?.pendingHttpAuth?.host).toBe("auth-restore.test");
       await restoredService.flushStorage();
-      const persisted = JSON.parse(fs.readFileSync(stateFilePath, "utf8")) as {
-        collections: Record<string, { tabs: Array<{ url: string }> }>;
-      };
-      const savedUrls = Object.values(persisted.collections).flatMap((col) => col.tabs.map((t) => t.url));
-      expect(savedUrls).toEqual(["https://auth-restore.test/protected"]);
+      expect(savedTabUrls(stateFilePath)).toEqual(["https://auth-restore.test/protected"]);
       restoredService.dispose();
     } finally {
       fakes.onWebContentsCreated.mockReset();
@@ -1163,9 +1166,12 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
       firstService.dispose();
 
       fakes.clearWebContentsInstances();
-      fakes.getCookies.mockClear();
+      const migrationStarted = createDeferred<void>();
       const migrationCookies = createDeferred<Array<{ domain?: string; expirationDate?: number }>>();
-      fakes.getCookies.mockReturnValue(migrationCookies.promise);
+      fakes.getCookies.mockImplementation(() => {
+        migrationStarted.resolve();
+        return migrationCookies.promise;
+      });
       // An old per-project profile is what makes this launch's profile
       // migration read the shared cookie store; with none, the shared session
       // is not opened at all and there is nothing to wait for.
@@ -1186,12 +1192,17 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
         visible: true,
       }, restoredBrowserWin);
 
-      await vi.waitFor(() => expect(fakes.getCookies).toHaveBeenCalled());
+      await migrationStarted.promise;
       restoredService.dispose();
       migrationCookies.resolve([]);
 
       await expect(boundsPromise).resolves.toMatchObject({ tabs: [], activeTabId: null });
       expect(fakes.webContentsViewInstances).toHaveLength(0);
+      // Drain both writers before removing the profile. Neither shutdown
+      // should persist the emptied in-memory tab list over the saved session.
+      await firstService.flushStorage();
+      await restoredService.flushStorage();
+      expect(savedTabUrls(stateFilePath)).toEqual(["https://disposed-restore.test/"]);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
