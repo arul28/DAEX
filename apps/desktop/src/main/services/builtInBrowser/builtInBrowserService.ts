@@ -3017,7 +3017,9 @@ function createBuiltInBrowserWindowService(args: {
   let lastEmittedStatusKey: string | null = null;
   let lastStatusEmitAtMs = Number.NEGATIVE_INFINITY;
   let statusEmitTimer: ReturnType<typeof setTimeout> | null = null;
-  let restoringTabs = false;
+  // attachToWindow can emit status while profile migration is still running.
+  // Protect saved tabs from that first empty status until restore settles.
+  let restoringTabs = Boolean(args.restoredState?.tabs.length);
   let disposed = false;
   const tabsByWebContentsId = new Map<number, BrowserTabState>();
   const configuredWebContents = new WeakSet<WebContents>();
@@ -3062,6 +3064,9 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   const emitStatus = (): void => {
+    // Async teardown (including stopInspect) can finish after dispose
+    // cleared the tabs. Never publish or persist that empty session.
+    if (disposed) return;
     cancelPendingStatusEmit();
     lastStatusEmitAtMs = Date.now();
     // Before the status is built: a claim, release or recording edge that got
@@ -9610,13 +9615,14 @@ function createBuiltInBrowserWindowService(args: {
       .filter((tab) => tab.openedBy !== "chat" || tab.keptByPerson === true)
       .slice(0, tabLimit());
     if (saved.length === 0) {
+      restoringTabs = false;
       logger()?.info("built_in_browser.tabs_restore_skipped", {
         collectionKey: args.collection.key,
         droppedAgentTabCount: restored.tabs.length,
       });
+      emitStatus();
       return;
     }
-    restoringTabs = true;
     const activeIndex = activeSaved ? saved.indexOf(activeSaved) : -1;
     const resolvedActiveIndex = activeIndex >= 0 ? activeIndex : 0;
     const restoredTabs = saved.map((entry, index) => {
