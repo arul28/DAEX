@@ -264,6 +264,7 @@ import { keepGithubConditionalRequestsIn } from "../../desktop/src/main/services
 import { cloudChatSessionUpdate, type ApplyChatSettings } from "./services/cloudChats/queuedChatSettings";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
+import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { readSavedUpdateTrack, resolveSelectedUpdateTrack, settlePendingTrackSwitch, writeSavedUpdateTrack } from "./services/runtime/updateTrackStore";
 import { updateTrackOfVersion } from "../../desktop/src/shared/updateTrack";
@@ -34424,6 +34425,7 @@ async function runServe(
   // service again.
   setSentryUserResolver(() => brainProductAnalytics.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: brainProductAnalytics, surface: "api" }));
+  connectCuaAnalytics(brainProductAnalytics, "api");
   /**
    * The brain's half of automatic diagnostics. It shares the desktop's consent
    * flag and daily budget on disk, and reads the machine's credential store, so

@@ -46,6 +46,7 @@ import { registerSentryDiagnosticAttachment, registerSentryDiagnosticContext } f
 import { setSentryEventMirror, setSentryMachineIdResolver, setSentryUserResolver } from "../shared/sentry/eventFilter";
 import { loadMachineTelemetryId, machineTelemetryIdReader, peekMachineTelemetryId } from "./services/analytics/machineTelemetryId";
 import { saveWindowDraftsBeforeQuit } from "./saveWindowDraftsBeforeQuit";
+import { connectCuaAnalytics } from "./services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "./services/analytics/exceptionProductAnalytics";
 
 if (app.isPackaged && process.env.ADE_RUNTIME_PACKAGED === undefined) {
@@ -3449,6 +3450,7 @@ app.whenReady().then(async () => {
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  connectCuaAnalytics(productAnalyticsService, "desktop");
   if (bootHandle) {
     flushLayerBootTelemetry({
       events: bootHandle.drainBootEvents(),
