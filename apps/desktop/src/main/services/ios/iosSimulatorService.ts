@@ -6533,20 +6533,20 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         return true;
       };
       // Short, bounded retries while accessibilityd publishes its first tree.
-      const deadline = Date.now() + 350;
-      for (const backoff of [0, 50, 75, 100]) {
-        if (backoff) {
-          await new Promise((resolve) => setTimeout(resolve, backoff));
-          if (disposed) throw new Error("iOS simulator service has been disposed.");
-          refreshShot = Boolean(shot);
-        }
+      const deadline = Date.now() + 1_000;
+      let backoff = 50;
+      for (;;) {
         try {
           accessibilityRead = await readAccessibilityElements(deviceUdid, inspectorElements.length ? undefined : tapQuery);
           if (accessibilityRead.elements.length || !helperHealthy() || Date.now() >= deadline) break;
         } catch (error) {
           accessibilityRead = null;
-          if (!canRetryAccessibilityError(error) || Date.now() >= deadline || backoff === 100) throw error;
+          if (!canRetryAccessibilityError(error) || Date.now() >= deadline) throw error;
         }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(backoff, Math.max(0, deadline - Date.now()))));
+        backoff = Math.min(100, backoff + 25);
+        if (disposed) throw new Error("iOS simulator service has been disposed.");
+        refreshShot = Boolean(shot);
       }
     } catch (error) {
       providers.push({
@@ -7376,18 +7376,21 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false) =>
     helperGesture(async (send) => {
-      // Keep comparison inside the gesture queue. A missing frame or an old
-      // helper must never fail an already dispatched tap or replay it.
-      const frame = (after?: string) => send({ type: "frame-hash", udid: deviceUdid, after })
-        .then(({ hash }) => typeof hash === "string" ? hash : null, () => null);
-      const before = compare ? await frame() : null;
+      if (compare) {
+        try {
+          const { changed } = await send({ type: "checked-tap", udid: deviceUdid, x, y, space });
+          if (typeof changed !== "boolean") return undefined;
+          return changed
+            ? { status: "observed" as const, reason: "the screen image changed" }
+            : { status: "unconfirmed" as const, reason: "no screen change during the tap check" };
+        } catch (error) {
+          // Only an older helper that rejected the verb is safe to retry.
+          if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
+        }
+      }
       await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
       await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
-      const after = before && await frame(before);
-      if (!after) return undefined;
-      return before === after
-        ? { status: "unconfirmed" as const, reason: "no screen change during the tap check" }
-        : { status: "observed" as const, reason: "the screen image changed" };
+      return undefined;
     });
 
   /** `paceMs`: the pause between keys while a recording runs, so the video shows typing. */

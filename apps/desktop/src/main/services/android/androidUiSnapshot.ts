@@ -56,6 +56,7 @@ function extractUiXml(text: string): string | null {
 type UiCacheEntry = { at: number; window: string | null; snapshot: AndroidUiSnapshot };
 
 export type AndroidUiSnapshotDeps = {
+  isTesting: (laneId: string) => boolean;
   requireBooted: (laneId: string) => Promise<BootedDevice>;
   /** The SDK root, or a throw when there is none. */
   sdkRoot: () => Promise<string>;
@@ -76,7 +77,9 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   const { signal, logger, now } = deps;
   const cache = new Map<string, UiCacheEntry>();
   const readers = createAndroidUiReaders(signal);
-  const testing = new Set<string>();
+  const assertAvailable = (laneId: string) => {
+    if (deps.isTesting(laneId)) throw new AndroidEmulatorFailure("ANDROID_TESTS_RUNNING", "Instrumentation tests are using UI automation on this emulator.");
+  };
   const retryCliAfter = new Map<string, number>();
 
   /**
@@ -131,7 +134,9 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot> => {
     const booted = await deps.requireBooted(laneId);
     const startedAt = Date.now();
-    const live = testing.has(laneId) ? null : await readers.read(laneId, booted);
+    assertAvailable(laneId);
+    const live = await readers.read(laneId, booted);
+    assertAvailable(laneId);
     signal.throwIfAborted();
     if (live) {
       // The root belongs to the active window. No dumpsys or cache reuse
@@ -226,18 +231,11 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     snapshot,
     find,
     warm(laneId: string, device: BootedDevice) {
-      if (!testing.has(laneId)) void readers.read(laneId, device).catch(() => null);
+      if (!deps.isTesting(laneId)) void readers.read(laneId, device).catch(() => null);
     },
-    release(laneId: string) {
-      readers.release(laneId);
+    async release(laneId: string) {
       cache.delete(laneId);
-    },
-    setTesting(laneId: string, active: boolean) {
-      if (active) {
-        testing.add(laneId);
-        readers.release(laneId);
-      } else testing.delete(laneId);
-      cache.delete(laneId);
+      await readers.release(laneId);
     },
 
     /** Anything that changes the screen ends the lane's cached tree. */
@@ -260,13 +258,13 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
         ? await locateAndroidCli({ sdkRoot: sdk.root, env: deps.env, platform: deps.platform, wait: false }).catch(() => null)
         : null;
       return {
-        uiTree: adb ? (cli ? "android-cli" : "uiautomator") : null,
+        uiTree: adb ? "ui-automation" : null,
         androidCli: cli ? { path: cli.path, version: cli.version } : null,
       };
     },
 
-    clear(): void {
-      readers.clear();
+    async clear() {
+      await readers.clear();
       cache.clear();
       retryCliAfter.clear();
     },

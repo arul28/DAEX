@@ -276,14 +276,25 @@ public actor SimHelperRuntime {
                 emit(.ok(id: id, payload: state.payload))
                 if state.supported { await watchPostureIfStreaming(udid: udid) }
 
-            case let .frameHash(_, udid, after):
-                let deadline = ContinuousClock.now + .milliseconds(28)
-                var hash = await sessions[udid]?.frameHash().map { String($0) }
-                while let after, hash == after, ContinuousClock.now < deadline {
-                    try await Task.sleep(for: .milliseconds(4))
-                    hash = await sessions[udid]?.frameHash().map { String($0) }
+            case let .checkedTap(_, udid, point):
+                let session = try session(for: udid)
+                let before = await session.frameHash()
+                try await session.touch(phase: .begin, point: point)
+                try await session.touch(phase: .end, point: point)
+                // Never replay input when there is no stream. Observe the
+                // first changed frame, allowing for a delayed navigation.
+                var payload: [String: Any] = [:]
+                if let before {
+                    let deadline = ContinuousClock.now + .milliseconds(180)
+                    while let after = await session.frameHash() {
+                        if before != after || ContinuousClock.now >= deadline {
+                            payload["changed"] = before != after
+                            break
+                        }
+                        try await Task.sleep(for: .milliseconds(6))
+                    }
                 }
-                emit(.ok(id: id, payload: hash.map { ["hash": $0] } ?? [:]))
+                emit(.ok(id: id, payload: payload))
 
             case let .axDescribe(_, udid), let .axFind(_, udid, _):
                 let query: [String: String]?
@@ -321,7 +332,6 @@ public actor SimHelperRuntime {
                     "truncatedBy": description.truncatedBy,
                     "limits": AccessibilityBridge.limits,
                     "unplaced": description.unplaced,
-                    "partial": description.partial,
                 ]
                 // Rigid devices have a known screen plane even without a
                 // stream. A foldable may have switched panels since capture.

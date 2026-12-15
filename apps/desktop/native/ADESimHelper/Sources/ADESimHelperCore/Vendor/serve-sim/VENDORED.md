@@ -161,5 +161,5 @@ When re-vendoring, reapply those hooks and access changes; the extension file ne
 
 - `AccessibilityBridge.swift` skips background outside content containers after the tree walk finds four visible leaves. Partially walked collections and groups retain uncovered grid probes even when their frame matches the window. Hollow bars retain the grid and gap passes, and sparse trees retain full discovery.
 
-- `AccessibilityBridge.swift` passes an optional `AccessibilitySearch` through serialization and grid discovery for `ax-find`. It stops on an actionable match. The full describe keeps its original probe spacing.
+- `AccessibilityBridge.swift` passes an optional `AccessibilitySearch` through serialization for `ax-find`. A match skips grid discovery but keeps the walked siblings for ranking. A miss retains the targeted uncovered-region probes.
 - `FrameCapture.swift` hashes the live IOSurface on demand for tree reuse and tap feedback.

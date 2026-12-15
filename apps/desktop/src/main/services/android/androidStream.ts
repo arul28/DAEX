@@ -190,7 +190,7 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
       idle = setTimeout(stop, 30_000);
       idle.unref();
       if (latest && performance.now() - latestAt < 250) return Promise.resolve(latest);
-      if (!readers.size && !arrivals.length) refresh?.();
+      if (!readers.size) refresh?.();
       return new Promise((resolve) => {
         const done = (value: Buffer | null) => {
           readers.delete(done);
@@ -610,7 +610,7 @@ export function createAndroidStreamHub() {
       const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; }, screen);
       device.preview = decoder;
       if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
-      return checked(decoder, 140);
+      return checked(decoder, 600);
     },
 
     hasDisplaySize(serial: string): boolean {

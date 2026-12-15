@@ -44,6 +44,7 @@ export type AndroidInstrumentationTestsDeps = {
   /** Refuses with `ANDROID_NOT_RUNNING` when the lane's emulator is not booted. */
   requireBooted: (laneId: string) => Promise<unknown>;
   assertWorkCopyLive: (laneId: string) => void;
+  releaseUi: (laneId: string) => Promise<void>;
   /** The lane's folder, or the refusal that says it is gone. */
   laneRootOrRefuse: (laneId: string, what: string) => string;
   /** `androidApps`' Gradle runner: the exit code and output, a failing build included. */
@@ -212,6 +213,7 @@ export function createAndroidInstrumentationTests(deps: AndroidInstrumentationTe
   const running = new Set<string>();
 
   return {
+    isRunning: (laneId: string) => running.has(laneId),
     async runInstrumentationTests(args: AndroidInstrumentationTestArgs): Promise<AndroidInstrumentationTestResult> {
       const laneId = requireLaneId(args?.laneId);
       deps.assertWorkCopyLive(laneId);
@@ -224,6 +226,7 @@ export function createAndroidInstrumentationTests(deps: AndroidInstrumentationTe
       }
       running.add(laneId);
       try {
+        await deps.releaseUi(laneId);
         const root = deps.laneRootOrRefuse(laneId, "a Gradle build");
         const task = `:${segments.join(":")}:connected${variant.charAt(0).toUpperCase()}${variant.slice(1)}AndroidTest`;
         const startedAt = Date.now();

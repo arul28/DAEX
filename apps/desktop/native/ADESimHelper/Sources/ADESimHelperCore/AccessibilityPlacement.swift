@@ -23,7 +23,6 @@ extension AccessibilityBridge {
     struct Description {
         let json: Data
         let populated: Bool
-        let partial: Bool
         let truncatedBy: [String]
         /// A window could not be placed on the screen (ADE patch, see
         /// `WindowPlacement`), so some frames stayed relative to it.
@@ -502,8 +501,8 @@ extension AccessibilityCoverage {
     }
 }
 
-/// A hint for an unindexed tap. Return the walked prefix, including ancestors,
-/// so the service still applies its normal matching and refusal rules.
+/// A hint for an unindexed tap. Stop testing the predicate on the first
+/// actionable match. The service still ranks the whole walked tree.
 final class AccessibilitySearch {
     let query: [String: String]
     var found = false

@@ -118,7 +118,7 @@ public enum SimHelperCommand: Equatable, Sendable {
     case postureGet(id: String, udid: String)
     case axDescribe(id: String, udid: String)
     case axFind(id: String, udid: String, query: [String: String])
-    case frameHash(id: String, udid: String, after: String?)
+    case checkedTap(id: String, udid: String, point: DevicePoint)
     /// The one element at a point (screen space, the tree's own points) and
     /// its children: a cheap re-read of a field after typing, no tree walk and
     /// no grid probe.
@@ -161,7 +161,7 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .orientation(id, _, _): return id
         case let .posture(id, _, _, _): return id
         case let .postureGet(id, _): return id
-        case let .axDescribe(id, _), let .axFind(id, _, _), let .frameHash(id, _, _): return id
+        case let .axDescribe(id, _), let .axFind(id, _, _), let .checkedTap(id, _, _): return id
         case let .axHit(id, _, _, _): return id
         case let .axFocused(id, _): return id
         case let .axFrontmost(id, _): return id
@@ -190,7 +190,7 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .orientation(_, udid, _): return udid
         case let .posture(_, udid, _, _): return udid
         case let .postureGet(_, udid): return udid
-        case let .axDescribe(_, udid), let .axFind(_, udid, _), let .frameHash(_, udid, _): return udid
+        case let .axDescribe(_, udid), let .axFind(_, udid, _), let .checkedTap(_, udid, _): return udid
         case let .axHit(_, udid, _, _): return udid
         case let .axFocused(_, udid): return udid
         case let .axFrontmost(_, udid): return udid
@@ -392,8 +392,8 @@ public enum SimHelperCommandParser {
             case "posture-get":
                 return .success(.postureGet(id: id, udid: try requireUdid()))
 
-            case "frame-hash":
-                return .success(.frameHash(id: id, udid: try requireUdid(), after: dictionary["after"] as? String))
+            case "checked-tap":
+                return .success(.checkedTap(id: id, udid: try requireUdid(), point: try requirePoint("x", "y")))
 
             case "ax-find":
                 guard let query = dictionary["query"] as? [String: String], !query.isEmpty,

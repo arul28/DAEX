@@ -13,8 +13,6 @@ import { BRAND } from "../../../shared/brand";
 /*
  * Use JPEG for unnamed preview frames when supported. Keep PNG for
  * proof and any file the caller named.
- *
- * Node built-ins and relative imports only, so it runs under `tsx`.
  */
 
 const SCREENSHOT_TIMEOUT_MS = 5_000;

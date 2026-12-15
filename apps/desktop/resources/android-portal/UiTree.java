@@ -48,9 +48,14 @@ public final class UiTree {
                 info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
                 ui.setServiceInfo(info);
                 while (System.in.read() == 'T') {
-                    ui.clearCache();
+                    // Launch and rotation can briefly leave no active root.
+                    AccessibilityNodeInfo root = null;
+                    for (int attempt = 0; attempt < 4 && root == null; attempt++) {
+                        if (attempt > 0) Thread.sleep(30);
+                        ui.clearCache();
+                        root = ui.getRootInActiveWindow();
+                    }
                     remaining = 10000;
-                    AccessibilityNodeInfo root = ui.getRootInActiveWindow();
                     System.out.println(root == null ? "{}" : node(root, 0).toString());
                     System.out.flush();
                 }

@@ -9,38 +9,55 @@ const LAUNCH = [
   "set -e",
   "dir=$(mktemp -d /data/local/tmp/daex-ui.XXXXXX)",
   'trap \'rm -f "$dir/tree.dex"; rmdir "$dir"\' EXIT',
-  `echo '${UI_TREE_DEX}' | base64 -d > "$dir/tree.dex"`,
+  "read -r dex",
+  'echo "$dex" | base64 -d > "$dir/tree.dex"',
   'chmod 400 "$dir/tree.dex"',
   'CLASSPATH="$dir/tree.dex" app_process / UiTree "$dir/tree.dex"',
 ].join("; ");
 
-function openReader(device: BootedDevice, signal: AbortSignal, closed: () => void) {
+function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: boolean) => void) {
   const child = spawn(device.adbPath, ["-s", device.serial, "shell", "-T", LAUNCH], {
     windowsHide: true, stdio: "pipe",
   });
   let pending: ((value: ParsedUiTree | null) => void) | undefined;
-  let stopped = false;
   let buffer = "";
   let timer: NodeJS.Timeout | undefined;
+  let stopping = false;
+  let failed = false;
+  let finish!: () => void;
+  const done = new Promise<void>((resolve) => { finish = resolve; });
+  // Q lets the device call disconnect() before the shell exits. A broken
+  // pipe still has a hard deadline. Never fall back until adb has closed.
   const stop = () => {
-    if (stopped) return;
-    stopped = true;
-    signal.removeEventListener("abort", stop);
-    clearTimeout(timer);
-    child.stdin.end();
-    if (child.exitCode === null) child.kill();
-    pending?.(null);
-    closed();
+    if (!stopping) {
+      stopping = true;
+      clearTimeout(timer);
+      timer = setTimeout(() => child.kill(), 500);
+      child.stdin.end("Q");
+    }
+    return done;
+  };
+  const fail = () => {
+    if (!stopping) failed = true;
+    void stop();
   };
   signal.addEventListener("abort", stop, { once: true });
-  child.on("error", stop);
-  child.once("close", stop);
-  child.stdin.on("error", stop);
-  child.stderr.resume();
-  child.stdout.on("error", stop);
+  child.on("error", fail);
+  child.once("close", () => {
+    signal.removeEventListener("abort", stop);
+    clearTimeout(timer);
+    closed(failed || !stopping);
+    stopping = true;
+    pending?.(null);
+    finish();
+  });
+  child.stdin.on("error", fail);
+  child.stderr.on("error", fail).resume();
+  child.stdout.on("error", fail);
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    if (stopping) return;
     buffer += chunk;
-    if (buffer.length > 16 * 1024 * 1024 || !pending) return stop();
+    if (buffer.length > 16 * 1024 * 1024 || !pending) return fail();
     if (!buffer.includes("\n")) return;
     try {
       const tree = parseAndroidCliLayout(buffer);
@@ -52,24 +69,31 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: () => voi
       timer = setTimeout(stop, 60_000);
       timer.unref();
     } catch {
-      stop();
+      fail();
     }
   });
-  // Serialize requests. A fresh read after input must never join an earlier
-  // read, and a timeout must retire the pipe before any late reply arrives.
+  // Keep the payload off the command line, including on Windows.
+  child.stdin.write(`${UI_TREE_DEX}\n`);
+  // Queue each request separately. A fresh read after input must not join
+  // an earlier read, nor can a late reply be delivered to a new request.
   let tail: Promise<ParsedUiTree | null> = Promise.resolve(null);
   let first = true;
   return {
     stop,
     read() {
-      tail = tail.then(() => new Promise<ParsedUiTree | null>((resolve) => {
-        if (stopped || signal.aborted) return resolve(null);
-        clearTimeout(timer);
-        pending = resolve;
-        timer = setTimeout(stop, first ? 2_000 : 750);
-        first = false;
-        child.stdin.write("T");
-      }));
+      tail = tail.then(async () => {
+        if (stopping || signal.aborted) {
+          await stop();
+          return null;
+        }
+        return new Promise<ParsedUiTree | null>((resolve) => {
+          clearTimeout(timer);
+          pending = resolve;
+          timer = setTimeout(fail, first ? 4_000 : 1_000);
+          first = false;
+          child.stdin.write("T");
+        });
+      });
       return tail;
     },
   };
@@ -78,28 +102,33 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: () => voi
 export function createAndroidUiReaders(signal: AbortSignal) {
   const readers = new Map<string, { serial: string; reader: ReturnType<typeof openReader> }>();
   const retryAfter = new Map<string, number>();
-  const release = (laneId: string) => {
-    readers.get(laneId)?.reader.stop();
+  const release = async (laneId: string) => {
+    await readers.get(laneId)?.reader.stop();
     retryAfter.delete(laneId);
   };
   return {
     release,
-    clear() {
-      for (const lane of readers.keys()) release(lane);
+    async clear() {
+      await Promise.all(Array.from(readers.keys(), release));
       retryAfter.clear();
     },
     async read(laneId: string, device: BootedDevice) {
-      if (signal.aborted || Date.now() < (retryAfter.get(laneId) ?? 0)) return null;
       let entry = readers.get(laneId);
-      if (entry?.serial !== device.serial) {
-        release(laneId);
-        const reader = openReader(device, signal, () => readers.delete(laneId));
+      if (entry && entry.serial !== device.serial) {
+        await release(laneId);
+        entry = readers.get(laneId);
+        if (entry && entry.serial !== device.serial) return null;
+      }
+      if (signal.aborted || Date.now() < (retryAfter.get(laneId) ?? 0)) return null;
+      if (!entry) {
+        const reader = openReader(device, signal, (failed) => {
+          readers.delete(laneId);
+          if (failed && !signal.aborted) retryAfter.set(laneId, Date.now() + 1_000);
+        });
         entry = { reader, serial: device.serial };
         readers.set(laneId, entry);
       }
-      const tree = await entry.reader.read();
-      if (!tree) retryAfter.set(laneId, Date.now() + 30_000);
-      return tree;
+      return entry.reader.read();
     },
   };
 }
