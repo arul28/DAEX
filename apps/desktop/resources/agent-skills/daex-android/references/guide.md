@@ -184,7 +184,7 @@ a tap is fresh. `--fresh` reads again anyway.
 - `open-url` with an `http(s)` URL that opens in Chrome skips Chrome's first
   run ("Welcome to Chrome" and the notifications prompt), once per boot.
 - You cannot start or stop the live view: it belongs to the user (its start
-  hands out the stream's token). `frame` and `screenshot` do not need it. An unnamed `frame` can be a scaled JPEG. Use `screenshot` or `frame --out` for full-size PNG coordinates.
+  hands out the stream's token). `frame` and `screenshot` do not need it. An unnamed `frame` can be a JPEG in device pixels. Use `screenshot` or `frame --out` for a lossless PNG.
 
 ## Recordings and proof
 
@@ -329,6 +329,8 @@ Each error prints its next step. The common ones:
 daex android batch --steps '[{"action":"tap-element","label":"Search"},{"action":"type","text":"Ada"}]'
 daex android snapshot --diff
 ```
+
+In Windows PowerShell, pipe the JSON to the command with `--steps -` to preserve its quotes.
 
 Send 1–32 steps for one target. Supported actions are tap (x, y), tap-element (one of label, identifier, text or ref), type (text), key (key). Keep lane and device options outside the array. On a guard change, read `stoppedAt` (one-based), `completed` and the returned changes. Observe before continuing. Never replay a batch on a disconnect. Use individual steps across expected navigation or dialogs.
 

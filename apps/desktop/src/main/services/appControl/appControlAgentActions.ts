@@ -344,6 +344,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     session: AppControlSession,
     input: AppControlObservationArgs,
   ): Promise<AppControlObservation> => {
+    const before = await pageGuard(input, evaluatePage(client));
     let screenshot: AppControlScreenshot | null = null;
     if (input.includeScreenshot !== false || input.includeElementMap || input.includeDataUrl || input.includeDom === false) {
       try {
@@ -397,7 +398,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
     if (observation.url) lastObservedUrl = observation.url;
     if (observation.title) lastObservedTitle = observation.title;
-    const guard = await pageGuard(input, evaluatePage(client));
+    const guard = await pageGuard(input, evaluatePage(client), before);
     if (guard) Object.assign(observation, { batchGuard: guard });
     deps.updateSession({ lastObservationId: observation.id });
     return observation;
@@ -461,6 +462,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     resolveAgentElementLocatePayload(input, (handle) =>
       readObservationElementHandle(session, handle));
 
+  const checkDispatch = async (client: TClient, input: object) => {
+    if ("batchGuard" in input && typeof input.batchGuard === "string") await pageGuard(input, evaluatePage(client));
+  };
+
   const locateElementTarget = async (
     client: TClient,
     session: AppControlSession,
@@ -471,13 +476,15 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     if (!hasElementTarget(input)) {
       throw new Error("App Control element target requires selector, text, testId, elementIndex, or handle.");
     }
+    const locate = await elementLocatePayloadForInput(session, input);
+    if (options.focus || options.clear) await checkDispatch(client, input);
     const result = await evaluateAgentDom(client, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       ...(options.focus ? { focus: true } : {}),
       ...(options.select ? { select: true } : {}),
       ...(options.clear ? { clear: true } : {}),
       ...(options.editableRequired ? { editableRequired: true } : {}),
-      locate: await elementLocatePayloadForInput(session, input),
+      locate,
     });
     const error = stringOrNull(result.error);
     if (error) throw new Error(error);
@@ -642,7 +649,6 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const draft = beginActionTrace(session, action, input as Record<string, unknown>);
       const tracker = createAgentActionEffectTracker();
       try {
-        await pageGuard(input, evaluatePage(client));
         await run(client, session, tracker);
         // Input has already been dispatched. A failed follow-up read must
         // never invite the caller to repeat a potentially destructive click.
@@ -687,6 +693,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const button = input.button === "middle" || input.button === "right" ? input.button : "left";
       const clickCount = Math.max(1, Math.min(3, normalizePositiveInteger(input.clickCount) ?? 1));
       await deps.enablePageDomain(client);
+      await checkDispatch(client, input);
       await client.send("Input.dispatchMouseEvent", {
         type: "mousePressed",
         x: point.x,
@@ -735,7 +742,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         seconds: typing.seconds,
       });
       await deps.enablePageDomain(client);
-      await typeDemoText(fillValue, recording ? typing : null, (piece) => client.send("Input.insertText", { text: piece }));
+      await typeDemoText(fillValue, recording ? typing : null, async (piece) => {
+        await checkDispatch(client, input);
+        return client.send("Input.insertText", { text: piece });
+      });
     });
 
   const agentClear = async (input: AppControlAgentClearArgs): Promise<AppControlAgentActionResult> =>
@@ -757,7 +767,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(client, session, "type", { seconds: typing.seconds });
       await deps.enablePageDomain(client);
-      await typeDemoText(text, recording ? typing : null, (piece) => client.send("Input.insertText", { text: piece }));
+      await typeDemoText(text, recording ? typing : null, async (piece) => {
+        await checkDispatch(client, input);
+        return client.send("Input.insertText", { text: piece });
+      });
     });
 
   const agentPress = async (input: AppControlAgentPressArgs): Promise<AppControlAgentActionResult> =>
@@ -774,6 +787,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       }
       await noteDemoAction(client, session, "key", { element, label: key });
       await deps.enablePageDomain(client);
+      await checkDispatch(client, input);
       await client.send("Input.dispatchKeyEvent", events.down);
       await client.send("Input.dispatchKeyEvent", events.up);
     });

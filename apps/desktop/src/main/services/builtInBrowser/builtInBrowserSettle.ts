@@ -48,21 +48,26 @@ export async function settlePage(evaluate: Evaluate): Promise<void> {
 const PAGE_GUARD = `(() => {
   const dialogs = [];
   const popover = CSS.supports('selector(:popover-open)') ? ',:popover-open' : '';
-  for (const node of document.querySelectorAll('dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true]' + popover)) {
-    if (!node.getClientRects().length || getComputedStyle(node).visibility === 'hidden') continue;
-    dialogs.push([node.getAttribute('role') || node.tagName, node.id.slice(0,80),
-      (node.getAttribute('aria-label') || node.innerText || '').trim().slice(0,160)]);
-    if (dialogs.length > 16) return null;
+  const selector = 'dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true]' + popover;
+  const roots = [document];
+  for (const root of roots) {
+    for (const node of root.querySelectorAll('*')) {
+      if (node.shadowRoot) roots.push(node.shadowRoot);
+      if (!node.matches(selector) || !node.getClientRects().length || getComputedStyle(node).visibility === 'hidden') continue;
+      dialogs.push([node.getAttribute('role') || node.tagName, node.id.slice(0,80),
+        (node.getAttribute('aria-label') || node.innerText || '').trim().slice(0,160)]);
+      if (dialogs.length > 16) return null;
+    }
   }
   return JSON.stringify([performance.timeOrigin, location.href, dialogs]);
 })()`;
 
 /** Check again at dispatch, after routing, consent and tab wakeup. */
-export async function pageGuard(input: object, evaluate: Evaluate): Promise<string | undefined> {
+export async function pageGuard(input: object, evaluate: Evaluate, expected?: string): Promise<string | undefined> {
   if (!("batchGuard" in input)) return;
   const value = await evaluate(PAGE_GUARD);
   if (typeof value !== "string" || value.length > 16_384) throw new Error("Batch page guard unavailable.");
-  if (typeof input.batchGuard === "string" && input.batchGuard !== value) {
+  if ((expected != null && expected !== value) || (typeof input.batchGuard === "string" && input.batchGuard !== value)) {
     throw new Error("Batch page changed before dispatch.");
   }
   return value;

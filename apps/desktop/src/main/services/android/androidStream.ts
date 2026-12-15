@@ -17,6 +17,8 @@
  */
 
 import { spawn } from "node:child_process";
+import { terminateProcessTree } from "../shared/processExecution";
+import { jpegDimensions } from "../shared/imageDimensions";
 import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import type { Logger } from "../logging/logger";
 import { carryExpected, markExpected } from "../../../shared/expectedError";
@@ -105,12 +107,17 @@ export type AndroidStreamStartArgs = {
 
 // A decoder belongs to a single scrcpy session and only exists during a
 // burst of agent reads. Never backpressure the control or recording sockets.
-function previewDecoder(binary: string, logger: Logger | null, ended: () => void) {
+function previewDecoder(binary: string, logger: Logger | null, ended: () => void, display: { width: number; height: number }) {
+  // Scale in the decoder so a point on the JPEG always names a device
+  // pixel. scrcpy turns the video with the display.
+  const long = Math.max(display.width, display.height);
+  const short = Math.min(display.width, display.height);
+  const scale = `scale=w='if(gt(iw,ih),${long},${short})':h='if(gt(iw,ih),${short},${long})':flags=fast_bilinear`;
   const child = spawn(binary, [
     "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe", "-threads", "1",
     "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "1",
     "-f", "h264", "-i", "pipe:0", "-an", "-threads", "1", "-fps_mode", "passthrough",
-    "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
+    "-vf", scale, "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
   ], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   let latest: Buffer | null = null;
   // One non-config packet is one H.264 access unit. ffmpeg emits one
@@ -134,7 +141,7 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
     clearTimeout(idle);
     child.stdin.destroy();
     child.stdout.destroy();
-    if (child.exitCode === null && !child.killed) child.kill();
+    if (child.exitCode === null && !child.killed) terminateProcessTree(child);
     for (const resolve of readers) resolve(null);
     ended();
   };
@@ -526,14 +533,26 @@ export function createAndroidStreamHub() {
     async previewFrame(serial: string, laneId: string): Promise<Buffer | null> {
       const device = devices.get(serial);
       if (!device?.session || device.stopped || device.args.laneId !== laneId) return null;
-      if (device.preview) return device.preview.read(100);
+      const display = device.displaySize;
+      if (!display || display.width <= 0 || display.height <= 0 || display.width * display.height > 16_777_216) return null;
+      const checked = async (decoder: ReturnType<typeof previewDecoder>, timeout: number) => {
+        const image = await decoder.read(timeout);
+        const video = device.builder.currentConfig();
+        if (!image || !video || device.preview !== decoder) return null;
+        const size = jpegDimensions(image);
+        const landscape = video.width > video.height;
+        const long = Math.max(display.width, display.height);
+        const short = Math.min(display.width, display.height);
+        return size?.width === (landscape ? long : short) && size.height === (landscape ? short : long) ? image : null;
+      };
+      if (device.preview) return checked(device.preview, 100);
       const binary = resolveExecutableFromKnownLocations("ffmpeg");
       if (!binary) return null;
-      const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; });
+      const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; }, display);
       device.preview = decoder;
       if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
       void device.session.control.send([encodeResetVideo()]).catch((error) => decoder.stop(error));
-      return decoder.read(600);
+      return checked(decoder, 600);
     },
 
     hasDisplaySize(serial: string): boolean {

@@ -146,7 +146,7 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
   // Resolve it from the authorized read, never by guessing the active tab.
   const keyFor = (observation: Fields) => JSON.stringify([caller, domain, observation.laneId ?? observation.ownerLaneId ?? input.laneId,
     observation.tabId ?? input.tabId, domain === "app_control" ? observation.sessionId ?? input.sessionId : null,
-    observation.deviceUdid ?? input.deviceUdid, input.windowId, input.device, call.callerRoot]);
+    observation.deviceUdid ?? input.deviceUdid, input.windowId, input.device, input.here === true, call.callerRoot]);
   const remember = (observation: Fields, baseline: Baseline) => {
     const key = keyFor(observation);
     cache.delete(key);
@@ -154,11 +154,16 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
     if (cache.size > 64) cache.delete(cache.keys().next().value!);
   };
   const base: Fields = {};
-  for (const field of ["laneId", "chatSessionId", "sessionId", "tabId", "deviceUdid", "device", "windowId", "remoteWork", "noRecord"]) {
+  for (const field of ["laneId", "chatSessionId", "sessionId", "tabId", "deviceUdid", "device", "windowId", "here", "remoteWork", "noRecord"]) {
     if (field in input) base[field] = input[field];
   }
   const send = async (method: string, args: Fields) => {
     const result = await invoke({ ...call, action: method, args });
+    // A successful foreground lookup may report the launcher or Home
+    // Screen with no foreground app. Missing or failed replies still stop.
+    if (method === "getForegroundApp" && record(result) && result.action === method && result.result === null) {
+      return { noForegroundApp: true };
+    }
     // Android's coordinate and keyboard methods return void on success.
     if (domain === "android_emulator" && ["tap", "sendText", "pressKey"].includes(method)
         && record(result) && result.action === method && result.result == null) return { ok: true };
@@ -170,7 +175,7 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
       ...(web ? { batchGuard: true } : {}), ...(mobile ? { fresh: true } : {}) });
     if (mobile && batch) {
       const app = await send("getForegroundApp", { ...base, ...targetScope(domain, observation) });
-      observation.foreground = [app.bundleId ?? app.packageName, app.activity, app.pid];
+      observation.foreground = app.noForegroundApp ? null : [app.bundleId ?? app.packageName, app.activity, app.pid];
     }
     return observation;
   };
@@ -231,13 +236,22 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
   Object.assign(base, targetScope(domain, observation));
   const previous = cache.get(keyFor(observation));
   let current = screen(observation, previous);
-  const initial = current.baseline;
   const expected = guard(observation, web);
+  const newDialogs = (dialogs: unknown[]) => {
+    // Keep repeated dialogs distinct, even if their labels are identical.
+    const prior = (expected.dialogs as unknown[]).map((item) => JSON.stringify(item));
+    return dialogs.filter((item) => {
+      const index = prior.indexOf(JSON.stringify(item));
+      if (index < 0) return true;
+      prior.splice(index, 1);
+      return false;
+    });
+  };
   let completed = 0;
   const timings: number[] = [];
   const finish = (outcome: string, detail: Fields = {}) => {
     remember(observation, current.baseline);
-    const diff = screen(observation, previous ?? initial, current.baseline).diff;
+    const diff = screen(observation, previous, current.baseline).diff;
     return { domain, action, result: {
       ok: outcome === "completed", outcome, completed, ...detail,
       observation: { ...targetScope(domain, observation), ...diff },
@@ -271,10 +285,11 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
       timings.push(Math.round(performance.now() - started));
       const check = performance.now();
       const actual = guard(observation, web);
-      const changed = JSON.stringify(actual) !== JSON.stringify(expected);
+      const nativeDialogs = web && Array.isArray(result.batchDialogs) ? result.batchDialogs : [];
+      const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
       const guardMs = performance.now() - check;
       if (changed && completed < plan.length) {
-        return finish("guard", { stoppedAt: completed + 1, dialogs: actual.dialogs, guardMs });
+        return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
       }
     } catch (error) {
       if (web && String(error).includes("Batch page changed before dispatch.") && !signal?.aborted) {
@@ -283,7 +298,7 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
           const actual = guard(fresh, true);
           current = screen(fresh, current.baseline);
           observation = fresh;
-          return finish("guard", { stoppedAt: completed + 1, dialogs: actual.dialogs });
+          return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: newDialogs(actual.dialogs) });
         } catch (readError) {
           return finish("stopped", { stoppedAt: completed + 1, reason: String(readError), doNotReplay: true });
         }

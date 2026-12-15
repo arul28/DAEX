@@ -351,6 +351,8 @@ daex app-control batch --steps '[{"action":"fill","selector":"#name","value":"Ad
 daex app-control observe --diff
 ```
 
+In Windows PowerShell, pipe the JSON to the command with `--steps -` to preserve its quotes.
+
 Send 1–32 steps for one target. Supported actions are click (handle, selector, testId, text or x and y), fill (one target plus value), clear (one target), type (text), key (key). Keep lane and device options outside the array. On a guard change, read `stoppedAt` (one-based), `completed` and the returned changes. Observe before continuing. Never replay a batch on a disconnect. Use individual steps across expected navigation or dialogs.
 
 `--diff` compares with this caller’s previous read. The first read lists all elements. Apply `added` and `removed`. Each `changed` entry replaces its `previousRef`. An expired ref needs a fresh read. `unchanged` describes the available observation, including live pixels when reported. Verify the intended effect separately.

@@ -3270,6 +3270,7 @@ describe("adeRpcServer", () => {
 
     let label = "Next";
     let dialog = false;
+    let nativeAlert = false;
     const inputs: string[] = [];
     const observe = async () => ({
       tabId: "tab-1",
@@ -3281,6 +3282,7 @@ describe("adeRpcServer", () => {
       observe,
       click: async ({ laneId }: { laneId: string }) => {
         inputs.push(laneId);
+        if (nativeAlert) return { ok: true, batchDialogs: [["alert", "", "Check"]], observation: await observe() };
         if (dialog) throw new Error("connection closed after submit");
         dialog = true;
         return { ok: true, observation: await observe() };
@@ -3307,6 +3309,14 @@ describe("adeRpcServer", () => {
       outcome: "stopped", stoppedAt: 1, doNotReplay: true,
     });
     expect(inputs).toEqual(["lane-1", "lane-1"]);
+    // An auto-dismissed JS alert leaves the DOM unchanged.
+    nativeAlert = true;
+    const alerted = await call("batch", { steps, here: true });
+    expect(alerted.structuredContent.result).toMatchObject({
+      outcome: "guard", stoppedAt: 2, dialogs: [["alert", "", "Check"]],
+      observation: { added: [{ label: "Buy" }] },
+    });
+    expect(inputs).toHaveLength(3);
   });
 
   it("scopes browser calls to the caller identity and refuses remote brains", async () => {

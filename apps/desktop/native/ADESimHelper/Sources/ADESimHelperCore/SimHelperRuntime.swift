@@ -457,9 +457,13 @@ public actor SimHelperRuntime {
         return metrics
     }
 
+    // The shared AX bridge holds per-read rotation and process state. Only
+    // these synchronous walks must serialize. Capture and HID stay per device.
+    private static let accessibilityQueue = DispatchQueue(label: "ADESimHelper.accessibility", qos: .userInitiated)
+
     private func offMainThread<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            Self.accessibilityQueue.async {
                 do {
                     continuation.resume(returning: try body())
                 } catch {

@@ -4292,7 +4292,7 @@ function createBuiltInBrowserWindowService(args: {
    * waiting and fails with what the page asks for and what to do, and the
    * sign-in stays open for the person (`withHttpAuthGuard`).
    */
-  const withDialogGuard = async <T>(tab: BrowserTabState, fn: () => Promise<T>): Promise<T> => {
+  const withDialogGuard = async <T>(tab: BrowserTabState, fn: () => Promise<T>, dialogs?: string[][]): Promise<T> => {
     const wc = tab.webContents;
     return withTemporaryDebugger(wc, async () => withHttpAuthGuard(tab, async () => {
       await sendDebuggerCommand(wc, "Page.enable");
@@ -4301,6 +4301,7 @@ function createBuiltInBrowserWindowService(args: {
         const type = typeof params.type === "string" ? params.type : "alert";
         const accept = type === "alert" || type === "beforeunload";
         const message = typeof params.message === "string" ? params.message.slice(0, 500) : null;
+        if (dialogs && dialogs.length < 16) dialogs.push([type, "", message?.slice(0, 160) ?? ""]);
         void sendDebuggerCommand(wc, "Page.handleJavaScriptDialog", { accept })
           .then(() => {
             logger()?.info("built_in_browser.dialog_answered", { tabId: tab.id, type, accept, message });
@@ -4333,6 +4334,15 @@ function createBuiltInBrowserWindowService(args: {
       });
     });
 
+  const activeBatchDialogs = new WeakMap<object, string[][]>();
+  const readPageGuard = (tab: BrowserTabState, input: object, expected?: string) =>
+    pageGuard(input, (source) => evaluateInTab(cdpEvaluateDeps, tab.webContents, source, "Batch guard failed."), expected);
+  const checkDispatch = async (tab: BrowserTabState, input: object) => {
+    if (!("batchGuard" in input) || typeof input.batchGuard !== "string") return;
+    await readPageGuard(tab, input);
+    if (activeBatchDialogs.get(input)?.length) throw new Error("JavaScript dialog opened before dispatch.");
+  };
+
   const runTracedAgentAction = async (
     tab: BrowserTabState,
     action: string,
@@ -4363,10 +4373,10 @@ function createBuiltInBrowserWindowService(args: {
       // drops synthesized input to it: a click found its element, was sent,
       // and nothing happened. Hold the tab parked (attached, off screen) for
       // the whole action, as observe already does for its screenshot.
-      const result = await withCaptureSurface(tab, () => withDialogGuard(tab, async () => {
-        await pageGuard(input, (source) => evaluateInTab(cdpEvaluateDeps, tab.webContents, source, "Batch guard failed."));
-        return fn();
-      }));
+      const dialogs: string[][] = [];
+      const guarded = "batchGuard" in input && typeof input.batchGuard === "string";
+      if (guarded) activeBatchDialogs.set(input, dialogs);
+      const result = await withCaptureSurface(tab, () => withDialogGuard(tab, fn, guarded ? dialogs : undefined));
       const trace = finishActionTrace(tab, traceDraft, "ok", {
         sessionId: sessionEntry?.id ?? null,
         observationId: result.observation?.id ?? null,
@@ -4374,6 +4384,7 @@ function createBuiltInBrowserWindowService(args: {
       touchSession(sessionEntry, { lastTraceEntryId: trace.id });
       return {
         ...result,
+        ...(dialogs.length ? { batchDialogs: dialogs } : {}),
         trace,
         session: sessionEntry ? sessionSnapshot(sessionEntry) : result.session,
       };
@@ -4385,6 +4396,7 @@ function createBuiltInBrowserWindowService(args: {
       touchSession(sessionEntry, { lastTraceEntryId: trace.id });
       throw error;
     } finally {
+      activeBatchDialogs.delete(input);
       if (inFlight) tab.agentActionsInFlight = Math.max(0, tab.agentActionsInFlight - 1);
       tab.lastAgentInputAtMs = Date.now();
       if (actionEffectTrackers.get(tab) === effectEntry) actionEffectTrackers.delete(tab);
@@ -7930,6 +7942,7 @@ function createBuiltInBrowserWindowService(args: {
       if (!capture && resumeFrames && !tab.webContents.isDestroyed()) {
         await waitForObservationPaint(tab);
       }
+      const before = await readPageGuard(tab, input);
       let shot: BuiltInBrowserScreenshot | null = null;
       let unavailable: string | null = null;
       if (capture) {
@@ -7968,9 +7981,9 @@ function createBuiltInBrowserWindowService(args: {
             return null;
           })
         : null;
-      return { screenshot: shot, screenshotUnavailable: unavailable, dom: snapshot, elementMapScreenshot: mapShot };
+      return { before, screenshot: shot, screenshotUnavailable: unavailable, dom: snapshot, elementMapScreenshot: mapShot };
     };
-    const { screenshot, screenshotUnavailable, dom, elementMapScreenshot } = capture || resumeFrames
+    const { before, screenshot, screenshotUnavailable, dom, elementMapScreenshot } = capture || resumeFrames
       ? await withCaptureSurface(tab, readObservation)
       : await ensureTabThawed(tab).then(readObservation);
     const diagnostics = input.includeDiagnostics === false ? null : snapshotDiagnostics(tab);
@@ -7984,7 +7997,7 @@ function createBuiltInBrowserWindowService(args: {
       sessionEntry?.id ?? null,
       screenshotUnavailable,
     );
-    const guard = await pageGuard(input, (source) => evaluateInTab(cdpEvaluateDeps, tab.webContents, source, "Batch guard failed."));
+    const guard = await readPageGuard(tab, input, before);
     if (guard) Object.assign(observation, { batchGuard: guard });
     touchSession(sessionEntry, { lastObservationId: observation.id });
     return observation;
@@ -8036,7 +8049,8 @@ function createBuiltInBrowserWindowService(args: {
       const button = normalizeMouseButton(input.button);
       const clickCount = normalizeClickCount(input.clickCount);
       await withTemporaryDebugger(wc, async () => {
-        if (await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount })) return;
+        if (await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount }, input)) return;
+        await checkDispatch(tab, input);
         await dispatchPageMouseEvent(tab, {
           type: "mousePressed",
           x,
@@ -8069,12 +8083,15 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     text: string,
     typing: ReturnType<typeof demoTypingPlan> | null,
-    options: { followFocusIntoFrames?: boolean } = {},
+    options: { followFocusIntoFrames?: boolean; input?: object } = {},
   ): Promise<void> {
     const wc = tab.webContents;
     await withTemporaryDebugger(wc, () => {
       const type = (sessionId: string | undefined) =>
-        typeDemoText(text, typing, (piece) => sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId));
+        typeDemoText(text, typing, async (piece) => {
+          if (options.input) await checkDispatch(tab, options.input);
+          return sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId);
+        });
       return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type) : type(undefined);
     });
   }
@@ -8088,7 +8105,7 @@ function createBuiltInBrowserWindowService(args: {
       // No label: what had focus is unknown, so the text may be a secret.
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { seconds: typing.seconds });
-      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true });
+      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, input });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -8111,6 +8128,7 @@ function createBuiltInBrowserWindowService(args: {
       const wc = tab.webContents;
       await withTemporaryDebugger(wc, () =>
         focusedFrameInput.withInputSession(wc, async (sessionId) => {
+          await checkDispatch(tab, input);
           await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.down, sessionId);
           await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.up, sessionId);
         }));
@@ -8241,7 +8259,7 @@ function createBuiltInBrowserWindowService(args: {
       const element = await focusElementTarget(tab, input, { select: true, clear: true });
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { element, label: demoTypedLabel(text, element), seconds: typing.seconds });
-      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true });
+      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, input });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -9250,11 +9268,13 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     point: { x: number; y: number },
     options: { button: string; clickCount: number },
+    input?: object,
   ): Promise<boolean> =>
     pointFrameInput.withPointSession(tab.webContents, point, async (target) => {
       if (!target) return false;
       const { x, y } = target.point;
       await dispatchPageMouseEvent(tab, { type: "mouseMoved", x, y, button: "none" }, target.sessionId);
+      if (input) await checkDispatch(tab, input);
       await dispatchPageMouseEvent(tab, { type: "mousePressed", x, y, ...options }, target.sessionId);
       await dispatchPageMouseEvent(tab, { type: "mouseReleased", x, y, ...options }, target.sessionId);
       return true;
@@ -9310,13 +9330,15 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser element target requires selector, text, testId, elementIndex, or handle.");
     }
     const tracker = actionEffectTrackers.get(tab)?.tracker;
+    const locate = await elementLocatePayloadForInput(tab, input);
+    await checkDispatch(tab, input);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       focus: true,
       select: options.select === true,
       clear: options.clear === true,
       editableRequired: options.clear === true,
-      locate: await elementLocatePayloadForInput(tab, input),
+      locate,
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};

@@ -2206,7 +2206,8 @@ function cuaBatchHelp(key: string): string | null {
   return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
     $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
 
-  Run 1–32 steps on one target. On dialog or navigation changes check stoppedAt
+  Use --steps - to read JSON from stdin. Run 1–32 steps on one target.
+  On a detected dialog or navigation change check stoppedAt
   and observe before continuing. Never replay a batch after a disconnect.
 `;
 }
@@ -7190,7 +7191,8 @@ export function batchExitCode(value: unknown): number {
 }
 
 export function readCuaSteps(args: string[]): unknown[] {
-  const raw = readValue(args, ["--steps"]);
+  const value = readValue(args, ["--steps"]);
+  const raw = value === "-" ? readAllStdinSync({ maxBytes: 1_048_576, label: "Batch JSON" }) : value;
   if (raw) {
     try {
       const steps: unknown = JSON.parse(raw);
@@ -17534,8 +17536,8 @@ function warnInlineChatTextThroughCmd(args: string[], inlineFlags: readonly stri
  */
 let stdinTextRead: string | null = null;
 
-function readAllStdinSync(): string {
-  stdinTextRead ??= readStdinSync();
+function readAllStdinSync(bound?: { maxBytes: number; label: string }): string {
+  stdinTextRead ??= readStdinSync(bound);
   return stdinTextRead;
 }
 
