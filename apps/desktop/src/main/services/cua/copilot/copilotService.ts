@@ -95,8 +95,8 @@ export type CopilotServiceDeps = {
   isScout(sessionId: string): boolean;
   /** Which desktop sent the chat its last message. */
   inputOrigin(sessionId: string, options?: { maxAgeMs?: number }): SessionInputOrigin | null;
-  /** Each message whose desktop is known, as it arrives. Returns the way to stop. */
-  onPersonMessage?(listener: (sessionId: string, origin: SessionInputOrigin) => void): () => void;
+  /** Each message as it arrives; `null` when nobody knows its sender. Returns the way to stop. */
+  onPersonMessage?(listener: (sessionId: string, origin: SessionInputOrigin | null) => void): () => void;
   cloud: boolean;
   telemetry?: CopilotTelemetry | null;
   platform?: NodeJS.Platform;
@@ -107,7 +107,7 @@ export type CopilotServiceDeps = {
 export type CopilotCall = { chatSessionId: string | null; /** The RPC server saw the call come from another computer. */ remote?: boolean };
 export type CopilotGoalServices = Pick<ReflexGoal, "jev" | "modelFallback">;
 
-/** This computer. A caller is either here or somewhere else; which computer "else" is does not matter. */
+/** This computer. A caller is either here or not known to be. */
 const HERE = "this-computer";
 
 /**
@@ -118,7 +118,9 @@ const machine: {
   session: Session | null;
   starting: { chat: string; over: boolean } | null;
   handed: Map<string, { holdId: string }>;
-} = { session: null, starting: null, handed: new Map() };
+  /** Chats with a turn in progress. A command that a turn left running may not look or act later. */
+  turns: Set<string>;
+} = { session: null, starting: null, handed: new Map(), turns: new Set() };
 
 export type CopilotService = ReturnType<typeof createCopilotService>;
 
@@ -127,10 +129,16 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   const startNative = deps.startNative ?? startCopilotNative;
   const ocr = deps.ocr ?? ((file) => localPerceptionService.ocr(file));
   const own = new Set<Session>();
-  // The person writes to the Scout from this computer: the screen goes back to it, also in the middle of a turn.
+  // From this computer, the message gives the screen back to the Scout, also in the middle of a turn.
+  // From anywhere else, nobody is known to sit here any more, so everything in progress stops.
   const stopListening = deps.onPersonMessage?.((chat, origin) => {
+    const session = machine.session;
+    if (!origin?.local) {
+      if (session?.chat === chat && own.has(session)) end(session, "person_ended");
+      return;
+    }
     const handed = machine.handed.get(chat);
-    if (!handed || !origin.local) return;
+    if (!handed) return;
     machine.handed.delete(chat);
     deps.holds.handBack({ chatSessionId: chat, kind: "screen", holdId: handed.holdId });
   });
@@ -141,7 +149,8 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     authorizeLocalScoutCopilot({
       sessionId: chat,
       isScout: chat != null && deps.isScout(chat),
-      callerMachineId: call.remote ? null : origin?.local ? HERE : origin?.clientId ?? null,
+      // A client's own id is its word, so it never names a computer here.
+      callerMachineId: !call.remote && origin?.local ? HERE : null,
       hostMachineId: HERE,
       cloud: deps.cloud,
       platform,
@@ -149,11 +158,18 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return chat!;
   }
 
+  /** For the steps that see or use the screen. Stopping and clearing always work. */
+  function authorizeStep(call: CopilotCall, starting: boolean): string {
+    const chat = authorize(call, starting);
+    if (heldByPerson(chat)) throw personTookOver();
+    if (!machine.turns.has(chat)) throw new CopilotError("copilot_not_started", "The co-pilot works only during the Scout's turn.");
+    return chat;
+  }
+
   const heldByPerson = (chat: string) => deps.holds.list({ chatSessionId: chat }).some((hold) => hold.kind === "screen" && hold.chatSessionId === chat);
 
   function sessionOf(call: CopilotCall): Session {
-    const chat = authorize(call, false);
-    if (heldByPerson(chat)) throw personTookOver();
+    const chat = authorizeStep(call, false);
     const session = machine.session;
     if (session?.chat !== chat) throw new CopilotError("copilot_not_started", "Start it first: `daex copilot start --mode teach|assist|drive`.");
     return session;
@@ -163,11 +179,17 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function check(session: Session, generation: number): void {
     if (session.generation === generation && machine.session === session) return;
     if (heldByPerson(session.chat)) throw personTookOver();
+    authorize({ chatSessionId: session.chat }, false);
     throw new CopilotError("copilot_not_started", "The co-pilot session ended.");
   }
 
-  function inTurn<T>(session: Session, step: () => Promise<T>): Promise<T> {
-    const result = session.tail.then(step);
+  /** One step at a time. A takeover also ends the steps that still wait here. */
+  function inTurn<T>(session: Session, step: (generation: number) => Promise<T>): Promise<T> {
+    const { generation } = session;
+    const result = session.tail.then(() => {
+      check(session, generation);
+      return step(generation);
+    });
     session.tail = result.catch(() => undefined);
     return result;
   }
@@ -187,8 +209,8 @@ export function createCopilotService(deps: CopilotServiceDeps) {
 
   function onHumanTakeover(session: Session, cause: CopilotBrakeCause, latencyUs: number | null): void {
     session.telemetry?.brake({ mode: session.mode, cause, latencyUs });
-    if (session.mode === "teach") return end(session, "person_ended");
-    if (cause === "brake_lost") return end(session, "native_lost");
+    if (session.mode === "teach") return end(session, cause === "brake_lost" ? "native_lost" : "person_ended");
+    // Also for a lost brake: on Windows that is how a finger on the screen looks.
     interrupt(session);
     // The stage does the same when it reads the latch first.
     session.native.stage({ type: "clear" });
@@ -266,15 +288,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   }
 
   async function start(call: CopilotCall, input: { mode: CopilotMode }): Promise<CopilotStatus> {
-    const chat = authorize(call, true);
-    if (heldByPerson(chat)) throw personTookOver();
+    const chat = authorizeStep(call, true);
     const current = machine.session;
     if (current && current.chat !== chat || machine.starting) {
       throw new CopilotError("copilot_busy", "Another Scout uses the co-pilot on this computer now.");
     }
     if (current) {
-      return inTurn(current, async () => {
-        const generation = current.generation;
+      return inTurn(current, async (generation) => {
         current.mode = input.mode;
         await arm(current, "teach", generation);
         current.native.stage({ type: "border", state: "watching" });
@@ -337,7 +357,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     screen_recording_required: () => new CopilotError("copilot_permission_needed", "macOS does not let DAEX see the screen. Ask the person to turn on DAEX in System Settings > Privacy & Security > Screen & System Audio Recording, then start again."),
     accessibility_required: () => new CopilotError("copilot_permission_needed", "macOS does not let DAEX click or type. Ask the person to turn on DAEX in System Settings > Privacy & Security > Accessibility, then try again."),
     windows_update_required: () => new CopilotError("copilot_unsupported_platform", "The co-pilot needs Windows 10 version 2004 or later, because older versions show its drawings in screenshots."),
-    secure_field: () => new CopilotError("copilot_target_refused", "This is a password field. Only the person types there: ask them."),
+    secure_field: () => new CopilotError("copilot_target_refused", "This is a password field. Only the person uses it: ask them."),
     input_blocked: () => new CopilotError("copilot_target_refused", "Windows did not accept the input. The app probably runs as administrator: ask the person to do this step."),
     off_screen: () => new CopilotError("copilot_invalid", "That point is not on a screen."),
     unknown_key: () => new CopilotError("copilot_invalid", "Unknown key. Use a letter, a digit or a name such as return, tab, escape, up or f5."),
@@ -365,6 +385,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       texts: read?.ok
         ? read.boxes.slice(0, MAX_TEXTS).map((box) => ({ text: box.text, x: Math.round(box.cx), y: Math.round(box.cy), width: Math.round(box.w), height: Math.round(box.h) }))
         : [],
+      textsRead: read?.ok === true,
       screen: { x: Number(reply.x), y: Number(reply.y), width: Number(reply.width), height: Number(reply.height) },
       at: Date.now(),
       acted: false,
@@ -395,7 +416,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       if (found.length !== 1) {
         throw new CopilotError("copilot_invalid", found.length
           ? `That text is on the screen ${found.length} times. Use a position from the look.`
-          : "That text is not in the newest look. Look again, or use a position.");
+          : look.textsRead ? "That text is not in the newest look. Look again, or use a position." : "The texts on the screen could not be read now. Use a position from the look.");
       }
       const item = found[0]!;
       return { point: onScreen(item.x, item.y), size: { width: item.width * scale, height: item.height * scale }, seen: item.text, scale };
@@ -411,15 +432,15 @@ export function createCopilotService(deps: CopilotServiceDeps) {
 
   function look(call: CopilotCall, input: { displayId?: number | null }): Promise<CopilotLook> {
     const session = sessionOf(call);
-    return inTurn(session, async () => {
-      const { screen: _screen, at: _at, acted: _acted, ...seen } = await takeLook(session, input.displayId ?? null, session.generation);
+    return inTurn(session, async (generation) => {
+      const { screen: _screen, at: _at, acted: _acted, ...seen } = await takeLook(session, input.displayId ?? null, generation);
       return seen;
     });
   }
 
   function annotate(call: CopilotCall, input: CopilotAnnotateArgs): Promise<{ id: string | null }> {
     const session = sessionOf(call);
-    return inTurn(session, () => draw(session, input, session.generation));
+    return inTurn(session, (generation) => draw(session, input, generation));
   }
 
   async function draw(session: Session, input: CopilotAnnotateArgs, generation: number): Promise<{ id: string | null }> {
@@ -513,11 +534,15 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       throw new CopilotError("copilot_teach_no_input", "Teaching only draws. Show the person where to click, or start again with `--mode assist` when they ask you to do it.");
     }
     if ((input.op === "click" || input.op === "scroll") && !input.target) throw new CopilotError("copilot_invalid", `A ${input.op} needs a position or a text.`);
+    // The owner is checked at the point, and the keys go to the focused window: they must be the same control.
+    if ((input.op === "type" || input.op === "press") && input.target) {
+      throw new CopilotError("copilot_invalid", `A ${input.op} goes to the control that has the keyboard. Click that control first, then send the ${input.op} without a position.`);
+    }
     await freshen(session, input.target, generation);
     const target = input.target ? locate(session, input.target) : null;
     const point = target?.point ?? null;
     const control = await inspect(session, point, generation);
-    if (control.secureInput && (input.op === "type" || input.op === "press")) throw nativeProblem("secure_field");
+    if (/secure/i.test(control.subrole) || control.secureInput && (input.op === "type" || input.op === "press")) throw nativeProblem("secure_field");
 
     const risk = riskOf(input, control, target?.seen ?? "");
     let armed = await arm(session, "acting", generation);
@@ -573,8 +598,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
 
   function input(call: CopilotCall, args: CopilotInputArgs): Promise<CopilotInputResult> {
     const session = sessionOf(call);
-    const generation = session.generation;
-    return inTurn(session, async () => ({
+    return inTurn(session, async (generation) => ({
       done: true as const, op: args.op, reviewed: await perform(session, args, generation),
       next: "Look again before you use another position: the screen may have changed.",
     }));
@@ -584,8 +608,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function runGoal(call: CopilotCall, args: { goal: string; maxSteps: number; displayId?: number | null }, services: CopilotGoalServices): Promise<ReflexResult> {
     const session = sessionOf(call);
     if (session.mode === "teach") throw new CopilotError("copilot_teach_no_input", "Teaching only draws. Start again with `--mode assist` or `--mode drive` to act.");
-    const generation = session.generation;
-    return inTurn(session, async () => {
+    return inTurn(session, async (generation) => {
       let frame = { look: null as Look | null, bytes: Buffer.alloc(0) };
       /** The frame that proved the last click is also the next step's picture. */
       let current = false;
@@ -667,11 +690,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     },
 
     noteTurnStarted(chat: string): void {
+      if (deps.isScout(chat)) machine.turns.add(chat);
       if (machine.session?.chat === chat) keepLesson(machine.session, false);
     },
 
     /** Nothing acts after the turn. A lesson's drawings stay for a while. */
     noteTurnEnded(chat: string): void {
+      machine.turns.delete(chat);
       if (machine.starting?.chat === chat) machine.starting.over = true;
       const session = machine.session;
       if (session?.chat !== chat) return;
@@ -681,6 +706,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
 
     noteChatClosed(chat: string): void {
       machine.handed.delete(chat);
+      machine.turns.delete(chat);
       if (machine.starting?.chat === chat) machine.starting.over = true;
       if (machine.session?.chat === chat) end(machine.session, "chat_closed");
     },

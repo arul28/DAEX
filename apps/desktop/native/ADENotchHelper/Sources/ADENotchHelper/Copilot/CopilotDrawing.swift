@@ -67,13 +67,13 @@ enum CopilotInk {
         return layer
     }
 
-    static func animate(_ layer: CALayer, _ key: String, from: Any?, to: Any?, seconds: Double, repeats: Bool = false, reverse: Bool = false, timing: CAMediaTimingFunctionName = .easeOut, delay: Double = 0) {
+    static func animate(_ layer: CALayer, _ key: String, from: Any?, to: Any?, seconds: Double, times: Float = 1, reverse: Bool = false, timing: CAMediaTimingFunctionName = .easeOut, delay: Double = 0) {
         let animation = CABasicAnimation(keyPath: key)
         animation.fromValue = from
         animation.toValue = to
         animation.duration = seconds
         animation.autoreverses = reverse
-        animation.repeatCount = repeats ? .infinity : 0
+        animation.repeatCount = times
         animation.timingFunction = CAMediaTimingFunction(name: timing)
         if delay > 0 {
             animation.beginTime = CACurrentMediaTime() + delay
@@ -107,6 +107,8 @@ final class CopilotCanvas {
 
     /// A model that loops must not cover the person's screen.
     static let maxAnnotations = 24
+    /// A drawing can stay for minutes: it moves to be seen, and then rests.
+    private static let waves: Float = 4
 
     init(size: CGSize, scale: CGFloat) {
         self.size = size
@@ -131,10 +133,10 @@ final class CopilotCanvas {
         CopilotInk.glow(line, tone.color, radius: 9)
         for part in [wash, halo, line] { layer.addSublayer(part) }
         if !CopilotInk.still {
-            // One light wave that leaves the ring, then rests.
+            // Light waves that leave the ring. Then it rests.
             halo.frame = CGRect(origin: .zero, size: size)
-            CopilotInk.animate(halo, "lineWidth", from: 2, to: 20, seconds: 1.5, repeats: true)
-            CopilotInk.animate(halo, "opacity", from: 0.9, to: 0, seconds: 1.5, repeats: true)
+            CopilotInk.animate(halo, "lineWidth", from: 2, to: 20, seconds: 1.5, times: Self.waves)
+            CopilotInk.animate(halo, "opacity", from: 0.9, to: 0, seconds: 1.5, times: Self.waves)
             CopilotInk.animate(line, "strokeEnd", from: 0, to: 1, seconds: 0.32, timing: .easeInEaseOut)
             CopilotInk.animate(wash, "opacity", from: 0, to: 1, seconds: 0.4)
         }
@@ -356,7 +358,7 @@ final class CopilotCanvas {
             if !CopilotInk.still { CopilotInk.animate(layer, "opacity", from: 0.35, to: 1, seconds: 0.09, reverse: true) }
             fade(layer, seconds: 0.9, transient: true, delay: 0.25)
         } else if !CopilotInk.still {
-            CopilotInk.animate(layer, "opacity", from: 1, to: 0.55, seconds: state == .review ? 0.7 : 1.9, repeats: true, reverse: true, timing: .easeInEaseOut)
+            CopilotInk.animate(layer, "opacity", from: 1, to: 0.55, seconds: state == .review ? 0.7 : 1.9, times: Self.waves, reverse: true, timing: .easeInEaseOut)
         }
         onEmptyChange?()
     }

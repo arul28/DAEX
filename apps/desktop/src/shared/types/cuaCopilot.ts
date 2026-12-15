@@ -99,6 +99,8 @@ export type CopilotLook = {
   displayId: number;
   /** Read on this computer. Positions are centers, in the screenshot's pixels. */
   texts: CopilotScreenText[];
+  /** False when the local text reader failed, so no texts does not mean an empty screen. */
+  textsRead: boolean;
 };
 
 export type CopilotInputResult = {

@@ -88,7 +88,8 @@ const SYSTEM_PROMPTS = new Set([
  */
 export function refusedOwner(owner: string): string | null {
   const id = owner.trim().toLowerCase();
-  if (/^com\.ade\./.test(id) || /^(?:ade|daex)(?:[ -](?:beta|alpha))?(?:\.exe)?$/.test(id) || /^(?:ade|daex)-.*\.exe$/.test(id)) {
+  // Also its helpers: the notch shows approval buttons, and has a name but no bundle id.
+  if (/^com\.ade\./.test(id) || /^(?:ade|daex)(?:[ -].*)?(?:\.exe)?$/.test(id)) {
     return "This is DAEX's own window. The co-pilot cannot act in it.";
   }
   if (SYSTEM_PROMPTS.has(id)) return "This is a security question of the system. Only the person can answer it: ask them.";

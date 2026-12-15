@@ -7,7 +7,8 @@ export class CopilotError extends Error {
   constructor(readonly code: CopilotErrorCode | typeof HUMAN_HOLD_ACTIVE_CODE, message: string) {
     super(message.startsWith(`${code}:`) ? message : `${code}: ${message}`);
     this.name = "CopilotError";
-    markExpected(this, "user");
+    // A helper that breaks is a defect, so it stays visible in the error reports.
+    if (code !== "copilot_native_failed") markExpected(this, "user");
   }
 }
 

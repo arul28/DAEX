@@ -88,8 +88,10 @@ final class CopilotInput: @unchecked Sendable {
                     }
                 }
                 guard ok else { return held }
-                // Some apps drop characters that arrive in one burst.
-                usleep(dryRun ? 200 : 4_000)
+                // Some apps drop characters that arrive in one burst. Tab and Return can move
+                // the keyboard, and the next check must see where it went.
+                let moves = character == "\t" || character.isNewline
+                usleep(dryRun ? 200 : moves ? 60_000 : 4_000)
             }
             return nil
         case let .scroll(point, dx, dy):

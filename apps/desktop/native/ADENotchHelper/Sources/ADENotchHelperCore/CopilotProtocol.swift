@@ -3,7 +3,7 @@ import Foundation
 
 /// The wire protocol of the co-pilot's stage (`--copilot-stage-v1`): what DAEX
 /// draws on the person's own screen, and the input it posts there. The Windows
-/// helper (`ADECaptureHelperWin/src/copilot.h`) speaks the same lines.
+/// helper (`ADECaptureHelperWin/src/copilot_core.h`) speaks the same lines.
 ///
 /// Points are global screen points with the origin at the top left of the main
 /// display, as `CGEvent` counts them.

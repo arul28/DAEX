@@ -17,18 +17,13 @@
 #include <mmsystem.h>
 #include <objbase.h>
 #include <objidl.h>
-#include <oleauto.h>
 #include <gdiplus.h>
-#include <uiautomation.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <condition_variable>
-#include <cwchar>
 #include <deque>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -40,12 +35,9 @@
 
 #include "copilot_brake.h"
 #include "copilot_core.h"
+#include "copilot_eyes.h"
+#include "copilot_hands.h"
 #include "helper_io.h"
-
-#pragma comment(lib, "uiautomationcore.lib")
-#pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "oleaut32.lib")
-#pragma comment(lib, "gdiplus.lib")
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -53,14 +45,7 @@
 
 namespace copilot {
 
-/* ───────────────────────────── events ───────────────────────────── */
-
-inline void EmitOk(const std::string& id, const std::string& fields) {
-  EmitRaw("{\"type\":\"result\",\"id\":\"" + JsonEscape(id) + "\",\"ok\":true" + (fields.empty() ? "" : "," + fields) + "}\n");
-}
-inline void EmitFailed(const std::string& id, const std::string& code, const std::string& fields = "") {
-  EmitRaw("{\"type\":\"result\",\"id\":\"" + JsonEscape(id) + "\",\"ok\":false,\"code\":\"" + code + "\"" + (fields.empty() ? "" : "," + fields) + "}\n");
-}
+/* ───────────────────────────── jobs ───────────────────────────── */
 
 // One background thread that runs jobs in order.
 class Worker {
@@ -94,428 +79,6 @@ class Worker {
   std::condition_variable changed_;
   std::deque<std::function<void()>> jobs_;
   std::thread thread_;
-};
-
-/* ───────────────────────────── screens ───────────────────────────── */
-
-struct Screen {
-  HMONITOR monitor = nullptr;
-  int64_t id = 0;
-  RECT bounds{};
-  bool main = false;
-  double scale = 1;
-};
-
-inline std::vector<Screen> Screens() {
-  std::vector<Screen> out;
-  EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM param) -> BOOL {
-    MONITORINFOEXW info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
-    Screen screen;
-    screen.monitor = monitor;
-    screen.bounds = info.rcMonitor;
-    screen.main = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
-    // "\\.\DISPLAY2" is 2: the number Windows shows the person.
-    for (const wchar_t* c = info.szDevice; *c; ++c) {
-      if (*c >= L'0' && *c <= L'9') screen.id = screen.id * 10 + (*c - L'0');
-    }
-    using DpiFor = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-    static const DpiFor dpi_for = [] {
-      const HMODULE shcore = LoadLibraryW(L"shcore.dll");
-      return shcore ? reinterpret_cast<DpiFor>(reinterpret_cast<void*>(GetProcAddress(shcore, "GetDpiForMonitor"))) : nullptr;
-    }();
-    UINT x = 96, y = 96;
-    if (dpi_for && SUCCEEDED(dpi_for(monitor, 0, &x, &y))) screen.scale = x / 96.0;
-    reinterpret_cast<std::vector<Screen>*>(param)->push_back(screen);
-    return TRUE;
-  }, reinterpret_cast<LPARAM>(&out));
-  return out;
-}
-
-inline std::optional<Screen> ScreenAt(Point p) {
-  std::optional<Screen> main;
-  for (const Screen& s : Screens()) {
-    if (p.x >= s.bounds.left && p.x < s.bounds.right && p.y >= s.bounds.top && p.y < s.bounds.bottom) return s;
-    if (s.main) main = s;
-  }
-  return main;
-}
-
-inline bool OnScreen(Point p) { return MonitorFromPoint(POINT{p.x, p.y}, MONITOR_DEFAULTTONULL) != nullptr; }
-
-/* ───────────────────────────── eyes ───────────────────────────── */
-
-template <typename T>
-class Com {
- public:
-  Com() = default;
-  ~Com() { if (p_) p_->Release(); }
-  Com(const Com&) = delete;
-  Com& operator=(const Com&) = delete;
-  T** Out() { return &p_; }
-  T* Get() const { return p_; }
-  T* operator->() const { return p_; }
-  explicit operator bool() const { return p_ != nullptr; }
-
- private:
-  T* p_ = nullptr;
-};
-
-inline std::wstring TakeBstr(BSTR text) {
-  if (!text) return std::wstring();
-  std::wstring out(text, SysStringLen(text));
-  SysFreeString(text);
-  return out;
-}
-
-class Eyes {
- public:
-  // True when the keyboard is in a password field.
-  bool PasswordFocused() {
-    Com<IUIAutomationElement> element;
-    BOOL secret = FALSE;
-    return Ready() && SUCCEEDED(uia_->GetFocusedElement(element.Out())) && element &&
-           SUCCEEDED(element->get_CurrentIsPassword(&secret)) && secret;
-  }
-
-  std::string Inspect(std::optional<Point> at) {
-    std::string fields = std::string("\"trusted\":") + (Ready() ? "true" : "false");
-    if (!Ready()) return fields;
-    Com<IUIAutomationElement> element;
-    if (at) uia_->ElementFromPoint(POINT{at->x, at->y}, element.Out());
-    else uia_->GetFocusedElement(element.Out());
-    const HWND window = at ? WindowFromPoint(POINT{at->x, at->y}) : GetForegroundWindow();
-    DWORD pid = 0;
-    if (window) GetWindowThreadProcessId(window, &pid);
-    fields += ",\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
-    fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
-    if (!element) return fields;
-    CONTROLTYPEID type = 0;
-    element->get_CurrentControlType(&type);
-    BOOL secret = FALSE;
-    element->get_CurrentIsPassword(&secret);
-    BSTR aria = nullptr;
-    element->get_CurrentAriaProperties(&aria);
-    const bool multiline = TakeBstr(aria).find(L"multiline=true") != std::wstring::npos;
-    fields += std::string(",\"role\":\"") + Role(type, multiline) + "\",\"subrole\":\"" + (secret ? "AXSecureTextField" : "") + "\"";
-    // The name of a field is its label, never what the person typed there.
-    BSTR name = nullptr;
-    element->get_CurrentName(&name);
-    std::wstring label = TakeBstr(name);
-    if (label.empty()) {
-      Com<IUIAutomationTreeWalker> walker;
-      Com<IUIAutomationElement> parent;
-      if (SUCCEEDED(uia_->get_ControlViewWalker(walker.Out())) && walker &&
-          SUCCEEDED(walker->GetParentElement(element.Get(), parent.Out())) && parent) {
-        CONTROLTYPEID parent_type = 0;
-        parent->get_CurrentControlType(&parent_type);
-        if (parent_type != UIA_WindowControlTypeId && parent_type != UIA_PaneControlTypeId) {
-          BSTR parent_name = nullptr;
-          parent->get_CurrentName(&parent_name);
-          label = TakeBstr(parent_name);
-        }
-      }
-    }
-    if (label.size() > 200) label.resize(200);
-    return fields + ",\"label\":\"" + JsonEscape(Utf8From(label)) + "\"";
-  }
-
- private:
-  bool Ready() {
-    if (!tried_) {
-      tried_ = true;
-      CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, __uuidof(IUIAutomation), reinterpret_cast<void**>(uia_.Out()));
-    }
-    return static_cast<bool>(uia_);
-  }
-  // The macOS names, so DAEX has one set of rules for both systems.
-  static const char* Role(CONTROLTYPEID type, bool multiline) {
-    switch (type) {
-      case UIA_ButtonControlTypeId: case UIA_SplitButtonControlTypeId: return "AXButton";
-      case UIA_HyperlinkControlTypeId: return "AXLink";
-      case UIA_MenuItemControlTypeId: return "AXMenuItem";
-      case UIA_CheckBoxControlTypeId: return "AXCheckBox";
-      case UIA_RadioButtonControlTypeId: return "AXRadioButton";
-      case UIA_ComboBoxControlTypeId: return "AXComboBox";
-      case UIA_DocumentControlTypeId: return "AXTextArea";
-      case UIA_EditControlTypeId: return multiline ? "AXTextArea" : "AXTextField";
-      case UIA_TextControlTypeId: return "AXStaticText";
-      case UIA_ImageControlTypeId: return "AXImage";
-      default: return "AXGroup";
-    }
-  }
-  static std::wstring ExeName(DWORD pid) {
-    if (pid == 0) return std::wstring();
-    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!process) return std::wstring();
-    wchar_t buffer[MAX_PATH * 2] = {0};
-    DWORD length = static_cast<DWORD>(std::size(buffer));
-    const BOOL ok = QueryFullProcessImageNameW(process, 0, buffer, &length);
-    CloseHandle(process);
-    if (!ok) return std::wstring();
-    const std::wstring full(buffer, length);
-    const size_t slash = full.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? full : full.substr(slash + 1);
-  }
-
-  bool tried_ = false;
-  Com<IUIAutomation> uia_;
-};
-
-inline bool PngEncoder(CLSID* out) {
-  UINT count = 0, bytes = 0;
-  Gdiplus::GetImageEncodersSize(&count, &bytes);
-  if (bytes == 0) return false;
-  std::vector<uint8_t> raw(bytes);
-  auto* codecs = reinterpret_cast<Gdiplus::ImageCodecInfo*>(raw.data());
-  Gdiplus::GetImageEncoders(count, bytes, codecs);
-  for (UINT i = 0; i < count; ++i) {
-    if (std::wcscmp(codecs[i].MimeType, L"image/png") == 0) {
-      *out = codecs[i].Clsid;
-      return true;
-    }
-  }
-  return false;
-}
-
-// Set when Windows refuses to leave a drawing out of captures.
-inline std::atomic<bool> g_drawings_visible_to_capture{false};
-
-// A PNG of one display. The co-pilot's own windows are never in it.
-inline void Look(const StageCommand& c) {
-  if (g_drawings_visible_to_capture) return EmitFailed(c.id, "windows_update_required");
-  std::optional<Screen> screen;
-  for (const Screen& s : Screens()) {
-    if (c.display ? s.id == *c.display : s.main) screen = s;
-  }
-  if (!screen) return EmitFailed(c.id, "no_display");
-  const RECT& b = screen->bounds;
-  const int width = b.right - b.left;
-  const int height = b.bottom - b.top;
-  const double share = std::min(1.0, static_cast<double>(c.max_side) / std::max(width, height));
-  const int out_width = std::max(1, static_cast<int>(std::lround(width * share)));
-  const int out_height = std::max(1, static_cast<int>(std::lround(height * share)));
-  bool ok = false;
-  const HDC desktop = GetDC(nullptr);
-  const HDC memory = CreateCompatibleDC(desktop);
-  const HBITMAP bitmap = CreateCompatibleBitmap(desktop, width, height);
-  if (memory && bitmap) {
-    const HGDIOBJ old = SelectObject(memory, bitmap);
-    const BOOL copied = BitBlt(memory, 0, 0, width, height, desktop, b.left, b.top, SRCCOPY);
-    SelectObject(memory, old);
-    CLSID png;
-    if (copied && PngEncoder(&png)) {
-      Gdiplus::Bitmap source(bitmap, nullptr);
-      Gdiplus::Bitmap scaled(out_width, out_height, PixelFormat24bppRGB);
-      {
-        Gdiplus::Graphics g(&scaled);
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-        ok = g.DrawImage(&source, Gdiplus::Rect(0, 0, out_width, out_height), 0, 0, width, height, Gdiplus::UnitPixel) == Gdiplus::Ok;
-      }
-      ok = ok && scaled.Save(WideFrom(c.path).c_str(), &png, nullptr) == Gdiplus::Ok;
-    }
-  }
-  if (bitmap) DeleteObject(bitmap);
-  if (memory) DeleteDC(memory);
-  ReleaseDC(nullptr, desktop);
-  // Windows gives no picture of the lock screen or an administrator prompt.
-  if (!ok) return EmitFailed(c.id, "capture_failed");
-  EmitOk(c.id, "\"displayId\":" + std::to_string(screen->id) + ",\"imageWidth\":" + std::to_string(out_width) +
-                   ",\"imageHeight\":" + std::to_string(out_height) + ",\"x\":" + std::to_string(b.left) + ",\"y\":" + std::to_string(b.top) +
-                   ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height));
-}
-
-/* ───────────────────────────── input ───────────────────────────── */
-
-// Posts the co-pilot's input. Every event carries the session's tag, so the
-// brake can tell it from a hand, and every gesture goes through the gate. One
-// `SendInput` call is one gesture: nothing can come between its events.
-class Hands {
- public:
-  Hands(Gate& gate, ULONG_PTR tag, bool dry_run, std::function<void(Point)> on_click)
-      : gate_(gate), tag_(tag), dry_run_(dry_run), on_click_(std::move(on_click)) {}
-
-  void Perform(const std::string& id, uint64_t epoch, const Act& act) {
-    posted_ = 0;
-    last_post_us_ = 0;
-    blocked_ = false;
-    const std::string code = Run(epoch, act);
-    const std::string fields = "\"posted\":" + std::to_string(posted_) + ",\"lastPostUs\":" + std::to_string(last_post_us_);
-    if (code.empty() && !blocked_) EmitOk(id, fields);
-    else EmitFailed(id, code.empty() ? "input_blocked" : code, fields);
-  }
-
- private:
-  static constexpr const char* kHeld = "human_hold_active";
-
-  std::string Run(uint64_t epoch, const Act& act) {
-    switch (act.kind) {
-      case Act::Kind::Click: {
-        if (!dry_run_ && !OnScreen(act.at)) return "off_screen";
-        // SendInput counts physical buttons; the person may have swapped them.
-        const bool right = act.right != (GetSystemMetrics(SM_SWAPBUTTON) != 0);
-        std::vector<INPUT> events;
-        Modifiers(act, true, &events);
-        events.push_back(Move(act.at));
-        for (int i = 0; i < act.count; ++i) {
-          events.push_back(Mouse(right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN));
-          events.push_back(Mouse(right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP));
-        }
-        Modifiers(act, false, &events);
-        if (!Gesture(epoch, events)) return kHeld;
-        on_click_(act.at);
-        return "";
-      }
-      case Act::Kind::Press: {
-        const auto key = KeyCode(act.text);
-        if (!key) return "unknown_key";
-        if (Secret()) return "secure_field";
-        std::vector<INPUT> events;
-        Modifiers(act, true, &events);
-        events.push_back(Key(*key, true));
-        events.push_back(Key(*key, false));
-        Modifiers(act, false, &events);
-        return Gesture(epoch, events) ? "" : kHeld;
-      }
-      case Act::Kind::Type: {
-        const std::wstring text = WideFrom(act.text);
-        for (size_t i = 0, count = 0; i < text.size(); ++i, ++count) {
-          // A password field can take the focus in the middle of a text.
-          if (count % 16 == 0 && Secret()) return "secure_field";
-          std::vector<INPUT> events;
-          const wchar_t c = text[i];
-          if (c == L'\n' || c == L'\r') {
-            if (c == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;
-            events = {Key(VK_RETURN, true), Key(VK_RETURN, false)};
-          } else if (c == L'\t') {
-            events = {Key(VK_TAB, true), Key(VK_TAB, false)};
-          } else {
-            events = {Unicode(c, true), Unicode(c, false)};
-            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.size()) {
-              ++i;
-              events.push_back(Unicode(text[i], true));
-              events.push_back(Unicode(text[i], false));
-            }
-          }
-          if (!Gesture(epoch, events)) return kHeld;
-          Sleep(dry_run_ ? 1 : 4);
-        }
-        return "";
-      }
-      case Act::Kind::Scroll: {
-        if (!dry_run_ && !OnScreen(act.at)) return "off_screen";
-        int x = act.dx;
-        int y = -act.dy;
-        do {
-          const int step_x = std::clamp(x, -3, 3);
-          const int step_y = std::clamp(y, -3, 3);
-          // The wire counts lines, and one notch of the wheel is three.
-          std::vector<INPUT> events{Move(act.at)};
-          if (step_y) events.push_back(Mouse(MOUSEEVENTF_WHEEL, step_y * WHEEL_DELTA / 3));
-          if (step_x) events.push_back(Mouse(MOUSEEVENTF_HWHEEL, step_x * WHEEL_DELTA / 3));
-          if (!Gesture(epoch, events)) return kHeld;
-          x -= step_x;
-          y -= step_y;
-          Sleep(dry_run_ ? 1 : 12);
-        } while (x != 0 || y != 0);
-        return "";
-      }
-    }
-    return "unknown_key";
-  }
-
-  // The time is read before the gate is asked, so a gesture that went out can
-  // never carry a time after the stop.
-  bool Gesture(uint64_t epoch, std::vector<INPUT>& events) {
-    const uint64_t asked = NowUs();
-    const bool sent = gate_.Post(epoch, [&] {
-      if (dry_run_) return;
-      // Windows drops input for an elevated window, or in front of its own prompt.
-      if (SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT)) != events.size()) blocked_ = true;
-    });
-    if (!sent) return false;
-    posted_ += 1;
-    last_post_us_ = asked;
-    return true;
-  }
-
-  bool Secret() { return !dry_run_ && eyes_.PasswordFocused(); }
-
-  INPUT Mouse(DWORD flags, int data = 0) const {
-    INPUT event{};
-    event.type = INPUT_MOUSE;
-    event.mi.dwFlags = flags;
-    event.mi.mouseData = static_cast<DWORD>(data);
-    event.mi.dwExtraInfo = tag_;
-    return event;
-  }
-  INPUT Move(Point at) const {
-    INPUT event = Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
-    const int64_t width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-    const int64_t height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-    // The middle of the pixel, so Windows rounds back to the same one.
-    event.mi.dx = static_cast<LONG>(((static_cast<int64_t>(at.x) - GetSystemMetrics(SM_XVIRTUALSCREEN)) * 65536 + 32768) / width);
-    event.mi.dy = static_cast<LONG>(((static_cast<int64_t>(at.y) - GetSystemMetrics(SM_YVIRTUALSCREEN)) * 65536 + 32768) / height);
-    return event;
-  }
-  INPUT Key(WORD code, bool down) const {
-    INPUT event{};
-    event.type = INPUT_KEYBOARD;
-    event.ki.wVk = code;
-    event.ki.wScan = static_cast<WORD>(MapVirtualKeyW(code, MAPVK_VK_TO_VSC));
-    const bool extended = (code >= VK_PRIOR && code <= VK_DOWN) || code == VK_DELETE || code == VK_INSERT || code == VK_LWIN;
-    event.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
-    event.ki.dwExtraInfo = tag_;
-    return event;
-  }
-  INPUT Unicode(wchar_t unit, bool down) const {
-    INPUT event{};
-    event.type = INPUT_KEYBOARD;
-    event.ki.wScan = unit;
-    event.ki.dwFlags = KEYEVENTF_UNICODE | (down ? 0 : KEYEVENTF_KEYUP);
-    event.ki.dwExtraInfo = tag_;
-    return event;
-  }
-  // `cmd` is the Windows key and `option` is Alt.
-  void Modifiers(const Act& act, bool down, std::vector<INPUT>* events) const {
-    std::vector<WORD> codes;
-    if (act.modifiers.count("control")) codes.push_back(VK_CONTROL);
-    if (act.modifiers.count("option")) codes.push_back(VK_MENU);
-    if (act.modifiers.count("shift")) codes.push_back(VK_SHIFT);
-    if (act.modifiers.count("cmd")) codes.push_back(VK_LWIN);
-    if (!down) std::reverse(codes.begin(), codes.end());
-    for (const WORD code : codes) events->push_back(Key(code, down));
-  }
-
-  static std::optional<WORD> KeyCode(const std::string& name) {
-    static const std::map<std::string, WORD> named = {
-        {"return", VK_RETURN}, {"enter", VK_RETURN}, {"tab", VK_TAB}, {"space", VK_SPACE}, {"backspace", VK_BACK},
-        {"delete", VK_DELETE}, {"forwarddelete", VK_DELETE}, {"escape", VK_ESCAPE}, {"esc", VK_ESCAPE}, {"home", VK_HOME},
-        {"end", VK_END}, {"pageup", VK_PRIOR}, {"pagedown", VK_NEXT}, {"left", VK_LEFT}, {"right", VK_RIGHT},
-        {"up", VK_UP}, {"down", VK_DOWN}, {"-", VK_OEM_MINUS}, {"=", VK_OEM_PLUS}, {"[", VK_OEM_4}, {"]", VK_OEM_6},
-        {"\\", VK_OEM_5}, {";", VK_OEM_1}, {"'", VK_OEM_7}, {",", VK_OEM_COMMA}, {".", VK_OEM_PERIOD}, {"/", VK_OEM_2}, {"`", VK_OEM_3},
-    };
-    const auto at = named.find(name);
-    if (at != named.end()) return at->second;
-    if (name.size() == 1 && name[0] >= 'a' && name[0] <= 'z') return static_cast<WORD>('A' + (name[0] - 'a'));
-    if (name.size() == 1 && name[0] >= '0' && name[0] <= '9') return static_cast<WORD>(name[0]);
-    if (name.size() >= 2 && name.size() <= 3 && name[0] == 'f') {
-      const int number = std::atoi(name.c_str() + 1);
-      if (number >= 1 && number <= 12) return static_cast<WORD>(VK_F1 + number - 1);
-    }
-    return std::nullopt;
-  }
-
-  Gate& gate_;
-  const ULONG_PTR tag_;
-  const bool dry_run_;
-  const std::function<void(Point)> on_click_;
-  Eyes eyes_;
-  int posted_ = 0;
-  uint64_t last_post_us_ = 0;
-  bool blocked_ = false;
 };
 
 /* ───────────────────────────── drawing ───────────────────────────── */
@@ -609,7 +172,7 @@ struct Sprite {
   std::function<void(Gdiplus::Graphics&, double)> paint;
   double born = 0;
   double intro = 0;       // repaints at full rate until this age
-  double loop = 0;        // above 0: keeps moving
+  double loop = 0;        // keeps moving until this age, then rests
   double lifetime = 0;    // above 0: then goes away
   Box hot;                // where the pointer shows the close button
   Point close_at;
@@ -678,6 +241,10 @@ class Stage {
   static constexpr UINT kMsgQuit = WM_APP + 33;
   static constexpr UINT_PTR kTimer = 1;
   static constexpr size_t kMaxAnnotations = 24;
+  // A drawing can stay for minutes: it moves to be seen, and then rests.
+  static constexpr double kWave = 1.5;
+  static constexpr double kWaves = 4;
+  static constexpr double kBreaths = 4;
 
   static double Seconds() { return static_cast<double>(NowUs()) / 1e6; }
   bool Moving() const { return !still_; }
@@ -816,7 +383,7 @@ class Stage {
     sprites_.push_back(std::make_unique<Sprite>(std::move(sprite)));
     Sprite* added = sprites_.back().get();
     Paint(*added, 0);
-    SetTimer(control_, kTimer, 15, nullptr);
+    Pace(true);
     if (added->kind != Sprite::Kind::Effect) ReportWindows();
     return added;
   }
@@ -829,7 +396,10 @@ class Stage {
       DestroyWindow(s->window);
       return true;
     }), sprites_.end());
-    if (sprites_.empty()) KillTimer(control_, kTimer);
+    if (sprites_.empty() && review_id_.empty()) {
+      KillTimer(control_, kTimer);
+      pace_ = 0;
+    }
     if (sprites_.size() != before) ReportWindows();
   }
 
@@ -887,6 +457,14 @@ class Stage {
     }
   }
 
+  // While nothing moves, the timer only looks for the pointer.
+  void Pace(bool moving) {
+    const UINT wanted = moving ? 15 : 60;
+    if (pace_ == wanted) return;
+    pace_ = wanted;
+    SetTimer(control_, kTimer, wanted, nullptr);
+  }
+
   void Tick() {
     const double now = Seconds();
     ++frame_;
@@ -895,12 +473,18 @@ class Stage {
       EndReview(review_requires_allow_ ? "cancel" : "expired");
     }
     Remove([&](const Sprite& s) { return s.lifetime > 0 && now - s.born >= s.lifetime; });
+    bool moving = !review_id_.empty() || (cursor_ && now - cursor_start_ <= cursor_seconds_);
     for (const auto& s : sprites_) {
       const double age = now - s->born;
-      if (age <= s->intro + 0.05 || s->lifetime > 0 || (s->loop > 0 && frame_ % 2 == 0)) Paint(*s, age);
+      // Some frames past the end, so the last one shows the drawing at rest.
+      const bool arriving = age <= s->intro + 0.05 || s->lifetime > 0;
+      const bool looping = s->loop > 0 && age <= s->loop + 0.1;
+      if (arriving || (looping && frame_ % 2 == 0)) Paint(*s, age);
+      moving = moving || arriving || looping;
     }
     MoveCursor(now);
-    if (frame_ % 4 == 0) Hover();
+    if (!moving || frame_ % 4 == 0) Hover();
+    if (!sprites_.empty()) Pace(moving);
   }
 
   void ScreensChanged() {
@@ -994,14 +578,14 @@ class Stage {
       close_at = Point{pill.x + pill.w, pill.y};
     }
     const bool moving = Moving();
-    Annotate(id, drawn, hot, close_at, 0.35, 1.5, [=](Gdiplus::Graphics& g, double age) {
+    Annotate(id, drawn, hot, close_at, 0.35, kWave * kWaves, [=](Gdiplus::Graphics& g, double age) {
       const double radius = std::min(12 * s, std::min(target.w, target.h) / 2.0);
       const auto shape = Rounded(target.x, target.y, target.w, target.h, radius);
       const double arrive = moving ? Ease(age / 0.32) : 1;
       Gdiplus::SolidBrush wash(Ink(tone, 0.07 * arrive));
       g.FillPath(&wash, shape.get());
-      if (moving) {
-        const double wave = std::fmod(age, 1.5) / 1.5;
+      if (moving && age < kWave * kWaves) {
+        const double wave = std::fmod(age, kWave) / kWave;
         Gdiplus::Pen halo(Ink(tone, 0.32 * (1 - wave)), static_cast<Gdiplus::REAL>((2 + 18 * wave) * s));
         g.DrawPath(&halo, shape.get());
       }
@@ -1142,6 +726,7 @@ class Stage {
       };
       cursor_ = Add(std::move(sprite));
     }
+    Pace(true);
     MoveCursor(Seconds());
   }
 
@@ -1230,11 +815,11 @@ class Stage {
       Sprite sprite;
       sprite.kind = flash ? Sprite::Kind::Effect : Sprite::Kind::Border;
       sprite.frame = strip;
-      sprite.loop = moving && !flash ? beat : 0;
+      sprite.loop = moving && !flash ? beat * kBreaths : 0;
       sprite.lifetime = flash ? 1.1 : 0;
       sprite.paint = [=](Gdiplus::Graphics& g, double age) {
         // Crimson is a flash, not a state: the screen is the person's now.
-        const double pulse = !moving || flash ? 1 : 0.775 + 0.225 * std::cos(age / beat * 6.283185307);
+        const double pulse = !moving || flash || age >= beat * kBreaths ? 1 : 0.775 + 0.225 * std::cos(age / beat * 6.283185307);
         g.TranslateTransform(static_cast<Gdiplus::REAL>(-strip.x), static_cast<Gdiplus::REAL>(-strip.y));
         const auto shape = Rounded(b.left + s, b.top + s, w - 2 * s, h - 2 * s, 10 * s);
         struct Light { double width, share; };
@@ -1254,10 +839,7 @@ class Stage {
     review_id_ = c.id;
     review_requires_allow_ = c.require_allow;
     review_end_ = Seconds() + c.seconds;
-    if (dry_run_) {
-      SetTimer(control_, kTimer, 15, nullptr);
-      return;
-    }
+    if (dry_run_) return Pace(true);
     const auto screen = ScreenAt(Point{c.rect.x + c.rect.w / 2, c.rect.y + c.rect.h / 2});
     if (!screen) return EndReview("cancel");
     Ring(c.id, c.rect, "", Tone::Amber);
@@ -1283,7 +865,7 @@ class Stage {
     sprite.id = c.id;
     sprite.frame = frame;
     // The numbers are the message, so they run with animations off too.
-    sprite.loop = 1;
+    sprite.loop = c.seconds;
     sprite.paint = [=](Gdiplus::Graphics& g, double age) {
       const auto shape = Rounded(s, s, frame.w - 2 * s, frame.h - 2 * s, frame.h / 2.0);
       Gdiplus::SolidBrush panel(Gdiplus::Color(240, 13, 15, 20));
@@ -1386,6 +968,7 @@ class Stage {
   bool still_ = false;
   HWND control_ = nullptr;
   uint64_t frame_ = 0;
+  UINT pace_ = 0;
   std::vector<std::unique_ptr<Sprite>> sprites_;
 
   std::mutex inbox_lock_;

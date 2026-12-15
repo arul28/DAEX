@@ -8,7 +8,7 @@ import Foundation
 /// event callback, and the posting process reads it before every event, so a
 /// stop does not wait for a pipe, or for DAEX itself.
 ///
-/// `ADENotchHelperCore/CopilotLatch.swift` reads the same eight bytes.
+/// `ADENotchHelperCore/CopilotGate.swift` reads the same eight bytes.
 public final class CopilotLatchWriter {
     private let word: UnsafeMutablePointer<Int64>
 

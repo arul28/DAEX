@@ -29,12 +29,12 @@ class FakeNative implements CopilotNative {
   constructor(private readonly handlers: CopilotNativeHandlers) {}
 
   /** A hand on the mouse: the latch first, then the line that tells DAEX. */
-  touch(): void {
+  touch(cause = "mouse_move"): void {
     if (!this.armed || this.stopped >= this.armed) return;
     const epoch = this.armed;
     this.stopped = epoch;
     this.touchedAt = this.posts.length;
-    setImmediate(() => this.handlers.onEvent({ type: "human_takeover", epoch, cause: "mouse_move" }));
+    setImmediate(() => this.handlers.onEvent({ type: "human_takeover", epoch, cause }));
   }
 
   brake(command: CopilotNativeEvent): void {
@@ -83,7 +83,7 @@ let native: FakeNative;
 let service: CopilotService;
 let holds: ToolHold[];
 let origin: SessionInputOrigin | null;
-let say: (chat: string, origin: SessionInputOrigin) => void;
+let say: (chat: string, origin: SessionInputOrigin | null) => void;
 
 function build(overrides: { cloud?: boolean } = {}): CopilotService {
   return createCopilotService({
@@ -121,6 +121,7 @@ beforeEach(() => {
   holds = [];
   origin = { clientId: "desk", local: true };
   service = build();
+  for (const chat of [SCOUT, "scout-other"]) service.noteTurnStarted(chat);
 });
 afterEach(() => service.dispose());
 
@@ -144,8 +145,11 @@ describe("who may use the person's own screen", () => {
   it("asks the brain, for every action, and not only at the start", async () => {
     await expect(service.start({ chatSessionId: "lane-chat" }, { mode: "drive" })).rejects.toThrow("copilot_scout_only");
     await expect(service.start({ chatSessionId: SCOUT, remote: true }, { mode: "drive" })).rejects.toThrow("copilot_local_only");
-    origin = null;
-    await expect(service.start({ chatSessionId: SCOUT }, { mode: "drive" })).rejects.toThrow("copilot_local_only");
+    // A client chooses its own id, so no id may pass for this computer.
+    for (const stranger of [null, { clientId: "this-computer", local: false }]) {
+      origin = stranger;
+      await expect(service.start({ chatSessionId: SCOUT }, { mode: "drive" })).rejects.toThrow("copilot_local_only");
+    }
     origin = { clientId: "desk", local: true };
     await service.start({ chatSessionId: SCOUT }, { mode: "drive" });
     await expect(service.start({ chatSessionId: "scout-other" }, { mode: "teach" })).rejects.toThrow("copilot_busy");
@@ -155,6 +159,35 @@ describe("who may use the person's own screen", () => {
     expect(() => service.look({ chatSessionId: SCOUT }, {})).toThrow("copilot_local_only");
     expect(() => service.input({ chatSessionId: SCOUT }, { op: "press", key: "tab" })).toThrow("copilot_local_only");
     expect(native.posts).toEqual([]);
+  });
+
+  it("stops the step in progress when the next message comes from a phone", async () => {
+    const call = { chatSessionId: SCOUT };
+    await service.start(call, { mode: "drive" });
+    const steps = [service.input(call, { op: "type", text: "twelve chars" }), service.input(call, { op: "press", key: "tab" })];
+    const refused = Promise.all(steps.map((step) => expect(step).rejects.toThrow("copilot_local_only")));
+    while (native.posts.length < 4) await new Promise((resolve) => setImmediate(resolve));
+    origin = null;
+    say(SCOUT, null);
+    const { length } = native.posts;
+    await refused;
+    expect(native.posts).toHaveLength(length);
+    expect(service.status(call).active).toBe(false);
+    expect(holds).toEqual([]);
+  });
+
+  it("does nothing after the Scout's turn, for a command that the turn left running", async () => {
+    const call = { chatSessionId: SCOUT };
+    await service.start(call, { mode: "teach" });
+    service.noteTurnEnded(SCOUT);
+    // The lesson's drawings stay, but nothing looks at the screen or acts on it.
+    expect(service.status(call).active).toBe(true);
+    expect(() => service.look(call, {})).toThrow("copilot_not_started");
+    await expect(service.start(call, { mode: "drive" })).rejects.toThrow("copilot_not_started");
+    service.noteTurnStarted(SCOUT);
+    await expect(service.start(call, { mode: "drive" })).resolves.toMatchObject({ mode: "drive" });
+    service.noteTurnEnded(SCOUT);
+    expect(service.status(call).active).toBe(false);
   });
 
   it("never starts on a DAEX Cloud computer", async () => {
@@ -207,24 +240,53 @@ describe("what the co-pilot may do", () => {
 
   it("refuses DAEX's own windows and the system's security questions", async () => {
     await service.start(call, { mode: "drive" });
-    for (const owner of ["com.ade.desktop", "ADE.exe", "com.apple.SecurityAgent", "consent.exe"]) {
+    for (const owner of ["com.ade.desktop", "ADE.exe", "ADE Beta.exe", "ade-notch-helper", "com.apple.SecurityAgent", "consent.exe"]) {
       native.control = { owner, role: "AXButton", label: "OK" };
       await expect(service.input(call, { op: "press", key: "tab" }), owner).rejects.toThrow("copilot_target_refused");
     }
     expect(native.posts).toEqual([]);
   });
 
+  it("sends keys only to the control it checked", async () => {
+    await service.start(call, { mode: "drive" });
+    for (const step of [{ op: "type", text: "a" }, { op: "press", key: "tab" }] as const) {
+      await expect(service.input(call, { ...step, target: { x: 1, y: 1 } })).rejects.toThrow("copilot_invalid");
+    }
+    expect(native.posts).toEqual([]);
+  });
+
+  it("refuses a click in a password field, and not only the keys", async () => {
+    await service.start(call, { mode: "drive" });
+    native.control = { owner: "com.example.app", role: "AXTextField", subrole: "AXSecureTextField", label: "Password" };
+    await expect(service.input(call, { op: "click", target: { text: "Next" } })).rejects.toThrow("copilot_target_refused");
+    expect(native.posts).toEqual([]);
+  });
+
   it("gives the screen back when the person writes from this computer, and not from another one", async () => {
     await service.start(call, { mode: "drive" });
     await service.input(call, { op: "press", key: "tab" });
-    native.touch();
+    // A look that waits behind this step must not see the screen after the stop.
+    const step = service.input(call, { op: "type", text: "twelve chars" });
+    const waiting = service.look(call, {});
+    const refused = Promise.all([expect(step).rejects.toThrow("human_hold_active"), expect(waiting).rejects.toThrow("human_hold_active")]);
+    const before = native.posts.length;
+    while (native.posts.length < before + 4) await new Promise((resolve) => setImmediate(resolve));
+    const looks = native.sent.filter((command) => command.type === "look").length;
+    // A finger on a Windows touch screen reaches DAEX as a lost brake, and is a hand too.
+    native.touch("brake_lost");
     await vi.waitFor(() => expect(holds).toHaveLength(1));
+    await refused;
+    expect(native.sent.filter((command) => command.type === "look")).toHaveLength(looks);
     expect(() => service.input(call, { op: "press", key: "tab" })).toThrow("human_hold_active");
-    say(SCOUT, { clientId: "laptop", local: false });
-    expect(holds).toHaveLength(1);
     say(SCOUT, { clientId: "desk", local: true });
     expect(holds).toHaveLength(0);
     await expect(service.input(call, { op: "press", key: "tab" })).resolves.toMatchObject({ done: true });
+
+    native.touch();
+    await vi.waitFor(() => expect(holds).toHaveLength(1));
+    say(SCOUT, { clientId: "laptop", local: false });
+    expect(holds).toHaveLength(1);
+    expect(service.status(call).active).toBe(false);
   });
 });
 

@@ -208,12 +208,15 @@ class Brake {
   }
 
   void InstallHooks() {
+    const bool again = mouse_hook_ || key_hook_;
+    if (mouse_hook_) UnhookWindowsHookEx(mouse_hook_);
+    if (key_hook_) UnhookWindowsHookEx(key_hook_);
     for (int key = 0; key < 256; ++key) down_[key] = (GetAsyncKeyState(key) & 0x8000) != 0;
     last_hook_tick_ = GetTickCount();
     mouse_hook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, GetModuleHandleW(nullptr), 0);
     key_hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, KeyProc, GetModuleHandleW(nullptr), 0);
     hooked_ = mouse_hook_ && key_hook_;
-    Ready(hooked_ ? nullptr : "event_tap_unavailable");
+    if (!again) Ready(hooked_ ? nullptr : "event_tap_unavailable");
   }
 
   // Only an event that carries both marks is DAEX's own: another program's
@@ -298,9 +301,13 @@ class Brake {
       const bool busy = pending_.has_value() || detector_.policy.has_value();
       changed_.wait_for(guard, std::chrono::milliseconds(busy ? 5 : 50), [&] { return quitting_ || !out_.empty() || (!busy && pending_); });
       if (pending_) TryArm();
-      if (detector_.policy && HookIsDeaf()) {
+      // Only while DAEX may act. A person who follows a lesson with a finger on
+      // the screen does not stop it.
+      if (detector_.policy == Policy::Acting && HookIsDeaf()) {
         Stop("brake_lost", std::nullopt);
         detector_.Disarm();
+        // Windows may have removed the hooks, so the next arming gets new ones.
+        PostThreadMessageW(hook_thread_id_, kMsgHook, 0, 0);
       }
       std::deque<std::string> lines;
       lines.swap(out_);
