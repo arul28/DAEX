@@ -3657,7 +3657,7 @@ export function createAutoUpdateService({
     const lossConfirmedHere = options.unsavedWorkConfirmed === true
       && !automatic
       && options.requestedRemotely !== true;
-    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(automatic || options.requestedRemotely ? automaticBlockers : criticalBlockersList);
+    const critical = lossConfirmedHere ? null : await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
     if (critical) {
       logger.info("autoUpdate.fast_layer_apply_blocked", { version: staged.version, outcome: critical });
       if (options.automaticInstall) {
@@ -3730,8 +3730,10 @@ export function createAutoUpdateService({
         return false;
       }
       // Saving drafts can take seconds. The brain is still reachable until apply.
+      // A person confirmed a remote update with its running chats listed, so
+      // only unsaved edits and dictation hold it.
       if (automatic || options.requestedRemotely) {
-        const blocker = await findBlockingCriticalSafety();
+        const blocker = await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
         if (blocker) {
           captureAutoApplyDeferred(blocker);
           patchSnapshot({ ...readySnapshot, autoApplyPending: null });
@@ -3943,7 +3945,8 @@ export function createAutoUpdateService({
             deferOutcome = mapIdleBlockerToDeferOutcome(evaluation.blockedBy, evaluation.reason);
           }
         } else {
-          deferOutcome = await findBlockingCriticalSafety();
+          // Running chats hold only an automatic install; a remote one continues them.
+          deferOutcome = await findBlockingCriticalSafety(options.automaticInstall ? automaticBlockers : criticalBlockersList);
         }
         if (deferOutcome) {
           autoApplyDeferred = true;

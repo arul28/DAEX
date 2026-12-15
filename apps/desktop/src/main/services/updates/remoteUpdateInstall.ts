@@ -201,12 +201,12 @@ export function createRemoteUpdateInstaller(args: {
           settled();
           if (!started) {
             args.logger.warn("autoUpdate.remote_install_not_started", { version });
-            // The install's own checks put it off: a chat started, unsaved
-            // work or dictation appeared, or the release was paused.
+            // The install's own checks put it off: unsaved work or
+            // dictation appeared, or the release was paused.
             reportStopped(
               service,
               current,
-              `${named} didn't start installing: that computer put it off (an agent started, unsaved edits, or the release was paused).`,
+              `${named} didn't start installing: that computer put it off (unsaved edits, voice dictation, or the release was paused).`,
             );
           }
         },
