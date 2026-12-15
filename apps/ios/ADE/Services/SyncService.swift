@@ -4939,6 +4939,13 @@ final class SyncService: ObservableObject {
   /// for surfaces that already observe `SyncService` (Work list, Hub). The
   /// logic lives in `SyncService+ChatLaunch.swift`.
   let chatLaunchStore = ChatLaunchStore()
+  var foreignLaunchRefresh: (context: ChatLaunchRefreshContext, scopes: Set<ChatLaunchProjectScope>, task: Task<Void, Never>)?
+  var chatLaunchRefreshContext: ChatLaunchRefreshContext {
+    ChatLaunchRefreshContext(
+      connection: connectionGeneration, account: accountDataGeneration, selection: projectSelectionGeneration,
+      activeProject: ChatLaunchProjectScope(projectId: activeProjectId, rootPath: activeProjectRootPath)
+    )
+  }
   @Published private(set) var chatLaunchRevision = 0
   /// Side chats (`/side`, `WorkSideChat.swift`): what this phone learned live
   /// about a main chat's side chat, from `chat.startSideChat` /
@@ -5725,6 +5732,7 @@ final class SyncService: ObservableObject {
   }
   private var remoteCommandDescriptorList: [SyncRemoteCommandDescriptor] = []
   private var remoteCommandDescriptorsByAction: [String: SyncRemoteCommandDescriptor] = [:]
+  private let projectCatalogReads = KeyedSingleFlight<Void>()
   /// The last hello_ok carried a non-empty project catalog, so the post-hello
   /// catalog request would only repeat it.
   private var helloCarriedProjectCatalog = false
@@ -7428,9 +7436,7 @@ final class SyncService: ObservableObject {
     pendingProjectCatalogChunks.removeValue(forKey: chunk.catalogId)
     let payload = MobileProjectCatalogPayload(projects: projects)
     applyRemoteProjectCatalog(payload)
-    resolve(requestId: requestId, result: .success(["projects": projects.map { project in
-      (try? JSONSerialization.jsonObject(with: encoder.encode(project))) ?? [:]
-    }]))
+    resolve(requestId: requestId, result: .success(()))
   }
 
   /// hello_ok already carried the catalog unless it was too big for one
@@ -7443,19 +7449,27 @@ final class SyncService: ObservableObject {
 
   private func refreshRemoteProjectCatalog() async {
     guard supportsProjectCatalog, canSendLiveRequests() else { return }
-    let requestId = makeRequestId()
-    do {
-      let raw = try await awaitResponse(
-        requestId: requestId,
-        disconnectOnTimeout: false,
-        timeoutMessage: "Timed out waiting for the machine project list."
-      ) {
-        self.sendEnvelope(type: "project_catalog_request", requestId: requestId, payload: [:])
+    // This envelope is machine-wide. The Hub, foreground and post-hello
+    // restoration can all ask for it before the first reply arrives.
+    let generation = connectionGeneration
+    let account = accountDataGeneration
+    _ = await projectCatalogReads.run("\(generation):\(account)") {
+      guard self.connectionGeneration == generation, self.accountDataGeneration == account,
+            self.canSendLiveRequests() else { return }
+      let requestId = self.makeRequestId()
+      do {
+        // Both the single-frame and chunked receive paths apply the catalog
+        // before resolving. The waiter needs only the acknowledgement.
+        _ = try await self.awaitResponse(
+          requestId: requestId,
+          disconnectOnTimeout: false,
+          timeoutMessage: "Timed out waiting for the machine project list."
+        ) {
+          self.sendEnvelope(type: "project_catalog_request", requestId: requestId, payload: [:])
+        }
+      } catch {
+        syncConnectLog.info("project catalog refresh failed error=\(String(describing: error), privacy: .public)")
       }
-      let catalog = try decode(raw, as: MobileProjectCatalogPayload.self)
-      applyRemoteProjectCatalog(catalog)
-    } catch {
-      syncConnectLog.info("project catalog refresh failed error=\(String(describing: error), privacy: .public)")
     }
   }
 

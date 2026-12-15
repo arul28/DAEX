@@ -473,6 +473,31 @@ final class ChatLaunchTests: XCTestCase {
     }
   }
 
+  func testForeignLaunchReplyAfterProjectSwitchCannotRemoveActiveLaunch() async throws {
+    try await withConnectedService { service in
+      service.setActiveProjectForTesting(projectId: "p1", rootPath: "/first")
+      let policy = SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: nil)
+      service.setRemoteCommandDescriptorsForTesting([SyncRemoteCommandDescriptor(action: "chat.listLaunches", policy: policy)])
+      let snapshot = launch(stages: [])
+      service.chatLaunchStore.apply(snapshot, projectId: "p2", projectRootPath: "/second")
+      let refresh = Task { await service.refreshForeignProjectChatLaunches() }
+      var requestId: String?
+      for _ in 0..<200 where requestId == nil {
+        await Task.yield()
+        requestId = service.capturedOutboundRequestIdsForTesting(type: "command").first
+      }
+      let id = try XCTUnwrap(requestId)
+      XCTAssertEqual(service.capturedCommandForTesting(requestId: id)?.projectId, "p2")
+
+      // The former background project now receives pushes. An older empty
+      // list must not delete the launch now displayed on the active screen.
+      service.setActiveProjectForTesting(projectId: "p2", rootPath: "/second")
+      service.completeCapturedRequestForTesting(requestId: id, result: [])
+      await refresh.value
+      XCTAssertNotNil(service.chatLaunchStore.entry(launchId: snapshot.launchId))
+    }
+  }
+
   func testHostAdvertisingStartLaunchUsesItUntilItRejectsTheCommand() async throws {
     try await withConnectedService { service in
       let launchActions = [
