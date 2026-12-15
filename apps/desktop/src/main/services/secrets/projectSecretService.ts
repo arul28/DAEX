@@ -22,7 +22,7 @@ import type {
 } from "../../../shared/types/projectSecrets";
 import { readGitConfigOriginUrl, readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BRAND } from "../../../shared/brand";
-import { refreshAccountProjectProofs } from "../../../../../ade-cli/src/services/projects/accountProjectAdd";
+import { refreshAccountProjectProofs } from "../../../shared/accountProjectRefresh";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 

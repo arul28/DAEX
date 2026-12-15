@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EncryptedFileCredentialStore, type CredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
-import { provideAccountProjectPublishNow } from "../../../../../ade-cli/src/services/projects/accountProjectAdd";
+import { provideAccountProjectPublishNow } from "../../../shared/accountProjectRefresh";
 import { createPasswordService, type PasswordsRelay } from "../../../../../ade-cli/src/services/passwords/passwordService";
 import type { PasswordRelayItem, PasswordRelayWrite } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { AccountVaultItem } from "../../../shared/types/accountVault";

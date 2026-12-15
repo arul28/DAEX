@@ -598,7 +598,7 @@ import { createAccountProjectSync, readAccountProjectState, type AccountProjectS
 import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
 import { noteAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
 import { provideAccountProjectMainHandler } from "./services/projects/accountProjectMain";
-import { provideAccountProjectPublishNow } from "./services/projects/accountProjectAdd";
+import { provideAccountProjectPublishNow } from "../../desktop/src/shared/accountProjectRefresh";
 import {
   isLocalProjectId,
   parseAccountProjectSelector,

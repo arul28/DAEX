@@ -1500,8 +1500,8 @@ function isResolvedProjectIcon(value: unknown): value is ResolvedProjectIcon {
 // Icon discovery includes synchronous directory scans and a native rasterizer.
 // Run it outside the RPC process so the connect-critical event loop remains
 // responsive; the caller's deadline is enforced by `resolveIconBeforeDeadline`,
-// and a worker that hangs is killed at `timeoutMs`. `null` when the worker
-// failed or ran out of time, which is not an answer worth keeping.
+// and each worker has its own kill timeout. A batch failure is retried as
+// single roots before any individual failure is cached.
 type ProjectIconWorkerAnswer = { icon: ResolvedProjectIcon; recordValue: ProjectRecordIconValue | null | undefined };
 
 function decodeIconAnswer(parsed: unknown): ProjectIconWorkerAnswer | null {
@@ -1521,6 +1521,7 @@ function decodeIconAnswer(parsed: unknown): ProjectIconWorkerAnswer | null {
 // One CLI startup per six roots, with at most four processes across all
 // concurrent lists. A batch shares one record mode and preserves input order.
 type IconJob = {
+  solo?: boolean;
   root: string;
   mode: RemoteProjectIconRecordMode;
   current: () => boolean;
@@ -1540,7 +1541,8 @@ function launchIconWorkers(): void {
     const batch = [first];
     let size = first.root.length;
     // Leave room for quoting and the executable on Windows.
-    while (batch.length < 6 && iconQueue[0]?.mode === first.mode && size + iconQueue[0].root.length < 12_000) {
+    while (!first.solo && batch.length < 6 && !iconQueue[0]?.solo
+      && iconQueue[0]?.mode === first.mode && size + iconQueue[0].root.length < 12_000) {
       const job = iconQueue.shift()!;
       if (!job.current()) {
         job.done(null);
@@ -1563,7 +1565,14 @@ function launchIconWorkers(): void {
         else if (Array.isArray(parsed) && parsed.length === batch.length) answers = parsed;
       } catch { /* Treat malformed output as a failed worker. */ }
       iconWorkers--;
-      batch.forEach((job, index) => job.done(decodeIconAnswer(answers[index])));
+      if (batch.length > 1 && answers.length === 0) {
+        // A blocked filesystem or a crashed rasterizer can take down a
+        // whole process. Isolate every root on retry, once, under the same
+        // process limit. Superseded jobs are checked again before launch.
+        for (const job of batch) iconQueue.push({ ...job, solo: true });
+      } else {
+        batch.forEach((job, index) => job.done(decodeIconAnswer(answers[index])));
+      }
       launchIconWorkers();
     };
     try {
@@ -1671,32 +1680,28 @@ async function resolveRemoteProjectIconInWorker(
   const kept = projectIconAnswers.get(key);
   if (kept && kept.signature === await projectIconSignature(rootPath, kept.icon.sourcePath)
     && projectIconAnswers.get(key) === kept) {
-    if (kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, timeoutMs, record);
+    if (kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, record);
     return kept.icon;
   }
-  return (await startProjectIconResolve(rootPath, timeoutMs, record)) ?? EMPTY_PROJECT_ICON;
+  return (await startProjectIconResolve(rootPath, record)) ?? EMPTY_PROJECT_ICON;
 }
 
 /** One worker per project at a time: two lists at once (a desktop and a phone connecting) share it. */
 function startProjectIconResolve(
   rootPath: string,
-  timeoutMs: number,
   record: ProjectIconRecordRequest,
 ): Promise<ResolvedProjectIcon | null> {
   const key = projectIconAnswerKey(rootPath, record.mode);
   const existing = projectIconResolves.get(key);
   if (existing) return existing;
   const self: { promise: Promise<ResolvedProjectIcon | null> | null } = { promise: null };
-  const deadline = Date.now() + Math.max(timeoutMs, SINGLE_ICON_RESOLVE_BUDGET_MS);
   const resolving = (async () => {
     // Taken before the worker reads, so a change while it runs is not hidden.
     const folders = await projectIconSignature(rootPath, null);
-    let started = false;
-    const answer = await runProjectIconWorker(rootPath, record.mode, () => {
-      started = projectIconResolves.get(key) === self.promise && Date.now() < deadline;
-      return started;
-    });
-    if (!started) return null;
+    // Only the caller has a wait budget. Even a slow signature read can
+    // warm the next list. An icon write still cancels a queued resolve.
+    const answer = await runProjectIconWorker(rootPath, record.mode, () => projectIconResolves.get(key) === self.promise);
+    if (projectIconResolves.get(key) !== self.promise) return null;
     const icon = answer?.icon ?? null;
     // A worker that failed (it crashed, ran out of time, or printed more than
     // it may) is kept as "no icon" for a minute. Not keeping it made every

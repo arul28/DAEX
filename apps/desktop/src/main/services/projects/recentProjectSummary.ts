@@ -8,8 +8,7 @@ import type { RecentProjectSummary } from "../../../shared/types";
 import type { RecentProjectRemote } from "../state/globalState";
 import { hasTable, openReadOnlyDatabase } from "./readOnlySqlite";
 import { readOriginRemoteUrlFromGitConfig } from "./repoProjectResolver";
-import { parseGitDirPointer } from "../../../../../ade-cli/src/services/projects/projectRoots";
-import { resolveGitMetadataDirectory, resolveWorktreeParentRef } from "./worktreeParent";
+import { resolveGitMetadataDirectory, resolveGitMetadataDirectoryAsync, resolveWorktreeParentRef } from "./worktreeParent";
 import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 
 type RecentProjectEntry = {
@@ -378,10 +377,7 @@ export function readGitOriginUrlWithoutGit(projectRoot: string): string | undefi
 /** The same config-only answers for a whole RPC list, off the event loop. */
 export async function readCheckoutOrigins(projectRoot: string): Promise<{ simple?: string; raw?: string | null }> {
   try {
-    const gitPath = path.join(projectRoot, ".git");
-    const stat = await fs.promises.stat(gitPath);
-    const gitDir = stat.isDirectory() ? gitPath
-      : stat.isFile() ? parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), projectRoot) : null;
+    const gitDir = await resolveGitMetadataDirectoryAsync(projectRoot);
     if (!gitDir) return {};
     const common = await fs.promises.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "");
     const directory = common.trim() ? path.resolve(gitDir, common.trim()) : fallbackGitConfigDirectory(gitDir);
