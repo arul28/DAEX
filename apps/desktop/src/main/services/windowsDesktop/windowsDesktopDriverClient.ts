@@ -53,7 +53,8 @@ function logPerformance(logger: Logger, operation: "observe" | "capture.screensh
       ["dxgi_unavailable", "gpu_unavailable", "cursor", "geometry", "no_windows", "uia_unavailable"].includes(fallbackReason)) {
     fields.fallbackReason = fallbackReason;
   }
-  if (typeof errorCode === "string" && ["capture_failed", "png_failed", "map_failed", "wait_timeout"].includes(errorCode)) {
+  if (typeof errorCode === "string" &&
+      ["capture_failed", "png_failed", "map_failed", "wait_timeout", "uia_incomplete"].includes(errorCode)) {
     fields.errorCode = errorCode;
   } else if (failed) fields.errorCode = "driver_error";
   const anomaly = fields.errorCode || fields.fallbackReason === "uia_unavailable" ||
@@ -91,7 +92,11 @@ export function createWindowsDesktopDriverClient(deps: {
     ...(deps.requestTimeoutMs != null ? { requestTimeoutMs: deps.requestTimeoutMs } : {}),
     ...(deps.spawnProcess ? { spawnProcess: deps.spawnProcess } : {}),
   });
-  const request = async <T = unknown>(op: MacDesktopDriverOp, payload: Record<string, unknown> = {}, options = {}): Promise<T> => {
+  const request = async <T = unknown>(
+    op: MacDesktopDriverOp,
+    payload: Record<string, unknown> = {},
+    options: { timeoutMs?: number } = {},
+  ): Promise<T> => {
     const operation = op === "input" && payload.command === "wait" ? "wait" : op;
     if (operation !== "wait" && operation !== "observe" && operation !== "capture.screenshot") {
       return client.request<T>(op, payload, options);

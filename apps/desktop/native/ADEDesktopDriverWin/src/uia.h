@@ -48,6 +48,7 @@ struct UiaObservation {
   std::string id;
   std::vector<UiaElement> elements;
   int elementCount = 0;
+  int matchIndex = -1; // wait searches the full walk, including beyond the retention limit
   bool truncated = false;
   std::string truncatedReason;  // "", "limit", "timeout", "stalled"
   std::vector<std::string> stalledApps;
@@ -63,7 +64,8 @@ class Uia {
   // The shared seat: element actions run under a ForegroundShield so an app
   // that activates itself while handling one stays behind the user's window.
   void setShieldForeground(bool on) { shieldForeground_ = on; }
-  UiaObservation observe(const std::vector<WinInfo>& windows, int limit, int budgetMs);
+  UiaObservation observe(const std::vector<WinInfo>& windows, int limit, int budgetMs,
+                         const std::string& needle = {});
   std::unique_ptr<UiaWatch> watch(const std::vector<WinInfo>& windows, int64_t deadline, bool titlesOnly);
   // Stores the observation for later handle lookups. Keeps the last few.
   void remember(const std::string& laneId, const UiaObservation& obs);
@@ -96,7 +98,7 @@ class Uia {
 
  private:
   void walk(IUIAutomationElement* cached, int parentIndex, HWND window, UiaObservation& obs, int limit,
-            int64_t deadline, int depth);
+            int64_t deadline, int depth, const std::string& needle);
   Microsoft::WRL::ComPtr<IUIAutomation> uia_;
   Microsoft::WRL::ComPtr<IUIAutomationCacheRequest> cache_;
   std::mutex subscriptions_;

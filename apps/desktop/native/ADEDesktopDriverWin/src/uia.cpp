@@ -34,11 +34,16 @@ class ChangeSignal final : public Microsoft::WRL::RuntimeClass<
 
 class WindowWatch final : public UiaWatch {
  public:
-  WindowWatch(IUIAutomation* uia, std::mutex& mutex) : uia_(uia), mutex_(mutex) {}
+  explicit WindowWatch(std::mutex& mutex) : mutex_(mutex) {}
 
   void subscribe(const std::vector<WinInfo>& windows, int64_t deadline, bool titlesOnly) {
-    if (!signal_ || !signal_->event) return;
-    std::lock_guard<std::mutex> lock(mutex_);
+    // Use a separate UIA client with short provider timeouts. Registration
+    // must never change the timeouts of a concurrent observation.
+    if (windows.empty() || !signal_ || !signal_->event ||
+        FAILED(CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia_))) ||
+        FAILED(uia_->put_ConnectionTimeout(100)) || FAILED(uia_->put_TransactionTimeout(100))) return;
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return;
     PROPERTYID props[] = {UIA_NamePropertyId, UIA_HelpTextPropertyId, UIA_ValueValuePropertyId,
                           UIA_AutomationIdPropertyId, UIA_IsOffscreenPropertyId};
     for (const auto& window : windows) {
@@ -46,21 +51,24 @@ class WindowWatch final : public UiaWatch {
       if (nowMs() >= deadline) return;
       ComPtr<IUIAutomationElement> root;
       if (FAILED(uia_->ElementFromHandle(window.hwnd, &root)) || !root) return;
+      if (nowMs() >= deadline) return;
       roots_.push_back({root});
       auto& bound = roots_.back();
       if (!titlesOnly) {
         bound.structure = SUCCEEDED(uia_->AddStructureChangedEventHandler(root.Get(), TreeScope_Subtree,
                                                                           nullptr, signal_.Get()));
+        if (!bound.structure || nowMs() >= deadline) return;
       }
       bound.properties = SUCCEEDED(uia_->AddPropertyChangedEventHandlerNativeArray(
           root.Get(), titlesOnly ? TreeScope_Element : TreeScope_Subtree, nullptr, signal_.Get(),
           props, titlesOnly ? 1 : static_cast<int>(std::size(props))));
-      if (!bound.properties || (!titlesOnly && !bound.structure)) return;
+      if (!bound.properties) return;
     }
     complete_ = !roots_.empty();
   }
 
   ~WindowWatch() override {
+    if (roots_.empty()) return;
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& bound : roots_) {
       if (bound.structure) uia_->RemoveStructureChangedEventHandler(bound.root.Get(), signal_.Get());
@@ -80,7 +88,7 @@ class WindowWatch final : public UiaWatch {
     bool structure = false;
     bool properties = false;
   };
-  IUIAutomation* uia_;
+  ComPtr<IUIAutomation2> uia_;
   std::mutex& mutex_;
   ComPtr<ChangeSignal> signal_ = Microsoft::WRL::Make<ChangeSignal>();
   std::vector<Binding> roots_;
@@ -178,7 +186,7 @@ bool isNoise(const UiaElement& e) {
 }  // namespace
 
 std::unique_ptr<UiaWatch> Uia::watch(const std::vector<WinInfo>& windows, int64_t deadline, bool titlesOnly) {
-  auto watch = std::make_unique<WindowWatch>(uia_.Get(), subscriptions_);
+  auto watch = std::make_unique<WindowWatch>(subscriptions_);
   watch->subscribe(windows, deadline, titlesOnly);
   return watch;
 }
@@ -225,11 +233,11 @@ bool Uia::init(std::string* error) {
 }
 
 void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObservation& obs, int limit,
-               int64_t deadline, int depth) {
+               int64_t deadline, int depth, const std::string& needle) {
   if (depth > 60) return;
   if (nowMs() > deadline) {
     obs.truncated = true;
-    if (obs.truncatedReason.empty()) obs.truncatedReason = "timeout";
+    obs.truncatedReason = "timeout";
     return;
   }
   UiaElement el;
@@ -266,8 +274,12 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
   int myIndex = parentIndex;
   if (hasSize && !offscreen && (depth == 0 || !isNoise(el))) {
     ++obs.elementCount;
-    if (static_cast<int>(obs.elements.size()) < limit) {
+    // Keep one extra slot for a match outside the normal observation.
+    // A retention limit does not make the rest of the tree unsearchable.
+    const bool matched = !needle.empty() && obs.matchIndex < 0 && matches(el, needle);
+    if (matched || static_cast<int>(obs.elements.size()) < limit) {
       el.index = static_cast<int>(obs.elements.size());
+      if (matched) obs.matchIndex = el.index;
       el.parentIndex = parentIndex;
       obs.elements.push_back(el);
       myIndex = el.index;
@@ -281,14 +293,15 @@ void Uia::walk(IUIAutomationElement* e, int parentIndex, HWND window, UiaObserva
   int count = 0;
   children->get_Length(&count);
   for (int i = 0; i < count; ++i) {
+    if (obs.truncatedReason == "timeout") break;
     ComPtr<IUIAutomationElement> child;
     if (SUCCEEDED(children->GetElement(i, &child)) && child) {
-      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1);
+      walk(child.Get(), myIndex, window, obs, limit, deadline, depth + 1, needle);
     }
   }
 }
 
-UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int budgetMs) {
+UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int budgetMs, const std::string& needle) {
   static std::atomic<uint32_t> counter{0};
   UiaObservation obs;
   char id[48];
@@ -298,12 +311,16 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
   int64_t deadline = start + budgetMs;
   for (const auto& w : windows) {
     if (w.minimized) continue;
+    if (nowMs() > deadline) {
+      obs.truncated = true;
+      obs.truncatedReason = "timeout";
+      break;
+    }
     ComPtr<IUIAutomationElement> root;
-    if (FAILED(uia_->ElementFromHandle(w.hwnd, &root)) || !root) continue;
     ComPtr<IUIAutomationElement> cached;
     int64_t before = nowMs();
-    HRESULT hr = root->BuildUpdatedCache(cache_.Get(), &cached);
-    if (FAILED(hr) || !cached) {
+    if (FAILED(uia_->ElementFromHandle(w.hwnd, &root)) || !root ||
+        FAILED(root->BuildUpdatedCache(cache_.Get(), &cached)) || !cached) {
       // UIA_E_TIMEOUT or a dead provider: this app did not answer.
       obs.stalledApps.push_back(narrow(w.appName));
       obs.truncated = true;
@@ -311,8 +328,7 @@ UiaObservation Uia::observe(const std::vector<WinInfo>& windows, int limit, int 
       continue;
     }
     if (nowMs() - before > 3000) obs.stalledApps.push_back(narrow(w.appName));
-    walk(cached.Get(), -1, w.hwnd, obs, limit, deadline, 0);
-    if (nowMs() > deadline) break;
+    walk(cached.Get(), -1, w.hwnd, obs, limit, deadline, 0, needle);
   }
   obs.walkMs = static_cast<int>(nowMs() - start);
   return obs;

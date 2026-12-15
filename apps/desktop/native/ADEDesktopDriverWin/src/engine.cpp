@@ -999,6 +999,9 @@ Json Engine::observe(const Json& req) {
   out["stalledApps"] = stalled;
   out["walkMs"] = obs.walkMs;
   out["uiaWalkMs"] = obs.walkMs;
+  if (!out.has("errorCode") && (obs.truncatedReason == "timeout" || !obs.stalledApps.empty())) {
+    out["errorCode"] = "uia_incomplete";
+  }
   out["caption"] = req["caption"].isString() ? req["caption"] : Json();
   if (wantsImage && !captured) out["captureError"] = captureError;
   return out;

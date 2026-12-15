@@ -457,6 +457,7 @@ Json Engine::waitFor(const std::string& laneId, const Json& payload) {
   std::vector<std::pair<HWND, DWORD>> watched;
   bool signaled = false;
   int64_t nextWalk = 0;
+  int64_t lastWalkEnd = 0;
   int walkMs = 0;
   int walks = 0;
   int wakeups = 0;
@@ -465,46 +466,35 @@ Json Engine::waitFor(const std::string& laneId, const Json& payload) {
     if (!running_) fail(code::kCancelled, "The Windows screen stopped while waiting.");
     auto lane = requireLane(laneId);
     auto windows = laneWindows(*lane);
+    bool met = !title.empty() && std::any_of(windows.begin(), windows.end(), [&](const WinInfo& w) {
+      return lowerA(narrow(w.title)).find(title) != std::string::npos;
+    });
     // Top-level additions aren't descendants of an existing app. Refresh
     // subscriptions on membership changes without watching the user's desktop.
     std::vector<std::pair<HWND, DWORD>> current;
     for (const auto& w : windows) {
       if (!w.minimized || !title.empty()) current.emplace_back(w.hwnd, w.pid);
     }
-    if (!watch || watched != current) {
-      watched = std::move(current);
-      watch.reset();
-      // Subscribe before the snapshot so a change during a walk wakes us.
-      watch = uia_.watch(windows, deadline, !title.empty());
-      nextWalk = 0;
-      if (!watch->complete()) out["fallbackReason"] = watched.empty() ? "no_windows" : "uia_unavailable";
-    }
-    bool met = false;
+    const bool subscribe = !watch || watched != current;
     Json index;
-    if (!title.empty()) {
-      for (auto& w : windows) {
-        if (lowerA(narrow(w.title)).find(title) != std::string::npos) met = true;
-      }
-    } else if (signaled || nowMs() >= nextWalk || nowMs() >= deadline) {
-      std::string needle = text.empty() ? gone : text;
-      const auto budget = std::clamp<int64_t>(deadline - nowMs(), 1, 1500);
-      UiaObservation obs = uia_.observe(windows, 400, static_cast<int>(budget));
+    if (title.empty() && (subscribe || signaled || nowMs() >= nextWalk || nowMs() >= deadline)) {
+      // Leave the final verification a usable budget even on a missed event.
+      const auto budget = std::clamp<int64_t>(deadline - nowMs(), 50, 1500);
+      UiaObservation obs = uia_.observe(windows, 400, static_cast<int>(budget), text.empty() ? gone : text);
       walkMs += obs.walkMs;
       ++walks;
       // Some providers accept subscriptions but silently miss changes.
-      nextWalk = nowMs() + (watch->complete() ? 1000 : 250);
+      lastWalkEnd = nowMs();
+      nextWalk = lastWalkEnd + (watch && watch->complete() ? 1000 : 250);
       lastStop = obs.truncatedReason;
       stalled = obs.stalledApps;
-      bool found = false;
-      for (auto& e : obs.elements) {
-        if (Uia::matches(e, needle)) {
-          found = true;
-          index = e.index;
-          uia_.remember(laneId, obs);
-          break;
-        }
+      if (obs.matchIndex >= 0 && !text.empty()) {
+        index = obs.matchIndex;
+        uia_.remember(laneId, obs);
+        met = true;
+      } else if (text.empty() && obs.matchIndex < 0) {
+        met = !obs.truncated || lastStop == "limit";
       }
-      met = text.empty() ? !found && !obs.truncated : found;
     }
     if (met) {
       out["ok"] = true;
@@ -519,8 +509,26 @@ Json Engine::waitFor(const std::string& laneId, const Json& payload) {
       break;
     }
     operation.unlock();
+    if (subscribe) {
+      // Test first so an already satisfied request pays no registration
+      // cost. Recheck after installing handlers to close the snapshot gap.
+      watched = std::move(current);
+      watch.reset();
+      watch = uia_.watch(windows, std::min(deadline, nowMs() + 150), !title.empty());
+      if (!watch->complete()) out["fallbackReason"] = watched.empty() ? "no_windows" : "uia_unavailable";
+      if (!watched.empty()) {
+        nextWalk = 0;
+        continue;
+      }
+    }
     signaled = watch->wait(static_cast<DWORD>(std::min<int64_t>(left, 250)));
-    if (signaled) ++wakeups;
+    if (signaled) {
+      ++wakeups;
+      // Coalesce a burst of provider events without sleeping under the
+      // operation lock. A quiet provider still wakes immediately.
+      auto delay = std::min(deadline, lastWalkEnd + 16) - nowMs();
+      if (delay > 0) Sleep(static_cast<DWORD>(delay));
+    }
   }
   watch.reset();
   out["waitMs"] = nowMs() - start;

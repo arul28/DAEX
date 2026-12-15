@@ -17,6 +17,17 @@
 namespace ade {
 using Microsoft::WRL::ComPtr;
 
+namespace {
+// WinRT capture resources can outlive our last interface reference. Close
+// explicitly, including on a failed StartCapture or a lost GPU surface.
+struct CloseCapture {
+  winrt::Windows::Foundation::IClosable resource;
+  ~CloseCapture() {
+    try { resource.Close(); } catch (const winrt::hresult_error&) {}
+  }
+};
+}  // namespace
+
 // The private child owns a single output. Never crop a real monitor for a
 // shared seat, or return one output as though it were the virtual desktop.
 class DesktopCapture {
@@ -97,24 +108,23 @@ bool DesktopCapture::graphicsCapture(HMONITOR monitor, int width, int height, Fr
     auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
         inspectable.as<GraphicsDX::Direct3D11::IDirect3DDevice>(), GraphicsDX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
         1, {width, height});
+    CloseCapture closePool{pool};
     auto session = pool.CreateCaptureSession(item);
+    CloseCapture closeSession{session};
     session.IsCursorCaptureEnabled(false);
+    auto ready = std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+    if (!*ready) return false;
+    pool.FrameArrived([ready](auto&&, auto&&) { SetEvent(ready->get()); });
     session.StartCapture();
-    bool ok = false;
-    const auto deadline = nowMs() + 50;
-    while (nowMs() < deadline) {
-      auto frame = pool.TryGetNextFrame();
-      if (!frame) { Sleep(2); continue; }
-      auto size = frame.ContentSize();
-      auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-      ComPtr<ID3D11Texture2D> texture;
-      ok = size.Width == width && size.Height == height && SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&texture))) &&
+    if (WaitForSingleObject(ready->get(), 50) != WAIT_OBJECT_0) return false;
+    auto frame = pool.TryGetNextFrame();
+    if (!frame) return false;
+    CloseCapture closeFrame{frame};
+    auto size = frame.ContentSize();
+    auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+    ComPtr<ID3D11Texture2D> texture;
+    return size.Width == width && size.Height == height && SUCCEEDED(access->GetInterface(IID_PPV_ARGS(&texture))) &&
            copy(texture.Get(), width, height, next);
-      break;
-    }
-    session.Close();
-    pool.Close();
-    return ok;
   } catch (const winrt::hresult_error&) {
     return false;
   }
