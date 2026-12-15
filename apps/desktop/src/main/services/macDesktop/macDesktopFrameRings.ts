@@ -33,9 +33,9 @@ import type { Logger } from "../logging/logger";
 const UNKNOWN_OP = "unknown_op";
 const ERROR_CODE = /^[A-Za-z_]{1,64}$/;
 /**
- * The shortest gap between two accessibility probes of one watch. The helpers
- * keep a lane's last 6–8 observations for element handles, so a watch probing
- * faster would expire the handles an agent is about to click.
+ * The shortest gap between two watch probes of one lane, however many watches
+ * it has. The helpers keep a lane's last 6–8 observations for element handles,
+ * so probing faster would expire the handles an agent is about to click.
  */
 const MIN_PROBE_GAP_MS = 1_500;
 
@@ -51,7 +51,7 @@ export type MacDesktopFrameRingsDeps = {
    * One `frame.sample` for the lane, or null when no driver runs. Throws the
    * driver's error.
    */
-  requestSample: (laneId: string) => Promise<unknown> | null;
+  requestSample: (laneId: string, full: boolean) => Promise<unknown> | null;
   /** An accessibility read of the lane, no screenshot: the watch probe. */
   observe: (laneId: string) => Promise<MacDesktopObservation>;
   hasDisplay: (laneId: string) => boolean;
@@ -84,8 +84,42 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
   const metric = (event: string, fields: Record<string, number | string | boolean>) =>
     deps.logger.info(`cua.${event}`, fields);
 
-  const probe = (laneId: string, ring: FrameRing) => async (request: { needsText: boolean }): Promise<WatchProbeResult> => {
-    const observation = await deps.observe(laneId);
+  /**
+   * The lane's watch probes share one observe, at most one per
+   * MIN_PROBE_GAP_MS: callers that ask before a read starts all get that read,
+   * which is never older than their request.
+   */
+  const sharedObserve = (laneId: string, alive: () => boolean) => {
+    let lastStartAt = -Infinity;
+    let running: Promise<unknown> | null = null;
+    let queued: Promise<MacDesktopObservation> | null = null;
+    const read = async (): Promise<MacDesktopObservation> => {
+      // Always yields first, so `queued` holds this read before it can start
+      // (and clear `queued` again below).
+      await (running ? running.catch(() => undefined) : undefined);
+      const wait = lastStartAt + MIN_PROBE_GAP_MS - now();
+      if (wait > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, wait);
+          (timer as { unref?: () => void }).unref?.();
+        });
+      }
+      queued = null;
+      if (!alive()) throw new Error("The lane's watches have stopped.");
+      lastStartAt = now();
+      const mine = deps.observe(laneId);
+      running = mine;
+      try {
+        return await mine;
+      } finally {
+        if (running === mine) running = null;
+      }
+    };
+    return () => (queued ??= read());
+  };
+
+  const probe = (ring: FrameRing, observe: () => Promise<MacDesktopObservation>) => async (request: { needsText: boolean }): Promise<WatchProbeResult> => {
+    const observation = await observe();
     const frameWidth = ring.gridShape?.width ?? null;
     const windows = observation.windows.map((w) => ({ appName: w.appName, bundleId: w.bundleId, title: w.title }));
     const appByWindow = new Map(observation.windows.map((w) => [w.id, w.appName]));
@@ -116,7 +150,7 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
       sample: async () => {
         if (!deps.hasDisplay(laneId)) return null;
         const sentAt = now();
-        const pending = deps.requestSample(laneId);
+        const pending = deps.requestSample(laneId, !ring.warm);
         if (!pending) return null;
         try {
           const sample = parseDriverFrameSample(await pending, now);
@@ -143,15 +177,22 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
         });
       },
     });
+    const observe = sharedObserve(laneId, () => lanes.get(laneId) === entry);
     const watches = createWatchEngine({
       laneId,
       ring,
       sampler,
       now,
-      probe: probe(laneId, ring),
-      onMetric: (event, fields) => metric(event, fields),
+      probe: probe(ring, observe),
+      onMetric: (event, fields) => {
+        if (event !== "watch_probe_failed") return metric(event, fields);
+        // The first failure and then every doubling, as a warning: a probe
+        // that keeps failing is a broken watch, not a quiet one.
+        const consecutive = typeof fields.consecutive === "number" ? fields.consecutive : 1;
+        if (!(consecutive & (consecutive - 1))) deps.logger.warn("cua.watch_probe_failed", fields);
+      },
     });
-    const entry = { ring, sampler, watches };
+    const entry: LaneRing = { ring, sampler, watches };
     lanes.set(laneId, entry);
     return entry;
   };
@@ -187,9 +228,10 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
       entry.sampler.touch();
       return entry.ring.warm ? entry.ring.mark(label) : null;
     },
-    effectSince(laneId: string, seq: number): CuaFrameEffect | null {
+    /** Pass the action's mark: a sample already in flight when it began is not its effect. */
+    effectSince(laneId: string, since: number | CuaFrameMark): CuaFrameEffect | null {
       const entry = lanes.get(laneId);
-      return entry?.ring.warm ? entry.ring.effectSince(seq) : null;
+      return entry?.ring.warm ? entry.ring.effectSince(since) : null;
     },
     summarize(laneId: string, windowMs = 500): CuaFrameMotionSummary | null {
       const entry = lanes.get(laneId);
@@ -203,19 +245,17 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
     async settle(laneId: string, options: CuaFrameSettleOptions = {}): Promise<CuaFrameSettleResult | null> {
       const entry = laneRing(laneId);
       if (!entry) return null;
+      // The waiter first, so the touch re-arms the sampler at the active cadence.
+      const pending = entry.ring.settle(options);
       entry.sampler.touch();
-      const result = await entry.ring.settle(options);
+      const result = await pending;
       metric("frame_ring.settle", { settled: result.settled, waitedMs: result.waitedMs, ignoredTiles: result.ignoredTiles });
       return result;
     },
     watch(laneId: string, registration: WatchRegistration): CuaWatchInfo | null {
       const entry = laneRing(laneId);
       if (!entry) return null;
-      const p = registration.predicate;
-      const probes = Boolean(p.appBundleOrProcess || p.windowTitleRegex || p.textRegex);
-      const info = entry.watches.register(probes
-        ? { ...registration, predicate: { ...p, debounceMs: Math.max(MIN_PROBE_GAP_MS, p.debounceMs ?? 0) } }
-        : registration);
+      const info = entry.watches.register(registration);
       metric("watch_registered", {
         hasApp: Boolean(registration.predicate.appBundleOrProcess),
         hasTitle: Boolean(registration.predicate.windowTitleRegex),

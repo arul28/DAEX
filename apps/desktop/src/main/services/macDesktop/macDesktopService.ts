@@ -850,10 +850,10 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     logger: deps.logger,
     now,
     hasDisplay: (laneId) => seatSupported && !isLinuxSeat && ownership.hasDisplay(laneId),
-    requestSample: (laneId) => driverLifecycle.activeClient()?.request(
-      MAC_DESKTOP_DRIVER_OPS.frameSample, { laneId }, { timeoutMs: 5_000 },
+    requestSample: (laneId, full) => driverLifecycle.activeClient()?.request(
+      MAC_DESKTOP_DRIVER_OPS.frameSample, { laneId, full }, { timeoutMs: 5_000 },
     ) ?? null,
-    observe: (laneId) => input.observe({ laneId, limit: 400 }),
+    observe: (laneId) => input.observe({ laneId, limit: 400, background: true }),
   });
   /** Marks the ring before an action, so its effect is measured from the tiles. */
   const markAction = (args: { laneId?: string | null }, label: string) => {
@@ -1966,9 +1966,14 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
 
     async observe(args: MacDesktopObserveArgs): Promise<MacDesktopObservation> {
       assertSupported();
-      // An agent reading the screen is about to act on it: warm its ring.
-      frameRings.touch(args.laneId.trim());
-      return await input.observe(args);
+      // An agent reading the screen is about to act on it: warm its ring,
+      // and again once the read has started the helper (a cold helper gives
+      // the first touch nothing to sample).
+      const laneId = args.laneId.trim();
+      frameRings.touch(laneId);
+      const observation = await input.observe(args);
+      frameRings.touch(laneId);
+      return observation;
     },
 
     async click(args: MacDesktopClickArgs): Promise<MacDesktopInputResult> {

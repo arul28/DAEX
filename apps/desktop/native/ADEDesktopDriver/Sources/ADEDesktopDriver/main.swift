@@ -1106,6 +1106,10 @@ final class DriverRuntime: NSObject {
         }
         let started = Date()
         let sample = try capture.frameSample(laneId: laneId, displayId: handle.displayId)
+        // A ring that is not warm yet (a new brain, a lane's ring rebuilt) asks
+        // for the whole grid even when nothing moved since this driver's last sample.
+        let changed = !sample.stale
+            && (sample.changedTiles > 0 || ((request.bool("full") ?? false) && !sample.grid.isEmpty))
         var result: [String: JSONValue] = [
             "laneId": .string(laneId),
             "capturedAtMs": .double((Date().timeIntervalSince1970 * 1000).rounded()),
@@ -1114,14 +1118,15 @@ final class DriverRuntime: NSObject {
             "tileSize": .int(FrameTileGrid.tileSize),
             "cols": .int(sample.grid.cols),
             "rows": .int(sample.grid.rows),
-            "changed": .bool(sample.changedTiles > 0),
+            "changed": .bool(changed),
             "changedTiles": .int(sample.changedTiles),
             "source": .string(sample.source),
             "costMs": .double((Date().timeIntervalSince(started) * 1000).rounded()),
         ]
-        if sample.changedTiles > 0 {
+        if sample.stale { result["stale"] = .bool(true) }
+        if changed {
             result["tiles"] = .string(sample.grid.base64())
-            if let dirty = sample.dirtyRects {
+            if sample.changedTiles > 0, let dirty = sample.dirtyRects {
                 result["dirtyRects"] = .array(dirty.prefix(FrameDirtyRects.limit).map { (rect: TileRect) -> JSONValue in
                     .object(["x": .int(rect.x), "y": .int(rect.y), "width": .int(rect.width), "height": .int(rect.height)])
                 })

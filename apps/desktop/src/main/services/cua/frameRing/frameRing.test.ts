@@ -104,6 +104,9 @@ describe("FrameRing", () => {
     const settled = ring.settle({ quietMs: 300, timeoutMs: 1_000 });
     await clock.advance(999);
     expect(ring.hasWaiters).toBe(true);
+    // A helper busy with another capture read nothing: still not settled.
+    ring.ingest({ ...sample(clock.now(), null), stale: true });
+    expect(ring.hasWaiters).toBe(true);
     ring.ingest(sample(clock.now(), null));
     await expect(settled).resolves.toMatchObject({ settled: true });
   });
@@ -114,15 +117,20 @@ describe("FrameRing", () => {
     const tiles = grid();
     ring.ingest(sample(clock.now(), tiles));
     const mark = ring.mark("click");
+    // A sample requested before the click lands after the mark: not its effect.
+    const before = Uint32Array.from(tiles);
+    before[30] = 9;
+    ring.ingest(sample(mark.atMs - 10, before));
+    expect(ring.effectSince(mark.seq)).toMatchObject({ changed: true, dirtyTiles: 1 });
     await clock.advance(50);
     ring.ingest(sample(clock.now(), null));
-    expect(ring.effectSince(mark.seq)).toMatchObject({ changed: false, dirtyTiles: 0 });
-    const next = Uint32Array.from(tiles);
+    expect(ring.effectSince(mark)).toMatchObject({ changed: false, dirtyTiles: 0 });
+    const next = Uint32Array.from(before);
     next[0] = 1; next[1] = 2; // one 128×64 region
     next[59] = 3; // and the bottom-right tile
     await clock.advance(50);
     ring.ingest(sample(clock.now(), next));
-    const effect = ring.effectSince(mark.seq);
+    const effect = ring.effectSince(mark);
     expect(effect).toMatchObject({ changed: true, dirtyTiles: 3 });
     expect(effect.dirtyRects).toEqual([{ x: 0, y: 0, width: 128, height: 64 }, { x: 576, y: 320, width: 64, height: 64 }]);
     await clock.advance(140);
@@ -164,6 +172,13 @@ describe("FrameRing", () => {
     for (let i = 0; i < 10; i += 1) ring.ingest(sample(clock.now() + i, grid(W, H, i)));
     expect(ring.dirtyRegionsSince(1)).toMatchObject({ complete: false, rects: [{ x: 0, y: 0, width: W, height: H }] });
     expect(ring.dirtyRegionsSince(ring.currentSeq)).toMatchObject({ complete: true, rects: [] });
+
+    // A resize drops the old grid's bitsets: nothing is read in the new shape.
+    const beforeResize = ring.currentSeq;
+    ring.ingest(sample(clock.now() + 20, grid(64, 64, 3), 64, 64));
+    expect(ring.dirtyRegionsSince(beforeResize - 1)).toMatchObject({ complete: false, rects: [{ x: 0, y: 0, width: 64, height: 64 }] });
+    const summary = ring.summarizeMotion(10_000);
+    expect(summary.regions.every((r) => r.rect.height > 0 && r.rect.width > 0 && Number.isFinite(r.changes))).toBe(true);
   });
 
   it("reads a native frame.sample reply and refuses a malformed grid as idle", () => {
@@ -210,7 +225,20 @@ describe("FrameRing sampler", () => {
     await clock.advance(20_000);
     expect(calls.length).toBeLessThanOrEqual(5);
 
+    // A settle brings the next sample forward to the active cadence instead of
+    // waiting out the idle gap (here ~5 s), so it can settle in time.
+    calls.length = 0;
+    while (!calls.length) await clock.advance(50); // just after an idle sample
+    calls.length = 0;
+    const settled = ring.settle({ quietMs: 300, timeoutMs: 3_000 });
+    sampler.touch();
+    await clock.advance(1_000); // 950 ms: the active duty-cycle gap for a 50 ms sample
+    expect(calls).toHaveLength(1);
+    expect(ring.hasWaiters).toBe(false);
+    await expect(settled).resolves.toMatchObject({ settled: true });
+
     release();
+    await clock.advance(30_000); // the touch's warm window runs out
     calls.length = 0;
     await clock.advance(30_000);
     expect(calls.length).toBeLessThanOrEqual(1);

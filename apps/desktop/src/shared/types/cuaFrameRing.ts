@@ -42,6 +42,11 @@ export type CuaFrameSample = {
   source?: CuaFrameSource | null;
   /** What the sample cost the driver, for the sampler's duty-cycle budget. */
   costMs?: number | null;
+  /**
+   * The helper was busy with another capture and read nothing: not a quiet
+   * sample, so the ring ignores it.
+   */
+  stale?: boolean;
 };
 
 /** A mark an actor puts in the ring (a click, a keypress) to measure its effect. */
@@ -142,7 +147,7 @@ export type CuaWatchFire = {
   motion: string;
 };
 
-export const CUA_WATCH_END_REASONS = ["max_fires", "cancelled", "lane_stopped", "disposed", "expired"] as const;
+export const CUA_WATCH_END_REASONS = ["max_fires", "cancelled", "lane_stopped", "disposed", "expired", "pattern_too_slow"] as const;
 export type CuaWatchEndReason = (typeof CUA_WATCH_END_REASONS)[number];
 
 export type CuaWatchInfo = {

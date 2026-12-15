@@ -76,6 +76,8 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
   let demands = 0;
   let warmUntil = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let timerDueAt = Infinity;
+  let lastEndAt = -Infinity;
   let inFlight = false;
   let stopped = false;
   let paused = false;
@@ -96,10 +98,27 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
 
   const schedule = (delay: number) => {
     if (timer || inFlight || !wanted()) return;
+    timerDueAt = now() + delay;
     timer = setTimer(() => {
       timer = null;
       void run();
     }, delay);
+  };
+
+  /**
+   * Starts a stopped sampler now; brings a pending idle sample forward to the
+   * cadence the ring wants now (a settle just began), never past the duty cycle.
+   */
+  const wake = () => {
+    if (!timer) {
+      schedule(0);
+      return;
+    }
+    const due = lastEndAt + nextDelay();
+    if (due >= timerDueAt) return;
+    clearTimer(timer);
+    timer = null;
+    schedule(Math.max(0, due - now()));
   };
 
   /** `force`: one sample even when nothing demands the ring (a kick). */
@@ -123,6 +142,7 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
       deps.onError?.(error, failures);
     } finally {
       inFlight = false;
+      lastEndAt = now();
     }
     schedule(nextDelay());
   };
@@ -142,7 +162,7 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
     touch() {
       warmUntil = Math.max(warmUntil, now() + warmMs);
       paused = false;
-      schedule(0);
+      wake();
     },
     kick() {
       if (timer) {

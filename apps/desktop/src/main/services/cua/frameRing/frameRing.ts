@@ -142,7 +142,9 @@ export class FrameRing {
    * capture API saw nothing drawn, or every tile hashed the same).
    */
   ingest(sample: CuaFrameSample): FrameRingChange | null {
-    if (this.disposed) return null;
+    // A stale answer (the helper was busy with another capture) read nothing:
+    // it must not count as a quiet sample, or a settle could pass unread.
+    if (this.disposed || sample.stale) return null;
     const at = Number.isFinite(sample.capturedAtMs) ? sample.capturedAtMs : this.now();
     this.counters.samples += 1;
     this.startedAtMs ??= at;
@@ -184,6 +186,9 @@ export class FrameRing {
     this.lastChangeAtMs = at;
     this.counters.changedSamples += 1;
     const entry: RingEntry = { seq: this.seq, atMs: at, dirty, dirtyCount, hashes, resized, baseline: this.seq === 1 };
+    // Older bitsets index the old grid: drop them, so a read across the resize
+    // reports the whole screen (incomplete) rather than misplaced tiles.
+    if (resized) this.entries.length = 0;
     this.entries.push(entry);
     if (this.entries.length > this.capacity) this.entries.shift();
     const change: FrameRingChange = { seq: this.seq, atMs: at, dirty, dirtyCount, shape, resized };
@@ -242,14 +247,14 @@ export class FrameRing {
    * What changed after `sinceSeq`. Null when the ring no longer holds every
    * entry since then: the caller must treat the whole screen as changed.
    */
-  private unionSince(sinceSeq: number, region: Uint32Array | null = null, ignore: Uint32Array | null = null):
-    { bits: Uint32Array; count: number } | null {
+  private unionSince(sinceSeq: number, region: Uint32Array | null = null, ignore: Uint32Array | null = null,
+    afterMs = -Infinity): { bits: Uint32Array; count: number } | null {
     if (!this.shape) return null;
     const oldest = this.entries[0];
     if (oldest && sinceSeq < oldest.seq - 1) return null;
     const bits = newTileBits(this.shape.cols * this.shape.rows);
     for (const entry of this.entries) {
-      if (entry.seq <= sinceSeq) continue;
+      if (entry.seq <= sinceSeq || entry.atMs <= afterMs) continue;
       for (let i = 0; i < bits.length; i += 1) bits[i]! |= entry.dirty[i] ?? 0;
     }
     if (region) for (let i = 0; i < bits.length; i += 1) bits[i]! &= region[i] ?? 0;
@@ -257,11 +262,16 @@ export class FrameRing {
     return { bits, count: countTileBits(bits) };
   }
 
-  /** The before/after check of an action, from tile deltas alone. */
-  effectSince(sinceSeq: number): CuaFrameEffect {
+  /**
+   * The before/after check of an action, from tile deltas alone. Given the
+   * action's mark, a sample requested before the mark (still in flight when
+   * the action began) is not counted as the action's effect.
+   */
+  effectSince(since: number | CuaFrameMark): CuaFrameEffect {
+    const sinceSeq = typeof since === "number" ? since : since.seq;
     const shape = this.shape;
     if (!shape) return { changed: false, dirtyTiles: 0, dirtyRects: [], coverage: 0, sinceSeq };
-    const union = this.unionSince(sinceSeq);
+    const union = this.unionSince(sinceSeq, null, null, typeof since === "number" ? -Infinity : since.atMs);
     const total = shape.cols * shape.rows;
     if (!union) {
       return { changed: true, dirtyTiles: total, dirtyRects: [{ x: 0, y: 0, width: shape.width, height: shape.height }], coverage: 1, sinceSeq };
@@ -444,7 +454,7 @@ export class FrameRing {
     // Spinners aside: a page with a busy indicator has still settled.
     const settledForMs = this.quietFor({ ignoreOscillating: true })?.quietForMs ?? null;
     const mark = this.lastMark();
-    const markEffect = mark ? this.effectSince(mark.seq) : null;
+    const markEffect = mark ? this.effectSince(mark) : null;
     const parts: string[] = [];
     if (settledForMs === null) parts.push("no frames sampled yet");
     else if (settledForMs > 0) parts.push(`screen settled ${settledForMs}ms ago`);

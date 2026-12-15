@@ -231,7 +231,15 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
   const now = deps.now;
 
   async function observeInternal(
-    args: MacDesktopObserveArgs & { caption?: string | null },
+    args: MacDesktopObserveArgs & {
+      caption?: string | null;
+      /**
+       * A watch probe's read: not retained for element handles, not counted
+       * as use of the lane and not emitted, so a watch can never expire the
+       * handles an agent is about to click.
+       */
+      background?: boolean;
+    },
   ): Promise<MacDesktopObservation> {
     const laneId = args.laneId.trim();
     const display = deps.requireDisplay(laneId);
@@ -341,6 +349,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         caption: observation.caption,
       });
     }
+    if (args.background) return observation;
     observations.remember(observation);
     ownership.touchDisplay(laneId);
     ownership.reconcileWindows(laneId, observation.windows);

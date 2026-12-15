@@ -25,7 +25,18 @@ struct TileGrid {
   int cols = 0;
   int rows = 0;
   std::vector<uint32_t> hashes;
+  // Tile changes no `frame.sample` has reported yet. A screenshot or observe
+  // also moves the grid, so a sample reports what changed since the last
+  // sample, not since the last capture.
+  int unreported = 0;
+  // Grid updates since the last sample. Above zero, DXGI's rectangles for a
+  // frame in between were spent elsewhere, so a sample's rectangles are partial.
+  int updatesSinceReport = 0;
 
+  void markReported() {
+    unreported = 0;
+    updatesSinceReport = 0;
+  }
   bool empty() const { return hashes.empty(); }
   void reset() { *this = {}; }
   // Rehashes `frame`. With `dirty` (the capture API's rectangles since the

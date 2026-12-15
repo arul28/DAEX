@@ -169,6 +169,8 @@ final class CaptureEngine {
         var changedTiles: Int
         var source: String
         var dirtyRects: [TileRect]?
+        /// Read nothing: another capture held the run loop. Not a quiet sample.
+        var stale = false
     }
 
     /// The frame ring's tile grid per lane, and whether it was hashed from the
@@ -914,9 +916,10 @@ final class CaptureEngine {
             throw CaptureError.failed("ScreenCaptureKit needs macOS 12.3 or newer.")
         }
         // Another capture is pumping the run loop that dispatched this request:
-        // answer idle rather than stack a second wait behind it.
-        if screenshotWaitingSince != nil, !grid.isEmpty {
-            return FrameSample(grid: grid, changedTiles: 0, source: "sck_still", dirtyRects: nil)
+        // answer stale rather than stack a second wait behind it (and never
+        // take over, then clear, that capture's wait marker).
+        if screenshotWaitingSince != nil {
+            return FrameSample(grid: grid, changedTiles: 0, source: "sck_still", dirtyRects: nil, stale: true)
         }
         screenshotWaitingSince = Date()
         defer { screenshotWaitingSince = nil }

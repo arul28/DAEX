@@ -25,6 +25,7 @@ uint32_t hashTile(const Frame& frame, int col, int row) {
 
 int TileGrid::update(const Frame& frame, const std::vector<RECT>* dirty) {
   if (frame.empty()) return 0;
+  ++updatesSinceReport;
   const int nextCols = (frame.width + kTileSize - 1) / kTileSize;
   const int nextRows = (frame.height + kTileSize - 1) / kTileSize;
   if (frame.width != width || frame.height != height || hashes.empty()) {
@@ -35,6 +36,7 @@ int TileGrid::update(const Frame& frame, const std::vector<RECT>* dirty) {
     hashes.assign(static_cast<size_t>(cols) * rows, 0);
     for (int row = 0; row < rows; ++row)
       for (int col = 0; col < cols; ++col) hashes[static_cast<size_t>(row) * cols + col] = hashTile(frame, col, row);
+    unreported = cols * rows;
     return cols * rows;
   }
   std::vector<uint8_t> touched;
@@ -61,6 +63,7 @@ int TileGrid::update(const Frame& frame, const std::vector<RECT>* dirty) {
       }
     }
   }
+  unreported = std::min(cols * rows, unreported + changed);
   return changed;
 }
 

@@ -78,6 +78,19 @@ int main() {
     // A single-window still never moves the whole-lane tile grid.
     ring.next.resize(40, 40);
     assert(ring.adopt(HWND_MESSAGE, false, sampled) && ring.changedTiles == 0 && ring.tiles.cols == 3);
+
+    // A screenshot between two samples moves the grid, but the change stays
+    // unreported until a sample takes it: a watch never misses it.
+    ring.tiles.markReported();
+    ring.next.resize(130, 70);
+    std::fill(ring.next.bgra.begin(), ring.next.bgra.end(), uint8_t{90});
+    paint(ring.next, 5, 5, 7);
+    assert(ring.save(nullptr, false, dir / "c.png", observed, error));
+    assert(ring.tiles.unreported == 1 && ring.tiles.updatesSinceReport == 1);
+    ring.next = ring.latest;
+    assert(!ring.adopt(nullptr, false, sampled) && ring.tiles.unreported == 1);
+    ring.tiles.markReported();
+    assert(ring.tiles.unreported == 0 && ring.tiles.updatesSinceReport == 0);
     std::filesystem::remove_all(dir);
   }
   CoUninitialize();

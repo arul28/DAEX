@@ -55,6 +55,11 @@ export function encodeTileHashes(tiles: Uint32Array): string {
 export function parseDriverFrameSample(reply: unknown, now: () => number = Date.now): CuaFrameSample | null {
   if (!reply || typeof reply !== "object") return null;
   const r = reply as Record<string, unknown>;
+  // Busy elsewhere: read nothing, possibly before any grid existed (width 0).
+  // Not null, which would pause the sampler.
+  if (r.stale === true) {
+    return { capturedAtMs: finite(r.capturedAtMs) ?? now(), width: 0, height: 0, changed: false, stale: true, costMs: finite(r.costMs) };
+  }
   const width = finite(r.width);
   const height = finite(r.height);
   if (width === null || height === null || width <= 0 || height <= 0) return null;

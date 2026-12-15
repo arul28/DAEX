@@ -24,7 +24,7 @@ import type {
 import type { FrameRing, FrameRingChange } from "../frameRing/frameRing";
 import type { FrameRingSampler } from "../frameRing/sampler";
 import { rectsIntersect, rectTileBits } from "../frameRing/tileGrid";
-import { boundWatchText, compileWatchRegex, WatchPredicateError } from "./safeRegex";
+import { compileWatchRegex, matchesAnyWatchText, WatchPatternTooSlowError, WatchPredicateError } from "./safeRegex";
 
 export const MAX_WATCHES_PER_LANE = 16;
 const MAX_PROBE_TEXTS = 2_000;
@@ -78,6 +78,11 @@ type Watch = {
   onEnd?: (info: CuaWatchInfo) => void;
   pending: boolean;
   checking: boolean;
+  /** When the oldest unchecked change arrived. */
+  pendingSince: number;
+  /** Failed probes in a row; the change they read stays pending, backed off. */
+  probeFailures: number;
+  retryAt: number;
   lastDirtyAt: number;
   lastCheckAt: number;
   lastFireAt: number;
@@ -137,11 +142,16 @@ export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
 
   const schedule = (watch: Watch) => {
     if (!watch.info.active || !watch.pending || watch.checking) return;
+    // Debounce waits for a pause, but never past maxWait: a caret or spinner
+    // that never pauses must not silence the watch. Settling is judged in
+    // `check`, spinners aside, so it only sets the earliest look here.
+    const maxWaitMs = Math.max(1_000, watch.debounceMs * 4);
     const due = Math.max(
-      watch.lastDirtyAt + watch.debounceMs,
+      Math.min(watch.lastDirtyAt + watch.debounceMs, watch.pendingSince + maxWaitMs),
       watch.lastCheckAt + watch.debounceMs,
       watch.lastFireAt + watch.cooldownMs,
-      watch.lastDirtyAt + watch.requireSettledMs,
+      watch.pendingSince + watch.requireSettledMs,
+      watch.retryAt,
     );
     if (watch.timer) clearTimer(watch.timer);
     watch.timer = setTimer(() => {
@@ -172,9 +182,21 @@ export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
     let matched: CuaWatchFire["matched"] | null = null;
     try {
       matched = await evaluate(watch);
+      watch.probeFailures = 0;
       deps.onMetric?.("watch_check", { probeMs: now() - started, matched: Boolean(matched) });
-    } catch {
-      deps.onMetric?.("watch_probe_failed", { probeMs: now() - started });
+    } catch (error) {
+      if (error instanceof WatchPatternTooSlowError) {
+        watch.checking = false;
+        end(watch, "pattern_too_slow");
+        return;
+      }
+      // The change was never read: keep it pending, and back off so a
+      // helper that keeps failing is not asked twice a second.
+      watch.probeFailures += 1;
+      watch.retryAt = now() + Math.min(30_000, 1_000 * 2 ** Math.min(5, watch.probeFailures - 1));
+      if (!watch.pending) watch.pendingSince = started;
+      watch.pending = true;
+      deps.onMetric?.("watch_probe_failed", { probeMs: now() - started, consecutive: watch.probeFailures });
     } finally {
       watch.checking = false;
     }
@@ -214,14 +236,15 @@ export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
       matched.push("app");
     }
     if (watch.title) {
-      if (!windows.some((w) => typeof w.title === "string" && watch.title!.test(boundWatchText(w.title)))) return null;
+      const titles = windows.flatMap((w) => (typeof w.title === "string" ? [w.title] : []));
+      if (!matchesAnyWatchText(watch.title, titles)) return null;
       matched.push("window_title");
     }
     if (watch.text) {
       const texts = seen.texts.slice(0, MAX_PROBE_TEXTS).filter((entry) =>
         (!watch.app || !entry.appName || appMatches(watch.app, entry.appName)) &&
         (!watch.region || !entry.rect || rectsIntersect(watch.region, entry.rect)));
-      if (!texts.some((entry) => watch.text!.test(boundWatchText(entry.text)))) return null;
+      if (!matchesAnyWatchText(watch.text, texts.map((entry) => entry.text))) return null;
       matched.push("text");
     }
     return matched;
@@ -235,6 +258,7 @@ export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
         for (let i = 0; i < region.length && !hit; i += 1) hit = ((region[i] ?? 0) & (change.dirty[i] ?? 0)) !== 0;
         if (!hit) continue;
       }
+      if (!watch.pending) watch.pendingSince = change.atMs;
       watch.pending = true;
       watch.lastDirtyAt = change.atMs;
       schedule(watch);
@@ -279,6 +303,9 @@ export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
         ...(registration.onEnd ? { onEnd: registration.onEnd } : {}),
         pending: false,
         checking: false,
+        pendingSince: -Infinity,
+        probeFailures: 0,
+        retryAt: -Infinity,
         lastDirtyAt: -Infinity,
         lastCheckAt: -Infinity,
         lastFireAt: -Infinity,

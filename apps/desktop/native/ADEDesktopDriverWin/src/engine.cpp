@@ -952,9 +952,16 @@ Json Engine::frameSample(const Json& req) {
     ok = captureLane(*lane, still.next, nullptr, &error);
   }
   if (!ok) throw DriverError{code::kDisplayUnavailable, "No frame from the Windows screen: " + error, out};
-  const bool hinted = still.nextDirtyValid;
+  // DXGI's rectangles cover only this frame; after a screenshot or observe
+  // moved the grid since the last sample they would miss its changes.
+  const bool hinted = still.nextDirtyValid && still.tiles.updatesSinceReport == 0;
   const auto dirty = still.nextDirty;
-  const bool changed = still.adopt(nullptr, reused, out) && still.changedTiles > 0;
+  still.adopt(nullptr, reused, out);
+  // A ring that is not warm yet asks for the whole grid even when nothing moved.
+  const bool full = req["full"].asBool(false) && !still.tiles.empty();
+  const int pending = still.tiles.unreported;
+  const bool changed = pending > 0 || full;
+  still.tiles.markReported();
   Json result = Json::object();
   result["laneId"] = lane->laneId;
   result["capturedAtMs"] = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -965,12 +972,12 @@ Json Engine::frameSample(const Json& req) {
   result["cols"] = still.tiles.cols;
   result["rows"] = still.tiles.rows;
   result["changed"] = changed;
-  result["changedTiles"] = changed ? still.changedTiles : 0;
+  result["changedTiles"] = pending;
   result["source"] = out["captureBackend"];
   if (out["fallbackReason"].isString()) result["fallbackReason"] = out["fallbackReason"];
   if (changed) {
     result["tiles"] = still.tiles.base64();
-    if (hinted) {
+    if (hinted && pending > 0) {
       Json rects = Json::array();
       for (size_t i = 0; i < dirty.size() && i < 64; ++i) {
         const RECT& r = dirty[i];

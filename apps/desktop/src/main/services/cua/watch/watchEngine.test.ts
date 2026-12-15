@@ -3,7 +3,7 @@ import type { CuaWatchFire, CuaWatchInfo } from "../../../../shared/types/cuaFra
 import { FrameRing } from "../frameRing/frameRing";
 import { createFrameRingSampler } from "../frameRing/sampler";
 import { tileGridShape } from "../frameRing/tileGrid";
-import { compileWatchRegex, WatchPredicateError } from "./safeRegex";
+import { compileWatchRegex, matchesAnyWatchText, WatchPatternTooSlowError, WatchPredicateError } from "./safeRegex";
 import { createWatchEngine, type WatchProbeResult } from "./watchEngine";
 
 function manualClock(start = 50_000) {
@@ -54,17 +54,23 @@ function setup(seen: WatchProbeResult) {
     },
   };
   const probes: Array<{ region: unknown; needsText: boolean }> = [];
+  let failing = 0;
   const engine = createWatchEngine({
     laneId: "lane-1",
     ring,
     sampler: countingSampler,
     ...clock,
-    probe: async (request) => { probes.push(request); return seen; },
+    probe: async (request) => {
+      probes.push(request);
+      if (failing > 0) { failing -= 1; throw new Error("helper restarting"); }
+      return seen;
+    },
   });
   ring.ingest({ capturedAtMs: clock.now(), width: W, height: H, changed: true, tiles });
   return {
     clock, ring, engine, probes,
     demands: () => demands,
+    failProbes: (n: number) => { failing = n; },
     idle: () => ring.ingest({ capturedAtMs: clock.now(), width: W, height: H, changed: false }),
     change: (...indices: number[]) => {
       tiles = Uint32Array.from(tiles);
@@ -97,9 +103,16 @@ describe("watch engine", () => {
     expect(t.probes).toHaveLength(1);
     expect(fires).toHaveLength(0);
 
+    // The toast appears, but the probe fails: the change stays pending and is
+    // read again after a backoff, though the screen does not move again.
     seen.texts.push({ text: "Build Failed — 3 errors", appName: "Xcode", rect: { x: 0, y: 0, width: 100, height: 20 } });
+    t.failProbes(1);
     t.change(6);
     await t.clock.advance(250);
+    expect(t.probes).toHaveLength(2);
+    expect(fires).toHaveLength(0);
+    await t.clock.advance(1_000);
+    expect(t.probes).toHaveLength(3);
     expect(fires).toHaveLength(1);
     expect(fires[0]).toMatchObject({ laneId: "lane-1", matched: ["app", "text"] });
     expect(JSON.stringify(fires[0])).not.toContain("Failed");
@@ -133,6 +146,13 @@ describe("watch engine", () => {
     expect(fires).toHaveLength(1);
     await t.clock.advance(1_600);
     expect(fires).toHaveLength(2);
+
+    // A spinner that never pauses still gets checked: debounce gives way after maxWait.
+    for (let i = 0; i < 75; i += 1) {
+      t.change(0);
+      await t.clock.advance(40);
+    }
+    expect(fires).toHaveLength(3);
   });
 
   it("waits for the region to settle before it checks", async () => {
@@ -177,5 +197,19 @@ describe("watch regex guard", () => {
     expect(compileWatchRegex("(?:build )?(succeeded|failed)").test("Build succeeded")).toBe(true);
     expect(compileWatchRegex("(?<status>done)?\\s+[a-z]+").flags).toBe("i");
     expect(compileWatchRegex("(error)+").test("errorerror")).toBe(true);
+    expect(matchesAnyWatchText(compileWatchRegex("error|failed"), ["ok", "Build failed"])).toBe(true);
+  });
+
+  it("ends a watch whose pattern passes the screen but runs past its time budget", async () => {
+    // Polynomial backtracking the static screen lets through.
+    const slow = compileWatchRegex("a*a*a*a*a*a*a*a*b");
+    expect(() => matchesAnyWatchText(slow, ["a".repeat(1_000)])).toThrow(WatchPatternTooSlowError);
+    const t = setup({ windows: [], texts: [{ text: "a".repeat(5_000) }] });
+    const ends: CuaWatchInfo[] = [];
+    t.engine.register({ predicate: { textRegex: "a*a*a*a*a*a*a*a*b" }, onFire: () => {}, onEnd: (info) => ends.push(info) });
+    t.change(3);
+    await t.clock.advance(1_000);
+    expect(ends.map((info) => info.endReason)).toEqual(["pattern_too_slow"]);
+    expect(t.demands()).toBe(0);
   });
 });

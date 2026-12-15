@@ -6,11 +6,17 @@
  * a bare pattern (case-insensitive). Refused: back-references, and a group
  * that contains a quantifier or an alternation and is itself repeated without
  * bound (`(a+)+`, `(a|ab)*`, `(\w+\s?){2,}`), the shapes behind exponential
- * backtracking. The text each check reads is bounded too (`boundWatchText`).
+ * backtracking. That screen is only the first line: polynomial shapes
+ * (`a*a*a*a*b`) pass it, so every check runs under a hard time budget too
+ * (`matchesAnyWatchText`), and the text it reads is bounded (`boundWatchText`).
  */
+
+import vm from "node:vm";
 
 export const MAX_WATCH_REGEX_LENGTH = 256;
 export const MAX_WATCH_TEXT_LENGTH = 1_000;
+/** One check's whole regex budget, over every text it reads. */
+export const WATCH_MATCH_BUDGET_MS = 25;
 
 /** A watch the engine refuses: a bad regex, region or app filter, or one too many. */
 export class WatchPredicateError extends Error {
@@ -121,4 +127,40 @@ export function compileWatchRegex(source: string): RegExp {
 /** Screen text cut to the length a check reads. */
 export function boundWatchText(text: string): string {
   return text.length > MAX_WATCH_TEXT_LENGTH ? text.slice(0, MAX_WATCH_TEXT_LENGTH) : text;
+}
+
+/** A watch pattern that ran past {@link WATCH_MATCH_BUDGET_MS}: the watch ends rather than retry it. */
+export class WatchPatternTooSlowError extends Error {
+  constructor() {
+    super("Watch regex took too long to match.");
+    this.name = "WatchPatternTooSlowError";
+  }
+}
+
+// V8 checks for interrupts while a regex backtracks, so a vm timeout stops a
+// runaway match; one shared context, and one script for the whole list.
+let matchContext: vm.Context | null = null;
+const matchScript = new vm.Script(
+  "(() => { for (let i = 0; i < texts.length; i += 1) if (re.test(texts[i])) return true; return false; })()",
+);
+
+/**
+ * Whether `pattern` matches any of `texts` (each cut by `boundWatchText`),
+ * within {@link WATCH_MATCH_BUDGET_MS}. Throws {@link WatchPatternTooSlowError}
+ * past the budget.
+ */
+export function matchesAnyWatchText(pattern: RegExp, texts: readonly string[]): boolean {
+  if (!texts.length) return false;
+  const context = (matchContext ??= vm.createContext(Object.create(null) as object));
+  context.re = pattern;
+  context.texts = texts.map(boundWatchText);
+  try {
+    return matchScript.runInContext(context, { timeout: WATCH_MATCH_BUDGET_MS }) === true;
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT") throw new WatchPatternTooSlowError();
+    throw error;
+  } finally {
+    context.re = null;
+    context.texts = null;
+  }
 }
