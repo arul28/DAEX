@@ -123,6 +123,7 @@ class Engine {
   void parkWindow(Lane& lane, HWND hwnd, const char* origin);
   void releaseWindow(Lane& lane, HWND hwnd);
   bool captureLane(Lane& lane, Frame& frame, HWND onlyWindow, std::string* error);
+  bool captureStill(Lane& lane, HWND window, const std::wstring& path, Json& result, std::string& error);
   void touch(Lane& lane);
   std::set<DWORD> ownedProcesses(Lane& lane, DWORD watchedRoot = 0);
   std::set<DWORD> ownedForListing(Lane& lane);

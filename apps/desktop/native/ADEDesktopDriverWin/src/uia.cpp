@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <wrl/implements.h>
 
 using Microsoft::WRL::ComPtr;
 
@@ -12,6 +13,79 @@ namespace ade {
 namespace {
 
 constexpr int kObservationsPerLane = 6;
+
+// UIA may dispatch after removal. Only the COM object owns the event, and
+// callbacks never access a lane, an engine lock or any property contents.
+class ChangeSignal final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    IUIAutomationStructureChangedEventHandler, IUIAutomationPropertyChangedEventHandler> {
+ public:
+  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  ~ChangeSignal() { if (event) CloseHandle(event); }
+  HRESULT STDMETHODCALLTYPE HandleStructureChangedEvent(IUIAutomationElement*, StructureChangeType, SAFEARRAY*) override {
+    SetEvent(event);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE HandlePropertyChangedEvent(IUIAutomationElement*, PROPERTYID, VARIANT) override {
+    SetEvent(event);
+    return S_OK;
+  }
+};
+
+class WindowWatch final : public UiaWatch {
+ public:
+  WindowWatch(IUIAutomation* uia, std::mutex& mutex) : uia_(uia), mutex_(mutex) {}
+
+  void subscribe(const std::vector<WinInfo>& windows, int64_t deadline, bool titlesOnly) {
+    if (!signal_ || !signal_->event) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    PROPERTYID props[] = {UIA_NamePropertyId, UIA_HelpTextPropertyId, UIA_ValueValuePropertyId,
+                          UIA_AutomationIdPropertyId, UIA_IsOffscreenPropertyId};
+    for (const auto& window : windows) {
+      if (!titlesOnly && window.minimized) continue;
+      if (nowMs() >= deadline) return;
+      ComPtr<IUIAutomationElement> root;
+      if (FAILED(uia_->ElementFromHandle(window.hwnd, &root)) || !root) return;
+      roots_.push_back({root});
+      auto& bound = roots_.back();
+      if (!titlesOnly) {
+        bound.structure = SUCCEEDED(uia_->AddStructureChangedEventHandler(root.Get(), TreeScope_Subtree,
+                                                                          nullptr, signal_.Get()));
+      }
+      bound.properties = SUCCEEDED(uia_->AddPropertyChangedEventHandlerNativeArray(
+          root.Get(), titlesOnly ? TreeScope_Element : TreeScope_Subtree, nullptr, signal_.Get(),
+          props, titlesOnly ? 1 : static_cast<int>(std::size(props))));
+      if (!bound.properties || (!titlesOnly && !bound.structure)) return;
+    }
+    complete_ = !roots_.empty();
+  }
+
+  ~WindowWatch() override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& bound : roots_) {
+      if (bound.structure) uia_->RemoveStructureChangedEventHandler(bound.root.Get(), signal_.Get());
+      if (bound.properties) uia_->RemovePropertyChangedEventHandler(bound.root.Get(), signal_.Get());
+    }
+  }
+
+  bool wait(DWORD timeoutMs) override {
+    if (!signal_ || !signal_->event) { Sleep(timeoutMs); return false; }
+    return WaitForSingleObject(signal_->event, timeoutMs) == WAIT_OBJECT_0;
+  }
+  bool complete() const override { return complete_; }
+
+ private:
+  struct Binding {
+    ComPtr<IUIAutomationElement> root;
+    bool structure = false;
+    bool properties = false;
+  };
+  IUIAutomation* uia_;
+  std::mutex& mutex_;
+  ComPtr<ChangeSignal> signal_ = Microsoft::WRL::Make<ChangeSignal>();
+  std::vector<Binding> roots_;
+  bool complete_ = false;
+};
 
 std::string bstrToUtf8(BSTR b) {
   if (!b) return "";
@@ -102,6 +176,12 @@ bool isNoise(const UiaElement& e) {
 }
 
 }  // namespace
+
+std::unique_ptr<UiaWatch> Uia::watch(const std::vector<WinInfo>& windows, int64_t deadline, bool titlesOnly) {
+  auto watch = std::make_unique<WindowWatch>(uia_.Get(), subscriptions_);
+  watch->subscribe(windows, deadline, titlesOnly);
+  return watch;
+}
 
 bool Uia::init(std::string* error) {
   HRESULT hr = CoCreateInstance(CLSID_CUIAutomation8, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia_));

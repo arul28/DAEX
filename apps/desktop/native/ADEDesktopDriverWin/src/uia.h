@@ -17,6 +17,7 @@
 
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -53,6 +54,8 @@ struct UiaObservation {
   int walkMs = 0;
 };
 
+class UiaWatch;
+
 class Uia {
  public:
   // Must run on a thread with COM initialized (MTA recommended).
@@ -61,6 +64,7 @@ class Uia {
   // that activates itself while handling one stays behind the user's window.
   void setShieldForeground(bool on) { shieldForeground_ = on; }
   UiaObservation observe(const std::vector<WinInfo>& windows, int limit, int budgetMs);
+  std::unique_ptr<UiaWatch> watch(const std::vector<WinInfo>& windows, int64_t deadline, bool titlesOnly);
   // Stores the observation for later handle lookups. Keeps the last few.
   void remember(const std::string& laneId, const UiaObservation& obs);
   void forgetLane(const std::string& laneId);
@@ -95,10 +99,20 @@ class Uia {
             int64_t deadline, int depth);
   Microsoft::WRL::ComPtr<IUIAutomation> uia_;
   Microsoft::WRL::ComPtr<IUIAutomationCacheRequest> cache_;
+  std::mutex subscriptions_;
   bool shieldForeground_ = false;
   std::mutex mutex_;
   std::map<std::string, UiaObservation> byId_;
   std::map<std::string, std::deque<std::string>> byLane_;
+};
+
+// One wait, one wake signal. Handler registration/removal is serialized
+// across the private driver's concurrent MTA request workers.
+class UiaWatch {
+ public:
+  virtual ~UiaWatch() = default;
+  virtual bool wait(DWORD timeoutMs) = 0;
+  virtual bool complete() const = 0;
 };
 
 Json elementJson(const UiaElement& e, const std::string& obsId);

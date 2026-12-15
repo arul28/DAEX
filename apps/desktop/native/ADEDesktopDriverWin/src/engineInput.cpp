@@ -448,24 +448,51 @@ Json Engine::waitFor(const std::string& laneId, const Json& payload) {
     fail(code::kInvalidArgument, "wait needs one of \"text\", \"gone\", or \"windowTitle\".");
   }
   int64_t timeout = std::max<int64_t>(250, std::min<int64_t>(120'000, payload["timeoutMs"].asInt(10'000)));
-  int64_t deadline = nowMs() + timeout;
+  const auto start = nowMs();
+  const auto deadline = start + timeout;
   Json out = Json::object();
   std::string lastStop;
   std::vector<std::string> stalled;
+  std::unique_ptr<UiaWatch> watch;
+  std::vector<std::pair<HWND, DWORD>> watched;
+  bool signaled = false;
+  int64_t nextWalk = 0;
+  int walkMs = 0;
+  int walks = 0;
+  int wakeups = 0;
   for (;;) {
     std::unique_lock<std::recursive_mutex> operation(operationMutex_);
     if (!running_) fail(code::kCancelled, "The Windows screen stopped while waiting.");
     auto lane = requireLane(laneId);
     auto windows = laneWindows(*lane);
+    // Top-level additions aren't descendants of an existing app. Refresh
+    // subscriptions on membership changes without watching the user's desktop.
+    std::vector<std::pair<HWND, DWORD>> current;
+    for (const auto& w : windows) {
+      if (!w.minimized || !title.empty()) current.emplace_back(w.hwnd, w.pid);
+    }
+    if (!watch || watched != current) {
+      watched = std::move(current);
+      watch.reset();
+      // Subscribe before the snapshot so a change during a walk wakes us.
+      watch = uia_.watch(windows, deadline, !title.empty());
+      nextWalk = 0;
+      if (!watch->complete()) out["fallbackReason"] = watched.empty() ? "no_windows" : "uia_unavailable";
+    }
     bool met = false;
     Json index;
     if (!title.empty()) {
       for (auto& w : windows) {
         if (lowerA(narrow(w.title)).find(title) != std::string::npos) met = true;
       }
-    } else {
+    } else if (signaled || nowMs() >= nextWalk || nowMs() >= deadline) {
       std::string needle = text.empty() ? gone : text;
-      UiaObservation obs = uia_.observe(windows, 400, 1500);
+      const auto budget = std::clamp<int64_t>(deadline - nowMs(), 1, 1500);
+      UiaObservation obs = uia_.observe(windows, 400, static_cast<int>(budget));
+      walkMs += obs.walkMs;
+      ++walks;
+      // Some providers accept subscriptions but silently miss changes.
+      nextWalk = nowMs() + (watch->complete() ? 1000 : 250);
       lastStop = obs.truncatedReason;
       stalled = obs.stalledApps;
       bool found = false;
@@ -477,21 +504,29 @@ Json Engine::waitFor(const std::string& laneId, const Json& payload) {
           break;
         }
       }
-      met = text.empty() ? !found : found;
+      met = text.empty() ? !found && !obs.truncated : found;
     }
     if (met) {
       out["ok"] = true;
       out["resolvedIndex"] = index;
       break;
     }
-    if (nowMs() >= deadline) {
+    const auto left = deadline - nowMs();
+    if (left <= 0) {
       out["ok"] = false;
+      out["errorCode"] = "wait_timeout";
       out["resolvedIndex"] = Json();
       break;
     }
     operation.unlock();
-    Sleep(250);
+    signaled = watch->wait(static_cast<DWORD>(std::min<int64_t>(left, 250)));
+    if (signaled) ++wakeups;
   }
+  watch.reset();
+  out["waitMs"] = nowMs() - start;
+  out["uiaWalkMs"] = walkMs;
+  out["uiaWalks"] = walks;
+  out["uiaWakeups"] = wakeups;
   out["truncatedReason"] = lastStop.empty() ? Json() : Json(lastStop);
   Json s = Json::array();
   for (auto& a : stalled) s.push(a);

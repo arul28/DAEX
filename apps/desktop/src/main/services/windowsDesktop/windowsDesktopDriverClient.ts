@@ -28,10 +28,40 @@ import type { Logger } from "../logging/logger";
 import {
   createMacDesktopDriverClient,
   MAC_DESKTOP_DRIVER_OPS,
+  MacDesktopDriverError,
   type MacDesktopDriverClient,
   type MacDesktopDriverEvent,
+  type MacDesktopDriverOp,
 } from "../macDesktop/macDesktopDriverClient";
 import { resolveWindowsDesktopDriverBinary } from "../native/nativeHelperPaths";
+
+// Native replies can include screen text, paths, titles and app names. Only
+// these counters and enumerations can cross the structured log/Sentry bridge.
+function logPerformance(logger: Logger, operation: "observe" | "capture.screenshot" | "wait", value: unknown, failed = false) {
+  const reply = value && typeof value === "object" ? value as Record<string, unknown> : {};
+  const fields: Record<string, unknown> = { operation };
+  for (const key of ["captureMs", "hashMs", "encodeMs", "uiaWalkMs", "uiaWalks", "uiaWakeups", "waitMs"]) {
+    const n = reply[key];
+    if (typeof n === "number" && Number.isFinite(n) && n >= 0) fields[key] = n;
+  }
+  if (typeof reply.frameChanged === "boolean") fields.frameChanged = reply.frameChanged;
+  const { captureBackend, fallbackReason, errorCode } = reply;
+  if (typeof captureBackend === "string" && ["dxgi", "wgc", "gdi", "printwindow"].includes(captureBackend)) {
+    fields.captureBackend = captureBackend;
+  }
+  if (typeof fallbackReason === "string" &&
+      ["dxgi_unavailable", "gpu_unavailable", "cursor", "geometry", "no_windows", "uia_unavailable"].includes(fallbackReason)) {
+    fields.fallbackReason = fallbackReason;
+  }
+  if (typeof errorCode === "string" && ["capture_failed", "png_failed", "map_failed", "wait_timeout"].includes(errorCode)) {
+    fields.errorCode = errorCode;
+  } else if (failed) fields.errorCode = "driver_error";
+  const anomaly = fields.errorCode || fields.fallbackReason === "uia_unavailable" ||
+    (typeof fields.captureMs === "number" && fields.captureMs > 500) ||
+    (typeof fields.uiaWalkMs === "number" && fields.uiaWalkMs > 1500);
+  if (anomaly) logger.warn("windows_desktop.performance", fields);
+  else logger.info("windows_desktop.performance", fields);
+}
 
 export function createWindowsDesktopDriverClient(deps: {
   logger: Logger;
@@ -44,7 +74,7 @@ export function createWindowsDesktopDriverClient(deps: {
   /** Test seam. Defaults to `child_process.spawn`. */
   spawnProcess?: typeof spawn;
 }): MacDesktopDriverClient {
-  return createMacDesktopDriverClient({
+  const client = createMacDesktopDriverClient({
     logger: deps.logger,
     platform: deps.platform,
     supportedPlatforms: ["win32"],
@@ -61,6 +91,21 @@ export function createWindowsDesktopDriverClient(deps: {
     ...(deps.requestTimeoutMs != null ? { requestTimeoutMs: deps.requestTimeoutMs } : {}),
     ...(deps.spawnProcess ? { spawnProcess: deps.spawnProcess } : {}),
   });
+  const request = async <T = unknown>(op: MacDesktopDriverOp, payload: Record<string, unknown> = {}, options = {}): Promise<T> => {
+    const operation = op === "input" && payload.command === "wait" ? "wait" : op;
+    if (operation !== "wait" && operation !== "observe" && operation !== "capture.screenshot") {
+      return client.request<T>(op, payload, options);
+    }
+    try {
+      const result = await client.request<T>(op, payload, options);
+      logPerformance(deps.logger, operation, result);
+      return result;
+    } catch (error) {
+      logPerformance(deps.logger, operation, error instanceof MacDesktopDriverError ? error.details : null, true);
+      throw error;
+    }
+  };
+  return { ...client, request };
 }
 
 type SharedAttachment = {
