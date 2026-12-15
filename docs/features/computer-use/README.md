@@ -62,6 +62,18 @@ Capturing is not proof: only an explicit proof call files a record.
 - `apps/ade-cli/src/services/builtInBrowser/userBrowserRouting.ts`: routes the
   runtime's page commands to the attachment.
 
+### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
+
+- `cuaMuscleMemory.ts`: flows an agent finished once, kept to replay without a
+  model (`lookupFlow`, `recordFlow`, `recordHealedStep`, `recordReplayOutcome`,
+  `pruneStaleFlows`). One file per flow in `ADE_HOME/cache/cua-muscle-memory/`,
+  named by the surface and a hash of scope and goal. At most 500 flows; 30 days
+  unused or three failed runs in a row drops one.
+- `stepFingerprint.ts`: `fingerprintElement` names a target by role, label, app
+  id, row and open dialogs, never by position; `matchStep` finds it again or
+  refuses (`unexpected_modal`, `missing_target`, `ambiguous_target`).
+- Shared: `apps/desktop/src/shared/types/cuaMuscleMemory.ts`.
+
 ### Action rows in the transcript
 
 - `apps/desktop/src/shared/computerUseActionSummary.ts`: parses one shell
@@ -120,6 +132,10 @@ same broker.
 
 ## Gotchas / fragile areas
 
+- **Muscle memory never stores typed text.** A `fill` step names the field and
+  the caller brings the value. A password, code, card or token field, or a
+  label that holds a key, refuses the whole flow. It is a cache, not a skill:
+  keep it out of projects and prompts.
 - **Capture is not proof.** `screenshot_environment` / `record_environment`
   take `proof: false` by default and write to `.ade/cache/tmp/computer-use/`;
   `daex proof capture` / `record` set it. `daex browser record` and
