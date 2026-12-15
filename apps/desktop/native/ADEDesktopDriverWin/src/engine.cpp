@@ -886,23 +886,42 @@ bool Engine::captureLane(Lane& lane, Frame& frame, HWND onlyWindow, std::string*
   return any || windows.empty();
 }
 
+bool Engine::captureStill(Lane& lane, HWND window, const std::wstring& path, Json& result, std::string& error) {
+  auto& still = lane.still;
+  const auto start = nowMs();
+  bool reused = false;
+  bool ok;
+  if (mode_ == Mode::Private && !window) {
+    ok = still.screen(lane.area, lane.cursorVisible, reused, result, error);
+  } else {
+    // Invalidate the duplication baseline before switching to a window.
+    still.resetDesktop();
+    result["captureBackend"] = "printwindow";
+    ok = captureLane(lane, still.next, window, &error);
+  }
+  result["captureMs"] = nowMs() - start;
+  if (!ok) result["errorCode"] = "capture_failed";
+  else if (!still.save(window, reused, path, result, error)) result["errorCode"] = "png_failed";
+  else return true;
+  return false;
+}
+
 Json Engine::screenshot(const Json& req) {
   auto lane = requireLane(requireString(req, "laneId"));
   std::wstring path = widen(requireString(req, "path"));
   HWND only = req["windowId"].isNumber() ? hwndFromId(req["windowId"].asInt()) : nullptr;
-  Frame frame;
-  std::string err;
-  if (!captureLane(*lane, frame, only, &err)) {
-    if (mode_ == Mode::Private && isLockedConsoleCaptureError(err)) failLocked();
-    fail(code::kDisplayUnavailable, "No frame from the Windows screen: " + err);
-  }
-  if (!savePng(frame, path, &err)) fail(code::kInternalError, err);
-  touch(*lane);
   Json out = Json::object();
+  std::string err;
+  if (!captureStill(*lane, only, path, out, err)) {
+    if (out["errorCode"].str() == "png_failed") throw DriverError{code::kInternalError, err, out};
+    if (mode_ == Mode::Private && isLockedConsoleCaptureError(err)) failLocked();
+    throw DriverError{code::kDisplayUnavailable, "No frame from the Windows screen: " + err, out};
+  }
+  touch(*lane);
   out["laneId"] = lane->laneId;
   out["filePath"] = narrow(path);
-  out["width"] = frame.width;
-  out["height"] = frame.height;
+  out["width"] = lane->still.latest.width;
+  out["height"] = lane->still.latest.height;
   out["capturedAt"] = isoNow();
   return out;
 }
@@ -931,17 +950,10 @@ Json Engine::observe(const Json& req) {
     GetTempPathW(MAX_PATH, tmp);
     shotPath = joinPath(tmp, L"ade-observe-" + std::to_wstring(nowMs()) + L".png");
   }
-  Frame frame;
+  Json out = Json::object();
   std::string captureError;
-  bool captured = wantsImage && captureLane(*lane, frame, nullptr, &captureError);
-  if (captured) {
-    std::string err;
-    if (!savePng(frame, shotPath, &err)) {
-      captured = false;
-      captureError = err;
-    }
-  }
-  if (wantsImage && !captured) logLine("observe on lane " + laneId + " captured no frame: " + captureError);
+  const bool captured = wantsImage && captureStill(*lane, nullptr, shotPath, out, captureError);
+  const Frame& frame = lane->still.latest;
 
   UiaObservation obs = uia_.observe(windows, limit, 6000);
   uia_.remember(laneId, obs);
@@ -959,18 +971,17 @@ Json Engine::observe(const Json& req) {
     }
     std::string err;
     if (saveElementMap(frame, boxes, path, &err)) mapPath = narrow(path);
-    else logLine("element map for lane " + laneId + " failed: " + err);
+    else out["errorCode"] = "map_failed";
   }
   touch(*lane);
-  Json out = Json::object();
   out["id"] = obs.id;
   out["laneId"] = laneId;
   out["capturedAt"] = isoNow();
   out["screenshotPath"] = captured ? Json(narrow(shotPath)) : Json();
   out["mapPath"] = mapPath;
   Json display = Json::object();
-  display["width"] = frame.width > 0 ? frame.width : lane->width;
-  display["height"] = frame.height > 0 ? frame.height : lane->height;
+  display["width"] = captured ? frame.width : lane->width;
+  display["height"] = captured ? frame.height : lane->height;
   display["scale"] = 1;
   out["display"] = display;
   Json wins = Json::array();
@@ -987,6 +998,10 @@ Json Engine::observe(const Json& req) {
   for (auto& s : obs.stalledApps) stalled.push(s);
   out["stalledApps"] = stalled;
   out["walkMs"] = obs.walkMs;
+  out["uiaWalkMs"] = obs.walkMs;
+  if (!out.has("errorCode") && (obs.truncatedReason == "timeout" || !obs.stalledApps.empty())) {
+    out["errorCode"] = "uia_incomplete";
+  }
   out["caption"] = req["caption"].isString() ? req["caption"] : Json();
   if (wantsImage && !captured) out["captureError"] = captureError;
   return out;
