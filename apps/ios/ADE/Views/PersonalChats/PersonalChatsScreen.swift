@@ -723,13 +723,21 @@ private struct PersonalChatRow: View {
     normalizedWorkChatSessionStatus(session: nil, summary: summary)
   }
 
+  /// The same attention test the list uses for ordering: a summary can say
+  /// `awaiting-input` without the boolean helper being set.
+  private var isAwaiting: Bool {
+    summary.awaitingInput == true || summary.status == "awaiting-input" || status == "awaiting-input"
+  }
+
+  private var isActive: Bool {
+    status == "active" || summary.status == "active"
+  }
+
   /// The rail's plain states: an active turn or a wait on the person.
   private var statusWord: String? {
-    switch status {
-    case "active": return "Working"
-    case "awaiting-input": return "Needs you"
-    default: return nil
-    }
+    if isAwaiting { return "Needs you" }
+    if isActive { return "Working" }
+    return nil
   }
 
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -762,6 +770,8 @@ private struct PersonalChatRow: View {
   }
 
   private var accessibilityStatus: String {
+    if isAwaiting { return "Needs you" }
+    if isActive { return "Working" }
     switch status {
     case "active": return "Working"
     // "Needs you", not "Needs your input": the shared status vocabulary
@@ -805,7 +815,7 @@ private struct PersonalChatRow: View {
           )
         if statusWord != nil {
           Circle()
-            .fill(status == "awaiting-input" ? ADEColor.warning : workChatStatusTint(status))
+            .fill(isAwaiting ? ADEColor.warning : workChatStatusTint("active"))
             .frame(width: ScoutsRailStyle.dot, height: ScoutsRailStyle.dot)
             .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 1.5))
         }
@@ -814,7 +824,7 @@ private struct PersonalChatRow: View {
       VStack(alignment: .leading, spacing: 1) {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
           Text(title)
-            .font(.subheadline.weight(status == "awaiting-input" ? .semibold : .medium))
+            .font(.subheadline.weight(isAwaiting ? .semibold : .medium))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(stacksText ? 2 : 1)
             .layoutPriority(1)
@@ -836,7 +846,7 @@ private struct PersonalChatRow: View {
           if let statusWord {
             Text(statusWord)
               .font(.caption.weight(.medium))
-              .foregroundStyle(status == "awaiting-input" ? ADEColor.warning : ADEColor.accent)
+              .foregroundStyle(isAwaiting ? ADEColor.warning : ADEColor.accent)
               .fixedSize()
           }
           Text(subtitle)

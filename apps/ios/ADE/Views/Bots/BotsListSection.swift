@@ -504,7 +504,15 @@ struct BotRow: View {
 
   private var accessibilityText: String {
     var parts = [bot.name, line]
-    if bot.badges.needsYou && line != "Needs you" { parts.append("Needs you") }
+    if bot.badges.needsYou {
+      if line != "Needs you" { parts.append("Needs you") }
+      // The line names the state; keep the unreachable home in the spoken row too.
+      switch home.kind {
+      case .none: parts.append("No home yet")
+      case .machine where home.offline: parts.append("\(home.label) is offline")
+      default: break
+      }
+    }
     if bot.badges.unread { parts.append("Unread reply") }
     if bot.muted { parts.append("Muted") }
     if pinned { parts.append("Pinned") }
