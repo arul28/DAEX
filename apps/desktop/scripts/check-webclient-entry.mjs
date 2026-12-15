@@ -79,7 +79,10 @@ function readWebclientEntryGraph(outputDir = defaultOutputDir) {
     if (!reference) continue;
     checkedReferences.push(reference);
 
-    const chunkName = path.basename(new URL(reference, "https://webclient.invalid/").pathname);
+    const fileName = path.basename(new URL(reference, "https://webclient.invalid/").pathname);
+    // Vite emits [name]-[hash:8]. The hash can contain a banned word by chance
+    // (e.g. "Pdf" in index-C3NPdf3K.js), so check only the logical chunk name.
+    const chunkName = fileName.replace(/-[\w-]{8}(?=\.(?:js|css)$)/, "");
     if (forbiddenChunkName.test(chunkName)) {
       throw new Error(`Webclient entry references forbidden heavy chunk: ${reference}`);
     }

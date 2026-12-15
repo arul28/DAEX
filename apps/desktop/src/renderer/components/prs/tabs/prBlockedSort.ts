@@ -95,17 +95,14 @@ export function githubRowBlockedTier(kind: PrNextStepKind): number {
   return blocker === "me" ? 0 : blocker === "waiting" ? 1 : 2;
 }
 
-export function compareGitHubRowsByUpdated(a: GitHubPrListItem, b: GitHubPrListItem): number {
-  return new Date(b.updatedAt || b.createdAt).getTime() - new Date(a.updatedAt || a.createdAt).getTime();
-}
-
-/**
- * Newest-first within a tier, and never across: the comparator only reorders
- * rows inside one open/merged/closed section because it treats equal tiers by
- * the historical updated-desc order.
- */
-export function compareGitHubRows(a: GitHubPrListItem, b: GitHubPrListItem, tierOf: (item: GitHubPrListItem) => number): number {
-  const tierDelta = tierOf(a) - tierOf(b);
-  if (tierDelta !== 0) return tierDelta;
-  return compareGitHubRowsByUpdated(a, b);
+/** Decorate once per row. Parsing ISO timestamps in the comparator dominates large lists. */
+export function sortGitHubRows(items: GitHubPrListItem[], tiers: ReadonlyMap<string, number> | null): GitHubPrListItem[] {
+  return items
+    .map((item) => ({
+      item,
+      tier: tiers?.get(item.id) ?? 2,
+      updated: new Date(item.updatedAt || item.createdAt).getTime(),
+    }))
+    .sort((a, b) => a.tier - b.tier || b.updated - a.updated)
+    .map(({ item }) => item);
 }
