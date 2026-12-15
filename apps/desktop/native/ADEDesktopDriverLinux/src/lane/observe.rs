@@ -5,7 +5,7 @@ use crate::atspi::{Element, Walk};
 use crate::draw::{write_png, Canvas, PALETTE};
 use crate::fail;
 use crate::protocol::{code, iso_now, DResult, DriverError, Req};
-use crate::xconn::WinInfo;
+use crate::xconn::{FrameSource, WinInfo};
 use serde_json::{json, Value};
 use std::hash::Hasher;
 use std::path::Path;
@@ -36,7 +36,7 @@ impl Lane {
     /// last PNG instead of reading and encoding a new one. `keep_rgb` (the map
     /// draws on the pixels) always reads the frame. Answers the pixels when
     /// kept, and how the frame was made.
-    fn write_screenshot(&self, shot: &Path, keep_rgb: bool) -> DResult<(Option<(u32, u32, Vec<u8>)>, &'static str)> {
+    fn write_screenshot(&self, shot: &Path, keep_rgb: bool) -> DResult<(Option<(u32, u32, Vec<u8>)>, FrameSource)> {
         let mut last = self.last_frame.lock().unwrap();
         let mut x = self.x.lock().unwrap();
         let dirty = x.take_damage();
@@ -44,22 +44,26 @@ impl Lane {
             if let Some((_, prev)) = last.as_mut() {
                 if reuse_png(prev, shot) {
                     *prev = shot.to_path_buf();
-                    return Ok((None, "unchanged"));
+                    return Ok((None, FrameSource::Unchanged));
                 }
             }
         }
-        let (w, h, rgb, source) = x.capture_rgb_with_source()?;
+        // Forget the last frame first: the damage is already cleared, so a
+        // capture or write that fails below must not leave it to stand in for
+        // a screen that has since drawn.
+        let prev = last.take();
+        let (w, h, rgb, source) = x.capture_rgb()?;
         drop(x);
         let hash = frame_hash(&rgb);
-        if let Some((prev_hash, prev)) = last.as_mut() {
-            if *prev_hash == hash && reuse_png(prev, shot) {
-                *prev = shot.to_path_buf();
-                return Ok((keep_rgb.then_some((w, h, rgb)), "same_pixels"));
+        if let Some((prev_hash, prev)) = prev {
+            if prev_hash == hash && reuse_png(&prev, shot) {
+                *last = Some((hash, shot.to_path_buf()));
+                return Ok((keep_rgb.then_some((w, h, rgb)), FrameSource::SamePixels));
             }
         }
         write_png(shot, w, h, &rgb)?;
         *last = Some((hash, shot.to_path_buf()));
-        Ok((keep_rgb.then_some((w, h, rgb)), source.as_str()))
+        Ok((keep_rgb.then_some((w, h, rgb)), source))
     }
 
     pub(crate) fn walk(&self, budget: Duration) -> Walk {
@@ -173,7 +177,7 @@ impl Lane {
         } else {
             let shot = screenshot_path.clone().unwrap_or_else(|| self.dir.join(format!("observe-{obs_id}.png")).display().to_string());
             let (pixels, source) = self.write_screenshot(Path::new(&shot), map_path.is_some())?;
-            frame_source = Some(source);
+            frame_source = Some(source.as_str());
             if let (Some(mp), Some((w, h, mut rgb))) = (map_path.as_ref(), pixels) {
                 let mut canvas = Canvas { w: w as i32, h: h as i32, rgb: &mut rgb };
                 for (i, e) in elements.iter().enumerate() {

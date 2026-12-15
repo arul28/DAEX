@@ -387,6 +387,8 @@ export type MacDesktopOpenResult = {
   message?: string | null;
   /** Windows private seat: the lane-private browser profile the driver added. */
   profileDir?: string | null;
+  /** Linux: the app is a Chromium-family browser (it speaks the DevTools protocol). */
+  chromium?: boolean;
   /** Windows: the executable the target resolved to (App Paths), or null. */
   resolvedPath?: string | null;
 };
@@ -401,10 +403,11 @@ export type LaneScreenOpenResult = {
   appName: string | null;
   windows: Array<{ id: number; title: string | null }>;
   /**
-   * Linux: the lane's browser profile. With `remoteDebugging` its
-   * `DevToolsActivePort` names the loopback CDP port. Absent elsewhere.
+   * Linux, with `remoteDebugging` only: the lane browser's profile, whose
+   * `DevToolsActivePort` names its loopback CDP port. The brain reads it to
+   * attach the chat and never passes it on.
    */
-  profileDir?: string | null;
+  devToolsProfileDir?: string;
   /** The chat's `daex browser` commands now drive this page over CDP. */
   browserAttached?: boolean;
 };

@@ -111,6 +111,28 @@ function isStrayCloudMacWindow(window: MacDesktopWindow): boolean {
 }
 
 /**
+ * An observation without its stray windows (see `isStrayCloudMacWindow`) and
+ * their elements. `isOwned` keeps a window a lane holds, or one of a process
+ * a lane launched; each window left out gets a warning naming its id.
+ */
+function dropStrayCloudMacWindows(
+  observed: { windows: MacDesktopWindow[]; elements: MacDesktopElement[]; elementCount: number },
+  isOwned: (window: MacDesktopWindow) => boolean,
+): { windows: MacDesktopWindow[]; elements: MacDesktopElement[]; elementCount: number; warnings: string[] } {
+  const strays = observed.windows.filter((window) => isStrayCloudMacWindow(window) && !isOwned(window));
+  if (!strays.length) return { ...observed, warnings: [] };
+  const strayIds = new Set(strays.map((window) => window.id));
+  const elements = observed.elements.filter((element) => element.windowId == null || !strayIds.has(element.windowId));
+  return {
+    windows: observed.windows.filter((window) => !strayIds.has(window.id)),
+    elements,
+    elementCount: Math.max(elements.length, observed.elementCount - (observed.elements.length - elements.length)),
+    warnings: strays.map((stray) =>
+      `Left out Xcode's Welcome window (#${stray.id}), which no lane opened; observe with --window ${stray.id} to see it.`),
+  };
+}
+
+/**
  * An observation as an action-effect fingerprint: the parked windows, the
  * focused element, and every listed element's role, name, value and rounded
  * frame. Handles and indexes are left out — they are new in every observation.
@@ -254,31 +276,18 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       x: asNumber(replyOrigin.x, display.origin?.x ?? 0),
       y: asNumber(replyOrigin.y, display.origin?.y ?? 0),
     };
-    // Cloud Mac: drop background windows no lane opened (see
-    // `isStrayCloudMacWindow`), with their elements. A window the agent named
-    // (`--window`) or a lane owns, or one of a process a lane launched, stays.
-    let windows = asWindows(reply.windows);
-    let observedElements = elements;
-    let elementCount = asNumber(reply.elementCount, elements.length);
-    const strayWarnings: string[] = [];
-    if (deps.isCloudMac && args.windowId == null) {
-      const strays = windows.filter((window) =>
-        isStrayCloudMacWindow(window)
-        && ownership.laneForWindow(window.id) == null
-        && ownership.laneForProcess(window.pid) == null);
-      if (strays.length) {
-        const strayIds = new Set(strays.map((window) => window.id));
-        windows = windows.filter((window) => !strayIds.has(window.id));
-        observedElements = elements.filter((element) => element.windowId == null || !strayIds.has(element.windowId));
-        elementCount = Math.max(observedElements.length, elementCount - (elements.length - observedElements.length));
-        for (const stray of strays) {
-          strayWarnings.push(`Left out Xcode's Welcome window (#${stray.id}), which no lane opened; observe with --window ${stray.id} to see it.`);
-        }
-        deps.logger?.debug("mac_desktop.observe_stray_windows_dropped", {
-          windows: strays.length,
-          elements: elements.length - observedElements.length,
-        });
-      }
+    // Cloud Mac: leave out background windows no lane opened, unless the
+    // agent named one (`--window`).
+    const observed = { windows: asWindows(reply.windows), elements, elementCount: asNumber(reply.elementCount, elements.length) };
+    const { windows, elements: observedElements, elementCount, warnings: strayWarnings } = deps.isCloudMac && args.windowId == null
+      ? dropStrayCloudMacWindows(observed, (window) =>
+        ownership.laneForWindow(window.id) != null || ownership.laneForProcess(window.pid) != null)
+      : { ...observed, warnings: [] };
+    if (strayWarnings.length) {
+      deps.logger?.debug("mac_desktop.observe_stray_windows_dropped", {
+        windows: strayWarnings.length,
+        elements: elements.length - observedElements.length,
+      });
     }
     const replyWarnings = Array.isArray(reply.warnings)
       ? reply.warnings.filter((line): line is string => typeof line === "string" && line.length > 0)

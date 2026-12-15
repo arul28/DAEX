@@ -683,6 +683,7 @@ impl Lane {
             "watching": fresh.is_empty(),
             "handedOff": false,
             "message": if fresh.is_empty() { json!("The app started but has not opened a window yet. Run daex screen windows in a moment.") } else { Value::Null },
+            "chromium": launch::is_chromium(&plan.program),
             "profileDir": plan.profile_dir.map(|p| p.display().to_string()),
             "resolvedPath": plan.program.display().to_string(),
         }))

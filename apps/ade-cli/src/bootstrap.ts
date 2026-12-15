@@ -2213,7 +2213,9 @@ export async function createAdeRuntime(args: {
     // agent terminals alike); this also cancels an attach still waiting on the
     // browser's prompt, and detaching a chat that never attached is a no-op.
     // The attach service is built further down; hence the holder.
-    let userBrowserAttachServiceForRelease: UserBrowserAttachService | null = null;
+    let userBrowserAttachServiceRef: UserBrowserAttachService | null = null;
+    /** Lane screen Chromium profiles the brain opened with remote debugging, to their lane. */
+    const laneScreenProfiles = new Map<string, string>();
     // Its tools in a person's hands go back too: nobody is left to hand them back for.
     let toolHoldsForRelease: ToolHolds | null = null;
     const releaseChatBrowser = (chatSessionId: string): void => {
@@ -2231,7 +2233,7 @@ export async function createAdeRuntime(args: {
           });
         }
       }
-      const attachService = userBrowserAttachServiceForRelease;
+      const attachService = userBrowserAttachServiceRef;
       if (!attachService) return;
       void Promise.resolve()
         .then(() => attachService.detach({ chatSessionId }))
@@ -3210,16 +3212,24 @@ export async function createAdeRuntime(args: {
             // A shared Linux host keeps the port closed (any local user could
             // reach it).
             const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId, remoteDebugging: isAdeCloudComputer() });
-            const attachService = userBrowserAttachServiceForRelease;
-            if (opened?.profileDir && attachService) {
-              const browserAttached = await attachChatToLaneScreenBrowser({
-                chatSessionId,
-                profileDir: opened.profileDir,
-                startedAtMs,
-                attach: (input) => attachService.attach(input),
-                logger,
-              });
-              return { ...opened, browserAttached };
+            if (opened?.devToolsProfileDir) {
+              const { devToolsProfileDir, ...screen } = opened;
+              laneScreenProfiles.set(path.resolve(devToolsProfileDir), laneId);
+              const attachService = userBrowserAttachServiceRef;
+              const browserAttached = attachService
+                ? await attachChatToLaneScreenBrowser({
+                  chatSessionId,
+                  laneId,
+                  profileDir: devToolsProfileDir,
+                  startedAtMs,
+                  // No new window: the page went to the lane's running
+                  // Chromium, whose port file is older than this open.
+                  freshLaunch: screen.windows.length > 0,
+                  attach: (input) => attachService.attach(input),
+                  logger,
+                })
+                : false;
+              return { ...screen, browserAttached };
             }
             // Null: a Windows private screen that would wait for a sign-in at
             // the PC. The main desktop is the person's to give, on a card.
@@ -3262,6 +3272,17 @@ export async function createAdeRuntime(args: {
             analytics: productAnalyticsService,
             properties: { action: "user_browser", outcome: "started" },
           }),
+          // A person who took control of a lane screen holds its Chromium too.
+          laneScreenHeldBy: (laneId) => macDesktopService?.personControlling(laneId) ?? null,
+          // A chat attaching by directory to a lane screen's Chromium gets the
+          // same takeover check: a profile the brain opened with remote
+          // debugging, or one under a lane folder (`…/linux-desktop/lanes/<lane>/profiles/…`).
+          laneScreenOfProfile: (userDataDir) => {
+            const resolved = path.resolve(userDataDir);
+            return laneScreenProfiles.get(resolved)
+              ?? /[\\/]linux-desktop[\\/]lanes[\\/]([^\\/]+)[\\/]profiles(?:[\\/]|$)/.exec(resolved)?.[1]
+              ?? null;
+          },
         }),
       };
     if (browserSurface) {
@@ -3276,7 +3297,7 @@ export async function createAdeRuntime(args: {
       teardown.push(() => browserSurface.userBrowserAttachService.dispose());
     }
     const userBrowserAttachService = browserSurface?.userBrowserAttachService ?? null;
-    userBrowserAttachServiceForRelease = userBrowserAttachService;
+    userBrowserAttachServiceRef = userBrowserAttachService;
     const builtInBrowserBridge: BuiltInBrowserDesktopBridgeClient | null = browserSurface
       ? withUserBrowserAttachment(
         withRemoteBrowserForwarding(

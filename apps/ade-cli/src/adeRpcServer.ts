@@ -5084,6 +5084,8 @@ function scopeUserBrowserAdeActionArgs(
     ...browserArgs,
     chatSessionId: callerChatSessionId,
     laneId: undefined,
+    // Set only by the brain's own lane-screen attach, never by a caller.
+    laneScreenLaneId: undefined,
     projectRoot: undefined,
     tabCollection: undefined,
     force: false,

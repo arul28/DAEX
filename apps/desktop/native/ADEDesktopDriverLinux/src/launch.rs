@@ -108,7 +108,7 @@ fn is_url(target: &str) -> bool {
         || (lower.contains('.') && !lower.contains(' ') && !lower.contains('/') && lower.starts_with("www."))
 }
 
-fn is_chromium(program: &Path) -> bool {
+pub fn is_chromium(program: &Path) -> bool {
     let name = program.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
     ["chrome", "chromium", "edge", "brave"].iter().any(|b| name.contains(b))
 }
