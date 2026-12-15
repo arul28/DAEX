@@ -7,14 +7,61 @@ use crate::fail;
 use crate::protocol::{code, iso_now, DResult, DriverError, Req};
 use crate::xconn::WinInfo;
 use serde_json::{json, Value};
+use std::hash::Hasher;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const OBSERVATION_RETENTION: usize = 8;
 const WALK_BUDGET: Duration = Duration::from_millis(2500);
 const WALK_NODE_CAP: usize = 12_000;
 
+/// A 64-bit hash of a frame's pixels: equal frames reuse the last PNG.
+fn frame_hash(rgb: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(rgb);
+    hasher.finish()
+}
+
+/// Puts the last frame's PNG at `shot` (a copy, unless it is the same file).
+fn reuse_png(prev: &Path, shot: &Path) -> bool {
+    if prev == shot {
+        return prev.is_file();
+    }
+    std::fs::copy(prev, shot).is_ok()
+}
+
 impl Lane {
+    /// The display as a PNG at `shot`. A screen that has not drawn since the
+    /// last frame (no XDamage) or drew the same pixels (equal hash) copies the
+    /// last PNG instead of reading and encoding a new one. `keep_rgb` (the map
+    /// draws on the pixels) always reads the frame. Answers the pixels when
+    /// kept, and how the frame was made.
+    fn write_screenshot(&self, shot: &Path, keep_rgb: bool) -> DResult<(Option<(u32, u32, Vec<u8>)>, &'static str)> {
+        let mut last = self.last_frame.lock().unwrap();
+        let mut x = self.x.lock().unwrap();
+        let dirty = x.take_damage();
+        if !dirty && !keep_rgb {
+            if let Some((_, prev)) = last.as_mut() {
+                if reuse_png(prev, shot) {
+                    *prev = shot.to_path_buf();
+                    return Ok((None, "unchanged"));
+                }
+            }
+        }
+        let (w, h, rgb, source) = x.capture_rgb_with_source()?;
+        drop(x);
+        let hash = frame_hash(&rgb);
+        if let Some((prev_hash, prev)) = last.as_mut() {
+            if *prev_hash == hash && reuse_png(prev, shot) {
+                *prev = shot.to_path_buf();
+                return Ok((keep_rgb.then_some((w, h, rgb)), "same_pixels"));
+            }
+        }
+        write_png(shot, w, h, &rgb)?;
+        *last = Some((hash, shot.to_path_buf()));
+        Ok((keep_rgb.then_some((w, h, rgb)), source.as_str()))
+    }
+
     pub(crate) fn walk(&self, budget: Duration) -> Walk {
         match self.a11y.as_ref() {
             Some(a11y) => a11y.walk(budget, WALK_NODE_CAP).unwrap_or_else(|e| Walk {
@@ -65,6 +112,7 @@ impl Lane {
     }
 
     pub fn observe(&self, req: &Value) -> DResult<Value> {
+        let started = Instant::now();
         let limit = req.i64_field("limit").unwrap_or(200).clamp(1, 2000) as usize;
         let window_filter = req.i64_field("windowId").map(|w| w as u32);
         let windows = self.windows();
@@ -73,7 +121,9 @@ impl Lane {
                 fail!(code::WINDOW_NOT_FOUND, "Window {wid} is not on this lane's screen.");
             }
         }
+        let walk_started = Instant::now();
         let walk = self.walk(WALK_BUDGET);
+        let walk_ms = walk_started.elapsed().as_millis() as u64;
         let mut all: Vec<Element> = walk.elements;
         if let Some(wid) = window_filter {
             all.retain(|e| Self::element_window(&windows, e) == Some(wid));
@@ -116,13 +166,15 @@ impl Lane {
         } else {
             None
         };
+        let capture_started = Instant::now();
+        let mut frame_source: Option<&'static str> = None;
         let shot = if req.bool_field("skipScreenshot") && map_path.is_none() {
             None
         } else {
             let shot = screenshot_path.clone().unwrap_or_else(|| self.dir.join(format!("observe-{obs_id}.png")).display().to_string());
-            let (w, h, mut rgb) = self.x.lock().unwrap().capture_rgb()?;
-            write_png(Path::new(&shot), w, h, &rgb)?;
-            if let Some(mp) = map_path.as_ref() {
+            let (pixels, source) = self.write_screenshot(Path::new(&shot), map_path.is_some())?;
+            frame_source = Some(source);
+            if let (Some(mp), Some((w, h, mut rgb))) = (map_path.as_ref(), pixels) {
                 let mut canvas = Canvas { w: w as i32, h: h as i32, rgb: &mut rgb };
                 for (i, e) in elements.iter().enumerate() {
                     let c = PALETTE[i % PALETTE.len()];
@@ -158,6 +210,13 @@ impl Lane {
             "stalledApps": walk.stalled_apps,
             "caption": req.str_field("caption"),
             "platform": "linux",
+            // Durations and the frame path only: no screen content.
+            "timings": {
+                "walkMs": walk_ms,
+                "captureMs": if frame_source.is_some() { json!(capture_started.elapsed().as_millis() as u64) } else { Value::Null },
+                "totalMs": started.elapsed().as_millis() as u64,
+                "frame": frame_source,
+            },
         }))
     }
 

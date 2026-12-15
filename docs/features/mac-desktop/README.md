@@ -185,6 +185,9 @@ The display, driver and capture run on the project's runtime host.
   lane's; status says `cloudMac: true`). The pane and the phone's viewer show
   that screen through NoMac's own viewer instead of this host's video (see
   The pane); every Mac Desktop call still goes to the lane's machine by its pin.
+  An observation leaves out Xcode's background "Welcome to Xcode" window (and
+  its elements) unless a lane owns it or launched Xcode, or `--window` names
+  it; a warning names its id.
 - **Other runtimes**: `getStatus` answers `supported: false`; every other method
   fails with `MAC_DESKTOP_UNSUPPORTED_PLATFORM`; the tab is hidden.
 - **Phone and web client** read the `macDesktop` slice of `WorkToolsLaneState`

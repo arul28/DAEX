@@ -235,6 +235,13 @@ export function createRemoteBrowserForwarder(args: {
    * step otherwise).
    */
   openOnOwnScreen?: ((args: { url: string; laneId: string; chatSessionId: string }) => Promise<LaneScreenOpenResult | { nextStep: string } | null>) | null;
+  /**
+   * False when no desktop window is connected to this brain (a DAEX Cloud
+   * Linux box driven from the web or the phone): nobody could take a request,
+   * so an open goes straight to the lane screen instead of waiting out two
+   * desktop answer windows. Null or true keeps the normal routing.
+   */
+  desktopsConnected?: (() => boolean) | null;
 }): RemoteBrowserForwarder {
   const thisMachineName = (): string => stringOrNull(args.machineName?.()) ?? hostMachineName();
   const pending = new Map<string, PendingRequest>();
@@ -474,6 +481,30 @@ export function createRemoteBrowserForwarder(args: {
     }
   }
 
+  /** True only when the brain knows no desktop window is connected. */
+  function noDesktopConnected(): boolean {
+    try {
+      return args.desktopsConnected?.() === false;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The answer a request nobody could take gets, without asking anyone. */
+  function notForwarded(input: unknown): BuiltInBrowserForwardedToDesktop {
+    const url = stringOrNull(isRecord(input) ? input.url : null) ?? "";
+    args.logger.info("built_in_browser.remote_request_skipped", { reason: "no_desktop_connected" });
+    return {
+      status: "forwarded_to_desktop",
+      requestId: `bbr-${randomUUID()}`,
+      url,
+      acknowledged: false,
+      desktopLabel: null,
+      reason: `No ${BRAND.NAME} Desktop is connected to this machine.`,
+      nextStep: args.noDesktopNextStep?.(url) ?? null,
+    };
+  }
+
   /** To the desktop the user is at; if it does not answer, to any desktop. */
   async function forwardToUser(
     input: unknown,
@@ -615,7 +646,7 @@ export function createRemoteBrowserForwarder(args: {
     if (known) return await runOnHost(ctx, known, method, call);
     const tabId = stringOrNull(ctx.record.tabId);
     try {
-      if (ctx.toUserDesktop && ctx.remoteTargetId) {
+      if (ctx.toUserDesktop && ctx.remoteTargetId && !noDesktopConnected()) {
         const ran = await runOnDesktop(ctx, method, ctx.remoteTargetId);
         if (ran) return ran.result;
       }
@@ -724,7 +755,8 @@ export function createRemoteBrowserForwarder(args: {
     const requestInput = method === "createTab" && isRecord(input) ? { ...input, newTab: true } : input;
     let forwarded: BuiltInBrowserForwardedToDesktop | null = null;
     let isolatedStaysHere = false;
-    if (ctx.toUserDesktop && remoteTargetId) {
+    const noDesktops = noDesktopConnected();
+    if (ctx.toUserDesktop && remoteTargetId && !noDesktops) {
       // An isolated open always tries the command path first, even to show
       // the pane: only a desktop that said so may take it down the request
       // path, where an older desktop would use the user's own sign-in.
@@ -770,7 +802,7 @@ export function createRemoteBrowserForwarder(args: {
           `--here asks for the browser on this machine, but ${BRAND.NAME} Desktop is not open here. Run the command without --here to use the browser on the user's computer, or open ${BRAND.NAME} Desktop on this machine.`,
         );
       }
-      const notTaken = forwarded ?? await forwardToUser(requestInput, remoteTargetId);
+      const notTaken = forwarded ?? (noDesktops ? notForwarded(requestInput) : await forwardToUser(requestInput, remoteTargetId));
       return notTaken.acknowledged ? notTaken : await openOnOwnScreenInstead(notTaken, record);
     }
     if (showToUser && !forwarded && !isolated && !here && (remoteTargetId || !ctx.userKnown)) {

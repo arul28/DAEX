@@ -400,6 +400,13 @@ export type LaneScreenOpenResult = {
   laneId: string;
   appName: string | null;
   windows: Array<{ id: number; title: string | null }>;
+  /**
+   * Linux: the lane's browser profile. With `remoteDebugging` its
+   * `DevToolsActivePort` names the loopback CDP port. Absent elsewhere.
+   */
+  profileDir?: string | null;
+  /** The chat's `daex browser` commands now drive this page over CDP. */
+  browserAttached?: boolean;
 };
 
 /** `ade screen focus|minimize|close --window <id>`. Windows hosts only. */

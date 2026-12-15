@@ -401,7 +401,8 @@ import { readGitOriginUrl } from "../../desktop/src/main/services/projects/recen
 import { BRAIN_HEARTBEAT_STALE_MS, readBrainHeartbeat, servesMachineRuntimeEndpoint } from "./services/runtime/brainHeartbeat";
 import { readExistingOsBoundKeyMaterialAsync } from "./services/credentials/osBoundKeyMaterial";
 import { createBrainLogger } from "./services/runtime/brainLogger";
-import { noteAgentTurnSettled } from "./services/runtime/brainIdleMemory";
+import { noteAgentTurnSettled, readBrainClientPresence } from "./services/runtime/brainIdleMemory";
+import { attachChatToLaneScreenBrowser } from "./services/builtInBrowser/laneScreenBrowserAttach";
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
 import { createPushRelayClient } from "./services/push/pushRelayClient";
@@ -3202,7 +3203,24 @@ export async function createAdeRuntime(args: {
           // forwarder calls this only for a chat with its own lane.
           openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
             if (!macDesktopService?.supportsLaneDisplaySync()) return null;
-            const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId });
+            const startedAtMs = Date.now();
+            // A DAEX Cloud Linux computer is the account's alone, so its lane
+            // Chromium may listen on a loopback DevTools port; the chat is
+            // attached to it and its next `daex browser` commands run over CDP.
+            // A shared Linux host keeps the port closed (any local user could
+            // reach it).
+            const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId, remoteDebugging: isAdeCloudComputer() });
+            const attachService = userBrowserAttachServiceForRelease;
+            if (opened?.profileDir && attachService) {
+              const browserAttached = await attachChatToLaneScreenBrowser({
+                chatSessionId,
+                profileDir: opened.profileDir,
+                startedAtMs,
+                attach: (input) => attachService.attach(input),
+                logger,
+              });
+              return { ...opened, browserAttached };
+            }
             // Null: a Windows private screen that would wait for a sign-in at
             // the PC. The main desktop is the person's to give, on a card.
             return opened ?? {
@@ -3230,6 +3248,9 @@ export async function createAdeRuntime(args: {
             return { chats, lanes };
           },
           resolveOrigin: (chatSessionId) => getSessionInputOrigin(chatSessionId),
+          // A DAEX Cloud computer's brain counts the desktop windows connected
+          // to it; with none, an open skips the desktop answer windows.
+          desktopsConnected: isAdeCloudComputer() ? () => readBrainClientPresence().desktopClients > 0 : null,
           receivedFilesDir: path.join(paths.cacheDir, "browser-observations", "remote"),
         }),
         userBrowserAttachService: createUserBrowserAttachService({
