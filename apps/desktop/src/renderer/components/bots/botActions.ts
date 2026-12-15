@@ -3,18 +3,32 @@ import type { BotSummary } from "../../../shared/types/bots";
 import { writeBotPart } from "../../state/botsStore";
 import { botRecordOf } from "./avatar/botLookRegistry";
 
+/** The one confirm copy for deleting a scout; the settings Delete section and the rail share it. */
+export function deleteBotConfirmCopy(bot: BotSummary): {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  cancelLabel: string;
+} {
+  return {
+    title: `Delete ${bot.name}?`,
+    message: bot.kind === "cto"
+      ? `Its chat, memory, routines and local triggers go for good on every computer. You can set up a new ${BRAND.BOT_NOUN} for this project anytime.`
+      : "Its chat, memory, routines and local triggers go for good, on every computer.",
+    confirmLabel: "Delete",
+    cancelLabel: "Keep it",
+  };
+}
+
 /**
  * Deletes a scout for good, as the person: the same path as the Delete
  * section in its settings. The desktop window's registry write is the only
  * caller allowed to write a delete (the action bus and `daex scouts delete`
  * refuse it), so this helper is used only by renderer screens with a confirm.
+ * One `bot` write plans the tombstone first and then the record with
+ * `deletedAt`, so the store's optimistic update and rollback happen once.
  */
 export async function deleteBotAsPerson(bot: BotSummary): Promise<void> {
-  const api = window.ade?.bots;
-  if (!api) throw new Error(`This build can't delete ${BRAND.BOTS_NOUN} yet.`);
   const deletedAt = new Date().toISOString();
-  // The record says deleted, and the tombstone (never written over) makes it final.
-  const record = await api.registryWrite({ part: "bot", botId: bot.id, value: botRecordOf(bot, { deletedAt }) });
-  if (!record.ok) throw new Error(record.message ?? "Couldn't delete it.");
-  await writeBotPart({ part: "deleted", botId: bot.id, value: { v: 1, deletedAt } });
+  await writeBotPart({ part: "bot", botId: bot.id, value: botRecordOf(bot, { deletedAt }) });
 }

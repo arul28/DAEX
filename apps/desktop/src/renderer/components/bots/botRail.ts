@@ -1,8 +1,7 @@
 import type { BotSummary } from "../../../shared/types/bots";
-import { botActivityLine } from "../../state/botsStore";
 
 /**
- * The Scouts rail's row presentation and rest order. Scouts waiting on the
+ * The Scouts rail's rest order. Scouts waiting on the
  * person come first (the longest waiting on top), then the most recently
  * active (its last reply, else when it was made). Ties go by name and id, so
  * the order never shuffles between reads.
@@ -33,15 +32,4 @@ export function botRestOrder(bots: Iterable<BotSummary>): BotSummary[] {
   const rest = [...bots].filter((bot) => bot.status?.needsYou !== true)
     .sort((a, b) => activityAt(b) - activityAt(a) || byNameThenId(a, b));
   return [...waiting, ...rest];
-}
-
-export type BotRowLine = { text: string; tone: "warn" | "live" | "muted" | "plain" };
-
-/** The one line under a scout's name. Never "asleep" or "offline" for a cloud home. */
-export function botRowLine(bot: BotSummary, home: { label: string; offline: boolean }, queued: boolean): BotRowLine {
-  if (bot.status?.needsYou) return { text: "Needs you", tone: "warn" };
-  if (home.offline) return { text: "Machine offline", tone: "muted" };
-  if (queued) return { text: "On its way", tone: "live" };
-  if (bot.status?.working) return { text: botActivityLine(bot.status) ?? "Working", tone: "live" };
-  return { text: home.label, tone: "plain" };
 }

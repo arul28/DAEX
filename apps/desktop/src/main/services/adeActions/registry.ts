@@ -337,6 +337,7 @@ import {
   botRegistryChangeNeedsRegistry,
   botRegistryRowsOf,
   isBotDeleteWrite,
+  isBotScoutRegistryWrite,
   planBotRegistryChange,
   readBotRegistryChange,
   readBotRegistryWrite,
@@ -2144,7 +2145,7 @@ function buildBotsDomainService(runtime: Partial<Pick<AdeRuntime, "accountSettin
     registryWrite: (args?: unknown) => {
       const raw = args && typeof args === "object" && "write" in args ? (args as { write: unknown }).write : args;
       const change = readBotRegistryChange(raw);
-      if (change.part !== "pins" && change.part !== "groups" && isBotDeleteWrite(change)) {
+      if (isBotScoutRegistryWrite(change) && isBotDeleteWrite(change)) {
         throw new AdeExpectedError(`Only the user deletes a ${BRAND.BOT_NOUN} (bots.deleteBot).`, "user");
       }
       return write(change);

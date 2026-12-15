@@ -226,8 +226,11 @@ web client and the iPhone:
   repository's CTO to its one id.
 - Written through `bots.registryWrite` with `{ part: "groups", value }` (the
   whole list; last writer wins) by the desktop and web clients. The write is
-  accepted only when every group and member reads back. The iPhone reads
-  groups and shows them read-only in its Scouts list.
+  accepted only when every group and member reads back, and the whole JSON
+  row stays within the account settings relay's 16,000-character value ceiling
+  (`BOT_GROUPS_ROW_MAX_CHARS`); edits over a limit are refused before writing,
+  not silently truncated. The iPhone reads groups and shows them read-only in
+  its Scouts list.
 - Deleting a group removes only the group; its scouts and chats stay and
   become ungrouped. Moving an item into a group unpins it so it visibly
   lands in the group; the rail shows each item once, in this order: Pinned
@@ -235,13 +238,16 @@ web client and the iPhone:
   in its order (its members in member order; collapsed groups stay on
   screen), then the rest (ungrouped scouts waiting on the person first, then
   the most recent, then ungrouped chats). A search hides empty groups.
-- The rail (`ProjectlessSidebar.tsx`) is a stack of Home `kit-card` sections
-  over the chat scene. Rows are dense (avatar, name, one status line) with
-  selected, hover, offline and "needs you" states. A group's header toggles
-  its fold, its ⋯ menu renames, reorders or deletes it, and dragging a header
-  onto another group reorders groups. Dragging a scout or chat (or the whole
-  multi-selection) onto a group card files it there; dropping on Pinned pins
-  it and dropping on the ungrouped cards removes it from its group and pin.
+- The rail (`ProjectlessSidebar.tsx`, with `railModel.ts`, `RailRows.tsx`,
+  `railMenu.ts`, `useRailActions.ts` and `rail.css`) uses the project
+  sidebar's solid surface and hairline, with full-width flat sections and
+  dense rows (avatar, name, one status line) in selected, hover, offline and
+  "needs you" states; no floating cards or side gutters. A group's header
+  toggles its fold, its ⋯ menu renames, reorders or deletes it, and dragging
+  a header onto another group reorders groups. Dragging a scout or chat (or
+  the whole multi-selection) onto a group card files it there; dropping on
+  Pinned pins it and dropping on the ungrouped cards removes it from its
+  group and pin.
 - Right-click (or ⋯) on a scout: Pin/Unpin, Rename, Mute/Unmute, Move to
   group (existing groups, New group…, Remove from group), Mark read, Open
   settings, Delete… (with confirm). A plain chat's menu keeps its actions
@@ -250,8 +256,10 @@ web client and the iPhone:
 - Multi-select: Cmd-click (Ctrl-click on Windows/Linux) toggles a row,
   Shift-click selects the range from the anchor across the visible rail
   order, and Esc clears. The toolbar over the list runs Pin/Unpin,
-  Mute/Unmute (scouts), Move to group and Delete on the selection; right-
-  clicking a row in a multi-selection acts on the whole selection. Deleting
+  Mute/Unmute (scouts), Move to group and Delete on the selection;
+  right-clicking a row in a multi-selection opens the batch menu for the
+  whole selection (Pin/Unpin, Mute/Unmute, Move to group, Mark read, Stop,
+  Copy chat IDs, Archive/Unarchive, Clear selection, Delete N…). Deleting
   any mix of scouts and chats asks once, names how many of each, and then
   writes each scout's tombstone and record through the desktop window's own
   registry write (`deleteBotAsPerson`): only the person deletes a scout, and
@@ -293,11 +301,11 @@ the computer). A bare `#123` in the transcript is asked of GitHub first, so an
 issue opens as an issue. The iPhone lists
 these chats in Now without opening them.
 
-The rail is one scroll column of `kit-card` sections: Pinned, each group,
-Scouts (ungrouped), then Chats (ungrouped). Scouts in the rest are in
-`botRestOrder`: waiting on the person, then the latest (`botRailOrder`).
-Pinned and grouped items show in their section only. The rail names a
-computer only when its chats can't be read.
+The rail is one scroll column of flat sections on the project sidebar's
+surface: Pinned, each group, Scouts (ungrouped), then Chats (ungrouped).
+Scouts in the rest are in `botRestOrder`: waiting on the person, then the
+most recently active. Pinned and grouped items show in their section only.
+The rail names a computer only when its chats can't be read.
 
 A scout's page draws the chat its registry status names at once
 (`registrySummary`) and asks its home behind it (`ensureSession`); a send waits

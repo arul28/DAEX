@@ -23,7 +23,7 @@ import {
   type BotRegistryRowInput,
 } from "../../../../desktop/src/shared/botRegistry";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { BOTS_LIMIT_SENTENCE, planBotRegistryChange } from "../../../../desktop/src/main/services/bots/botRegistryWrites";
+import { BOTS_LIMIT_SENTENCE, isBotScoutRegistryWrite, planBotRegistryChange } from "../../../../desktop/src/main/services/bots/botRegistryWrites";
 import {
   isBotId,
   type BotId,
@@ -169,6 +169,17 @@ export function createBotRegistryStore(args: {
 
   const read = (): BotRegistryParse => readNow().parse;
 
+  const botRegistryWriteRefusal = (entry: BotRegistryChange): string => {
+    switch (entry.part) {
+      case "pins":
+        return "The account didn't take the change to your pins. Try again.";
+      case "groups":
+        return "The account didn't take the change to your groups. Try again.";
+      default:
+        return `The account didn't take the change to ${BRAND.BOT_NOUN} ${entry.botId}. Try again.`;
+    }
+  };
+
   const write: BotRegistryStore["write"] = async (writes, linkingLocalScope) => {
     if (!writes.length) return;
     const settings = args.settings();
@@ -177,7 +188,7 @@ export function createBotRegistryStore(args: {
     }
     // The account's pins and groups name no scout; every other change is one scout's.
     for (const entry of writes) {
-      if (entry.part !== "pins" && entry.part !== "groups" && !isBotId(entry.botId)) throw new Error(`Not a ${BRAND.BOT_NOUN} id: ${String(entry.botId)}.`);
+      if (isBotScoutRegistryWrite(entry) && !isBotId(entry.botId)) throw new Error(`Not a ${BRAND.BOT_NOUN} id: ${String(entry.botId)}.`);
     }
     // New scouts: the account holds its cap in its own write (`BOTS_LIMIT_SENTENCE`).
     const before = read();
@@ -191,13 +202,7 @@ export function createBotRegistryStore(args: {
       // project CTO's `cto.homeMachine` mirror are the shared rules.
       for (const row of planBotRegistryChange(entry, read(), linkingLocalScope)) {
         const ok = settings.set(row.scope, row.key, row.value);
-        if (!ok) {
-          throw new Error(entry.part === "pins"
-            ? "The account didn't take the change to your pins. Try again."
-            : entry.part === "groups"
-              ? "The account didn't take the change to your groups. Try again."
-              : `The account didn't take the change to ${BRAND.BOT_NOUN} ${entry.botId}. Try again.`);
-        }
+        if (!ok) throw new Error(botRegistryWriteRefusal(entry));
       }
     }
     fireIfChanged();

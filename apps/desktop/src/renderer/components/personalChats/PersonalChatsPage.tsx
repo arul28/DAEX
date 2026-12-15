@@ -28,7 +28,7 @@ const PersonalTerminalPanel = React.lazy(() =>
 );
 import { ProjectlessSidebar, type RailScoutsConfig } from "./ProjectlessSidebar";
 import { ProjectSidebarSlotProvider } from "../app/projectSidebar/ProjectSidebarSlot";
-import { CHAT_HEADER_BUTTON, sessionPreview, sessionTitle } from "./sessionHelpers";
+import { CHAT_HEADER_BUTTON, errorDetail, sessionTitle } from "./sessionHelpers";
 import { SuggestionChips } from "./SuggestionChips";
 import { resolvePersonalChatsCatalogTargetKey, usePersonalChatPaneScope } from "./usePersonalChatPaneScope";
 import {
@@ -59,7 +59,8 @@ import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
 import { useToolHoldFeed } from "../../state/toolHoldStore";
 import { BRAND } from "../../../shared/brand";
 import { botChatPinId } from "../../../shared/botRegistry";
-import { refreshBots, updateBotPins, useBotPins } from "../../state/botsStore";
+import { removeBotGroupItems, replaceBotGroupMember } from "../../../shared/botGroups";
+import { refreshBots, updateBotGroups, updateBotPins, useBotPins } from "../../state/botsStore";
 import type { BotId } from "../../../shared/types/bots";
 
 /** A hand-off card's Take over opens the browser beside a personal chat. */
@@ -88,10 +89,6 @@ const CHAT_SUGGESTIONS: ReadonlyArray<{ label: string; prefill: string }> = [
   { label: "Research a topic", prefill: "Research this topic with me: " },
   { label: "Plan from my notes", prefill: "Turn these notes into an action plan:\n" },
 ];
-
-function errorDetail(reason: unknown): string {
-  return reason instanceof Error ? reason.message : String(reason);
-}
 
 /** The chat last open, across every machine, kept as its row id. */
 const LAST_OPEN_SCOPE = "all-machines";
@@ -356,12 +353,6 @@ export function PersonalChatsPage({
     void refreshMachine(machineId);
   }, [refreshMachine]);
 
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return needle
-      ? sessions.filter((session) => `${sessionTitle(session)} ${sessionPreview(session)} ${session.machineName ?? ""}`.toLowerCase().includes(needle))
-      : sessions;
-  }, [query, sessions]);
   // Pins belong to the account (`bots.pins`), so a chat is named by its
   // machine's account key, the same on every machine and on the phone. A
   // machine whose key isn't known yet can't pin or show a pin.
@@ -383,7 +374,10 @@ export function PersonalChatsPage({
       if (pinId) {
         // After the registry is read again: a pin for a scout not listed yet would be dropped.
         void refreshBots()
-          .then(() => updateBotPins((current) => current.map((id) => (id === pinId ? entry.botId : id))))
+          .then(() => Promise.all([
+            updateBotPins((current) => current.map((id) => (id === pinId ? entry.botId : id))),
+            updateBotGroups((current) => replaceBotGroupMember(current, pinId, entry.botId)),
+          ]))
           .catch(() => undefined);
       }
       const target = parseMachineScopedId(entry.rowId);
@@ -444,18 +438,28 @@ export function PersonalChatsPage({
     if (!unarchive && selectedId && done.includes(selectedId)) selectSession(null);
   }, [runChatAction, selectSession, selectedId]);
 
-  /** Deletes chats after the rail's confirm; unpins them and clears the pane if they were open. */
+  /** Deletes chats after the rail's confirm; unpins and ungroups only the ones deleted, and clears the pane if they were open. */
   const deleteChats = useCallback(async (ids: string[]): Promise<string[]> => {
     if (ids.length === 0) return [];
-    const pinIds = ids.map((id) => {
-      const session = sessionsById.get(id);
-      return session ? pinIdOf(session) : null;
-    }).filter((id): id is string => id != null);
     const done = await runChatAction("delete", ids, ({ machineId, sessionId }) =>
       callPersonalOn<void>(machineId, "delete", { sessionId }));
-    // A deleted chat takes its pin with it.
-    if (pinIds.some((id) => accountPins.includes(id))) {
-      void updateBotPins((current) => current.filter((id) => !pinIds.includes(id))).catch(() => undefined);
+    const doneSet = new Set(done);
+    const succeededPinIds = ids.flatMap((id) => {
+      if (!doneSet.has(id)) return [];
+      const session = sessionsById.get(id);
+      const pinId = session ? pinIdOf(session) : null;
+      return pinId ? [pinId] : [];
+    });
+    if (succeededPinIds.length > 0) {
+      const cleanups: Promise<void>[] = [
+        updateBotGroups((current) => removeBotGroupItems(current, succeededPinIds)),
+      ];
+      if (succeededPinIds.some((id) => accountPins.includes(id))) {
+        cleanups.push(updateBotPins((current) => current.filter((id) => !succeededPinIds.includes(id))));
+      }
+      const results = await Promise.allSettled(cleanups);
+      const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+      if (failed) setError(`Could not update the account after deleting: ${errorDetail(failed.reason)}`);
     }
     if (selectedId && done.includes(selectedId)) selectSession(null);
     return done;
@@ -525,7 +529,7 @@ export function PersonalChatsPage({
             standalone={standalone}
             unreadMachines={unreadMachines}
             onRetryMachines={() => { for (const machine of unreadMachines) void refreshMachine(machine.id); }}
-            rows={filtered}
+            rows={sessions}
             pinIdOf={pinIdOf}
             loading={loading}
             query={query}

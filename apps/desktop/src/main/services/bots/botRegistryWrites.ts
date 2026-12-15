@@ -33,6 +33,8 @@ import { CTO_HOME_SETTING_KEY } from "../../../shared/ctoHomeMachine";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
   BOT_GROUPS_MAX,
+  BOT_GROUPS_ROW_MAX_CHARS,
+  BOT_GROUP_MEMBERS_MAX,
   BOT_PINS_MAX,
   BOT_REGISTRY_PARTS,
   BOTS_MAX_PER_ACCOUNT,
@@ -261,6 +263,9 @@ export function readBotRegistryChange(raw: unknown): BotRegistryChange {
     if (!isRecordObject(value) || value.v !== 1 || !Array.isArray(value.groups)) refuse("That isn't a list of groups.");
     const entries = value.groups as unknown[];
     if (entries.length > BOT_GROUPS_MAX) refuse(`You can have up to ${BOT_GROUPS_MAX} groups. Delete one to make another.`);
+    if (entries.some((entry) => isRecordObject(entry) && Array.isArray(entry.members) && entry.members.length > BOT_GROUP_MEMBERS_MAX)) {
+      refuse(`A group can hold up to ${BOT_GROUP_MEMBERS_MAX} items. Remove one to add another.`);
+    }
     const readable = parseBotGroups(value);
     const matches = readable.length === entries.length && entries.every((entry, index) => {
       const group = readable[index];
@@ -273,7 +278,11 @@ export function readBotRegistryChange(raw: unknown): BotRegistryChange {
         && entry.members.every((member, memberIndex) => member === group.members[memberIndex]);
     });
     if (!matches) refuse(`That group can't be saved: ${BRAND.NAME} can't read it back.`);
-    return { part: "groups", value: { v: 1, groups: readable } } satisfies BotGroupsWrite;
+    const groups = { v: 1 as const, groups: readable };
+    if (JSON.stringify(groups).length > BOT_GROUPS_ROW_MAX_CHARS) {
+      refuse("Your groups are too large to sync. Remove some items or groups and try again.");
+    }
+    return { part: "groups", value: groups } satisfies BotGroupsWrite;
   }
   if (!isRecordObject(raw) || raw.part !== "pins") return readBotRegistryWrite(raw);
   const value = raw.value;
@@ -285,9 +294,14 @@ export function readBotRegistryChange(raw: unknown): BotRegistryChange {
   return { part: "pins", value: { v: 1, ids: readable } } satisfies BotPinsWrite;
 }
 
+/** Whether a change is one scout's part (not the account's pins or groups). */
+export function isBotScoutRegistryWrite(change: BotRegistryChange): change is BotRegistryWrite {
+  return change.part !== "pins" && change.part !== "groups";
+}
+
 /** Whether `planBotRegistryChange` needs the current registry: pins and groups never do. */
 export function botRegistryChangeNeedsRegistry(change: BotRegistryChange): boolean {
-  return change.part !== "pins" && change.part !== "groups" && botRegistryWriteNeedsRegistry(change);
+  return isBotScoutRegistryWrite(change) && botRegistryWriteNeedsRegistry(change);
 }
 
 /** The rows one change puts on the account (`planBotRegistryWrite` for a scout's part). */

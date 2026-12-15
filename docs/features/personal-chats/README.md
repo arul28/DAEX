@@ -6,11 +6,12 @@ chat, on desktop, the hosted web client, the iPhone and the CLI
 (`daex chat … --personal`; `ade` still works).
 
 On desktop they live in the **Scouts** tab (`/bots`, `BotsPage.tsx`): one
-rail with the person's [scouts](../bots/README.md) on top and plain chats
-below. `PersonalChatsPage` renders inside it with `basePath="/bots"`; a plain
-chat opens at `/bots/chat/<machine>/<session>`, and `/chats` still opens the
-page. A scout is not a personal chat: it is stored with the account and lives
-in the brain's bots scope (or its project, for a project's CTO), never in
+rail of flat sections: Pinned, the person's groups, ungrouped
+[scouts](../bots/README.md), then ungrouped plain chats. `PersonalChatsPage`
+renders inside it with `basePath="/bots"`; a plain chat opens at
+`/bots/chat/<machine>/<session>`, and `/chats` still opens the page. A scout
+is not a personal chat: it is stored with the account and lives in the
+brain's bots scope (or its project, for a project's CTO), never in
 `personalChatScope.ts`.
 
 They stay on the machine that owns them. The account holds no copy and DAEX
@@ -39,7 +40,7 @@ connected computer; a person with no computer online sees none.
 | `…/personalChats/PersonalChatsShell.tsx` | The page frame: the rail or, while Scout Settings is open, the settings rail through the overlay slot; at phone width the rail is a drawer. |
 | `…/personalChats/personalChatMachines.ts` | Lists chats across connected machines, routes each machine's calls and stream, the new-chat machine picker. |
 | `…/personalChats/personalAgentChatApi.ts` | Re-points the pane's `agentChat` API at `personalChats.*`; unsupported actions refuse instead of reaching a project runtime. |
-| `…/personalChats/ProjectlessSidebar.tsx`, `sessionHelpers.ts` | The conversation rail ([its two sections](../bots/README.md)): chats pinned first, then by recency; search; rename, pin, archive, delete. And its helpers. |
+| `…/personalChats/ProjectlessSidebar.tsx`, `railModel.ts`, `RailRows.tsx`, `railMenu.ts`, `useRailActions.ts`, `rail.css`, `sessionHelpers.ts` | The conversation rail ([its sections](../bots/README.md)): Pinned, groups, ungrouped scouts and chats; search; multi-select and batch menus; rename, pin, mute, move to group, archive, delete. And its helpers. |
 | `apps/desktop/src/renderer/components/chat/agentChatApi.tsx` | `ChatPaneScope` / `useAgentChatApi`; no scope means project chat. |
 | `apps/desktop/src/renderer/components/chat/chatSurfaceTheme.ts` | Provider accent (`effectiveChatAccent`, `chatAccentContrast`). |
 | `apps/desktop/src/renderer/components/app/` | `/chats` route and the machine-level Chats tab (`personalChatsTabOpen` in `state/appStore.ts`, rendered by `ShellNavTab.tsx`). |

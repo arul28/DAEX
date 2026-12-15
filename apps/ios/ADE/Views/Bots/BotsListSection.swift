@@ -77,7 +77,7 @@ struct BotsPinButton: View {
   }
 }
 
-/// The Scouts page's two sections, Scouts and Chats (desktop `RailSections`).
+/// The Scouts page's two sections, Scouts and Chats (desktop `ProjectlessSidebar`).
 /// Both headers always stay on screen and each list scrolls on its own, so
 /// the top of the chats is in sight however many scouts there are. A collapsed
 /// section drops to the bottom, as its header alone. `showsAll` (a search)

@@ -13,7 +13,9 @@ function copyGroup(group: BotGroup): BotGroup {
 }
 
 export function addBotGroup(groups: readonly BotGroup[], group: BotGroup): readonly BotGroup[] {
-  if (groups.length >= BOT_GROUPS_MAX) return groups;
+  if (groups.length >= BOT_GROUPS_MAX) {
+    throw new Error(`You can have up to ${BOT_GROUPS_MAX} groups. Delete one to make another.`);
+  }
   const name = normalizeBotGroupName(group.name);
   if (!name || groups.some((held) => held.id === group.id)) return groups;
   return [...groups, { ...copyGroup(group), name }];
@@ -55,11 +57,12 @@ export function moveBotGroup(groups: readonly BotGroup[], id: string, direction:
   if (from < 0 || to < 0 || to >= groups.length) return groups;
   const out = [...groups];
   const [moved] = out.splice(from, 1);
-  out.splice(to, 0, moved!);
+  if (!moved) return groups;
+  out.splice(to, 0, moved);
   return out;
 }
 
-/** Drags `fromId` to `targetId`'s place: before it when moving up, at its old slot when moving down. */
+/** Drags `fromId` to `targetId`'s old slot: before it when moving up, after it when moving down. */
 export function reorderBotGroup(groups: readonly BotGroup[], fromId: string, targetId: string): readonly BotGroup[] {
   if (fromId === targetId) return groups;
   const from = groups.findIndex((group) => group.id === fromId);
@@ -67,15 +70,9 @@ export function reorderBotGroup(groups: readonly BotGroup[], fromId: string, tar
   if (from < 0 || target < 0) return groups;
   const out = [...groups];
   const [moved] = out.splice(from, 1);
-  const insertAt = out.findIndex((group) => group.id === targetId);
-  if (insertAt < 0) return groups;
-  out.splice(insertAt, 0, moved!);
+  if (!moved) return groups;
+  out.splice(target, 0, moved);
   return out;
-}
-
-/** The group `itemId` belongs to, or null when it is ungrouped. */
-export function botGroupOfItem(groups: readonly BotGroup[], itemId: string): BotGroup | null {
-  return groups.find((group) => group.members.includes(itemId)) ?? null;
 }
 
 /** Puts items in one group (the end, in the order given), removing them from any other group. */
@@ -89,12 +86,13 @@ export function assignBotGroupItems(
   if (!target || wanted.length === 0) return groups;
   if (wanted.every((id) => target.members.includes(id))) return groups;
   const moving = new Set(wanted);
+  const kept = target.members.filter((id) => !moving.has(id));
+  const added = wanted.filter((id) => !kept.includes(id));
+  if (kept.length + added.length > BOT_GROUP_MEMBERS_MAX) {
+    throw new Error(`A group can hold up to ${BOT_GROUP_MEMBERS_MAX} items. Remove one to add another.`);
+  }
   return groups.map((group) => {
-    if (group.id === groupId) {
-      const kept = group.members.filter((id) => !moving.has(id));
-      const added = wanted.filter((id) => !kept.includes(id));
-      return { ...group, members: [...kept, ...added].slice(0, BOT_GROUP_MEMBERS_MAX) };
-    }
+    if (group.id === groupId) return { ...group, members: [...kept, ...added] };
     if (!group.members.some((id) => moving.has(id))) return group;
     return { ...group, members: group.members.filter((id) => !moving.has(id)) };
   });
@@ -108,4 +106,21 @@ export function removeBotGroupItems(groups: readonly BotGroup[], itemIds: readon
       ? { ...group, members: group.members.filter((id) => !removing.has(id)) }
       : group
   ));
+}
+
+/** A chat that became a scout keeps its place in a group under the scout's id. */
+export function replaceBotGroupMember(groups: readonly BotGroup[], fromId: string, toId: string): readonly BotGroup[] {
+  if (fromId === toId) return groups;
+  let changed = false;
+  const out = groups.map((group) => {
+    if (!group.members.includes(fromId)) return group;
+    changed = true;
+    const members: string[] = [];
+    for (const member of group.members) {
+      const next = member === fromId ? toId : member;
+      if (!members.includes(next)) members.push(next);
+    }
+    return { ...group, members };
+  });
+  return changed ? out : groups;
 }

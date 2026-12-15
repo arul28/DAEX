@@ -70,4 +70,23 @@ describe("bots.groups account row", () => {
       expect(() => readBotRegistryChange({ part: "groups", value: bad })).toThrow(/can't be saved/);
     }
   });
+
+  it("refuses a group row past a limit or the account settings size ceiling", () => {
+    const tooManyMembers = {
+      v: 1,
+      groups: [{ id: "grp_release01", name: "Release", members: Array.from({ length: 201 }, (_, i) => `chat:studio-mac:session-${i}`) }],
+    };
+    expect(() => readBotRegistryChange({ part: "groups", value: tooManyMembers })).toThrow(/200 items/);
+
+    const oversized = {
+      v: 1,
+      groups: Array.from({ length: 30 }, (_, group) => ({
+        id: `grp_${String(group).padStart(8, "0")}`,
+        name: `Group ${group}`,
+        members: Array.from({ length: 16 }, (_, item) => `chat:machine-key-${group}:session-${item}`),
+      })),
+    };
+    expect(JSON.stringify(oversized).length).toBeGreaterThan(16_000);
+    expect(() => readBotRegistryChange({ part: "groups", value: oversized })).toThrow(/too large to sync/);
+  });
 });

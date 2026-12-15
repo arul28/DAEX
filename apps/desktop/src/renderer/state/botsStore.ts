@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { botBadges, mainScoutNotes, parseBotGroups, projectMainScout } from "../../shared/botRegistry";
-import { BOT_ACTIVITY_MAX_CHARS, BOT_GROUPS_MAX, BOT_PINS_MAX, isBotId, type BotGroup, type BotId, type BotProjectNote, type BotRegistryParse, type BotRegistryWrite, type BotStatus, type BotSummary } from "../../shared/types/bots";
+import { botBadges, mainScoutNotes, parseBotGroups, projectMainScout, pruneBotGroups } from "../../shared/botRegistry";
+import { BOT_ACTIVITY_MAX_CHARS, BOT_GROUPS_MAX, BOT_GROUPS_ROW_MAX_CHARS, BOT_GROUP_MEMBERS_MAX, BOT_PINS_MAX, isBotId, type BotGroup, type BotId, type BotProjectNote, type BotRegistryParse, type BotRegistryWrite, type BotStatus, type BotSummary } from "../../shared/types/bots";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 
@@ -451,7 +451,7 @@ export function forgetBotSendQueued(botId: BotId): void {
 export async function writeBotPart(write: BotRegistryWrite): Promise<void> {
   const api = botsApi();
   if (!api) throw new Error("This build can't change scouts yet.");
-  if (write.part === "home" || write.part === "deleted") {
+  if (write.part === "home" || write.part === "deleted" || (write.part === "bot" && Boolean(write.value.deletedAt))) {
     queuedSends.delete(write.botId);
   }
   const held = snapshot.byId.get(write.botId) ?? null;
@@ -546,16 +546,20 @@ export async function updateBotGroups(update: (groups: readonly BotGroup[]) => r
   const held = snapshot.groups;
   const raw = update(held);
   if (raw === held) return;
-  if (raw.length > BOT_GROUPS_MAX && raw.length > held.length) {
+  if (raw.length > BOT_GROUPS_MAX) {
     throw new Error(`You can have up to ${BOT_GROUPS_MAX} groups. Delete one to make another.`);
   }
-  const next = parseBotGroups({ v: 1, groups: raw }).map((group) => ({
-    ...group,
-    members: group.members.filter((member) => !isBotId(member) || snapshot.byId.has(member)),
-  }));
+  if (raw.some((group) => group.members.length > BOT_GROUP_MEMBERS_MAX)) {
+    throw new Error(`A group can hold up to ${BOT_GROUP_MEMBERS_MAX} items. Remove one to add another.`);
+  }
+  const next = pruneBotGroups(parseBotGroups({ v: 1, groups: raw }), (id) => snapshot.byId.has(id));
   if (sameGroups(next, held)) return;
+  const value = { v: 1 as const, groups: next };
+  if (JSON.stringify(value).length > BOT_GROUPS_ROW_MAX_CHARS) {
+    throw new Error("Your groups are too large to sync. Remove some items or groups and try again.");
+  }
   emit({ ...snapshot, groups: next });
-  const result = await api.registryWrite({ part: "groups", value: { v: 1, groups: next } });
+  const result = await api.registryWrite({ part: "groups", value });
   if (!result.ok) {
     if (snapshot.groups === next) emit({ ...snapshot, groups: held });
     throw new Error(result.message ?? "Couldn't save the group.");

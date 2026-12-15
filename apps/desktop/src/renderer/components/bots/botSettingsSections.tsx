@@ -9,7 +9,7 @@ import { ModernRow, ModernRows, ModernSection, SettingsToggle } from "../setting
 import { confirmDialog } from "../ui/dialog/confirm";
 import type { CtoSettingsExtraSection } from "../cto/CtoSettingsPage";
 import { CTO_SETTINGS_GROUP } from "../cto/ctoSettingsUi";
-import { botRecordOf } from "./avatar/botLookRegistry";
+import { deleteBotAsPerson, deleteBotConfirmCopy } from "./botActions";
 import { useBotHome, useLocalDeviceId, type BotHomeView } from "./botHome";
 import { useBotProjectOptions } from "./botProjectOptions";
 import { BotMoveSheet } from "./BotComputerPanel";
@@ -246,26 +246,12 @@ function DeleteSection({ bot, onDeleted }: { bot: BotSummary; onDeleted: () => v
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const remove = async () => {
-    const confirmed = await confirmDialog({
-      title: `Delete ${bot.name}?`,
-      message: bot.kind === "cto"
-        ? `Its chat, memory, routines and local triggers go for good on every computer. You can set up a new ${BRAND.BOT_NOUN} for this project anytime.`
-        : `Its chat, memory, routines and local triggers go for good, on every computer.`,
-      confirmLabel: "Delete",
-      cancelLabel: "Keep it",
-      destructive: true,
-    });
+    const confirmed = await confirmDialog({ ...deleteBotConfirmCopy(bot), destructive: true });
     if (!confirmed) return;
     setBusy(true);
     setError(null);
-    const deletedAt = new Date().toISOString();
     try {
-      const api = window.ade?.bots;
-      if (!api) throw new Error(`This build can't delete ${BRAND.BOTS_NOUN} yet.`);
-      // The record says deleted, and the tombstone (never written over) makes it final.
-      const record = await api.registryWrite({ part: "bot", botId: bot.id, value: botRecordOf(bot, { deletedAt }) });
-      if (!record.ok) throw new Error(record.message ?? "Couldn't delete it.");
-      await writeBotPart({ part: "deleted", botId: bot.id, value: { v: 1, deletedAt } });
+      await deleteBotAsPerson(bot);
       onDeleted();
     } catch (err) {
       setError(ipcErrorMessage(err) || "Couldn't delete it.");

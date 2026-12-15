@@ -134,19 +134,35 @@ export const BOT_GROUP_ID_PATTERN = /^grp_[a-z0-9]{8,32}$/;
 
 /** A fresh group id: `grp_` + 16 lower-case hex characters. */
 export function newBotGroupId(): string {
-  const bytes = new Uint8Array(8);
-  const cryptoApi = (globalThis as { crypto?: { getRandomValues?: (array: Uint8Array) => Uint8Array } }).crypto;
-  if (cryptoApi?.getRandomValues) cryptoApi.getRandomValues(bytes);
-  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(8));
   return `grp_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+function normalizeDisplayName(value: unknown, maxChars: number): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.replace(/\s+/g, " ").trim();
+  if (!name) return null;
+  return [...name].slice(0, maxChars).join("");
 }
 
 /** A group name as shown: whitespace folded, cut at `BOT_GROUP_NAME_MAX_CHARS`. Null when nothing is left. */
 export function normalizeBotGroupName(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const name = value.replace(/\s+/g, " ").trim();
-  if (!name) return null;
-  return [...name].slice(0, BOT_GROUP_NAME_MAX_CHARS).join("");
+  return normalizeDisplayName(value, BOT_GROUP_NAME_MAX_CHARS);
+}
+
+/** Drops gone scouts and repeats; each item stays in its first group, in order. */
+export function pruneBotGroups(groups: readonly BotGroup[], hasBot: (id: string) => boolean): BotGroup[] {
+  const seen = new Set<string>();
+  return groups.map((group) => {
+    const members: string[] = [];
+    for (const member of group.members) {
+      if (seen.has(member)) continue;
+      if (isBotId(member) && !hasBot(member)) continue;
+      seen.add(member);
+      members.push(member);
+    }
+    return { ...group, members };
+  });
 }
 
 /**
@@ -581,10 +597,7 @@ function stampOf(row: BotRegistryRowInput): number {
 
 /** A name as shown: whitespace folded, cut at `BOT_NAME_MAX_CHARS`. Null when nothing is left. */
 export function normalizeBotName(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const name = value.replace(/\s+/g, " ").trim();
-  if (!name) return null;
-  return [...name].slice(0, BOT_NAME_MAX_CHARS).join("");
+  return normalizeDisplayName(value, BOT_NAME_MAX_CHARS);
 }
 
 function readRecord(id: string, value: unknown): BotRecord | null {
@@ -953,17 +966,10 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
   // A pinned scout that is gone is dropped here; a chat's pin is dropped by the list that can't find it.
   const pins = [...new Set(pinned.map((id) => (isBotId(id) ? merged[id] ?? id : id)))].filter((id) => !isBotId(id) || summaries.has(id));
   // The same for a group's members; a renamed repository's CTO maps to its one id, and an item stays in its first group.
-  const groupMembersSeen = new Set<string>();
-  const groups = rawGroups.map((group): BotGroup => {
-    const members: string[] = [];
-    for (const raw of group.members) {
-      const member = isBotId(raw) ? merged[raw] ?? raw : raw;
-      if (groupMembersSeen.has(member)) continue;
-      if (isBotId(member) && !summaries.has(member)) continue;
-      groupMembersSeen.add(member);
-      members.push(member);
-    }
-    return { ...group, members };
-  });
+  const mappedGroups = rawGroups.map((group) => ({
+    ...group,
+    members: group.members.map((member) => (isBotId(member) ? merged[member] ?? member : member)),
+  }));
+  const groups = pruneBotGroups(mappedGroups, (id) => summaries.has(id));
   return { bots, deleted, skipped, pins, groups, ...(Object.keys(merged).length ? { merged } : {}) };
 }

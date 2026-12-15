@@ -311,6 +311,8 @@ export type BotGroups = { v: 1; groups: BotGroup[] };
 export const BOT_GROUPS_MAX = 30;
 export const BOT_GROUP_NAME_MAX_CHARS = 36;
 export const BOT_GROUP_MEMBERS_MAX = 200;
+/** The account settings relay caps one value's JSON at this many characters (`MAX_SETTING_VALUE_BYTES`). */
+export const BOT_GROUPS_ROW_MAX_CHARS = 16_000;
 export type BotGroupsWrite = { part: "groups"; value: BotGroups };
 /** Everything `bots.registryWrite` takes: one part of one scout, the account's pins or its groups. */
 export type BotRegistryChange = BotRegistryWrite | BotPinsWrite | BotGroupsWrite;
