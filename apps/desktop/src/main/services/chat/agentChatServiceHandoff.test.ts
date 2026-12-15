@@ -4964,8 +4964,9 @@ describe("createAgentChatService", () => {
         provider: "codex",
         model: "gpt-5.5",
         orchestrationParentSessionId: "remote:device-a:source-session",
-        spawnKind: "peer",
+        spawnKind: "subagent",
       });
+      service.setSpawnKind({ sessionId: waitingChild.id, spawnKind: "peer" });
       const capsule: AgentChatCrossMachineHandoffCapsule = {
         version: 1,
         handoffId: "handoff-lineage-1",
@@ -5003,6 +5004,10 @@ describe("createAgentChatService", () => {
         orchestrationParentSessionId: accepted.session.id,
         spawnKind: "peer",
       });
+      expect(() => service.setParent({
+        sessionId: waitingChild.id, parentSessionId: accepted.session.id,
+        spawnKind: "subagent", actingAgentSessionId: accepted.session.id,
+      })).toThrow(/user took over/i);
       expect(accepted.session.id).not.toBe("source-session");
       expect(waitingSummary?.orchestrationParentSessionId).not.toBe("remote:device-a:source-session");
     });

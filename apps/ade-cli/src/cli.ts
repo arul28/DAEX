@@ -3508,6 +3508,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     --step "<model>[:effort][@account|@auto]" (repeat, in order),
                                                     --end wait|stop, --return-when-reset, --on <triggers>.
                                                     Session defaults to your own chat. See: daex chat fallback --help
+    $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for ${STATUS_NOTE_GUIDELINE_WORDS} words or fewer; truncated past ${MAX_STATUS_NOTE_CHARACTERS} characters)
     $ daex chat activity debugging                   Name what this turn is doing when ${BRAND.NAME}'s own detection (from tool calls) cannot tell; use clear to remove it
                                                     Values: ${SESSION_ACTIVITY_VALUES.join(" | ")}. Agent callers need a bound ${BRAND.NAME} Work chat; --session may target that chat or a tracked terminal it owns. CTO callers may target sessions explicitly.
@@ -14418,7 +14419,9 @@ function buildChatPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "note") {
-    const note = readValue(args, ["--note", "--text"]) ?? args.join(" ");
+    const explicitNote = readValue(args, ["--note", "--text"]);
+    const quietReport = readFlag(args, ["--quiet-report"]);
+    const note = explicitNote ?? args.join(" ");
     return {
       kind: "execute",
       label: "chat note",
@@ -14427,7 +14430,7 @@ function buildChatPlan(args: string[]): CliPlan {
           "result",
           "session",
           "setSessionStatusNote",
-          withSession({ note }),
+          withSession({ note, ...(quietReport ? { quietReport } : {}) }),
         ),
       ],
     };

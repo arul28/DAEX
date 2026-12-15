@@ -6,7 +6,7 @@ import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatEventMetadata } f
  * Who a spawned child chat is currently working for.
  *
  * Wake vs quiet is decided by the child's persisted `spawnKind`, not by the
- * latest human message. A subagent always wakes its parent; a peer never does.
+ * latest human message. A subagent reports by default. A peer never wakes its parent.
  * Taking over (demote to peer) is an explicit user action. A human message
  * while the child stays a subagent does not close the report channel — the
  * next wake names how many human messages landed in that turn so the parent

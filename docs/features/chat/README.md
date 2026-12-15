@@ -2175,6 +2175,17 @@ child's current `spawnKind`.
   metadata: { spawnCompletion } })` (inline steer for an active Claude or Codex
   parent). `AgentChatSpawnCompletion` carries child ids, status and the bounded
   report.
+- **Routine progress** can go to the parent's transcript without starting a
+  turn. A managed chat requests this with `daex chat note --quiet-report
+  "Waiting on CI"`. The host checks the current turn, parent and continuation
+  again at completion. It requires the same single PR watch or scheduled
+  one-shot wake. A new message, failure, stop, hand raised for the user,
+  pending input or missing continuation keeps normal delivery. A restart
+  forgets the request. A quiet report uses the existing outbox and
+  `spawn_completed` notice. Question and approval cards keep their own routes.
+  Add the flag only to a status call already being made. A paused schedule
+  does not qualify. Cancelling a watch or wake after the report has been
+  saved leaves that report visible and does not restart the work.
 - **Busy parent:** an inline report (or any agent's message) waits on a
   Claude parent's running foreground Bash; still unread after 5 s
   (`CLAUDE_DELIVERY_BASH_GRACE_MS`), that call goes to the background, as for
@@ -2199,7 +2210,7 @@ child's current `spawnKind`.
 
 For a CTO parent the completion renders as one `system_notice`
 (`formatCtoChildReportLine` in `ctoTurnContext.ts`: title · provider · outcome ·
-PR #n). The CTO itself is woken with the line plus the bounded report
+PR #n). For normal reports the CTO wakes with the line plus the bounded report
 (`hostContinuation` `cto_child_report`). The wake is sent first and the notice
 written after, since the notice is the dedupe anchor.
 
@@ -2207,7 +2218,11 @@ written after, since the notice is the dedupe anchor.
 
 - **Takeover:** `spawnKind` is mutable. Taking over (`daex chat demote`, banner,
   menu) sets `peer` and posts `spawn_takeover`; promoting restores `subagent`.
-  A human message to a subagent does not take the report channel.
+  Talking to a child leaves reporting on. After takeover, a later parent
+  dispatch cannot turn reports back on. Local batches and the Scout hourly
+  queue drop pending wakes for that child while preserving sibling reports.
+  Subsequent turns close the existing card without copying the new reply.
+  A question waiting on a machine-name lookup rechecks the reporting link.
 - **Parent gone:** a subagent reports to the nearest live ancestor, up to the
   project's CTO (`childAncestry.ts`; deleted links in
   `.ade/cache/chat-sessions/deleted-parent-links.json`, 90 days). It is relinked
@@ -2329,12 +2344,11 @@ lane). A chat in another lane that reports back is "managed":
   gone shows the link dimmed with the reason.
 - Its Work row carries a small "reporting" arrow (no word chip). The tooltip
   and hover card name the parent.
-- A peer (`spawnKind: "peer"`) shows no parent link. Its hover card says who
-  started it.
-
-Takeover controls:
-the composer banner (**Take over** / **Keep reporting**), the Work context menu,
-the iOS long-press menu.
+- A peer (`spawnKind: "peer"`) keeps a **Started by** link on desktop.
+  The chevron beside the link shows the parent and current chat, with
+  **Take over** or **Hand back**. Closing the composer banner leaves this
+  control available. The Work context menu and iOS long-press menu also
+  let the person change reporting.
 
 ## IPC surface
 

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPrWatchService } from "./prWatchService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 
 // ---------------------------------------------------------------------------
@@ -5783,7 +5784,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       const told = service.chatWatchStore.getForPair(ghId, "chat-1")!;
       db.run(
         "update pull_request_chat_watches set state_json = ?, started_at = ?, last_told_at = ?, last_told_summary = ? where id = ?",
-        [JSON.stringify({ ...told.state, passed: true, failedChecks: ["lint"] }), "2026-12-06T00:00:30.000Z", "2026-12-06T00:02:00.000Z", "checks passed", told.id],
+        [JSON.stringify({ ...told.state, remarksThrough: "2026-12-06T00:02:00Z", passed: true, failedChecks: ["lint"] }), "2026-12-06T00:00:30.000Z", "2026-12-06T00:02:00.000Z", "checks passed", told.id],
       );
 
       // The PR gets a lane here: re-arming by number moves the watch to the row, never a second one.
@@ -5803,6 +5804,46 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         lastToldSummary: "checks passed",
         state: { passed: true, failedChecks: ["lint"] },
       });
+
+      // Repeated ticks after the move must not spend a turn on an empty
+      // review from our reply or a timestamp-only edit to a bot summary.
+      const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "passing" as const };
+      const posted = "2026-12-06T00:03:00Z";
+      const comment = {
+        id: "issue:bot", author: "coderabbitai", authorIsBot: true, authorAvatarUrl: null,
+        source: "issue" as const, body: "Review in progress", createdAt: posted, updatedAt: posted,
+        path: null, line: null, url: null,
+      };
+      service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
+      const messageSession = vi.fn(async () => {});
+      const watchLogger = makeLogger();
+      const watcher = createPrWatchService({
+        logger: watchLogger,
+        sessionService: { get: () => ({ toolType: "claude-chat" }) },
+        prService: {
+          chatWatchStore: service.chatWatchStore, listAll: () => [pr], refresh: async () => [pr],
+          getChecks: async () => [], getComments: async () => [comment],
+          getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
+        },
+        messageSession, emitPrEvent: () => {},
+      });
+      try {
+        await watcher.evaluate({ force: true });
+        expect(watchLogger.warn).not.toHaveBeenCalled();
+        expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
+          stoppedAt: null, state: { remarkIds: ["issue:bot"] },
+        });
+        expect(messageSession).toHaveBeenCalledTimes(1);
+        comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(1);
+        comment.body = "New issue with the cache";
+        comment.updatedAt = new Date(Date.parse(posted) + 2000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(2);
+      } finally {
+        watcher.dispose();
+      }
 
       // The gh: id the first answer returned still stops it.
       const stopped = await service.setChatWatch({ prId: ghId, sessionId: "chat-1", mode: null });

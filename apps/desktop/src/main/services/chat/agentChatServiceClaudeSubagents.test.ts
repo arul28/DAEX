@@ -987,6 +987,67 @@ describe("createAgentChatService", () => {
         .not.toBe((dispatchedWake!.event as any).metadata.spawnCompletion.childTurnId);
     });
 
+    it.each(["armed", "watch removed", "note replaced"])("rechecks quiet progress at completion (%s)", async (state) => {
+      const events: AgentChatEventEnvelope[] = [];
+      const watches = new Map();
+      let childId = "";
+      let requested: boolean | undefined;
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => {
+          events.push(event);
+          if (event.sessionId !== childId || event.event.type !== "text") return;
+          if (requested !== undefined) return;
+          requested = service.requestQuietReport(childId);
+          if (state === "watch removed") watches.clear();
+          if (state === "note replaced") service.requestQuietReport(childId, false);
+        },
+        listActivePrWatches: () => watches,
+      });
+      vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
+        send: vi.fn().mockResolvedValue(undefined),
+        stream: () => (async function* () {
+          yield { type: "system", subtype: "init", session_id: "sdk-progress", slash_commands: [] };
+          yield {
+            type: "assistant",
+            message: {
+              id: "msg-progress",
+              content: [{ type: "text", text: "Watching the checks" }],
+              usage: { input_tokens: 1, output_tokens: 2 },
+            },
+          };
+          yield { type: "result", usage: { input_tokens: 1, output_tokens: 2 } };
+        })(),
+        close: vi.fn(),
+        sessionId: "sdk-progress",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any);
+      const parent = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      const child = await service.createSession({
+        laneId: "lane-1", provider: "claude", model: "sonnet",
+        orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      childId = child.id;
+      watches.set(childId, { count: 1, githubPrNumber: 3210, startedAt: new Date().toISOString() });
+      const reports = () => events.filter(e => e.sessionId === parent.id && e.event.type === "user_message"
+        && e.event.metadata?.spawnCompletion?.childSessionId === childId);
+      await service.sendMessage({ sessionId: childId, text: "Watch CI." });
+      await vi.waitFor(() => expect(requested).toBe(true));
+      if (state !== "armed") {
+        await vi.waitFor(() => expect(reports()).toHaveLength(1));
+        return;
+      }
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+        sessionId: parent.id,
+        event: expect.objectContaining({
+          type: "system_notice", status: "spawn_completed",
+          detail: { spawnCompletion: expect.objectContaining({ childSessionId: childId, summary: expect.stringContaining("Watching the checks") }) },
+        }),
+      })));
+      expect(reports()).toHaveLength(0);
+      await service.sendMessage({ sessionId: childId, text: "Check again." });
+      await vi.waitFor(() => expect(reports()).toHaveLength(1));
+    });
+
     it("keeps waking the parent after a human messages a subagent, including later scheduled turns", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const stream = vi.fn(() => (async function* () {
@@ -1106,6 +1167,10 @@ describe("createAgentChatService", () => {
       const events: AgentChatEventEnvelope[] = [];
       const stream = vi.fn(() => (async function* () {
         yield { type: "system", subtype: "init", session_id: "sdk-spawn-demote", slash_commands: [] };
+        yield { type: "assistant", message: {
+          id: "msg-after-takeover", content: [{ type: "text", text: "private follow-up" }],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        } };
         yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
       })());
       vi.mocked(claudeSdkCreateSessionCompat).mockReturnValue({
@@ -1165,6 +1230,22 @@ describe("createAgentChatService", () => {
         && event.event.type === "user_message"
         && event.event.metadata?.spawnCompletion?.childSessionId === child.id
       )).toBe(false);
+
+      expect(JSON.stringify(events.filter(e => e.sessionId === child.id))).toContain("private follow-up");
+      expect(JSON.stringify(events.filter(e => e.sessionId === parent.id))).not.toContain("private follow-up");
+
+      // Releasing the link first must not let the former parent reclaim it.
+      expect(() => service.setParent({
+        sessionId: child.id, parentSessionId: null, actingAgentSessionId: parent.id,
+      })).toThrow(/user took over/i);
+
+      // A later dispatch cannot undo the person's explicit takeover.
+      await service.messageSession({
+        sessionId: child.id,
+        text: "Following up.",
+        metadata: { spawnDispatch: { parentSessionId: parent.id, dispatchedAt: new Date().toISOString() } },
+      });
+      expect((await service.getSessionSummary(child.id))?.spawnKind).toBe("peer");
     });
 
     it("promotes a peer back to a subagent when the parent still exists", async () => {
@@ -1675,6 +1756,10 @@ describe("createAgentChatService", () => {
       const again = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
       expect(again.spawnKind).toBe("peer");
       expect(again.subagentTakeoverPromptShownAt).toBe(dismissed.subagentTakeoverPromptShownAt);
+      const replacement = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      expect(service.setParent({
+        sessionId: child.id, parentSessionId: replacement.id, actingAgentSessionId: replacement.id,
+      })).toMatchObject({ orchestrationParentSessionId: replacement.id, spawnKind: "subagent" });
     });
 
     it("reports a stopped completion before deleting an unfinished child", async () => {
@@ -5841,6 +5926,22 @@ describe("createAgentChatService", () => {
           durable: true,
         });
 
+        // Routine progress follows the move too. It must stay quiet on
+        // the destination, including when the outbox retries delivery.
+        const progress = report("child-b", "progress-1");
+        await expect(service.deliverExternalChildCompletion({
+          ...progress, routeQuietly: true, spawnCompletion: { ...progress.spawnCompletion, quietProgress: true },
+        })).resolves.toBe("delivered");
+        const received = readExternalParentWake(routed[2].wake);
+        expect(received?.spawnCompletion.quietProgress).toBe(true);
+        const destination = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+        const here = { ...received!, parentSessionId: destination.id };
+        await service.deliverExternalChildCompletion(here);
+        await service.deliverExternalChildCompletion(here);
+        const delivered = events.filter(e => e.sessionId === destination.id);
+        expect(delivered.filter(e => e.event.type === "system_notice" && e.event.status === "spawn_completed")).toHaveLength(1);
+        expect(delivered.some(e => e.event.type === "user_message")).toBe(false);
+
         // Back home: the notice this copy wrote while away is not the report
         // having reached the chat, so the same report coming back wakes it.
         setMove("returned");
@@ -5861,7 +5962,7 @@ describe("createAgentChatService", () => {
           && entry.event.type === "user_message"
           && entry.event.metadata?.spawnCompletion?.childSessionId === "child-a",
         )).toBe(true);
-        expect(routed).toHaveLength(2);
+        expect(routed).toHaveLength(3);
       } finally {
         clearRouter();
       }
