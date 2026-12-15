@@ -26,6 +26,7 @@ import type {
   CuaRecordRefusal,
   CuaRecordResult,
   CuaTargetFingerprint,
+  CuaTypedText,
 } from "../../../../shared/types/cuaMuscleMemory";
 import { recordCuaError, recordCuaReplay } from "../../analytics/cuaProductAnalytics";
 import { resolveAdeHomeForOwnership } from "../../chat/chatRuntimeOwnership";
@@ -220,11 +221,11 @@ export function lookupFlow(key: CuaFlowKey): CuaFlow | null {
 }
 
 /** Saves a flow that just worked, over any earlier one for the same goal. */
-export function recordFlow(input: CuaFlowKey & { steps: readonly CuaFlowStepInput[] }): CuaRecordResult {
+export function recordFlow(input: CuaFlowKey & CuaTypedText & { steps: readonly CuaFlowStepInput[] }): CuaRecordResult {
   const { surface } = input;
   const name = fileNameOf(input);
   if (!name) return { recorded: false, reason: "invalid_flow" };
-  const steps = cleanSteps(input.steps);
+  const steps = cleanSteps(input.steps, input.typed);
   if (!steps.ok) return { recorded: false, reason: steps.reason };
   const revision = randomBytes(4).toString("hex");
   const refusal = locked(surface, () => {
@@ -243,7 +244,7 @@ function readCurrent(id: { name: string; surface: CuaSurface; revision: string }
 }
 
 /** Replaces one step's target after a model found it again, so the next run matches. */
-export function recordHealedStep(input: {
+export function recordHealedStep(input: CuaTypedText & {
   flowId: string;
   stepIndex: number;
   newFingerprint: CuaTargetFingerprint;
@@ -257,7 +258,7 @@ export function recordHealedStep(input: {
     if (!flow.steps[input.stepIndex]) return { recorded: false, reason: "invalid_flow" };
     const steps = cleanSteps(flow.steps.map((step, index) => (
       index === input.stepIndex ? { ...step, target: input.newFingerprint } : step
-    )));
+    )), input.typed);
     if (!steps.ok) return { recorded: false, reason: steps.reason };
     const refusal = write(id.name, id.surface, { ...flow, misses: 0, steps: steps.value });
     if (refusal) return { recorded: false, reason: refusal };

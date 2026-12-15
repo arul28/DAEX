@@ -18,6 +18,7 @@ import {
   type CuaFlowStep,
   type CuaLiveElement,
   type CuaMatchOptions,
+  type CuaMatchRefusal,
   type CuaRecordRefusal,
   type CuaStepAction,
   type CuaStepMatch,
@@ -26,32 +27,43 @@ import {
 
 const MAX_STEPS = 40;
 const MAX_NAME_CHARS = 120;
+const MAX_TEXT_CHARS = 2_000;
 const MAX_DIALOGS = 4;
 
 // ── Normal forms ───────────────────────────────────────────────────────────
 
+/** Text as it is compared. A whole document is no name, and not worth the time. */
+const plain = (value: unknown): string =>
+  typeof value === "string" && value.length <= MAX_TEXT_CHARS ? value.replace(/\s+/g, " ").trim().toLowerCase() : "";
+
+const startOf = (text: string): string => `${text.slice(0, 100).trimEnd()}#`;
+
 /** Long text keeps its start and a hash of all of it, so two long names that start alike stay apart. */
 function fit(text: string): string {
   if (text.length <= MAX_NAME_CHARS) return text;
-  return `${text.slice(0, 100).trimEnd()}#${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+  return startOf(text) + createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
 
-/** A name as it is compared and stored. */
-function normalizeName(value: unknown): string {
-  return typeof value === "string" ? fit(value.replace(/\s+/g, " ").trim().toLowerCase()) : "";
+/** A name as it is stored. */
+const normalizeName = (value: unknown): string => fit(plain(value));
+
+/** `normalizeName(value) === stored`, without a hash for each long text on the screen. */
+function isNamed(value: unknown, stored: string): boolean {
+  const text = plain(value);
+  return text.length <= MAX_NAME_CHARS ? text === stored : stored.startsWith(startOf(text)) && fit(text) === stored;
 }
 
 /** `AXButton`, `push button` and `Button` style names without case, spaces or the AX prefix. */
 function normalizeRole(value: unknown): string {
   if (typeof value !== "string") return "";
-  return value.slice(0, 60).replace(/^AX(?=[A-Z])/, "").toLowerCase().replace(/[^a-z]/g, "");
+  return value.slice(0, 60).replace(/^AX(?=[A-Z])/, "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
 /** Ids a UI framework makes on each render. They differ on every load and name nothing. */
 const RENDER_ID = /^(?:[a-z-]+-)?(?::r[0-9a-z]*:|«r[0-9a-z]*»|_r_[0-9a-z]+_)|^(?:radix|headlessui|mui|ember|react-aria)-?\d/i;
 
 function normalizeIdentifier(value: unknown): string {
-  if (typeof value !== "string") return "";
+  if (typeof value !== "string" || value.length > MAX_TEXT_CHARS) return "";
   const identifier = value.trim();
   return RENDER_ID.test(identifier) ? "" : fit(identifier);
 }
@@ -61,8 +73,8 @@ const roleOf = (element: CuaLiveElement): string => normalizeRole(element.role |
 const identifierOf = (element: CuaLiveElement): string => normalizeIdentifier(element.identifier || element.testId);
 
 const EDITABLE_ROLE = /^(?:input|edit|entry|document|combobox|spinbutton)$|textarea|textbox|textfield|textinput|searchbox|searchfield|edittext|autocomplete|passwordtext|documenttext/;
-/** Tags the browser lists with no role for `contenteditable`, but also for a plain clickable box. */
-const GENERIC_TAG = /^(?:div|span|p|pre|section|article|main|li|td)$/;
+/** What a web page lists that is surely not `contenteditable`, by tag or role. */
+const WEB_CONTROL = /^(?:a|button|summary|label|img|link|tab|switch|radio|checkbox|option|treeitem|menuitem(?:checkbox|radio)?)$/;
 
 /** Whether the element's text may be something the user typed. */
 function mayHoldTypedText(element: CuaLiveElement, role: string): boolean {
@@ -70,10 +82,11 @@ function mayHoldTypedText(element: CuaLiveElement, role: string): boolean {
   if (EDITABLE_ROLE.test(role)) return true;
   // Plain text on Windows and Android, an editor on Linux and iOS, which alone give it a value.
   if (role === "text" || role === "textview") return element.value != null;
-  return !element.role && !element.elementType && GENERIC_TAG.test(role);
+  // A web element does not say that it is `contenteditable`, and any tag can be.
+  return !!element.tagName && !WEB_CONTROL.test(role);
 }
 
-const firstText = (...texts: Array<string | null | undefined>): string => texts.find((text) => text?.trim()) ?? "";
+const firstText = (...texts: Array<string | null | undefined>): string => texts.find((text) => text && text.length <= MAX_TEXT_CHARS && text.trim()) ?? "";
 
 /**
  * The element's accessible name, as the surface wrote it. A field's own content
@@ -85,35 +98,52 @@ function nameOf(action: CuaStepAction, element: CuaLiveElement, role: string): s
     // macOS keeps the words of a plain text in its value.
     return name || firstText(element.text, role === "statictext" ? element.value : null);
   }
-  const normal = normalizeName(name);
-  const isContent = normal !== "" && (normal === normalizeName(element.value) || normal === normalizeName(element.text));
+  const text = plain(name);
+  const isContent = text !== "" && (text === plain(element.value) || text === plain(element.text));
   return isContent ? firstText(element.placeholder) : firstText(name, element.placeholder);
 }
 
-/** Text inside an editor is what the user typed, whatever its own role says. */
+/** Editors whose children are their content. A combo box's are its choices, and a document can be a whole web page. */
+const RICH_EDITOR_ROLE = /^(?:edit|entry|textview)$|textarea|textbox|textfield|edittext|documenttext/;
+
+/** What sits inside an editor is what the user typed, whatever its own role says. A button there is the app's. */
 function isInsideEditor(element: CuaLiveElement, role: string, elements: readonly CuaLiveElement[]): boolean {
-  if (role !== "statictext" && role !== "text") return false;
-  let parent = element.parentIndex == null ? undefined : elements[element.parentIndex];
-  for (let depth = 0; parent && depth < 8; depth += 1) {
-    if (mayHoldTypedText(parent, roleOf(parent))) return true;
-    parent = parent.parentIndex == null ? undefined : elements[parent.parentIndex];
+  if (role === "button") return false;
+  const isText = role === "statictext" || role === "text";
+  let index = element.parentIndex;
+  while (index != null) {
+    const parent = elements[index];
+    if (!parent) return false;
+    const parentRole = roleOf(parent);
+    if (mayHoldTypedText(parent, parentRole) && (isText || RICH_EDITOR_ROLE.test(parentRole))) return true;
+    // A parent comes before its children; anything else is a damaged list.
+    index = parent.parentIndex != null && parent.parentIndex < index ? parent.parentIndex : null;
   }
   return false;
 }
 
-/** Windows lists a dialog's contents under its owner and again on its own: the same box is the same element. */
+/** Whether both fill the same box: Windows lists a dialog's contents under its owner and again on its own. */
 function sameBox(a: CuaLiveElement, b: CuaLiveElement): boolean {
   const first = a.frame ?? a.bounds;
   const second = b.frame ?? b.bounds;
-  return !!first && !!second
+  // macOS gives an element it cannot place a box of zeros.
+  return !!first && !!second && first.width > 0 && first.height > 0
     && first.x === second.x && first.y === second.y && first.width === second.width && first.height === second.height;
 }
 
+/** What iOS says about an element: in its metadata, or one level down when two sources were merged. */
+function metadataOf(element: CuaLiveElement, key: string): unknown[] {
+  const merged = element.metadata?.accessibility;
+  return [element.metadata?.[key], isRecord(merged) ? merged[key] : undefined];
+}
+
 const isDisabled = (element: CuaLiveElement): boolean =>
-  element.disabled === true || element.enabled === false || element.metadata?.enabled === false;
+  element.disabled === true || element.enabled === false || metadataOf(element, "enabled").includes(false);
 
 function checkedOf(element: CuaLiveElement): boolean | null {
   if (typeof element.checked === "boolean") return element.checked;
+  // A web checkbox's value is what its form sends, "on" even when it is off.
+  if (element.tagName) return null;
   const value = element.value?.trim().toLowerCase() ?? "";
   return /^(?:1|true|on)$/.test(value) ? true : /^(?:0|false|off)$/.test(value) ? false : null;
 }
@@ -136,8 +166,14 @@ function openDialogs(elements: readonly CuaLiveElement[], opts: CuaMatchOptions)
   if (opts.dialogs) return opts.dialogs;
   if (!LISTS_DIALOGS.has(opts.surface)) return null;
   const dialogs: CuaLiveElement[] = [];
+  const doubled = new Set<CuaLiveElement>();
   for (const element of elements) {
-    if (isDialog(element, roleOf(element)) && !dialogs.some((known) => sameBox(known, element))) dialogs.push(element);
+    if (!isDialog(element, roleOf(element))) continue;
+    // One copy under the owner, one on its own. Two of a kind are two dialogs.
+    const copy = dialogs.find((known) => !doubled.has(known)
+      && (known.parentIndex == null) !== (element.parentIndex == null) && sameBox(known, element));
+    if (copy) doubled.add(copy);
+    else dialogs.push(element);
   }
   return dialogs.map((dialog) => firstText(dialog.title, dialog.label, dialog.ariaLabel));
 }
@@ -171,7 +207,8 @@ function isCardNumber(text: string): boolean {
 
 /** Text that holds a secret itself, such as a button that shows an API key. */
 function holdsSecret(text: unknown): boolean {
-  if (typeof text !== "string" || !text) return false;
+  // Longer text is never stored.
+  if (typeof text !== "string" || !text || text.length > MAX_TEXT_CHARS) return false;
   return containsSecretToken(text) || redactSecrets(text) !== text || SSN.test(text)
     || (text.match(LONG_NUMBER) ?? []).some(isCardNumber);
 }
@@ -230,27 +267,33 @@ function cleanStep(input: unknown, textWasTyped: boolean): Cleaned<CuaFlowStep> 
   if (input.sensitive === true) return refuse("sensitive_input");
   const target = cleanFingerprint(action, input.target);
   if (!target.ok) return target;
-  const step: CuaFlowStep = { action, target: target.value };
+  let expect: CuaFlowStep["expect"];
+  if (input.expect != null) {
+    const { kind: expected, label: text } = isRecord(input.expect) ? input.expect : {};
+    const kind = CUA_STEP_EXPECTATIONS.find((known) => known === expected);
+    if (!kind) return refuse("invalid_flow");
+    if (holdsSecret(text)) return refuse("sensitive_input");
+    const label = textWasTyped || action === "fill" ? "" : normalizeName(text);
+    expect = label ? { kind, label } : { kind };
+  }
+  const step = { target: target.value, ...(expect ? { expect } : {}) };
   if (action === "toggle") {
-    if (typeof input.to !== "boolean") return refuse("invalid_flow");
-    step.to = input.to;
+    return typeof input.to === "boolean" ? { ok: true, value: { ...step, action, to: input.to } } : refuse("invalid_flow");
   }
   if (action === "press") {
     const key = typeof input.key === "string" ? input.key.trim() : "";
     if (!key) return refuse("invalid_flow");
     // A character typed as a key press is input, and can be one letter of a password.
-    if (!NAMED_KEY.test(key) && !SHORTCUT_KEY.test(key)) return refuse("sensitive_input");
-    step.key = key;
+    const isTypedText = !NAMED_KEY.test(key) && !SHORTCUT_KEY.test(key);
+    return isTypedText ? refuse("sensitive_input") : { ok: true, value: { ...step, action, key } };
   }
-  if (input.expect != null) {
-    const expect = isRecord(input.expect) ? input.expect : {};
-    const kind = CUA_STEP_EXPECTATIONS.find((known) => known === expect.kind);
-    if (!kind) return refuse("invalid_flow");
-    if (holdsSecret(expect.label)) return refuse("sensitive_input");
-    const label = textWasTyped || action === "fill" ? "" : normalizeName(expect.label);
-    step.expect = label ? { kind, label } : { kind };
-  }
-  return { ok: true, value: step };
+  return { ok: true, value: { ...step, action } };
+}
+
+/** Whether a name that would be stored repeats typed text. Very short text counts only as the whole name. */
+function repeats(typed: readonly string[], names: readonly unknown[]): boolean {
+  const texts = typed.map(plain).filter(Boolean);
+  return names.map(plain).some((name) => name && texts.some((text) => (text.length < 3 ? name === text : name.includes(text))));
 }
 
 /**
@@ -258,15 +301,20 @@ function cleanStep(input: unknown, textWasTyped: boolean): Cleaned<CuaFlowStep> 
  * replay with a hole in it would act on the wrong screen. A flow read back from
  * disk passes through here too.
  */
-export function cleanSteps(inputs: readonly unknown[]): Cleaned<CuaFlowStep[]> {
+export function cleanSteps(inputs: readonly unknown[], typed: readonly string[] = []): Cleaned<CuaFlowStep[]> {
   if (!inputs.length || inputs.length > MAX_STEPS) return refuse("invalid_flow");
   const steps: CuaFlowStep[] = [];
   let textWasTyped = false;
   for (const input of inputs) {
     const step = cleanStep(input, textWasTyped);
     if (!step.ok) return step;
-    steps.push(step.value);
-    textWasTyped ||= step.value.action === "fill" || PASTE_KEY.test(step.value.key ?? "");
+    const { value } = step;
+    // As given, where a long name is not yet a hash.
+    const given = isRecord(input) && isRecord(input.target) ? input.target : {};
+    const names = [given.label, given.identifier, given.context, ...(Array.isArray(given.dialogs) ? given.dialogs : [])];
+    if (repeats(typed, [...names, value.expect?.label])) return refuse("sensitive_input");
+    steps.push(value);
+    textWasTyped ||= value.action === "fill" || (value.action === "press" && PASTE_KEY.test(value.key));
   }
   const keypadKeys = steps.filter((step) => step.action === "click" && KEYPAD_KEY.test(step.target.label ?? ""));
   return keypadKeys.length >= KEYPAD_KEYS_REFUSED ? refuse("sensitive_input") : { ok: true, value: steps };
@@ -274,30 +322,24 @@ export function cleanSteps(inputs: readonly unknown[]): Cleaned<CuaFlowStep[]> {
 
 // ── Live screen ────────────────────────────────────────────────────────────
 
-/**
- * Finds the one live element a saved step means, or refuses. Pure and in
- * memory, so it is free to call right before every action.
- */
-export function matchStep<E extends CuaLiveElement>(
-  step: Pick<CuaFlowStep, "action" | "target" | "to">,
+type Found<E> = { ok: true; element: E | null } | { ok: false; reason: CuaMatchRefusal };
+
+function findTarget<E extends CuaLiveElement>(
+  action: CuaStepAction,
+  target: CuaTargetFingerprint,
   liveElements: readonly E[],
-  opts: CuaMatchOptions,
-): CuaStepMatch<E> {
-  const { target } = step;
-  const open = openDialogs(liveElements, opts);
-  if (!open) return { matched: false, reason: "dialogs_unknown" };
+  open: readonly string[],
+): Found<E> {
   // Counted, not only named: a second "Confirm" is a new dialog.
   const missing = [...(target.dialogs ?? [])];
   for (const name of open.map(normalizeName)) {
     const index = missing.indexOf(name);
-    if (index < 0) return { matched: false, reason: "unexpected_modal" };
+    if (index < 0) return { ok: false, reason: "unexpected_modal" };
     missing.splice(index, 1);
   }
   // The recorded dialog is not there, so a target with the same name is another one.
-  if (missing.length) return { matched: false, reason: "missing_target" };
-  if (step.action === "press" && !target.role && !target.label && !target.identifier && !target.context) {
-    return { matched: true, element: null, ref: null };
-  }
+  if (missing.length) return { ok: false, reason: "missing_target" };
+  if (action === "press" && !target.role && !target.label && !target.identifier && !target.context) return { ok: true, element: null };
 
   let found: E | null = null;
   for (const element of liveElements) {
@@ -305,15 +347,31 @@ export function matchStep<E extends CuaLiveElement>(
     if (target.role && role !== target.role) continue;
     if (target.identifier && identifierOf(element) !== target.identifier) continue;
     // A name or a row the recording did not have also means another control.
-    if (normalizeName(nameOf(step.action, element, role)) !== (target.label ?? "")) continue;
-    if (normalizeName(element.context) !== (target.context ?? "")) continue;
-    if (found && !sameBox(found, element)) return { matched: false, reason: "ambiguous_target" };
+    if (!isNamed(nameOf(action, element, role), target.label ?? "")) continue;
+    if (!isNamed(element.context, target.context ?? "")) continue;
+    if (found && !sameBox(found, element)) return { ok: false, reason: "ambiguous_target" };
     found ??= element;
   }
-  if (!found || isDisabled(found)) return { matched: false, reason: "missing_target" };
-  const match = { matched: true, element: found, ref: found.ref || found.handle || found.id || null } as const;
-  if (step.action !== "toggle") return match;
-  const checked = checkedOf(found);
+  return found && !isDisabled(found) ? { ok: true, element: found } : { ok: false, reason: "missing_target" };
+}
+
+/**
+ * Finds the one live element a saved step means, or refuses. Pure and in
+ * memory, so it is free to call right before every action.
+ */
+export function matchStep<E extends CuaLiveElement>(
+  step: CuaFlowStep,
+  liveElements: readonly E[],
+  opts: CuaMatchOptions,
+): CuaStepMatch<E> {
+  const open = openDialogs(liveElements, opts);
+  if (!open) return { matched: false, reason: "dialogs_unknown" };
+  const found = findTarget(step.action, step.target, liveElements, open);
+  if (!found.ok) return { matched: false, reason: found.reason };
+  const { element } = found;
+  const match = { matched: true, element, ref: element?.ref || element?.handle || element?.id || null } as const;
+  if (step.action !== "toggle" || !element) return match;
+  const checked = checkedOf(element);
   return { ...match, toggle: checked === null ? "unknown" : checked === step.to ? "already_set" : "needed" };
 }
 
@@ -329,7 +387,7 @@ export function fingerprintElement(
   opts: CuaMatchOptions,
 ): CuaFingerprintResult {
   const role = roleOf(element);
-  const roles = [element.subrole, element.elementType, element.metadata?.role_description].map(normalizeRole);
+  const roles = [element.subrole, element.elementType, ...metadataOf(element, "role_description")].map(normalizeRole);
   if (element.password === true || roles.some((name) => SECURE_ROLE.test(name))) return refuse("sensitive_input");
   if (isInsideEditor(element, role, liveElements)) return refuse("unidentifiable_target");
   const dialogs = openDialogs(liveElements, opts);
@@ -342,7 +400,7 @@ export function fingerprintElement(
     dialogs,
   });
   if (!cleaned.ok) return cleaned;
-  const match = matchStep({ action, target: cleaned.value }, liveElements, { ...opts, dialogs });
-  if (!match.matched && match.reason === "ambiguous_target") return refuse("ambiguous_target");
+  const found = findTarget(action, cleaned.value, liveElements, dialogs);
+  if (!found.ok && found.reason === "ambiguous_target") return refuse("ambiguous_target");
   return { ok: true, fingerprint: cleaned.value };
 }

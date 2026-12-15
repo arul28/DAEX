@@ -139,8 +139,10 @@ same broker.
   the caller brings the value. A password, code, card or token field, or a
   label that holds a key, refuses the whole flow. Windows and web lists do not
   say that a field hides its text, so there only its name gives it away; a
-  caller that knows sets `sensitive` or `password`. It is a cache, not a skill:
-  keep it out of projects and prompts.
+  caller that knows sets `sensitive` or `password`. A later label can repeat
+  what was typed (a search result), so pass the typed text as `typed`: it is
+  compared, never stored. It is a cache, not a skill: keep it out of projects
+  and prompts.
 - **Capture is not proof.** `screenshot_environment` / `record_environment`
   take `proof: false` by default and write to `.ade/cache/tmp/computer-use/`;
   `daex proof capture` / `record` set it. `daex browser record` and

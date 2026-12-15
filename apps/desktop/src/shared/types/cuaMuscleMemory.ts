@@ -29,18 +29,26 @@ export type CuaTargetFingerprint = {
 };
 
 export type CuaFlowStep = {
-  action: CuaStepAction;
   target: CuaTargetFingerprint;
-  /** `press` only: a named key or a shortcut, never a typed character. */
-  key?: string;
-  /** `toggle` only, and required there: on or off after the step. A blind second toggle undoes the first. */
-  to?: boolean;
   /** What the caller should see after the step. `label` is dropped once text was typed: it may repeat it. */
   expect?: { kind: CuaStepExpectation; label?: string };
-};
+} & (
+  | { action: "click" | "fill" }
+  /** On or off after the step: a blind second toggle undoes the first. */
+  | { action: "toggle"; to: boolean }
+  /** A named key or a shortcut, never a typed character. */
+  | { action: "press"; key: string }
+);
 
 /** A step to save. `sensitive` marks a field the caller knows is secret; its flow is refused. */
 export type CuaFlowStepInput = CuaFlowStep & { sensitive?: boolean };
+
+/**
+ * The text typed during the run. Only compared, never stored: a step whose
+ * label repeats it (the search result that was clicked) refuses the flow. Pass
+ * it whenever a step is a `fill`, or such a label is saved.
+ */
+export type CuaTypedText = { typed?: readonly string[] };
 
 export type CuaFlowKey = {
   surface: CuaSurface;
