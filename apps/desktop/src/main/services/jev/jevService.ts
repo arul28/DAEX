@@ -130,8 +130,8 @@ const resultCache = new Map<string, { at: number; answers: Record<string, JevAns
 /** Identical questions already on the wire share one call, and its skip reason. */
 const pendingByKey = new Map<string, Promise<CallResult & { keySkip?: JevKeySkipReason | null }>>();
 
-type CallResult =
-  | { ok: true; answers: Record<string, JevAnswer>; latencyMs: number; usage: JevUsage | null }
+type CallResult<T = Record<string, JevAnswer>> =
+  | { ok: true; answers: T; latencyMs: number; usage: JevUsage | null }
   | {
     ok: false;
     reason: JevFallbackReason;
@@ -279,16 +279,27 @@ function parseAnswers(questions: JevQuestions, body: unknown): Record<string, Je
   return parsed;
 }
 
-async function callJev(args: {
+type JevPayload = {
+  state: string | Record<string, string>;
+  questions: Record<string, JevQuestion | { type: "box"; instructions: string }>;
+  assets?: Record<string, { type: "image"; format: "jpg" | "png"; data_base64: string }>;
+};
+
+async function callJev<T>(args: {
   route: Route;
-  state: string;
-  questions: JevQuestions;
+  payload: JevPayload;
+  parse: (body: unknown) => T | null;
   timeoutMs: number;
   userAgent: string;
-}): Promise<CallResult> {
+}): Promise<CallResult<T>> {
   const startedAt = Date.now();
   const { route } = args;
   const breaker = breakers[route.id];
+  const vision = Boolean(args.payload.assets);
+  const bodyJson = JSON.stringify({ model: route.model, ...args.payload });
+  if ((vision && route.id !== "bonus") || Buffer.byteLength(bodyJson) > (vision ? 512 : 128) * 1024) {
+    return { ok: false, reason: "invalid_request" };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), args.timeoutMs);
   let status = 0;
@@ -301,12 +312,14 @@ async function callJev(args: {
         method: "POST",
         headers: {
           ...(route.token ? { Authorization: `Bearer ${route.token}` } : {}),
+          ...(vision ? { "TypeSafe-Danger-Zone-Images": "true" } : {}),
           "Content-Type": "application/json",
           Accept: "application/json",
           // Cloudflare refuses some default client agents (403 "error code: 1010").
           "User-Agent": args.userAgent,
         },
-        body: JSON.stringify({ model: route.model, state: args.state, questions: args.questions }),
+        body: bodyJson,
+        redirect: "error",
         signal: controller.signal,
       });
       status = response.status;
@@ -348,7 +361,7 @@ async function callJev(args: {
   } catch {
     body = null;
   }
-  const answers = parseAnswers(args.questions, body);
+  const answers = args.parse(body);
   const usage = parseUsage(body);
   // A 200 means the service is up, even when this answer is unusable.
   recordSuccess(breaker);
@@ -369,6 +382,10 @@ function parseUsage(body: unknown): JevUsage | null {
 // ── The service ────────────────────────────────────────────────────────────
 
 export type JevService = {
+  /** One uncached CUA attempt. The caller validates the parallel heads and records CUA telemetry. */
+  reflex: (id: "free" | "bonus", payload: JevPayload) => Promise<
+    CallResult<Record<string, unknown>> | { skip: JevKeySkipReason | "free_spent" | "disabled" | "busy" }
+  >;
   /** Answers for every question asked, or `null`: use your fallback. Never throws. */
   decide: <Q extends JevQuestions>(request: JevDecideRequest<Q>) => Promise<JevAnswers<Q> | null>;
   status: () => JevStatus;
@@ -501,7 +518,7 @@ export function createJevService(deps: JevServiceDeps): JevService {
    * day tally records.
    */
   type Resolution = Route | { skip: JevKeySkipReason } | null;
-  type RouteResolver = (request: JevDecideRequest, nowMs: number, budgetMs: number) => Resolution | Promise<Resolution>;
+  type RouteResolver = (request: { feature: JevFeature | "cua" }, nowMs: number, budgetMs: number) => Resolution | Promise<Resolution>;
 
   const routeResolvers: Record<JevRoute, RouteResolver> = {
     free: (_request, nowMs) => (
@@ -608,8 +625,8 @@ export function createJevService(deps: JevServiceDeps): JevService {
       sent = true;
       const result = await callJev({
         route,
-        state: request.state,
-        questions: request.questions,
+        payload: { state: request.state, questions: request.questions },
+        parse: (body) => parseAnswers(request.questions, body),
         timeoutMs: deadline - Date.now(),
         userAgent,
       });
@@ -685,6 +702,28 @@ export function createJevService(deps: JevServiceDeps): JevService {
   };
 
   return {
+    async reflex(id, payload) {
+      if (!deps.isEnabled()) return { skip: "disabled" };
+      if (inFlight >= MAX_IN_FLIGHT) return { skip: "busy" };
+      const timeoutMs = payload.assets ? BACKGROUND_TIMEOUT_MS : INTERACTIVE_TIMEOUT_MS;
+      const deadline = Date.now() + timeoutMs;
+      inFlight += 1;
+      try {
+        const route = await routeResolvers[id]({ feature: "cua" }, Date.now(), timeoutMs - MIN_ROUTE_BUDGET_MS);
+        if (!route) {
+          if (id === "bonus") return { skip: "no_account_server" };
+          return breakers.free.reason === "rate_limited" ? { skip: "free_spent" } : { ok: false, reason: "breaker_open" };
+        }
+        if ("skip" in route) return route;
+        return await callJev({
+          route, payload, userAgent, timeoutMs: Math.max(1, deadline - Date.now()),
+          parse: (body) => asRecord(asRecord(body)?.answers),
+        });
+      } finally {
+        inFlight -= 1;
+      }
+    },
+
     async decide<Q extends JevQuestions>(request: JevDecideRequest<Q>): Promise<JevAnswers<Q> | null> {
       try {
         return (await decideOnce(request)) as JevAnswers<Q> | null;
