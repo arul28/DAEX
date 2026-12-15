@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 type Fields = Record<string, unknown>;
 type Invoke = (args: Fields) => Promise<unknown>;
+type CuaRuntime = { sessionService?: { get(id: string): { laneId?: string | null } | null | undefined } };
 const record = (value: unknown): value is Fields => !!value && typeof value === "object" && !Array.isArray(value);
 // Native JSON encoders need not preserve dictionary order between walks.
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value, (_, item: unknown) =>
@@ -126,8 +127,8 @@ function guard(observation: Fields, web: boolean, allowEmpty = false) {
 
 // Only a driver advertising live AX checks may reuse an initial walk.
 // Other batches retain the full per-step observation and navigation guard.
-function pressTargets(plan: Step[], observation: Fields, current: ReturnType<typeof screen>) {
-  if (!observation.guardedPress || plan.length < 2 || !Array.isArray(observation.windows)
+function guardedButtons(observation: Fields) {
+  if (observation.guardedPress !== true || !Array.isArray(observation.windows)
       || observation.windows.length !== 1 || !record(observation.windows[0])) return null;
   const window = observation.windows[0];
   const nodes = elements(observation);
@@ -135,8 +136,13 @@ function pressTargets(plan: Step[], observation: Fields, current: ReturnType<typ
   // An unnamed title-bar toolbar alone (e.g. Calculator) is checked in AX.
   if (nodes.some((node) => /heading|navigationbar|webarea|tabgroup/i.test(String(node.role))
     || (node.role === "AXToolbar" && (node.title || node.label || node.identifier)))) return null;
-  const buttons = nodes.filter((node) => node.windowId === window.id
+  return nodes.filter((node) => node.windowId === window.id
     && node.enabled === true && node.role === "AXButton" && Array.isArray(node.actions) && node.actions.includes("AXPress"));
+}
+
+function pressTargets(plan: Step[], observation: Fields, current: ReturnType<typeof screen>) {
+  const buttons = plan.length >= 2 && guardedButtons(observation);
+  if (!buttons) return null;
   const handles: string[] = [];
   for (const { action, args } of plan) {
     if (action !== "click") return null;
@@ -160,7 +166,7 @@ function targetScope(domain: string, observation: Fields): Fields {
 
 /** The callback is the normal RPC path, including per-step authorization,
  * session holds, trace, proof ownership and usage. Never retry a write. */
-export async function runCuaAction(runtime: object, caller: string, call: Fields, invoke: Invoke, signal?: AbortSignal, services?: ReflexServices): Promise<unknown> {
+export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fields, invoke: Invoke, signal?: AbortSignal, services?: ReflexServices): Promise<unknown> {
   const { domain, action } = call;
   if (typeof domain !== "string" || !Object.hasOwn(methods, domain) || typeof action !== "string") return invoke(call);
   const input = record(call.args) ? call.args : {};
@@ -216,29 +222,42 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
     if (!record(result) || !record(result.result)) throw new Error(`No result from ${domain}.${method}.`);
     return result.result;
   };
-  const read = async (capture = false) => {
+  const read = async (capture = false, fresh = true): Promise<Fields> => {
     const observation = await send(observe, { ...base, includeScreenshot: capture, includeDiagnostics: false,
-      ...(web ? { batchGuard: true } : {}), ...(mobile ? { fresh: true } : {}) });
+      ...(web ? { batchGuard: true } : {}), ...(mobile && fresh ? { fresh: true } : {}) });
     if (mobile && (batch || goal)) {
       const app = await send("getForegroundApp", { ...base, ...targetScope(domain, observation) });
-      observation.foreground = app.noForegroundApp ? null : [app.bundleId ?? app.packageName, app.activity, app.pid];
+      return { ...observation, foreground: app.noForegroundApp ? null : [app.bundleId ?? app.packageName, app.activity, app.pid] };
     }
     return observation;
   };
   if (goal) {
     const { runCuaGoal } = await import("./cuaGoal");
+    // iOS snapshots carry a device id but no lane. RPC pins the device
+    // independently, and the fallback runner requires the bound chat's lane.
+    const chatLane = domain === "ios_simulator" && !input.laneId && services?.chatId
+      ? runtime.sessionService?.get(services.chatId)?.laneId : undefined;
     const result = await runCuaGoal({
       domain, input, services, web, mobile, signal,
       send: (method, args) => send(method, { ...base, ...args }),
-      read: async (capture) => {
-        const observation = await read(capture);
+      read: async (capture, fresh) => {
+        const observation = await read(capture, fresh);
         Object.assign(base, targetScope(domain, observation));
-        return observation;
+        return chatLane && !observation.laneId ? { ...observation, laneId: chatLane } : observation;
       },
-      describe: (observation) => ({
-        revision: hash([screen(observation).baseline.frameHash, observation.batchGuard, observation.foreground]),
-        elements: elements(observation), guard: guard(observation, web, true),
-      }),
+      canGuardPress: (observation, node) => domain === "mac_desktop" && !!guardedButtons(observation)?.includes(node),
+      describe: (observation) => {
+        // The desktop frame hash includes every pixel. Keep it for effect
+        // detection, but bind coordinate dispatch to the tree and a local patch.
+        const frameHash = domain === "mac_desktop" ? observation.frameHash : undefined;
+        const tree = frameHash == null ? observation : { ...observation, frameHash: undefined };
+        const dom = record(observation.dom) ? observation.dom : undefined;
+        const treeRevision = hash([screen(tree).baseline.frameHash, observation.revision, observation.batchGuard,
+          observation.foreground, observation.screen, observation.viewport, observation.display, dom?.text, dom?.textPreview,
+          mobile && [observation.width, observation.height]]);
+        return { treeRevision, revision: hash([treeRevision, frameHash]),
+          elements: elements(observation), guard: guard(observation, web, true) };
+      },
     });
     return { domain, action, result };
   }

@@ -1,5 +1,11 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { encode } from "jpeg-js";
 import { PNG } from "pngjs";
 import { afterEach, expect, it, vi } from "vitest";
+import { runCuaAction } from "../../../../../../ade-cli/src/services/cuaActions";
+import { localPerceptionService } from "../perception";
 import { BACKGROUND_UTILITY_CODEX_MODEL_ID } from "../../../../shared/backgroundUtilityModel";
 import { connectCuaAnalytics, flushCuaAnalytics, resetCuaAnalyticsForTesting } from "../../analytics/cuaProductAnalytics";
 import { createJevService } from "../../jev/jevService";
@@ -13,6 +19,7 @@ afterEach(() => {
   resetCuaAnalyticsForTesting();
   captureProblem.mockReset();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 function service(create = createJevService) {
@@ -44,7 +51,7 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
   };
   const calls: Array<{ url: string; headers: Headers; body: RequestBody }> = [];
   const replies = [
-    answer({ ...button, confidence: 0.69 }), answer(button),
+    answer({ ...button, confidence: 0.69 }), answer({ ...button, confidence: 0.69 }),
     answer(box), answer({ ...box, box: { left: 0.2, right: 0.3, top: 0.4, bottom: 0.6 } }),
   ];
   vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
@@ -84,10 +91,10 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
   expect(cropZoomRegion).toHaveBeenCalledWith(expect.anything(), { x: 420, y: 260, width: 360, height: 280 });
   expect(act).toHaveBeenCalledWith({ kind: "click", point: { x: 510, y: 400 } }, "v1");
   expect(recordHealedStep).toHaveBeenCalledWith(expect.objectContaining({ step: 0 }), act.mock.calls[0]![0], "", 0);
-  replies.push(answer(button, 0, 1), answer(box, 0, 0.69));
+  replies.push(answer({ ...button, choice: "none" }), answer(box, 0, 0.69));
   const invisible = { ...args, driver: { ...args.driver, observe: async () => ({ revision: "v2", elements: [] }) } };
   expect(await runReflexGoal(invisible)).toMatchObject({ status: "escalate", steps: 0 });
-  replies.push(answer(button), Response.json({ answers: { done: noul(1), risky: noul(0), visible: noul(0) } }));
+  replies.push(answer({ ...button, choice: "none" }), Response.json({ answers: { done: noul(1), risky: noul(0), visible: noul(0) } }));
   expect(await runReflexGoal(invisible)).toMatchObject({ status: "done", steps: 0, tier: "jev_vision" });
   expect(act).toHaveBeenCalledTimes(1);
   expect(recordHealedStep).toHaveBeenCalledTimes(1);
@@ -147,6 +154,198 @@ it.each([
   expect(await runReflexGoal(args)).toMatchObject(blocked);
   expect(act).not.toHaveBeenCalled();
   expect(captureFrame).not.toHaveBeenCalled();
+});
+
+type Fields = Record<string, unknown>;
+function drive(domain: string, goal: string, invoke: (method: string, args: Fields) => unknown,
+  decide?: (state: string) => { choice: string; confidence?: number; done?: number }, replay = false) {
+  const runtime = { sessionService: { get: () => ({ laneId: "lane" }) } };
+  const args = { goal, noReplay: !replay, laneId: domain === "ios_simulator" ? undefined : "lane" };
+  return runCuaAction(runtime, "caller", { domain, action: "do", args },
+    async ({ action, args }) => ({ action, result: invoke(String(action), args as Fields) }), undefined, {
+      projectId: "fixture", chatId: "chat", scout: false,
+      fallback: decide && (async (_, lane) => lane !== "lane" ? null : ({ provider: "codex", availableModels: [], runPrompt: async ({ prompt }) => ({
+        text: JSON.stringify({ confidence: 1, risky: 0, done: 0, ...decide(JSON.parse(prompt).state) }),
+      }) })),
+    });
+}
+
+it("grounds a missing canvas control in mobile pixels and stops on unsafe OCR or a changed target", async () => {
+  const image = (width: number, marker: number, jpeg: boolean) => {
+    const png = new PNG({ width, height: 360 });
+    png.data.fill(255);
+    for (let row = marker; row < marker + 10; row++) {
+      for (let col = marker; col < marker + 10; col++) png.data.writeUInt32BE(0x000000ff, (row * width + col) * 4);
+    }
+    const bytes = jpeg ? encode(png, 85).data : PNG.sync.write(png);
+    return "data:image/" + (jpeg ? "jpeg" : "png") + ";base64," + bytes.toString("base64");
+  };
+  const ocr = vi.spyOn(localPerceptionService, "ocr");
+  for (const mode of ["ios", "android", "canvas", "no-effect", "risk", "low", "moved", "resized", "dialog", "app", "revision", "viewport"]) {
+    const android = mode === "android";
+    const original = image(360, 4, android);
+    const live = image(mode === "resized" ? 380 : 360, mode === "moved" ? 180 : 40, android);
+    const taps: Fields[] = [];
+    const states: string[] = [];
+    const reads: unknown[] = [];
+    let captures = 0;
+    ocr.mockResolvedValue({ ok: true, available: true, imgW: 360, imgH: 360, ocrMs: 1, boxes: [
+      { text: "Noise", confidence: 0, cx: 70, cy: 70, w: 40, h: 20 },
+      { text: mode === "risk" ? "Delete workspace" : "Unscored", confidence: null, cx: 180, cy: 180, w: 50, h: 30 },
+      { text: "Draw", confidence: android ? 0.3 : 0.5, cx: 180, cy: 180, w: 40, h: 20 },
+    ] });
+    const output = await drive(android ? "android_emulator" : "ios_simulator", "Draw", (method, args) => {
+      const late = captures === 2;
+      if (method === "getForegroundApp") return { bundleId: late && mode === "app" ? "other" : "canvas" };
+      if (method === "getScreenSnapshot") {
+        reads.push(args.fresh);
+        return { deviceUdid: "device", viewport: { width: late && mode === "viewport" ? 320 : 180, height: 180 },
+          revision: late && mode === "revision" ? 2 : 1,
+          elements: [{ role: late && mode === "dialog" ? "Alert" : "Button", ref: "tab",
+            label: taps.length && mode !== "canvas" && mode !== "no-effect" ? "Drawn" : "Canvas" }] };
+      }
+      if (method === "frame") {
+        const dataUrl = taps.length && mode === "canvas" ? image(360, 180, false) : captures++ ? live : original;
+        return { dataUrl, width: 1, height: 1 };
+      }
+      taps.push({ method, ...args });
+      return { ok: true };
+    }, (state) => {
+      states.push(state);
+      if (taps.length) return { choice: "none", done: 1 };
+      return state.includes('"e1":"Canvas"') ? { choice: "none" } : { choice: "e1", confidence: mode === "low" ? 0.69 : 0.7 };
+    });
+    expect(states[1], mode).toContain('"e1":"Draw"');
+    expect(states[1]).not.toMatch(/Noise|Unscored|Delete workspace/);
+    expect(reads[0]).toBeUndefined();
+    expect(reads.slice(1).every((read) => read === true)).toBe(true);
+    if (mode === "ios" || android || mode === "canvas" || mode === "no-effect") {
+      const outcome = mode === "no-effect" ? { status: "escalate", reason: "unconfirmed" } : { status: "done" };
+      expect(output).toMatchObject({ result: { ...outcome, steps: 1 } });
+      expect(taps).toEqual([expect.objectContaining({ method: "tap", x: 90, y: 90 })]);
+    } else {
+      expect(taps, mode).toEqual([]);
+      expect(output).toMatchObject({ result: { status: mode === "low" ? "escalate" : "blocked_safety" } });
+    }
+  }
+});
+
+it("uses enabled iOS refs in order and stops after the Electron status confirms the last click", async () => {
+  const refs: string[] = [];
+  const states: string[] = [];
+  const result = await drive("ios_simulator", "Open General then About", (method, args) => {
+    if (method === "getForegroundApp") return { bundleId: "com.apple.Preferences" };
+    if (method === "getScreenSnapshot") return {
+      deviceUdid: "iphone", screen: { width: 390, height: 844, scale: 3 },
+      elements: [{ elementType: "Button", label: "General", ref: "disabled", metadata: { accessibility: { enabled: false } } },
+        { elementType: "Button", label: ["General", "About", "Back"][refs.length], ref: "id:" + refs.length,
+          frame: { x: 5, y: 15, width: 80, height: 40 }, metadata: { enabled: true } }],
+    };
+    refs.push((args.query as { ref: string }).ref);
+    return { ok: true };
+  }, (state) => {
+    states.push(state);
+    return { choice: "e1", done: refs.length === 2 ? 1 : 0 };
+  });
+  expect(result).toMatchObject({ result: { status: "done", steps: 2 } });
+  expect(refs).toEqual(["id:0", "id:1"]);
+  expect(JSON.parse(states[2].split("\n")[0]).history).toEqual([
+    { step: 0, kind: "click", label: "General" }, { step: 1, kind: "click", label: "About" },
+  ]);
+  const url = "https://settings.test/";
+  const session = { id: "session", cdpTargetId: "window" };
+  let saves = 0;
+  const observation = () => ({ sessionId: session.id, cdpTargetId: session.cdpTargetId, url,
+    batchGuard: JSON.stringify([1, url, []]), dom: { textKey: String(saves), elements: [{ handle: "save", label: "Save Appearance" }] } });
+  const saved = await drive("app_control", "Save Appearance", (method) => {
+    if (method === "observe") return observation();
+    if (method === "getSnapshot") return { url, session, elements: [
+      { role: "textbox", value: "private-input" }, { role: "status", label: "Appearance updated" },
+      { role: null, tagName: "div", value: null, label: "Saved: Dark Mode On" },
+    ] };
+    saves++;
+    return { ok: true, observation: observation() };
+  }, (state) => {
+    states.push(state);
+    return { choice: "e1", done: state.includes("Saved: Dark Mode On") ? 1 : 0 };
+  });
+  expect(saved).toMatchObject({ result: { status: "done", steps: 1 } });
+  expect(saves).toBe(1);
+  expect(states.at(-1)).toContain("Appearance updated");
+  expect(states.at(-1)).not.toContain("private-input");
+});
+
+it("rechecks a cached Android switch before replay can skip the only tap", async () => {
+  const home = mkdtempSync(join(tmpdir(), "reflex-toggle-"));
+  vi.stubEnv("ADE_HOME", home);
+  try {
+    let checked = false, enabled = true, taps = 0;
+    const model = vi.fn(() => ({ choice: "e1", done: checked ? 1 : 0 }));
+    const run = () => drive("android_emulator", "Turn on Dark Mode", (method, args) => {
+      if (method === "getForegroundApp") return { packageName: "settings" };
+      if (method === "getScreenSnapshot") {
+        const cached = taps > 0 && !args.fresh;
+        return { cached, elements: [{ ref: "dark", role: "switch", label: "Dark Mode",
+          enabled: cached || enabled, checked: cached || checked }] };
+      }
+      if (method !== "tapElement") throw new Error(method);
+      checked = !checked;
+      taps++;
+      return { ok: true };
+    }, model, true);
+    expect(await run()).toMatchObject({ result: { status: "done", steps: 1 } });
+    model.mockClear();
+    checked = false;
+    expect(await run()).toMatchObject({ result: { status: "done", tier: "replay", steps: 1 } });
+    expect(await run()).toMatchObject({ result: { status: "done", tier: "replay", steps: 0 } });
+    enabled = false;
+    expect(await run()).toMatchObject({ result: { status: "escalate", steps: 0 } });
+    expect(taps).toBe(2);
+    expect(model).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it("chains confirmed AX buttons with native checks and stops the chain on a sheet", async () => {
+  const home = mkdtempSync(join(tmpdir(), "reflex-chain-"));
+  vi.stubEnv("ADE_HOME", home);
+  try {
+    let value = 0, reads = 0, sheet = false;
+    const presses: Fields[] = [];
+    const model = vi.fn(() => ({ choice: "e" + (value + 1), done: value === 3 ? 1 : 0 }));
+    const observe = () => ({
+      id: ++reads, guardedPress: true, windows: [{ id: 7, bundleId: "calc" }],
+      elements: [...["Eight", "Plus", "Four"].map((label) => ({
+        label, handle: label, windowId: 7, enabled: true, role: "AXButton", actions: ["AXPress"],
+      })), { role: sheet && value === 2 ? "AXSheet" : "AXStaticText", value: String(value) }],
+    });
+    const run = () => {
+      value = reads = presses.length = 0;
+      return drive("mac_desktop", "Click Eight, Plus and Four", (method, args) => {
+        if (method === "observe") return observe();
+        presses.push(args);
+        value++;
+        return args.guardedPress ? { silent: true } : { observation: observe() };
+      }, model, true);
+    };
+    expect(await run()).toMatchObject({ result: { status: "done", steps: 3 } });
+    expect(reads).toBe(7);
+    model.mockClear();
+    expect(await run()).toMatchObject({ result: { status: "done", tier: "replay", steps: 3 } });
+    expect(presses.map(({ handle, guardedPress }) => [handle, guardedPress])).toEqual([
+      ["Eight", undefined], ["Plus", true], ["Four", true],
+    ]);
+    expect(reads).toBe(5);
+    sheet = true;
+    expect(await run()).toMatchObject({ result: { status: "blocked_safety" } });
+    expect(presses).toHaveLength(2);
+    expect(model).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 it("backs off both capped routes, keeps fallback on the session provider and sends only closed telemetry", async () => {

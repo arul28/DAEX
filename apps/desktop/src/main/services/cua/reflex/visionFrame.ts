@@ -1,5 +1,6 @@
 import type { ReflexFrame } from "../../../../shared/types/cuaReflex";
-import { imageDimensions } from "../../shared/imageDimensions";
+import { imageDimensions, webpDimensions } from "../../shared/imageDimensions";
+import { prepareImageForJevVision } from "../perception";
 
 const MAX_EDGE = 1568;
 const MIN_EDGE = 280;
@@ -9,11 +10,16 @@ const MIN_EDGE = 280;
 export async function fitVisionFrame(frame: ReflexFrame, maxBytes: number): Promise<Buffer | null> {
   const { bytes, width, height } = frame;
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const size = imageDimensions(data);
+  const size = imageDimensions(data) ?? webpDimensions(data);
   if (!size || size.width !== width || size.height !== height || maxBytes <= 0) return null;
   const short = Math.min(width, height);
   const long = Math.max(width, height);
   if (short < MIN_EDGE || long / short > MAX_EDGE / MIN_EDGE) return null;
+  if (data[0] === 0x52) {
+    const converted = await prepareImageForJevVision(data);
+    if (converted.content) return null;
+    return fitVisionFrame({ ...converted, bytes: converted.jpegBuffer }, maxBytes);
+  }
   if (long <= MAX_EDGE && data.length <= maxBytes) return data;
 
   const png = data[0] === 0x89;

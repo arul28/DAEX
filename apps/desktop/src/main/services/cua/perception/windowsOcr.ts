@@ -72,33 +72,37 @@ while ($true) {
     }
     if ($req.op -eq 'jpeg') {
       if (!$drawingReady) { Add-Type -AssemblyName System.Drawing; $drawingReady = $true }
-      if (!$req.width) {
+      # GDI+ does not read WebP. Use the installed WinRT codec for it.
+      if (!$req.width -and !($bytes.Length -ge 12 -and [Text.Encoding]::ASCII.GetString($bytes, 8, 4) -eq 'WEBP')) {
         $stream = [IO.MemoryStream]::new($bytes)
         $source = [Drawing.Bitmap]::new($stream)
       }
     }
     $format = [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8
     $alpha = [Windows.Graphics.Imaging.BitmapAlphaMode]::Ignore
+    # Preserve straight RGBA until Graphics.DrawImage blends it onto white.
+    if ($req.op -eq 'jpeg') { $alpha = [Windows.Graphics.Imaging.BitmapAlphaMode]::Straight }
     if ($req.width) {
-      # Preserve straight RGBA until Graphics.DrawImage blends it onto white.
-      if ($req.op -eq 'jpeg') { $alpha = [Windows.Graphics.Imaging.BitmapAlphaMode]::Straight }
       $raw = [Windows.Graphics.Imaging.SoftwareBitmap]::new(
         [Windows.Graphics.Imaging.BitmapPixelFormat]::Rgba8, $req.width, $req.height, $alpha)
       $raw.CopyFromBuffer([System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes))
       $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($raw, $format, $alpha)
-      if ($req.op -eq 'jpeg') {
-        $bitmap.CopyToBuffer([System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes))
-        $source = [Drawing.Bitmap]::new($req.width, $req.height)
-        $rect = [Drawing.Rectangle]::new(0, 0, $req.width, $req.height)
-        $bits = $source.LockBits($rect, [Drawing.Imaging.ImageLockMode]::WriteOnly, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
-        try { [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $bits.Scan0, $bytes.Length) }
-        finally { $source.UnlockBits($bits) }
-      }
     } elseif (!$source) {
       $stream = [IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream([IO.MemoryStream]::new($bytes))
       $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
       if ([long]$decoder.PixelWidth * $decoder.PixelHeight -gt 25000000) { throw 'size' }
       $bitmap = Await ($decoder.GetSoftwareBitmapAsync($format, $alpha)) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    }
+    if ($req.op -eq 'jpeg' -and $bitmap) {
+      $w = $bitmap.PixelWidth
+      $h = $bitmap.PixelHeight
+      if (!$req.width) { $bytes = [byte[]]::new($w * $h * 4) }
+      $bitmap.CopyToBuffer([System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions]::AsBuffer($bytes))
+      $source = [Drawing.Bitmap]::new($w, $h)
+      $rect = [Drawing.Rectangle]::new(0, 0, $w, $h)
+      $bits = $source.LockBits($rect, [Drawing.Imaging.ImageLockMode]::WriteOnly, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
+      try { [Runtime.InteropServices.Marshal]::Copy($bytes, 0, $bits.Scan0, $bytes.Length) }
+      finally { $source.UnlockBits($bits) }
     }
     if ($source) {
       $jpeg = Prepare-Jpeg $source $req

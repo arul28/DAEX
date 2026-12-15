@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { isEmbeddedAdeRuntime } from "../../shared/processExecution";
 import type { CropMeta, JevImage, PerceptionInput } from "../../../../shared/types/cuaPerception";
-import { imageDimensions, jpegDimensions } from "../../shared/imageDimensions";
+import { imageDimensions, jpegDimensions, webpDimensions } from "../../shared/imageDimensions";
 
 export type Frame = { bytes: Uint8Array; width: number; height: number; raw: boolean };
 export type Region = { centerX: number; centerY: number; targetW: number; targetH: number };
@@ -31,7 +31,7 @@ export async function readFrame(input: PerceptionInput): Promise<Frame> {
   } else {
     bytes = Buffer.from(input.buffer, input.byteOffset, input.byteLength);
   }
-  const size = imageDimensions(bytes);
+  const size = imageDimensions(bytes) ?? webpDimensions(bytes);
   if (!size?.width || !size.height || size.width * size.height > PIXEL_LIMIT ||
       bytes.length > PIXEL_LIMIT * 4) throw new Error("invalid_image");
   return { bytes, ...size, raw: false };
