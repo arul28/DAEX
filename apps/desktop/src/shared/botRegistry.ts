@@ -39,6 +39,9 @@ import {
   BOT_ACTIVITY_MAX_CHARS,
   BOT_ANIMALS,
   BOT_COLORS,
+  BOT_GROUPS_MAX,
+  BOT_GROUP_MEMBERS_MAX,
+  BOT_GROUP_NAME_MAX_CHARS,
   BOT_NAME_MAX_CHARS,
   BOT_PINS_MAX,
   BOT_REGISTRY_PARTS,
@@ -51,6 +54,7 @@ import {
   type BotBrain,
   type BotColorId,
   type BotCreatedBy,
+  type BotGroup,
   type BotHome,
   type BotId,
   type BotLook,
@@ -78,6 +82,8 @@ export function botSettingKey(part: BotRegistryPart, id: BotId): string {
 
 /** The account's pins row (`BotPins`): one key, not a part of one bot. */
 export const BOT_PINS_SETTING_KEY = `${BOT_SETTING_KEY_PREFIX}pins`;
+/** The account's groups row (`BotGroups`): one key, not a part of one bot. */
+export const BOT_GROUPS_SETTING_KEY = `${BOT_SETTING_KEY_PREFIX}groups`;
 
 const CHAT_PIN_PREFIX = "chat:";
 const PIN_PART_MAX = 200;
@@ -121,6 +127,63 @@ export function parseBotPins(value: unknown): string[] {
     if (parseBotPinId(id) && !out.includes(id as string)) out.push(id as string);
   }
   return out;
+}
+
+/** A group id (`grp_` + 8–32 lower-case letters/digits). */
+export const BOT_GROUP_ID_PATTERN = /^grp_[a-z0-9]{8,32}$/;
+
+/** A fresh group id: `grp_` + 16 lower-case hex characters. */
+export function newBotGroupId(): string {
+  const bytes = new Uint8Array(8);
+  const cryptoApi = (globalThis as { crypto?: { getRandomValues?: (array: Uint8Array) => Uint8Array } }).crypto;
+  if (cryptoApi?.getRandomValues) cryptoApi.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return `grp_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** A group name as shown: whitespace folded, cut at `BOT_GROUP_NAME_MAX_CHARS`. Null when nothing is left. */
+export function normalizeBotGroupName(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const name = value.replace(/\s+/g, " ").trim();
+  if (!name) return null;
+  return [...name].slice(0, BOT_GROUP_NAME_MAX_CHARS).join("");
+}
+
+/**
+ * The groups a `bots.groups` value holds, read tolerantly: entries this build
+ * can't read are dropped, repeats keep their first place, each item belongs
+ * to at most one group (its first), and at most `BOT_GROUPS_MAX` groups and
+ * `BOT_GROUP_MEMBERS_MAX` members each are kept. Anything that isn't a
+ * `BotGroups` reads as none.
+ */
+export function parseBotGroups(value: unknown): BotGroup[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  if ((value as { v?: unknown }).v !== 1) return [];
+  const raw = (value as { groups?: unknown }).groups;
+  if (!Array.isArray(raw)) return [];
+  const groups: BotGroup[] = [];
+  const seenIds = new Set<string>();
+  const seenMembers = new Set<string>();
+  for (const entry of raw) {
+    if (groups.length >= BOT_GROUPS_MAX) break;
+    if (!isRecordObject(entry)) continue;
+    const id = entry.id;
+    if (typeof id !== "string" || !BOT_GROUP_ID_PATTERN.test(id) || seenIds.has(id)) continue;
+    const name = normalizeBotGroupName(entry.name);
+    if (!name) continue;
+    const members: string[] = [];
+    if (Array.isArray(entry.members)) {
+      for (const member of entry.members) {
+        if (members.length >= BOT_GROUP_MEMBERS_MAX) break;
+        if (!parseBotPinId(member) || seenMembers.has(member as string)) continue;
+        members.push(member as string);
+        seenMembers.add(member as string);
+      }
+    }
+    seenIds.add(id);
+    groups.push({ id, name, ...(entry.collapsed === true ? { collapsed: true } : {}), members });
+  }
+  return groups;
 }
 
 /** The part and id a registry key names; `part` is null for a part this build does not know. */
@@ -769,9 +832,14 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
   type Parsed = { key: string; part: BotRegistryPart; id: BotId; row: BotRegistryRowInput };
   const parsed: Parsed[] = [];
   let pinned: string[] = [];
+  let rawGroups: BotGroup[] = [];
   for (const [key, row] of newest) {
     if (key === BOT_PINS_SETTING_KEY) {
       pinned = row.deleted ? [] : parseBotPins(row.value);
+      continue;
+    }
+    if (key === BOT_GROUPS_SETTING_KEY) {
+      rawGroups = row.deleted ? [] : parseBotGroups(row.value);
       continue;
     }
     if (row.deleted) continue;
@@ -884,5 +952,18 @@ export function parseBotRows(rows: readonly BotRegistryRowInput[]): BotRegistryP
   skipped.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   // A pinned scout that is gone is dropped here; a chat's pin is dropped by the list that can't find it.
   const pins = [...new Set(pinned.map((id) => (isBotId(id) ? merged[id] ?? id : id)))].filter((id) => !isBotId(id) || summaries.has(id));
-  return { bots, deleted, skipped, pins, ...(Object.keys(merged).length ? { merged } : {}) };
+  // The same for a group's members; a renamed repository's CTO maps to its one id, and an item stays in its first group.
+  const groupMembersSeen = new Set<string>();
+  const groups = rawGroups.map((group): BotGroup => {
+    const members: string[] = [];
+    for (const raw of group.members) {
+      const member = isBotId(raw) ? merged[raw] ?? raw : raw;
+      if (groupMembersSeen.has(member)) continue;
+      if (isBotId(member) && !summaries.has(member)) continue;
+      groupMembersSeen.add(member);
+      members.push(member);
+    }
+    return { ...group, members };
+  });
+  return { bots, deleted, skipped, pins, groups, ...(Object.keys(merged).length ? { merged } : {}) };
 }

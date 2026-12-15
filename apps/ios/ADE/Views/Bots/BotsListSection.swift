@@ -191,8 +191,36 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
   }
 }
 
-/// The scouts, as rows of their section, in desktop's order (`botRailOrder`):
-/// the ones waiting on the person, the pinned ones, then the rest.
+/// A read-only group header row on the phone (the desktop rail edits groups;
+/// the phone shows the account's groups and who is in them).
+struct ScoutsSectionHeaderRow: View {
+  let title: String
+  let count: Int
+  let ruleAbove: Bool
+
+  var body: some View {
+    HStack(spacing: 7) {
+      Text(title)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+      Text("\(count)")
+        .font(.caption.monospacedDigit())
+        .foregroundStyle(ADEColor.textMuted)
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, ADEKit.inset)
+    .padding(.top, 10)
+    .padding(.bottom, 2)
+    .botsListRow(ruleAbove: ruleAbove)
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isHeader)
+  }
+}
+
+/// The scouts, as rows of their section, in desktop's order: pinned first (in
+/// pin order), then the account's groups (scouts in each, in group order),
+/// then the rest (the ones waiting on the person, then the most recent).
 struct BotsListSection: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
@@ -211,20 +239,30 @@ struct BotsListSection: View {
     return store.bots.filter { needle.isEmpty || $0.name.lowercased().contains(needle) || ($0.project?.name.lowercased().contains(needle) ?? false) }
   }
 
-  private func ordered(_ matches: [BotSummary]) -> [BotSummary] {
+  private enum ListEntry: Identifiable {
+    case header(id: String, title: String, count: Int)
+    case bot(BotSummary)
+
+    var id: String {
+      switch self {
+      case .header(let id, _, _): return "h:\(id)"
+      case .bot(let bot): return "b:\(bot.id)"
+      }
+    }
+  }
+
+  private func sortedRest(_ matches: [BotSummary]) -> [BotSummary] {
     // Each date is read once, not per comparison.
     func at(_ text: String?) -> Date? { text.flatMap(BotRegistry.parseISODate) }
-    let pins = Dictionary(store.pins.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
     typealias Keyed = (bot: BotSummary, part: Int, key: Double)
     let keyed: [Keyed] = matches.map { bot in
       if bot.status?.needsYou == true {
         // The longest waiting first.
         return (bot, 0, (at(bot.status?.needsYouSince) ?? .distantFuture).timeIntervalSince1970)
       }
-      if let pin = pins[bot.id] { return (bot, 1, Double(pin)) }
       // The most recently active first.
       let last = at(bot.status?.lastReplyAt) ?? at(bot.record.createdAt) ?? .distantPast
-      return (bot, 2, -last.timeIntervalSince1970)
+      return (bot, 1, -last.timeIntervalSince1970)
     }
     return keyed.sorted { a, b in
       if a.part != b.part { return a.part < b.part }
@@ -232,6 +270,42 @@ struct BotsListSection: View {
       let order = a.bot.name.localizedCompare(b.bot.name)
       return order == .orderedSame ? a.bot.id < b.bot.id : order == .orderedAscending
     }.map(\.bot)
+  }
+
+  /// Pinned (pin order), each account group (member order), then the rest.
+  private func entries(_ matches: [BotSummary]) -> [ListEntry] {
+    let byId = Dictionary(matches.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let pins = Dictionary(store.pins.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+    var placed = Set<String>()
+    let pinned = matches
+      .compactMap { bot -> (BotSummary, Int)? in pins[bot.id].map { (bot, $0) } }
+      .sorted { $0.1 < $1.1 }
+      .map { entry -> BotSummary in
+        placed.insert(entry.0.id)
+        return entry.0
+      }
+    var groupSections: [(id: String, name: String, bots: [BotSummary])] = []
+    for group in store.groups {
+      var bots: [BotSummary] = []
+      for member in group.members {
+        guard let bot = byId[member], !placed.contains(bot.id) else { continue }
+        placed.insert(bot.id)
+        bots.append(bot)
+      }
+      if !bots.isEmpty { groupSections.append((group.id, group.name, bots)) }
+    }
+    let rest = sortedRest(matches.filter { !placed.contains($0.id) })
+    var out: [ListEntry] = []
+    if !pinned.isEmpty {
+      out.append(.header(id: "pinned", title: "Pinned", count: pinned.count))
+      out.append(contentsOf: pinned.map { .bot($0) })
+    }
+    for group in groupSections {
+      out.append(.header(id: "group:\(group.id)", title: group.name, count: group.bots.count))
+      out.append(contentsOf: group.bots.map { .bot($0) })
+    }
+    out.append(contentsOf: rest.map { .bot($0) })
+    return out
   }
 
   @ViewBuilder
@@ -371,8 +445,14 @@ struct BotsListSection: View {
         .buttonStyle(ADEKitRowButtonStyle())
         .botsListRow(ruleAbove: legacyCtoProjectName != nil)
       } else {
-        ForEach(Array(ordered(matches).enumerated()), id: \.element.id) { index, bot in
-          row(bot, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+        let list = entries(matches)
+        ForEach(Array(list.enumerated()), id: \.element.id) { index, entry in
+          switch entry {
+          case .header(_, let title, let count):
+            ScoutsSectionHeaderRow(title: title, count: count, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+          case .bot(let bot):
+            row(bot, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+          }
         }
       }
       if let line = store.pinError ?? (store.loaded && !store.bots.isEmpty ? store.lastError : nil) {

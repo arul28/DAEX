@@ -37580,9 +37580,9 @@ async function runServe(
       list: () => registry.read(),
       registryWrite: async (args?: unknown) => {
         const raw = isRecord(args) && "write" in args ? args.write : args;
-        // One part of one scout, or the account's pins (`daex scouts pin`).
+        // One part of one scout, or the account's pins and groups (`daex scouts pin`, the app's rail).
         const change = readBotRegistryChange(raw);
-        if (change.part !== "pins" && isBotDeleteWrite(change)) throw new Error(`Only the user deletes a ${BRAND.BOT_NOUN} (bots.deleteBot).`);
+        if (change.part !== "pins" && change.part !== "groups" && isBotDeleteWrite(change)) throw new Error(`Only the user deletes a ${BRAND.BOT_NOUN} (bots.deleteBot).`);
         await registry.write([change]);
         return { saved: true };
       },

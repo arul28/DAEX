@@ -2,27 +2,16 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { formatBrowserTabMentionToken } from "../../../shared/browserTabMention";
 import {
   AppWindow,
-  Archive,
-  ArrowCounterClockwise,
   ArrowLeft,
-  Copy,
   DotsThree,
   Globe,
-  PencilSimple,
-  PushPin,
-  PushPinSlash,
   SpinnerGap,
-  Stop,
   TerminalWindow,
-  Trash,
-  X,
 } from "@phosphor-icons/react";
 import { useLocation, useNavigate } from "react-router-dom";
 import type { AgentChatFileRef, AgentChatSession } from "../../../shared/types";
 import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice";
-import { ContextMenu, type ContextMenuEntry } from "../ui/ContextMenu";
-import { confirmDialog } from "../ui/dialog/confirm";
 import { showToast } from "../app/toast/toastStore";
 import type { AgentChatPaneComposerHandle } from "../chat/AgentChatPane";
 const AgentChatPane = React.lazy(() =>
@@ -37,7 +26,7 @@ const ChatBuiltInBrowserPanel = React.lazy(() =>
 const PersonalTerminalPanel = React.lazy(() =>
   import("./PersonalTerminalPanel").then((m) => ({ default: m.PersonalTerminalPanel })),
 );
-import { ProjectlessSidebar, type RailTop } from "./ProjectlessSidebar";
+import { ProjectlessSidebar, type RailScoutsConfig } from "./ProjectlessSidebar";
 import { ProjectSidebarSlotProvider } from "../app/projectSidebar/ProjectSidebarSlot";
 import { CHAT_HEADER_BUTTON, sessionPreview, sessionTitle } from "./sessionHelpers";
 import { SuggestionChips } from "./SuggestionChips";
@@ -71,7 +60,6 @@ import { useToolHoldFeed } from "../../state/toolHoldStore";
 import { BRAND } from "../../../shared/brand";
 import { botChatPinId } from "../../../shared/botRegistry";
 import { refreshBots, updateBotPins, useBotPins } from "../../state/botsStore";
-import { BotsFrontFaceIcon } from "../bots/BotsCluster";
 import type { BotId } from "../../../shared/types/bots";
 
 /** A hand-off card's Take over opens the browser beside a personal chat. */
@@ -101,25 +89,8 @@ const CHAT_SUGGESTIONS: ReadonlyArray<{ label: string; prefill: string }> = [
   { label: "Plan from my notes", prefill: "Turn these notes into an action plan:\n" },
 ];
 
-const EMPTY_SELECTION: ReadonlySet<string> = new Set();
-/** Same look as the Work sidebar's selection toolbar. */
-const BULK_ACTION_BUTTON_CLASS =
-  "inline-flex h-6 items-center gap-1 rounded-md px-1.5 font-sans text-[10px] font-medium text-muted-fg transition-colors hover:bg-fg/[0.04] hover:text-fg";
-const BULK_DESTRUCTIVE_BUTTON_CLASS =
-  "inline-flex h-6 items-center gap-1 rounded-md px-1.5 font-sans text-[10px] font-medium text-red-300/75 transition-colors hover:bg-red-500/10 hover:text-red-200";
-
-/** A row's menu: the rows it acts on (one, or the whole multi-selection) and where it opened. */
-type RowMenuState = { x: number; y: number; anchorId: string; targetIds: string[] } | null;
-
 function errorDetail(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason);
-}
-
-/** Copy from a menu that has already closed, so a refused write still says so. */
-function copyToClipboard(text: string, what: string): void {
-  void navigator.clipboard.writeText(text).catch(() => {
-    showToast({ title: `Could not copy ${what}`, tone: "error" });
-  });
 }
 
 /** The chat last open, across every machine, kept as its row id. */
@@ -128,12 +99,12 @@ const LAST_OPEN_SCOPE = "all-machines";
 export type PersonalChatsPageProps = {
   standalone?: boolean;
   /**
-   * The Scouts tab embeds this page: its one rail lists the scouts above the
-   * chats (`railTop`, given the search), "New" offers a scout too, and while
-   * a scout is open `content` takes the chat pane's place. Picking a chat or
-   * starting one calls `onChatOpened` (the tab goes back to its chat route).
+   * The Scouts tab embeds this page: its one rail lists the scouts and the
+   * chats together (`railScouts`), "New" offers a scout too, and while a scout
+   * is open `content` takes the chat pane's place. Picking a chat or starting
+   * one calls `onChatOpened` (the tab goes back to its chat route).
    */
-  railTop?: (query: string) => RailTop;
+  railScouts?: RailScoutsConfig;
   content?: React.ReactNode | null;
   onChatOpened?: () => void;
   onNewBot?: () => void;
@@ -149,7 +120,7 @@ export type PersonalChatsPageProps = {
 
 export function PersonalChatsPage({
   standalone = false,
-  railTop,
+  railScouts,
   content = null,
   onChatOpened,
   onNewBot,
@@ -213,12 +184,7 @@ export function PersonalChatsPage({
   }, []);
   const [query, setQuery] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [rowMenu, setRowMenu] = useState<RowMenuState>(null);
-  // Rows picked with shift / cmd / ctrl-click. Separate from `selectedId`
-  // (the chat open in the pane), as in the Work sidebar.
-  const [multiSelectedIds, setMultiSelectedIds] = useState<ReadonlySet<string>>(EMPTY_SELECTION);
-  const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
-  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [headerMenuRequest, setHeaderMenuRequest] = useState<{ rowId: string; x: number; y: number; token: number } | null>(null);
   const [toolPanel, setToolPanel] = useState<ToolPanel>(null);
   const [mobileListOpen, setMobileListOpen] = useState(true);
   // A narrow window overlays the rail on the pane. With a scout or a scout's
@@ -293,19 +259,6 @@ export function PersonalChatsPage({
     setPaneGeneration((value) => value + 1);
   }, [loadByMachine, machines, machinesSettled, readMachineIds, sessions]);
 
-  // Switching between live and archived chats clears the rail's selection; the open chat stays open.
-  const archivedViewInitializedRef = useRef(false);
-  useEffect(() => {
-    if (!archivedViewInitializedRef.current) {
-      archivedViewInitializedRef.current = true;
-      return;
-    }
-    setMultiSelectedIds(EMPTY_SELECTION);
-    setSelectionAnchorId(null);
-    setRowMenu(null);
-    setRenamingId(null);
-  }, [showArchived]);
-
   // A link opens beside the chat when the Browser panel is already showing
   // there. Otherwise, with the Browser tab open, it opens in that tab: the
   // same personal tabs, full size. With neither, the panel opens here. A
@@ -369,7 +322,6 @@ export function PersonalChatsPage({
     rememberLastOpenChat(LAST_OPEN_SCOPE, rowId);
     setSelectedId(rowId);
     setPaneGeneration((value) => value + 1);
-    setRowMenu(null);
     setMobileListOpen(false);
   }, []);
 
@@ -419,17 +371,6 @@ export function PersonalChatsPage({
     (session: PersonalChatRow) => botChatPinId(machineKeyById.get(session.machineId) ?? null, session.sessionId),
     [machineKeyById],
   );
-  const pinOrder = useMemo(() => {
-    const order = new Map<string, number>();
-    if (accountPins.length === 0) return order;
-    const place = new Map(accountPins.map((id, index) => [id, index] as const));
-    for (const session of sessions) {
-      const pinId = pinIdOf(session);
-      const at = pinId ? place.get(pinId) : undefined;
-      if (at !== undefined) order.set(session.rowId, at);
-    }
-    return order;
-  }, [accountPins, pinIdOf, sessions]);
   // A chat that became a scout: its pin (if any) now names the scout, and its
   // machine is read again. Done once per adopted chat.
   const adoptedHandledRef = useRef(new Set<string>());
@@ -453,38 +394,11 @@ export function PersonalChatsPage({
     }
   }, [adopted, listedSessions, pinIdOf, refreshMachine, selectSession]);
 
-  const pinnedRows = useMemo(
-    () => filtered.filter((session) => pinOrder.has(session.rowId))
-      .sort((left, right) => pinOrder.get(left.rowId)! - pinOrder.get(right.rowId)!),
-    [filtered, pinOrder],
-  );
-  // The rail's chats in the order they are drawn, pinned ones first: what a
-  // shift-click range and the arrow keys walk.
-  const railRows = useMemo(
-    () => [...pinnedRows, ...filtered.filter((session) => !pinOrder.has(session.rowId))],
-    [filtered, pinOrder, pinnedRows],
-  );
-  const orderedIds = useMemo(() => railRows.map((session) => session.rowId), [railRows]);
   const sessionsById = useMemo(
     () => new Map(sessions.map((session) => [session.rowId, session] as const)),
     [sessions],
   );
-
-  // A selected row that leaves the rail (deleted, archived elsewhere, filtered
-  // out by search) leaves the selection with it.
-  useEffect(() => {
-    const visible = new Set(orderedIds);
-    setMultiSelectedIds((current) => {
-      if (current.size === 0) return current;
-      const next = new Set([...current].filter((id) => visible.has(id)));
-      return next.size === current.size ? current : next;
-    });
-  }, [orderedIds]);
-
-  const clearSelection = useCallback(() => {
-    setMultiSelectedIds(EMPTY_SELECTION);
-    setSelectionAnchorId(null);
-  }, []);
+  const browserAvailable = !isWebClientMode() && Boolean(window.ade?.builtInBrowser);
 
   /**
    * Runs one action over every chat it names, each on its own machine: one
@@ -496,7 +410,6 @@ export function PersonalChatsPage({
     rowIds: string[],
     action: (target: { machineId: string; sessionId: string }) => Promise<unknown>,
   ): Promise<string[]> => {
-    setRowMenu(null);
     setError(null);
     const succeeded: string[] = [];
     const touchedMachines = new Set<string>();
@@ -522,374 +435,63 @@ export function PersonalChatsPage({
     return succeeded;
   }, [refreshMachine]);
 
-  const removeChats = useCallback(async (ids: string[], action: "archive" | "unarchive" | "delete") => {
+  const archiveChats = useCallback(async (ids: string[], unarchive: boolean) => {
     if (ids.length === 0) return;
-    if (action === "delete") {
-      const only = ids.length === 1 ? sessionsById.get(ids[0]!) : undefined;
-      const confirmed = await confirmDialog({
-        title: ids.length === 1
-          ? `Delete "${only ? sessionTitle(only) : "this chat"}"?`
-          : `Delete ${ids.length} chats?`,
-        message: ids.length === 1
-          ? "This permanently removes the chat and its history."
-          : "This permanently removes the selected chats and their history.",
-        confirmLabel: "Delete",
-        destructive: true,
-      });
-      if (!confirmed) return;
-    }
-    const pinIds = new Map(ids.map((id) => {
-      const session = sessionsById.get(id);
-      return [id, session ? pinIdOf(session) : null] as const;
-    }));
+    const action = unarchive ? "unarchive" : "archive";
     const done = await runChatAction(action, ids, ({ machineId, sessionId }) =>
       callPersonalOn<void>(machineId, action, { sessionId }));
-    // A deleted chat takes its pin with it (an archived one keeps it for when it comes back).
-    const unpin = action === "delete" ? done.map((id) => pinIds.get(id)).filter((id): id is string => id != null) : [];
-    if (unpin.some((id) => accountPins.includes(id))) {
-      void updateBotPins((current) => current.filter((id) => !unpin.includes(id))).catch(() => undefined);
+    // An archived chat leaves the pane; an unarchived one stays open.
+    if (!unarchive && selectedId && done.includes(selectedId)) selectSession(null);
+  }, [runChatAction, selectSession, selectedId]);
+
+  /** Deletes chats after the rail's confirm; unpins them and clears the pane if they were open. */
+  const deleteChats = useCallback(async (ids: string[]): Promise<string[]> => {
+    if (ids.length === 0) return [];
+    const pinIds = ids.map((id) => {
+      const session = sessionsById.get(id);
+      return session ? pinIdOf(session) : null;
+    }).filter((id): id is string => id != null);
+    const done = await runChatAction("delete", ids, ({ machineId, sessionId }) =>
+      callPersonalOn<void>(machineId, "delete", { sessionId }));
+    // A deleted chat takes its pin with it.
+    if (pinIds.some((id) => accountPins.includes(id))) {
+      void updateBotPins((current) => current.filter((id) => !pinIds.includes(id))).catch(() => undefined);
     }
-    // An archived or deleted chat leaves the pane; an unarchived one stays open.
-    if (selectedId && done.includes(selectedId) && action !== "unarchive") selectSession(null);
-    setMultiSelectedIds((current) => {
-      if (!done.some((id) => current.has(id))) return current;
-      return new Set([...current].filter((id) => !done.includes(id)));
-    });
+    if (selectedId && done.includes(selectedId)) selectSession(null);
+    return done;
   }, [accountPins, pinIdOf, runChatAction, selectSession, selectedId, sessionsById]);
 
-  const renameSession = useCallback((rowId: string, title: string) => {
-    setRenamingId(null);
-    void runChatAction("rename", [rowId], ({ machineId, sessionId }) =>
+  const renameSession = useCallback(async (rowId: string, title: string) => {
+    await runChatAction("rename", [rowId], ({ machineId, sessionId }) =>
       callPersonalOn(machineId, "updateSession", { sessionId, title, manuallyNamed: true }));
   }, [runChatAction]);
-
-  /** Pins or unpins chats on the account: new pins go to the end of the pinned list. */
-  const setPinned = useCallback((rows: readonly PersonalChatRow[], pinned: boolean) => {
-    setRowMenu(null);
-    setError(null);
-    const pinIds = rows.map(pinIdOf).filter((id): id is string => id != null);
-    if (pinIds.length === 0) return;
-    void updateBotPins((current) => (pinned
-      ? [...current, ...pinIds.filter((id) => !current.includes(id))]
-      : current.filter((id) => !pinIds.includes(id))))
-      .catch((reason) => setError(`Could not ${pinned ? "pin" : "unpin"} ${rows.length === 1 ? "this chat" : "those chats"}: ${errorDetail(reason)}`));
-  }, [pinIdOf]);
 
   const stopChats = useCallback((ids: string[]) => {
     void runChatAction("stop", ids, ({ machineId, sessionId }) => callPersonalOn(machineId, "interrupt", { sessionId }));
   }, [runChatAction]);
 
-  /** Selected rows, in rail order. */
-  const selectedRowIds = useMemo(
-    () => orderedIds.filter((id) => multiSelectedIds.has(id)),
-    [multiSelectedIds, orderedIds],
-  );
+  const openChatRow = useCallback((rowId: string) => {
+    selectSession(rowId);
+    onChatOpened?.();
+  }, [onChatOpened, selectSession]);
 
-  /**
-   * Plain click opens the chat. Shift-click selects the range from the anchor;
-   * cmd-click (ctrl-click on Windows and Linux) adds or removes one row. The
-   * chat already open counts as the first pick, so cmd-clicking a second row
-   * selects both.
-   */
-  const handleRowClick = useCallback((id: string, event: React.MouseEvent) => {
-    const useRange = event.shiftKey;
-    const useToggle = event.metaKey || event.ctrlKey;
-    if (useRange) {
-      const anchorId = [selectionAnchorId, selectedId, id]
-        .find((candidate) => candidate != null && orderedIds.includes(candidate)) ?? id;
-      const from = orderedIds.indexOf(anchorId);
-      const to = orderedIds.indexOf(id);
-      if (from >= 0 && to >= 0) {
-        const [start, end] = from <= to ? [from, to] : [to, from];
-        setMultiSelectedIds(new Set(orderedIds.slice(start, end + 1)));
-        setSelectionAnchorId(anchorId);
-        return;
-      }
-    }
-    if (useToggle || useRange) {
-      setMultiSelectedIds((current) => {
-        const next = new Set(current);
-        if (next.size === 0 && selectedId && selectedId !== id && orderedIds.includes(selectedId)) next.add(selectedId);
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
-        return next;
-      });
-      setSelectionAnchorId(id);
-      return;
-    }
-    clearSelection();
-    setSelectionAnchorId(id);
-    selectSession(id);
-  }, [clearSelection, orderedIds, selectSession, selectedId, selectionAnchorId]);
+  const openChatInBrowserTabRow = useCallback((rowId: string) => {
+    const session = sessionsById.get(rowId);
+    if (!session || !browserAvailable) return;
+    void openChatInBrowserTab(session.sessionId, browserDockTargetKey, navigate)
+      .catch((reason) => setError(errorDetail(reason)));
+  }, [browserAvailable, browserDockTargetKey, navigate, sessionsById]);
 
-  // Right-clicking a row inside a multi-selection acts on the selection, the
-  // way the Work sidebar (and Finder) does; any other row gets its own menu.
-  const openRowMenu = useCallback((id: string, position: { x: number; y: number }) => {
-    const targetIds = multiSelectedIds.size > 1 && multiSelectedIds.has(id) ? selectedRowIds : [id];
-    setRowMenu({ ...position, anchorId: id, targetIds });
-  }, [multiSelectedIds, selectedRowIds]);
-
-  const browserAvailable = !isWebClientMode() && Boolean(window.ade?.builtInBrowser);
-
-  const rowMenuEntries = useMemo((): ContextMenuEntry[] => {
-    if (!rowMenu) return [];
-    const targets = rowMenu.targetIds
-      .map((id) => sessionsById.get(id))
-      .filter((session): session is PersonalChatRow => session != null);
-    if (targets.length === 0) return [];
-    const ids = targets.map((session) => session.rowId);
-    const total = targets.length;
-    const hint = (count: number) => (total > 1 && count < total ? `${count} of ${total}` : undefined);
-    const pinnable = targets.filter((session) => pinIdOf(session) != null);
-    const unpinned = pinnable.filter((session) => !pinOrder.has(session.rowId));
-    const running = targets.filter((session) => session.status === "active").map((session) => session.rowId);
-    const archived = targets.filter((session) => session.archivedAt).map((session) => session.rowId);
-    const live = targets.filter((session) => !session.archivedAt).map((session) => session.rowId);
-    const plural = total > 1 ? ` ${total}` : "";
-    const single = total === 1 ? targets[0]! : null;
-
-    return [
-      ...(total > 1 ? [{ kind: "label" as const, key: "count", label: `${total} selected` }] : []),
-      ...(single
-        ? [{
-            kind: "item" as const,
-            key: "rename",
-            label: "Rename",
-            icon: PencilSimple,
-            onSelect: () => setRenamingId(single.rowId),
-          }]
-        : []),
-      ...(pinnable.length
-        ? [unpinned.length
-            ? {
-                kind: "item" as const,
-                key: "pin",
-                label: "Pin",
-                icon: PushPin,
-                hint: hint(unpinned.length),
-                onSelect: () => setPinned(unpinned, true),
-              }
-            : {
-                kind: "item" as const,
-                key: "unpin",
-                label: "Unpin",
-                icon: PushPinSlash,
-                onSelect: () => setPinned(pinnable, false),
-              }]
-        : []),
-      ...(single && onMakeScout && !single.archivedAt
-        ? [{
-            kind: "item" as const,
-            key: "make-scout",
-            label: `Make this a ${BRAND.BOT_NOUN}`,
-            icon: BotsFrontFaceIcon,
-            title: `The chat and its history become a ${BRAND.BOT_NOUN}'s chat, living on ${machines.find((machine) => machine.id === single.machineId)?.name ?? "its machine"}`,
-            onSelect: () => {
-              setRowMenu(null);
-              onMakeScout({
-                machineId: single.machineId,
-                machineKey: machineKeyById.get(single.machineId) ?? null,
-                machineName: machines.find((machine) => machine.id === single.machineId)?.name ?? "its machine",
-                sessionId: single.sessionId,
-                title: sessionTitle(single),
-              });
-            },
-          }]
-        : []),
-      ...(running.length
-        ? [{
-            kind: "item" as const,
-            key: "stop",
-            label: "Stop",
-            icon: Stop,
-            hint: hint(running.length),
-            title: "Stop the turn in progress",
-            onSelect: () => stopChats(running),
-          }]
-        : []),
-      // The Browser tab's dock runs on the window's machine, so only its chats go there.
-      ...(single && browserAvailable && single.machineId === boundMachineId
-        ? [{
-            kind: "item" as const,
-            key: "browser-tab",
-            label: "Open in the Browser tab",
-            icon: AppWindow,
-            onSelect: () => {
-              void openChatInBrowserTab(single.sessionId, browserDockTargetKey, navigate)
-                .catch((reason) => setError(errorDetail(reason)));
-            },
-          }]
-        : []),
-      { kind: "separator", key: "copy-sep" },
-      {
-        kind: "item",
-        key: "copy-id",
-        label: total > 1 ? "Copy chat IDs" : "Copy chat ID",
-        icon: Copy,
-        onSelect: () => copyToClipboard(targets.map((session) => session.sessionId).join("\n"), total > 1 ? "chat IDs" : "chat ID"),
-      },
-      ...(total > 1
-        ? [{ kind: "item" as const, key: "clear", label: "Clear selection", icon: X, onSelect: clearSelection }]
-        : []),
-      { kind: "separator", key: "remove-sep" },
-      ...(live.length
-        ? [{
-            kind: "item" as const,
-            key: "archive",
-            label: `Archive${plural}`,
-            icon: Archive,
-            hint: hint(live.length),
-            onSelect: () => void removeChats(live, "archive"),
-          }]
-        : []),
-      ...(archived.length
-        ? [{
-            kind: "item" as const,
-            key: "unarchive",
-            label: `Unarchive${plural}`,
-            icon: ArrowCounterClockwise,
-            hint: hint(archived.length),
-            onSelect: () => void removeChats(archived, "unarchive"),
-          }]
-        : []),
-      {
-        kind: "item",
-        key: "delete",
-        label: total > 1 ? `Delete ${total}…` : "Delete…",
-        icon: Trash,
-        danger: true,
-        onSelect: () => void removeChats(ids, "delete"),
-      },
-    ];
-  }, [
-    browserAvailable,
-    clearSelection,
-    machineKeyById,
-    machines,
-    navigate,
-    onMakeScout,
-    pinIdOf,
-    pinOrder,
-    removeChats,
-    rowMenu,
-    sessionsById,
-    setPinned,
-    stopChats,
-    boundMachineId,
-    browserDockTargetKey,
-  ]);
-
-  const focusRow = useCallback((id: string) => {
-    const row = Array.from(document.querySelectorAll<HTMLElement>("[data-chat-row-id]"))
-      .find((element) => element.dataset.chatRowId === id);
-    const button = row?.querySelector<HTMLButtonElement>("button");
-    button?.focus();
-    button?.scrollIntoView({ block: "nearest" });
-  }, []);
-
-  /**
-   * Keys on a focused row: arrows move focus (shift extends the selection),
-   * Enter opens (the row is a button), Delete or Backspace deletes the
-   * selection or the focused row after a confirm, Escape clears the selection,
-   * cmd/ctrl+A selects every listed chat. Typing in the rename field is left alone.
-   */
-  const handleListKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    const target = event.target as HTMLElement;
-    if (target.closest("input, textarea, [contenteditable='true']")) return;
-    const rowId = target.closest<HTMLElement>("[data-chat-row-id]")?.dataset.chatRowId ?? null;
-    const mod = event.metaKey || event.ctrlKey;
-    switch (event.key) {
-      case "Escape": {
-        if (multiSelectedIds.size === 0) return;
-        event.preventDefault();
-        clearSelection();
-        return;
-      }
-      case "Delete":
-      case "Backspace": {
-        const ids = selectedRowIds.length ? selectedRowIds : rowId ? [rowId] : [];
-        if (ids.length === 0) return;
-        event.preventDefault();
-        void removeChats(ids, "delete");
-        return;
-      }
-      case "ArrowDown":
-      case "ArrowUp": {
-        if (orderedIds.length === 0) return;
-        event.preventDefault();
-        const from = rowId ?? selectedId;
-        const index = from ? orderedIds.indexOf(from) : -1;
-        const step = event.key === "ArrowDown" ? 1 : -1;
-        const nextIndex = index < 0
-          ? (step > 0 ? 0 : orderedIds.length - 1)
-          : Math.min(orderedIds.length - 1, Math.max(0, index + step));
-        const nextId = orderedIds[nextIndex]!;
-        if (event.shiftKey) {
-          const anchorId = [selectionAnchorId, from]
-            .find((candidate) => candidate != null && orderedIds.includes(candidate)) ?? nextId;
-          const anchorIndex = orderedIds.indexOf(anchorId);
-          const [start, end] = anchorIndex <= nextIndex ? [anchorIndex, nextIndex] : [nextIndex, anchorIndex];
-          setMultiSelectedIds(new Set(orderedIds.slice(start, end + 1)));
-          setSelectionAnchorId(anchorId);
-        }
-        focusRow(nextId);
-        return;
-      }
-      case "a":
-      case "A": {
-        if (!mod || orderedIds.length === 0) return;
-        event.preventDefault();
-        setMultiSelectedIds(new Set(orderedIds));
-        setSelectionAnchorId(orderedIds[0]!);
-        return;
-      }
-      default:
-    }
-  }, [clearSelection, focusRow, multiSelectedIds.size, orderedIds, removeChats, selectedId, selectedRowIds, selectionAnchorId]);
-
-  const selectedRows = selectedRowIds
-    .map((id) => sessionsById.get(id))
-    .filter((session): session is PersonalChatRow => session != null);
-  const selectionToolbar = selectedRows.length > 0 ? (
-    <div
-      className="mx-3 mb-2 flex min-h-8 flex-wrap items-center gap-0.5 border-t border-fg/[0.06] px-1 pt-1"
-      data-testid="personal-chats-selection-toolbar"
-    >
-      <span className="min-w-0 flex-1 truncate px-1 font-sans text-[10px] font-medium tabular-nums text-muted-fg/70">
-        {selectedRows.length} selected
-      </span>
-      {selectedRows.some((session) => !pinOrder.has(session.rowId) && pinIdOf(session) != null) ? (
-        <button
-          type="button"
-          className={BULK_ACTION_BUTTON_CLASS}
-          onClick={() => setPinned(selectedRows.filter((session) => !pinOrder.has(session.rowId)), true)}
-        >
-          <PushPin size={10} /> Pin
-        </button>
-      ) : null}
-      {showArchived ? (
-        <button type="button" className={BULK_ACTION_BUTTON_CLASS} onClick={() => void removeChats(selectedRowIds, "unarchive")}>
-          <ArrowCounterClockwise size={10} /> Unarchive
-        </button>
-      ) : (
-        <button type="button" className={BULK_ACTION_BUTTON_CLASS} onClick={() => void removeChats(selectedRowIds, "archive")}>
-          <Archive size={10} /> Archive
-        </button>
-      )}
-      <button type="button" className={BULK_DESTRUCTIVE_BUTTON_CLASS} onClick={() => void removeChats(selectedRowIds, "delete")}>
-        <Trash size={10} /> Delete {selectedRows.length}
-      </button>
-      <button
-        type="button"
-        className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-fg/50 transition-colors hover:bg-fg/[0.04] hover:text-fg"
-        onClick={clearSelection}
-        aria-label="Clear selected chats"
-        title="Clear selection"
-      >
-        <X size={10} />
-      </button>
-    </div>
-  ) : null;
+  const requestMakeScout = useCallback((session: PersonalChatRow) => {
+    if (!onMakeScout) return;
+    onMakeScout({
+      machineId: session.machineId,
+      machineKey: machineKeyById.get(session.machineId) ?? null,
+      machineName: machines.find((machine) => machine.id === session.machineId)?.name ?? "its machine",
+      sessionId: session.sessionId,
+      title: sessionTitle(session),
+    });
+  }, [machineKeyById, machines, onMakeScout]);
 
   // A chat that is browsing, or the one docked in the Browser tab, is one
   // click from its page there. The dock runs on the window's machine.
@@ -909,13 +511,6 @@ export function PersonalChatsPage({
   );
   const title = selectedSession ? sessionTitle(selectedSession) : "New chat";
 
-  const onRailRowClick = useCallback((id: string, event: React.MouseEvent) => {
-    handleRowClick(id, event);
-    // A plain click opens the chat: the Scouts tab leaves a scout for it.
-    if (!event.shiftKey && !event.metaKey && !event.ctrlKey) onChatOpened?.();
-  }, [handleRowClick, onChatOpened]);
-  const cancelRename = useCallback(() => setRenamingId(null), []);
-
   const closeMobileList = useCallback(() => setMobileListOpen(false), []);
 
   return (
@@ -930,38 +525,29 @@ export function PersonalChatsPage({
             standalone={standalone}
             unreadMachines={unreadMachines}
             onRetryMachines={() => { for (const machine of unreadMachines) void refreshMachine(machine.id); }}
-            rows={railRows}
-            pinnedIds={pinOrder}
+            rows={filtered}
+            pinIdOf={pinIdOf}
             loading={loading}
             query={query}
             onQueryChange={setQuery}
             selectedId={content ? null : selectedId}
-            multiSelectedIds={multiSelectedIds}
-            onRowClick={onRailRowClick}
-            onRowContextMenu={openRowMenu}
-            menuOpenId={rowMenu?.anchorId ?? null}
-            renamingId={renamingId}
-            onRenameCommit={renameSession}
-            onRenameCancel={cancelRename}
+            onOpenChat={openChatRow}
+            onRenameChat={renameSession}
+            onArchiveChats={archiveChats}
+            onStopChats={stopChats}
+            onDeleteChats={deleteChats}
+            onOpenInBrowserTab={browserAvailable ? openChatInBrowserTabRow : undefined}
+            browserAvailable={browserAvailable}
+            boundMachineId={boundMachineId}
+            onMakeScoutChat={onMakeScout ? requestMakeScout : undefined}
             showArchived={showArchived}
             onToggleArchived={() => setShowArchived((current) => !current)}
-            selectionToolbar={selectionToolbar}
-            onListKeyDown={handleListKeyDown}
-            onNewChat={() => { clearSelection(); selectSession(null); onChatOpened?.(); }}
+            onNewChat={() => { selectSession(null); onChatOpened?.(); }}
             onNewBot={onNewBot}
-            railTop={railTop?.(query)}
             onBack={() => navigate("/work")}
             mobileListOpen={mobileListOpen}
-          />
-        )}
-        contextMenu={(
-          <ContextMenu
-            menu={rowMenu && rowMenuEntries.length ? rowMenu : null}
-            entries={rowMenuEntries}
-            onClose={() => setRowMenu(null)}
-            label={rowMenu && rowMenu.targetIds.length > 1 ? `${rowMenu.targetIds.length} selected chats` : "Chat actions"}
-            testId="personal-chats-row-menu"
-            portal
+            railScouts={railScouts}
+            openRowMenuRequest={headerMenuRequest}
           />
         )}
         content={content}
@@ -986,7 +572,7 @@ export function PersonalChatsPage({
               type="button"
               onClick={(event) => {
                 const rect = event.currentTarget.getBoundingClientRect();
-                setRowMenu({ x: rect.right - 200, y: rect.bottom + 4, anchorId: listedSelectedSession.rowId, targetIds: [listedSelectedSession.rowId] });
+                setHeaderMenuRequest({ rowId: listedSelectedSession.rowId, x: rect.right - 200, y: rect.bottom + 4, token: Date.now() });
               }}
               className={CHAT_HEADER_BUTTON}
               title="Chat actions"

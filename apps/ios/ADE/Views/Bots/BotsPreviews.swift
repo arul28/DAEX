@@ -91,6 +91,15 @@ enum BotsPreviewData {
     rows.append(BotRegistryRowInput(scope: BotRegistry.scope, key: BotRegistry.pinsKey, value: [
       "v": 1, "ids": [docsId, "chat:fixture-studio:pc-2", depsId],
     ] as [String: Any], updatedAt: iso(minutesAgo: 1)))
+    // A group holding a scout and a plain chat; read-only on the phone.
+    rows.append(BotRegistryRowInput(scope: BotRegistry.scope, key: BotRegistry.groupsKey, value: [
+      "v": 1,
+      "groups": [[
+        "id": "grp_previewrelease",
+        "name": "Release",
+        "members": [triageId, "chat:fixture-studio:pc-1"],
+      ]],
+    ] as [String: Any], updatedAt: iso(minutesAgo: 1)))
     return rows
   }
 

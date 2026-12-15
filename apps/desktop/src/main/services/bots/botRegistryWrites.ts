@@ -22,7 +22,9 @@ import {
   ctoBotScopeFor,
   isSameProject,
   botSettingKey,
+  BOT_GROUPS_SETTING_KEY,
   BOT_PINS_SETTING_KEY,
+  parseBotGroups,
   parseBotPins,
   parseBotRows,
   type BotRegistryRowInput,
@@ -30,10 +32,12 @@ import {
 import { CTO_HOME_SETTING_KEY } from "../../../shared/ctoHomeMachine";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import {
+  BOT_GROUPS_MAX,
   BOT_PINS_MAX,
   BOT_REGISTRY_PARTS,
   BOTS_MAX_PER_ACCOUNT,
   isBotId,
+  type BotGroupsWrite,
   type BotHome,
   type BotPinsWrite,
   type BotRecord,
@@ -242,15 +246,35 @@ export function assertProjectCtoScout(
   refuse(`That ${BRAND.BOT_NOUN} isn't this project's CTO. Open it from ${BRAND.BOTS_TAB_LABEL}.`);
 }
 
-/* ── The account's pins (`bots.pins`) ── */
+/* ── The account's pins (`bots.pins`) and groups (`bots.groups`) ── */
 
 /**
  * `bots.registryWrite`'s whole input: one part of one scout
- * (`readBotRegistryWrite`), or the account's pins. Pins are accepted only
- * when `parseBotPins` reads every id back, so no client writes a list the
- * phone would shorten.
+ * (`readBotRegistryWrite`), the account's pins or the account's groups. Pins
+ * are accepted only when `parseBotPins` reads every id back, and groups only
+ * when `parseBotGroups` reads every group and member back, so no client
+ * writes a row the phone or another machine would shorten.
  */
 export function readBotRegistryChange(raw: unknown): BotRegistryChange {
+  if (isRecordObject(raw) && raw.part === "groups") {
+    const value = raw.value;
+    if (!isRecordObject(value) || value.v !== 1 || !Array.isArray(value.groups)) refuse("That isn't a list of groups.");
+    const entries = value.groups as unknown[];
+    if (entries.length > BOT_GROUPS_MAX) refuse(`You can have up to ${BOT_GROUPS_MAX} groups. Delete one to make another.`);
+    const readable = parseBotGroups(value);
+    const matches = readable.length === entries.length && entries.every((entry, index) => {
+      const group = readable[index];
+      if (!isRecordObject(entry) || !group) return false;
+      return entry.id === group.id
+        && entry.name === group.name
+        && (entry.collapsed === true) === (group.collapsed === true)
+        && Array.isArray(entry.members)
+        && entry.members.length === group.members.length
+        && entry.members.every((member, memberIndex) => member === group.members[memberIndex]);
+    });
+    if (!matches) refuse(`That group can't be saved: ${BRAND.NAME} can't read it back.`);
+    return { part: "groups", value: { v: 1, groups: readable } } satisfies BotGroupsWrite;
+  }
   if (!isRecordObject(raw) || raw.part !== "pins") return readBotRegistryWrite(raw);
   const value = raw.value;
   if (!isRecordObject(value) || value.v !== 1 || !Array.isArray(value.ids)) refuse("That isn't a list of pins.");
@@ -261,13 +285,14 @@ export function readBotRegistryChange(raw: unknown): BotRegistryChange {
   return { part: "pins", value: { v: 1, ids: readable } } satisfies BotPinsWrite;
 }
 
-/** Whether `planBotRegistryChange` needs the current registry: pins never do. */
+/** Whether `planBotRegistryChange` needs the current registry: pins and groups never do. */
 export function botRegistryChangeNeedsRegistry(change: BotRegistryChange): boolean {
-  return change.part !== "pins" && botRegistryWriteNeedsRegistry(change);
+  return change.part !== "pins" && change.part !== "groups" && botRegistryWriteNeedsRegistry(change);
 }
 
 /** The rows one change puts on the account (`planBotRegistryWrite` for a scout's part). */
 export function planBotRegistryChange(change: BotRegistryChange, registry: BotRegistryParse | null, linkingLocalScope?: string | null): BotRegistryRowWrite[] {
   if (change.part === "pins") return [{ scope: BOT_SETTING_SCOPE, key: BOT_PINS_SETTING_KEY, value: change.value }];
+  if (change.part === "groups") return [{ scope: BOT_SETTING_SCOPE, key: BOT_GROUPS_SETTING_KEY, value: change.value }];
   return planBotRegistryWrite(change, registry, undefined, linkingLocalScope);
 }

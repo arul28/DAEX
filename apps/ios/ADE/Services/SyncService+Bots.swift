@@ -181,6 +181,15 @@ struct BotRowSkip: Hashable {
   let reason: BotRowSkipReason
 }
 
+/// One of the account's groups (`bots.groups`): scouts (and plain chats, on
+/// machines that show them) the person filed together, in order.
+struct BotGroup: Hashable {
+  var id: String
+  var name: String
+  var collapsed: Bool
+  var members: [String]
+}
+
 struct BotRegistryParse {
   var bots: [BotSummary] = []
   /// `project`: a deleted CTO's, whose addresses still name one repository.
@@ -189,6 +198,9 @@ struct BotRegistryParse {
   /// The account's pins (`bots.pins`), in order: scout ids and
   /// `chat:<machineKey>:<sessionId>`, without scouts that are gone.
   var pins: [String] = []
+  /// The account's groups (`bots.groups`), in order, with scouts that are
+  /// gone dropped from their members (read-only on the phone).
+  var groups: [BotGroup] = []
   /// CTO ids that stand for another live CTO: a renamed repository has one (`BotRegistryParse.merged`).
   var merged: [String: String] = [:]
 
@@ -241,6 +253,12 @@ enum BotRegistry {
   /// The account's pins row: one key, not a part of one scout.
   static let pinsKey = "\(keyPrefix)pins"
   static let maxPins = 20
+  /// The account's groups row: one key, not a part of one scout.
+  static let groupsKey = "\(keyPrefix)groups"
+  static let maxGroups = 30
+  static let groupNameMaxChars = 36
+  static let maxGroupMembers = 200
+  private static let groupIdPattern = try! NSRegularExpression(pattern: "^grp_[a-z0-9]{8,32}$")
   private static let chatPinPrefix = "chat:"
   private static let pinPartMax = 200
 
@@ -290,6 +308,52 @@ enum BotRegistry {
   static func isBotId(_ value: Any?) -> Bool {
     guard let value = value as? String else { return false }
     return idPattern.firstMatch(in: value, range: NSRange(location: 0, length: (value as NSString).length)) != nil
+  }
+
+  // MARK: Groups (desktop `BOT_GROUPS_SETTING_KEY`, `parseBotGroups`)
+
+  private static func isGroupId(_ value: Any?) -> Bool {
+    guard let value = value as? String else { return false }
+    return groupIdPattern.firstMatch(in: value, range: NSRange(location: 0, length: (value as NSString).length)) != nil
+  }
+
+  /// A group name as shown: whitespace folded, cut at 36 characters. Nil when nothing is left.
+  static func normalizeGroupName(_ value: Any?) -> String? {
+    guard let text = value as? String else { return nil }
+    let folded = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    guard !folded.isEmpty else { return nil }
+    return String(String.UnicodeScalarView(folded.unicodeScalars.prefix(groupNameMaxChars)))
+  }
+
+  /// The groups a `bots.groups` value holds, read tolerantly like the desktop:
+  /// entries this build can't read are dropped, repeats keep their first
+  /// place, each item belongs to at most one group, at most 30 groups and 200
+  /// members each are kept. Anything that isn't a `v: 1` value reads as none.
+  static func parseGroups(_ value: Any?) -> [BotGroup] {
+    guard let object = value as? [String: Any],
+          isOne(object["v"]),
+          let raw = object["groups"] as? [Any] else { return [] }
+    var out: [BotGroup] = []
+    var seenIds = Set<String>()
+    var seenMembers = Set<String>()
+    for entry in raw {
+      if out.count >= maxGroups { break }
+      guard let group = entry as? [String: Any] else { continue }
+      guard let id = group["id"] as? String, isGroupId(id), !seenIds.contains(id) else { continue }
+      guard let name = normalizeGroupName(group["name"]) else { continue }
+      var members: [String] = []
+      if let rawMembers = group["members"] as? [Any] {
+        for member in rawMembers {
+          if members.count >= maxGroupMembers { break }
+          guard isPinId(member), let text = member as? String, !seenMembers.contains(text) else { continue }
+          members.append(text)
+          seenMembers.insert(text)
+        }
+      }
+      seenIds.insert(id)
+      out.append(BotGroup(id: id, name: name, collapsed: group["collapsed"] as? Bool == true, members: members))
+    }
+    return out
   }
 
   /// RFC 4648 base32, lower case, no padding, most significant bit first.
@@ -705,9 +769,14 @@ enum BotRegistry {
     var skipped: [BotRowSkip] = []
     var parsed: [(key: String, part: BotRegistryPart, id: String, row: BotRegistryRowInput)] = []
     var pinned: [String] = []
+    var rawGroups: [BotGroup] = []
     for (key, row) in newest {
       if key == pinsKey {
         pinned = row.deleted ? [] : parsePins(row.value)
+        continue
+      }
+      if key == groupsKey {
+        rawGroups = row.deleted ? [] : parseGroups(row.value)
         continue
       }
       if row.deleted { continue }
@@ -802,7 +871,22 @@ enum BotRegistry {
     let deleted = deletedAt.map { (id: $0.key, deletedAt: $0.value, project: deletedCtoProjects[$0.key]) }.sorted { $0.id < $1.id }
     var pins: [String] = []
     for id in pinned.map({ merged[$0] ?? $0 }) where !pins.contains(id) && (!isBotId(id) || summaries[id] != nil) { pins.append(id) }
-    return BotRegistryParse(bots: bots, deleted: deleted, skipped: skipped.sorted { $0.key < $1.key }, pins: pins, merged: merged)
+    // A group's members follow the same rules: a renamed CTO maps to its one
+    // id, gone scouts drop out, and an item stays in its first group.
+    var seenGroupMembers = Set<String>()
+    var groups: [BotGroup] = []
+    for group in rawGroups {
+      var members: [String] = []
+      for raw in group.members {
+        let id = isBotId(raw) ? (merged[raw] ?? raw) : raw
+        if seenGroupMembers.contains(id) { continue }
+        if isBotId(id) && summaries[id] == nil { continue }
+        seenGroupMembers.insert(id)
+        members.append(id)
+      }
+      groups.append(BotGroup(id: group.id, name: group.name, collapsed: group.collapsed, members: members))
+    }
+    return BotRegistryParse(bots: bots, deleted: deleted, skipped: skipped.sorted { $0.key < $1.key }, pins: pins, groups: groups, merged: merged)
   }
 
   // MARK: Writing
@@ -1653,6 +1737,8 @@ final class BotsStore: ObservableObject {
 
   /// The account's pins, in order (scouts that are gone already dropped).
   var pins: [String] { registry.pins }
+  /// The account's groups, in order (read-only on the phone).
+  var groups: [BotGroup] { registry.groups }
   /// The last pin change the account refused, as one line; cleared by the next one that lands.
   @Published private(set) var pinError: String?
 

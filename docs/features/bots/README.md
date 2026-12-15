@@ -20,8 +20,9 @@ keys and the CLI's `daex bots` alias keep it. Copy says "scout" through
 
 | Path | Role |
 |---|---|
-| `apps/desktop/src/shared/types/bots.ts` | Types and limits: `BotRecord`, `BotSummary`, `BotHome`, `BotBrain`, `BotStatus`, `BOT_REGISTRY_PARTS`, `BOTS_MAX_PER_ACCOUNT` (50), `BOTS_MADE_BY_BOTS_PER_DAY` (25), `BOT_ASK_MAX_HOPS` (3), `BOT_ASKS_PER_BOT_PER_DAY` (200), `BotsCallRequest`, `BotAskArgs`. |
-| `apps/desktop/src/shared/botRegistry.ts` | Row keys (`bots.<part>.<id>`), `parseBotRows`, a project CTO's id (`ctoBotIdFor`), a new id (`newBotId`), the default look. Pure; runs everywhere. |
+| `apps/desktop/src/shared/types/bots.ts` | Types and limits: `BotRecord`, `BotSummary`, `BotHome`, `BotBrain`, `BotStatus`, `BotGroup`, `BOT_REGISTRY_PARTS`, `BOTS_MAX_PER_ACCOUNT` (50), `BOTS_MADE_BY_BOTS_PER_DAY` (25), `BOT_ASK_MAX_HOPS` (3), `BOT_ASKS_PER_BOT_PER_DAY` (200), `BotsCallRequest`, `BotAskArgs`. |
+| `apps/desktop/src/shared/botRegistry.ts` | Row keys (`bots.<part>.<id>`), `parseBotRows`, `parseBotPins`, `parseBotGroups`, a project CTO's id (`ctoBotIdFor`), a new id (`newBotId`), the default look. Pure; runs everywhere. |
+| `apps/desktop/src/shared/botGroups.ts` | Pure edits to the account's groups (`bots.groups`): add, rename, reorder, collapse, delete, assign and remove members. |
 | `apps/desktop/src/main/services/adeActions/actionPolicy.ts` | `botsCallRefusal`, `BOTS_CALL_READ_METHODS`, `BOTS_CALL_PERSON_ONLY_METHODS`: who may call what on a scout's home. |
 | `apps/desktop/src/main/services/bots/` | Desktop side: `botCallRouter.ts` (a call goes only to the scout's home), `botRegistryWrites.ts` (tombstone first, 50 cap), `botEventStream.ts`. |
 | `apps/desktop/src/main/services/cto/botServices.ts`, `skillShelf.ts`, `aboutYouStore.ts` | One service set per scout (memory, learning, routines, the account copy); the shared skill shelf; "about you" notes shared by every scout. |
@@ -197,8 +198,7 @@ the same on every machine, the web client and the iPhone:
   (`botRegistryWrites.ts`) take a `BotRegistryChange`, which is a
   `BotRegistryWrite` or this. A build older than pins skips the row
   (`unknown_part`) and refuses the write.
-- The list shows "Needs you", then "Pinned" (scouts and chats mixed, in pin
-  order), then the rest.
+- A new pin goes at the end; at most `BOT_PINS_MAX` (20) are held.
 - From a terminal: `daex scouts pin <scout|chat-id>` and `daex scouts unpin
   <…>` (the person's terminal; DAEX MCP refuses both). The argument is a
   scout's id or name, a full `chat:<machineKey>:<sessionId>`, or a bare chat
@@ -208,6 +208,54 @@ the same on every machine, the web client and the iPhone:
   pin goes at the end, gone scouts drop out, more than 20 is refused, a pin
   already held is a no-op. `daex scouts list` marks pinned scouts and prints
   the pins in order.
+
+### Groups
+
+The person can organize the Scouts rail into groups of scouts and plain
+chats. Like pins, groups are one account row, the same on every machine, the
+web client and the iPhone:
+
+- Key `bots.groups`, scope `all`. Value `{ "v": 1, "groups": [ { "id":
+  "grp_…", "name": "…", "collapsed"?: true, "members": [ … ] } ] }`, in the
+  order shown. Each member is a pin id (`bot_…` or
+  `chat:<machineKey>:<sessionId>`), and an item lives in at most one group.
+  At most `BOT_GROUPS_MAX` (30) groups, `BOT_GROUP_NAME_MAX_CHARS` (36) per
+  name and `BOT_GROUP_MEMBERS_MAX` (200) per group. `parseBotGroups` reads
+  tolerantly: bad entries drop, repeats keep their first place, and
+  `parseBotRows` drops gone scouts from members and maps a renamed
+  repository's CTO to its one id.
+- Written through `bots.registryWrite` with `{ part: "groups", value }` (the
+  whole list; last writer wins) by the desktop and web clients. The write is
+  accepted only when every group and member reads back. The iPhone reads
+  groups and shows them read-only in its Scouts list.
+- Deleting a group removes only the group; its scouts and chats stay and
+  become ungrouped. Moving an item into a group unpins it so it visibly
+  lands in the group; the rail shows each item once, in this order: Pinned
+  (scouts and chats mixed, in pin order and regardless of group), each group
+  in its order (its members in member order; collapsed groups stay on
+  screen), then the rest (ungrouped scouts waiting on the person first, then
+  the most recent, then ungrouped chats). A search hides empty groups.
+- The rail (`ProjectlessSidebar.tsx`) is a stack of Home `kit-card` sections
+  over the chat scene. Rows are dense (avatar, name, one status line) with
+  selected, hover, offline and "needs you" states. A group's header toggles
+  its fold, its ⋯ menu renames, reorders or deletes it, and dragging a header
+  onto another group reorders groups. Dragging a scout or chat (or the whole
+  multi-selection) onto a group card files it there; dropping on Pinned pins
+  it and dropping on the ungrouped cards removes it from its group and pin.
+- Right-click (or ⋯) on a scout: Pin/Unpin, Rename, Mute/Unmute, Move to
+  group (existing groups, New group…, Remove from group), Mark read, Open
+  settings, Delete… (with confirm). A plain chat's menu keeps its actions
+  (Rename, Pin/Unpin, Move to group, Make this a scout, Stop, Open in the
+  Browser tab, Copy chat ID, Archive/Unarchive, Delete…).
+- Multi-select: Cmd-click (Ctrl-click on Windows/Linux) toggles a row,
+  Shift-click selects the range from the anchor across the visible rail
+  order, and Esc clears. The toolbar over the list runs Pin/Unpin,
+  Mute/Unmute (scouts), Move to group and Delete on the selection; right-
+  clicking a row in a multi-selection acts on the whole selection. Deleting
+  any mix of scouts and chats asks once, names how many of each, and then
+  writes each scout's tombstone and record through the desktop window's own
+  registry write (`deleteBotAsPerson`): only the person deletes a scout, and
+  the action bus and `daex scouts delete` still refuse.
 
 ### Where Scouts is reached, and making one
 
@@ -245,12 +293,11 @@ the computer). A bare `#123` in the transcript is asked of GitHub first, so an
 issue opens as an issue. The iPhone lists
 these chats in Now without opening them.
 
-The rail has two sections, Scouts and Chats (`RailSections`, laid out by
-`layoutRailSections`). Open sections share the height and scroll on their own,
-so the top of each list always shows; a collapsed one drops to the bottom as its
-header. The choice is kept per computer, and a search opens both. Scouts are in
-one order (`botRailOrder`): waiting on the person, pinned, then the latest. The
-rail names a computer only when its chats can't be read.
+The rail is one scroll column of `kit-card` sections: Pinned, each group,
+Scouts (ungrouped), then Chats (ungrouped). Scouts in the rest are in
+`botRestOrder`: waiting on the person, then the latest (`botRailOrder`).
+Pinned and grouped items show in their section only. The rail names a
+computer only when its chats can't be read.
 
 A scout's page draws the chat its registry status names at once
 (`registrySummary`) and asks its home behind it (`ensureSession`); a send waits
