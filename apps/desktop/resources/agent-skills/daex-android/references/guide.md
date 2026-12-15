@@ -184,7 +184,7 @@ a tap is fresh. `--fresh` reads again anyway.
 - `open-url` with an `http(s)` URL that opens in Chrome skips Chrome's first
   run ("Welcome to Chrome" and the notifications prompt), once per boot.
 - You cannot start or stop the live view: it belongs to the user (its start
-  hands out the stream's token). `frame` and `screenshot` do not need it.
+  hands out the stream's token). `frame` and `screenshot` do not need it. An unnamed `frame` can be a scaled JPEG. Use `screenshot` or `frame --out` for full-size PNG coordinates.
 
 ## Recordings and proof
 
@@ -332,4 +332,4 @@ daex android snapshot --diff
 
 Send 1–32 steps for one target. Supported actions are tap (x, y), tap-element (one of label, identifier, text or ref), type (text), key (key). Keep lane and device options outside the array. On a guard change, read `stoppedAt` (one-based), `completed` and the returned changes. Observe before continuing. Never replay a batch on a disconnect. Use individual steps across expected navigation or dialogs.
 
-`--diff` compares with this caller’s previous read. The first read lists all elements. Apply `added`, `changed` and `removed`, and use the current refs. An expired ref needs a fresh read. `unchanged` describes the available observation, including live pixels when reported. Verify the intended effect separately.
+`--diff` compares with this caller’s previous read. The first read lists all elements. Apply `added` and `removed`. Each `changed` entry replaces its `previousRef`. An expired ref needs a fresh read. `unchanged` describes the available observation, including live pixels when reported. Verify the intended effect separately.

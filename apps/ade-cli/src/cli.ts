@@ -2198,6 +2198,19 @@ function buildHelpPlan(
   };
 }
 
+function cuaBatchHelp(key: string): string | null {
+  const [surface, verb] = key.split(" ");
+  if (verb !== "batch" || !surface || !["browser", "app-control", "mac-desktop", "screen", "apple", "android"].includes(surface)) return null;
+  const mobile = surface === "apple" || surface === "android";
+  const target = surface === "browser" ? " --tab <id>" : "";
+  return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
+    $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
+
+  Run 1–32 steps on one target. On dialog or navigation changes check stoppedAt
+  and observe before continuing. Never replay a batch after a disconnect.
+`;
+}
+
 function helpKeyWithSubcommand(primaryKey: string, args: readonly string[]): string {
   // The verb a value flag written before it hid, by the plan's rule, so
   // `linear --issue-id X issue --help` names `linear issue`, not `linear x`.
@@ -4187,7 +4200,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple screenshot --out shot.png --text Capture a screenshot (filed as proof; prints cite:)
     $ daex apple screenshot --no-proof --text    A scratch shot that files nothing
     $ daex apple proof --caption "<what>" --text  Screenshot into the proof drawer
-    $ daex apple batch --steps <json>        Guarded actions, stop on dialog or navigation. Use snapshot --diff for changes.
     $ daex apple snapshot --text                 Capture selectable UI context
     $ daex apple inspector --text                Show current inspector data
     $ daex apple inspect --x 120 --y 420 --text  Inspect a point in the simulator
@@ -4259,7 +4271,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex apple record-list --text              List recordings for this lane
     $ daex apple record-delete --id <id> --text  Delete a recording this chat owns
     $ daex apple auto-record off --text          Agent input on this lane starts no recording (--no-record: one command)
-    $ daex apple frame --out shot.png --text     Grab the current simulator frame
+    $ daex apple frame --out shot.png --text     Grab one decoded stream frame
 
   Device tools:
     $ daex apple button home --text              Press Home (also lock, volume-up, volume-down, siri)
@@ -4468,7 +4480,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex screen quit [app] --text                 Quit apps the lane opened
 
   Observe, then act by handle:
-    $ daex screen batch --steps <json>        Guarded actions, stop on dialog or navigation. Use observe --diff for changes.
     $ daex screen observe --text                    Numbered elements, add --screenshot for pixels
     $ daex screen click <handle> --text             Click what you observed
     $ daex screen click --x 400 --y 300 --text      Click a point (Mac: background; add --real for real pointer)
@@ -4611,7 +4622,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                    left, right, home, end, page-up, page-down, f1-f12,
                                                    a letter or a digit. Modifiers: key ctrl+a, or
                                                    key a --ctrl (--shift, --alt, --meta/--cmd)
-    $ daex android frame --text                    Scratch image of the screen now (--out for PNG)
+    $ daex android frame --text                    One PNG of the screen now, not filed as proof (--out)
     $ daex android inspect 540 1200 --text         The element under a point, with its source file:line
                                                    when the lane's code names it (--ref, --screenshot)
     $ daex android select 540 1200 --text          Inspect with the crop, as the person's pick
@@ -4675,7 +4686,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                    a test fails
 
   Read the screen and act on elements:
-    $ daex android batch --steps <json>        Guarded actions, stop on dialog or navigation. Use snapshot --diff for changes.
     $ daex android snapshot --text                 The screen's elements: ref, role, name, center
                                                    (--fresh reads again; a read is kept 5 s)
     $ daex android find-element --label "Sign in" --text
@@ -4854,7 +4864,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex app-control show --floating --text      ...or as the floating card over the chat
 
   Observe, then act (the same loop as "daex browser"):
-    $ daex app-control batch --steps <json>        Guarded actions, stop on dialog or navigation. Use observe --diff for changes.
     $ daex app-control observe --text              Read DOM handles, add --screenshot for pixels
     $ daex app-control observe --map --text        Screenshot + numbered element map + handles
     $ daex app-control observe --no-dom --text     Screenshot only, no element list
@@ -5094,7 +5103,6 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   Agent sessions:
     $ daex browser session start --tab <tab-id> --text
     $ daex browser sessions --text
-    $ daex browser batch --steps <json>        Guarded actions, stop on dialog or navigation. Use observe --diff for changes.
     $ daex browser observe --browser-session <session-id> --map --text
     $ daex browser click --browser-session <session-id> --handle obs-...:e:1
     $ daex browser session click <session-id> --handle obs-...:e:1
@@ -7174,6 +7182,11 @@ function readBrowserSessionsArgs(args: string[]): JsonObject {
     ...readBrowserOwnedTabTargetArgs(args),
     ...(readFlag(args, ["--include-ended", "--all"]) ? { includeEnded: true } : {}),
   };
+}
+
+export function batchExitCode(value: unknown): number {
+  const result = unwrapActionEnvelope(value);
+  return isRecord(result) && result.ok === true ? 0 : 1;
 }
 
 export function readCuaSteps(args: string[]): unknown[] {
@@ -19314,9 +19327,10 @@ function buildIosSimulatorPlan(
       })),
     ],
   });
-  if (sub === "batch") return iosAction("apple batch", "batch", {
-    deviceUdid: readIosSimulatorDevice(args), steps: readCuaSteps(args),
-  });
+  if (sub === "batch") return {
+    ...iosAction("apple batch", "batch", { deviceUdid: readIosSimulatorDevice(args), steps: readCuaSteps(args) }),
+    exitCodeFromResult: batchExitCode,
+  };
   if (sub === "actions")
     return {
       kind: "execute",
@@ -21337,7 +21351,7 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
     return value;
   };
   if (sub === "batch") return {
-    kind: "execute", label: "App Control batch",
+    kind: "execute", label: "App Control batch", exitCodeFromResult: batchExitCode,
     steps: [appControlStep("result", "batch", { ...readAppControlSessionArgs(args), steps: readCuaSteps(args) })],
   };
   if (sub === "actions")
@@ -22486,7 +22500,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
     firstStandalonePositional(args, BROWSER_VALUE_CARRIER_FLAGS) ?? tail.shift() ?? "status";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.browser };
   if (sub === "batch") return {
-    kind: "execute", label: "browser batch",
+    kind: "execute", label: "browser batch", exitCodeFromResult: batchExitCode,
     steps: [actionStep("result", "built_in_browser", "batch", { ...readBrowserOwnedTabTargetArgs(args), steps: readCuaSteps(args) })],
   };
   if (sub === "actions")
@@ -28338,6 +28352,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
           : VALUE_CARRIER_FLAGS;
   if (hasHelpFlag(args, helpCarriers)) {
     const helpKey = helpKeyWithSubcommand(primaryHelpKey, args);
+    const batchHelp = cuaBatchHelp(helpKey);
+    if (batchHelp) return buildHelpPlan(batchHelp, helpCatalogTopic(helpKey), options);
     if (primaryHelpKey === "expo") {
       return buildHelpPlan(buildExpoHelp(args), helpCatalogTopic(helpKey), options);
     }
@@ -28362,6 +28378,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     const subtopic = topics[1];
     const helpKey = subtopic ? helpKeyWithSubcommand(key, [subtopic]) : key;
     const nestedHelpArgs = subtopic ? topics.slice(1) : [];
+    const batchHelp = cuaBatchHelp(helpKey);
+    if (batchHelp) return buildHelpPlan(batchHelp, helpCatalogTopic(helpKey), options);
     if (key === "expo") {
       return buildHelpPlan(buildExpoHelp(nestedHelpArgs), helpCatalogTopic(helpKey), options);
     }

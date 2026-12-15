@@ -113,6 +113,16 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
     "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
   ], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   let latest: Buffer | null = null;
+  // One non-config packet is one H.264 access unit. ffmpeg emits one
+  // JPEG per decoded unit in passthrough mode. Discard outstanding output
+  // across input boundaries, including partially received JPEGs.
+  let submitted = 0;
+  let decoded = 0;
+  let discardThrough = 0;
+  const invalidate = () => {
+    latest = null;
+    discardThrough = submitted;
+  };
   let pending: Buffer = Buffer.alloc(0);
   let stopped = false;
   let idle: NodeJS.Timeout | undefined;
@@ -137,8 +147,10 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
     pending = Buffer.concat([pending, data]);
     if (pending.length > 8 * 1024 * 1024) return stop(new Error("Oversized preview image"));
     for (let end = pending.indexOf(eoi); end !== -1; end = pending.indexOf(eoi)) {
-      latest = pending.subarray(0, end + 2);
+      const image = pending.subarray(0, end + 2);
       pending = pending.subarray(end + 2);
+      if (++decoded <= discardThrough) continue;
+      latest = image;
       for (const resolve of readers) resolve(latest);
     }
   });
@@ -146,10 +158,11 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
   const delimiter = Buffer.from([0, 0, 0, 1, 9, 0xf0]);
   return {
     stop,
-    invalidate() { latest = null; },
+    invalidate,
     push(packet: ScrcpyVideoPacket) {
       if (stopped) return;
-      if (packet.config) latest = null;
+      if (packet.config) invalidate();
+      else submitted++;
       if (child.stdin.writableLength > 2 * 1024 * 1024) return stop(new Error("Preview decoder fell behind"));
       child.stdin.write(packet.data);
       if (!packet.config) child.stdin.write(delimiter);

@@ -41,6 +41,7 @@ import {
   proofCallerRootArgs,
   readFlag,
   readCuaSteps,
+  batchExitCode,
   readNumberOption,
   readToolClaimArgs,
   readValue,
@@ -587,7 +588,7 @@ export function buildAndroidPlan(args: string[], options: { remote?: boolean } =
   /** A verb with `--device <avd>`: refused before its call when the brain does not know extra devices. */
 
   if (sub === "batch") return {
-    kind: "execute", label: "android batch",
+    kind: "execute", label: "android batch", exitCodeFromResult: batchExitCode,
     steps: [actionStep("result", ANDROID_EMULATOR_DOMAIN, "batch", { ...laneClaim(), steps: readCuaSteps(args) }, callerRootArgs)],
   };
   if (sub === "status")

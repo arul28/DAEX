@@ -140,9 +140,6 @@ export function macDesktopActionEffect(
   before: MacDesktopObservation | null,
   after: MacDesktopObservation,
 ): ComputerUseActionEffect {
-  if (before?.frameHash && after.frameHash && before.frameHash !== after.frameHash) {
-    return { status: "observed", reason: "The live display pixels changed." };
-  }
   return compareAgentEffectFingerprints(
     before ? macDesktopEffectFingerprint(before) : null,
     macDesktopEffectFingerprint(after),
@@ -303,6 +300,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     const handle = target.handle?.trim();
     if (handle) {
       const { element } = observations.resolveHandle(laneId, handle);
+      if (target.windowId != null && target.windowId !== element.windowId) {
+        throw new Error("The handle does not belong to the requested window.");
+      }
       return {
         payload: { handle, index: element.index, windowId: element.windowId, pid: element.pid },
         element,
@@ -528,6 +528,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
 
   const runAction = async (args: {
     laneId: string;
+    windowId?: number | null;
     action: string;
     command: string;
     mode: MacDesktopInputMode;
@@ -717,6 +718,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       laneId,
       chatSessionId: args.chatSessionId ?? null,
       caption: args.caption,
+      windowId: args.windowId ?? null,
     });
     const endedAt = new Date(now()).toISOString();
     const resolved = args.resolved
@@ -872,6 +874,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       return await runAction({
         laneId,
         action: "click",
+        windowId: args.windowId,
         command: "click",
         mode,
         payload: {
@@ -927,6 +930,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       const typed = await runAction({
         laneId,
         action: "type",
+        windowId: args.target?.windowId,
         command: "type",
         mode,
         // The words ride `typeText`, so a text target's label in `text` is not

@@ -45,7 +45,7 @@ function parseSteps(domain: string, steps: unknown): Step[] {
 }
 
 type Entry = { digest: string; ref: string };
-type Baseline = { generation: number; frameHash: string; entries: Map<string, Entry> };
+type Baseline = { document?: number; surface: string; generation: number; frameHash: string; entries: Map<string, Entry> };
 const caches = new WeakMap<object, Map<string, Baseline>>();
 const epoch = randomBytes(6).toString("hex");
 let generation = 0;
@@ -62,6 +62,9 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
   const added: Fields[] = [], changed: Fields[] = [];
   const seen = new Map<string, number>();
   const next = ++generation;
+  const document = typeof observation.batchGuard === "string" ? JSON.parse(observation.batchGuard)[0] : undefined;
+  const surface = hash([observation.tabId, observation.cdpTargetId, observation.sessionId, observation.url,
+    observation.deviceUdid, observation.foregroundPackage]);
   for (const element of elements(observation)) {
     const { index, handle, ref, ...data } = element;
     const identity = hash([data.framePath, data.windowId, data.role, data.testId ?? data.selector ?? data.identifier ?? ref ?? data.id ?? index]);
@@ -70,21 +73,22 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
     const id = identity + ":" + occurrence;
     const old = previous?.entries.get(id);
     const digest = hash(data);
-    const live = known?.entries.get(id);
+    const live = known?.surface === surface && (known.document == null || known.document === document)
+      ? known.entries.get(id) : undefined;
     const alias = live?.digest === digest ? live.ref : `cua-${epoch}-${next}-${entries.size}`;
     entries.set(id, { digest, ref: alias });
     targets.set(alias, element);
-    if (old?.digest !== digest) {
-      (old ? changed : added).push({ ...data, ...(handle ? { handle: alias } : { ref: alias }) });
+    if (old?.digest !== digest || old.ref !== alias) {
+      (old ? changed : added).push({ ...(old ? { previousRef: old.ref } : {}), ...data, ...(handle ? { handle: alias } : { ref: alias }) });
     }
   }
   const removed: string[] = [];
   for (const [key, entry] of previous?.entries ?? []) if (!entries.has(key)) removed.push(entry.ref);
   const dom = record(observation.dom) ? observation.dom : {};
-  const frameHash = hash([observation.frameHash, observation.windows, observation.url, observation.title, observation.foregroundPackage,
+  const frameHash = hash([surface, observation.frameHash, observation.windows, observation.url, observation.title, observation.foregroundPackage,
     dom.textKey, dom.scroll, dom.focusKey, dom.viewport, Array.from(entries, ([id, entry]) => [id, entry.digest])]);
-  const unchanged = previous?.frameHash === frameHash;
-  const baseline = { entries, frameHash, generation: known?.frameHash === frameHash ? known.generation : next };
+  const unchanged = previous?.frameHash === frameHash && !changed.length;
+  const baseline = { entries, surface, document, frameHash, generation: known?.frameHash === frameHash && known.document === document ? known.generation : next };
   const diff = { generation: baseline.generation, frameHash, unchanged, added, changed, removed };
   return { baseline, diff, targets };
 }
@@ -95,7 +99,8 @@ function guard(observation: Fields, web: boolean) {
     const [document, url, dialogs] = JSON.parse(observation.batchGuard);
     return { document, url, dialogs, target: observation.tabId ?? observation.cdpTargetId };
   }
-  if (observation.truncated || (Array.isArray(observation.providers) && observation.providers.some((p) => record(p) && p.truncated))) {
+  if (observation.truncated || (Array.isArray(observation.stalledApps) && observation.stalledApps.length)
+      || (Array.isArray(observation.providers) && observation.providers.some((p) => record(p) && p.truncated))) {
     throw new Error("Incomplete accessibility tree. Observe and continue one step at a time.");
   }
   const nodes = elements(observation);
@@ -103,8 +108,10 @@ function guard(observation: Fields, web: boolean) {
   const dialogs = nodes.filter((node) => /dialog|alert|sheet|popover|modal/i.test(
     [node.role, node.subrole, node.elementType, node.className, node.identifier].join(" "),
   )).map((node) => [node.role, node.title ?? node.label ?? node.text, node.identifier]);
-  const windows = Array.isArray(observation.windows)
-    ? observation.windows.filter(record).map((win) => [win.id, win.title, win.minimized]) : undefined;
+  const windows = Array.isArray(observation.windows) ? observation.windows.filter(record).map((win) => {
+    if (win.sheetOf != null || win.layer === 8) dialogs.push(["window", win.title, win.id]);
+    return [win.id, win.pid, win.title, win.minimized, win.sheetOf, win.layer];
+  }) : undefined;
   const navigation = nodes.filter((node) => /navigationbar|toolbar|heading/i.test(String(node.role ?? node.elementType)))
     .map((node) => [node.title ?? node.label ?? node.text, node.identifier]);
   return { dialogs, windows, navigation, target: observation.deviceUdid ?? observation.foregroundPackage, app: observation.foreground };
@@ -135,15 +142,19 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
   const start = performance.now();
   const cache = caches.get(runtime) ?? new Map<string, Baseline>();
   caches.set(runtime, cache);
-  const key = JSON.stringify([caller, domain, input.laneId, input.tabId, input.sessionId, input.deviceUdid, input.windowId, input.device]);
-  const previous = cache.get(key);
-  const remember = (baseline: Baseline) => {
+  // A default target and its explicit id share exactly one baseline.
+  // Resolve it from the authorized read, never by guessing the active tab.
+  const keyFor = (observation: Fields) => JSON.stringify([caller, domain, observation.laneId ?? observation.ownerLaneId ?? input.laneId,
+    observation.tabId ?? input.tabId, domain === "app_control" ? observation.sessionId ?? input.sessionId : null,
+    observation.deviceUdid ?? input.deviceUdid, input.windowId, input.device, call.callerRoot]);
+  const remember = (observation: Fields, baseline: Baseline) => {
+    const key = keyFor(observation);
     cache.delete(key);
     cache.set(key, baseline);
     if (cache.size > 64) cache.delete(cache.keys().next().value!);
   };
   const base: Fields = {};
-  for (const field of ["laneId", "chatSessionId", "sessionId", "tabId", "deviceUdid", "device", "remoteWork", "noRecord"]) {
+  for (const field of ["laneId", "chatSessionId", "sessionId", "tabId", "deviceUdid", "device", "windowId", "remoteWork", "noRecord"]) {
     if (field in input) base[field] = input[field];
   }
   const send = async (method: string, args: Fields) => {
@@ -158,34 +169,45 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
     const observation = await send(observe, { ...base, includeScreenshot: false, includeDiagnostics: false,
       ...(web ? { batchGuard: true } : {}), ...(mobile ? { fresh: true } : {}) });
     if (mobile && batch) {
-      const app = await send("getForegroundApp", base);
+      const app = await send("getForegroundApp", { ...base, ...targetScope(domain, observation) });
       observation.foreground = [app.bundleId ?? app.packageName, app.activity, app.pid];
     }
     return observation;
   };
   const resolve = (args: Fields, current: ReturnType<typeof screen>) => {
     const query = record(args.query) ? args.query : null;
-    const alias = query ? query.ref : args.handle;
-    if (typeof alias !== "string" || !alias.startsWith("cua-")) return args;
+    const target = record(args.target) ? args.target : args;
+    const alias = query ? query.ref : target.handle;
+    if (typeof alias !== "string") return args;
+    if (!alias.startsWith("cua-") && !(batch && alias.startsWith("obs-"))) return args;
     const element = current.targets.get(alias);
-    if (!element || !(query ? element.ref : element.handle)) throw new Error("Stale element ref. Observe again before acting.");
+    if (!element || !(query ? element.ref : element.handle)
+        || (query && Array.from(current.targets.values()).filter((node) => node.ref === element.ref).length !== 1)) {
+      throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+    }
+    if (target !== args) return { ...args, target: { ...target, handle: element.handle } };
     return query ? { ...args, query: { ...query, ref: element.ref } } : { ...args, handle: element.handle };
   };
   if (!batch) {
-    const ref = record(input.query) ? input.query.ref : input.handle;
-    let args = input;
+    const ref = record(input.query) ? input.query.ref : record(input.target) ? input.target.handle : input.handle;
+    const compact = input.diff === true || (action !== observe && input.diff !== false && !mobile
+      && input.includeScreenshot !== true && !input.map
+      && (!web || input.includeScreenshot === false) && !input.includeElementMap && !input.includeDiagnostics);
+    let args = web && compact ? { ...input, batchGuard: true } : input;
     if (typeof ref === "string" && ref.startsWith("cua-")) {
-      if (!previous) throw new Error("Expired element ref. Observe again before acting.");
       const fresh = await read();
-      args = { ...resolve(input, screen(fresh, previous)), ...targetScope(domain, fresh) };
+      const previous = cache.get(keyFor(fresh));
+      if (!previous) throw new Error("Expired element ref. Observe again before acting.");
+      args = { ...resolve(input, screen(fresh, previous)), ...targetScope(domain, fresh),
+        ...(web ? { batchGuard: fresh.batchGuard } : {}) };
     }
     const envelope = await invoke({ ...call, args });
     if (!record(envelope) || !record(envelope.result)) return envelope;
     const result = envelope.result;
     const observation = action === observe ? result : result.observation;
     if (!record(observation) || (!record(observation.dom) && !Array.isArray(observation.elements))) return envelope;
-    const current = screen(observation, previous);
-    if (input.diff !== true) {
+    const current = screen(observation, cache.get(keyFor(observation)));
+    if (!compact) {
       // Removed elements must name refs the caller actually received.
       for (const entry of current.baseline.entries.values()) {
         const element = current.targets.get(entry.ref);
@@ -193,27 +215,32 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
         if (typeof emitted === "string") entry.ref = emitted;
       }
     }
-    remember(current.baseline);
-    if (input.diff !== true) return envelope;
+    remember(observation, current.baseline);
+    if (!compact || (record(result.effect) && result.effect.status === "waiting_for_approval")) return envelope;
     const timing = { durationMs: Math.round(performance.now() - start), outcome: current.diff.unchanged ? "unchanged" : "changed" };
-    return { ...envelope, result: action === observe ? { ...current.diff, timing }
-      : { ok: result.ok, effect: result.effect, observation: current.diff, timing } };
+    return { ...envelope, result: action === observe ? { ...targetScope(domain, observation), ...current.diff, timing }
+      : { ok: result.ok, effect: result.effect, resolved: result.resolved, observation: { ...targetScope(domain, observation), ...current.diff }, timing } };
   }
 
   const plan = parseSteps(domain, input.steps);
+  const windowScoped = domain === "mac_desktop" && input.windowId != null;
+  if (windowScoped && plan.some((step) => step.action === "press")) {
+    throw new Error("A key press targets the active window. Use a separate press after verifying focus.");
+  }
   let observation = await read();
   Object.assign(base, targetScope(domain, observation));
+  const previous = cache.get(keyFor(observation));
   let current = screen(observation, previous);
   const initial = current.baseline;
   const expected = guard(observation, web);
   let completed = 0;
   const timings: number[] = [];
   const finish = (outcome: string, detail: Fields = {}) => {
-    remember(current.baseline);
-    const diff = screen(observation, initial, current.baseline).diff;
+    remember(observation, current.baseline);
+    const diff = screen(observation, previous ?? initial, current.baseline).diff;
     return { domain, action, result: {
       ok: outcome === "completed", outcome, completed, ...detail,
-      observation: diff,
+      observation: { ...targetScope(domain, observation), ...diff },
       timing: { durationMs: Math.round(performance.now() - start), stepsMs: timings },
     } };
   };
@@ -222,13 +249,23 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
     try {
       if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1 });
       const args = resolve(step.args, current);
+      if (windowScoped && step.action === "type") {
+        const focused = elements(observation).find((node) => node.focused && node.windowId === input.windowId);
+        if (!focused?.handle) throw new Error("No focused field in the requested window.");
+        args.target = { handle: focused.handle, windowId: input.windowId };
+      }
       const result = await send(step.action, { ...base, ...args,
         ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false } : {}) });
-      if (result.ok === false || result.success === false || (record(result.effect) && result.effect.status === "waiting_for_approval")) {
-        return finish("refused", { stoppedAt: completed + 1 });
+      if (record(result.effect) && result.effect.status === "waiting_for_approval") {
+        return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
+          approval: result.approval ?? result.navigationApproval, status: result.status });
+      }
+      if (result.ok === false || result.success === false || result.focus === "none") {
+        return finish("refused", { stoppedAt: completed + 1, effect: result.effect, reason: result.reason ?? result.message });
       }
       completed++;
-      const after = record(result.observation) ? result.observation : await read();
+      if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
+      const after = !mobile && record(result.observation) ? result.observation : await read();
       current = screen(after, current.baseline);
       observation = after;
       timings.push(Math.round(performance.now() - started));
@@ -240,6 +277,17 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
         return finish("guard", { stoppedAt: completed + 1, dialogs: actual.dialogs, guardMs });
       }
     } catch (error) {
+      if (web && String(error).includes("Batch page changed before dispatch.") && !signal?.aborted) {
+        try {
+          const fresh = await read();
+          const actual = guard(fresh, true);
+          current = screen(fresh, current.baseline);
+          observation = fresh;
+          return finish("guard", { stoppedAt: completed + 1, dialogs: actual.dialogs });
+        } catch (readError) {
+          return finish("stopped", { stoppedAt: completed + 1, reason: String(readError), doNotReplay: true });
+        }
+      }
       // Even a broken observation can follow a successful submit. Never
       // escape to a transport/approval retry after dispatching a step.
       return finish("stopped", { stoppedAt: timings.length + 1, reason: String(error), doNotReplay: true });

@@ -47,11 +47,12 @@ export async function settlePage(evaluate: Evaluate): Promise<void> {
 
 const PAGE_GUARD = `(() => {
   const dialogs = [];
-  for (const node of document.querySelectorAll('dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true],:popover-open')) {
+  const popover = CSS.supports('selector(:popover-open)') ? ',:popover-open' : '';
+  for (const node of document.querySelectorAll('dialog[open],[role=dialog],[role=alert],[role=alertdialog],[aria-modal=true]' + popover)) {
     if (!node.getClientRects().length || getComputedStyle(node).visibility === 'hidden') continue;
     dialogs.push([node.getAttribute('role') || node.tagName, node.id.slice(0,80),
       (node.getAttribute('aria-label') || node.innerText || '').trim().slice(0,160)]);
-    if (dialogs.length === 16) break;
+    if (dialogs.length > 16) return null;
   }
   return JSON.stringify([performance.timeOrigin, location.href, dialogs]);
 })()`;

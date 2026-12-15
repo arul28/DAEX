@@ -92,7 +92,9 @@ actor FrameCapture {
         var source: Unmanaged<CVPixelBuffer>?
         var image: CGImage?
         guard CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, nil, &source) == kCVReturnSuccess,
-              let buffer = source?.takeRetainedValue(), let copy = photocopier.copy(buffer),
+              let buffer = source?.takeRetainedValue(),
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              let copy = photocopier.copy(buffer),
               VTCreateCGImageFromCVPixelBuffer(copy, options: nil, imageOut: &image) == noErr,
               let image else { throw makeError(10, "Could not copy the simulator framebuffer") }
         return image

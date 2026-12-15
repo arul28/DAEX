@@ -3260,6 +3260,55 @@ describe("adeRpcServer", () => {
     });
   });
 
+  it("stops a scoped browser batch before a modal can redirect input, including after an uncertain dispatch", async () => {
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+    const call = (action: string, args: Record<string, unknown>) =>
+      callTool(handler, "run_ade_action", { domain: "built_in_browser", action, args });
+
+    let label = "Next";
+    let dialog = false;
+    const inputs: string[] = [];
+    const observe = async () => ({
+      tabId: "tab-1",
+      ownerLaneId: "lane-1",
+      batchGuard: JSON.stringify([1, "https://example.test", dialog ? [["dialog", "offer", "Upgrade"]] : []]),
+      dom: { elements: [{ handle: "obs-1:e:0", selector: "#next", label }] },
+    });
+    fixture.runtime.builtInBrowserService = {
+      observe,
+      click: async ({ laneId }: { laneId: string }) => {
+        inputs.push(laneId);
+        if (dialog) throw new Error("connection closed after submit");
+        dialog = true;
+        return { ok: true, observation: await observe() };
+      },
+    };
+    const step = { action: "click", selector: "#next" };
+    const steps = [step, step];
+    expect((await call("batch", { steps: [step, { ...step, laneId: "other" }] })).isError).toBe(true);
+    expect(inputs).toEqual([]);
+    const first = (await call("observe", { diff: true })).structuredContent.result;
+    const handle = first.added[0].handle;
+    expect((await call("observe", { diff: true, tabId: first.tabId })).structuredContent.result.unchanged).toBe(true);
+    label = "Buy";
+    expect((await call("click", { handle })).isError).toBe(true);
+    expect(inputs).toEqual([]);
+    const stopped = await call("batch", { steps, laneId: "lane-2" });
+    expect(stopped.structuredContent.result).toMatchObject({
+      outcome: "guard", stoppedAt: 2, completed: 1, dialogs: [["dialog", "offer", "Upgrade"]],
+      observation: { changed: [{ previousRef: handle, label: "Buy" }] },
+    });
+    expect(inputs).toEqual(["lane-1"]);
+    const uncertain = await call("batch", { steps });
+    expect(uncertain.structuredContent.result).toMatchObject({
+      outcome: "stopped", stoppedAt: 1, doNotReplay: true,
+    });
+    expect(inputs).toEqual(["lane-1", "lane-1"]);
+  });
+
   it("scopes browser calls to the caller identity and refuses remote brains", async () => {
     const fixture = createRuntime();
     fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => {

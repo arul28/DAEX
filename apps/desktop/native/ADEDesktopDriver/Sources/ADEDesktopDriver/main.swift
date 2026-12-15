@@ -930,14 +930,19 @@ final class DriverRuntime: NSObject {
         }
         let limit = max(1, min(2_000, request.int("limit") ?? 200))
         let requestedWindowId = request.int("windowId").map { CGWindowID($0) }
-        var parked = windows.listWindows(laneId: laneId)
+        let laneWindows = windows.listWindows(laneId: laneId)
+        var parked = laneWindows
         if let requestedWindowId {
-            parked = parked.filter { $0.id == requestedWindowId }
-            guard !parked.isEmpty else {
+            guard let target = laneWindows.first(where: { $0.id == requestedWindowId }) else {
                 throw DriverError(
                     code: DriverErrorCode.windowNotFound,
                     message: "Window \(requestedWindowId) is not parked on lane \(laneId)."
                 )
+            }
+            // A sheet or app-modal panel blocks this window even when the
+            // caller requested only its parent. Keep the crop on the parent.
+            parked = [target] + laneWindows.filter {
+                $0.id != target.id && ($0.sheetOf == target.id || ($0.pid == target.pid && $0.layer == 8))
             }
         }
 

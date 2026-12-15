@@ -288,7 +288,6 @@ const MACOS_ONLY_MESSAGE = "iOS Simulator control is only available on macOS.";
 // Relative to the build root's data folder (`resolveLaneAdeDir`).
 const SCREENSHOT_CACHE_SEGMENTS = ["cache", "ios-simulator", "screenshots"] as const;
 const SCREENSHOT_KEEP_COUNT = 20;
-/** Where a `frame` grab lands when the caller named no path. */
 
 /**
  * Helper `orientation` values. These match `HIDInjector`'s
@@ -6099,7 +6098,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     arg: Omit<IosSimulatorScreenshotArgs, "projectRoot" | "laneId">,
     root: string,
     runtime: LaneRuntime,
-    resolvedDevice?: IosSimulatorDevice,
+    resolvedDevice?: Pick<IosSimulatorDevice, "udid" | "name">,
     scratchFrame = false,
   ): Promise<IosSimulatorScreenshot> => {
     const device = resolvedDevice ?? await resolveDevice(arg.deviceUdid ?? runtime.activeSession?.deviceUdid, runtime);
@@ -7306,11 +7305,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     assertDarwin();
     const runtime = resolveRuntime(frameArgs);
     const root = await resolveScopedRootForSession({ laneId: frameArgs.laneId }, runtime);
+    const udid = await resolveControlDeviceUdid(frameArgs.deviceUdid, runtime);
     const shot = await captureScreenshot({
-      deviceUdid: frameArgs.deviceUdid ?? runtime.streamStatus.deviceUdid,
+      deviceUdid: udid,
       outPath: frameArgs.outPath,
       proof: false,
-    }, root, runtime, undefined, true);
+    }, root, runtime, { udid, name: deviceLabelForUdid(udid) }, true);
     return { filePath: shot.filePath, width: shot.width ?? 0, height: shot.height ?? 0 };
   };
 
