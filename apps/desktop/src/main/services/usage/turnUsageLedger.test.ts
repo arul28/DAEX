@@ -927,7 +927,7 @@ describe("buildTurnUsageLedgerSummary", () => {
     store.appendTurn(row({ turnId: "a1", projectRoot: "/repo-a", requestedModel: "m1", accountKey: "claude:local" }));
     store.appendTurn(row({ turnId: "b1", projectRoot: "/repo-b", requestedModel: "m1", accountKey: "claude:local" }));
     store.appendTurn(row({ turnId: "a2", projectRoot: "/repo-a/", requestedModel: "m1", accountKey: "claude:local" }));
-    const ledger = createTurnUsageLedger({ store, nowMs: now, recordTriggers });
+    const ledger = createTurnUsageLedger({ store, nowMs: now });
 
     const scoped = await buildTurnUsageLedgerSummary(ledger, { recent: 10 }, T0 + 1_000, { projectRoot: "/repo-a" });
     expect(scoped).toMatchObject({ available: true, turns: 3, groupBy: "provider_account_model" });
@@ -948,7 +948,7 @@ describe("buildTurnUsageLedgerSummary", () => {
     store.appendTurn(row({ turnId: "old", at: new Date(T0 - 5 * DAY).toISOString(), apiEquivalentUsd: 20 }));
     store.appendTurn(row({ turnId: "new", at: new Date(T0 - 1_000).toISOString(), apiEquivalentUsd: 1 }));
     const readTurns = vi.spyOn(store, "readTurns");
-    const ledger = createTurnUsageLedger({ store, nowMs: now, recordTriggers });
+    const ledger = createTurnUsageLedger({ store, nowMs: now });
 
     const summary = await buildTurnUsageLedgerSummary(ledger, { days: 3, recent: 5 }, T0);
     expect(readTurns).toHaveBeenCalledTimes(1);
@@ -971,7 +971,7 @@ describe("buildTurnUsageLedgerSummary", () => {
     store.appendTurn(row({ sessionId: "claude-chat", turnId: "x1", inputTokens: 9_999, apiEquivalentUsd: 99 }));
     store.appendTurn(row({ ...codex, accountKey: "codex:home", sessionId: "home", turnId: "h1", inputTokens: 9_999, apiEquivalentUsd: 99 }));
     store.appendTurn(row({ ...codex, sessionId: "early", turnId: "e1", at: new Date(T0 - 60_000).toISOString(), inputTokens: 9_999, apiEquivalentUsd: 99 }));
-    const ledger = createTurnUsageLedger({ store, nowMs: now, recordTriggers });
+    const ledger = createTurnUsageLedger({ store, nowMs: now });
 
     const summary = await buildTurnUsageLedgerSummary(
       ledger,

@@ -1233,6 +1233,11 @@ describe("createAgentChatService", () => {
       expect(JSON.stringify(events.filter(e => e.sessionId === child.id))).toContain("private follow-up");
       expect(JSON.stringify(events.filter(e => e.sessionId === parent.id))).not.toContain("private follow-up");
 
+      // Releasing the link first must not let the former parent reclaim it.
+      expect(() => service.setParent({
+        sessionId: child.id, parentSessionId: null, actingAgentSessionId: parent.id,
+      })).toThrow(/user took over/i);
+
       // A later dispatch cannot undo the person's explicit takeover.
       await service.messageSession({
         sessionId: child.id,
@@ -1750,6 +1755,10 @@ describe("createAgentChatService", () => {
       const again = service.dismissSubagentTakeoverPrompt({ sessionId: child.id });
       expect(again.spawnKind).toBe("peer");
       expect(again.subagentTakeoverPromptShownAt).toBe(dismissed.subagentTakeoverPromptShownAt);
+      const replacement = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
+      expect(service.setParent({
+        sessionId: child.id, parentSessionId: replacement.id, actingAgentSessionId: replacement.id,
+      })).toMatchObject({ orchestrationParentSessionId: replacement.id, spawnKind: "subagent" });
     });
 
     it("reports a stopped completion before deleting an unfinished child", async () => {

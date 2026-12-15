@@ -3498,6 +3498,7 @@ type PersistedChatState = {
   crossMachineOrigin?: AgentChatCrossMachineHandoffOrigin | null;
   crossMachineArrival?: AgentChatCrossMachineArrival | null;
   subagentTakeoverPromptShownAt?: string | null;
+  reportingTakenOver?: boolean;
   /** See SpawnLineageSessionFields.sideChatParentSessionId. */
   sideChatParentSessionId?: string;
   /** See SpawnLineageSessionFields.sideChatSessionId. */
@@ -13148,6 +13149,7 @@ const SPAWN_LINEAGE_FIELD_NAMES = [
   "crossMachineOrigin",
   "crossMachineArrival",
   "subagentTakeoverPromptShownAt",
+  "reportingTakenOver",
   "sideChatParentSessionId",
   "sideChatSessionId",
   "sideChatTurnsBehind",
@@ -13204,6 +13206,7 @@ function hydrateSpawnLineageFields(
       };
     }
   }
+  if (typeof record.reportingTakenOver === "boolean") out.reportingTakenOver = record.reportingTakenOver;
   const shownAt = record.subagentTakeoverPromptShownAt;
   if (typeof shownAt === "string" && shownAt.trim().length) {
     out.subagentTakeoverPromptShownAt = shownAt.trim();
@@ -61606,6 +61609,12 @@ export function createAgentChatService(args: {
     }
   };
 
+  // Older peers recorded only the banner timestamp. Protect a live link,
+  // but let another coordinator adopt a legacy orphan whose parent is gone.
+  const reportingTakenOver = (session: AgentChatSession, parentLive = true): boolean =>
+    session.spawnKind === "peer"
+    && (session.reportingTakenOver ?? (parentLive && Boolean(session.subagentTakeoverPromptShownAt)));
+
   const applySpawnKindChange = ({
     sessionId,
     spawnKind,
@@ -61634,6 +61643,7 @@ export function createAgentChatService(args: {
     if (source === "takeover" || source === "orphan") {
       managed.session.subagentTakeoverPromptShownAt = managed.session.subagentTakeoverPromptShownAt ?? nowIso();
     }
+    managed.session.reportingTakenOver = source === "takeover";
     managed.session.spawnKind = spawnKind;
     persistChatState(managed);
     emitSpawnKindMeta(managed);
@@ -61757,7 +61767,7 @@ export function createAgentChatService(args: {
     // coordinator's child).
     const actor = actingAgentSessionId?.trim();
     if (actor && actor !== childId) {
-      if (previousSpawnKind === "peer" && managed.session.subagentTakeoverPromptShownAt && nextParent) {
+      if (reportingTakenOver(managed.session, previousParentLive)) {
         throw new Error("The user took over this chat. They can hand it back from the chat header.");
       }
       const releasesOwnChild = !nextParent && previousParent === actor;
@@ -61773,6 +61783,7 @@ export function createAgentChatService(args: {
       delete managed.session.orchestrationParentSessionId;
       delete managed.session.spawnKind;
       delete managed.session.subagentTakeoverPromptShownAt;
+      managed.session.reportingTakenOver = false;
     } else {
       if (nextParent === childId) throw new Error("A chat cannot be its own parent.");
       if (!parentSessionReachableHere(nextParent) && !externalParentReachable(nextParent)) {
@@ -61801,6 +61812,7 @@ export function createAgentChatService(args: {
       }
       managed.session.orchestrationParentSessionId = nextParent;
       managed.session.spawnKind = nextSpawnKind;
+      if (nextSpawnKind === "subagent") managed.session.reportingTakenOver = false;
       // Only an unparented chat records who launched it.
       delete managed.session.launchedBySessionId;
     }
@@ -62768,14 +62780,16 @@ export function createAgentChatService(args: {
           };
           // A persisted outbox entry may predate a local takeover. Check again
           // after the async transcript read, before routing or starting a turn.
-          const localChild = managedSessions.get(childSessionId)?.session;
-          if (spawnKind === "subagent" && localChild?.spawnKind === "peer"
-            && localChild.orchestrationParentSessionId?.trim() === parentSessionId) {
+          const finishIfWithdrawn = (): boolean => {
+            const localChild = managedSessions.get(childSessionId)?.session;
+            if (spawnKind !== "subagent" || localChild?.spawnKind !== "peer"
+              || localChild.orchestrationParentSessionId?.trim() !== parentSessionId) return false;
             emitSubagentResultCard(parent);
             settleAskChildAfterWake(false);
             delivery.onDelivered?.();
-            return;
-          }
+            return true;
+          };
+          if (finishIfWithdrawn()) return;
           const botAsk = parseBotAskChildSessionId(childSessionId);
           const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
           if (moveLock) {
@@ -62875,6 +62889,7 @@ export function createAgentChatService(args: {
               );
             }
             const alreadyCtoWoken = parentShouldWake && !ctoWakeCapped && (await parentDeliveryState(parent)).ctoWake;
+            if (finishIfWithdrawn()) return;
             if (alreadyCtoWoken) {
               parentWoken = true;
             } else if (parentShouldWake && !ctoWakeCapped) {
@@ -62891,6 +62906,9 @@ export function createAgentChatService(args: {
                 ctoProofLines = await ctoChildProofForWakeBounded({ parentSessionId, childSessionId, spawnCompletion });
                 if (parent.deleted) throw new Error("Parent session was deleted.");
               }
+              // Copying proof can outlast a takeover. Recheck before draining
+              // discoveries or starting a new Scout turn.
+              if (finishIfWithdrawn()) return;
               const discoveries = scoutServicesForManaged(parent).memory?.readNewDiscoveries() ?? null;
               // A failed child is a lesson: the CTO fixes its cause (the brief,
               // a rule, a skill) in this turn, not just the work.
@@ -62915,6 +62933,7 @@ export function createAgentChatService(args: {
                 await ctoChildReportWakes.wake(parentSessionId, childSessionId, wakeText, spawnCompletion);
                 parentWoken = true;
               } catch (wakeError) {
+                if (finishIfWithdrawn()) return;
                 if (wakeError instanceof CtoChildReportDeferredError) {
                   noteCtoChildReportWakeCapped(parent);
                   enqueueHeldCtoChildReport(
@@ -63758,7 +63777,7 @@ export function createAgentChatService(args: {
     const notes = [humanAnnotation, raisedHandAnnotation].filter(Boolean).join("\n");
     // After takeover only settle the existing card. Keep the person's
     // subsequent conversation out of the former parent's transcript/outbox.
-    const takenOver = spawnKind === "peer" && Boolean(child.session.subagentTakeoverPromptShownAt);
+    const takenOver = reportingTakenOver(child.session);
     const summary = takenOver ? "Reporting stopped." : notes ? `${baseSummary}\n\n${notes}` : baseSummary;
     const childTitle = childRow?.title?.trim()
       || defaultChatSessionTitle(child.session.provider);
@@ -67640,6 +67659,7 @@ export function createAgentChatService(args: {
           ? {
             orchestrationParentSessionId: managed.session.orchestrationParentSessionId.trim(),
             ...(managed.session.spawnKind ? { spawnKind: managed.session.spawnKind } : {}),
+            ...(reportingTakenOver(managed.session) ? { reportingTakenOver: true as const } : {}),
           }
           : {}),
       },
@@ -69644,6 +69664,12 @@ export function createAgentChatService(args: {
       crossMachineDestination.persistHandoffRecord(record);
 
       const destinationManaged = ensureManagedSession(session.id);
+      // A moved peer must still resist automatic promotion by dispatch.
+      // Never override a later hand-back when retrying this arrival.
+      if (capsule.source.spawnKind === "peer" && capsule.source.reportingTakenOver === true
+        && destinationManaged.session.reportingTakenOver == null) {
+        destinationManaged.session.reportingTakenOver = true;
+      }
       // One line before the first turn: which sign-in this chat uses here.
       const noteCarriedRoute = (): void => {
         if (!carriedRoute) return;
@@ -71928,12 +71954,12 @@ export function createAgentChatService(args: {
     if (parentMessageRefusal) throw new AdeExpectedError(parentMessageRefusal, "user");
     const dispatchParentId = metadata?.spawnDispatch?.parentSessionId?.trim();
     // Only a launch-time --no-report peer can be reclaimed by a later dispatch.
-    // A takeover stamps the prompt time even if the banner was never opened.
+    // An explicit takeover is independent of whether the banner was opened.
     // The person must explicitly return that chat to reporting.
     if (
       dispatchParentId
       && managed.session.spawnKind === "peer"
-      && !managed.session.subagentTakeoverPromptShownAt
+      && !reportingTakenOver(managed.session)
       && managed.session.orchestrationParentSessionId?.trim() === dispatchParentId
       && readTranscriptEnvelopes(managed, { includeBuffered: true }).some((envelope) => envelope.event.type === "user_message")
     ) {
