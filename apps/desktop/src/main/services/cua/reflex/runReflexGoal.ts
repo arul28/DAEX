@@ -1,4 +1,5 @@
 import { CUA_SURFACES, type CuaExecutionTier } from "../../../../shared/types/cuaTelemetry";
+import { captureProblem } from "../../../../shared/sentry/capture";
 import type {
   ReflexAction, ReflexFrame, ReflexMuscleMemoryAdapter, ReflexOcrHit, ReflexPerceptionAdapter, ReflexPoint,
   ReflexRect, ReflexResult, ReflexStep, ReflexSurfaceDriver,
@@ -16,6 +17,17 @@ export type ReflexGoal = DecisionContext & {
 };
 
 type Candidate = { action: ReflexAction; label: string; confidence: number };
+const MAX_CHOICES = 180;
+const reportedMemoryFailures = new Set<"read" | "write">();
+
+function reportMemoryFailure(operation: "read" | "write") {
+  if (reportedMemoryFailures.has(operation)) return;
+  reportedMemoryFailures.add(operation);
+  captureProblem("cua.memory: saved step " + operation + " failed", {
+    level: "warning", fingerprint: ["cua", "memory", operation],
+  });
+}
+
 type Decision = {
   tier: CuaExecutionTier;
   risky: number;
@@ -54,13 +66,20 @@ async function choose(
   args: ReflexGoal, state: string, tier: "jev_text" | "jev_ocr", candidates: Candidate[],
 ): Promise<Decision | null> {
   if (!candidates.length) return null;
-  const result = await pick(args, state, candidates.map((c) => c.label));
+  const labels = candidates.slice(0, MAX_CHOICES).map((c) => c.label.slice(0, 120));
+  const result = await pick(args, state, labels);
   if (!result) return null;
   const { choice, confidence, done, risky } = result.answer;
-  const candidate = candidates[Number(choice.slice(1)) - 1];
+  const index = Number(choice.slice(1)) - 1;
+  const candidate = candidates[index];
+  // Compare the actual model-visible strings, including collisions beyond
+  // the table limit. A confident guess cannot resolve identical controls.
+  const selected = candidate && normalize(labels[index]!);
+  const ambiguous = candidate && (!selected || candidates.some((other, i) =>
+    i !== index && normalize(other.label.slice(0, 120)) === selected));
   return check(args.goal, {
     tier: result.cheap ? "cheap_model" : tier, done, risky,
-    candidate: candidate && { ...candidate, confidence: Math.min(candidate.confidence, confidence) },
+    candidate: candidate && { ...candidate, confidence: ambiguous ? 0 : Math.min(candidate.confidence, confidence) },
   });
 }
 
@@ -96,9 +115,22 @@ async function vision(
   let region: ReflexRect = { x: 0, y: 0, width: frame.width, height: frame.height };
   let image = frame;
   for (let stage = 1; stage <= 2; stage++) {
-    const result = await locate(args, state, image);
+    let result;
+    try {
+      // A small window can use the same local zoom as a small target.
+      if (stage === 1 && Math.min(image.width, image.height) < 280 && perception?.cropZoomRegion) {
+        const enlarged = await perception.cropZoomRegion(frame, region);
+        if (!enlarged) return null;
+        image = enlarged;
+      }
+      result = await locate(args, state, image);
+    } catch {
+      recordCuaFallback({ surface: args.surface, kind: "capture", reason: "cua_frame_failed" });
+      return null;
+    }
     if (!result) return null;
     const { box, visible, confidence, risky, done } = result.answer;
+    if (!box) return check(goal, { tier: "jev_vision", risky, done });
     const point = {
       x: region.x + (box.x + box.width / 2) * region.width,
       y: region.y + (box.y + box.height / 2) * region.height,
@@ -108,11 +140,16 @@ async function vision(
     const decision = check(goal, { tier: "jev_vision", risky, done, candidate });
     if (decision?.blocked) return decision;
     if (visible < MIN_CONFIDENCE || !contains(region, point)) return null;
-    if (done >= MIN_CONFIDENCE) return decision;
     const small = Math.min(box.width * region.width, box.height * region.height) < 24;
     if (stage === 1 && (small || !decision) && perception?.cropZoomRegion) {
       region = cropAround(point, frame);
-      const zoom = await perception.cropZoomRegion(frame, region);
+      let zoom;
+      try {
+        zoom = await perception.cropZoomRegion(frame, region);
+      } catch {
+        recordCuaFallback({ surface: args.surface, kind: "capture", reason: "cua_zoom_failed" });
+        return null;
+      }
       if (!zoom) return null;
       image = zoom;
       continue;
@@ -130,7 +167,6 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
   for (const el of elements) {
     if (el.disabled || !el.ref.trim() || !el.label.trim()) continue;
     buttons.push({ label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } });
-    if (buttons.length === 180) break;
   }
   const tree = await choose(args, state, "jev_text", buttons);
   if (tree || !driver.captureFrame) return tree;
@@ -144,7 +180,7 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
     try {
       hits = await perception.ocr(frame, "fast");
     } catch {
-      recordCuaError({ surface, backend: "ocr", errorCode: "cua_ocr_failed" });
+      recordCuaFallback({ surface, backend: "ocr", kind: "capture", reason: "cua_ocr_failed" });
     }
     const candidates: Candidate[] = [];
     for (const hit of hits) {
@@ -152,7 +188,6 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
       if (!hit.text.trim() || !probability(hit.confidence)
         || !contains({ x: 0, y: 0, width: frame.width, height: frame.height }, point)) continue;
       candidates.push({ label: hit.text, confidence: hit.confidence, action: { kind: "click", point } });
-      if (candidates.length === 180) break;
     }
     const ocr = await choose(args, state, "jev_ocr", candidates);
     if (ocr?.candidate && !ocr.blocked && "point" in ocr.candidate.action) {
@@ -182,7 +217,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       try {
         replay = memory?.match(step);
       } catch {
-        recordCuaError({ surface, errorCode: "cua_memory_read_failed" });
+        reportMemoryFailure("read");
       }
       let decision: Decision | null = null;
       if (replay?.status === "hit") {
@@ -228,7 +263,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           await memory.recordHealedStep(step, candidate.action, candidate.label, risky);
           recordCuaReplay({ surface, outcome: "healed", healMs: performance.now() - started });
         } catch {
-          recordCuaError({ surface, errorCode: "cua_memory_write_failed" });
+          reportMemoryFailure("write");
         }
       }
       if (effect === "done") return { status: "done", steps, tier };

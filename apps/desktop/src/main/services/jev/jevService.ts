@@ -385,8 +385,8 @@ function parseUsage(body: unknown): JevUsage | null {
 
 export type JevService = {
   /** One uncached CUA attempt. The caller validates the parallel heads and records CUA telemetry. */
-  reflex: (id: "free" | "bonus", payload: JevPayload) => Promise<
-    CallResult<Record<string, unknown>> | { skip: JevKeySkipReason | "free_spent" | "disabled" | "busy" }
+  reflex: <T>(id: "free" | "bonus", payload: JevPayload, parse: (answers: Record<string, unknown>) => T | null) => Promise<
+    CallResult<T> | { skip: JevKeySkipReason | "free_spent" | "disabled" | "busy" }
   >;
   /** Answers for every question asked, or `null`: use your fallback. Never throws. */
   decide: <Q extends JevQuestions>(request: JevDecideRequest<Q>) => Promise<JevAnswers<Q> | null>;
@@ -563,7 +563,7 @@ export function createJevService(deps: JevServiceDeps): JevService {
   };
 
   /** A failed call on a route, reported once a day when it is ADE's to fix. */
-  const reportRouteFailure = (feature: JevFeature, id: JevRoute, result: Extract<CallResult, { ok: false }>): void => {
+  const reportRouteFailure = (feature: JevFeature | "cua", id: JevRoute, result: Extract<CallResult, { ok: false }>): void => {
     if (id === "bonus") {
       if (result.reason === "rate_limited") {
         // The account's or ADE's daily cap, or the key's spend cap: expected, and it resets at midnight UTC.
@@ -704,7 +704,7 @@ export function createJevService(deps: JevServiceDeps): JevService {
   };
 
   return {
-    async reflex(id, payload) {
+    async reflex(id, payload, parse) {
       if (!deps.isEnabled()) return { skip: "disabled" };
       if (inFlight >= MAX_IN_FLIGHT) return { skip: "busy" };
       const timeoutMs = payload.assets ? BACKGROUND_TIMEOUT_MS : INTERACTIVE_TIMEOUT_MS;
@@ -717,10 +717,24 @@ export function createJevService(deps: JevServiceDeps): JevService {
           return breakers.free.reason === "rate_limited" ? { skip: "free_spent" } : { ok: false, reason: "breaker_open" };
         }
         if ("skip" in route) return route;
-        return await callJev({
+        const result = await callJev({
           route, payload, userAgent, reflex: true, timeoutMs: Math.max(1, deadline - Date.now()),
-          parse: (body) => asRecord(asRecord(body)?.answers),
+          parse: (body) => {
+            const answers = asRecord(asRecord(body)?.answers);
+            return answers ? parse(answers) : null;
+          },
         });
+        // A local size/route refusal never went on the wire.
+        if (!result.ok && result.reason === "invalid_request" && !result.status) return result;
+        tally.add(null, result.ok ? "ok" : result.reason, {
+          sent: true,
+          route: id,
+          latencyMs: result.ok ? result.latencyMs : undefined,
+          usage: result.usage,
+          breakerOpened: !result.ok && Boolean(result.breakerOpened),
+        });
+        if (!result.ok) reportRouteFailure("cua", id, result);
+        return result;
       } finally {
         inFlight -= 1;
       }

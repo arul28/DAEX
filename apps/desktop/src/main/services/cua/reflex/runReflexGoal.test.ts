@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { BACKGROUND_UTILITY_CODEX_MODEL_ID } from "../../../../shared/backgroundUtilityModel";
 import { connectCuaAnalytics, flushCuaAnalytics, resetCuaAnalyticsForTesting } from "../../analytics/cuaProductAnalytics";
 import { createJevService } from "../../jev/jevService";
+import { imageDimensions } from "../../shared/imageDimensions";
 import { runReflexGoal, type ReflexFrame, type ReflexGoal, type ReflexSurfaceDriver } from "./index";
 
 const captureProblem = vi.hoisted(() => vi.fn());
@@ -53,8 +54,9 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
   const act = vi.fn<Parameters<ReflexSurfaceDriver["act"]>, ReturnType<ReflexSurfaceDriver["act"]>>().mockResolvedValue("done");
   const recordHealedStep = vi.fn();
   const cropZoomRegion = vi.fn(async () => frame(720, 560));
+  const jev = service();
   const args: ReflexGoal = {
-    ...base, jev: service(),
+    ...base, jev,
     memory: { match: () => ({ status: "hit", ref: "stale", label: "Back", risky: 0 }), recordHealedStep },
     driver: {
       act, observe: async () => ({ revision: "v1", elements: Array.from({ length: 300 }, (_, i) => ({ ref: String(i), label: "Home" })) }),
@@ -63,6 +65,7 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
     perception: { ocr: async () => [{ text: "Bark", cx: 40, cy: 50, confidence: 0.4 }], cropZoomRegion },
   };
   expect(await runReflexGoal(args)).toMatchObject({ status: "done", steps: 1, tier: "jev_vision" });
+  expect(jev.status().today).toMatchObject({ sent: 4, inputTokens: 492, answeredByRoute: { free: 2, bonus: 2 } });
   expect(Object.keys(calls[0]!.body.questions.target.criteria)).toHaveLength(181);
   expect(calls[1]!.body.state).toContain("Bark");
   expect(calls).toHaveLength(4);
@@ -84,8 +87,41 @@ it("heals a stale replay only after a guarded click, grounding a missed icon thr
   replies.push(answer(button, 0, 1), answer(box, 0, 0.69));
   const invisible = { ...args, driver: { ...args.driver, observe: async () => ({ revision: "v2", elements: [] }) } };
   expect(await runReflexGoal(invisible)).toMatchObject({ status: "escalate", steps: 0 });
+  replies.push(answer(button), Response.json({ answers: { done: noul(1), risky: noul(0), visible: noul(0) } }));
+  expect(await runReflexGoal(invisible)).toMatchObject({ status: "done", steps: 0, tier: "jev_vision" });
   expect(act).toHaveBeenCalledTimes(1);
   expect(recordHealedStep).toHaveBeenCalledTimes(1);
+});
+
+it("rejects ambiguous picks and maps a wire-budgeted desktop image back to original pixels", async () => {
+  const width = 1920;
+  const height = 1080;
+  const png = new PNG({ width, height });
+  png.data.fill(255);
+  const bytes = PNG.sync.write(png, { deflateLevel: 0 });
+  expect(bytes.length).toBeGreaterThan(512 * 1024);
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    requests.push(String(init.body));
+    return requests.length <= 2 ? answer(button) : answer(box);
+  });
+  const act = vi.fn().mockResolvedValue("done");
+  const elements = [{ ref: "a", label: "Open" }, { ref: "b", label: " Open " }];
+  const result = await runReflexGoal({
+    ...base, surface: "windows_desktop", jev: service(), goal: "Open the second project",
+    driver: {
+      act, observe: async () => ({ revision: "desktop", elements }),
+      captureFrame: async () => ({ bytes, width, height }),
+    },
+    perception: { ocr: async () => [50, 150].map((cy) => ({ text: "Open", cx: 90, cy, confidence: 1 })) },
+  });
+  expect(result).toMatchObject({ status: "done", tier: "jev_vision" });
+  expect(requests).toHaveLength(3);
+  expect(Buffer.byteLength(requests[2]!)).toBeLessThanOrEqual(512 * 1024);
+  const payload = JSON.parse(requests[2]!);
+  const encoded = Buffer.from(payload.assets[payload.state.screen].data_base64, "base64");
+  expect(imageDimensions(encoded)).toEqual({ width: 1568, height: 882 });
+  expect(act.mock.calls).toEqual([[{ kind: "click", point: { x: 1152, y: 540 } }, "desktop"]]);
 });
 
 it.each([
