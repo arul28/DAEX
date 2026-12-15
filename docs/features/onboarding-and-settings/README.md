@@ -567,8 +567,8 @@ with a still for reduce motion) or one picture of the app's real screens
 the feature does) land on the picture's edges, and a scout can peek over it.
 Never draw a screen: show the real feature, and use made-up data only inside
 it. A feature that is a number or lives outside the window draws a scene
-instead (`pages/whatsNewScenes.tsx`: before and after, a benchmark leaderboard,
-the MacBook notch), from real measurements only.
+instead (`pages/whatsNewScenes.tsx`: before and after, an update rollout, a
+grid of small features, the MacBook notch), from real measurements only.
 
 The window is always daex.dev's dusk sky (`WhatsNewSky.tsx`), whatever the
 theme: `announcements.css` sets dark tokens on the panel. Its clouds move with

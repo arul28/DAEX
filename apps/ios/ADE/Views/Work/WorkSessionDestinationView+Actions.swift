@@ -2055,29 +2055,102 @@ extension WorkSessionDestinationView {
       return
     }
 
-    let items = (try? await syncService.fetchPullRequestListItems(laneId: trimmed)) ?? []
-    // Lane surfaces and chat surfaces need two different lists, exactly as on
-    // the desktop. The BADGE stays lane-strict (`items`), but a chat can be
-    // linked to a PR that lives on another lane, and `selectChatPrs` only sees
-    // such a row if it is in the list it is handed — a lane-filtered list makes
-    // its cross-lane arm dead code.
-    let projectItems = (try? await syncService.fetchPullRequestListItems()) ?? items
-    let remoteSummary: PrSummary?
-    if hostReachable && syncService.supportsRemoteAction("prs.getForLane") {
-      remoteSummary = try? await syncService.fetchPullRequestForLane(laneId: trimmed)
+    let sameRepoAsActive = sharesActiveProjectRepo
+    let localItems: [PullRequestListItem]
+    let projectItems: [PullRequestListItem]
+    if sameRepoAsActive {
+      let laneItems = (try? await syncService.fetchPullRequestListItems(laneId: trimmed)) ?? []
+      localItems = laneItems
+      // Lane surfaces and chat surfaces need two different lists, exactly as on
+      // the desktop. The BADGE stays lane-strict (`localItems`), but a chat can
+      // be linked to a PR that lives on another lane, and `selectChatPrs` only
+      // sees such a row if it is in the list it is handed — a lane-filtered list
+      // makes its cross-lane arm dead code.
+      projectItems = (try? await syncService.fetchPullRequestListItems()) ?? laneItems
     } else {
-      remoteSummary = nil
+      localItems = []
+      projectItems = []
     }
 
-    if hostReachable {
-      await syncService.refreshLaneGithubPrItems(force: forceGithubRefresh)
+    // Resolve lane metadata for branch matching: check `lanes`, then fall back
+    // to remote roster lanes or a lightweight branch synthesized from the
+    // session's lane name when a remote-machine chat opens before `lanes` loads.
+    let resolvedLane: LaneSummary? = {
+      if let found = lanes.first(where: { $0.id == trimmed }) { return found }
+      if let remote = workParseRemoteLaneId(trimmed),
+         let repo = syncService.remoteLaneRepo(machineKey: remote.machineKey),
+         let rosterLane = laneRemoteRosterSnapshots(repo).map(\.lane).first(where: { $0.id == trimmed }) {
+        return rosterLane
+      }
+      if let current = session ?? initialSession {
+        let name = current.laneName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty, name.lowercased() != "primary" {
+          return LaneSummary(
+            id: trimmed,
+            name: name,
+            description: nil,
+            laneType: "worktree",
+            baseRef: "",
+            branchRef: name,
+            worktreePath: "",
+            attachedRootPath: nil,
+            isEditProtected: false,
+            status: LaneStatus(dirty: false, ahead: 0, behind: 0, remoteBehind: 0, rebaseInProgress: false),
+            color: nil,
+            icon: nil,
+            tags: [],
+            folder: nil,
+            createdAt: "",
+            archivedAt: nil,
+            devicesOpen: nil
+          )
+        }
+      }
+      return nil
+    }()
+
+    // Cache-first immediate publish: only when no PR is already displayed, so
+    // an already-resolved remote summary is never temporarily shadowed by a
+    // stale GitHub cache entry while live revalidation runs.
+    let cachedGithubItems = sameRepoAsActive ? syncService.cachedLaneGithubPrItems : []
+    let ownsEarlyWrites = ownershipToken == nil || ownershipToken == prDetailsRequestToken
+    if !Task.isCancelled,
+       headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed,
+       ownsEarlyWrites,
+       lanePrTag == nil,
+       lanePrSummary == nil,
+       laneOpenPr == nil {
+      let cachedResolution = workChatResolveLanePr(
+        lane: resolvedLane,
+        pullRequests: localItems,
+        remoteSummary: nil,
+        githubPrs: cachedGithubItems
+      )
+      if let cachedTag = cachedResolution.tag {
+        lanePrTag = cachedTag
+        laneOpenPr = cachedResolution.mappedPr
+      }
     }
 
+    let canQueryLanePr = hostReachable
+      && syncService.supportsChatRemoteAction("prs.getForLane", sessionId: sessionId)
+    let shouldRefreshGithub = sameRepoAsActive && syncService.connectionState == .connected
+
+    async let remoteSummaryTask: PrSummary? = canQueryLanePr
+      ? (try? await syncService.fetchPullRequestForLane(laneId: trimmed, sessionId: sessionId))
+      : nil
+    async let githubRefreshTask: Void = shouldRefreshGithub
+      ? syncService.refreshLaneGithubPrItems(force: forceGithubRefresh)
+      : ()
+
+    let (remoteSummary, _) = await (remoteSummaryTask, githubRefreshTask)
+
+    let latestGithubItems = sameRepoAsActive ? syncService.laneGithubPrItems : []
     let resolution = workChatResolveLanePr(
-      lane: lanes.first(where: { $0.id == trimmed }),
-      pullRequests: items,
+      lane: resolvedLane,
+      pullRequests: localItems,
       remoteSummary: remoteSummary,
-      githubPrs: syncService.laneGithubPrItems
+      githubPrs: latestGithubItems
     )
 
     let stillCurrent = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
@@ -2094,7 +2167,7 @@ extension WorkSessionDestinationView {
 
     // Every PR this chat is linked to, not just the one the badge shows.
     let chatPrs = workChatPullRequests(
-      lane: lanes.first(where: { $0.id == trimmed }),
+      lane: resolvedLane,
       pullRequests: projectItems,
       sessionId: sessionId
     )
@@ -2423,9 +2496,21 @@ extension WorkSessionDestinationView {
 
     guard let prId = chatDisplayPr?.id ?? chatDisplayPrSummary?.id else {
       prDetailsSnapshot = nil
-      await loadPrCreateCapabilitiesIfNeeded()
+      if sharesActiveProjectRepo {
+        await loadPrCreateCapabilitiesIfNeeded()
+      }
       return
     }
+
+    // Remote-machine chats carry a PR row UUID from that remote machine, which
+    // does not exist in the focused machine's local SQLite table. Never send it
+    // to `refreshPullRequestSnapshots(prId:)` (which targets the focused project
+    // and would fail and poison `.prs`); `resolveLaneOpenPr` already queried the
+    // remote machine and `PrDetailView` loads live detail via GitHub coordinates.
+    let isLocalProjectRow = sharesActiveProjectRepo
+      && !isRemoteMachineChat
+      && !isWorkRemoteLaneId(headerMenuLaneId)
+    guard isLocalProjectRow else { return }
 
     if hostReachable {
       do {

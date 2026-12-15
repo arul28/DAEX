@@ -188,6 +188,24 @@ accepted and changes nothing: a plan always runs on this computer. A
 before a launch, install, test or target listing; a tracked `.xcodeproj` is
 never rewritten.
 
+**Plan cards.** `apple plan <intent> --ask` (`apple/applePlanResolver.ts`,
+card `ApplePlanCard.tsx`) lists every route that could work; one that isn't
+ready stays on the card with a plain reason (`unavailable`) and its `setup`
+steps, and only routes that can't apply (Expo Go for a SwiftUI app) are left
+out. The agent never picks: when `--ask` runs out of time it returns
+`answerWait.state: "waiting"` and ends its turn with one line, and the
+person's later pick reaches it as a chat message with the command to run
+(`tellAgent`). The card outlives the turn (also on Codex, whose turn end
+otherwise cancels ADE cards) and one chat holds one open plan card: a newer
+ask closes the older one as replaced. "Use this next time" works on any
+route; the saved choice stores its price (`applePlanPriceKey`), so a paid
+route is reused without a card only at the same price, and the chat shows a
+one-line receipt with Change (`--change`). Publishing routes never start
+ticked. The ship card carries a checklist from real release state (Apple
+account, a real bundle ID, the app record in App Store Connect via
+`lookupAppRecord`, export compliance, app icon); each open line has a
+one-change fix, and no upload is accepted while a line is open.
+
 ## Per-lane devices
 
 A lane gets no device until asked (the pane, or an agent's `launch`,

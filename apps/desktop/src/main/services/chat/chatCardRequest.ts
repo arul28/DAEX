@@ -26,6 +26,11 @@ export type CardRequestChatInput = (args: {
     isSecret?: boolean;
   }>;
   beforeAccept?: (answers: Record<string, string[]>) => void | Promise<void>;
+  /**
+   * Closes the card when aborted (resolves `cancel`). An abort whose reason is
+   * `"replaced"` records that a newer card from the same chat replaced it.
+   */
+  signal?: AbortSignal;
 }) => Promise<{ decision: string; answers: Record<string, string[]>; responseText: string | null; timedOut?: boolean }>;
 
 /** The default wait: long enough to go make a key in another tab, not forever. */

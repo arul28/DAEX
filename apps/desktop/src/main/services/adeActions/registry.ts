@@ -28,6 +28,7 @@ import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../sh
 import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
 import type { AdeCardPayload } from "../../../shared/adeCard";
+import { buildApplePhoneLinkCard } from "../apple/applePhoneLinkCard";
 import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallbackChain";
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
 import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPartStore } from "../chat/chatAttachmentParts";
@@ -6771,6 +6772,11 @@ function buildIosSimulatorDomainService(
                     });
                   }
                 : undefined),
+            // A remembered choice used without a card leaves a one-line receipt in its chat.
+            recordChoiceReceipt: async (chatSessionId, receipt) => {
+              const holder = await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger);
+              holder?.chat.recordAnsweredCard?.({ chatSessionId, ...receipt });
+            },
           }
         : null,
       getAccountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
@@ -6779,6 +6785,13 @@ function buildIosSimulatorDomainService(
           return appStoreConnectServiceFor(runtime).getPlanningStatus();
         } catch {
           return null;
+        }
+      },
+      lookupAscAppRecord: async ({ bundleId, teamId }) => {
+        try {
+          return await appStoreConnectServiceFor(runtime).lookupAppRecord({ bundleId, teamId });
+        } catch {
+          return { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false };
         }
       },
       getCloudPhoneStatus: async (args) => {
@@ -6860,7 +6873,63 @@ function buildIosSimulatorDomainService(
   }
   return {
     ...(runtime.iosSimulatorService ?? {}),
+    ...applePhoneLinkPosting(runtime),
     ...planMethods,
+  };
+}
+
+/**
+ * An install link or phone preview an agent made from its chat leaves an
+ * "Open on this iPhone" card in that chat (`applePhoneLinkCard.ts`). The chat
+ * id is the caller's own, stamped by the RPC server. A card that can't be
+ * posted never fails the share or the preview.
+ */
+function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
+  const sim = runtime.iosSimulatorService;
+  if (!sim) return {};
+  const post = (chatSessionId: string | null | undefined, link: Parameters<typeof buildApplePhoneLinkCard>[0]): void => {
+    const chat = chatSessionId?.trim();
+    if (!chat) return;
+    void (async () => {
+      const holder = await resolveChatHolding(chat, localChatHolding(runtime), runtime.logger);
+      if (holder && typeof holder.chat.emitAdeCard === "function") {
+        await holder.chat.emitAdeCard({ sessionId: chat, card: buildApplePhoneLinkCard(link) });
+      }
+    })().catch((error) => runtime.logger.warn("apple.phone_link_card_failed", { error: getErrorMessage(error) }));
+  };
+  return {
+    shareApp: async (...callArgs: Parameters<typeof sim.shareApp>) => {
+      const result = await sim.shareApp(...callArgs);
+      const shareArgs = callArgs[0];
+      const shared = result as { shareUrl?: unknown; appName?: unknown };
+      if (!shareArgs?.dryRun && typeof shared.shareUrl === "string" && shared.shareUrl.startsWith("https://")) {
+        post(shareArgs?.chatSessionId, { kind: "install_link", url: shared.shareUrl, appName: typeof shared.appName === "string" ? shared.appName : null });
+      }
+      return result;
+    },
+    expoPreview: async (...callArgs: Parameters<typeof sim.expoPreview>) => {
+      const result = await sim.expoPreview(...callArgs);
+      const previewArgs = callArgs[0];
+      const phone = (result as { phonePreview?: { ready?: boolean; projectName?: string | null } }).phonePreview;
+      const laneId = previewArgs?.laneId?.trim();
+      if (previewArgs?.physicalPreview === true && phone?.ready === true && laneId) {
+        post(previewArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
+      }
+      return result;
+    },
+    // Windows, Linux and Macs without a simulator turn `expo preview --phone`
+    // into a tunnel start; it posts the same card for the agent's chat.
+    expoTunnelStart: async (...callArgs: Parameters<typeof sim.expoTunnelStart>) => {
+      const result = await sim.expoTunnelStart(...callArgs);
+      const tunnelArgs = callArgs[0] as (Parameters<typeof sim.expoTunnelStart>[0] & { chatSessionId?: string | null }) | undefined;
+      const opened = result as { laneId?: unknown; phonePreview?: { ready?: boolean; projectName?: string | null; compatibleWithAppStoreExpoGo?: boolean | null } };
+      const phone = opened.phonePreview;
+      const laneId = typeof opened.laneId === "string" ? opened.laneId.trim() : "";
+      if (tunnelArgs?.agentCaller === true && phone?.ready === true && phone.compatibleWithAppStoreExpoGo !== false && laneId) {
+        post(tunnelArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
+      }
+      return result;
+    },
   };
 }
 

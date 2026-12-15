@@ -243,7 +243,7 @@ export type SyncPeerMetadata = {
    * phones ignore it. See `ade-cli/src/lib/hostUpdateFacts.ts`.
    */
   startedAgoMs?: number;
-  /** Host only: what kept its last update from installing (Windows). */
+  /** Host only: what kept its last update from installing (any platform; see `SyncHostUpdateBlock`). */
   lastUpdateBlock?: SyncHostUpdateBlock;
   /** Host only: whether automatic update installation is enabled on this machine. Absent on older hosts. */
   automaticInstall?: boolean;
@@ -267,6 +267,13 @@ export type SyncHostUpdateBlock = {
   ageMs: number;
   targetVersion: string | null;
   holders: UpdateBlockHolder[];
+  /**
+   * Set when the app refused or dropped an update another computer asked for
+   * after it answered "downloading" or "installing" (agents started, the
+   * download failed): why, in plain words. The brain did not restart. Absent
+   * on the installer's report and on older hosts.
+   */
+  message?: string;
 };
 
 /** One process that held a file in the install folder open (`readUpdateBlockHolders`). */

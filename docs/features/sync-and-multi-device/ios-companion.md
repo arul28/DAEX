@@ -862,7 +862,15 @@ opens the account copy.
 - One command, `prs.getMobileSnapshot`: PRs, stacks, per-PR action capabilities,
   create eligibility, and `live`. Merged-row fields (`detached`, `mergedBy`,
   `mergeMethod`, …) are optional, because old hosts lack them.
-- `prs_updated` invalidates the list; the view coalesces 300 ms.
+- `prs.getGitHubSnapshot` is single-flight coalesced per scope and backed by a
+  bounded in-memory + compact open-PR disk cache (`ade-conditional-reads/gh-prs-*.json`,
+  cleared on account reset/disconnect) so Work, Lanes, and PRs render on frame 0.
+- On cellular/expensive links before the PRs tab is opened, hydration runs a
+  lightweight active-only `prs.list` (`listOnlyActive`) so chat PR pills populate
+  immediately; full history + best-effort `prs.refresh` snapshot batches wait
+  until the PRs tab becomes active.
+- `prs_updated` invalidates the list (300 ms coalesce) and open PR detail views
+  (250 ms coalesce, bypassing the 25 s warm-cache freshness window).
 
 ### PR detail screen
 

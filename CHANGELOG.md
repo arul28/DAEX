@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.145] - 2026-12-14
+
+A chat-first home screen and GitHub-first sign-in, automatic updates on by default with canary-first rollouts, one-tap Expo previews on your phone, and faster desktop, brain and iPhone apps.
+
+### Desktop and web
+
+- Home, sign-in and updates: chat-first home screen, GitHub-first sign-in with one-screen GitHub access, automatic updates on by default, canary-first Update all, health check-ins with auto-brake and promotion, and remote update refusals that reach the asking computer in seconds (#3210, #3264, #3277, #3343, #3347, #3379, #3383, #3399, #3403, #3410, #3414, #3417).
+- Apple and Expo: unified `daex apple release` and `daex apple plan`, lane Expo previews on the phone, 1-tap Expo Go, AppDrop sharing, App Store Connect home, plain plan cards that wait for a pick, and free previews of your own app folder on your other Macs (#3258, #3259, #3260, #3262, #3271, #3272, #3279, #3346, #3348, #3350, #3351, #3364, #3370, #3377, #3405, #3408).
+- Performance: faster remote chat opens, long chats, typing, boot and idle CPU, lighter brain memory, shared connected-apps MCP, and faster CLI startup (#3270, #3274, #3290, #3359, #3360, #3362, #3363, #3368, #3384, #3385, #3387, #3388, #3389, #3390, #3392, #3393, #3395, #3404).
+- Fixes and audits: chat render crash on drive letters, scroll position, upgraded project homes, Codex approvals, provider sign-in and model refresh, scouts after restarts, OpenCode server cleanup, Windows brain spawns, cloud wake recovery, and audit hardening across providers, Workers, sync and PRs (#3265, #3269, #3273, #3275, #3276, #3284, #3285, #3286, #3287, #3288, #3289, #3291, #3292, #3294, #3295, #3296, #3302, #3345, #3352, #3353, #3354, #3355, #3356, #3357, #3361, #3365, #3366, #3378, #3380, #3397, #3400, #3402, #3409, #3412, #3413, #3415).
+- Website: redesigned daex.dev served on Cloudflare with an installer choice (#3300, #3367).
+
+### iOS
+
+- New DAEX Mobile design with multi-device layouts, workstream groups, full-width chat, desktop-matching plan card, fast PR discovery and steadier weak cellular links (#3256, #3268, #3278, #3297, #3301, #3394, #3396, #3416).
+
 ## [1.2.144] - 2026-12-11
 
 GPT-6.3 Astra with Persistent reasoning mode and native audio on Codex 0.177.1, signed fast-layer updates on macOS and Windows, App Store Connect 1-click sign-in, DAEX Cloud iPhone v2 with Expo Go previews, and redesigned lane sharing.
@@ -3095,7 +3111,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.144...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.145...HEAD
+[1.2.145]: https://github.com/arul28/DAEX/compare/v1.2.144...v1.2.145
 [1.2.144]: https://github.com/arul28/DAEX/compare/v1.2.143...v1.2.144
 [1.2.143]: https://github.com/arul28/DAEX/compare/v1.2.142...v1.2.143
 [1.2.142]: https://github.com/arul28/DAEX/compare/v1.2.141...v1.2.142

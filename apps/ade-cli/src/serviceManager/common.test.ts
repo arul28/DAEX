@@ -662,13 +662,8 @@ describe.skipIf(process.platform !== "win32")("verified kill on win32", () => {
     try {
       await once(child, "spawn");
       const pid = child.pid!;
-      // The first PowerShell and CIM start of a busy runner can pass the
-      // query's own 10 s deadline; a stand-in that is still unreadable on the
-      // third read is a real failure.
-      let read = await readWindowsProcessFacts(pid);
-      for (let attempt = 1; read.state === "unreadable" && attempt < 3; attempt += 1) {
-        read = await readWindowsProcessFacts(pid);
-      }
+      // A read that runs out of time is asked once more inside the read.
+      const read = await readWindowsProcessFacts(pid);
       if (read.state !== "found") {
         throw new Error(`the stand-in was not readable: ${read.state === "unreadable" ? read.reason : read.state}`);
       }
@@ -687,8 +682,32 @@ describe.skipIf(process.platform !== "win32")("verified kill on win32", () => {
       child.kill();
       fs.rmSync(dir, { recursive: true, force: true });
     }
-    // A ceiling for up to three reads and one kill of real PowerShell, not a wait.
-  }, 60_000);
+    // A ceiling for two reads and one kill of real PowerShell, not a wait.
+  }, 90_000);
+});
+
+describe("readWindowsProcessFacts", () => {
+  // A cold PowerShell on a slow Windows PC once ran past the read's limit, and
+  // the "unreadable" brain refused the update (`readRecordedBrain`).
+  it("asks once more when the first read ran out of time", async () => {
+    const found = JSON.stringify({ pid: 4242, startTime: "2026-12-14T10:00:00.0000000Z", commandLine: "node cli.cjs serve", parentPid: 7 });
+    const timedOut = Object.assign(new Error("spawnSync powershell.exe ETIMEDOUT"), { code: "ETIMEDOUT" });
+    const run = vi.fn()
+      .mockReturnValueOnce({ status: null, signal: "SIGTERM", error: timedOut })
+      .mockReturnValueOnce({ status: 0, stdout: found, stderr: "" });
+
+    const read = await readWindowsProcessFacts(4242, run);
+
+    expect(read).toMatchObject({ state: "found", facts: { pid: 4242, parentPid: 7 } });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not ask again when the read failed for another reason", async () => {
+    const run = vi.fn().mockReturnValue({ status: 1, stdout: "", stderr: "Access is denied." });
+
+    expect((await readWindowsProcessFacts(4242, run)).state).toBe("unreadable");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
 });
 
 

@@ -50,6 +50,7 @@ import {
   type AscCheckResult,
 } from "./ascProcess";
 import { createAppStoreConnectOverview } from "./appStoreConnectOverview";
+import { lookupAscAppRecord, type AscAppRecordLookup } from "./ascAppRecordLookup";
 import { createAppleIdSignInManager, type AscWebRunner, type PendingAppleIdKey } from "./appleIdSignIn";
 import { BRAND } from "../../../shared/brand";
 
@@ -1186,6 +1187,21 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   return {
     getStatus,
     getPlanningStatus: () => readStatus(false),
+
+    /**
+     * Read-only: is there an App Store Connect app for this bundle ID on the
+     * team? Two GETs, nothing created. Not connected here answers `unchecked`.
+     */
+    lookupAppRecord: async (input: { bundleId: string; teamId?: string | null }): Promise<AscAppRecordLookup> => {
+      const { here } = readHere(false);
+      if (here.state !== "ready") return { state: "unchecked", reason: "App Store Connect is not connected here", keyRefused: false };
+      const requested = input.teamId ? normalizeAppStoreConnectTeamId(input.teamId) : null;
+      const team = (requested ? here.bundle.teams.find((t) => t.id === requested) : null)
+        ?? here.bundle.teams.find((t) => t.id === here.bundle.defaultTeamId)
+        ?? here.bundle.teams[0];
+      if (!team) return { state: "unchecked", reason: "no App Store Connect team is connected", keyRefused: false };
+      return await lookupAscAppRecord(team, input.bundleId);
+    },
 
     /**
      * Start fetching asc while the person fills in the card, so their Connect

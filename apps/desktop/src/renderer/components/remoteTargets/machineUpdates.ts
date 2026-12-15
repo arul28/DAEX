@@ -96,7 +96,8 @@ export function machineUpdateIsManual(
 
 const ATTEMPTS_STORAGE_KEY = "ade.machineUpdates.inFlightAttempts.v1";
 
-function attemptStillInFlight(attempt: MachineUpdateAttempt, nowMs: number): boolean {
+/** Still waiting on the machine by time alone: what a row knows while it is offline. */
+export function machineUpdateAttemptInFlight(attempt: MachineUpdateAttempt, nowMs: number): boolean {
   return attempt.pendingVersion != null && nowMs - attempt.startedAtMs < machineUpdateGraceMs(attempt);
 }
 
@@ -109,14 +110,18 @@ function parseStoredAttempt(value: unknown, nowMs: number): MachineUpdateAttempt
   if (!pendingVersion || pendingVersion.length > 64) return null;
   if (typeof startedAtMs !== "number" || !Number.isFinite(startedAtMs) || startedAtMs > nowMs + 30_000) return null;
   if (typeof raw.downloading !== "boolean" || typeof raw.message !== "string") return null;
+  const sentAtMs = typeof raw.sentAtMs === "number" && Number.isFinite(raw.sentAtMs) && raw.sentAtMs <= startedAtMs
+    ? raw.sentAtMs
+    : undefined;
   const attempt: MachineUpdateAttempt = {
     ok: true,
     message: raw.message.slice(0, 500),
     pendingVersion,
     downloading: raw.downloading,
     startedAtMs,
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
   };
-  return attemptStillInFlight(attempt, nowMs) ? attempt : null;
+  return machineUpdateAttemptInFlight(attempt, nowMs) ? attempt : null;
 }
 
 /** The saved attempts still in flight; anything malformed is dropped. */
@@ -136,14 +141,15 @@ let attemptsCopy: ReturnType<typeof accountScopedCopy> | null = null;
 function writeStoredAttempts(attempts: Readonly<Record<string, MachineUpdateAttempt>>): void {
   if (!attemptsCopy) return;
   const nowMs = Date.now();
-  const kept: Record<string, Pick<MachineUpdateAttempt, "message" | "pendingVersion" | "downloading" | "startedAtMs">> = {};
+  const kept: Record<string, Pick<MachineUpdateAttempt, "message" | "pendingVersion" | "downloading" | "startedAtMs" | "sentAtMs">> = {};
   for (const [targetId, attempt] of Object.entries(attempts)) {
-    if (!attempt.ok || !attemptStillInFlight(attempt, nowMs)) continue;
+    if (!attempt.ok || !machineUpdateAttemptInFlight(attempt, nowMs)) continue;
     kept[targetId] = {
       message: attempt.message,
       pendingVersion: attempt.pendingVersion,
       downloading: attempt.downloading,
       startedAtMs: attempt.startedAtMs,
+      sentAtMs: attempt.sentAtMs,
     };
   }
   try {
@@ -375,9 +381,12 @@ async function runMachineCall(
     attempts: otherAttempts,
   });
   let attempt: MachineUpdateAttempt;
+  // Before the send: a refusal the target writes while its answer travels
+  // back must still belong to this attempt. Waits count from the answer.
+  const sentAtMs = Date.now();
   try {
     const result = await call();
-    attempt = machineUpdateAttemptFromResult(result, okMessage, Date.now());
+    attempt = machineUpdateAttemptFromResult(result, okMessage, Date.now(), sentAtMs);
   } catch (error) {
     attempt = {
       ok: false,
@@ -504,6 +513,38 @@ export function cancelCanaryRollout(canaryId: string): void {
   // The rows stop saying "Waiting for…" now, not when the canary is back.
   const waitingOn = Object.fromEntries(Object.entries(state.waitingOn).filter(([, entry]) => entry.canaryId !== canaryId));
   setState({ waitingOn });
+}
+
+/** The tooltip of "Stop waiting", on every surface. */
+export const STOP_WAITING_FOR_UPDATE_TITLE =
+  "Forget this update on this computer so you can try again. An install already running on that machine goes on.";
+
+/**
+ * Whether a row offers "Stop waiting": the machine answered and this computer
+ * still waits on it (`status.inFlight`), and no canary-first rollout holds the
+ * row with its own Cancel.
+ */
+export function canStopWaitingForMachineUpdate(
+  current: MachineUpdatesState,
+  machineId: string,
+  status: { inFlight: boolean } | null | undefined,
+): boolean {
+  return status?.inFlight === true
+    && !current.updatingIds.has(machineId)
+    && !current.waitingOn[machineId];
+}
+
+/**
+ * "Stop waiting" beside a machine whose update is still landing: this
+ * computer forgets the wait, so Update works again at once. It does not stop
+ * an install that already runs on that machine. A canary-first rollout that
+ * waits on it stops too, and the machines held for it are not sent anything.
+ */
+export function stopWaitingForMachineUpdate(machineId: string): void {
+  if (rolloutControllers.has(machineId)) cancelCanaryRollout(machineId);
+  if (!(machineId in state.attempts)) return;
+  const { [machineId]: _forgotten, ...attempts } = state.attempts;
+  setState({ attempts });
 }
 
 /**

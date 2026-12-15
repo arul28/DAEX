@@ -8,6 +8,7 @@ import { compareUpdateVersions, isWindowsSelfInstallBlocked } from "../../../sha
 import { updateTrackLabel, updateTrackOfVersion, type UpdateTrack } from "../../../shared/updateTrack";
 import type { Logger } from "../logging/logger";
 import { BRAND } from "../../../shared/brand";
+import type { UpdateBlockReportWriter } from "./updateBlockReport";
 
 /**
  * This app's half of "Update & restart" pressed on ANOTHER machine.
@@ -53,6 +54,13 @@ const DEFAULT_CHECK_TIMEOUT_MS = 60_000;
 /** A download still running after this is abandoned, not installed later. */
 const DEFAULT_DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 
+/**
+ * One remote request this app answered "downloading" or "installing" for:
+ * `announced` is the version that answer named (the one the asking computer
+ * waits for), `seq` which request it was (`install` counts them).
+ */
+type AnsweredRequest = { seq: number; announced: string | null; track?: UpdateTrack };
+
 function covers(version: string | null, targetVersion: string | null, track?: UpdateTrack): boolean {
   if (!version) return false;
   if (track) return version === targetVersion && updateTrackOfVersion(version) === track;
@@ -78,6 +86,13 @@ export function createRemoteUpdateInstaller(args: {
    * any version on this list so another computer cannot push back a rolled-back build.
    */
   readSkippedVersions?: () => readonly string[];
+  /**
+   * The report other computers read when an update stops after this app
+   * answered "downloading" or "installing" (`updateBlockReport.ts`, sent by
+   * the brain as `runtimeInfo.lastUpdateBlock`). Without it, the asking
+   * computer waits out its whole grace (35 minutes for a download).
+   */
+  blockReport?: Pick<UpdateBlockReportWriter, "write" | "clear">;
   logger: Pick<Logger, "info" | "warn">;
   installDelayMs?: number;
   checkTimeoutMs?: number;
@@ -86,9 +101,13 @@ export function createRemoteUpdateInstaller(args: {
   const installDelayMs = args.installDelayMs ?? DEFAULT_INSTALL_DELAY_MS;
   const checkTimeoutMs = args.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
   const downloadTimeoutMs = args.downloadTimeoutMs ?? DEFAULT_DOWNLOAD_TIMEOUT_MS;
-  let pendingInstall: { timer: ReturnType<typeof setTimeout>; version: string | null; track?: UpdateTrack } | null = null;
+  let pendingInstall: { timer: ReturnType<typeof setTimeout>; version: string | null; request: AnsweredRequest } | null = null;
   /** The wait for a download to finish; one at a time, the latest request wins. */
-  let pendingDownload: { stop: () => void; track?: UpdateTrack } | null = null;
+  let pendingDownload: { stop: () => void; request: AnsweredRequest } | null = null;
+  /** The request whose install started and has not settled yet (`quitAndInstall` still verifies). */
+  let startingInstall: AnsweredRequest | null = null;
+  /** Counts requests that took the wait over: only the latest may report a stop. */
+  let requestSeq = 0;
   let disposed = false;
 
   /** The reason the install would refuse, or null when it would go ahead. */
@@ -116,6 +135,11 @@ export function createRemoteUpdateInstaller(args: {
     pendingInstall = null;
   };
 
+  const clearPending = (): void => {
+    clearPendingDownload();
+    clearPendingInstall();
+  };
+
   const isSkippedVersion = (version: string | null | undefined): boolean => {
     const trimmed = version?.trim();
     if (!trimmed || !args.readSkippedVersions) return false;
@@ -131,51 +155,85 @@ export function createRemoteUpdateInstaller(args: {
     return false;
   };
 
-  const scheduleInstall = (service: UpdateService, version: string | null, track?: UpdateTrack): void => {
+  /**
+   * An update this app already answered "downloading" or "installing" for has
+   * stopped: the asking computer hears why through the report, not after its
+   * grace runs out. A track switch that cannot finish is cancelled too. A
+   * request a newer one replaced reports nothing: the file speaks for the
+   * newest request only.
+   */
+  const reportStopped = (service: UpdateService, request: AnsweredRequest, message: string): void => {
+    if (request.track) service.cancelTrackSwitch(request.track);
+    if (disposed || request.seq !== requestSeq) return;
+    void args.blockReport?.write({ targetVersion: request.announced, message });
+  };
+
+  const scheduleInstall = (service: UpdateService, version: string | null, request: AnsweredRequest): void => {
     clearPendingDownload();
-    if (pendingInstall?.version === version && pendingInstall.track === track) return;
+    if (pendingInstall?.version === version && pendingInstall.request.track === request.track) {
+      // The same install, asked again: it reports for the newest request.
+      pendingInstall.request = request;
+      return;
+    }
     clearPendingInstall();
+    const named = `${BRAND.NAME} ${version ?? request.announced ?? "update"}`;
     const timer = setTimeout(() => {
+      const current = entry.request;
       pendingInstall = null;
       if (disposed) return;
+      const { track } = current;
       if (track && !covers(service.getSnapshot().version, version, track)) {
         args.logger.warn("autoUpdate.remote_track_switch_archive_changed", { track, version });
-        service.cancelTrackSwitch(track);
+        reportStopped(service, current, `The ${updateTrackLabel(track)} build changed before ${named} could install.`);
         return;
       }
       args.logger.info("autoUpdate.remote_install_start", { version });
+      // Kept until the install settles: a quit while it still verifies the
+      // download must still tell the asker.
+      startingInstall = current;
+      const settled = () => {
+        if (startingInstall === current) startingInstall = null;
+      };
       // Resume interrupted chats on relaunch, as the in-app button offers: the
       // person who asked is not here to resume them by hand.
       void service.quitAndInstall(true, { requestedRemotely: true }).then(
         (started) => {
+          settled();
           if (!started) {
             args.logger.warn("autoUpdate.remote_install_not_started", { version });
-            if (track) service.cancelTrackSwitch(track);
+            // The install's own checks put it off: a chat started, unsaved
+            // work or dictation appeared, or the release was paused.
+            reportStopped(
+              service,
+              current,
+              `${named} didn't start installing: that computer put it off (an agent started, unsaved edits, or the release was paused).`,
+            );
           }
         },
         (error: unknown) => {
-          if (track) service.cancelTrackSwitch(track);
-          args.logger.warn("autoUpdate.remote_install_failed", {
-            version,
-            error: error instanceof Error ? error.message : String(error),
-          });
+          settled();
+          const message = error instanceof Error ? error.message : String(error);
+          args.logger.warn("autoUpdate.remote_install_failed", { version, error: message });
+          reportStopped(service, current, `${named} couldn't install: ${message}`);
         },
       );
     }, installDelayMs);
-    pendingInstall = { timer, version, track };
+    const entry = { timer, version, request };
+    pendingInstall = entry;
   };
 
-  const installWhenDownloaded = (service: UpdateService, targetVersion: string | null, track?: UpdateTrack): void => {
-    clearPendingDownload();
-    clearPendingInstall();
+  const installWhenDownloaded = (service: UpdateService, targetVersion: string | null, request: AnsweredRequest): void => {
+    clearPending();
+    const { track, announced } = request;
     let unsubscribe: (() => void) | null = null;
-    const fail = (): void => {
+    const named = `${BRAND.NAME} ${announced ?? "update"}`;
+    const fail = (message: string): void => {
       stop();
-      if (track) service.cancelTrackSwitch(track);
+      reportStopped(service, request, message);
     };
     const timeout = setTimeout(() => {
       args.logger.warn("autoUpdate.remote_install_download_timeout", { targetVersion });
-      fail();
+      fail(`The download of ${named} didn't finish in ${Math.round(downloadTimeoutMs / 60_000)} minutes.`);
     }, downloadTimeoutMs);
     const stop = (): void => {
       clearTimeout(timeout);
@@ -183,7 +241,7 @@ export function createRemoteUpdateInstaller(args: {
       unsubscribe = null;
       if (pendingDownload === entry) pendingDownload = null;
     };
-    const entry = { stop, track };
+    const entry = { stop, request };
     pendingDownload = entry;
     const onSnapshot = (snapshot: AutoUpdateSnapshot): void => {
       if (pendingDownload !== entry) return;
@@ -194,7 +252,7 @@ export function createRemoteUpdateInstaller(args: {
         unsubscribe = null;
         if (isSkippedVersion(snapshot.version)) {
           args.logger.warn("autoUpdate.remote_install_skipped_version_refused", { version: snapshot.version });
-          fail();
+          fail(`Refusing to install ${BRAND.NAME} ${snapshot.version} because this computer previously rolled back from it. Wait for a newer release.`);
           return;
         }
         if (covers(snapshot.version, targetVersion, track)) {
@@ -203,17 +261,19 @@ export function createRemoteUpdateInstaller(args: {
             if (pendingDownload !== entry || disposed) return;
             if (blocked) {
               args.logger.warn("autoUpdate.remote_install_blocked", { version, reason: blocked });
-              fail();
+              // The download stays on disk: the next Update (or the quiet
+              // install when idle) starts at once.
+              fail(`${BRAND.NAME} ${version} downloaded but can't restart right now: ${blocked}`);
               return;
             }
-            scheduleInstall(service, version, track);
+            scheduleInstall(service, version, request);
           });
         } else {
           args.logger.warn("autoUpdate.remote_install_downloaded_older", {
             targetVersion,
             version: snapshot.version,
           });
-          fail();
+          fail(`The ${BRAND.NAME} app on that computer only downloaded ${snapshot.version ?? "an older version"}, not ${announced ?? targetVersion ?? "the newest version"}.`);
         }
         return;
       }
@@ -223,7 +283,8 @@ export function createRemoteUpdateInstaller(args: {
           status: snapshot.status,
           error: snapshot.error,
         });
-        fail();
+        const why = snapshot.status === "error" ? snapshot.error?.trim() : "";
+        fail(why ? `The download of ${named} failed: ${why}` : `The download of ${named} stopped before it finished.`);
       }
     };
     unsubscribe = service.onStateChange(onSnapshot);
@@ -288,6 +349,21 @@ export function createRemoteUpdateInstaller(args: {
         `This ${BRAND.NAME} app is a development or channel build and does not update itself.`,
       );
     }
+    // Called only when this request takes the wait over: from then on an
+    // earlier request still waiting cannot report over it, and its refusal no
+    // longer speaks. A request that ends early leaves both as they are.
+    const takeOver = async (announced: string | null): Promise<AnsweredRequest> => {
+      const answered = { seq: ++requestSeq, announced, track };
+      await args.blockReport?.clear();
+      return answered;
+    };
+    // This request refused, and so does any earlier one still waiting: its
+    // install must not fire now, and its asker hears why.
+    const refuseWaiting = (message: string): void => {
+      const waiting = pendingDownload?.request ?? pendingInstall?.request;
+      clearPending();
+      if (waiting) reportStopped(service, waiting, message);
+    };
     try {
       let snapshot = service.getSnapshot();
       args.logger.info("autoUpdate.remote_install_requested", {
@@ -345,18 +421,36 @@ export function createRemoteUpdateInstaller(args: {
         }
         const blocked = await preflight();
         if (blocked) {
-          return result("failed", snapshot, snapshot.version, `${BRAND.NAME} ${snapshot.version} is downloaded but can't install: ${blocked}`);
+          const message = `${BRAND.NAME} ${snapshot.version} is downloaded but can't install: ${blocked}`;
+          refuseWaiting(message);
+          return result("failed", snapshot, snapshot.version, message);
         }
-        scheduleInstall(service, snapshot.version, track);
+        const answered = await takeOver(snapshot.version);
+        if (disposed) return result("failed", snapshot, snapshot.version, `The ${BRAND.NAME} app on that computer is closing.`);
+        scheduleInstall(service, snapshot.version, answered);
         return result("installing", snapshot, snapshot.version, `Installing ${BRAND.NAME} ${snapshot.version}.`);
       }
       if (snapshot.status === "downloading" && (!track || covers(snapshot.version, targetVersion, track))) {
-        installWhenDownloaded(service, targetVersion, track);
+        const announced = snapshot.version ?? targetVersion;
+        // Asked now, not only once the download is done: an install that
+        // would refuse must say so in this answer, not minutes later.
+        const blocked = await preflight();
+        if (blocked) {
+          // The download itself goes on: the next Update, or the quiet
+          // install when idle, starts at once.
+          args.logger.warn("autoUpdate.remote_install_blocked", { version: announced, reason: blocked, phase: "downloading" });
+          const message = `Downloading ${BRAND.NAME} ${announced ?? "update"} in the background, but can't restart right now: ${blocked}`;
+          refuseWaiting(message);
+          return result("failed", snapshot, announced, message);
+        }
+        const answered = await takeOver(announced);
+        if (disposed) return result("failed", snapshot, announced, `The ${BRAND.NAME} app on that computer is closing.`);
+        installWhenDownloaded(service, targetVersion, answered);
         return result(
           "downloading",
           snapshot,
-          snapshot.version ?? targetVersion,
-          `Downloading ${BRAND.NAME} ${snapshot.version ?? targetVersion ?? "update"}; it installs when the download finishes.`,
+          announced,
+          `Downloading ${BRAND.NAME} ${announced ?? "update"}; it installs when the download finishes.`,
         );
       }
       if (snapshot.status === "error") {
@@ -420,11 +514,11 @@ export function createRemoteUpdateInstaller(args: {
         return result("failed", snapshot, null, message);
       }
       if (target === runningTrack) {
-        if (pendingInstall?.track) clearPendingInstall();
-        if (pendingDownload?.track) clearPendingDownload();
+        if (pendingInstall?.request.track) clearPendingInstall();
+        if (pendingDownload?.request.track) clearPendingDownload();
         return result("already_current", snapshot, snapshot.currentVersion, `Follows ${label} again. Nothing to install.`);
       }
-      if (pendingInstall?.track !== target || pendingInstall.version !== approvedVersion) clearPendingInstall();
+      if (pendingInstall?.request.track !== target || pendingInstall.version !== approvedVersion) clearPendingInstall();
       clearPendingDownload();
       // Install the release that passed the compatibility check.
       const answer = await install({ targetVersion: approvedVersion ?? null, requestedBy: request.requestedBy ?? null }, target);
@@ -438,9 +532,17 @@ export function createRemoteUpdateInstaller(args: {
       return disposed ? null : args.getService()?.getSnapshot() ?? null;
     },
     dispose() {
+      // This app is closing while another computer still waits on it. Not
+      // when it closes to install: that update is going ahead.
+      const waiting = (pendingDownload ?? pendingInstall)?.request ?? startingInstall;
+      if (waiting && waiting.seq === requestSeq && args.getService()?.getSnapshot().status !== "installing") {
+        void args.blockReport?.write({
+          targetVersion: waiting.announced,
+          message: `The ${BRAND.NAME} app on that computer closed before ${BRAND.NAME} ${waiting.announced ?? "update"} installed.`,
+        });
+      }
       disposed = true;
-      clearPendingDownload();
-      clearPendingInstall();
+      clearPending();
     },
   };
 }

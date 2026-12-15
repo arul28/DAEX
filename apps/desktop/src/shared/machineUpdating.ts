@@ -34,6 +34,15 @@ export const UNKNOWN_PLATFORM_MACHINE_UPDATE_SLOW_THRESHOLD_MS = 90_000;
 /** The longest any platform may read as updating; a bound for untrusted ages. */
 export const MAX_MACHINE_UPDATE_DISCONNECT_MASK_MS = WINDOWS_MACHINE_UPDATE_DISCONNECT_MASK_MS;
 
+/**
+ * How long a computer waits on an update it sent another machine before it
+ * says the update did not land: an app swap plus the brain restart behind it,
+ * or a download first and then the same install. The phone uses the same
+ * values (`MachineUpdateStore.swift`).
+ */
+export const MACHINE_UPDATE_INSTALL_GRACE_MS = 5 * 60_000;
+export const MACHINE_UPDATE_DOWNLOAD_GRACE_MS = 35 * 60_000;
+
 /** How far ahead of this clock a start time may be before it is refused. */
 const CLOCK_SLACK_MS = 30_000;
 /** A directory heartbeat this long after the install beat means the brain is back. */

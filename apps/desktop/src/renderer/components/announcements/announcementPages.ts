@@ -2,7 +2,6 @@ import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import { BRAND } from "../../../shared/brand";
 import { cloudMacOfferOf } from "../../../shared/cloudMac";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
-import { musicTabAvailable } from "../music/musicTab";
 import { isMacRuntimeTarget } from "../../lib/platform";
 
 /**
@@ -89,13 +88,70 @@ function notchPageAvailable(): boolean {
  * - `ade-cloud` (now `daex-cloud`), `integrations-page` (now `agent-tools`),
  *   `manage-provider-accounts`, `custom-harnesses` and `backup-models` (now
  *   `bring-your-own`), `wallpapers` (removed) (all 2026-12-09).
+ * - `faster-everywhere` and `ready-lanes` (now `even-faster`), `project-page`
+ *   (now `start-from-home`), `cloud-iphone`, `phone-simulator-stream` and
+ *   `iphone-duo` (now `iphone-apps`), `subagents-any-model` (now
+ *   `agents-together`), `ade-beta` (now `updates-on-their-own`), `issues` (now
+ *   `issue-to-pr`), `media-comments`, `side-chats` and `open-any-file` (now
+ *   `ways-to-chat`), `windows-desktop` (now `own-screen`), `music` (removed)
+ *   (all 2026-12-14).
  */
 export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
   {
-    id: "faster-everywhere",
-    added: "2026-12-09",
-    title: "Faster everywhere",
-    ...lazyPage(() => import("./pages/FasterAnnouncement")),
+    id: "start-from-home",
+    added: "2026-12-14",
+    title: "Start from Home",
+    ...lazyPage(() => import("./pages/StartFromHomeAnnouncement")),
+  },
+  {
+    id: "iphone-apps",
+    added: "2026-12-14",
+    title: "Build and ship iPhone apps",
+    ...lazyPage(() => import("./pages/IphoneAppsAnnouncement")),
+  },
+  {
+    id: "agents-together",
+    added: "2026-12-14",
+    title: "Agents that work together",
+    ...lazyPage(() => import("./pages/AgentsTogetherAnnouncement")),
+  },
+  {
+    id: "updates-on-their-own",
+    added: "2026-12-14",
+    title: "Updates that look after themselves",
+    desktopOnly: true,
+    ...lazyPage(() => import("./pages/AutoUpdatesAnnouncement")),
+  },
+  {
+    id: "even-faster",
+    added: "2026-12-14",
+    title: "Faster again",
+    ...lazyPage(() => import("./pages/EvenFasterAnnouncement")),
+  },
+  {
+    id: "share-a-lane",
+    added: "2026-12-14",
+    title: "Share a lane",
+    ...lazyPage(() => import("./pages/ShareLaneAnnouncement")),
+  },
+  {
+    id: "issue-to-pr",
+    added: "2026-12-14",
+    title: "From issue to merged PR",
+    ...lazyPage(() => import("./pages/IssueToPrAnnouncement")),
+  },
+  {
+    id: "ways-to-chat",
+    added: "2026-12-14",
+    title: "More ways to work in a chat",
+    ...lazyPage(() => import("./pages/WaysToChatAnnouncement")),
+  },
+  {
+    id: "own-screen",
+    added: "2026-12-14",
+    title: "Every agent gets its own screen",
+    desktopOnly: true,
+    ...lazyPage(() => import("./pages/OwnScreenAnnouncement")),
   },
   {
     id: "agent-cards",
@@ -110,12 +166,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     ...lazyPage(() => import("./pages/DaexCloudAnnouncement")),
   },
   {
-    id: "ready-lanes",
-    added: "2026-12-09",
-    title: "Lanes ready in a blink",
-    ...lazyPage(() => import("./pages/ReadyLanesAnnouncement")),
-  },
-  {
     id: "agent-tools",
     added: "2026-12-09",
     title: "Even more tools",
@@ -126,12 +176,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-09",
     title: "Bring your own subscriptions",
     ...lazyPage(() => import("./pages/BringYourOwnAnnouncement")),
-  },
-  {
-    id: "project-page",
-    added: "2026-12-09",
-    title: "Your project on one page",
-    ...lazyPage(() => import("./pages/ProjectPageAnnouncement")),
   },
   {
     id: "usage-at-a-glance",
@@ -161,13 +205,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     ...lazyPage(() => import("./pages/ScoutsAnnouncement")),
   },
   {
-    id: "cloud-iphone",
-    added: "2026-12-03",
-    title: "An iPhone in the cloud",
-    available: () => cloudAccountNow()?.phone?.access === "on",
-    ...lazyPage(() => import("./pages/CloudIphoneAnnouncement")),
-  },
-  {
     id: "free-models",
     added: "2026-12-03",
     title: "Free models",
@@ -179,12 +216,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-03",
     title: "One chat, every computer",
     ...lazyPage(() => import("./pages/AcrossComputersAnnouncement")),
-  },
-  {
-    id: "subagents-any-model",
-    added: "2026-12-03",
-    title: "Subagents on every provider",
-    ...lazyPage(() => import("./pages/SubagentsAnnouncement")),
   },
   {
     id: "passwords",
@@ -205,65 +236,5 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     title: "The iPhone app",
     ...lazyPage(() => import("./pages/PhoneAppAnnouncement")),
   },
-  {
-    id: "windows-desktop",
-    added: "2026-12-03",
-    title: "Agents use their own screen",
-    desktopOnly: true,
-    ...lazyPage(() => import("./pages/WindowsDesktopAnnouncement")),
-  },
-  {
-    id: "media-comments",
-    added: "2026-11-04",
-    title: "Comments on screenshots and videos",
-    ...lazyPage(() => import("./pages/MediaCommentsAnnouncement")),
-  },
-  {
-    id: "ade-beta",
-    added: "2026-11-04",
-    title: BRAND.BETA_NAME,
-    desktopOnly: true,
-    ...lazyPage(() => import("./pages/BetaAnnouncement")),
-  },
-  {
-    id: "side-chats",
-    added: "2026-10-27",
-    title: "Side chats",
-    ...lazyPage(() => import("./pages/SideChatsAnnouncement")),
-  },
-  {
-    id: "issues",
-    added: "2026-10-27",
-    title: "Jira, Linear and GitHub issues",
-    ...lazyPage(() => import("./pages/IssuesAnnouncement")),
-  },
-  {
-    id: "music",
-    added: "2026-10-27",
-    title: "Apple Music and Spotify",
-    desktopOnly: true,
-    available: musicTabAvailable,
-    ...lazyPage(() => import("./pages/MusicAnnouncement")),
-  },
-  {
-    id: "open-any-file",
-    added: "2026-10-27",
-    title: "Open any file",
-    desktopOnly: true,
-    ...lazyPage(() => import("./pages/OpenAnyFileAnnouncement")),
-  },
-  {
-    id: "iphone-duo",
-    added: "2026-10-21",
-    title: "iPhone Duo in the simulator",
-    desktopOnly: true,
-    ...lazyPage(() => import("./pages/IphoneDuoAnnouncement")),
-  },
-  {
-    id: "phone-simulator-stream",
-    added: "2026-10-21",
-    title: "The simulator on your iPhone",
-    desktopOnly: true,
-    ...lazyPage(() => import("./pages/PhoneSimulatorAnnouncement")),
-  },
 ];
+

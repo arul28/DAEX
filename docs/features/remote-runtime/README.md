@@ -835,6 +835,37 @@ guests) update and restart a machine from anywhere. One run per process
   (`runtime.updateImpact`: chats mid-turn, open CLIs and terminals; 3 s
   deadline). The client re-reads versions, confirms after reconnect, and reports
   "Still on Y" after 5 minutes (35 for a download).
+- **The app checks before it answers.** `remoteUpdateInstall.ts` runs the
+  install's own checks (agents mid-turn, unsaved editors, voice dictation, a
+  service it cannot remove) before it answers `installing` or `downloading`.
+  A refusal answers `failed` with the reason. A download that already runs
+  goes on, so the next Update starts at once.
+- **A stop after the answer reaches the asker in seconds.** When the update
+  stops after the answer (agents start before the download ends, the download
+  fails or times out, a rolled-back version, an install that does not start,
+  the app closes), the app writes `<ade home>/runtime/update-blocked.json` with
+  `kind: "refused"`, the target version and a `message`
+  (`updateBlockReport.ts`). The brain reads it on every platform every 5 s
+  (`hostUpdateFacts.ts`) and sends it as `runtimeInfo.lastUpdateBlock`. While
+  an accepted update lands, the asking desktop reads `runtime/info` every 4 s
+  on the open link only (`watchHostUpdateBlock`), and the card ends the wait
+  with the reason (`machineUpdateStatus.ts`). The web client and the phone
+  read the same fact from the sync `brain_status` push, which the brain sends
+  when the block changes (`webclient/sync/client.ts`,
+  `MachineConnection.swift`, `SyncService.swift`). A refusal counts for an
+  attempt only when it reads at or after the request left the asker: its time
+  is rebuilt from an age, which only adds the reply's trip, so the refusal of
+  an earlier try never ends a retry. A request that takes the update over
+  removes an old refusal (the installer's holder report stays); a request
+  refused at once also tells an earlier asker still waiting. The app removes a
+  refusal for the exact version it runs at launch (also after a fast layer),
+  so a refused switch to an older track still shows.
+- **Stop waiting.** A row that waits on an update offers "Stop waiting"
+  (Settings › General and Account rows; the Connections row menu, and the row
+  itself after 2 minutes; on the phone, Settings machine updates and the
+  update gate). It forgets this computer's attempt, ends a
+  canary-first rollout that waits on that machine, and does not stop an
+  install that already runs there.
 - **Where.** Settings › General update rows, **Update other machines** on the
   Account page, `MachinesBehindBanner`, and this computer's restart dialog; all
   share `components/remoteTargets/machineUpdates.ts`. The web client sends the

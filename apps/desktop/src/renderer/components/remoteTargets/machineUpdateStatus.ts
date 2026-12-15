@@ -2,6 +2,8 @@ import type { RemoteRuntimeConnectionStatus, RemoteRuntimeUpdateBlock } from "..
 import { isMachineVersionCurrent, machineUpdateTrack, type ConnectedMachine } from "./remoteMachineModel";
 import { updateTrackOfVersion } from "../../../shared/updateTrack";
 import { BRAND } from "../../../shared/brand";
+import { MACHINE_UPDATE_DOWNLOAD_GRACE_MS, MACHINE_UPDATE_INSTALL_GRACE_MS } from "../../../shared/machineUpdating";
+import { UPDATE_REFUSAL_CLOCK_SLACK_MS, updateRefusalMatches, updateRefusalSaysRetry } from "../../../shared/updateBlock";
 
 // ---------------------------------------------------------------------------
 // Where an "Update & restart" sent to another machine stands: in flight,
@@ -20,15 +22,14 @@ export type MachineUpdateAttempt = {
   pendingVersion: string | null;
   /** True while the far app is still downloading, which takes longer to land. */
   downloading: boolean;
+  /** When the answer came back; every wait counts from here. */
   startedAtMs: number;
+  /** When the request left this computer; a refusal written after it is its answer. */
+  sentAtMs?: number;
   updateInstallMode?: RemoteRuntimeConnectionStatus["updateInstallMode"];
   downloadUrl?: string | null;
 };
 
-/** Long enough for an app swap plus the brain restart behind it. */
-export const MACHINE_UPDATE_INSTALL_GRACE_MS = 5 * 60_000;
-/** A download first, then the same install. */
-export const MACHINE_UPDATE_DOWNLOAD_GRACE_MS = 35 * 60_000;
 /**
  * How long a brain that restarted after the update was sent must stay up on
  * the old version before the update counts as failed. An install restarts the
@@ -39,6 +40,12 @@ export const MACHINE_UPDATE_DOWNLOAD_GRACE_MS = 35 * 60_000;
 export const MACHINE_UPDATE_OLD_BRAIN_SETTLE_MS = 60_000;
 /** How often an in-flight update's card looks again, so the rule above lands on time. */
 export const MACHINE_UPDATE_RECHECK_MS = 15_000;
+/**
+ * Past this, a wait on an update shows "Stop waiting" beside the machine, not
+ * only in its menu: a machine too old to say why it stopped would otherwise
+ * hold its row for the whole grace.
+ */
+export const MACHINE_UPDATE_STOP_WAITING_AFTER_MS = 2 * 60_000;
 
 /**
  * `hostUpdateBlock.at` is this computer's clock rebuilt from an age, so it can
@@ -48,6 +55,11 @@ const UPDATE_BLOCK_CLOCK_SLACK_MS = 30_000;
 
 export function machineUpdateGraceMs(attempt: MachineUpdateAttempt): number {
   return attempt.downloading ? MACHINE_UPDATE_DOWNLOAD_GRACE_MS : MACHINE_UPDATE_INSTALL_GRACE_MS;
+}
+
+/** From when a machine's refusal can be this attempt's (`updateRefusalMatches`). */
+function refusalSinceMs(attempt: MachineUpdateAttempt): number {
+  return attempt.sentAtMs ?? attempt.startedAtMs - UPDATE_REFUSAL_CLOCK_SLACK_MS;
 }
 
 /** Turn the host's reply into an attempt the card can check against the machine. */
@@ -64,6 +76,7 @@ export function machineUpdateAttemptFromResult(
   },
   fallbackMessage: string,
   nowMs: number,
+  sentAtMs?: number,
 ): MachineUpdateAttempt {
   // Hosts from before `pendingVersion` only had the standalone route, where an
   // applied update means the target is what should come back.
@@ -85,6 +98,7 @@ export function machineUpdateAttemptFromResult(
       && result.updateApplied === false
       && pendingVersion != null,
     startedAtMs: nowMs,
+    ...(sentAtMs !== undefined ? { sentAtMs } : {}),
     updateInstallMode: result.updateInstallMode,
     downloadUrl: result.downloadUrl,
   };
@@ -125,6 +139,13 @@ export function describeMachineUpdateAttempt(
   if (machine.connected && machineMatchesUpdateTarget(machine, pending)) {
     return { ok: true, message: `Updated to ${machine.version}.`, inFlight: false };
   }
+  // The app there stopped this attempt after it answered and said why; no
+  // restart happened (`updateBlockReport.ts`).
+  const refusal = machine.hostUpdateBlock;
+  if (machine.connected && updateRefusalMatches(refusal, { sinceMs: refusalSinceMs(attempt), targetVersion: pending })) {
+    const retry = updateRefusalSaysRetry(refusal.message) ? "" : " Press Update to try again.";
+    return { ok: false, message: `The update to ${pending} stopped: ${refusal.message}${retry}`, inFlight: false };
+  }
   // Its brain restarted after the update was sent and has stayed up on the
   // old version: the install ran and failed (a Windows install that could not
   // replace the old files reopens the old ADE). Say so now, not after the grace.
@@ -139,6 +160,7 @@ export function describeMachineUpdateAttempt(
   // still reading the report of an earlier try.
   const block = restartedAfterAttempt
     && machine.hostUpdateBlock
+    && !machine.hostUpdateBlock.message
     && machine.hostUpdateBlock.at >= attempt.startedAtMs - UPDATE_BLOCK_CLOCK_SLACK_MS
     ? machine.hostUpdateBlock
     : null;

@@ -585,6 +585,7 @@ import {
   runNativeUpdateInstall,
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
+import { createUpdateBlockReportWriter } from "./services/updates/updateBlockReport";
 import {
   createFileSentKeysStore,
   createUpdateHealthReporter,
@@ -5248,6 +5249,11 @@ app.whenReady().then(async () => {
       }
     }, 30_000).unref();
   }
+  // Why an update another computer asked for stopped, for the brain to pass
+  // on (`hostUpdateFacts.ts`). A refusal for a version this app now runs is
+  // over: a fast layer or a full install landed it.
+  const updateBlockReport = createUpdateBlockReportWriter({ runtimeDir: machineAdeLayout.runtimeDir, logger: updateLogger });
+  void updateBlockReport.clearIfLanded(runningAppVersion);
   remoteUpdateInstaller = createRemoteUpdateInstaller({
     getService: () => autoUpdateService,
     // The same gate as the update checks themselves: a development or channel
@@ -5256,6 +5262,12 @@ app.whenReady().then(async () => {
     // Tell the peer why we cannot restart before acknowledging the request.
     // The install transaction checks again in case a turn starts meanwhile.
     preflightInstall: async () => {
+      // The same work `prepareAutoUpdateInstall` puts a remote install off
+      // for: said here, so the asking computer hears it in the answer.
+      if (getTotalDirtyBufferCount() > 0) {
+        return { ok: false, message: "Unsaved edits are open in the editor on that computer. Save or close them, then retry." };
+      }
+      if (hasActiveVoiceDictation()) return { ok: false, message: "Voice dictation is running on that computer. Retry when it finishes." };
       const activity = await readUpdateActivity().catch(() => null);
       if (!activity) return { ok: false, message: "Could not check active chats. Try again." };
       if (updateHasRunningAgents(activity)) return { ok: false, message: "Agents are working. Retry when they finish." };
@@ -5272,6 +5284,7 @@ app.whenReady().then(async () => {
       logger: updateLogger,
     }),
     readSkippedVersions: readDesktopSkippedVersions,
+    blockReport: updateBlockReport,
     logger: updateLogger,
   });
   // The brain owns the turn-following lock so it survives this app quitting.

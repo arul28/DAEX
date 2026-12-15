@@ -66,7 +66,10 @@ export type ApplePlanRuntimeHost = {
     setDeviceSource?(args: ChatSetDeviceSourceArgs): unknown;
     requestChatInput?: Parameters<typeof createApplePlanResolver>[0]["requestChatInput"];
     tellAgent?: (chatSessionId: string, text: string) => Promise<void>;
+    recordChoiceReceipt?: Parameters<typeof createApplePlanResolver>[0]["recordChoiceReceipt"];
   } | null;
+  /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
+  lookupAscAppRecord?: Parameters<typeof createApplePlanResolver>[0]["lookupAscAppRecord"];
   getAccountId?: () => string | null;
   getAppStoreConnectStatus?: () => AppStoreConnectStatus | null;
   getCloudPhoneStatus?: (args: { approval?: { chatSessionId?: string | null }; slot?: string | null }) => Promise<CloudPhoneStatusView | null>;
@@ -433,6 +436,8 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     setChatIosOverride,
     requestChatInput: host.agentChatService?.requestChatInput ?? null,
     tellAgent: host.agentChatService?.tellAgent ?? null,
+    recordChoiceReceipt: host.agentChatService?.recordChoiceReceipt ?? null,
+    lookupAscAppRecord: host.lookupAscAppRecord ?? null,
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {
@@ -465,6 +470,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
         planId: typeof record.planId === "string" ? record.planId : null,
         surface,
         ...(typeof record.timeoutMs === "number" ? { timeoutMs: record.timeoutMs } : {}),
+        ...(record.change === true ? { change: true } : {}),
       };
       const projectRoot = typeof record.projectRoot === "string" ? record.projectRoot : undefined;
       // A folder outside the lane (a person's own app folder): only a caller the

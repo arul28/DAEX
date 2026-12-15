@@ -275,6 +275,15 @@ struct SettingsMachineUpdateSection: View {
           )
           .padding(.horizontal, ADEKit.inset)
           .padding(.vertical, 12)
+          // Never a row held for the whole wait: forget it and Update again.
+          if store.canStopWaiting(machineKey: key, status: status) {
+            Button("Stop waiting") { store.stopWaiting(machineKey: key) }
+              .font(.system(size: 13, weight: .medium))
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, ADEKit.inset)
+              .padding(.bottom, 12)
+              .accessibilityHint("Forgets this update on this phone so you can try again. An install already running on that machine goes on.")
+          }
         }
         if let status, !status.inFlight {
           ADESettingsHairline()

@@ -184,6 +184,12 @@ export type RemoteRuntimeUpdateBlock = {
   at: number;
   targetVersion: string | null;
   holders: UpdateBlockHolder[];
+  /**
+   * The app's own reason when it stopped the update without a restart
+   * (`SyncHostUpdateBlock.message`). Set only on a refusal (`kind: "refused"`
+   * in the file); the installer's report of what held its files has none.
+   */
+  message?: string;
 };
 
 /**

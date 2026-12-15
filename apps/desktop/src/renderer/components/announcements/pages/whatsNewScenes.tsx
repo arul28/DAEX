@@ -3,8 +3,9 @@ import { ProviderLogo } from "../../shared/ProviderLogos";
 import "./whatsNewScenes.css";
 
 /**
- * Drawn scenes for "What's new" pages whose feature is a number or lives
- * outside the window (the MacBook's notch). Each one is built from the real
+ * Drawn scenes for "What's new" pages whose feature is a number, a process
+ * or a handful of small things, or lives outside the window (the MacBook's
+ * notch). Each one is built from the real
  * measurements or the real copy, never a mock-up of the app.
  */
 
@@ -75,67 +76,6 @@ export function MeasureScene({
   );
 }
 
-/** One number for the stat row: the value, what it measures, and its rank. */
-type Stat = { value: string; unit: string; label: string; rank: string };
-/** One app on a leaderboard; `you` is DAEX's own row. */
-type Entry = { name: string; value: number; tag?: string; you?: true };
-
-/**
- * A benchmark result, set like a poster: three numbers across the top, then
- * one leaderboard with DAEX's row lit and every other app a ghost bar to scale.
- */
-export function LeaderboardScene({
-  stats,
-  board,
-  footnote,
-}: {
-  stats: readonly Stat[];
-  board: { title: string; unit: string; note: string; entries: readonly Entry[] };
-  footnote: string;
-}) {
-  const most = Math.max(...board.entries.map((entry) => entry.value));
-  return (
-    <div className="wns-board">
-      <div className="wns-board-stats">
-        {stats.map((stat, index) => (
-          <div key={stat.label} className="wns-board-stat" style={{ "--wns-order": index } as CSSProperties}>
-            <span className="wns-board-stat-value">
-              {stat.value}
-              <small>{stat.unit}</small>
-            </span>
-            <span className="wns-board-stat-label">{stat.label}</span>
-            <span className="wns-board-stat-rank">{stat.rank}</span>
-          </div>
-        ))}
-      </div>
-      <div className="wns-board-panel">
-        <p className="wns-board-head">
-          <b>{board.title}</b>
-          <span>{board.note}</span>
-        </p>
-        <ol className="wns-board-rows">
-          {board.entries.map((entry, index) => (
-            <li
-              key={entry.name}
-              className="wns-board-row"
-              data-you={entry.you ? "true" : undefined}
-              style={{ "--wns-order": index, "--wns-share": entry.value / most } as CSSProperties}
-            >
-              <span className="wns-board-name">
-                {entry.name}
-                {entry.tag ? <em>{entry.tag}</em> : null}
-              </span>
-              <span className="wns-board-bar" aria-hidden><i /></span>
-              <span className="wns-board-value">{formatValue(entry.value, board.unit)}</span>
-            </li>
-          ))}
-        </ol>
-      </div>
-      <p className="wns-foot">{footnote}</p>
-    </div>
-  );
-}
-
 /** A peek dropping out of the notch: who, what, and where. */
 function Peek({ logo, title, detail }: { logo: ReactNode; title: string; detail: string }) {
   return (
@@ -199,5 +139,82 @@ export function NotchScene() {
         </div>
       </div>
     </div>
+  );
+}
+
+/** One computer in an update rollout: the one that goes first, or one waiting on it. */
+type RolloutMachine = { name: string; icon: ReactNode; status: string; first?: true };
+
+/**
+ * "Update all", caught mid-way: the first computer is checking its health
+ * while the rest wait on it. The statuses are the app's own words
+ * (`canaryFleetUpdate.ts`); `notes` sit under the panel as small facts.
+ */
+export function RolloutScene({
+  title,
+  count,
+  machines,
+  notes,
+}: {
+  title: string;
+  count: string;
+  machines: readonly RolloutMachine[];
+  notes: readonly { icon: ReactNode; text: string }[];
+}) {
+  return (
+    <div className="wns-rollout">
+      <div className="wns-rollout-panel">
+        <p className="wns-rollout-head">
+          <b>{title}</b>
+          <span>{count}</span>
+        </p>
+        <ol className="wns-rollout-rows">
+          {machines.map((machine, index) => (
+            <li
+              key={machine.name}
+              className="wns-rollout-row"
+              data-first={machine.first ? "true" : undefined}
+              style={{ "--wns-order": index } as CSSProperties}
+            >
+              <span className="wns-rollout-icon" aria-hidden>{machine.icon}</span>
+              <span className="wns-rollout-name">
+                {machine.name}
+                {machine.first ? <em>First</em> : null}
+              </span>
+              <span className="wns-rollout-status">
+                <i aria-hidden />
+                {machine.status}
+              </span>
+            </li>
+          ))}
+        </ol>
+      </div>
+      <ul className="wns-rollout-notes">
+        {notes.map((note, index) => (
+          <li key={note.text} style={{ "--wns-order": index } as CSSProperties}>
+            <span aria-hidden>{note.icon}</span>
+            {note.text}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/**
+ * A handful of small features as a grid of tiles, each its icon, name and one
+ * line. The words are the features' own (their DAEX Tips and the landing page).
+ */
+export function FeatureGridScene({ items }: { items: readonly { icon: ReactNode; title: string; detail: string; tint?: string }[] }) {
+  return (
+    <ul className="wns-grid">
+      {items.map((item, index) => (
+        <li key={item.title} className="wns-grid-tile" style={{ "--wns-order": index, "--wns-tint": item.tint } as CSSProperties}>
+          <span className="wns-grid-icon" aria-hidden>{item.icon}</span>
+          <span className="wns-grid-title">{item.title}</span>
+          <span className="wns-grid-detail">{item.detail}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
