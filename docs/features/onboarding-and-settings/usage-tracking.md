@@ -433,7 +433,8 @@ does.
   provider cost, plan units, compactions, and `apiEquivalentUsd` (the turn at
   list price, the one currency comparing plan and API turns). Unknown fields are
   null.
-- Each new row records a `trigger` from the first delivered message, such as
+- Trigger diagnostics are off by default. Only a host started with
+  `DAEX_USAGE_TRIGGERS=1` adds a `trigger` from the first delivered message, such as
   `pr_watch`, `child_report`, `cto_stall_nudge` or `scheduled`. Later steers do
   not shift the cost. `prompt` means no recognized automatic source, `unknown`
   means no matching start or an unfamiliar continuation, and older rows lack

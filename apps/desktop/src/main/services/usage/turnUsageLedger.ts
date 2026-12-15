@@ -257,14 +257,6 @@ export function observeTurnEvent(
   turns.delete(key);
   turns.set(key, observation);
   evictOldestEntries(turns, MAX_OPEN_TURNS);
-  // A steer can arrive during a long turn. It did not start that turn and
-  // should never move the entire bill to a child report or a later prompt.
-  if (event.type === "user_message" && (!event.deliveryState || event.deliveryState === "delivered")) {
-    observation.trigger ??= turnUsageTrigger(event.metadata);
-  }
-  if (event.type === "status" && event.turnStatus === "started" && event.resumedFromTurnId) {
-    observation.trigger ??= "resume_turn";
-  }
   if (event.type === "codex_token_usage") {
     const total = event.usage?.total ?? null;
     const last = event.usage?.last ?? null;
@@ -499,10 +491,6 @@ export function buildTurnUsageRecord(input: {
     startedAt: startedAtMs != null ? new Date(startedAtMs).toISOString() : null,
     sessionId: session.id,
     turnId: event.turnId,
-    // The Claude idle reader opens its own host-prefixed turn for SDK
-    // background events. An attached scheduled wake always takes priority.
-    trigger: observation?.trigger
-      ?? (provider === "claude" && event.turnId.startsWith("claude-idle-") ? "claude_idle" : "unknown"),
     projectRoot: input.projectRoot ?? null,
     laneId: toOptionalString(session.laneId),
     surface: toOptionalString(session.surface),
@@ -601,7 +589,6 @@ export function buildSideCallRecord(call: TurnUsageSideCall, nowMs: number, id: 
     ...(toOptionalString(call.session.identityKey) ? { identityKey: toOptionalString(call.session.identityKey) } : {}),
     ...(toOptionalString(call.session.botId) ? { botId: toOptionalString(call.session.botId) } : {}),
     helperTask: task,
-    trigger: "helper",
     provider,
     status: call.status ?? "completed",
     requestedModel: model,
@@ -1293,6 +1280,8 @@ export type TurnUsageLedger = {
 };
 
 export function createTurnUsageLedger(args: {
+  /** Local diagnostics only. Off unless the host explicitly opts in. */
+  recordTriggers?: boolean;
   store: TurnUsageLedgerStore;
   logger?: Pick<Logger, "warn"> | null;
   nowMs?: () => number;
@@ -1349,6 +1338,14 @@ export function createTurnUsageLedger(args: {
         const observation = observeTurnEvent(openTurns, sessionId, event, now(), sessionModel ?? null);
         const turnId = toOptionalString((event as { turnId?: unknown }).turnId);
         if (observation && turnId) rememberTurnStart(sessionId, turnId, observation.firstSeenAtMs);
+        if (args.recordTriggers && observation && !observation.trigger) {
+          // Inline steers and queued messages do not start a new turn.
+          if (event.type === "user_message" && (!event.deliveryState || event.deliveryState === "delivered")) {
+            observation.trigger = turnUsageTrigger(event.metadata);
+          } else if (event.type === "status" && event.turnStatus === "started" && event.resumedFromTurnId) {
+            observation.trigger = "resume_turn";
+          }
+        }
       } catch {
         // Observation is advisory; a malformed event must not reach the chat.
       }
@@ -1365,6 +1362,11 @@ export function createTurnUsageLedger(args: {
         // A turn that sent no event before `done` started no later than now.
         rememberTurnStart(session.id, event.turnId, observation?.firstSeenAtMs ?? nowMs);
         const record = buildTurnUsageRecord({ session, event, observation, projectRoot, nowMs });
+        if (args.recordTriggers) {
+          // The idle reader creates these IDs. An attached scheduled wake wins.
+          record.trigger = observation?.trigger
+            ?? (session.provider === "claude" && event.turnId.startsWith("claude-idle-") ? "claude_idle" : "unknown");
+        }
         args.store.appendTurn(record);
         if (record.account) setBounded(chatAccounts, session.id, record.account, MAX_TURN_START_SESSIONS);
         return record;
@@ -1383,6 +1385,7 @@ export function createTurnUsageLedger(args: {
       try {
         if (!toOptionalString(call.session?.id) || !toOptionalString(call.provider)) return null;
         const record = buildSideCallRecord({ ...call, account: sideCallAccount(call) }, now(), randomUUID());
+        if (args.recordTriggers) record.trigger = "helper";
         args.store.appendTurn(record);
         return record;
       } catch (error) {
@@ -1426,7 +1429,11 @@ export function getSharedTurnUsageLedger(adeDir: string, logger?: Pick<Logger, "
   const dir = path.join(path.resolve(adeDir), LEDGER_DIR_NAME);
   const existing = sharedLedgers.get(dir);
   if (existing) return existing;
-  const ledger = createTurnUsageLedger({ store: createTurnUsageLedgerStore({ dir, logger }), logger });
+  const ledger = createTurnUsageLedger({
+    store: createTurnUsageLedgerStore({ dir, logger }),
+    logger,
+    recordTriggers: process.env.DAEX_USAGE_TRIGGERS === "1",
+  });
   sharedLedgers.set(dir, ledger);
   return ledger;
 }

@@ -122,14 +122,14 @@ function usageWindow(
   return { resetsInMs: 0, ...fields };
 }
 
-function newLedger() {
+function newLedger(recordTriggers = false) {
   const store = createTurnUsageLedgerStore({ dir, nowMs: now });
-  return { store, ledger: createTurnUsageLedger({ store, nowMs: now }) };
+  return { store, ledger: createTurnUsageLedger({ store, nowMs: now, recordTriggers }) };
 }
 
 describe("settling a turn", () => {
   it("writes one row for a Claude turn, timed from the first event that named the turn", async () => {
-    const { store, ledger } = newLedger();
+    const { store, ledger } = newLedger(true);
     clock = T0 - 10_000;
     // No turn id: it cannot start a turn.
     ledger.observe("s1", { type: "activity", activity: "thinking" });
@@ -233,6 +233,7 @@ describe("settling a turn", () => {
       event: done({ usage: { inputTokens: 10, outputTokens: 5 } }),
     });
     expect(record?.requestedModel).toBe("anthropic/claude-opus-5-5");
+    expect(record).not.toHaveProperty("trigger");
   });
 
   it("takes the context size from the turn's latest measured sample when done carries none", () => {
@@ -926,7 +927,7 @@ describe("buildTurnUsageLedgerSummary", () => {
     store.appendTurn(row({ turnId: "a1", projectRoot: "/repo-a", requestedModel: "m1", accountKey: "claude:local" }));
     store.appendTurn(row({ turnId: "b1", projectRoot: "/repo-b", requestedModel: "m1", accountKey: "claude:local" }));
     store.appendTurn(row({ turnId: "a2", projectRoot: "/repo-a/", requestedModel: "m1", accountKey: "claude:local" }));
-    const ledger = createTurnUsageLedger({ store, nowMs: now });
+    const ledger = createTurnUsageLedger({ store, nowMs: now, recordTriggers });
 
     const scoped = await buildTurnUsageLedgerSummary(ledger, { recent: 10 }, T0 + 1_000, { projectRoot: "/repo-a" });
     expect(scoped).toMatchObject({ available: true, turns: 3, groupBy: "provider_account_model" });
@@ -947,7 +948,7 @@ describe("buildTurnUsageLedgerSummary", () => {
     store.appendTurn(row({ turnId: "old", at: new Date(T0 - 5 * DAY).toISOString(), apiEquivalentUsd: 20 }));
     store.appendTurn(row({ turnId: "new", at: new Date(T0 - 1_000).toISOString(), apiEquivalentUsd: 1 }));
     const readTurns = vi.spyOn(store, "readTurns");
-    const ledger = createTurnUsageLedger({ store, nowMs: now });
+    const ledger = createTurnUsageLedger({ store, nowMs: now, recordTriggers });
 
     const summary = await buildTurnUsageLedgerSummary(ledger, { days: 3, recent: 5 }, T0);
     expect(readTurns).toHaveBeenCalledTimes(1);
@@ -970,7 +971,7 @@ describe("buildTurnUsageLedgerSummary", () => {
     store.appendTurn(row({ sessionId: "claude-chat", turnId: "x1", inputTokens: 9_999, apiEquivalentUsd: 99 }));
     store.appendTurn(row({ ...codex, accountKey: "codex:home", sessionId: "home", turnId: "h1", inputTokens: 9_999, apiEquivalentUsd: 99 }));
     store.appendTurn(row({ ...codex, sessionId: "early", turnId: "e1", at: new Date(T0 - 60_000).toISOString(), inputTokens: 9_999, apiEquivalentUsd: 99 }));
-    const ledger = createTurnUsageLedger({ store, nowMs: now });
+    const ledger = createTurnUsageLedger({ store, nowMs: now, recordTriggers });
 
     const summary = await buildTurnUsageLedgerSummary(
       ledger,
