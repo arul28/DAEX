@@ -7178,8 +7178,14 @@ const adeBridge = {
   bots: {
     list: bindInvoke<AccountSettingsResult<BotRegistryParse>>(IPC.botsList),
     registryWrite: bindInvokeWithArg<BotRegistryChange, AccountSettingsResult<true>>(IPC.botsRegistryWrite),
-    call: async <T = unknown>(request: BotsCallRequest, target: BotMachineTarget): Promise<T> =>
-      ipcRenderer.invoke(IPC.botsCall, request, target ?? null) as Promise<T>,
+    call: async <T = unknown>(request: BotsCallRequest, target: BotMachineTarget): Promise<T> => {
+      // A message says which desktop it comes from. Main decides if the scout's home is this computer (`botCallRouter`).
+      const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout";
+      const stamped = message
+        ? { ...request, args: { ...(request.args as Record<string, unknown>), inputOrigin: { clientId: desktopClientId, local: false } } }
+        : request;
+      return ipcRenderer.invoke(IPC.botsCall, stamped, target ?? null) as Promise<T>;
+    },
     // A plain chat made a scout on the chat's machine (`botCallRouter.adoptChat`).
     adoptChat: async (request: { target: BotMachineTarget; sessionId: string; name: string; look?: BotLook | null }): Promise<{ botId: BotId; sessionId: string }> =>
       ipcRenderer.invoke(IPC.botsAdoptChat, request) as Promise<{ botId: BotId; sessionId: string }>,

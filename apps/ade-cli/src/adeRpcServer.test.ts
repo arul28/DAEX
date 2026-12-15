@@ -2506,6 +2506,19 @@ describe("adeRpcServer", () => {
       expect.objectContaining({ includeThreadComments: true }),
     );
     expect(getSessionInputOrigin("chat-1")).toEqual(desktopStamp);
+    // "The person is at this computer" opens its screen to a Scout, so only the
+    // DAEX app of this computer may say it; a web or remote client may not.
+    for (const [clientName, local] of [["ade-desktop-remote", false], ["ade-desktop", false], ["ade-desktop-local", true]] as const) {
+      const fixture = createRuntime();
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, { callerId: `${clientName}:test`, role: "cto" }, { clientName });
+      await callTool(handler, "run_ade_action", {
+        domain: "chat",
+        action: "sendMessage",
+        args: { sessionId: "chat-1", text: "hello", inputOrigin: { clientId: "mine", local: true } },
+      });
+      expect(getSessionInputOrigin("chat-1"), clientName).toEqual({ clientId: "mine", local });
+    }
   });
 
   it("stamps who started a cross-machine move from the caller's identity, never its arguments", async () => {
@@ -4262,6 +4275,39 @@ describe("adeRpcServer", () => {
     const plain = await callTool(await agent("chat-plain"), "run_ade_action", { domain: "mac_desktop", action: "observe", args: { laneId: "bots-lane" } });
     expect(plain?.isError).toBe(true);
     expect(observe).not.toHaveBeenCalled();
+  });
+
+  it("binds the co-pilot to the caller's own chat, and lets a person's client only read and stop it", async () => {
+    const fixture = createRuntime();
+    const answer = vi.fn(async (args: unknown) => args);
+    const steps = ["start", "look", "annotate", "clear", "input", "do"] as const;
+    fixture.runtime.copilotService = Object.fromEntries([...steps, "getStatus", "stop"].map((name) => [name, answer])) as any;
+    const call = (handler: Parameters<typeof callTool>[0], action: string) => callTool(handler, "run_ade_action", {
+      domain: "copilot",
+      action,
+      args: { mode: "drive", kind: "ring", x: 1, y: 1, op: "click", goal: "Open it", chatSessionId: "chat-b", remoteCaller: false, person: true },
+    });
+
+    // The agent cannot name another chat, claim to be the person, or hide a remote caller.
+    const agent = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(agent, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+    for (const action of steps) {
+      answer.mockClear();
+      expect((await call(agent, action))?.isError, action).toBeUndefined();
+      const sent = answer.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(sent, action).toEqual({ chatSessionId: "chat-a", remote: false });
+    }
+
+    for (const [label, identity, params] of [
+      ["the person's client", { callerId: "ade-desktop-local:test", role: "cto" }, { clientName: "ade-desktop-local" }],
+      ["a process with no chat", { callerId: "ade-cli", role: "agent" }, {}],
+    ] as const) {
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, identity, params);
+      answer.mockClear();
+      for (const action of steps) expect((await call(handler, action))?.isError, `${label} ${action}`).toBe(true);
+      expect(answer, label).not.toHaveBeenCalled();
+    }
   });
 
   it("refuses CTO-only mac_desktop actions to an agent-shaped CTO caller, not to user clients", async () => {

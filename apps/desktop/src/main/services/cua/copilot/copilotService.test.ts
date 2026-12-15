@@ -1,0 +1,266 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
+import type { ToolHold } from "../../../../shared/types/toolHolds";
+import { authorizeLocalScoutCopilot } from "./authorizeLocalScoutCopilot";
+import { createCopilotService, type CopilotService } from "./copilotService";
+import type { CopilotNative, CopilotNativeEvent, CopilotNativeHandlers } from "./copilotNative";
+
+/**
+ * The two native processes as the service sees them, with their real rule: a
+ * stopped epoch never posts again. `posts` is what reached the screen.
+ */
+class FakeNative implements CopilotNative {
+  readonly folder = mkdtempSync(path.join(os.tmpdir(), "copilot-test-"));
+  readonly sent: CopilotNativeEvent[] = [];
+  readonly posts: string[] = [];
+  control: Record<string, unknown> = { owner: "com.example.app", role: "AXButton", label: "Next" };
+  idleMs = 60_000;
+  /** How the person answers a countdown. Unset: nobody does. */
+  answer: string | null = "expired";
+  touchedAt: number | null = null;
+  beforeReply: (command: CopilotNativeEvent) => void = () => undefined;
+  private armed = 0;
+  private gate = 0;
+  private stopped = 0;
+
+  constructor(private readonly handlers: CopilotNativeHandlers) {}
+
+  /** A hand on the mouse: the latch first, then the line that tells DAEX. */
+  touch(): void {
+    if (!this.armed || this.stopped >= this.armed) return;
+    const epoch = this.armed;
+    this.stopped = epoch;
+    this.touchedAt = this.posts.length;
+    setImmediate(() => this.handlers.onEvent({ type: "human_takeover", epoch, cause: "mouse_move" }));
+  }
+
+  brake(command: CopilotNativeEvent): void {
+    this.sent.push(command);
+    if (command.type !== "arm") return;
+    this.armed = Number(command.epoch);
+    // Lines of one pipe arrive in order, so a stop before this `arm` is heard before its answer.
+    setImmediate(() => this.handlers.onEvent({ type: "armed", epoch: command.epoch, idleMs: this.idleMs }));
+  }
+
+  stage(command: CopilotNativeEvent): void {
+    this.sent.push(command);
+    if (command.type === "gate") this.gate = Number(command.epoch);
+    if (command.type === "gate_close") this.gate = 0;
+    if (command.type === "countdown" && this.answer) {
+      const choice = this.answer;
+      setImmediate(() => this.handlers.onEvent({ type: "decision", id: command.id, choice }));
+    }
+  }
+
+  async ask(command: CopilotNativeEvent) {
+    this.sent.push(command);
+    this.beforeReply(command);
+    await new Promise((resolve) => setImmediate(resolve));
+    if (command.type === "look") {
+      writeFileSync(String(command.path), `frame ${this.posts.length}`);
+      return { ok: true, displayId: 1, imageWidth: 1_000, imageHeight: 500, x: 0, y: 0, width: 2_000, height: 1_000 };
+    }
+    if (command.type === "inspect") return { ok: true, ...this.control };
+    if (command.type !== "act") return { ok: true };
+    for (const part of command.op === "type" ? String(command.text) : "x") {
+      await new Promise((resolve) => setImmediate(resolve));
+      if (!this.gate || this.gate !== Number(command.epoch) || this.stopped >= this.gate) return { ok: false, code: "human_hold_active" };
+      this.posts.push(part);
+    }
+    return { ok: true };
+  }
+
+  dispose(): void {
+    rmSync(this.folder, { recursive: true, force: true });
+  }
+}
+
+const SCOUT = "scout-chat";
+let native: FakeNative;
+let service: CopilotService;
+let holds: ToolHold[];
+let origin: SessionInputOrigin | null;
+let say: (chat: string, origin: SessionInputOrigin) => void;
+
+function build(overrides: { cloud?: boolean } = {}): CopilotService {
+  return createCopilotService({
+    holds: {
+      takeOver: ({ chatSessionId }) => {
+        const open = holds.find((hold) => hold.chatSessionId === chatSessionId);
+        if (open) return open;
+        const hold = { holdId: `h${holds.length}`, kind: "screen", chatSessionId, laneId: null, origin: "person" } as unknown as ToolHold;
+        holds.push(hold);
+        return hold;
+      },
+      handBack: ({ holdId }) => {
+        holds = holds.filter((hold) => hold.holdId !== holdId);
+        return null;
+      },
+      list: () => holds,
+    },
+    isScout: (chat) => chat.startsWith("scout"),
+    inputOrigin: () => origin,
+    onPersonMessage: (listener) => {
+      say = listener;
+      return () => undefined;
+    },
+    cloud: overrides.cloud ?? false,
+    platform: "darwin",
+    startNative: async (handlers) => (native = new FakeNative(handlers)),
+    ocr: async () => ({
+      ok: true, available: true, ocrMs: 1, imgW: 1_000, imgH: 500,
+      boxes: [{ text: "Next", cx: 100, cy: 100, w: 40, h: 20, confidence: 1 }],
+    }),
+  });
+}
+
+beforeEach(() => {
+  holds = [];
+  origin = { clientId: "desk", local: true };
+  service = build();
+});
+afterEach(() => service.dispose());
+
+describe("who may use the person's own screen", () => {
+  const here = { sessionId: SCOUT, isScout: true, callerMachineId: "mac", hostMachineId: "mac", cloud: false, platform: "darwin" as const };
+
+  it("lets only a Scout on the person's own computer through", () => {
+    expect(() => authorizeLocalScoutCopilot(here)).not.toThrow();
+    for (const [change, code] of [
+      [{ isScout: false }, "copilot_scout_only"],
+      [{ sessionId: null }, "copilot_scout_only"],
+      [{ callerMachineId: "macbook" }, "copilot_local_only"],
+      [{ callerMachineId: null }, "copilot_local_only"],
+      [{ cloud: true }, "copilot_cloud_refused"],
+      [{ platform: "linux" as const }, "copilot_unsupported_platform"],
+    ] as const) {
+      expect(() => authorizeLocalScoutCopilot({ ...here, ...change }), code).toThrow(code);
+    }
+  });
+
+  it("asks the brain, for every action, and not only at the start", async () => {
+    await expect(service.start({ chatSessionId: "lane-chat" }, { mode: "drive" })).rejects.toThrow("copilot_scout_only");
+    await expect(service.start({ chatSessionId: SCOUT, remote: true }, { mode: "drive" })).rejects.toThrow("copilot_local_only");
+    origin = null;
+    await expect(service.start({ chatSessionId: SCOUT }, { mode: "drive" })).rejects.toThrow("copilot_local_only");
+    origin = { clientId: "desk", local: true };
+    await service.start({ chatSessionId: SCOUT }, { mode: "drive" });
+    await expect(service.start({ chatSessionId: "scout-other" }, { mode: "teach" })).rejects.toThrow("copilot_busy");
+
+    // The person moved to a laptop in the middle of the session.
+    origin = { clientId: "laptop", local: false };
+    expect(() => service.look({ chatSessionId: SCOUT }, {})).toThrow("copilot_local_only");
+    expect(() => service.input({ chatSessionId: SCOUT }, { op: "press", key: "tab" })).toThrow("copilot_local_only");
+    expect(native.posts).toEqual([]);
+  });
+
+  it("never starts on a DAEX Cloud computer", async () => {
+    await expect(build({ cloud: true }).start({ chatSessionId: SCOUT }, { mode: "teach" })).rejects.toThrow("copilot_cloud_refused");
+  });
+});
+
+describe("what the co-pilot may do", () => {
+  const call = { chatSessionId: SCOUT };
+
+  it("posts nothing while it teaches, and never opens the gate", async () => {
+    await service.start(call, { mode: "teach" });
+    await service.annotate(call, { kind: "ring", target: { text: "Next" }, label: "Press this" });
+    for (const step of [{ op: "click", target: { text: "Next" } }, { op: "type", text: "a" }, { op: "press", key: "tab" }, { op: "scroll", target: { x: 1, y: 1 }, dy: 3 }] as const) {
+      await expect(service.input(call, step)).rejects.toThrow("copilot_teach_no_input");
+    }
+    expect(() => service.do(call, { goal: "press Next", maxSteps: 1 }, {})).toThrow("copilot_teach_no_input");
+    expect(native.sent.filter((command) => command.type === "gate" || command.type === "act")).toEqual([]);
+    expect(native.sent.find((command) => command.type === "ring")).toMatchObject({ label: "Press this" });
+  });
+
+  it("drops a risky click when the person cancels, and waits for Allow when nobody is there", async () => {
+    await service.start(call, { mode: "drive" });
+    native.control = { owner: "com.example.mail", role: "AXButton", label: "Send" };
+    native.answer = "cancel";
+    await expect(service.input(call, { op: "click", target: { text: "Next" } })).rejects.toThrow("copilot_cancelled");
+    expect(native.posts).toEqual([]);
+
+    // Away for ten minutes: a countdown that runs out is not a yes.
+    native.idleMs = 10 * 60_000;
+    native.answer = "expired";
+    await expect(service.input(call, { op: "click", target: { text: "Next" } })).rejects.toThrow("copilot_cancelled");
+    expect(native.sent.filter((command) => command.type === "countdown").at(-1)).toMatchObject({ requireAllow: true });
+    expect(native.posts).toEqual([]);
+
+    native.answer = "allow";
+    await expect(service.input(call, { op: "click", target: { text: "Next" } })).resolves.toMatchObject({ reviewed: true });
+    expect(native.posts).toHaveLength(1);
+  });
+
+  it("does not click when the control changed during the countdown", async () => {
+    await service.start(call, { mode: "drive" });
+    native.control = { owner: "com.example.mail", role: "AXButton", label: "Archive and delete" };
+    native.beforeReply = (command) => {
+      if (command.type === "inspect" && native.sent.some((sent) => sent.type === "countdown")) native.control = { ...native.control, label: "Delete all" };
+    };
+    await expect(service.input(call, { op: "click", target: { text: "Next" } })).rejects.toThrow("copilot_target_changed");
+    expect(native.posts).toEqual([]);
+  });
+
+  it("refuses DAEX's own windows and the system's security questions", async () => {
+    await service.start(call, { mode: "drive" });
+    for (const owner of ["com.ade.desktop", "ADE.exe", "com.apple.SecurityAgent", "consent.exe"]) {
+      native.control = { owner, role: "AXButton", label: "OK" };
+      await expect(service.input(call, { op: "press", key: "tab" }), owner).rejects.toThrow("copilot_target_refused");
+    }
+    expect(native.posts).toEqual([]);
+  });
+
+  it("gives the screen back when the person writes from this computer, and not from another one", async () => {
+    await service.start(call, { mode: "drive" });
+    await service.input(call, { op: "press", key: "tab" });
+    native.touch();
+    await vi.waitFor(() => expect(holds).toHaveLength(1));
+    expect(() => service.input(call, { op: "press", key: "tab" })).toThrow("human_hold_active");
+    say(SCOUT, { clientId: "laptop", local: false });
+    expect(holds).toHaveLength(1);
+    say(SCOUT, { clientId: "desk", local: true });
+    expect(holds).toHaveLength(0);
+    await expect(service.input(call, { op: "press", key: "tab" })).resolves.toMatchObject({ done: true });
+  });
+});
+
+it("posts nothing after the person takes over, in 200 random rounds", async () => {
+  // A fixed seed: a failure comes back with the same round.
+  let seed = 20_261_215;
+  const random = () => (seed = (seed * 48_271) % 2_147_483_647) / 2_147_483_647;
+  let interrupted = 0;
+  for (let round = 0; round < 200; round++) {
+    await service.start({ chatSessionId: SCOUT }, { mode: "drive" });
+    native.control = random() < 0.3
+      ? { owner: "com.example.mail", role: "AXButton", label: "Send" }
+      : { owner: "com.example.app", role: "AXTextField", label: "Name" };
+    const steps = Array.from({ length: 3 }, () => service.input({ chatSessionId: SCOUT }, random() < 0.5
+      ? { op: "type", text: "twelve chars" }
+      : { op: "click", target: { text: "Next" } }));
+    const outcomes = Promise.allSettled(steps);
+    for (let turns = Math.floor(random() * 60); turns > 0; turns--) await new Promise((resolve) => setImmediate(resolve));
+    native.touch();
+    const touched = native.touchedAt;
+    const settled = await outcomes;
+    await new Promise((resolve) => setImmediate(resolve));
+
+    if (touched != null) {
+      expect(native.posts.length, `round ${round}`).toBe(touched);
+      expect(holds).toHaveLength(1);
+      const acts = native.sent.length;
+      expect(() => service.input({ chatSessionId: SCOUT }, { op: "press", key: "tab" })).toThrow("human_hold_active");
+      expect(native.sent.length).toBe(acts);
+    }
+    const failed = settled.filter((outcome) => outcome.status === "rejected");
+    for (const outcome of failed) expect(String(outcome.reason), `round ${round}`).toContain("human_hold_active");
+    if (failed.length) interrupted += 1;
+    say(SCOUT, { clientId: "desk", local: true });
+    service.stop({ chatSessionId: SCOUT });
+  }
+  // The rounds must hit steps in progress, or they prove nothing.
+  expect(interrupted).toBeGreaterThan(100);
+});

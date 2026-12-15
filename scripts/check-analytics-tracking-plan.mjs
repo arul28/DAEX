@@ -44,7 +44,7 @@ const SOURCES = {
   dashboards: ["scripts", "posthog", "dashboard-spec.mjs"],
 };
 
-const EVENT_NAME = /^(?:(?:ade|cua)_[a-z0-9_]+|\$[a-z_]+|survey (?:shown|dismissed|sent))$/;
+const EVENT_NAME = /^(?:(?:ade|cua|copilot)_[a-z0-9_]+|\$[a-z_]+|survey (?:shown|dismissed|sent))$/;
 
 function quoted(text) {
   return [...text.matchAll(/"([^"\n]+)"/g)].map((match) => match[1]);

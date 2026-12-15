@@ -1,0 +1,130 @@
+/**
+ * The Live Screen Co-Pilot: a Scout draws and acts on the screen the person
+ * looks at, on the same computer, and the person's hand stops it at once.
+ */
+
+/**
+ * `teach`: the Scout only draws; every input is refused.
+ * `assist`: the person works too, so each action is shown before it happens.
+ * `drive`: the Scout works at full speed. The brake is armed in both.
+ */
+export const COPILOT_MODES = ["teach", "assist", "drive"] as const;
+export type CopilotMode = (typeof COPILOT_MODES)[number];
+
+/** cyan: watching or teaching. emerald: acting. amber: a risky step. crimson: the person took over. */
+export const COPILOT_TONES = ["cyan", "emerald", "amber", "crimson"] as const;
+export type CopilotTone = (typeof COPILOT_TONES)[number];
+
+export const COPILOT_ANNOTATION_KINDS = ["ring", "arrow", "ripple", "cursor"] as const;
+export type CopilotAnnotationKind = (typeof COPILOT_ANNOTATION_KINDS)[number];
+
+export const COPILOT_INPUT_OPS = ["click", "type", "press", "scroll"] as const;
+export type CopilotInputOp = (typeof COPILOT_INPUT_OPS)[number];
+
+export const COPILOT_MODIFIERS = ["cmd", "shift", "option", "control"] as const;
+export type CopilotModifier = (typeof COPILOT_MODIFIERS)[number];
+
+/** What the person did to stop the co-pilot. `latch`: the drawing process read the stop first. */
+export const COPILOT_BRAKE_CAUSES = [
+  "mouse_move", "click", "scroll", "key", "double_escape", "brake_lost", "latch",
+] as const;
+export type CopilotBrakeCause = (typeof COPILOT_BRAKE_CAUSES)[number];
+
+/** Why a session ended. */
+export const COPILOT_END_REASONS = [
+  "stopped", "turn_ended", "person_ended", "idle", "native_lost", "chat_closed",
+] as const;
+export type CopilotEndReason = (typeof COPILOT_END_REASONS)[number];
+
+/** The typed refusals. Every message starts with its code. */
+export const COPILOT_ERROR_CODES = [
+  // Who may use it
+  "copilot_scout_only",
+  "copilot_local_only",
+  "copilot_cloud_refused",
+  "copilot_unsupported_platform",
+  "copilot_busy",
+  // What the session allows
+  "copilot_not_started",
+  "copilot_teach_no_input",
+  "copilot_look_first",
+  "copilot_cancelled",
+  "copilot_target_changed",
+  "copilot_target_refused",
+  "copilot_person_active",
+  "copilot_invalid",
+  // The computer is not ready for it
+  "copilot_helper_missing",
+  "copilot_permission_needed",
+  "copilot_native_failed",
+] as const;
+export type CopilotErrorCode = (typeof COPILOT_ERROR_CODES)[number];
+
+/** A point in the pixels of the newest look, or text that is in it exactly once. */
+export type CopilotTarget = { x: number; y: number } | { text: string };
+
+export type CopilotAnnotateArgs = {
+  kind: CopilotAnnotationKind;
+  target: CopilotTarget;
+  /** The size of a ring around a point, in the look's pixels. A ring on text takes the text's size. */
+  width?: number;
+  height?: number;
+  label?: string;
+  tone?: CopilotTone;
+  /** Draws over the annotation with this id. */
+  id?: string;
+};
+
+export type CopilotInputArgs = {
+  op: CopilotInputOp;
+  /** Required for a click and a scroll. Typing and keys go to the control that has the keyboard. */
+  target?: CopilotTarget;
+  button?: "left" | "right";
+  count?: number;
+  modifiers?: CopilotModifier[];
+  text?: string;
+  key?: string;
+  dx?: number;
+  dy?: number;
+  /** What the Scout believes the control is. It can only make the step more careful. */
+  intent?: string;
+};
+
+export type CopilotScreenText = { text: string; x: number; y: number; width: number; height: number };
+
+export type CopilotLook = {
+  screenshotPath: string;
+  width: number;
+  height: number;
+  displayId: number;
+  /** Read on this computer. Positions are centers, in the screenshot's pixels. */
+  texts: CopilotScreenText[];
+};
+
+export type CopilotInputResult = {
+  done: true;
+  op: CopilotInputOp;
+  /** The step was shown with a countdown first. */
+  reviewed: boolean;
+  next: string;
+};
+
+export type CopilotStatus = {
+  supported: boolean;
+  active: boolean;
+  mode: CopilotMode | null;
+  /** This chat holds the session. */
+  mine: boolean;
+  /** The person's hand stopped the co-pilot and they still have the screen. */
+  heldByPerson: boolean;
+  /** DAEX's own overlay windows, which every capture leaves out. */
+  overlayWindowIds: number[];
+  startedAt: string | null;
+};
+
+/** The actions that read or drive the person's screen, so a person's hold refuses them. */
+const COPILOT_HELD_ACTIONS = new Set(["start", "look", "annotate", "input", "do"]);
+
+export function copilotActionWaitsForHold(action: string): boolean {
+  return COPILOT_HELD_ACTIONS.has(action);
+}

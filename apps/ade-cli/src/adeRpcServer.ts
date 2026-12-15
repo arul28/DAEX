@@ -253,6 +253,7 @@ import {
   parseForeignCallerSessionId,
   isDesktopClientName,
 } from "../../desktop/src/shared/runtimeClientNames";
+import { parseSessionInputOrigin } from "../../desktop/src/shared/sessionInputOrigin";
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { isRunningRemoteRun } from "./services/remoteMcp/remoteMcpRunner";
 import { hasDrawerOwner } from "../../desktop/src/shared/proofProvenance";
@@ -7646,9 +7647,13 @@ async function runTool(args: {
         : safeObject(toolArgs.args);
     // `inputOrigin` names the desktop a person is talking from, and show
     // requests follow it. Only a user client may say where that person is.
+    // Only the DAEX app of this computer may say that the person is here.
+    const claimedOrigin = agentCaller ? null : parseSessionInputOrigin(providedObjectArgs.inputOrigin);
     const baseObjectArgs = agentCaller && "inputOrigin" in providedObjectArgs
       ? (({ inputOrigin: _notADesktop, ...agentArgs }) => agentArgs)(providedObjectArgs)
-      : providedObjectArgs;
+      : claimedOrigin?.local && !mayUseThisDesktopOnlyActions(session)
+        ? { ...providedObjectArgs, inputOrigin: { ...claimedOrigin, local: false } }
+        : providedObjectArgs;
     const rawObjectArgs = domain === "chat" && agentCaller && THREAD_COMMENT_SEND_ACTIONS.has(action)
       ? withoutIncludeThreadComments(baseObjectArgs)
       : baseObjectArgs;
@@ -8214,6 +8219,19 @@ async function runTool(args: {
         hasScalarArg,
         rawObjectArgs,
       );
+    } else if (domain === "copilot") {
+      // A Scout's own chat acts as itself, and says nothing about who or where
+      // it is: the co-pilot service asks the brain. A person's client reads the
+      // status and stops it. Nobody else has the person's screen.
+      const { chatSessionId: _chat, remoteCaller: _remote, person: _person, remoteWork, ...copilotArgs } =
+        requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, rawObjectArgs);
+      const ownChat = isUserClient ? null : asOptionalTrimmedString(session.identity.chatSessionId);
+      if (!ownChat && action !== "getStatus" && action !== "stop") {
+        scopeAccessDenied("the co-pilot belongs to a Scout's own chat on this computer", `run_ade_action:copilot.${action}`);
+      }
+      scopedObjectArgs = ownChat
+        ? { ...copilotArgs, chatSessionId: ownChat, remoteCaller: remoteWork != null || isRemoteBrainCallerClientName(session.clientName) }
+        : { person: isUserClient };
     } else if (domain === "mac_desktop" && !isUserClient) {
       // Every action on the domain, including `getStatus`: the status read is
       // what tells a caller whether the lease is free and who holds it, and it

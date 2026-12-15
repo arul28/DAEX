@@ -35,6 +35,12 @@ import {
   CUA_REPLAY_OUTCOMES,
   CUA_SURFACES,
 } from "../../../shared/types/cuaTelemetry";
+import {
+  COPILOT_ANNOTATION_KINDS,
+  COPILOT_BRAKE_CAUSES,
+  COPILOT_END_REASONS,
+  COPILOT_MODES,
+} from "../../../shared/types/cuaCopilot";
 import { JEV_FEATURES, JEV_KEY_SKIP_REASONS } from "../../../shared/types/jev";
 import { ADE_ACTION_DOMAIN_NAMES } from "../adeActions/domains";
 import { APPLE_DEVICE_ANALYTICS_OUTCOMES } from "../../../shared/types/iosSimulator";
@@ -77,6 +83,8 @@ export const INTERNAL_ONLY_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_resource_pressure",
   // Rolled up from agents' calls in the brain or main.
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
+  // Recorded by the co-pilot's service in the brain.
+  "copilot_session", "copilot_brake", "copilot_annotation",
   // Survey events come only from the main process's survey service, which
   // checks every answer against the survey it showed.
   "survey shown", "survey dismissed", "survey sent",
@@ -142,6 +150,10 @@ export const EVENT_DAILY_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   cua_action: 250,
   cua_replay: 100,
   cua_jev_route: 100,
+  // One per session; a stop per person's hand; one per kind of drawing a session.
+  copilot_session: 40,
+  copilot_brake: 40,
+  copilot_annotation: 60,
   // At most one survey shows per 21 days; these caps only stop a broken
   // renderer from repeating one.
   "survey shown": 3,
@@ -194,6 +206,9 @@ export const EVENT_MINUTE_BUDGETS: Record<ProductAnalyticsEventName, number> = {
   cua_action: 50,
   cua_replay: 20,
   cua_jev_route: 20,
+  copilot_session: 6,
+  copilot_brake: 6,
+  copilot_annotation: 12,
   "survey shown": 2,
   "survey dismissed": 2,
   "survey sent": 2,
@@ -213,6 +228,7 @@ const STRING_PROPERTIES = new Set([
   "hot_spare", "background_setup", "cloud_snapshot",
   "cua_surface", "backend", "diff_mode", "action_kind", "effect_status", "execution_tier", "confidence_bucket",
   "route", "cap_hit_reason",
+  "copilot_mode", "copilot_end_reason", "brake_cause", "annotation_kind",
 ]);
 const NUMBER_PROPERTIES = new Set([
   "sent_count", "dropped_count", "interaction_count", "session_count", "chat_session_count",
@@ -224,7 +240,7 @@ const NUMBER_PROPERTIES = new Set([
   "time_since_install_seconds",
   "available_pct", "ade_mb", "ade_pct_of_ram",
   "p95_ms", "element_count", "payload_bytes", "est_tokens", "settle_ms", "batch_size", "step_count", "saved_ms", "heal_ms",
-  "latency_ms", "input_tokens",
+  "latency_ms", "input_tokens", "review_allowed_count", "review_refused_count",
   ...JEV_DAILY_PROPERTIES,
 ]);
 const BOOLEAN_PROPERTIES = new Set([
@@ -867,6 +883,13 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
   cua_jev_route: new Set([
     "cua_surface", "route", "mode", "cap_hit_reason", "call_count", "latency_ms", "p95_ms", "input_tokens",
   ]),
+  // The co-pilot on the person's own screen: closed words and numbers, never
+  // what is on the screen, what was drawn or what the Scout was asked.
+  copilot_session: new Set([
+    "copilot_mode", "copilot_end_reason", "duration_ms", "step_count", "review_allowed_count", "review_refused_count",
+  ]),
+  copilot_brake: new Set(["copilot_mode", "brake_cause", "latency_ms"]),
+  copilot_annotation: new Set(["copilot_mode", "annotation_kind", "call_count"]),
   // Survey properties are PostHog's `$survey_*` set, built from the survey
   // payload by `sanitizeSurveyEventProperties`, never from `properties`.
   "survey shown": new Set(),
@@ -1277,6 +1300,10 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   confidence_bucket: new Set<string>(CUA_CONFIDENCE_BUCKETS),
   route: new Set<string>(CUA_JEV_ROUTES),
   cap_hit_reason: new Set<string>(CUA_JEV_CAP_REASONS),
+  copilot_mode: new Set<string>(COPILOT_MODES),
+  copilot_end_reason: new Set<string>(COPILOT_END_REASONS),
+  brake_cause: new Set<string>(COPILOT_BRAKE_CAUSES),
+  annotation_kind: new Set<string>(COPILOT_ANNOTATION_KINDS),
 };
 
 export function safeProductAnalyticsString(value: ProductAnalyticsPropertyValue): string | null {
@@ -1369,6 +1396,7 @@ const BACKGROUND_EVENTS = new Set<ProductAnalyticsEventName>([
   "ade_account_session_unreadable", "ade_tool_fetched", "ade_brain_action_failed",
   "ade_resource_pressure",
   "cua_observe", "cua_action", "cua_replay", "cua_jev_route",
+  "copilot_session", "copilot_brake", "copilot_annotation",
   "$exception",
 ]);
 

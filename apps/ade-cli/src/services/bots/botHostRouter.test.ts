@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
 import { projectCtoBotId } from "./botMigration";
+import { getSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
 import type { BotHome, BotId } from "../../../../desktop/src/shared/types/bots";
 
 const HERE = "device-here";
@@ -253,6 +254,20 @@ describe("a new scout's first message", () => {
     await fresh.router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Watch the login PR." } }, person);
     await fresh.router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Watch the login PR." } }, person);
     expect(typed.landed).toEqual([{ text: "Watch the login PR.", sentBy: null }]);
+  });
+
+  it("says the person is at this computer only when its own DAEX app sent the message", async () => {
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], scoutChat().chat);
+    const args = { text: "Show me.", inputOrigin: { clientId: "mine", local: true } };
+    const here = { ...person, thisDesktop: true };
+    await router.call({ botId: SCOUT, method: "chat.send", args }, here);
+    expect(getSessionInputOrigin("chat-1")).toEqual({ clientId: "mine", local: true });
+    // A phone's message, or an agent's, makes "here" unknown again.
+    await router.call({ botId: SCOUT, method: "chat.send", args }, person);
+    expect(getSessionInputOrigin("chat-1")).toBeNull();
+    await router.call({ botId: SCOUT, method: "chat.send", args }, here);
+    await router.call({ botId: SCOUT, method: "chat.send", args }, agent);
+    expect(getSessionInputOrigin("chat-1")).toBeNull();
   });
 
   it("gives a scout-made scout its job as its maker's ask through the port (the createBot tool)", async () => {

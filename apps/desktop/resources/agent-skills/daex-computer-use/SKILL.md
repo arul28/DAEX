@@ -1,6 +1,6 @@
 ---
 name: daex-computer-use
-description: "Any computer use: drive app, screen, simulator or web page, click, type, screenshot, record, prove UI changes. Use `daex apple`, `daex screen` (lane desktop), `daex app-control` or `daex browser`, never the user's screen."
+description: "Any computer use: drive app, screen, simulator or web page, click, type, screenshot, record, prove UI changes. Use `daex apple`, `daex screen` (lane desktop), `daex app-control` or `daex browser`, never the user's screen (a Scout may with `daex copilot`)."
 ---
 
 # DAEX computer use
@@ -10,6 +10,7 @@ Use CLI, APIs or tests when they establish the result. For visible behavior, use
 - For pages and localhost use **daex-browser**. Attach to a personal tab only on request, tell the person the machine and tab, then detach.
 - For Electron use **daex-app-control**. Use a lane screen if the app refuses debugging. Open a specific browser there only on request.
 - For iOS use **daex-apple** and `apple plan preview --ask`. For Expo use **daex-expo** and `expo plan preview --ask`. For Android use **daex-android** and its lane emulator. Never open Simulator.app or run a raw emulator.
+- A Scout whose person asks for help on the screen in front of them uses `daex copilot`. Read `references/copilot.md` first. No other chat can.
 - For other native UI use the lane's `screen`. Respect the chat's lane and machine. If hardware is missing, check `daex machines list --projects --text` and `daex devices --text`. Ask once naming the machine and why before `--machine`. If none fits, read **daex-cloud** and ask with the cost first. See `references/other-machines.md`.
 
 ## Private desktop

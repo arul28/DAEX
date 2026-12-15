@@ -705,6 +705,7 @@ import {
   androidEmulatorErrorHint,
   buildAndroidPlan,
 } from "./cliAndroid";
+import { buildCopilotPlan } from "./cliCopilot";
 import {
   formatAndroidAction,
   formatAndroidSettings,
@@ -2010,6 +2011,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
+    $ daex copilot start | look | ring | click     A ${BRAND.BOT_NOUN} on the user's own screen, on the same computer
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use ${BRAND.NAME}'s built-in browser pane
@@ -4545,6 +4547,48 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   pass --allow-prompt or --consent itself.
 
   For the full Mac surface, run \`daex mac-desktop --help\`; the verbs match.
+`,
+  "copilot": `${ADE_BANNER}
+  Live Screen Co-Pilot
+
+  A ${BRAND.BOT_NOUN} draws and acts on the screen the person looks at. It works only
+  in a ${BRAND.BOT_NOUN}'s own chat, on the Mac or Windows computer the person sits at.
+  Their last message must come from the ${BRAND.NAME} app on that computer. Any other
+  chat uses \`daex screen\` (a private screen).
+
+  The person's hand always wins. When they move the mouse, click, scroll or
+  press a key, everything stops at once and each command answers
+  human_hold_active. Run \`daex ui wait\`, then look again.
+
+  Session:
+    $ daex copilot start --mode teach              Draw only. Every input is refused (default)
+    $ daex copilot start --mode assist             Act beside the person: each step is shown first
+    $ daex copilot start --mode drive              Act at full speed, with the brake armed
+    $ daex copilot status                          The mode, and who has the screen
+    $ daex copilot stop                            End it. An acting session also ends with the turn
+
+  See and show:
+    $ daex copilot look [--display <id>]           A screenshot without the drawings, and the texts in it
+    $ daex copilot ring --on "Export" --label "Press this"
+    $ daex copilot arrow 412 220 --label "Your layers are here"
+    $ daex copilot ripple 412 220                  One short wave at a point
+    $ daex copilot cursor 412 220                  Move the ghost pointer
+    $ daex copilot clear [<id>]                    Remove one drawing, or all
+
+  A place is <x> <y> in the pixels of the newest look, or --on "<text>" for
+  text that is on the screen one time. Colors: --tone cyan|emerald|amber|crimson.
+
+  Act (assist and drive):
+    $ daex copilot do "open the Export menu" [--max-steps 8]
+    $ daex copilot click --on "Next"               Also --right, --double, --cmd, --shift
+    $ daex copilot type "Q3 report"                Into the control that has the keyboard
+    $ daex copilot press return                    Also press s --cmd
+    $ daex copilot scroll 400 500 --lines 10       Negative lines scroll up
+
+  A step that can send, buy, delete or allow something waits 3 seconds with a
+  Cancel button. When nobody is at the computer, it waits for Allow. Add
+  --intent "<what it does>" when the control does not say it.
+  copilot_cancelled means the person said no: ask them, do not try again.
 `,
   "android": `${ADE_BANNER}
   Android Emulator
@@ -28841,6 +28885,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "windows-desk"
   )
     return buildMacDesktopPlan(args);
+  if (primary === "copilot" || primary === "co-pilot") return buildCopilotPlan(args);
   if (primary === "android") return buildAndroidPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (
     primary === "app-control" ||

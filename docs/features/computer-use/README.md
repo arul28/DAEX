@@ -8,7 +8,9 @@ DAEX keeps two jobs apart:
    [Windows](../windows-desktop/README.md) and
    [Linux](../linux-desktop/README.md) Desktop), the Apple device tool
    (`daex apple`), the user's own Chromium browser (`daex browser attach`), and,
-   on macOS, Codex's own signed Computer Use client. `ade` still works for every
+   on macOS, Codex's own signed Computer Use client. A Scout can also draw and
+   act on the screen the person looks at, on the same computer
+   (`daex copilot`, see [copilot.md](copilot.md)). `ade` still works for every
    command.
 2. **Proof.** An agent files a screenshot, video, trace, verification or log on
    purpose. The artifact broker stores it, links it to owners (chat, lane, PR,
@@ -321,8 +323,9 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   reaches the domain service, so Claude, Codex, Cursor and queue-only
   providers (Droid, Qwen, Kimi, Antigravity) are stopped alike.
   `toolHoldKindForAction` maps the call to a tool: a tool domain, a saved login
-  typed into the chat's tab (passwords sign-in/sign-up: browser), or App
-  Control input (screen). Reads and releases stay allowed. A browser hold stops
+  typed into the chat's tab (passwords sign-in/sign-up: browser), App Control
+  input, or a step of the [co-pilot](copilot.md) on the person's own screen
+  (both: screen). Reads and releases stay allowed. A browser hold stops
   one chat; a screen, simulator or emulator hold stops every chat in the lane.
   `machines.call` (`multiProjectRpcServer.ts`) refuses the same way.
 - **Refusal, not replay.** A queued action replayed after the hand-back would

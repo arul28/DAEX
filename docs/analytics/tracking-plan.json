@@ -568,6 +568,51 @@
       ]
     },
     {
+      "name": "copilot_session",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "One co-pilot session on the person's own screen: how it ended, how long it ran, its steps, and the countdowns that went on or were refused. Never screen text, labels, app names, goals or positions.",
+      "properties": [
+        "copilot_mode",
+        "copilot_end_reason",
+        "duration_ms",
+        "step_count",
+        "review_allowed_count",
+        "review_refused_count"
+      ]
+    },
+    {
+      "name": "copilot_brake",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "The person's hand stopped the co-pilot. latency_ms is the time from the operating system's input event to the closed latch, which must stay under 16 ms.",
+      "properties": [
+        "copilot_mode",
+        "brake_cause",
+        "latency_ms"
+      ]
+    },
+    {
+      "name": "copilot_annotation",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "Drawings of one co-pilot session, one event per kind with call_count.",
+      "properties": [
+        "copilot_mode",
+        "annotation_kind",
+        "call_count"
+      ]
+    },
+    {
       "name": "$exception",
       "platforms": [
         "desktop",
