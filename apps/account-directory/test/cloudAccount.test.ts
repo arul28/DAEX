@@ -12017,6 +12017,8 @@ describe("ADE Free Models", () => {
     // Gravity's refusal when no recent card request in the chat's session covers the call (a launch's first
     // message, one from the CLI or an agent, a long run): the server asks for a card, then Gravity once more.
     const UNCOVERED = () => new Response(JSON.stringify({ error: { code: "gravity_turn_uncovered", message: "Request an ad for this turn, then retry." } }), { status: 403, headers: { "content-type": "application/json" } });
+    const GRAVITY_SAYS = (status: number, message: string, code: string | null = null) => () =>
+      new Response(JSON.stringify({ error: { message, param: null, code } }), { status, headers: { "content-type": "application/json" } });
     const IMAGE_TURN = { messages: [{ role: "user", content: [{ type: "text", text: "what is this?" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }] }] };
     it.each<[string, Array<() => Response>, () => void, { gravity: number; cards: number; fallback: number; status: number }, Row?]>([
       ["uncovered: the server's card request covers it and Gravity answers", [UNCOVERED, streamed], () => undefined, { gravity: 2, cards: 1, fallback: 0, status: 200 }],
@@ -12031,6 +12033,12 @@ describe("ADE Free Models", () => {
         setting("free_models_fallback", "only");
       }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      // Gravity's own refusals as it sends them (live 2026-12-15): no code, the status and the message say it.
+      ["Gravity's limit for the person or the account: the fallback answers", [GRAVITY_SAYS(429, "Rate limit exceeded.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity refuses DAEX's key: the fallback answers", [GRAVITY_SAYS(401, "Invalid inference API key.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity dropped the model: the fallback answers", [GRAVITY_SAYS(400, "Unsupported model.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["a request that is itself wrong: never the fallback", [GRAVITY_SAYS(400, "Invalid tool schema.")], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 400 }],
+      ["the person's country isn't served: never the fallback", [GRAVITY_SAYS(403, "Not available.", "unsupported_country_region_territory")], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 403 }],
       ["Gravity's 424 (the model answered, its count failed): never the fallback", [() => new Response("{}", { status: 424 })], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 424 }],
       ["an image turn Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       // Busy is not failed: Gravity reads the image once it has room, so the call waits for it (a 429 OpenCode retries).

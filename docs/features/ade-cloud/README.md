@@ -1477,7 +1477,11 @@ the only caller of `inference.trygravity.ai`.
   that passed every rule above and that Gravity then couldn't answer
   (Gravity's retry-safe `provider_rate_limited`, the 550 a minute for every
   account, a call still uncovered after the server's card request, Gravity
-  unreachable, or a Gravity 5xx; never a 424, where the model answered) goes
+  unreachable or not starting a stream within 60 s, a Gravity 5xx, a limit of
+  Gravity's own (any other 429), DAEX's key or account refused there (401,
+  402, 403, 423) or a model Gravity dropped; `gravityFailed` in
+  `freeModels.ts`. Never a 424, where the model answered, the person's
+  country, or a request that is itself wrong) goes
   to OpenRouter's OpenAI-compatible API instead, under the same
   alias and with the same ads; never for the account's own minute or day, an
   account the meter slowed or paused, an account whose yes is to terms older
