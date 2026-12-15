@@ -1890,10 +1890,12 @@ export function buildSyncHostProbeHelloOkPayload(args: {
  */
 const commandRoutingDigestBySocket = new WeakMap<WebSocket, string>();
 
-/** Peer-authored cursor map, or null when it holds no usable entry. */
+/** Peer-authored cursor map (`{}` clears prior sites), or null when absent/invalid. */
 function normalizeDbVersionBySite(value: unknown): Record<string, number> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const entries = Object.entries(value).flatMap(([site, version]) => {
+  const rawEntries = Object.entries(value);
+  if (rawEntries.length === 0) return {};
+  const entries = rawEntries.flatMap(([site, version]) => {
     const normalizedSite = site.trim();
     return normalizedSite && typeof version === "number" && Number.isFinite(version) && version >= 0
       ? [[normalizedSite, Math.floor(version)] as const]

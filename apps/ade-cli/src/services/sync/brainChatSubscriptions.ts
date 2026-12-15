@@ -373,15 +373,24 @@ export function createBrainChatSubscriptions(args: {
       subscription.hydrating = false;
       // A failed snapshot must not leave a half-built subscription behind; a
       // refresh of a live one keeps the prior one streaming.
+      let restoredPrior = false;
       if (!hydrated && peer.chatSubscriptions.get(sessionId) === subscription) {
-        if (prior) peer.chatSubscriptions.set(sessionId, prior);
-        else peer.chatSubscriptions.delete(sessionId);
+        if (prior) {
+          peer.chatSubscriptions.set(sessionId, prior);
+          restoredPrior = true;
+        } else {
+          peer.chatSubscriptions.delete(sessionId);
+        }
       }
       if (hydrated && peer.chatSubscriptions.get(sessionId) === subscription) {
         if (prior && prior !== subscription) stopWatching(prior);
         startWatching(peer, sessionId, subscription);
         // Rows written while the snapshot was read go out now, not on the next tick.
         args.onTranscriptChanged?.(peer);
+      } else if (!hydrated && !restoredPrior && prior && prior !== subscription) {
+        // The peer disconnected or a newer subscribe replaced the map entry
+        // while `prior` was held aside; release its watcher so it cannot leak.
+        stopWatching(prior);
       }
     }
   };

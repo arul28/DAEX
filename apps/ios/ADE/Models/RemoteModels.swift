@@ -600,13 +600,16 @@ enum SyncHydrationMessaging {
 
   /// A load refused only because the machine link is not live (still
   /// connecting, reconnecting, or down). That is connection state, which the
-  /// header already shows: it must never read as "Couldn't load".
+  /// header already shows: it must never read as "Couldn't load". Host-side
+  /// upstream errors such as "Can't reach GitHub..." must stay real failures.
   static func isConnectivityRefusal(_ message: String?) -> Bool {
     guard let raw = message?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
     let lowered = raw.lowercased()
     return lowered == "not_connected"
       || lowered.contains("requires a live connection")
-      || lowered.contains("can’t reach") || lowered.contains("can't reach")
+      || lowered.contains("can’t reach the machine") || lowered.contains("can't reach the machine")
+      || lowered.contains("can’t reach your machine") || lowered.contains("can't reach your machine")
+      || lowered.contains("can’t reach this machine") || lowered.contains("can't reach this machine")
   }
 }
 
@@ -8559,6 +8562,12 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// this row (`workOverlayChatLaunches`). Never on the wire — not in
   /// `CodingKeys` — and nil for every ordinary session.
   var launchRail: [ChatLaunchRailSegment]? = nil
+  /// Client-only: true when this row was projected from a remote/active roster
+  /// (`RemoteRosterChat.asTerminalSessionSummary`) rather than hydrated from
+  /// the local database, so its Work row reads streaming live meta from
+  /// `RosterChatLiveMetaStore` without waiting for a roster publish. Never on
+  /// the wire — not in `CodingKeys`.
+  var isRosterProjected: Bool = false
 
   /// True when this row is a chat the CTO spawned. The host only stamps
   /// `parentIdentityKey` when there genuinely is a parent, so the key alone is
@@ -8639,7 +8648,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.modelHandoffHistory == rhs.modelHandoffHistory,
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
-      lhs.launchRail == rhs.launchRail
+      lhs.launchRail == rhs.launchRail,
+      lhs.isRosterProjected == rhs.isRosterProjected
     else { return false }
     return true
   }

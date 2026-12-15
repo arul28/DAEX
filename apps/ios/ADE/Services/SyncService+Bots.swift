@@ -1473,6 +1473,9 @@ final class BotsStore: ObservableObject {
           guard let summary = botSessionSummary(from: raw, bot: bot) else {
             throw BotRegistryRefusal(message: "The \(Brand.botNoun)'s chat didn't open.")
           }
+          // Now that the home has ensured this scout's session locally, re-subscribe
+          // if the stream accepted an empty snapshot before the scout was local.
+          BotChatStreams.shared.resubscribeIfEmptyLive(botId: bot.id)
           return summary
         } catch let refusal as BotRegistryRefusal {
           throw refusal
@@ -1582,6 +1585,7 @@ final class BotsStore: ObservableObject {
         registry = patched
       }
       scheduleCacheSave()
+      BotChatStreams.shared.resubscribeIfEmptyLive(botId: botId)
       return true
     }
     let parsed = BotRegistry.parse(next)
@@ -1589,6 +1593,7 @@ final class BotsStore: ObservableObject {
     rows = next
     registry = parsed
     scheduleCacheSave()
+    BotChatStreams.shared.resubscribeIfEmptyLive(botId: botId)
     return true
   }
 
@@ -1636,8 +1641,10 @@ final class BotsStore: ObservableObject {
     restoredFromCache = fromCache
     guard !fromCache else { return }
     scheduleCacheSave()
-    // A home may have changed: open scout chats look for their link again.
+    // A home may have changed or resolved the scout locally: open scout chats
+    // recheck their link and re-subscribe any empty-live stream.
     BotChatStreams.shared.linksChanged()
+    BotChatStreams.shared.resubscribeAllEmptyLive()
   }
 
   // MARK: This phone's copy of the list
@@ -1993,7 +2000,7 @@ final class BotsStore: ObservableObject {
 
 /// One live link to a machine, as a scout's chat stream needs it. A new
 /// socket is a new `generation`: what was subscribed on the old one is gone.
-struct BotChatLink: Equatable {
+struct BotChatLink: Equatable, Hashable {
   let machineKey: String
   let generation: UInt64
   let chatStreaming: Bool
@@ -2060,6 +2067,17 @@ final class BotChatStreams {
     /// to follow yet. Polling subscribes again once it sees a row; an empty
     /// answer then means the home does not serve the scope.
     var resubscribeOnActivity = false
+    /// Entered `.live` from an empty snapshot for a 0-reply scout without yet
+    /// seeing a live `chat_event`. If the host had not resolved the scout as
+    /// local during that subscribe, it installed no watcher — so once
+    /// `ensureSession`, a `bots_event` status update, or a registry reload
+    /// arrives, we re-subscribe on the open socket.
+    var acceptedEmptyLive = false
+  }
+
+  private struct LiveDrainKey: Hashable {
+    let sessionId: String
+    let link: BotChatLink
   }
 
   private var streams: [String: Stream] = [:]
@@ -2072,9 +2090,10 @@ final class BotChatStreams {
   /// wakes it at once (`linksChanged`), so this only covers a missed signal.
   private static let homeWaitSafetyNanoseconds: UInt64 = 15_000_000_000
   /// Live rows that arrived while earlier ones were still being decoded,
-  /// decoded together in one hop off the main thread.
-  private var pendingLive: [String: [[String: Any]]] = [:]
-  private var drainingLive: Set<String> = []
+  /// scoped per `(sessionId, link)` so a stale drain never clears a
+  /// replacement link's queued events.
+  private var pendingLive: [LiveDrainKey: [[String: Any]]] = [:]
+  private var drainingLive: Set<LiveDrainKey> = []
 
   init() {
     // A chat still on screen when the app comes back picks up where it stopped.
@@ -2118,7 +2137,7 @@ final class BotChatStreams {
   }
 
   func close(sessionId: String) {
-    pendingLive.removeValue(forKey: sessionId)
+    pendingLive = pendingLive.filter { $0.key.sessionId != sessionId }
     guard let stream = streams.removeValue(forKey: sessionId) else { return }
     stream.task?.cancel()
     switch stream.mode {
@@ -2133,6 +2152,28 @@ final class BotChatStreams {
   /// scout chat checks its home again and subscribes on the new socket.
   func linksChanged() {
     for sessionId in streams.keys.sorted() { advance(sessionId) }
+  }
+
+  /// Re-subscribes any open stream for `botId` that accepted an empty snapshot
+  /// as live before receiving any live event (handles a scout whose home had
+  /// not resolved it as local at initial subscribe time).
+  func resubscribeIfEmptyLive(botId: String) {
+    for sessionId in streams.keys.sorted() {
+      guard let stream = streams[sessionId],
+            stream.botId == botId,
+            stream.acceptedEmptyLive,
+            case .live(let link) = stream.mode,
+            homeLink(botId) == link else { continue }
+      streams[sessionId]?.acceptedEmptyLive = false
+      subscribe(sessionId, link: link, requestSnapshot: false)
+    }
+  }
+
+  func resubscribeAllEmptyLive() {
+    for sessionId in streams.keys.sorted() {
+      guard let stream = streams[sessionId], stream.acceptedEmptyLive else { continue }
+      resubscribeIfEmptyLive(botId: stream.botId)
+    }
   }
 
   private func bot(_ botId: String) -> BotSummary? { BotsStore.shared.bot(botId) }
@@ -2352,6 +2393,7 @@ final class BotChatStreams {
     stream.mode = .live(link)
     stream.stalled = false
     stream.resubscribeOnActivity = false
+    stream.acceptedEmptyLive = emptyAnswer && !decoded.resumed && expectsNoRows
     if !decoded.resumed || decoded.resumeKind == "sequence" { stream.legacySeq = nil }
     streams[sessionId] = stream
     if let key = sync.chatThreadKey(for: sessionId) {
@@ -2362,18 +2404,21 @@ final class BotChatStreams {
   private func receiveEvent(_ dict: [String: Any], sessionId: String, link: BotChatLink) async {
     let seq = (dict["seq"] as? NSNumber)?.intValue
     if let seq, let last = streams[sessionId]?.legacySeq, seq <= last { return }
-    pendingLive[sessionId, default: []].append(dict)
-    // One drain per chat, in arrival order; rows that land meanwhile join
-    // the next batch instead of each taking its own hop.
-    guard drainingLive.insert(sessionId).inserted else { return }
-    defer { drainingLive.remove(sessionId) }
-    while let batch = pendingLive.removeValue(forKey: sessionId), !batch.isEmpty {
+    streams[sessionId]?.acceptedEmptyLive = false
+    let drainKey = LiveDrainKey(sessionId: sessionId, link: link)
+    pendingLive[drainKey, default: []].append(dict)
+    // One drain per (chat, link), in arrival order; rows that land meanwhile
+    // join the next batch instead of each taking its own hop, and a stale drain
+    // can never clear a replacement link's queued events.
+    guard drainingLive.insert(drainKey).inserted else { return }
+    defer { drainingLive.remove(drainKey) }
+    while let batch = pendingLive.removeValue(forKey: drainKey), !batch.isEmpty {
       let decoded = await Task.detached(priority: .userInitiated) {
         batch.map { chatThreadDecodeLiveEvent($0) }
       }.value
       guard let sync, streams[sessionId]?.mode == .live(link),
             let key = sync.chatThreadKey(for: sessionId) else {
-        pendingLive.removeValue(forKey: sessionId)
+        pendingLive.removeValue(forKey: drainKey)
         return
       }
       for (raw, event) in zip(batch, decoded) {

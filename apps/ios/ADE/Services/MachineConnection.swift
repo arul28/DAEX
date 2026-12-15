@@ -1178,6 +1178,7 @@ final class MachineConnection {
         return
       }
       guard let current = rosterOlderChats[projectId] else { return }
+      RosterChatLiveMetaStore.shared.ingest(page.chats)
       rosterOlderChats[projectId] = current.adding(page, isIdRequest: false)
       rosterRevision &+= 1
       onChange?()
@@ -1195,6 +1196,7 @@ final class MachineConnection {
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
           !page.chats.isEmpty
     else { return false }
+    RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     onChange?()

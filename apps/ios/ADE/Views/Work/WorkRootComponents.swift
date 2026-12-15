@@ -1033,9 +1033,10 @@ struct WorkSessionListRow: View {
             .foregroundStyle(isChecked ? ADEColor.accent : ADEColor.textSecondary.opacity(0.6))
             .accessibilityLabel(isChecked ? "Selected" : "Not selected")
         }
-        if workParseRemoteLaneId(session.laneId) != nil {
-          // Another computer's chat: its row comes from that computer's
-          // roster, whose streaming preview arrives without a roster publish.
+        if session.isRosterProjected || workParseRemoteLaneId(session.laneId) != nil {
+          // A roster-projected chat (another computer's row or an active-project
+          // overlay row not yet hydrated locally): streaming previews and
+          // activity times arrive without a roster publish.
           WorkRosterLiveSessionRow(sessionId: session.id) { live in
             rowContent(live.applying(to: session), status: rowStatus)
           }

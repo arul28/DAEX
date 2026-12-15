@@ -2946,17 +2946,34 @@ extension SyncRecoveryPolicyTests {
   /// successful load), and a stored refusal never renders the notice.
   @MainActor
   func testRefreshWhileConnectingNeverMarksDomainFailed() async throws {
+    let defaults = UserDefaults.standard
+    let savedPausedByUser = defaults.object(forKey: "ade.sync.autoReconnectPausedByUser")
+    let savedPauseSource = defaults.object(forKey: "ade.sync.autoReconnectPauseSource")
+    let savedDescriptors = defaults.object(forKey: "ade.sync.remoteCommandDescriptors")
     let baseURL = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
     let database = DatabaseService(baseURL: baseURL)
     let service = SyncService(database: database)
     defer {
-      service.disconnect(clearCredentials: false)
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
       database.close()
       try? FileManager.default.removeItem(at: baseURL)
+      if let savedPausedByUser { defaults.set(savedPausedByUser, forKey: "ade.sync.autoReconnectPausedByUser") }
+      else { defaults.removeObject(forKey: "ade.sync.autoReconnectPausedByUser") }
+      if let savedPauseSource { defaults.set(savedPauseSource, forKey: "ade.sync.autoReconnectPauseSource") }
+      else { defaults.removeObject(forKey: "ade.sync.autoReconnectPauseSource") }
+      if let savedDescriptors { defaults.set(savedDescriptors, forKey: "ade.sync.remoteCommandDescriptors") }
+      else { defaults.removeObject(forKey: "ade.sync.remoteCommandDescriptors") }
     }
     service.setActiveProjectForTesting(projectId: "project-a", rootPath: "/tmp/a")
+    service.setRemoteCommandDescriptorsForTesting([
+      SyncRemoteCommandDescriptor(
+        action: "work.listSessions",
+        scope: "project",
+        policy: SyncRemoteCommandPolicy(viewerAllowed: true, queueable: false, readOnly: true)
+      ),
+    ])
     service.configureConnectingTransportForTesting()
     let before = service.status(for: .work)
 
@@ -2964,6 +2981,8 @@ extension SyncRecoveryPolicyTests {
       try await service.refreshWorkSessions()
       XCTFail("A refresh with no live link must not succeed.")
     } catch {
+      let nsError = error as NSError
+      XCTAssertEqual(nsError.userInfo["ADEErrorCode"] as? String, "not_connected")
       XCTAssertTrue(syncIsConnectivityRefusal(error, canSendLiveRequests: service.canSendLiveRequests()))
     }
 
@@ -2971,6 +2990,8 @@ extension SyncRecoveryPolicyTests {
     XCTAssertEqual(service.status(for: .work).phase, before.phase)
     let refused = SyncDomainStatus(phase: .failed, lastError: "This action requires a live connection to the machine.")
     XCTAssertNil(refused.inlineHydrationFailureNotice(for: .work))
+    let upstream = SyncDomainStatus(phase: .failed, lastError: "Can't reach GitHub right now.")
+    XCTAssertNotNil(upstream.inlineHydrationFailureNotice(for: .work))
     let real = SyncDomainStatus(phase: .failed, lastError: "The host sent an unreadable work session list.")
     XCTAssertNotNil(real.inlineHydrationFailureNotice(for: .work))
   }

@@ -1048,6 +1048,7 @@ extension RemoteRosterChat {
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
     session.workGroup = workGroup
+    session.isRosterProjected = true
     if session.sideChatSessionId != nil {
       session.sideChatTurnsBehind = sideChatTurnsBehind
       session.sideChatAnswering = sideChatAnswering
@@ -1193,11 +1194,17 @@ final class RosterChatLiveMetaBox: ObservableObject {
     self.meta = meta
   }
 
-  /// `session` (a roster chat's Work row) with this chat's newest preview.
+  /// `session` (a roster chat's Work row) with this chat's newest preview and
+  /// activity time.
   func applying(to session: TerminalSessionSummary) -> TerminalSessionSummary {
-    guard let meta, meta.preview != session.lastOutputPreview else { return session }
+    guard let meta else { return session }
+    let nextActivityAt = lastActivityAt(fallback: session.lastActivityAt)
+    guard meta.preview != session.lastOutputPreview || nextActivityAt != session.lastActivityAt else {
+      return session
+    }
     var next = session
     next.lastOutputPreview = meta.preview
+    next.lastActivityAt = nextActivityAt
     return next
   }
 
@@ -1243,16 +1250,21 @@ final class RosterChatLiveMetaStore {
   /// values changed.
   func ingest(_ projects: [RemoteRosterProject]) {
     for project in projects {
-      for chat in project.chats {
-        let next = RosterChatLiveMeta(preview: chat.preview, lastActivityAt: chat.lastActivityAt)
-        guard metas[chat.id] != next else { continue }
-        metas[chat.id] = next
-        if let entry = boxes[chat.id] {
-          if let box = entry.value {
-            box.meta = next
-          } else {
-            boxes.removeValue(forKey: chat.id)
-          }
+      ingest(project.chats)
+    }
+  }
+
+  /// Takes in a slice of roster chats (e.g. a paged `roster_chats` response).
+  func ingest(_ chats: [RemoteRosterChat]) {
+    for chat in chats {
+      let next = RosterChatLiveMeta(preview: chat.preview, lastActivityAt: chat.lastActivityAt)
+      guard metas[chat.id] != next else { continue }
+      metas[chat.id] = next
+      if let entry = boxes[chat.id] {
+        if let box = entry.value {
+          box.meta = next
+        } else {
+          boxes.removeValue(forKey: chat.id)
         }
       }
     }
@@ -1295,6 +1307,7 @@ func rosterChangeIsLiveMetaOnly(
   changedProjectIds: Set<String>? = nil
 ) -> Bool {
   guard previous.count == next.count else { return false }
+  var anyActivityChanged = false
   for (old, new) in zip(previous, next) {
     guard old.projectId == new.projectId else { return false }
     if let changedProjectIds, !changedProjectIds.contains(new.projectId) { continue }
@@ -1310,9 +1323,26 @@ func rosterChangeIsLiveMetaOnly(
       guard oldChat.id == newChat.id, oldChat.withoutLiveMeta == newChat.withoutLiveMeta else { return false }
       if oldChat.lastActivityAt != newChat.lastActivityAt { activityChanged = true }
     }
-    if activityChanged, rosterActivityOrder(old.chats) != rosterActivityOrder(new.chats) { return false }
+    if activityChanged {
+      if rosterActivityOrder(old.chats) != rosterActivityOrder(new.chats) { return false }
+      anyActivityChanged = true
+    }
+  }
+  // Duo and Hub merge chats across projects and sort by `lastActivityAt`, so a
+  // chat advancing past another project's chat is structural even when neither
+  // project's own order changed.
+  if anyActivityChanged, previous.count > 1,
+     rosterCrossProjectActivityOrder(previous) != rosterCrossProjectActivityOrder(next) {
+    return false
   }
   return true
+}
+
+/// All chat ids across `projects`, newest activity first, ties in roster order.
+private func rosterCrossProjectActivityOrder(_ projects: [RemoteRosterProject]) -> [String] {
+  var all: [RemoteRosterChat] = []
+  for project in projects { all.append(contentsOf: project.chats) }
+  return rosterActivityOrder(all)
 }
 
 /// Chat ids newest activity first, ties in roster order.

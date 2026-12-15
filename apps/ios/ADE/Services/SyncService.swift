@@ -400,9 +400,11 @@ func syncIsConnectivityRefusal(_ error: Error, canSendLiveRequests: Bool) -> Boo
   if error is CancellationError { return false }
   let nsError = error as NSError
   if (nsError.userInfo["ADEErrorCode"] as? String) == "not_connected" { return true }
-  if SyncHydrationMessaging.isConnectivityRefusal(nsError.localizedDescription) { return true }
-  // A host-reported failure is an answer, so the link was live for it.
+  // A host-reported failure is an answer, so the link was live for it. Check
+  // before the copy fallback so upstream errors like "Can't reach GitHub..."
+  // are never mistaken for a dropped machine link.
   if isRemoteCommandApplicationError(error) || isSyncHostUnavailableError(error) { return false }
+  if SyncHydrationMessaging.isConnectivityRefusal(nsError.localizedDescription) { return true }
   return !canSendLiveRequests
 }
 
@@ -5767,6 +5769,10 @@ final class SyncService: ObservableObject {
   /// Uptime when the in-flight reconnect began; a flag older than its budget
   /// is a zombie (`syncConnectAttemptLooksStale`), not a dial to wait on.
   private var reconnectConnectInFlightSince: TimeInterval?
+  /// Tracks any direct `connectUsingProfile` dial (e.g. a project switch) so
+  /// tab-activation recovery does not supersede and roll it back mid-connect.
+  private var activeConnectInFlightGeneration: UInt64?
+  private var activeConnectInFlightSince: TimeInterval?
   /// Last account-directory read `recoverConnectionsIfStale` asked for.
   private var lastRecoverDirectoryReadAt: TimeInterval?
   private var bonjourDiscoveredHosts: [DiscoveredSyncHost] = []
@@ -10827,10 +10833,20 @@ final class SyncService: ObservableObject {
   /// dials again, and the account's computer list is read (debounced), which
   /// is what teaches the phone new routes and which computers are back.
   func recoverConnectionsIfStale(reason: String) {
+    let connectInFlight = reconnectConnectInFlight || activeConnectInFlightGeneration != nil
+    let connectInFlightLooksStale: Bool = {
+      if reconnectConnectInFlight { return reconnectConnectInFlightLooksStale }
+      guard activeConnectInFlightGeneration != nil else { return false }
+      return syncConnectAttemptLooksStale(
+        inFlightSince: activeConnectInFlightSince,
+        now: ProcessInfo.processInfo.systemUptime,
+        budget: connectAttemptBudget
+      )
+    }()
     let focusedStale = !canSendLiveRequests()
       && !autoReconnectPausedByUser
-      && loadProfile() != nil
-      && (!reconnectConnectInFlight || reconnectConnectInFlightLooksStale)
+      && loadProfile(migrateToken: false) != nil
+      && (!connectInFlight || connectInFlightLooksStale)
     if focusedStale {
       syncConnectLog.notice(
         "ADE_SYNC_TRACE recover_stale reason=\(reason, privacy: .public) state=\(self.connectionState.rawValue, privacy: .public)"
@@ -10840,7 +10856,7 @@ final class SyncService: ObservableObject {
       allowAutoReconnect = true
       autoReconnectAwaitingLiveDiscovery = false
       reconnectState.reset()
-      let replaceZombie = reconnectConnectInFlight
+      let replaceZombie = connectInFlight
       Task { @MainActor [weak self] in
         await self?.reconnectIfPossible(replaceSuspendedSession: replaceZombie)
       }
@@ -23147,7 +23163,9 @@ final class SyncService: ObservableObject {
     // Prefer the persisted profile: cursor-only saves intentionally skip
     // republishing `activeHostProfile`, so starting from the in-memory copy
     // would overwrite freshly saved `remoteDbVersionBySite` / `lastRemoteDbVersion`.
-    guard var profile = loadProfile() ?? activeHostProfile else { return }
+    // Pass `migrateToken: false` so frequent `brain_status` / cursor saves
+    // never perform synchronous main-thread Keychain reads.
+    guard var profile = loadProfile(migrateToken: false) ?? activeHostProfile else { return }
     let previous = profile
     transform(&profile)
     guard !syncProfilesEquivalentIgnoringUpdatedAt(previous, profile) else { return }
@@ -24622,12 +24640,18 @@ final class SyncService: ObservableObject {
   ) async throws -> (host: String, port: Int) {
     // Stop any roster connection to this machine BEFORE dialing it: the host
     // keeps one socket per phone per machine.
+    activeConnectInFlightGeneration = connectAttemptGeneration
+    activeConnectInFlightSince = ProcessInfo.processInfo.systemUptime
     let dialingMachineKey = profileStorageKey(profile)
     if let dialingMachineKey {
       focusedDialingMachineKeys.insert(dialingMachineKey)
       machineFleet?.focusedWillDial(machineKey: dialingMachineKey)
     }
     defer {
+      if activeConnectInFlightGeneration == connectAttemptGeneration {
+        activeConnectInFlightGeneration = nil
+        activeConnectInFlightSince = nil
+      }
       if let dialingMachineKey {
         focusedDialingMachineKeys.remove(dialingMachineKey)
         machineFleet?.focusedConnectionChanged()
@@ -32956,6 +32980,7 @@ extension SyncService {
         return
       }
       guard let current = rosterOlderChats[projectId] else { return }
+      RosterChatLiveMetaStore.shared.ingest(page.chats)
       rosterOlderChats[projectId] = current.adding(page, isIdRequest: false)
       rosterRevision &+= 1
       markRosterProjectsChanged([projectId])
@@ -32974,6 +32999,7 @@ extension SyncService {
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
           !page.chats.isEmpty
     else { return false }
+    RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     markRosterProjectsChanged([projectId])
