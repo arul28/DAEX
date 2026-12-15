@@ -22,7 +22,7 @@ import {
  * - renderer-only: activate + swap the `daex-ui://` reader + reload windows
  *   (no quit, no Brain stop, terminals keep running);
  * - Brain layer: activate + immediate Brain service restart (graceful
- *   stop, then `launchctl kickstart -k` on macOS, supervised Brain swap on Windows);
+ *   stop, then `launchctl kickstart` on macOS, supervised Brain swap on Windows);
  * - Desktop + Brain: the above, then release single-instance lock +
  *   `app.relaunch(); app.exit(0)` so the boot shim boots the verified layer
  *   (~2–3 s total).
@@ -57,7 +57,7 @@ export function createDesktopFastLayerHost(deps: {
   markRestoreWorkspaceOnLaunch?: () => void;
   /** `reportCleanQuit` + `releaseSingleInstanceLock` + `app.relaunch()` + `app.exit(0)`. */
   relaunchApp: (options?: { foreground?: boolean }) => void;
-  /** Immediate Brain service restart (graceful stop, then `launchctl kickstart -k` on macOS, supervised swap on Windows). */
+  /** Immediate Brain service restart (graceful stop, then `launchctl kickstart` on macOS, supervised swap on Windows). */
   kickstartBrain: () => Promise<{ ok: boolean; error: string | null }>;
 }): FastLayerHost {
   const isBrainManagedService = (): boolean =>

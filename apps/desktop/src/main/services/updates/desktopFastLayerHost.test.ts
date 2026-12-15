@@ -16,7 +16,8 @@ import {
 import { createDesktopFastLayerHost } from "./desktopFastLayerHost";
 
 const OLD_PID = 2_000_000_001;
-const NEW_PID = 2_000_000_002;
+const KEEPALIVE_PID = 2_000_000_002;
+const STARTED_PID = 2_000_000_003;
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -57,8 +58,8 @@ async function restartMacBrain(brain: { onSigterm: "exits" | "respawned" | "hang
         if (args[0] === "print") {
           return { status: 0, stdout: jobPid ? `state = running\npid = ${jobPid}\n` : "state = not running\n", stderr: "" };
         }
-        events.push(args.slice(0, 2).join(" "));
-        jobPid = NEW_PID;
+        events.push(args.slice(0, -1).join(" "));
+        if (args.includes("-k") || jobPid === null) jobPid = STARTED_PID;
         return { status: 0, stdout: "", stderr: "" };
       },
       terminateDeps: {
@@ -67,10 +68,11 @@ async function restartMacBrain(brain: { onSigterm: "exits" | "respawned" | "hang
         onForcedStop: () => {},
         kill: (_pid, signal) => {
           events.push(String(signal));
+          if (signal === "SIGKILL") jobPid = null;
           if (signal !== "SIGTERM" || brain.onSigterm === "hangs") return;
           if (brain.onSigterm === "signal_fails") throw new Error("EPERM");
           plannedStop = recordPlannedBrainStop(endpoint);
-          jobPid = brain.onSigterm === "respawned" ? NEW_PID : null;
+          jobPid = brain.onSigterm === "respawned" ? KEEPALIVE_PID : null;
         },
       },
     }),
@@ -79,24 +81,21 @@ async function restartMacBrain(brain: { onSigterm: "exits" | "respawned" | "hang
   return { events, jobPid, plannedStop };
 }
 
-it("lets the running Brain record an accepted update and its chats before launchd replaces it", async () => {
-  const restarted = await restartMacBrain({ onSigterm: "exits" });
-  expect(restarted.events).toEqual(["SIGTERM", "kickstart -k"]);
+it.each([
+  { name: "before launchd starts the next one", onSigterm: "exits" as const, nextPid: STARTED_PID },
+  { name: "and keeps the one KeepAlive already started", onSigterm: "respawned" as const, nextPid: KEEPALIVE_PID },
+])("lets the running Brain record an accepted update and its chats $name", async ({ onSigterm, nextPid }) => {
+  const restarted = await restartMacBrain({ onSigterm });
+  expect(restarted.events).toEqual(["SIGTERM", "kickstart"]);
   expect(restarted.plannedStop).toMatchObject({ intent: "accepted_update", chats: 1, failed: 0 });
-  expect(restarted.jobPid).toBe(NEW_PID);
-});
-
-it("leaves the replacement alone when KeepAlive already started it", async () => {
-  const restarted = await restartMacBrain({ onSigterm: "respawned" });
-  expect(restarted.events).toEqual(["SIGTERM"]);
-  expect(restarted.plannedStop).toMatchObject({ intent: "accepted_update", chats: 1 });
+  expect(restarted.jobPid).toBe(nextPid);
 });
 
 it.each([
-  { onSigterm: "hangs" as const, events: ["SIGTERM", "SIGKILL", "kickstart -k"] },
+  { onSigterm: "hangs" as const, events: ["SIGTERM", "SIGKILL", "kickstart"] },
   { onSigterm: "signal_fails" as const, events: ["SIGTERM", "kickstart -k"] },
 ])("still restarts a Brain whose graceful stop $onSigterm", async ({ onSigterm, events }) => {
   const restarted = await restartMacBrain({ onSigterm });
   expect(restarted.events).toEqual(events);
-  expect(restarted.jobPid).toBe(NEW_PID);
+  expect(restarted.jobPid).toBe(STARTED_PID);
 });
