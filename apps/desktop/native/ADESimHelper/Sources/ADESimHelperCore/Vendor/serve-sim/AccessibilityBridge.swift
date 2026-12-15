@@ -398,8 +398,8 @@ final class AccessibilityBridge: NSObject {
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
         let step: CGFloat = 32
-        // A populated walk only needs probes inside hollow bars (remote
-        // controls). Sparse trees still need discovery across the screen.
+        // In populated trees skip background outside the content containers.
+        // Sparse trees still need discovery across the screen.
         let populated = coverage.hasVisibleLeaves(in: bounds)
         var pointBudget = Self.maxProbePoints
         var discovered: [[String: Any]] = []
@@ -412,8 +412,9 @@ final class AccessibilityBridge: NSObject {
             // is the load-bearing optimization. Once a card's text
             // element is cataloged, every other grid point that falls
             // inside the same text frame avoids an XPC round-trip.
-            if coverage.contains(toFrame(point)) { return false }
-            if populated && !coverage.needsDiscovery(at: toFrame(point)) { return false }
+            let target = toFrame(point)
+            if coverage.contains(target) { return false }
+            if populated && !coverage.needsDiscovery(at: target) { return false }
             pointBudget -= 1
 
             guard let translation = objectAtPoint(translator, pointSel, toProbe(point), displayId, token as NSString) as? NSObject else {
@@ -801,6 +802,7 @@ struct AccessibilityCoverage {
     /// ADE patch: large elements with no walked children (a tab bar, a nav
     /// bar). iOS draws them over the content and hosts their items remotely.
     private var barRects: [NSRect] = []
+    private var contentRects: Set<NSRect> = []
     private var hollowKeys: Set<String> = []
     private var keys: Set<String> = []
 
@@ -809,7 +811,8 @@ struct AccessibilityCoverage {
     }
 
     func needsDiscovery(at point: CGPoint) -> Bool {
-        barRects.contains { $0.contains(point) && isHollow($0) }
+        contentRects.contains { $0.contains(point) }
+            || barRects.contains { $0.contains(point) && isHollow($0) }
     }
 
     /// Add a known-leaf rect — point-in-rect checks will skip XPC for any
@@ -821,11 +824,11 @@ struct AccessibilityCoverage {
         }
     }
 
-    /// Add a container rect for frame-dedup only. Containers don't block
-    /// grid probes — empty-children Groups (Nav bar, Tab Bar) are how iOS
-    /// hides "remote" content, so points inside them must still be sampled.
-    mutating func insertContainer(_ rect: NSRect) {
+    /// Only the window and application are background. Keep content
+    /// containers even if an outer window already has the same frame.
+    mutating func insertContainer(_ rect: NSRect, discover: Bool = false) {
         keys.insert(Self.key(for: rect))
+        if discover { contentRects.insert(rect) }
     }
 
     func contains(_ rect: NSRect) -> Bool {

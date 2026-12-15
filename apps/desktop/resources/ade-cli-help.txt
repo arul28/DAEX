@@ -2147,6 +2147,7 @@ App Control
     $ daex app-control show --floating --text      ...or as the floating card over the chat
 
   Observe, then act (the same loop as "daex browser"):
+    $ daex app-control observe --text              Read DOM handles, add --screenshot for pixels
     $ daex app-control observe --map --text        Screenshot + numbered element map + handles
     $ daex app-control observe --no-dom --text     Screenshot only, no element list
     $ daex app-control click --handle obs-...:e:7  Click a handle from the last observation
@@ -2424,7 +2425,7 @@ DAEX browser
     $ daex browser session end <session-id>
 
   Page controls:
-    $ daex browser observe --tab <tab-id>  Save scratch screenshot + DOM observation
+    $ daex browser observe --tab <tab-id>  Read DOM elements, add --screenshot for pixels
     $ daex browser observe --tab <tab-id> --map
     $ daex browser trace --tab <tab-id> --text
     $ daex browser click --tab <tab-id> --x 120 --y 420
