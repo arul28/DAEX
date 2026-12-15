@@ -118,7 +118,7 @@ export async function runCuaGoal(call: GoalCall) {
           const toggle = /switch|toggle|checkbox/i.test(role) || typeof node.checked === "boolean";
           const checked = toggle ? checkedOf(node) ?? undefined : undefined;
           return { ref: String(index), role, label, checked, bounds: rectangle(node.frame ?? node.bounds),
-            disabled: node.disabled === true || node.enabled === false || node.password === true ||
+            disabled: node.mixed === true || node.disabled === true || node.enabled === false || node.password === true ||
               (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
         }),
         context: JSON.stringify({ dialogs, switches: elements.filter((el) => typeof el.checked === "boolean")

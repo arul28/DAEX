@@ -95,7 +95,8 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
     dom.textKey, dom.scroll, dom.focusKey, dom.viewport, Array.from(entries, ([id, entry]) => [id, entry.digest])]);
   const unchanged = previous?.frameHash === frameHash && !changed.length;
   const baseline = { entries, surface, document, frameHash, generation: known?.frameHash === frameHash && known.document === document ? known.generation : next };
-  const diff = { generation: baseline.generation, frameHash, unchanged, added, changed, removed };
+  const diff = { generation: baseline.generation, frameHash, unchanged, added, changed, removed,
+    ...(observation.cached === true ? { cached: true, capturedAt: observation.capturedAt } : {}) };
   return { baseline, diff, targets };
 }
 
@@ -129,7 +130,12 @@ function pressTargets(plan: Step[], observation: Fields, current: ReturnType<typ
   if (!observation.guardedPress || plan.length < 2 || !Array.isArray(observation.windows)
       || observation.windows.length !== 1 || !record(observation.windows[0])) return null;
   const window = observation.windows[0];
-  const buttons = elements(observation).filter((node) => node.windowId === window.id
+  const nodes = elements(observation);
+  // Navigation-bearing windows require a full observation between clicks.
+  // An unnamed title-bar toolbar alone (e.g. Calculator) is checked in AX.
+  if (nodes.some((node) => /heading|navigationbar|webarea|tabgroup/i.test(String(node.role))
+    || (node.role === "AXToolbar" && (node.title || node.label || node.identifier)))) return null;
+  const buttons = nodes.filter((node) => node.windowId === window.id
     && node.enabled === true && node.role === "AXButton" && Array.isArray(node.actions) && node.actions.includes("AXPress"));
   const handles: string[] = [];
   for (const { action, args } of plan) {

@@ -7195,8 +7195,8 @@ export function batchExitCode(value: unknown): number {
   return isRecord(result) && result.ok === true ? 0 : 1;
 }
 
-export function readCuaGoal(args: string[]): JsonObject {
-  const goal = parseCuaGoal(args);
+export function readCuaGoal(args: string[], literal?: readonly string[]): JsonObject {
+  const goal = parseCuaGoal(args, literal);
   if (!goal) throw new CliUsageError('Use do "<goal>" [--max-steps 1..32] [--no-replay].');
   return goal;
 }
@@ -22523,7 +22523,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.browser };
   if (sub === "do") return {
     kind: "execute", label: "browser do", exitCodeFromResult: batchExitCode,
-    steps: [actionStep("result", "built_in_browser", "do", { ...readBrowserOwnedTabTargetArgs(args), ...readCuaGoal(args) })],
+    steps: [actionStep("result", "built_in_browser", "do", { ...readBrowserOwnedTabTargetArgs(args), ...readCuaGoal(args, tail) })],
   };
   if (sub === "batch") return {
     kind: "execute", label: "browser batch", exitCodeFromResult: batchExitCode,

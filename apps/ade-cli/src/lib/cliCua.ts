@@ -8,7 +8,7 @@ import {
 import { formatAndroidAction, formatAndroidElement, formatAndroidSnapshot } from "../cliAndroidFormat";
 import { formatMacDesktopAction, formatMacDesktopObservation } from "../cliMacDesktopFormat";
 
-export function parseCuaGoal(args: string[]) {
+export function parseCuaGoal(args: string[], literal: readonly string[] = []) {
   let maxSteps = 8;
   const limit = args.indexOf("--max-steps");
   if (limit >= 0) {
@@ -18,9 +18,9 @@ export function parseCuaGoal(args: string[]) {
   }
   const skip = args.indexOf("--no-replay");
   if (skip >= 0) args.splice(skip, 1);
-  const goal = args[0]?.trim();
-  if (!goal || goal.startsWith("-") || goal.length > 2000 || args.length !== 1) return null;
-  args.shift();
+  if (args.length + literal.length !== 1) return null;
+  const goal = (literal[0] ?? args.shift())?.trim();
+  if (!goal || (!literal.length && goal.startsWith("-")) || goal.length > 2000) return null;
   return { goal, maxSteps, noReplay: skip >= 0 };
 }
 
@@ -143,6 +143,7 @@ export function formatCuaChanges(value: unknown): string | null {
       typeof value.completed === "number" && `${value.completed} completed`,
       value.stoppedAt && `stoppedAt ${value.stoppedAt}`, value.doNotReplay && "do not replay",
       typeof timing.durationMs === "number" && `${timing.durationMs}ms`].filter(Boolean).join(" · "),
+    diff.cached === true && "Cached snapshot · use --fresh for a live read",
     brief(value.reason ?? effect.reason),
     Array.isArray(value.values) ? value.values.map(brief).join(" · ") : "",
     `generation ${diff.generation} · frame ${diff.frameHash} · unchanged: ${diff.unchanged}`,

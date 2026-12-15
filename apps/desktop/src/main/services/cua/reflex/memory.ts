@@ -14,6 +14,7 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
   const heals = new Map<number, number>();
   let started = 0;
   let replayed = 0;
+  let satisfied = 0;
   const memory: ReflexMuscleMemoryAdapter = {
     match({ observation, step }) {
       started = performance.now();
@@ -23,7 +24,11 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       const match = matchStep(saved, nodes, { surface: key.surface, dialogs });
       if (!match.matched) return { status: match.reason === "missing_target" ? "mismatch" : "blocked" };
       if (!match.element || match.toggle === "unknown") return { status: "blocked" };
-      if (match.toggle === "already_set") return { status: step + 1 === flow?.steps.length ? "done" : "blocked" };
+      if (match.toggle === "already_set") {
+        if (step + 1 !== flow?.steps.length) return { status: "blocked" };
+        satisfied = 1; // Verified without issuing another click.
+        return { status: "done" };
+      }
       const target = observation.elements[nodes.indexOf(match.element)];
       if (!target || target.disabled || !target.label || (saved.action === "toggle") !== (target.checked != null)) return { status: "blocked" };
       replayed++;
@@ -53,7 +58,7 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       const complete = done && steps.length === result.steps && steps.length > 0;
       if (flow) {
         const hit = done && result.tier === "replay" && replayed === result.steps;
-        if (complete && steps.length === flow.steps.length) {
+        if (complete && steps.length + satisfied === flow.steps.length) {
           for (const [index, healMs] of heals) {
             const next = steps[index]!;
             const old = flow.steps[index]!;
@@ -62,7 +67,7 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
             }
           }
         }
-        recordReplayOutcome({ flowId: flow.flowId, outcome: hit || (complete && replayed + heals.size === flow.steps.length) ? "hit" : "miss" });
+        recordReplayOutcome({ flowId: flow.flowId, outcome: hit || (complete && replayed + heals.size + satisfied === flow.steps.length) ? "hit" : "miss" });
       } else if (complete) {
         recordFlow({ ...key, steps, typed });
       }

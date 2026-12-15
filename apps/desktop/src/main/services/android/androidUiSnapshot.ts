@@ -11,7 +11,7 @@ import type { Logger } from "../logging/logger";
 import { getErrorMessage, sleep } from "../shared/utils";
 import { dumpWithAndroidCli, locateAndroidCli } from "./androidCli";
 import { readAndroidForeground } from "./androidDeviceSettings";
-import { runAdbOutput, runDeviceScript, type BootedDevice } from "./androidDeviceShell";
+import { runDeviceScript, type BootedDevice } from "./androidDeviceShell";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import {
   describeElementQuery,
@@ -45,7 +45,7 @@ function isKilled(text: string): boolean {
   return /^\s*Killed\s*$/mu.test(text);
 }
 
-/** The XML a `uiautomator dump /dev/tty` printed, without its trailing status line. */
+/** Extract the XML independently of tool messages on the same stream. */
 function extractUiXml(text: string): string | null {
   const start = text.indexOf("<?xml");
   const end = text.lastIndexOf("</hierarchy>");
@@ -88,26 +88,22 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   };
 
   const dumpWithUiautomator = async (booted: BootedDevice): Promise<ParsedUiTree> => {
-    // Share one deadline across direct, file and reconnect attempts.
+    // Share one deadline across the dump and any instrumentation reconnect.
     const deadline = Date.now() + UI_DUMP_TIMEOUT_MS;
     const remaining = () => Math.max(1, deadline - Date.now());
     let lastText = "";
     let freedCliServer = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (attempt > 0) await sleep(150);
-      const direct = await runAdbOutput(booted, ["exec-out", "uiautomator", "dump", "/dev/tty"], { timeoutMs: remaining(), signal });
-      lastText = direct.text;
-      let xml = extractUiXml(lastText);
-      if (!xml && !/idle state/iu.test(lastText) && !isKilled(lastText)) {
-        // Some images cannot write to /dev/tty: write a file and read it back.
-        const viaFile = await runDeviceScript(
-          booted,
-          "uiautomator dump /data/local/tmp/ade-ui.xml >/dev/null && cat /data/local/tmp/ade-ui.xml",
-          { timeoutMs: remaining(), signal },
-        );
-        lastText = viaFile.text;
-        xml = extractUiXml(viaFile.stdout);
-      }
+      // A headless device has no controlling tty. Dump once to a private
+      // file and read it in the same shell, even with concurrent observers.
+      const dump = await runDeviceScript(booted, [
+        'file=$(mktemp /data/local/tmp/ade-ui.XXXXXX) || exit 1',
+        `trap 'rm -f "$file"' EXIT`,
+        'uiautomator dump "$file" >/dev/null && cat "$file"',
+      ].join("; "), { timeoutMs: remaining(), signal });
+      lastText = dump.text;
+      const xml = extractUiXml(dump.stdout);
       if (xml) return parseUiautomatorXml(xml);
       if (/idle state/iu.test(lastText)) break;
       if (isKilled(lastText) && !freedCliServer) {

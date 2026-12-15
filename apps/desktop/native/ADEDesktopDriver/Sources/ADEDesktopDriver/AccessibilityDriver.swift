@@ -585,13 +585,24 @@ final class AccessibilityDriver {
         var reader = AXWalkReader(deadline: Date().addingTimeInterval(Double(AXTimeouts.walkRead)))
         // Read just the window children to catch an attached sheet without
         // enumerating every process and window on the machine again.
-        guard reader.bool(owner, kAXMinimizedAttribute) == false,
+        guard let observationId = newestObservationId,
+              let window = records(forObservation: observationId).first(where: {
+                  $0.role == kAXWindowRole && $0.windowId == record.windowId
+              }),
+              reader.string(owner, kAXTitleAttribute) == window.title,
+              reader.bool(owner, kAXMinimizedAttribute) == false,
               reader.bool(owner, kAXModalAttribute) != true,
               let children = reader.copy(owner, kAXChildrenAttribute) as? [AXUIElement] else { return false }
         for child in children {
             guard let role = reader.string(child, kAXRoleAttribute),
                   role != kAXSheetRole,
+                  role != "AXHeading", role != "AXNavigationBar",
                   reader.string(child, kAXSubroleAttribute) != kAXDialogSubrole else { return false }
+            if role == kAXToolbarRole {
+                guard reader.string(child, kAXTitleAttribute) == nil,
+                      reader.string(child, kAXDescriptionAttribute) == nil,
+                      reader.string(child, kAXIdentifierAttribute) == nil else { return false }
+            }
         }
         reader.readNode(element)
         guard reader.string(element, kAXRoleAttribute) == kAXButtonRole,

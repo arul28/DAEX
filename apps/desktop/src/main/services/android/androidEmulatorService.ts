@@ -898,9 +898,11 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
     async frame(args) {
       const laneId = requireLaneId(args.laneId);
+      laneStreams.assertInputLive(laneId);
       const streamRunning = liveStreamSerial(laneId) !== null;
       // A scratch frame can use JPEG. Proof and named PNGs stay lossless.
       const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null, true);
+      laneStreams.assertInputLive(laneId);
       return { laneId, filePath: shot.path, width: shot.width, height: shot.height, capturedAt: shot.capturedAt, streamRunning };
     },
 

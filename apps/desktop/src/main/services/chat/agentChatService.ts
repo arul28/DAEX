@@ -17107,7 +17107,7 @@ export function createAgentChatService(args: {
     timeoutMs?: number;
     imagePaths?: string[];
     jsonSchema?: unknown;
-    taskType: "session_title" | "session_summary" | "handoff_summary" | "continuity_summary";
+    taskType: "session_title" | "session_summary" | "handoff_summary" | "continuity_summary" | "cua_reflex";
     /**
      * The provider account to run as: the served chat's (`sessionProviderAccount`)
      * or, before the chat exists, `newChatProviderAccount`. Omitted means the
@@ -106382,7 +106382,7 @@ ${schedule.prompt}`
           input.signal.throwIfAborted();
           const result = await runSessionIntelligencePrompt({
             cwd: managed.laneWorktreePath, modelId: input.modelId, systemPrompt: input.systemPrompt,
-            prompt: input.prompt, timeoutMs: 8_000, taskType: "session_summary",
+            prompt: input.prompt, timeoutMs: 8_000, taskType: "cua_reflex",
             providerAccount: sessionProviderAccount(managed), forChat: managed, helperTask: "cua_reflex",
           });
           return { text: result.text, inputTokens: result.inputTokens ?? undefined };
