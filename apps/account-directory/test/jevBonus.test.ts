@@ -150,6 +150,15 @@ describe("POST /jev/systemone", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("counts a timed-out call's tokens, though the caller gets the slot back", async () => {
+    quiet();
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new DOMException("late", "TimeoutError"));
+    const env = makeEnv({ JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT: "1" });
+    expect((await post(env, { sub: "user_1" })).status).toBe(502);
+    expect(env.count("user_1")).toBe(0);
+    expect((await post(env, { sub: "user_1" })).status).toBe(429);
+  });
+
   it("forwards an opted-in image as checked base64, from JSON or multipart alike", async () => {
     quiet();
     const calls = upstream();

@@ -40,6 +40,8 @@ const DEFAULT_GLOBAL_DAILY_LIMIT = 500_000;
 /** About $42 at TypeSafe's $0.042 per million input tokens. */
 const DEFAULT_GLOBAL_DAILY_TOKEN_LIMIT = 1_000_000_000;
 const UPSTREAM_TIMEOUT_MS = 10_000;
+/** The most one request can cost: Jev's context length. */
+const MAX_REQUEST_TOKENS = 64_000;
 /** Rows of `jev_bonus_days` that count the fleet; a Clerk user id never looks like these. */
 const GLOBAL_ROW = "__all__";
 const TOKEN_ROW = "__input_tokens__";
@@ -106,13 +108,17 @@ async function storedCount(env: JevBonusEnv, day: string, row: string): Promise<
   return stored ? Number(stored.count) : 0;
 }
 
-/** Adds an answered call's input tokens to the fleet's day. */
+/** Adds a call's input tokens to the fleet's day. A lost count must not lose the caller's answer. */
 async function addTokens(env: JevBonusEnv, day: string, tokens: number): Promise<void> {
-  await env.DB.prepare(`
-    insert into jev_bonus_days (day, user_id, count)
-    values (?, ?, ?)
-    on conflict(day, user_id) do update set count = count + excluded.count
-  `).bind(day, TOKEN_ROW, tokens).run();
+  try {
+    await env.DB.prepare(`
+      insert into jev_bonus_days (day, user_id, count)
+      values (?, ?, ?)
+      on conflict(day, user_id) do update set count = count + excluded.count
+    `).bind(day, TOKEN_ROW, tokens).run();
+  } catch {
+    // The fleet's call ceiling still bounds the day.
+  }
 }
 
 /** One slot from a row, or false at its cap. The `where count < ?` is the cap. */
@@ -296,6 +302,8 @@ export async function handleJevBonusRequest(
     await refund(env, day, GLOBAL_ROW);
   };
   const upstreamBody = JSON.stringify({ model: env.JEV_MODEL?.trim() || DEFAULT_MODEL, ...read.question });
+  // For a call that may be billed but names no usage: about 4 characters a token.
+  const estimatedTokens = Math.min(MAX_REQUEST_TOKENS, Math.ceil(upstreamBody.length / 4));
   let upstream: Response;
   try {
     upstream = await fetch(UPSTREAM_URL, {
@@ -309,8 +317,10 @@ export async function handleJevBonusRequest(
       body: upstreamBody,
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
-  } catch {
+  } catch (error) {
     await giveBack();
+    // TypeSafe had the question and may bill it, so a loop of timeouts still meets the token ceiling.
+    if (error instanceof Error && error.name === "TimeoutError") await addTokens(env, day, estimatedTokens);
     return finish(json({ error: JEV_BONUS_ERRORS.upstream }, 502), "upstream_unreachable");
   }
   upstreamStatus = upstream.status;
@@ -320,6 +330,7 @@ export async function handleJevBonusRequest(
     body = await upstream.text();
   } catch {
     await giveBack();
+    await addTokens(env, day, estimatedTokens);
     return finish(json({ error: JEV_BONUS_ERRORS.upstream }, 502), "upstream_body_failed");
   }
   if (!upstream.ok) {
@@ -336,10 +347,8 @@ export async function handleJevBonusRequest(
   } catch {
     // Passed through as-is; the brain reads a bad body as no answer.
   }
-  // TypeSafe answered, so it billed the call: a lost count must not lose the answer.
-  // Without a usage block the body's size stands in (about 4 characters a token).
   const [, used] = await Promise.all([
-    addTokens(env, day, usage.inputTokens ?? Math.ceil(upstreamBody.length / 4)).catch(() => {}),
+    addTokens(env, day, usage.inputTokens ?? estimatedTokens),
     storedCount(env, day, userId).catch(() => null),
   ]);
   return finish(new Response(body, {

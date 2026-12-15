@@ -206,10 +206,12 @@ export type CuaActionFact = CuaFact & {
   safetyBlocked?: boolean;
 };
 
-function noteCall(fact: CuaFact): string | undefined {
+function noteCall(fact: CuaFact, waits = false): string | undefined {
   stormWindow(fact.surface).calls += 1;
   const code = fact.errorCode ? safeErrorCode(fact.errorCode) ?? "uncoded" : undefined;
-  const storm = code ? stormOfCode(code) : null;
+  const found = code ? stormOfCode(code) : null;
+  // A wait that runs out is the page's answer, not a slow driver.
+  const storm = waits && found === "timeout" ? null : found;
   if (storm) noteStorm(fact.surface, storm, fact.backend, code);
   return code;
 }
@@ -247,7 +249,7 @@ export function recordCuaAction(fact: CuaActionFact): void {
     execution_tier: fact.tier ?? "main_model",
     confidence_bucket: confidenceBucket(fact.confidence),
     safety_blocked: fact.safetyBlocked === true,
-    error_code: noteCall(fact),
+    error_code: noteCall(fact, fact.kind === "wait"),
   }, { duration_ms: fact.durationMs, settle_ms: fact.settleMs, batch_size: fact.batchSize });
 }
 
@@ -371,7 +373,7 @@ function failureCode(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
   const prefix = /^([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+):/.exec(message)?.[1];
   if (prefix) return prefix;
-  if (/\btimed out\b|\btimeout\b/i.test(message)) return "timeout";
+  if (/\btimed out\b|\btimeout\b|\bdid not \w+.* within \d/i.test(message)) return "timeout";
   return typeof code === "number" ? jsonRpcCodeName(code) : "uncoded";
 }
 
@@ -401,7 +403,7 @@ export function trackCuaCall(
   if (!domain || !action) return null;
   const wholeTree = entry(entry(OBSERVE_ACTIONS, domain), action);
   const kind = entry(entry(ACT_ACTIONS, domain), action);
-  if (wholeTree === undefined && !kind) return null;
+  if (!sink || (wholeTree === undefined && !kind)) return null;
   const startedAt = performance.now();
   return (outcome) => {
     try {
