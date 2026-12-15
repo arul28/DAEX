@@ -144,12 +144,37 @@ struct AXWalkReader {
         self.deadline = deadline
     }
 
+    // Only a walk reader is scoped to one node. The dialog button search
+    // reuses a reader across elements and keeps using individual reads.
+    private static let attributes = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXValueAttribute, kAXIdentifierAttribute, kAXHelpAttribute, kAXEnabledAttribute,
+        kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
+    ]
+    private var batch: [String: AnyObject]?
+
+    mutating func readNode(_ element: AXUIElement) {
+        guard Date() < deadline else { outOfTime = true; return }
+        var values: CFArray?
+        let result = AXUIElementCopyMultipleAttributeValues(element, Self.attributes as CFArray, [], &values)
+        if AXCallResult.classify(rawError: result.rawValue) == .timedOut {
+            timedOut = true
+            return
+        }
+        // Older providers may reject the whole operation. A successful
+        // result carries per-attribute NSNull/AXError placeholders instead.
+        guard result == .success, let values = values as? [AnyObject],
+              values.count == Self.attributes.count else { return }
+        batch = Dictionary(uniqueKeysWithValues: zip(Self.attributes, values))
+    }
+
     mutating func copy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         guard !timedOut, !outOfTime else { return nil }
         if Date() >= deadline {
             outOfTime = true
             return nil
         }
+        if let batch { return batch[attribute] }
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         switch AXCallResult.classify(rawError: result.rawValue) {
@@ -198,9 +223,8 @@ struct AXWalkReader {
         var origin = CGPoint.zero
         var extent = CGSize.zero
         // swiftlint:disable:next force_cast
-        AXValueGetValue(position as! AXValue, .cgPoint, &origin)
-        // swiftlint:disable:next force_cast
-        AXValueGetValue(size as! AXValue, .cgSize, &extent)
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
         return CGRect(origin: origin, size: extent)
     }
 
@@ -299,6 +323,7 @@ final class AccessibilityDriver {
                 let timeout = budget.readTimeout(now: Date())
                 AXUIElementSetMessagingTimeout(node.element, timeout.seconds)
                 var reader = AXWalkReader(deadline: budget.deadline)
+                reader.readNode(node.element)
                 let described = describe(
                     node.element,
                     reader: &reader,
@@ -324,9 +349,16 @@ final class AccessibilityDriver {
                     continue
                 }
                 guard let record = described else { continue }
-                total += 1
-                let ownIndex = records.count
-                if records.count < limit {
+                // Elide only inert wrappers, never their children. Keep
+                // named, focused and actionable controls even in scroll views.
+                let wrapper = ["AXGroup", "AXHostingView", "AXSplitter"].contains(record.role)
+                    && !record.focused && record.actions.isEmpty
+                    && [record.title, record.label, record.value, record.identifier, record.help]
+                        .allSatisfy { $0?.isEmpty != false }
+                var parent = node.parentIndex
+                if !wrapper { total += 1 }
+                if !wrapper && records.count < limit {
+                    parent = records.count
                     records.append(record)
                     // A handle outlives the walk: the click or type that uses
                     // it must get the ordinary timeout, not the walk's
@@ -340,7 +372,7 @@ final class AccessibilityDriver {
                     var childPid: pid_t = node.pid
                     AXUIElementGetPid(child, &childPid)
                     guard budget.admitChild(pid: childPid, windowPid: window.pid) else { continue }
-                    queue.append((child, records.count <= limit ? ownIndex : nil, node.depth + 1, childPid))
+                    queue.append((child, parent, node.depth + 1, childPid))
                 }
             }
         }

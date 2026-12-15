@@ -490,6 +490,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   }
   if (sub === "observe" || sub === "snapshot") {
     const observeArgs = {
+      includeScreenshot: readFlag(args, ["--screenshot"]),
       ...laneClaim(),
       ...(windowId() == null ? {} : { windowId: windowId() }),
       ...(readFlag(args, ["--map", "--element-map", "--ui-map"]) ? { map: true } : {}),

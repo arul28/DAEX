@@ -66,6 +66,7 @@ export default defineConfig([
   {
     entry: {
       cli: "src/cliEntry.ts",
+      ...(process.env.ADE_SEA_BUILD === "1" || process.argv.includes("--watch") ? {} : { "lazy-cliMain": "src/cli.ts" }),
       cliFast: "src/cliFastEntry.ts",
       brainStub: "src/brainStubEntry.ts",
       layerExec: "src/layerExecEntry.ts",
@@ -135,7 +136,17 @@ export default defineConfig([
       // A SEA has no sibling JS files. The standalone executable embeds one
       // bundle, as do the tiny independent workers and permanent boot shim.
       ...(process.env.ADE_SEA_BUILD === "1" || process.argv.includes("--watch") ? [] : [
-        lazyCommonJs(["cli", "bootstrap", "adeRpcServer"], /\/(bootstrap|adeRpcServer|registry|projectDeviceServices|cliCloudIphone|cliDevices|proofPublish|syncService|macDesktopService|ctoOperatorTools|remoteMcpRunner)$/),
+        // Keep the fast prelude synchronous (including cli.cjs exports for
+        // require callers). A bundled require would eagerly load the full
+        // CLI's shared chunks even when the prelude answers the command.
+        {
+          name: "defer-cli-implementation",
+          setup(build) {
+            build.onResolve({ filter: /^\.\/cli$/ }, (args) =>
+              /[\\/]cliEntry\.ts$/.test(args.importer) ? { path: "./lazy-cliMain.cjs", external: true } : undefined);
+          },
+        },
+        lazyCommonJs(["cli", "lazy-cliMain", "bootstrap", "adeRpcServer"], /\/(bootstrap|adeRpcServer|initBrain|registry|projectDeviceServices|cliCloudIphone|cliDevices|proofPublish|syncService|macDesktopService|ctoOperatorTools|remoteMcpRunner)$/),
       ]),
     ],
     removeNodeProtocol: false,

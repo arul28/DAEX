@@ -306,6 +306,7 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
       laneId: requiredLaneId(args, "observe"),
       windowId: optionalNumber(args, "windowId"),
       map: optionalBoolean(args, "map"),
+      includeScreenshot: optionalBoolean(args, "includeScreenshot") ?? false,
       limit: optionalNumber(args, "limit"),
       ...chatSessionId(args),
     })),

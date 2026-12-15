@@ -33,7 +33,7 @@ import { BRAND } from "../../../shared/brand";
 const UI_CACHE_TTL_MS = 5_000;
 const UI_DUMP_TIMEOUT_MS = 30_000;
 /** After a failed `android layout`, uiautomator serves for this long before the CLI is tried again. */
-const ANDROID_CLI_RETRY_MS = 10 * 60_000;
+const ANDROID_CLI_RETRY_MS = 60_000;
 /** The package of the server `android layout` installs and leaves running on the device. */
 const ANDROID_CLI_LAYOUT_PACKAGE = "com.android.cli.interact.instrumentation";
 
@@ -72,7 +72,7 @@ type AndroidElementFound = {
 export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   const { signal, logger, now } = deps;
   const cache = new Map<string, UiCacheEntry>();
-  let androidCliFailedAt = 0;
+  const androidCliFailedAt = new Map<string, number>();
 
   /**
    * Stops the Android CLI's layout server (`android layout` leaves it running
@@ -133,16 +133,28 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     const startedAt = Date.now();
     let tree: ParsedUiTree | null = null;
     let source: AndroidUiTreeSource = "uiautomator";
-    if (Date.now() - androidCliFailedAt > ANDROID_CLI_RETRY_MS) {
+    if (Date.now() - (androidCliFailedAt.get(booted.serial) ?? 0) > ANDROID_CLI_RETRY_MS) {
       const root = await deps.sdkRoot().catch(() => null);
-      const cli = root ? await locateAndroidCli({ sdkRoot: root, env: deps.env, platform: deps.platform }) : null;
+      const cli = root ? await locateAndroidCli({ sdkRoot: root, env: deps.env, platform: deps.platform, forLayout: true }) : null;
       if (cli && root) {
         try {
-          tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal });
+          try {
+            tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal });
+          } catch (error) {
+            // A stale instrumentation connection can survive an emulator
+            // restart. Reconnect once for this read, never replay input.
+            if (signal.aborted || !/communicating with instrumentation server|reading response from server/iu.test(getErrorMessage(error))) {
+              throw error;
+            }
+            await stopAndroidCliServer(booted);
+            tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal, timeoutMs: 8_000 });
+          }
+          androidCliFailedAt.delete(booted.serial);
           source = "android-cli";
         } catch (error) {
-          androidCliFailedAt = Date.now();
-          logger?.warn("android.ui_tree_cli_failed", { laneId, error: getErrorMessage(error) });
+          if (signal.aborted) throw error;
+          androidCliFailedAt.set(booted.serial, Date.now());
+          logger?.warn("android.ui_tree_cli_failed", { laneId, serial: booted.serial, elapsedMs: Date.now() - startedAt, error: getErrorMessage(error) });
           // Its server can still hold UI automation; free it for uiautomator.
           await stopAndroidCliServer(booted);
         }
@@ -205,7 +217,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       return cached?.width && cached.height ? { width: cached.width, height: cached.height } : null;
     },
 
-    /** The tree source `snapshot` would use now, for `status`. Cheap: never runs the CLI. */
+    /** Machine capability. Per-device fallback is reported on each snapshot. */
     async source(sdk: AndroidSdkStatus, adb: boolean): Promise<{
       uiTree: AndroidUiTreeSource | null;
       androidCli: { path: string; version: string | null } | null;
@@ -214,13 +226,14 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
         ? await locateAndroidCli({ sdkRoot: sdk.root, env: deps.env, platform: deps.platform, wait: false }).catch(() => null)
         : null;
       return {
-        uiTree: adb ? (cli && Date.now() - androidCliFailedAt > ANDROID_CLI_RETRY_MS ? "android-cli" : "uiautomator") : null,
+        uiTree: adb ? (cli ? "android-cli" : "uiautomator") : null,
         androidCli: cli ? { path: cli.path, version: cli.version } : null,
       };
     },
 
     clear(): void {
       cache.clear();
+      androidCliFailedAt.clear();
     },
   };
 }

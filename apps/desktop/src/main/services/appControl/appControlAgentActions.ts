@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -90,7 +90,7 @@ import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 /**
  * App Control's agent action model.
  *
- * Mirrors the built-in browser: `observe` returns a screenshot plus a bounded
+ * Mirrors the built-in browser: `observe` returns optional pixels and a bounded
  * element list carrying stable `obs-…:e:N` handles, and every action resolves
  * its target, scrolls it into view, focuses it, refuses disabled targets,
  * records a bounded per-session trace entry, and answers with a fresh
@@ -269,7 +269,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
 
   const writeObservation = async (
     session: AppControlSession,
-    screenshot: AppControlScreenshot,
+    screenshot: AppControlScreenshot | null,
     input: AppControlObservationArgs,
     dom: AppControlDomSnapshot | null,
     elementMapScreenshot: AppControlScreenshot | null,
@@ -278,14 +278,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const projectRoot = deps.resolveProjectRoot(session.projectRoot);
     const rootPath = observationRootFor(session);
     const keepCount = normalizeObservationKeepCount(input.keepCount);
-    const id = `obs-${Date.now()}-${randomUUID()}`;
+    const id = `obs-${Date.now()}-${randomBytes(9).toString("base64url")}`;
     const dir = observationDirectory(rootPath, session.id);
-    const filePath = path.join(dir, `${id}.png`);
+    const filePath = screenshot && path.join(dir, `${id}.png`);
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
-    const image = decodeObservationDataUrl(screenshot.dataUrl);
+    const image = screenshot && decodeObservationDataUrl(screenshot.dataUrl);
     await fs.promises.mkdir(dir, { recursive: true });
-    await fs.promises.writeFile(filePath, image.buffer);
+    if (filePath && image) await fs.promises.writeFile(filePath, image.buffer);
     const domWithHandles = dom ? applyObservationHandles(dom, id) : null;
     let elementMap: AppControlObservationElementMap | null = null;
     if (elementMapScreenshot) {
@@ -307,13 +307,13 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       cdpTargetId: session.cdpTargetId,
       url: domWithHandles?.url ?? null,
       title: domWithHandles?.title ?? null,
-      capturedAt: screenshot.capturedAt,
-      width: screenshot.width,
-      height: screenshot.height,
-      mimeType: image.mimeType,
+      capturedAt: screenshot?.capturedAt ?? nowIso(),
+      width: screenshot?.width ?? null,
+      height: screenshot?.height ?? null,
+      mimeType: image?.mimeType ?? null,
       filePath,
-      relativePath: path.relative(projectRoot, filePath),
-      ...(input.includeDataUrl ? { dataUrl: screenshot.dataUrl } : {}),
+      relativePath: filePath && path.relative(projectRoot, filePath),
+      ...(input.includeDataUrl && screenshot ? { dataUrl: screenshot.dataUrl } : {}),
       ...(domWithHandles ? { dom: domWithHandles } : {}),
       ...(elementMap ? { elementMap } : {}),
       ...(diagnostics ? { diagnostics } : {}),
@@ -323,10 +323,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     };
     // Write once so the record (and its handles) exist before pruning counts
     // it, then rewrite with the final cleanup numbers.
-    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation, null, 2)}\n`, "utf8");
+    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     observation.cleanup = await pruneObservationDirectory(dir, keepCount);
     void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
-    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation, null, 2)}\n`, "utf8");
+    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     return observation;
   };
 
@@ -335,20 +335,22 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     session: AppControlSession,
     input: AppControlObservationArgs,
   ): Promise<AppControlObservation> => {
-    let screenshot: AppControlScreenshot;
-    try {
-      screenshot = await capturePageScreenshotForObservation(client, session);
-    } catch (error) {
-      const cached = deps.getLastScreencastFrame();
-      if (!cached || cached.sessionId !== session.id) throw error;
-      screenshot = {
-        sessionId: session.id,
-        cdpTargetId: session.cdpTargetId,
-        capturedAt: cached.capturedAt,
-        width: cached.width,
-        height: cached.height,
-        dataUrl: `data:${cached.mimeType};base64,${cached.data}`,
-      };
+    let screenshot: AppControlScreenshot | null = null;
+    if (input.includeScreenshot !== false || input.includeElementMap || input.includeDataUrl || input.includeDom === false) {
+      try {
+        screenshot = await capturePageScreenshotForObservation(client, session);
+      } catch (error) {
+        const cached = deps.getLastScreencastFrame();
+        if (!cached || cached.sessionId !== session.id) throw error;
+        screenshot = {
+          sessionId: session.id,
+          cdpTargetId: session.cdpTargetId,
+          capturedAt: cached.capturedAt,
+          width: cached.width,
+          height: cached.height,
+          dataUrl: `data:${cached.mimeType};base64,${cached.data}`,
+        };
+      }
     }
     const dom = input.includeDom === false
       ? null
@@ -367,7 +369,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         })
       : null;
     const diagnostics = input.includeDiagnostics === false ? null : snapshotAgentDiagnostics();
-    const visibility = await client
+    const visibility = screenshot && await client
       .send("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true })
       .then((result) => (result as { result?: { value?: unknown } } | null)?.result?.value)
       .catch(() => null);

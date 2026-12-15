@@ -140,6 +140,8 @@ export async function locateAndroidCli(options: {
    * read. Default true.
    */
   wait?: boolean;
+  /** A layout read can use the SDK's known binary directly. PATH candidates still need validation. */
+  forLayout?: boolean;
 }): Promise<AndroidCliLocation | null> {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
@@ -148,7 +150,9 @@ export async function locateAndroidCli(options: {
     wait ? readAndroidCliVersion(binary) : peekAndroidCliVersion(binary);
   if (options.sdkRoot) {
     const own = androidCliInstallPath(options.sdkRoot, platform);
-    if (isExecutableFile(own)) return { path: own, source: "ade", version: (await versionOf(own)) ?? null };
+    if (isExecutableFile(own)) {
+      return { path: own, source: "ade", version: options.forLayout ? null : (await versionOf(own)) ?? null };
+    }
   }
   for (const candidate of pathCandidates(env, platform)) {
     if (!isExecutableFile(candidate)) continue;
@@ -188,10 +192,8 @@ function runAndroidCli(
 const ANDROID_CLI_LAYOUT_TIMEOUT_MS = 120_000;
 
 /**
- * The screen's UI tree from `android layout`. It waits for the screen to
- * settle first; a screen that never settles (the launcher's animated icons, a
- * video) answers "Could not obtain idle state", and then it is read as it is
- * (`--no-idle`). Measured on API 37: 3.0 s settled, 1.0 s with `--no-idle`.
+ * Read the current frame immediately. Waiting for accessibility idle
+ * can time out on an animation, forcing a second layout request.
  * The first call on a device installs the CLI's layout server and prints a
  * line about it before the JSON; `parseAndroidCliLayout` skips that line. The
  * server stays on the device between calls, so `uiautomator dump` cannot run
@@ -201,19 +203,18 @@ export async function dumpWithAndroidCli(
   booted: BootedDevice,
   cliPath: string,
   sdkRoot: string,
-  options: { env: NodeJS.ProcessEnv; signal: AbortSignal },
+  options: { env: NodeJS.ProcessEnv; signal: AbortSignal; timeoutMs?: number },
 ): Promise<ParsedUiTree> {
   const run = (extra: string[]) => runAndroidCli(cliPath, androidCliArgs(sdkRoot, ["layout", `--device=${booted.serial}`, ...extra]), {
-    timeoutMs: ANDROID_CLI_LAYOUT_TIMEOUT_MS,
+    timeoutMs: options.timeoutMs ?? ANDROID_CLI_LAYOUT_TIMEOUT_MS,
     env: { ...options.env, ANDROID_HOME: sdkRoot, ANDROID_SDK_ROOT: sdkRoot },
     signal: options.signal,
   });
-  let stdout: string;
   try {
-    stdout = await run([]);
+    return parseAndroidCliLayout(await run(["--no-idle"]));
   } catch (error) {
-    if (!/idle state/iu.test(error instanceof Error ? error.message : String(error))) throw error;
-    stdout = await run(["--no-idle"]);
+    // Keep pre-flag Android CLIs working.
+    if (!/(unknown|unrecognized|invalid).*no-idle/iu.test(error instanceof Error ? error.message : String(error))) throw error;
+    return parseAndroidCliLayout(await run([]));
   }
-  return parseAndroidCliLayout(stdout);
 }

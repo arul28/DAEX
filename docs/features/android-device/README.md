@@ -389,9 +389,14 @@ Behavior worth knowing:
   a split by command, so DAEX goes home and reopens full screen.
 - `location --clear` moves GPS back to the emulator default (there is no "no
   location").
-- **UI tree**: the Android CLI's `layout` when available (retried with
-  `--no-idle`), else `uiautomator dump`. Cached 5 s, dropped on input or focus
+- **UI tree** uses `android layout --no-idle` when supported. An instrumentation
+  communication failure restarts that device's layout server once before
+  falling back to `uiautomator dump`. The cooldown is per serial. The tree is
+  cached 5 s and dropped on input or focus
   change. Refs use the first unique `id:`, `label:` or `text:`, else role + path.
+- Headless input shares scrcpy across a burst and releases its hold after
+  30 s of inactivity. Unnamed scratch frames try JPEG. Named files and proof
+  retain PNG.
 - **Recording**: taps the scrcpy stream and writes H.264 to MP4 with no
   re-encode; a rotation starts a new part, joined at stop. Stops at
   `--max-seconds` (max 300), 2 minutes without change, disk limits, emulator

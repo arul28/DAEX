@@ -398,7 +398,10 @@ final class AccessibilityBridge: NSObject {
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
         let step: CGFloat = 32
-        var pointBudget = Self.maxProbePoints  // safety cap for misbehaving sims
+        // A populated walk only needs probes inside hollow bars (remote
+        // controls). Sparse trees still need discovery across the screen.
+        let populated = coverage.hasVisibleLeaves(in: bounds)
+        var pointBudget = Self.maxProbePoints
         var discovered: [[String: Any]] = []
 
         /// Asks what is under one grid point and records it. True when the
@@ -410,6 +413,7 @@ final class AccessibilityBridge: NSObject {
             // element is cataloged, every other grid point that falls
             // inside the same text frame avoids an XPC round-trip.
             if coverage.contains(toFrame(point)) { return false }
+            if populated && !coverage.needsDiscovery(at: toFrame(point)) { return false }
             pointBudget -= 1
 
             guard let translation = objectAtPoint(translator, pointSel, toProbe(point), displayId, token as NSString) as? NSObject else {
@@ -799,6 +803,14 @@ struct AccessibilityCoverage {
     private var barRects: [NSRect] = []
     private var hollowKeys: Set<String> = []
     private var keys: Set<String> = []
+
+    func hasVisibleLeaves(in bounds: NSRect) -> Bool {
+        leafRects.lazy.filter { !$0.isEmpty && $0.intersects(bounds) }.prefix(4).count == 4
+    }
+
+    func needsDiscovery(at point: CGPoint) -> Bool {
+        barRects.contains { $0.contains(point) && isHollow($0) }
+    }
 
     /// Add a known-leaf rect — point-in-rect checks will skip XPC for any
     /// grid point falling inside it.

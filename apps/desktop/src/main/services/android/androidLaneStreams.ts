@@ -101,6 +101,8 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
   const { streams, logger } = deps;
   const holds = new Map<string, RemoteHold>();
   const recaps = new Map<string, RecapPacing>();
+  const inputHolds = new Map<string, ReturnType<typeof setTimeout>>();
+  const inputRetryAfter = new Map<string, number>();
 
   /** Drops the lane's waiting rate change (the stream stopped, or the rate is already right). */
   const cancelPendingRecap = (laneId: string): void => {
@@ -219,6 +221,9 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
   const stopLaneStream = async (state: S): Promise<void> => {
     await deps.onStreamEnding(state.laneId);
     state.streamViewer = false;
+    clearTimeout(inputHolds.get(state.laneId));
+    inputHolds.delete(state.laneId);
+    inputRetryAfter.delete(state.laneId);
     holds.delete(state.laneId);
     await stopRunning(state);
   };
@@ -227,7 +232,7 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
   const releaseHolder = async (laneId: string): Promise<void> => {
     const state = deps.peekLane(laneId);
     if (!state) return;
-    if (!fullRateHeld(laneId) && !remoteHeld(laneId)) {
+    if (!fullRateHeld(laneId) && !remoteHeld(laneId) && !inputHolds.has(laneId)) {
       holds.delete(laneId);
       await stopRunning(state);
       return;
@@ -336,6 +341,35 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
     stopLaneStream,
     liveStreamSerial,
 
+    // A short input burst shares the same server as a viewer or recorder.
+    // Never start a second encoder, or retry an input already dispatched.
+    async inputSerial(laneId: string): Promise<string | null> {
+      deps.assertLive();
+      deps.assertWorkCopyLive(laneId);
+      const live = liveStreamSerial(laneId);
+      if (live && !inputHolds.has(laneId)) return live;
+      if (!live && Date.now() < (inputRetryAfter.get(laneId) ?? 0)) return null;
+      let serial: string;
+      try {
+        serial = live ?? (await startLaneStream(laneId)).serial;
+      } catch (error) {
+        inputRetryAfter.set(laneId, Date.now() + 60_000);
+        logger?.debug("android.input_stream_unavailable", { laneId, error: getErrorMessage(error) });
+        return null;
+      }
+      clearTimeout(inputHolds.get(laneId));
+      const timer = setTimeout(() => {
+        if (inputHolds.get(laneId) !== timer) return;
+        inputHolds.delete(laneId);
+        void releaseHolder(laneId).catch((error) => {
+          logger?.warn("android.input_stream_release_failed", { laneId, error: getErrorMessage(error) });
+        });
+      }, 30_000);
+      timer.unref?.();
+      inputHolds.set(laneId, timer);
+      return serial;
+    },
+
     /**
      * Starts (or joins) the lane's stream for a recording; answers its serial.
      * A recording is never capped: a stream the remote viewers held at their
@@ -410,6 +444,6 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
      * A stream with none of them (kept up after the last one left) is not use,
      * so the idle power-off does not wait on it.
      */
-    held: (laneId: string): boolean => fullRateHeld(laneId) || remoteHeld(laneId),
+    held: (laneId: string): boolean => fullRateHeld(laneId) || remoteHeld(laneId) || inputHolds.has(laneId),
   };
 }

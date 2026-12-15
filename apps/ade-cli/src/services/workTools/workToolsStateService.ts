@@ -846,6 +846,7 @@ export function createWorkToolsStateService(
     if (disposed) return;
     if (event.type === "observation") {
       const observation = event.observation;
+      if (!observation.screenshotPath) return;
       macDesktopObservationByLane.set(event.laneId, {
         id: observation.id,
         capturedAt: observation.capturedAt,

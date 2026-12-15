@@ -2876,7 +2876,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     // Tolerate screenshot failure so that a slow or backgrounded renderer
     // doesn't take the whole snapshot down. The DOM elements still arrive,
     // and the renderer falls back to whatever live frame it last received.
-    return getSnapshotWithClient(client, session, snapshotArgs, { allowScreenshotFailure: true });
+    return getSnapshotWithClient(client, session, snapshotArgs, { allowScreenshotFailure: true, captureScreenshot: snapshotArgs.includeScreenshot });
   });
 
   const contextItemFromElement = (

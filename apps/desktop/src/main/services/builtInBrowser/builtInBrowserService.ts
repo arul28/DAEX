@@ -10,7 +10,7 @@ import { passwordFillTarget } from "../../../shared/passwordFillTarget";
 import { generateSitePassword } from "../../../../../ade-cli/src/services/passwords/passwordCrypto";
 import type { MessagesIntegrationService } from "../messagesIntegration/messagesIntegrationService";
 import type { ReadRecentMessagesOptions } from "../messages";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -651,6 +651,7 @@ type CdpInputMouseButton = "left" | "middle" | "right" | "none";
 type CapturedPixels = { shot: BuiltInBrowserScreenshot; image: Electron.NativeImage };
 
 type ActionEffectEntry = {
+  navigation?: "loading" | "ready";
   action: string;
   tracker: AgentActionEffectTracker;
   navigationApproval: { origin: string; state: "pending" | "allowed" | "blocked" } | null;
@@ -4809,9 +4810,16 @@ function createBuiltInBrowserWindowService(args: {
     // A sleeping tab sent anywhere new (an agent's navigate, a load from
     // elsewhere) is awake on that page: forget the remembered one, or status
     // would keep reporting it and the next wake would restore it over this.
+    wc.on("dom-ready", () => {
+      const tab = tabForWebContents(wc);
+      const action = tab && actionEffectTrackers.get(tab);
+      if (action?.navigation) action.navigation = "ready";
+    });
     wc.on("did-start-navigation", (details) => {
       if (!details.isMainFrame || details.isSameDocument || details.url === "about:blank") return;
       const tab = tabForWebContents(wc);
+      const action = tab && actionEffectTrackers.get(tab);
+      if (action) action.navigation = "loading";
       if (!tab?.sleeping) return;
       tab.sleeping = null;
       emitStatus();
@@ -7897,23 +7905,26 @@ function createBuiltInBrowserWindowService(args: {
       emptyMessage: "No active browser tab. Open a tab before observing.",
       consentReason: "The agent requested page content from this browser tab.",
     });
-    // One hold across the screenshot, the DOM read and the element map, so the
-    // view is parked once rather than parked and detached per capture.
-    const { screenshot, screenshotUnavailable, dom, elementMapScreenshot } = await withCaptureSurface(tab, async () => {
+    // A DOM read needs an awake document, but only pixels need a warm
+    // compositor surface and a recording viewport.
+    const capture = input.includeScreenshot !== false || input.requireScreenshot || input.includeElementMap || input.includeDataUrl || input.includeDom === false;
+    const readObservation = async () => {
       let shot: BuiltInBrowserScreenshot | null = null;
       let unavailable: string | null = null;
-      try {
-        shot = await captureScreenshot({ tabId: tab.id });
-      } catch (error) {
-        // A DOM observation with no image is still useful to an agent, and a
-        // wait or action whose follow-up observation cannot capture has still
-        // done its job. Only a caller that needs the pixels (proof) fails here.
-        if (input.requireScreenshot === true || !isBuiltInBrowserCaptureUnavailableError(error)) throw error;
-        unavailable = error.message;
-        logger()?.warn("built_in_browser.observe_screenshot_unavailable", {
-          tabId: tab.id,
-          err: unavailable,
-        });
+      if (capture) {
+        try {
+          shot = await captureScreenshot({ tabId: tab.id });
+        } catch (error) {
+          // A DOM observation with no image is still useful to an agent, and a
+          // wait or action whose follow-up observation cannot capture has still
+          // done its job. Only a caller that needs the pixels (proof) fails here.
+          if (input.requireScreenshot === true || !isBuiltInBrowserCaptureUnavailableError(error)) throw error;
+          unavailable = error.message;
+          logger()?.warn("built_in_browser.observe_screenshot_unavailable", {
+            tabId: tab.id,
+            err: unavailable,
+          });
+        }
       }
       const effectTracker = actionEffectTrackers.get(tab)?.tracker ?? null;
       const snapshot = input.includeDom === false
@@ -7935,7 +7946,10 @@ function createBuiltInBrowserWindowService(args: {
           })
         : null;
       return { screenshot: shot, screenshotUnavailable: unavailable, dom: snapshot, elementMapScreenshot: mapShot };
-    });
+    };
+    const { screenshot, screenshotUnavailable, dom, elementMapScreenshot } = capture
+      ? await withCaptureSurface(tab, readObservation)
+      : await ensureTabThawed(tab).then(readObservation);
     const diagnostics = input.includeDiagnostics === false ? null : snapshotDiagnostics(tab);
     const observation = await writeObservation(
       tab,
@@ -9427,6 +9441,32 @@ function createBuiltInBrowserWindowService(args: {
     let observationError: string | null = null;
     if (input.observe !== false) {
       try {
+        const action = actionEffectTrackers.get(tab);
+        const wc = tab.webContents;
+        if (action?.navigation && (!action.navigationApproval || action.navigationApproval.state === "allowed") && !wc.isDestroyed() && input.waitAfterMs !== 0) {
+          // Do not read the outgoing document. Bound the wait for failed
+          // loads and background tabs whose animation frames are throttled.
+          if (action.navigation === "loading") {
+            await new Promise<void>((resolve) => {
+              const finish = () => {
+                clearTimeout(timer);
+                wc.removeListener("dom-ready", finish);
+                wc.removeListener("did-stop-loading", finish);
+                wc.removeListener("destroyed", finish);
+                resolve();
+              };
+              const timer = setTimeout(finish, 3000);
+              wc.once("dom-ready", finish);
+              wc.once("did-stop-loading", finish);
+              wc.once("destroyed", finish);
+            });
+          }
+          if (!wc.isDestroyed()) {
+            await withTimeout(wc.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
+              code: "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+            }]), 500, "Navigation paint timed out").catch(() => null);
+          }
+        }
         observation = await observe({ ...input, tabId: tab.id });
       } catch (error) {
         observationError = error instanceof Error ? error.message : String(error);
@@ -9474,7 +9514,7 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser observations are unavailable because no scratch root is configured.");
     }
     const keepCount = normalizeObservationKeepCount(input.keepCount);
-    const id = `obs-${Date.now()}-${randomUUID()}`;
+    const id = `obs-${Date.now()}-${randomBytes(9).toString("base64url")}`;
     const dir = observationDirectory(tab);
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
@@ -9530,7 +9570,7 @@ function createBuiltInBrowserWindowService(args: {
         deletedCount: 0,
       },
     };
-    await fs.writeFile(jsonPath, `${JSON.stringify({ ...observation, filePath, relativePath }, null, 2)}\n`, "utf8");
+    await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     observation.cleanup = await pruneObservationDirectory(dir, keepCount);
     void pruneObservationCacheRoot(
       path.join(observationRootPath!, sanitizeObservationPathSegment(args.collection.key)),
@@ -9540,7 +9580,7 @@ function createBuiltInBrowserWindowService(args: {
         err: error instanceof Error ? error.message : String(error),
       });
     });
-    await fs.writeFile(jsonPath, `${JSON.stringify(observation, null, 2)}\n`, "utf8");
+    await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     return observation;
   };
 

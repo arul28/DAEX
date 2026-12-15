@@ -202,13 +202,14 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     const laneId = args.laneId.trim();
     const display = deps.requireDisplay(laneId);
     const seat = await deps.ensureProvider();
-    deps.assertPermission("screenRecording");
+    const capture = Boolean(args.map || args.includeScreenshot);
+    if (capture) deps.assertPermission("screenRecording");
     const limit = Math.max(1, Math.min(MAX_OBSERVATION_LIMIT, Math.round(args.limit ?? MAX_OBSERVATION_LIMIT)));
     // Frames go to the one root `workToolsStateService.readObservationPreview`
     // will serve from, per lane, with the sidecar that binds the frame to its
     // lane — a frame written anywhere else is a frame the phone cannot show.
     const stem = `${now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const screenshotPath = observations.observationPath(laneId, stem, "png");
+    const screenshotPath = capture ? observations.observationPath(laneId, stem, "png") : null;
     const mapPath = args.map ? observations.observationPath(laneId, `${stem}-map`, "png") : null;
     const reply = await seat.observe({
       laneId,
@@ -233,7 +234,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       id: asNullableString(reply.id) ?? `obs-${Math.random().toString(36).slice(2, 10)}`,
       laneId,
       capturedAt: asNullableString(reply.capturedAt) ?? new Date(now()).toISOString(),
-      screenshotPath: asNullableString(reply.screenshotPath) ?? screenshotPath,
+      screenshotPath: capture && !reply.captureError ? asNullableString(reply.screenshotPath) ?? screenshotPath : null,
       mapPath: asNullableString(reply.mapPath),
       display: {
         width: asNumber(replyDisplay.width, display.width),
@@ -262,7 +263,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ...(deps.platform ? { platform: deps.platform } : {}),
       ...(display.seatMode ? { seatMode: display.seatMode } : {}),
     };
-    observations.writeObservationSidecar({
+    if (observation.screenshotPath) observations.writeObservationSidecar({
       imagePath: observation.screenshotPath,
       laneId,
       capturedAt: observation.capturedAt,

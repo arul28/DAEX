@@ -5612,7 +5612,7 @@ function withAppleAgentCaller(
   callerChatSessionId: string | null,
 ): Record<string, unknown> {
   // `localCaller` is set here, never taken from the caller.
-  const { localCaller: _callerSupplied, ...args } = rest;
+  const { localCaller: _callerSupplied, includeDataUrl: _previewOnly, ...args } = rest;
   return {
     ...args,
     ...(laneId ? { laneId } : {}),

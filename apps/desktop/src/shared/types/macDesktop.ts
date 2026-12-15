@@ -492,7 +492,7 @@ export type MacDesktopObservation = {
   laneId: string;
   capturedAt: string;
   /** Host-absolute path to the screenshot. Opaque to clients. */
-  screenshotPath: string;
+  screenshotPath: string | null;
   /** Host-absolute path to the numbered element map, when `--map` was asked. */
   mapPath: string | null;
   /**
@@ -542,6 +542,7 @@ export type MacDesktopObservation = {
 export type MacDesktopWalkStop = "timeout" | "stalled" | "node_cap" | "limit";
 
 export type MacDesktopObserveArgs = {
+  includeScreenshot?: boolean;
   laneId: string;
   /** Limit the tree to one parked window instead of the whole display. */
   windowId?: number | null;
@@ -1878,7 +1879,7 @@ export type DesktopSeatProvider = {
     windowId: number | null;
     limit: number;
     map: boolean;
-    screenshotPath: string;
+    screenshotPath: string | null;
     mapPath?: string;
     caption?: string;
   }): Promise<DesktopSeatReply>;
