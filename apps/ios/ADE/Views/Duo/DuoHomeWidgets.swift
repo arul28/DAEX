@@ -270,7 +270,7 @@ struct DuoWidgetChatRow: View {
               .foregroundStyle(ADEColor.textPrimary)
               .lineLimit(2)
               .frame(maxWidth: .infinity, alignment: .leading)
-            if let activity = item.row.activityLabel {
+            HubChatActivityLabel(chatId: item.row.chat.id, fallbackAt: item.row.chat.lastActivityAt) { activity in
               Text(activity)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(ADEColor.textMuted)

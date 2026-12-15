@@ -996,6 +996,27 @@ struct WorkSessionListRow: View {
     workSnoozeOptions()
   }
 
+  private func rowContent(_ rowSession: TerminalSessionSummary, status rowStatus: String) -> some View {
+    WorkSessionRow(
+      session: rowSession,
+      lane: lane,
+      pullRequest: pullRequest,
+      chatSummary: chatSummary,
+      status: rowStatus,
+      isArchived: isArchived,
+      isMuted: isMuted,
+      transitionNamespace: transitionNamespace,
+      isSelectedTransitionSource: selectedSessionId == session.id,
+      compact: compact,
+      subagentMark: subagentMark,
+      showsLaneIdentity: showsLaneIdentity,
+      waitingOnSubagent: waitingOnSubagent,
+      boardCard: boardCard,
+      duoRow: duoRow
+    )
+    .equatable()
+  }
+
   var body: some View {
     let rowStatus = normalizedWorkChatSessionStatus(session: session, summary: chatSummary)
     Button {
@@ -1012,24 +1033,16 @@ struct WorkSessionListRow: View {
             .foregroundStyle(isChecked ? ADEColor.accent : ADEColor.textSecondary.opacity(0.6))
             .accessibilityLabel(isChecked ? "Selected" : "Not selected")
         }
-        WorkSessionRow(
-          session: session,
-          lane: lane,
-          pullRequest: pullRequest,
-          chatSummary: chatSummary,
-          status: rowStatus,
-          isArchived: isArchived,
-          isMuted: isMuted,
-          transitionNamespace: transitionNamespace,
-          isSelectedTransitionSource: selectedSessionId == session.id,
-          compact: compact,
-          subagentMark: subagentMark,
-          showsLaneIdentity: showsLaneIdentity,
-          waitingOnSubagent: waitingOnSubagent,
-          boardCard: boardCard,
-          duoRow: duoRow
-        )
-        .equatable()
+        if session.isRosterProjected || workParseRemoteLaneId(session.laneId) != nil {
+          // A roster-projected chat (another computer's row or an active-project
+          // overlay row not yet hydrated locally): streaming previews and
+          // activity times arrive without a roster publish.
+          WorkRosterLiveSessionRow(sessionId: session.id) { live in
+            rowContent(live.applying(to: session), status: rowStatus)
+          }
+        } else {
+          rowContent(session, status: rowStatus)
+        }
       }
     }
     .buttonStyle(.plain)
@@ -2256,7 +2269,8 @@ struct WorkRootHeader: View {
         startPoint: .top,
         endPoint: .bottom
       )
-      .ignoresSafeArea(edges: .top)
+      // Under a side rail too, so the header never stops short of the edge.
+      .ignoresSafeArea(edges: [.top, .horizontal])
       .allowsHitTesting(false)
     }
   }
@@ -2389,6 +2403,30 @@ struct WorkActivityRailButton: View {
     }
     .badge(drawer.unreadCount)
   }
+}
+
+/// The in-tab "Couldn't load your …" notice, or nil when the header's
+/// connection status already says what is wrong. Shared by Work, Lanes, PRs
+/// and Files so the four tabs hide it on the same terms:
+/// - while the socket is connecting: a refusal then is the reconnect itself;
+/// - while cached rows are on screen and the failure is only "no live
+///   connection": the rows stay, the header shows the reconnect.
+/// A genuine host or decode failure keeps the notice (offline/disconnected
+/// screens use `hostUnreachable` and the header connection indicator instead).
+func adeVisibleHydrationNotice(
+  _ notice: SyncDomainFailureNotice?,
+  statusError: String?,
+  connecting: Bool,
+  hasVisibleRows: Bool
+) -> SyncDomainFailureNotice? {
+  guard let notice else { return nil }
+  if connecting { return nil }
+  if hasVisibleRows,
+     SyncHydrationMessaging.isConnectivityRefusal(notice.technicalDetail)
+       || SyncHydrationMessaging.isConnectivityRefusal(statusError) {
+    return nil
+  }
+  return notice
 }
 
 /// Whether this display has a vertical edge bar beside a camera/clock column
@@ -2652,5 +2690,21 @@ struct WorkLaneFocusDot: View {
     case .waiting: return ADEColor.textMuted
     case .done: return ADEColor.success
     }
+  }
+}
+
+/// Draws a roster chat's Work row with its newest live meta
+/// (`RosterChatLiveMetaStore`), observing only that chat's box.
+struct WorkRosterLiveSessionRow<Content: View>: View {
+  @ObservedObject private var live: RosterChatLiveMetaBox
+  private let content: (RosterChatLiveMetaBox) -> Content
+
+  init(sessionId: String, @ViewBuilder content: @escaping (RosterChatLiveMetaBox) -> Content) {
+    _live = ObservedObject(wrappedValue: RosterChatLiveMetaStore.shared.box(for: sessionId))
+    self.content = content
+  }
+
+  var body: some View {
+    content(live)
   }
 }

@@ -158,7 +158,7 @@ struct DuoFilesEditorRef: Equatable {
   var focusLine: Int?
 }
 
-extension FilesRootScreen {
+extension FilesRootContent {
   /// The Files tab in a wide window (the Duo's inner display, an iPad): the
   /// tree beside one or two editor groups. See `DuoFilesWindow`.
   var duoFilesWindowBody: some View {

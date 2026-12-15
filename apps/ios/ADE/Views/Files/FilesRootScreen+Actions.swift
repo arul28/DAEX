@@ -1,6 +1,6 @@
 import SwiftUI
 
-extension FilesRootScreen {
+extension FilesRootContent {
   var filesStatus: SyncDomainStatus {
     syncService.status(for: .files)
   }

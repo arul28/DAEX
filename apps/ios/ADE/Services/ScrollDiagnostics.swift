@@ -72,6 +72,10 @@ final class ScrollDiagnostics {
     case prListBody
     /// One PR detail screen body.
     case prDetailBody
+    /// One evaluation of the app root's body (behind `RootSyncInputs`).
+    case rootBody
+    /// One evaluation of the Files browser's body (behind `FilesRootInputs`).
+    case filesBody
   }
 
   private struct ProbeStat {

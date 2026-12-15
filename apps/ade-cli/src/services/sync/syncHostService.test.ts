@@ -9,8 +9,8 @@ import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentChatEventEnvelope, AgentChatEventHistorySnapshot, CrsqlChangeRow, SyncChangesetAckPayload, SyncChangesetBatchPayload, SyncCommandPayload, SyncInvalidationBatchPayload, SyncMobileProjectSummary, SyncPeerMetadata, SyncRemoteCommandDescriptor } from "../../../../desktop/src/shared/types";
-import { SYNC_CHANGESET_ACK_WINDOW_CAPABILITY, SYNC_COMPACT_INVALIDATION_V1_CAPABILITY, SYNC_INVALIDATION_ONLY_V1_CAPABILITY, SYNC_MOBILE_CHAT_SLIM_CAPABILITY, SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY } from "../../../../desktop/src/shared/types";
+import type { AgentChatEventEnvelope, AgentChatEventHistorySnapshot, CrsqlChangeRow, SyncChangesetAckPayload, SyncChangesetBatchPayload, SyncCommandPayload, SyncHelloOkPayload, SyncInvalidationBatchPayload, SyncMobileProjectSummary, SyncPeerMetadata, SyncProjectHostChangedPayload, SyncRemoteCommandDescriptor } from "../../../../desktop/src/shared/types";
+import { SYNC_CHANGESET_ACK_WINDOW_CAPABILITY, SYNC_COMPACT_INVALIDATION_V1_CAPABILITY, SYNC_INVALIDATION_ONLY_V1_CAPABILITY, SYNC_MOBILE_CHAT_SLIM_CAPABILITY, SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY, SYNC_RELAY_REAUTHORIZE_V1_CAPABILITY } from "../../../../desktop/src/shared/types";
 import { PROVIDER_ACCOUNT_REMOTE_COMMANDS } from "../../../../desktop/src/shared/types/sync";
 import { PAIRED_RUNTIME_PROBE_CLOSE_REASON } from "../../../../desktop/src/shared/types/pairedRuntime";
 import { MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS } from "../../../../desktop/src/shared/syncMobileCompatibility";
@@ -8149,6 +8149,139 @@ describe("sync host handoff over a shared listener", () => {
       await hostB?.dispose();
       await listener.close();
       cleanup();
+    }
+  });
+
+  it("names the new database before anything else when a socket moves to another project", async () => {
+    const rootA = createTempProjectRoot();
+    const rootB = createTempProjectRoot();
+    const tokenPath = path.join(rootA.projectRoot, "shared-bootstrap-token");
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    const dbA = { siteId: "site-a", dbVersion: 3, changes: [makeHostChange(3, 0)] };
+    const dbB = { siteId: "site-b", dbVersion: 50, changes: [makeHostChange(44, 1), makeHostChange(50, 2)] };
+    let hostA: ReturnType<typeof createSyncHostService> | null = null;
+    let hostB: ReturnType<typeof createSyncHostService> | null = null;
+    const phones: Array<Awaited<ReturnType<typeof connectPeer>>> = [];
+    const personalTranscriptPath = path.join(rootA.projectRoot, "personal.chat.jsonl");
+    fs.writeFileSync(personalTranscriptPath, "", "utf8");
+    const hostArgs = (root: string, projectId: string, db: typeof dbA) => {
+      const base = createHandoffHostArgs(root, tokenPath, db);
+      return {
+        ...base,
+        projectId,
+        sharedListener: listener,
+        pollIntervalMs: 25,
+        personalChatScope: {
+          call: vi.fn(),
+          streamEvents: vi.fn(),
+          transcriptPath: async () => personalTranscriptPath,
+          isTurnActive: async () => false,
+        },
+        // This host's record: it delivered up to 45 of its database before.
+        db: { ...base.db, run: () => {}, get: () => ({ db_version: 45 }) },
+      };
+    };
+    const startHostB = async () => {
+      await hostA!.dispose();
+      hostA = null;
+      hostB = createSyncHostService(
+        hostArgs(rootB.projectRoot, "project-b", dbB) as unknown as Parameters<typeof createSyncHostService>[0],
+      );
+      await hostB.waitUntilListening();
+    };
+    const completeProjectConnection = vi.fn(async (request: { projectId?: string | null }) => {
+      if (request.projectId === "project-b") await startHostB();
+    });
+
+    try {
+      const port = await listener.ensureListening([0]);
+      hostA = createSyncHostService({
+        ...hostArgs(rootA.projectRoot, "project-a", dbA),
+        projectCatalogProvider: {
+          listProjects: async () => ({ projects: [] }),
+          prepareProjectConnection: async () => ({ ok: true, connection: null }),
+          completeProjectConnection,
+        },
+      } as unknown as Parameters<typeof createSyncHostService>[0]);
+      await hostA.waitUntilListening();
+      const token = hostA.getBootstrapToken();
+      const capabilities = [SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY];
+      const phone = await connectPeer(port, token, "switching-phone", { capabilities, dbVersionBySite: { "site-a": 0 } });
+      const bystander = await connectPeer(port, token, "bystander-phone", { capabilities });
+      const oldPhone = await connectPeer(port, token, "old-phone");
+      phones.push(phone, bystander, oldPhone);
+      expect((phone.envelopes.find((envelope) => envelope.type === "hello_ok")?.payload as SyncHelloOkPayload)
+        .features.projectSwitchInPlaceV1).toBe(true);
+      const batchA = await waitForValue(
+        () => phone.envelopes.find((envelope) => envelope.type === "changeset_batch"),
+        "batch from host A",
+      );
+      expect((batchA.payload as SyncChangesetBatchPayload).serverDbSiteId).toBe("site-a");
+
+      const requestSwitch = (projectId: string, requestId: string) => phone.ws.send(encodeSyncEnvelope({
+        type: "project_switch_request",
+        requestId,
+        payload: { projectId, dbVersionBySite: { "site-a": 3, "site-b": 48 } },
+      }));
+
+      // No other host takes the socket: this one answers for itself.
+      requestSwitch("project-a", "switch-a");
+      const unchanged = await waitForEnvelope(phone.envelopes, "project_host_changed", "switch-a");
+      expect(unchanged.payload).toMatchObject({ projectId: "project-a", serverDbSiteId: "site-a" });
+
+      const chatOnPhone = { sessionId: "personal-chat", chatScope: "personal" };
+      phone.ws.send(encodeSyncEnvelope({ type: "chat_subscribe", requestId: "chat", payload: chatOnPhone }));
+      await waitForEnvelope(phone.envelopes, "chat_subscribe", "chat");
+      requestSwitch("project-b", "switch-b");
+
+      for (const peer of phones) {
+        await waitForValue(
+          () => peer.envelopes.find((envelope) =>
+            envelope.type === "changeset_batch"
+            && (envelope.payload as SyncChangesetBatchPayload).serverDbSiteId === "site-b"),
+          "batch from host B",
+        );
+      }
+      for (const peer of [phone, bystander]) {
+        const changedAt = peer.envelopes.findIndex((envelope) =>
+          envelope.type === "project_host_changed"
+          && (envelope.payload as SyncProjectHostChangedPayload).projectId === "project-b");
+        expect(peer.envelopes[changedAt]?.payload).toMatchObject({
+          projectId: "project-b",
+          rootPath: rootB.projectRoot,
+          serverDbSiteId: "site-b",
+          serverDbVersion: 50,
+          // Same build, same commands: the list is not sent again.
+          features: { projectSwitchInPlaceV1: true, commandRouting: { actionsUnchanged: true } },
+        });
+        const batches = peer.envelopes.map((envelope, index) => ({ envelope, index }))
+          .filter(({ envelope }) => envelope.type === "changeset_batch");
+        for (const { envelope, index } of batches) {
+          expect((envelope.payload as SyncChangesetBatchPayload).serverDbSiteId)
+            .toBe(index < changedAt ? "site-a" : "site-b");
+        }
+      }
+      // Host B restores the chat subscription, and only after naming itself.
+      const order = phone.envelopes.flatMap((envelope) => {
+        if (envelope.type === "project_host_changed" && !envelope.requestId) return ["changed"];
+        return envelope.type === "chat_subscribe" && !envelope.requestId ? ["chat"] : [];
+      });
+      expect(order).toEqual(["changed", "chat"]);
+      const firstFromB = phone.envelopes.find((envelope) =>
+        envelope.type === "changeset_batch"
+        && (envelope.payload as SyncChangesetBatchPayload).serverDbSiteId === "site-b");
+      // The request's cursor (48), not the hello's (none, so 0), held to the
+      // host's own delivery record (45).
+      expect((firstFromB?.payload as SyncChangesetBatchPayload).fromDbVersion).toBe(45);
+      expect(oldPhone.envelopes.some((envelope) => envelope.type === "project_host_changed")).toBe(false);
+      for (const peer of phones) expect(peer.closeEvents).toEqual([]);
+    } finally {
+      for (const peer of phones) peer.ws.close();
+      await hostA?.dispose();
+      await (hostB as ReturnType<typeof createSyncHostService> | null)?.dispose();
+      await listener.close();
+      rootA.cleanup();
+      rootB.cleanup();
     }
   });
 

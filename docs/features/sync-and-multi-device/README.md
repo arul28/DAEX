@@ -501,6 +501,9 @@ listener. The phone pairs once and stays on the same port across switches.
 3. `completeProjectConnection` stops the old host and starts the new one on the
    same port; the new host adopts open sockets. A failed switch restores the old
    host.
+   On an adopted socket whose client declared `projectSwitchInPlaceV1`, the new
+   host first sends `project_host_changed` (project, `serverDbSiteId`,
+   `serverDbVersion`, features), before any batch, chat ack or buffered frame.
 4. A project that follows another machine cannot be hosted here.
    `switchSyncHost` with `purpose: "host"` refuses before touching the old host;
    `purpose: "serve"` (status and roster reads, the startup loop) adopts the
@@ -510,6 +513,29 @@ listener. The phone pairs once and stays on the same port across switches.
 
 The viewer draft (`sync-peer-draft.json`) records the `projectSiteId` that made
 it; other projects ignore it.
+
+### Switching on the open socket
+
+A project host on the shared listener advertises
+`features.projectSwitchInPlaceV1`. The projectless brain does not: it hands no
+sockets over. Rules of the contract:
+
+- Every outbound `changeset_batch` names its database in `serverDbSiteId`. The
+  phone drops a batch from another database than the one its socket is bound to:
+  no cursor moves and no ack goes out.
+- `project_switch_request.dbVersionBySite` carries the phone's whole cursor map,
+  which replaces the one from its hello. The host's delivery watermark still
+  caps it.
+- `project_host_changed` without a request id means the socket moved, whichever
+  device asked. The previous host dropped its requests in flight, so the phone
+  fails them. With a request id, the host that took the switch request is still
+  serving the socket.
+- When another device moved the machine, the phone rebinds its cursor and keeps
+  its own project. It holds its outbound changes until that project is served
+  again.
+- After an accepted switch the phone waits 8 s for `project_host_changed`.
+  Another project, a timeout, a closed socket or a host without the feature all
+  end in the older path: close the socket and reconnect.
 
 Runtime-scoped project envelopes (`project_browse_request`, `_open_`,
 `_create_`, `_clone_`, `_list_my_github_repos_`, `_default_parent_dir_`,

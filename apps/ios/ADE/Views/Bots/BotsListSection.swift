@@ -295,7 +295,9 @@ struct BotsListSection: View {
         .buttonStyle(ADEKitRowButtonStyle())
         .botsListRow()
       }
-      if !store.loaded && store.loading {
+      // A cold launch shows this phone's copy at once; the spinner is only
+      // for a first read with nothing to show yet.
+      if !store.loaded && store.loading && store.bots.isEmpty {
         HStack(spacing: 10) {
           ProgressView().controlSize(.small)
           Text("Loading \(Brand.botsNoun)…")

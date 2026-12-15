@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 // Codable mirrors of the all-projects chat roster wire types defined in
@@ -1047,6 +1048,7 @@ extension RemoteRosterChat {
     session.spawnKind = spawnKind
     session.orchestrationParentSessionId = orchestrationParentSessionId
     session.workGroup = workGroup
+    session.isRosterProjected = true
     if session.sideChatSessionId != nil {
       session.sideChatTurnsBehind = sideChatTurnsBehind
       session.sideChatAnswering = sideChatAnswering
@@ -1167,4 +1169,190 @@ struct RosterSessionToolUse: Codable, Equatable {
     var container = encoder.singleValueContainer()
     try container.encode(uses ?? [])
   }
+}
+
+// MARK: - Live meta (streaming preview and activity time)
+
+/// The two roster fields a streaming chat changes several times a second:
+/// its preview line and its activity time. A roster update that changes only
+/// these (`rosterChangeIsLiveMetaOnly`) lands here, not in the published
+/// roster, so the app's roster observers (every screen behind `SyncService`
+/// and `MachineFleet`) stay still while a chat streams. The rows that draw
+/// these fields read them from here.
+struct RosterChatLiveMeta: Equatable {
+  var preview: String?
+  var lastActivityAt: String?
+}
+
+/// One chat's live meta. Each row observes only its own chat's box, so a
+/// streaming chat redraws its own label and nothing else.
+@MainActor
+final class RosterChatLiveMetaBox: ObservableObject {
+  @Published fileprivate(set) var meta: RosterChatLiveMeta?
+
+  fileprivate init(meta: RosterChatLiveMeta?) {
+    self.meta = meta
+  }
+
+  /// `session` (a roster chat's Work row) with this chat's newest preview and
+  /// activity time.
+  func applying(to session: TerminalSessionSummary) -> TerminalSessionSummary {
+    guard let meta else { return session }
+    let nextActivityAt = lastActivityAt(fallback: session.lastActivityAt)
+    guard meta.preview != session.lastOutputPreview || nextActivityAt != session.lastActivityAt else {
+      return session
+    }
+    var next = session
+    next.lastOutputPreview = meta.preview
+    next.lastActivityAt = nextActivityAt
+    return next
+  }
+
+  /// The newer of this chat's live activity time and `fallback` (the row's own
+  /// value, which can come from a newer source such as the replica).
+  func lastActivityAt(fallback: String?) -> String? {
+    guard let live = meta?.lastActivityAt else { return fallback }
+    guard let fallback else { return live }
+    return live > fallback ? live : fallback
+  }
+}
+
+/// Every roster chat's newest live meta, by session id. Fed with every roster
+/// row the app takes in (snapshots, deltas, structural or not), so it is never
+/// older than the published roster. Session ids are host-minted UUIDs, so one
+/// key per session is enough across computers.
+@MainActor
+final class RosterChatLiveMetaStore {
+  static let shared = RosterChatLiveMetaStore()
+
+  private final class WeakBox {
+    weak var value: RosterChatLiveMetaBox?
+    init(_ value: RosterChatLiveMetaBox) { self.value = value }
+  }
+
+  private var metas: [String: RosterChatLiveMeta] = [:]
+  private var boxes: [String: WeakBox] = [:]
+
+  init() {}
+
+  func box(for sessionId: String) -> RosterChatLiveMetaBox {
+    if let box = boxes[sessionId]?.value { return box }
+    let box = RosterChatLiveMetaBox(meta: metas[sessionId])
+    boxes[sessionId] = WeakBox(box)
+    return box
+  }
+
+  func meta(for sessionId: String) -> RosterChatLiveMeta? {
+    metas[sessionId]
+  }
+
+  /// Takes in every chat of `projects`. A box publishes only when its chat's
+  /// values changed.
+  func ingest(_ projects: [RemoteRosterProject]) {
+    for project in projects {
+      ingest(project.chats)
+    }
+  }
+
+  /// Takes in a slice of roster chats (e.g. a paged `roster_chats` response).
+  func ingest(_ chats: [RemoteRosterChat]) {
+    for chat in chats {
+      let next = RosterChatLiveMeta(preview: chat.preview, lastActivityAt: chat.lastActivityAt)
+      guard metas[chat.id] != next else { continue }
+      metas[chat.id] = next
+      if let entry = boxes[chat.id] {
+        if let box = entry.value {
+          box.meta = next
+        } else {
+          boxes.removeValue(forKey: chat.id)
+        }
+      }
+    }
+  }
+
+  /// Forget everything (an account left the phone): rows fall back to their own values.
+  func removeAll() {
+    metas.removeAll()
+    for (id, entry) in boxes {
+      if let box = entry.value {
+        if box.meta != nil { box.meta = nil }
+      } else {
+        boxes.removeValue(forKey: id)
+      }
+    }
+  }
+}
+
+extension RemoteRosterChat {
+  /// This chat without its live meta. `lastActivityAt` is live meta only when
+  /// `lifecycleUpdatedAt` is set: without it the Work row's times and order
+  /// read `lastActivityAt` (`lifecycleFreshness`), which makes it structural.
+  fileprivate var withoutLiveMeta: RemoteRosterChat {
+    var copy = self
+    copy.preview = nil
+    if lifecycleUpdatedAt != nil { copy.lastActivityAt = nil }
+    return copy
+  }
+}
+
+/// True when `next` differs from `previous` at most in its chats' live meta
+/// (`RosterChatLiveMeta`): the same projects in the same order, the same
+/// project heads, the same chats in the same order with the same structural
+/// fields, and every project's chats still in the same activity order (the
+/// Hub sorts lanes' chats by `lastActivityAt`). When `changedProjectIds` is
+/// given only those projects are compared: a delta leaves the rest as they were.
+func rosterChangeIsLiveMetaOnly(
+  previous: [RemoteRosterProject],
+  next: [RemoteRosterProject],
+  changedProjectIds: Set<String>? = nil
+) -> Bool {
+  guard previous.count == next.count else { return false }
+  var anyActivityChanged = false
+  for (old, new) in zip(previous, next) {
+    guard old.projectId == new.projectId else { return false }
+    if let changedProjectIds, !changedProjectIds.contains(new.projectId) { continue }
+    guard old != new else { continue }
+    guard old.chats.count == new.chats.count else { return false }
+    var oldHead = old
+    var newHead = new
+    oldHead.chats = []
+    newHead.chats = []
+    guard oldHead == newHead else { return false }
+    var activityChanged = false
+    for (oldChat, newChat) in zip(old.chats, new.chats) {
+      guard oldChat.id == newChat.id, oldChat.withoutLiveMeta == newChat.withoutLiveMeta else { return false }
+      if oldChat.lastActivityAt != newChat.lastActivityAt { activityChanged = true }
+    }
+    if activityChanged {
+      if rosterActivityOrder(old.chats) != rosterActivityOrder(new.chats) { return false }
+      anyActivityChanged = true
+    }
+  }
+  // Duo and Hub merge chats across projects and sort by `lastActivityAt`, so a
+  // chat advancing past another project's chat is structural even when neither
+  // project's own order changed.
+  if anyActivityChanged, previous.count > 1,
+     rosterCrossProjectActivityOrder(previous) != rosterCrossProjectActivityOrder(next) {
+    return false
+  }
+  return true
+}
+
+/// All chat ids across `projects`, newest activity first, ties in roster order.
+private func rosterCrossProjectActivityOrder(_ projects: [RemoteRosterProject]) -> [String] {
+  var all: [RemoteRosterChat] = []
+  for project in projects { all.append(contentsOf: project.chats) }
+  return rosterActivityOrder(all)
+}
+
+/// Chat ids newest activity first, ties in roster order.
+private func rosterActivityOrder(_ chats: [RemoteRosterChat]) -> [String] {
+  chats.enumerated()
+    .sorted { lhs, rhs in
+      let left = lhs.element.lastActivityAt ?? ""
+      let right = rhs.element.lastActivityAt ?? ""
+      if left != right { return left > right }
+      return lhs.offset < rhs.offset
+    }
+    .map(\.element.id)
 }

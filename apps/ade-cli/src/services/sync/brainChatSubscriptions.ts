@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { WebSocket } from "ws";
 import type {
   AgentChatEventEnvelope,
@@ -59,6 +61,12 @@ export type BrainChatSubscription = {
   sentKeys: Set<string>;
   /** The snapshot is being built; the pump must not tail yet. */
   hydrating: boolean;
+  /**
+   * Watches the transcript's folder once the snapshot is out, so an append
+   * (or the file's creation) tails at once instead of on the next safety
+   * tick. Null when the folder can't be watched: the timer still tails it.
+   */
+  watcher?: fs.FSWatcher | null;
 };
 
 /** What the subscriptions need from the handler's peer record. */
@@ -133,8 +141,75 @@ export function createBrainChatSubscriptions(args: {
   foreignChatProvider?: SyncForeignChatTranscriptResolver;
   send: SendEnvelope;
   isPeerBackpressured: (ws: WebSocket) => boolean;
+  /**
+   * A subscribed transcript changed on disk: tail this peer now. Without it
+   * only the caller's timer tails.
+   */
+  onTranscriptChanged?: (peer: BrainChatPeer) => void;
 }) {
   const { send } = args;
+
+  const stopWatching = (subscription: BrainChatSubscription | undefined): void => {
+    if (!subscription?.watcher) return;
+    try {
+      subscription.watcher.close();
+    } catch {
+      // already closed
+    }
+    subscription.watcher = null;
+  };
+
+  /**
+   * Watches the folder, not the file: a new chat's transcript does not exist
+   * until its first turn writes, and storage compression swaps the file for
+   * its `.gz` sibling. Events are filtered to this transcript's names.
+   */
+  const startWatching = (peer: BrainChatPeer, sessionId: string, subscription: BrainChatSubscription): void => {
+    if (!args.onTranscriptChanged || subscription.watcher) return;
+    const plainPath = subscription.transcriptPath.endsWith(".gz")
+      ? subscription.transcriptPath.slice(0, -3)
+      : subscription.transcriptPath;
+    const baseName = path.basename(plainPath);
+    const foldCase = process.platform === "win32" || process.platform === "darwin";
+    const expectedPrefix = foldCase ? baseName.toLowerCase() : baseName;
+    try {
+      const watcher = fs.watch(path.dirname(plainPath), { persistent: false }, (_event, filename) => {
+        if (filename != null) {
+          const observedName = path.basename(String(filename));
+          const comparable = foldCase ? observedName.toLowerCase() : observedName;
+          if (!comparable.startsWith(expectedPrefix)) return;
+        }
+        if (peer.chatSubscriptions.get(sessionId) !== subscription) return;
+        args.onTranscriptChanged?.(peer);
+      });
+      watcher.on("error", (error) => {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code ?? null;
+        if (code !== "ENOENT") {
+          args.logger.warn("sync_brain.chat_watch_error", {
+            sessionId,
+            code,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        stopWatching(subscription);
+      });
+      watcher.unref?.();
+      subscription.watcher = watcher;
+    } catch (error) {
+      // A missing folder is expected before a brand-new chat's first turn; the
+      // safety timer still tails it. Unexpected setup failures (EACCES, EMFILE)
+      // are logged so degraded latency is visible.
+      const code = (error as NodeJS.ErrnoException | undefined)?.code ?? null;
+      if (code !== "ENOENT") {
+        args.logger.warn("sync_brain.chat_watch_setup_failed", {
+          sessionId,
+          code,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      subscription.watcher = null;
+    }
+  };
 
   const peerWantsSlimChat = (peer: BrainChatPeer): boolean =>
     peer.metadata?.capabilities?.includes(SYNC_MOBILE_CHAT_SLIM_CAPABILITY) === true;
@@ -215,6 +290,7 @@ export function createBrainChatSubscriptions(args: {
     if (!transcriptPath) {
       // Unknown project or session: an empty snapshot, never another scope's
       // history for the same session id, and no live subscription.
+      stopWatching(prior);
       peer.chatSubscriptions.delete(sessionId);
       const status = await liveStatusFields();
       if (!isCurrent()) return;
@@ -297,9 +373,24 @@ export function createBrainChatSubscriptions(args: {
       subscription.hydrating = false;
       // A failed snapshot must not leave a half-built subscription behind; a
       // refresh of a live one keeps the prior one streaming.
+      let restoredPrior = false;
       if (!hydrated && peer.chatSubscriptions.get(sessionId) === subscription) {
-        if (prior) peer.chatSubscriptions.set(sessionId, prior);
-        else peer.chatSubscriptions.delete(sessionId);
+        if (prior) {
+          peer.chatSubscriptions.set(sessionId, prior);
+          restoredPrior = true;
+        } else {
+          peer.chatSubscriptions.delete(sessionId);
+        }
+      }
+      if (hydrated && peer.chatSubscriptions.get(sessionId) === subscription) {
+        if (prior && prior !== subscription) stopWatching(prior);
+        startWatching(peer, sessionId, subscription);
+        // Rows written while the snapshot was read go out now, not on the next tick.
+        args.onTranscriptChanged?.(peer);
+      } else if (!hydrated && !restoredPrior && prior && prior !== subscription) {
+        // The peer disconnected or a newer subscribe replaced the map entry
+        // while `prior` was held aside; release its watcher so it cannot leak.
+        stopWatching(prior);
       }
     }
   };
@@ -441,8 +532,15 @@ export function createBrainChatSubscriptions(args: {
           || chatSubscriptionMatchesRequest(peer.chatSubscriptions.get(sessionId), payload, sessionId)
         )
       ) {
+        stopWatching(peer.chatSubscriptions.get(sessionId));
         peer.chatSubscriptions.delete(sessionId);
       }
+    },
+
+    /** A socket closed or moved: every watch it held stops. */
+    releasePeer(peer: BrainChatPeer): void {
+      for (const subscription of peer.chatSubscriptions.values()) stopWatching(subscription);
+      peer.chatSubscriptions.clear();
     },
 
     /** Tail every live subscription of one peer. */

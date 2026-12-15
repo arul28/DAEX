@@ -1817,7 +1817,7 @@ struct HubChatRow: View, Equatable {
 
           HubStateGlyph(state: row.boardState)
 
-          if let activity = row.activityLabel {
+          HubChatActivityLabel(chatId: row.chat.id, fallbackAt: row.chat.lastActivityAt) { activity in
             Text(activity)
               .font(.adeMono(10.5))
               .foregroundStyle(ADEColor.textMuted)
@@ -1853,6 +1853,28 @@ struct HubChatRow: View, Equatable {
 
   static func == (lhs: HubChatRow, rhs: HubChatRow) -> Bool {
     lhs.row == rhs.row && lhs.compact == rhs.compact
+  }
+}
+
+/// A chat row's activity time, kept current from `RosterChatLiveMetaStore`:
+/// a streaming chat's time moves without a roster publish, so the row's own
+/// presentation (built from the published roster) can be behind. Observes
+/// only this chat's box.
+struct HubChatActivityLabel<Label: View>: View {
+  @ObservedObject private var live: RosterChatLiveMetaBox
+  private let fallbackAt: String?
+  private let label: (String) -> Label
+
+  init(chatId: String, fallbackAt: String?, @ViewBuilder label: @escaping (String) -> Label) {
+    _live = ObservedObject(wrappedValue: RosterChatLiveMetaStore.shared.box(for: chatId))
+    self.fallbackAt = fallbackAt
+    self.label = label
+  }
+
+  var body: some View {
+    if let activity = hubRelativeTimestamp(live.lastActivityAt(fallback: fallbackAt)) {
+      label(activity)
+    }
   }
 }
 

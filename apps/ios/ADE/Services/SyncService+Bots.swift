@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 import SwiftUI
 import UIKit
 
@@ -669,6 +670,9 @@ enum BotRegistry {
     guard !folded.isEmpty else { return nil }
     return String(folded.prefix(80))
   }
+
+  /// One `bots.status.<id>` value, read as `parse` reads it.
+  static func statusValue(_ value: Any?) -> BotStatus? { readStatus(value) }
 
   private static func readStatus(_ value: Any?) -> BotStatus? {
     guard let object = value as? [String: Any], isOne(object["v"]),
@@ -1397,10 +1401,19 @@ final class BotsStore: ObservableObject {
   /// way" until the scout's chat exists, so a reopened page never asks again.
   @Published private(set) var sentFirstMessages: [HeldFirstMessage] = BotsStore.readHeld(key: BotsStore.sentKey)
 
+  /// The list on screen came from this phone's cache (the account read has
+  /// not answered yet): shown at once on a cold launch, refreshed behind it.
+  @Published private(set) var restoredFromCache = false
+
   private var rows: [BotRegistryRowInput] = []
   private var generation = 0
   private var readTask: Task<Void, Never>?
+  private var cacheSaveTask: Task<Void, Never>?
   private let client = BotRegistryClient()
+
+  init() {
+    restoreCache()
+  }
 
   var bots: [BotSummary] { registry.bots }
 
@@ -1451,27 +1464,40 @@ final class BotsStore: ObservableObject {
       var args: [String: Any] = [:]
       if let modelId = bot.brain?.modelId { args["modelId"] = modelId }
       if let effort = bot.brain?.reasoningEffort { args["reasoningEffort"] = effort }
-      var tries = 0
-      while true {
+      // A short first try, then one longer one for a home whose scouts
+      // scope is still starting. A refusal is the answer: never retried.
+      let timeouts: [UInt64] = [Self.ensureSessionFirstTimeout, Self.ensureSessionRetryTimeout]
+      for (index, timeout) in timeouts.enumerated() {
         do {
-          let raw = try await sync.botsCall(bot, method: "ensureSession", args: args)
+          let raw = try await sync.botsCall(bot, method: "ensureSession", args: args, timeoutNanoseconds: timeout)
           guard let summary = botSessionSummary(from: raw, bot: bot) else {
             throw BotRegistryRefusal(message: "The \(Brand.botNoun)'s chat didn't open.")
           }
+          // Now that the home has ensured this scout's session locally, re-subscribe
+          // if the stream accepted an empty snapshot before the scout was local.
+          BotChatStreams.shared.resubscribeIfEmptyLive(botId: bot.id)
           return summary
+        } catch let refusal as BotRegistryRefusal {
+          throw refusal
         } catch {
-          tries += 1
-          if tries >= 4 { throw error }
-          try? await Task.sleep(nanoseconds: 800_000_000)
+          if index == timeouts.count - 1 || Task.isCancelled { throw error }
+          try? await Task.sleep(nanoseconds: 400_000_000)
         }
       }
+      throw BotRegistryRefusal(message: "The \(Brand.botNoun)'s chat didn't open.")
     }
     openings[bot.id] = Opening(fleetKey: fleetKey, task: task)
     return try await task.value
   }
 
+  private static let ensureSessionFirstTimeout: UInt64 = 8_000_000_000
+  private static let ensureSessionRetryTimeout: UInt64 = 15_000_000_000
+
   /// Waits while the scout's chat is being opened; returns at once otherwise.
+  /// A scout whose chat already exists (its status names it) never waits: a
+  /// send goes to that chat while the open runs behind it.
   func chatOpening(_ botId: String) async {
+    if nonEmptyTrimmed(bot(botId)?.status?.sessionId) != nil { return }
     _ = try? await openings[botId]?.task.value
   }
 
@@ -1481,6 +1507,7 @@ final class BotsStore: ObservableObject {
     if fixtureMode { return }
     #endif
     if let readTask { await readTask.value; return }
+    restoreCache()
     let started = generation
     let task = Task { @MainActor in
       loading = true
@@ -1519,7 +1546,7 @@ final class BotsStore: ObservableObject {
     if fixtureMode { return }
     #endif
     // Never read yet (the Scouts tab was not opened): its first read covers it.
-    guard loaded || readTask != nil else { return }
+    guard loaded || readTask != nil || restoredFromCache else { return }
     if kind == "status",
        let botId = event["botId"] as? String,
        let status = event["status"] as? [String: Any],
@@ -1533,7 +1560,7 @@ final class BotsStore: ObservableObject {
   /// Puts one scout's new status row in place. False when the row can't be
   /// placed (an unknown scout, an unreadable status): the caller reads again.
   private func applyStatus(botId: String, status: [String: Any]) -> Bool {
-    guard loaded, BotRegistry.isBotId(botId), let held = bot(botId) else { return false }
+    guard loaded || restoredFromCache, BotRegistry.isBotId(botId), let held = bot(botId) else { return false }
     let incomingAt = (status["updatedAt"] as? String).flatMap(BotRegistry.parseISODate)
     // A status older than the one shown (events from two sockets can cross) changes nothing.
     if let heldStatus = held.status, let heldAt = BotRegistry.parseISODate(heldStatus.updatedAt),
@@ -1547,10 +1574,26 @@ final class BotsStore: ObservableObject {
       value: status,
       updatedAt: (status["updatedAt"] as? String) ?? BotRegistry.nowISO()
     )]
+    // The scout on screen: only its row changes, no read of the whole list.
+    if held.id == botId, registry.merged[botId] == nil,
+       let index = registry.bots.firstIndex(where: { $0.id == botId }) {
+      guard let parsedStatus = BotRegistry.statusValue(status) else { return false }
+      rows = next
+      if registry.bots[index].status != parsedStatus {
+        var patched = registry
+        patched.bots[index].status = parsedStatus
+        registry = patched
+      }
+      scheduleCacheSave()
+      BotChatStreams.shared.resubscribeIfEmptyLive(botId: botId)
+      return true
+    }
     let parsed = BotRegistry.parse(next)
     guard parsed.bots.first(where: { $0.id == botId })?.status != nil else { return false }
     rows = next
     registry = parsed
+    scheduleCacheSave()
+    BotChatStreams.shared.resubscribeIfEmptyLive(botId: botId)
     return true
   }
 
@@ -1574,6 +1617,10 @@ final class BotsStore: ObservableObject {
     generation &+= 1
     readTask?.cancel()
     readTask = nil
+    cacheSaveTask?.cancel()
+    cacheSaveTask = nil
+    restoredFromCache = false
+    Self.removeCache()
     eventReadTask?.cancel()
     eventReadTask = nil
     rows = []
@@ -1587,10 +1634,158 @@ final class BotsStore: ObservableObject {
     Self.writeHeld([], key: Self.sentKey)
   }
 
-  private func apply(rows next: [BotRegistryRowInput]) {
+  private func apply(rows next: [BotRegistryRowInput], fromCache: Bool = false) {
     rows = next.filter { $0.scope == BotRegistry.scope && $0.key.hasPrefix(BotRegistry.keyPrefix) }
       + next.filter { $0.key == "cto.homeMachine" }
     registry = BotRegistry.parse(rows)
+    restoredFromCache = fromCache
+    guard !fromCache else { return }
+    scheduleCacheSave()
+    // A home may have changed or resolved the scout locally: open scout chats
+    // recheck their link and re-subscribe any empty-live stream.
+    BotChatStreams.shared.linksChanged()
+    BotChatStreams.shared.resubscribeAllEmptyLive()
+  }
+
+  // MARK: This phone's copy of the list
+
+  private static let cacheFileName = "daex-scouts-registry.v1.json"
+  /// Serializes every disk write and sign-out deletion so an in-flight save
+  /// can never outlive `reset()` or overwrite a newer snapshot.
+  private static let cacheQueue = DispatchQueue(label: "com.ade.scouts.registry.cache", qos: .utility)
+  /// Bumped synchronously in `reset()` (and checked on `cacheQueue` before any
+  /// write) so an in-flight save is dropped before touching disk.
+  private static let cacheEpoch = OSAllocatedUnfairLock(initialState: UInt64(0))
+
+  private static var cacheURL: URL? {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+      .appendingPathComponent(cacheFileName)
+  }
+
+  private static func isFileNotFound(_ error: Error) -> Bool {
+    let nsError = error as NSError
+    return nsError.domain == NSCocoaErrorDomain
+      && (nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError)
+  }
+
+  /// The last list this account read on this phone, so the Scouts list and a
+  /// scout's page show at once while the account read runs. Another account's
+  /// copy is never shown.
+  private func restoreCache() {
+    #if DEBUG
+    if fixtureMode || ADEPreviewScreen.requested != nil { return }
+    #endif
+    // At a cold launch the account's session may still be restoring: the
+    // phone's last signed-in owner names whose copy this is until then.
+    let owner = AccountService.shared.identity?.userId
+      ?? UserDefaults.standard.string(forKey: AccountService.localDataOwnerKey)
+    guard rows.isEmpty, !loaded, let owner, !owner.isEmpty,
+          let url = Self.cacheURL else { return }
+    let data: Data
+    do {
+      data = try Self.cacheQueue.sync { try Data(contentsOf: url) }
+    } catch {
+      if !Self.isFileNotFound(error) {
+        CrashReporting.breadcrumb("scouts.cache", message: "cache read failed", data: [
+          "domain": (error as NSError).domain,
+          "code": String((error as NSError).code),
+        ])
+      }
+      return
+    }
+    let decoded: Any
+    do {
+      decoded = try JSONSerialization.jsonObject(with: data)
+    } catch {
+      CrashReporting.breadcrumb("scouts.cache", message: "cache decode failed", data: [
+        "domain": (error as NSError).domain,
+        "code": String((error as NSError).code),
+      ])
+      return
+    }
+    guard let object = decoded as? [String: Any],
+          object["owner"] as? String == owner,
+          let raw = object["rows"] as? [[String: Any]] else { return }
+    let cached: [BotRegistryRowInput] = raw.compactMap { row in
+      guard let scope = row["scope"] as? String, let key = row["key"] as? String else { return nil }
+      let value = row["value"]
+      return BotRegistryRowInput(
+        scope: scope,
+        key: key,
+        value: value is NSNull ? nil : value,
+        updatedAt: row["updatedAt"] as? String,
+        deleted: (row["deleted"] as? Bool) == true
+      )
+    }
+    guard !cached.isEmpty else { return }
+    apply(rows: cached, fromCache: true)
+  }
+
+  /// Saves the list a second after its last change, off the main thread.
+  private func scheduleCacheSave() {
+    #if DEBUG
+    if fixtureMode || ADEPreviewScreen.requested != nil { return }
+    #endif
+    guard let owner = AccountService.shared.identity?.userId else { return }
+    cacheSaveTask?.cancel()
+    let started = generation
+    let epoch = Self.cacheEpoch.withLock { $0 }
+    cacheSaveTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 1_000_000_000)
+      guard let self, !Task.isCancelled, started == self.generation, let url = Self.cacheURL else { return }
+      let payload: [String: Any] = [
+        "owner": owner,
+        "rows": self.rows.map { row -> [String: Any] in
+          var out: [String: Any] = ["scope": row.scope, "key": row.key, "value": row.value ?? NSNull()]
+          if let updatedAt = row.updatedAt { out["updatedAt"] = updatedAt }
+          if row.deleted { out["deleted"] = true }
+          return out
+        },
+      ]
+      guard JSONSerialization.isValidJSONObject(payload) else {
+        CrashReporting.breadcrumb("scouts.cache", message: "cache payload invalid for JSON serialization")
+        return
+      }
+      let data: Data
+      do {
+        data = try JSONSerialization.data(withJSONObject: payload)
+      } catch {
+        CrashReporting.breadcrumb("scouts.cache", message: "cache encode failed", data: [
+          "domain": (error as NSError).domain,
+          "code": String((error as NSError).code),
+        ])
+        return
+      }
+      Self.cacheQueue.async {
+        guard Self.cacheEpoch.withLock({ $0 == epoch }) else { return }
+        do {
+          try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+          CrashReporting.breadcrumb("scouts.cache", message: "cache write failed", data: [
+            "domain": (error as NSError).domain,
+            "code": String((error as NSError).code),
+          ])
+        }
+      }
+    }
+  }
+
+  private static func removeCache() {
+    cacheEpoch.withLock { $0 &+= 1 }
+    guard let url = cacheURL else { return }
+    cacheQueue.async {
+      do {
+        try FileManager.default.removeItem(at: url)
+      } catch {
+        if !isFileNotFound(error) {
+          CrashReporting.breadcrumb("scouts.cache", message: "cache remove failed", data: [
+            "domain": (error as NSError).domain,
+            "code": String((error as NSError).code),
+          ])
+        }
+      }
+    }
   }
 
   /// One registry write with the desktop's rules, then the rows written are
@@ -1611,9 +1806,12 @@ final class BotsStore: ObservableObject {
       try await client.write([row])
       #endif
       guard started == generation else { return }
+      // One row per key: the list never grows with each write.
+      rows.removeAll { $0.key == row.key && $0.scope == row.scope }
       rows.append(BotRegistryRowInput(scope: row.scope, key: row.key, value: row.value, updatedAt: BotRegistry.nowISO()))
     }
     registry = BotRegistry.parse(rows)
+    scheduleCacheSave()
   }
 
   // MARK: Opening a scout from a link (`daex://bot/<id>`, a scout's push)
@@ -1802,7 +2000,7 @@ final class BotsStore: ObservableObject {
 
 /// One live link to a machine, as a scout's chat stream needs it. A new
 /// socket is a new `generation`: what was subscribed on the old one is gone.
-struct BotChatLink: Equatable {
+struct BotChatLink: Equatable, Hashable {
   let machineKey: String
   let generation: UInt64
   let chatStreaming: Bool
@@ -1869,12 +2067,33 @@ final class BotChatStreams {
     /// to follow yet. Polling subscribes again once it sees a row; an empty
     /// answer then means the home does not serve the scope.
     var resubscribeOnActivity = false
+    /// Entered `.live` from an empty snapshot for a 0-reply scout without yet
+    /// seeing a live `chat_event`. If the host had not resolved the scout as
+    /// local during that subscribe, it installed no watcher — so once
+    /// `ensureSession`, a `bots_event` status update, or a registry reload
+    /// arrives, we re-subscribe on the open socket.
+    var acceptedEmptyLive = false
+  }
+
+  private struct LiveDrainKey: Hashable {
+    let sessionId: String
+    let link: BotChatLink
   }
 
   private var streams: [String: Stream] = [:]
   private weak var sync: SyncService?
   private var activeObserver: NSObjectProtocol?
-  private static let subscribeAnswerWaitNanoseconds: UInt64 = 10_000_000_000
+  /// Gives slow relay/cellular 256 KB snapshots room to land before falling back
+  /// to temporary polling; a single timeout no longer marks the host unsupported.
+  private static let subscribeAnswerWaitNanoseconds: UInt64 = 6_000_000_000
+  /// The safety net while a chat waits for its home: a new or returning link
+  /// wakes it at once (`linksChanged`), so this only covers a missed signal.
+  private static let homeWaitSafetyNanoseconds: UInt64 = 15_000_000_000
+  /// Live rows that arrived while earlier ones were still being decoded,
+  /// scoped per `(sessionId, link)` so a stale drain never clears a
+  /// replacement link's queued events.
+  private var pendingLive: [LiveDrainKey: [[String: Any]]] = [:]
+  private var drainingLive: Set<LiveDrainKey> = []
 
   init() {
     // A chat still on screen when the app comes back picks up where it stopped.
@@ -1918,6 +2137,7 @@ final class BotChatStreams {
   }
 
   func close(sessionId: String) {
+    pendingLive = pendingLive.filter { $0.key.sessionId != sessionId }
     guard let stream = streams.removeValue(forKey: sessionId) else { return }
     stream.task?.cancel()
     switch stream.mode {
@@ -1932,6 +2152,28 @@ final class BotChatStreams {
   /// scout chat checks its home again and subscribes on the new socket.
   func linksChanged() {
     for sessionId in streams.keys.sorted() { advance(sessionId) }
+  }
+
+  /// Re-subscribes any open stream for `botId` that accepted an empty snapshot
+  /// as live before receiving any live event (handles a scout whose home had
+  /// not resolved it as local at initial subscribe time).
+  func resubscribeIfEmptyLive(botId: String) {
+    for sessionId in streams.keys.sorted() {
+      guard let stream = streams[sessionId],
+            stream.botId == botId,
+            stream.acceptedEmptyLive,
+            case .live(let link) = stream.mode,
+            homeLink(botId) == link else { continue }
+      streams[sessionId]?.acceptedEmptyLive = false
+      subscribe(sessionId, link: link, requestSnapshot: false)
+    }
+  }
+
+  func resubscribeAllEmptyLive() {
+    for sessionId in streams.keys.sorted() {
+      guard let stream = streams[sessionId], stream.acceptedEmptyLive else { continue }
+      resubscribeIfEmptyLive(botId: stream.botId)
+    }
   }
 
   private func bot(_ botId: String) -> BotSummary? { BotsStore.shared.bot(botId) }
@@ -1985,7 +2227,7 @@ final class BotChatStreams {
         advance(sessionId)
         return
       }
-      try? await Task.sleep(nanoseconds: 3_000_000_000)
+      try? await Task.sleep(nanoseconds: Self.homeWaitSafetyNanoseconds)
     }
   }
 
@@ -2026,22 +2268,34 @@ final class BotChatStreams {
       payload[field] = value
     }
     guard sync.sendBotChatEnvelope("chat_subscribe", payload: payload, link: link) else {
-      // The socket just went: the next link (or the wait) takes it from here.
+      // The socket just went: the next link (`linksChanged`) takes it from
+      // here; the wait is only the safety net.
       stream.mode = .waiting
       stream.task = Task { @MainActor [weak self] in
-        try? await Task.sleep(nanoseconds: 3_000_000_000)
+        try? await Task.sleep(nanoseconds: Self.homeWaitSafetyNanoseconds)
         await self?.waitForHome(sessionId)
       }
       streams[sessionId] = stream
       return
     }
     stream.mode = .subscribing(link)
-    // No answer at all: the home does not serve the scope.
+    // On a first timeout, fall back to temporary polling rather than
+    // permanently marking a slow relay host unsupported; a late snapshot still
+    // upgrades straight to live, and only a second timeout marks unsupported.
     stream.task = Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: Self.subscribeAnswerWaitNanoseconds)
-      guard let self, !Task.isCancelled, self.streams[sessionId]?.mode == .subscribing(link) else { return }
-      self.streams[sessionId]?.task = nil
-      self.markScopeUnsupported(sessionId, link: link)
+      guard let self, !Task.isCancelled,
+            var current = self.streams[sessionId],
+            current.mode == .subscribing(link) else { return }
+      current.task = nil
+      if current.resubscribeOnActivity {
+        self.streams[sessionId] = current
+        self.markScopeUnsupported(sessionId, link: link)
+      } else {
+        current.resubscribeOnActivity = true
+        self.streams[sessionId] = current
+        self.startPolling(sessionId, link: link)
+      }
     }
     streams[sessionId] = stream
   }
@@ -2084,6 +2338,10 @@ final class BotChatStreams {
     switch (type, stream.mode) {
     case ("chat_subscribe", .subscribing(let link)) where link.machineKey == machineKey && link.generation == generation:
       await receiveSnapshot(dict, sessionId: sessionId, link: link)
+    case ("chat_subscribe", .polling(let link)) where link.machineKey == machineKey && link.generation == generation && stream.resubscribeOnActivity:
+      // A slow snapshot that arrived after the subscribe wait timed out into
+      // temporary polling: upgrade straight back to live streaming.
+      await receiveSnapshot(dict, sessionId: sessionId, link: link)
     case ("chat_event", .live(let link)) where link.machineKey == machineKey && link.generation == generation:
       await receiveEvent(dict, sessionId: sessionId, link: link)
     default:
@@ -2102,7 +2360,9 @@ final class BotChatStreams {
     let decoded = await Task.detached(priority: .userInitiated) {
       chatThreadDecodeSnapshot(dict, hostSupportsChatLogV2: link.chatLogV2)
     }.value
-    guard var stream = streams[sessionId], stream.mode == .subscribing(link) else { return }
+    guard var stream = streams[sessionId],
+          stream.mode == .subscribing(link)
+            || (stream.mode == .polling(link) && stream.resubscribeOnActivity) else { return }
     stream.task?.cancel()
     stream.task = nil
     guard let decoded else {
@@ -2110,10 +2370,16 @@ final class BotChatStreams {
       markScopeUnsupported(sessionId, link: link)
       return
     }
-    if decoded.events.isEmpty && decoded.pinnedEvents.isEmpty {
-      // The home keeps no live subscription for an empty answer: there was
-      // nothing to follow there (yet), or it did not serve the scope. Never
-      // applied: an empty snapshot would blank a chat that has rows.
+    let emptyAnswer = decoded.events.isEmpty && decoded.pinnedEvents.isEmpty
+    // A resume with nothing new, or a scout that has not replied yet: the home
+    // follows the chat (it keeps a subscription on a transcript that is not
+    // written yet), so it streams from here with no polling — and still routes
+    // the empty snapshot so ChatThreadEngine clears its loading skeleton.
+    let expectsNoRows = (bot(stream.botId)?.status?.lastReplySeq ?? 0) == 0
+    if emptyAnswer && !decoded.resumed && !expectsNoRows {
+      // A chat that has replies answered empty: an older home that did not
+      // serve the scope. Never applied: an empty snapshot would blank a chat
+      // that has rows.
       if stream.resubscribeOnActivity {
         streams[sessionId] = stream
         markScopeUnsupported(sessionId, link: link)
@@ -2127,6 +2393,7 @@ final class BotChatStreams {
     stream.mode = .live(link)
     stream.stalled = false
     stream.resubscribeOnActivity = false
+    stream.acceptedEmptyLive = emptyAnswer && !decoded.resumed && expectsNoRows
     if !decoded.resumed || decoded.resumeKind == "sequence" { stream.legacySeq = nil }
     streams[sessionId] = stream
     if let key = sync.chatThreadKey(for: sessionId) {
@@ -2135,17 +2402,34 @@ final class BotChatStreams {
   }
 
   private func receiveEvent(_ dict: [String: Any], sessionId: String, link: BotChatLink) async {
-    guard let sync else { return }
     let seq = (dict["seq"] as? NSNumber)?.intValue
     if let seq, let last = streams[sessionId]?.legacySeq, seq <= last { return }
-    let decoded = await Task.detached(priority: .userInitiated) {
-      chatThreadDecodeLiveEvent(dict)
-    }.value
-    guard let decoded, streams[sessionId]?.mode == .live(link),
-          let key = sync.chatThreadKey(for: sessionId) else { return }
-    if let seq { streams[sessionId]?.legacySeq = seq }
-    sync.chatThreadRegistry.routeLive(decoded, key: key)
-    sync.applyChatSessionMetaModeUpdateIfNeeded(envelope: decoded.envelope, rawPayload: dict)
+    streams[sessionId]?.acceptedEmptyLive = false
+    let drainKey = LiveDrainKey(sessionId: sessionId, link: link)
+    pendingLive[drainKey, default: []].append(dict)
+    // One drain per (chat, link), in arrival order; rows that land meanwhile
+    // join the next batch instead of each taking its own hop, and a stale drain
+    // can never clear a replacement link's queued events.
+    guard drainingLive.insert(drainKey).inserted else { return }
+    defer { drainingLive.remove(drainKey) }
+    while let batch = pendingLive.removeValue(forKey: drainKey), !batch.isEmpty {
+      let decoded = await Task.detached(priority: .userInitiated) {
+        batch.map { chatThreadDecodeLiveEvent($0) }
+      }.value
+      guard let sync, streams[sessionId]?.mode == .live(link),
+            let key = sync.chatThreadKey(for: sessionId) else {
+        pendingLive.removeValue(forKey: drainKey)
+        return
+      }
+      for (raw, event) in zip(batch, decoded) {
+        guard let event else { continue }
+        let rowSeq = (raw["seq"] as? NSNumber)?.intValue
+        if let rowSeq, let last = streams[sessionId]?.legacySeq, rowSeq <= last { continue }
+        if let rowSeq { streams[sessionId]?.legacySeq = rowSeq }
+        sync.chatThreadRegistry.routeLive(event, key: key)
+        sync.applyChatSessionMetaModeUpdateIfNeeded(envelope: event.envelope, rawPayload: raw)
+      }
+    }
   }
 
   // MARK: The fallback: `bots.call`
@@ -2210,12 +2494,16 @@ final class BotChatStreams {
         guard current() != nil else { return }
         let events = (raw["events"] as? [[String: Any]]) ?? []
         if let next = (raw["nextCursor"] as? NSNumber)?.intValue { streams[sessionId]?.cursor = next }
-        for event in events {
-          guard let payload = event["payload"] as? [String: Any],
-                let live = await Task.detached(priority: .userInitiated, operation: { chatThreadDecodeLiveEvent(payload) }).value,
-                current() != nil,
-                let key = sync.chatThreadKey(for: sessionId) else { continue }
-          sync.chatThreadRegistry.routeLive(live, key: key)
+        let payloads = events.compactMap { $0["payload"] as? [String: Any] }
+        if !payloads.isEmpty {
+          // The whole page in one hop off the main thread.
+          let decoded = await Task.detached(priority: .userInitiated) {
+            payloads.compactMap { chatThreadDecodeLiveEvent($0) }
+          }.value
+          guard current() != nil else { return }
+          if let key = sync.chatThreadKey(for: sessionId) {
+            for live in decoded { sync.chatThreadRegistry.routeLive(live, key: key) }
+          }
         }
         // The home had nothing to follow when it was asked; it has now. The
         // snapshot it answers replaces what polling showed, so no row doubles.

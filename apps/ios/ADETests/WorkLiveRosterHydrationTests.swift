@@ -693,6 +693,64 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertEqual(service.rosterRevision, revision + 1)
   }
 
+  /// A streaming chat's roster deltas change only its preview and activity
+  /// time. They reach the rows through `RosterChatLiveMetaStore` and must not
+  /// publish or move `rosterRevision`: either one redraws every screen and
+  /// rebuilds Work and the Hub several times a second while a chat streams.
+  @MainActor
+  func testStreamingPreviewOnlyRosterDeltaUpdatesLiveMetaWithoutRosterRevision() {
+    let database = DatabaseService(baseURL: makeTemporaryDirectory())
+    let service = SyncService(database: database)
+    defer {
+      RosterChatLiveMetaStore.shared.removeAll()
+      database.close()
+    }
+    var chat = makeRosterChat(id: "chat-streaming", laneId: "lane-a")
+    chat.status = .running
+    chat.lifecycleUpdatedAt = "2026-12-14T10:00:00.000Z"
+    chat.lastActivityAt = "2026-12-14T10:00:01.000Z"
+    chat.preview = "Reading the"
+    var quiet = makeRosterChat(id: "chat-quiet", laneId: "lane-a")
+    quiet.lifecycleUpdatedAt = "2026-12-14T09:00:00.000Z"
+    quiet.lastActivityAt = "2026-12-14T09:00:00.000Z"
+    let roster = makeRoster(
+      projectId: "p",
+      name: "P",
+      lanes: [makeRosterLane(id: "lane-a", name: "A", branch: "main")],
+      chats: [chat, quiet]
+    )
+    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [roster]))
+    let revision = service.rosterRevision
+    let box = RosterChatLiveMetaStore.shared.box(for: chat.id)
+    XCTAssertEqual(box.meta?.preview, "Reading the")
+
+    var publishes = 0
+    let cancellable = service.objectWillChange.sink { _ in publishes += 1 }
+    defer { cancellable.cancel() }
+    var streamed = roster
+    streamed.chats[0].preview = "Reading the sync service"
+    streamed.chats[0].lastActivityAt = "2026-12-14T10:00:02.000Z"
+    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 2, changed: [streamed], removed: nil))
+    XCTAssertEqual(publishes, 0)
+    XCTAssertEqual(service.rosterRevision, revision)
+    XCTAssertEqual(box.meta?.preview, "Reading the sync service")
+    XCTAssertEqual(box.meta?.lastActivityAt, "2026-12-14T10:00:02.000Z")
+    // The rows are kept, so the next structural publish carries them.
+    XCTAssertEqual(service.rosterProjects.first?.chats.first?.preview, "Reading the sync service")
+
+    // A structural change (the turn ends) still publishes and moves the revision.
+    var ended = streamed
+    ended.chats[0].status = .idle
+    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 3, changed: [ended], removed: nil))
+    XCTAssertGreaterThan(publishes, 0)
+    XCTAssertEqual(service.rosterRevision, revision + 1)
+
+    // A time that reorders the project's chats is structural: the Hub sorts by it.
+    var reordered = ended
+    reordered.chats[1].lastActivityAt = "2026-12-14T11:00:00.000Z"
+    XCTAssertFalse(rosterChangeIsLiveMetaOnly(previous: [ended], next: [reordered]))
+  }
+
   @MainActor
   func testRosterCacheIsIsolatedByLegacyHostPortWhenProjectIdentityMatches() {
     let database = DatabaseService(baseURL: makeTemporaryDirectory())

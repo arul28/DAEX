@@ -228,6 +228,9 @@ struct BotScreen: View {
   @State private var openedHome: String?
   /// A wake for a held first message is running (one at a time).
   @State private var heldWaking = false
+  /// The scout's own computer this page is dialing (`MachineFleet.ensureLive`):
+  /// "Connecting…" until it is live, "offline" once the wait is over.
+  @State private var connectingHome: String?
   @State private var profileOpen = false
   @State private var settingsOpen = false
   @State private var headerClip: BotAvatarState = .signature
@@ -365,13 +368,23 @@ struct BotScreen: View {
         actionTitle: "Settings",
         action: { settingsOpen = true }
       )
+    } else if isConnecting(view) {
+      CtoStateCard(
+        look: legacy,
+        name: bot.name,
+        state: .thinking,
+        line: "Connecting…",
+        message: "Reaching \(view.label), where \(bot.name) lives."
+      )
     } else if view.offline {
       CtoStateCard(
         look: legacy,
         name: bot.name,
         state: .asleep,
         line: "Machine offline",
-        message: "\(bot.name) lives on \(view.label). It answers once that computer is back."
+        message: "\(bot.name) lives on \(view.label). It answers once that computer is back.",
+        actionTitle: "Try again",
+        action: { attempt += 1 }
       )
     } else {
       switch phase {
@@ -382,22 +395,9 @@ struct BotScreen: View {
         if let thread = fixture?.thread {
           thread
         } else {
-          WorkSessionDestinationView(
-            sessionId: summary.sessionId,
-            initialOpeningPrompt: nil,
-            initialSession: makePersonalChatSessionStub(summary),
-            initialChatSummary: summary,
-            transitionNamespace: nil,
-            isLive: view.live || view.resting,
-            navigationChrome: .embedded,
-            showsLaneActions: false,
-            navigationTitleOverride: bot.name,
-            compactComposer: true,
-            // One never-ending chat: new input redirects the running turn.
-            liveRedirectOnlySends: true
-          )
-          .environmentObject(syncService)
-          .id("\(view.fleetKey ?? "none")|\(summary.sessionId)")
+          BotChatStage(summary: summary, botName: bot.name, isLive: view.live || view.resting, sync: syncService)
+            .equatable()
+            .id("\(view.fleetKey ?? "none")|\(summary.sessionId)")
         }
       case .firstMessage:
         firstMessagePage(bot, view: view)
@@ -579,7 +579,12 @@ struct BotScreen: View {
     case .none:
       return
     case .machine:
-      guard view.live, let fleetKey = view.fleetKey else { return }
+      guard let fleetKey = view.fleetKey else { return }
+      guard view.live else {
+        await connectHome(fleetKey)
+        return
+      }
+      connectingHome = nil
       await ensure(bot, fleetKey: fleetKey)
     case .cloud:
       if view.live, let fleetKey = view.fleetKey {
@@ -610,6 +615,31 @@ struct BotScreen: View {
         return
       }
       phase = .firstMessage
+    }
+  }
+
+  /// Dials the scout's own computer when it is paired but not connected (it
+  /// is not in the person's connected set). The page's load runs again once
+  /// the link is up (its key holds `live`); a dial that has not answered by
+  /// then shows "offline" with Try again.
+  @MainActor
+  private func connectHome(_ fleetKey: String) async {
+    connectingHome = fleetKey
+    machineFleet.ensureLive(machineKey: fleetKey)
+    try? await Task.sleep(nanoseconds: Self.connectWaitNanoseconds)
+    guard !Task.isCancelled, connectingHome == fleetKey else { return }
+    connectingHome = nil
+  }
+
+  private static let connectWaitNanoseconds: UInt64 = 15_000_000_000
+
+  /// True while this page dials the scout's computer and that dial can still
+  /// answer (a machine that needs an update or the person never will).
+  private func isConnecting(_ view: BotHomeView) -> Bool {
+    guard view.kind == .machine, view.offline, let key = view.fleetKey, connectingHome == key else { return false }
+    switch machineFleet.connection(for: key)?.phase {
+    case .some(.needsUpdate), .some(.needsAttention): return false
+    default: return true
     }
   }
 
@@ -732,7 +762,7 @@ struct BotScreen: View {
   // MARK: Header
 
   private func statusPhrase(_ bot: BotSummary, view: BotHomeView) -> String? {
-    if view.offline { return "Machine offline" }
+    if view.offline { return isConnecting(view) ? "Connecting…" : "Machine offline" }
     if view.kind == .none { return "No home yet" }
     if live.awaitingInput || bot.status?.needsYou == true { return "Needs you" }
     if live.turnActive || (view.resting && bot.status?.working == true) { return live.liveStep ?? "Working" }
@@ -741,9 +771,40 @@ struct BotScreen: View {
   }
 
   private func headerClip(_ bot: BotSummary, view: BotHomeView) -> BotAvatarState {
-    if view.offline { return .still }
+    if view.offline { return isConnecting(view) ? .thinking : .still }
     if live.turnActive || (view.resting && bot.status?.working == true) { return .thinking }
     return headerClip
+  }
+}
+
+/// The scout's chat, apart from the page: a status change of the scout (the
+/// header's line, its badges) re-renders the page, never the thread.
+private struct BotChatStage: View, Equatable {
+  let summary: AgentChatSessionSummary
+  let botName: String
+  let isLive: Bool
+  let sync: SyncService
+
+  static func == (lhs: BotChatStage, rhs: BotChatStage) -> Bool {
+    lhs.summary == rhs.summary && lhs.botName == rhs.botName && lhs.isLive == rhs.isLive && lhs.sync === rhs.sync
+  }
+
+  var body: some View {
+    WorkSessionDestinationView(
+      sessionId: summary.sessionId,
+      initialOpeningPrompt: nil,
+      initialSession: makePersonalChatSessionStub(summary),
+      initialChatSummary: summary,
+      transitionNamespace: nil,
+      isLive: isLive,
+      navigationChrome: .embedded,
+      showsLaneActions: false,
+      navigationTitleOverride: botName,
+      compactComposer: true,
+      // One never-ending chat: new input redirects the running turn.
+      liveRedirectOnlySends: true
+    )
+    .environmentObject(sync)
   }
 }
 
