@@ -10,6 +10,7 @@ import {
 } from "./cuaMuscleMemory";
 
 const DAY_MS = 24 * 60 * 60_000;
+const opts = { surface: "windows_desktop" } as const;
 const key = { surface: "windows_desktop", scopeKey: "com.example.settings", goalKey: "Turn on dark mode" } as const;
 
 let home: string;
@@ -34,7 +35,7 @@ beforeEach(() => {
   connectCuaAnalytics({
     captureInternal: (event) => {
       sent.push(event);
-      return { accepted: true };
+      return { accepted: true, reason: "accepted" };
     },
     getExportConsentSince: () => new Date(0).toISOString(),
   }, "api");
@@ -55,27 +56,30 @@ describe("cua muscle memory", () => {
     const before = [settings, appearance, darkMode];
     const steps = before.map((element, index): CuaFlowStepInput => {
       const action = index === 2 ? "toggle" : "click";
-      const made = fingerprintElement(action, element, before);
+      const made = fingerprintElement(action, element, before, opts);
       if (!made.ok) throw new Error(made.reason);
-      return { action, target: made.fingerprint };
+      return { action, target: made.fingerprint, ...(action === "toggle" ? { to: true } : {}) };
     });
     expect(recordFlow({ ...key, steps }).recorded).toBe(true);
 
-    const nightTheme = button("Night Theme", { role: "CheckBox" });
+    const nightTheme = button("Night Theme", { role: "CheckBox", checked: false });
     const after = [nightTheme, button("Language"), appearance, settings];
     const first = lookupFlow(key)!;
-    expect(first.steps.map((step) => matchStep(step, after))).toEqual([
+    expect(first.steps.map((step) => matchStep(step, after, opts))).toEqual([
       { matched: true, element: settings, ref: "live:Settings" },
       { matched: true, element: appearance, ref: "live:Appearance" },
       { matched: false, reason: "missing_target" },
     ]);
-    const healed = fingerprintElement("toggle", nightTheme, after);
+    const healed = fingerprintElement("toggle", nightTheme, after, opts);
     if (!healed.ok) throw new Error(healed.reason);
     const heal = { flowId: first.flowId, stepIndex: 2, newFingerprint: healed.fingerprint, healMs: 800 };
     expect(recordHealedStep(heal).recorded).toBe(true);
 
     const second = lookupFlow(key)!;
-    expect(second.steps.map((step) => matchStep(step, after).matched)).toEqual([true, true, true]);
+    expect(second.steps.map((step) => matchStep(step, after, opts).matched)).toEqual([true, true, true]);
+    // The goal is "on". A switch that is on already must not be flipped back.
+    expect(matchStep(second.steps[2]!, after, opts)).toMatchObject({ toggle: "needed" });
+    expect(matchStep(second.steps[2]!, [{ ...nightTheme, checked: true }], opts)).toMatchObject({ toggle: "already_set" });
     recordReplayOutcome({ flowId: second.flowId, outcome: "hit", savedMs: 4_000 });
     expect(outcomes()).toEqual(["healed", "hit"]);
 
@@ -85,7 +89,7 @@ describe("cua muscle memory", () => {
   });
 
   it.each<[string, CuaLiveElement[], string]>([
-    ["a dialog on top", [button("Delete", { context: "Alice" }), { role: "AXSheet", title: "Are you sure?" }], "unexpected_modal"],
+    ["a sheet on top", [button("Delete", { context: "Alice" }), { role: "AXSheet", title: "Are you sure?" }], "unexpected_modal"],
     ["a Windows dialog on top", [button("Delete", { context: "Alice" }), { role: "Window", title: "Confirm", parentIndex: 0 }], "unexpected_modal"],
     ["two targets that fit", [button("Delete", { context: "Alice" }), button("Delete", { context: "Alice" })], "ambiguous_target"],
     ["only another row's button", [button("Delete", { context: "Bob" })], "missing_target"],
@@ -93,9 +97,33 @@ describe("cua muscle memory", () => {
     ["the same name in another role", [button("Delete", { context: "Alice", role: "Text" })], "missing_target"],
   ])("never clicks blind: %s", (_screen, live, reason) => {
     const step = { action: "click", target: { role: "button", label: "delete", context: "alice" } } as const;
-    expect(matchStep(step, live)).toEqual({ matched: false, reason });
-    expect(matchStep(step, [button("Delete", { context: "Alice" })]).matched).toBe(true);
-    expect(matchStep({ ...step, target: { ...step.target, dialogs: ["confirm"] } }, [button("Delete", { context: "Alice" })]).matched).toBe(false);
+    expect(matchStep(step, live, opts)).toEqual({ matched: false, reason });
+    expect(matchStep(step, [button("Delete", { context: "Alice" })], opts).matched).toBe(true);
+    // A row the recording did not have, too.
+    expect(matchStep({ action: "click", target: { role: "button", label: "delete" } }, live, opts).matched).toBe(false);
+  });
+
+  it("tells dialogs, long names and doubled Windows elements apart", () => {
+    const ok = button("OK", { frame: { x: 10, y: 10, width: 80, height: 24 } });
+    const confirm: CuaLiveElement = { role: "Window", title: "Confirm", parentIndex: 0, frame: { x: 0, y: 0, width: 300, height: 200 } };
+    // The driver lists an owned dialog under its owner and on its own.
+    const made = fingerprintElement("click", ok, [confirm, ok, { ...confirm }, { ...ok }], opts);
+    if (!made.ok) throw new Error(made.reason);
+    const step = { action: "click", target: made.fingerprint } as const;
+    expect(matchStep(step, [confirm, ok], opts).matched).toBe(true);
+    const second = { ...confirm, frame: { x: 40, y: 40, width: 300, height: 200 } };
+    expect(matchStep(step, [confirm, ok, second], opts)).toEqual({ matched: false, reason: "unexpected_modal" });
+    expect(matchStep(step, [ok], opts)).toEqual({ matched: false, reason: "missing_target" });
+    // A web page's list leaves dialogs out, so silence there is not "none".
+    expect(matchStep(step, [ok], { surface: "browser" })).toEqual({ matched: false, reason: "dialogs_unknown" });
+    expect(matchStep(step, [ok], { surface: "browser", dialogs: ["Confirm"] }).matched).toBe(true);
+
+    const long = "Quarterly report ".repeat(20);
+    const longName = fingerprintElement("click", button(`${long}A`), [button(`${long}A`)], opts);
+    if (!longName.ok) throw new Error(longName.reason);
+    const longStep = { action: "click", target: longName.fingerprint } as const;
+    expect(matchStep(longStep, [button(`${long}B`)], opts).matched).toBe(false);
+    expect(matchStep(longStep, [button(`${long}A`)], opts).matched).toBe(true);
   });
 
   it("never writes a secret, a typed value, or the goal to disk or to analytics", () => {
@@ -109,18 +137,37 @@ describe("cua muscle memory", () => {
       { action: "fill", target: { role: "input", label: "Workspace" }, sensitive: true },
       { action: "click", target: { role: "button", label: `Copy ${apiKey}` } },
       { action: "press", target: {}, key: "h" },
+      { action: "press", target: {}, key: "Shift+H" },
+      { action: "fill", target: { role: "input", identifier: "userPin" } },
+      { action: "fill", target: { role: "input", label: "Enter the 6-digit code" } },
     ];
     for (const step of refused) expect(saveFlow("refused", [step])).toEqual({ recorded: false, reason: "sensitive_input" });
+    const keypad = ["1", "9", "8", "4"].map((label): CuaFlowStepInput => ({ action: "click", target: { role: "button", label } }));
+    expect(recordFlow({ ...key, steps: keypad })).toEqual({ recorded: false, reason: "sensitive_input" });
     expect(fs.existsSync(cacheDir())).toBe(false);
 
-    const note = { tagName: "div", role: "textbox", label: secret, text: secret, testId: "note", value: secret };
-    expect(fingerprintElement("fill", note, [note])).toEqual({ ok: true, fingerprint: { role: "textbox", identifier: "note" } });
-    expect(fingerprintElement("fill", { role: "EditText", label: "Entry", password: true }, []).ok).toBe(false);
-    const keyButton = button(`Copy AKIA${"ABCD".repeat(4)}`);
-    expect(fingerprintElement("click", keyButton, [keyButton]).ok).toBe(false);
+    const web = { surface: "browser", dialogs: [] } as const;
+    const note: CuaLiveElement = { tagName: "div", role: null, label: secret, text: secret, testId: "note" };
+    expect(fingerprintElement("click", note, [note], web)).toEqual({ ok: true, fingerprint: { role: "div", identifier: "note" } });
+    const editor: CuaLiveElement = { role: "AXTextArea", title: "Note", value: secret };
+    const typed: CuaLiveElement = { role: "AXStaticText", value: secret, parentIndex: 0 };
+    const keyDialog: CuaLiveElement = { role: "AXSheet", title: `Your key AKIA${"ABCD".repeat(4)}` };
+    const unlock: CuaLiveElement = { role: "TextField", label: "Unlock", metadata: { role_description: "secure text field" } };
+    for (const [element, live] of [
+      [typed, [editor, typed]],
+      [button("OK"), [button("OK"), keyDialog]],
+      [unlock, [unlock]],
+      [{ role: "EditText", label: "Entry", password: true }, []],
+      [{ role: "AppCompatAutoCompleteTextView", text: secret }, []],
+    ] as Array<[CuaLiveElement, CuaLiveElement[]]>) {
+      expect(fingerprintElement("click", element, live, opts).ok).toBe(false);
+    }
 
     const leaky = { action: "fill", target: { role: "input", label: "City", value: secret }, value: secret, text: secret, expect: { kind: "appears", label: secret } };
-    const saved = saveFlow(`Log in with ${secret}`, [leaky as CuaFlowStepInput]);
+    const saved = saveFlow(`Log in with ${secret}`, [
+      leaky as CuaFlowStepInput,
+      { action: "press", target: {}, key: "Enter", expect: { kind: "appears", label: secret } },
+    ]);
     if (!saved.recorded) throw new Error(saved.reason);
     const heal = (newFingerprint: object) => recordHealedStep({ flowId: saved.flowId, stepIndex: 0, newFingerprint, healMs: 1 });
     expect(heal({ role: "input", label: "Password" })).toEqual({ recorded: false, reason: "sensitive_input" });

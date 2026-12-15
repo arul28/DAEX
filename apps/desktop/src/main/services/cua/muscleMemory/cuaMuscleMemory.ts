@@ -23,6 +23,7 @@ import type {
   CuaFlowKey,
   CuaFlowStep,
   CuaFlowStepInput,
+  CuaRecordRefusal,
   CuaRecordResult,
   CuaTargetFingerprint,
 } from "../../../../shared/types/cuaMuscleMemory";
@@ -30,13 +31,13 @@ import { recordCuaError, recordCuaReplay } from "../../analytics/cuaProductAnaly
 import { resolveAdeHomeForOwnership } from "../../chat/chatRuntimeOwnership";
 import { isRecord } from "../../shared/utils";
 import { writeFileAtomic } from "../../state/durableFile";
-import { cleanFingerprint, cleanStep } from "./stepFingerprint";
+import { withSyncFileLock } from "../../state/syncFileLock";
+import { cleanSteps } from "./stepFingerprint";
 
 export { fingerprintElement, matchStep } from "./stepFingerprint";
 
 const FORMAT_VERSION = 1;
 const MAX_FLOWS = 500;
-const MAX_STEPS = 40;
 const MAX_FILE_BYTES = 64 * 1024;
 const UNUSED_TTL_MS = 30 * 24 * 60 * 60_000;
 const SWEEP_INTERVAL_MS = 24 * 60 * 60_000;
@@ -105,15 +106,10 @@ function parseFlow(text: string): StoredFlow | null {
   const raw: unknown = JSON.parse(text);
   if (!isRecord(raw) || raw.v !== FORMAT_VERSION || !Array.isArray(raw.steps)) return null;
   if (typeof raw.revision !== "string" || !/^[0-9a-f]{8}$/.test(raw.revision)) return null;
-  if (!raw.steps.length || raw.steps.length > MAX_STEPS) return null;
-  const steps: CuaFlowStep[] = [];
-  for (const input of raw.steps) {
-    const step = cleanStep(input);
-    if (!step.ok) return null;
-    steps.push(step.value);
-  }
+  const steps = cleanSteps(raw.steps);
+  if (!steps.ok) return null;
   const misses = typeof raw.misses === "number" && raw.misses > 0 ? raw.misses : 0;
-  return { v: FORMAT_VERSION, revision: raw.revision, misses, steps };
+  return { v: FORMAT_VERSION, revision: raw.revision, misses, steps: steps.value };
 }
 
 /** The flow, or null when there is none to use. A damaged file is deleted: it is a cache. */
@@ -142,15 +138,28 @@ function read(name: string, surface: CuaSurface): StoredFlow | null {
   return null;
 }
 
-function write(name: string, surface: CuaSurface, flow: StoredFlow): boolean {
+/** Why the flow could not be saved, or null when it was. */
+function write(name: string, surface: CuaSurface, flow: StoredFlow): CuaRecordRefusal | null {
+  const text = JSON.stringify(flow);
+  // `read` takes a larger file for a damaged one.
+  if (Buffer.byteLength(text) > MAX_FILE_BYTES) return "invalid_flow";
   try {
-    fs.mkdirSync(cacheDir(), { recursive: true, mode: 0o700 });
-    writeFileAtomic(filePathOf(name), JSON.stringify(flow), { mode: 0o600 });
-    return true;
+    writeFileAtomic(filePathOf(name), text, { mode: 0o600 });
+    return null;
   } catch {
     recordCuaError({ surface, errorCode: "muscle_memory_write_failed" });
-    return false;
+    return "storage_failed";
   }
+}
+
+/** One read-change-write at a time across the processes that share this home, so none undoes another's. */
+function locked<T>(surface: CuaSurface, change: () => T): T {
+  try {
+    fs.mkdirSync(cacheDir(), { recursive: true, mode: 0o700 });
+  } catch {
+    recordCuaError({ surface, errorCode: "muscle_memory_write_failed" });
+  }
+  return withSyncFileLock(`${cacheDir()}.lock`, change);
 }
 
 // ── Limits ─────────────────────────────────────────────────────────────────
@@ -179,11 +188,10 @@ function prune(keep: number): number {
     }
     const surface = surfaceOfFile(name);
     const stale = sweptAt - usedAt > UNUSED_TTL_MS;
+    if (surface && !stale) flows.push({ name, surface, usedAt });
+    else if (surface && drop(name, surface)) pruned += 1;
     // Anything else here is a temp file a crash left behind.
-    if (!surface) {
-      if (stale) remove(name, null);
-    } else if (!stale) flows.push({ name, surface, usedAt });
-    else if (drop(name, surface)) pruned += 1;
+    else if (!surface && stale) remove(name, null);
   }
   flows.sort((a, b) => a.usedAt - b.usedAt);
   for (const { name, surface } of flows.slice(0, Math.max(0, flows.length - keep))) {
@@ -211,35 +219,27 @@ export function lookupFlow(key: CuaFlowKey): CuaFlow | null {
   return { flowId: flowIdOf(name, flow.revision), surface: key.surface, steps: flow.steps };
 }
 
-/**
- * Saves a flow that just worked, over any earlier one for the same goal. One
- * step that cannot be stored refuses the whole flow: a replay with a hole in
- * it would act on the wrong screen.
- */
+/** Saves a flow that just worked, over any earlier one for the same goal. */
 export function recordFlow(input: CuaFlowKey & { steps: readonly CuaFlowStepInput[] }): CuaRecordResult {
+  const { surface } = input;
   const name = fileNameOf(input);
-  if (!name || !input.steps.length || input.steps.length > MAX_STEPS) return { recorded: false, reason: "invalid_flow" };
-  const steps: CuaFlowStep[] = [];
-  for (const candidate of input.steps) {
-    const step = cleanStep(candidate);
-    if (!step.ok) return { recorded: false, reason: step.reason };
-    steps.push(step.value);
-  }
-  const files = listFiles();
-  const added = files.includes(name) ? 0 : 1;
-  if (files.length + added > MAX_FLOWS || Date.now() - sweptAt > SWEEP_INTERVAL_MS) prune(MAX_FLOWS - added);
+  if (!name) return { recorded: false, reason: "invalid_flow" };
+  const steps = cleanSteps(input.steps);
+  if (!steps.ok) return { recorded: false, reason: steps.reason };
   const revision = randomBytes(4).toString("hex");
-  if (!write(name, input.surface, { v: FORMAT_VERSION, revision, misses: 0, steps })) {
-    return { recorded: false, reason: "storage_failed" };
-  }
-  return { recorded: true, flowId: flowIdOf(name, revision) };
+  const refusal = locked(surface, () => {
+    const files = listFiles();
+    const added = files.includes(name) ? 0 : 1;
+    if (files.length + added > MAX_FLOWS || Date.now() - sweptAt > SWEEP_INTERVAL_MS) prune(MAX_FLOWS - added);
+    return write(name, surface, { v: FORMAT_VERSION, revision, misses: 0, steps: steps.value });
+  });
+  return refusal ? { recorded: false, reason: refusal } : { recorded: true, flowId: flowIdOf(name, revision) };
 }
 
 /** The flow this id still names, or null when it was dropped or recorded again. */
-function readCurrent(flowId: string): { name: string; surface: CuaSurface; flow: StoredFlow } | null {
-  const id = parseFlowId(flowId);
-  const flow = id && read(id.name, id.surface);
-  return flow && flow.revision === id.revision ? { name: id.name, surface: id.surface, flow } : null;
+function readCurrent(id: { name: string; surface: CuaSurface; revision: string }): StoredFlow | null {
+  const flow = read(id.name, id.surface);
+  return flow?.revision === id.revision ? flow : null;
 }
 
 /** Replaces one step's target after a model found it again, so the next run matches. */
@@ -249,17 +249,21 @@ export function recordHealedStep(input: {
   newFingerprint: CuaTargetFingerprint;
   healMs: number;
 }): CuaRecordResult {
-  const current = readCurrent(input.flowId);
-  if (!current) return { recorded: false, reason: "flow_replaced" };
-  const { name, surface, flow } = current;
-  const step = flow.steps[input.stepIndex];
-  if (!step) return { recorded: false, reason: "invalid_flow" };
-  const target = cleanFingerprint(step.action, input.newFingerprint);
-  if (!target.ok) return { recorded: false, reason: target.reason };
-  const steps = flow.steps.map((kept, index) => (index === input.stepIndex ? { ...step, target: target.value } : kept));
-  if (!write(name, surface, { ...flow, misses: 0, steps })) return { recorded: false, reason: "storage_failed" };
-  recordCuaReplay({ surface, outcome: "healed", stepCount: steps.length, healMs: input.healMs });
-  return { recorded: true, flowId: input.flowId };
+  const id = parseFlowId(input.flowId);
+  if (!id) return { recorded: false, reason: "flow_replaced" };
+  return locked(id.surface, () => {
+    const flow = readCurrent(id);
+    if (!flow) return { recorded: false, reason: "flow_replaced" };
+    if (!flow.steps[input.stepIndex]) return { recorded: false, reason: "invalid_flow" };
+    const steps = cleanSteps(flow.steps.map((step, index) => (
+      index === input.stepIndex ? { ...step, target: input.newFingerprint } : step
+    )));
+    if (!steps.ok) return { recorded: false, reason: steps.reason };
+    const refusal = write(id.name, id.surface, { ...flow, misses: 0, steps: steps.value });
+    if (refusal) return { recorded: false, reason: refusal };
+    recordCuaReplay({ surface: id.surface, outcome: "healed", stepCount: flow.steps.length, healMs: input.healMs });
+    return { recorded: true, flowId: input.flowId };
+  });
 }
 
 /**
@@ -269,16 +273,15 @@ export function recordHealedStep(input: {
 export function recordReplayOutcome(input: { flowId: string; outcome: "hit" | "miss"; savedMs?: number | null }): void {
   const id = parseFlowId(input.flowId);
   if (!id) return;
-  const current = readCurrent(input.flowId);
-  recordCuaReplay({
-    surface: id.surface,
-    outcome: input.outcome,
-    stepCount: current?.flow.steps.length,
-    savedMs: input.outcome === "hit" ? input.savedMs : null,
+  const { outcome } = input;
+  locked(id.surface, () => {
+    const flow = readCurrent(id);
+    const stepCount = flow?.steps.length;
+    recordCuaReplay({ surface: id.surface, outcome, stepCount, savedMs: outcome === "hit" ? input.savedMs : null });
+    if (!flow) return;
+    const misses = outcome === "hit" ? 0 : flow.misses + 1;
+    if (misses >= MAX_MISSES_IN_A_ROW) drop(id.name, id.surface, stepCount);
+    // The write also moves the modified time, which is what "last used" is.
+    else write(id.name, id.surface, { ...flow, misses });
   });
-  if (!current) return;
-  const misses = input.outcome === "hit" ? 0 : current.flow.misses + 1;
-  if (misses >= MAX_MISSES_IN_A_ROW) drop(id.name, id.surface, current.flow.steps.length);
-  // The write also moves the modified time, which is what "last used" is.
-  else write(id.name, id.surface, { ...current.flow, misses });
 }

@@ -71,7 +71,10 @@ Capturing is not proof: only an explicit proof call files a record.
   unused or three failed runs in a row drops one.
 - `stepFingerprint.ts`: `fingerprintElement` names a target by role, label, app
   id, row and open dialogs, never by position; `matchStep` finds it again or
-  refuses (`unexpected_modal`, `missing_target`, `ambiguous_target`).
+  refuses (`unexpected_modal`, `missing_target`, `ambiguous_target`,
+  `dialogs_unknown`). Only the macOS and Windows desktop lists show dialogs, so
+  a caller on any other surface passes the open ones. A `toggle` step saves the
+  wanted state, and the match says when the switch is set already.
 - Shared: `apps/desktop/src/shared/types/cuaMuscleMemory.ts`.
 
 ### Action rows in the transcript
@@ -134,7 +137,9 @@ same broker.
 
 - **Muscle memory never stores typed text.** A `fill` step names the field and
   the caller brings the value. A password, code, card or token field, or a
-  label that holds a key, refuses the whole flow. It is a cache, not a skill:
+  label that holds a key, refuses the whole flow. Windows and web lists do not
+  say that a field hides its text, so there only its name gives it away; a
+  caller that knows sets `sensitive` or `password`. It is a cache, not a skill:
   keep it out of projects and prompts.
 - **Capture is not proof.** `screenshot_environment` / `record_environment`
   take `proof: false` by default and write to `.ade/cache/tmp/computer-use/`;

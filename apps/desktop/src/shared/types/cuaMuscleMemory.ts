@@ -24,7 +24,7 @@ export type CuaTargetFingerprint = {
   identifier?: string;
   /** The row or container that tells this target from its twins ("alice's row"). */
   context?: string;
-  /** The names of the dialogs that were open; "" is a dialog without a name. */
+  /** The name of each dialog that was open; "" is a dialog without a name. */
   dialogs?: string[];
 };
 
@@ -33,7 +33,9 @@ export type CuaFlowStep = {
   target: CuaTargetFingerprint;
   /** `press` only: a named key or a shortcut, never a typed character. */
   key?: string;
-  /** What the caller should see after the step. */
+  /** `toggle` only, and required there: on or off after the step. A blind second toggle undoes the first. */
+  to?: boolean;
+  /** What the caller should see after the step. `label` is dropped once text was typed: it may repeat it. */
   expect?: { kind: CuaStepExpectation; label?: string };
 };
 
@@ -54,6 +56,8 @@ export type CuaFlow = {
   surface: CuaSurface;
   steps: CuaFlowStep[];
 };
+
+type CuaLiveFrame = { x: number; y: number; width: number; height: number };
 
 /**
  * A live element of any surface. The browser, App Control, desktop, iOS and
@@ -78,24 +82,42 @@ export type CuaLiveElement = {
   context?: string | null;
   enabled?: boolean | null;
   disabled?: boolean | null;
+  checked?: boolean | null;
+  /** The field hides its text. */
   password?: boolean | null;
+  /** The user can type into it. Guessed from the role when absent. */
+  editable?: boolean | null;
   parentIndex?: number | null;
+  frame?: CuaLiveFrame | null;
+  bounds?: CuaLiveFrame | null;
+  metadata?: Record<string, unknown> | null;
 };
 
 export type CuaMatchOptions = {
+  surface: CuaSurface;
   /**
-   * The names of the dialogs open now. Pass it when the surface knows better
-   * than its element list: a web page's interactive elements leave the dialog
-   * itself out. Without it, dialogs are found by role.
+   * The name of each dialog open now. Only the macOS and Windows desktop lists
+   * show dialogs on their own; every other surface must pass this, `[]` for none.
    */
   dialogs?: readonly string[];
 };
 
-export type CuaMatchRefusal = "unexpected_modal" | "missing_target" | "ambiguous_target";
+export type CuaMatchRefusal =
+  | "unexpected_modal"
+  | "missing_target"
+  | "ambiguous_target"
+  /** This surface's element list does not show dialogs, and the caller passed none. */
+  | "dialogs_unknown";
 
 export type CuaStepMatch<E extends CuaLiveElement = CuaLiveElement> =
-  /** `element` is null only for a key press that names no target. */
-  | { matched: true; element: E | null; ref: string | null }
+  | {
+      matched: true;
+      /** Null only for a key press that names no target. */
+      element: E | null;
+      ref: string | null;
+      /** `toggle` only. `already_set`: do not act. `unknown`: the surface does not say; look first. */
+      toggle?: "needed" | "already_set" | "unknown";
+    }
   | { matched: false; reason: CuaMatchRefusal };
 
 export type CuaRecordRefusal =
@@ -106,6 +128,7 @@ export type CuaRecordRefusal =
   | "unidentifiable_target"
   /** More than one live element fits the fingerprint. */
   | "ambiguous_target"
+  | "dialogs_unknown"
   /** The flow was dropped, or recorded again, since it was looked up. */
   | "flow_replaced"
   | "storage_failed";
