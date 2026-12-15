@@ -50,7 +50,7 @@ import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, type FreeModel
 import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
 import { fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
-import { readRefusal, relayHeaders, relayPlain, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
+import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
 import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
@@ -522,13 +522,15 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   await countCall();
 
   const askGravityModel = async (): Promise<Response> => {
-    // Only the wait for a stream's start is bounded: a plain call answers once the model is done.
+    // Only the wait for a stream's first data is bounded: a plain call answers once the model is done.
     const late = new AbortController();
     const timer = outgoing.stream === true
       ? setTimeout(() => late.abort(new Error("Gravity didn't start its answer in time.")), GRAVITY_STREAM_START_MS)
       : undefined;
+    // The person stopped the turn: Gravity stops too.
+    const signal = AbortSignal.any([request.signal, late.signal]);
     try {
-      return await fetch(`${(env.GRAVITY_INFERENCE_BASE?.trim() || DEFAULT_INFERENCE_BASE).replace(/\/+$/, "")}/chat/completions`, {
+      const answer = await fetch(`${(env.GRAVITY_INFERENCE_BASE?.trim() || DEFAULT_INFERENCE_BASE).replace(/\/+$/, "")}/chat/completions`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${env.GRAVITY_INFERENCE_KEY!.trim()}`,
@@ -536,9 +538,9 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
           accept: outgoing.stream === true ? "text/event-stream" : "application/json",
         },
         body: JSON.stringify(outgoing),
-        // The person stopped the turn: Gravity stops too.
-        signal: AbortSignal.any([request.signal, late.signal]),
+        signal,
       });
+      return await startedStream(answer, signal);
     } finally {
       clearTimeout(timer);
     }

@@ -68,9 +68,9 @@ function Stats() {
 }
 
 const FREE = [
-  { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", context: "1M context", note: "The newest DeepSeek Flash, and where new free chats start." },
-  { id: "x-zhipu-color", name: "GLM 5.3 Flash", context: "200K context", note: "Built-in coding model ready the second you open DAEX." },
-  { id: "deepseek", name: "DeepSeek V4.1 Flash 1017", context: "1M context", note: "Fast edits, full-repo reads, and multi-file fixes with zero API setup." },
+  { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", context: "128K context", note: "The newest DeepSeek Flash, and where new free chats start." },
+  { id: "x-zhipu-color", name: "GLM 5.3 Flash", context: "128K context", note: "Built-in coding model ready the second you open DAEX." },
+  { id: "deepseek", name: "DeepSeek V4.1 Flash 1017", context: "128K context", note: "Fast edits, full-repo reads, and multi-file fixes with zero API setup." },
 ];
 
 /** Clean editorial cards for the built-in Free Models (no fake app picker chrome). */

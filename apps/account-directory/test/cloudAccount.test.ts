@@ -12048,6 +12048,11 @@ describe("ADE Free Models", () => {
         setting("free_models_fallback", "only");
       }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      // Headers alone are no answer: the start limit holds until the stream's first data.
+      ["Gravity opens a stream and sends nothing for a minute: the fallback answers", [() => new Response(new ReadableStream({
+        pull: () => { vi.advanceTimersByTime(60_000); vi.useRealTimers(); return new Promise<void>(() => undefined); },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })], () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
+      ["Gravity ends a stream with nothing in it: the fallback answers", [() => new Response(new ReadableStream({ start: (controller) => controller.close() }), { headers: { "content-type": "text/event-stream" } })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
       // Gravity's own refusals as it sends them (live 2026-12-15): no code, the status and the message say it.
       ["Gravity's limit for the person or the account: the fallback answers", [GRAVITY_SAYS(429, "Rate limit exceeded.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
       ["Gravity refuses DAEX's key: the fallback answers", [GRAVITY_SAYS(401, "Invalid inference API key.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],

@@ -266,17 +266,16 @@ struct WorkModelPickerSheet: View {
     scoped = PickerCatalog(groups: groups, freeGroups: freeGroups(scopedMain: groups))
   }
 
+  /// The DAEX version of the computer the chat's free model runs on. Nil when not known.
+  private var freeModelsHostVersion: String? {
+    if let connection = freeModelsHost as? MachineConnection { return connection.hostAppVersion }
+    guard freeModelsHost === syncService else { return nil }
+    return syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
+  }
+
   /// The account's DAEX Free Models, without one the chat's computer is too old to run.
   private var offeredAdeFree: CloudFreeModelsState? {
-    let version: String?
-    if let connection = freeModelsHost as? MachineConnection {
-      version = connection.hostAppVersion
-    } else if freeModelsHost === syncService {
-      version = syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
-    } else {
-      version = nil
-    }
-    return accountStore.account?.freeModels?.runnable(onVersion: version)
+    accountStore.account?.freeModels?.runnable(onVersion: freeModelsHostVersion)
   }
 
   /// The Free page lists the free machine's models only. Until that machine
@@ -577,8 +576,8 @@ struct WorkModelPickerSheet: View {
     // survives, so neither can be assumed constant for the sheet's lifetime.
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
-    // The account's ADE Free Models answer (a consent, a country) moves their rows.
-    .onChange(of: accountStore.account?.freeModels) { _, _ in rescopeCatalog() }
+    // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
+    .onChange(of: offeredAdeFree) { _, _ in rescopeCatalog() }
     .alert("This model is not available in this chat", isPresented: $blockedFreeModelNotice) {
       Button("OK", role: .cancel) {}
     } message: {
@@ -1213,6 +1212,11 @@ struct WorkModelPickerSheet: View {
   /// In a chat that reports to its parent, an ADE Free Model says why and
   /// opens no sheet.
   private func opensFreeModelsLock(_ model: WorkModelOption) -> Bool {
+    // The computer's version arrived after the row was listed: the list drops the row, and nothing is picked.
+    if !workComputerRunsAdeFreeModel(model.id, version: freeModelsHostVersion) {
+      rescopeCatalog()
+      return true
+    }
     if adeFreeModelsBlockedInChat, workIsAdeFreeModel(model.id) {
       blockedFreeModelNotice = true
       return true
