@@ -3,7 +3,7 @@ import type { ProductAnalyticsCapture, ProductAnalyticsCaptureResult } from "../
 
 const captureProblem = vi.hoisted(() => vi.fn());
 vi.mock("../../../shared/sentry/capture", async (original) => ({
-  ...await original<typeof import("../../../shared/sentry/capture")>(),
+  ...await original<object>(),
   captureProblem,
 }));
 
