@@ -9,6 +9,7 @@ import {
   readGitOriginUrl as readGitConfigOriginForIdentity,
   readGitOriginUrlFromConfigOrGit,
   readGitOriginUrlWithoutGit,
+  readCheckoutOrigins,
 } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import {
   resolveMachineAdeLayout,
@@ -322,7 +323,10 @@ function selfContainedOrigin(rootPath: string): string | undefined {
   // An SSH alias host ssh has not resolved yet waits for no process here: it
   // reads as unsettled (the saved origin stands) while a background lookup
   // answers for the next read.
-  const raw = readGitOriginUrlWithoutGit(rootPath);
+  return rememberOrigin(rootPath, readGitOriginUrlWithoutGit(rootPath), now);
+}
+
+function rememberOrigin(rootPath: string, raw: string | undefined, now: number): string | undefined {
   const canonical = raw ? resolveCanonicalGitOrigin(raw, { lookup: "cached" }) : null;
   const url = canonical && !canonical.lookupFailed ? canonical.url ?? undefined : undefined;
   if (fileOriginChecks.size >= ORIGIN_CACHE_LIMIT) fileOriginChecks.clear();
@@ -390,6 +394,10 @@ function withCanonicalOrigin(record: ProjectRecord, options: { readFolder?: bool
   const gitOriginUrl = (readFolder ? selfContainedOrigin(record.rootPath) : undefined)
     ?? saved
     ?? (readFolder ? readGitConfigOriginForIdentity(record.rootPath) : null);
+  return withResolvedOrigin(record, gitOriginUrl);
+}
+
+function withResolvedOrigin(record: ProjectRecord, gitOriginUrl: string | null): ProjectRecord {
   if (gitOriginUrl === record.gitOriginUrl) return record;
   // Another repository now (not a rename): its old account links would send
   // work meant for the old repository here, so they are left out.
@@ -454,7 +462,8 @@ export class ProjectRegistry {
     return this.layout.projectsPath;
   }
 
-  list(): ProjectRecord[] {
+  list(options?: { skipOrigins?: boolean }): ProjectRecord[] {
+    if (options?.skipOrigins) return this.read().projects;
     // Each record reads its origin from the project's git config (mtime-cached);
     // a refused project's folder is not read, and keeps its saved origin.
     return this.read().projects.map((record) =>
@@ -467,6 +476,26 @@ export class ProjectRegistry {
    */
   setFolderReadSkip(skip: (projectId: ProjectId, rootPath: string) => boolean): void {
     this.folderReadSkip = skip;
+  }
+
+  /** Same precedence and account-link check as list(), without a serial
+   * .git/config walk on the RPC thread when the file cache is cold. */
+  async listForRpc(): Promise<ProjectRecord[]> {
+    const records = this.read().projects;
+    const now = Date.now();
+    return Promise.all(records.map(async (record) => {
+      const { rootPath } = record;
+      if (this.folderReadSkip(record.projectId, rootPath)) return withCanonicalOrigin(record, { readFolder: false });
+      const cached = fileOriginChecks.get(rootPath);
+      if (cached && now - cached.at < FILE_ORIGIN_RECHECK_MS && (cached.url || record.gitOriginUrl)) {
+        return withCanonicalOrigin(record);
+      }
+      const origins = await readCheckoutOrigins(rootPath);
+      const url = rememberOrigin(rootPath, origins.simple, now)
+        ?? canonicalGitOriginUrl(record.gitOriginUrl)
+        ?? canonicalGitOriginUrl(origins.raw ?? null);
+      return withResolvedOrigin(record, url);
+    }));
   }
 
   listRecent(): ProjectRecord[] {

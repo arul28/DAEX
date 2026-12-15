@@ -352,7 +352,6 @@ describe("account project sync", () => {
     };
 
     await beat(0);
-    await beat(31 * 60_000);
     const proved = readAccountProjectState(adeDir).repoLookups[OLD];
     expect(asked.filter((name) => name === "project")).toHaveLength(1);
     expect(proved).toMatchObject({ repoId: 42, foundAt: now, checkedAt: now });

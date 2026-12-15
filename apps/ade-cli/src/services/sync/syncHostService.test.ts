@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { DesktopPairedMachineStore } from "../../../../desktop/src/main/services/remoteRuntime/syncPairedMachineStore";
+import { openPairedSyncConnection } from "../../../../desktop/src/main/services/remoteRuntime/syncRuntimeTransport";
 import { createSign, generateKeyPairSync } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { createRequire } from "node:module";
@@ -1148,6 +1150,68 @@ describe("sync host account authentication", () => {
       },
     }));
   }
+
+  it("requires paired relay authorization after sealed adoption on the same socket", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const secretsDir = path.join(projectRoot, "secrets");
+    const pinStore = createSyncPinStore({ filePath: path.join(secretsDir, "sync-pin.json") });
+    const pairingSecretsPath = path.join(secretsDir, "sync-paired-devices.json");
+    const pairingStore = createSyncPairingStore({ filePath: pairingSecretsPath, pinStore });
+    const machineIdentitySigningStore = createMachineIdentitySigningStore({ filePath: path.join(secretsDir, "identity.json") });
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    const base = createHostArgs(projectRoot, []);
+    const host = createSyncHostService({
+      ...base,
+      deviceRegistryService: { ...base.deviceRegistryService, upsertPeerMetadata: vi.fn() },
+      ...accountDependencies(),
+      pinStore,
+      pairingStore,
+      pairingSecretsPath,
+      machineIdentitySigningStore,
+      sharedListener: listener,
+      discoveryEnabled: false,
+    } as unknown as Parameters<typeof createSyncHostService>[0]);
+    const sockets: WebSocket[] = [];
+    try {
+      const port = await host.waitUntilListening();
+      const createWebSocket = () => {
+        const socket = new WebSocket(`ws://127.0.0.1:${port}`, {
+          headers: { [SYNC_RELAY_BRIDGE_PROOF_HEADER]: listener.getRelayBridgeProof() },
+        });
+        sockets.push(socket);
+        return socket;
+      };
+      const store = new DesktopPairedMachineStore({ filePath: path.join(secretsDir, "desktop.json") });
+      const endpoint = "wss://relay.example/connect/machine-studio";
+      const token = await mintAccountToken();
+      const pair = () => store.pairWithAccountMachine({
+        machineKey: "machine-studio",
+        deviceId: "host-device-1",
+        name: "Studio",
+        platform: "macOS",
+        deviceType: "desktop",
+        pubkey: `ed25519:${machineIdentitySigningStore.getOrCreate().publicKeyRawBase64}`,
+        online: true,
+        lastSeenAt: Date.now(),
+        reachableEndpoints: [{ kind: "relay", url: endpoint }],
+      }, token, "Desktop", { createWebSocket, relayBaseUrls: ["https://relay.example"], accountOwnerUserId: ownerUserId });
+      const connection = await openPairedSyncConnection({
+        credentials: await pair(), endpoint, createWebSocket, relayAccountToken: token,
+      });
+      expect(connection.hello.brain.deviceId).toBe("host-device-1");
+      expect(sockets).toHaveLength(1);
+      connection.close();
+      await expect(openPairedSyncConnection({
+        credentials: await pair(), endpoint, createWebSocket, relayAccountToken: await mintAccountToken("other-user"),
+      })).rejects.toMatchObject({ code: "PAIRED_RUNTIME_RELAY_AUTH_REQUIRED" });
+      expect(sockets).toHaveLength(2);
+    } finally {
+      for (const socket of sockets) socket.close();
+      await host.dispose();
+      await listener.close();
+      cleanup();
+    }
+  });
 
   it("authenticates a signed sealed account hello over direct transport and seals hello_ok", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();

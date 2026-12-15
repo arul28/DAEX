@@ -6,10 +6,22 @@ import {
   findLinkedLaneWorktreeRoot,
   gitCommonDirOf,
   linkedWorktreeParentRoot,
+  parseGitDirPointer,
   readGitDirPointer,
   realpathIfExists,
 } from "../../../../../ade-cli/src/services/projects/projectRoots";
 import { pathsEqual } from "../shared/pathCompare";
+
+export async function resolveGitMetadataDirectoryAsync(projectRoot: string): Promise<string | null> {
+  try {
+    const gitPath = path.join(projectRoot, ".git");
+    const stat = await fs.promises.stat(gitPath);
+    return stat.isDirectory() ? gitPath
+      : stat.isFile() ? parseGitDirPointer(await fs.promises.readFile(gitPath, "utf8"), projectRoot) : null;
+  } catch {
+    return null;
+  }
+}
 
 export function resolveGitMetadataDirectory(projectRoot: string): string | null {
   try {

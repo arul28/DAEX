@@ -12900,13 +12900,12 @@ function AgentChatPaneContent({
     // A hidden scout needs at most the first transcript read. Leave a retained
     // stream in place until the pane is visible and can take over its events.
     if (!isTileVisible && restoredFromCache) return;
-    // When `adopted` is true alongside a cached view, run one forced reconcile
-    // immediately instead of two back-to-back history reads on the same tick.
-    const singleForceReconcile = restoredFromCache && (adopted || moved);
     const pin = chatRuntimePinRef.current;
-    // Adoption is consumable. An effect replay must still honor a matching
-    // snapshot, and schedule the same bounded catch-up for a silent gap.
-    if (restoredFromCache && pin?.kind === "remote" && !isBoundScopePane) {
+    // A mounted pane can own the transcript after the shared view was evicted.
+    // Validate its actual tail even on effect replay after adoption.
+    const remoteTail = pin?.kind === "remote" && !isBoundScopePane
+      && !detachedHistorySessionsRef.current.has(readableSessionId);
+    if (remoteTail) {
       const remaining = () => remoteHistoryFreshMs(
         pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
       );
@@ -12921,6 +12920,10 @@ function AgentChatPaneContent({
         return () => window.clearTimeout(timer);
       }
     }
+    // The view cache is keyed by session alone. Without a fresh snapshot
+    // for this pin, establish the feed now. A quick switch can otherwise
+    // cancel the deferred read and leave the next open to start it.
+    const singleForceReconcile = restoredFromCache && (adopted || moved || remoteTail);
     const initialRefreshOptions = {
       force: !restoredFromCache || singleForceReconcile,
       skipIfInFlight: pin?.kind === "remote",
@@ -13111,7 +13114,12 @@ function AgentChatPaneContent({
         subscribe: (listener) => (retainedBinding
           ? subscribeWhenChatApiReady(
               () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
-              (api) => api.onEvent(listener, retainedBinding, { forcePinned: true }),
+              (api) => api.onEvent((envelope) => {
+                if (envelope.event.type === "session_meta_updated" && envelope.event.historyInvalidated) {
+                  invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
+                }
+                listener(envelope);
+              }, retainedBinding, { forcePinned: true }),
             )
           : () => undefined),
       });
@@ -13881,8 +13889,9 @@ function AgentChatPaneContent({
       if (envelope.event.type === "session_meta_updated") {
         const meta = envelope.event;
         if (Array.isArray(meta.threadComments)) setThreadComments(envelope.sessionId, meta.threadComments);
-        if (meta.historyInvalidated === true && envelope.sessionId === selectedSessionIdRef.current) {
-          void loadHistory(envelope.sessionId, { force: true });
+        if (meta.historyInvalidated === true) {
+          invalidateRecentChatHistoryEvents(chatRuntimePinRef.current?.key ?? activeProjectBindingKeyRef.current, envelope.sessionId);
+          if (envelope.sessionId === selectedSessionIdRef.current) void loadHistory(envelope.sessionId, { force: true });
         }
         const summaryPatch: Partial<AgentChatSessionSummary> = {};
         if (typeof meta.title === "string" && meta.title.length > 0) summaryPatch.title = meta.title;

@@ -604,9 +604,12 @@ export function createAccountProjectSync(options: AccountProjectSyncOptions): Ac
     const projects = Object.values(state.projects);
     for (const candidate of candidates) {
       const repoId = state.repoLookups[candidate.identity.repoKey]?.repoId;
-      if (repoId == null) continue;
+      // On first fill the checkout itself has no lookup yet. Its listed
+      // addresses are hints for parallel GitHub lookups only. Readers still
+      // require matching ids for both ends before joining any secrets.
       const project = projects.find((row) =>
-        row.mergedInto === null && row.removedAt === null && row.repoId === repoId && row.host === candidate.identity.host);
+        row.mergedInto === null && row.removedAt === null && row.host === candidate.identity.host
+        && (repoId == null ? row.aliases.includes(candidate.identity.repoKey) : row.repoId === repoId));
       if (!project) continue;
       for (const alias of new Set([...project.aliases, candidate.identity.repoKey])) {
         if (alias !== project.repoKey) oldAddresses.add(alias);
