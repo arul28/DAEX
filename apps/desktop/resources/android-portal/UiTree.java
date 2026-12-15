@@ -37,6 +37,9 @@ public final class UiTree {
     public static void main(String[] args) throws Exception {
         // The shell wrapper also removes the temporary dex if startup fails.
         new File(args[0]).delete();
+        // app_process has no application main looper. Recent Android versions
+        // create a main-thread Handler while connecting the accessibility client.
+        if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
         HandlerThread thread = new HandlerThread("ui-events");
         thread.start();
         try {

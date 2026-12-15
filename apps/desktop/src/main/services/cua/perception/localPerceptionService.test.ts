@@ -1,6 +1,6 @@
 import { decode } from "jpeg-js";
 import { PNG } from "pngjs";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { LocalPerceptionService, mapCropPointToOriginal } from "./localPerceptionService";
 
 it("keeps concurrent frame pixels paired with their original click coordinates across JPEG padding", async () => {
@@ -39,5 +39,24 @@ it("keeps concurrent frame pixels paired with their original click coordinates a
     }
   } finally {
     service.dispose();
+  }
+});
+
+it("confirms a canvas repaint with the default-only CommonJS codec shipped by the CLI", async () => {
+  vi.doMock("jpeg-js", () => ({ default: { decode }, decode: undefined }));
+  const service = new LocalPerceptionService();
+  try {
+    const png = new PNG({ width: 280, height: 280 });
+    png.data.fill(255);
+    const before = PNG.sync.write(png);
+    for (let y = 120; y < 160; y++) {
+      for (let x = 120; x < 160; x++) png.data[4 * (y * png.width + x)] = 0;
+    }
+    const after = PNG.sync.write(png);
+    expect(await service.compareTarget(before, after, 40, 40)).toBe("stable");
+    expect(await service.compareTarget(before, after, 140, 140)).toBe("changed");
+  } finally {
+    service.dispose();
+    vi.doUnmock("jpeg-js");
   }
 });

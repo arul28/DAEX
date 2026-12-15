@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { desktopTarget, recordCuaError, recordCuaObserve } from "../../../desktop/src/main/services/analytics/cuaProductAnalytics";
+import { isDeepStrictEqual } from "node:util";
+import { desktopTarget, recordCuaError, recordCuaFallback, recordCuaObserve } from "../../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { runReflexGoal, type ReflexGoal, type ReflexFrame, type ReflexModelFallback, type ReflexObservation,
   type ReflexRect, type ReflexSurfaceDriver } from "../../../desktop/src/main/services/cua/reflex";
 import { checkedOf, isDisabled } from "../../../desktop/src/main/services/cua/muscleMemory/stepFingerprint";
@@ -135,8 +136,23 @@ export async function runCuaGoal(call: GoalCall) {
     switches: view.elements.filter((el) => el.checked != null && el.label).slice(0, 12)
       .map((el) => [redactSecrets(el.label).slice(0, 60), el.checked]),
   });
-  const valid = (observation: Fields, live = describe(observation)) =>
-    live.treeRevision === snapshot.treeRevision && !live.guard.dialogs.length && sameTarget(observation);
+  const controlLabel = (node: Fields) =>
+    labelOf(node) || (mobile && /statictext/i.test(roleOf(node)) ? text(node.value) : "");
+  const control = (node: Fields, index: number) => {
+    const role = roleOf(node);
+    const label = controlLabel(node);
+    const toggle = /switch|toggle|checkbox/i.test(role + " " + text(node.elementType)) || typeof node.checked === "boolean";
+    const checked = toggle ? checkedOf(node) ?? undefined : undefined;
+    const metadata = asRecord(node.metadata);
+    const unplaced = metadata?.ADEUnplaced || asRecord(metadata?.accessibility)?.ADEUnplaced;
+    return { ref: String(index), role, label, checked, bounds: rectangle(node.frame ?? node.bounds),
+      disabled: node.mixed === true || isDisabled(node) || node.password === true || !!unplaced ||
+        node.hidden === true || node.visible === false || (/^tab$/i.test(role) && node.selected === true) ||
+        (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
+  };
+  const valid = (observation: Fields, live = describe(observation), ref = false) =>
+    !live.guard.dialogs.length && sameTarget(observation) && observation.url === observed.url &&
+    (ref ? isDeepStrictEqual(live.guard, snapshot.guard) : live.treeRevision === snapshot.treeRevision);
   const captureFrame = async (revision: string) => {
     signal?.throwIfAborted();
     if (input.windowId != null || revision !== view.revision || !viewport) return null;
@@ -171,10 +187,17 @@ export async function runCuaGoal(call: GoalCall) {
       // digest. Ask the same session for visible non-interactive labels.
       if (domain !== "app_control" || !acted || !observed.sessionId || !observed.cdpTargetId) return view.context!;
       signal?.throwIfAborted();
-      const extra = await send("getSnapshot", { includeScreenshot: false });
+      // This is supplemental context. Never mix labels from another target
+      // into the decision. The mandatory pre-click read still authorizes it.
+      const extra = await send("getSnapshot", { includeScreenshot: false }).catch(() => null);
+      signal?.throwIfAborted();
+      if (!extra) {
+        recordCuaFallback({ surface, backend: "cdp", kind: "tree", reason: "cua_context_unavailable" });
+        return view.context!;
+      }
       const session = asRecord(extra.session);
       if (session?.id !== observed.sessionId || session?.cdpTargetId !== observed.cdpTargetId || extra.url !== observed.url) {
-        throw new Error("App Control target changed during observation.");
+        return view.context!;
       }
       const interactive = new Set(snapshot.elements.map((el) => el.selector).filter(Boolean));
       const labels = Array.isArray(extra.elements)
@@ -199,18 +222,7 @@ export async function runCuaGoal(call: GoalCall) {
       view = {
         revision,
         blocked: dialogs.length > 0 || !sameTarget(observation),
-        elements: elements.map((node, index) => {
-          const role = roleOf(node);
-          const label = labelOf(node) || (mobile && /statictext/i.test(role) ? text(node.value) : "");
-          const toggle = /switch|toggle|checkbox/i.test(role + " " + text(node.elementType)) || typeof node.checked === "boolean";
-          const checked = toggle ? checkedOf(node) ?? undefined : undefined;
-          const metadata = asRecord(node.metadata);
-          const unplaced = metadata?.ADEUnplaced || asRecord(metadata?.accessibility)?.ADEUnplaced;
-          return { ref: String(index), role, label, checked, bounds: rectangle(node.frame ?? node.bounds),
-            disabled: node.mixed === true || isDisabled(node) || node.password === true || !!unplaced ||
-              node.hidden === true || node.visible === false || (/^tab$/i.test(role) && node.selected === true) ||
-              (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
-        }),
+        elements: elements.map(control),
       };
       view.context = context(visibleText(elements, dom));
       return view;
@@ -219,19 +231,33 @@ export async function runCuaGoal(call: GoalCall) {
       // Model latency is unbounded relative to UI changes. Re-read the same
       // authorized target and bind the click to its new handle, never an index.
       const index = "ref" in action ? Number(action.ref) : -1;
-      const button = current.nodes[index];
+      const button = snapshot.elements[index];
       const guardedPress = consecutiveReplay && button && view.elements[index]?.checked == null &&
         call.canGuardPress(observed, button);
       const before = guardedPress ? observed : await read();
       const fresh = guardedPress ? snapshot : describe(before);
-      if (!valid(before, fresh) || ("ref" in action && revision !== fresh.revision)) return "blocked";
+      if (revision !== snapshot.revision || !valid(before, fresh, "ref" in action)) return "blocked";
       let args: Fields;
       let method = mobile ? "tapElement" : web && domain === "app_control" ? "agentClick" : "click";
       let toggle: boolean | undefined;
       if ("ref" in action) {
-        const node = fresh.elements[index];
         const target = view.elements[index];
-        if (!node || !target || target.disabled) return "blocked";
+        if (!button || !target || target.disabled) return "blocked";
+        // A clock tick can change the tree and shift every index. Resolve
+        // identity before using the new ref. Only an unchanged tree lets us
+        // distinguish a pre-existing disabled namesake from a swapped target.
+        const unchanged = fresh.treeRevision === snapshot.treeRevision;
+        const matches = fresh.elements.filter((item) =>
+          (!unchanged || !isDisabled(item)) && roleOf(item) === target.role && controlLabel(item) === target.label &&
+          item.identifier === button.identifier && item.selector === button.selector &&
+          item.testId === button.testId && item.windowId === button.windowId &&
+          item.resourceId === button.resourceId && item.packageName === button.packageName &&
+          isDeepStrictEqual(item.framePath, button.framePath));
+        const node = matches[0];
+        if (matches.length !== 1 || !node) return "blocked";
+        const live = control(node, index);
+        if (live.disabled || live.checked !== target.checked ||
+            node.enabled !== button.enabled || node.selected !== button.selected) return "blocked";
         toggle = target.checked;
         const key = mobile ? "ref" : "handle";
         if (!node[key] || fresh.elements.filter((item) => item[key] === node[key]).length !== 1) return "blocked";
@@ -271,10 +297,10 @@ export async function runCuaGoal(call: GoalCall) {
           return "unconfirmed";
         }
         if (mobile && !valid(await read())) return "blocked";
-      } else if (revision === after.revision) return "unconfirmed";
+      } else if (fresh.revision === after.revision) return "unconfirmed";
       lastClickHash = undefined;
       if (toggle != null) {
-        const was = fresh.elements[index]!;
+        const was = button!;
         const matches = after.elements.filter((el) => roleOf(el) === roleOf(was) &&
           (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : labelOf(el) === labelOf(was)));
         if (matches.length !== 1 || checkedOf(matches[0]!) !== !toggle) return "unconfirmed";
