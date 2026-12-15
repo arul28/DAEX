@@ -347,7 +347,7 @@ function runtimeCompileCacheEnv(env: Record<string, string>, entry?: string): Re
   if (process.env.NODE_DISABLE_COMPILE_CACHE !== undefined) return {};
   const explicit = process.env.NODE_COMPILE_CACHE?.trim();
   if (explicit) return { NODE_COMPILE_CACHE: explicit };
-  if (entry?.endsWith(".ts")) return {};
+  if (entry && /\.ts$/i.test(entry)) return {};
   return { NODE_COMPILE_CACHE: defaultRuntimeCompileCacheDir(env) };
 }
 
