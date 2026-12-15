@@ -14419,8 +14419,9 @@ function buildChatPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "note") {
+    const explicitNote = readValue(args, ["--note", "--text"]);
     const quietReport = readFlag(args, ["--quiet-report"]);
-    const note = readValue(args, ["--note", "--text"]) ?? args.join(" ");
+    const note = explicitNote ?? args.join(" ");
     return {
       kind: "execute",
       label: "chat note",

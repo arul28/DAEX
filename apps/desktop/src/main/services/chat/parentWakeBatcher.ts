@@ -7,7 +7,7 @@ type PendingEntry = {
   childSessionId: string;
   wakeText: string;
   spawnCompletion: AgentChatSpawnCompletion;
-  resolve: () => void;
+  resolve: (delivered: boolean) => void;
   reject: (error: unknown) => void;
 };
 
@@ -76,19 +76,20 @@ export function createParentWakeBatcher(deps: {
       } catch {
         // Telemetry only; the wake already landed.
       }
-      for (const entry of batch.entries) entry.resolve();
+      for (const entry of batch.entries) entry.resolve(true);
     } catch (error) {
       for (const entry of batch.entries) entry.reject(error);
     }
   };
 
   return {
+    /** False when withdrawn before delivery. Errors still reject for retry. */
     wake(
       parentSessionId: string,
       childSessionId: string,
       wakeText: string,
       spawnCompletion: AgentChatSpawnCompletion,
-    ): Promise<void> {
+    ): Promise<boolean> {
       const existing = pending.get(parentSessionId);
       const parentBusy = deps.isParentBusy(parentSessionId);
       if (!existing && parentBusy) {
@@ -98,9 +99,10 @@ export function createParentWakeBatcher(deps: {
           } catch {
             // Telemetry only; rejecting here would make the caller wake the parent again.
           }
+          return true;
         });
       }
-      return new Promise<void>((resolve, reject) => {
+      return new Promise<boolean>((resolve, reject) => {
         const batch: PendingBatch = existing ?? { entries: [], timer: null, startedAt: Date.now() };
         batch.entries.push({ childSessionId, wakeText, spawnCompletion, resolve, reject });
         pending.set(parentSessionId, batch);
@@ -122,7 +124,7 @@ export function createParentWakeBatcher(deps: {
       if (!batch) return;
       batch.entries = batch.entries.filter((entry) => {
         if (entry.childSessionId !== childSessionId) return true;
-        entry.resolve();
+        entry.resolve(false);
         return false;
       });
       if (!batch.entries.length) {

@@ -79,7 +79,7 @@ describe("createParentWakeBatcher", () => {
     batcher.withdraw("parent", "a");
     running.clear();
     const c = batcher.wake("parent", "c", "C done", completion("c"));
-    await Promise.all([a, b, c]);
+    expect(await Promise.all([a, b, c])).toEqual([false, true, true]);
     expect(wakes).toHaveLength(1);
     expect(wakes[0].lead.childSessionId).toBe("b");
     expect(wakes[0].text).not.toContain("A done");

@@ -181,11 +181,13 @@ Never create a timer just to keep a report quiet. Report decisions, blockers,
 failures, handoffs, final results and requested check-ins normally. When in
 doubt, use normal reporting.
 
-Talking directly to a child leaves reporting on. When the user explicitly
-takes over or says to stop reporting, use `daex chat demote <child-session>`.
-Respect that even if the parent sends another message. When the person asks
-to hand back, use `daex chat promote <child-session>` and include the current
-state and next step in the next report. A takeover never grants permission
+Talking directly to a child leaves reporting on. In the child chat, when the
+person explicitly takes over or says to stop reporting, run `daex chat demote`
+on yourself. Respect that even if the parent sends another message. When the
+person asks to hand back, run `daex chat promote` on yourself and report the
+current state and next step. As a parent, relay an explicit user request to
+the child or point the person to its reporting menu. These commands are
+self-scoped for ordinary agents. A takeover never grants permission
 to answer a user-only question. Keep the original question open for the person.
 A missing parent or failed delivery is surfaced in the child.
 

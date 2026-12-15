@@ -6237,6 +6237,7 @@ function AgentChatPaneContent({
   const devinCloudLaunchInFlightRef = useRef(false);
   /** Reused when the user retries the same failed cloud draft so Cursor adopts instead of duplicating. */
   const cursorCloudIdempotencyByDraftRef = useRef(new Map<string, string>());
+  const pendingReportingChanges = useRef(new Set<string>());
   const cursorCloudBackfillAttemptedRef = useRef(new Set<string>());
   const devinCloudBackfillAttemptedRef = useRef(new Set<string>());
   // Devin cloud composer state: armed by the "Devin Cloud" machine row. The
@@ -25811,12 +25812,11 @@ function AgentChatPaneContent({
   const changeReporting = (spawnKind: "peer" | "subagent") => {
     if (!composerSessionId || !selectedSession) return;
     const sessionId = composerSessionId;
-    const previousShownAt = selectedSession.subagentTakeoverPromptShownAt ?? null;
+    // The banner and the menu can both request this change. Wait for
+    // the host's answer before offering the inverse action.
+    if (pendingReportingChanges.current.has(sessionId)) return;
+    pendingReportingChanges.current.add(sessionId);
     const shownAt = new Date().toISOString();
-    patchSessionSummary(sessionId, {
-      spawnKind,
-      subagentTakeoverPromptShownAt: shownAt,
-    });
     void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
       sessionId,
       spawnKind,
@@ -25827,11 +25827,9 @@ function AgentChatPaneContent({
       });
       void refreshSessions({ force: true }).catch(() => {});
     }).catch((err) => {
-      patchSessionSummary(sessionId, {
-        spawnKind: selectedSession.spawnKind,
-        subagentTakeoverPromptShownAt: previousShownAt,
-      });
       setError(plainErrorText(err, `${BRAND.NAME} couldn't change reporting.`));
+    }).finally(() => {
+      pendingReportingChanges.current.delete(sessionId);
     });
   };
   // One way back from what covers the chat: a member's transcript goes back to

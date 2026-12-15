@@ -987,7 +987,7 @@ describe("createAgentChatService", () => {
         .not.toBe((dispatchedWake!.event as any).metadata.spawnCompletion.childTurnId);
     });
 
-    it.each([true, false])("saves quiet progress for one turn only if its PR watch still exists at completion (active: %s)", async (active) => {
+    it.each(["armed", "watch removed", "note replaced"])("rechecks quiet progress at completion (%s)", async (state) => {
       const events: AgentChatEventEnvelope[] = [];
       const watches = new Map();
       let childId = "";
@@ -998,7 +998,8 @@ describe("createAgentChatService", () => {
           if (event.sessionId !== childId || event.event.type !== "text") return;
           if (requested !== undefined) return;
           requested = service.requestQuietReport(childId);
-          if (!active) watches.clear();
+          if (state === "watch removed") watches.clear();
+          if (state === "note replaced") service.requestQuietReport(childId, false);
         },
         listActivePrWatches: () => watches,
       });
@@ -1031,7 +1032,7 @@ describe("createAgentChatService", () => {
         && e.event.metadata?.spawnCompletion?.childSessionId === childId);
       await service.sendMessage({ sessionId: childId, text: "Watch CI." });
       await vi.waitFor(() => expect(requested).toBe(true));
-      if (!active) {
+      if (state !== "armed") {
         await vi.waitFor(() => expect(reports()).toHaveLength(1));
         return;
       }

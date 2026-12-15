@@ -61715,9 +61715,12 @@ export function createAgentChatService(args: {
     }
   };
 
-  const requestQuietReport = (sessionId: string): boolean => {
+  const requestQuietReport = (sessionId: string, requested = true): boolean => {
     const child = managedSessions.get(sessionId);
-    if (!child || child.deleted || child.session.spawnKind !== "subagent") return false;
+    if (!child) return false;
+    // The latest status note wins, even if the new request cannot be armed.
+    delete child.quietReport;
+    if (!requested || child.deleted || child.session.spawnKind !== "subagent") return false;
     const parentId = child.session.orchestrationParentSessionId?.trim();
     const turnId = activeTurnIdForManaged(child);
     if (!parentId || !turnId || isTrackedAgentCliSession(parentId)) return false;
@@ -62606,14 +62609,14 @@ export function createAgentChatService(args: {
       }
       spawnCompletionDeliveriesInFlight.add(deliveryKey);
       void parentWakes.wake(parentSessionId, childSessionId, delivery.wakeText, spawnCompletion)
-        .then(() => {
+        .then((delivered) => {
           logger.info("agent_chat.spawn_completion_routed", {
             childSessionId,
             parentSessionId,
             childTurnId,
             spawnKind,
             status: resultStatus,
-            routedTo: "cli_wake",
+            routedTo: delivered ? "cli_wake" : "withdrawn",
           });
           delivery.onDelivered?.();
         })
@@ -62930,8 +62933,12 @@ export function createAgentChatService(args: {
               // must not land on it, and it must not clear "Needs you".
               // Batched with sibling reports (`ctoChildReportWakes`).
               try {
-                await ctoChildReportWakes.wake(parentSessionId, childSessionId, wakeText, spawnCompletion);
-                parentWoken = true;
+                parentWoken = await ctoChildReportWakes.wake(parentSessionId, childSessionId, wakeText, spawnCompletion);
+                if (!parentWoken) {
+                  settleAskChildAfterWake(false);
+                  delivery.onDelivered?.();
+                  return;
+                }
               } catch (wakeError) {
                 if (finishIfWithdrawn()) return;
                 if (wakeError instanceof CtoChildReportDeferredError) {
@@ -62959,8 +62966,7 @@ export function createAgentChatService(args: {
                 ? spawnCompletion : { ...spawnCompletion, summary: ctoReportLine } },
             });
           } else if (parentShouldWake) {
-            await parentWakes.wake(parent.session.id, childSessionId, delivery.wakeText, spawnCompletion);
-            parentWoken = true;
+            parentWoken = await parentWakes.wake(parent.session.id, childSessionId, delivery.wakeText, spawnCompletion);
           } else if (spawnKind !== "peer") {
             // A quiet progress report or the parent's own Stop gets
             // the line. A chat that does not report back (`peer`) gets none:
@@ -62985,7 +62991,7 @@ export function createAgentChatService(args: {
             childTurnId,
             spawnKind,
             status: resultStatus,
-            routedTo: parentShouldWake ? "wake" : spawnKind === "peer" ? "card_only" : "quiet_notice",
+            routedTo: parentWoken ? "wake" : parentShouldWake ? (ctoReportLine ? "held" : "withdrawn") : spawnKind === "peer" ? "card_only" : "quiet_notice",
           });
           delivery.onDelivered?.();
           return;
