@@ -407,30 +407,17 @@ final class AccessibilityBridge: NSObject {
         // In populated trees skip background outside the content containers.
         // Sparse trees still need discovery across the screen.
         let populated = coverage.hasVisibleLeaves(in: bounds)
-        // A populated full-screen walk already has the ordinary controls.
-        // Sample uncovered content at a tap target's width. Gaps in hollow
-        // bars still get the half-step pass for smaller items. Keep the
-        // denser sweep when the grid is doing most of the discovery.
-        let step: CGFloat = populated && placement?.enabled != true ? 44 : 32
+        let step: CGFloat = 32
+        let batchSize = populated && placement?.enabled != true ? 4 : 1
         var pointBudget = Self.maxProbePoints
         var discovered: [[String: Any]] = []
 
-        /// Asks what is under one grid point and records it. True when the
+        /// Records the result of a grid point. True when the
         /// point landed on a hollow bar (ADE patch): a gap between the items
         /// of a container whose items only hit-tests find.
-        func probe(_ point: CGPoint) -> Bool {
-            // Skip points already enclosed by a known element — this
-            // is the load-bearing optimization. Once a card's text
-            // element is cataloged, every other grid point that falls
-            // inside the same text frame avoids an XPC round-trip.
-            let target = toFrame(point)
-            if coverage.contains(target) { return false }
-            if populated && !coverage.needsDiscovery(at: target) { return false }
-            pointBudget -= 1
-
-            guard let translation = objectAtPoint(translator, pointSel, toProbe(point), displayId, token as NSString) as? NSObject else {
-                return false
-            }
+        func record(_ point: CGPoint, _ translation: NSObject) -> Bool {
+            // An earlier hit in the same batch may have covered this point.
+            if coverage.contains(toFrame(point)) { return false }
             translation.setValue(token, forKey: "bridgeDelegateToken")
             guard let element = toMacElement(translator, macSel, translation) as? NSObject else {
                 return false
@@ -476,17 +463,53 @@ final class AccessibilityBridge: NSObject {
             return coverage.isHollow(frame)
         }
 
+        // Only the tokenized point lookups can overlap. Each request owns
+        // its reply slot. After the join, convert and serialize in scan
+        // order so coverage, element limits and duplicate ranking stay serial.
+        final class Lookup {
+            let point: CGPoint
+            let location: CGPoint
+            var reply: NSObject?
+            init(_ point: CGPoint, at location: CGPoint) {
+                self.point = point
+                self.location = location
+            }
+        }
+        var batch: [Lookup] = []
         var gaps: [CGPoint] = []
+        func flush(collectGaps: Bool) {
+            guard !batch.isEmpty else { return }
+            let jobs = batch
+            DispatchQueue.concurrentPerform(iterations: jobs.count) { index in
+                let job = jobs[index]
+                job.reply = objectAtPoint(translator, pointSel, job.location, displayId, token as NSString) as? NSObject
+            }
+            for job in jobs where remainingElements > 0 {
+                guard let reply = job.reply else { continue }
+                let hollow = record(job.point, reply)
+                if collectGaps && hollow { gaps.append(job.point) }
+            }
+            batch.removeAll(keepingCapacity: true)
+        }
+        func probe(_ point: CGPoint, collectGaps: Bool) {
+            let target = toFrame(point)
+            if coverage.contains(target) { return }
+            if populated && !coverage.needsDiscovery(at: target) { return }
+            pointBudget -= 1
+            batch.append(Lookup(point, at: toProbe(point)))
+            if batch.count == batchSize { flush(collectGaps: collectGaps) }
+        }
         var y = bounds.minY + step / 2
         while y < bounds.maxY, pointBudget > 0, remainingElements > 0 {
             var x = bounds.minX + step / 2
             while x < bounds.maxX, pointBudget > 0, remainingElements > 0 {
                 let point = CGPoint(x: x, y: y)
                 x += step
-                if probe(point) { gaps.append(point) }
+                probe(point, collectGaps: true)
             }
             y += step
         }
+        flush(collectGaps: true)
         // ADE patch: a row shorter than the grid's step (a 28 pt button, a
         // one-line title) can sit between two rows of points. Inside a bar,
         // where only hit-tests find the items, each point that fell in a gap
@@ -504,10 +527,11 @@ final class AccessibilityBridge: NSObject {
                     let point = CGPoint(x: gap.x + dx, y: gap.y + dy)
                     guard bounds.contains(point),
                           asked.insert("\(Int(point.x)),\(Int(point.y))").inserted else { continue }
-                    _ = probe(point)
+                    probe(point, collectGaps: false)
                 }
             }
         }
+        flush(collectGaps: false)
         // A cap reached: the rest of the screen was never asked about (ADE
         // patch: said, not silent).
         if pointBudget <= 0 { truncatedBy.insert("probe-points") }
@@ -819,7 +843,7 @@ struct AccessibilityCoverage {
     /// ADE patch: large elements with no walked children (a tab bar, a nav
     /// bar). iOS draws them over the content and hosts their items remotely.
     private var barRects: [NSRect] = []
-    private var contentRects: Set<NSRect> = []
+    private var contentRects: [NSRect] = []
     private var hollowKeys: Set<String> = []
     private var keys: Set<String> = []
 
@@ -845,7 +869,7 @@ struct AccessibilityCoverage {
     /// containers even if an outer window already has the same frame.
     mutating func insertContainer(_ rect: NSRect, discover: Bool = false) {
         keys.insert(Self.key(for: rect))
-        if discover { contentRects.insert(rect) }
+        if discover && !contentRects.contains(rect) { contentRects.append(rect) }
     }
 
     func contains(_ rect: NSRect) -> Bool {
