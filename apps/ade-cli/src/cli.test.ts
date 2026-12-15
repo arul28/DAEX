@@ -1,9 +1,9 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   buildCliPlan,
@@ -37,6 +37,7 @@ import { generateRpcAuthToken } from "./rpcAuth";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { readBrainHeartbeat } from "./services/runtime/brainHeartbeat";
+import { resolveTrustedWindowsTool } from "./lib/trustedWindowsTools";
 import { localIpcListenOptions } from "./services/runtime/localIpcListenOptions";
 
 type ResolveRootsOptions = Parameters<typeof resolveRoots>[0];
@@ -605,6 +606,35 @@ describe("ADE CLI", () => {
     });
     expect(localIpcListenOptions("/tmp/ade.sock")).toBe("/tmp/ade.sock");
   });
+
+  it.skipIf(process.platform !== "win32")("preserves batch JSON piped through PowerShell and the shipped daex.cmd", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-steps-"));
+    try {
+      const cli = fileURLToPath(new URL("./cli.ts", import.meta.url));
+      const wrapper = fileURLToPath(new URL("../../desktop/scripts/ade-cli-windows-wrapper.cmd", import.meta.url));
+      const shim = path.join(root, "daex.cmd");
+      const entry = path.join(root, "steps.mjs");
+      fs.copyFileSync(wrapper, shim);
+      // Run the production stdin reader without connecting to a live daemon.
+      fs.writeFileSync(entry, `
+        import { readCuaSteps } from ${JSON.stringify(pathToFileURL(cli).href)};
+        process.stdout.write(JSON.stringify(readCuaSteps(process.argv.slice(2))));
+      `);
+      const steps = [{ action: "type", text: 'a "quoted" value & more' }, { action: "key", key: "Enter" }];
+      const run = spawnSync(resolveTrustedWindowsTool("powershell"), [
+        "-NoProfile", "-NonInteractive", "-Command",
+        "$env:DAEX_TEST_STEPS | & $env:DAEX_TEST_CMD browser batch --steps -; exit $LASTEXITCODE",
+      ], {
+        cwd: path.dirname(path.dirname(cli)), encoding: "utf8", timeout: 45_000,
+        env: { ...process.env, ADE_HOME: root, DAEX_HOME: root, ADE_CLI_JS: entry, ADE_CLI_NODE: process.execPath,
+          DAEX_TEST_CMD: shim, DAEX_TEST_STEPS: JSON.stringify(steps), NODE_OPTIONS: withTsxNodeOptions(process.env.NODE_OPTIONS) },
+      });
+      expect(run.status, run.error?.message ?? run.stderr).toBe(0);
+      expect(JSON.parse(run.stdout)).toEqual(steps);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   (process.platform === "win32" ? it : it.skip)("hosts headless RPC on a Windows named pipe", async () => {
     const socketPath = `\\\\.\\pipe\\ade-headless-${process.pid}-${Date.now()}`;

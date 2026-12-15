@@ -7305,7 +7305,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     assertDarwin();
     const runtime = resolveRuntime(frameArgs);
     const root = await resolveScopedRootForSession({ laneId: frameArgs.laneId }, runtime);
-    const udid = await resolveControlDeviceUdid(frameArgs.deviceUdid, runtime);
+    // A frame follows the live view even when the hub has another device open.
+    const udid = frameArgs.deviceUdid?.trim()
+      || (runtime.streamStatus.running && runtime.streamStatus.deviceUdid)
+      || await resolveControlDeviceUdid(null, runtime);
     const shot = await captureScreenshot({
       deviceUdid: udid,
       outPath: frameArgs.outPath,

@@ -134,7 +134,14 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
   const web = domain === "app_control" || domain === "built_in_browser";
   const mobile = domain === "ios_simulator" || domain === "android_emulator";
   const observe = mobile ? "getScreenSnapshot" : "observe";
-  if (!batch && action !== observe && !Object.values(methods[domain]!).includes(action)) return invoke(call);
+  // Single actions can consume compact refs even when they are deliberately
+  // excluded from the batch allowlist (scroll, drag, hover, wait, ...).
+  const tracked = action === observe || Object.values(methods[domain]!).includes(action);
+  const isAlias = (value: unknown) => typeof value === "string" && value.startsWith("cua-");
+  const hasAlias = isAlias(input.handle) || isAlias(input.toHandle)
+    || (record(input.query) && isAlias(input.query.ref))
+    || [input.target, input.from, input.to].some((target) => record(target) && isAlias(target.handle));
+  if (!batch && !tracked && !hasAlias) return invoke(call);
   if (Array.isArray(call.argsList) || "arg" in call) {
     if (batch) throw new Error("Batch requires object arguments.");
     return invoke(call);
@@ -180,26 +187,34 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
     return observation;
   };
   const resolve = (args: Fields, current: ReturnType<typeof screen>) => {
-    const query = record(args.query) ? args.query : null;
-    const target = record(args.target) ? args.target : args;
-    const alias = query ? query.ref : target.handle;
-    if (typeof alias !== "string") return args;
-    if (!alias.startsWith("cua-") && !(batch && alias.startsWith("obs-"))) return args;
-    const element = current.targets.get(alias);
-    if (!element || !(query ? element.ref : element.handle)
-        || (query && Array.from(current.targets.values()).filter((node) => node.ref === element.ref).length !== 1)) {
-      throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+    // Validate every endpoint against the same authorized snapshot before
+    // dispatching anything. A stale drop target must also prevent drag start.
+    const lookup = (alias: unknown, field: "ref" | "handle") => {
+      if (typeof alias !== "string" || (!isAlias(alias) && !(batch && alias.startsWith("obs-")))) return alias;
+      const element = current.targets.get(alias);
+      if (!element?.[field] || (field === "ref"
+          && Array.from(current.targets.values()).filter((node) => node.ref === element.ref).length !== 1)) {
+        throw new Error("Stale or ambiguous element ref. Observe again before acting.");
+      }
+      return element[field];
+    };
+    const resolved = { ...args };
+    for (const key of ["handle", "toHandle"]) {
+      if (key in args) resolved[key] = lookup(args[key], "handle");
     }
-    if (target !== args) return { ...args, target: { ...target, handle: element.handle } };
-    return query ? { ...args, query: { ...query, ref: element.ref } } : { ...args, handle: element.handle };
+    for (const key of ["target", "from", "to", "query"]) {
+      const target = args[key];
+      const field = key === "query" ? "ref" : "handle";
+      if (record(target) && field in target) resolved[key] = { ...target, [field]: lookup(target[field], field) };
+    }
+    return resolved;
   };
   if (!batch) {
-    const ref = record(input.query) ? input.query.ref : record(input.target) ? input.target.handle : input.handle;
     const compact = input.diff === true || (action !== observe && input.diff !== false && !mobile
       && input.includeScreenshot !== true && !input.map
       && (!web || input.includeScreenshot === false) && !input.includeElementMap && !input.includeDiagnostics);
     let args = web && compact ? { ...input, batchGuard: true } : input;
-    if (typeof ref === "string" && ref.startsWith("cua-")) {
+    if (hasAlias) {
       const fresh = await read();
       const previous = cache.get(keyFor(fresh));
       if (!previous) throw new Error("Expired element ref. Observe again before acting.");
@@ -207,7 +222,7 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
         ...(web ? { batchGuard: fresh.batchGuard } : {}) };
     }
     const envelope = await invoke({ ...call, args });
-    if (!record(envelope) || !record(envelope.result)) return envelope;
+    if (!tracked || !record(envelope) || !record(envelope.result)) return envelope;
     const result = envelope.result;
     const observation = action === observe ? result : result.observation;
     if (!record(observation) || (!record(observation.dom) && !Array.isArray(observation.elements))) return envelope;

@@ -490,8 +490,14 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   const posture = createAndroidPosture({
     requireBooted,
-    onScreenChanged: (laneId) => agent.invalidateUi(laneId),
-    onPostureChanged: (laneId, next) => emit({ type: "android.device.posture", laneId, posture: next }),
+    onScreenChanged: (laneId) => {
+      agent.invalidateUi(laneId);
+      streams.setLaneDisplay(laneId, null);
+    },
+    onPostureChanged: (laneId, next) => {
+      streams.setLaneDisplay(laneId, next.screen);
+      emit({ type: "android.device.posture", laneId, posture: next });
+    },
     captureAnalytics: deps.captureAnalytics,
     signal: lifetime.signal,
     now: () => now().getTime(),

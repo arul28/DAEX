@@ -200,6 +200,7 @@ type DeviceStream = {
   builder: ReturnType<typeof createScrcpyRecordBuilder>;
   /** The display's size in its natural orientation, from `wm size`. */
   displaySize: { width: number; height: number } | null;
+  displayRevision: number;
   starting: Promise<AndroidStreamTransport> | null;
   restartTimer: ReturnType<typeof setTimeout> | null;
   restarts: number[];
@@ -260,6 +261,20 @@ export function createAndroidStreamHub() {
     return { url: transport.url, token: transport.token, codec: config.codec, width: config.width, height: config.height };
   };
 
+  // A fold can change both the display and the encoder. Invalidate pending
+  // reads immediately. An older wm response must never undo a newer fold.
+  const setDisplay = (device: DeviceStream, size: DeviceStream["displaySize"]) => {
+    device.preview?.stop();
+    device.displaySize = size;
+    return ++device.displayRevision;
+  };
+  const refreshDisplay = async (device: DeviceStream) => {
+    const revision = setDisplay(device, null);
+    const { serial, adbPath } = device.args;
+    const text = await runAdbText(adbPath, ["shell", "wm", "size"], { serial, timeoutMs: 10_000 }).catch(() => "");
+    if (revision === device.displayRevision && devices.get(serial) === device) device.displaySize = parseWmSize(text);
+  };
+
   const openSession = async (device: DeviceStream): Promise<void> => {
     const { args } = device;
     const server = ensureStreamServer(args.logger ?? null);
@@ -287,6 +302,7 @@ export function createAndroidStreamHub() {
               args.logger?.warn("android.stream_tap_failed", { serial: args.serial, error: getErrorMessage(error) });
             }
           }
+          const previous = device.builder.currentConfig();
           let outputs;
           try {
             outputs = device.builder.push(packet);
@@ -296,7 +312,12 @@ export function createAndroidStreamHub() {
           }
           for (const output of outputs) {
             server.publish(args.serial, output);
-            if (output.kind === "config") device.firstConfig.resolve();
+            if (output.kind === "config") {
+              if (previous && (previous.width !== output.width || previous.height !== output.height)) {
+                void refreshDisplay(device);
+              }
+              device.firstConfig.resolve();
+            }
           }
         },
         onEnd: (end) => handleSessionEnd(device, end),
@@ -420,6 +441,7 @@ export function createAndroidStreamHub() {
         session: null,
         builder: createScrcpyRecordBuilder(),
         displaySize: null,
+        displayRevision: 0,
         starting: null,
         restartTimer: null,
         restarts: [],
@@ -439,10 +461,7 @@ export function createAndroidStreamHub() {
       device.starting = (async () => {
         try {
           await server.start(args.serial);
-          // The display size scales touches from device to video pixels.
-          const sizeText = await runAdbText(args.adbPath, ["shell", "wm", "size"], { serial: args.serial, timeoutMs: 10_000 })
-            .catch(() => "");
-          device.displaySize = parseWmSize(sizeText);
+          await refreshDisplay(device);
           await openSession(device);
           let timer: ReturnType<typeof setTimeout> | null = null;
           const timedOut = new Promise<"timeout">((resolve) => {
@@ -530,19 +549,32 @@ export function createAndroidStreamHub() {
       };
     },
 
+    setLaneDisplay(laneId: string, size: DeviceStream["displaySize"]) {
+      for (const device of devices.values()) {
+        if (!device.stopped && device.args.laneId === laneId) setDisplay(device, size);
+      }
+    },
+
     async previewFrame(serial: string, laneId: string): Promise<Buffer | null> {
       const device = devices.get(serial);
       if (!device?.session || device.stopped || device.args.laneId !== laneId) return null;
       const display = device.displaySize;
       if (!display || display.width <= 0 || display.height <= 0 || display.width * display.height > 16_777_216) return null;
+      // wm can switch screens before scrcpy delivers a new config. Allow
+      // encoder block rounding, but never stretch the previous screen to fit.
+      const config = device.builder.currentConfig();
+      if (!config) return null;
+      const long = Math.max(display.width, display.height);
+      const short = Math.min(display.width, display.height);
+      const videoShort = Math.min(config.width, config.height);
+      const videoLong = Math.max(config.width, config.height);
+      if (Math.abs(videoShort - videoLong * short / long) > 16) return null;
       const checked = async (decoder: ReturnType<typeof previewDecoder>, timeout: number) => {
         const image = await decoder.read(timeout);
         const video = device.builder.currentConfig();
         if (!image || !video || device.preview !== decoder) return null;
         const size = jpegDimensions(image);
         const landscape = video.width > video.height;
-        const long = Math.max(display.width, display.height);
-        const short = Math.min(display.width, display.height);
         return size?.width === (landscape ? long : short) && size.height === (landscape ? short : long) ? image : null;
       };
       if (device.preview) return checked(device.preview, 100);

@@ -3911,6 +3911,38 @@ describe("adeRpcServer", () => {
     expect(sendBrowserTabInput).toHaveBeenCalledTimes(1);
   });
 
+  it("resolves both compact drag handles on one snapshot and refuses a stale destination before dispatch", async () => {
+    setPlatform("darwin");
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation(() => ({ id: "chat-a", laneId: "lane-a" }));
+    let revision = 0;
+    let destination = "Inbox";
+    const observe = async () => {
+      revision++;
+      return { laneId: "lane-a", elements: ["File", destination].map((title, index) => ({
+        index, title, handle: `obs-${revision}:e:${index}`,
+      })) };
+    };
+    const drag = vi.fn(async () => ({ ok: true }));
+    const scroll = vi.fn(async () => ({ ok: true }));
+    fixture.runtime.macDesktopService = { getStatus: async () => ({ supported: true }), observe, drag, scroll } as any;
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+    const call = (action: string, args: Record<string, unknown>) =>
+      callTool(handler, "run_ade_action", { domain: "mac_desktop", action, args: { laneId: "lane-a", ...args } });
+    const [file, inbox] = (await call("observe", { diff: true })).structuredContent.result.added;
+    await call("scroll", { handle: file.handle, direction: "down" });
+    expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ handle: "obs-2:e:0" }));
+    const endpoints = { from: { handle: file.handle }, to: { handle: inbox.handle } };
+    await call("drag", endpoints);
+    expect(drag).toHaveBeenCalledWith(expect.objectContaining({
+      from: { handle: "obs-3:e:0" }, to: { handle: "obs-3:e:1" },
+    }));
+    destination = "Trash";
+    expect((await call("drag", endpoints)).isError).toBe(true);
+    expect(drag).toHaveBeenCalledTimes(1);
+  });
+
   it("pins mac_desktop to the caller's own chat session and lane", async () => {
     // `chatSessionId` on this domain is WHO holds the display's input lease and
     // whose turn a clip is charged to. Nothing checked it belonged to the
