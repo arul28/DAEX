@@ -4,7 +4,7 @@ import type {
   ReflexAction, ReflexFrame, ReflexMuscleMemoryAdapter, ReflexOcrHit, ReflexPerceptionAdapter, ReflexPoint,
   ReflexRect, ReflexResult, ReflexStep, ReflexSurfaceDriver,
 } from "../../../../shared/types/cuaReflex";
-import { recordCuaAction, recordCuaError, recordCuaFallback, recordCuaReplay } from "../../analytics/cuaProductAnalytics";
+import { recordCuaAction, recordCuaError, recordCuaFallback } from "../../analytics/cuaProductAnalytics";
 import { type DecisionContext, locate, MIN_CONFIDENCE, pick, probability, RISK_LIMIT } from "./decisions";
 
 export type ReflexGoal = DecisionContext & {
@@ -159,7 +159,24 @@ async function vision(
   return null;
 }
 
+// An explicit path names each click. Only exact, unique labels qualify.
+// Unlike free-form goals it needs no model inference, but it still passes
+// through the destructive-action check and the same live dispatch guard.
+function explicitPath(step: ReflexStep): Decision | null | undefined {
+  const path = step.goal.split(/\s*(?:->|→)\s*/u);
+  if (path.length < 2) return undefined;
+  const name = path[step.step];
+  if (!name) return null;
+  const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
+  const el = matches[0];
+  if (!el || matches.length !== 1 || !el.label.trim()) return null;
+  return check(step.goal, { tier: "local", done: 0, risky: 0,
+    candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
+}
+
 async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | null> {
+  const explicit = explicitPath(step);
+  if (explicit !== undefined) return explicit;
   const { surface, perception, driver } = args;
   const { elements, revision, context } = step.observation;
   const state = JSON.stringify({ goal: step.goal, step: step.step, context: context?.slice(0, 2000) });
@@ -178,7 +195,11 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
   let hits: readonly ReflexOcrHit[] = [];
   if (perception) {
     try {
-      hits = await perception.ocr(frame, "fast");
+      hits = (await perception.ocr(frame, "fast")).map((hit) => {
+        const b = hit.bounds;
+        return b ? { ...hit, bounds: { x: b.x * frame.width, y: b.y * frame.height,
+          width: b.width * frame.width, height: b.height * frame.height } } : hit;
+      });
     } catch {
       recordCuaFallback({ surface, backend: "ocr", kind: "capture", reason: "cua_ocr_failed" });
     }
@@ -202,22 +223,36 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
 /** Wave 3C supplies the scoped driver, the runtime Jev service, and optional adapters. */
 export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   const { goal, surface, scopeKey, maxSteps, driver, memory } = args;
+  // A satisfied switch advances the saved path without spending an action.
+  let position = 0;
   let steps = 0;
   if (!CUA_SURFACES.includes(surface) || !goal.trim() || !scopeKey.trim() || !Number.isSafeInteger(maxSteps) || maxSteps < 1) {
     return { status: "escalate", reason: "invalid_input", steps };
   }
+  const path = goal.split(/\s*(?:->|→)\s*/u);
+  if (path.some((part) => !part.trim())) return { status: "escalate", reason: "invalid_input", steps };
   let tier: CuaExecutionTier | undefined;
   try {
     while (steps < maxSteps) {
       const observation = await driver.observe();
       if (!observation.revision.trim()) return { status: "escalate", reason: "invalid_input", steps };
-      const step = { goal, surface, scopeKey, step: steps, observation };
+      const step = { goal, surface, scopeKey, step: position, observation };
       const started = performance.now();
       let replay: ReturnType<ReflexMuscleMemoryAdapter["match"]> | undefined;
       try {
-        replay = memory?.match(step);
+        replay = observation.blocked ? { status: "blocked" } : memory?.match(step);
       } catch {
         reportMemoryFailure("read");
+      }
+      if (replay?.status === "blocked") {
+        const tier = observation.blocked ? "local" : "replay";
+        recordCuaAction({ surface, tier, kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
+        return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier };
+      }
+      if (replay?.status === "done") return { status: "done", steps, tier: "replay" };
+      if (replay?.status === "skip") {
+        if (++position >= 32) return { status: "escalate", reason: "step_limit", steps, tier: "replay" };
+        continue;
       }
       let decision: Decision | null = null;
       if (replay?.status === "hit") {
@@ -231,7 +266,6 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         }
       }
       const heal = replay && replay.status !== "miss" && !decision;
-      if (memory) recordCuaReplay({ surface, outcome: decision ? "hit" : "miss" });
       decision ??= await decide(args, step);
       if (!decision) return { status: "escalate", reason: "uncertain", steps };
       tier = decision.tier;
@@ -257,16 +291,18 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       });
       if (effect === "blocked") return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: candidate.label, steps, tier };
       steps++;
+      position++;
       if (!observed) return { status: "escalate", reason: "unconfirmed", steps, tier };
-      if (heal && memory) {
+      if (memory) {
         try {
-          await memory.recordHealedStep(step, candidate.action, candidate.label, risky);
-          recordCuaReplay({ surface, outcome: "healed", healMs: performance.now() - started });
+          memory.recordStep?.(step, candidate.action, risky);
+          if (heal) await memory.recordHealedStep(step, candidate.action, candidate.label, risky);
         } catch {
           reportMemoryFailure("write");
         }
       }
-      if (effect === "done") return { status: "done", steps, tier };
+      if (effect === "done" || (tier === "replay" && replay?.status === "hit" && replay.finalToggle)
+          || (path.length > 1 && position === path.length)) return { status: "done", steps, tier };
     }
     return { status: "escalate", reason: "step_limit", steps, tier };
   } catch {

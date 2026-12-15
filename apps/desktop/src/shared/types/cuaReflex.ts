@@ -8,11 +8,14 @@ export type ReflexElement = {
   role?: string;
   bounds?: ReflexRect;
   disabled?: boolean;
+  checked?: boolean;
 };
 
 export type ReflexObservation = {
   /** Opaque guard for this snapshot. A changed screen invalidates it. */
   revision: string;
+  /** An unexpected modal or changed app precludes even model selection. */
+  blocked?: boolean;
   elements: readonly ReflexElement[];
   /** Optional visible state, e.g. a calculator display. Never logged. */
   context?: string;
@@ -46,9 +49,11 @@ export type ReflexStep = {
 
 export interface ReflexMuscleMemoryAdapter {
   /** Only return hits revalidated against this observation. Carry the recorded risk head. */
-  match(step: ReflexStep): { status: "miss" | "mismatch" } | {
-    status: "hit"; ref: string; label: string; risky: number;
+  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "skip" | "done" } | {
+    status: "hit"; ref: string; label: string; risky: number; finalToggle?: boolean;
   };
+  /** Buffer confirmed actions until completion of the entire goal. */
+  recordStep?(step: ReflexStep, action: ReflexAction, risky: number): void;
   recordHealedStep(step: ReflexStep, action: ReflexAction, label: string, risky: number): void | Promise<void>;
 }
 
@@ -61,7 +66,7 @@ export type ReflexOcrHit = {
 };
 
 export interface ReflexPerceptionAdapter {
-  /** Local only. Boxes and centers are in source pixels. */
+  /** Local only. Centers are in source pixels, bounds normalized to 0..1. */
   ocr(frame: ReflexFrame, mode: "fast"): Promise<readonly ReflexOcrHit[]>;
   /** Return exactly this source region, scaled without padding. */
   cropZoomRegion?(frame: ReflexFrame, region: ReflexRect): Promise<ReflexFrame | null>;

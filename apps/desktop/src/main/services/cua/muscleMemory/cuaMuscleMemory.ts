@@ -248,6 +248,7 @@ export function recordHealedStep(input: CuaTypedText & {
   flowId: string;
   stepIndex: number;
   newFingerprint: CuaTargetFingerprint;
+  risky?: number;
   healMs: number;
 }): CuaRecordResult {
   const id = parseFlowId(input.flowId);
@@ -257,7 +258,7 @@ export function recordHealedStep(input: CuaTypedText & {
     if (!flow) return { recorded: false, reason: "flow_replaced" };
     if (!flow.steps[input.stepIndex]) return { recorded: false, reason: "invalid_flow" };
     const steps = cleanSteps(flow.steps.map((step, index) => (
-      index === input.stepIndex ? { ...step, target: input.newFingerprint } : step
+      index === input.stepIndex ? { ...step, target: input.newFingerprint, risky: input.risky } : step
     )), input.typed);
     if (!steps.ok) return { recorded: false, reason: steps.reason };
     const refusal = write(id.name, id.surface, { ...flow, misses: 0, steps: steps.value });

@@ -11,6 +11,7 @@ Use `daex browser` in the open DAEX Desktop project for web pages and localhost.
 daex browser status --text
 daex browser open https://example.com --text
 daex browser observe --tab <id> --text
+# daex browser do "<goal>" --tab <id> — see references/guide.md
 # Guarded batch and observe --diff in references/guide.md
 daex browser click --tab <id> --handle <handle> --text
 daex browser fill --tab <id> --selector "input[name=email]" "ada@example.com" --text

@@ -813,6 +813,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   });
 
   const input = createMacDesktopInput({
+    activeProvider,
     now,
     logger: deps.logger,
     platform: seatPlatform,
@@ -1626,9 +1627,8 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       if (!seatSupported) return await buildStatus(args);
       // A long Windows op serializes the helper; do not queue a bring-up or a
       // health ping behind it. Answer from the state we already have.
-      if (windowsLongOperationInFlight > 0) return await buildStatus(args);
+      if (windowsLongOperationInFlight > 0 || args.startDriver === false) return await buildStatus(args);
       if (!driverLifecycle.hasDriver()) {
-        if (args.startDriver === false) return await buildStatus(args);
         // Bring the helper up on the first read so the health card is real
         // rather than a permanent "starting". A failure to start is health,
         // not an exception.

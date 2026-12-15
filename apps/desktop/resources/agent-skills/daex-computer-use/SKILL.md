@@ -19,6 +19,7 @@ daex screen status --text
 daex screen start --text
 daex screen open Preview --text
 daex screen observe --text
+# daex screen do "<goal>" — see references/guide.md
 # Guarded batch and observe --diff in references/guide.md
 daex screen click "Save" --text
 daex screen wait --label "Saved" --timeout 8000 --text

@@ -17,6 +17,7 @@ In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Keep the selected
 ```powershell
 & "$env:DAEX_CLI_PATH" apple plan preview --ask --text
 & "$env:DAEX_CLI_PATH" apple snapshot --text
+# daex apple do "<goal>" — see references/guide.md
 # Guarded batch and snapshot --diff in references/guide.md
 ```
 

@@ -25,6 +25,8 @@ iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
 previews and install links run in a lane. The starter has a placeholder icon
 and `ITSAppUsesNonExemptEncryption: false`, so the release check passes.
 
+For simulator goals use `daex apple do "<goal>"` (see daex-apple/references/guide.md).
+
 ## Make a new app
 
 When the person asks for an Expo app (or a SwiftUI app), write the bundled

@@ -1,9 +1,12 @@
+import type { ReflexServices } from "./cuaGoal";
 import { createHash, randomBytes } from "node:crypto";
 
 type Fields = Record<string, unknown>;
 type Invoke = (args: Fields) => Promise<unknown>;
 const record = (value: unknown): value is Fields => !!value && typeof value === "object" && !Array.isArray(value);
-const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("base64url").slice(0, 16);
+// Native JSON encoders need not preserve dictionary order between walks.
+const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value, (_, item: unknown) =>
+  record(item) ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)).digest("base64url").slice(0, 16);
 
 const methods: Record<string, Record<string, string>> = {
   built_in_browser: { click: "click", fill: "fill", type: "typeText", key: "dispatchKey", clear: "clear" },
@@ -67,7 +70,8 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
     observation.deviceUdid, observation.foregroundPackage]);
   for (const element of elements(observation)) {
     const { index, handle, ref, ...data } = element;
-    const identity = hash([data.framePath, data.windowId, data.role, data.testId ?? data.selector ?? data.identifier ?? ref ?? data.id ?? index]);
+    const stableRef = typeof ref === "string" && /^obs-.*:e:\d+$/.test(ref) ? undefined : ref;
+    const identity = hash([data.framePath, data.windowId, data.role, data.testId ?? data.selector ?? data.identifier ?? stableRef ?? data.id ?? index]);
     const occurrence = seen.get(identity) ?? 0;
     seen.set(identity, occurrence + 1);
     const id = identity + ":" + occurrence;
@@ -85,15 +89,18 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
   const removed: string[] = [];
   for (const [key, entry] of previous?.entries ?? []) if (!entries.has(key)) removed.push(entry.ref);
   const dom = record(observation.dom) ? observation.dom : {};
-  const frameHash = hash([surface, observation.frameHash, observation.windows, observation.url, observation.title, observation.foregroundPackage,
+  const windows = Array.isArray(observation.windows) ? observation.windows.filter(record)
+    .map(({ iconPng: _icon, ...window }) => window) : undefined;
+  const frameHash = hash([surface, observation.frameHash, windows, observation.url, observation.title, observation.foregroundPackage,
     dom.textKey, dom.scroll, dom.focusKey, dom.viewport, Array.from(entries, ([id, entry]) => [id, entry.digest])]);
   const unchanged = previous?.frameHash === frameHash && !changed.length;
   const baseline = { entries, surface, document, frameHash, generation: known?.frameHash === frameHash && known.document === document ? known.generation : next };
-  const diff = { generation: baseline.generation, frameHash, unchanged, added, changed, removed };
+  const diff = { generation: baseline.generation, frameHash, unchanged, added, changed, removed,
+    ...(observation.cached === true ? { cached: true, capturedAt: observation.capturedAt } : {}) };
   return { baseline, diff, targets };
 }
 
-function guard(observation: Fields, web: boolean) {
+function guard(observation: Fields, web: boolean, allowEmpty = false) {
   if (web) {
     if (typeof observation.batchGuard !== "string") throw new Error("This target does not support guarded batches.");
     const [document, url, dialogs] = JSON.parse(observation.batchGuard);
@@ -104,7 +111,7 @@ function guard(observation: Fields, web: boolean) {
     throw new Error("Incomplete accessibility tree. Observe and continue one step at a time.");
   }
   const nodes = elements(observation);
-  if (!nodes.length) throw new Error("Empty accessibility tree. Batch stopped.");
+  if (!nodes.length && !allowEmpty) throw new Error("Empty accessibility tree. Batch stopped.");
   const dialogs = nodes.filter((node) => /dialog|alert|sheet|popover|modal/i.test(
     [node.role, node.subrole, node.elementType, node.className, node.identifier].join(" "),
   )).map((node) => [node.role, node.title ?? node.label ?? node.text, node.identifier]);
@@ -117,6 +124,33 @@ function guard(observation: Fields, web: boolean) {
   return { dialogs, windows, navigation, target: observation.deviceUdid ?? observation.foregroundPackage, app: observation.foreground };
 }
 
+// Only a driver advertising live AX checks may reuse an initial walk.
+// Other batches retain the full per-step observation and navigation guard.
+function pressTargets(plan: Step[], observation: Fields, current: ReturnType<typeof screen>) {
+  if (!observation.guardedPress || plan.length < 2 || !Array.isArray(observation.windows)
+      || observation.windows.length !== 1 || !record(observation.windows[0])) return null;
+  const window = observation.windows[0];
+  const nodes = elements(observation);
+  // Navigation-bearing windows require a full observation between clicks.
+  // An unnamed title-bar toolbar alone (e.g. Calculator) is checked in AX.
+  if (nodes.some((node) => /heading|navigationbar|webarea|tabgroup/i.test(String(node.role))
+    || (node.role === "AXToolbar" && (node.title || node.label || node.identifier)))) return null;
+  const buttons = nodes.filter((node) => node.windowId === window.id
+    && node.enabled === true && node.role === "AXButton" && Array.isArray(node.actions) && node.actions.includes("AXPress"));
+  const handles: string[] = [];
+  for (const { action, args } of plan) {
+    if (action !== "click") return null;
+    const label = typeof args.text === "string" ? args.text.trim().toLowerCase() : null;
+    const node = typeof args.handle === "string" ? current.targets.get(args.handle) : undefined;
+    const matches = buttons.filter((button) => node ? button === node : label &&
+      [button.title, button.label, button.value, button.identifier].some((v) => typeof v === "string" && v.trim().toLowerCase() === label));
+    const handle = matches[0]?.handle;
+    if (matches.length !== 1 || typeof handle !== "string") return null;
+    handles.push(handle);
+  }
+  return handles;
+}
+
 function targetScope(domain: string, observation: Fields): Fields {
   if (domain === "built_in_browser") return { tabId: observation.tabId };
   if (domain === "app_control") return { sessionId: observation.sessionId };
@@ -126,10 +160,14 @@ function targetScope(domain: string, observation: Fields): Fields {
 
 /** The callback is the normal RPC path, including per-step authorization,
  * session holds, trace, proof ownership and usage. Never retry a write. */
-export async function runCuaAction(runtime: object, caller: string, call: Fields, invoke: Invoke, signal?: AbortSignal): Promise<unknown> {
+export async function runCuaAction(runtime: object, caller: string, call: Fields, invoke: Invoke, signal?: AbortSignal, services?: ReflexServices): Promise<unknown> {
   const { domain, action } = call;
   if (typeof domain !== "string" || !Object.hasOwn(methods, domain) || typeof action !== "string") return invoke(call);
   const input = record(call.args) ? call.args : {};
+  if (domain === "mac_desktop" && input.guardedPress != null) {
+    throw new Error("Guarded presses are reserved for a resolved desktop batch.");
+  }
+  const goal = action === "do";
   const batch = action === "batch";
   const web = domain === "app_control" || domain === "built_in_browser";
   const mobile = domain === "ios_simulator" || domain === "android_emulator";
@@ -141,8 +179,9 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
   const hasAlias = isAlias(input.handle) || isAlias(input.toHandle)
     || (record(input.query) && isAlias(input.query.ref))
     || [input.target, input.from, input.to].some((target) => record(target) && isAlias(target.handle));
-  if (!batch && !tracked && !hasAlias) return invoke(call);
+  if (!goal && !batch && !tracked && !hasAlias) return invoke(call);
   if (Array.isArray(call.argsList) || "arg" in call) {
+    if (goal) throw new Error("Goal requires object arguments.");
     if (batch) throw new Error("Batch requires object arguments.");
     return invoke(call);
   }
@@ -177,15 +216,32 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
     if (!record(result) || !record(result.result)) throw new Error(`No result from ${domain}.${method}.`);
     return result.result;
   };
-  const read = async () => {
-    const observation = await send(observe, { ...base, includeScreenshot: false, includeDiagnostics: false,
+  const read = async (capture = false) => {
+    const observation = await send(observe, { ...base, includeScreenshot: capture, includeDiagnostics: false,
       ...(web ? { batchGuard: true } : {}), ...(mobile ? { fresh: true } : {}) });
-    if (mobile && batch) {
+    if (mobile && (batch || goal)) {
       const app = await send("getForegroundApp", { ...base, ...targetScope(domain, observation) });
       observation.foreground = app.noForegroundApp ? null : [app.bundleId ?? app.packageName, app.activity, app.pid];
     }
     return observation;
   };
+  if (goal) {
+    const { runCuaGoal } = await import("./cuaGoal");
+    const result = await runCuaGoal({
+      domain, input, services, web, mobile, signal,
+      send: (method, args) => send(method, { ...base, ...args }),
+      read: async (capture) => {
+        const observation = await read(capture);
+        Object.assign(base, targetScope(domain, observation));
+        return observation;
+      },
+      describe: (observation) => ({
+        revision: hash([screen(observation).baseline.frameHash, observation.batchGuard, observation.foreground]),
+        elements: elements(observation), guard: guard(observation, web, true),
+      }),
+    });
+    return { domain, action, result };
+  }
   const resolve = (args: Fields, current: ReturnType<typeof screen>) => {
     // Validate every endpoint against the same authorized snapshot before
     // dispatching anything. A stale drop target must also prevent drag start.
@@ -269,15 +325,18 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
     const diff = screen(observation, previous, current.baseline).diff;
     return { domain, action, result: {
       ok: outcome === "completed", outcome, completed, ...detail,
+      ...(presses ? { values: elements(observation).filter((el) => el.role === "AXStaticText" && el.value)
+        .map((el) => el.value).slice(-3) } : {}),
       observation: { ...targetScope(domain, observation), ...diff },
       timing: { durationMs: Math.round(performance.now() - start), stepsMs: timings },
     } };
   };
+  const presses = domain === "mac_desktop" && !expected.dialogs.length ? pressTargets(plan, observation, current) : null;
   for (const step of plan) {
     const started = performance.now();
     try {
       if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1 });
-      const args = resolve(step.args, current);
+      const args: Fields = presses ? { handle: presses[completed], guardedPress: true } : resolve(step.args, current);
       if (windowScoped && step.action === "type") {
         const focused = elements(observation).find((node) => node.focused && node.windowId === input.windowId);
         if (!focused?.handle) throw new Error("No focused field in the requested window.");
@@ -294,6 +353,11 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
       }
       completed++;
       if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
+      if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
+      if (presses && completed < plan.length) {
+        timings.push(Math.round(performance.now() - started));
+        continue;
+      }
       const after = !mobile && record(result.observation) ? result.observation : await read();
       current = screen(after, current.baseline);
       observation = after;
@@ -307,6 +371,17 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
         return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
       }
     } catch (error) {
+      if (presses && !signal?.aborted) {
+        try {
+          observation = await read();
+          current = screen(observation, current.baseline);
+        } catch {
+          cache.delete(keyFor(observation));
+          return { domain, action, result: { ok: false, outcome: "stopped", completed, doNotReplay: true,
+            reason: "Could not confirm the screen after dispatch." } };
+        }
+        return finish("guard", { stoppedAt: completed + 1, reason: String(error), doNotReplay: true });
+      }
       if (web && String(error).includes("Batch page changed before dispatch.") && !signal?.aborted) {
         try {
           const fresh = await read();

@@ -172,7 +172,7 @@ function metadataOf(element: CuaLiveElement, key: string): unknown[] {
 const isDisabled = (element: CuaLiveElement): boolean =>
   element.disabled === true || element.enabled === false || metadataOf(element, "enabled").includes(false);
 
-function checkedOf(element: CuaLiveElement): boolean | null {
+export function checkedOf(element: CuaLiveElement): boolean | null {
   if (typeof element.checked === "boolean") return element.checked;
   // A web checkbox's value is what its form sends, "on" even when it is off.
   if (element.tagName) return null;
@@ -321,9 +321,13 @@ function cleanStep(input: unknown, textWasTyped: boolean, typed: readonly string
     if (!kind) return refuse("invalid_flow");
     if (holdsSecret(text) || repeatsTyped(text, typed)) return refuse("sensitive_input");
     const label = textWasTyped || action === "fill" ? "" : normalizeName(text);
-    expect = label ? { kind, label } : { kind };
+    const stateHash = isRecord(input.expect) ? input.expect.stateHash : undefined;
+    if (stateHash != null && (typeof stateHash !== "string" || !/^[a-f0-9]{64}$/.test(stateHash))) return refuse("invalid_flow");
+    expect = { kind, ...(label ? { label } : {}), ...(stateHash ? { stateHash } : {}) };
   }
-  const step = { target: target.value, ...(expect ? { expect } : {}) };
+  const { risky } = input;
+  if (risky != null && (typeof risky !== "number" || !(risky >= 0 && risky <= 1))) return refuse("invalid_flow");
+  const step = { ...(typeof risky === "number" ? { risky } : {}), target: target.value, ...(expect ? { expect } : {}) };
   if (action === "toggle") {
     return typeof input.to === "boolean" ? { ok: true, value: { ...step, action, to: input.to } } : refuse("invalid_flow");
   }

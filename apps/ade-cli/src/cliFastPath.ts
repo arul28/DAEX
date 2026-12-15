@@ -19,7 +19,7 @@ import {
 } from "./lib/cliRequest";
 import { readMachineRuntimeInfo, runningRuntimeStatus } from "./lib/runtimeStatus";
 import { CliToolError, isActionRecord, unwrapActionEnvelope, unwrapToolResult, waitThroughBrowserApproval } from "./lib/cliActionResult";
-import { omitIosPreview } from "./cliObservationFormat";
+import { formatBrainStatus, omitIosPreview } from "./cliObservationFormat";
 import { formatLocalCuaText, localCuaCall } from "./lib/cliCua";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { canDefaultRoleServeRequestedRole, normalizeAdeRuntimeRole, resolveAdeDefaultRole } from "./runtimeRoles";
@@ -72,7 +72,7 @@ export function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   if (isFastVersionArgv(argv)) return true;
   if (argv[0] === "runtime" && argv[1] === "status") return true;
   if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
-    && ["observe", "snapshot", "click", "tap", "tap-element", "batch"].includes(argv[1] ?? "")) return true;
+    && ["observe", "snapshot", "click", "tap", "tap-element", "batch", "do"].includes(argv[1] ?? "")) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 
@@ -379,7 +379,7 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
 
 // Only the ordinary local success case. The full CLI owns remote
 // targeting, Windows pipe diagnostics and all startup/recovery messages.
-async function readRuntimeStatus(): Promise<CliFastPathResult> {
+async function readRuntimeStatus(text: boolean): Promise<CliFastPathResult> {
   const env = process.env;
   if (process.platform === "win32" || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) {
     return { handled: false };
@@ -391,7 +391,7 @@ async function readRuntimeStatus(): Promise<CliFastPathResult> {
   try {
     const response = await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy"), { timeoutMs: 3000 });
     const status = runningRuntimeStatus(readMachineRuntimeInfo(response), socket);
-    return { handled: true, stdout: JSON.stringify(status, null, 2) + "\n" };
+    return { handled: true, stdout: (text ? formatBrainStatus(status) : JSON.stringify(status, null, 2)) + "\n" };
   } finally {
     client.close();
   }
@@ -436,7 +436,7 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
       const android = plan.kind === "android";
       const output = android && plan.call.action === "tap"
         ? { ok: true, ...(isActionRecord(result) ? result : {}), ...plan.call.args, action: "tap" } : result;
-      const failed = (plan.call.action === "batch" || (android && plan.call.action === "tapElement"))
+      const failed = (plan.call.action === "batch" || plan.call.action === "do" || (android && plan.call.action === "tapElement"))
         && isActionRecord(result) && result.ok === false;
       const stdout = plan.text
         ? formatLocalCuaText(plan, output)
@@ -456,8 +456,8 @@ export function runCliFastPath(argv: string[]): CliFastPathResult | Promise<CliF
     // Same token as `cli.ts:versionOutput()` (`ade X.Y.Z\n`), kept as `ade` for updaters/bootstraps.
     return { handled: true, stdout: `${BRAND.LEGACY_CLI} ${VERSION}\n` };
   }
-  if (argv[0] === "runtime" && argv[1] === "status" && (argv.length === 2 || (argv.length === 3 && argv[2] === "--json"))) {
-    return readRuntimeStatus();
+  if (argv[0] === "runtime" && argv[1] === "status" && (argv.length === 2 || (argv.length === 3 && (argv[2] === "--json" || argv[2] === "--text")))) {
+    return readRuntimeStatus(argv[2] === "--text");
   }
   if (argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"))) {
     return readApplePlan(argv);

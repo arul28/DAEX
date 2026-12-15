@@ -41,6 +41,7 @@ import {
   proofCallerRootArgs,
   readFlag,
   readCuaSteps,
+  readCuaGoal,
   batchExitCode,
   readNumberOption,
   readToolClaimArgs,
@@ -234,6 +235,7 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   "long-press": ["--x", "--y", "--duration-ms"],
   drag: ["--duration-ms"],
   scroll: ["--direction", "--amount", "--anchor-x", "--anchor-y"],
+  do: ["--max-steps", "--no-replay"],
   batch: ["--steps"],
   snapshot: ["--fresh", "--diff"],
   "find-element": [...ANDROID_QUERY_FLAGS],
@@ -587,6 +589,10 @@ export function buildAndroidPlan(args: string[], options: { remote?: boolean } =
   const extraBootNotice = "Booting the extra Android device beside the lane's own; the first boot of a new AVD can take about a minute…";
   /** A verb with `--device <avd>`: refused before its call when the brain does not know extra devices. */
 
+  if (sub === "do") return {
+    kind: "execute", label: "android do", exitCodeFromResult: batchExitCode,
+    steps: [actionStep("result", ANDROID_EMULATOR_DOMAIN, "do", { ...laneClaim(), ...readCuaGoal(args) }, callerRootArgs)],
+  };
   if (sub === "batch") return {
     kind: "execute", label: "android batch", exitCodeFromResult: batchExitCode,
     steps: [actionStep("result", ANDROID_EMULATOR_DOMAIN, "batch", { ...laneClaim(), steps: readCuaSteps(args) }, callerRootArgs)],

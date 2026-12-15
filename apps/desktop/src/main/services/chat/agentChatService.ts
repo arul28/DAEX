@@ -17107,7 +17107,7 @@ export function createAgentChatService(args: {
     timeoutMs?: number;
     imagePaths?: string[];
     jsonSchema?: unknown;
-    taskType: "session_title" | "session_summary" | "handoff_summary" | "continuity_summary";
+    taskType: "session_title" | "session_summary" | "handoff_summary" | "continuity_summary" | "cua_reflex";
     /**
      * The provider account to run as: the served chat's (`sessionProviderAccount`)
      * or, before the chat exists, `newChatProviderAccount`. Omitted means the
@@ -106370,6 +106370,25 @@ ${schedule.prompt}`
     notifyParentOfCliChildSpawn,
     waitForCliTurn,
     getSessionSummary,
+    async reflexModelFallback(sessionId: string, laneId: string) {
+      const managed = ensureManagedSession(sessionId);
+      if (managed.session.laneId !== laneId) return null;
+      return {
+        availableModels: await getAvailableRegistryModels(await detectAuth()),
+        provider: managed.session.provider,
+        sessionModelId: managed.session.modelId,
+        sessionModel: managed.session.model,
+        runPrompt: async (input: { modelId: string; systemPrompt: string; prompt: string; signal: AbortSignal }) => {
+          input.signal.throwIfAborted();
+          const result = await runSessionIntelligencePrompt({
+            cwd: managed.laneWorktreePath, modelId: input.modelId, systemPrompt: input.systemPrompt,
+            prompt: input.prompt, timeoutMs: 8_000, taskType: "cua_reflex",
+            providerAccount: sessionProviderAccount(managed), forChat: managed, helperTask: "cua_reflex",
+          });
+          return { text: result.text, inputTokens: result.inputTokens ?? undefined };
+        },
+      };
+    },
     /**
      * Leave the "Notified you" line in a chat whose agent sent the user a
      * message (`ade notify` from that chat). A transcript notice like any other,

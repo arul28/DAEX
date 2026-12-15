@@ -230,7 +230,9 @@ import { quoteShellArg } from "../../desktop/src/shared/shell";
 import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
-import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
+import { formatBrainStatus } from "./cliObservationFormat";
+import { formatCuaChanges, parseCuaGoal } from "./lib/cliCua";
+export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
@@ -2201,9 +2203,11 @@ function buildHelpPlan(
 
 function cuaBatchHelp(key: string): string | null {
   const [surface, verb] = key.split(" ");
-  if (verb !== "batch" || !surface || !["browser", "app-control", "mac-desktop", "screen", "apple", "android"].includes(surface)) return null;
+  if (!surface || !["browser", "app-control", "mac-desktop", "screen", "apple", "android"].includes(surface)) return null;
   const mobile = surface === "apple" || surface === "android";
   const target = surface === "browser" ? " --tab <id>" : "";
+  if (verb === "do") return `    $ daex ${surface} do "<goal>"${target} [--max-steps 1..32] [--no-replay] [--text|--json]\n`;
+  if (verb !== "batch") return null;
   return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
     $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
 
@@ -7189,6 +7193,12 @@ function readBrowserSessionsArgs(args: string[]): JsonObject {
 export function batchExitCode(value: unknown): number {
   const result = unwrapActionEnvelope(value);
   return isRecord(result) && result.ok === true ? 0 : 1;
+}
+
+export function readCuaGoal(args: string[], literal?: readonly string[]): JsonObject {
+  const goal = parseCuaGoal(args, literal);
+  if (!goal) throw new CliUsageError('Use do "<goal>" [--max-steps 1..32] [--no-replay].');
+  return goal;
 }
 
 export function readCuaSteps(args: string[]): unknown[] {
@@ -19331,6 +19341,10 @@ function buildIosSimulatorPlan(
       })),
     ],
   });
+  if (sub === "do") return {
+    ...iosAction("apple do", "do", { deviceUdid: readIosSimulatorDevice(args), ...readCuaGoal(args) }),
+    exitCodeFromResult: batchExitCode,
+  };
   if (sub === "batch") return {
     ...iosAction("apple batch", "batch", { deviceUdid: readIosSimulatorDevice(args), steps: readCuaSteps(args) }),
     exitCodeFromResult: batchExitCode,
@@ -21354,6 +21368,10 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       throw new CliUsageError(`${flag} is required and must be a number.`);
     return value;
   };
+  if (sub === "do") return {
+    kind: "execute", label: "App Control do", exitCodeFromResult: batchExitCode,
+    steps: [appControlStep("result", "do", { ...readAppControlSessionArgs(args), ...readCuaGoal(args) })],
+  };
   if (sub === "batch") return {
     kind: "execute", label: "App Control batch", exitCodeFromResult: batchExitCode,
     steps: [appControlStep("result", "batch", { ...readAppControlSessionArgs(args), steps: readCuaSteps(args) })],
@@ -22503,6 +22521,10 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   const sub =
     firstStandalonePositional(args, BROWSER_VALUE_CARRIER_FLAGS) ?? tail.shift() ?? "status";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.browser };
+  if (sub === "do") return {
+    kind: "execute", label: "browser do", exitCodeFromResult: batchExitCode,
+    steps: [actionStep("result", "built_in_browser", "do", { ...readBrowserOwnedTabTargetArgs(args), ...readCuaGoal(args, tail) })],
+  };
   if (sub === "batch") return {
     kind: "execute", label: "browser batch", exitCodeFromResult: batchExitCode,
     steps: [actionStep("result", "built_in_browser", "batch", { ...readBrowserOwnedTabTargetArgs(args), steps: readCuaSteps(args) })],
@@ -46431,96 +46453,6 @@ function brainStatusFormatter(rest: string[]): FormatterId | undefined {
   return sub === "status" || sub === "show" ? "brain-status" : undefined;
 }
 
-export function formatBrainStatus(value: unknown): string {
-  const result = isRecord(value) ? value : {};
-  const runtime = isRecord(result.runtime) ? result.runtime : result;
-  const service = isRecord(result.service) ? result.service : null;
-  const starting = result.starting === true || runtime.starting === true;
-  // The readiness snapshot the phone's recovery card reads. Rendered here so a
-  // terminal on the wedged machine is told WHY phone sync has no port, instead
-  // of being shown a blank `port` row and left to guess.
-  const projectHost = isRecord(result.projectHost) ? result.projectHost : null;
-  const hostState = projectHost ? asString(projectHost.state) : null;
-  const hostConflict = projectHost && isRecord(projectHost.conflict)
-    ? projectHost.conflict
-    : null;
-  const hostOwner = hostConflict
-    ? [asString(hostConflict.ownerLabel), asString(hostConflict.projectLabel)]
-      .filter((entry): entry is string => Boolean(entry))
-      .join(" \u00b7 ")
-    : null;
-  const rendered = renderKeyValues(`${BRAND.NAME} brain`, [
-    ["ok", result.ok],
-    [
-      "endpoint",
-      runtime.running === true
-        ? "running"
-        : typeof runtime.unreachableBrainPid === "number"
-          ? `brain pid ${runtime.unreachableBrainPid} is running on a pipe name this daex does not know`
-          : "not responding",
-    ],
-    ["socket", runtime.socketPath],
-    ["endpoint note", runtime.endpointNote],
-    ["version", runtime.version],
-    // Only when it differs: one version normally, both when they drift.
-    [
-      "desktop app",
-      machineVersionsDrift({ brainVersion: asString(runtime.version), appVersion: asString(runtime.desktopAppVersion) })
-        ? asString(runtime.desktopAppVersion)
-        : null,
-    ],
-    ["pid", runtime.pid],
-    [
-      "starting",
-      starting
-        ? "yes \u00b7 the background service is up and its brain is coming up; nothing to repair"
-        : null,
-    ],
-    ["channel", runtime.packageChannel],
-    ["build", runtime.buildHash],
-    ["role", runtime.defaultRole],
-    ["project", runtime.projectRoot],
-    ["service", service ? service.message : null],
-    ["port", result.port],
-    ["connected peers", result.connectedPeers],
-    [
-      "project host",
-      hostState
-        ? `${hostState}${projectHost?.headline ? ` \u00b7 ${asString(projectHost.headline) ?? ""}` : ""}`
-        : null,
-    ],
-    ["blocking runtime", hostOwner || null],
-    [
-      "recovery",
-      hostConflict
-        ? hostConflict.recoveryEligible === true
-          ? "a paired device can stop the blocking runtime"
-          : "not eligible for a one-tap stop"
-        : null,
-    ],
-    ["last failure", result.lastFailure],
-    // The endpoint note is a sentence to read whole; it already says what the
-    // message would repeat when the brain sits on a name this ade cannot reach.
-    ["message", starting || result.message === runtime.endpointNote ? null : result.message],
-  ], ["endpoint note"]);
-  // `technicalDetail` is multi-line (pid, port, socket, command line) and would
-  // be truncated to one 96-column cell by the key/value renderer, so it gets
-  // its own block — the same shape `formatGithubAppUserAuth` uses.
-  if (!projectHost || hostState === "ready") return rendered;
-  const detailLines = [
-    asString(projectHost.body),
-    ...(asString(hostConflict?.technicalDetail) ?? "").split(/\r?\n/),
-  ]
-    .map((line) => line?.trim() ?? "")
-    .filter(Boolean);
-  if (detailLines.length === 0) return rendered;
-  return [
-    rendered,
-    "",
-    "Project host",
-    ...detailLines.map((line) => `  ${line}`),
-  ].join("\n");
-}
 
 /**
  * `ade github app-auth status | clear | login` in --text mode.
@@ -46596,8 +46528,8 @@ function formatTextOutput(
   )
     return formatter === "lanes" ? withOtherMachinesLanesHint(value.visual, value) : value.visual;
   const compact = unwrapActionEnvelope(value);
-  if (isRecord(compact) && (typeof compact.frameHash === "string" && Array.isArray(compact.added)
-      || isRecord(compact.observation) && Array.isArray(compact.observation.added))) return JSON.stringify(compact);
+  const changes = formatCuaChanges(compact);
+  if (changes != null) return changes;
   switch (formatter) {
     case "settings-find":
       return formatSettingsFind(value);

@@ -369,6 +369,7 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
   return {
     api,
     stopLaneStream,
+    assertInputLive,
     liveStreamSerial,
 
     // A short input burst shares the same server as a viewer or recorder.

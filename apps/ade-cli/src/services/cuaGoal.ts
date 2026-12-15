@@ -1,0 +1,208 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { desktopTarget, recordCuaObserve } from "../../../desktop/src/main/services/analytics/cuaProductAnalytics";
+import { runReflexGoal, type ReflexGoal, type ReflexFrame, type ReflexModelFallback, type ReflexObservation,
+  type ReflexRect, type ReflexSurfaceDriver } from "../../../desktop/src/main/services/cua/reflex";
+import { checkedOf } from "../../../desktop/src/main/services/cua/muscleMemory/stepFingerprint";
+import { reflexMemory, type ReplayScreen } from "../../../desktop/src/main/services/cua/reflex/memory";
+import { reflexPerception } from "../../../desktop/src/main/services/cua/reflex/perception";
+import { imageDimensions } from "../../../desktop/src/main/services/shared/imageDimensions";
+import { asRecord } from "../../../desktop/src/main/services/shared/utils";
+import type { CuaSurface } from "../../../desktop/src/shared/types/cuaTelemetry";
+
+type Fields = Record<string, unknown>;
+export type ReflexServices = {
+  projectId: string;
+  scout: boolean;
+  jev?: ReflexGoal["jev"];
+  chatId: string | null;
+  fallback?: (chat: string, lane: string) => Promise<ReflexModelFallback | null>;
+};
+type GoalCall = {
+  domain: string;
+  input: Fields;
+  services?: ReflexServices;
+  web: boolean;
+  mobile: boolean;
+  signal?: AbortSignal;
+  send(method: string, args: Fields): Promise<Fields>;
+  read(capture?: boolean): Promise<Fields>;
+  describe(observation: Fields): { revision: string; elements: Fields[]; guard: { dialogs: unknown[] } };
+};
+
+const text = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "";
+const roleOf = (node: Fields) => text(node.role, node.elementType, node.tagName);
+const labelOf = (node: Fields) => text(node.label, node.title, node.text, node.ariaLabel, node.identifier);
+
+function rectangle(value: unknown): ReflexRect | undefined {
+  const box = asRecord(value);
+  if (!box) return;
+  const { x, y, width, height } = box;
+  if (typeof x === "number" && typeof y === "number" && typeof width === "number" && typeof height === "number"
+      && width > 0 && height > 0) return { x, y, width, height };
+}
+
+// Match visible state across sessions, excluding transient handles, window IDs
+// and document generations. Only the digest enters the local flow cache.
+function stateHash(observation: Fields, elements: Fields[]) {
+  const state = [observation.url, observation.title, asRecord(observation.dom)?.textKey,
+    Array.isArray(observation.foreground) ? observation.foreground[1] : null,
+    elements.map((node) => [roleOf(node), labelOf(node), node.identifier, node.text, node.value,
+      node.checked, node.selected, node.expanded, node.disabled, node.enabled])];
+  return createHash("sha256").update(JSON.stringify(state)).digest("hex");
+}
+
+function application(observation: Fields) {
+  if (Array.isArray(observation.windows)) {
+    return observation.windows.map((w) => text(w.bundleId, w.appName)).sort().join("|");
+  }
+  if (Array.isArray(observation.foreground)) return text(observation.foreground[0]);
+  const url = URL.parse(text(observation.url));
+  if (url?.protocol === "file:") return url.pathname;
+  return url && url.origin !== "null" ? url.origin : text(observation.cdpTargetId, observation.tabId);
+}
+
+export async function runCuaGoal(call: GoalCall) {
+  const { domain, services, input, web, mobile, signal, send, describe } = call;
+  const { goal, maxSteps = 8, noReplay = false } = input;
+  if (typeof goal !== "string" || !goal.trim() || goal.length > 2000 || typeof noReplay !== "boolean"
+      || typeof maxSteps !== "number" || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 32) {
+    throw new Error("Expected a goal and a limit of 1–32 steps.");
+  }
+  const surface: CuaSurface = domain === "built_in_browser" ? "browser" : domain === "app_control" ? "app_control"
+    : domain === "android_emulator" ? "android" : domain === "ios_simulator" ? "ios_sim" : desktopTarget(services?.scout ?? false).surface;
+  const read = async (capture = false) => {
+    signal?.throwIfAborted();
+    const start = performance.now();
+    const result = await call.read(capture);
+    recordCuaObserve({ surface, durationMs: performance.now() - start, cached: result.cached === true });
+    return result;
+  };
+  let pending: Fields | undefined = await read();
+  const app = application(pending);
+  const lane = text(pending.laneId, pending.ownerLaneId, input.laneId);
+  const scopeKey = JSON.stringify([services?.projectId, lane, app, pending.deviceUdid]);
+  let lastClickHash: string | undefined;
+  let current: ReplayScreen = { nodes: [], dialogs: [] };
+  let view: ReflexObservation;
+  let frame: ReflexFrame | null = null;
+  let viewport: ReflexRect | undefined;
+  const captureFrame = async (revision: string) => {
+    signal?.throwIfAborted();
+    if (input.windowId != null) return null; // Window crops use a different origin.
+    const captured = mobile ? await send("frame", {}) : await read(true);
+    if (!mobile && describe(captured).revision !== revision) return null;
+    const path = text(captured.screenshotPath, captured.filePath);
+    if (!path || captured.screenshotWarning) return null;
+    const bytes = await readFile(path);
+    const size = imageDimensions(bytes);
+    if (!size || !viewport) return null;
+    const confirming = frame != null;
+    frame = { ...size, bytes };
+    // The core compares overlapping labels in full-frame pixels.
+    for (const node of view.elements) {
+      const b = node.bounds;
+      if (!confirming && b) node.bounds = {
+        x: (b.x - viewport.x) * size.width / viewport.width, y: (b.y - viewport.y) * size.height / viewport.height,
+        width: b.width * size.width / viewport.width, height: b.height * size.height / viewport.height,
+      };
+    }
+    return frame;
+  };
+  const driver: ReflexSurfaceDriver = {
+    captureFrame,
+    async observe() {
+      const observation = pending ?? await read();
+      pending = undefined;
+      frame = null;
+      const { elements, revision, guard } = describe(observation);
+      const dialogs = guard.dialogs.map((d) => Array.isArray(d) ? text(web ? d[2] : d[1]) : text(d));
+      current = { nodes: elements, dialogs };
+      const screen = asRecord(observation.screen) ?? observation;
+      viewport = rectangle(asRecord(observation.dom)?.viewport) ?? rectangle(asRecord(observation.display)?.bounds)
+        ?? rectangle({ x: 0, y: 0, width: screen.width, height: screen.height });
+      view = {
+        revision,
+        blocked: dialogs.length > 0 || application(observation) !== app,
+        elements: elements.map((node, index) => {
+          const role = roleOf(node);
+          const label = labelOf(node);
+          const toggle = /switch|toggle|checkbox/i.test(role) || typeof node.checked === "boolean";
+          const checked = toggle ? checkedOf(node) ?? undefined : undefined;
+          return { ref: String(index), role, label, checked, bounds: rectangle(node.frame ?? node.bounds),
+            disabled: node.mixed === true || node.disabled === true || node.enabled === false || node.password === true ||
+              (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
+        }),
+        context: JSON.stringify({ dialogs, switches: elements.filter((el) => typeof el.checked === "boolean")
+          .map((el) => [text(el.label, el.title, el.text), el.checked]), values: elements.filter((el) => /statictext/i.test(text(el.role)))
+          .map((el) => text(el.value)).filter(Boolean).slice(-10) }),
+      };
+      return view;
+    },
+    async act(action, revision) {
+      // Model latency is unbounded relative to UI changes. Re-read the same
+      // authorized target and bind the click to its new handle, never an index.
+      const before = await read();
+      const fresh = describe(before);
+      if (revision !== fresh.revision || fresh.guard.dialogs.length || application(before) !== app) return "blocked";
+      let args: Fields;
+      let method = mobile ? "tapElement" : web && domain === "app_control" ? "agentClick" : "click";
+      let toggle: boolean | undefined;
+      let index = -1;
+      if ("ref" in action) {
+        index = Number(action.ref);
+        const node = fresh.elements[index];
+        const target = view.elements[index];
+        if (!node || !target || target.disabled) return "blocked";
+        toggle = target.checked;
+        const key = mobile ? "ref" : "handle";
+        if (!node[key] || fresh.elements.filter((item) => item[key] === node[key]).length !== 1) return "blocked";
+        args = mobile ? { query: { ref: node.ref } } : { handle: node.handle };
+      } else {
+        if (!frame || !viewport) return "blocked";
+        const { point } = action;
+        const original = frame;
+        const live = await captureFrame(revision);
+        if (!live || !Buffer.from(original.bytes).equals(live.bytes)) return "blocked";
+        if (mobile) method = "tap";
+        args = { x: Math.round(viewport.x + point.x * viewport.width / live.width),
+          y: Math.round(viewport.y + point.y * viewport.height / live.height) };
+        if (domain === "app_control") args.coordinateSpace = "viewport";
+      }
+      signal?.throwIfAborted();
+      const result = await send(method, { ...args, ...(web ? { batchGuard: before.batchGuard, waitAfterMs: 0,
+        includeScreenshot: false, includeDiagnostics: false } : {}) });
+      if (result.focus === "none" || result.ok === false || result.success === false || asRecord(result.effect)?.status === "waiting_for_approval"
+        || (Array.isArray(result.batchDialogs) && result.batchDialogs.length)) return "blocked";
+      pending = (!mobile && asRecord(result.observation)) || await read();
+      const after = describe(pending);
+      if (after.guard.dialogs.length || application(pending) !== app) return "blocked";
+      if (revision === after.revision) return "unconfirmed";
+      lastClickHash = undefined;
+      if (toggle != null) {
+        const was = fresh.elements[index]!;
+        const matches = after.elements.filter((el) => roleOf(el) === roleOf(was) &&
+          (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : labelOf(el) === labelOf(was)));
+        if (matches.length !== 1 || checkedOf(matches[0]!) !== !toggle) return "unconfirmed";
+      } else if (cache && "ref" in action) {
+        const hash = stateHash(pending, after.elements);
+        if (hash !== stateHash(before, fresh.elements)) {
+          lastClickHash = hash;
+          if (cache.confirmsFinalClick(hash)) return "done";
+        }
+      }
+      return "observed";
+    },
+  };
+  // Reflex currently emits clicks only. Keep the typed-value exclusion list
+  // shared by fingerprinting, healing and recording as more verbs are added.
+  const typed: string[] = [];
+  const cache = noReplay || !app ? null : reflexMemory({ surface, scopeKey, goalKey: goal }, () => current, typed);
+  const result = await runReflexGoal({
+    surface, scopeKey, goal, maxSteps, driver, memory: cache?.memory, perception: reflexPerception,
+    jev: services?.jev, modelFallback: services?.chatId && services.fallback
+      ? () => services.fallback!(services.chatId!, lane) : undefined,
+  });
+  cache?.finish(result, lastClickHash);
+  return { ...result, ok: result.status === "done", ...(result.status !== "done" ? { doNotReplay: true } : {}) };
+}

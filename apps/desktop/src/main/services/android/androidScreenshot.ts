@@ -4,6 +4,7 @@ import type { AndroidScreenshot } from "../../../shared/types/androidEmulator";
 import { isPathInside } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { jpegDimensions } from "../shared/imageDimensions";
+import { recordCuaFallback } from "../analytics/cuaProductAnalytics";
 import { runAdb } from "./adb";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import { BRAND } from "../../../shared/brand";
@@ -15,7 +16,7 @@ import { BRAND } from "../../../shared/brand";
  * Node built-ins and relative imports only, so it runs under `tsx`.
  */
 
-const SCREENSHOT_TIMEOUT_MS = 20_000;
+const SCREENSHOT_TIMEOUT_MS = 5_000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 /** Width and height from a PNG's IHDR chunk (bytes 16–23), or null for anything else. */
@@ -128,7 +129,7 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   const capture = async (jpeg: boolean) => {
     const { serial, adbPath } = device ??= await input.requireBooted();
     const result = await runAdb(adbPath, ["exec-out", "screencap", jpeg ? "--jpeg" : "-p"], {
-      serial, timeoutMs: SCREENSHOT_TIMEOUT_MS, signal: input.signal, allowFailure: jpeg,
+      serial, timeoutMs: jpeg ? 2_500 : SCREENSHOT_TIMEOUT_MS, signal: input.signal, allowFailure: jpeg,
     });
     // Foldables can prepend a multiple-display warning on the same stream.
     const start = result.stdout.indexOf(jpeg ? Buffer.from([0xff, 0xd8, 0xff]) : PNG_SIGNATURE);
@@ -139,12 +140,14 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   // Older images print usage instead of JPEG. Fall back without ever
   // putting JPEG data in a caller's named PNG.
   const scratch = input.preferJpeg && !outPath;
-  const live = scratch && await input.previewFrame?.();
+  const live = scratch && await input.previewFrame?.().catch(() => null);
   input.signal.throwIfAborted();
   const dimensions = live && jpegDimensions(live);
   const preview = live && dimensions
     ? { bytes: live, size: dimensions, extension: "jpg" }
-    : scratch ? await capture(true) : null;
+    : scratch ? await capture(true).catch(() => null) : null;
+  input.signal.throwIfAborted();
+  if (scratch && !preview) recordCuaFallback({ surface: "android", backend: "screenshot", kind: "capture", reason: "cua_preview_failed" });
   const image = preview ?? await capture(false);
   if (!image) throw new Error("The emulator did not return a PNG.");
   const { bytes, size } = image;

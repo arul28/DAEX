@@ -206,6 +206,7 @@ export type MacDesktopInputDeps = {
   emit: (payload: MacDesktopEventPayload) => void;
   /** Starts the backend if needed. Throws the same errors the service does. */
   ensureProvider: () => Promise<DesktopSeatProvider>;
+  activeProvider?: () => DesktopSeatProvider | null;
   /** Throws `MAC_DESKTOP_NO_DISPLAY`; the display is what sizes a fallback. */
   requireDisplay: (laneId: string) => MacDesktopDisplay;
   assertPermission: (which: "screenRecording" | "accessibility") => void;
@@ -294,6 +295,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       : [];
     const warnings = [...replyWarnings, ...strayWarnings];
     const observation: MacDesktopObservation = {
+      ...(reply.guardedPress === true ? { guardedPress: true } : {}),
       ...(typeof reply.frameHash === "string" ? { frameHash: reply.frameHash } : {}),
       id: asNullableString(reply.id) ?? `obs-${Math.random().toString(36).slice(2, 10)}`,
       laneId,
@@ -628,7 +630,10 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
   }): Promise<MacDesktopInputResult> => {
     const laneId = args.laneId;
     const display = deps.requireDisplay(laneId);
-    const seat = await deps.ensureProvider();
+    // An initial guarded observation already checked driver health. Require
+    // that live provider and retain the permission and takeover checks below.
+    const seat = args.payload.guardedPress ? deps.activeProvider?.() : await deps.ensureProvider();
+    if (!seat) throw new Error("The observed desktop driver stopped.");
     // Both modes drive the accessibility API: `real` posts a `CGEvent` at a
     // point this process resolved through that same tree.
     deps.assertPermission("accessibility");
@@ -931,6 +936,8 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       const laneId = args.laneId.trim();
       const target = resolveTarget(laneId, args);
       const mode = resolveMode(laneId, args.mode, target.needsPointer);
+      if (args.guardedPress && (!target.element || mode !== "accessibility" || !observations.latest(laneId)?.guardedPress
+          || args.button || args.count)) throw new Error("Guarded press requires an observed Mac button.");
       const label = target.element?.title ?? target.element?.label ?? args.text ?? "point";
       return await runAction({
         laneId,
@@ -938,7 +945,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         windowId: args.windowId,
         command: "click",
         mode,
+        skipObservation: args.guardedPress,
         payload: {
+          ...(args.guardedPress ? { guardedPress: true } : {}),
           ...target.payload,
           button: args.button ?? "left",
           count: Math.max(1, Math.min(3, Math.round(args.count ?? 1))),

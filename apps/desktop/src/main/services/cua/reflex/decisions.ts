@@ -16,7 +16,7 @@ export type ReflexModelFallback = Parameters<typeof buildSessionIntelligenceMode
 export type DecisionContext = {
   surface: CuaSurface;
   jev?: Pick<JevService, "reflex">;
-  modelFallback?: ReflexModelFallback;
+  modelFallback?: ReflexModelFallback | (() => Promise<ReflexModelFallback | null>);
 };
 
 type Payload = Parameters<JevService["reflex"]>[1];
@@ -120,9 +120,10 @@ async function route<T>(
   if (fallback && modelFallback) {
     try {
       const { buildSessionIntelligenceModelCandidates } = await import("../../chat/sessionNaming");
-      const [modelId] = buildSessionIntelligenceModelCandidates(modelFallback);
-      if (modelId) {
-        const result = await settleWithin(fallback(modelFallback, modelId), 8_000, null);
+      const runner = typeof modelFallback === "function" ? await modelFallback() : modelFallback;
+      const [modelId] = runner ? buildSessionIntelligenceModelCandidates(runner) : [];
+      if (runner && modelId) {
+        const result = await settleWithin(fallback(runner, modelId), 8_000, null);
         const { answer, inputTokens } = result ?? {};
         recordCuaJevRoute({ surface, route: "fallback_cheap_model", mode, latencyMs: performance.now() - started, inputTokens, capHit });
         if (answer) return { answer, cheap: true };

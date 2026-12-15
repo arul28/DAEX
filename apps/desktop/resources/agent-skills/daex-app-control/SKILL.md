@@ -11,6 +11,7 @@ Drive Electron through its renderer in the background. Use `"$DAEX_CLI_PATH"` fo
 daex app-control status --text
 daex app-control launch --command "npm run dev" --text
 daex app-control observe --text
+# daex app-control do "<goal>" — see references/guide.md
 # Guarded batch and observe --diff in references/guide.md
 daex app-control click --handle <handle> --text
 daex app-control fill --selector "#name" --value "Ada" --text

@@ -576,6 +576,45 @@ final class AccessibilityDriver {
         "AXCancel", "AXDecrement", "AXIncrement", "AXScrollToVisible",
     ]
 
+    /// Recheck the cached AX object, never substitute another action or a
+    /// pointer event. An indeterminate delivery must stop the whole batch.
+    func guardedPress(_ element: AXUIElement, record: ObservedElement) -> Bool {
+        guard let focused = focusedWindow(pid: record.pid),
+              let owner = Self.elementAttribute(element, kAXWindowAttribute),
+              CFEqual(focused, owner), AXWindowBridge.windowId(of: owner) == record.windowId else { return false }
+        var reader = AXWalkReader(deadline: Date().addingTimeInterval(Double(AXTimeouts.walkRead)))
+        // Read just the window children to catch an attached sheet without
+        // enumerating every process and window on the machine again.
+        guard let observationId = newestObservationId,
+              let window = records(forObservation: observationId).first(where: {
+                  $0.role == kAXWindowRole && $0.windowId == record.windowId
+              }),
+              reader.string(owner, kAXTitleAttribute) == window.title,
+              reader.bool(owner, kAXMinimizedAttribute) == false,
+              reader.bool(owner, kAXModalAttribute) != true,
+              let children = reader.copy(owner, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        for child in children {
+            guard let role = reader.string(child, kAXRoleAttribute),
+                  role != kAXSheetRole,
+                  role != "AXHeading", role != "AXNavigationBar",
+                  reader.string(child, kAXSubroleAttribute) != kAXDialogSubrole else { return false }
+            if role == kAXToolbarRole {
+                guard reader.string(child, kAXTitleAttribute) == nil,
+                      reader.string(child, kAXDescriptionAttribute) == nil,
+                      reader.string(child, kAXIdentifierAttribute) == nil else { return false }
+            }
+        }
+        reader.readNode(element)
+        guard reader.string(element, kAXRoleAttribute) == kAXButtonRole,
+              reader.bool(element, kAXEnabledAttribute) == true,
+              reader.string(element, kAXIdentifierAttribute) == record.identifier,
+              reader.string(element, kAXTitleAttribute) == record.title,
+              reader.string(element, kAXDescriptionAttribute) == record.label,
+              reader.value(element) == record.value,
+              !reader.timedOut, !reader.outOfTime else { return false }
+        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+
     /// A press, with a per-role fallback.
     ///
     /// Trying the element's own action list beats guessing when no preferred

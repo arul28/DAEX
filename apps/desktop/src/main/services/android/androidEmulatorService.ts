@@ -426,7 +426,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
   const captureLaneScreen = (laneId: string, outPath: string | null, preferJpeg = false) => takeAndroidScreenshot({
     preferJpeg,
     previewFrame: async () => {
-      const serial = await laneStreams.inputSerial(laneId);
+      // A headless capture must never wait for a new scrcpy session.
+      // A live decoder already bounds the first frame to 600 ms.
+      const serial = liveStreamSerial(laneId);
       const device = deps.laneDevices.get(laneId);
       if (!serial || !device || runningFor(device.avdName)?.serial !== serial) return null;
       return streams.previewFrame(serial, laneId).catch((error) => {
@@ -896,9 +898,11 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
     async frame(args) {
       const laneId = requireLaneId(args.laneId);
+      laneStreams.assertInputLive(laneId);
       const streamRunning = liveStreamSerial(laneId) !== null;
       // A scratch frame can use JPEG. Proof and named PNGs stay lossless.
       const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null, true);
+      laneStreams.assertInputLive(laneId);
       return { laneId, filePath: shot.path, width: shot.width, height: shot.height, capturedAt: shot.capturedAt, streamRunning };
     },
 

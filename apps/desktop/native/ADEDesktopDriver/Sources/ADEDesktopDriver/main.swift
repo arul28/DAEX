@@ -1039,6 +1039,7 @@ final class DriverRuntime: NSObject {
             ]),
             "windows": .array(parked.map { .object($0.asJSON()) }),
             "elements": .array(observation.elements.map { .object($0.asJSON()) }),
+            "guardedPress": .bool(true),
             "elementCount": .int(observation.elementCount),
             "truncated": .bool(observation.truncated),
             "truncatedReason": observation.truncatedReason.map { JSONValue.string($0.rawValue) } ?? .null,
