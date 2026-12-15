@@ -1015,8 +1015,8 @@ final class DriverRuntime: NSObject {
             "screenshotPath": wantsImage && captureFailure == nil ? .string(screenshotPath) : .null,
             "mapPath": mapPath,
             "display": .object([
-                "width": .int(size.width > 0 ? size.width : Int(handle.placement.width)),
-                "height": .int(size.height > 0 ? size.height : Int(handle.placement.height)),
+                "width": .int(size.width > 0 ? size.width : handle.placement.pixelWidth),
+                "height": .int(size.height > 0 ? size.height : handle.placement.pixelHeight),
                 "scale": .double(Double(handle.placement.scale)),
                 // Where the display sits on the global plane, in points. Every
                 // point an agent sends is global, so the picture's (0,0) is

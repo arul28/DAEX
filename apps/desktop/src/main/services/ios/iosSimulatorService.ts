@@ -6149,11 +6149,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // panel-specific captures and proof on the full-resolution path.
       const preview = arg.proof === false && arg.includeDataUrl && !requestedOutPath && !display.length && runtimeStreamingUdid(device.udid);
       const fromStream = preview && await helper().send({ type: "screenshot", udid: device.udid, path: capturePath })
-        .then(() => true, (error: unknown) => {
+        .then((payload) => payload.screenAligned === true, (error: unknown) => {
           args.logger.warn("apple.preview_stream_capture_failed", { error: getErrorMessage(error) });
           return false;
         });
       if (!fromStream) {
+        // Older helpers and rotated framebuffers need interface-oriented pixels.
+        if (preview) await fs.promises.rm(capturePath, { force: true });
         await run("xcrun", ["simctl", "io", device.udid, "screenshot", "--type=png", ...display, capturePath], { timeoutMs: SIMCTL_SCREENSHOT_TIMEOUT_MS })
           .catch((error: unknown) => { throw simctlScreenshotFailure(error, device.name, SIMCTL_SCREENSHOT_TIMEOUT_MS); });
       }
@@ -6489,6 +6491,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     let accessibilityElements: IosScreenElement[] = [];
     let accessibilityScreen: IosInspectableScreen | null = null;
+    let accessibilityRead: Awaited<ReturnType<typeof readAccessibilityElements>> | null = null;
+    let refreshShot = false;
     try {
       // Freshly booted simulators can take a moment after app launch before
       // accessibilityd answers `ax-describe` (either throwing transiently or
@@ -6507,11 +6511,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         args.logger.debug("apple.snapshot_ax_retry", { deviceUdid, reason });
         await new Promise((resolve) => setTimeout(resolve, 1_000));
         if (disposed) throw new Error("iOS simulator service has been disposed.");
-        if (shot) shot = await takeShot();
-        if (disposed) throw new Error("iOS simulator service has been disposed.");
+        refreshShot = Boolean(shot);
         return await readAccessibilityElements(deviceUdid);
       };
-      const accessibilityRead = await (async () => {
+      accessibilityRead = await (async () => {
         let retryReason: string | null = null;
         try {
           const initial = await readAccessibilityElements(deviceUdid);
@@ -6523,6 +6526,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         }
         return await retryAccessibilityAfterWarmup(retryReason);
       })();
+    } catch (error) {
+      providers.push({
+        source: "accessibility",
+        available: false,
+        elementCount: 0,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    // Capture errors must propagate. Treating them as an empty AX tree
+    // could incorrectly satisfy a wait for a visible element to disappear.
+    if (refreshShot) shot = await takeShot();
+    if (accessibilityRead) {
       const rawAccessibilityElements = accessibilityRead.elements;
       // Older helpers and changing panels need a frame to establish
       // geometry. Current rigid devices report it with the tree.
@@ -6554,13 +6569,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           }
           : {}),
         ...(accessibilityRead.unplaced ? { unplaced: true } : {}),
-      });
-    } catch (error) {
-      providers.push({
-        source: "accessibility",
-        available: false,
-        elementCount: 0,
-        error: error instanceof Error ? error.message : String(error),
       });
     }
 
@@ -9008,6 +9016,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       };
       const guardedCall = async (actionArgs: Record<string, unknown>, rest: unknown[]): Promise<unknown> => {
         const { agentCaller: _agent, ...rawCallArgs } = actionArgs;
+        // Both device routes need the caller kind to suppress UI preview data.
+        if (action === "selectPoint" || action === "inspectPoint") rawCallArgs.agentCaller = true;
         const runtime = resolveRuntime(rawCallArgs as { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null });
         if (!runtime.key) {
           throw new Error(`ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`);

@@ -4,6 +4,13 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Always call `"$DAEX_CLI_PATH" …` (never a bare `daex`, and do not pass `--socket`).
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 
+In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Use the chosen device and machine flags after planning.
+
+```powershell
+& "$env:DAEX_CLI_PATH" apple plan preview --ask --text
+& "$env:DAEX_CLI_PATH" apple snapshot --text
+```
+
 Use this skill for iOS/iPadOS planning, devices, testing, proof and distribution.
 For macOS apps, Electron apps, or web pages, see **daex-computer-use**. For
 Expo starters and Fast Refresh details, see **daex-expo**. For App Store

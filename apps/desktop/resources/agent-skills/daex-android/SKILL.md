@@ -12,6 +12,13 @@ A="$DAEX_CLI_PATH"
 "$A" android status --text
 ```
 
+In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Build only when ready.
+
+```powershell
+& "$env:DAEX_CLI_PATH" android status --text
+& "$env:DAEX_CLI_PATH" android launch --gradle --text
+```
+
 - Missing SDK or tools? Read `android sdk status` and report it. Only the user may accept licences, choose folders, install or cancel through Settings.
 - If no device, check `android devices --profiles` and use `android device-create --profile medium_phone` or `device-attach --avd <name>` for an available device. Use `device-detach` to detach.
 - When off use `android start`. Respect memory and disk refusals. Never delete files or caches to make room or use force for disk space. Stop only your own unused emulator with `android stop`. Ask before `start --force`. For disk growth, remote machines or a second device read `references/guide.md` first.
@@ -30,4 +37,4 @@ A="$DAEX_CLI_PATH"
 
 Use `install --apk <lane-path>`, `launch --package <name>`, `relaunch`, `foreground`, `app-state`, `apps`, `open-url`, `terminate` or `uninstall` as appropriate. Prefer fresh `--ref`, `--identifier`, `--label` or `--text "…"`. Points are device pixels. Use `inspect`, `tap`, `swipe`, `type`, `button back` and `key tab`. Confirm each change from the resulting state. A sent tap proves only delivery.
 
-Use `android frame` for scratch. Dismiss distractions only with controls that hide them. Never accept, upgrade, start a trial or delete to stage proof. Read **daex-proof-artifacts** before showing people `screenshot --caption "…"`, `record-start --label "…"` or `proof-bundle --caption "…" --package <name>`. Verify the final screen before `record-stop`. Stop devices you started. See `references/guide.md` for logcat, tests, Compose previews, foldables, device sharing and errors.
+Use `android frame` for scratch. Dismiss distractions only with controls that hide them. Never accept, upgrade, start a trial or delete to stage proof. Read **daex-proof-artifacts** before showing people `screenshot --caption "…"`, `record-start --label "…"` or `proof-bundle --caption "…" --package <name>`. Verify the final screen before `record-stop`. Stop only devices you started that no chat, viewer or recording still uses. See `references/guide.md` for logcat, tests, Compose previews, foldables, device sharing and errors.

@@ -546,6 +546,8 @@ export type AppControlTraceResult = {
 
 export type AppControlAgentActionResult = {
   ok: true;
+  /** The action ran, but its follow-up read failed. */
+  observationError?: string;
   observation: AppControlObservation | null;
   session: AppControlSession | null;
   trace: AppControlActionTraceEntry | null;

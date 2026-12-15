@@ -2,6 +2,13 @@
 
 DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
 
+In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Build only when ready.
+
+```powershell
+& "$env:DAEX_CLI_PATH" android status --text
+& "$env:DAEX_CLI_PATH" android launch --gradle --text
+```
+
 Drive the lane's Android emulator with `"$DAEX_CLI_PATH" android <command>`.
 `$DAEX_CLI_PATH` is the CLI of the DAEX that launched you, so your calls and the
 desktop's Android tool share one emulator. A bare `daex` goes through PATH and

@@ -433,6 +433,10 @@ export function createAndroidStreamHub() {
       };
     },
 
+    hasDisplaySize(serial: string): boolean {
+      return devices.get(serial)?.displaySize != null;
+    },
+
     /**
      * Sends one touch event. Coordinates are device pixels in the current
      * orientation; the server wants video pixels with the video size, so they are

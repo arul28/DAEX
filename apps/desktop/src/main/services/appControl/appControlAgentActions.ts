@@ -355,11 +355,13 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const dom = input.includeDom === false
       ? null
       : await readAgentDomSnapshot(client, input).catch((error) => {
+          if (!screenshot) throw new Error(`App Control DOM unavailable: ${error instanceof Error ? error.message : String(error)}`);
           deps.logger.debug?.("app_control.observe_dom_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
           return null;
         });
+    if (!screenshot && !dom) throw new Error("App Control DOM unavailable: no snapshot returned.");
     const elementMapScreenshot = input.includeElementMap && dom
       ? await captureElementMapScreenshot(client, session, dom).catch((error) => {
           deps.logger.debug?.("app_control.observe_element_map_failed", {
@@ -625,7 +627,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const tracker = createAgentActionEffectTracker();
       try {
         await run(client, session, tracker);
-        const observation = await agentActionResult(client, session, input);
+        // Input has already been dispatched. A failed follow-up read must
+        // never invite the caller to repeat a potentially destructive click.
+        let observationError: string | undefined;
+        const observation = await agentActionResult(client, session, input).catch((error) => {
+          observationError = error instanceof Error ? error.message : String(error);
+          deps.logger.warn("app_control.action_observation_failed", { sessionId: session.id, error: observationError });
+          return null;
+        });
         const trace = finishActionTrace(draft, "ok", { observationId: observation?.id ?? null });
         const effect = agentActionEffect(tracker, {
           action,
@@ -638,7 +647,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
           session: deps.getActiveSession(),
           trace,
           resolved: tracker.resolved,
-          effect,
+          ...(observationError ? { observationError } : {}),
+          effect: observationError
+            ? { status: "not_checked", reason: `The action ran but the observation failed: ${observationError}. Run daex app-control observe before acting again.` }
+            : effect,
         };
       } catch (error) {
         finishActionTrace(draft, "error", { error });

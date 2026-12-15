@@ -7899,16 +7899,28 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
+  async function waitForObservationPaint(tab: BrowserTabState): Promise<void> {
+    await withTimeout(tab.webContents.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
+      code: "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+    }]), 500, "Observation paint timed out").catch((error) => {
+      logger()?.warn("built_in_browser.observation_paint_wait_failed", { tabId: tab.id, err: String(error) });
+    });
+  }
+
   async function observe(input: BuiltInBrowserObservationArgs = {}): Promise<BuiltInBrowserObservation> {
     const sessionEntry = sessionFromInput(input);
     const tab = await prepareTabCapability(input, {
       emptyMessage: "No active browser tab. Open a tab before observing.",
       consentReason: "The agent requested page content from this browser tab.",
     });
-    // A DOM read needs an awake document, but only pixels need a warm
-    // compositor surface and a recording viewport.
+    // Detached pages can stop running animation frames until reattached.
+    // Keep the surface alive through the read without taking a screenshot.
+    const resumeFrames = tabIsDetachedAndUnused(tab);
     const capture = input.includeScreenshot !== false || input.requireScreenshot || input.includeElementMap || input.includeDataUrl || input.includeDom === false;
     const readObservation = async () => {
+      if (!capture && resumeFrames && !tab.webContents.isDestroyed()) {
+        await waitForObservationPaint(tab);
+      }
       let shot: BuiltInBrowserScreenshot | null = null;
       let unavailable: string | null = null;
       if (capture) {
@@ -7930,11 +7942,13 @@ function createBuiltInBrowserWindowService(args: {
       const snapshot = input.includeDom === false
         ? null
         : await readDomSnapshot(tab.webContents, input, effectTracker).catch((error) => {
+            if (!shot) throw new Error(`Browser DOM unavailable: ${error instanceof Error ? error.message : String(error)}`);
             logger()?.debug("built_in_browser.observe_dom_failed", {
               err: error instanceof Error ? error.message : String(error),
             });
             return null;
           });
+      if (!shot && !snapshot && input.includeDom !== false) throw new Error("Browser DOM unavailable: no snapshot returned.");
       // No base screenshot means no surface; the map capture would only spend
       // another timeout learning the same thing.
       const mapShot = input.includeElementMap && snapshot && shot
@@ -7947,7 +7961,7 @@ function createBuiltInBrowserWindowService(args: {
         : null;
       return { screenshot: shot, screenshotUnavailable: unavailable, dom: snapshot, elementMapScreenshot: mapShot };
     };
-    const { screenshot, screenshotUnavailable, dom, elementMapScreenshot } = capture
+    const { screenshot, screenshotUnavailable, dom, elementMapScreenshot } = capture || resumeFrames
       ? await withCaptureSurface(tab, readObservation)
       : await ensureTabThawed(tab).then(readObservation);
     const diagnostics = input.includeDiagnostics === false ? null : snapshotDiagnostics(tab);
@@ -9462,11 +9476,7 @@ function createBuiltInBrowserWindowService(args: {
             });
           }
           if (!wc.isDestroyed()) {
-            await withTimeout(wc.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
-              code: "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
-            }]), 500, "Navigation paint timed out").catch((error) => {
-              logger()?.warn("built_in_browser.navigation_paint_wait_failed", { tabId: tab.id, err: String(error) });
-            });
+            await waitForObservationPaint(tab);
           }
         }
         observation = await observe({ ...input, tabId: tab.id });

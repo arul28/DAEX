@@ -174,7 +174,21 @@ struct AXWalkReader {
             outOfTime = true
             return nil
         }
-        if let batch { return batch[attribute] }
+        if let batch {
+            guard let slot = batch[attribute], !(slot is NSNull) else { return nil }
+            if CFGetTypeID(slot) == AXValueGetTypeID() {
+                let value = slot as! AXValue
+                if AXValueGetType(value) == .axError {
+                    var error = AXError.success
+                    if AXValueGetValue(value, .axError, &error),
+                       AXCallResult.classify(rawError: error.rawValue) == .timedOut {
+                        timedOut = true
+                    }
+                    return nil
+                }
+            }
+            return slot
+        }
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         switch AXCallResult.classify(rawError: result.rawValue) {

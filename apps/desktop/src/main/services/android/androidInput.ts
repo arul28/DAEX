@@ -105,7 +105,8 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const x = finiteNumber(args.x, "x");
       const y = finiteNumber(args.y, "y");
       const serial = await deps.inputSerial(laneId);
-      if (serial) {
+      // Without device geometry a reduced video would clamp device pixels.
+      if (serial && streams.hasDisplaySize(serial)) {
         await touch(serial, [{ action: "down", x, y }, { action: "up", x, y }]);
         return;
       }
@@ -121,7 +122,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const toY = finiteNumber(args.toY, "toY");
       const durationMs = Math.min(10_000, Math.max(0, typeof args.durationMs === "number" && Number.isFinite(args.durationMs) ? args.durationMs : SWIPE_DEFAULT_MS));
       const serial = await deps.inputSerial(laneId);
-      if (!serial) {
+      if (!serial || !streams.hasDisplaySize(serial)) {
         const booted = await requireBooted(laneId);
         await adbInput(booted.adbPath, booted.serial, [
           "swipe",

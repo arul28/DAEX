@@ -345,7 +345,11 @@ public actor SimHelperRuntime {
 
             case let .screenshot(_, udid, path):
                 let size = try await session(for: udid).screenshot(path: path)
+                // The stream is in framebuffer coordinates. Preview callers
+                // need interface-oriented pixels to match accessibility.
+                let turn = await rigidScreenTurn(udid, displaySize: CGSize(width: size.width, height: size.height))
                 emit(.ok(id: id, payload: [
+                    "screenAligned": turn?.isTurned == false,
                     "path": path,
                     "width": size.width,
                     "height": size.height,
