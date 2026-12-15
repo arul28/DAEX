@@ -25,7 +25,7 @@ patched file.
 |---|---|
 | `AccessibilityBridge.swift` | `d3163df97c1efef3ea7aa0e45a939cfa77fa374a968e5fb7964f7f4c4630044d` (ADE-patched — see below; reapply on re-vendor) |
 | `CaptureEngine.swift` | `5a796d364cf2f1e74e81fa4e3817c43c95f32bda3a3e4086f7a38ea6cf7919ba` (ADE-patched — see below) |
-| `FrameCapture.swift` | `1923bf752f82a1023395b556f428861b2f5c26d1c78dfe49e6a51f8a9559399a` |
+| `FrameCapture.swift` | `1923bf752f82a1023395b556f428861b2f5c26d1c78dfe49e6a51f8a9559399a` (ADE-patched — see below) |
 | `H264Encoder.swift` | `11dfb325ab7764009ff04e01e84b9f0fa1c9c2975fca872044c84237ac6e836b` |
 | `HIDInjector.swift` | `1c62b64d37f6702964c0eb3f7824a77f69e6ba9ebb6a2a5a573f068f26482483` |
 | `PixelBufferUtils.swift` | `66191afe77b60b79ba9126a9e889184e7d80f9ff3829010181ebfddc81eee0d0` |
@@ -156,7 +156,7 @@ When re-vendoring, reapply those hooks and access changes; the extension file ne
 
 ### ADE patch for rows between grid points (2026-11-25)
 
-- `AccessibilityBridge.swift`: `discoverByGrid` asks each grid point through one `probe` function, which reports whether the point landed on a hollow bar. After the 32 pt pass over the whole screen, each such point is asked again half a step away on every side and corner (a point two gaps share is asked once). A row shorter than the step (a 28 pt button, a one-line title) inside a SwiftUI `.accessibilityElement(children: .contain)` card, whose items only hit-tests find, used to sit between two rows of points and never be listed: the iOS sponsored-cards question lost its title, Show sponsored cards and How it works.
+- `AccessibilityBridge.swift`: `discoverByGrid` asks each grid point through one `probe` function, which reports whether the point landed on a hollow bar. After the initial pass (44 pt on populated full screens, 32 pt on sparse or windowed screens), each such point is asked again half a step away on every side and corner (a point two gaps share is asked once). A row shorter than the step (a 28 pt button, a one-line title) inside a SwiftUI `.accessibilityElement(children: .contain)` card, whose items only hit-tests find, used to sit between two rows of points and never be listed: the iOS sponsored-cards question lost its title, Show sponsored cards and How it works.
 - `AccessibilityCoverage` keeps `hollowKeys`; `insertBar(_:hollow:)` and `isHollow(_:)` are ADE's. `insert(_:hasWalkedChildren:role:)` (in `AccessibilityPlacement.swift`) now takes the element's role: a large text, heading, button, link or text field is a leaf (before, a 300 pt wide paragraph counted as a bar, so every point over it cost a hit-test), and a large image is a bar that is not hollow. Measured on the sponsored-cards preview: 13 elements instead of 10, about 12% slower; other screens list the same elements and most read slightly faster.
 
 - `AccessibilityBridge.swift` skips background outside content containers after the tree walk finds four visible leaves. Partially walked collections and groups retain uncovered grid probes even when their frame matches the window. Hollow bars retain the grid and gap passes, and sparse trees retain full discovery.

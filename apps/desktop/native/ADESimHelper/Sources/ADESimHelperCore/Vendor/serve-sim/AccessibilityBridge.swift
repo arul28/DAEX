@@ -404,10 +404,14 @@ final class AccessibilityBridge: NSObject {
         guard let macIMP = translator.method(for: macSel) else { return [] }
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
-        let step: CGFloat = 32
         // In populated trees skip background outside the content containers.
         // Sparse trees still need discovery across the screen.
         let populated = coverage.hasVisibleLeaves(in: bounds)
+        // A populated full-screen walk already has the ordinary controls.
+        // Sample uncovered content at a tap target's width. Gaps in hollow
+        // bars still get the half-step pass for smaller items. Keep the
+        // denser sweep when the grid is doing most of the discovery.
+        let step: CGFloat = populated && placement?.enabled != true ? 44 : 32
         var pointBudget = Self.maxProbePoints
         var discovered: [[String: Any]] = []
 
