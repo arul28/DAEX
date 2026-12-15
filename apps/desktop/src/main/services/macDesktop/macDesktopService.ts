@@ -174,6 +174,13 @@ const REMOTE_WORK_DISPLAY_IDLE_MS = 60 * 60_000;
 /** How often the idle sweep runs. Cheap: it reads maps, never the driver. */
 const IDLE_SWEEP_INTERVAL_MS = 30_000;
 
+/**
+ * A scout's screen with nothing open stays warm this long after its last use,
+ * so the next turn skips a cold screen and browser start (~10 s). The idle
+ * sweep stops it after that; an open window keeps the longer work-copy window.
+ */
+export const SCOUT_SCREEN_WARM_STANDBY_MS = 5 * 60_000;
+
 /** A status read returns before a busy helper's longer request timeout. */
 const STATUS_DRIVER_READ_TIMEOUT_MS = 4_000;
 
@@ -340,10 +347,14 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    */
   releaseIdleDriver(): boolean;
   /**
-   * Stops the owner's screen now when nothing on it is in use (no window, no
-   * viewer, no recording, no lease). A scout's turn ending calls it.
+   * Stops the owner's screen when nothing on it is in use (no window, no
+   * viewer, no recording, no lease) and it sat unused past its idle window;
+   * a scout's stays warm {@link SCOUT_SCREEN_WARM_STANDBY_MS} first. A
+   * scout's turn ending calls it.
    */
   releaseIfUnused(laneId: string): Promise<{ released: boolean }>;
+  /** Why an agent may not drive this lane's screen now (a person took control), or null. */
+  personControlling(laneId: string): string | null;
   /**
    * The lane whose display holds this process's windows, or null. App Control
    * asks before it attaches, so one lane cannot drive an app another lane
@@ -416,7 +427,7 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    * there when no desktop took the page, so it starts nothing and answers
    * null; the caller says how to ask for the main desktop instead.
    */
-  openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null }): Promise<LaneScreenOpenResult | null>;
+  openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null; remoteDebugging?: boolean }): Promise<LaneScreenOpenResult | null>;
   readonly resolutionSettingKey: string;
   setResolution(preset: MacDesktopResolutionPreset): void;
   getResolution(): MacDesktopResolutionPreset;
@@ -1552,7 +1563,9 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     if (display.windowCount > 0 && !workCopy) return false;
     if (streamServer.clientCount(laneId) > 0) return false;
     if (recordings.get(laneId)?.running) return false;
-    const idleMs = workCopy && display.windowCount > 0 ? REMOTE_WORK_DISPLAY_IDLE_MS : MAC_DESKTOP_IDLE_RELEASE_MS;
+    let idleMs = MAC_DESKTOP_IDLE_RELEASE_MS;
+    if (workCopy && display.windowCount > 0) idleMs = REMOTE_WORK_DISPLAY_IDLE_MS;
+    else if (isBotId(laneId)) idleMs = SCOUT_SCREEN_WARM_STANDBY_MS;
     const lastActivityMs = Date.parse(display.lastActivityAt);
     return !(Number.isFinite(lastActivityMs) && atMs - lastActivityMs < idleMs);
   };
@@ -2186,25 +2199,36 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
 
   return Object.assign(api, {
     /**
-     * Stops the owner's screen now when nothing on it is in use: no window
-     * open, nobody watching, no recording, no input lease. A scout's turn
-     * ending calls it; a screen with a window still open (a page left for the
-     * person) stays, under the idle window. Queued like any stop and checked
-     * again when its turn comes, so a start that ran first keeps the screen.
+     * Stops the owner's screen when nothing on it is in use (no window open,
+     * nobody watching, no recording, no input lease) and it is past its idle
+     * window (`isIdle`). A scout's turn ending calls it; a scout's screen
+     * stays warm {@link SCOUT_SCREEN_WARM_STANDBY_MS} after its last use (the
+     * idle sweep stops it then), so back-to-back turns skip the cold start. A
+     * screen with a window still open (a page left for the person) stays,
+     * under the idle window. Queued like any stop and checked again when its
+     * turn comes, so a start that ran first keeps the screen.
      */
     async releaseIfUnused(laneId: string): Promise<{ released: boolean }> {
       const trimmed = laneId?.trim();
       // A DAEX Cloud Mac's screen stays: see `isIdle`.
       if (!trimmed || !seatSupported || disposed || isCloudMacSeat) return { released: false };
-      const unused = (): boolean => {
+      const unusedNow = (): boolean => {
         const display = ownership.getDisplay(trimmed);
-        return Boolean(display)
-          && display!.windowCount === 0
+        return display != null
+          && display.windowCount === 0
           && streamServer.clientCount(trimmed) === 0
           && !recordings.get(trimmed)?.running
           && leases.get(trimmed) == null;
       };
-      if (!unused()) return { released: false };
+      // A Windows PC has one private screen, shared with its lanes: a warm
+      // scout would refuse them, so it goes at once there.
+      const unused = (): boolean => unusedNow() && (isWindowsSeat || isIdle(trimmed, now()));
+      if (!unused()) {
+        if (isBotId(trimmed) && unusedNow()) {
+          deps.logger.debug("mac_desktop.scout_screen_warm_standby", { standbyMs: SCOUT_SCREEN_WARM_STANDBY_MS });
+        }
+        return { released: false };
+      }
       const result = await runLifecycle(trimmed, "stop", async () => {
         if (!unused()) return { destroyed: false };
         return await destroyDisplay(trimmed, "idle");
@@ -2232,6 +2256,16 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       // A lease still held would be pushed to the helper when it ends.
       if (leases.list().length > 0) return false;
       return driverLifecycle.releaseIdleDriver();
+    },
+    /**
+     * Why an agent may not drive this lane's screen now: a person took control
+     * of it (the same refusal lane-screen input gives), else null. The lane
+     * screen's Chromium, driven over CDP, asks before each page change.
+     */
+    personControlling(laneId: string): string | null {
+      const lease = leases.get(laneId.trim());
+      if (lease?.holder !== "user") return null;
+      return `${lease.holderLabel ?? "Someone"} is driving this lane's screen right now. Try again once they hand control back; observe works meanwhile.`;
     },
     /** The sync half of `getDisplay`, for the prompt gate and the lane marker. */
     hasDisplaySync(laneId: string | null | undefined): boolean {
@@ -2285,7 +2319,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       return launchEnv;
     },
     /** See {@link MacDesktopRuntimeService.openOnLaneScreen}. */
-    async openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null }): Promise<LaneScreenOpenResult | null> {
+    async openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null; remoteDebugging?: boolean }): Promise<LaneScreenOpenResult | null> {
       assertSupported();
       const laneId = args.laneId.trim();
       const target = normalizeBrowserUrl(args.url);
@@ -2312,7 +2346,11 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           throw error;
         }
       }
-      const opened = await api.open({ laneId, target, ...chat });
+      // Linux: the lane's Chromium listens on a loopback DevTools port (its
+      // own private profile, never the user's), so the chat's `daex browser`
+      // commands can drive the page over CDP instead of crawling AT-SPI.
+      const debugArgs = isLinuxSeat && args.remoteDebugging ? { args: ["--remote-debugging-port=0"] } : {};
+      const opened = await api.open({ laneId, target, ...chat, ...debugArgs });
       // Windows: the browser passed the page to one already running outside
       // this lane's screen, so no window opens here. Said, not "opened".
       if (opened.handedOff) {
@@ -2325,6 +2363,10 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         laneId,
         appName: opened.appName ?? null,
         windows: (opened.windows ?? []).map((window) => ({ id: window.id, title: window.title ?? null })),
+        // Chromium only: `attach` speaks Chromium's DevTools protocol.
+        ...(isLinuxSeat && args.remoteDebugging && opened.profileDir && opened.chromium === true
+          ? { devToolsProfileDir: opened.profileDir }
+          : {}),
       };
     },
     noteLaneScreenUse(laneId: string): void {

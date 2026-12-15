@@ -122,3 +122,37 @@ describe("userBrowserAttachService attach lifecycle", () => {
     service.dispose();
   });
 });
+
+describe("userBrowserAttachService lane screen takeover", () => {
+  it("holds page-changing commands while a person drives the lane screen, even for an attach by directory", async () => {
+    const userDataDir = chromeProfileWithDebugging();
+    vi.spyOn(CdpClient, "connect").mockResolvedValue(
+      fakeBrowserConnection({ targetId: "t-1", title: "Shop", url: "https://shop.test/" }).client,
+    );
+    let holder: string | null = null;
+    const service = createUserBrowserAttachService({
+      projectRoot: os.tmpdir(),
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger,
+      machineName: () => "Test Linux",
+      laneScreenHeldBy: (laneId) => (laneId === "lane-a" ? holder : null),
+      laneScreenOfProfile: (dir) => (path.resolve(dir) === path.resolve(userDataDir) ? "lane-a" : null),
+    });
+    // No laneScreenLaneId: the caller names only the lane screen's profile.
+    await service.attach({ chatSessionId: "chat-1", userDataDir });
+
+    holder = "Arul is driving this lane's screen right now.";
+    for (const method of ["click", "navigate", "typeText"]) {
+      await expect(service.dispatch(method, { chatSessionId: "chat-1", x: 1, y: 1, url: "https://x.test/", text: "a" }))
+        .rejects.toThrow(holder);
+    }
+    expect(service.routes("chat-1", "click")).toBe(true);
+
+    holder = null;
+    const afterRelease = await service.dispatch("click", { chatSessionId: "chat-1", x: 1, y: 1 }).then(
+      () => "ran",
+      (error: Error) => error.message,
+    );
+    expect(afterRelease).not.toMatch(/driving this lane's screen/);
+    service.dispose();
+  });
+});

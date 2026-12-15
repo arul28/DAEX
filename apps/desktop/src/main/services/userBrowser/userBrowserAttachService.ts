@@ -86,6 +86,13 @@ export type UserBrowserAttachInput = {
   tab?: string | null;
   /** One profile directory instead of the default ones (a browser started with `--user-data-dir`). */
   userDataDir?: string | null;
+  /**
+   * The lane whose screen holds this Chromium: the brain attaching a chat to
+   * its own lane screen's browser, not the user's. Not counted as a
+   * user-browser attach, and its page-changing commands wait while a person
+   * has taken control of that screen (`laneScreenHeldBy`).
+   */
+  laneScreenLaneId?: string | null;
 };
 
 export type UserBrowserAttachResult = {
@@ -118,6 +125,8 @@ export type UserBrowserStatus = {
 };
 
 type Attachment = {
+  /** Set for a lane screen's own Chromium (`UserBrowserAttachInput.laneScreenLaneId`). */
+  laneScreenLaneId: string | null;
   chatSessionId: string;
   browser: UserBrowserId;
   browserLabel: string;
@@ -151,7 +160,30 @@ export type UserBrowserAttachServiceDeps = {
    * any id itself. Optional, so a wiring without analytics keeps working.
    */
   captureAttached?: (() => void) | null;
+  /**
+   * Why a lane screen's page may not be driven now (a person took control of
+   * that screen), or null. Asked before each page-changing command of an
+   * attachment made with `laneScreenLaneId`.
+   */
+  laneScreenHeldBy?: ((laneId: string) => string | null) | null;
+  /**
+   * The lane whose screen uses this profile directory, or null. A chat that
+   * attaches to a lane screen's Chromium by its directory gets the same
+   * takeover check as the brain's own attach; callers cannot set the lane.
+   */
+  laneScreenOfProfile?: ((userDataDir: string) => string | null) | null;
 };
+
+/** Commands that only read the page; every other routed one changes it. */
+const READ_ONLY_METHODS = new Set<string>([
+  "observe",
+  "getTrace",
+  "captureScreenshot",
+  "wait",
+  "startSession",
+  "listSessions",
+  "endSession",
+]);
 
 const ATTACH_CANCELLED_MESSAGE =
   "This attach was cancelled: the chat detached (or attached again) while it waited. This chat stays on DAEX's browser.";
@@ -532,6 +564,8 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       const attachedAt = nowIso();
       const sessionId = `user-browser-${randomUUID()}`;
       const attachment: Attachment = {
+        laneScreenLaneId: stringOrNull(input.laneScreenLaneId)
+          ?? (userDataDir ? deps.laneScreenOfProfile?.(userDataDir) ?? null : null),
         chatSessionId,
         browser: chosen.id,
         browserLabel: chosen.label,
@@ -611,7 +645,7 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
         : ["This tab is in the background. Screenshots can fail or show an old frame until the user brings it forward."];
       deps.logger.info("user_browser.attached", { chatSessionId, browser: chosen.id });
       try {
-        deps.captureAttached?.();
+        if (!attachment.laneScreenLaneId) deps.captureAttached?.();
       } catch {
         // Analytics never fails an attach.
       }
@@ -919,6 +953,10 @@ export function createUserBrowserAttachService(deps: UserBrowserAttachServiceDep
       throw new UserBrowserAttachError(
         `\`daex browser ${word}\` works only in DAEX's browser, and this chat is attached to ${target}. Run \`daex browser detach\` first, or do the step with observe/click/fill/type/press/scroll/wait.`,
       );
+    }
+    if (attachment.laneScreenLaneId && !READ_ONLY_METHODS.has(method)) {
+      const held = deps.laneScreenHeldBy?.(attachment.laneScreenLaneId) ?? null;
+      if (held) throw new UserBrowserAttachError(held);
     }
     try {
       const result = await handler(attachment, engineArgs(record), record);

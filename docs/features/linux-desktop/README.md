@@ -68,6 +68,17 @@ Linux-specific files only; the shared files are in the
   walk reports `truncatedReason` (`node_cap`, `timeout`). Text targets prefer
   interactive elements, then exact names, then the smallest, as on Mac and
   Windows.
+- **Observe frames.** `observe` reads the root through MIT-SHM (banded
+  GetImage when the server refuses) and keeps XDamage on its connection: a
+  screen that drew nothing since the last observation, or drew the same pixels
+  (frame hash), copies the last PNG instead of encoding a new one. The reply's
+  `timings` (`walkMs`, `captureMs`, `totalMs`, `frame`) carry no screen content.
+- **Browser over CDP.** An agent's `daex browser open` that no DAEX Desktop
+  takes on a DAEX Cloud Linux computer (never a shared host) opens the lane's Chromium with
+  `--remote-debugging-port=0` (loopback, its lane-private profile) and attaches
+  the chat to it through the user-browser attach service, so `browser
+  observe/click/fill` run over CDP instead of AT-SPI. A DAEX Cloud brain with
+  no desktop window connected skips the desktop answer waits.
 - **Encoder latency.** The live encoder runs ultrafast/zerolatency, no
   B-frames, in-band SPS/PPS, slice threads (frame threading would hold a frame
   until the next damage). A still screen sends one frame a second. A new or

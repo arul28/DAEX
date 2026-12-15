@@ -341,8 +341,9 @@ Windows has one private seat per PC, shared with lanes as before. `daex screen
 …` in the scout's chat acts on it with no lane to name (the chat's session id
 says which scout; a child chat acts on its parent scout's screen). Its state
 lives under `$ADE_HOME/bots/state/.ade/cache`. Nothing starts because a scout
-exists. The screen goes when the scout's turn ends with nothing open, watched
-or recording; a window left open keeps it until an hour passes with nobody
+exists. With nothing open, watched or recording, the screen stays warm five
+minutes after its last use (`SCOUT_SCREEN_WARM_STANDBY_MS`; the idle sweep
+stops it), so the next turn skips a cold start; a window left open keeps it until an hour passes with nobody
 watching (as for another machine's work copy); a deleted or moved scout and a
 stopping brain take it with them (no hand-off across a restart).
 

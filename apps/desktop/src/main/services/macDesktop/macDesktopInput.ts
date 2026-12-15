@@ -54,6 +54,7 @@ import {
   type MacDesktopTypeArgs,
   type MacDesktopWaitArgs,
   type MacDesktopWaitResult,
+  type MacDesktopWindow,
 } from "../../../shared/types/macDesktop";
 import {
   agentEffectElementKey,
@@ -98,6 +99,38 @@ const DEFAULT_WAIT_TIMEOUT_MS = 10_000;
 const isDriverRequestTimeout = (error: unknown): boolean =>
   error instanceof Error && /did not answer .* in \d+ms/.test(error.message);
 const MAX_WAIT_TIMEOUT_MS = 120_000;
+
+/**
+ * A DAEX Cloud Mac observes its shared primary display, where Xcode's own
+ * "Welcome to Xcode" window sits in the background on a fresh computer. Its
+ * elements were about a quarter of every observation's tokens, so an
+ * observation leaves it out unless the lane opened it or asked for it.
+ */
+function isStrayCloudMacWindow(window: MacDesktopWindow): boolean {
+  return window.bundleId === "com.apple.dt.Xcode" && /^welcome to xcode\b/i.test(window.title?.trim() ?? "");
+}
+
+/**
+ * An observation without its stray windows (see `isStrayCloudMacWindow`) and
+ * their elements. `isOwned` keeps a window a lane holds, or one of a process
+ * a lane launched; each window left out gets a warning naming its id.
+ */
+function dropStrayCloudMacWindows(
+  observed: { windows: MacDesktopWindow[]; elements: MacDesktopElement[]; elementCount: number },
+  isOwned: (window: MacDesktopWindow) => boolean,
+): { windows: MacDesktopWindow[]; elements: MacDesktopElement[]; elementCount: number; warnings: string[] } {
+  const strays = observed.windows.filter((window) => isStrayCloudMacWindow(window) && !isOwned(window));
+  if (!strays.length) return { ...observed, warnings: [] };
+  const strayIds = new Set(strays.map((window) => window.id));
+  const elements = observed.elements.filter((element) => element.windowId == null || !strayIds.has(element.windowId));
+  return {
+    windows: observed.windows.filter((window) => !strayIds.has(window.id)),
+    elements,
+    elementCount: Math.max(elements.length, observed.elementCount - (observed.elements.length - elements.length)),
+    warnings: strays.map((stray) =>
+      `Left out Xcode's Welcome window (#${stray.id}), which no lane opened; observe with --window ${stray.id} to see it.`),
+  };
+}
 
 /**
  * An observation as an action-effect fingerprint: the parked windows, the
@@ -221,6 +254,19 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ...(args.caption ? { caption: args.caption } : {}),
     });
     const elements = Array.isArray(reply.elements) ? reply.elements as MacDesktopElement[] : [];
+    // The Linux helper's durations and frame path (`shm`, `get_image`,
+    // `unchanged`, `same_pixels`): numbers and a word, never screen content.
+    const timings = asRecord(reply.timings);
+    if (typeof timings.totalMs === "number") {
+      deps.logger?.debug("mac_desktop.observe_timings", {
+        platform: deps.platform ?? null,
+        walkMs: asNumber(timings.walkMs, 0),
+        captureMs: typeof timings.captureMs === "number" ? timings.captureMs : null,
+        totalMs: timings.totalMs,
+        frame: asNullableString(timings.frame),
+        elements: elements.length,
+      });
+    }
     // An older driver sends no origin; the display record has it, and moves
     // with every `display-moved`.
     const replyDisplay = asRecord(reply.display);
@@ -230,6 +276,23 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       x: asNumber(replyOrigin.x, display.origin?.x ?? 0),
       y: asNumber(replyOrigin.y, display.origin?.y ?? 0),
     };
+    // Cloud Mac: leave out background windows no lane opened, unless the
+    // agent named one (`--window`).
+    const observed = { windows: asWindows(reply.windows), elements, elementCount: asNumber(reply.elementCount, elements.length) };
+    const { windows, elements: observedElements, elementCount, warnings: strayWarnings } = deps.isCloudMac && args.windowId == null
+      ? dropStrayCloudMacWindows(observed, (window) =>
+        ownership.laneForWindow(window.id) != null || ownership.laneForProcess(window.pid) != null)
+      : { ...observed, warnings: [] };
+    if (strayWarnings.length) {
+      deps.logger?.debug("mac_desktop.observe_stray_windows_dropped", {
+        windows: strayWarnings.length,
+        elements: elements.length - observedElements.length,
+      });
+    }
+    const replyWarnings = Array.isArray(reply.warnings)
+      ? reply.warnings.filter((line): line is string => typeof line === "string" && line.length > 0)
+      : [];
+    const warnings = [...replyWarnings, ...strayWarnings];
     const observation: MacDesktopObservation = {
       id: asNullableString(reply.id) ?? `obs-${Math.random().toString(36).slice(2, 10)}`,
       laneId,
@@ -248,17 +311,15 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
           height: asNumber(replyBounds.height, display.height),
         },
       },
-      windows: asWindows(reply.windows),
-      elements,
-      elementCount: asNumber(reply.elementCount, elements.length),
-      truncated: reply.truncated === true || asNumber(reply.elementCount, elements.length) > elements.length,
+      windows,
+      elements: observedElements,
+      elementCount,
+      truncated: reply.truncated === true || elementCount > observedElements.length,
       truncatedReason: asWalkStop(reply.truncatedReason),
       stalledApps: Array.isArray(reply.stalledApps)
         ? reply.stalledApps.filter((app): app is string => typeof app === "string" && app.length > 0)
         : [],
-      ...(Array.isArray(reply.warnings) && reply.warnings.length
-        ? { warnings: reply.warnings.filter((line): line is string => typeof line === "string" && line.length > 0) }
-        : {}),
+      ...(warnings.length ? { warnings } : {}),
       caption: asNullableString(reply.caption) ?? args.caption?.trim() ?? null,
       ...(deps.platform ? { platform: deps.platform } : {}),
       ...(display.seatMode ? { seatMode: display.seatMode } : {}),

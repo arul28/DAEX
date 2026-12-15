@@ -9,7 +9,7 @@
 
 use crate::procs::which;
 use crate::protocol::{code, iso_now, log, now_ms, DResult, DriverError, Output};
-use crate::xconn::{capture_bgrx, connect_raw, overlay_cursor_bgrx, ShmCapture};
+use crate::xconn::{capture_bgrx, connect_raw, overlay_cursor_bgrx, DamageWatch, ShmCapture};
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,9 +20,7 @@ use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
-use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::ConnectionExt as _;
-use x11rb::protocol::Event;
 
 const RECORD_MAGIC: u32 = 0xade1_f00d;
 const KIND_CONFIG: u8 = 1;
@@ -620,11 +618,7 @@ fn media_loop(state: &Arc<Mutex<MediaState>>, ctx: &MediaCtx) -> DResult<()> {
     let (conn, screen) = connect_raw(ctx.display_num, &ctx.cookie)?;
     let root = conn.setup().roots[screen].root;
     let (w, h) = (ctx.width, ctx.height);
-    let _ = conn.damage_query_version(1, 1).map(|c| c.reply());
-    let damage_id = conn.generate_id().map_err(crate::protocol::internal("damage id"))?;
-    conn.damage_create(damage_id, root, damage::ReportLevel::NON_EMPTY)
-        .map_err(crate::protocol::internal("damage"))?;
-    conn.flush().ok();
+    let damage = DamageWatch::create(&conn, root)?;
     let shm = ShmCapture::new(&conn, w as u16, h as u16);
     if shm.is_none() {
         log(&format!("media {}: MIT-SHM unavailable, capturing over the socket", ctx.lane_id));
@@ -640,14 +634,9 @@ fn media_loop(state: &Arc<Mutex<MediaState>>, ctx: &MediaCtx) -> DResult<()> {
     let (mut t_capture, mut t_encode, mut t_record, mut n_capture, mut n_ticks) = (0u128, 0u128, 0u128, 0u64, 0u64);
     loop {
         let tick = Instant::now();
-        // Drain damage: any drawing since the last tick makes the frame dirty.
-        while let Ok(Some(event)) = conn.poll_for_event() {
-            if let Event::DamageNotify(_) = event {
-                dirty = true;
-            }
-        }
-        if dirty {
-            let _ = conn.damage_subtract(damage_id, x11rb::NONE, x11rb::NONE);
+        // Any drawing since the last tick makes the frame dirty.
+        if damage.take(&conn) {
+            dirty = true;
         }
         let (server, fps, cursor_visible, recording) = {
             let mut s = state.lock().unwrap();
@@ -766,7 +755,6 @@ fn media_loop(state: &Arc<Mutex<MediaState>>, ctx: &MediaCtx) -> DResult<()> {
     if let Some(shm) = shm.as_ref() {
         shm.release(&conn);
     }
-    let _ = conn.damage_destroy(damage_id);
-    let _ = conn.flush();
+    damage.destroy(&conn);
     Ok(())
 }

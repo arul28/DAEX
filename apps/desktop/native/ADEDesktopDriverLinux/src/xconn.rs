@@ -6,12 +6,14 @@
 //! genuine (unlike XSendEvent, which Chromium and GTK drop for pointer events).
 
 use crate::keys;
-use crate::protocol::{code, internal, DResult, DriverError};
+use crate::protocol::{code, internal, log, DResult, DriverError};
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 use x11rb::connection::Connection;
+use x11rb::protocol::damage::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::ConnectionExt as _;
+use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{self, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, ImageFormat, Window};
 use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::{DefaultStream, RustConnection};
@@ -73,6 +75,87 @@ pub struct XConn {
     scratch_next: usize,
     modifier_codes: HashMap<u32, u8>,
     pressed_buttons: Vec<u8>,
+    /// Observe's frames through MIT-SHM, made on first use; `shm_tried`
+    /// keeps a server that refused it on plain GetImage without asking again.
+    shm: Option<ShmCapture>,
+    shm_tried: bool,
+    /// XDamage on the root: says whether anything drew since the last frame.
+    damage: Option<DamageWatch>,
+    damage_tried: bool,
+}
+
+/// How an observation's frame was made, for its timings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSource {
+    /// Read through MIT-SHM.
+    Shm,
+    /// Read over the socket in bands.
+    GetImage,
+    /// Nothing drew since the last frame: its PNG was reused unread.
+    Unchanged,
+    /// Something drew, but the pixels hash the same: its PNG was reused.
+    SamePixels,
+}
+
+impl FrameSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FrameSource::Shm => "shm",
+            FrameSource::GetImage => "get_image",
+            FrameSource::Unchanged => "unchanged",
+            FrameSource::SamePixels => "same_pixels",
+        }
+    }
+}
+
+/// An XDamage object on the root window, reporting `NON_EMPTY`: at most one
+/// event waits between two `take` calls, so an unread connection never piles
+/// events up. Damage to the root includes its child windows.
+pub struct DamageWatch {
+    id: u32,
+}
+
+impl DamageWatch {
+    pub fn create(conn: &RustConnection, root: Window) -> DResult<DamageWatch> {
+        conn.damage_query_version(1, 1).map_err(internal("damage"))?.reply().map_err(internal("damage"))?;
+        let id = conn.generate_id().map_err(internal("damage id"))?;
+        // Checked: an unseen failure would read as "nothing ever drew".
+        conn.damage_create(id, root, damage::ReportLevel::NON_EMPTY)
+            .map_err(internal("damage"))?
+            .check()
+            .map_err(internal("damage"))?;
+        Ok(DamageWatch { id })
+    }
+
+    /// True when anything drew since the last call. Reads (and drops) every
+    /// pending event on `conn`, then clears the damage, so a draw after this
+    /// raises the next call's flag rather than being lost. A connection error
+    /// counts as drawn.
+    pub fn take(&self, conn: &RustConnection) -> bool {
+        // A round trip first, so a draw the server already handled has its
+        // event read below rather than still in flight.
+        if conn.get_input_focus().ok().and_then(|c| c.reply().ok()).is_none() {
+            return true;
+        }
+        let mut dirty = false;
+        loop {
+            match conn.poll_for_event() {
+                Ok(Some(Event::DamageNotify(_))) => dirty = true,
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => return true,
+            }
+        }
+        if dirty && conn.damage_subtract(self.id, x11rb::NONE, x11rb::NONE).is_err() {
+            return true;
+        }
+        dirty
+    }
+
+    pub fn destroy(&self, conn: &RustConnection) {
+        let _ = conn.damage_destroy(self.id);
+        let _ = conn.flush();
+    }
 }
 
 pub fn connect_raw(display_num: u32, cookie: &[u8]) -> DResult<(RustConnection, usize)> {
@@ -128,6 +211,10 @@ impl XConn {
             scratch_next: 0,
             modifier_codes: HashMap::new(),
             pressed_buttons: Vec::new(),
+            shm: None,
+            shm_tried: false,
+            damage: None,
+            damage_tried: false,
         };
         x.load_keymap()?;
         Ok(x)
@@ -493,15 +580,60 @@ impl XConn {
     // Pixels
     // -----------------------------------------------------------------------
 
-    /// The whole display as tightly packed RGB.
-    pub fn capture_rgb(&self) -> DResult<(u32, u32, Vec<u8>)> {
+    /// The whole display as tightly packed RGB, through shared memory when
+    /// the server allows it (one copy, no 8 MB socket stream), else banded
+    /// GetImage.
+    pub fn capture_rgb(&mut self) -> DResult<(u32, u32, Vec<u8>, FrameSource)> {
         let (w, h) = (self.width as u32, self.height as u32);
-        let bgrx = capture_bgrx(&self.conn, self.root, self.width, self.height)?;
+        if !self.shm_tried {
+            self.shm_tried = true;
+            self.shm = ShmCapture::new(&self.conn, self.width, self.height);
+        }
+        let mut bgrx = Vec::new();
+        let mut source = FrameSource::GetImage;
+        if let Some(shm) = self.shm.as_ref() {
+            match shm.capture(&self.conn, self.root, &mut bgrx) {
+                Ok(()) => source = FrameSource::Shm,
+                Err(e) => {
+                    // A server that stopped answering SHM: GetImage from now on.
+                    log(&format!("observe: MIT-SHM capture failed ({}); capturing over the socket", e.message));
+                    if let Some(shm) = self.shm.take() {
+                        shm.release(&self.conn);
+                    }
+                }
+            }
+        }
+        if source == FrameSource::GetImage {
+            bgrx = capture_bgrx(&self.conn, self.root, self.width, self.height)?;
+        }
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for px in bgrx.chunks_exact(4) {
             rgb.extend_from_slice(&[px[2], px[1], px[0]]);
         }
-        Ok((w, h, rgb))
+        Ok((w, h, rgb, source))
+    }
+
+    /// True when the display may have drawn since the last call: always on
+    /// the first call, and when the server has no XDamage (see `DamageWatch`).
+    /// Nothing else reads events on this connection.
+    pub fn take_damage(&mut self) -> bool {
+        if !self.damage_tried {
+            self.damage_tried = true;
+            self.damage = DamageWatch::create(&self.conn, self.root).ok();
+            return true;
+        }
+        self.damage.as_ref().map(|d| d.take(&self.conn)).unwrap_or(true)
+    }
+}
+
+impl Drop for XConn {
+    fn drop(&mut self) {
+        if let Some(shm) = self.shm.take() {
+            shm.release(&self.conn);
+        }
+        if let Some(damage) = self.damage.take() {
+            damage.destroy(&self.conn);
+        }
     }
 }
 
