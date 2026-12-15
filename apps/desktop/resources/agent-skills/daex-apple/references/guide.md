@@ -238,7 +238,7 @@ Mac simulator examples
 "$DAEX_CLI_PATH" apple screenshot --out shot.png --text       # files proof + prints cite:
 "$DAEX_CLI_PATH" apple screenshot --no-proof --out /abs/tmp.png --text  # scratch only
 "$DAEX_CLI_PATH" proof attach /abs/tmp.png --caption "Home" --text      # file that scratch shot as proof
-"$DAEX_CLI_PATH" apple frame --out shot.png --text            # fast decoded frame while streaming
+"$DAEX_CLI_PATH" apple frame --out shot.png --text            # scratch frame, also without a viewer
 "$DAEX_CLI_PATH" apple proof --caption "Home screen" --text
 "$DAEX_CLI_PATH" apple record-start --overlays on --label "flow" --text
 "$DAEX_CLI_PATH" apple record-stop --keep --text
@@ -276,3 +276,16 @@ Read on demand (or `daex skill show daex-apple references/<file>`):
 | Proof ownership, external drives, demo videos | `references/recording-and-proof-details.md` |
 | Device settings, logs, SwiftUI previews, live stream flags | `references/device-settings-and-logs.md` |
 | Error codes & troubleshooting | `references/troubleshooting.md` |
+
+## Guarded input and changes
+
+```bash
+daex apple batch --steps '[{"action":"tap-element","label":"Search"},{"action":"type","text":"Ada"}]'
+daex apple snapshot --diff
+```
+
+In Windows PowerShell, pipe the JSON to the command with `--steps -` to preserve its quotes.
+
+Send 1–32 steps for one target. Supported actions are tap (x, y), tap-element (one of label, identifier, text or ref), type (text), key (key). Keep lane and device options outside the array. On a guard change, read `stoppedAt` (one-based), `completed` and the returned changes. Observe before continuing. Never replay a batch on a disconnect. Use individual steps across expected navigation or dialogs.
+
+`--diff` compares with this caller’s previous read. The first read lists all elements. Apply `added` and `removed`. Each `changed` entry replaces its `previousRef`. An expired ref needs a fresh read. `unchanged` describes the available observation, including live pixels when reported. Verify the intended effect separately.

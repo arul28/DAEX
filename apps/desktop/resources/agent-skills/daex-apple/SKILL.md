@@ -12,11 +12,12 @@ A="$DAEX_CLI_PATH"
 "$A" apple plan preview --ask --text
 ```
 
-In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Use the chosen device and machine flags after planning.
+In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Keep the selected device and machine flags.
 
 ```powershell
 & "$env:DAEX_CLI_PATH" apple plan preview --ask --text
 & "$env:DAEX_CLI_PATH" apple snapshot --text
+# Guarded batch and snapshot --diff in references/guide.md
 ```
 
 Check the returned app root. Use only this lane or the person's standalone folder. Run the chosen steps in order with `"$A"`, preserving workspace, device and machine flags. Follow `auto` or a remembered choice at its agreed price. Never pick for someone or open a second card. Allow at least 90 seconds. Exit 3 with `waiting` means end with “Waiting for your answer below.” Resume on their returned command. If closed unanswered ask before replanning. Stop on Not now. Without a person use only the nonpublishing $0 fallback or stop. A fix approval covers just that change. Replan afterward. Recheck stale facts with `--plan <planId>`.
@@ -29,12 +30,11 @@ For a new app use `apple scaffold --template swiftui MyApp`. Use `apple launch -
 "$A" apple snapshot --text
 "$A" apple tap-element --label "Sign in" --text
 "$A" apple fill-element --identifier email-field --value ada@example.com --text
-"$A" apple wait-for-element --label Welcome --timeout-ms 8000 --text
-"$A" apple assert-visible --label Welcome --text
+"$A" apple wait-for-element --label Welcome --text
 "$A" apple foreground --text
 ```
 
-Confirm each effect. Use `type`, `key`, `tap`, `swipe`, `long-press`, `open-url`, `relaunch` and `terminate` as needed. For personal steps `ui handoff apple --reason "…"`. During a hold use `ui wait`, then observe again. Never bypass a hold.
+Confirm each effect. Use `type`, `key`, `tap`, `swipe`, `long-press`, `open-url`, `relaunch` and `terminate`. For personal steps `ui handoff apple --reason "…"`. During a hold use `ui wait`, then observe again. Never bypass a hold.
 
 Use `snapshot --screenshot` for image context or `frame` for scratch. Verify the correct app and final state before proof. Never capture via simctl. See **daex-proof-artifacts** for `apple screenshot`, `apple proof`, `record-start` and `record-stop --keep`. Read `references/cloud-iphone.md` before cloud use. Check `cloud status` for cost and idle limits. Run `apple stop --machine cloud` when finished or between long edits.
 

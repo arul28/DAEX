@@ -71,7 +71,7 @@ actor CaptureEngine {
     }
 
     private let deviceUDID: String
-    private let frameCapture = FrameCapture()
+    let frameCapture = FrameCapture()
     private var phase = Phase.unstarted
 
     // mjpeg is stateless so we can share a single encoder instance

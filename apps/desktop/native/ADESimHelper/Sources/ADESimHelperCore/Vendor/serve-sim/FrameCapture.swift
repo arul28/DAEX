@@ -1,5 +1,6 @@
 import Foundation
 import CoreVideo
+import VideoToolbox
 import CoreMedia
 import CoreGraphics
 import IOSurface
@@ -46,6 +47,13 @@ actor FrameCapture {
 
     func start(deviceUDID: String, onFrame: @escaping @Sendable (CVPixelBuffer, CMTime) -> Void) throws {
         self.onFrame = onFrame
+        let io = try deviceIO(deviceUDID)
+        self.ioClient = io
+        try wireUpFramebuffer()
+        startIdleTimer()
+    }
+
+    private func deviceIO(_ deviceUDID: String) throws -> NSObject {
 
         SimFrameworks.load()
         guard let device = Self.findSimDevice(udid: deviceUDID) else {
@@ -60,11 +68,36 @@ actor FrameCapture {
         guard let io = device.perform(NSSelectorFromString("io"))?.takeUnretainedValue() as? NSObject else {
             throw makeError(3, "Failed to get device IO")
         }
-        self.ioClient = io
+        return io
+    }
 
-        try wireUpFramebuffer()
-        startIdleTimer()
-        print("[capture] Frame callbacks registered (event-driven) + 5fps idle floor")
+    /// Read the current IOSurface, even on a still device with no encoder or viewer.
+    /// The copy belongs to us before CoreSimulator can recycle its surface.
+    func snapshot(udid: String, screenID: UInt32?) throws -> CGImage {
+        let headless = ioClient == nil
+        defer { if headless { stop() } }
+        if headless {
+            preferredScreenID = screenID
+            let io = try deviceIO(udid)
+            ioClient = io
+            io.perform(NSSelectorFromString("updateIOPorts"))
+            descriptors = try findFramebufferDescriptors(io: io)
+            if pickBestDescriptor() == nil { try wireUpFramebuffer() }
+        }
+        guard let descriptor = pickBestDescriptor(),
+              screenID == nil || Self.screenID(of: descriptor) == screenID,
+              let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
+        else { throw makeError(9, "No active framebuffer surface") }
+        let surface = unsafeBitCast(raw, to: IOSurface.self)
+        var source: Unmanaged<CVPixelBuffer>?
+        var image: CGImage?
+        guard CVPixelBufferCreateWithIOSurface(kCFAllocatorDefault, surface, nil, &source) == kCVReturnSuccess,
+              let buffer = source?.takeRetainedValue(),
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              let copy = photocopier.copy(buffer),
+              VTCreateCGImageFromCVPixelBuffer(copy, options: nil, imageOut: &image) == noErr,
+              let image else { throw makeError(10, "Could not copy the simulator framebuffer") }
+        return image
     }
 
     /// Find all framebuffer display descriptors, register callbacks on each,

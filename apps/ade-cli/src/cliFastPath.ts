@@ -72,7 +72,7 @@ export function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   if (isFastVersionArgv(argv)) return true;
   if (argv[0] === "runtime" && argv[1] === "status") return true;
   if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
-    && ["observe", "snapshot", "click", "tap", "tap-element"].includes(argv[1] ?? "")) return true;
+    && ["observe", "snapshot", "click", "tap", "tap-element", "batch"].includes(argv[1] ?? "")) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 
@@ -436,7 +436,8 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
       const android = plan.kind === "android";
       const output = android && plan.call.action === "tap"
         ? { ok: true, ...(isActionRecord(result) ? result : {}), ...plan.call.args, action: "tap" } : result;
-      const failed = android && plan.call.action === "tapElement" && isActionRecord(result) && result.ok === false;
+      const failed = (plan.call.action === "batch" || (android && plan.call.action === "tapElement"))
+        && isActionRecord(result) && result.ok === false;
       const stdout = plan.text
         ? formatLocalCuaText(plan, output)
         : JSON.stringify(output, plan.kind === "ios" ? omitIosPreview : undefined, 2) + "\n";

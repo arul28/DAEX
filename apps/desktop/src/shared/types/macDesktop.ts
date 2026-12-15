@@ -498,6 +498,8 @@ export type MacDesktopElement = {
 };
 
 export type MacDesktopObservation = {
+  /** Sample of the live capture, absent without a matching stream. */
+  frameHash?: string;
   id: string;
   laneId: string;
   capturedAt: string;

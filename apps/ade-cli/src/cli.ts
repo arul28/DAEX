@@ -2199,6 +2199,20 @@ function buildHelpPlan(
   };
 }
 
+function cuaBatchHelp(key: string): string | null {
+  const [surface, verb] = key.split(" ");
+  if (verb !== "batch" || !surface || !["browser", "app-control", "mac-desktop", "screen", "apple", "android"].includes(surface)) return null;
+  const mobile = surface === "apple" || surface === "android";
+  const target = surface === "browser" ? " --tab <id>" : "";
+  return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
+    $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
+
+  Use --steps - to read JSON from stdin. Run 1–32 steps on one target.
+  On a detected dialog or navigation change check stoppedAt
+  and observe before continuing. Never replay a batch after a disconnect.
+`;
+}
+
 function helpKeyWithSubcommand(primaryKey: string, args: readonly string[]): string {
   // The verb a value flag written before it hid, by the plan's rule, so
   // `linear --issue-id X issue --help` names `linear issue`, not `linear x`.
@@ -7172,6 +7186,26 @@ function readBrowserSessionsArgs(args: string[]): JsonObject {
   };
 }
 
+export function batchExitCode(value: unknown): number {
+  const result = unwrapActionEnvelope(value);
+  return isRecord(result) && result.ok === true ? 0 : 1;
+}
+
+export function readCuaSteps(args: string[]): unknown[] {
+  const value = readValue(args, ["--steps"]);
+  const raw = value === "-" ? readAllStdinSync({ maxBytes: 1_048_576, label: "Batch JSON" }) : value;
+  if (raw) {
+    try {
+      // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
+      const steps: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      if (Array.isArray(steps) && steps.length && steps.length <= 32) return steps;
+    } catch {
+      throw new CliUsageError("batch --steps requires a JSON array.");
+    }
+  }
+  throw new CliUsageError("batch --steps requires 1–32 actions.");
+}
+
 /**
  * The flags that shape an observation but say nothing about which tab it is of.
  * Split out so `browser proof` can take the target back without a denylist of
@@ -7187,6 +7221,7 @@ function readBrowserObservationOnlyArgs(args: string[]): JsonObject {
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
   return {
+    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
     ...(skipDom ? { includeDom: false } : {}),
@@ -7274,6 +7309,7 @@ function readAppControlObservationArgs(args: string[]): JsonObject {
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
   return {
+    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
     ...readAppControlSessionArgs(args),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
@@ -17502,8 +17538,8 @@ function warnInlineChatTextThroughCmd(args: string[], inlineFlags: readonly stri
  */
 let stdinTextRead: string | null = null;
 
-function readAllStdinSync(): string {
-  stdinTextRead ??= readStdinSync();
+function readAllStdinSync(bound?: { maxBytes: number; label: string }): string {
+  stdinTextRead ??= readStdinSync(bound);
   return stdinTextRead;
 }
 
@@ -19295,6 +19331,10 @@ function buildIosSimulatorPlan(
       })),
     ],
   });
+  if (sub === "batch") return {
+    ...iosAction("apple batch", "batch", { deviceUdid: readIosSimulatorDevice(args), steps: readCuaSteps(args) }),
+    exitCodeFromResult: batchExitCode,
+  };
   if (sub === "actions")
     return {
       kind: "execute",
@@ -19874,6 +19914,7 @@ function buildIosSimulatorPlan(
   // `look` is the Cloud iPhone's word for the same read.
   if (sub === "snapshot" || sub === "look" || sub === "screen" || sub === "elements") {
     return iosAction("iOS simulator screen snapshot", "getScreenSnapshot", {
+      ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
       ...(readFlag(args, ["--screenshot", "--include-screenshot"]) ? { includeScreenshot: true } : {}),
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
@@ -21313,6 +21354,10 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       throw new CliUsageError(`${flag} is required and must be a number.`);
     return value;
   };
+  if (sub === "batch") return {
+    kind: "execute", label: "App Control batch", exitCodeFromResult: batchExitCode,
+    steps: [appControlStep("result", "batch", { ...readAppControlSessionArgs(args), steps: readCuaSteps(args) })],
+  };
   if (sub === "actions")
     return {
       kind: "execute",
@@ -22458,6 +22503,10 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   const sub =
     firstStandalonePositional(args, BROWSER_VALUE_CARRIER_FLAGS) ?? tail.shift() ?? "status";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.browser };
+  if (sub === "batch") return {
+    kind: "execute", label: "browser batch", exitCodeFromResult: batchExitCode,
+    steps: [actionStep("result", "built_in_browser", "batch", { ...readBrowserOwnedTabTargetArgs(args), steps: readCuaSteps(args) })],
+  };
   if (sub === "actions")
     return {
       kind: "execute",
@@ -28307,6 +28356,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
           : VALUE_CARRIER_FLAGS;
   if (hasHelpFlag(args, helpCarriers)) {
     const helpKey = helpKeyWithSubcommand(primaryHelpKey, args);
+    const batchHelp = cuaBatchHelp(helpKey);
+    if (batchHelp) return buildHelpPlan(batchHelp, helpCatalogTopic(helpKey), options);
     if (primaryHelpKey === "expo") {
       return buildHelpPlan(buildExpoHelp(args), helpCatalogTopic(helpKey), options);
     }
@@ -28331,6 +28382,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     const subtopic = topics[1];
     const helpKey = subtopic ? helpKeyWithSubcommand(key, [subtopic]) : key;
     const nestedHelpArgs = subtopic ? topics.slice(1) : [];
+    const batchHelp = cuaBatchHelp(helpKey);
+    if (batchHelp) return buildHelpPlan(batchHelp, helpCatalogTopic(helpKey), options);
     if (key === "expo") {
       return buildHelpPlan(buildExpoHelp(nestedHelpArgs), helpCatalogTopic(helpKey), options);
     }
@@ -46542,6 +46595,9 @@ function formatTextOutput(
     (!formatter || formatter === "lanes")
   )
     return formatter === "lanes" ? withOtherMachinesLanesHint(value.visual, value) : value.visual;
+  const compact = unwrapActionEnvelope(value);
+  if (isRecord(compact) && (typeof compact.frameHash === "string" && Array.isArray(compact.added)
+      || isRecord(compact.observation) && Array.isArray(compact.observation.added))) return JSON.stringify(compact);
   switch (formatter) {
     case "settings-find":
       return formatSettingsFind(value);

@@ -812,6 +812,44 @@ final class CaptureEngine {
         return configuration
     }
 
+    /// Sample the last real BGRA frame. Retain the buffer under the lock,
+    /// then release the stream before mapping pixels. A seed screenshot
+    /// must never make a frozen display look verified.
+    func frameHash(laneId: String, displayId: CGDirectDisplayID, region: CGRect?) -> String? {
+        lock.lock()
+        let state = streams[laneId]
+        lock.unlock()
+        guard let state, state.displayId == displayId, state.hadRealFrame,
+              let buffer = state.lastBuffer,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        var crop = bounds
+        if let region {
+            let display = CGDisplayBounds(displayId)
+            guard !display.isEmpty else { return nil }
+            crop = region.offsetBy(dx: -display.minX, dy: -display.minY)
+                .applying(CGAffineTransform(scaleX: bounds.width / display.width, y: bounds.height / display.height))
+                .integral.intersection(bounds)
+        }
+        guard !crop.isEmpty else { return nil }
+        // A 64-bit sample hash includes colour as well as edges, so a
+        // uniform colour change isn't lost as it would be in a pure dHash.
+        var hash: UInt64 = 14695981039346656037
+        let pitch = CVPixelBufferGetBytesPerRow(buffer)
+        for y in stride(from: Int(crop.minY), to: Int(crop.maxY), by: max(1, Int(crop.height) / 90)) {
+            let row = base.advanced(by: pitch * y).assumingMemoryBound(to: UInt32.self)
+            for x in stride(from: Int(crop.minX), to: Int(crop.maxX), by: max(1, Int(crop.width) / 160)) {
+                hash = (hash ^ UInt64(row[x])) &* 1099511628211
+            }
+        }
+        return String(hash, radix: 16)
+    }
+
     /// Whether this lane's stream draws the system pointer, from now on.
     ///
     /// Stored even when no stream is running, and applied to the running one in

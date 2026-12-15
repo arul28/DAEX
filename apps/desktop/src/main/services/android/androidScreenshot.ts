@@ -86,6 +86,7 @@ export function writeAndroidFileNoFollow(target: string, data: string | Uint8Arr
 
 type TakeAndroidScreenshotInput = {
   preferJpeg?: boolean;
+  previewFrame?: () => Promise<Buffer | null>;
   laneId: string;
   /** The path the caller named, or null for a file under `dataDir`. */
   outPath: string | null;
@@ -121,8 +122,11 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
     outPath = containAndroidOutPath(input.outPath, root, input.platform);
     outRoot = root;
   }
-  const { serial, adbPath } = await input.requireBooted();
+  // The lane stream already owns a verified running serial. Only the
+  // screencap fallback needs SDK discovery and a boot probe.
+  let device: Awaited<ReturnType<TakeAndroidScreenshotInput["requireBooted"]>> | undefined;
   const capture = async (jpeg: boolean) => {
+    const { serial, adbPath } = device ??= await input.requireBooted();
     const result = await runAdb(adbPath, ["exec-out", "screencap", jpeg ? "--jpeg" : "-p"], {
       serial, timeoutMs: SCREENSHOT_TIMEOUT_MS, signal: input.signal, allowFailure: jpeg,
     });
@@ -134,9 +138,15 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   };
   // Older images print usage instead of JPEG. Fall back without ever
   // putting JPEG data in a caller's named PNG.
-  const preview = input.preferJpeg && !outPath ? await capture(true) : null;
+  const scratch = input.preferJpeg && !outPath;
+  const live = scratch && await input.previewFrame?.();
+  input.signal.throwIfAborted();
+  const dimensions = live && jpegDimensions(live);
+  const preview = live && dimensions
+    ? { bytes: live, size: dimensions, extension: "jpg" }
+    : scratch ? await capture(true) : null;
   const image = preview ?? await capture(false);
-  if (!image) throw new Error("The emulator " + serial + " did not return a PNG.");
+  if (!image) throw new Error("The emulator did not return a PNG.");
   const { bytes, size } = image;
   const capturedAt = input.now();
   const target = outPath

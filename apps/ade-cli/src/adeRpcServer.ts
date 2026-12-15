@@ -1,6 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import "../../desktop/src/shared/envAliasesInit";
+import { runCuaAction } from "./services/cuaActions";
 import {
   clampCliNativePermissionModes,
   clampGenericPermissionMode,
@@ -11393,6 +11394,13 @@ export function createAdeRpcRequestHandler(args: {
     actionArgs: Record<string, unknown>,
     trustedChatSessionId: string | null = null,
   ): Promise<unknown> => {
+    if (actionName === "run_ade_action") {
+      const { callerId, ...identity } = session.identity;
+      const caller = JSON.stringify([identity, isSyntheticCallerId(callerId) ? session.clientName : callerId, trustedChatSessionId]);
+      return runCuaAction(runtime, caller, actionArgs,
+        (toolArgs) => runTool({ runtime, session, name: actionName, toolArgs, trustedChatSessionId }),
+        session.connectionSignal);
+    }
     if (READ_ONLY_TOOLS.has(actionName)) {
       return await runTool({ runtime, session, name: actionName, toolArgs: actionArgs, trustedChatSessionId });
     }

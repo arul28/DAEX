@@ -26,7 +26,11 @@ public actor SimHelperRuntime {
 
     /// Handle one line. Returns false when the helper should exit.
     public func handle(line: String) async -> Bool {
-        switch SimHelperCommandParser.parse(line: line) {
+        await handle(SimHelperCommandParser.parse(line: line))
+    }
+
+    public func handle(_ parsed: Result<SimHelperCommand, SimHelperParseFailure>) async -> Bool {
+        switch parsed {
         case let .failure(failure):
             switch failure {
             case .unusable:
@@ -453,9 +457,13 @@ public actor SimHelperRuntime {
         return metrics
     }
 
+    // The shared AX bridge holds per-read rotation and process state. Only
+    // these synchronous walks must serialize. Capture and HID stay per device.
+    private static let accessibilityQueue = DispatchQueue(label: "ADESimHelper.accessibility", qos: .userInitiated)
+
     private func offMainThread<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            Self.accessibilityQueue.async {
                 do {
                     continuation.resume(returning: try body())
                 } catch {
