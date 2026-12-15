@@ -105,6 +105,7 @@ import type {
 import { resolveAdeSigningState, resolveMacDesktopDriverBinary } from "../native/nativeHelperPaths";
 import { normalizeBrowserUrl } from "../builtInBrowser/builtInBrowserNavigation";
 import {
+  MAC_DESKTOP_DRIVER_OPS,
   MAC_DESKTOP_DRIVER_RETIRED_REASON,
   MacDesktopDriverError,
   type MacDesktopDriverClient,
@@ -121,6 +122,7 @@ import {
 } from "./macDesktopOwnership";
 import { createMacDesktopObservations, MacDesktopObservationError } from "./macDesktopObservations";
 import { createMacDesktopInput } from "./macDesktopInput";
+import { createMacDesktopFrameRings, type MacDesktopFrameRings } from "./macDesktopFrameRings";
 import { createMacDesktopDriverLifecycle, type MacDesktopDriverLifecycle } from "./macDesktopDriverLifecycle";
 import { createMacDesktopRecording, readCaptureBytes } from "./macDesktopRecording";
 import { createMacDesktopHandoff, MAC_DESKTOP_HANDOFF_FILE } from "./macDesktopHandoff";
@@ -431,6 +433,12 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
   readonly resolutionSettingKey: string;
   setResolution(preset: MacDesktopResolutionPreset): void;
   getResolution(): MacDesktopResolutionPreset;
+  /**
+   * Mac and Windows seats: each lane screen's always-on frame ring (settle,
+   * effect, motion summary) and its watches, which check a predicate only
+   * after the screen moved and so cost nothing while it is still. Host-local.
+   */
+  readonly frameRings: MacDesktopFrameRings;
 };
 
 export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): MacDesktopRuntimeService {
@@ -836,6 +844,23 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       markFeatureFound("private-desktop");
     },
   });
+  // The frame rings sample through the running helper only: a ring never
+  // starts one, and a Linux seat (no `frame.sample`) gets none.
+  const frameRings = createMacDesktopFrameRings({
+    logger: deps.logger,
+    now,
+    hasDisplay: (laneId) => seatSupported && !isLinuxSeat && ownership.hasDisplay(laneId),
+    requestSample: (laneId, full) => driverLifecycle.activeClient()?.request(
+      MAC_DESKTOP_DRIVER_OPS.frameSample, { laneId, full }, { timeoutMs: 5_000 },
+    ) ?? null,
+    observe: (laneId) => input.observe({ laneId, limit: 400, background: true }),
+  });
+  /** Marks the ring before an action, so its effect is measured from the tiles. */
+  const markAction = (args: { laneId?: string | null }, label: string) => {
+    const laneId = args.laneId?.trim();
+    if (laneId) frameRings.mark(laneId, label);
+  };
+
   // The takeover fast path on the stream server goes straight to the input
   // module; bound here because input is built after streaming.
   streamingDeps.postRealInput = (args) => input.postRealInput(args);
@@ -1033,6 +1058,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     const liveRecording = recordings.get(laneId);
     streaming.forgetLane(laneId);
     observations.forgetLane(laneId);
+    frameRings.forgetLane(laneId);
     leases.releaseLane(laneId);
     recording.forgetLane(laneId);
     ownership.removeDisplay(laneId);
@@ -1501,6 +1527,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       streaming.forgetLane(laneId);
       recording.forgetLane(laneId);
       observations.forgetLane(laneId);
+      frameRings.forgetLane(laneId);
       leases.releaseLane(laneId);
       let releasedWindows = ownership.windowCount(laneId);
       // The helper quits the app instances this lane launched before the
@@ -1939,31 +1966,43 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
 
     async observe(args: MacDesktopObserveArgs): Promise<MacDesktopObservation> {
       assertSupported();
-      return await input.observe(args);
+      // An agent reading the screen is about to act on it: warm its ring,
+      // and again once the read has started the helper (a cold helper gives
+      // the first touch nothing to sample).
+      const laneId = args.laneId.trim();
+      frameRings.touch(laneId);
+      const observation = await input.observe(args);
+      frameRings.touch(laneId);
+      return observation;
     },
 
     async click(args: MacDesktopClickArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "click");
       return await input.click(args);
     },
 
     async type(args: MacDesktopTypeArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "type");
       return await input.type(args);
     },
 
     async press(args: MacDesktopPressArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "press");
       return await input.press(args);
     },
 
     async scroll(args: MacDesktopScrollArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "scroll");
       return await input.scroll(args);
     },
 
     async drag(args: MacDesktopDragArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "drag");
       return await input.drag(args);
     },
 
@@ -2173,6 +2212,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         sweepTimer = null;
       }
       streaming.dispose();
+      frameRings.dispose();
       driverLifecycle.dispose();
       ownership.clear();
       linuxLaunchEnvs.clear();
@@ -2198,6 +2238,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   }
 
   return Object.assign(api, {
+    frameRings,
     /**
      * Stops the owner's screen when nothing on it is in use (no window open,
      * nobody watching, no recording, no input lease) and it is past its idle
