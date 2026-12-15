@@ -18,7 +18,7 @@ import { BRAND } from "../../../shared/brand";
 const SCREENSHOT_TIMEOUT_MS = 5_000;
 // A raw 1080p frame is over 8 MB. On a slow adb link, let the device
 // compress subsequent captures instead of paying for two transfers each time.
-const slowRawCapture = new WeakMap<AbortSignal, { serial: string; retryAt: number }>();
+const rawRetryAfter = new WeakMap<AbortSignal, Map<string, number>>();
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 /** One raw capture: RGBA pixels, row by row. */
@@ -170,8 +170,8 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   let device: Awaited<ReturnType<TakeAndroidScreenshotInput["requireBooted"]>> | undefined;
   const capture = async (jpeg: boolean) => {
     const { serial, adbPath } = device ??= await input.requireBooted();
-    const slow = slowRawCapture.get(input.signal);
-    if (!jpeg && serial.startsWith("emulator-") && !(slow?.serial === serial && slow.retryAt > Date.now())) {
+    const retryAt = rawRetryAfter.get(input.signal)?.get(serial) ?? 0;
+    if (!jpeg && serial.startsWith("emulator-") && Date.now() >= retryAt) {
       try {
         const raw = await runAdb(adbPath, ["exec-out", "screencap 2>/dev/null"], {
           serial, timeoutMs: 500, signal: input.signal,
@@ -181,7 +181,9 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
       } catch {
         // A fold, wide-gamut display or older image can use device encoding.
         input.signal.throwIfAborted();
-        slowRawCapture.set(input.signal, { serial, retryAt: Date.now() + 30_000 });
+        const cooldowns = rawRetryAfter.get(input.signal) ?? new Map<string, number>();
+        cooldowns.set(serial, Date.now() + 30_000);
+        rawRetryAfter.set(input.signal, cooldowns);
       }
     }
     const result = await runAdb(adbPath, ["exec-out", "screencap", jpeg ? "--jpeg" : "-p"], {

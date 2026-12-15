@@ -74,7 +74,7 @@ export class LocalPerceptionService {
     if (a.origW !== b.origW || a.origH !== b.origH || a.clipX !== b.clipX || a.clipY !== b.clipY) return "uncertain";
     // The minified CLI can expose this CommonJS codec only under default.
     const jpeg = await import("jpeg-js");
-    const decode = jpeg.decode ?? (jpeg as { default?: typeof jpeg }).default?.decode;
+    const decode = jpeg.decode ?? jpeg.default?.decode;
     if (!decode) return "uncertain";
     const left = decode(a.jpegBuffer).data;
     const right = decode(b.jpegBuffer).data;

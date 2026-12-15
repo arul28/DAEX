@@ -86,7 +86,6 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
   // Queue each request separately. A fresh read after input must not join
   // an earlier read, nor can a late reply be delivered to a new request.
   let tail: Promise<ParsedUiTree | null> = Promise.resolve(null);
-  let first = true;
   return {
     stop,
     read() {
@@ -98,12 +97,13 @@ function openReader(device: BootedDevice, signal: AbortSignal, closed: (failed: 
         return new Promise<ParsedUiTree | null>((resolve) => {
           clearTimeout(timer);
           pending = resolve;
-          // UiAutomation.connect itself allows five seconds on a cold device.
+          // Both connect and a root lookup during an activity transition
+          // can take five seconds. Dropping the pipe early makes the slower
+          // CLI fallback claim the only automation slot for subsequent reads.
           timer = setTimeout(() => {
             reason = "cua_ui_reader_timeout";
             fail();
-          }, first ? 6_000 : 1_000);
-          first = false;
+          }, 6_000);
           child.stdin.write("T");
         });
       });
