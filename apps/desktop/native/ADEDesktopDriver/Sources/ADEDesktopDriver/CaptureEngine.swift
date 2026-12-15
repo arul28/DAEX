@@ -923,7 +923,9 @@ final class CaptureEngine {
         let image = try captureImage(
             displayId: displayId,
             windowId: nil,
-            deadline: Date().addingTimeInterval(Self.nestedScreenshotPatience * 2)
+            // Never longer than a nested screenshot will wait behind it: a
+            // background sample must not make an agent's screenshot fail.
+            deadline: Date().addingTimeInterval(Self.nestedScreenshotPatience)
         )
         let width = image.width
         let height = image.height

@@ -69,14 +69,13 @@ export type FrameRingChange = {
   resized: boolean;
 };
 
-/** The single newest frame a raw source handed in. */
+/** The single newest frame a raw-pixel source (Linux) handed in; native drivers keep their own. */
 export type FrameRingLatestFrame = {
   capturedAtMs: number;
   width: number;
   height: number;
-  /** Encoded image or raw pixels; whatever the source had. */
-  bytes: Uint8Array;
-  format: "rgba" | "bgra" | "png" | "jpeg";
+  pixels: Uint8Array;
+  format: "rgba" | "bgra";
 };
 
 type SettleWaiter = {
@@ -130,7 +129,6 @@ export class FrameRing {
   get warm(): boolean { return this.grid !== null; }
   get gridShape(): TileGridShape | null { return this.shape; }
   get source(): CuaFrameSource | null { return this.lastSource; }
-  get lastSampleAt(): number | null { return this.lastSampleAtMs; }
   get hasWaiters(): boolean { return this.waiters.size > 0; }
 
   /** Called once per change, after the ring recorded it. Returns the unsubscribe. */
@@ -217,16 +215,11 @@ export class FrameRing {
     }
     const started = this.now();
     const tiles = computeTileHashes(frame.pixels, frame.width, frame.height, frame.stride);
-    this.latest = { capturedAtMs: at, width: frame.width, height: frame.height, bytes: frame.pixels, format: frame.format ?? "rgba" };
+    this.latest = { capturedAtMs: at, width: frame.width, height: frame.height, pixels: frame.pixels, format: frame.format ?? "rgba" };
     return this.ingest({
       capturedAtMs: at, width: frame.width, height: frame.height, changed: true, tiles,
       source: frame.source ?? "raw", costMs: this.now() - started,
     });
-  }
-
-  /** Replaces the single newest-frame slot (an encoded still, for example). */
-  setLatestFrame(frame: FrameRingLatestFrame): void {
-    this.latest = frame;
   }
 
   latestFrame(): FrameRingLatestFrame | null {

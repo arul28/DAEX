@@ -29,8 +29,8 @@ import { createWatchEngine, type WatchEngine, type WatchProbeResult } from "../c
 import type { WatchRegistration } from "../cua/watch/watchEngine";
 import type { Logger } from "../logging/logger";
 
-/** Driver codes that mean "this lane has no screen to sample", not a failure. */
-const NO_SCREEN_CODES = new Set(["MAC_DESKTOP_NO_DISPLAY", "unknown_op"]);
+/** An older helper (or Linux's) with no `frame.sample`: never asked again for the lane. */
+const UNKNOWN_OP = "unknown_op";
 const ERROR_CODE = /^[A-Za-z_]{1,64}$/;
 /**
  * The shortest gap between two accessibility probes of one watch. The helpers
@@ -123,11 +123,13 @@ export function createMacDesktopFrameRings(deps: MacDesktopFrameRingsDeps) {
           // The request's send time: pixels from before a wait began never prove it settled.
           return sample ? { ...sample, capturedAtMs: sentAt } : null;
         } catch (error) {
-          const code = (error as { code?: unknown } | null)?.code;
-          if (typeof code === "string" && NO_SCREEN_CODES.has(code)) {
-            if (code === "unknown_op") unsupported.add(laneId);
+          if ((error as { code?: unknown } | null)?.code === UNKNOWN_OP) {
+            // Its watches could never fire: end them now rather than leave them waiting.
+            unsupported.add(laneId);
+            queueMicrotask(() => forget(laneId, "disposed"));
             return null;
           }
+          // A screen that is gone or locked backs off; the lane's own teardown ends it.
           throw error;
         }
       },

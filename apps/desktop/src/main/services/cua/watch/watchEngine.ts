@@ -23,8 +23,8 @@ import type {
 } from "../../../../shared/types/cuaFrameRing";
 import type { FrameRing, FrameRingChange } from "../frameRing/frameRing";
 import type { FrameRingSampler } from "../frameRing/sampler";
-import { rectTileBits } from "../frameRing/tileGrid";
-import { boundWatchText, compileWatchRegex, WatchRegexError } from "./safeRegex";
+import { rectsIntersect, rectTileBits } from "../frameRing/tileGrid";
+import { boundWatchText, compileWatchRegex, WatchPredicateError } from "./safeRegex";
 
 export const MAX_WATCHES_PER_LANE = 16;
 const MAX_PROBE_TEXTS = 2_000;
@@ -101,16 +101,13 @@ function readRegion(region: CuaFrameRect | null | undefined): CuaFrameRect | nul
   if (!region) return null;
   const { x, y, width, height } = region;
   if (![x, y, width, height].every((n) => typeof n === "number" && Number.isFinite(n)) || width <= 0 || height <= 0) {
-    throw new WatchRegexError("Watch region needs a finite x, y and a positive width and height.");
+    throw new WatchPredicateError("Watch region needs a finite x, y and a positive width and height.");
   }
   return { x, y, width, height };
 }
 
 const appMatches = (needle: string, appName: string, bundleId?: string | null) =>
   appName.toLowerCase().includes(needle) || Boolean(bundleId && bundleId.toLowerCase().includes(needle));
-
-const intersects = (a: CuaFrameRect, b: CuaFrameRect) =>
-  a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
 export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
   const now = deps.now ?? Date.now;
@@ -223,7 +220,7 @@ export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
     if (watch.text) {
       const texts = seen.texts.slice(0, MAX_PROBE_TEXTS).filter((entry) =>
         (!watch.app || !entry.appName || appMatches(watch.app, entry.appName)) &&
-        (!watch.region || !entry.rect || intersects(watch.region, entry.rect)));
+        (!watch.region || !entry.rect || rectsIntersect(watch.region, entry.rect)));
       if (!texts.some((entry) => watch.text!.test(boundWatchText(entry.text)))) return null;
       matched.push("text");
     }
@@ -247,13 +244,13 @@ export function createWatchEngine(deps: WatchEngineDeps): WatchEngine {
 
   return {
     register(registration) {
-      if (disposed) throw new WatchRegexError("This lane's watches have stopped.");
+      if (disposed) throw new WatchPredicateError("This lane's watches have stopped.");
       if (watches.size >= MAX_WATCHES_PER_LANE) {
-        throw new WatchRegexError(`A lane can hold at most ${MAX_WATCHES_PER_LANE} watches. Cancel one first.`);
+        throw new WatchPredicateError(`A lane can hold at most ${MAX_WATCHES_PER_LANE} watches. Cancel one first.`);
       }
       const p = registration.predicate ?? {};
       const appRaw = typeof p.appBundleOrProcess === "string" ? p.appBundleOrProcess.trim() : "";
-      if (appRaw.length > MAX_APP_FILTER_LENGTH) throw new WatchRegexError("Watch app filter is too long.");
+      if (appRaw.length > MAX_APP_FILTER_LENGTH) throw new WatchPredicateError("Watch app filter is too long.");
       const title = p.windowTitleRegex ? compileWatchRegex(p.windowTitleRegex) : null;
       const text = p.textRegex ? compileWatchRegex(p.textRegex) : null;
       const region = readRegion(p.region);

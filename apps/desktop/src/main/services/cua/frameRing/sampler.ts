@@ -29,7 +29,11 @@ export type FrameRingSamplerOptions = {
 
 export type FrameRingSamplerDeps = {
   ring: FrameRing;
-  /** One sample from the driver. Null means the lane has no screen: the sampler stops. */
+  /**
+   * One sample from the driver. Null means there is nothing to sample now (no
+   * helper running): the sampler pauses until the next `touch`, `demand` or
+   * `kick`, and keeps every demand it holds.
+   */
   sample: () => Promise<CuaFrameSample | null>;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -47,7 +51,6 @@ export type FrameRingSampler = {
   /** Samples now, unless one is already in flight. */
   kick(): void;
   readonly running: boolean;
-  readonly inFlight: boolean;
   stop(): void;
 };
 
@@ -75,11 +78,12 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight = false;
   let stopped = false;
+  let paused = false;
   let failures = 0;
   let lastChangeAt = -Infinity;
   let lastCostMs = 0;
 
-  const wanted = () => !stopped && (demands > 0 || deps.ring.hasWaiters || now() < warmUntil);
+  const wanted = () => !stopped && !paused && (demands > 0 || deps.ring.hasWaiters || now() < warmUntil);
 
   const nextDelay = (): number => {
     if (failures > 0) return Math.min(maxBackoffMs, idleIntervalMs * 2 ** Math.min(6, failures - 1));
@@ -101,12 +105,12 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
   /** `force`: one sample even when nothing demands the ring (a kick). */
   const run = async (force = false) => {
     if (inFlight || stopped || (!force && !wanted())) return;
+    paused = false;
     inFlight = true;
     const started = now();
-    let keepGoing = true;
     try {
       const sample = await deps.sample();
-      if (!sample) keepGoing = false;
+      if (!sample) paused = true;
       else {
         lastCostMs = typeof sample.costMs === "number" && Number.isFinite(sample.costMs)
           ? Math.max(0, sample.costMs)
@@ -120,17 +124,13 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
     } finally {
       inFlight = false;
     }
-    if (!keepGoing) {
-      demands = 0;
-      warmUntil = 0;
-      return;
-    }
     schedule(nextDelay());
   };
 
   return {
     demand() {
       demands += 1;
+      paused = false;
       schedule(0);
       let released = false;
       return () => {
@@ -141,6 +141,7 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
     },
     touch() {
       warmUntil = Math.max(warmUntil, now() + warmMs);
+      paused = false;
       schedule(0);
     },
     kick() {
@@ -151,7 +152,6 @@ export function createFrameRingSampler(deps: FrameRingSamplerDeps): FrameRingSam
       void run(true);
     },
     get running() { return timer !== null || inFlight; },
-    get inFlight() { return inFlight; },
     stop() {
       stopped = true;
       if (timer) clearTimer(timer);

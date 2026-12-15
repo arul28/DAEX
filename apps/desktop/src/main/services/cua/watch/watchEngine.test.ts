@@ -3,7 +3,7 @@ import type { CuaWatchFire, CuaWatchInfo } from "../../../../shared/types/cuaFra
 import { FrameRing } from "../frameRing/frameRing";
 import { createFrameRingSampler } from "../frameRing/sampler";
 import { tileGridShape } from "../frameRing/tileGrid";
-import { compileWatchRegex, WatchRegexError } from "./safeRegex";
+import { compileWatchRegex, WatchPredicateError } from "./safeRegex";
 import { createWatchEngine, type WatchProbeResult } from "./watchEngine";
 
 function manualClock(start = 50_000) {
@@ -164,14 +164,14 @@ describe("watch engine", () => {
     t.engine.dispose("lane_stopped");
     expect(ends.map((info) => info.endReason)).toEqual(["lane_stopped", "lane_stopped", "lane_stopped"]);
     expect(t.demands()).toBe(0);
-    expect(() => t.engine.register({ predicate: {}, onFire: () => {} })).toThrow(WatchRegexError);
+    expect(() => t.engine.register({ predicate: {}, onFire: () => {} })).toThrow(WatchPredicateError);
   });
 });
 
 describe("watch regex guard", () => {
   it("refuses the catastrophic shapes and back-references, and accepts ordinary patterns", () => {
     for (const bad of ["(a+)+$", "(a|ab)*c", "(\\w+\\s?){2,}", "((x)*)+", "(a)\\1", "x{1,5000}", "[", "/x/g", "a".repeat(300)]) {
-      expect(() => compileWatchRegex(bad), bad).toThrow(WatchRegexError);
+      expect(() => compileWatchRegex(bad), bad).toThrow(WatchPredicateError);
     }
     expect(compileWatchRegex("/error|failed|ready/i").test("Build FAILED")).toBe(true);
     expect(compileWatchRegex("(?:build )?(succeeded|failed)").test("Build succeeded")).toBe(true);

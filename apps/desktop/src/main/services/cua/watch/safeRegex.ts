@@ -12,10 +12,11 @@
 export const MAX_WATCH_REGEX_LENGTH = 256;
 export const MAX_WATCH_TEXT_LENGTH = 1_000;
 
-export class WatchRegexError extends Error {
+/** A watch the engine refuses: a bad regex, region or app filter, or one too many. */
+export class WatchPredicateError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = "WatchRegexError";
+    this.name = "WatchPredicateError";
   }
 }
 
@@ -30,7 +31,7 @@ function quantifierAt(pattern: string, i: number): { length: number; unbounded: 
   const match = /^\{(\d+)(,(\d*))?\}/.exec(pattern.slice(i));
   if (!match) return null;
   const upper = match[2] === undefined ? Number(match[1]) : match[3] === "" ? Infinity : Number(match[3]);
-  if (upper > 1_000) throw new WatchRegexError("Watch regex repeats too many times.");
+  if (upper > 1_000) throw new WatchPredicateError("Watch regex repeats too many times.");
   return { length: match[0].length, unbounded: upper > 1 };
 }
 
@@ -41,7 +42,7 @@ function assertSafePattern(pattern: string): void {
     const ch = pattern[i];
     if (ch === "\\") {
       const next = pattern[i + 1] ?? "";
-      if (/[1-9]/.test(next) || next === "k") throw new WatchRegexError("Watch regex may not use back-references.");
+      if (/[1-9]/.test(next) || next === "k") throw new WatchPredicateError("Watch regex may not use back-references.");
       i += 1;
       continue;
     }
@@ -66,10 +67,10 @@ function assertSafePattern(pattern: string): void {
     }
     if (ch === ")") {
       const group = stack.pop();
-      if (!group) throw new WatchRegexError("Watch regex has an unmatched parenthesis.");
+      if (!group) throw new WatchPredicateError("Watch regex has an unmatched parenthesis.");
       const quantifier = quantifierAt(pattern, i + 1);
       if (quantifier?.unbounded && (group.hasQuantifier || group.hasAlternation)) {
-        throw new WatchRegexError("Watch regex repeats a group that already repeats or alternates; simplify it.");
+        throw new WatchPredicateError("Watch regex repeats a group that already repeats or alternates; simplify it.");
       }
       if (stack.length) {
         const parent = stack[stack.length - 1]!;
@@ -89,15 +90,15 @@ function assertSafePattern(pattern: string): void {
       if (pattern[i + 1] === "?") i += 1;
     }
   }
-  if (stack.length) throw new WatchRegexError("Watch regex has an unmatched parenthesis.");
+  if (stack.length) throw new WatchPredicateError("Watch regex has an unmatched parenthesis.");
 }
 
-/** Compiles an agent's watch regex, or throws {@link WatchRegexError}. */
+/** Compiles an agent's watch regex, or throws {@link WatchPredicateError}. */
 export function compileWatchRegex(source: string): RegExp {
   const trimmed = source.trim();
-  if (!trimmed) throw new WatchRegexError("Watch regex is empty.");
+  if (!trimmed) throw new WatchPredicateError("Watch regex is empty.");
   if (trimmed.length > MAX_WATCH_REGEX_LENGTH) {
-    throw new WatchRegexError(`Watch regex is longer than ${MAX_WATCH_REGEX_LENGTH} characters.`);
+    throw new WatchPredicateError(`Watch regex is longer than ${MAX_WATCH_REGEX_LENGTH} characters.`);
   }
   let pattern = trimmed;
   let flags = "i";
@@ -106,14 +107,14 @@ export function compileWatchRegex(source: string): RegExp {
     pattern = literal[1]!;
     flags = literal[2]!;
     if (!/^[imsu]*$/.test(flags) || new Set(flags).size !== flags.length) {
-      throw new WatchRegexError("Watch regex flags may only be i, m, s and u.");
+      throw new WatchPredicateError("Watch regex flags may only be i, m, s and u.");
     }
   }
   assertSafePattern(pattern);
   try {
     return new RegExp(pattern, flags);
   } catch {
-    throw new WatchRegexError("Watch regex is not a valid regular expression.");
+    throw new WatchPredicateError("Watch regex is not a valid regular expression.");
   }
 }
 
