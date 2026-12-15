@@ -473,6 +473,36 @@ final class ChatLaunchTests: XCTestCase {
     }
   }
 
+  func testOverlappingForeignRefreshesShareReadsAndPreserveNewlyAcceptedLaunch() async throws {
+    try await withConnectedService { service in
+      service.setActiveProjectForTesting(projectId: "active", rootPath: "/active")
+      let policy = SyncRemoteCommandPolicy(viewerAllowed: true, requiresApproval: nil, localOnly: nil, queueable: nil)
+      service.setRemoteCommandDescriptorsForTesting([SyncRemoteCommandDescriptor(action: "chat.listLaunches", policy: policy)])
+      let projects = (0..<5).map { "project-\($0)" }
+      for project in projects {
+        service.chatLaunchStore.apply(ChatLaunchSnapshot(launchId: project, sequence: 1), projectId: project)
+      }
+
+      let foreground = Task { await service.refreshForeignProjectChatLaunches() }
+      let hub = Task { await service.refreshForeignProjectChatLaunches() }
+      @MainActor func requests() -> [String] { service.capturedOutboundRequestIdsForTesting(type: "command") }
+      for _ in 0..<200 where requests().count < 4 { await Task.yield() }
+      XCTAssertEqual(requests().count, 4)
+      let first = try XCTUnwrap(requests().first)
+      let project = try XCTUnwrap(service.capturedCommandForTesting(requestId: first)?.projectId)
+      service.chatLaunchStore.apply(ChatLaunchSnapshot(launchId: "new", sequence: 1), projectId: project)
+      service.completeCapturedRequestForTesting(requestId: first, result: [])
+
+      for _ in 0..<200 where requests().count < 5 { await Task.yield() }
+      guard requests().count == 5 else { return XCTFail("Expected one read for each of the five projects") }
+      for id in requests().dropFirst() { service.completeCapturedRequestForTesting(requestId: id, result: []) }
+      await foreground.value
+      await hub.value
+      XCTAssertEqual(requests().compactMap { service.capturedCommandForTesting(requestId: $0)?.projectId }.sorted(), projects)
+      XCTAssertEqual(Array(service.chatLaunchStore.entries.keys), ["new"])
+    }
+  }
+
   func testForeignLaunchReplyAfterProjectSwitchCannotRemoveActiveLaunch() async throws {
     try await withConnectedService { service in
       service.setActiveProjectForTesting(projectId: "p1", rootPath: "/first")
