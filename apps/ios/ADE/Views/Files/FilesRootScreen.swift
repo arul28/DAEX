@@ -82,7 +82,12 @@ struct FilesRootScreen: View {
     // gear dot is the single source of truth for host reachability.
     if !syncService.connectionState.isHostUnreachable,
       !syncService.shouldSuppressDomainHydrationNotices,
-      let hydrationNotice = filesStatus.inlineHydrationFailureNotice(for: .files)
+      let hydrationNotice = adeVisibleHydrationNotice(
+        filesStatus.inlineHydrationFailureNotice(for: .files),
+        statusError: filesStatus.lastError,
+        connecting: syncService.connectionState == .connecting,
+        hasVisibleRows: !workspaces.isEmpty
+      )
     {
       ADEFlatInlineNotice(
         notice: hydrationNotice,
@@ -197,7 +202,7 @@ struct FilesRootScreen: View {
     }
     .listStyle(.plain)
     .scrollContentBackground(.hidden)
-    .adeAtmosphericBackground(.subtle)
+    .adeScreenBackground()
     .refreshable {
       await refreshFromPullGesture()
       await treeModel.refreshVisible()
@@ -228,7 +233,7 @@ struct FilesRootScreen: View {
       }
     } else if hasLoadedWorkspaces {
       filesNoWorkspaceState
-        .adeAtmosphericBackground(.subtle)
+        .adeScreenBackground()
     } else {
       // Workspaces still listing: the tree's own skeleton rows.
       List {
@@ -240,7 +245,7 @@ struct FilesRootScreen: View {
       .environment(\.defaultMinListRowHeight, 0)
       .listStyle(.plain)
       .scrollContentBackground(.hidden)
-      .adeAtmosphericBackground(.subtle)
+      .adeScreenBackground()
       .scrollDisabled(true)
     }
   }
@@ -265,6 +270,12 @@ struct FilesRootScreen: View {
     .task(id: filesLiveReloadKey) {
       guard filesLiveReloadKey != nil else { return }
       await reload()
+    }
+    // Showing Files (a tab switch or a project open) checks the connection the
+    // way Settings used to by accident; it never blocks the tree.
+    .task(id: "\(isTabActive)|\(syncService.activeProjectId ?? "")") {
+      guard isTabActive else { return }
+      syncService.recoverConnectionsIfStale(reason: "files.appear")
     }
     .onChange(of: syncService.activeProjectId) { _, _ in
       localWorkspaces = []
@@ -490,7 +501,8 @@ struct FilesRootScreen: View {
       }
       .padding(.horizontal, 16)
       .padding(.bottom, 8)
-      .adeAtmosphericBackground(.subtle)
+      // Flat, the list's own color, out under the bar and any side rail.
+      .background(ADEColor.pageBackground.ignoresSafeArea(edges: [.top, .horizontal]))
     }
   }
 

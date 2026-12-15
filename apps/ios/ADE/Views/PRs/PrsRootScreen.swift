@@ -396,6 +396,9 @@ struct PRsTabView: View, Equatable {
     .onChange(of: "\(isActive)|\(inputs.activeProjectId ?? "")|\(directRepo?.fullName ?? "")", initial: true) { _, _ in
       if isActive {
         syncService.notePrsTabBecameActive()
+        // A tab switch or project open checks the connection the way
+        // Settings used to by accident; it never blocks the list.
+        syncService.recoverConnectionsIfStale(reason: "prs.appear")
       }
       let repo = directRepo?.fullName
       guard isActive, repo != lastActiveDirectRepo else { return }
@@ -598,7 +601,8 @@ struct PRsTabView: View, Equatable {
     .listStyle(.plain)
     .scrollContentBackground(.hidden)
     .environment(\.defaultMinListRowHeight, 44)
-    .adeAtmosphericBackground(.subtle)
+    // Flat: the header bar above is opaque `pageBackground`.
+    .adeScreenBackground()
     .contentMargins(.bottom, 24, for: .scrollContent)
     .adeScrollDiagnosticsSurface(.prList, key: diagnosticsKey)
     .refreshable {
@@ -753,7 +757,15 @@ struct PRsTabView: View, Equatable {
     let hydrationNotice: SyncDomainFailureNotice? = (!syncService.connectionState.isHostUnreachable
       && !syncService.shouldSuppressDomainHydrationNotices
       && !(isLive && githubSnapshot != nil))
-      ? prsStatus.inlineHydrationFailureNotice(for: .prs) : nil
+      ? adeVisibleHydrationNotice(
+        prsStatus.inlineHydrationFailureNotice(for: .prs),
+        statusError: prsStatus.lastError,
+        connecting: syncService.connectionState == .connecting,
+        hasVisibleRows: !prs.isEmpty
+          || !(githubSnapshot?.repoPullRequests.isEmpty ?? true)
+          || !(githubSnapshot?.externalPullRequests.isEmpty ?? true)
+      )
+      : nil
     let viewError = (isLive && !syncService.connectionState.isHostUnreachable) ? errorMessage : nil
     let rateLimitNotice = isLive ? githubRateLimitNotice : nil
     if hydrationNotice != nil || viewError != nil || rateLimitNotice != nil || rootActionInFlightLabel != nil || laneContextLaneId != nil {
@@ -1659,6 +1671,6 @@ struct PrListHeaderBar<Filters: View, Category: View>: View {
     }
     .padding(.horizontal, 16)
     .padding(.bottom, 8)
-    .background(ADEColor.pageBackground.opacity(0.94))
+    .background(ADEColor.pageBackground.opacity(0.94).ignoresSafeArea(edges: [.top, .horizontal]))
   }
 }

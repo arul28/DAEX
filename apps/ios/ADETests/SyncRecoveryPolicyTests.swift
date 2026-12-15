@@ -2939,4 +2939,39 @@ extension SyncRecoveryPolicyTests {
       isFleetMachineLive: { $0 == "machine:studio" }
     ))
   }
+
+  /// A refresh refused only because the link is still connecting is
+  /// connection state, not a load failure: the domain must not turn `.failed`
+  /// (which put "Couldn't load your chats" over cached rows until the next
+  /// successful load), and a stored refusal never renders the notice.
+  @MainActor
+  func testRefreshWhileConnectingNeverMarksDomainFailed() async throws {
+    let baseURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: baseURL, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: baseURL)
+    let service = SyncService(database: database)
+    defer {
+      service.disconnect(clearCredentials: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+    }
+    service.setActiveProjectForTesting(projectId: "project-a", rootPath: "/tmp/a")
+    service.configureConnectingTransportForTesting()
+    let before = service.status(for: .work)
+
+    do {
+      try await service.refreshWorkSessions()
+      XCTFail("A refresh with no live link must not succeed.")
+    } catch {
+      XCTAssertTrue(syncIsConnectivityRefusal(error, canSendLiveRequests: service.canSendLiveRequests()))
+    }
+
+    XCTAssertNotEqual(service.status(for: .work).phase, .failed)
+    XCTAssertEqual(service.status(for: .work).phase, before.phase)
+    let refused = SyncDomainStatus(phase: .failed, lastError: "This action requires a live connection to the machine.")
+    XCTAssertNil(refused.inlineHydrationFailureNotice(for: .work))
+    let real = SyncDomainStatus(phase: .failed, lastError: "The host sent an unreadable work session list.")
+    XCTAssertNotNil(real.inlineHydrationFailureNotice(for: .work))
+  }
 }

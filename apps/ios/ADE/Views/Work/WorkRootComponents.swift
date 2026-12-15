@@ -2256,7 +2256,8 @@ struct WorkRootHeader: View {
         startPoint: .top,
         endPoint: .bottom
       )
-      .ignoresSafeArea(edges: .top)
+      // Under a side rail too, so the header never stops short of the edge.
+      .ignoresSafeArea(edges: [.top, .horizontal])
       .allowsHitTesting(false)
     }
   }
@@ -2389,6 +2390,29 @@ struct WorkActivityRailButton: View {
     }
     .badge(drawer.unreadCount)
   }
+}
+
+/// The in-tab "Couldn't load your …" notice, or nil when the header's
+/// connection status already says what is wrong. Shared by Work, Lanes, PRs
+/// and Files so the four tabs hide it on the same terms:
+/// - while the socket is connecting: a refusal then is the reconnect itself;
+/// - while cached rows are on screen and the failure is only "no live
+///   connection": the rows stay, the header shows the reconnect.
+/// A genuine host or decode failure, or an empty screen, keeps the notice.
+func adeVisibleHydrationNotice(
+  _ notice: SyncDomainFailureNotice?,
+  statusError: String?,
+  connecting: Bool,
+  hasVisibleRows: Bool
+) -> SyncDomainFailureNotice? {
+  guard let notice else { return nil }
+  if connecting { return nil }
+  if hasVisibleRows,
+     SyncHydrationMessaging.isConnectivityRefusal(notice.technicalDetail)
+       || SyncHydrationMessaging.isConnectivityRefusal(statusError) {
+    return nil
+  }
+  return notice
 }
 
 /// Whether this display has a vertical edge bar beside a camera/clock column

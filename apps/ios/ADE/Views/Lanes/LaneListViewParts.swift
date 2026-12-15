@@ -13,7 +13,6 @@ private extension View {
       self.frame(maxWidth: 520)
         .padding(16)
     }
-    .adeAtmosphericBackground(.subtle)
     .adeFlatRow(insets: EdgeInsets(), separator: .hidden)
   }
 }
@@ -467,11 +466,9 @@ extension LanesTabView {
     // does (a tinted rounded rectangle inset from the column's edges); the
     // phone has no selection to show.
     .background {
-      // The split owns the opaque List. Draw the subtle top wash once,
-      // behind the leading lane, and keep all other rows transparent.
-      if isFirst {
-        Color.clear.adeAtmosphericBackground(.subtle)
-      }
+      // No wash behind the leading lane: the list and its pinned state
+      // headers are flat `pageBackground`, and a tinted first row read as a
+      // different color sliding under them.
       if isDuoSelected {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
           .fill(ADEColor.accent.opacity(0.12))
@@ -844,7 +841,12 @@ extension LanesTabView {
     let hostReachable = !syncService.connectionState.isHostUnreachable
     if hostReachable,
       !syncService.shouldSuppressDomainHydrationNotices,
-      let hydrationNotice = laneStatus.inlineHydrationFailureNotice(for: .lanes)
+      let hydrationNotice = adeVisibleHydrationNotice(
+        laneStatus.inlineHydrationFailureNotice(for: .lanes),
+        statusError: laneStatus.lastError,
+        connecting: syncService.connectionState == .connecting,
+        hasVisibleRows: !laneSnapshots.isEmpty
+      )
     {
       ADEFlatInlineNotice(message: hydrationNotice.title, retry: { Task { await reload(refreshRemote: true) } })
         .adeFlatRow(separator: .hidden)

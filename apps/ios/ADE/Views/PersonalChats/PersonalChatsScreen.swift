@@ -236,6 +236,13 @@ struct PersonalChatsScreen: View {
   private var selection: Binding<ScoutsSelection?> { shown ?? $ownSelection }
 
   private func openScout(_ id: String) {
+    // Its own computer starts dialing on the tap, while the page opens.
+    if let bot = bots.bot(id) {
+      let home = syncService.botHomeView(bot)
+      if home.kind == .machine, !home.live, let key = home.fleetKey {
+        machineFleet.ensureLive(machineKey: key)
+      }
+    }
     selection.wrappedValue = .scout(id)
   }
 

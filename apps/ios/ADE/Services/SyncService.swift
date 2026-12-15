@@ -392,6 +392,44 @@ func isSyncHostUnavailableError(_ error: Error) -> Bool {
 
 private let syncWriteStillRunningKey = "ADESyncWriteStillRunning"
 
+/// A request refused (or failed) only because the focused machine link is not
+/// live: the `not_connected` refusal, the "requires a live connection" copy, or
+/// any failure that happened while the link was not live. Domain hydration
+/// treats it as connection state, never as `.failed`.
+func syncIsConnectivityRefusal(_ error: Error, canSendLiveRequests: Bool) -> Bool {
+  if error is CancellationError { return false }
+  let nsError = error as NSError
+  if (nsError.userInfo["ADEErrorCode"] as? String) == "not_connected" { return true }
+  if SyncHydrationMessaging.isConnectivityRefusal(nsError.localizedDescription) { return true }
+  // A host-reported failure is an answer, so the link was live for it.
+  if isRemoteCommandApplicationError(error) || isSyncHostUnavailableError(error) { return false }
+  return !canSendLiveRequests
+}
+
+/// Whether a connect attempt flagged in flight since `inFlightSince` (uptime
+/// seconds) has run past its race budget plus slack, so a foreground or a
+/// recovery may replace it instead of waiting on it.
+func syncConnectAttemptLooksStale(
+  inFlightSince: TimeInterval?,
+  now: TimeInterval,
+  budget: SyncConnectionRaceBudget
+) -> Bool {
+  guard let inFlightSince else { return true }
+  let budgetSeconds = Double(budget.overallNanoseconds) / 1_000_000_000
+  return now - inFlightSince > budgetSeconds + 15
+}
+
+/// How long the database-change flush waits: the usual 280 ms trailing
+/// debounce, but never past `maxWait` after the first change still pending.
+func syncDatabaseRevisionFlushDelay(
+  firstPendingAt: TimeInterval,
+  now: TimeInterval,
+  debounce: TimeInterval = 0.28,
+  maxWait: TimeInterval = 0.75
+) -> TimeInterval {
+  max(0, min(debounce, firstPendingAt + maxWait - now))
+}
+
 func isSyncRequestTimeoutError(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE" && nsError.code == 23
@@ -4714,7 +4752,10 @@ final class SyncService: ObservableObject {
   private var domainHydrationAttemptIds: [SyncDomain: Set<UUID>] = [:]
   private var domainHydrationBaselines: [SyncDomain: SyncDomainStatus] = [:]
   private var domainHydrationPendingCompletions: [SyncDomain: SyncDomainStatus] = [:]
-  @Published private(set) var lastSyncAt: Date?
+  /// Not published: `markSyncActivity` runs on every sync batch and chat event,
+  /// and a publish here redrew every view observing the service. Settings reads
+  /// it on its own clock (`SettingsConnectionPresentationModel`).
+  private(set) var lastSyncAt: Date?
   @Published private(set) var currentAddress: String?
   @Published private(set) var lastConnectDurationMs: Int?
   @Published private(set) var lastConnectedRouteKind: SyncConnectionRouteKind?
@@ -5098,7 +5139,9 @@ final class SyncService: ObservableObject {
   /// gated background refresh runs. Bumped via `localStateRevision` on the
   /// view side; the entry's `loadedAt` gates whether the refresh actually
   /// re-fetches the sidecar fan-out.
-  @Published private(set) var prDetailCache: [String: PrDetailWarmEntry] = [:]
+  /// Not published: only read imperatively (seeds, freshness checks), and a
+  /// publish on every store redrew the whole app during a PR's push animation.
+  private(set) var prDetailCache: [String: PrDetailWarmEntry] = [:]
   /// Secondary index linking normalized GitHub coordinates (`gh:owner/repo#number`)
   /// and mapped PR row ids so a warm detail cached in the PRs tab hits immediately
   /// in a chat's PR pane (and vice-versa, including remote-machine chats).
@@ -5620,6 +5663,8 @@ final class SyncService: ObservableObject {
   private var pendingDatabaseTouchedTables: Set<String> = []
   private var pendingLaneDetailIds: Set<String> = []
   private var pendingDatabaseChangeAffectsAll = false
+  /// Uptime of the oldest database change the pending flush still owes.
+  private var pendingDatabaseChangeFirstAt: TimeInterval?
   private var laneSnapshotSignatures: [String: String] = [:]
   private var laneDetailSignatures: [String: String] = [:]
   private var latestRemoteDbVersion = 0
@@ -5684,6 +5729,11 @@ final class SyncService: ObservableObject {
   /// Prevents overlapping `reconnectIfPossible` runs from stacking TCP/WebSocket attempts.
   private var reconnectConnectInFlight = false
   private var reconnectConnectInFlightGeneration: UInt64?
+  /// Uptime when the in-flight reconnect began; a flag older than its budget
+  /// is a zombie (`syncConnectAttemptLooksStale`), not a dial to wait on.
+  private var reconnectConnectInFlightSince: TimeInterval?
+  /// Last account-directory read `recoverConnectionsIfStale` asked for.
+  private var lastRecoverDirectoryReadAt: TimeInterval?
   private var bonjourDiscoveredHosts: [DiscoveredSyncHost] = []
   /// When discovery first resolved a machine with fewer LAN addresses than its
   /// profile holds, by profile key. See `profileByApplyingDiscoveredRoutes`.
@@ -6724,6 +6774,8 @@ final class SyncService: ObservableObject {
         if workPhase == .failed || workPhase == .disconnected || waitingForData {
           startInitialHydrationTask(for: connectionGeneration)
         }
+      } else {
+        recoverConnectionsIfStale(reason: "project_reopen")
       }
       return
     }
@@ -6790,10 +6842,10 @@ final class SyncService: ObservableObject {
     commitProjectOpen(project, dismissHome: true)
     if connectionState == .connected {
       startInitialHydrationTask(for: connectionGeneration)
-    } else if connectionState == .disconnected, canReconnectToSavedHost, !autoReconnectPausedByUser, !reconnectConnectInFlight {
-      Task { @MainActor [weak self] in
-        await self?.reconnectIfPossible()
-      }
+    } else if canReconnectToSavedHost {
+      // Disconnected, or left in `.error` by an earlier failed attempt: the
+      // project open is the person asking for the machine again.
+      recoverConnectionsIfStale(reason: "project_open")
     }
   }
 
@@ -8756,11 +8808,21 @@ final class SyncService: ObservableObject {
       pendingDatabaseTouchedTables.formUnion(touchedTables)
       pendingLaneDetailIds.formUnion(laneDetailIds)
     }
+    // Trailing debounce with a ceiling: a stream of batches closer together
+    // than the debounce used to push the flush out indefinitely, so Work,
+    // Lanes and PR counters froze for as long as a chat streamed.
+    let now = ProcessInfo.processInfo.systemUptime
+    let firstPendingAt = pendingDatabaseChangeFirstAt ?? now
+    pendingDatabaseChangeFirstAt = firstPendingAt
+    let delaySeconds = syncDatabaseRevisionFlushDelay(firstPendingAt: firstPendingAt, now: now)
     databaseRevisionDebounceTask?.cancel()
     databaseRevisionDebounceTask = Task { @MainActor [weak self] in
       guard let self else { return }
-      try? await Task.sleep(nanoseconds: 280_000_000)
+      if delaySeconds > 0 {
+        try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+      }
       guard !Task.isCancelled else { return }
+      self.pendingDatabaseChangeFirstAt = nil
       let touchedTables = self.pendingDatabaseChangeAffectsAll ? Set<String>() : self.pendingDatabaseTouchedTables
       let laneDetailIds = self.pendingDatabaseChangeAffectsAll ? Set<String>() : self.pendingLaneDetailIds
       self.pendingDatabaseTouchedTables.removeAll()
@@ -9488,6 +9550,11 @@ final class SyncService: ObservableObject {
       } else if tokenForProfile(previousProfile) != nil {
         saveProfile(previousProfile)
       }
+    }
+    // A failed switch stops only that attempt. Leaving automatic reconnect off
+    // here is how the app sat disconnected until Settings was opened.
+    if !autoReconnectPausedByUser, !canSendLiveRequests() {
+      allowAutoReconnect = true
     }
     return false
   }
@@ -10409,6 +10476,46 @@ final class SyncService: ObservableObject {
     guard connectionState != .connected, connectionState != .connecting,
           !autoReconnectPausedByUser else { return }
     Task { @MainActor [weak self] in await self?.reconnectIfPossible() }
+  }
+
+  /// The person is looking at a screen that needs the machines (the Hub, a
+  /// project, a Retry): do what opening Settings used to do by accident. The
+  /// focused link redials unless the person disconnected it or a fresh dial is
+  /// under way, every roster connection sleeping out a backoff or given up
+  /// dials again, and the account's computer list is read (debounced), which
+  /// is what teaches the phone new routes and which computers are back.
+  func recoverConnectionsIfStale(reason: String) {
+    let focusedStale = !canSendLiveRequests()
+      && !autoReconnectPausedByUser
+      && loadProfile() != nil
+      && (!reconnectConnectInFlight || reconnectConnectInFlightLooksStale)
+    if focusedStale {
+      syncConnectLog.notice(
+        "ADE_SYNC_TRACE recover_stale reason=\(reason, privacy: .public) state=\(self.connectionState.rawValue, privacy: .public)"
+      )
+      // A failed attempt switched automatic reconnect off for itself only;
+      // a fresh look at the app is new information, like a foreground.
+      allowAutoReconnect = true
+      autoReconnectAwaitingLiveDiscovery = false
+      reconnectState.reset()
+      let replaceZombie = reconnectConnectInFlight
+      Task { @MainActor [weak self] in
+        await self?.reconnectIfPossible(replaceSuspendedSession: replaceZombie)
+      }
+    }
+    if let machineFleet {
+      machineFleet.resumeGivenUpConnections()
+      machineFleet.reconcile()
+    }
+    // The directory read is what revives a computer that came back on a new
+    // route; while everything is live it is only worth it now and then, so
+    // tab switches do not turn into directory traffic.
+    let now = ProcessInfo.processInfo.systemUptime
+    if focusedStale || machineFleet?.hasWaitingConnections == true
+      || lastRecoverDirectoryReadAt.map({ now - $0 > 60 }) ?? true {
+      lastRecoverDirectoryReadAt = now
+      Task { await AccountService.shared.loadMachines(debounced: true) }
+    }
   }
 
   /// The saved profile, with a usable credential, of the account machine with
@@ -11929,8 +12036,17 @@ final class SyncService: ObservableObject {
       return
     }
 
-    guard !reconnectConnectInFlight else {
+    if reconnectConnectInFlight {
+      // A dial that is genuinely under way finishes on its own. One past its
+      // budget is a zombie (it awaits something the suspension killed), and
+      // honoring it is what left the app stuck until Settings was opened.
+      guard reconnectConnectInFlightLooksStale else {
+        refreshOpenSavedCloudChatTranscripts()
+        return
+      }
+      syncConnectLog.notice("ADE_SYNC_TRACE foreground replaces stale in-flight reconnect")
       refreshOpenSavedCloudChatTranscripts()
+      await reconnectIfPossible(replaceSuspendedSession: true)
       return
     }
     if canSendLiveRequests() {
@@ -14347,6 +14463,9 @@ final class SyncService: ObservableObject {
     Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: 5_000_000_000)
       guard let self, self.isCurrentConnectionGeneration(generation) else { return }
+      // The link dropped meanwhile: the next attach lists every row anyway
+      // (the key stays marked, so it asks for the full list).
+      guard self.canSendLiveRequests() else { return }
       try? await self.refreshWorkSessions()
     }
   }
@@ -16446,6 +16565,13 @@ final class SyncService: ObservableObject {
   }
 
   func retry(domain: SyncDomain) async {
+    // Not live: a Retry is the person asking to get back on the machine, not
+    // a request to send into a link that cannot carry it. The attach that
+    // follows re-hydrates every domain.
+    guard canSendLiveRequests() else {
+      recoverConnectionsIfStale(reason: "retry_\(domain.rawValue)")
+      return
+    }
     lastError = nil
     do {
       switch domain {
@@ -23446,7 +23572,10 @@ final class SyncService: ObservableObject {
       throw NSError(
         domain: "ADE",
         code: 15,
-        userInfo: [NSLocalizedDescriptionKey: "This action requires a live connection to the machine."]
+        userInfo: [
+          NSLocalizedDescriptionKey: "This action requires a live connection to the machine.",
+          "ADEErrorCode": "not_connected",
+        ]
       )
     }
   }
@@ -23542,6 +23671,17 @@ final class SyncService: ObservableObject {
   private func markReconnectConnectInFlight(_ generation: UInt64) {
     reconnectConnectInFlight = true
     reconnectConnectInFlightGeneration = generation
+    reconnectConnectInFlightSince = ProcessInfo.processInfo.systemUptime
+  }
+
+  /// An in-flight reconnect that has outlived its own race budget: whatever it
+  /// awaits (a suspended socket, a hung scan) will not finish it.
+  private var reconnectConnectInFlightLooksStale: Bool {
+    reconnectConnectInFlight && syncConnectAttemptLooksStale(
+      inFlightSince: reconnectConnectInFlightSince,
+      now: ProcessInfo.processInfo.systemUptime,
+      budget: connectAttemptBudget
+    )
   }
 
   private func clearReconnectConnectInFlight(_ generation: UInt64? = nil) {
@@ -23550,6 +23690,7 @@ final class SyncService: ObservableObject {
     }
     reconnectConnectInFlight = false
     reconnectConnectInFlightGeneration = nil
+    reconnectConnectInFlightSince = nil
   }
 
   private func isCurrentConnectAttempt(_ generation: UInt64) -> Bool {
@@ -26482,6 +26623,11 @@ final class SyncService: ObservableObject {
     connectionState = .connected
   }
 
+  /// A link mid-dial: no socket that can carry a request yet.
+  func configureConnectingTransportForTesting() {
+    connectionState = .connecting
+  }
+
   func beginRelayTransportNegotiationForTesting() {
     guard let socket else { return }
     relayTransportNegotiations[socket.taskIdentifier] = SyncRelayReadyNegotiation()
@@ -26960,6 +27106,7 @@ final class SyncService: ObservableObject {
     // `.connected` idempotently; publishing here means no path can leave the
     // app in a transient non-attached state while hydration catches up.
     connectionState = .connected
+    clearConnectivityDomainFailures()
     if let snapshot = parseSyncHostReadinessSnapshot(payload["projectHost"]) {
       applyIncomingProjectHostSnapshot(snapshot)
     }
@@ -28250,7 +28397,8 @@ final class SyncService: ObservableObject {
     } else if action.hasPrefix("chat.") || action.hasPrefix("sessions.") || action.hasPrefix("terminal.") || action.hasPrefix("work.") {
       workProjectionRevision += 1
       Task { @MainActor [weak self] in
-        try? await self?.refreshWorkSessions()
+        guard let self, self.canSendLiveRequests() else { return }
+        try? await self.refreshWorkSessions()
       }
     } else if action.hasPrefix("files.") {
       filesProjectionRevision += 1
@@ -30135,6 +30283,18 @@ final class SyncService: ObservableObject {
     }
   }
 
+  /// The link is live again: a `.failed` written because it was not (the
+  /// `not_connected` refusal, "Can't reach …") no longer describes anything.
+  /// Cleared at attach, before the project host reports ready, so no tab keeps
+  /// a "Couldn't load" over rows the next hydration is about to refresh.
+  private func clearConnectivityDomainFailures() {
+    for domain in SyncDomain.allCases {
+      guard let status = domainStatuses[domain], status.phase == .failed,
+            SyncHydrationMessaging.isConnectivityRefusal(status.lastError) else { continue }
+      setDomainStatus([domain], phase: .syncingInitialData)
+    }
+  }
+
   private func setDomainStatus(_ domains: [SyncDomain], phase: SyncDomainPhase, error: String? = nil) {
     for domain in domains {
       // An explicit connection/domain transition supersedes every in-flight
@@ -30206,6 +30366,14 @@ final class SyncService: ObservableObject {
     _ error: Error,
     _ statusAttempt: SyncDomainHydrationAttempt
   ) throws {
+    if syncIsConnectivityRefusal(error, canSendLiveRequests: canSendLiveRequests()) {
+      // Not a load failure: the link is connecting, reconnecting or down, and
+      // the connection header already says so. The domain keeps what it had
+      // (cached rows stay without a "Couldn't load" over them), and the next
+      // attach re-hydrates it.
+      restoreDomainStatusesAfterCancelledAttempt(statusAttempt)
+      throw error
+    }
     guard isSyncHostUnavailableError(error) else { return }
     applyIncomingProjectHostFailure(error)
     restoreDomainStatusesAfterCancelledAttempt(statusAttempt)
@@ -34382,6 +34550,10 @@ extension SyncService {
       let reached = await self.switchFocusKeepingPrevious(toMachineKey: machineKey, returnToHub: false)
       guard !Task.isCancelled, self.isCurrentProjectSelection(selectionGeneration), !self.shouldShowProjectHub else { return }
       guard reached else {
+        // A failed focus switch must not strand the open project with
+        // automatic reconnect off: the account-scoped view keeps showing the
+        // copies it can, and the links keep trying (unless disconnected).
+        self.recoverConnectionsIfStale(reason: "project_open_unreached")
         if resolvedAccountId == nil {
           // No account-wide project scope to fall back on: restore the prior
           // focused scope and Hub cleanly rather than stranding on a temporary view.

@@ -255,6 +255,9 @@ final class MachineFleet: ObservableObject {
   /// The machine the user asked for last (Connect, open its chat): live
   /// before the project's machines, so it never waits parked. Not saved.
   private var requestedKey: String?
+  /// Machines something on screen needs live right now (`ensureLive`): wanted
+  /// for this app run without joining the user's saved connected set.
+  private var demandedKeys: Set<String> = []
   /// Counts the user's Connect and Disconnect choices. A failed connect
   /// undoes its swap only while no newer choice came after it.
   private var keepLiveChoices = 0
@@ -515,8 +518,49 @@ final class MachineFleet: ObservableObject {
     reconcile()
   }
 
+  /// A roster connection that is offline, sleeping out a backoff, or gave up.
+  var hasWaitingConnections: Bool {
+    connections.values.contains { connection in
+      if connection.gaveUp { return true }
+      if case .offline = connection.phase { return true }
+      return false
+    }
+  }
+
+  /// Something on screen needs `machineKey` live now (a scout's home, a chat
+  /// on that computer): it is wanted for this app run without joining the
+  /// user's connected set, a backoff or a give-up on it ends, and it dials.
+  /// The focused machine is the focused link's job, which recovers instead.
+  func ensureLive(machineKey rawKey: String) {
+    let trimmed = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    let key: String
+    if connections[trimmed] != nil {
+      key = trimmed
+    } else if trimmed.lowercased().hasPrefix("machine:") {
+      key = trimmed.lowercased()
+    } else if !trimmed.contains(":") {
+      key = HiddenMachineStore.fleetKey(deviceId: trimmed)
+    } else {
+      key = trimmed
+    }
+    if let syncService, key == syncService.focusedMachineKey {
+      syncService.recoverConnectionsIfStale(reason: "ensure_live")
+      return
+    }
+    demandedKeys.insert(key)
+    wakeCellularDialWaiter(for: key)
+    if let connection = connections[key] {
+      if case .needsAttention = connection.phase {
+        connection.stop(reason: "Retry.", clearAttention: true)
+      }
+      connection.dialSoonerIfWaiting()
+    }
+    reconcile()
+  }
+
   /// Every connection waiting out a backoff, or that gave up, dials again.
-  private func resumeGivenUpConnections() {
+  func resumeGivenUpConnections() {
     for connection in connections.values {
       connection.dialSoonerIfWaiting()
     }
@@ -564,6 +608,7 @@ final class MachineFleet: ObservableObject {
     pairedMachineCount = 0
     projectMachineKeys = []
     requestedKey = nil
+    demandedKeys = []
     // The last account's asleep ADE Cloud rows and the saved chats behind them.
     syncService?.clearCloudServerCache()
     restingCloudMachines = []
@@ -785,6 +830,7 @@ final class MachineFleet: ObservableObject {
     keepLiveChoices += 1
     pinnedKeys.removeAll { $0 == machineKey }
     if requestedKey == machineKey { requestedKey = nil }
+    demandedKeys.remove(machineKey)
     persistPins()
     // The open project does not connect it again behind the user's back.
     if userDisconnectedKeys.insert(machineKey).inserted { persistUserDisconnected() }
@@ -928,7 +974,7 @@ final class MachineFleet: ObservableObject {
     // limit parks; the one the user asked for never does.
     let order = liveOrder(
       candidates: others.map(\.machineKey),
-      pinnedFirst: (requestedKey.map { [$0] } ?? []) + projectMachineKeys + pinnedKeys
+      pinnedFirst: (requestedKey.map { [$0] } ?? []) + demandedKeys.sorted() + projectMachineKeys + pinnedKeys
     )
     if !UserDefaults.standard.bool(forKey: Self.connectedSetMigratedKey), !others.isEmpty {
       pinnedKeys = Array(order.prefix(liveOtherMachineLimit))
@@ -1100,13 +1146,24 @@ final class MachineFleet: ObservableObject {
   /// `presenceRefreshInterval`: one small request, only then. It tells when
   /// that computer is back (`accountMachinesLoaded`), so the phone dials it
   /// although its own retries ran out and its rows are hidden.
+  /// The focused machine is down and the person did not disconnect it: the
+  /// account's list is what says it is back (or on a new route), so it is
+  /// read on the presence cadence too.
+  private var focusedLinkWaitsForAccount: Bool {
+    guard let syncService, syncService.focusedMachineKey != nil else { return false }
+    return !syncService.canSendLiveRequests()
+      && !syncService.autoReconnectPausedByUser
+      && syncService.connectionState != .connecting
+  }
+
   private func updatePresenceRefresh(wanted: Set<String>) {
     let waiting = appActive && (wanted.contains { key in
       guard let connection = connections[key] else { return false }
       if connection.gaveUp { return true }
       if case .offline = connection.phase { return true }
       return false
-    } || syncService?.activeProjectHasUnpairedCopies == true)
+    } || syncService?.activeProjectHasUnpairedCopies == true
+      || focusedLinkWaitsForAccount)
     if !waiting {
       presenceRefreshTask?.cancel()
       presenceRefreshTask = nil
@@ -1142,7 +1199,11 @@ final class MachineFleet: ObservableObject {
       .union(learned)
       .union(presence.resumed)
       .union(presence.advanced.intersection(waking))
-    if let focused = syncService?.focusedMachineKey, back.contains(focused) {
+    // The directory lists the focused machine online while its link is down:
+    // dial it, not only on the online transition. A machine online all along
+    // whose link dropped never "came online" and was never redialed.
+    if let focused = syncService?.focusedMachineKey,
+       back.contains(focused) || accountOnlineKeys.contains(focused) {
       syncService?.focusedMachineMayAnswer()
     }
     machinesCameOnline(machineKeys: back)
@@ -1229,7 +1290,7 @@ final class MachineFleet: ObservableObject {
   /// The machines that should be live: the user's connected set and the open
   /// project's machines, excluding resting DAEX Cloud computers.
   private var wantedKeys: Set<String> {
-    Set(pinnedKeys).union(projectMachineKeys).filter { !isRestingCloudKey($0) }
+    Set(pinnedKeys).union(projectMachineKeys).union(demandedKeys).filter { !isRestingCloudKey($0) }
   }
 
   /// An account left the phone: its computers leave the connected set and

@@ -597,6 +597,17 @@ enum SyncHydrationMessaging {
   static func isWait(_ message: String?) -> Bool {
     message?.trimmingCharacters(in: .whitespacesAndNewlines) == waitingForProjectData
   }
+
+  /// A load refused only because the machine link is not live (still
+  /// connecting, reconnecting, or down). That is connection state, which the
+  /// header already shows: it must never read as "Couldn't load".
+  static func isConnectivityRefusal(_ message: String?) -> Bool {
+    guard let raw = message?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+    let lowered = raw.lowercased()
+    return lowered == "not_connected"
+      || lowered.contains("requires a live connection")
+      || lowered.contains("can’t reach") || lowered.contains("can't reach")
+  }
 }
 
 enum SyncDomainPhase: String, Codable, Equatable {
@@ -639,7 +650,7 @@ struct SyncDomainFailureNotice: Equatable {
 extension SyncDomainStatus {
   /// Inline notice when the domain is in `.failed` but cached rows may still render (no empty-state card).
   func inlineHydrationFailureNotice(for domain: SyncDomain) -> SyncDomainFailureNotice? {
-    guard phase == .failed else { return nil }
+    guard phase == .failed, !SyncHydrationMessaging.isConnectivityRefusal(lastError) else { return nil }
     let raw = lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let normalized = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     let title: String
