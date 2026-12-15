@@ -13,7 +13,7 @@ const PORT_FILE_CLOCK_SLACK_MS = 1_000;
  * disk at once (the page went to the lane's running Chromium, which wrote it
  * when it started, or, started without remote debugging by `daex screen
  * open`, never will); `fresh_or_any` waits for one written since `notBeforeMs`
- * and then takes any; `fresh_only` takes only a newer one (the old one was dead).
+ * and then takes any; `fresh_only` takes only a newer one (none was there, or it was dead).
  */
 type PortFileWait = "existing" | "fresh_or_any" | "fresh_only";
 
@@ -71,8 +71,11 @@ export async function attachChatToLaneScreenBrowser(args: {
   };
   let outcome = await attachOnce(args.freshLaunch ? "fresh_or_any" : "existing", args.startedAtMs);
   // No new window can also be a cold Chromium slower than the driver's window
-  // watch, with a killed run's port file still on disk: wait for its own file.
-  if (outcome === "port_closed" && !args.freshLaunch) outcome = await attachOnce("fresh_only", Date.now());
+  // watch, with no port file yet or a killed run's one still on disk: wait
+  // for its own file. (A running Chromium started without a port costs the wait.)
+  if ((outcome === "port_closed" || outcome === "no_port_file") && !args.freshLaunch) {
+    outcome = await attachOnce("fresh_only", Date.now());
+  }
   if (outcome !== "attached") {
     // A class, not the message: attach errors name the machine.
     args.logger.warn("built_in_browser.lane_screen_cdp_attach_failed", { reason: outcome, ms: Date.now() - waitStartedAt });

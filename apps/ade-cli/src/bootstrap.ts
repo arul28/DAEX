@@ -3276,11 +3276,14 @@ export async function createAdeRuntime(args: {
           laneScreenHeldBy: (laneId) => macDesktopService?.personControlling(laneId) ?? null,
           // A chat attaching by directory to a lane screen's Chromium gets the
           // same takeover check: a profile the brain opened with remote
-          // debugging, or one under a lane folder (`…/linux-desktop/lanes/<lane>/profiles/…`).
+          // debugging, or one in a lane's profile folder, which the Linux
+          // driver keeps at `…/linux-desktop/lanes/<lane>/profiles/…`, or, for
+          // a snap browser, `~/snap/<snap>/common/daex-lanes/<lane>-<hash>/…`.
           laneScreenOfProfile: (userDataDir) => {
             const resolved = path.resolve(userDataDir);
             return laneScreenProfiles.get(resolved)
               ?? /[\\/]linux-desktop[\\/]lanes[\\/]([^\\/]+)[\\/]profiles(?:[\\/]|$)/.exec(resolved)?.[1]
+              ?? /[\\/]common[\\/]daex-lanes[\\/]([^\\/]+)-[0-9a-f]{10}(?:[\\/]|$)/.exec(resolved)?.[1]
               ?? null;
           },
         }),

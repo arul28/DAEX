@@ -398,7 +398,11 @@ pub fn plan(target: &str, extra: &[String], lane_dir: &Path, width: u16, height:
         prefix.extend(["-fa".into(), "Monospace".into(), "-fs".into(), "11".into()]);
     }
     prefix.append(&mut args);
-    prefix.extend(extra.iter().cloned());
+    // A URL opens in whichever browser is installed. DAEX asks for a DevTools
+    // port to drive a Chromium; another browser (Firefox would start its
+    // Remote Agent) gets no listening port nothing will attach to.
+    let url_in_other_browser = is_url(target) && !is_chromium(&program);
+    prefix.extend(extra.iter().filter(|a| !(url_in_other_browser && a.starts_with("--remote-debugging-port"))).cloned());
     Ok(LaunchPlan { program, args: prefix, app_name, bundle_id, profile_dir, env, snap })
 }
 
