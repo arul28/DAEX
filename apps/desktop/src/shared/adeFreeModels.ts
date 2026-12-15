@@ -16,6 +16,8 @@
 import type { AttachmentMediaKind } from "./attachmentMedia";
 import { BRAND } from "./brand";
 import type { ChatErrorPresentation } from "./chatErrorPresentation";
+import { DEV_PLACEHOLDER_VERSION } from "./updateTrack";
+import { compareUpdateVersions } from "./updateVersions";
 
 /** The OpenCode provider id every ADE Free Model runs under: `opencode/ade-free/<alias>`. */
 export const ADE_FREE_OPENCODE_PROVIDER_ID = "ade-free";
@@ -52,6 +54,12 @@ export type AdeFreeModel = {
    * open.
    */
   mediaInput: readonly AttachmentMediaKind[];
+  /**
+   * The last release without this model: a computer on it or an older one
+   * answers "Unknown model". Absent for the two every release with DAEX Free
+   * Models knows.
+   */
+  afterRelease?: string;
 };
 
 const adeFreeId = (alias: string): string => `opencode/${ADE_FREE_OPENCODE_PROVIDER_ID}/${alias}`;
@@ -72,6 +80,7 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     reasoningTiers: ["none", "low", "high", "max"],
     defaultReasoningEffort: "high",
     mediaInput: ["pdf"],
+    afterRelease: "1.2.146-beta.1",
   },
   {
     alias: "glm-5.3-flash",
@@ -119,6 +128,29 @@ export function adeFreeModelById(modelId: string | null | undefined): AdeFreeMod
 
 export function isAdeFreeModelId(modelId: string | null | undefined): boolean {
   return adeFreeModelById(modelId) !== null;
+}
+
+/**
+ * Whether a computer on this DAEX version runs the model, so a picker offers
+ * only what the chat's computer can start. An unknown version and a dev build
+ * read as yes.
+ */
+export function computerRunsAdeFreeModel(modelId: string, version: string | null | undefined): boolean {
+  const after = adeFreeModelById(modelId)?.afterRelease;
+  const release = version?.trim();
+  if (!after || !release || release === DEV_PLACEHOLDER_VERSION || release.startsWith("0.0.0")) return true;
+  return compareUpdateVersions(release, after) > 0;
+}
+
+/** What an app or a computer sends as `CLOUD_KNOWN_FREE_MODELS_QUERY`: every alias in its own table. */
+export const KNOWN_ADE_FREE_MODEL_ALIASES = ADE_FREE_MODELS.map((model) => model.alias).join(",");
+
+/**
+ * Whether the sender of that list can run the model. A release from before
+ * the list sends none, and knows only the models with no `afterRelease`.
+ */
+export function callerKnowsAdeFreeModel(model: AdeFreeModel, knownAliases: string | null): boolean {
+  return !model.afterRelease || (knownAliases ?? "").split(",").includes(model.alias);
 }
 
 /**

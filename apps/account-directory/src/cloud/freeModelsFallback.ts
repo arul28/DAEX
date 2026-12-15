@@ -14,7 +14,8 @@ import { textOnly, withAttachmentNotes } from "./freeModelsContent";
  * every rule of `freeModels.ts` and that Gravity then couldn't answer
  * (Gravity's retry-safe `provider_rate_limited`, DAEX's own minute for every
  * account together, a call still uncovered after the server's card request,
- * Gravity unreachable or a 5xx), or first (the switch at `only`, or a chat
+ * Gravity unreachable or slow to start, and every refusal `gravityFailed`
+ * names: a 5xx, a limit, DAEX's key or account, a dropped model), or first (the switch at `only`, or a chat
  * inside its stretch here). It reads text only: after Gravity, a chat's
  * images and PDFs go as short notes. The person sees the same model name and the same ads;
  * a call the fallback answered counts in the meter and the account's counts
@@ -312,8 +313,8 @@ export type FallbackCall = {
   /**
    * What Gravity did with the call, which the model never got. `untried`: the fallback goes first (the switch
    * at `only`, or a chat inside its stretch). `busy`: Gravity's capacity or DAEX's minute for it; a call with
-   * an attachment waits for Gravity, which reads it. `failed`: still uncovered, unreachable, or a 5xx; its
-   * attachments go as notes.
+   * an attachment waits for Gravity, which reads it. `failed`: still uncovered, unreachable, slow to
+   * start, or a refusal `gravityFailed` names; its attachments go as notes.
    */
   gravity: "untried" | "busy" | "failed";
   /** Counts the call (meter, days, the chat's row), once the fallback answered; a no-op when Gravity counted it. */

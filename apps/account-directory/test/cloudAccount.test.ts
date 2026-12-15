@@ -4967,6 +4967,19 @@ describe("ADE Cloud server launcher", () => {
       else expect(code).toBe("free_models_not_watched");
     });
 
+    // The web app and this server deploy before computers get the release that adds 1214: a computer that
+    // doesn't name it would answer "Unknown model" and lose the person's first message.
+    it.each<[string, string, string]>([
+      ["a computer from before 1214 starts the chat on 1017", "?zenFreeModel=1", "opencode/ade-free/deepseek-v4.1-flash"],
+      ["a computer that names 1214 runs it", "?zenFreeModel=1&knownFreeModels=deepseek-v4.1-flash-1214%2Cglm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash-1214"],
+    ])("a launch on DeepSeek 1214: %s", async (_label, query, modelId) => {
+      freeModelsOn();
+      const chat = { ...launchBody.chat, provider: "opencode", modelId: "opencode/ade-free/deepseek-v4.1-flash-1214" };
+      expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, chat })).status).toBe(201);
+      const record = (await (await harness.send(OWNER, "GET", `/cloud/launches/${LAUNCH}${query}`)).json()) as { request: { chat: Row } };
+      expect(record.request.chat).toMatchObject({ modelId, prompt: launchBody.chat.prompt });
+    });
+
     it("the move to a free model: only the person, once, the same message on the same computer", async () => {
       freeModelsOn();
       await startWaiting();
@@ -11891,12 +11904,14 @@ describe("ADE Free Models", () => {
 
   // The model list a DAEX Cloud draft picks from: an app released before free models
   // (no `?freeModels=1`) gets the list it always had; DAEX Free Models only where their switch reaches.
-  it.each<[string, string, string, boolean, boolean]>([
-    ["switch off, an older app", "off", "", false, false],
-    ["switch off, an app that knows free models", "off", "?freeModels=1", true, false],
-    ["switch on, an older app", "all", "", false, false],
-    ["switch on, an app that knows free models", "all", "?freeModels=1", true, true],
-  ])("the model list: %s", async (_label, mode, query, zenRows, adeFreeRows) => {
+  // A DAEX Free Model the app doesn't name is left out: that app would list it with no consent step.
+  it.each<[string, string, string, boolean, string[]]>([
+    ["switch off, an older app", "off", "", false, []],
+    ["switch off, an app that knows free models", "off", "?freeModels=1", true, []],
+    ["switch on, an older app", "all", "", false, []],
+    ["switch on, an app from before 1214", "all", "?freeModels=1", true, ["glm-5.3-flash", "deepseek-v4.1-flash"]],
+    ["switch on, an app that names 1214", "all", "?freeModels=1&knownFreeModels=deepseek-v4.1-flash-1214%2Cglm-5.3-flash%2Cdeepseek-v4.1-flash", true, ["deepseek-v4.1-flash-1214", "glm-5.3-flash", "deepseek-v4.1-flash"]],
+  ])("the model list: %s", async (_label, mode, query, zenRows, adeFreeAliases) => {
     setting("gravity_inference", mode);
     const catalog = (await (await fromPerson("GET", `/cloud/models${query}`)).json()) as CloudModelCatalog;
     const opencode = catalog.providers.find((provider) => provider.provider === "opencode")!;
@@ -11904,9 +11919,9 @@ describe("ADE Free Models", () => {
     // Free rows (Zen's, the fallback free model) carry `free`; an older app gets none of them.
     expect([
       opencode.models.some((model) => model.free?.badge === "free"),
-      ids.some((id) => id.startsWith("opencode/ade-free/")),
+      ids.filter((id) => id.startsWith("opencode/ade-free/")),
       opencode.models.some((model) => model.free?.badge === "ad-supported"),
-    ]).toEqual([zenRows, adeFreeRows, adeFreeRows]);
+    ]).toEqual([zenRows, adeFreeAliases.map((alias) => `opencode/ade-free/${alias}`), adeFreeAliases.length > 0]);
     // Antigravity ships curated fallback rows so DAEX Cloud drafts on desktop, web, and iOS can pick it.
     const antigravity = catalog.providers.find((provider) => provider.provider === "antigravity")!;
     expect(antigravity.defaultModelId).toBe("antigravity/gemini-4-neon");

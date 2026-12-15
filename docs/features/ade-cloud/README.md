@@ -1458,6 +1458,13 @@ the only caller of `inference.trygravity.ai`.
   starts on the first. The server's own move from a sign-in step
   (`SWITCH_FREE_MODEL` in `launches.ts`) goes to 1017: the chat's cloud
   computer may run a DAEX from before 1214.
+- **A computer or an app from before a model** (`afterRelease` in
+  `adeFreeModels.ts`): the web app and this server deploy on merge, computers
+  get the model with the next release. Every app and computer names the models
+  it knows (`?knownFreeModels=`, on `GET /cloud/models` and `/cloud/launches`).
+  One it doesn't name is left out of its list, and a chat started on one runs
+  on 1017 there. The pickers hide it on a connected computer whose version
+  lacks it (`computerRunsAdeFreeModel`).
 - **Effort levels** (`reasoningTiers` in `adeFreeModels.ts`): both DeepSeek V4.1 Flash
   models have none, low, high and max (high when a call names none), GLM 5.3
   Flash low, high and max (max). Each is an OpenCode variant that sends

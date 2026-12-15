@@ -654,8 +654,8 @@ it.
   composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
   the chat's machine. Outside the US and Canada they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
-    (ads, what Gravity receives, US and Canada only). The answer is per
-    account (`PUT /cloud/free-models/consent`).
+    (an ad after each reply, powered partly by Gravity, best for work that
+    isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
   - **Ads.** `SponsoredReplySlot` with `freeModelChat` shows an ad per
     finished reply once the answer is `granted`, with no DAEX Cloud computer
     (`instanceId: null`). Never in a subagent view.

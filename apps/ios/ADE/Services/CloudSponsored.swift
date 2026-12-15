@@ -185,6 +185,14 @@ struct CloudFreeModelsState: Decodable, Equatable {
     consent != CloudSponsoredState.declined && lists(modelId)
   }
 
+  /// The same state with only the models a computer on this DAEX version runs.
+  func runnable(onVersion version: String?) -> CloudFreeModelsState {
+    CloudFreeModelsState(
+      modelIds: modelIds.filter { workComputerRunsAdeFreeModel($0, version: version) },
+      available: available, reason: reason, consent: consent, format: format, test: test, locked: locked, throttle: throttle
+    )
+  }
+
   /// What the one-time sheet says, as the server's terms say it
   /// (`CLOUD_FREE_MODELS_TERMS_VERSION`).
   static let sheetTitle = "Use \(Brand.name) Free Models?"

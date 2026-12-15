@@ -266,11 +266,24 @@ struct WorkModelPickerSheet: View {
     scoped = PickerCatalog(groups: groups, freeGroups: freeGroups(scopedMain: groups))
   }
 
+  /// The account's DAEX Free Models, without one the chat's computer is too old to run.
+  private var offeredAdeFree: CloudFreeModelsState? {
+    let version: String?
+    if let connection = freeModelsHost as? MachineConnection {
+      version = connection.hostAppVersion
+    } else if freeModelsHost === syncService {
+      version = syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
+    } else {
+      version = nil
+    }
+    return accountStore.account?.freeModels?.runnable(onVersion: version)
+  }
+
   /// The Free page lists the free machine's models only. Until that machine
   /// answers, it lists none, never the main catalog's machine's.
   private func freeGroups(scopedMain: [WorkModelCatalogGroup]) -> [WorkFreeModelGroup] {
     // The ADE Free Models come from the account: any machine, never a CLI launch.
-    let adeFree = accountStore.account?.freeModels
+    let adeFree = offeredAdeFree
     let include = cursorAvailabilityMode != .cli
     let fill = modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil
     guard separateFreeModelsHost != nil else {
@@ -282,7 +295,7 @@ struct WorkModelPickerSheet: View {
   /// Drops the ADE Free Models the account doesn't list (or that can't run in
   /// a CLI launch) from every page, so none is picked around the account's answer.
   private func gatingAdeFreeModels(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
-    let adeFree = accountStore.account?.freeModels
+    let adeFree = offeredAdeFree
     let allowed = cursorAvailabilityMode != .cli
     return groups.compactMap { group -> WorkModelCatalogGroup? in
       let providers = group.providers.compactMap { provider -> WorkModelProvider? in

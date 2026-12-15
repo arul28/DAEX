@@ -582,8 +582,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     if (failed || atCapacity(refused)) {
       const answer = await fallbackAfterGravity(failed ? "failed" : "busy");
       if (answer) {
-        // The person got an answer, and DAEX pays for it: the owner still hears what is wrong at Gravity.
-        if (failed && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", { status: refused.status, code: refused.code || `http_${refused.status}`, fallback: true });
+        // The fallback took the call, and DAEX pays for it: the owner still hears what is wrong at Gravity.
+        if (failed && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", { status: refused.status, code: refused.code || `http_${refused.status}`, fallback: answer.ok });
         return answer;
       }
     }
@@ -762,15 +762,16 @@ const CONTEXT_ERROR = /context[\s_-]*(length|window)|maximum context|too many to
  * they come).
  */
 function upstreamRefusal(
-  { status, code, message }: UpstreamRefusal,
+  refusal: UpstreamRefusal,
   model: AdeFreeModel,
   refuseAny: Refuse,
   note: (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail) => void,
   upstream: "gravity" | "fallback",
 ): Response {
+  const { status, code, message } = refusal;
   const detail: RefusalDetail = { scope: "upstream", upstream };
   const refuse = (refusedCode: CloudFreeModelsErrorCode, words?: string, refusedStatus?: number): Response => refuseAny(refusedCode, words, refusedStatus, detail);
-  if (atCapacity({ status, code, message })) {
+  if (atCapacity(refusal)) {
     note("provider_rate_limited", 429, detail);
     return openAiError("provider_rate_limited", "The model's provider is busy. Try again in a moment.", 429, "rate_limit_error");
   }
@@ -787,7 +788,7 @@ function upstreamRefusal(
   // A field ADE should have sent is ADE's to fix; so is any status but a request Gravity found wrong
   // (a key refused, the account suspended, 424's do-not-retry, Gravity down).
   const ours = /^(session_id|email_hash|user_ip)_required$/.test(code);
-  if (ours || modelGone({ status, code, message }) || (status !== 400 && status !== 422)) {
+  if (ours || modelGone(refusal) || (status !== 400 && status !== 422)) {
     reportCloudFailure(`cloud.free_models.${upstream}_refused`, { status, code: code || `http_${status}` });
     return refuse("free_models_unavailable");
   }

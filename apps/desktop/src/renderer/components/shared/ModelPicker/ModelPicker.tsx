@@ -47,6 +47,7 @@ import {
   ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE,
   ADE_FREE_MODELS_REPORTING_ROW_LINE,
   ADE_FREE_OPENCODE_PROVIDER_ID,
+  computerRunsAdeFreeModel,
   isAdeFreeModelId,
 } from "../../../../shared/adeFreeModels";
 import { showToast } from "../../app/toast/toastStore";
@@ -56,6 +57,7 @@ import { askAdeFreeModelsConsent } from "./AdeFreeModelsConsentDialog";
 import { askAdeFreeModelsUnlock } from "./AdeFreeModelsUnlockDialog";
 import { revalidateProviderAuthStatus } from "./useProviderAuthStatus";
 import { selectActiveProjectRoot, useAppStore } from "../../../state/appStore";
+import { useRemoteTargetVersion } from "../../../state/projectMachines";
 
 /** The saved preset (or ad-hoc route) a surface is running on, for the trigger. */
 export type ModelPickerActivePreset = {
@@ -333,9 +335,16 @@ export const ModelPicker = memo(function ModelPicker({
   // while the list is open: the ids it lists as available here, chat only.
   const adeFreeOffered = offersAdeFreeModels && harnessLaunchMode === "chat" && !allowCliOnlyModels;
   const adeFreeState = useCloudAccount(adeFreeOffered && open)?.freeModels ?? null;
+  // The computer the pick runs on, when it is another one (a cloud catalog's isn't `runtimePin`'s):
+  // on an older DAEX it lacks the newest free model.
+  const windowBinding = useAppStore((state) => state.projectBinding);
+  const pickBinding = runtimePin ?? windowBinding;
+  const pickComputerVersion = useRemoteTargetVersion(
+    adeFreeOffered && open && !skipRuntimeCatalogFilter && pickBinding?.kind === "remote" ? pickBinding.targetId : null,
+  );
   // Turned off in Settings (`declined`): no rows; the Settings card turns them back on.
   const adeFreeIdsKey = adeFreeOffered && adeFreeState?.available && adeFreeState.consent !== "declined"
-    ? adeFreeState.modelIds.filter(isAdeFreeModelId).join("\n")
+    ? adeFreeState.modelIds.filter((id) => isAdeFreeModelId(id) && computerRunsAdeFreeModel(id, pickComputerVersion)).join("\n")
     : "";
   const adeFreeModelIds = useMemo(() => (adeFreeIdsKey ? adeFreeIdsKey.split("\n") : []), [adeFreeIdsKey]);
   const adeFreeConsentRef = useRef(adeFreeState?.consent ?? null);

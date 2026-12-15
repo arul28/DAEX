@@ -376,6 +376,15 @@ export const CLOUD_PATHS = {
  */
 export const CLOUD_MODELS_FREE_QUERY = "freeModels";
 
+/**
+ * The query field an app or a computer names the DAEX Free Models it knows in
+ * (their aliases, comma-separated), on `GET /cloud/models` and on every
+ * `/cloud/launches` call. One it doesn't name is left out of its model list,
+ * and a chat started on one runs on DeepSeek V4.1 Flash 1017 there: this
+ * server and the web app deploy before computers get the release that adds it.
+ */
+export const CLOUD_KNOWN_FREE_MODELS_QUERY = "knownFreeModels";
+
 /** The header an ADE Free Models request names its chat in. */
 export const CLOUD_FREE_MODELS_CHAT_HEADER = "X-ADE-Chat-Id";
 

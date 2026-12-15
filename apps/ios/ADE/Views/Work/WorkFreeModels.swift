@@ -62,6 +62,9 @@ struct WorkAdeFreeModel: Equatable {
   /// The model's own effort levels, lightest first, and the one it runs at with none picked.
   let reasoningTiers: [String]
   let defaultReasoningEffort: String
+  /// The last release without this model (`afterRelease` on the desktop). Nil
+  /// for the two every release with DAEX Free Models knows.
+  var afterRelease: String? = nil
 
   /// The ADE registry id a chat's model names.
   var id: String { "opencode/\(workAdeFreeOpenCodeProviderId)/\(alias)" }
@@ -74,7 +77,8 @@ let workAdeFreeOpenCodeProviderId = "ade-free"
 let workAdeFreeModels: [WorkAdeFreeModel] = [
   WorkAdeFreeModel(
     alias: "deepseek-v4.1-flash-1214", displayName: "DeepSeek V4.1 Flash 1214",
-    reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high"
+    reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high",
+    afterRelease: "1.2.146-beta.1"
   ),
   WorkAdeFreeModel(
     alias: "glm-5.3-flash", displayName: "GLM 5.3 Flash",
@@ -102,6 +106,15 @@ func workAdeFreeModel(modelId: String?) -> WorkAdeFreeModel? {
     return nil
   }
   return workAdeFreeModels.first { $0.alias == alias }
+}
+
+/// Whether a computer on this DAEX version runs the model
+/// (`computerRunsAdeFreeModel` on the desktop). An unknown version and a dev
+/// build read as yes.
+func workComputerRunsAdeFreeModel(_ modelId: String, version: String?) -> Bool {
+  guard let after = workAdeFreeModel(modelId: modelId)?.afterRelease,
+        let version, !version.isEmpty, !adeVersionIsDevBuild(version), !version.hasPrefix("0.0.0") else { return true }
+  return compareAdeVersions(version, after) > 0
 }
 
 func workIsAdeFreeModel(_ modelId: String?) -> Bool {
