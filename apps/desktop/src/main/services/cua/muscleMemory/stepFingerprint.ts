@@ -169,7 +169,7 @@ function metadataOf(element: CuaLiveElement, key: string): unknown[] {
   return [element.metadata?.[key], isRecord(merged) ? merged[key] : undefined];
 }
 
-const isDisabled = (element: CuaLiveElement): boolean =>
+export const isDisabled = (element: CuaLiveElement): boolean =>
   element.disabled === true || element.enabled === false || metadataOf(element, "enabled").includes(false);
 
 export function checkedOf(element: CuaLiveElement): boolean | null {

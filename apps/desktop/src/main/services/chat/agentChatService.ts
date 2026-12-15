@@ -106382,7 +106382,7 @@ ${schedule.prompt}`
           input.signal.throwIfAborted();
           const result = await runSessionIntelligencePrompt({
             cwd: managed.laneWorktreePath, modelId: input.modelId, systemPrompt: input.systemPrompt,
-            prompt: input.prompt, timeoutMs: 8_000, taskType: "cua_reflex",
+            prompt: input.prompt, timeoutMs: 20_000, taskType: "cua_reflex",
             providerAccount: sessionProviderAccount(managed), forChat: managed, helperTask: "cua_reflex",
           });
           return { text: result.text, inputTokens: result.inputTokens ?? undefined };

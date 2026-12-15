@@ -33,7 +33,9 @@ export type ReflexEffect = "observed" | "done" | "unconfirmed" | "blocked";
  */
 export interface ReflexSurfaceDriver {
   observe(): Promise<ReflexObservation>;
-  act(action: ReflexAction, revision: string): Promise<ReflexEffect>;
+  act(action: ReflexAction, revision: string, consecutiveReplay?: boolean): Promise<ReflexEffect>;
+  /** Optional supplemental visible text, fetched only for model decisions. */
+  readContext?(): Promise<string>;
   /** Omit on a tree-only surface. Null means capture is unavailable. */
   captureFrame?(revision: string): Promise<ReflexFrame | null>;
   batchAct?(actions: readonly ReflexAction[], revision: string): Promise<readonly ReflexEffect[]>;
