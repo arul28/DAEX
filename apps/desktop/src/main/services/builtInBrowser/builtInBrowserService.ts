@@ -9464,7 +9464,9 @@ function createBuiltInBrowserWindowService(args: {
           if (!wc.isDestroyed()) {
             await withTimeout(wc.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
               code: "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
-            }]), 500, "Navigation paint timed out").catch(() => null);
+            }]), 500, "Navigation paint timed out").catch((error) => {
+              logger()?.warn("built_in_browser.navigation_paint_wait_failed", { tabId: tab.id, err: String(error) });
+            });
           }
         }
         observation = await observe({ ...input, tabId: tab.id });

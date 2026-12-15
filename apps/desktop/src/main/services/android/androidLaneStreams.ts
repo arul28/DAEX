@@ -354,7 +354,7 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
         serial = live ?? (await startLaneStream(laneId)).serial;
       } catch (error) {
         inputRetryAfter.set(laneId, Date.now() + 60_000);
-        logger?.debug("android.input_stream_unavailable", { laneId, error: getErrorMessage(error) });
+        logger?.warn("android.input_stream_unavailable", { laneId, error: getErrorMessage(error) });
         return null;
       }
       clearTimeout(inputHolds.get(laneId));

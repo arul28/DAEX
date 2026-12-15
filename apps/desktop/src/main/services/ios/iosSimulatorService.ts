@@ -6149,7 +6149,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // panel-specific captures and proof on the full-resolution path.
       const preview = arg.proof === false && arg.includeDataUrl && !requestedOutPath && !display.length && runtimeStreamingUdid(device.udid);
       const fromStream = preview && await helper().send({ type: "screenshot", udid: device.udid, path: capturePath })
-        .then(() => true, () => false);
+        .then(() => true, (error: unknown) => {
+          args.logger.warn("apple.preview_stream_capture_failed", { error: getErrorMessage(error) });
+          return false;
+        });
       if (!fromStream) {
         await run("xcrun", ["simctl", "io", device.udid, "screenshot", "--type=png", ...display, capturePath], { timeoutMs: SIMCTL_SCREENSHOT_TIMEOUT_MS })
           .catch((error: unknown) => { throw simctlScreenshotFailure(error, device.name, SIMCTL_SCREENSHOT_TIMEOUT_MS); });
