@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
+import * as git from "../git/git";
 import { createFileService } from "./fileService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
@@ -132,6 +133,40 @@ describe("fileService", () => {
         await expect(read()).rejects.toThrow("not shared");
         await expect(range()).rejects.toThrow("not shared");
       }
+    } finally {
+      removeTestTree(rootPath);
+    }
+  });
+
+  it.each(["complete", "failed", "truncated"])("preserves wide folder visibility with a %s Git listing", async (listing) => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-wide-tree-"));
+    const parentPath = "src[1]";
+    const dir = path.join(rootPath, parentPath);
+    try {
+      execFileSync("git", ["init", "-q"], { cwd: rootPath });
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(rootPath, ".gitignore"), "*.log\n");
+      const tracked = Array.from({ length: 128 }, (_, i) => `tracked-${i}.log`);
+      for (const name of tracked) fs.writeFileSync(path.join(dir, name), "");
+      execFileSync("git", ["--literal-pathspecs", "add", "-f", "--", parentPath], { cwd: rootPath });
+      fs.writeFileSync(path.join(dir, "new.ts"), "");
+      fs.writeFileSync(path.join(dir, "hidden.log"), "");
+      if (listing !== "complete") {
+        const runGit = git.runGit;
+        vi.spyOn(git, "runGit").mockImplementation(async (args, options) => {
+          if (!args.includes("ls-files")) return runGit(args, options);
+          // A partial last filename must never be accepted as a tracked path.
+          return {
+            exitCode: listing === "failed" ? 1 : 0,
+            stdoutTruncated: listing === "truncated",
+            stdout: `${parentPath}/hidden.log`,
+            stderr: "",
+          };
+        });
+      }
+      const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+      const page = await service.listTreeChildren({ workspaceId: "workspace-1", parentPath });
+      expect(page.children.map((child) => child.name).sort()).toEqual([...tracked, "new.ts"].sort());
     } finally {
       removeTestTree(rootPath);
     }

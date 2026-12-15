@@ -255,6 +255,9 @@ describe("inlineCodeWorkspacePath", () => {
     "a && b/c.ts",
     "../outside.ts",
     "./",
+    // A bare drive once threw during markdown render and locked the chat (#3376).
+    "C:",
+    "/D:",
   ])("keeps %s as code", (value) => {
     expect(inlineCodeWorkspacePath(value)).toBeNull();
   });

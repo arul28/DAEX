@@ -2,6 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// Load the real project handler during collection. Its first Vite transform
+// otherwise runs inside the first scoped RPC's five-second test deadline.
+import "./adeRpcServer";
 import { createEventBuffer, type BufferedEvent } from "./eventBuffer";
 import {
   createMultiProjectRpcRequestHandler,

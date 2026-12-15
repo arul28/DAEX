@@ -1,6 +1,6 @@
 ---
 name: daex-lanes-git
-description: "Create, inspect, sync, commit, push, archive or rebase DAEX lanes and lane worktrees (`daex lanes`, `daex git`)."
+description: "Create, inspect, sync, commit, push, archive or rebase DAEX lanes and worktrees (`daex lanes`, `daex git`)."
 ---
 
 # DAEX lanes and git

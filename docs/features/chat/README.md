@@ -207,6 +207,12 @@ files are listed in the provider docs; renderer chat files in
 - **Compaction is one idempotent policy** for storage and wire
   (`shared/chatEventCompaction.ts`); new heavy fields go in its cap table. See
   [Persisted transcript](transcript-and-turns.md#persisted-transcript).
+- **Opening a remote transcript** shares a pending read across panes on
+  the same session, connection and resume position. The first bundle asks
+  for history and summary. Provider status, project settings and commands
+  load through their own caches after the bundle. A retained feed and matching
+  cached tail on the same connection skips the opening read for up to five seconds.
+  Reconnect and recovery reads bypass that window.
 - **Transcript reads** merge fragments by `messageId`/`turnId`
   (`MAX_TRANSCRIPT_READ_CHARS` 120,000).
 - **Resume-time splice repair** (`chatEnvelopeSpliceRepair.ts`) rebuilds runs of
@@ -1140,7 +1146,7 @@ turn with a credit posts `reset_credit_available` with **Use reset**.
 
 ## Codex models and runtime
 
-DAEX pins Codex app-server 0.177.1 (`@openai/codex` in
+DAEX pins Codex app-server 0.177.4 (`@openai/codex` in
 `apps/desktop/package.json`) for chats and terminals. New Codex chats default to
 the model the manifest names (`defaults.providers.codex` in
 `shared/model-manifest.json`, currently GPT-6.3 Astra). Codex realtime voice
@@ -1154,10 +1160,14 @@ maximum context; the running thread's reported limit is authoritative. See
 
 ### Claude Agent SDK pipeline
 
-- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.321 in
+- `@anthropic-ai/claude-agent-sdk` is pinned exactly (0.3.346 in
   `apps/desktop/package.json` and `apps/ade-cli/package.json`). Each chat owns a
   `ClaudeQuery` fed by a `ClaudeInputPump` (`claudeInputPump.ts`) into
   `query.streamInput`; warmup uses `startup()`.
+- Managed Claude binaries receive inline settings during initialization.
+  When Auto mode cannot run its check, interactive chats ask for one-time
+  approval. An agent or a saved grant cannot approve that call. Unattended
+  turns refuse it. Existing policy denials still apply.
 - Plugins use `pluginDelivery: "initialize"` for DAEX's binary (keeps Windows
   command lines short); `plugins_applied: false` logs
   `agent_chat.claude_plugins_ignored`. `claudeSubprocessReaper.ts` reaps
@@ -1249,8 +1259,12 @@ plan card takes one answer at a time (`codexPlanHandoff.ts`).
 ### Codex permission switches
 
 Codex takes approval/sandbox changes at thread or turn start. Switching a live
-session to Full Auto auto-answers stale lane-confined gates from the old policy
-(turn-scoped, path-checked); ambiguous grants stay manual.
+session to Full Auto also resolves pending requests confined to the lane.
+When Codex names a file request's changes, Full Auto checks every path from
+the matching thread, turn and item, both ends of a move included. A grant root
+is binding, and a list this build cannot read whole still needs approval and is
+never remembered as a chat-wide grant. In modes that ask, “Allow for this
+chat” covers the requested root or the same set of files.
 
 ### Steer queue
 
@@ -1912,7 +1926,8 @@ Unfinished state is recovered and cleaned on reload.
   chats after 30 s (`releaseUnattendedRuntimes`, `brainIdleMemory.ts`), keeping
   live turns, pending sends, pending input and claimed background work. On a
   DAEX Cloud computer, every idle release waits two minutes after a wake
-  (`holdIdleReleaseAfterWake`, fed by the keep-awake's `onWakeSign`): the
+  (`holdIdleReleaseAfterWake`, fed by the brain's wake monitor and the
+  keep-awake's `onWakeSign`): the
   links that close then died in the sleep, and the message that woke the
   computer needs its agent.
 - **Cursor resume** may return a new agent id; `stageCursorSdkAgentRotationRecovery`
@@ -2160,6 +2175,17 @@ child's current `spawnKind`.
   metadata: { spawnCompletion } })` (inline steer for an active Claude or Codex
   parent). `AgentChatSpawnCompletion` carries child ids, status and the bounded
   report.
+- **Routine progress** can go to the parent's transcript without starting a
+  turn. A managed chat requests this with `daex chat note --quiet-report
+  "Waiting on CI"`. The host checks the current turn, parent and continuation
+  again at completion. It requires the same single PR watch or scheduled
+  one-shot wake. A new message, failure, stop, hand raised for the user,
+  pending input or missing continuation keeps normal delivery. A restart
+  forgets the request. A quiet report uses the existing outbox and
+  `spawn_completed` notice. Question and approval cards keep their own routes.
+  Add the flag only to a status call already being made. A paused schedule
+  does not qualify. Cancelling a watch or wake after the report has been
+  saved leaves that report visible and does not restart the work.
 - **Busy parent:** an inline report (or any agent's message) waits on a
   Claude parent's running foreground Bash; still unread after 5 s
   (`CLAUDE_DELIVERY_BASH_GRACE_MS`), that call goes to the background, as for
@@ -2184,7 +2210,7 @@ child's current `spawnKind`.
 
 For a CTO parent the completion renders as one `system_notice`
 (`formatCtoChildReportLine` in `ctoTurnContext.ts`: title · provider · outcome ·
-PR #n). The CTO itself is woken with the line plus the bounded report
+PR #n). For normal reports the CTO wakes with the line plus the bounded report
 (`hostContinuation` `cto_child_report`). The wake is sent first and the notice
 written after, since the notice is the dedupe anchor.
 
@@ -2192,7 +2218,11 @@ written after, since the notice is the dedupe anchor.
 
 - **Takeover:** `spawnKind` is mutable. Taking over (`daex chat demote`, banner,
   menu) sets `peer` and posts `spawn_takeover`; promoting restores `subagent`.
-  A human message to a subagent does not take the report channel.
+  Talking to a child leaves reporting on. After takeover, a later parent
+  dispatch cannot turn reports back on. Local batches and the Scout hourly
+  queue drop pending wakes for that child while preserving sibling reports.
+  Subsequent turns close the existing card without copying the new reply.
+  A question waiting on a machine-name lookup rechecks the reporting link.
 - **Parent gone:** a subagent reports to the nearest live ancestor, up to the
   project's CTO (`childAncestry.ts`; deleted links in
   `.ade/cache/chat-sessions/deleted-parent-links.json`, 90 days). It is relinked
@@ -2314,12 +2344,11 @@ lane). A chat in another lane that reports back is "managed":
   gone shows the link dimmed with the reason.
 - Its Work row carries a small "reporting" arrow (no word chip). The tooltip
   and hover card name the parent.
-- A peer (`spawnKind: "peer"`) shows no parent link. Its hover card says who
-  started it.
-
-Takeover controls:
-the composer banner (**Take over** / **Keep reporting**), the Work context menu,
-the iOS long-press menu.
+- A peer (`spawnKind: "peer"`) keeps a **Started by** link on desktop.
+  The chevron beside the link shows the parent and current chat, with
+  **Take over** or **Hand back**. Closing the composer banner leaves this
+  control available. The Work context menu and iOS long-press menu also
+  let the person change reporting.
 
 ## IPC surface
 
@@ -2351,7 +2380,9 @@ knowing:
 - `ade.agentChat.modelCatalog({ mode?, refreshProvider? }, pin?)` answers for the
   machine that served it; composers pass their machine's pin.
   Opening the OpenAI list rechecks stale Codex models on that machine. Refresh
-  asks again immediately. When Codex reports a revoked or expired sign-in,
+  asks again immediately. Checking or unchecking an online computer under a
+  provider account refreshes that computer's model list in open composers.
+  When Codex reports a revoked or expired sign-in,
   its bundled list cannot establish which models the account can use. Sign
   back in to Codex on the affected computer and refresh the list.
 - `ade.agentChat.saveTempAttachment` (base64, 10 MB) /
@@ -2518,7 +2549,7 @@ ends first answers `cancel` in the worker and retires the card
 
 Providers without host elicitation (checked 2026-12-07): Droid 0.11.0 exposes only
 its own permission and AskUser elicitations; Pi's MCP client (`pi-mcp` 1.8.0)
-has no `elicitation/create` handler; Muse 1.4.25 has no elicitation API;
+has no `elicitation/create` handler; Muse 1.4.28 has no elicitation API;
 OpenCode 2.4.x forms carry its `question` tool, not MCP elicitation.
 
 ### Refusal fallback follows the model

@@ -8,15 +8,20 @@ import {
   resolveBuiltInBrowserEmulation,
 } from "../../../shared/builtInBrowserEmulation";
 import {
+  BUILT_IN_BROWSER_MAX_CONSOLE_LOG_LIMIT,
+  BUILT_IN_BROWSER_MAX_CONSOLE_MESSAGE_CHARS,
   BUILT_IN_BROWSER_REDACTED_HEADER_VALUE,
   buildBuiltInBrowserHar,
   builtInBrowserUploadRoots,
   clampBuiltInBrowserZoomFactor,
   createBuiltInBrowserNetworkLog,
+  filterBuiltInBrowserConsoleLog,
   filterBuiltInBrowserNetworkLog,
   normalizeBuiltInBrowserRecordingFps,
   normalizeBuiltInBrowserHeaders,
+  normalizeConsoleLogLimit,
   normalizeNetworkLogLimit,
+  redactBuiltInBrowserConsoleMessage,
   redactBuiltInBrowserUrl,
   resolveBuiltInBrowserUploadPaths,
 } from "./builtInBrowserCapabilities";
@@ -363,5 +368,40 @@ describe("built-in browser recording fps", () => {
     expect(() => normalizeBuiltInBrowserRecordingFps(24)).toThrow(/must be 30 or 60/);
     expect(() => normalizeBuiltInBrowserRecordingFps("60" as unknown as number))
       .toThrow(/must be 30 or 60/);
+  });
+});
+
+describe("built-in browser console log redaction and bounds", () => {
+  it("redacts bearer tokens, API keys, JWTs, and credential URLs while bounding message length and limits", () => {
+    const fakeKey = `sk-proj-${"a".repeat(20)}`;
+    const fakeJwt = `eyJ${"a".repeat(12)}.${"b".repeat(12)}.${"c".repeat(12)}`;
+    const fakeBearer = `tok_${"z".repeat(20)}`;
+    const raw = `Auth failed: Bearer ${fakeBearer} key=${fakeKey} jwt=${fakeJwt} {"access_token":"opaque-session-value"} url=https://user:pass@app.test/cb?code=secret99&page=1\nCookie: theme=dark; session=opaque-cookie-secret`;
+    const redacted = redactBuiltInBrowserConsoleMessage(raw);
+    expect(redacted).not.toContain(fakeBearer);
+    expect(redacted).not.toContain(fakeKey);
+    expect(redacted).not.toContain(fakeJwt);
+    expect(redacted).not.toContain("opaque-session-value");
+    expect(redacted).not.toContain("opaque-cookie-secret");
+    expect(redacted).not.toContain("user:pass");
+    expect(redacted).not.toContain("secret99");
+    expect(redacted).toContain("page=1");
+
+    const huge = "x".repeat(BUILT_IN_BROWSER_MAX_CONSOLE_MESSAGE_CHARS + 500);
+    expect(redactBuiltInBrowserConsoleMessage(huge).length).toBe(BUILT_IN_BROWSER_MAX_CONSOLE_MESSAGE_CHARS);
+
+    expect(normalizeConsoleLogLimit(undefined)).toBe(50);
+    expect(normalizeConsoleLogLimit(9999)).toBe(BUILT_IN_BROWSER_MAX_CONSOLE_LOG_LIMIT);
+    expect(normalizeConsoleLogLimit(0)).toBe(50);
+
+    const entries = [
+      { level: "info", message: "boot ok", sourceId: "https://app.test/a.js" },
+      { level: "error", message: "TypeError: boom", sourceId: "https://app.test/b.js" },
+      { level: "warning", message: "deprecated", sourceId: null },
+    ];
+    expect(filterBuiltInBrowserConsoleLog(entries, { errorsOnly: true })).toHaveLength(1);
+    expect(filterBuiltInBrowserConsoleLog(entries, { level: "warn" })).toHaveLength(1);
+    expect(filterBuiltInBrowserConsoleLog(entries, { level: "log" })).toHaveLength(1);
+    expect(filterBuiltInBrowserConsoleLog(entries, { filter: "boom" })).toHaveLength(1);
   });
 });

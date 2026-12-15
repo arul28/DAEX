@@ -175,7 +175,7 @@ function VendorAccountCard({
             {!isWeb ? (
               <Button
                 size="sm"
-                variant="ghost"
+                variant="danger"
                 casing="sentence"
                 disabled={busy}
                 onClick={() => void handleDisconnect()}

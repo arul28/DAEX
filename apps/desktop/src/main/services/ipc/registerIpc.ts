@@ -13294,8 +13294,6 @@ export function registerIpc({
         }
       }
     },
-    purgeMachineActivity: (machineKey) =>
-      attentionAccountCoordinator.purgeMachineActivity(machineKey),
     onMachinesDropped: (machines) => {
       const removedTargetIds: string[] = [];
       for (const machine of machines) {
@@ -13798,6 +13796,7 @@ export function registerIpc({
   const APP_STORE_CONNECT_CALL_ACTIONS: ReadonlySet<string> = new Set([
     "getStatus", "connect", "verify", "disconnect", "setWhere", "setDefaultTeam", "removeTeam", "setProjectTeam",
     "appleIdStart", "appleIdStatus", "appleIdSubmitCode", "appleIdSelectTeam", "appleIdConfirmCreate", "appleIdCancel",
+    "appleIdWarmSession", "listApps", "appStatus", "activity",
   ]);
   handle(IPC.appStoreConnectCall, async (_event, arg: unknown): Promise<unknown> => {
     const { action, args } = readActionRequest(arg);
@@ -14326,9 +14325,19 @@ export function registerIpc({
 
   handle(
     IPC.accountPollLogin,
-    async (_event, arg: { sessionId?: string }): Promise<AdeAccountLoginPoll> => {
+    async (event, arg: { sessionId?: string }): Promise<AdeAccountLoginPoll> => {
       const result = await accountBridge.pollLogin(arg?.sessionId ?? "");
       accountSignInAnalytics.polled(arg?.sessionId, result.status, result.message);
+      if (result.status === "signed_in") {
+        // The browser tab just finished the sign-in: bring this window back in front of it.
+        const win = BrowserWindow.fromWebContents(event.sender);
+        if (win && !win.isDestroyed()) {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+          if (process.platform === "darwin") app.focus({ steal: true });
+        }
+      }
       if (result.authStatus.signedIn) {
         setActiveAccountSettingsCacheOwner(result.authStatus.userId ?? null, harnessPresetsAdeDir);
         productAnalyticsService?.identifyAccount(result.authStatus.userId);
@@ -15808,10 +15817,7 @@ export function registerIpc({
   };
 
   const resolveAccountTrackContext = async () => {
-    const resolved = await resolveSharedTrafficCopContext({
-      secretsDir: resolveMachineAdeLayout().secretsDir,
-      readMachineKey: (dir) => readLocalAccountMachineKey(dir),
-    });
+    const resolved = await resolveSharedTrafficCopContext({ secretsDir: resolveMachineAdeLayout().secretsDir });
     return resolved.baseUrl && resolved.auth
       ? { baseUrl: resolved.baseUrl, auth: resolved.auth }
       : null;

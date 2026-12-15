@@ -104,7 +104,9 @@ struct HubInlineComposer: View {
   /// The person picked a model in this composer: DAEX Cloud's free default
   /// leaves it alone (Work's rule, `NewChatCloudPick.takesFreeDefault`).
   @State var modelPickedByPerson = false
-  @State var modelId: String = "claude-sonnet-5"
+  /// Empty until a saved pick, the machine's defaults or a free default fills it:
+  /// a new person with no provider never sees Claude picked while catalogs load.
+  @State var modelId: String = ""
   @State var runtimeMode: String = "default"
   @State var reasoningEffort: String = ""
   @State var codexFastMode: Bool = false
@@ -141,6 +143,7 @@ struct HubInlineComposer: View {
   @State private var destinationPickerPresented = false
   /// The picker opens as a sheet when the popover has no room above.
   @State private var destinationPickerAsSheet = false
+  @State private var addProjectPresented = false
   @State private var presentedPicker: WorkComposerPicker?
   @State private var isDictating = false
   // Global top edge of the destination control, so the picker popover can size
@@ -160,7 +163,7 @@ struct HubInlineComposer: View {
     self.onCreated = onCreated
     self.onMachineSwitch = onMachineSwitch
     var restoredProvider = "claude"
-    var restoredModelId = "claude-sonnet-5"
+    var restoredModelId = ""
     if let saved = WorkComposerPreferences.load() {
       restoredProvider = saved.provider
       restoredModelId = saved.modelId
@@ -333,6 +336,9 @@ struct HubInlineComposer: View {
     destinationObservers(selectionObservers(composerChrome))
     .cloudComputerMenuSheet(isPresented: $cloudComputerMenuOpen, choice: cloudPick.choice)
     .workCloudFreeModelsAsk($cloudFreeModelsAsk)
+    .sheet(isPresented: $addProjectPresented) {
+      RemoteProjectAddSheet().environmentObject(syncService)
+    }
     .sheet(isPresented: $modelPickerPresented, onDismiss: { composerFocused = true }) {
       WorkModelPickerSheet(
         currentModelId: modelId,
@@ -544,6 +550,8 @@ struct HubInlineComposer: View {
     .onChange(of: accountProjects.removedProjects.map(\.id)) { _, _ in reconcileDestination() }
     // A project added to the account (or read late) is the ADE Cloud pick when there is no primary.
     .onChange(of: accountProjects.liveProjects.map(\.id)) { _, _ in reconcileDestination() }
+    // No saved pick: the connected computer's own launch defaults fill the model.
+    .task(id: "\(syncService.connectionState == .connected)|\(pickedMachineKey ?? "")") { await fillModelFromComputerIfNeeded() }
   }
 
   private func addLaunchIssue(_ picked: WorkLaunchIssue) {
@@ -693,7 +701,12 @@ struct HubInlineComposer: View {
           if let entries = composerEntries {
             // Signed in: each account project once, then its computers.
             if entries.isEmpty {
-              emptyPickerRow("No projects on a connected computer")
+              if machineFleet.composerDestinationMachines.isEmpty && syncService.connectionState != .connected {
+                // No computer and no project yet: point at the one way in.
+                addProjectPickerRow
+              } else {
+                emptyPickerRow("No projects on a connected computer")
+              }
             }
             ForEach(entries) { entry in
               entryRow(entry)
@@ -765,6 +778,27 @@ struct HubInlineComposer: View {
       .padding(.horizontal, 16)
       .padding(.top, 12)
       .padding(.bottom, 4)
+  }
+
+  private var addProjectPickerRow: some View {
+    VStack(spacing: 10) {
+      Text("Add a repository to start a chat")
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .multilineTextAlignment(.center)
+      Button {
+        destinationPickerPresented = false
+        addProjectPresented = true
+      } label: {
+        Label("Add project", systemImage: "plus")
+          .font(.footnote.weight(.semibold))
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(ADEColor.accent)
+      .accessibilityIdentifier("hub-composer-add-project")
+    }
+    .frame(maxWidth: .infinity)
+    .padding(12)
   }
 
   private func emptyPickerRow(_ text: String) -> some View {
@@ -1306,6 +1340,23 @@ struct HubInlineComposer: View {
     useCloudModel(provider: pick.provider, modelId: pick.modelId)
   }
 
+  /// A fresh composer (no saved pick, nothing chosen) on the focused
+  /// computer takes that computer's launch defaults, so it never shows a
+  /// provider the person hasn't signed in to. DAEX Cloud has its own default.
+  @MainActor
+  private func fillModelFromComputerIfNeeded() async {
+    guard modelId.isEmpty, !modelPickedByPerson, pickedMachineKey == nil,
+          syncService.connectionState == .connected else { return }
+    guard let defaults = await syncService.fetchChatLaunchDefaults(),
+          modelId.isEmpty, !modelPickedByPerson, !defaults.modelId.isEmpty else { return }
+    let nextProvider = workNormalizedChatProvider(defaults.provider)
+    provider = nextProvider
+    modelId = defaults.modelId
+    runtimeMode = workDefaultRuntimeMode(provider: nextProvider)
+    reasoningEffort = defaults.reasoningEffort ?? ""
+    codexFastMode = false
+  }
+
   /// Puts back the remembered model when the free default DAEX Cloud chose no
   /// longer applies (another machine, something signed in on the account).
   private func revertCloudFreeDefault() {
@@ -1316,7 +1367,7 @@ struct HubInlineComposer: View {
     cloudFreeDefaultPick = nil
     let saved = WorkComposerPreferences.load()
     provider = saved?.provider ?? "claude"
-    modelId = saved?.modelId ?? "claude-sonnet-5"
+    modelId = saved?.modelId ?? ""
     runtimeMode = saved?.runtimeMode ?? workDefaultRuntimeMode(provider: provider)
     reasoningEffort = saved?.reasoningEffort ?? ""
     codexFastMode = saved?.codexFastMode ?? false

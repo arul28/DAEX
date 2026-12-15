@@ -5,6 +5,10 @@ import { stopChatDevServer } from "./devServerStop";
 
 // PowerShell (listeners, process table) and taskkill are the OS boundary.
 // ade-port-scan.exe, which prints the same answers, is absent here.
+vi.mock("../shared/offThreadSpawn", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../shared/offThreadSpawn")>();
+  return { ...actual, offThreadSpawnEnabled: () => false };
+});
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
 vi.mock("./windowsPortScan", () => ({ runWindowsPortScan: vi.fn(async () => null) }));
 

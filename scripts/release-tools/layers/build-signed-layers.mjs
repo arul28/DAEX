@@ -36,6 +36,7 @@
 // The key is DAEX_LAYER_SIGNING_PRIVATE_KEY_ACTIVE (PKCS8 PEM). Without it the
 // layers are packed unsigned and nothing may publish them; --require-signing
 // (every real release) makes a missing key an error.
+import packagedResources from "../../../apps/desktop/scripts/packaged-ade-cli-resources.cjs";
 import fs from "node:fs";
 import path from "node:path";
 import { isDirectExecution } from "../../beta/beta-lib.mjs";
@@ -144,8 +145,8 @@ export function collectBrainFiles(root = repoRoot) {
   const desktopDir = path.join(root, "apps", "desktop");
   const pkg = JSON.parse(fs.readFileSync(path.join(desktopDir, "package.json"), "utf8"));
   const files = [];
-  for (const entry of pkg.build?.extraResources ?? []) {
-    if (typeof entry !== "object" || !String(entry.from).startsWith("../ade-cli/dist/")) continue;
+  const { packagedAdeCliBuildResources } = packagedResources;
+  for (const entry of packagedAdeCliBuildResources({ desktopRoot: desktopDir, packageJson: pkg })) {
     if (BRAIN_SHELL_TARGETS.has(entry.to)) continue;
     if (!entry.to.startsWith("ade-cli/") || entry.to.split("/").length !== 2) {
       throw new Error(`Unexpected brain extraResources target ${entry.to}.`);

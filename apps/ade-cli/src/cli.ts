@@ -239,6 +239,7 @@ import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
 import { cloudAccessKey, rememberedCloudAccess, useCloudAccessMemory } from "../../desktop/src/main/services/adeCloud/cloudAccessMemory";
+import { chatStartedMarkerFile, onChatStarted, startChatStartedMarker } from "../../desktop/src/main/services/usage/chatStartedMarker";
 import { OPEN_PLACES } from "../../desktop/src/shared/openPlaces";
 import { captureError, captureProblem, flushSentry } from "../../desktop/src/shared/sentry/capture";
 import { canonicalGitOriginUrl } from "../../desktop/src/main/services/github/githubSshAlias";
@@ -254,13 +255,16 @@ import {
   registerSentryDiagnosticContext,
 } from "../../desktop/src/shared/sentry/diagnostics";
 import { projectRegistryDiagnosticAttachment } from "./services/projects/projectRegistryJournal";
-import { initBrainSentry } from "./sentry/initBrain";
+import { CliToolError, unwrapToolResult, unwrapActionEnvelope, waitThroughBrowserApproval } from "./lib/cliActionResult";
+export { CliToolError, unwrapToolResult, unwrapActionEnvelope };
+import { readMachineRuntimeInfo, runningRuntimeStatus, type MachineRuntimeInfo } from "./lib/runtimeStatus";
 import { startBrainClientUpdateCheck } from "./services/runtime/brainClientUpdateCheck";
 import { callerSignal, treatUnscopedWorkAsBackground } from "../../desktop/src/main/services/runtime/callerScope";
 import { keepGithubConditionalRequestsIn } from "../../desktop/src/main/services/github/githubConditionalRequestStore";
 import { cloudChatSessionUpdate, type ApplyChatSettings } from "./services/cloudChats/queuedChatSettings";
 import { brainReportsAsRelease } from "./sentry/brainBuild";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
+import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { readSavedUpdateTrack, resolveSelectedUpdateTrack, settlePendingTrackSwitch, writeSavedUpdateTrack } from "./services/runtime/updateTrackStore";
 import { updateTrackOfVersion } from "../../desktop/src/shared/updateTrack";
@@ -306,7 +310,12 @@ import {
   type PermissionLevel,
   type SessionPermissionFields,
 } from "../../desktop/src/shared/permissionLadder";
-import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
+import {
+  browserTargetLine, cell, deviceNoticeLines, firstArray, firstRecord, formatActionAnswerLines,
+  formatAppControlAction, formatAppControlObservation, formatAppleAction, formatBrowserAction,
+  formatBrowserObservation, formatIosSimSnapshot, isRecord, omitIosPreview, renderKeyValues, renderTable, truncateCell,
+} from "./cliObservationFormat";
+export { firstArray, firstRecord, formatActionAnswerLines, isRecord, renderKeyValues, renderTable } from "./cliObservationFormat";
 import { customNotificationProblem, describeCustomNotificationResult } from "../../desktop/src/shared/types/attention";
 import { buildPairingQrPayload } from "../../desktop/src/shared/pairingQr";
 import { buildWebClientPairUrl, withSiteAttributionHop, withWebSignInSurface } from "../../desktop/src/shared/webClientUrl";
@@ -343,10 +352,12 @@ import {
 import { SEARCH_DOC_KINDS } from "../../desktop/src/shared/types/search";
 import { isRemoteWorkLaneId } from "../../desktop/src/shared/types/remoteWork";
 import { isPathInside, pathsEqual } from "../../desktop/src/main/services/shared/pathCompare";
-import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
-import { findEnclosingDaexProject, isNetworkPath } from "../../desktop/src/main/services/apple/appleWorkspace";
+import { assertWordNamesFolder } from "./cliStrayWords";
+import { applePlanProjectFor, holdsNestedProjectState, isRegisteredProjectRoot } from "./cliFastPath";
+import { nearestFlag, parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
+import { isNetworkPath, resolveAppleNamedFolder } from "../../desktop/src/main/services/apple/appleWorkspace";
 import { armLaunchQuiet } from "../../desktop/src/main/services/shared/launchQuiet";
-import { stripHostRuntimeEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
+import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { trackPtyOutputBacklog } from "../../desktop/src/main/services/pty/ptyOutputFlowControl";
 import { forgetCliSessionsToReopen } from "../../desktop/src/main/services/pty/cliReopenAfterRestart";
 import { withTimeout } from "../../desktop/src/main/services/ai/utils";
@@ -468,7 +479,6 @@ import {
   IOS_SIMULATOR_OWNED_BY_OTHER_SESSION_CODE,
   IOS_SIMULATOR_PRIVACY_SERVICES,
   IOS_SIMULATOR_TARGET_ROOT_MISMATCH_CODE,
-  IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON,
   APPLE_KEY_MODIFIER_USAGES,
   APPLE_NAMED_KEY_USAGES,
   appleKeyUsage,
@@ -538,20 +548,16 @@ import {
   type ToolHoldKind,
 } from "../../desktop/src/shared/types/toolHolds";
 import {
-  BUILT_IN_BROWSER_APPROVAL_PENDING_CODE,
-  BUILT_IN_BROWSER_APPROVAL_WAIT_MS,
   httpAuthChallengeTarget,
-  parseBuiltInBrowserApprovalPending,
 } from "../../desktop/src/shared/types/builtInBrowser";
 import { parseLinearGraphQLInput } from "../../desktop/src/main/services/cto/linearGraphQLInput";
 import { longRunningLocalRuntimeActionTimeoutMs, REMOTE_MACHINE_UPDATE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services/chat/chatCardRequest";
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
 import { ASC_HELP } from "./cliAscHelp";
-import { MCP_CATALOGUE } from "../../desktop/src/shared/mcpCatalogue";
+import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../desktop/src/shared/mcpCatalogueIndex";
 import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
-import { createProjectScaffoldService } from "../../desktop/src/main/services/projects/projectScaffoldService";
 import { resolveRepoRoot } from "../../desktop/src/main/services/projects/projectService";
 import type { Logger } from "../../desktop/src/main/services/logging/logger";
 import { withLinkSummary } from "./connectionLinkSummary";
@@ -596,7 +602,7 @@ import { createAccountProjectSync, readAccountProjectState, type AccountProjectS
 import { accountProjectsOnThisComputer, repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
 import { noteAccountProjectListChanged } from "./services/projects/accountProjectListChanges";
 import { provideAccountProjectMainHandler } from "./services/projects/accountProjectMain";
-import { provideAccountProjectPublishNow } from "./services/projects/accountProjectAdd";
+import { provideAccountProjectPublishNow } from "../../desktop/src/shared/accountProjectRefresh";
 import {
   isLocalProjectId,
   parseAccountProjectSelector,
@@ -915,11 +921,6 @@ import {
   DEFAULT_SYNC_HOST_PORT,
   SYNC_HOST_MAX_PORT,
 } from "./services/sync/syncProtocol";
-import {
-  displayClusters,
-  padDisplayEnd,
-  terminalDisplayWidth,
-} from "./lib/displayWidth";
 import { copyToClipboard } from "./lib/clipboard";
 import { pickPrimaryPrRecord, prRecordNumber } from "./lib/primaryPr";
 import { laneDisplayName } from "../../desktop/src/shared/laneDisplayName";
@@ -942,6 +943,7 @@ import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_MOVING_SENTENCE } from "../.
 import { cloudClientHeaders } from "../../desktop/src/shared/cloudClientHeaders";
 import { encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { isAdeCloudComputer, isAdeCloudMac } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { noteMachineWake, setWakeSettleLogger } from "../../desktop/src/main/services/power/wakeSettle";
 import { endProviderLoginGateHold, holdProviderLoginGate } from "../../desktop/src/main/services/providerLogins/providerLoginHooks";
 import { isUrgentDiskPressure } from "../../desktop/src/shared/types/storage";
 import { boundServiceOutputLogs } from "./services/runtime/runtimeLogMaintenance";
@@ -990,6 +992,14 @@ import {
   startBrainHeartbeat,
 } from "./services/runtime/brainHeartbeat";
 import { publishServedRuntimeSocket } from "./services/runtime/adeCliShim";
+import {
+  BRAIN_CLEAN_IDLE_EXIT_FORCE_MS,
+  brainOrderlyExitCode,
+  clearBrainIdleExitRecord,
+  readBrainCleanIdleExitFacts,
+  startBrainCleanIdleExitMonitor,
+  writeBrainIdleExitRecord,
+} from "./services/runtime/brainCleanIdleExit";
 import { type CliGlobalValueFlag, isCliGlobalValueFlag, looksLikeSocketPathOverride } from "./lib/cliGlobalArgs";
 import { helpFlagBeforeTerminator, terminatorIndex } from "./cliHelpFlag";
 import { ADE_BANNER } from "./help/banner";
@@ -1008,7 +1018,7 @@ import { ADE_DIR_NAMES, defaultHomeSpellings, hasAdeDirIn, resolveLaneAdeDir, re
 function catalogueNameLines(): string {
   const lines: string[] = [];
   let line = "";
-  for (const id of MCP_CATALOGUE.filter((entry) => !entry.native).map((entry) => entry.id)) {
+  for (const [id] of MCP_CATALOGUE_SETTINGS_INDEX) {
     const next = line ? `${line}, ${id}` : id;
     if (next.length > 72 && line) {
       lines.push(`${line},`);
@@ -1259,6 +1269,8 @@ export type FormatterId =
   | "apple-device-promote"
   | "apple-derived-data"
   | "apple-tests"
+  | "apple-wait-element"
+  | "expo-servers"
   | "apple-release"
   | "apple-lease"
   | "apple-install"
@@ -1329,6 +1341,7 @@ export type FormatterId =
   | "app-control-status"
   | "app-control-snapshot"
   | "app-control-selection"
+  | "app-control-observation"
   | "app-control-action"
   | "app-control-recording"
   | "apple-action"
@@ -1340,6 +1353,7 @@ export type FormatterId =
   | "browser-dev-servers"
   | "browser-dev-server-stop"
   | "browser-text"
+  | "browser-console"
   | "browser-sessions"
   | "browser-observation"
   | "browser-trace"
@@ -1421,6 +1435,7 @@ export type FormatterId =
   | "models-catalog"
   | "models-sheet"
   | "machine-update-status"
+  | "machine-update-track"
   | "notify"
   | "remote-mcp"
   | "passwords"
@@ -1631,7 +1646,7 @@ export type CliPlan =
   | { kind: "pty-host-worker" }
   | { kind: "usage-ledger-worker" }
   | { kind: "sdk-worker"; worker: SdkWorkerName }
-  | { kind: "project-icon-worker"; rootPath: string; recordMode?: Exclude<RemoteProjectIconRecordMode, "off"> }
+  | { kind: "project-icon-worker"; rootPath: string; additionalRoots?: string[]; recordMode?: Exclude<RemoteProjectIconRecordMode, "off"> }
   | { kind: "init"; targetPath: string | null }
   | { kind: "cursor-cloud"; rest: string[] }
   | { kind: "deeplink"; rest: string[] }
@@ -1703,18 +1718,6 @@ export class CliProjectNotRegisteredError extends CliUsageError {}
 export function asCliUsageError(error: unknown): CliUsageError {
   if (error instanceof Error) return new CliUsageError(error.message);
   throw error;
-}
-
-export class CliToolError extends Error {
-  details: unknown;
-  /** The details go to stdout, not stderr: a caller that captures only stdout still reads the failure. */
-  detailsOnStdout: boolean;
-
-  constructor(message: string, details: unknown, options: { detailsOnStdout?: boolean } = {}) {
-    super(message);
-    this.details = details;
-    this.detailsOnStdout = options.detailsOnStdout === true;
-  }
 }
 
 class CliExecutionError extends Error {
@@ -2194,6 +2197,20 @@ function buildHelpPlan(
     text,
     ...(options.json ? { catalogTopic } : {}),
   };
+}
+
+function cuaBatchHelp(key: string): string | null {
+  const [surface, verb] = key.split(" ");
+  if (verb !== "batch" || !surface || !["browser", "app-control", "mac-desktop", "screen", "apple", "android"].includes(surface)) return null;
+  const mobile = surface === "apple" || surface === "android";
+  const target = surface === "browser" ? " --tab <id>" : "";
+  return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
+    $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
+
+  Use --steps - to read JSON from stdin. Run 1–32 steps on one target.
+  On a detected dialog or navigation change check stoppedAt
+  and observe before continuing. Never replay a batch after a disconnect.
+`;
 }
 
 function helpKeyWithSubcommand(primaryKey: string, args: readonly string[]): string {
@@ -3196,11 +3213,12 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
     $ daex prs list-open --text                     List every open GitHub PR in the repo, keyed by head branch
     $ daex prs create --lane <lane> --base main     Open a GitHub PR from a lane; prints GitHub + ${BRAND.NAME} URLs
                                                     --lane takes the lane's id or name; inside a lane it defaults to it
-    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file pr.md
+    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file <temp>/pr.md
+                                                    <temp> = the OS temp folder: a new file in the lane makes create refuse.
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
@@ -3492,6 +3510,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     --step "<model>[:effort][@account|@auto]" (repeat, in order),
                                                     --end wait|stop, --return-when-reset, --on <triggers>.
                                                     Session defaults to your own chat. See: daex chat fallback --help
+    $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for ${STATUS_NOTE_GUIDELINE_WORDS} words or fewer; truncated past ${MAX_STATUS_NOTE_CHARACTERS} characters)
     $ daex chat activity debugging                   Name what this turn is doing when ${BRAND.NAME}'s own detection (from tool calls) cannot tell; use clear to remove it
                                                     Values: ${SESSION_ACTIVITY_VALUES.join(" | ")}. Agent callers need a bound ${BRAND.NAME} Work chat; --session may target that chat or a tracked terminal it owns. CTO callers may target sessions explicitly.
@@ -4463,7 +4482,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex screen quit [app] --text                 Quit apps the lane opened
 
   Observe, then act by handle:
-    $ daex screen observe --text                    Screenshot + numbered elements
+    $ daex screen observe --text                    Numbered elements, add --screenshot for pixels
     $ daex screen click <handle> --text             Click what you observed
     $ daex screen click --x 400 --y 300 --text      Click a point (Mac: background; add --real for real pointer)
     $ daex screen hover --x 400 --y 300 --text      Move the real pointer to a point (alias: move; add --local for display-local coords)
@@ -4847,6 +4866,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex app-control show --floating --text      ...or as the floating card over the chat
 
   Observe, then act (the same loop as "daex browser"):
+    $ daex app-control observe --text              Read DOM handles, add --screenshot for pixels
     $ daex app-control observe --map --text        Screenshot + numbered element map + handles
     $ daex app-control observe --no-dom --text     Screenshot only, no element list
     $ daex app-control click --handle obs-...:e:7  Click a handle from the last observation
@@ -5094,7 +5114,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser session end <session-id>
 
   Page controls:
-    $ daex browser observe --tab <tab-id>  Save scratch screenshot + DOM observation
+    $ daex browser observe --tab <tab-id>  Read DOM elements, add --screenshot for pixels
     $ daex browser observe --tab <tab-id> --map
     $ daex browser trace --tab <tab-id> --text
     $ daex browser click --tab <tab-id> --x 120 --y 420
@@ -5134,6 +5154,8 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex browser text --tab <tab-id> --text          Read the page's text (main content)
     $ daex browser text --tab <tab-id> --offset 20000 --text
     $ daex browser text --tab <tab-id> --selector "#content" --max-chars 5000
+    $ daex browser console --tab <tab-id> --text       Read recent console logs (read-only)
+    $ daex browser console --tab <tab-id> --errors --limit 20 --text
     $ daex browser find --tab <tab-id> "checkout"
     $ daex browser find-stop --tab <tab-id>
     $ daex browser devtools --tab <tab-id> --mode bottom
@@ -5201,8 +5223,10 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     --diagnostics, --no-diagnostics
                          Include or skip console/network diagnostics in observations.
     --max-elements <n>   Cap DOM elements captured per observation (default 80).
-    --limit <n>          Trace/network entries to show for browser trace or network, or
-                         downloads for browser downloads (default 20/50).
+    --limit <n>          Trace/console/network entries to show (default 20/50), or
+                         downloads for browser downloads.
+    --level <lvl>        Console level filter for browser console (error, warning, info, debug, log).
+    --errors             Only error-level entries for browser console (or failed entries for network/har).
     --device <preset>    Emulation preset for browser emulate/open: desktop, iphone-17,
                          iphone-17-pro, iphone-17-pro-max, ipad, pixel, responsive.
     --width/--height <n> Custom emulation viewport for browser emulate.
@@ -6186,9 +6210,24 @@ ${CURSOR_CLOUD_HELP.cloud}`,
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
     $ daex update status                            This machine's version and last update, and the open app's updater
     $ daex update check                             Whether this machine's release is there (changes nothing)
+    $ daex update track                             Which track this computer follows, and the account's
+    $ daex update track beta                        Switch the account to Beta
+    $ daex update track stable                      Switch the account back to Stable
+
+  Stable and Beta are update tracks of the same install; a build's version
+  says which (X.Y.Z-beta.N is Beta). Signed in, one choice covers every
+  signed-in computer and ${BRAND.CLOUD_NAME}: \`daex update track beta\` on any of
+  them switches them all, and no machine keeps the other track by choice. Each
+  computer picks up the choice on its next update check and installs that
+  track's build under its own update settings (or now, with \`daex update\` on
+  it); until then it keeps running its current build. A computer whose local
+  databases are newer than the target track holds safely on its current track
+  until that track's build catches up. Signed out, the choice is this computer
+  only.
 
   To update another machine, run \`daex update\` on it, or press Update &
-  restart for it in the ${BRAND.NAME} app or on the phone.
+  restart for it in the ${BRAND.NAME} app or on the phone. \`daex update track\`
+  is the one command that moves the whole account's track.
 
   If the brain on this machine does not start, run \`daex brain update\`: it
   updates the runtime without the brain.
@@ -6207,10 +6246,6 @@ ${CURSOR_CLOUD_HELP.cloud}`,
   downloads the update again.
 `,
 }));
-
-export function isRecord(value: unknown): value is JsonObject {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function parseBooleanEnv(value: string | undefined): boolean {
   const normalized = value?.trim().toLowerCase();
@@ -7151,6 +7186,26 @@ function readBrowserSessionsArgs(args: string[]): JsonObject {
   };
 }
 
+export function batchExitCode(value: unknown): number {
+  const result = unwrapActionEnvelope(value);
+  return isRecord(result) && result.ok === true ? 0 : 1;
+}
+
+export function readCuaSteps(args: string[]): unknown[] {
+  const value = readValue(args, ["--steps"]);
+  const raw = value === "-" ? readAllStdinSync({ maxBytes: 1_048_576, label: "Batch JSON" }) : value;
+  if (raw) {
+    try {
+      // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
+      const steps: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
+      if (Array.isArray(steps) && steps.length && steps.length <= 32) return steps;
+    } catch {
+      throw new CliUsageError("batch --steps requires a JSON array.");
+    }
+  }
+  throw new CliUsageError("batch --steps requires 1–32 actions.");
+}
+
 /**
  * The flags that shape an observation but say nothing about which tab it is of.
  * Split out so `browser proof` can take the target back without a denylist of
@@ -7166,11 +7221,13 @@ function readBrowserObservationOnlyArgs(args: string[]): JsonObject {
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
   return {
+    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
     ...(skipDom ? { includeDom: false } : {}),
     ...(includeDiagnostics ? { includeDiagnostics: true } : {}),
     ...(skipDiagnostics ? { includeDiagnostics: false } : {}),
+    includeScreenshot: readFlag(args, ["--screenshot", "--include-screenshot"]) || includeElementMap || skipDom,
     ...(includeElementMap ? { includeElementMap: true } : {}),
     ...(maxElements == null ? {} : { maxElements }),
   };
@@ -7252,12 +7309,14 @@ function readAppControlObservationArgs(args: string[]): JsonObject {
   const includeElementMap = readFlag(args, ["--map", "--ui-map", "--element-map"]);
   const maxElements = readNumberOption(args, ["--max-elements", "--element-limit"]);
   return {
+    ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
     ...readAppControlSessionArgs(args),
     ...(keepCount == null ? {} : { keepCount }),
     ...(includeDom ? { includeDom: true } : {}),
     ...(skipDom ? { includeDom: false } : {}),
     ...(includeDiagnostics ? { includeDiagnostics: true } : {}),
     ...(skipDiagnostics ? { includeDiagnostics: false } : {}),
+    includeScreenshot: readFlag(args, ["--screenshot", "--include-screenshot"]) || includeElementMap || skipDom,
     ...(includeElementMap ? { includeElementMap: true } : {}),
     ...(maxElements == null ? {} : { maxElements }),
   };
@@ -7636,6 +7695,23 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Apple and Expo verbs that never take a `--text <value>`: there `--text` is
+ * the output switch, and a word after it is a stray argument the verb refuses
+ * (exit 2), never text that silently flips the output to JSON.
+ */
+const APPLE_OUTPUT_ONLY_TEXT_VERBS: ReadonlySet<string> = new Set([
+  "plan", "test", "release", "share", "status", "preview", "preview-render", "run", "build", "stop", "start",
+  "launch", "relaunch", "runtimes", "devices", "logs", "screenshot", "proof", "snapshot", "record",
+]);
+function outputOnlyTextCommand(command: readonly string[]): boolean {
+  const family = command[0]?.toLowerCase() ?? "";
+  if (family === "expo") return true;
+  if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
+  const verb = command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() ?? "";
+  return APPLE_OUTPUT_ONLY_TEXT_VERBS.has(verb);
+}
+
 function isCommandTextValue(
   argv: string[],
   index: number,
@@ -7645,6 +7721,7 @@ function isCommandTextValue(
   const token = argv[index];
   if (token?.startsWith("--text=")) return true;
   if (token !== "--text") return false;
+  if (outputOnlyTextCommand(command)) return false;
   const next = argv[index + 1];
   return Boolean(next && next !== "--" && !next.startsWith("-"));
 }
@@ -8231,7 +8308,8 @@ const GLOBAL_VALUE_FLAG_HANDLERS: Record<CliGlobalValueFlag, (options: GlobalOpt
     // account project id or `owner/name` with no such folder names the
     // account's project, and a local id (`project_<24 hex>`) a project of the
     // machine's registry (both resolved in `applyAccountProjectSelector`).
-    if (!fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
+    // A network path is never probed here (reading one can start an SMB sign-in).
+    if (!isNetworkPath(resolved) && !fs.existsSync(resolved) && (parseAccountProjectSelector(value) || isLocalProjectId(value))) {
       options.projectSelector = value.trim();
       options.projectRoot = null;
       return;
@@ -14364,7 +14442,9 @@ function buildChatPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "note") {
-    const note = readValue(args, ["--note", "--text"]) ?? args.join(" ");
+    const explicitNote = readValue(args, ["--note", "--text"]);
+    const quietReport = readFlag(args, ["--quiet-report"]);
+    const note = explicitNote ?? args.join(" ");
     return {
       kind: "execute",
       label: "chat note",
@@ -14373,7 +14453,7 @@ function buildChatPlan(args: string[]): CliPlan {
           "result",
           "session",
           "setSessionStatusNote",
-          withSession({ note }),
+          withSession({ note, ...(quietReport ? { quietReport } : {}) }),
         ),
       ],
     };
@@ -17458,8 +17538,8 @@ function warnInlineChatTextThroughCmd(args: string[], inlineFlags: readonly stri
  */
 let stdinTextRead: string | null = null;
 
-function readAllStdinSync(): string {
-  stdinTextRead ??= readStdinSync();
+function readAllStdinSync(bound?: { maxBytes: number; label: string }): string {
+  stdinTextRead ??= readStdinSync(bound);
   return stdinTextRead;
 }
 
@@ -18441,16 +18521,81 @@ function resetIosSimAliasDeprecationForTests(): void {
  * built, screenshotted, and inspected the primary checkout instead of its own
  * code.
  */
+/** An app folder's own files: an Xcode project or workspace, XcodeGen, SwiftPM, or Expo's config. */
+const APP_FOLDER_MARKERS: readonly RegExp[] = [
+  /\.xcodeproj$/i, /\.xcworkspace$/i, /^project\.yml$/, /^Package\.swift$/, /^app\.json$/, /^app\.config\.(?:js|ts|json|cjs|mjs)$/,
+];
+
+/** `dir` (its entries `names`) is an app's folder: a marker file, an Expo `package.json`, or an `ios/` holding an Xcode project. */
+function isAppFolder(dir: string, names: readonly string[]): boolean {
+  if (names.some((name) => APP_FOLDER_MARKERS.some((marker) => marker.test(name)))) return true;
+  if (names.includes("package.json")) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8")) as Record<string, Record<string, unknown> | undefined>;
+      if (manifest.dependencies?.expo || manifest.devDependencies?.expo) return true;
+    } catch {
+      // Unreadable: not an Expo manifest.
+    }
+  }
+  if (names.includes("ios")) {
+    try {
+      return fs.readdirSync(path.join(dir, "ios")).some((name) => /\.(?:xcodeproj|xcworkspace)$/i.test(name));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * The app folder an agent's shell stands in when that is outside its lane and
+ * its project (the person's own `/tmp/x/MyApp`, or a folder under `%TEMP%`):
+ * the nearest folder at or above the shell's folder with an app's own files,
+ * stopping at a repository's top and never reaching the home folder or a
+ * drive's root. Null in a shell with no lane or project, inside them, or with
+ * no app here. A build verb (`launch`, `test`, `share`, …) builds this folder
+ * rather than the lane's app; the brain still checks it is not another lane.
+ * `publishing` (share, release, a phone install): a folder elsewhere in the
+ * project (its primary checkout, a sibling lane) is sent too, so the brain
+ * refuses it, instead of the lane's app going out in its place.
+ */
+function callerAppFolderOutsideLane(publishing = false): string | null {
+  const workspace = process.env.ADE_WORKSPACE_ROOT?.trim() || null;
+  const project = process.env.ADE_PROJECT_ROOT?.trim() || null;
+  if (!workspace && !project) return null;
+  const cwd = process.cwd();
+  if (isNetworkPath(cwd)) return null;
+  const real = realpathIfExists(cwd);
+  const within = (root: string | null) => Boolean(root && isPathInside(real, realpathIfExists(path.resolve(root))));
+  if (within(workspace ?? project) || (!publishing && within(project))) return null;
+  const home = realpathIfExists(os.homedir());
+  for (let dir = real; ; dir = path.dirname(dir)) {
+    if (pathsEqual(dir, home) || path.dirname(dir) === dir) return null;
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return null;
+    }
+    if (isAppFolder(dir, names)) return dir;
+    if (names.includes(".git")) return null;
+  }
+}
+
 function iosSimulatorRootArgs(
   args: string[],
   laneId: string | null,
   globalProjectRoot: string | null,
+  followCallerAppFolder = false,
+  publishingVerb = false,
 ): JsonObject {
   const explicitRoot =
     readValue(args, ["--project-root", "--root"]) ?? globalProjectRoot;
   if (explicitRoot) {
     return { projectRoot: resolveCliPathArg(explicitRoot), ...(laneId ? { laneId } : {}) };
   }
+  const ownFolder = followCallerAppFolder ? callerAppFolderOutsideLane(publishingVerb) : null;
+  if (ownFolder) return { projectRoot: ownFolder, ...(laneId ? { laneId } : {}) };
   if (laneId) return { laneId };
   return { projectRoot: callerWorkspaceRoot() };
 }
@@ -18751,6 +18896,12 @@ function iosSimulatorErrorHint(
   if (message.includes(APPLE_DEVICE_ALREADY_RECORDING_CODE)) {
     return "Another lane is recording this device — stop it there with: daex apple record-stop --lane <lane named above>";
   }
+  // Off a Mac there is nothing to install a runtime into: the message already names the routes that work.
+  if (message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE) && process.platform !== "darwin") {
+    return subcommand === "test" || subcommand === "tests"
+      ? `For tests: ${BRAND.CLI} apple plan test --ask picks a Mac on your ${BRAND.NAME} network or the ${BRAND.CLOUD_NAME} iPhone.`
+      : null;
+  }
   if (message.includes(APPLE_RUNTIME_NOT_INSTALLED_CODE) || message.includes(APPLE_NO_INSTALLED_SIMULATORS_CODE)) {
     return "See runtimes: daex apple runtimes · install one (a large download; ask the person first): daex apple runtimes install [--version <v>]";
   }
@@ -18938,6 +19089,8 @@ const EXPO_VERBS_AS_APPLE: Readonly<Record<string, string>> = {
   new: "scaffold",
   status: "expo-status",
   stop: "expo-stop",
+  // Started in the background by a folder preview on another Mac (cliRemoteFolder.ts).
+  follow: "expo-follow",
   skills: "expo-skills",
   plan: "plan",
 };
@@ -19023,6 +19176,28 @@ function assertStrictAppleVerbArgs(
   });
 }
 
+/** `daex apple` verbs that build, upload or read the app's folder (see `callerAppFolderOutsideLane`). */
+const CALLER_APP_FOLDER_VERBS: ReadonlySet<string> = new Set([
+  "launch", "open", "build", "test", "tests", "share", "release", "run", "expo", "expo-preview", "expo-compat", "expo-tunnel-start",
+]);
+
+/** Verbs that put the app somewhere others get it: share, release, a phone install. */
+const PUBLISHING_APPLE_VERBS: ReadonlySet<string> = new Set(["share", "release", "run", "expo-tunnel-start"]);
+
+/**
+ * Xcode draws SwiftUI previews, so off a Mac a preview render stops before any
+ * brain is asked (exit 1) and names the places that can draw it.
+ */
+function refusePreviewOffMac(sub: string, targetMachine: string | null): void {
+  if (process.platform === "darwin" || targetMachine) return;
+  throw new CliToolError(
+    `SwiftUI previews need Xcode, so they render on a Mac, not this ${process.platform === "win32" ? "PC" : "computer"}. Nothing ran. `
+      + `Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple ${sub} --machine "<Mac>" … (see ${BRAND.CLI} machines list), `
+      + `or run ${BRAND.CLI} apple plan preview --ask to open the app on a Mac or the ${BRAND.CLOUD_NAME} iPhone (uses credits, asks first).`,
+    { verb: sub },
+  );
+}
+
 function buildIosSimulatorPlan(
   args: string[],
   globalProjectRoot: string | null = null,
@@ -19098,8 +19273,21 @@ function buildIosSimulatorPlan(
   // call never STARTS an automatic recording. Read once here, before the
   // verb's own flags, and carried on every step of the call.
   const noRecord = sub !== "share" && readFlag(args, ["--no-record"]);
+  // A build or upload verb from the person's own app folder outside the lane
+  // builds that folder, never the lane's app in its place.
+  const followCallerAppFolder = !hasExplicitLaneFlag && CALLER_APP_FOLDER_VERBS.has(sub);
+  // A phone preview sends the app to a phone, as a share does.
+  const publishingVerb = PUBLISHING_APPLE_VERBS.has(sub)
+    || (["expo", "expo-preview"].includes(sub) && args.some((token) => token === "--phone" || token === "--physical" || token === "--on-phone"));
   const rootArgs = (): JsonObject =>
-    iosSimulatorRootArgs(args, laneId, globalProjectRoot);
+    iosSimulatorRootArgs(args, laneId, globalProjectRoot, followCallerAppFolder, publishingVerb);
+  // A plain stray word that names no folder here is the answer (exit 2), not a path for another computer.
+  // A named lane's folders are on that lane's worktree, which only the brain knows: it checks those.
+  const checkFolderWord = (command: string, word: string, projectRoot: string | null = null): void => {
+    if (targetMachine || hasExplicitLaneFlag) return;
+    const root = projectRoot ?? globalProjectRoot;
+    assertWordNamesFolder(command, word, { projectRoot: root ? resolveCliPathArg(root) : null, createUsageError: (message) => new CliUsageError(message) });
+  };
   const numericPositionals = () =>
     args.filter((value) => /^\d+(\.\d+)?$/.test(value));
   const readCoordinate = (flag: string, index: number): number => {
@@ -19143,6 +19331,10 @@ function buildIosSimulatorPlan(
       })),
     ],
   });
+  if (sub === "batch") return {
+    ...iosAction("apple batch", "batch", { deviceUdid: readIosSimulatorDevice(args), steps: readCuaSteps(args) }),
+    exitCodeFromResult: batchExitCode,
+  };
   if (sub === "actions")
     return {
       kind: "execute",
@@ -19170,7 +19362,7 @@ function buildIosSimulatorPlan(
   const appleShareHelperPlan = tryBuildAppleSharePlan(
     sub,
     args,
-    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message) },
+    { rootArgs, laneId, createUsageError: (message) => new CliUsageError(message), checkFolderWord },
     {
       shareAppMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareApp"),
       shareRevokeMs: longRunningLocalRuntimeActionTimeoutMs("ios_simulator.shareRevoke"),
@@ -19239,6 +19431,7 @@ function buildIosSimulatorPlan(
     if (strict.values.path && strict.positional) {
       throw new CliUsageError("expo preview: pass the app folder as an argument or with --path, not both.");
     }
+    if (strict.positional) checkFolderWord("expo preview", strict.positional, strict.values.projectRoot ?? null);
     const appFolder = strict.values.path ?? strict.positional;
     const expoGo = strict.flags.expoGo === true;
     const build = strict.flags.build === true;
@@ -19249,12 +19442,16 @@ function buildIosSimulatorPlan(
         throw new CliUsageError("Install dependencies first. Phone-only Metro previews require an Expo Go compatible project.");
       }
       if (strict.values.device) throw new CliUsageError("expo preview --phone: --device picks a simulator, and a phone preview from here uses none.");
+      // The `--lane` handed on would stop the tunnel from reading the app
+      // folder this shell stands in, so that folder goes as its root here.
+      const tunnelRoot = strict.values.projectRoot
+        ?? (!hasExplicitLaneFlag && !globalProjectRoot ? callerAppFolderOutsideLane(true) : null);
       return buildIosSimulatorPlan([
         "expo-tunnel-start",
         ...(laneId ? ["--lane", laneId] : []),
         ...(appFolder ? ["--path", appFolder] : []),
         ...(strict.values.port ? ["--port", strict.values.port] : []),
-        ...(strict.values.projectRoot ? ["--project-root", strict.values.projectRoot] : []),
+        ...(tunnelRoot ? ["--project-root", tunnelRoot] : []),
       ], globalProjectRoot);
     }
     const port = strict.values.port ? Number(strict.values.port) : null;
@@ -19291,13 +19488,35 @@ function buildIosSimulatorPlan(
   }
   if (sub === "expo-status") {
     assertStrictAppleVerbArgs("expo status", "expo", args, { values: {}, booleans: { "--here": "here" } }, "none");
-    return iosAction("Expo Metro servers", "expoPreviewStatus");
+    return { ...iosAction("Expo Metro servers", "expoPreviewStatus"), formatter: "expo-servers" as const };
+  }
+  if (sub === "expo-follow") {
+    // Keeps a person's own app folder on another Mac in step with saves here (`daex expo preview --machine` starts it).
+    if (!targetMachine) throw new CliUsageError("daex expo follow keeps your app folder in step with another Mac: add --machine <Mac> --project-root <folder>.");
+    return {
+      kind: "execute",
+      label: "expo follow",
+      minTimeoutMs: 24 * 60 * 60_000,
+      steps: [actionCallStep("result", "work_copy_file", {
+        op: "folder_follow",
+        // `/` on the wire, as for a preview: a Mac reads `apps\\mobile` as one name.
+        path: readValue(args, ["--path"])?.split(path.sep).join("/") ?? null,
+        mode: readValue(args, ["--mode"]) ?? null,
+      })],
+      formatText: (result: unknown) => {
+        const record = isRecord(result) ? result : {};
+        const syncs = typeof record.syncs === "number" ? record.syncs : 0;
+        return record.reason === "already_running"
+          ? "Your edits already reach that Mac."
+          : `Stopped sending your edits (${record.reason === "idle" ? "no edits for a while" : "that Mac stopped answering"}) after ${syncs} update${syncs === 1 ? "" : "s"}.`;
+      },
+    };
   }
   if (sub === "expo-stop") {
     // A lane stops its own Metro; `--all` (or a shell outside any lane) stops every one.
     assertStrictAppleVerbArgs("expo stop", "expo", args, { values: {}, booleans: { "--all": "all", "--here": "here" } }, "none");
     const all = readFlag(args, ["--all"]);
-    return iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {});
+    return { ...iosAction("Expo Metro stop", "expoPreviewStop", all ? { all: true } : {}), formatter: "expo-servers" as const };
   }
   if (sub === "expo-skills") {
     // Its own `--text`: the generic table cut the skill names.
@@ -19640,15 +19859,10 @@ function buildIosSimulatorPlan(
     sub === "render-preview" ||
     sub === "preview"
   ) {
-    return {
-      // A render that did not happen (Xcode not ready, no preview image) exits 1.
-      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
-      ...iosAction("iOS simulator preview render", "renderPreview", {
+    // Its own words first (a missing --source or a bad number is exit 2), then whether this computer can render.
+    const renderArgs = {
       ...rootArgs(),
-      sourceFilePath: requireValue(
-        readValue(args, ["--source", "--file"]),
-        "sourceFilePath",
-      ),
+      sourceFilePath: requireValue(readValue(args, ["--source", "--file"]), "sourceFilePath"),
       previewDefinitionIndexInFile: readNumberOption(
         args,
         ["--index"],
@@ -19656,7 +19870,12 @@ function buildIosSimulatorPlan(
       ),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    }),
+    };
+    refusePreviewOffMac(sub, targetMachine);
+    return {
+      // A render that did not happen (Xcode not ready, no preview image) exits 1.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator preview render", "renderPreview", renderArgs),
     };
   }
   if (
@@ -19666,7 +19885,8 @@ function buildIosSimulatorPlan(
     sub === "open-current-preview" ||
     sub === "render-current-preview"
   ) {
-    return iosAction("iOS simulator current preview render", "renderCurrentPreview", {
+    // Its own words first (a bad number is exit 2), then whether this computer can render.
+    const currentArgs = {
       ...rootArgs(),
       sourceFile: readValue(args, ["--source", "--file"]),
       sourceLine: readNumberOption(args, ["--line"]),
@@ -19674,7 +19894,13 @@ function buildIosSimulatorPlan(
       componentId: readValue(args, ["--component-id", "--component"]),
       tabIdentifier: readValue(args, ["--tab", "--tab-identifier"]),
       timeoutSec: readNumberOption(args, ["--timeout"], 120),
-    });
+    };
+    refusePreviewOffMac(sub, targetMachine);
+    return {
+      // No preview matched, or Xcode could not draw it: exit 1, as preview-render does.
+      exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { ok?: unknown } | null)?.ok === false ? 1 : 0,
+      ...iosAction("iOS simulator current preview render", "renderCurrentPreview", currentArgs),
+    };
   }
   if (
     sub === "preview-open" ||
@@ -19688,6 +19914,8 @@ function buildIosSimulatorPlan(
   // `look` is the Cloud iPhone's word for the same read.
   if (sub === "snapshot" || sub === "look" || sub === "screen" || sub === "elements") {
     return iosAction("iOS simulator screen snapshot", "getScreenSnapshot", {
+      ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
+      ...(readFlag(args, ["--screenshot", "--include-screenshot"]) ? { includeScreenshot: true } : {}),
       deviceUdid: readIosSimulatorDevice(args),
       ...rootArgs(),
     });
@@ -20281,12 +20509,16 @@ function buildIosSimulatorPlan(
     }
     // A miss (`ok: false`: it never appeared, or never went) exits 1, so
     // `wait-for-element … && tap-element …` stops there.
+    const contains = !exact && query && typeof query.text === "string" ? query.text : null;
     return {
       ...iosAction("iOS simulator wait for element", "waitForElement", {
         ...target,
         ...(timeoutMs == null ? {} : { timeoutMs }),
         ...(gone ? { state: "gone" } : {}),
       }),
+      formatter: "apple-wait-element" as const,
+      // The text a loose `--text` looked for, so the answer says it was found inside a longer one.
+      ...(contains ? { shapeResult: (values: Record<string, unknown>) => ({ ...(unwrapActionEnvelope(values.result) as JsonObject), containsText: contains }) } : {}),
       exitCodeFromResult: appleElementMissExitCode,
     };
   }
@@ -20356,6 +20588,19 @@ function buildIosSimulatorPlan(
     };
   }
   if (sub === "test" || sub === "tests") {
+    // Every word is a known flag or its value: `--onyl Foo` or a stray word
+    // stops here with a did-you-mean (exit 2), before any build starts.
+    assertStrictAppleVerbArgs("apple test", "apple", args, {
+      repeatable: new Set([...GENERIC_OBJECT_ARG_KEYS, "only", "skip"]),
+      values: {
+        ...GENERIC_OBJECT_ARG_FLAGS,
+        "--target": "target", "--scheme": "scheme",
+        "--project": "project", "--xcodeproj": "project", "--workspace": "project",
+        "--test-plan": "testPlan", "--only": "only", "--only-testing": "only", "--skip": "skip", "--skip-testing": "skip",
+        "--timeout-ms": "timeoutMs", "--project-root": "projectRoot", "--root": "projectRoot",
+      },
+      booleans: { "--build-only": "buildOnly", "--build-for-testing": "buildOnly" },
+    }, "none");
     // Each value is read ONCE: `readValue` consumes the flag from `args`.
     const readList = (names: string[]): string[] =>
       readRepeatedValues(args, names).flatMap((value) => value.split(",")).map((value) => value.trim()).filter(Boolean);
@@ -20374,7 +20619,10 @@ function buildIosSimulatorPlan(
       kind: "execute",
       label: "Apple tests",
       ...(minTimeoutMs != null ? { minTimeoutMs } : {}),
-      progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes.",
+      // Off a Mac with no other Mac named, the brain answers with the routes that work; nothing builds here.
+      ...(process.platform === "darwin" || targetMachine
+        ? { progressNotice: "apple test: building and running tests on the lane's device… the summary prints when xcodebuild finishes." }
+        : {}),
       formatter: "apple-tests" as const,
       // A failed, timed-out or empty run (no test matched --only) exits 1.
       exitCodeFromResult: (result: unknown) => (unwrapActionEnvelope(result) as { passed?: unknown } | null)?.passed === true ? 0 : 1,
@@ -20411,6 +20659,8 @@ function buildIosSimulatorPlan(
     const releaseArgs = parseAppleReleaseFlags(args, {
       targetMachine,
       createUsageError: (message) => new CliUsageError(message),
+      // The command's own --project-root names the base folder, once read into `scopedRoot`.
+      checkFolderWord: (word) => checkFolderWord("apple release", word, asString(scopedRoot.projectRoot)),
     });
     assertAppleReleasePlatform({
       targetMachine,
@@ -21104,6 +21354,10 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       throw new CliUsageError(`${flag} is required and must be a number.`);
     return value;
   };
+  if (sub === "batch") return {
+    kind: "execute", label: "App Control batch", exitCodeFromResult: batchExitCode,
+    steps: [appControlStep("result", "batch", { ...readAppControlSessionArgs(args), steps: readCuaSteps(args) })],
+  };
   if (sub === "actions")
     return {
       kind: "execute",
@@ -21366,6 +21620,7 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
           collectGenericObjectArgs(args, {
             projectRoot: readValue(args, ["--project-root", "--root"]),
             coordinateSpace: readValue(args, ["--coordinate-space", "--coords"]),
+            includeScreenshot: readFlag(args, ["--screenshot", "--include-screenshot"]),
           }),
         ),
       ],
@@ -21683,13 +21938,14 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       ],
     };
   }
-  return {
-    kind: "execute",
-    label: `app-control ${sub}`,
-    steps: [
-      appControlStep("result", sub, collectGenericObjectArgs(args)),
-    ],
-  };
+  throw new CliUsageError(
+    `'daex app-control ${sub}' is not a command. Supported verbs: `
+    + "status, logs, launch, connect, targets, attach-target, stop, claim, terminal, "
+    + "focus, minimize, show, screenshot, snapshot, observe, inspect, select, click, "
+    + "right-click, hover, fill, clear, type, press, key, scroll, wait, trace, windows, "
+    + "switch-window, drivers, record, proof, actions, help. See 'daex help app-control' or "
+    + "'daex actions list --domain app_control'.",
+  );
 }
 
 /**
@@ -21725,6 +21981,7 @@ const BROWSER_SESSION_SUBCOMMANDS = {
   findStop: ["find-stop", "stop-find"],
   find: ["find", "find-in-page", "search-page"],
   text: ["text", "read", "read-text", "page-text"],
+  console: ["console", "console-log", "logs"],
   devtools: ["devtools", "dev-tools", "inspector"],
   network: ["network", "net", "requests"],
   har: ["har", "export-har"],
@@ -22246,6 +22503,10 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   const sub =
     firstStandalonePositional(args, BROWSER_VALUE_CARRIER_FLAGS) ?? tail.shift() ?? "status";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.browser };
+  if (sub === "batch") return {
+    kind: "execute", label: "browser batch", exitCodeFromResult: batchExitCode,
+    steps: [actionStep("result", "built_in_browser", "batch", { ...readBrowserOwnedTabTargetArgs(args), steps: readCuaSteps(args) })],
+  };
   if (sub === "actions")
     return {
       kind: "execute",
@@ -23000,6 +23261,30 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       ],
     };
   }
+  if (isBrowserSubcommand(sub, "console")) {
+    const level = readValue(args, ["--level"]);
+    const errorsOnly = readFlag(args, ["--errors", "--failed"]);
+    const filter = readValue(args, ["--filter", "--match", "--grep"]);
+    const limit = readNumberOption(args, ["--limit", "--entries"]);
+    return {
+      kind: "execute",
+      label: "browser console",
+      steps: [
+        actionStep(
+          "result",
+          "built_in_browser",
+          "getConsoleLog",
+          collectGenericObjectArgs(args, {
+            ...readBrowserOwnedTabTargetArgs(args),
+            ...(level ? { level } : {}),
+            ...(errorsOnly ? { errorsOnly: true } : {}),
+            ...(filter ? { filter } : {}),
+            ...(limit == null ? {} : { limit }),
+          }),
+        ),
+      ],
+    };
+  }
   if (isBrowserSubcommand(sub, "find")) {
     // `--text` is the global output switch, not this command's value.
     const explicitText = readValue(args, ["--query", "--find"]);
@@ -23738,7 +24023,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   // instead of sending an action name the runtime does not have.
   if (sub === "eval" || sub === "evaluate" || sub === "exec" || sub === "js") {
     throw new CliUsageError(
-      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
+      `${BRAND.NAME}'s browser does not run page JavaScript for agents. Read the page with \`daex browser text --tab <tab-id> --text\`, \`daex browser console --tab <tab-id> --text\`, or \`daex browser snapshot --tab <tab-id> --text\`, then act with click, fill, type, select-option, scroll, key or wait.`,
     );
   }
   return refuseUnknownSubcommand("browser", "built_in_browser", sub);
@@ -28071,6 +28356,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
           : VALUE_CARRIER_FLAGS;
   if (hasHelpFlag(args, helpCarriers)) {
     const helpKey = helpKeyWithSubcommand(primaryHelpKey, args);
+    const batchHelp = cuaBatchHelp(helpKey);
+    if (batchHelp) return buildHelpPlan(batchHelp, helpCatalogTopic(helpKey), options);
     if (primaryHelpKey === "expo") {
       return buildHelpPlan(buildExpoHelp(args), helpCatalogTopic(helpKey), options);
     }
@@ -28095,6 +28382,8 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     const subtopic = topics[1];
     const helpKey = subtopic ? helpKeyWithSubcommand(key, [subtopic]) : key;
     const nestedHelpArgs = subtopic ? topics.slice(1) : [];
+    const batchHelp = cuaBatchHelp(helpKey);
+    if (batchHelp) return buildHelpPlan(batchHelp, helpCatalogTopic(helpKey), options);
     if (key === "expo") {
       return buildHelpPlan(buildExpoHelp(nestedHelpArgs), helpCatalogTopic(helpKey), options);
     }
@@ -28149,6 +28438,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return {
       kind: "project-icon-worker",
       rootPath: rest[0] ?? "",
+      ...(rest[2] === "batch" ? { additionalRoots: rest.slice(3, 8) } : {}),
       ...(recordMode ? { recordMode } : {}),
     };
   }
@@ -28583,7 +28873,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     return buildIntegrationsPlan(args);
   if (primary === "cloud") {
     // The server runs this before a stop; it's for this computer's own brain.
-    if (!cliCloudEnabled) throw new CliUsageError(`Unknown command '${primary}'. Run 'daex help'.`);
+    if (!cliCloudEnabled) throw new CliUsageError(unknownCommandMessage(primary));
     const buildOnComputerPlan = CLOUD_ON_COMPUTER_PLANS.get(firstPositional([...args]) ?? "");
     if (buildOnComputerPlan) return buildOnComputerPlan(args);
     return buildCloudPlan(args);
@@ -28613,7 +28903,17 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
   if (command[command.indexOf(primary) - 1] === "--project") {
     throw new CliUsageError(`Unknown command '--project ${primary}'. Did you mean --project-root ${primary}? Run 'daex help'.`);
   }
-  throw new CliUsageError(`Unknown command '${primary}'. Run 'daex help'.`);
+  throw new CliUsageError(unknownCommandMessage(primary));
+}
+
+/** `Unknown command 'aple'. Did you mean apple?`: the nearest command or alias, when one is close. */
+function unknownCommandMessage(primary: string): string {
+  const lower = primary.toLowerCase();
+  // Only commands this build runs: a hidden one (`cloud` while it is off) is never offered.
+  const known = [...Object.keys(HELP_BY_COMMAND), ...Object.keys(CLI_COMMAND_ALIASES), "expo", "help", "version"]
+    .filter((key) => key !== lower && (cliCloudEnabled || (key !== "cloud" && !key.startsWith("cloud "))));
+  const near = primary.startsWith("-") ? null : nearestFlag(lower, known);
+  return `Unknown command '${primary}'.${near ? ` Did you mean ${near}?` : ""} Run 'daex help'.`;
 }
 
 function buildGithubPlan(args: string[]): CliPlan {
@@ -28688,6 +28988,12 @@ function buildCursorPlan(args: string[]): CliPlan {
   return { kind: "cursor-cloud", rest: args };
 }
 
+/** The OS temp folder itself (`os.tmpdir()`, and `/tmp` on macOS and Linux), by real path. */
+function isTempFolderRoot(dir: string): boolean {
+  const temps = [os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"])];
+  return temps.some((temp) => pathsEqual(realpathIfExists(temp), realpathIfExists(dir)));
+}
+
 function findProjectRoots(startDir: string): {
   projectRoot: string;
   workspaceRoot: string;
@@ -28701,11 +29007,23 @@ function findProjectRoots(startDir: string): {
   if (linkedLane) return linkedLane;
 
   let cursor = canonicalStart;
+  // A `.ade` folder that holds no project (a tool's notes committed in an app
+  // subfolder, as `apps/ios/.ade/`) is passed over for the project above it,
+  // as the fast path's registry walk does, but never past a repository of its
+  // own: an app inside a nested repository is that repository's.
+  let stray: string | null = null;
   while (true) {
     // A repo under a Windows profile from WSL or under a DAEX Cloud Mac's `~/drive`
     // (which holds `~/drive/.ade` and `~/drive/.daex/{boot,env}.sh`) must not resolve there.
-    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor)) {
-      return { projectRoot: cursor, workspaceRoot: cursor };
+    // Nor the temp folder itself: a stray `.ade` there (a throwaway run) made all of it the project of an app in it.
+    if (hasAdeDirIn(cursor) && !isAdeInstallHome(cursor) && !isTempFolderRoot(cursor)) {
+      if (!holdsNestedProjectState(cursor) && !fs.existsSync(path.join(cursor, ".git"))) {
+        stray ??= cursor;
+      } else {
+        return { projectRoot: cursor, workspaceRoot: cursor };
+      }
+    } else if (stray && fs.existsSync(path.join(cursor, ".git"))) {
+      break;
     }
     const parent = path.dirname(cursor);
     if (parent === cursor) break;
@@ -28724,6 +29042,11 @@ function findProjectRoots(startDir: string): {
     // silently treating the cwd as the project. Trusting is the user's call.
     const ownership = parseGitOwnershipError(String(git.stderr ?? ""));
     if (ownership) process.stderr.write(`daex: ${gitOwnershipMessage(ownership)}\n`);
+  }
+  // The stray folder stands for its project only when no repository holds it.
+  const realGitRoot = gitRoot ? realpathIfExists(path.resolve(gitRoot)) : null;
+  if (stray && !(realGitRoot && isPathInside(stray, realGitRoot) && !pathsEqual(stray, realGitRoot))) {
+    return { projectRoot: stray, workspaceRoot: stray };
   }
   const fallback = gitRoot ? path.resolve(gitRoot) : path.resolve(startDir);
   return { projectRoot: fallback, workspaceRoot: fallback };
@@ -28801,6 +29124,11 @@ async function runAccountMachineConnect(
       });
     }
     paired = unwrapped;
+  } catch (error) {
+    if (!(error instanceof Error) || !/account\.pairMachine requires the cto role/i.test(error.message)) throw error;
+    throw new CliUsageError(
+      `Already paired? Use --machine ${quoteShellArg(plan.machine)}. For new pairing, run daex machines connect from your terminal.`,
+    );
   } finally {
     await connection.close();
   }
@@ -28908,7 +29236,7 @@ function checkGitHubReadiness(projectRoot: string): ReadinessCheck {
     nextAction: ready
       ? undefined
       : hasGitHubRemote
-        ? "Run gh auth login or set DAEX_GITHUB_TOKEN/GITHUB_TOKEN for headless PR workflows."
+        ? `Connect GitHub in ${BRAND.NAME}, or run gh auth login or set DAEX_GITHUB_TOKEN/GITHUB_TOKEN for headless PR workflows.`
         : `Add a GitHub origin remote if this project should use ${BRAND.NAME} PR workflows.`,
     details: {
       ghInstalled,
@@ -30450,8 +30778,11 @@ export function readOnlyPlainFolderRefusal(plan: CliPlan & { kind: "execute" }, 
   if (!shouldAutoRegisterProjectForPlan(plan)) return null;
   if (!plan.steps.every(stepOnlyReads)) return null;
   if (!isPlainStandaloneFolder(projectRoot)) return null;
+  if (!fs.existsSync(projectRoot)) {
+    return `The folder ${quoteShellArg(projectRoot)} does not exist, so ${BRAND.NAME} read nothing. Check its name, or run this from a project folder.`;
+  }
   return `${projectRoot} is not a ${BRAND.NAME} project and is in no git repository, so ${BRAND.NAME} did not read it or make it a project. `
-    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${projectRoot}\`.`;
+    + `Run this from a project folder (or pass --project-root <folder>), or make this folder one with \`${BRAND.CLI} projects add ${quoteShellArg(projectRoot)}\`.`;
 }
 
 /**
@@ -30485,12 +30816,27 @@ function projectNotRegisteredMessage(input: {
  * in belongs to a different project: the command uses the inherited one,
  * which a caller pointing `--socket` at another brain rarely means.
  */
-function inheritedProjectRootConflict(options: Pick<GlobalOptions, "projectRoot">, cwd = process.cwd()): { inherited: string; here: string } | null {
+function inheritedProjectRootConflict(
+  options: Pick<GlobalOptions, "projectRoot">,
+  explicitSocket: boolean,
+): { inherited: string; here: string } | null {
   if (options.projectRoot != null) return null;
+  // Only parsed project options confirm an explicit socket. For a socket
+  // inherited from the shell, keep the existing advisory behavior.
+  if (!explicitSocket) {
+    const argv = process.argv.slice(2);
+    if (argv.some((token) => /^--(?:project-root|root|workspace-root)(?:=|$)/.test(token))) return null;
+    try {
+      const primary = (parseCliArgs(argv).command[0] ?? "").toLowerCase();
+      if (primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple") return null;
+    } catch {
+      // Still warn when raw arguments are unavailable.
+    }
+  }
   const envRoot = process.env.ADE_PROJECT_ROOT?.trim();
   if (!envRoot) return null;
   const inherited = path.resolve(envRoot);
-  const here = findProjectRoots(cwd).projectRoot;
+  const here = findProjectRoots(process.cwd()).projectRoot;
   return pathsEqual(realpathIfExists(here), realpathIfExists(inherited)) ? null : { inherited, here };
 }
 
@@ -31320,6 +31666,15 @@ async function createConnection(
     null;
   const legacySocketPath = explicitEndpoint || layout.socketPath;
   const autoRegisterProject = args.autoRegisterProject ?? true;
+  // Refuse before opening either socket, including the legacy fallback.
+  const conflict = explicitEndpoint && autoRegisterProject && !options.headless
+    ? inheritedProjectRootConflict(options, Boolean(socketPathOverride)) : null;
+  if (socketPathOverride && conflict && fs.existsSync(conflict.inherited)) {
+    throw new CliToolError(
+      `--socket inherited ADE_PROJECT_ROOT=${conflict.inherited}. Confirm the project with --project-root <folder> (here: ${conflict.here}).`,
+      conflict,
+    );
+  }
   /** Why the machine brain was not used, for a live-only call that then has nowhere to go. */
   let machineConnectError: unknown = null;
   /** The refusal for a live-only `feature` that reached no brain, with the reason when one is known. */
@@ -31359,7 +31714,6 @@ async function createConnection(
       if (autoRegisterProject) {
         // `--socket` at another brain with an inherited root that is not this
         // folder's project: say which one the command uses.
-        const conflict = explicitEndpoint ? inheritedProjectRootConflict(options) : null;
         if (conflict) {
           process.stderr.write(
             `daex: using ADE_PROJECT_ROOT=${conflict.inherited} (inherited), not this folder's ${conflict.here}. `
@@ -31666,63 +32020,6 @@ async function resolveMachineRuntimeSocketPath(
     process.env.ADE_RUNTIME_SOCKET_PATH?.trim() ||
     resolveReachableMachineRuntimeSocketPath();
   return normalizeRuntimeSocketPath(rawSocketPath);
-}
-
-type MachineRuntimeInfo = {
-  version: string | null;
-  buildHash: string | null;
-  defaultRole: string | null;
-  packageChannel: string | null;
-  projectRoot: string | null;
-  pid: number | null;
-  uptimeMs: number | null;
-  /** What the brain runs (its SEA `ade` or cli.cjs); null from brains before v1.2.126. */
-  cliEntryPath?: string | null;
-  /** The runtime protocol range the brain speaks (`isRuntimeProtocolCompatible`). */
-  minCompatibleProtocol?: number | null;
-  protocolVersion?: number | null;
-  /** The installed desktop app's version; null with no app, or from brains before v1.2.126. */
-  desktopAppVersion?: string | null;
-};
-
-function readMachineRuntimeInfo(value: unknown): MachineRuntimeInfo {
-  if (!isRecord(value) || !isRecord(value.runtimeInfo)) {
-    return {
-      version: null,
-      buildHash: null,
-      defaultRole: null,
-      packageChannel: null,
-      projectRoot: null,
-      pid: null,
-      uptimeMs: null,
-      cliEntryPath: null,
-    };
-  }
-  const pid = value.runtimeInfo.pid;
-  const uptimeMs = value.runtimeInfo.uptimeMs;
-  return {
-    version: asString(value.runtimeInfo.version),
-    buildHash: asString(value.runtimeInfo.buildHash),
-    defaultRole: normalizeAdeRuntimeRole(value.runtimeInfo.defaultRole),
-    packageChannel: asString(value.runtimeInfo.packageChannel),
-    projectRoot: asString(value.runtimeInfo.projectRoot),
-    pid:
-      typeof pid === "number" && Number.isFinite(pid) && pid > 0
-        ? Math.floor(pid)
-        : null,
-    uptimeMs:
-      typeof uptimeMs === "number" && Number.isFinite(uptimeMs) && uptimeMs >= 0
-        ? Math.floor(uptimeMs)
-        : null,
-    cliEntryPath: asString(value.runtimeInfo.cliEntryPath),
-    minCompatibleProtocol: finiteRuntimeInteger(value.runtimeInfo.minCompatibleProtocol),
-    protocolVersion: finiteRuntimeInteger(value.runtimeInfo.protocolVersion),
-    desktopAppVersion: asString(value.runtimeInfo.desktopAppVersion),
-  };
-}
-
-function finiteRuntimeInteger(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? Math.floor(value) : null;
 }
 
 function canRuntimeDefaultRoleServe(
@@ -32644,10 +32941,12 @@ async function runRuntimeCommand(
   // is no watchdog. It reads a file and, at most, kills one pid.
   if (sub === "watchdog-check") {
     const { runBrainWatchdogCheck } = await import("./services/runtime/brainWatchdogCheck");
-    const { kickstartLaunchdServiceAfterExit } = await import("./serviceManager/installLaunchd");
+    const { kickstartLaunchdService, kickstartLaunchdServiceAfterExit } = await import("./serviceManager/installLaunchd");
     return runBrainWatchdogCheck({
       runtimeDir: resolveMachineAdeLayout().runtimeDir,
       restartService: process.platform === "darwin" ? kickstartLaunchdServiceAfterExit : undefined,
+      // launchd leaves a brain that exited 0 stopped; only the clean idle exit should.
+      startStoppedService: process.platform === "darwin" ? () => kickstartLaunchdService() : undefined,
     });
   }
 
@@ -32669,20 +32968,7 @@ async function runRuntimeCommand(
           options,
         );
         const endpointNote = describeMachineEndpointName({ socketOverride, socketPath, answered: true });
-        return {
-          ok: true,
-          running: true,
-          socketPath,
-          ...(endpointNote ? { endpointNote: endpointNote.text } : {}),
-          version: runtimeInfo.version,
-          desktopAppVersion: runtimeInfo.desktopAppVersion ?? null,
-          buildHash: runtimeInfo.buildHash,
-          defaultRole: runtimeInfo.defaultRole,
-          packageChannel: runtimeInfo.packageChannel,
-          projectRoot: runtimeInfo.projectRoot,
-          pid: runtimeInfo.pid,
-          message: `${BRAND.NAME} runtime endpoint is running.`,
-        };
+        return runningRuntimeStatus(runtimeInfo, socketPath, endpointNote);
       } finally {
         client.close();
       }
@@ -33508,20 +33794,8 @@ async function launchDetachedDesktopApp(
   executablePath: string,
   appName: string,
 ): Promise<Record<string, unknown>> {
-  // The installed CLI wrapper runs ADE.exe as Node. Carrying this flag into
-  // the child would launch another CLI process instead of the desktop UI.
-  // The other host-only keys (the brain's compile cache included) stay behind too.
-  const env = stripHostRuntimeEnv({ ...process.env });
-  // An AppImage CLI's own markers: the first would start another CLI, not the
-  // window, and the others would make a .deb app believe it is that AppImage.
-  delete env.ADE_APPIMAGE_CLI;
-  delete env.APPIMAGE;
-  delete env.APPDIR;
-  // Electron reads this to decide whether to attach to the caller's console;
-  // the launched app keeps the caller's choice, as it did before the strip.
-  if (process.env.ELECTRON_NO_ATTACH_CONSOLE !== undefined) {
-    env.ELECTRON_NO_ATTACH_CONSOLE = process.env.ELECTRON_NO_ATTACH_CONSOLE;
-  }
+  // The installed CLI wrapper runs ADE.exe as Node; the app must not start as one.
+  const env = guiAppLaunchEnv();
   return await new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
@@ -33577,7 +33851,7 @@ async function runDesktopCommand(rest: string[]): Promise<unknown> {
   }
 
   if (process.platform === "darwin") {
-    const result = spawnSync("open", ["-a", appName], { encoding: "utf8" });
+    const result = spawnSync("open", ["-a", appName], { encoding: "utf8", env: guiAppLaunchEnv() });
     const detail =
       typeof result.stderr === "string" && result.stderr.trim()
         ? result.stderr.trim()
@@ -33873,6 +34147,19 @@ async function runServe(
   // is connected.
   const runtimeProfile = parseRuntimeProfile(readValue(args, ["--profile"]));
   const embedded = runtimeProfile === "embedded";
+  // The launchd job's own brain is starting, so the clean idle exit record its
+  // predecessor left no longer describes the service. Cleared before anything
+  // that can fail, so a start that dies before its endpoint binds never leaves
+  // the record behind to keep the macOS watchdog (the record's only reader
+  // that restarts anything) away. Only that brain: a hand-run or rejected
+  // `serve` against the same home must leave the record alone, and every
+  // other brain clears it once it owns the endpoint (below).
+  // (`--install-service` returned above: an installer must still see a
+  // predecessor mid-exit.)
+  if (!embedded && process.platform === "darwin" && process.ppid === 1 && readRuntimeParentPid() == null) {
+    const { ADE_RUNTIME_SERVICE_NAME } = await import("./serviceManager/common");
+    if (process.env.XPC_SERVICE_NAME === ADE_RUNTIME_SERVICE_NAME) clearIdleExitRecordReported();
+  }
   // The SDK host's per-spawn secret. Taken out of the environment here, before
   // this runtime starts anything (provider CLIs, agents, the `ade` shim) that
   // would inherit it: whoever holds it may manage the end user's accounts and
@@ -34012,6 +34299,8 @@ async function runServe(
   let stopBrainLoopWatchdog: (() => void) | null = null;
   let brainStallProfiler: BrainStallProfiler | null = null;
   let stopBrainHeartbeat: (() => void) | null = null;
+  let stopWakeMemoryReadIn: (() => void) | null = null;
+  let stopMachineWakeWatch: (() => void) | null = null;
   let stopBrainFreshnessMonitor: (() => void) | null = null;
   let stopBrainQuietAutoUpdater: (() => void) | null = null;
   // Built much later than the watchdog that feeds it: the memory mitigation may
@@ -34189,6 +34478,7 @@ async function runServe(
   // service again.
   setSentryUserResolver(() => brainProductAnalytics.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: brainProductAnalytics, surface: "api" }));
+  connectCuaAnalytics(brainProductAnalytics, "api");
   /**
    * The brain's half of automatic diagnostics. It shares the desktop's consent
    * flag and daily budget on disk, and reads the machine's credential store, so
@@ -34359,7 +34649,36 @@ async function runServe(
   }
   // Only the machine brain publishes the machine heartbeat; see the helper.
   const servesMachineEndpoint = servesMachineRuntimeEndpoint(rawSocketPath, machineRuntimeNames);
+  /**
+   * A sign that this machine just woke, from whichever source saw it; signs of
+   * the same wake count once. Catch-up work waits for the wake to settle
+   * (`wakeSettle.ts`), and on a DAEX Cloud computer the idle release holds
+   * (`brainIdleMemory.ts`): right after a wake the links from before the
+   * sleep close, which would otherwise read as "nobody is connected" and start
+   * a full collection in the middle of the rush.
+   */
+  const onMachineWake = (source: string): void => {
+    noteMachineWake(source);
+    if (!isAdeCloudComputer()) return;
+    void import("./services/runtime/brainIdleMemory").then(
+      (idle) => idle.holdIdleReleaseAfterWake(),
+      (error) => headlessProjectLogger.warn("brain.wake_idle_hold_failed", { error: error instanceof Error ? error.message : String(error) }),
+    );
+  };
   if (servesMachineEndpoint) {
+    setWakeSettleLogger(headlessProjectLogger);
+    // The brain's one wake monitor: within a second on a DAEX Cloud computer
+    // (`ADE_SUSPEND_GAP_TICK_MS=1000`), and at once when the desktop announces a resume.
+    const { borrowSharedMachinePowerSource } = await import("./services/power/sharedMachinePowerMonitor");
+    stopMachineWakeWatch = borrowSharedMachinePowerSource().subscribe((event) => {
+      if (event.kind === "resume") onMachineWake("power_monitor");
+    });
+    // A DAEX Cloud computer's memory comes back slowly after a wake: another
+    // thread reads it back in so the main thread is not left touching it page by page (`wakeMemoryReadIn.ts`).
+    if (isAdeCloudComputer() && !isAdeCloudMac()) {
+      const { startWakeMemoryReadIn } = await import("./services/runtime/wakeMemoryReadIn");
+      stopWakeMemoryReadIn = startWakeMemoryReadIn({ logger: headlessProjectLogger });
+    }
     stopBrainHeartbeat = startBrainHeartbeat({
       runtimeDir: layout.runtimeDir,
       warn: (event, meta) => headlessProjectLogger.warn(event, meta),
@@ -34709,7 +35028,6 @@ async function runServe(
   const cloudKeepAwakeModule = !embedded && servesMachineEndpoint
     ? await import("./services/power/cloudKeepAwake")
     : null;
-  const idleMemoryModule = cloudKeepAwakeModule ? await import("./services/runtime/brainIdleMemory") : null;
   // A DAEX Cloud Mac: the drive's scripts come to this build's, and its screen gets its grants.
   const cloudMacRuntimeRoot = process.env.ADE_RUNTIME_ROOT?.trim();
   if (!embedded && servesMachineEndpoint && isAdeCloudMac() && cloudMacRuntimeRoot) {
@@ -34746,6 +35064,14 @@ async function runServe(
     // prompt it had. Signed out, or an account with no saved answer: withheld.
     // `createCloudBrainAccess` replaces this hook with the one that asks.
     useCloudAccessMemory(path.join(layout.adeDir, "cloud-access.json"));
+    // Read by the account publisher below; written when an agent runs here.
+    // "No agent yet" only on an install this build sees from a fresh start:
+    // no project and no personal chat. One used before stays unknown.
+    startChatStartedMarker(chatStartedMarkerFile(layout.adeDir), () => {
+      const personalChatsState = layout.personalChatsStateRoot ?? path.join(layout.adeDir, "personal-chats", "state");
+      return projectRegistry.list().length === 0
+        && (!fs.existsSync(personalChatsState) || fs.readdirSync(personalChatsState).length === 0);
+    });
     let rememberedDirectory: string | null | undefined;
     setAgentSkillAccessRefresh(() => {
       const status = brainAccountAuthService.getStatus();
@@ -35398,7 +35724,7 @@ async function runServe(
         },
         // Right after a wake, the links from before the sleep close and memory comes back slowly:
         // no idle memory release and no stop of an idle agent for two minutes (`brainIdleMemory.ts`).
-        onWakeSign: () => idleMemoryModule?.holdIdleReleaseAfterWake(),
+        onWakeSign: () => onMachineWake("cloud_keep_awake"),
         // Messages queued for its chats while it slept go now. The freeze of the person's Sleep ends first.
         // Its chats' timers stopped with the machine: armed again, a check due after the timed wake fires on time.
         onWoke: () => {
@@ -35521,6 +35847,7 @@ async function runServe(
       }
     : null;
   const createHeadlessProjectScaffoldService = async () => {
+    const { createProjectScaffoldService } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
     const stores = syncEnabled ? machineAccountStoresForRecords() : null;
     const { createHeadlessAccountVaultBridge } = stores
       ? await import("./services/account/accountRuntimeLifecycle")
@@ -35979,6 +36306,8 @@ async function runServe(
   sharedSyncListener?.onLoopbackStatusChanged(() => {
     accountMachinePublisher?.requestPublishAfterCurrentAttempt();
   });
+  // The first agent run here reaches the directory now, not at the next beat.
+  onChatStarted(() => accountMachinePublisher?.requestPublishAfterCurrentAttempt());
   /** Set below; a project scope took sync hosting over from the projectless brain. */
   let releaseProjectlessHostLease: () => void = () => {};
   /** Set below; starts hosting the newest project, with no repair override. */
@@ -36620,6 +36949,22 @@ async function runServe(
   let resolveDone: (() => void) | null = null;
   /** Set before `finish()` when the brain stops because something failed. */
   let stoppingOnFailure = false;
+  /**
+   * Set before `finish()` by the clean idle exit only: the one stop that exits
+   * 0, which every supervisor leaves stopped (`brainCleanIdleExit.ts`).
+   */
+  let cleanIdleExitRequested = false;
+  /**
+   * Whether the channel's service started this brain, read once after the
+   * endpoint binds. Until then (and when the manager did not answer) it is
+   * null, which the exit code reads as supervised; a macOS brain whose parent
+   * is not launchd is known not to be the service's from the start.
+   */
+  let serviceSupervised: boolean | null = process.platform === "darwin" && process.ppid !== 1 ? false : null;
+  const orderlyExitCode = (): number => brainOrderlyExitCode({
+    cleanIdleExit: cleanIdleExitRequested,
+    supervised: embedded || readRuntimeParentPid() != null ? false : serviceSupervised,
+  });
 
   /**
    * `requested`: someone asked this brain to stop (a signal from the service
@@ -36744,10 +37089,10 @@ async function runServe(
       updateInstallMode: () => readDesktopUpdateInstallMode(),
       // The app this brain reports as `desktopAppVersion`, on every platform.
       installedApp: async () => {
-        const { readInstalledDesktopApp } = await import(
+        const { readInstalledDesktopAppEffective } = await import(
           "../../desktop/src/main/services/native/nativeHelperPaths"
         );
-        return readInstalledDesktopApp();
+        return readInstalledDesktopAppEffective();
       },
       // "Stable / Beta" pressed on another computer (`machine.switchUpdateTrack`).
       trackSwitch: {
@@ -37122,7 +37467,7 @@ async function runServe(
     // any cloud approval card asked during boot or from `cloud.call` finds its
     // asking chat immediately.
     const scopedChats = crossScopeChats;
-    const { setCloudCardChatLocator } = await import("../../desktop/src/main/services/adeActions/registry");
+    const { setCloudCardChatLocator } = await import("../../desktop/src/main/services/adeActions/cloudChatHooks");
     setCloudCardChatLocator(async (chatSessionId) => {
       const located = await scopedChats.locateChat(chatSessionId, { boot: false });
       const chat = located?.runtime.agentChatService;
@@ -37159,13 +37504,16 @@ async function runServe(
     // start and then hourly deletes copies unused for a week and copies whose
     // chat its own machine says is deleted or archived.
     const sweepWorkCopies = async (): Promise<void> => {
-      const [{ sweepMachineRemoteWork }, { sweepRemoteWorkScratch }, { parseForeignCallerSessionId }] = await Promise.all([
+      const [{ sweepMachineRemoteWork, remoteWorkLaneDrivesDevice }, { sweepRemoteWorkScratch }, { sweepRemoteFolderCopies }, { parseForeignCallerSessionId }] = await Promise.all([
         import("../../desktop/src/main/services/remoteWork/remoteWorkCopyService"),
         import("../../desktop/src/main/services/remoteWork/remoteWorkScratch"),
+        import("../../desktop/src/main/services/remoteWork/remoteWorkFolders"),
         import("../../desktop/src/shared/runtimeClientNames"),
       ]);
       // `--scratch` folders a restart left behind.
       sweepRemoteWorkScratch(undefined, headlessProjectLogger);
+      // People's own app folders from other machines, unused for a week; never one whose simulator is in use.
+      sweepRemoteFolderCopies({ logger: headlessProjectLogger, inUse: remoteWorkLaneDrivesDevice });
       await sweepMachineRemoteWork({
         logger: headlessProjectLogger,
         ownerGone: async (owner) => {
@@ -37203,15 +37551,15 @@ async function runServe(
     // DAEX Scouts' registry (`botsRegistry.call`, `daex scouts …`): through the
     // scouts host's own store, so a write is heard at once (status events, the
     // asks waiting for a cloud home) and a dev brain's own account stores answer too.
-    const { readBotRegistryChange, readBotRegistryWrite, isBotDeleteWrite } = await import("../../desktop/src/main/services/bots/botRegistryWrites");
+    const { readBotRegistryChange, readBotRegistryWrite, isBotDeleteWrite, isBotScoutRegistryWrite } = await import("../../desktop/src/main/services/bots/botRegistryWrites");
     const registry = scouts.registry;
     const bots = {
       list: () => registry.read(),
       registryWrite: async (args?: unknown) => {
         const raw = isRecord(args) && "write" in args ? args.write : args;
-        // One part of one scout, or the account's pins (`daex scouts pin`).
+        // One part of one scout, or the account's pins and groups (`daex scouts pin`, the app's rail).
         const change = readBotRegistryChange(raw);
-        if (change.part !== "pins" && isBotDeleteWrite(change)) throw new Error(`Only the user deletes a ${BRAND.BOT_NOUN} (bots.deleteBot).`);
+        if (isBotScoutRegistryWrite(change) && isBotDeleteWrite(change)) throw new Error(`Only the user deletes a ${BRAND.BOT_NOUN} (bots.deleteBot).`);
         await registry.write([change]);
         return { saved: true };
       },
@@ -38248,6 +38596,7 @@ async function runServe(
       },
       disposeScopesOnDispose: false,
       onShutdown: () => finish({ requested: true }),
+      exitRequestCode: () => orderlyExitCode(),
     })), { logger: headlessProjectLogger, peerDeviceId: context?.peerDeviceId ?? null });
   clearSyncRuntimeRpcHandlerFactory = setSyncRuntimeRpcHandlerFactory(createHandler);
   // An embedded runtime belongs to the process that spawned it. On POSIX an
@@ -38946,6 +39295,8 @@ async function runServe(
     const restartCause = brainRestartCause();
     if (restartCause) headlessProjectLogger.info("brain.restart_cause", restartCauseLogFields(restartCause));
     if (writesBrainRun) enableLiveTurnProjectsRecord({ runtimeDir, socketPath: serveSocketPath });
+    // This brain owns the endpoint now: the watchdog judges it from here on.
+    if (writesBrainRun) clearIdleExitRecordReported();
   }
   // A signal means launchd/systemd or an installer wants this brain gone.
   // Graceful disposal can wedge on live agent/PTY children; a wedged brain
@@ -38953,7 +39304,9 @@ async function runServe(
   // sync singleton, so force the exit if disposal does not finish in time.
   const finishFromSignal = () => {
     finish({ requested: true });
-    const timer = setTimeout(() => process.exit(0), 10_000);
+    // Not 0 for a service brain: a supervisor restarts on any other code, and a
+    // stop it asked for itself (bootout, `systemctl stop`) is not restarted anyway.
+    const timer = setTimeout(() => process.exit(orderlyExitCode()), 10_000);
     timer.unref();
   };
   let stopSignalsHandled = false;
@@ -38993,9 +39346,6 @@ async function runServe(
     });
     const { createBrainAccountMachinePublisherService } = await import(
       "./services/account/accountMachinePublisherService"
-    );
-    const { borrowSharedMachinePowerSource } = await import(
-      "./services/power/sharedMachinePowerMonitor"
     );
     // Match the active sync-host/desktop project priority so a project Clerk
     // issuer cannot send the brain to a different directory Worker.
@@ -39178,12 +39528,6 @@ async function runServe(
         secretsDir: layout.secretsDir,
         runningVersion: VERSION,
         projectRoots: accountProjectRoots,
-        // The one monitor this brain has, shared with the chat service and with
-        // the desktop's forwarded suspend beat. Borrowed rather than owned: the
-        // publisher is rebuilt on every sync-host handoff, and disposing the
-        // machine's power tracking along with it would leave chats blind to
-        // sleep until the next one started.
-        powerSource: borrowSharedMachinePowerSource(),
         isSyncEnabled: () => syncEnabled,
         logger: headlessProjectLogger,
         getSnapshot: async () => {
@@ -39823,6 +40167,146 @@ async function runServe(
       },
     });
   })().catch(() => () => {});
+  // The clean idle exit: after the desktop quits, a brain the service started
+  // with nothing to do and nobody who could reach it leaves (exit 0, which the
+  // service leaves stopped). The next desktop launch, `daex` command or
+  // deeplink starts it again through the service manager.
+  const stopCleanIdleExitMonitor = await (async () => {
+    if (embedded || !writesBrainRun) return () => {};
+    const [
+      { isRuntimeServiceMainProcess },
+      idleMemory,
+      { activeRemoteRunCount },
+      { isMachineUpdateInFlight },
+      { createAccountOtherMachinesReader },
+      { countHostedLaneSharesOnDisk },
+    ] = await Promise.all([
+      import("./serviceManager"),
+      import("./services/runtime/brainIdleMemory"),
+      import("./services/remoteMcp/remoteMcpRunner"),
+      import("./services/runtime/machineUpdateInFlight"),
+      import("./services/account/accountOtherMachines"),
+      import("./services/sync/headlessHostedLaneShares"),
+    ]);
+    try {
+      serviceSupervised = isRuntimeServiceMainProcess();
+    } catch (error) {
+      // Unknown: stops still exit 75 (restarted); the idle exit stays off.
+      serviceSupervised = null;
+      headlessProjectLogger.warn("brain.clean_idle_exit_supervision_unknown", { error: error instanceof Error ? error.message : String(error) });
+    }
+    if (serviceSupervised !== true || isAdeCloudComputer()) return () => {};
+    // A fact that cannot be read holds the brain; report each kind once per
+    // process, not on every look.
+    const reportedReadFailures = new Set<string>();
+    const reportReadFailure = (fact: string, error: unknown): void => {
+      if (reportedReadFailures.has(fact)) return;
+      reportedReadFailures.add(fact);
+      captureError(error, {
+        level: "warning",
+        tags: { area: "brain_idle_exit", step: "read_fact", fact },
+        fingerprint: ["brain_idle_exit", "read_fact_failed", fact],
+      });
+    };
+    // The account's other machines, for a signed-in brain whose every local
+    // fact is clear.
+    const readAccountOtherMachines = createAccountOtherMachinesReader({
+      account: brainAccountAuthService,
+      secretsDir: layout.secretsDir,
+      directoryBaseUrl: () => getSharedAccountDirectoryBaseUrl({
+        projectRoots: () => projectRegistry.list().map((record) => record.rootPath),
+      }),
+    });
+    const readFacts = () => readBrainCleanIdleExitFacts({
+      supervised: () => serviceSupervised,
+      embedded,
+      cloudComputer: isAdeCloudComputer,
+      presence: idleMemory.readBrainClientPresence,
+      openConnections: () => hasActiveHeadlessConnections(states),
+      // Read lazily so a scope that is not up is never started by asking.
+      bootedRuntimes: async () => {
+        const personal = typeof personalChatScope.bootedRuntime === "function" ? await personalChatScope.bootedRuntime() : null;
+        const bots = botsScopeForTimers ? await botsScopeForTimers.bootedRuntime().catch(() => null) : null;
+        return [...scopeRegistry.listReady().map((scope) => scope.runtime), ...(personal ? [personal] : []), ...(bots ? [bots] : [])];
+      },
+      readActivity: () => readMachineRuntimeActivitySummary({
+        projectRegistry,
+        scopeRegistry,
+        personalChatScope,
+        botsScope: botsScopeForTimers,
+        includeNextScheduledWake: true,
+        freshScheduledWake: true,
+      }),
+      activeRemoteRuns: activeRemoteRunCount,
+      commandIdle: () => currentBrainLoopWatchdogCommand() === "idle",
+      pairedDevices: () => brainMachineSyncStores.pairingStore.countPairingRecords(),
+      // Ownership, not usability: an expired or unreadable session still holds
+      // the brain for the phone and the account's other computers.
+      accountSignedIn: () => accountSessionRetainsMachineOwnership(brainAccountAuthService.getStatus())
+        || brainAccountUserId() != null,
+      accountOtherMachines: readAccountOtherMachines,
+      // Every registered project, open or not: a guest's claim opens a closed one.
+      hostedLaneShares: () => countHostedLaneSharesOnDisk(projectRegistry.list().map((record) => record.rootPath)),
+      // `scouts` is null here only when their optional start failed: unknown, not none.
+      scouts: () => (scouts ? scouts.registry.read().bots.length : null),
+      updateInFlight: isMachineUpdateInFlight,
+      onReadFailed: reportReadFailure,
+    }).catch((error: unknown) => {
+      reportReadFailure("facts", error);
+      throw error;
+    });
+    return startBrainCleanIdleExitMonitor({
+      readFacts,
+      onDesktopQuitNoted: idleMemory.onDesktopQuitNoted,
+      readQuitNotedAtMs: () => idleMemory.readBrainClientPresence().desktopQuitNotedAtMs,
+      logger: { info: (event, fields) => headlessProjectLogger.info(event, fields) },
+      // Content-free and closed; one per quit, and the same outcome at most
+      // every four hours (flushed before the process exits).
+      report: (outcome) => brainProductAnalytics.captureInternal({
+        event: "ade_feature_used",
+        surface: "cli",
+        properties: { feature: "updates", action: "brain_idle_exit", outcome, mode: "automatic" },
+        dedupeKey: `updates:brain_idle_exit:${outcome}`,
+        minimumIntervalMs: 4 * 60 * 60_000,
+      }),
+      stillClear: () => {
+        const presence = idleMemory.readBrainClientPresence();
+        return presence.desktopQuitNotedAtMs != null
+          && presence.desktopClients === 0
+          && presence.remoteClients === 0
+          && !hasActiveHeadlessConnections(states);
+      },
+      onExit: () => {
+        // Another stop already under way (a restart request, a signal) keeps
+        // its own exit code: turning it into 0 would leave a restart stopped.
+        if (done) return false;
+        // The record goes first, before the teardown closes the endpoint: an
+        // app relaunched or a `daex` command run mid-exit finds this pid named
+        // there and waits for it to go (`awaitBrainCleanIdleExit`) instead of
+        // stopping it. Without the record every supervisor would restart the
+        // brain, so it does not leave at all.
+        try {
+          writeBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()), { pid: process.pid, ts: Date.now(), reason: "clean_idle_exit" });
+        } catch (error) {
+          headlessProjectLogger.warn("brain.clean_idle_exit_record_failed", { error: error instanceof Error ? error.message : String(error) });
+          return false;
+        }
+        cleanIdleExitRequested = true;
+        // The decision line survives a teardown that dies before the batched write.
+        try {
+          headlessProjectLogger.flushSync?.();
+          idleMemory.flushBrainIdleMemoryLog();
+        } catch {
+          // Logging only.
+        }
+        finish();
+        // Bounded like a stop signal's teardown, so an installer waiting on
+        // this pid waits BRAIN_CLEAN_IDLE_EXIT_FORCE_MS at most.
+        setTimeout(() => process.exit(orderlyExitCode()), BRAIN_CLEAN_IDLE_EXIT_FORCE_MS).unref();
+        return true;
+      },
+    });
+  })().catch(() => () => {});
   // All fatal Brain startup initialization steps completed cleanly and the
   // daemon is ready to serve: declare the active signed `brain` layer healthy
   // (clears startup strikes and ratchets floor/minSeq).
@@ -39844,6 +40328,7 @@ async function runServe(
     stopParentMonitor();
     stopIdleMonitor();
     stopUnmanagedIdleMonitor();
+    stopCleanIdleExitMonitor();
     stopSocketOwnershipMonitor();
   }
 
@@ -39872,6 +40357,7 @@ async function runServe(
     serveStarted = false;
     throw syncHostStartupFailure;
   }
+  process.exitCode = orderlyExitCode();
   return null;
   } finally {
     clearSyncRuntimeRpcHandlerFactory?.();
@@ -39931,8 +40417,24 @@ async function runServe(
     stopBrainQuietAutoUpdater?.();
     brainMemoryRestartGuard?.stop();
     stopBrainHeartbeat?.();
+    stopWakeMemoryReadIn?.();
+    stopMachineWakeWatch?.();
     stopBrainLoopWatchdog?.();
     brainStallProfiler?.dispose();
+  }
+}
+
+/** Clears the clean idle exit record; a failure is reported, never thrown (`brainCleanIdleExit.ts`). */
+function clearIdleExitRecordReported(): void {
+  try {
+    clearBrainIdleExitRecord(path.dirname(lastFailurePathForMachine()));
+  } catch (error) {
+    // Left behind, it keeps the watchdog from restarting this brain if it stops.
+    captureError(error, {
+      level: "warning",
+      tags: { area: "brain_idle_exit", step: "clear_record" },
+      fingerprint: ["brain_idle_exit", "clear_record_failed"],
+    });
   }
 }
 
@@ -40153,39 +40655,6 @@ async function runInit(
   };
 }
 
-function unwrapToolResult(result: unknown): unknown {
-  if (!isRecord(result)) return result;
-  if (result.isError === true) {
-    const structured = result.structuredContent;
-    const message =
-      isRecord(structured) && isRecord(structured.error)
-        ? (asString(structured.error.message) ?? `${BRAND.NAME} tool call failed.`)
-        : `${BRAND.NAME} tool call failed.`;
-    throw new CliToolError(message, structured ?? result);
-  }
-  if (result.ok === false && isRecord(result.error)) {
-    const message = asString(result.error.message) ?? `${BRAND.NAME} action call failed.`;
-    throw new CliToolError(message, result.error);
-  }
-  if (Object.prototype.hasOwnProperty.call(result, "structuredContent")) {
-    return result.structuredContent;
-  }
-  return result;
-}
-
-export function unwrapActionEnvelope(value: unknown): unknown {
-  if (!isRecord(value)) return value;
-  if (
-    Object.prototype.hasOwnProperty.call(value, "result") &&
-    (asString(value.domain) ||
-      asString(value.action) ||
-      Object.prototype.hasOwnProperty.call(value, "statusHint"))
-  ) {
-    return value.result;
-  }
-  return value;
-}
-
 function graphFromResult(value: unknown): JsonObject | null {
   const result = unwrapActionEnvelope(value);
   if (!isRecord(result)) return null;
@@ -40298,56 +40767,6 @@ function linearIssueLabels(lane: JsonObject): string[] {
     add(link.issue);
   }
   return labels;
-}
-
-// Budgets are TERMINAL CELLS, not code units: a CJK label ("空") occupies two
-// columns while `.length` counts one, so a code-unit budget lets one row push
-// every column after it out of alignment.
-/**
- * The longest grapheme-boundary prefix that fits in `budget` terminal cells.
- * Never returns a partial cluster, so a two-cell glyph is dropped rather than
- * allowed to overflow the column it was measured into.
- */
-function displayPrefixWithinCells(value: string, budget: number): string {
-  let out = "";
-  let cells = 0;
-  for (const cluster of displayClusters(value)) {
-    if (cells + cluster.width > budget) break;
-    out += cluster.text;
-    cells += cluster.width;
-  }
-  return out;
-}
-
-function truncateCell(value: string, width = 42): string {
-  const normalized = value.replace(/\s+/g, " ").trim();
-  if (terminalDisplayWidth(normalized) <= width) return normalized;
-  if (width <= 3) return displayPrefixWithinCells(normalized, Math.max(0, width));
-  return `${displayPrefixWithinCells(normalized, width - 3)}...`;
-}
-
-function cell(value: unknown, width = 42): string {
-  if (value == null) return "";
-  if (typeof value === "boolean") return value ? "yes" : "no";
-  if (typeof value === "number")
-    return Number.isFinite(value) ? String(value) : "";
-  if (typeof value === "string") return truncateCell(value, width);
-  if (Array.isArray(value))
-    return truncateCell(
-      value
-        .map((entry) => cell(entry, 18))
-        .filter(Boolean)
-        .join(", "),
-      width,
-    );
-  if (isRecord(value)) {
-    const id =
-      asString(value.id) ?? asString(value.name) ?? asString(value.title);
-    return id
-      ? truncateCell(id, width)
-      : truncateCell(JSON.stringify(value), width);
-  }
-  return truncateCell(String(value), width);
 }
 
 function positiveInteger(value: unknown): number | null {
@@ -42161,6 +42580,67 @@ function formatMachineUpdateStatus(value: unknown): string {
     : `${head}\nNo ${BRAND.NAME} app is open on this machine.`;
 }
 
+/**
+ * `daex update track`: the track this computer follows, and the one account
+ * choice behind every signed-in computer and DAEX Cloud. The result carries the
+ * raw names ("stable", "beta"); a person reads "Stable" and "Beta".
+ */
+function formatMachineUpdateTrack(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const label = (track: string | null): string | null =>
+    track === "beta" ? "Beta" : track === "stable" ? "Stable" : null;
+  const running = label(asString(result.runningTrack));
+  const local = label(asString(result.localTrack));
+  const account = label(asString(result.accountTrack));
+  const accountError = asString(result.accountTrackError);
+  const accountSource = asString(result.accountTrackSource);
+  const message = asString(result.message);
+  const ring = asString(result.ring);
+  const halted = result.halted === true;
+  // A switch just made leads with what it changed; the facts follow it.
+  const lines = message ? [message] : [];
+  const rows: Array<[string, unknown]> = [
+    ["account", account ?? (accountError ? "could not be read just now" : accountSource ? "not set" : "none")],
+    ["this computer", running ? `runs ${running}` : null],
+    ["saved choice", local],
+  ];
+  if (ring) rows.push(["ring", ring]);
+  if (halted) rows.push(["updates", "paused by the server"]);
+  lines.push(renderKeyValues(`${BRAND.NAME} update track`, rows));
+  if (!message) {
+    if (account) {
+      lines.push(
+        `Every signed-in computer and ${BRAND.CLOUD_NAME} follows ${account}. Each picks up the choice on its next update check `
+        + "and installs under its own update settings; `daex update` here installs one now.",
+      );
+    } else if (accountError) {
+      lines.push(
+        "Could not read your account's track just now; this computer's saved choice is the one shown. "
+        + "Check your connection and run it again.",
+      );
+    } else if (accountSource) {
+      lines.push(
+        "Your account has not chosen a track yet, so each computer keeps its own saved choice. "
+        + `\`${BRAND.CLI} update track <stable|beta>\` sets one for every signed-in computer and ${BRAND.CLOUD_NAME}.`,
+      );
+    } else {
+      lines.push(
+        "No account is read here, so this computer keeps its own choice. "
+        + "Signed in, one account-wide choice covers every computer and " + BRAND.CLOUD_NAME + ".",
+      );
+    }
+    if (account && running && running !== account) {
+      lines.push(
+        `This computer still runs ${running}. It picks up ${account} on its next update check and installs under its own `
+        + "update settings; `daex update` here installs one now.",
+      );
+    } else if (!account && local && running && local !== running) {
+      lines.push(`The saved choice is ${local}; \`${BRAND.CLI} update\` installs it on this computer.`);
+    }
+  }
+  return lines.join("\n");
+}
+
 function formatUpdateStatus(value: unknown, title = `${BRAND.NAME} update`): string {
   if (!isRecord(value)) return JSON.stringify(value, null, 2);
   const errorDetails = isRecord(value.errorDetails) ? value.errorDetails : null;
@@ -42246,110 +42726,6 @@ function formatLastFailureLine(report: AdeLastFailureReport): string {
   const repeat = report.count > 1 ? ` x${report.count}` : "";
   const scope = report.projectRoot ? ` [${report.projectRoot}]` : "";
   return `${report.code} (${report.component}${repeat}) at ${report.at}${scope} — ${report.message}`;
-}
-
-export function renderKeyValues(
-  title: string,
-  entries: Array<[string, unknown]>,
-  /**
-   * Labels whose values are never clipped: a citation, a command to run next,
-   * or a sentence the caller must read whole. A clipped `cite` is unusable.
-   */
-  fullLabels: readonly string[] = [],
-): string {
-  const rows = entries.filter(
-    ([, value]) => value !== undefined && value !== null && value !== "",
-  );
-  const labelWidth = Math.max(0, ...rows.map(([label]) => label.length));
-  // An absolute path is the one value a caller copies rather than reads, so it
-  // is never clipped: a truncated artifact path is a path nobody can open.
-  const isAbsolutePathValue = (value: unknown): boolean =>
-    typeof value === "string"
-    && (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value));
-  return [
-    title,
-    ...rows.map(
-      ([label, value]) =>
-        `${label.padEnd(labelWidth)}  ${cell(value, isAbsolutePathValue(value) || fullLabels.includes(label) ? 4096 : 96)}`,
-    ),
-  ].join("\n");
-}
-
-export function renderTable(
-  headers: string[],
-  rows: unknown[][],
-  emptyMessage: string,
-  options: {
-    /**
-     * Headers whose cells are never shortened: ids and handles an agent copies
-     * into its next command. A truncated `tab-6db46434-…` is not a shorter id,
-     * it is a wrong one ("Browser tab not found").
-     */
-    fullColumns?: readonly string[];
-    /**
-     * A line printed under the table when any cell was shortened, naming the
-     * form that prints them whole. Nothing is printed when every cell fits.
-     */
-    cutNote?: string;
-  } = {},
-): string {
-  if (rows.length === 0) return emptyMessage;
-  const fullColumns = new Set(options.fullColumns ?? []);
-  const cellWidth = (index: number): number =>
-    fullColumns.has(headers[index] ?? "")
-      ? Number.POSITIVE_INFINITY
-      : index === headers.length - 1 ? 64 : 28;
-  // Column widths and padding are measured in terminal cells so a wide
-  // (CJK/emoji) value cannot shift the columns to its right.
-  const widths = headers.map((header, index) =>
-    Math.max(
-      terminalDisplayWidth(header),
-      ...rows.map(
-        (row) =>
-          terminalDisplayWidth(cell(row[index], cellWidth(index))),
-      ),
-    ),
-  );
-  const renderRow = (row: unknown[]) =>
-    row
-      .map((entry, index) =>
-        padDisplayEnd(
-          cell(entry, cellWidth(index)),
-          widths[index] ?? 0,
-        ),
-      )
-      .join("  ")
-      .trimEnd();
-  const cut = options.cutNote
-    ? rows.some((row) => row.some((entry, index) =>
-      cellWidth(index) !== Number.POSITIVE_INFINITY
-        && cell(entry, cellWidth(index)) !== cell(entry, Number.POSITIVE_INFINITY)))
-    : false;
-  return [
-    renderRow(headers),
-    widths.map((width) => "-".repeat(width)).join("  "),
-    ...rows.map(renderRow),
-    ...(cut ? ["", options.cutNote] : []),
-  ].join("\n");
-}
-
-export function firstArray(value: unknown, keys: string[]): JsonObject[] {
-  if (Array.isArray(value)) return value.filter(isRecord);
-  if (!isRecord(value)) return [];
-  for (const key of keys) {
-    const entry = value[key];
-    if (Array.isArray(entry)) return entry.filter(isRecord);
-  }
-  return [];
-}
-
-export function firstRecord(value: unknown, keys: string[]): JsonObject | null {
-  if (!isRecord(value)) return null;
-  for (const key of keys) {
-    const entry = value[key];
-    if (isRecord(entry)) return entry;
-  }
-  return null;
 }
 
 function statusWord(value: unknown): string {
@@ -44369,140 +44745,6 @@ function formatApplePosture(value: unknown): string {
   ], ["note"]);
 }
 
-/**
- * The snapshot table's label cell. Only a real label is printed bare: an
- * element without one shows its accessibility identifier as `#name`, its
- * component id as `component:name`, or its value as `value:text`, so the
- * reader knows which query flag finds it.
- */
-function iosSnapshotLabelCell(element: JsonObject): string {
-  const label = asString(element.label);
-  if (label) return label;
-  const identifier = asString(element.identifier);
-  if (identifier) return `#${identifier}`;
-  const componentId = asString(element.componentId);
-  if (componentId) return `component:${componentId}`;
-  const value = asString(element.value);
-  return value ? `value:${value}` : "";
-}
-
-function formatIosSimSnapshot(value: unknown): string {
-  const unwrapped = unwrapActionEnvelope(value);
-  const snapshot = isRecord(unwrapped) ? unwrapped : {};
-  const screenshot = isRecord(snapshot.screenshot)
-    ? snapshot.screenshot
-    : snapshot;
-  const screen = isRecord(snapshot.screen) ? snapshot.screen : {};
-  const providers = Array.isArray(snapshot.providers)
-    ? snapshot.providers.filter(isRecord)
-    : [];
-  // A plain screenshot reads no accessibility tree, so it has no element
-  // list at all; printing "elements 0" there read as "the screen is empty".
-  const hasElements = Array.isArray(snapshot.elements);
-  const elements = hasElements
-    ? (snapshot.elements as unknown[]).filter(isRecord)
-    : [];
-  const providerSummary = providers
-    .map(
-      (provider) =>
-        `${provider.source}:${provider.available ? (provider.elementCount ?? "ok") : "unavailable"}`,
-    )
-    .join(", ");
-  const filePath = asString(screenshot.filePath);
-  const proofArtifactId = asString(screenshot.proofArtifactId);
-  const isInferred = (element: JsonObject) => isRecord(element.metadata) && element.metadata.synthetic === true;
-  // The helper caps its accessibility walk; past a cap elements are missing
-  // from this table and from every query, which must not read as "not there".
-  const truncatedProvider = providers.find((provider) => provider.truncated === true);
-  const truncatedBy = Array.isArray(truncatedProvider?.truncatedBy)
-    ? truncatedProvider.truncatedBy.filter((entry): entry is string => typeof entry === "string")
-    : [];
-  // The caps as the helper reports them; an older helper sends none.
-  const reportedLimits = isRecord(truncatedProvider?.limits) ? truncatedProvider.limits : {};
-  const walkLimit = (key: string, fallback: number) => {
-    const reported = reportedLimits[key];
-    return typeof reported === "number" ? reported : fallback;
-  };
-  const walkLimits = `${walkLimit("elements", 500)} elements, depth ${walkLimit("depth", 80)}, ${walkLimit("probe-points", 600)} probe points`;
-  return [
-    renderKeyValues(`${BRAND.NAME} iOS simulator snapshot`, [
-      ["device", snapshot.deviceUdid],
-      ["captured", snapshot.capturedAt],
-      [
-        "screenshot",
-        screenshot.width && screenshot.height
-          ? `${screenshot.width}x${screenshot.height}`
-          : null,
-      ],
-      [
-        "screen",
-        screen.width && screen.height
-          ? `${screen.width}x${screen.height} @${screen.scale ?? 1}x`
-          : null,
-      ],
-      ["elements", hasElements ? elements.length : null],
-      ["providers", providerSummary],
-      ["truncated", truncatedProvider ? `yes (${truncatedBy.join(", ") || "a cap"})` : null],
-    ]),
-    // Printed raw rather than as a table cell: agents Read this path back,
-    // and the key/value renderer truncates long values.
-    filePath ? `file: ${filePath}` : "",
-    // A shot filed as proof is cited from here: attaching the same file again
-    // is refused as a duplicate.
-    ...(proofArtifactId ? [`cite: ${proofCitationMarkdown(proofArtifactId, "Simulator screenshot")}`] : []),
-    elements.length ? "" : "",
-    // Said once, above the table, only when a row uses it: a bare
-    // "BackButton" in the label column was an identifier, and `--label
-    // BackButton` then found nothing.
-    elements.some((element) => !asString(element.label) && asString(element.identifier))
-      ? "label: #name is an accessibility identifier, not a label; query it with --identifier name."
-      : "",
-    truncatedProvider
-      ? `note: the accessibility walk stopped at its cap (${truncatedBy.join(", ") || "a cap"}; limits: ${walkLimits}), so some elements are missing here and from find and tap-element. Scroll or open the part you need, then snapshot again.`
-      : "",
-    providers.some((provider) => provider.unplaced === true)
-      && elements.some((element) => isRecord(element.metadata) && element.metadata.ADEUnplaced === true)
-      ? "note: a window could not be placed on the screen this time, so rows marked (unplaced) have frames relative to their window; snapshot again (on iPadOS, daex apple window --fill also fixes it)."
-      : "",
-    !elements.length && providers.some((provider) => provider.source === "accessibility" && provider.available === false)
-      ? "note: accessibility was unavailable for this snapshot (this can happen briefly right after Simulator boot or app launch). Wait 2-3 seconds and snapshot again, or use tap-element / wait-for-element which retry automatically."
-      : "",
-    elements.some(isInferred)
-      ? `note: (inferred) rows are tabs ${BRAND.NAME} placed from the source, as slices of the Tab Bar; the bar showed no tab items. Their frames are guesses and tap-element refuses them.`
-      : "",
-    // Every element, not the first 20: rows further down and toolbar items
-    // were missing while `tap-element` could still find them. `ref` is what
-    // `tap-element --ref` takes; `frame` is in device points, for `tap`.
-    elements.length
-      ? renderTable(
-          ["ref", "role", "label", "frame", "source file"],
-          elements.map((element) => {
-            const frame = isRecord(element.frame) ? element.frame : null;
-            const role = asString(element.role) ?? asString(element.elementType) ?? "";
-            return [
-              asString(element.ref) ?? element.id,
-              isInferred(element)
-                ? `${role} (inferred)`
-                : isRecord(element.metadata) && element.metadata.ADEUnplaced === true ? `${role} (unplaced)` : role,
-              iosSnapshotLabelCell(element),
-              frame && typeof frame.x === "number" && typeof frame.y === "number"
-                && typeof frame.width === "number" && typeof frame.height === "number"
-                ? `${Math.round(frame.x)},${Math.round(frame.y)} ${Math.round(frame.width)}x${Math.round(frame.height)}`
-                : "",
-              element.sourceFile
-                ? `${element.sourceFile}${element.sourceLine ? `:${element.sourceLine}` : ""}`
-                : "",
-            ];
-          }),
-          "",
-          { fullColumns: ["ref", "label", "frame"] },
-        )
-      : "",
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
 function formatIosSimSelection(value: unknown): string {
   const item =
     firstRecord(value, ["item", "selection"]) ?? (isRecord(value) ? value : {});
@@ -44570,7 +44812,7 @@ function formatIosSimPreview(value: unknown): string {
       ["rendered", render?.renderedAt],
       ["reason", match.reason],
       ["error", record.error ?? render?.error],
-    ]);
+    ], ["reason", "error"]);
   }
   if (typeof record.status === "string" && "confidence" in record) {
     const target = isRecord(record.target) ? record.target : null;
@@ -44592,16 +44834,28 @@ function formatIosSimPreview(value: unknown): string {
       ["suggested file", record.suggestedSourceFilePath ?? record.suggestedSourceFile],
       ["suggested title", record.suggestedTitle],
       ["reason", record.reason],
-    ]);
+    ], ["reason"]);
   }
   const capability = isRecord(record.capability) ? record.capability : record;
+  // Off a Mac there is nothing to set up: Xcode does not run there.
+  if (typeof capability.platform === "string" && capability.platform !== "darwin") {
+    const where = capability.platform === "win32" ? "a Windows PC" : "this computer";
+    return [
+      `${BRAND.NAME} iOS Preview Lab`,
+      `supported  no`,
+      "",
+      `SwiftUI previews need Xcode, which runs only on a Mac, so ${where} can't render them.`,
+      `  - Use a Mac on your ${BRAND.NAME} account: ${BRAND.CLI} apple preview-status --machine "<Mac>" (${BRAND.CLI} machines list shows them).`,
+      `  - Or open the app on the ${BRAND.CLOUD_NAME} iPhone: ${BRAND.CLI} apple plan preview --ask (uses credits, asks first).`,
+    ].join("\n");
+  }
   const steps = Array.isArray(capability.setupSteps)
-    ? capability.setupSteps.join("; ")
-    : null;
+    ? capability.setupSteps.filter((step): step is string => typeof step === "string" && step.trim().length > 0)
+    : [];
   const selectedWindow = isRecord(capability.selectedWindow)
     ? capability.selectedWindow
     : {};
-  return renderKeyValues(`${BRAND.NAME} iOS Preview Lab`, [
+  const table = renderKeyValues(`${BRAND.NAME} iOS Preview Lab`, [
     ["supported", capability.supported ?? record.ok],
     ["xcode", capability.xcodeVersion],
     ["mcpbridge", capability.mcpbridgeAvailable],
@@ -44609,9 +44863,10 @@ function formatIosSimPreview(value: unknown): string {
     ["xcode tab", selectedWindow.tabIdentifier],
     ["snapshot", record.previewSnapshotPath],
     ["rendered", record.renderedAt],
-    ["setup", steps],
     ["error", record.error ?? capability.error],
   ]);
+  // One step per line, never cut at the table's width.
+  return steps.length ? `${table}\n\nSetup:\n${steps.map((step) => `  - ${step}`).join("\n")}` : table;
 }
 
 function formatAppControlStatus(value: unknown): string {
@@ -44919,7 +45174,9 @@ function formatBrowserStatus(value: unknown): string {
       ["url", status.url],
       ["opened", `on this lane's own screen (${asString(opened.appName) ?? "browser"}); no ${BRAND.NAME} Desktop took the page`],
       ["windows", windows.map((window) => asString(window.title) ?? `#${String(window.id)}`).join(", ") || null],
-      ["next", `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
+      ["next", opened.browserAttached === true
+        ? `${BRAND.CLI} browser observe --text, then ${BRAND.CLI} browser click / fill / type on what it lists (this chat drives that page over CDP)`
+        : `${BRAND.CLI} screen observe --text, then ${BRAND.CLI} screen click / type / press on what it lists`],
     ], ["next"]);
   }
   const ownTabs = Array.isArray(status.tabs) ? status.tabs.filter(isRecord) : [];
@@ -45146,6 +45403,26 @@ function formatBrowserText(value: unknown): string {
   return [...header, "", text || "(no text on this page)", ...footer].join("\n");
 }
 
+function formatBrowserConsole(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const entries = firstArray(result, ["entries"]);
+  const recorded = typeof result.recordedCount === "number" ? result.recordedCount : entries.length;
+  const matched = typeof result.matchedCount === "number" ? result.matchedCount : recorded;
+  const suppressed = typeof result.suppressedCount === "number" ? result.suppressedCount : 0;
+  const matchedPart = matched !== recorded ? `, ${matched} matched` : "";
+  const suppressedPart = suppressed > 0 ? `, ${suppressed} suppressed` : "";
+  const header = `${asString(result.url) ?? `${BRAND.NAME} browser console`} (${entries.length} shown of ${recorded}${matchedPart}${suppressedPart})`;
+  if (entries.length === 0) return `${header}\n(no console entries)`;
+  const lines = entries.map((entry) => {
+    const level = (asString(entry.level) ?? "log").toUpperCase();
+    const message = asString(entry.message) ?? "";
+    const source = asString(entry.sourceId);
+    const line = typeof entry.line === "number" && entry.line > 0 ? `:${entry.line}` : "";
+    return `[${level}] ${message}${source ? ` (${source}${line})` : ""}`;
+  });
+  return [header, ...lines].join("\n");
+}
+
 function formatBrowserDevServers(value: unknown): string {
   const result = isRecord(value) ? value : {};
   const servers = firstArray(result, ["servers"]);
@@ -45330,280 +45607,6 @@ function formatBrowserSessions(value: unknown): string {
   ].join("\n");
 }
 
-
-/* ── One action answer ─────────────────────────────────────────────────── */
-
-/** Actions that land on a point when they have no element. */
-const POINT_ACTIONS = new Set(["click", "tap", "long-press", "hover", "drag", "swipe", "scroll"]);
-
-/** `button "Save" (obs-…:e:12)`: role, name, and the handle the agent can reuse. */
-function actionElementLabel(element: JsonObject): string {
-  const role = asString(element.role) ?? asString(element.tagName) ?? asString(element.elementType) ?? "element";
-  const name = asString(element.title)
-    ?? asString(element.label)
-    ?? asString(element.text)
-    ?? asString(element.value)
-    ?? asString(element.placeholder)
-    ?? asString(element.identifier);
-  const ref = asString(element.handle) ?? asString(element.ref) ?? asString(element.selector);
-  const shortName = name && name.length > 60 ? `${name.slice(0, 59)}…` : name;
-  return `${role}${shortName ? ` ${JSON.stringify(shortName)}` : ""}${ref ? ` (${ref})` : ""}`;
-}
-
-/**
- * The two lines every acting command prints first, on every computer-use
- * surface: which element it hit, and whether anything visibly changed.
- *
- * `hit` names the resolved element, or says there was none and where the
- * input went instead. `effect` restates the result's `effect` field; an
- * `unconfirmed` one tells the agent to look before it goes on, because the
- * input was sent and nothing ADE can see changed.
- */
-export function formatActionAnswerLines(
-  result: JsonObject,
-  options: {
-    action?: string | null;
-    resolved?: JsonObject | null;
-    /** Overrides the no-element sentence, e.g. "no element matched" for a wait. */
-    noElement?: string;
-    /** Used when the result carries no `effect` (a surface that never compares). */
-    fallbackEffect?: { status: string; reason: string };
-  } = {},
-): string[] {
-  const resolved = options.resolved !== undefined ? options.resolved : firstRecord(result, ["resolved"]);
-  const action = (options.action ?? asString(result.action) ?? "").toLowerCase();
-  const noElement = options.noElement
-    ?? (action === "wait"
-      ? "no element; a wait does not act"
-      : POINT_ACTIONS.has(action)
-        ? "no element; acted on a point"
-        : "no element; sent to whatever had focus");
-  const hit = `hit: ${resolved ? actionElementLabel(resolved) : noElement}`;
-  const effect = isRecord(result.effect) ? result.effect : options.fallbackEffect ?? null;
-  const status = asString(effect?.status);
-  const reason = asString(effect?.reason) ?? "";
-  const next = isRecord(result.effect) && isRecord(result.effect.next) ? result.effect.next : null;
-  const nextReason = asString(next?.reason);
-  let effectLine: string;
-  if (status === "observed") effectLine = `effect: observed — ${reason || "the screen changed"}`;
-  else if (status === "unconfirmed") {
-    // A `next:` line replaces the generic advice with the specific step.
-    effectLine = `effect: unconfirmed — ${reason || "nothing on screen changed"}${nextReason ? "" : "; observe again before you continue"}`;
-  } else if (status === "waiting_for_approval") {
-    effectLine = `effect: waiting — ${reason || `a navigation is waiting for the user's approval in ${BRAND.NAME}`}; observe again after they answer`;
-  } else if (status === "not_checked") effectLine = `effect: not checked — ${reason || "this action did not compare"}`;
-  else effectLine = `effect: not checked — this ${BRAND.NAME} did not report an effect`;
-  if (!nextReason) return [hit, effectLine];
-  const nextCommand = asString(next?.command);
-  return [hit, effectLine, `next: ${nextReason}${nextCommand ? ` — run: ${nextCommand}` : ""}`];
-}
-
-/** The rows of a DOM element list, shared by the browser and App Control. */
-function domElementTable(elements: JsonObject[]): string {
-  const rows = elements.slice(0, 12).map((element) => {
-    const center = firstRecord(element, ["center"]);
-    const x = typeof center?.x === "number" ? Math.round(center.x) : "";
-    const y = typeof center?.y === "number" ? Math.round(center.y) : "";
-    return [
-      element.index,
-      element.handle,
-      element.role ?? element.tagName,
-      element.label ?? element.text ?? element.value,
-      x === "" || y === "" ? "" : `${x},${y}`,
-      element.selector,
-    ];
-  });
-  return renderTable(
-    ["#", "handle", "role/tag", "label", "center", "selector"],
-    rows,
-    "(no DOM elements)",
-    { fullColumns: ["handle"] },
-  );
-}
-
-/** A browser acting command: the answer lines, then the post-action observation. */
-function formatBrowserAction(value: unknown): string {
-  const result = isRecord(value) ? value : {};
-  const trace = firstRecord(result, ["trace"]);
-  const signin = firstRecord(result, ["signin"]);
-  const signinFilled = Array.isArray(signin?.filled)
-    ? signin.filled.filter((entry): entry is string => typeof entry === "string")
-    : [];
-  // The result names the site, the account and which fields were filled —
-  // never a value. The password stays inside the page.
-  const signinSite = asString(signin?.site) ?? "the page";
-  const signinLine = !signin
-    ? null
-    : signin.created === true
-      ? `signed up: a new password for ${signinSite}${asString(signin.username) ? ` (${asString(signin.username)})` : ""} is saved in Passwords and typed into the form (filled: ${signinFilled.join(", ") || "nothing"}). Submit the form; \`daex browser signin\` uses it from now on.`
-      : signin.signInYourself === true
-        ? `not signed in: the person chose to sign in to ${signinSite} themselves. Run \`daex browser handoff --tab <id> --reason "sign in to ${signinSite}"\` to wait for them.`
-        : `signed in: ${signinSite} as ${asString(signin.username) ?? "(saved login)"} (filled: ${signinFilled.join(", ") || "nothing"})`;
-  return [
-    ...(signinLine ? [signinLine] : []),
-    ...formatActionAnswerLines(result, {
-      action: asString(trace?.action),
-      // signin targets no single element: it types into whichever login fields
-      // the page presented, and the `signed in` line already says which.
-      ...(signin ? { noElement: "the page's login fields" } : {}),
-    }),
-    "",
-    formatBrowserObservation(value),
-  ].join("\n");
-}
-
-/** An App Control acting command: the answer lines, then what the app shows now. */
-function formatAppControlAction(value: unknown): string {
-  const result = isRecord(value) ? value : {};
-  const trace = firstRecord(result, ["trace"]);
-  const observation = firstRecord(result, ["observation"]);
-  const dom = observation ? firstRecord(observation, ["dom"]) : null;
-  const elements = firstArray(dom ?? {}, ["elements"]);
-  const header = renderKeyValues(`${BRAND.NAME} App Control action`, [
-    ["ok", result.ok ?? true],
-    ["action", trace?.action],
-    ["url", observation?.url],
-    ["title", observation?.title],
-    ["image", observation?.filePath ?? observation?.relativePath],
-    ["trace", trace?.id],
-    [
-      "dom elements",
-      dom ? `${elements.length}/${dom.elementCount ?? elements.length}` : null,
-    ],
-  ]);
-  const sections = [
-    ...formatActionAnswerLines(result, { action: asString(trace?.action) }),
-    "",
-    header,
-  ];
-  if (elements.length) sections.push("", domElementTable(elements));
-  return sections.join("\n");
-}
-
-/**
- * An Apple device acting command. An element action carries its match and its
- * own `effect`; a coordinate tap, drag or keystroke answers `{ ok: true }`, so
- * it gets the same not-compared sentence the element actions use.
- */
-function formatAppleAction(value: unknown, action: string): string {
-  const result = isRecord(value) ? value : {};
-  const match = firstRecord(result, ["match"]);
-  const element = match ? firstRecord(match, ["element"]) : null;
-  const resolved = element ? { ...element, ref: match?.ref ?? null } : null;
-  const lines = formatActionAnswerLines(result, {
-    action: asString(result.action) ?? action,
-    resolved,
-    ...(result.ok === false && !resolved ? { noElement: "no element matched; nothing was sent" } : {}),
-    fallbackEffect: { status: "not_checked", reason: IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON },
-  });
-  return [
-    ...lines,
-    "",
-    renderKeyValues(`${BRAND.NAME} Apple device action`, [
-      ["ok", result.ok ?? true],
-      ["action", asString(result.action) ?? action],
-      ["matches", typeof result.matchCount === "number" && result.matchCount > 1 ? result.matchCount : null],
-      ["held", typeof result.durationMs === "number" ? `${result.durationMs} ms` : null],
-      // `fill-element` reads the field back: verified, not-seen or unknown.
-      ["typed", result.typed],
-      ["typed detail", result.typedDetail],
-      // `type`: which element had keyboard focus, or that none did.
-      ["focus", result.focus === "field" ? asString(result.focused) ?? "a field" : result.focus],
-      ["message", result.message],
-    ], ["message", "typed detail", "focus"]),
-  ].join("\n");
-}
-
-function formatBrowserObservation(value: unknown): string {
-  const result = isRecord(value) ? value : {};
-  const observation = firstRecord(result, ["observation"]) ?? result;
-  const status = firstRecord(result, ["status"]);
-  const trace = firstRecord(result, ["trace"]);
-  const session = firstRecord(result, ["session"]);
-  const cleanup = firstRecord(observation, ["cleanup"]);
-  const dom = firstRecord(observation, ["dom"]);
-  const elementMap = firstRecord(observation, ["elementMap"]);
-  const diagnostics = firstRecord(observation, ["diagnostics"]);
-  const consoleDiagnostics = firstArray(diagnostics ?? {}, ["console"]);
-  const networkDiagnostics = firstArray(diagnostics ?? {}, ["network"]);
-  const elements = firstArray(dom ?? {}, ["elements"]);
-  const header = renderKeyValues(`${BRAND.NAME} browser observation`, [
-    ["ok", result.ok ?? true],
-    ["session", session?.id ?? observation.sessionId ?? trace?.sessionId],
-    ["tab", observation.tabId ?? status?.activeTabId],
-    ["url", observation.url ?? status?.url],
-    ["title", observation.title ?? status?.title],
-    ["image", observation.filePath ?? observation.relativePath],
-    ["screenshot unavailable", observation.screenshotUnavailable],
-    ["element map", elementMap?.filePath ?? elementMap?.relativePath],
-    [
-      "size",
-      observation.width && observation.height
-        ? `${observation.width}x${observation.height}`
-        : null,
-    ],
-    ["captured", observation.capturedAt],
-    ["tab owner lane", observation.ownerLaneId ?? status?.ownerLaneId],
-    ["tab owner chat", observation.ownerChatSessionId ?? status?.ownerChatSessionId],
-    ["trace", trace?.id],
-    ["trace status", trace?.status],
-    ["trace error", trace?.error],
-    ["pending requests", diagnostics?.pendingRequestCount],
-    ["console issues", consoleDiagnostics.length || null],
-    ["network issues", networkDiagnostics.length || null],
-    [
-      "dom elements",
-      dom
-        ? `${elements.length}/${dom.elementCount ?? elements.length}`
-        : null,
-    ],
-    [
-      "scratch kept",
-      cleanup
-        ? `${cleanup.keptCount ?? "?"}/${cleanup.keepCount ?? "?"}`
-        : null,
-    ],
-    ["scratch deleted", cleanup?.deletedCount],
-  ]);
-  const sections = [header];
-  // A full sentence with two commands in it: its own line, where a key/value
-  // row would cut it short.
-  const narrowPageHint = asString(observation.narrowPageHint);
-  if (narrowPageHint) sections.push("", `note: ${narrowPageHint}`);
-  const screenshotWarning = asString(observation.screenshotWarning);
-  if (screenshotWarning) sections.push("", `warning: ${screenshotWarning}`);
-  if (elements.length) sections.push("", domElementTable(elements));
-  if (consoleDiagnostics.length) {
-    sections.push(
-      "",
-      renderTable(
-        ["level", "message", "source"],
-        consoleDiagnostics.slice(-6).map((entry) => [
-          entry.level,
-          entry.message,
-          [entry.sourceId, entry.line].filter(Boolean).join(":"),
-        ]),
-        "(no console diagnostics)",
-      ),
-    );
-  }
-  if (networkDiagnostics.length) {
-    sections.push(
-      "",
-      renderTable(
-        ["status", "method", "url", "error"],
-        networkDiagnostics.slice(-6).map((entry) => [
-          entry.statusCode,
-          entry.method,
-          entry.url,
-          entry.error,
-        ]),
-        "(no network diagnostics)",
-      ),
-    );
-  }
-  return sections.join("\n");
-}
 
 function formatBrowserTrace(value: unknown): string {
   const result = isRecord(value) ? value : {};
@@ -46421,7 +46424,10 @@ function brainStatusFormatter(rest: string[]): FormatterId | undefined {
   const words = rest.filter((arg) => arg !== "--" && !arg.startsWith("-"));
   const sub = words[0] ?? "status";
   // Any "status" word makes `brain update` the status read (`parseBrainUpdateArgs`).
-  if (sub === "update") return words.includes("status") ? "machine-update-status" : undefined;
+  if (sub === "update") {
+    if (words.includes("track")) return "machine-update-track";
+    return words.includes("status") ? "machine-update-status" : undefined;
+  }
   return sub === "status" || sub === "show" ? "brain-status" : undefined;
 }
 
@@ -46589,6 +46595,9 @@ function formatTextOutput(
     (!formatter || formatter === "lanes")
   )
     return formatter === "lanes" ? withOtherMachinesLanesHint(value.visual, value) : value.visual;
+  const compact = unwrapActionEnvelope(value);
+  if (isRecord(compact) && (typeof compact.frameHash === "string" && Array.isArray(compact.added)
+      || isRecord(compact.observation) && Array.isArray(compact.observation.added))) return JSON.stringify(compact);
   switch (formatter) {
     case "settings-find":
       return formatSettingsFind(value);
@@ -46962,6 +46971,10 @@ function formatTextOutput(
       return formatAppleDeviceDelete(value);
     case "apple-tests":
       return formatAppleTests(value);
+    case "apple-wait-element":
+      return formatAppleWaitForElement(value);
+    case "expo-servers":
+      return formatExpoServers(value);
     case "expo-preview":
       return formatExpoPreviewText(value);
     case "apple-release":
@@ -47016,6 +47029,8 @@ function formatTextOutput(
       return formatMacDesktopObservation(value, { windowCapture: true });
     case "mac-desktop-action":
       return formatMacDesktopAction(value);
+    case "app-control-observation":
+      return formatAppControlObservation(value);
     case "app-control-action":
       return formatAppControlAction(value);
     case "browser-action":
@@ -47128,6 +47143,8 @@ function formatTextOutput(
       return formatBrowserDevServerStop(value);
     case "browser-text":
       return formatBrowserText(value);
+    case "browser-console":
+      return formatBrowserConsole(value);
     case "work-tools-state":
       return formatWorkToolsState(value);
     case "work-tool-show":
@@ -47295,6 +47312,11 @@ function formatTextOutput(
       return isRecord(value) && value.action === "update-status"
         ? formatMachineUpdateStatus(value)
         : formatTextOutput(value, undefined);
+    case "machine-update-track":
+      // The argv only guesses (a flag value can read "track"); the result says which ran.
+      return isRecord(value) && value.action === "update-track"
+        ? formatMachineUpdateTrack(value)
+        : formatTextOutput(value, undefined);
     case "github-app-auth":
       return formatGithubAppUserAuth(value);
     case "remote-mcp":
@@ -47427,6 +47449,7 @@ function inferFormatter(
     label === "app control stop"
   )
     return "app-control-status";
+  if (label === "app control observe") return "app-control-observation";
   if (label === "app control snapshot" || label === "app control screenshot")
     return "app-control-snapshot";
   if (label === "app control select" || label === "app control inspect point")
@@ -47455,6 +47478,7 @@ function inferFormatter(
   if (label === "browser dev servers") return "browser-dev-servers";
   if (label === "browser dev server stop") return "browser-dev-server-stop";
   if (label === "browser text") return "browser-text";
+  if (label === "browser console") return "browser-console";
   if (label === "work tools state") return "work-tools-state";
   if (
     label === "browser session start" ||
@@ -49398,56 +49422,6 @@ async function executePlan(
   }
 }
 
-/**
- * Run one plan step, waiting for a human who has not yet answered "may this
- * chat use the ADE browser?".
- *
- * The desktop answers a call that needs approval within its own budget
- * (`approval_pending`) instead of holding it past the daemon bridge's liveness
- * timeout, and keeps the prompt open. Running the same call again joins that
- * prompt, so this re-runs it until the human answers or
- * {@link BUILT_IN_BROWSER_APPROVAL_WAIT_MS} passes, telling the caller once on
- * stderr what it is waiting for. A Block comes back as its own error and is
- * never retried.
- */
-async function waitThroughBrowserApproval<T>(
-  run: () => Promise<T>,
-  deps: {
-    now?: () => number;
-    notify?: (line: string) => void;
-    pause?: (ms: number) => Promise<void>;
-  } = {},
-): Promise<T> {
-  const now = deps.now ?? Date.now;
-  const notify = deps.notify ?? ((line: string) => process.stderr.write(`${line}\n`));
-  const pause = deps.pause ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  let deadline: number | null = null;
-  for (;;) {
-    const startedAt = now();
-    try {
-      return await run();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      const pending = parseBuiltInBrowserApprovalPending(message);
-      if (!pending) throw error;
-      const minutes = Math.round(BUILT_IN_BROWSER_APPROVAL_WAIT_MS / 60_000);
-      if (deadline == null) {
-        deadline = startedAt + BUILT_IN_BROWSER_APPROVAL_WAIT_MS;
-        notify(`daex: waiting for the user to ${pending.waitingFor} (up to ${minutes} min)…`);
-      }
-      if (now() >= deadline) {
-        throw new CliToolError(
-          `${BUILT_IN_BROWSER_APPROVAL_PENDING_CODE}: the user has not answered the prompt to ${pending.waitingFor} after ${minutes} minutes. The prompt is still open in ${BRAND.NAME}; run the command again once they answer, or ask them to.`,
-          { code: BUILT_IN_BROWSER_APPROVAL_PENDING_CODE, waitingFor: pending.waitingFor },
-        );
-      }
-      // The desktop normally holds each call for its whole budget; an older
-      // or short-circuiting one must not turn this into a hot loop.
-      if (now() - startedAt < 1_000) await pause(1_000);
-    }
-  }
-}
-
 async function runChatWaitCommand(
   plan: CliPlan & { kind: "chat-wait" },
   options: GlobalOptions,
@@ -49657,15 +49631,6 @@ async function runChatRecoverCommand(
   }
 }
 
-/** `deviceNotice` / `deviceNotices` on an Apple result, as lines. */
-function deviceNoticeLines(value: unknown): string[] {
-  if (!isRecord(value)) return [];
-  const many = Array.isArray(value.deviceNotices) ? value.deviceNotices : [];
-  return [value.deviceNotice, ...many].filter(
-    (line): line is string => typeof line === "string" && line.trim().length > 0,
-  );
-}
-
 function formatOutput(
   value: unknown,
   options: GlobalOptions,
@@ -49687,6 +49652,10 @@ function formatOutput(
     const noticeText = notices.map((line) => `\nnote: ${line}`).join("");
     const body = formatTextOutput(shown, formatter);
     return `${targetLine}${body}${noticeText}${proofReviewNudge(shown, formatter)}\n`;
+  }
+  // Older brains may still inline an entire PNG in a snapshot.
+  if (formatter === "ios-sim-snapshot" || formatter === "ios-sim-selection") {
+    return JSON.stringify(value, omitIosPreview, options.pretty ? 2 : 0) + "\n";
   }
   const json = formatter === "cloud-status" ? withCloudStatusCredits(value) : value;
   return `${JSON.stringify(json, null, options.pretty ? 2 : 0)}\n`;
@@ -49724,43 +49693,6 @@ function proofReviewNudgeLines(value: unknown, formatter?: FormatterId): string[
   return [
     `next: before you show it, look at it. ${PROOF_CLEAR_SCREEN_CHECK} Then run ${reviews} and fix what it shows (skill: daex-proof-artifacts)`,
   ];
-}
-
-/** The first line of a browser command's text output: which browser it ran in, when that needs saying. */
-function browserTargetLine(value: unknown): string {
-  return userBrowserTargetLine(value) || builtInBrowserHostLine(value);
-}
-
-/**
- * `target: your Google Chrome on <machine>` — printed first by every command
- * that acted in the user's own browser (`ade browser attach`), so neither the
- * agent nor the user mistakes it for ADE's browser. Empty otherwise.
- */
-function userBrowserTargetLine(value: unknown): string {
-  if (!isRecord(value) || value.attached === true) return "";
-  const target = asString(value.userBrowserTarget);
-  return target ? `${USER_BROWSER_TARGET_PREFIX} ${target}\n` : "";
-}
-
-/**
- * Which machine's ADE browser a command ran in, when that is not simply "the
- * one beside the agent" (`BuiltInBrowserHostNote`). Printed first, so an agent
- * whose user sits at another computer knows where its tab is and can say so.
- */
-function builtInBrowserHostLine(value: unknown): string {
-  const host = isRecord(value) && isRecord(value.browserHost) ? value.browserHost : null;
-  if (!host) return "";
-  const machine = asString(host.machine) ?? "another computer";
-  if (host.userComputer === true) {
-    return `browser: on ${machine}, the computer the user sits at. They see this tab and it uses their sign-ins.\n`;
-  }
-  if (host.userElsewhere === true) {
-    return "browser: on this machine. The user drives this chat from another computer, so they cannot see this browser and it has none of their tabs.\n";
-  }
-  if (asString(host.machine)) {
-    return `browser: on ${machine}, whose browser holds this tab. The user does not send this chat's messages from there.\n`;
-  }
-  return "";
 }
 
 function appendOutputSuffix(output: string, suffix: string): string {
@@ -49867,15 +49799,9 @@ async function runResetCommand(
   }
   if (plan.relaunch) {
     try {
-      // This process runs the app binary as plain Node. Handed down, that
-      // setting would start the relaunched app as Node too, not as ADE.
-      // The other host-only keys (the brain's compile cache included) stay behind too.
-      const appEnv: NodeJS.ProcessEnv = stripHostRuntimeEnv({ ...process.env });
-      // Electron reads this to decide whether to attach to the caller's console;
-      // the relaunched app keeps the caller's choice, as it did before the strip.
-      if (process.env.ELECTRON_NO_ATTACH_CONSOLE !== undefined) {
-        appEnv.ELECTRON_NO_ATTACH_CONSOLE = process.env.ELECTRON_NO_ATTACH_CONSOLE;
-      }
+      // This process runs the app binary as plain Node; the relaunched app
+      // must not start as one, nor keep this reset's own ADE_* settings.
+      const appEnv = guiAppLaunchEnv();
       for (const key of Object.keys(appEnv)) {
         if (key === "NODE_PATH" || key.startsWith("ADE_")) delete appEnv[key];
       }
@@ -49937,24 +49863,87 @@ export function deviceShowCommandHere(command: readonly string[]): string[] | nu
  * and an older brain registered it as a new hidden project whose lanes did
  * not exist. The shell's own project (`ADE_PROJECT_ROOT`) stays the project;
  * the folder moves to the command's own `--project-root`, which the brain
- * checks against the caller's lane (`resolveAppleNamedFolder`). A folder in
- * the shell's project, or in any DAEX project, keeps the old meaning, as does
- * a shell with no project, a remote `--machine` and an account project id.
+ * checks against the caller's lane (`resolveAppleNamedFolder`), and another
+ * DAEX project's own folder is that app too. A folder in the shell's project
+ * keeps the old meaning, as does a shell with no project, a remote
+ * `--machine` and an account project id.
  */
+/** The command runs on another machine. The cloud iPhone is not one: it builds on this computer's brain, from this folder. */
+function targetsAnotherMachine(parsed: ParsedCli): boolean {
+  const notCloud = (value: string | null | undefined) => (value ?? "").trim().toLowerCase() !== "cloud";
+  return Boolean(parsed.options.machine && notCloud(parsed.options.machine))
+    || parsed.command.some((token, index) => /^(?:-m|--all-machines)(?:=|$)/.test(token)
+      || (token === "--machine" && notCloud(parsed.command[index + 1]))
+      || (token.startsWith("--machine=") && notCloud(token.slice("--machine=".length))));
+}
+
+/**
+ * `apple plan` (and `expo plan`) reads `--project-root <folder>` as its app
+ * folder wherever it is typed: before `apple` or after `plan`. The folder goes
+ * to the plan, which runs in the shell's own project (as the trailing flag
+ * always did), so `--project-root apps\ios` before `apple` no longer stops at
+ * "not a project". A folder that is not there is said so here, before any
+ * brain is asked. A leading folder that is a registered project's root, and
+ * both placements at once, keep their old meanings (the project, then the app
+ * folder).
+ */
+function applePlanFolderRoot(parsed: ParsedCli): ParsedCli | null {
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  if (!isApple || targetsAnotherMachine(parsed)) return null;
+  try {
+    if (!isApplePlanCommand(parsed.command)) return null;
+  } catch {
+    // `--machine` on a plan: refused by runCli in its own words.
+    return null;
+  }
+  const fence = parsed.command.indexOf("--");
+  const head = fence >= 0 ? parsed.command.slice(0, fence) : parsed.command;
+  // A share preview (`share --dry-run`) keeps the folder rules of the share it previews.
+  if (!head.some((token) => token.toLowerCase() === "plan")) return null;
+  const own = readValue([...head], ["--project-root", "--root", "--workspace-root"]);
+  const global = parsed.options.projectRoot;
+  if (!own?.trim() && !global) return null;
+  // Both at once: the leading one names the project, the plan's own one the
+  // app folder; the command stays as typed (never a second app-folder flag).
+  if (own?.trim() && global) return parsed;
+  // A leading folder that is a project of its own (or a project id, already
+  // its folder) still names the project the command runs in.
+  if (global && !isNetworkPath(global) && isRegisteredProjectRoot(global)) return null;
+  const command = own?.trim()
+    ? [...parsed.command]
+    : [...head, "--project-root", global!, ...(fence >= 0 ? parsed.command.slice(fence) : [])];
+  const named = own?.trim() ? resolveCliPathArg(own.trim()) : global!;
+  if (!isNetworkPath(named) && !fs.existsSync(named)) {
+    throw new CliUsageError(
+      `The folder ${quoteShellArg(named)} does not exist, so nothing was planned. Check its name, or run this from the app's folder.`,
+    );
+  }
+  // The shell's own project runs the plan (an agent's lane, or the project
+  // this folder is in), as when the flag follows `plan`. Only a shell outside
+  // every project runs it in the project holding the folder.
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  const owner = shellProject || isNetworkPath(named) ? null : applePlanProjectFor(process.cwd(), named);
+  return { ...parsed, command, options: { ...parsed.options, projectRoot: owner?.viaFolder ? owner.rootPath : null } };
+}
+
 function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
+  const planned = applePlanFolderRoot(parsed);
+  if (planned) return planned;
   const folder = parsed.options.projectRoot;
   const primary = (parsed.command[0] ?? "").toLowerCase();
   const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
   const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
-  const remote = parsed.options.machine || parsed.command.some((token) => /^(?:--machine|-m|--all-machines)(?:=|$)/.test(token));
-  if (!folder || !isApple || !shellProject || remote) return parsed;
+  if (!folder || !isApple || !shellProject || targetsAnotherMachine(parsed)) return parsed;
   // A network path is never read here (reading one can start an SMB sign-in):
   // it goes to the command as the app's folder, and the brain refuses it in one line.
   if (!isNetworkPath(folder)) {
     const real = realpathIfExists(folder);
     if (isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return parsed;
-    // In a DAEX project (its own, or one it sits in): a project, as before.
-    if (findEnclosingDaexProject(real)) return parsed;
+    // Another DAEX project's own folder (the person registered their app) is
+    // the app too: read as the project, the command left the shell's lane and
+    // the chat's own lane refused it. Its lanes are refused by the brain, with
+    // that project's folder as the one to name.
   }
   const fence = parsed.command.indexOf("--");
   const command = fence >= 0
@@ -49963,10 +49952,75 @@ function appleAppFolderRoot(parsed: ParsedCli): ParsedCli {
   return { ...parsed, command, options: { ...parsed.options, projectRoot: null } };
 }
 
+/**
+ * A cloud command's `--project-root <dir>`: `--workspace-root` when `<dir>`
+ * is an app folder outside the shell's project, checked by the same folder
+ * rule as a build here (`resolveAppleNamedFolder`: never another lane, a
+ * filesystem root, the home folder or DAEX's own data), so the upload is that
+ * app folder and nothing around it.
+ */
+async function cloudAppFolderFlag(flag: "--project-root" | "--workspace-root", value: string): Promise<"--project-root" | "--workspace-root"> {
+  const shellProject = process.env.ADE_PROJECT_ROOT?.trim();
+  if (flag !== "--project-root" || !shellProject || isNetworkPath(value) || isLocalProjectId(value) || parseAccountProjectSelector(value)) return flag;
+  const requested = resolveCliPathArg(value);
+  const real = realpathIfExists(requested);
+  if (!fs.existsSync(real) || isPathInside(real, realpathIfExists(path.resolve(shellProject)))) return flag;
+  try {
+    await resolveAppleNamedFolder({
+      requested,
+      laneRoot: process.env.ADE_WORKSPACE_ROOT?.trim() || null,
+      projectRoot: shellProject,
+      mode: "read",
+    });
+  } catch (error) {
+    throw new CliUsageError(`Nothing was built or uploaded: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return "--workspace-root";
+}
+
+/**
+ * An Apple or Expo command's `--project-root project_<id>` (a project of this
+ * computer's registry, which every command accepts): the project's folder,
+ * so the command reads it as the app folder it names. Before, the id was
+ * read as a folder name ("Folder …/project_… does not exist").
+ */
+async function resolveAppleProjectIds(parsed: ParsedCli): Promise<ParsedCli> {
+  const primary = (parsed.command[0] ?? "").toLowerCase();
+  const isApple = primary === "expo" || (CLI_COMMAND_ALIASES[primary] ?? primary) === "apple";
+  if (!isApple || targetsAnotherMachine(parsed)) return parsed;
+  const fence = parsed.command.indexOf("--");
+  const head = fence >= 0 ? parsed.command.slice(0, fence) : parsed.command;
+  const ids = head.flatMap((token, index) => {
+    const eq = token.indexOf("=");
+    const flag = eq > 0 ? token.slice(0, eq) : token;
+    if (flag !== "--project-root" && flag !== "--root") return [];
+    const value = eq > 0 ? token.slice(eq + 1) : head[index + 1];
+    return value && isLocalProjectId(value) && !fs.existsSync(resolveCliPathArg(value)) ? [{ index, eq, value }] : [];
+  });
+  const selector = parsed.options.projectSelector?.trim() || null;
+  if (!ids.length && !(selector && isLocalProjectId(selector))) return parsed;
+  const { ProjectRegistry } = await import("./services/projects/projectRegistry");
+  const registry = new ProjectRegistry(resolveMachineAdeLayout());
+  const rootOf = (id: string): string => {
+    const record = registry.getFollowingMoves(id);
+    if (!record) throw new CliUsageError(`--project-root ${id}: there is no folder and no project with that id on this computer. \`${BRAND.CLI} projects list\` shows the ids.`);
+    return record.rootPath;
+  };
+  const command = [...parsed.command];
+  for (const { index, eq, value } of ids) {
+    if (eq > 0) command[index] = `${command[index]!.slice(0, eq)}=${rootOf(value)}`;
+    else command[index + 1] = rootOf(value);
+  }
+  const options = selector && isLocalProjectId(selector)
+    ? { ...parsed.options, projectRoot: rootOf(selector), projectSelector: null }
+    : parsed.options;
+  return { ...parsed, command, options };
+}
+
 async function runCli(
   argv: string[],
 ): Promise<{ output: string; exitCode: number }> {
-  const typed = appleAppFolderRoot(parseCliArgs(argv));
+  const typed = appleAppFolderRoot(await resolveAppleProjectIds(parseCliArgs(argv)));
   const showHere = deviceShowCommandHere(typed.command);
   // Its refusal (`--machine` on a plan) is a usage error: exit 2, no stack trace.
   let planHere: boolean;
@@ -50011,7 +50065,10 @@ async function runCli(
     const { cloudIphoneHelpTail, runCloudIphoneCommand, takeCloudRootFlags } = cloudIphoneMod ?? await loadCliCloudIphone();
     // `--project-root` after the verb, as the Mac's `ade apple` reads it: applied like the flag before `apple`.
     const { command: cloudCommand, roots } = takeCloudRootFlags(cloudVerbCommand);
-    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[flag](chosen.options, value);
+    // The person's own app folder outside the shell's project is the checkout
+    // to upload (`--workspace-root`), not a project to open: read as the
+    // project, the command stopped at "not a DAEX project yet".
+    for (const [flag, value] of roots) GLOBAL_VALUE_FLAG_HANDLERS[await cloudAppFolderFlag(flag, value)](chosen.options, value);
     // Help first: `ade apple start --machine cloud --help` must not start (or stop) a phone.
     if (hasHelpFlag(cloudCommand)) {
       const help = await runParsedCli(extractMachineTargeting({ ...chosen, command: [chosen.command[0]!, ...cloudCommand] }));
@@ -50025,7 +50082,7 @@ async function runCli(
     return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
   // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
-  const parsed = routedFromForeignChatId(extractMachineTargeting(chosen));
+  const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {
     if (isChatLocateCommand(parsed.command)) return await runChatLocate(parsed);
@@ -50332,8 +50389,14 @@ async function runParsedCli(
       exitCode: 0,
     };
   if (plan.kind === "project-icon-worker") {
+    const resolve = (root: string) => resolveRemoteProjectIconForRecord(root, plan.recordMode ?? "off");
+    const answer = plan.additionalRoots
+      ? [plan.rootPath, ...plan.additionalRoots].map((root) => {
+          try { return resolve(root); } catch { return null; }
+        })
+      : resolve(plan.rootPath);
     return {
-      output: `${JSON.stringify(resolveRemoteProjectIconForRecord(plan.rootPath, plan.recordMode ?? "off"))}\n`,
+      output: `${JSON.stringify(answer)}\n`,
       exitCode: 0,
     };
   }
@@ -50342,7 +50405,9 @@ async function runParsedCli(
     // ADE's folders: the reset is about to remove all of them.
     return await runResetCommand(plan, parsed.options);
   }
-  if (plan.kind === "execute" && plan.progressNotice) {
+  // A command sent to another machine prints nothing before that machine answers:
+  // a mistyped name must not read as work that started.
+  if (plan.kind === "execute" && plan.progressNotice && !parsed.options.machine) {
     process.stderr.write(`${plan.progressNotice}\n`);
   }
   if (
@@ -50741,6 +50806,7 @@ async function runParsedCli(
       // The brain hosts terminals and chats; it is never a child of the
       // Claude session it may have been started from.
       stripParentClaudeSessionEnv(process.env);
+      const { initBrainSentry } = await import("./sentry/initBrain");
       initBrainSentry({ mode: "serve" });
       // A company root CA the OS trusts (a TLS-inspecting proxy) is not in
       // Node's bundled set; read the OS store off the loop and add it.
@@ -50782,7 +50848,11 @@ async function runParsedCli(
       return {
         output:
           result == null ? "" : formatOutput(result, parsed.options, undefined),
-        exitCode: isFailedServiceManagerResult(result) ? 1 : 0,
+        // A brain that served and stopped set its own code (`brainOrderlyExitCode`):
+        // 75 asks its supervisor for a restart, 0 is the clean idle exit.
+        exitCode: isFailedServiceManagerResult(result)
+          ? 1
+          : result == null && typeof process.exitCode === "number" ? process.exitCode : 0,
       };
     }
     if (plan.kind === "chat-wait") {
@@ -51090,9 +51160,11 @@ async function main(): Promise<void> {
       return;
     }
     if (error instanceof CliUsageError) {
+      // A refusal that already names its fix (a did-you-mean, a help topic) says it once.
+      const namesFix = /\b(?:daex|ade) help\b|Did you mean/i.test(error.message);
       await writeProcessOutput(
         process.stderr,
-        `daex: ${error.message}\nRun 'daex help'.\n`,
+        `daex: ${error.message}\n${namesFix ? "" : "Run 'daex help'.\n"}`,
       );
       process.exitCode = 2;
       return;
@@ -51139,7 +51211,7 @@ async function main(): Promise<void> {
           }
         }
       }
-      process.exitCode = 1;
+      process.exitCode = MACHINE_NOT_FOUND_TEXT.test(error.message) ? 2 : 1;
       return;
     }
     if (error instanceof CliExecutionError) {
@@ -51163,7 +51235,7 @@ async function main(): Promise<void> {
           `${JSON.stringify(error.details, null, 2)}\n`,
         );
       }
-      process.exitCode = 1;
+      process.exitCode = MACHINE_NOT_FOUND_TEXT.test(`${error.message}\n${cause}`) ? 2 : 1;
       return;
     }
     await writeProcessOutput(
@@ -51173,6 +51245,47 @@ async function main(): Promise<void> {
     process.exitCode = 1;
   }
 }
+
+/**
+ * `apple wait-for-element --text`: one line saying whether it was found, what
+ * was found and how long it took. A loose `--text` says it matched inside a
+ * longer text, and how to ask for the whole text.
+ */
+function formatAppleWaitForElement(raw: unknown): string {
+  const value = isRecord(raw) ? raw : {};
+  const match = isRecord(value.match) ? value.match : null;
+  const element = match && isRecord(match.element) ? match.element : null;
+  const name = element ? asString(element.label) ?? asString(element.value) ?? asString(element.identifier) : null;
+  const seconds = typeof value.waitedMs === "number" ? ` after ${(value.waitedMs / 1000).toFixed(1)} s` : "";
+  const contains = asString(value.containsText);
+  if (value.ok !== true) return `Not found${seconds}. ${asString(value.message) ?? ""}`.trim() + "\n";
+  if (!match) return `Gone${seconds}: it's no longer on screen.\n`;
+  const how = contains && name && name !== contains
+    ? ` ("${contains}" is inside it; add --exact to wait for exactly "${contains}")` : "";
+  const note = asString(value.message);
+  return `Found${name ? ` "${name}"` : ""}${seconds}${how}.${note ? ` ${note}` : ""}\n`;
+}
+
+/** `expo status|stop --text`: one readable line per preview server, running or just stopped. */
+function formatExpoServers(raw: unknown): string {
+  const value = isRecord(raw) ? raw : {};
+  const stopping = Array.isArray(value.stopped);
+  const servers = (stopping ? value.stopped : value.servers) as unknown;
+  const list = Array.isArray(servers) ? servers.filter(isRecord) : [];
+  if (!list.length) return stopping ? "No Expo preview was running, so nothing stopped.\n" : "No Expo preview is running.\n";
+  const lines = list.map((server) => {
+    const folder = asString(server.projectDir) ?? "?";
+    const since = asString(server.startedAt);
+    const started = since && Number.isFinite(Date.parse(since))
+      ? `, started ${new Date(since).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "";
+    const go = server.supportsExpoGo === false ? " (needs a development build, not Expo Go)" : "";
+    return `  ${path.basename(folder) || folder}: ${asString(server.url) ?? `port ${String(server.port)}`}${started}${go}\n    ${folder}`;
+  });
+  return `${stopping ? `Stopped ${list.length} Expo preview${list.length === 1 ? "" : "s"}:` : `${list.length} Expo preview${list.length === 1 ? "" : "s"} running:`}\n${lines.join("\n")}\n`;
+}
+
+/** A `--machine` name that matches no machine is a usage mistake (exit 2), wherever the refusal came from. */
+const MACHINE_NOT_FOUND_TEXT = /No machine on your \S+ account (?:is called|matches) "/;
 
 function runMainAndExit(): void {
   void main().finally(async () => {
@@ -51223,6 +51336,7 @@ export {
   buildCliPlan,
   resolveSnoozeUntilIso,
   checkLinearReadiness,
+  callerAppFolderOutsideLane,
   findProjectRoots,
   formatDiagnosticError,
   formatOutput,
@@ -51248,7 +51362,6 @@ export {
   startHeadlessRpcSocketServer,
   startHeadlessRpcTcpServer,
   summarizeExecution,
-  unwrapToolResult,
   CliExecutionError,
   connectMachineRuntimeDaemon,
   executePlan,

@@ -897,6 +897,134 @@ final class SyncAccountConnectRecoveryTests: XCTestCase {
     XCTAssertTrue(service.lastConnectAttemptFailure?.machineWasAsleep ?? false)
   }
 
+  // MARK: - A project switch on the open socket
+
+  /// One machine serves one project database at a time, and each counts its own
+  /// versions. The phone must never record one database's version as another's:
+  /// the host would skip, or replay, that project's history.
+  @MainActor
+  func testProjectHostChangeRebindsTheCursorAndFallsBackToReconnect() async throws {
+    let keys = ["ade.sync.hostProfile", "ade.sync.hostProfiles"]
+    let savedDefaults = keys.map { UserDefaults.standard.data(forKey: $0) }
+    keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+    let (service, database, baseURL) = try makeService()
+    defer {
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      database.close()
+      try? FileManager.default.removeItem(at: baseURL)
+      for (key, value) in zip(keys, savedDefaults) {
+        UserDefaults.standard.set(value, forKey: key)
+      }
+    }
+    func project(_ id: String) -> MobileProjectSummary {
+      MobileProjectSummary(
+        id: id, displayName: id, rootPath: "/tmp/\(id)", laneCount: 0, isAvailable: true, isCached: false
+      )
+    }
+    let features: [String: Any] = [
+      "projectSwitchInPlaceV1": true,
+      "projectCatalog": ["enabled": true],
+      "changesetAck": ["enabled": true],
+    ]
+    @MainActor func connect(_ service: SyncService) throws {
+      service.beginOutboundEnvelopeCaptureForTesting()
+      service.configureConnectedTransportForTesting()
+      try service.applyHelloPayloadForTesting([
+        "brain": ["deviceId": "switch-host", "deviceName": "Mac"],
+        "serverDbSiteId": "site-a", "serverDbVersion": 100, "features": features,
+      ])
+      service.seedRemoteProjectCatalogForTesting([project("project-a"), project("project-b")])
+      service.setActiveProjectForTesting(projectId: "project-a", rootPath: "/tmp/project-a")
+    }
+    func batch(_ id: String, site: String, from: Int, to: Int) async throws {
+      try await service.receiveEnvelopeForTesting(type: "changeset_batch", payload: [
+        "batchId": id, "reason": "catchup", "fromDbVersion": from, "toDbVersion": to,
+        "changes": [Any](), "serverDbSiteId": site,
+      ])
+    }
+    func hostChanged(to id: String, site: String, requestId: String? = nil) async throws {
+      try await service.receiveEnvelopeForTesting(type: "project_host_changed", requestId: requestId, payload: [
+        "projectId": id, "rootPath": "/tmp/\(id)",
+        "serverDbSiteId": site, "serverDbVersion": 100, "features": features,
+      ])
+    }
+    /// Asks for `id` and has the host accept; returns the switch and its request id.
+    @MainActor func acceptedSwitch(
+      _ service: SyncService, to id: String
+    ) async throws -> (task: Task<Void, Error>, requestId: String) {
+      let known = Set(service.capturedOutboundRequestIdsForTesting(type: "project_switch_request"))
+      let task = Task { @MainActor in
+        try await service.switchToDesktopProjectForTesting(project(id), rootPath: "/tmp/\(id)")
+      }
+      var sent: String?
+      while sent == nil {
+        await Task.yield()
+        sent = service.capturedOutboundRequestIdsForTesting(type: "project_switch_request")
+          .first { !known.contains($0) }
+      }
+      let requestId = try XCTUnwrap(sent)
+      try await service.receiveEnvelopeForTesting(
+        type: "project_switch_result", requestId: requestId, payload: ["ok": true]
+      )
+      return (task, requestId)
+    }
+
+    try connect(service)
+    try await batch("a-1", site: "site-a", from: 0, to: 5)
+    XCTAssertEqual(service.latestRemoteDbVersionForTesting(), 5)
+
+    // Another device moves the machine to project B.
+    try await hostChanged(to: "project-b", site: "site-b")
+    XCTAssertEqual(service.activeProjectId, "project-a", "The phone stays on the project the person chose.")
+    XCTAssertEqual(service.latestRemoteDbVersionForTesting(), 0)
+    try await batch("a-late", site: "site-a", from: 5, to: 90)
+    XCTAssertEqual(service.latestRemoteDbVersionForTesting(), 0)
+    XCTAssertFalse(service.capturedOutboundRequestIdsForTesting(type: "changeset_ack").contains("a-late"))
+    try await batch("b-1", site: "site-b", from: 0, to: 40)
+    XCTAssertEqual(service.latestRemoteDbVersionForTesting(), 40)
+    XCTAssertEqual(service.capturedOutboundProjectIdForTesting(requestId: "b-1"), "project-b")
+
+    // The machine comes back: project A resumes at its own cursor.
+    try await hostChanged(to: "project-a", site: "site-a")
+    XCTAssertEqual(service.latestRemoteDbVersionForTesting(), 5)
+
+    // This phone switches, and keeps its socket.
+    let socketGeneration = service.connectionGenerationForTesting()
+    let landed = try await acceptedSwitch(service, to: "project-b")
+    XCTAssertEqual(
+      service.capturedProjectSwitchCursorsForTesting(requestId: landed.requestId),
+      ["site-a": 5, "site-b": 40]
+    )
+    try await hostChanged(to: "project-b", site: "site-b")
+    try await landed.task.value
+    XCTAssertEqual(service.connectionGenerationForTesting(), socketGeneration)
+    XCTAssertEqual(service.activeProjectId, "project-b")
+    XCTAssertEqual(service.latestRemoteDbVersionForTesting(), 40)
+
+    // The host accepted but still serves the old project: reconnect.
+    let refused = try await acceptedSwitch(service, to: "project-a")
+    try await hostChanged(to: "project-b", site: "site-b", requestId: refused.requestId)
+    try await refused.task.value
+    XCTAssertNotEqual(service.connectionGenerationForTesting(), socketGeneration)
+
+    // The host never names itself: reconnect. A fresh service, since the one
+    // above is reconnecting.
+    let (silentService, silentDatabase, silentURL) = try makeService()
+    defer {
+      silentService.endOutboundEnvelopeCaptureForTesting()
+      silentService.disconnect(clearCredentials: false, suspendAutoReconnect: false)
+      silentDatabase.close()
+      try? FileManager.default.removeItem(at: silentURL)
+    }
+    try connect(silentService)
+    silentService.projectHostChangeTimeoutNanoseconds = 0
+    let silentGeneration = silentService.connectionGenerationForTesting()
+    let silent = try await acceptedSwitch(silentService, to: "project-b")
+    try await silent.task.value
+    XCTAssertNotEqual(silentService.connectionGenerationForTesting(), silentGeneration)
+  }
+
   // MARK: - A swept port learns who answers before any credential
 
   @MainActor

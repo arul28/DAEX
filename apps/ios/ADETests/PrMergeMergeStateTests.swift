@@ -433,6 +433,14 @@ final class PrMergeMergeStateTests: XCTestCase {
     XCTAssertNil(prGitHubCoordinates(fromRouteId: "gh:x/../../user/repos#999#1"))
     XCTAssertNil(prGitHubCoordinates(fromRouteId: "gh:owner/repo/extra#1"))
     XCTAssertNil(prGitHubCoordinates(fromRouteId: "gh:owner/re#po#1"))
+    XCTAssertNil(prGitHubCoordinates(fromRouteId: "gh:owner/.#1"))
+    XCTAssertNil(prGitHubCoordinates(fromRouteId: "gh:owner/..#1"))
+    XCTAssertNil(prGitHubCoordinates(fromUrl: "https://github.com/owner/../pull/1"))
+    XCTAssertNil(prGitHubCoordinates(fromUrl: "javascript://github.com/owner/repo/pull/1"))
+    let validUrl = prGitHubCoordinates(fromUrl: "https://github.com/arul28/DAEX/pull/3412")
+    XCTAssertEqual(validUrl?.repoOwner, "arul28")
+    XCTAssertEqual(validUrl?.repoName, "DAEX")
+    XCTAssertEqual(validUrl?.githubPrNumber, 3412)
   }
 
   func testSyntheticGitHubRouteRejectsMalformedSegments() {

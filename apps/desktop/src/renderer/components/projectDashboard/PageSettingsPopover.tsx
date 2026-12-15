@@ -10,7 +10,7 @@ import {
 } from "./projectDashboardLayout";
 
 /** Calm scenes only: cards and text stay readable over every one. */
-const CURATED_SCENE_IDS = ["ade:night-lake", "ade:mountain-vista", "ade:alpine-chalet", "ade:bay-city"] as const;
+const CURATED_SCENE_IDS = ["ade:twilight-sky", "ade:night-lake", "ade:mountain-vista", "ade:alpine-chalet", "ade:bay-city"] as const;
 
 /**
  * A tiny drawing of the page: where the prompt box, the Chat | CLI | CTO

@@ -23,8 +23,10 @@
  * 2. The minute cron calls `runWelcomeEmails`. Every tenth minute it reads up
  *    to 20 due rows (one indexed read when none is due), claims each one, and
  *    sends it, or ends it as skipped: an account that unsubscribed, was
- *    deleted or flagged internal since, has no address, or whose row came due
- *    more than two days ago (a late webhook, or a Worker that had no Resend key).
+ *    deleted or flagged internal since, has no address, already ran an agent
+ *    (`accountWorkSql`: work the server sees, or a computer saying an agent
+ *    ran on it), or whose row came due more than two days ago (a late
+ *    webhook, or a Worker that had no Resend key).
  * 3. A sent email is also one `ade_welcome_email_sent` PostHog event on the
  *    account's distinct id, so a dashboard can compare who came back. Links in
  *    the email carry `utm_campaign=welcome_day2`.
@@ -60,6 +62,7 @@ import {
 import { logCloud, reportCloudFailure, warnCloud } from "./cloud/store";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
 import { trustedHttpsOrigin } from "./trustedOrigin";
+import { accountWorkSql } from "./lifecycleEmail/campaigns";
 import {
   CATEGORY_LABELS,
   EMAIL_CAP_LONG_MAX,
@@ -107,6 +110,7 @@ type Outcome =
   | "skipped_stale"
   | "skipped_opted_out"
   | "skipped_cap"
+  | "skipped_active"
   | "skipped_no_account"
   | "skipped_internal"
   | "skipped_no_address";
@@ -244,6 +248,12 @@ async function sendOne(env: WelcomeEmailEnv, db: D1Database, row: DueRow, sender
   if (Number(recent?.short ?? 0) > 0 || Number(recent?.long ?? 0) >= EMAIL_CAP_LONG_MAX) {
     return finish(db, row.user_id, "skipped_cap");
   }
+  // Someone who already ran an agent needs no getting-started email, and the
+  // `first_chat` form would tell them to start a chat. Their computers say so
+  // on the heartbeat (`machines.chat_started`); the server sees the rest.
+  const active = await db.prepare(`select 1 as found from welcome_emails w where w.user_id = ? and ${accountWorkSql("w")}`)
+    .bind(row.user_id).first<{ found: number }>();
+  if (active) return finish(db, row.user_id, "skipped_active");
 
   let lookup: ClerkUserLookup;
   try {

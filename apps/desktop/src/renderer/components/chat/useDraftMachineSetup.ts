@@ -6,6 +6,8 @@ import { ipcErrorMessage } from "../../lib/format";
 import type { LaneMachineOption } from "../lanes/laneMachines";
 import type { DraftMachineOption } from "./DraftMachinePicker";
 import { BRAND } from "../../../shared/brand";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 
 const CLONE_ROW_PREFIX = "__ade_clone__:";
 /** A machine that has the repository shows up among the picker's machines within a moment; past this it isn't coming. */
@@ -61,6 +63,8 @@ export function useDraftMachineSetup({
 }) {
   // Stable for one origin, so the effects below don't restart on each render.
   const clone = useMemo(() => githubCloneUrl(originUrl), [originUrl]);
+  // No remote at all (desktop): Publish to GitHub makes one, and then the copy can clone.
+  const canPublish = !clone && !originUrl?.trim() && !isWebClientMode();
   const [busy, setBusy] = useState<Busy | null>(null);
   /** Prepared (connected, repository there): selected as soon as the picker lists it. */
   const [pendingTargetId, setPendingTargetId] = useState<string | null>(null);
@@ -165,16 +169,21 @@ export function useDraftMachineSetup({
     return cloneCandidates.map((option) => ({
       id: `${CLONE_ROW_PREFIX}${option.targetId}`,
       name: option.name,
-      detail: busyDetail(option.targetId!) ?? "No copy yet",
-      unavailableReason: clone ? null : `${BRAND.NAME} sets up GitHub repositories only. Clone it there by hand.`,
+      // Not on GitHub (desktop): the row opens Publish to GitHub, then the copy can clone.
+      detail: busyDetail(option.targetId!) ?? (canPublish ? "Publish to GitHub first" : "No copy yet"),
+      unavailableReason: clone || canPublish ? null : `${BRAND.NAME} copies GitHub repositories only. Clone it there by hand.`,
     }));
-  }, [busy, clone, cloneCandidates]);
+  }, [busy, canPublish, clone, cloneCandidates]);
 
   /** Whether `rowId` is one of these rows; `choose` then starts its step. */
   const owns = useCallback((rowId: string) => rowId.startsWith(CLONE_ROW_PREFIX), []);
   const choose = useCallback((rowId: string) => {
     const targetId = rowId.slice(CLONE_ROW_PREFIX.length);
     const name = rows.find((row) => row.id === rowId)?.name ?? targetId;
+    if (!clone && canPublish) {
+      askToPublishToGitHub();
+      return;
+    }
     // A connected machine with no copy: the person picks the folder first.
     if (clone) {
       // A step still running for the last pick stops here.
@@ -185,7 +194,7 @@ export function useDraftMachineSetup({
       return;
     }
     void prepare(targetId, name);
-  }, [clone, prepare, rows]);
+  }, [canPublish, clone, prepare, rows]);
 
   return {
     rows,

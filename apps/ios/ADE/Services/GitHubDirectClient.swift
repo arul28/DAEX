@@ -259,7 +259,7 @@ struct GitHubDirectRepositoriesDiagnosis: Equatable {
   let incomplete: Bool
 }
 
-let githubAppInstallURLString = "https://github.com/apps/daex/installations/new"
+let githubAppInstallURLString = "https://github.com/apps/\(Brand.githubAppSlug)/installations/new"
 let githubInstallationsSettingsURLString = "https://github.com/settings/installations"
 
 /// Checks a batch of repositories against the App's installations and, for
@@ -618,6 +618,17 @@ final class GitHubDirectClient {
     await read(repo: nil, background: false) { token, scope in
       let items = try await self.list(path: "/user/repos", query: ["per_page": "100", "sort": "pushed"], maxPages: Self.listMaxPages, token: token, scope: scope, repo: nil)
       return .success(items.items.compactMap(Self.repository))
+    }
+  }
+
+  /// One repository by its address, as the account's GitHub sign-in sees it.
+  /// A hidden one answers its access state (`appNotInstalled`, `repoNotReachable`),
+  /// so a typed address is never saved when DAEX can't clone it.
+  func lookUpRepository(_ repo: GitHubDirectRepoRef) async -> Result<GitHubDirectRepository, GitHubDirectError> {
+    await read(repo: repo, background: false) { token, scope in
+      let body = try await self.single(path: "/repos/\(repo.owner)/\(repo.name)", token: token, scope: scope, repo: repo)
+      guard let found = body.flatMap(Self.repository) else { return .failure(GitHubDirectError(kind: .notFound, owner: repo.owner, name: repo.name)) }
+      return .success(found)
     }
   }
 

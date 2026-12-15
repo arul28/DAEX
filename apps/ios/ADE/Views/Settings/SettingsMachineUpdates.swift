@@ -24,6 +24,27 @@ struct MachineUpdateConfirmationPresenter: ViewModifier {
       MachineUpdateConfirmationSheet(confirmation: confirmation)
         .presentationDetents([.medium, .large])
     }
+    .alert(
+      stopped?.title ?? "",
+      isPresented: Binding(
+        get: { stopped != nil },
+        set: { shown in
+          if !shown, let stopped { store.dismissCanaryStopped(stopped) }
+        }
+      ),
+      presenting: stopped
+    ) { stopped in
+      Button("Try again") { store.retryCanaryRollout(stopped) }
+      Button("Update remaining anyway") { store.updateRemainingAnyway(stopped) }
+      Button("Not now", role: .cancel) { store.dismissCanaryStopped(stopped) }
+    } message: { stopped in
+      Text(stopped.message)
+    }
+  }
+
+  /// A rollout the canary stopped, when `origin` started it.
+  private var stopped: MachineCanaryStopped? {
+    store.canaryStopped?.origin == origin ? store.canaryStopped : nil
   }
 }
 
@@ -159,7 +180,9 @@ struct SettingsMachineUpdateControl: View {
   @ObservedObject private var store = MachineUpdateStore.shared
 
   var body: some View {
-    if store.isBusy(machine) {
+    if let line = store.canaryLine(for: machine) {
+      MachineCanaryLineView(line: line, compact: true)
+    } else if store.isBusy(machine) {
       ProgressView().controlSize(.small).accessibilityLabel("Updating \(machine.title)")
     } else if let target = store.target(for: machine) {
       Button("Update") { store.request([target], origin: origin) }
@@ -168,6 +191,36 @@ struct SettingsMachineUpdateControl: View {
     }
   }
 
+}
+
+/// A machine's step in a canary-first "Update all": "Updating first
+/// (canary)…", "Verifying health…", or "Waiting for <name>…" with Cancel,
+/// which stops the waiting machines and never the canary already sent.
+struct MachineCanaryLineView: View {
+  let line: MachineCanaryLine
+  /// The row's trailing control rather than the machine page's card.
+  let compact: Bool
+  @ObservedObject private var store = MachineUpdateStore.shared
+
+  var body: some View {
+    HStack(spacing: 8) {
+      ProgressView().controlSize(.small)
+      Text(compact ? line.shortText : line.text)
+        .font(.system(size: compact ? 12 : 13))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+        .fixedSize(horizontal: compact, vertical: false)
+        .accessibilityLabel(line.text)
+      if !compact { Spacer(minLength: 0) }
+      if let waiting = line.waitingFor {
+        Button("Cancel") { store.cancelCanaryRollout(canaryId: waiting.canaryId) }
+          .buttonStyle(ADEKitButtonStyle())
+          .controlSize(.small)
+          .accessibilityLabel("Don’t update the computers waiting for \(waiting.canaryName)")
+      }
+    }
+    .accessibilityElement(children: .contain)
+  }
 }
 
 /// "Update all" for the machines in `machines` that are behind; nothing when
@@ -208,6 +261,12 @@ struct SettingsMachineUpdateSection: View {
           ADESettingsHairline()
           ADESettingsValueRow(title: "Newest on \(target.runsBeta ? "Beta" : "Stable")", value: target.targetVersion, mono: true, tone: .accent)
         }
+        if let line = store.canaryLine(for: machine) {
+          ADESettingsHairline()
+          MachineCanaryLineView(line: line, compact: false)
+            .padding(.horizontal, ADEKit.inset)
+            .padding(.vertical, 12)
+        }
         if let key = machine.machineKey, store.checkingKeys.contains(key) || store.updatingKeys.contains(key) || status?.inFlight == true {
           ADESettingsHairline()
           MachineUpdateProgress(
@@ -216,6 +275,15 @@ struct SettingsMachineUpdateSection: View {
           )
           .padding(.horizontal, ADEKit.inset)
           .padding(.vertical, 12)
+          // Never a row held for the whole wait: forget it and Update again.
+          if store.canStopWaiting(machineKey: key, status: status) {
+            Button("Stop waiting") { store.stopWaiting(machineKey: key) }
+              .font(.system(size: 13, weight: .medium))
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, ADEKit.inset)
+              .padding(.bottom, 12)
+              .accessibilityHint("Forgets this update on this phone so you can try again. An install already running on that machine goes on.")
+          }
         }
         if let status, !status.inFlight {
           ADESettingsHairline()

@@ -1,24 +1,22 @@
 /*
- * Launch gate: a frosted glass card floating over ADE's violet mesh.
- *
- * Every colour is the active theme's fg/bg mixed at fixed steps, so dark,
- * light and custom themes all get a card that reads as glass over their own
- * mesh. The mesh itself is `WorkToolPickerBackdrop` (it already follows the
- * theme and image scenes). Motion is decoration and yields to both the OS
- * reduce-motion preference and ADE's own (`html[data-motion="reduced"]`).
+ * The launch gate uses the installer sky until the user chooses a scene.
+ * Glass mixes the active theme's foreground and background. Motion respects
+ * both the OS preference and DAEX's own (`html[data-motion="reduced"]`).
  */
 
 .ade-gate {
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 24%, transparent);
-  --gate-glass-tint-top: color-mix(in srgb, var(--color-fg) 10%, transparent);
-  --gate-glass-tint-bottom: color-mix(in srgb, var(--color-fg) 3%, transparent);
+  --gate-violet: #6d4aff;
+  --gate-accent-text: #c9b8ff;
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 60%, #130d32 14%);
+  --gate-glass-tint-top: color-mix(in srgb, var(--gate-accent-text) 9%, transparent);
+  --gate-glass-tint-bottom: color-mix(in srgb, var(--gate-violet) 3%, transparent);
   --gate-glass-edge: color-mix(in srgb, var(--color-fg) 12%, transparent);
   --gate-glass-highlight: color-mix(in srgb, white 22%, transparent);
   --gate-glass-rim-top: color-mix(in srgb, white 42%, transparent);
   --gate-glass-rim-bottom: color-mix(in srgb, white 4%, transparent);
   --gate-glass-shadow: 0 40px 90px -30px rgba(0, 0, 0, 0.7), 0 12px 32px -18px rgba(0, 0, 0, 0.5);
-  --gate-text-2: color-mix(in srgb, var(--color-fg) 74%, transparent);
-  --gate-text-3: color-mix(in srgb, var(--color-fg) 56%, transparent);
+  --gate-text-2: color-mix(in srgb, var(--color-fg) 83%, transparent);
+  --gate-text-3: color-mix(in srgb, var(--color-fg) 69%, transparent);
   --gate-rule: color-mix(in srgb, var(--color-fg) 10%, transparent);
   --gate-chip-fill: color-mix(in srgb, var(--color-fg) 7%, transparent);
   --gate-chip-hover: color-mix(in srgb, var(--color-fg) 12%, transparent);
@@ -26,10 +24,10 @@
   position: fixed;
   inset: 0;
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   overflow: auto;
-  padding: 24px;
+  padding: clamp(12px, 3vw, 24px);
   background: var(--color-bg);
   color: var(--color-fg);
   font-family: var(--font-sans);
@@ -37,7 +35,8 @@
 }
 
 [data-theme="light"] .ade-gate {
-  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 34%, transparent);
+  --gate-accent-text: #5032c4;
+  --gate-glass-fill: color-mix(in srgb, var(--color-bg) 80%, transparent);
   --gate-glass-tint-top: color-mix(in srgb, white 44%, transparent);
   --gate-glass-tint-bottom: color-mix(in srgb, white 14%, transparent);
   --gate-glass-edge: color-mix(in srgb, white 70%, transparent);
@@ -46,27 +45,30 @@
   --gate-glass-rim-bottom: color-mix(in srgb, white 30%, transparent);
   --gate-glass-shadow: 0 40px 90px -34px rgba(40, 24, 90, 0.35), 0 12px 32px -20px rgba(40, 24, 90, 0.25);
   --gate-text-2: color-mix(in srgb, var(--color-fg) 72%, transparent);
-  --gate-text-3: color-mix(in srgb, var(--color-fg) 52%, transparent);
+  --gate-text-3: color-mix(in srgb, var(--color-fg) 70%, transparent);
   --gate-rule: color-mix(in srgb, var(--color-fg) 10%, transparent);
   --gate-chip-fill: color-mix(in srgb, white 40%, transparent);
   --gate-chip-hover: color-mix(in srgb, white 62%, transparent);
 }
 
-/* A soft vignette over the mesh, so the card's edges stay legible where the
-   mesh is brightest and the corners settle into the theme's background. */
-.ade-gate-vignette {
-  position: absolute;
+/* Fixed layers keep the sky still when a short window scrolls. */
+.ade-gate-sky {
+  position: fixed;
   inset: 0;
   pointer-events: none;
-  background:
-    radial-gradient(42% 46% at 50% 50%, color-mix(in srgb, var(--color-bg) 22%, transparent), transparent 72%),
-    radial-gradient(120% 90% at 50% 120%, color-mix(in srgb, var(--color-bg) 55%, transparent), transparent 60%);
+  /* One static asset for the landing sky and iOS mist. Keep the horizon
+     above the fold on wide screens and cloud banks in view on tall ones. */
+  background: #07061a url("./twilight.webp") center 76% / cover no-repeat;
+}
+
+@media (max-aspect-ratio: 3/2) {
+  .ade-gate-sky { background-size: max(100%, 100vh) 100%; }
 }
 
 .ade-gate-stack {
   position: relative;
   z-index: 1;
-  width: min(408px, 100%);
+  width: min(424px, 100%);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -74,7 +76,7 @@
   /* The rise moves the card but does not fade it. An opacity animation on
      the stack makes Chrome stop the card's backdrop blur at the stack, so the
      picture shows through sharp and the text is hard to read. */
-  animation: ade-gate-rise 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: ade-gate-rise 420ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
 }
 
 /* ── The glass card ─────────────────────────────────────────── */
@@ -82,7 +84,7 @@
 .ade-glass-card {
   position: relative;
   width: 100%;
-  padding: 34px 32px 26px;
+  padding: 34px 34px 26px;
   border-radius: 24px;
   border: 1px solid var(--gate-glass-edge);
   background:
@@ -96,13 +98,6 @@
     var(--gate-glass-shadow);
   overflow: hidden;
   text-align: center;
-  transition: border-color 150ms ease, box-shadow 200ms ease, transform 150ms ease;
-}
-
-/* The border and the shadow lift a little while the pointer is over the card. */
-.ade-glass-card:hover {
-  border-color: rgba(var(--tab-tint-rgb, 113, 113, 122), 0.22);
-  box-shadow: var(--shadow-card-hover);
 }
 
 /* A lit rim — bright where light catches the top edge, fading down the sides —
@@ -115,7 +110,7 @@
   z-index: 2;
   border-radius: inherit;
   padding: 1px;
-  background: linear-gradient(170deg, var(--gate-glass-rim-top), var(--gate-glass-rim-bottom) 38%, transparent 62%, var(--gate-glass-rim-bottom));
+  background: linear-gradient(145deg, var(--gate-glass-rim-top), transparent 33%, var(--gate-glass-rim-bottom) 58%, var(--gate-glass-rim-top) 92%, transparent);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
@@ -127,7 +122,9 @@
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: radial-gradient(120% 60% at 50% -10%, color-mix(in srgb, var(--color-accent) 9%, transparent), transparent 62%);
+  background:
+    radial-gradient(85% 54% at 15% -16%, rgb(201 184 255 / 16%), transparent 74%),
+    radial-gradient(74% 44% at 100% 114%, rgb(109 74 255 / 16%), transparent);
   pointer-events: none;
 }
 
@@ -137,32 +134,50 @@
 }
 
 .ade-glass-mark {
+  --mark-height: 52px;
+  position: relative;
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
-  filter: drop-shadow(0 6px 18px rgba(0, 0, 0, 0.35));
+  vertical-align: middle;
+  pointer-events: none;
 }
 
+/* Same 1.8× glow radius as the iOS sign-in glyph. */
+.ade-glass-mark::before {
+  content: "";
+  position: absolute;
+  width: calc(3.6 * var(--mark-height));
+  aspect-ratio: 1;
+  background: radial-gradient(closest-side, rgb(109 74 255 / 36%), transparent);
+}
+
+[data-theme="light"] .ade-glass-mark::before { opacity: .4; }
+
 .ade-glass-mark img {
-  height: 30px;
+  position: relative;
+  height: var(--mark-height);
   width: auto;
+  aspect-ratio: 1138 / 868;
   user-select: none;
+  filter: drop-shadow(0 0 10px rgb(201 184 255 / 32%));
 }
 
 .ade-glass-title {
-  margin: 22px 0 0;
-  font-size: 28px;
+  margin: 16px 0 0;
+  font-size: 29px;
   line-height: 1.15;
   font-weight: 600;
-  letter-spacing: -0.025em;
+  letter-spacing: -0.035em;
   color: var(--color-fg);
 }
 
 .ade-glass-sub {
   margin: 10px auto 0;
-  max-width: 320px;
+  max-width: 312px;
   text-wrap: balance;
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.55;
   color: var(--gate-text-2);
 }
@@ -180,8 +195,8 @@
   padding: 0 18px;
   border: 0;
   border-radius: 13px;
-  background: var(--color-fg);
-  color: var(--color-bg);
+  background: linear-gradient(175deg, #7958ff, var(--gate-violet) 50%, #5937e3);
+  color: white;
   font-family: var(--font-sans);
   font-size: 14px;
   font-weight: 600;
@@ -190,29 +205,30 @@
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, white 35%, transparent),
     0 1px 0 color-mix(in srgb, var(--color-bg) 30%, transparent),
-    0 14px 30px -14px color-mix(in srgb, var(--color-accent) 70%, transparent);
-  transition: transform 160ms ease, box-shadow 200ms ease, opacity 160ms ease;
+    0 8px 24px -9px rgb(109 74 255 / 70%);
+  transition: transform 160ms ease, opacity 160ms ease;
   -webkit-app-region: no-drag;
 }
 
 .ade-glass-primary:hover:not(:disabled) {
-  transform: translateY(-1px);
   box-shadow:
     inset 0 1px 0 color-mix(in srgb, white 35%, transparent),
     0 1px 0 color-mix(in srgb, var(--color-bg) 30%, transparent),
-    0 18px 36px -14px color-mix(in srgb, var(--color-accent) 85%, transparent);
+    0 10px 28px -8px rgb(109 74 255 / 85%);
 }
 
 .ade-glass-primary:active:not(:disabled) {
-  transform: translateY(0);
+  transition-duration: 70ms;
 }
 
 .ade-glass-primary .ade-glass-primary-arrow {
   transition: transform 180ms ease;
 }
 
-.ade-glass-primary:hover:not(:disabled) .ade-glass-primary-arrow {
-  transform: translateX(2px);
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) .ade-glass-primary:hover:not(:disabled) { transform: translateY(-1px); }
+  html:not([data-motion="reduced"]) .ade-glass-primary:hover:not(:disabled) .ade-glass-primary-arrow { transform: translateX(2px); }
+  html:not([data-motion="reduced"]) :is(.ade-glass-primary:enabled, .ade-glass-invite button):active { transform: scale(.975); }
 }
 
 .ade-glass-primary:disabled {
@@ -237,7 +253,6 @@
   font-weight: 500;
   cursor: pointer;
   box-shadow: inset 0 1px 0 color-mix(in srgb, white 8%, transparent);
-  transition: background-color 160ms ease;
   -webkit-app-region: no-drag;
 }
 
@@ -257,7 +272,6 @@
   font-family: var(--font-sans);
   font-size: 12.5px;
   cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease;
   -webkit-app-region: no-drag;
 }
 
@@ -275,8 +289,9 @@
 .ade-glass-secondary:focus-visible,
 .ade-glass-link:focus-visible,
 .ade-glass-legal a:focus-visible,
+.ade-glass-invite button:focus-visible,
 .ade-gate-continue:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--color-accent) 80%, transparent);
+  outline: 2px solid var(--gate-accent-text);
   outline-offset: 2px;
 }
 
@@ -295,42 +310,49 @@
   border: 1px solid color-mix(in srgb, var(--color-warning) 28%, transparent);
 }
 
-.ade-glass-awaiting {
-  margin-top: 14px;
+/* Cancel and the sign-in link sit right under the waiting button. */
+.ade-glass-login-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 8px 8px 8px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--gate-glass-edge);
-  background: var(--gate-chip-fill);
-  text-align: left;
-}
-
-.ade-glass-awaiting > span {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
+  justify-content: center;
+  gap: 2px 4px;
+  min-height: 30px;
+  font-size: 12.5px;
   color: var(--gate-text-2);
 }
 
-.ade-glass-awaiting button {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--gate-glass-edge);
-  background: transparent;
-  color: var(--color-fg);
-  font-family: var(--font-sans);
-  font-size: 11.5px;
-  cursor: pointer;
-  -webkit-app-region: no-drag;
+.ade-glass-login-actions > span {
+  padding: 0 4px;
 }
 
-.ade-glass-awaiting button:hover {
-  background: var(--gate-chip-hover);
+/* Phone or another device: plain underlined text link under the one primary. */
+.ade-glass-link.ade-glass-device {
+  margin-top: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--gate-text-2);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, var(--color-fg) 42%, transparent);
+}
+
+.ade-glass-link.ade-glass-device:hover:not(:disabled) {
+  color: var(--color-fg);
+  text-decoration-color: var(--color-fg);
+}
+
+.ade-glass-device svg {
+  flex-shrink: 0;
+  color: var(--gate-accent-text);
+}
+
+.ade-glass-device:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 /* "Continue to your work" sits under the card as a small frosted pill. */
@@ -350,7 +372,6 @@
   font-size: 12.5px;
   cursor: pointer;
   box-shadow: inset 0 1px 0 color-mix(in srgb, white 10%, transparent);
-  transition: color 140ms ease, background-color 140ms ease;
   -webkit-app-region: no-drag;
 }
 
@@ -370,8 +391,16 @@
   color: var(--gate-text-2);
 }
 
+.ade-gate-sky ~ .ade-gate-stack .ade-gate-loading {
+  color: white;
+}
+
+.ade-gate-sky ~ .ade-gate-stack .ade-gate-loading img {
+  filter: brightness(0) invert(1) drop-shadow(0 0 10px rgb(201 184 255 / 32%));
+}
+
 .ade-gate-loading .ade-glass-mark {
-  animation: ade-gate-pulse 1.8s ease-in-out infinite;
+  animation: ade-gate-pulse 1.8s ease-in-out 2;
 }
 
 @keyframes ade-gate-rise {
@@ -428,6 +457,19 @@ html[data-motion="reduced"] .ade-gate *::after {
 .ade-clerk-provider:disabled {
   opacity: 0.6;
   cursor: not-allowed;
+}
+
+/* A quiet tag at the end of the recommended row, same height as the others. */
+.ade-clerk-recommended {
+  margin-left: auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--gate-violet) 16%, transparent);
+  color: var(--gate-accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 16px;
 }
 
 .ade-clerk-in-app-hint {
@@ -487,7 +529,6 @@ html[data-motion="reduced"] .ade-gate *::after {
   font-size: 14px;
   outline: none;
   box-shadow: inset 0 1px 2px color-mix(in srgb, black 18%, transparent);
-  transition: border-color 140ms ease, background-color 140ms ease;
   -webkit-app-region: no-drag;
 }
 
@@ -496,7 +537,7 @@ html[data-motion="reduced"] .ade-gate *::after {
 }
 
 .ade-clerk-input:focus-visible {
-  border-color: color-mix(in srgb, var(--color-accent) 70%, transparent);
+  border-color: var(--gate-accent-text);
   background: color-mix(in srgb, var(--color-bg) 52%, transparent);
 }
 
@@ -631,8 +672,8 @@ html[data-motion="reduced"] .ade-gate *::after {
 
 /* The agree-to-Terms-and-Privacy line under every sign-in. */
 .ade-glass-legal {
-  margin: 22px auto 0;
-  max-width: 300px;
+  margin: 18px auto 0;
+  max-width: 350px;
   text-wrap: balance;
   font-size: 11.5px;
   line-height: 1.5;
@@ -647,28 +688,203 @@ html[data-motion="reduced"] .ade-gate *::after {
   -webkit-app-region: no-drag;
 }
 
-/* The sign-in card's "Invited by a friend?" box (SignInInviteField). */
-.ade-glass-invite {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 18px;
-  padding-top: 16px;
-  border-top: 1px solid var(--gate-glass-edge);
-  text-align: left;
+/* Catch the light once along the bevel on arrival. */
+@media (prefers-reduced-motion: no-preference) {
+  html:not([data-motion="reduced"]) .ade-glass-card::before {
+    animation: ade-gate-light 450ms ease-out backwards;
+  }
+
+  html:not([data-motion="reduced"]) .ade-gate :is(.ade-glass-link, .ade-glass-secondary, .ade-fr-add, .ade-fr-text-btn):enabled:active {
+    scale: .96;
+  }
+
+  .ade-gate :is(.ade-glass-link, .ade-glass-secondary, .ade-fr-add, .ade-fr-text-btn) {
+    transition: scale 140ms ease;
+  }
 }
-.ade-glass-invite-label {
+
+@keyframes ade-gate-light {
+  from { opacity: .4; }
+}
+
+.ade-gate :is(.ade-fr-add, .ade-fr-text-btn):focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+
+@media (max-width: 460px) {
+  .ade-gate-stack:not([data-step]) .ade-glass-card { padding: 26px 18px 20px; }
+  .ade-glass-title { font-size: 24px; }
+}
+
+/* The optional invitation sits below all sign-in methods. */
+.ade-glass-invite {
+  margin-top: 8px;
+}
+
+.ade-glass-invite + .ade-glass-legal {
+  margin-top: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--gate-rule);
+}
+
+.ade-glass-invite-label,
+.ade-glass-invite-paste {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--gate-accent-text);
+  font: 550 13px var(--font-sans);
+  vertical-align: middle;
+  -webkit-app-region: no-drag;
+}
+
+.ade-glass-invite button {
+  cursor: pointer;
+  transition: transform 140ms ease;
+}
+
+.ade-glass-invite button:hover {
+  background: var(--gate-chip-fill);
+}
+
+.ade-glass-invite-caret {
+  transition: transform 180ms ease;
+}
+
+.ade-glass-invite-label[aria-expanded="true"] .ade-glass-invite-caret {
+  transform: rotate(180deg);
+}
+
+.ade-glass-invite-body {
+  padding: 4px 0;
+  text-align: left;
+  animation: ade-gate-reveal 180ms ease-out;
+}
+
+@keyframes ade-gate-reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+}
+
+.ade-glass-invite-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
+}
+
+.ade-glass-invite-input {
+  height: 44px;
+  padding-right: 72px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+
+.ade-glass-invite-paste {
+  position: absolute;
+  right: 6px;
+  min-height: 30px;
   font-size: 12.5px;
-  font-weight: 500;
+}
+
+.ade-glass-invite-ok {
+  position: absolute;
+  right: 14px;
+  color: var(--color-success, #4ade80);
+}
+
+.ade-glass-invite-note {
+  margin: 8px 2px 0;
+  font-size: 12px;
+  line-height: 1.45;
   color: var(--gate-text-2);
 }
-.ade-glass-invite-label svg { color: var(--color-accent); }
-.ade-glass-invite-optional { margin-left: auto; font-size: 11px; font-weight: 400; color: var(--gate-text-3); }
-.ade-glass-invite-row { position: relative; display: flex; align-items: center; }
-.ade-glass-invite-input { height: 40px; padding-right: 34px; font-family: var(--font-mono); font-size: 13px; letter-spacing: 0.02em; }
-.ade-glass-invite-ok { position: absolute; right: 12px; color: var(--color-success, #4ade80); }
-.ade-glass-invite-note { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--gate-text-3); }
-.ade-glass-invite-error { color: var(--color-danger, #f87171); }
+
+.ade-glass-invite-note[role="alert"] {
+  color: var(--color-danger, #f87171);
+}
+
+@media (pointer: coarse) {
+  .ade-glass-invite-label, .ade-glass-invite-paste { min-height: 44px; }
+}
+
+@media (max-height: 760px) {
+  .ade-sign-in-card { padding-block: 22px 20px; }
+  .ade-sign-in-card .ade-glass-mark { --mark-height: 42px; }
+  .ade-glass-title { margin-top: 12px; font-size: 25px; }
+  .ade-clerk { margin-top: 18px; }
+  .ade-glass-invite + .ade-glass-legal { margin-top: 6px; padding-top: 12px; }
+}
+
+/* ── Choose your projects: account pill and the GitHub row on top ── */
+
+/* Who is signed in, at the header's right. */
+.ade-fr-account {
+  margin-left: auto;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 280px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 9px 0 4px;
+  border-radius: 999px;
+  border: 1px solid var(--gate-glass-edge);
+  background: var(--gate-chip-fill);
+  font-size: 12px;
+  color: var(--color-fg);
+  align-self: flex-start;
+}
+
+.ade-fr-account-avatar {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--gate-violet) 30%, transparent);
+  color: var(--color-fg);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.ade-fr-account-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ade-fr-account-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ade-fr-account-check {
+  flex: 0 0 auto;
+  color: var(--color-success, #22c55e);
+}
+
+@media (max-width: 560px) {
+  .ade-fr-account { display: none; }
+}
+
+/* The footer's quiet exit while Connect GitHub is the card's primary. */
+.ade-glass-secondary.ade-fr-cta--quiet {
+  width: auto;
+  height: 36px;
+  margin-left: auto;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-size: 13px;
+}

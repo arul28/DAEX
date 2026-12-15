@@ -3,13 +3,14 @@ import { IPC } from "../../../shared/ipc";
 import type {
   GitHubAccountAppAccountStatus,
   GitHubAccountAppSignInReadResult,
+  GitHubAccountAppSignInStartArgs,
   GitHubAccountAppSignInStartResult,
   GitHubAccountAppSignOutResult,
 } from "../../../shared/types";
 import { createAccountAppTokenClient, type AccountAppTokenClient } from "../../../shared/github/accountAppTokenClient";
 import { resolveTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
 import { GITHUB_ACCOUNT_APP_TOKEN_KEY } from "../../../shared/github/accountAppTokenClient";
-import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../../../ade-cli/src/services/credentials/updateCredentialKey";
+import { updateCredentialKeySync, type UpdatableCredentialStore } from "../../../shared/updateCredentialKey";
 import { isTrustedAdeRendererSender } from "../ipc/trustedRendererSender";
 import { openExternalUrl } from "../shared/externalLinks";
 import { captureGithubAppConnectionAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
@@ -104,8 +105,9 @@ export function registerGithubAccountAppIpc(args: {
     };
   });
 
-  handle(IPC.githubStartAccountAppSignIn, async (): Promise<GitHubAccountAppSignInStartResult> => {
-    const answer = await client.startSignIn();
+  handle(IPC.githubStartAccountAppSignIn, async (input?: GitHubAccountAppSignInStartArgs): Promise<GitHubAccountAppSignInStartResult> => {
+    const mode = input?.mode === "auto" || input?.mode === "install" || input?.mode === "authorize" ? input.mode : undefined;
+    const answer = await client.startSignIn({ mode });
     if (!answer.ok) {
       args.logger.info("github.account_app_sign_in_not_started", { error: answer.error });
       return { ok: false, error: answer.error, message: answer.message };
@@ -122,8 +124,9 @@ export function registerGithubAccountAppIpc(args: {
       return { ok: false, error: "unavailable", message: null };
     }
     await openExternalUrl(answer.signIn.authorizeUrl);
-    args.logger.info("github.account_app_sign_in_started", {});
-    return { ok: true, signInId: answer.signIn.signInId, expiresAt: answer.signIn.expiresAt };
+    const connectMode = answer.signIn.connectMode ?? null;
+    args.logger.info("github.account_app_sign_in_started", { connectMode });
+    return { ok: true, signInId: answer.signIn.signInId, expiresAt: answer.signIn.expiresAt, connectMode };
   });
 
   handle(IPC.githubReadAccountAppSignIn, async (input: { signInId?: unknown }): Promise<GitHubAccountAppSignInReadResult> => {
@@ -131,7 +134,12 @@ export function registerGithubAccountAppIpc(args: {
     const answer = await client.readSignIn(signInId);
     if (!answer.ok) return { ok: false, error: answer.error };
     if (answer.signIn.status !== "pending") {
-      args.logger.info("github.account_app_sign_in_finished", { status: answer.signIn.status, resultCode: answer.signIn.resultCode });
+      args.logger.info("github.account_app_sign_in_finished", {
+        status: answer.signIn.status,
+        resultCode: answer.signIn.resultCode,
+        setupAction: answer.signIn.setupAction ?? null,
+        connectMode: answer.signIn.connectMode ?? null,
+      });
       // Settings stops reading once a connect settles; the hourly de-duplication covers a re-read.
       captureGithubAppConnectionAnalytics({
         analytics: args.analytics,

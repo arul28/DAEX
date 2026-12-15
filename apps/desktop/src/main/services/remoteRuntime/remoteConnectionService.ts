@@ -71,7 +71,9 @@ import {
   REMOTE_TARGET_NOT_FOUND_MESSAGE,
   RemoteRuntimeConnectError,
 } from "../../../shared/types";
-import { coerceProjectIcon, coerceProjects } from "./remoteBootstrap";
+import { coerceProjectIcon, coerceProjects, readRuntimeInfoUpdateBlock } from "./remoteBootstrap";
+import { HOST_UPDATE_BLOCK_POLL_MS, HostUpdateBlockWatches, type HostUpdateBlockWatchOptions } from "./remoteHostUpdateBlockWatch";
+import { machineComparableVersion } from "../../../shared/machineVersions";
 import {
   isMachineUpdateReachabilityFailure,
   machineUpdateDisconnectMaskMs,
@@ -676,6 +678,34 @@ export class RemoteConnectionService {
   private readonly fastRedialUntilByTargetId = new Map<string, number>();
   /** Ends a machine's "updating" state when its platform limit passes. */
   private readonly hostUpdatingExpiryTimers = new Map<string, NodeJS.Timeout>();
+  /** Machines this computer sent an update to, read again while it lands (`watchHostUpdateBlock`). */
+  private readonly hostUpdateBlockWatches = new HostUpdateBlockWatches({
+    read: async (targetId) => {
+      if (this.statusById.get(targetId)?.state !== "connected") return undefined;
+      try {
+        // The open link only (`callOpenLink`): a read never dials or wakes a machine.
+        return readRuntimeInfoUpdateBlock(
+          await this.pool.callOpenLink(targetId, "runtime/info", {}, { timeoutMs: HOST_UPDATE_BLOCK_POLL_MS }),
+        );
+      } catch {
+        // A closed or slow link: the next turn, or the reconnect's own read.
+        return undefined;
+      }
+    },
+    onBlock: (targetId, block) => {
+      this.mergeStatus(targetId, { hostUpdateBlock: block });
+      this.emit();
+    },
+    // Settled on the version the machine as a whole runs: the brain can already
+    // run the target while the app there still downloads it.
+    isSettled: (targetId, targetVersion) => {
+      if (!this.registry.get(targetId)) return true;
+      const status = this.statusById.get(targetId);
+      return targetVersion != null
+        && machineComparableVersion({ brainVersion: status?.version, appVersion: status?.appVersion }) === targetVersion;
+    },
+    current: (targetId) => this.statusById.get(targetId)?.hostUpdateBlock ?? null,
+  });
   /** When a held link dropped (RECONNECT_HOLD_MS), by target. */
   private readonly reconnectHoldSinceByTargetId = new Map<string, number>();
   private readonly reconnectHoldTimers = new Map<string, NodeJS.Timeout>();
@@ -2949,9 +2979,20 @@ export class RemoteConnectionService {
     return (await this.callMachine(target, method, params, options)) as T;
   }
 
+  /**
+   * After this computer sent a machine an update it answered "downloading" or
+   * "installing" for: reads its update report every few seconds on the open
+   * link, so an update the machine stopped without a restart ends the wait
+   * here within seconds (`remoteHostUpdateBlockWatch.ts`).
+   */
+  watchHostUpdateBlock(targetId: string, options: HostUpdateBlockWatchOptions): void {
+    this.hostUpdateBlockWatches.start(targetId, options);
+  }
+
   dispose(): void {
     this.stopAutoconnect();
     this.stopHostReturnWatches();
+    this.hostUpdateBlockWatches.stopAll();
     for (const timer of this.hostUpdatingExpiryTimers.values()) clearTimeout(timer);
     this.hostUpdatingExpiryTimers.clear();
     this.pool.dispose();
@@ -3954,7 +3995,9 @@ export class RemoteConnectionService {
     const lastBroadcastLatencyMs = this.lastBroadcastLatencyMsByTargetId.get(targetId);
     const lastBroadcastSlowLinkRttMs = this.lastBroadcastSlowLinkRttMsByTargetId.get(targetId);
     const meaningful = Object.entries(next).some(([key, value]) => {
-      if (key === "lastAttemptedAt") return false;
+      // A healthy call often changes only its timestamp. Avoid rebuilding
+      // route, slow-link and diagnostic objects for untouched fields.
+      if (key === "lastAttemptedAt" || previous[key] === value) return false;
       if (key === "lastErrorInfo") return !sameStatusValue(errorInfoForCompare(previous[key]), errorInfoForCompare(value));
       if (key === "route") return isMeaningfulRouteBroadcastChange(current.route, next.route, lastBroadcastLatencyMs);
       if (key === "slowLink") return isMeaningfulSlowLinkBroadcastChange(current.slowLink, next.slowLink, lastBroadcastSlowLinkRttMs);

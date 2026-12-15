@@ -1,0 +1,232 @@
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { parseAttachmentTokens } from "../../../shared/attachmentLabels";
+import type { AgentChatFileRef } from "../../../shared/types";
+import { stripPendingAttachmentTokens } from "./composerPendingAttachmentChip";
+import {
+  claimHomePromptHandoff,
+  clearHomeSendCover,
+  getHomeSendCover,
+  HOME_PROMPT_HANDOFF_EVENT,
+  matchesHomePromptProjectTarget,
+  setHomeSendCoverPhase,
+  subscribeHomeSendCover,
+  type HomePromptHandoff,
+  type HomePromptHandoffTarget,
+} from "../../lib/homePromptHandoff";
+
+function matchesCurrentDestination(
+  target: HomePromptHandoffTarget,
+  scope: {
+    isPersonal: boolean;
+    projectRoot: string | null;
+    bindingKey: string | null;
+    accountProjectId: string | null;
+  },
+): boolean {
+  if (scope.isPersonal) return target.kind === "personal";
+  return matchesHomePromptProjectTarget(target, {
+    rootPath: scope.projectRoot,
+    bindingKey: scope.bindingKey,
+    accountProjectId: scope.accountProjectId,
+  });
+}
+
+export function stripHomeHandoffAttachmentChips(text: string): string {
+  let out = stripPendingAttachmentTokens(text);
+  for (const token of parseAttachmentTokens(out).reverse()) {
+    out = out.slice(0, token.start) + out.slice(token.end);
+  }
+  return out.trim();
+}
+
+/**
+ * Claims and submits a prompt handed off from the Home composer once the
+ * destination draft pane (Work tab or Personal Chats) is ready.
+ *
+ * Returns the prompt while it is on its way, so the pane can show it as the
+ * new chat's first message instead of the draft page filling and sending.
+ *
+ * When a send block is active (for example a DAEX Cloud Free Plan GitHub hold
+ * or a missing provider login), the draft text and files stay intact in the
+ * composer so the existing inline tray/card handles resolution cleanly.
+ */
+export function useHomePromptHandoff(args: {
+  enabled: boolean;
+  ready: boolean;
+  isPersonal: boolean;
+  projectRoot: string | null;
+  bindingKey: string | null;
+  accountProjectId: string | null;
+  sendBlockedReason: string | null;
+  isSendBlockedExempt: (text: string) => boolean;
+  busy: boolean;
+  attachmentTransferPending: boolean;
+  getDraftText: () => string;
+  getSubmitVersion: () => number;
+  prepareDestination: () => boolean;
+  applyLaunch: (handoff: HomePromptHandoff) => boolean;
+  launchMatches: (handoff: HomePromptHandoff) => boolean;
+  applyDraft: (text: string) => void;
+  addAttachments: (attachments: readonly AgentChatFileRef[]) => void;
+  focusComposer: () => void;
+  submit: () => void;
+  /** Runs when Home handed off a Shell or Import shelf action instead of a chat prompt. */
+  onOpenShell?: () => void;
+  onOpenImport?: () => void;
+  /** Whether a queued prompt is for this pane, before its computer and lane settle. */
+  coverMatches: (target: HomePromptHandoffTarget) => boolean;
+  /** A pane that can take a Home prompt at all: a Work chat draft or Personal Chats. */
+  coverAllowed: boolean;
+  /** The pane draws a chat with its first message: the cover can lift. */
+  chatShowing: boolean;
+  /** The pane shows why a send stopped (a failure or a hint): the cover lifts so it can be read. */
+  stopped: boolean;
+}): HomePromptHandoff | null {
+  const argsRef = useRef(args);
+  argsRef.current = args;
+
+  const cover = useSyncExternalStore(subscribeHomeSendCover, getHomeSendCover, getHomeSendCover);
+  const dropCover = (id: string) => clearHomeSendCover(id);
+
+  const [eventTick, setEventTick] = useState(0);
+  const [pendingSubmit, setPendingSubmit] = useState<{
+    handoff: HomePromptHandoff;
+    expectedCleanText: string;
+    submitVersion: number;
+  } | null>(null);
+  useEffect(() => {
+    if (!args.enabled) return undefined;
+    const onHandoff = () => setEventTick((tick) => tick + 1);
+    window.addEventListener(HOME_PROMPT_HANDOFF_EVENT, onHandoff);
+    return () => window.removeEventListener(HOME_PROMPT_HANDOFF_EVENT, onHandoff);
+  }, [args.enabled]);
+
+  useEffect(() => {
+    const current = argsRef.current;
+    if (!current.enabled) return;
+    if (!current.prepareDestination() || !current.ready) return;
+
+    const handoff: HomePromptHandoff | null = claimHomePromptHandoff((candidate) =>
+      matchesCurrentDestination(candidate.target, current),
+    );
+    if (!handoff) return;
+
+    if (handoff.action === "shell" || handoff.action === "import") {
+      const applied = current.applyLaunch(handoff);
+      if (applied) {
+        const action = handoff.action;
+        requestAnimationFrame(() => {
+          const latest = argsRef.current;
+          if (action === "shell") latest.onOpenShell?.();
+          else latest.onOpenImport?.();
+        });
+      }
+      return;
+    }
+
+    const applied = current.applyLaunch(handoff);
+    // Always apply the Home draft (even empty text for file-only sends) so
+    // restored unsent Work drafts and attachments are isolated before submit.
+    current.applyDraft(handoff.text);
+    if (handoff.attachments.length > 0) current.addAttachments(handoff.attachments);
+    const expectedCleanText = stripHomeHandoffAttachmentChips(handoff.text);
+    const claimedSubmitVersion = current.getSubmitVersion();
+
+    // The previous model may have been blocked. Check the new one after React
+    // commits the launch.
+    const nextSubmit = { handoff, expectedCleanText, submitVersion: claimedSubmitVersion };
+
+    if (!applied) {
+      dropCover(handoff.id);
+      current.focusComposer();
+      return;
+    }
+
+    setHomeSendCoverPhase(handoff.id, "claimed");
+    setPendingSubmit(nextSubmit);
+  }, [
+    args.enabled,
+    args.ready,
+    args.isPersonal,
+    args.projectRoot,
+    args.bindingKey,
+    args.accountProjectId,
+    args.prepareDestination,
+    eventTick,
+  ]);
+
+  useEffect(() => {
+    if (pendingSubmit == null) return undefined;
+    const current = argsRef.current;
+    if (
+      !matchesCurrentDestination(pendingSubmit.handoff.target, current)
+      || current.getSubmitVersion() !== pendingSubmit.submitVersion
+      || stripHomeHandoffAttachmentChips(current.getDraftText()) !== pendingSubmit.expectedCleanText
+    ) {
+      setPendingSubmit(null);
+      dropCover(pendingSubmit.handoff.id);
+      return undefined;
+    }
+    if (!args.enabled || !args.ready || args.busy || args.attachmentTransferPending) return undefined;
+    if (args.sendBlockedReason != null && !current.isSendBlockedExempt(pendingSubmit.handoff.text)) {
+      setPendingSubmit(null);
+      dropCover(pendingSubmit.handoff.id);
+      current.focusComposer();
+      return undefined;
+    }
+    const { handoff, expectedCleanText, submitVersion } = pendingSubmit;
+    // Wait two frames so React commits the applied model + draft before submit reads them.
+    let frameA = 0;
+    let frameB = 0;
+    frameA = requestAnimationFrame(() => {
+      frameB = requestAnimationFrame(() => {
+        const latest = argsRef.current;
+        if (
+          !matchesCurrentDestination(handoff.target, latest)
+          || latest.getSubmitVersion() !== submitVersion
+          || stripHomeHandoffAttachmentChips(latest.getDraftText()) !== expectedCleanText
+        ) {
+          setPendingSubmit(null);
+          dropCover(handoff.id);
+          return;
+        }
+        if (!latest.enabled || !latest.ready || latest.busy || latest.attachmentTransferPending) {
+          return;
+        }
+        setPendingSubmit(null);
+        if (!latest.launchMatches(handoff)
+          || (latest.sendBlockedReason != null && !latest.isSendBlockedExempt(handoff.text))) {
+          dropCover(handoff.id);
+          latest.focusComposer();
+          return;
+        }
+        setHomeSendCoverPhase(handoff.id, "submitted");
+        latest.submit();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(frameA);
+      cancelAnimationFrame(frameB);
+    };
+  }, [
+    pendingSubmit,
+    args.enabled,
+    args.ready,
+    args.busy,
+    args.attachmentTransferPending,
+    args.sendBlockedReason,
+    args.isPersonal,
+    args.projectRoot,
+    args.bindingKey,
+    args.accountProjectId,
+  ]);
+
+  // Once sent, the cover lifts when the chat draws the prompt itself. Leaving
+  // draft mode is too early: the draft still shows until the chat paints.
+  const submittedId = cover?.phase === "submitted" ? cover.handoff.id : null;
+  useEffect(() => {
+    if (submittedId && (args.chatShowing || args.stopped)) clearHomeSendCover(submittedId);
+  }, [args.chatShowing, args.stopped, submittedId]);
+
+  return cover && args.coverAllowed && args.coverMatches(cover.handoff.target) ? cover.handoff : null;
+}

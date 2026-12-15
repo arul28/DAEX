@@ -20,7 +20,7 @@ import type {
 } from "../../../shared/types/remoteRuntime";
 import type { DesktopPairedMachineCredentials } from "../../../shared/types/pairedRuntime";
 import { RemoteRuntimeConnectError } from "../../../shared/types/remoteRuntime";
-import { readUpdateBlockHolders } from "../../../shared/updateBlock";
+import { updateBlockFromWire } from "../../../shared/updateBlock";
 import {
   bundledRuntimeBinaryFileName,
   bundledRuntimeNativeArchiveFileName,
@@ -266,16 +266,15 @@ export function validateRemoteRuntimeInitializeResult(args: {
   };
 }
 
+/** The update report in a `runtime/info` answer; undefined when the answer has no `runtimeInfo`. */
+export function readRuntimeInfoUpdateBlock(answer: unknown): RemoteRuntimeUpdateBlock | null | undefined {
+  if (!isRecord(answer) || !isRecord(answer.runtimeInfo)) return undefined;
+  return readHostUpdateBlock(answer.runtimeInfo.lastUpdateBlock);
+}
+
 /** `runtimeInfo.lastUpdateBlock` (`SyncHostUpdateBlock`), or null when absent or malformed. */
-function readHostUpdateBlock(value: unknown): RemoteRuntimeUpdateBlock | null {
-  if (!isRecord(value)) return null;
-  const ageMs = typeof value.ageMs === "number" && Number.isFinite(value.ageMs) && value.ageMs >= 0 ? value.ageMs : null;
-  if (ageMs == null) return null;
-  return {
-    at: Date.now() - ageMs,
-    targetVersion: typeof value.targetVersion === "string" && value.targetVersion.trim() ? value.targetVersion.trim() : null,
-    holders: readUpdateBlockHolders(value.holders),
-  };
+export function readHostUpdateBlock(value: unknown): RemoteRuntimeUpdateBlock | null {
+  return updateBlockFromWire(value, Date.now());
 }
 
 type RemoteRuntimeChannel = "alpha" | null;

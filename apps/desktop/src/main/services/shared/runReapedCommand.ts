@@ -37,15 +37,16 @@ export function runReapedCommand(
     env?: NodeJS.ProcessEnv;
     timeoutMs: number;
     maxBuffer?: number;
-    /** A `cmd.exe /d /s /c "…"` line (`resolveWindowsCmdLineInvocation`). The off-thread spawner cannot pass it. */
+    /** A `cmd.exe /d /s /c "…"` line (`resolveWindowsCmdLineInvocation`). */
     windowsVerbatimArguments?: boolean;
   },
 ): Promise<ReapedCommandResult> {
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
-  if (offThreadSpawnEnabled() && !options.windowsVerbatimArguments) {
+  if (offThreadSpawnEnabled()) {
     return execFileOffThread(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
+      windowsVerbatimArguments: options.windowsVerbatimArguments,
       timeoutMs: options.timeoutMs,
       maxBuffer,
     }).then((result) => ({ ...result, timedOut: result.timedOut === true }));

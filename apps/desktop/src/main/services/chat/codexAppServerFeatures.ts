@@ -1,5 +1,5 @@
 export const CODEX_COMPACTION_STALL_MS = 180_000;
-export const PINNED_CODEX_APP_SERVER_VERSION = "0.177.1";
+export const PINNED_CODEX_APP_SERVER_VERSION = "0.177.4";
 
 export type CodexAppServerVersion = {
   major: number;

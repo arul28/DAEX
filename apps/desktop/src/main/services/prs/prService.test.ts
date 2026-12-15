@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPrWatchService } from "./prWatchService";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 
 // ---------------------------------------------------------------------------
@@ -710,22 +711,15 @@ describe("prService repository-scoped GraphQL mutations", () => {
       apiRequest: vi.fn(async (args: { path: string; body?: unknown }) => {
         if (args.path !== "/graphql") throw new Error(`Unexpected GitHub API path: ${args.path}`);
         const query = String((args.body as { query?: unknown } | undefined)?.query ?? "");
-        if (query.includes("query AdePullRequestReviewThreads")) {
+        if (query.includes("query AdeReviewThreadOwner")) {
+          const threadId = (args.body as { variables?: { threadId?: string } }).variables?.threadId;
+          // thread-2 sits on another PR of the same repository.
+          const number = threadId === "thread-1" ? row.github_pr_number : threadId === "thread-2" ? 4242 : null;
           return {
             data: {
               data: {
-                repository: {
-                  pullRequest: {
-                    reviewThreads: {
-                      pageInfo: { hasNextPage: false, endCursor: null },
-                      nodes: [{
-                        id: "thread-1",
-                        isResolved: false,
-                        isOutdated: false,
-                        comments: { nodes: [] },
-                      }],
-                    },
-                  },
+                node: number == null ? null : {
+                  pullRequest: { number, repository: { name: REPO.name, owner: { login: REPO.owner } } },
                 },
               },
             },
@@ -736,7 +730,7 @@ describe("prService repository-scoped GraphQL mutations", () => {
             data: {
               data: {
                 addPullRequestReviewThreadReply: {
-                  comment: { id: "comment-1", body: "reply", author: { login: "octocat" } },
+                  comment: { id: "PRRC_comment-1", databaseId: 777, body: "reply", author: { login: "octocat" } },
                 },
               },
             },
@@ -760,8 +754,15 @@ describe("prService repository-scoped GraphQL mutations", () => {
     const { service } = buildService({ db, githubService });
     const syntheticPrId = `gh:${REPO.owner}/${REPO.name}#${row.github_pr_number}`;
 
-    await service.replyToReviewThread({ prId: syntheticPrId, threadId: "thread-1", body: "reply" });
+    // The reply carries the REST id that the comment edit endpoint takes.
+    const reply = await service.replyToReviewThread({ prId: syntheticPrId, threadId: "thread-1", body: "reply" });
+    expect(reply).toEqual(expect.objectContaining({ id: "PRRC_comment-1", githubId: 777 }));
     await service.resolveReviewThread({ prId: syntheticPrId, threadId: "thread-1" });
+    // A thread of another PR, or no thread at all, is refused before any write.
+    await expect(service.replyToReviewThread({ prId: row.id, threadId: "thread-2", body: "reply" }))
+      .rejects.toThrow("does not belong");
+    await expect(service.resolveReviewThread({ prId: row.id, threadId: "missing" }))
+      .rejects.toThrow("does not belong");
     await service.postReviewComment({ prId: row.id, threadId: "thread-1", body: "reply" });
     await service.setReviewThreadResolved({ prId: row.id, threadId: "thread-1", resolved: true });
     await service.reactToComment({ prId: row.id, commentId: "comment-1", content: "+1" });
@@ -5072,6 +5073,33 @@ describe("prService.updateComment", () => {
     );
   });
 
+  it("edits a review-thread reply by the GraphQL node id the reply returned", async () => {
+    const db = makeMockDb();
+    installPullRequestRowStore(db, [makePrRow()]);
+    const githubService = makeGithubService({
+      getStatus: vi.fn(async () => makeGithubStatus({ userLogin: "octocat" })),
+      apiRequest: vi.fn(async (request: { method?: string; path: string }) => {
+        if (request.path === "/graphql") {
+          return { data: { data: { node: { __typename: "PullRequestReviewComment", databaseId: 777 } } } };
+        }
+        return {
+          data: {
+            id: 777,
+            pull_request_url: "https://api.github.com/repos/test-owner/test-repo/pulls/90",
+            user: { login: "octocat" },
+          },
+        };
+      }),
+    });
+    const { service } = buildService({ db, githubService });
+
+    await service.updateComment({ prId: "pr-row-1", commentId: "PRRC_kwDOabc", body: "Edited body" });
+    expect(githubService.apiRequest).toHaveBeenCalledWith(expect.objectContaining({
+      method: "PATCH",
+      path: "/repos/test-owner/test-repo/pulls/comments/777",
+    }));
+  });
+
   it("rejects a comment authored by another GitHub account", async () => {
     const db = makeMockDb();
     installPullRequestRowStore(db, [makePrRow()]);
@@ -5756,7 +5784,7 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
       const told = service.chatWatchStore.getForPair(ghId, "chat-1")!;
       db.run(
         "update pull_request_chat_watches set state_json = ?, started_at = ?, last_told_at = ?, last_told_summary = ? where id = ?",
-        [JSON.stringify({ ...told.state, passed: true, failedChecks: ["lint"] }), "2026-12-06T00:00:30.000Z", "2026-12-06T00:02:00.000Z", "checks passed", told.id],
+        [JSON.stringify({ ...told.state, remarksThrough: "2026-12-06T00:02:00Z", passed: true, failedChecks: ["lint"] }), "2026-12-06T00:00:30.000Z", "2026-12-06T00:02:00.000Z", "checks passed", told.id],
       );
 
       // The PR gets a lane here: re-arming by number moves the watch to the row, never a second one.
@@ -5776,6 +5804,46 @@ describe("prService.setChatWatch on a PR whose lane is on another machine", () =
         lastToldSummary: "checks passed",
         state: { passed: true, failedChecks: ["lint"] },
       });
+
+      // Repeated ticks after the move must not spend a turn on an empty
+      // review from our reply or a timestamp-only edit to a bot summary.
+      const pr = { ...service.listAll().find(row => row.id === "pr-77")!, headSha: "head-77", checksStatus: "passing" as const };
+      const posted = "2026-12-06T00:03:00Z";
+      const comment = {
+        id: "issue:bot", author: "coderabbitai", authorIsBot: true, authorAvatarUrl: null,
+        source: "issue" as const, body: "Review in progress", createdAt: posted, updatedAt: posted,
+        path: null, line: null, url: null,
+      };
+      service.chatWatchStore.recordAdeComment("pr-77", `reply-review:${posted}:daex`);
+      const messageSession = vi.fn(async () => {});
+      const watchLogger = makeLogger();
+      const watcher = createPrWatchService({
+        logger: watchLogger,
+        sessionService: { get: () => ({ toolType: "claude-chat" }) },
+        prService: {
+          chatWatchStore: service.chatWatchStore, listAll: () => [pr], refresh: async () => [pr],
+          getChecks: async () => [], getComments: async () => [comment],
+          getReviews: async () => [{ reviewer: "daex", reviewerAvatarUrl: null, state: "commented", body: null, submittedAt: posted }],
+        },
+        messageSession, emitPrEvent: () => {},
+      });
+      try {
+        await watcher.evaluate({ force: true });
+        expect(watchLogger.warn).not.toHaveBeenCalled();
+        expect(service.chatWatchStore.getForPair("pr-77", "chat-1")).toMatchObject({
+          stoppedAt: null, state: { remarkIds: ["issue:bot"] },
+        });
+        expect(messageSession).toHaveBeenCalledTimes(1);
+        comment.updatedAt = new Date(Date.parse(posted) + 1000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(1);
+        comment.body = "New issue with the cache";
+        comment.updatedAt = new Date(Date.parse(posted) + 2000).toISOString();
+        await watcher.evaluate({ force: true });
+        expect(messageSession).toHaveBeenCalledTimes(2);
+      } finally {
+        watcher.dispose();
+      }
 
       // The gh: id the first answer returned still stops it.
       const stopped = await service.setChatWatch({ prId: ghId, sessionId: "chat-1", mode: null });

@@ -1,6 +1,6 @@
 ---
 name: daex-mcp-client
-description: Use this skill when you reach DAEX from outside through its MCP server (a cloud bot, a hosted agent, claude.ai, ChatGPT, a script) and need to pick a machine and project, use a device there, start a chat with an exact model, effort and permissions, follow chats and learn when they finish, read its results and proof, see its pictures, or send pictures and files to it.
+description: "External DAEX MCP server clients (cloud bot, hosted agent, claude.ai, ChatGPT, script): pick machine/project, use device, start chat with exact model, effort and permissions, follow chats to completion, read results and proof, view pictures, send pictures/files."
 disable-model-invocation: true
 ---
 

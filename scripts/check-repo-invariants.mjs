@@ -25,6 +25,10 @@
  *      and every `daex apple <verb>` / `daex expo <verb>` command referenced in
  *      bundled skills matches a real CLI verb in `apps/ade-cli/src/cli.ts` or
  *      `apps/ade-cli/src/cliCloudIphone.ts`.
+ *   9. Every `placeholder:text-*` utility in the desktop renderer is listed in
+ *      the light-theme placeholder rule in `foundation.css`. The rule names
+ *      its classes because a `[class*=...]::placeholder` selector restyled
+ *      the whole document on any root class change.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -699,6 +703,39 @@ export function checkSkillAppleExpoCliVerbs(root = DEFAULT_ROOT) {
   return errors;
 }
 
+const RENDERER_SRC_REL = "apps/desktop/src/renderer";
+const FOUNDATION_CSS_REL = "apps/desktop/src/renderer/styles/foundation.css";
+// The whole class token, variant prefixes included (`focus:placeholder:text-x`).
+const PLACEHOLDER_UTILITY = /[\w:-]*placeholder:text-[^\s"'`}]+/g;
+
+function listRendererSources(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "__tests__" || entry.name === "node_modules") continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) listRendererSources(full, out);
+    else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) out.push(full);
+  }
+  return out;
+}
+
+export function checkLightPlaceholderList(root = DEFAULT_ROOT) {
+  const cssPath = path.join(root, FOUNDATION_CSS_REL);
+  const srcDir = path.join(root, RENDERER_SRC_REL);
+  if (!fs.existsSync(cssPath) || !fs.existsSync(srcDir)) return [];
+  const listed = new Set(
+    [...fs.readFileSync(cssPath, "utf8").matchAll(/\.((?:\\.|[\w-])*placeholder\\:text-(?:\\.|[\w-])+)/g)].map((m) => m[1].replace(/\\/g, "")),
+  );
+  const missing = new Set();
+  for (const file of listRendererSources(srcDir)) {
+    for (const match of fs.readFileSync(file, "utf8").matchAll(PLACEHOLDER_UTILITY)) {
+      if (!listed.has(match[0])) missing.add(match[0]);
+    }
+  }
+  return [...missing].sort().map(
+    (cls) => `${FOUNDATION_CSS_REL}: add \`${cls}\` to the light-theme placeholder rule (both :is() lists).`,
+  );
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   return [
     ...checkNoSubAppSelfInstall(root),
@@ -710,6 +747,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkDestructiveKvDbMigrations(root, { baseRef: options.baseRef ?? null }),
     ...checkAgentSkillFreshness(root),
     ...checkSkillAppleExpoCliVerbs(root),
+    ...checkLightPlaceholderList(root),
   ];
 }
 

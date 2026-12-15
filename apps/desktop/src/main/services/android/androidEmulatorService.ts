@@ -418,10 +418,22 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     return { serial: emulator.serial, adbPath };
   };
 
-  const rawInput = createAndroidInput({ streams, requireBooted, liveStreamSerial, signal: lifetime.signal });
+  const rawInput = createAndroidInput({
+    streams, requireBooted, liveStreamSerial, inputSerial: laneStreams.inputSerial, signal: lifetime.signal,
+  });
 
-  /** The lane's screen as a PNG, with no proof filing; `outPath` is checked against the lane's folder. */
-  const captureLaneScreen = (laneId: string, outPath: string | null) => takeAndroidScreenshot({
+  /** The lane's screen, with no proof filing; `outPath` is checked against the lane's folder. */
+  const captureLaneScreen = (laneId: string, outPath: string | null, preferJpeg = false) => takeAndroidScreenshot({
+    preferJpeg,
+    previewFrame: async () => {
+      const serial = await laneStreams.inputSerial(laneId);
+      const device = deps.laneDevices.get(laneId);
+      if (!serial || !device || runningFor(device.avdName)?.serial !== serial) return null;
+      return streams.previewFrame(serial, laneId).catch((error) => {
+        deps.logger?.warn("android.preview_frame_failed", { error: getErrorMessage(error) });
+        return null;
+      });
+    },
     laneId,
     outPath,
     laneRoot: () => laneRoot(laneId),
@@ -478,8 +490,14 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
   const posture = createAndroidPosture({
     requireBooted,
-    onScreenChanged: (laneId) => agent.invalidateUi(laneId),
-    onPostureChanged: (laneId, next) => emit({ type: "android.device.posture", laneId, posture: next }),
+    onScreenChanged: (laneId) => {
+      agent.invalidateUi(laneId);
+      streams.setLaneDisplay(laneId, null);
+    },
+    onPostureChanged: (laneId, next) => {
+      streams.setLaneDisplay(laneId, next.screen);
+      emit({ type: "android.device.posture", laneId, posture: next });
+    },
     captureAnalytics: deps.captureAnalytics,
     signal: lifetime.signal,
     now: () => now().getTime(),
@@ -879,9 +897,8 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     async frame(args) {
       const laneId = requireLaneId(args.laneId);
       const streamRunning = liveStreamSerial(laneId) !== null;
-      // The device's own capture: the brain decodes no video, and Apple's
-      // `frame` is also a capture of the screen. It is never filed as proof.
-      const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null);
+      // A scratch frame can use JPEG. Proof and named PNGs stay lossless.
+      const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null, true);
       return { laneId, filePath: shot.path, width: shot.width, height: shot.height, capturedAt: shot.capturedAt, streamRunning };
     },
 

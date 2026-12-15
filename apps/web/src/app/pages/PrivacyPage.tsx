@@ -17,7 +17,7 @@ import {
  * a dated entry to `changelog` below. A second change on the same date keeps
  * this date and adds `.2` to those two versions.
  */
-const LAST_UPDATED = "December 9, 2026";
+const LAST_UPDATED = "December 15, 2026";
 /** Also the security contact on `/security`. */
 export const CONTACT_EMAIL = "arulsharma1028@gmail.com";
 
@@ -248,7 +248,9 @@ const sections: Section[] = [
     body: [
       "Unless you turn website analytics off on this page, the site records a daily visit signal, an allowlisted page category, allowlisted button and feature-demo clicks, coarse browser error categories, and a daily event-budget summary. To understand where visitors come from, each event also carries the page address you are on, the site that linked you here, and any campaign tags (utm_source, utm_medium, utm_campaign, utm_term, utm_content) in the link you followed, plus the first such source this browser arrived from. Each event also carries your browser's user-agent string (browser name and version, and operating system) so that crawlers can be told apart from people. Page addresses keep only the path and campaign tags; other query parameters and fragments are removed, and only the linking site's address without its query is kept. It never sends an error message or stack trace.",
       "With website analytics on, the site also records session replays and heatmaps: the page layout, its public text, and where you click and how far you scroll. Anything you type is masked, all text on the /open and /pair link pages is masked, embedded demos and videos are not recorded, and the /open and /pair pages get no heatmap. Website analytics is on by default; before October 29, 2026 the site asked first.",
-      "The site uses a random browser ID in local storage for retention analysis, and keeps the visit's arrival source in session storage and the first arrival source in local storage. Nothing is sent until the page sees a mouse move, touch, key press or scroll, so automated link checkers are not counted; a flag in local storage remembers that this browser passed. Its own analytics events are capped at 40 per UTC day. Requests omit credentials, disable PostHog person profiles and location lookup, and use no analytics cookies. Like any HTTPS service, PostHog and Vercel, which hosts this site, still receive network details needed to answer the request.",
+      "The site uses a random browser ID in local storage for retention analysis, and keeps the visit's arrival source in session storage and the first arrival source in local storage. Nothing is sent until the page sees a mouse move, touch, key press or scroll, so automated link checkers are not counted; a flag in local storage remembers that this browser passed. Its own analytics events are capped at 40 per UTC day. Requests to PostHog omit credentials, disable person profiles and location lookup, and use no analytics cookies. Like any HTTPS service, PostHog and Cloudflare, which hosts this site, still receive network details needed to answer the request.",
+      "Even with analytics off, your browser may contact GitHub for the repository star count and Product Hunt for its badge. Both services receive network details such as your IP address when your browser requests these items. The site asks your browser to omit the referring page and saves the star count for this tab’s session when storage is available.",
+      "With website analytics on, this site loads the X (Twitter) advertising pixel to report visits and clicks on download buttons. You can turn off website analytics on this page. The web app can also report a new account to X when its analytics settings allow it. Your browser sends these requests directly to X and may include cookies where your browser allows them.",
       "Advertising measurement: DAEX advertises in other AI apps through Gravity (IRIS Inc.). Unless you turn website analytics off on this page, your browser sends a Global Privacy Control signal, or you are in the EU, the EEA, the UK or Switzerland (the site asks its own server, once per browser session, only whether your country is one of these, from your IP address; when it can't tell, it counts as one), the site loads Gravity's pixel, which reaches Gravity through this site's own address (/gr/). It records the pages you view and, when you arrived from a Gravity ad, that ad click, using Gravity's cookies and local storage (a visitor ID kept for up to 180 days, the ad click for up to 30 days, and a session ID); Gravity receives your IP address and browser details with those requests. It does not load on the /open, /pair, /invite and /device link pages. When you arrived from a Gravity ad, the site also keeps that ad click (Gravity's click identifiers, with the pixel's visitor and session IDs and the device details it reads: time zone, screen and window size, operating system and connection type) in this browser's local storage for 30 days, and adds it to links into DAEX on the web and to the sign-in page that the desktop app and the CLI open (they pass through daex.dev/continue for this), so that a sign-up can be credited to that ad (see Your DAEX account). Turning website analytics off deletes the kept click, and the pixel stops from the next page you load. An earlier advertising pixel, Freebuff's, ran from October 20 to November 17, 2026 (see Changes).",
     ],
   },
@@ -262,7 +264,9 @@ const sections: Section[] = [
           "Clerk — sign-in and account profiles.",
           "Stripe — payments and billing.",
           "Resend — DAEX's emails.",
-          "Cloudflare — DAEX's servers, databases and storage, the connection relay, the vault and key service, and diagnostic reports.",
+          "Cloudflare — this website, DAEX's servers, databases and storage, the connection relay, the vault and key service, and diagnostic reports.",
+          "Product Hunt — the featured badge on this website.",
+          "X (Twitter) — ad conversion measurement for website visits, download clicks and web sign-ups.",
           "PostHog — product analytics, session replay, a copy of error reports, and the operational logs of DAEX's servers, in the United States.",
           "Sentry — error and crash reports, in the United States.",
           "OpenCode — Smart decisions and OpenCode Zen's free models.",
@@ -271,16 +275,15 @@ const sections: Section[] = [
           "NoMac — DAEX Cloud Macs and DAEX Cloud iPhones, where available.",
           "Revyl — DAEX Cloud iPhones on a paid plan, when NoMac has none free.",
           "Apple — push notifications, Sign in with Apple, and Apple Music when you connect it.",
-          "Google and GitHub — sign-in, when you use them to sign in. GitHub also hosts DAEX's releases and receives the git and GitHub requests your agents make.",
+          "Google and GitHub — sign-in, when you use them to sign in. GitHub also provides the website’s star count, hosts DAEX's releases and receives the git and GitHub requests your agents make.",
           "AI providers you use — your prompts and the content your agents send, under each provider's terms.",
           "ipinfo.io and Open-Meteo — the weather widget.",
-          "Vercel — hosts this website.",
           "Mintlify — serves the documentation at /docs.",
           "Gravity (IRIS Inc.) — DAEX’s ad partner for ads in chats that use DAEX Cloud, and the host of DAEX Free Models; see Ads in DAEX Cloud chats below. Also the ad network DAEX advertises on, with its pixel on this website; see This website and Your DAEX account.",
           "OpenRouter — a routing service for model providers, used for some DAEX Free Models requests; see Ads in DAEX Cloud chats below.",
         ],
       },
-      "DAEX requires PostHog and any other analytics processor to act only for DAEX's analytics and not to use DAEX analytics for advertising or their own profiling. DAEX does not share analytics with advertisers. The only personal data DAEX gives an ad partner is what “Ads in DAEX Cloud chats” below describes, only while ads are on, and Gravity's advertising measurement for people who came to DAEX from a Gravity ad, described under This website and Your DAEX account.",
+      "DAEX requires PostHog and any other analytics processor to act only for DAEX's analytics and not to use DAEX analytics for advertising or their own profiling. DAEX does not send PostHog analytics to advertisers. The separate reports to X are described in “This website” above. See “Ads in DAEX Cloud chats” below for what Gravity receives while ads are on, and This website and Your DAEX account for Gravity's advertising measurement of people who came to DAEX from a Gravity ad.",
     ],
   },
   sponsoredSection,
@@ -352,6 +355,7 @@ const sections: Section[] = [
       {
         list: [
           `${LAST_UPDATED} — DAEX advertises in other AI apps through Gravity. Unless website analytics is off, your browser sends Global Privacy Control, or you are in the EU, the EEA, the UK or Switzerland, this website runs Gravity's ad pixel and keeps the Gravity ad click you arrived with for 30 days, and the desktop app and CLI sign-in page passes through daex.dev to carry it. For accounts that came from a Gravity ad, DAEX tells Gravity when the account is created and when it first starts a paid plan, with the account email (hashed by Gravity), the sign-up IP address and Gravity's click identifiers. Turning ads off stops it.`,
+          `December 13, 2026 — Updated the website host to Cloudflare and described the GitHub star count, Product Hunt badge and existing X conversion tracking.`,
           `December 4, 2026 — DAEX Cloud Macs run on NoMac's service. This policy named NoMac only for DAEX Cloud iPhones, and said that all DAEX Cloud computers run on servers from Agent 37.`,
           `December 1, 2026: Emails and sign-ups. Besides the getting-started email, DAEX may send a few other emails about using DAEX: a reminder when you have not used it for a few weeks, a weekly summary of your DAEX Cloud use, and tips after you start. DAEX picks who gets them from your account and its use of DAEX Cloud (and, for a one-time reminder, the last time your account used a DAEX app in product analytics). Each kind can be turned off on its own, and the unsubscribe link can stop them all. The sign-up event now also records where you signed up (desktop, iPhone, web, CLI or the website) and, when you came from the website, which kind of site sent you there (for example a search engine), from short fixed lists.`,
           `December 1, 2026 — DAEX Free Models: a request of a DAEX Free Models chat may go through OpenRouter to another model provider instead of Gravity. That provider gets what the chat sends the model and not your IP address, your email or any detail of your account. This applies only after you agree to the updated DAEX Free Models notice.`,

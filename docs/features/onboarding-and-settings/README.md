@@ -53,8 +53,9 @@ Renderer components are under `renderer/components/`.
   brain refresh broker.
 - `apps/ade-cli/src/services/account/accountAuthService.ts`,
   `sharedAccountAuthService.ts`, `cliRefreshBroker.ts`,
-  `accountSessionRotationJournal.ts`: session state, the brain-owned refresh,
-  the rotation journal. See
+  `brokeredAccountToken.ts`, `accountSessionRotationJournal.ts`: session
+  state, the brain-owned refresh (and its compare-and-refresh answer to a
+  refused token), the rotation journal. See
   [Account session state](#account-session-state-is-a-four-state-not-a-boolean).
 - `apps/ade-cli/src/services/account/accountMachineDirectoryService.ts`:
   machine directory ownership. Logout or an account switch removes only that
@@ -142,16 +143,67 @@ Renderer components are under `renderer/components/`.
   <machine> to see its size". A DAEX Cloud copy is listed and never read, so
   the page wakes no cloud computer; an offline copy says when the account
   last saw it.
-- `components/home/`: the widget home. `homeGridPack.ts` fits widgets without
-  scroll; `homeLayout.ts` keeps named layouts per computer. Main side
+- `components/home/`: the chat-first and widget home. `homeLayout.ts` keeps
+  named layouts and the Home view mode (`chat` Chat Focus, `hybrid` Prompt +
+  Widgets, `dashboard` Dashboard) per computer; brand-new installs default to
+  `chat` while existing stored layouts stay on `dashboard`. `HomeComposer.tsx`
+  renders the Work New Chat composer itself (`AgentChatComposer`) and the Work
+  launch shelf under it (project, Run on, lane: New lane, Main checkout, or one of
+  the project's lanes on that computer). `homeCloudTarget.tsx` owns its DAEX
+  Cloud pick: a local folder with a GitHub origin is added to the account
+  when Run on picks DAEX Cloud (the row keeps that choice once the account
+  list takes the folder in), and the one line above the box says what stands
+  before Send (Publish, Connect GitHub, Select or Install DAEX for GitHub
+  only when the clone would need the App, or the add still running).
+  `HomeProjectPicker.tsx` and
+  `homeProjectPickerModel.ts` give the Desktop/Mesh/DAEX Cloud project list;
+  its Open folder, New project and From GitHub buttons open the same dialogs
+  as the command palette. Hybrid has no title: the prompt box heads the page.
+  `projects/useHomeComposerSend.ts` opens the destination (a personal chat,
+  DAEX Cloud, a remote copy or a local folder) and its Work draft, then hands
+  the text, the file refs and the model, permission, effort and lane to Work
+  or Personal Chats via `renderer/lib/homePromptHandoff.ts`. Files go one of
+  two ways: saved where the destination can take them, or kept on this device
+  (`holdFilesOnDevice`) when this window can't write there yet (a local
+  project with no open tab, and on the web a personal chat or a computer
+  still to connect). A DAEX Cloud destination takes files once its chat
+  starts, as a Work cloud tab does. Work's draft launch saves held files and
+  copies files saved on another computer before it launches (a DAEX Cloud
+  launch uploads them itself). One Home prompt is on its way at a time; one no
+  pane takes within a minute comes back on Home, and an account change drops
+  it. The
+  destination pane covers its draft with the prompt as the chat's first
+  message (`chat/HomeSendCover.tsx`) until the chat shows or the pane says why
+  it stopped, so the draft never shows filling and sending. A Work draft the
+  send displaced is kept (`chat/homeHandoffDraftStash.ts`, account-scoped).
+  `homeGridPack.ts` fits widgets without scroll. Main side
   `main/services/home/` behind `ade.home.*`.
-- `projects/AddProjectForm.tsx`, `AddProjectMoreActions.tsx`,
-  `projectCopyJobs.ts`: **Add project** puts the project on the account and
-  opens its tab at once; each ticked computer clones in the background. The
-  list holds connected computers and every computer the account directory
-  sees awake (`copyMachines` with `fetchAccountMachines`); ticking one that is
-  not connected connects it (`window.ade.machines.connect`), and Add waits for
-  that connect. Desktop and web share this form.
+- `projects/AddProjectWays.tsx`, `AddProjectForm.tsx`,
+  `accountProjectCopies.ts`, `projectCopyJobs.ts`: **Add project** is one
+  screen: first what to add (a GitHub repo, a folder already on a computer,
+  or a new project), then the computers to have it on, ticked like copies.
+  The desktop starts with this computer ticked; it can be unticked. A GitHub
+  repo goes on the account and its tab opens at once; each ticked computer
+  clones in the background. That list holds connected computers and every
+  computer the account directory sees awake (`copyMachines` with
+  `fetchAccountMachines`); ticking one that is not connected connects it
+  (`window.ade.machines.connect`), and Add waits for that connect. A folder
+  and a new project first name the computer that has it ("Open folder from" /
+  "Create on"), then list the other computers ("Copy folder to" / "Copy
+  project to"), each ticked to get a copy. A folder with a GitHub origin
+  goes on the account and the ticked computers clone it; a folder with no
+  origin opens Publish to GitHub and they clone it once it is published
+  (`holdCopiesUntilPublished`); a folder whose origin is on another host opens
+  on its computer only and a toast says why. A new project is made on its
+  computer (the create form starts over when that computer changes); with
+  copies ticked, Publish to GitHub opens and they clone it once it is
+  published. DAEX Web shows the GitHub repo way only.
+- `projects/accountProjectCopies.ts` (`askToPublishToGitHub`): DAEX copies
+  GitHub repos only, so every place that needs a copy offers Publish to
+  GitHub when the project has no origin: the DAEX Cloud notice in the prompt
+  box, the DAEX Cloud row in the lane menus ("Publish to GitHub first"), and
+  another computer without a copy in the prompt box's Run on menu. The top
+  bar owns the Publish dialog and opens it on each ask.
 - `projects/ProjectCopiesMenu.tsx`, `useProjectCopiesMenu.ts`,
   `projectCopies.ts`: a project's copies, one row per machine.
 - `projects/RemoveProjectDialog.tsx`, `shared/projectRemoval.ts`,
@@ -172,8 +224,12 @@ Renderer components are under `renderer/components/`.
 **First run and help**
 
 - `onboarding/FirstRunFlow.tsx`, `FirstRunSteps.tsx`, `FirstRunAgents.tsx`,
-  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`: first-run setup.
-  `onboarding/OnboardingBootstrap.tsx` re-shows it over the app.
+  `FirstRunAgentRail.tsx`, `FirstRunChatPicker.tsx`:
+  2-step desktop first-run setup (Sign in → `FirstRunProjects` to pick local
+  git projects and optional chat imports, landing directly on Focus Home with
+  the top imported project pre-selected while local agents auto-detect in the
+  background). `onboarding/OnboardingBootstrap.tsx` re-shows it over the app
+  ("Show me around again").
 - `onboarding/useOnboardingChatImport.ts`,
   `renderer/onboarding/pendingChatImports.ts`: chat import on first open.
 - `onboarding/tour/`: the guided tour; `renderer/onboarding/onboardingProgress.ts`.
@@ -238,7 +294,14 @@ Renderer components are under `renderer/components/`.
   `UnifiedBuiltInPages.tsx`, `WhereScopePicker.tsx`, `ProjectScopePicker.tsx`,
   `useComposioConnections.ts`, `useAllMacApps.ts`, `useIntegrationScopes.ts`,
   `MachineIntegrationWarning.tsx` for a computer stuck on DAEX MCP,
-  `IntegrationChrome.tsx`; [composio-connections.md](./composio-connections.md)),
+  `IntegrationChrome.tsx` (the page system every integration shares: header,
+  `IntegrationDetails`, `IntegrationDangerZone`, `IntegrationSection`),
+  `integrationStyles.ts`; [composio-connections.md](./composio-connections.md)),
+  App Store Connect: `AppStoreConnectSection.tsx`,
+  `integrations/AppStoreConnectHome.tsx` (apps, activity, prompts),
+  `integrations/AppStoreConnectTeams.tsx`, `integrations/AppleIdSignInFlow.tsx`,
+  brain `main/services/appStoreConnect/` (`appStoreConnectOverview.ts` for the
+  home's reads) ([app-store-connect.md](./app-store-connect.md)),
   `mcp/` (MCP servers and the catalogue dialog;
   [mcp-servers.md](./mcp-servers.md)),
   `GitHubIntegrationSection.tsx`, `GitHubSection.tsx`,
@@ -504,8 +567,8 @@ with a still for reduce motion) or one picture of the app's real screens
 the feature does) land on the picture's edges, and a scout can peek over it.
 Never draw a screen: show the real feature, and use made-up data only inside
 it. A feature that is a number or lives outside the window draws a scene
-instead (`pages/whatsNewScenes.tsx`: before and after, a benchmark leaderboard,
-the MacBook notch), from real measurements only.
+instead (`pages/whatsNewScenes.tsx`: before and after, an update rollout, a
+grid of small features, the MacBook notch), from real measurements only.
 
 The window is always daex.dev's dusk sky (`WhatsNewSky.tsx`), whatever the
 theme: `announcements.css` sets dark tokens on the panel. Its clouds move with
@@ -1054,6 +1117,19 @@ to the next chat or terminal started there.
   requested one before `git remote add`.
 - **How GitHub connects** is an account setting: **GitHub CLI only** uses
   `gh auth login`; **App, token or CLI** restores every choice.
+- **Sign-in puts GitHub first** (`ClerkSignInPanel.tsx`, iOS
+  `AccountSignInView.swift`) with a quiet "Recommended" tag: a GitHub sign-in
+  turns on the free credits with no second step. **Choose your projects**
+  (`FirstRunGithubStrip.tsx`) sits at the top of the card in three states:
+  no GitHub access (Connect GitHub primary CTA plus inline `Use gh CLI` /
+  `Paste a token` links), local `gh` CLI / token only (Connect GitHub primary
+  CTA for DAEX Cloud with the redundant `gh`/token links hidden), and connected
+  (compact green connected badge). While Connect GitHub waits on Desktop, the
+  row renders inline **Cancel** and **Already installed? Sign in instead**
+  controls inside the gate itself. Clicking **Open from GitHub** while no
+  GitHub access exists pulses and highlights the top Connect GitHub row. The
+  screen shows no other device rows. Connect GitHub opens the account server's
+  Install & Authorize flow (`connectMode`, [account directory](../../../apps/account-directory/README.md#github-app-sign-in)).
 - **The DAEX GitHub App** (`github/GitHubAppInstallPanel.tsx`,
   `app/IntegrationBanners.tsx`, `renderer/lib/githubIntegrationStatus.ts`) has
   two axes: the account token (`valid` / `blocked` / `needs_reauth` /
@@ -1127,7 +1203,12 @@ destroys good sessions.
   [remote runtime](../remote-runtime/README.md#account-state-and-reachability).
 - **Only the brain exchanges the refresh credential.** Other processes ask it
   for an access token through a refresh broker; a missing brain falls back to a
-  local exchange. Only a definitive `invalid_grant` marks a session dead.
+  local exchange. Only a definitive `invalid_grant` marks a session dead. A
+  token the relay refused (for example one issued before an account removal,
+  `account_token_stale`) is renewed through the brain: the broker sends
+  `forceRefresh` with a SHA-256 fingerprint of the refused token, and the brain
+  (`brokeredAccountToken.ts`) refreshes only while that token is still its
+  current one, at most once per 30 s, then answers with the current token.
 - **Rotation is crash-safe.** `accountSessionRotationJournal.ts` records an
   exchange start; a surviving entry means the token may be consumed, so the
   next `invalid_grant` is not definitive. `tryBegin` compare-and-swaps it, so a

@@ -355,6 +355,7 @@ import type { AgentChatAttachmentDropTarget } from "./chatAttachmentDropTarget";
 import {
   AttachmentConversionError,
   attachmentPlanRejection,
+  CONSERVATIVE_ATTACHMENT_STAGING_MODE,
   normalizeImageAttachmentFilename,
   planAttachmentStaging,
   readAttachmentStagingMode,
@@ -2603,6 +2604,7 @@ function AgentChatComposerImpl({
   attachmentDraftIds,
   annotationHandlers,
   composerMachineBinding = null,
+  holdFilesOnDevice = false,
   composerMachineLabel = null,
   scheduledSendContext = null,
   machineChipAction = null,
@@ -2901,6 +2903,12 @@ function AgentChatComposerImpl({
   annotationHandlers?: ChatAttachmentAnnotationHandlers | null;
   /** Effective runtime owning this composer and its prompt stashes. */
   composerMachineBinding?: OpenProjectBinding | null;
+  /**
+   * Keep attached files on this device until the send, which saves them on the
+   * chat's machine. Home sets it for a project this window may not write to
+   * yet (a local project with no open tab).
+   */
+  holdFilesOnDevice?: boolean;
   /**
    * Where the chat runs when its binding cannot say yet: an ADE Cloud launch
    * still being set up runs on its new computer, not on the tab's machine.
@@ -3688,7 +3696,8 @@ function AgentChatComposerImpl({
   // The chat's computer rests or is temporarily offline/restarting: hold
   // pre-send writes and attachments on this device so pasting/typing never
   // wakes a sleeping cloud computer or hangs 30 s waiting on a dropped link.
-  const holdWritesOnDevice = (chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId);
+  const holdWritesOnDevice = holdFilesOnDevice
+    || ((chatRuntimeScope.machineRests || (chatRuntimeScope.binding?.kind === "remote" && !chatRuntimeScope.online)) && Boolean(sessionId));
   const attachmentMachineBinding = composerMachineBinding ?? (projectChatPane ? chatRuntimeScope.binding : null);
   const latestComposerMachineBindingRef = useRef(attachmentMachineBinding);
   latestComposerMachineBindingRef.current = attachmentMachineBinding;
@@ -4735,7 +4744,10 @@ function AgentChatComposerImpl({
       // One probe per batch, not per file: the answer is a property of the
       // machine, and asking again mid-batch would only widen the window in
       // which half the files were staged under a different contract.
-      const stagingMode = await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
+      // Held files go as bytes: no machine is asked how it stages.
+      const stagingMode = holdFilesOnDevice
+        ? CONSERVATIVE_ATTACHMENT_STAGING_MODE
+        : await readAttachmentStagingMode(attachmentApiPin, attachmentApi);
       for (const file of pickedFiles) {
         if (sessionSwitched()) break;
         if (latestComposerMachineBindingRef.current?.key !== attachmentOwnerBinding?.key) {
@@ -4990,11 +5002,15 @@ function AgentChatComposerImpl({
       let heldPath: string | null = null;
       if (holdWritesOnDevice) {
         if (image.data.length > maxBase64EncodedLength(LEGACY_MAX_CHAT_ATTACHMENT_BYTES)) {
-          throw new Error("This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");
+          throw new Error(holdFilesOnDevice
+            ? "This image is too large to keep on this device until you send. Paste a smaller image."
+            : "This image is too large to attach while the computer is asleep or offline. Wake it first or paste a smaller image.");
         }
         heldPath = holdAttachmentBytes({ data: image.data, filename, mimeType: image.mimeType || null });
         if (!heldPath) {
-          throw new Error("This image couldn't be staged on this device while the computer is asleep or offline.");
+          throw new Error(holdFilesOnDevice
+            ? "This image couldn't be kept on this device. Paste it again."
+            : "This image couldn't be staged on this device while the computer is asleep or offline.");
         }
       }
       const { path: tempPath } = heldPath
@@ -11255,7 +11271,8 @@ function AgentChatComposerImpl({
       </div>
       {aboveComposerSlot ? (
         // Same frame as the box below: its side inset outside, its column width inside.
-        <div className={cn("min-w-0", composerInsetClassName)}>
+        // `mb-0`: a parent's `space-y-*` must not widen the gap the strips close to sit on the box.
+        <div className={cn("mb-0 min-w-0", composerInsetClassName)}>
           <div
             data-composer-above-slot="true"
             // A slot whose parts all render nothing (an ADE Cloud lane with no change running) takes no room.

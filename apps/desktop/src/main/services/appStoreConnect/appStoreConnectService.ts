@@ -43,10 +43,14 @@ import {
   readDeviceAppStoreConnectBundle,
   readDeviceAppStoreConnectBundleStrict,
   reclaimStaleAscTempDirs,
+  runAscReadJson,
   type AppStoreConnectVaultReader,
+  type AscReadResult,
   type AppStoreConnectVaultRow,
   type AscCheckResult,
 } from "./ascProcess";
+import { createAppStoreConnectOverview } from "./appStoreConnectOverview";
+import { lookupAscAppRecord, type AscAppRecordLookup } from "./ascAppRecordLookup";
 import { createAppleIdSignInManager, type AscWebRunner, type PendingAppleIdKey } from "./appleIdSignIn";
 import { BRAND } from "../../../shared/brand";
 
@@ -116,6 +120,10 @@ export type AppStoreConnectServiceDeps = {
   device: () => AppStoreConnectDeviceStore | null;
   /** One request to Apple with the key. Defaults to DAEX's `asc`. */
   check?: (credential: AppStoreConnectVaultCredential, options?: { signal?: AbortSignal }) => Promise<AscCheckResult>;
+  /** One read-only asc command with a team's key. Defaults to DAEX's `asc` (tests replace it). */
+  readJson?: (credential: AppStoreConnectVaultCredential, args: readonly string[]) => Promise<AscReadResult>;
+  /** The file `daex asc` appends shipped work to on this computer; null when there is none. */
+  activityFile?: () => string | null;
   /** Override `asc` binary resolution (mainly for tests). */
   resolveBinaryPath?: () => Promise<string>;
   /** Override `asc web` subprocess runner (mainly for tests). */
@@ -176,7 +184,6 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
   const prepare = deps.prepare ?? (() => beginPinnedToolDownload(ASC_TOOL));
   const now = deps.now ?? (() => new Date());
   let lastAppsCount: { keyId: string; count: number } | null = null;
-
   // Best-effort startup reclamation of abandoned temp directories from crashed runs.
   void reclaimStaleAscTempDirs({ warn });
 
@@ -1158,9 +1165,43 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
     },
   });
 
+  const overview = createAppStoreConnectOverview({
+    team: (teamId) => {
+      const { here } = readHere(false);
+      if (here.state === "off_here") throw new AppStoreConnectError(APP_STORE_CONNECT_OFF_HERE);
+      if (here.state !== "ready") throw new AppStoreConnectError("App Store Connect is not connected.");
+      const requested = teamId ? normalizeAppStoreConnectTeamId(teamId) : null;
+      const team = requested
+        ? here.bundle.teams.find((t) => t.id === requested)
+        : here.bundle.teams.find((t) => t.id === here.bundle.defaultTeamId) ?? here.bundle.teams[0];
+      if (!team) throw new AppStoreConnectError("That App Store Connect team is no longer connected.");
+      return team;
+    },
+    readJson: deps.readJson ?? (async (credential, args) => await runAscReadJson(credential, args, { binaryPath: await resolveBinaryPath(), warn })),
+    fail: (message) => new AppStoreConnectError(message),
+    activityFile: deps.activityFile,
+    now,
+    warn,
+  });
+
   return {
     getStatus,
     getPlanningStatus: () => readStatus(false),
+
+    /**
+     * Read-only: is there an App Store Connect app for this bundle ID on the
+     * team? Two GETs, nothing created. Not connected here answers `unchecked`.
+     */
+    lookupAppRecord: async (input: { bundleId: string; teamId?: string | null }): Promise<AscAppRecordLookup> => {
+      const { here } = readHere(false);
+      if (here.state !== "ready") return { state: "unchecked", reason: "App Store Connect is not connected here", keyRefused: false };
+      const requested = input.teamId ? normalizeAppStoreConnectTeamId(input.teamId) : null;
+      const team = (requested ? here.bundle.teams.find((t) => t.id === requested) : null)
+        ?? here.bundle.teams.find((t) => t.id === here.bundle.defaultTeamId)
+        ?? here.bundle.teams[0];
+      if (!team) return { state: "unchecked", reason: "no App Store Connect team is connected", keyRefused: false };
+      return await lookupAscAppRecord(team, input.bundleId);
+    },
 
     /**
      * Start fetching asc while the person fills in the card, so their Connect
@@ -1212,6 +1253,14 @@ export function createAppStoreConnectService(deps: AppStoreConnectServiceDeps) {
         typeof args.keyName === "string" ? args.keyName : undefined,
       );
     },
+    /** A finished sign-in that can still add another team without signing in again, or null. */
+    appleIdWarmSession: async (): Promise<AppleIdSignInSnapshot | null> => appleIdSignIn.warmSession(),
+
+    // The App Store Connect home (reads only).
+    listApps: overview.listApps,
+    appStatus: overview.appStatus,
+    activity: overview.activity,
+
     appleIdCancel: async (rawArgs?: unknown): Promise<{ ok: true }> => {
       const args = asRecord(rawArgs);
       await appleIdSignIn.cancel(typeof args.sessionId === "string" ? args.sessionId : "");

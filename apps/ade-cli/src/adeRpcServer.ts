@@ -1,6 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import "../../desktop/src/shared/envAliasesInit";
+import { runCuaAction } from "./services/cuaActions";
 import {
   clampCliNativePermissionModes,
   clampGenericPermissionMode,
@@ -66,9 +67,19 @@ import {
   RemoteWorkFileError,
   type RemoteWorkFiles,
 } from "../../desktop/src/main/services/remoteWork/remoteWorkFiles";
-import { isRemoteWorkFileOp, type RemoteWorkFileOp } from "../../desktop/src/shared/types/remoteWork";
+import { isRemoteWorkFileOp, REMOTE_WORK_FILE_CHUNK_BYTES, type RemoteWorkFileOp } from "../../desktop/src/shared/types/remoteWork";
+import {
+  applyRemoteFolderSync,
+  findRemoteFolderCopy,
+  markRemoteFolderInstalled,
+  openRemoteFolderCopy,
+  remoteFolderArchiveName,
+  RemoteFolderError,
+  type RemoteFolderCopy,
+} from "../../desktop/src/main/services/remoteWork/remoteWorkFolders";
 import { remoteRunOnceShellLaunch } from "../../desktop/src/main/services/pty/ptyService";
 import { windowsCommandLineOverLimitMessage } from "../../desktop/src/main/services/shared/processExecution";
+import { guiAppLaunchEnv } from "../../desktop/src/main/services/shared/hostRuntimeEnv";
 import { externalChatContext, externalChatLatestTurn } from "../../desktop/src/main/services/chat/externalChats";
 import path from "node:path";
 import { EXTERNAL_SESSION_PROVIDERS } from "../../desktop/src/shared/types/externalSessions";
@@ -124,6 +135,8 @@ import { runLaneEnvironmentSetup } from "../../desktop/src/main/services/lanes/l
 import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desktop/src/main/services/adeActions/actionArgs";
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
 import { captureAppControlAnalytics } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
+import { trackCuaCall } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
+import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
@@ -3437,6 +3450,28 @@ async function prepareCallerWorkCopy(
   return { owner, laneId, prepared: answer.prepared };
 }
 
+/**
+ * The calling machine's copy of a folder it synced here (`remoteWork.folder`,
+ * remoteWorkFolders.ts), or null when the call names no folder. A folder
+ * named but never synced is refused: the caller syncs before every build.
+ */
+function callerFolderCopy(session: SessionState, folder: unknown): RemoteFolderCopy | null {
+  return isRecord(folder) ? requireCallerFolderCopy(workCopyOwner(session), folder) : null;
+}
+
+/** The copy of the folder `folder` names that the calling chat's machine (`owner`) synced here, or a refusal. */
+function requireCallerFolderCopy(owner: string, folder: unknown): RemoteFolderCopy {
+  const copy = findRemoteFolderCopy(parseForeignCallerSessionId(owner)?.peerDeviceId ?? "", isRecord(folder) ? folder.id : null);
+  if (!copy) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      "Your app's folder is not on this Mac yet. Run the command again: it sends the folder first.",
+      { code: "folder_copy_missing", retryable: true },
+    );
+  }
+  return copy;
+}
+
 /** How many of the files a sync kept in place an answer names. */
 const REMOTE_WORK_KEPT_FILES_SHOWN = 20;
 
@@ -3466,6 +3501,17 @@ function remoteWorkDeviceScope(
   prepareOptions: RemoteWorkPrepareOptions = {},
 ) {
   const { remoteWork, laneId: _laneId, projectRoot: _projectRoot, ...rest } = deviceArgs;
+  const folder = callerFolderCopy(session, (remoteWork as Record<string, unknown>).folder);
+  if (folder) {
+    // A person's own folder (no git) the caller synced here first: the copy is ready as it is.
+    return {
+      rest,
+      laneId: folder.laneId,
+      copyExists: (): boolean => true,
+      prepare: async (): Promise<() => void> => () => undefined,
+      withWorkCopy: (value: unknown): unknown => (isRecord(value) ? { ...value, workCopy: { laneId: folder.laneId, folder: true } } : value),
+    };
+  }
   const laneId = remoteWorkLaneIdFor(workCopyOwner(session));
   const request = { ...(remoteWork as Record<string, unknown>), ...(sync ? { sync } : {}) };
   // What the prepared copy adds to the answer's `workCopy`.
@@ -5041,6 +5087,8 @@ function scopeUserBrowserAdeActionArgs(
     ...browserArgs,
     chatSessionId: callerChatSessionId,
     laneId: undefined,
+    // Set only by the brain's own lane-screen attach, never by a caller.
+    laneScreenLaneId: undefined,
     projectRoot: undefined,
     tabCollection: undefined,
     force: false,
@@ -5569,7 +5617,7 @@ function withAppleAgentCaller(
   callerChatSessionId: string | null,
 ): Record<string, unknown> {
   // `localCaller` is set here, never taken from the caller.
-  const { localCaller: _callerSupplied, ...args } = rest;
+  const { localCaller: _callerSupplied, includeDataUrl: _previewOnly, ...args } = rest;
   return {
     ...args,
     ...(laneId ? { laneId } : {}),
@@ -7133,10 +7181,11 @@ async function runTool(args: {
         cwd: runtime.projectRoot,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        env: {
+        // `open -a` hands this environment to the app it starts.
+        env: guiAppLaunchEnv({
           ...process.env,
           ...(options?.env ?? {}),
-        },
+        }),
       });
       let stdout = "";
       let stderr = "";
@@ -8305,11 +8354,20 @@ async function runTool(args: {
         // sends no `remoteWork`: a read makes no copy) is about that chat's
         // lane here, its work copy's, when there is one: its own device, not
         // whichever simulator this Mac has booted, and `mine` on the device it
-        // made. With no copy it stays the machine's.
+        // made. With no copy it stays the machine's. A read about a person's
+        // own folder (`remoteWorkFolder`) is about that folder's copy only.
+        const { remoteWorkFolder, ...readArgs } = appleArgs;
+        appleArgs = readArgs;
         const owner = asOptionalTrimmedString(session.identity.chatSessionId);
-        const copyLaneId = owner && parseForeignCallerSessionId(owner) ? remoteWorkLaneIdFor(owner) : null;
-        if (copyLaneId && findRemoteWorkCopyForLane(runtime.projectRoot, copyLaneId)) {
-          appleArgs = { ...appleArgs, laneId: copyLaneId };
+        const foreign = owner ? parseForeignCallerSessionId(owner) : null;
+        if (isRecord(remoteWorkFolder)) {
+          const copy = foreign ? findRemoteFolderCopy(foreign.peerDeviceId, remoteWorkFolder.id) : null;
+          if (copy) appleArgs = { ...appleArgs, laneId: copy.laneId };
+        } else {
+          const copyLaneId = foreign ? remoteWorkLaneIdFor(owner!) : null;
+          if (copyLaneId && findRemoteWorkCopyForLane(runtime.projectRoot, copyLaneId)) {
+            appleArgs = { ...appleArgs, laneId: copyLaneId };
+          }
         }
       }
       scopedObjectArgs = isUserClient
@@ -9961,7 +10019,41 @@ async function runTool(args: {
     const op: RemoteWorkFileOp | null = isRemoteWorkFileOp(toolArgs.op) ? toolArgs.op : null;
     try {
       switch (op) {
+        case "folder_state": {
+          // A person's own folder from the calling machine: its copy here
+          // (made when missing) and what the last sync left in it.
+          const copy = openRemoteFolderCopy({
+            peerDeviceId: parseForeignCallerSessionId(owner)?.peerDeviceId ?? "",
+            folderId: isRecord(toolArgs.folder) ? toolArgs.folder.id : null,
+            sourceName: isRecord(toolArgs.folder) ? toolArgs.folder.name : null,
+            machineName: externalChatContext(owner)?.machineName ?? null,
+          });
+          return {
+            laneId: copy.laneId,
+            path: copy.path,
+            manifest: copy.manifest,
+            revision: copy.revision,
+            installedDeps: copy.installedDeps,
+            archiveName: remoteFolderArchiveName(),
+            chunkBytes: REMOTE_WORK_FILE_CHUNK_BYTES,
+          };
+        }
+        case "folder_apply": {
+          const copy = requireCallerFolderCopy(owner, toolArgs.folder);
+          const applied = await applyRemoteFolderSync(copy, { archive: toolArgs.archive ?? null, deletes: toolArgs.deletes, manifest: toolArgs.manifest, base: toolArgs.base });
+          return { laneId: applied.laneId, written: applied.written, deleted: applied.deleted, stale: applied.stale, revision: applied.revision };
+        }
+        case "folder_installed": {
+          const copy = requireCallerFolderCopy(owner, toolArgs.folder);
+          const marked = await markRemoteFolderInstalled(copy, toolArgs.installedDeps, toolArgs.epoch);
+          return { installedDeps: copy.installedDeps, epoch: marked.epoch, recorded: marked.recorded };
+        }
         case "push_begin": {
+          if (isRecord(toolArgs.folder)) {
+            // The archive of a folder sync's changed files, into the copy's own `incoming` folder.
+            const copy = requireCallerFolderCopy(owner, toolArgs.folder);
+            return files.beginPush({ owner, copyRoot: copy.incoming, path: toolArgs.path, size: toolArgs.size, sha256: toolArgs.sha256 });
+          }
           // Made at the caller's commit when missing, used as it is otherwise
           // (as a lane-less Android call does): a push never syncs the copy.
           const remoteWork = isRecord(toolArgs.remoteWork) ? toolArgs.remoteWork : {};
@@ -9986,7 +10078,7 @@ async function runTool(args: {
           throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `work_copy_file has no step '${asOptionalTrimmedString(toolArgs.op) ?? ""}'.`);
       }
     } catch (error) {
-      if (error instanceof RemoteWorkFileError) {
+      if (error instanceof RemoteWorkFileError || error instanceof RemoteFolderError) {
         throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, { code: error.code });
       }
       if (error instanceof JsonRpcError) throw error;
@@ -11302,6 +11394,13 @@ export function createAdeRpcRequestHandler(args: {
     actionArgs: Record<string, unknown>,
     trustedChatSessionId: string | null = null,
   ): Promise<unknown> => {
+    if (actionName === "run_ade_action") {
+      const { callerId, ...identity } = session.identity;
+      const caller = JSON.stringify([identity, isSyntheticCallerId(callerId) ? session.clientName : callerId, trustedChatSessionId]);
+      return runCuaAction(runtime, caller, actionArgs,
+        (toolArgs) => runTool({ runtime, session, name: actionName, toolArgs, trustedChatSessionId }),
+        session.connectionSignal);
+    }
     if (READ_ONLY_TOOLS.has(actionName)) {
       return await runTool({ runtime, session, name: actionName, toolArgs: actionArgs, trustedChatSessionId });
     }
@@ -11571,6 +11670,11 @@ export function createAdeRpcRequestHandler(args: {
       const stopTrackingCommand = trackBrainLoopWatchdogCommand(
         domain && domainAction ? `${domain}.${domainAction}` : actionName,
       );
+      // Computer-use telemetry: only what an agent drives, so a person's pane and
+      // its polls stay out. A batch is one call here.
+      const noteCuaCall = actionName === "run_ade_action" && activityCaller(session) === "agent"
+        ? trackCuaCall({ domain, action: domainAction, args: actionArgs.args, scout: runtime.projectId === BOTS_SCOPE_PROJECT_ID })
+        : null;
       try {
         const trustedChatSessionId = TRUSTED_CTO_CHAT_SESSION_BY_REQUEST.get(request) ?? null;
         // Only a read stops when its caller stops waiting (`callerScope.ts`);
@@ -11579,8 +11683,10 @@ export function createAdeRpcRequestHandler(args: {
           ? callAction(actionName, actionArgs, trustedChatSessionId)
           : runWithCaller({ signal: null }, () => callAction(actionName, actionArgs, trustedChatSessionId)));
         noteFileWatchAction(actionName, actionArgs, result);
+        noteCuaCall?.({ result });
         return result;
       } catch (error) {
+        noteCuaCall?.({ error });
         const rawMessage = error instanceof Error ? error.message : String(error);
         // undici's bare `fetch failed` keeps its reason only in the cause
         // chain, which does not cross the wire: name it in the text, so the

@@ -11,6 +11,7 @@ import { withChatPin } from "./chatMachinePin";
 import { ADE_DEEPLINK_SCHEME_SOURCE } from "../../../shared/deeplinkSchemes";
 import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
 import { openHarnessArtifactPreview } from "./harnessArtifactPreviewStore";
+import { logRendererDebugEvent } from "../../lib/debugLog";
 
 /**
  * Recognising the file paths an agent writes into chat, and turning them into
@@ -230,6 +231,9 @@ export function inlineCodeWorkspacePath(value: string): WorkspacePathLocation | 
 
 function inlineCodePathIsClear(path: string): boolean {
   const segments = path.split("/").filter(Boolean);
+  // A bare drive (`C:` parses to `C:/`, then `/`) names no file. Without this
+  // the `last` read below threw and took the whole chat down with it.
+  if (segments.length === 0) return false;
   if (path.startsWith("/") ? KNOWN_ABSOLUTE_ROOT.test(path) : segments.length < 2) return true;
   const last = segments[segments.length - 1]!;
   return /\.[A-Za-z0-9]{1,10}$/.test(last)
@@ -498,7 +502,20 @@ async function loadFilesWorkspaces(
   let pending = inflightFilesWorkspaces.get(key);
   if (!pending) {
     pending = withChatPin(pin, (chatPin) => listWorkspaces({}, chatPin))
-      .then((next) => {
+      .then((reply) => {
+        // Every reader of this list takes `rootPath` as a string, and some read
+        // it while a reply draws. A row without one (an older machine's brain)
+        // is dropped here, once, and said so.
+        const rows: unknown[] = Array.isArray(reply) ? reply : [];
+        const next = rows.filter((workspace): workspace is FilesWorkspace =>
+          typeof (workspace as FilesWorkspace | null)?.rootPath === "string");
+        if (next.length !== rows.length || !Array.isArray(reply)) {
+          logRendererDebugEvent("renderer.files_workspaces_malformed", {
+            dropped: rows.length - next.length,
+            total: rows.length,
+            notArray: !Array.isArray(reply),
+          });
+        }
         cachedFilesWorkspaces.set(key, next);
         return next;
       })

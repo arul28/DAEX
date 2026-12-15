@@ -77,7 +77,7 @@ import { useGithubProjectRemote } from "../../lib/useGithubProjectRemote";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { findMachineProject, remoteProjectBindingKey } from "../../../shared/projectIdentity";
 import { captureError } from "../../../shared/sentry/capture";
-import { rememberProjectOriginSummaries } from "../lanes/laneMachines";
+import { rememberProjectOriginSummaries, rememberPublishedOrigin } from "../lanes/laneMachines";
 import { resetAppZoom, zoomAppIn, zoomAppOut } from "../../lib/appZoom";
 import { consumeAppMenuCommand, installFindKeyBridge } from "../../lib/appMenuCommands";
 import { consumeAppZoomCommand } from "../../lib/appZoomCommands";
@@ -91,6 +91,7 @@ import {
   PROJECT_SIDEBAR_TOGGLE_KEYBINDING,
   projectSidebarShortcutLabel,
 } from "./projectSidebar/projectSidebarTabs";
+import { copyPublishedProjectTo, releaseCopiesAfterPublish, useCopiesAwaitingPublish, usePublishAsks } from "../projects/accountProjectCopies";
 const MusicTabContent = React.lazy(() => import("../music/MusicTabContent").then((m) => ({ default: m.MusicTabContent })));
 function closeMusicTab(): void {
   void import("../music/musicStore").then((m) => m.musicActions.unload()).catch(() => {});
@@ -837,6 +838,20 @@ export function TopBar({
     [],
   );
   const [publishOpen, setPublishOpen] = useState(false);
+  // A new project made with other computers ticked: Publish opens for it, and they clone it once it is on GitHub.
+  const copiesAwaitingPublish = useCopiesAwaitingPublish();
+  useEffect(() => {
+    if (copiesAwaitingPublish) setPublishOpen(true);
+  }, [copiesAwaitingPublish]);
+  // An action that needs GitHub (a new DAEX Cloud computer) asked for Publish.
+  const publishAsks = usePublishAsks();
+  // Only a new ask opens it: a header that mounts again must not replay an old one.
+  const seenPublishAsks = useRef(publishAsks);
+  useEffect(() => {
+    if (publishAsks === seenPublishAsks.current) return;
+    seenPublishAsks.current = publishAsks;
+    setPublishOpen(true);
+  }, [publishAsks]);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
   const setOpenProjectTabRoots = useAppStore((s) => s.setOpenProjectTabRoots);
   const openRemoteProjectTabs = useAppStore((s) => s.openRemoteProjectTabs);
@@ -3611,10 +3626,19 @@ export function TopBar({
         <React.Suspense fallback={null}>
           <PublishToGitHubDialog
             open={publishOpen}
-            onOpenChange={setPublishOpen}
-            defaultRepoName={publishDefaultName}
-            onPublished={() => {
+            onOpenChange={(next) => {
+              setPublishOpen(next);
+              // Closed without publishing: the project stays on its one computer.
+              if (!next) releaseCopiesAfterPublish();
+            }}
+            defaultRepoName={copiesAwaitingPublish?.name ?? publishDefaultName}
+            copyToNames={copiesAwaitingPublish?.places.map((place) => place.name)}
+            onPublished={(result) => {
               refreshRemote();
+              // DAEX Cloud and copies read the origin from memory: lift "Publish to GitHub first" now.
+              if (projectBinding) rememberPublishedOrigin(projectBinding, result.htmlUrl);
+              const copies = releaseCopiesAfterPublish();
+              if (copies) copyPublishedProjectTo(result.htmlUrl, copies.places);
             }}
           />
         </React.Suspense>

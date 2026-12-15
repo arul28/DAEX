@@ -52,6 +52,12 @@ export type ApplePlanPreference = {
   slot: ApplePlanPrefSlot;
   value: string;
   label: string | null;
+  /**
+   * The price the person saw when they chose "Use this next time" on a paid
+   * option (`applePlanPriceKey`). A remembered paid choice is reused only
+   * while its price is the same; null for a free one.
+   */
+  price?: string | null;
   updatedAt: string;
   updatedBy: ApplePlanWriterKind;
 };
@@ -134,6 +140,8 @@ export type ApplePlanPhysicalIphone = {
   udid: string;
   name: string;
   osVersion: string | null;
+  /** "iPhone 16 Pro", to tell two phones with one name apart. */
+  model?: string | null;
   transport: "usb" | "wifi" | "unknown";
   paired: boolean;
   developerModeEnabled: boolean | null;
@@ -217,6 +225,14 @@ export type MobilePlanFacts = {
     }>;
     minXcodeVersion: string | null;
     reasons: string[];
+    /**
+     * Ship plans only: what the disk says about two release-blocking checks.
+     * Null when it can't be told here (the release's own dry run decides).
+     */
+    release?: {
+      exportComplianceDeclared: boolean | null;
+      appIconPresent: boolean | null;
+    };
   };
   asc: {
     connected: boolean;
@@ -230,6 +246,15 @@ export type MobilePlanFacts = {
     multiTeamUnbound: boolean;
     teams?: Array<{ id: string; name: string | null }>;
     storage?: "device" | "account" | null;
+    /**
+     * Ship plans only: is there an app record for this bundle ID in App Store
+     * Connect (asked of Apple, read-only)? Absent when it wasn't asked.
+     */
+    appRecord?: "found" | "missing" | "unchecked" | "key-refused";
+    /** The team `appRecord` was read for. */
+    appRecordTeamId?: string | null;
+    /** Several teams: each team's record, so each ship row is checked for the team it signs with. */
+    appRecordByTeam?: Record<string, "found" | "missing" | "unchecked" | "key-refused">;
   };
   preferences: {
     chatOverride: {
@@ -237,7 +262,7 @@ export type MobilePlanFacts = {
     };
     laneDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
     projectDefaults: Partial<Record<ApplePlanPrefSlot, ApplePlanPreference>>;
-    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource }>>;
+    resolved: Partial<Record<ApplePlanPrefSlot, { value: string; source: ApplePlanPrefSource; price?: string | null }>>;
     offlineFallbackNotice: string | null;
   };
   physicalIphone: {
@@ -263,6 +288,8 @@ export type MobilePlanFacts = {
 export type MobilePlanCost = {
   kind: "free" | "credits";
   label: string;
+  /** No DAEX credits, but an account the person pays someone else for (Apple's developer membership). */
+  outsideAccount?: boolean;
   ratePerMin?: number | null;
   requiresSpendConsent: boolean;
 };
@@ -271,6 +298,21 @@ export type MobilePlanStep = {
   label: string;
   /** Portable command tokens (`["daex", "apple", ...]`) — never shell-concatenated strings. */
   argv: string[];
+};
+
+/** An Apple team a ship row signs with: its id and the name the person sees. */
+export type ApplePlanTeam = { id: string; label: string };
+
+/**
+ * An option's words for a card read on the iPhone it would install on (the
+ * phone app): "Install on this iPhone", setup steps for the person holding it.
+ * Each field replaces the desktop one; a missing field keeps it.
+ */
+export type ApplePlanOnPhone = {
+  label?: string;
+  subtitle?: string;
+  needs?: string[];
+  setup?: string[];
 };
 
 export type MobilePlanOption = {
@@ -283,8 +325,38 @@ export type MobilePlanOption = {
   requires: string[];
   /** One plain line for the person on the card. Caveats and requires are for the agent. */
   cardNote?: string | null;
+  /** "What you'll need", step by step, for the person: the setup the option asks of them. */
+  needs?: string[];
+  /** Roughly how long it takes, in the person's words ("About a minute"). */
+  eta?: string | null;
   /** A public link, relay or TestFlight upload always needs an explicit choice. */
   publishes?: boolean;
+  /**
+   * Shown but not usable yet, with why in plain words ("Not connected",
+   * "Offline"). Never chosen, saved or run while set; `setup` says how to fix it.
+   */
+  unavailable?: string | null;
+  /** Step-by-step setup for an unavailable option, for the person. */
+  setup?: string[];
+  /** The account machine it runs on, for its usual icon and color. */
+  machineKey?: string | null;
+  /** The outside account its cost names (Apple's) is already connected. */
+  outsideReady?: boolean;
+  /** The words for a card read on the phone itself (see ApplePlanOnPhone). */
+  onPhone?: ApplePlanOnPhone;
+  /** Ship with several Apple teams: the team this row signs with (see ApplePlanCardOption.team). */
+  team?: ApplePlanTeam;
+  /**
+   * A ship card's fix for one readiness line ("Fix it for me"): picking it is
+   * the person's consent for that one change, never an upload.
+   */
+  fixes?: string | null;
+  /**
+   * What else must stay the same for a late answer to mean the same thing
+   * (the Apple team a release signs with, which a cloud release's command
+   * doesn't name).
+   */
+  routeKey?: string | null;
   steps: MobilePlanStep[];
   prefWrite?: {
     slot: ApplePlanPrefSlot;
@@ -296,6 +368,7 @@ export type MobilePlanOption = {
 
 export type MobilePlanChosen = {
   optionId: string;
+  /** `saved-pref`: the person's remembered choice ("Use this next time"), reused without a card. */
   source: "auto" | "saved-pref" | "user-card" | "headless-fallback";
   remembered?: boolean;
   spendConsentGranted?: boolean;
@@ -343,11 +416,51 @@ export type MobilePlan = {
    * pick; `closed` means the card closed unanswered and nothing ran.
    */
   answerWait?: MobilePlanAnswerWait | null;
-  /** The card's note in plain words, when `why` carries agent-only detail. */
-  cardNotice?: string | null;
+  /** One plain sentence on what this is (the ship card: what TestFlight is). */
+  explainer?: string | null;
+  /**
+   * A ship plan's release readiness, line by line. While any line is not ok,
+   * nothing uploads: the card's Send stays off and an upload pick is refused.
+   */
+  checklist?: MobilePlanCheck[];
 };
 
+/** One release readiness line ("Your app isn't in App Store Connect yet."). */
+export type MobilePlanCheck = {
+  id: "account" | "bundle-id" | "app-record" | "export-compliance" | "app-icon";
+  label: string;
+  ok: boolean;
+  /** The option that fixes it, with the person's consent ("fix-bundle-id"). */
+  fixOptionId?: string | null;
+  fixLabel?: string | null;
+};
+
+/** True while a plan has a release readiness line that is not ok: no upload may run. */
+export function applePlanHasBlockers(plan: Pick<MobilePlan, "checklist">): boolean {
+  return (plan.checklist ?? []).some((check) => !check.ok);
+}
+
+/**
+ * The price an option asks, as one comparable string. Stored with a
+ * remembered paid choice: a different price is a different choice.
+ */
+export function applePlanPriceKey(cost: Pick<MobilePlanCost, "kind" | "label" | "ratePerMin" | "requiresSpendConsent">): string | null {
+  if (cost.kind !== "credits" && !cost.requiresSpendConsent) return null;
+  // No known rate: never the same price as anything, so it is never reused.
+  if (typeof cost.ratePerMin !== "number" || !Number.isFinite(cost.ratePerMin)) return APPLE_PLAN_UNPRICED;
+  return `${cost.kind}|${cost.ratePerMin}|${cost.label.trim()}`;
+}
+
+/** The price key of a paid option whose rate isn't known: a remembered choice is never reused at it. */
+export const APPLE_PLAN_UNPRICED = "unpriced";
+
 export type MobilePlanAnswerWait = {
+  /**
+   * `waiting`: the card is open and the choice is the person's. The agent
+   * picks nothing, opens no other card and ends its turn with one short line;
+   * the person's answer arrives as a message with the command to continue.
+   * `closed`: the card closed without a pick (or a newer card replaced it).
+   */
   state: "waiting" | "closed";
   /** When the open card stops taking answers. Null once it closed. */
   answerableUntil: string | null;
@@ -363,6 +476,8 @@ export type ApplePlanRequestArgs = {
   planId?: string | null;
   surface?: AppleRequesterSurfaceKind | null;
   timeoutMs?: number;
+  /** The person asked to change a remembered choice: show the card even though one is saved. */
+  change?: boolean;
 };
 
 /* ───────────────────── Non-Technical Question Card Contract ───────────────────── */
@@ -385,14 +500,55 @@ export const APPLE_PLAN_SPEND_CONFIRM_VALUE = "confirm" as const;
 
 export const APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY = 60;
 
+/** The one line an agent ends its turn with while a plan card waits for the person. */
+export const APPLE_PLAN_WAITING_LINE = "Waiting for your answer below";
+
 export type ApplePlanCardOption = {
   id: string;
   label: string;
   subtitle: string;
+  /** "What you'll need", step by step. Absent from an older brain. */
+  needs?: string[];
+  /** Roughly how long it takes ("About a minute"). Absent from an older brain. */
+  eta?: string;
   costKind: "free" | "credits";
   costBadge: string;
+  /** The badge names a paid outside account, not DAEX credits. Absent from an older brain. */
+  costOutside?: boolean;
   recommended: boolean;
   requiresSpendConsent: boolean;
+  /** Shown but not pickable yet, with why in plain words ("Not connected"). Absent from an older brain. */
+  unavailable?: string;
+  /** Step-by-step setup for an unavailable option, behind "Set it up". */
+  setup?: string[];
+  /**
+   * Whether the outside account the badge names is connected ("Apple account
+   * connected"). False means not yet: the button connects it. Absent from an
+   * older brain, which keeps the option's own button.
+   */
+  outsideReady?: boolean;
+  /** The words for a card read on the phone itself; desktop ignores it. */
+  onPhone?: ApplePlanOnPhone;
+  /**
+   * Ship with several Apple teams: the team this row signs with. The card shows
+   * one team's rows at a time under an "Apple team: <label> · Change" line.
+   */
+  team?: ApplePlanTeam;
+  /** The account machine this option runs on, for its usual icon and color. */
+  machineKey?: string;
+  /** A checklist line's fix, not a place to run: the card shows it as that line's button. */
+  fix?: boolean;
+  /** Others can open what it makes (a link, a build): "Use this next time" never starts ticked. */
+  publishes?: boolean;
+};
+
+/** One "Before you can send it" line on a ship card. */
+export type ApplePlanCardCheck = {
+  label: string;
+  ok: boolean;
+  /** An option id that fixes it ("Fix it for me"). */
+  fixOptionId?: string;
+  fixLabel?: string;
 };
 
 export type ApplePlanCardMetadata = {
@@ -400,13 +556,59 @@ export type ApplePlanCardMetadata = {
   planId: string;
   intent: MobilePlanIntent;
   question: string;
+  /**
+   * The same question, shorter, for a card too narrow to show `question` on
+   * one line at the smallest heading size. Wide cards use `question` as is.
+   */
+  questionNarrow?: string;
   /** Optional warm 1-line note, e.g. "Mac Studio is offline". */
   notice?: string | null;
+  /** One plain sentence on what this is ("TestFlight is Apple's app for testing…"). */
+  explainer?: string;
+  /** What must be true first; the main button stays off while any line is not ok. */
+  checklist?: ApplePlanCardCheck[];
   options: ApplePlanCardOption[];
   canRemember: boolean;
   rememberScopeLabel: string;
   defaultSpendCapMinutes: number;
+  /**
+   * A remembered choice used without asking: the chat shows this one line
+   * ("Opening on DAEX Cloud iPhone · 5 credits/min") with a Change button.
+   */
+  receipt?: string;
 };
+
+function cleanSteps(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const steps = value.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10);
+  return steps.length ? steps : null;
+}
+
+function readTeam(value: unknown): ApplePlanTeam | null {
+  if (!value || typeof value !== "object") return null;
+  const { id, label } = value as { id?: unknown; label?: unknown };
+  return typeof id === "string" && id.trim() && typeof label === "string" && label.trim()
+    ? { id: id.trim(), label: label.trim() }
+    : null;
+}
+
+function readOnPhone(value: unknown): ApplePlanOnPhone | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : null;
+  const subtitle = typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle.trim() : null;
+  const needs = cleanSteps(raw.needs);
+  const setup = cleanSteps(raw.setup);
+  if (!label && !subtitle && !needs && !setup) return null;
+  return { ...(label ? { label } : {}), ...(subtitle ? { subtitle } : {}), ...(needs ? { needs } : {}), ...(setup ? { setup } : {}) };
+}
+
+/**
+ * The answers key a closed card's receipt carries when a newer card from the
+ * same chat replaced it (one open plan card per chat).
+ */
+export const APPLE_PLAN_CLOSED_ANSWER_KEY = "__closed" as const;
+export const APPLE_PLAN_REPLACED = "replaced" as const;
 
 export function readApplePlanCard(
   request: Pick<PendingInputRequest, "providerMetadata"> | null | undefined,
@@ -418,6 +620,7 @@ export function readApplePlanCard(
   const planId = typeof entry.planId === "string" ? entry.planId.trim() : "";
   const intent = isMobilePlanIntent(entry.intent) ? entry.intent : null;
   const question = typeof entry.question === "string" ? entry.question.trim() : "";
+  const questionNarrow = typeof entry.questionNarrow === "string" ? entry.questionNarrow.trim() : "";
   if (!planId || !intent || !question) return null;
 
   const rawOptions = Array.isArray(entry.options) ? entry.options : [];
@@ -430,23 +633,51 @@ export function readApplePlanCard(
     const subtitle = typeof opt.subtitle === "string" ? opt.subtitle.trim() : "";
     const costKind = opt.costKind === "credits" ? "credits" : opt.costKind === "free" ? "free" : null;
     const costBadge = typeof opt.costBadge === "string" ? opt.costBadge.trim() : "";
+    const needs = Array.isArray(opt.needs)
+      ? opt.needs.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 8)
+      : [];
     if (!id || !label || !costKind) continue;
     options.push({
       id,
       label,
       subtitle,
+      ...(needs.length ? { needs } : {}),
+      ...(typeof opt.eta === "string" && opt.eta.trim() ? { eta: opt.eta.trim() } : {}),
+      ...(opt.costOutside === true ? { costOutside: true } : {}),
       costKind,
       costBadge: costBadge || (costKind === "free" ? "Free" : "Uses credits"),
       recommended: opt.recommended === true,
       requiresSpendConsent: opt.requiresSpendConsent === true,
+      ...(typeof opt.unavailable === "string" && opt.unavailable.trim() ? { unavailable: opt.unavailable.trim() } : {}),
+      ...(Array.isArray(opt.setup) && opt.setup.some((step) => typeof step === "string" && step.trim())
+        ? { setup: opt.setup.filter((step): step is string => typeof step === "string" && step.trim().length > 0).map((step) => step.trim()).slice(0, 10) }
+        : {}),
+      ...(typeof opt.outsideReady === "boolean" ? { outsideReady: opt.outsideReady } : {}),
+      ...(readOnPhone(opt.onPhone) ? { onPhone: readOnPhone(opt.onPhone)! } : {}),
+      ...(readTeam(opt.team) ? { team: readTeam(opt.team)! } : {}),
+      ...(typeof opt.machineKey === "string" && opt.machineKey.trim() ? { machineKey: opt.machineKey.trim() } : {}),
+      ...(opt.fix === true ? { fix: true } : {}),
+      ...(opt.publishes === true ? { publishes: true } : {}),
     });
   }
   if (options.length === 0) return null;
 
   const notice = typeof entry.notice === "string" && entry.notice.trim() ? entry.notice.trim() : null;
+  const explainer = typeof entry.explainer === "string" && entry.explainer.trim() ? entry.explainer.trim() : null;
+  const checklist: ApplePlanCardCheck[] = [];
+  for (const item of Array.isArray(entry.checklist) ? entry.checklist.slice(0, 8) : []) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const check = item as Record<string, unknown>;
+    const label = typeof check.label === "string" ? check.label.trim() : "";
+    if (!label) continue;
+    const fixOptionId = typeof check.fixOptionId === "string" && check.fixOptionId.trim() ? check.fixOptionId.trim() : null;
+    const fixLabel = typeof check.fixLabel === "string" && check.fixLabel.trim() ? check.fixLabel.trim() : null;
+    checklist.push({ label, ok: check.ok === true, ...(fixOptionId ? { fixOptionId } : {}), ...(fixLabel ? { fixLabel } : {}) });
+  }
+  const receipt = typeof entry.receipt === "string" && entry.receipt.trim() ? entry.receipt.trim() : null;
   const rememberScopeLabel = typeof entry.rememberScopeLabel === "string" && entry.rememberScopeLabel.trim()
     ? entry.rememberScopeLabel.trim()
-    : "Remember for this lane";
+    : "Use this next time";
   const defaultSpendCapMinutes = typeof entry.defaultSpendCapMinutes === "number" && Number.isFinite(entry.defaultSpendCapMinutes) && entry.defaultSpendCapMinutes > 0
     ? Math.round(entry.defaultSpendCapMinutes)
     : APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY;
@@ -456,10 +687,14 @@ export function readApplePlanCard(
     planId,
     intent,
     question,
+    ...(questionNarrow ? { questionNarrow } : {}),
     ...(notice ? { notice } : {}),
+    ...(explainer ? { explainer } : {}),
+    ...(checklist.length ? { checklist } : {}),
     options,
     canRemember: entry.canRemember === true,
     rememberScopeLabel,
     defaultSpendCapMinutes,
+    ...(receipt ? { receipt } : {}),
   };
 }

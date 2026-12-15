@@ -1020,15 +1020,31 @@ struct WorkSessionDestinationView: View {
   /// session is available yet (menu is then hidden).
   var headerMenuLaneId: String {
     guard let session = session ?? initialSession else { return "" }
-    return resolvedWorkNavigationLaneId(for: session, lanes: lanes)
+    let resolved = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
+    let remoteMachineKey = syncService.remoteChatMachineKey(sessionId: session.id)
+      ?? (isRemoteMachineChat ? chatContext?.machineKey : nil)
+    if let machineKey = remoteMachineKey,
+       !resolved.isEmpty,
+       workParseRemoteLaneId(resolved) == nil {
+      return workRemoteLaneId(machineKey: machineKey, laneId: resolved)
+    }
+    return resolved
+  }
+
+  /// True when this chat shares the active project's repo (either on the focused
+  /// machine or on another paired machine holding a checkout of the same repo).
+  var sharesActiveProjectRepo: Bool {
+    !personalChat && (!isRemoteOnlyChat || isRemoteMachineChatOfOpenProject)
   }
 
   var headerMenuPrLookupKey: String {
     let laneId = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
-    let githubKey = syncService.laneGithubPrItems
-      .map { "\($0.id):\($0.state):\($0.isDraft):\($0.updatedAt):\($0.linkedPrId ?? "")" }
-      .joined(separator: "|")
-    return "\(laneId)|\(syncService.prsProjectionRevision)|\(githubKey)"
+    let laneBranch = lanes.first(where: { $0.id == laneId })?.branchRef ?? ""
+    // Do not serialize `laneGithubPrItems` into this key: `resolveLaneOpenPr`
+    // refreshes it mid-task, which would otherwise cancel and double-fire the
+    // RPC on cold open. Reactive updates from external PRs-tab refreshes are
+    // handled directly via `.onChange(of: syncService.laneGithubPrItems)`.
+    return "\(laneId)|\(laneBranch)|\(hostReachable)|\(syncService.connectionState == .connected)|\(isRemoteMachineChatOfOpenProject)|\(liveTurnActiveHint == true)|\(syncService.prsProjectionRevision)|\(syncService.prsRemoteRevision)"
   }
 
   /// The lane whose sharing the header shows: a lane-backed session of the
@@ -1595,12 +1611,13 @@ struct WorkSessionDestinationView: View {
   @ViewBuilder
   private func chatPullRequestView(embedded: Bool) -> some View {
     if let prId = chatPullRequestId {
+      let route = resolvedChatPrRoute(for: prId)
       if embedded {
-        chatPrDetailView(prId: prId, embedded: true)
-          .id(prId)
+        chatPrDetailView(route: route, embedded: true)
+          .id(route.effectiveRouteId)
       } else {
         NavigationStack {
-          chatPrDetailView(prId: prId, embedded: false)
+          chatPrDetailView(route: route, embedded: false)
             .toolbar {
               ToolbarItem(placement: .cancellationAction) {
                 Button("Done") { prDetailsPresented = false }
@@ -1610,17 +1627,33 @@ struct WorkSessionDestinationView: View {
               }
             }
         }
-        .id(prId)
+        .id(route.effectiveRouteId)
       }
     } else {
       chatPrDetailsContent(embedded: embedded)
     }
   }
 
-  private func chatPrDetailView(prId: String, embedded: Bool) -> PrDetailView {
-    let repoOwner = nonEmptyTrimmed(duoPanePr?.repoOwner ?? duoPanePrSummary?.repoOwner)
-    let repoName = nonEmptyTrimmed(duoPanePr?.repoName ?? duoPanePrSummary?.repoName)
-    let prNumber = duoPanePr?.githubPrNumber ?? duoPanePrSummary?.githubPrNumber ?? duoPanePrTag?.githubPrNumber
+  private struct ResolvedChatPrRoute {
+    let effectiveRouteId: String
+    let repoOwner: String?
+    let repoName: String?
+    let prNumber: Int?
+    let isRemoteLane: Bool
+  }
+
+  private func resolvedChatPrRoute(for prId: String) -> ResolvedChatPrRoute {
+    let urlCoords = duoPanePrTag.flatMap { prGitHubCoordinates(fromUrl: $0.githubUrl) }
+    let routeCoords = prGitHubCoordinates(fromRouteId: prId)
+    let repoOwner = [duoPanePr?.repoOwner, duoPanePrSummary?.repoOwner, urlCoords?.repoOwner, routeCoords?.repoOwner]
+      .compactMap(nonEmptyTrimmed)
+      .first
+    let repoName = [duoPanePr?.repoName, duoPanePrSummary?.repoName, urlCoords?.repoName, routeCoords?.repoName]
+      .compactMap(nonEmptyTrimmed)
+      .first
+    let prNumber = [duoPanePr?.githubPrNumber, duoPanePrSummary?.githubPrNumber, duoPanePrTag?.githubPrNumber, urlCoords?.githubPrNumber, routeCoords?.githubPrNumber]
+      .compactMap { $0 }
+      .first { $0 > 0 }
     let isRemoteLane = isRemoteMachineChat || isWorkRemoteLaneId(headerMenuLaneId)
     let effectiveRouteId: String = {
       // A chat on another computer or DAEX Cloud holds a PR row UUID from that
@@ -1628,18 +1661,28 @@ struct WorkSessionDestinationView: View {
       // `pull_requests` table. Route by GitHub coordinates so `PrDetailView`
       // loads its full detail via `prs.getMobileGithubDetail` (and still
       // matches a local row if the focused machine happens to track the PR).
-      if isRemoteLane, let repoOwner, let repoName, let prNumber, prNumber > 0 {
+      if (isRemoteLane || routeCoords != nil),
+         let repoOwner, let repoName, let prNumber {
         return prSyntheticGitHubId(repoOwner: repoOwner, repoName: repoName, githubPrNumber: prNumber)
       }
       return prId
     }()
+    return ResolvedChatPrRoute(
+      effectiveRouteId: effectiveRouteId,
+      repoOwner: repoOwner,
+      repoName: repoName,
+      prNumber: prNumber,
+      isRemoteLane: isRemoteLane
+    )
+  }
+
+  private func chatPrDetailView(route: ResolvedChatPrRoute, embedded: Bool) -> PrDetailView {
     let remoteLink: PrRemoteLaneLink? = {
-      guard isRemoteLane,
+      guard route.isRemoteLane,
         let parsed = workParseRemoteLaneId(headerMenuLaneId),
-        let repoOwner,
-        let repoName,
-        let prNumber,
-        prNumber > 0
+        let repoOwner = route.repoOwner,
+        let repoName = route.repoName,
+        let prNumber = route.prNumber
       else { return nil }
       let name = lanes.first(where: { $0.id == headerMenuLaneId })?.name ?? duoPanePr?.laneName ?? duoPanePr?.headBranch ?? duoPanePrSummary?.headBranch
       return PrRemoteLaneLink(
@@ -1652,23 +1695,42 @@ struct WorkSessionDestinationView: View {
         machineName: syncService.chatMachineName(sessionId: sessionId) ?? "Remote computer"
       )
     }()
-    var detail = PrDetailView(
-      prId: effectiveRouteId,
+    return PrDetailView(
+      prId: route.effectiveRouteId,
       transitionNamespace: nil,
-      requestedRepoOwner: repoOwner,
-      requestedRepoName: repoName,
+      requestedRepoOwner: route.repoOwner,
+      requestedRepoName: route.repoName,
       availableLanes: lanes,
-      remoteLaneLink: remoteLink
+      remoteLaneLink: remoteLink,
+      embedded: embedded,
+      embeddedHeaderAccessory: embedded ? AnyView(chatPullRequestAccessory) : nil
     )
-    detail.embedded = embedded
-    detail.embeddedHeaderAccessory = embedded ? AnyView(chatPullRequestAccessory) : nil
-    return detail
   }
 
-  /// The id the PRs tab knows the chat's PR by.
+  /// The id the PRs tab knows the chat's PR by. Falls back to synthetic GitHub
+  /// coordinates (`gh:owner/repo#number`) when the PR was matched from GitHub
+  /// or lives on another machine so the full `PrDetailView` opens immediately.
   private var chatPullRequestId: String? {
-    let id = (duoPanePr?.id ?? duoPanePrSummary?.id)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    return id?.isEmpty == false ? id : nil
+    if let id = (duoPanePr?.id ?? duoPanePrSummary?.id ?? duoPanePrTag?.prId)?
+      .trimmingCharacters(in: .whitespacesAndNewlines),
+       !id.isEmpty {
+      return id
+    }
+    if let tag = duoPanePrTag {
+      if let coords = prGitHubCoordinates(fromUrl: tag.githubUrl) {
+        return prSyntheticGitHubId(
+          repoOwner: coords.repoOwner,
+          repoName: coords.repoName,
+          githubPrNumber: coords.githubPrNumber
+        )
+      }
+      if sharesActiveProjectRepo,
+         let item = syncService.laneGithubPrItems.first(where: { $0.githubPrNumber == tag.githubPrNumber }),
+         !item.repoOwner.isEmpty, !item.repoName.isEmpty {
+        return prSyntheticGitHubId(for: item)
+      }
+    }
+    return nil
   }
 
   /// The chat's own controls beside the PR: which linked PR (when it links
@@ -2674,14 +2736,44 @@ struct WorkSessionDestinationView: View {
         await syncSponsoredHeldPhone()
       }
       .task(id: headerMenuPrLookupKey) {
-        // PR + lane presence lookups read the active project's caches; skip
-        // them for a cross-project quick look (the header hides lane/PR actions).
-        guard !isRemoteOnlyChat else { return }
+        // Resolve PRs for active-project chats AND remote-machine chats (e.g. a
+        // Windows chat viewed from an iPhone focused on a Mac). Skip personal
+        // chats and same-machine cross-project quick looks.
+        guard !personalChat, !isRemoteOnlyChat || isRemoteMachineChat else { return }
         // A chat with no lane PR of its own (CTO) never resolves one — the
         // create-PR capabilities probe backs the same hidden header items.
         guard resolvesLanePr else { return }
         await resolveLaneOpenPr(for: headerMenuLaneId)
-        await loadPrCreateCapabilitiesIfNeeded()
+        if sharesActiveProjectRepo {
+          await loadPrCreateCapabilitiesIfNeeded()
+        }
+      }
+      .onChange(of: syncService.laneGithubPrItems) { _, newItems in
+        guard sharesActiveProjectRepo, resolvesLanePr else { return }
+        let trimmed = headerMenuLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let lane = lanes.first(where: { $0.id == trimmed }) else { return }
+        // Reconcile against the refreshed GitHub list directly (without letting
+        // a stale `lanePrSummary` shadow newer title/state updates), and clear
+        // a GitHub-only tag when the refreshed list no longer contains a match.
+        let resolvedTag = selectLaneTabPrTag(
+          lane: lane,
+          pullRequests: laneOpenPr.map { [$0] } ?? [],
+          githubPrs: newItems
+        )
+        if let resolvedTag {
+          if lanePrTag != resolvedTag {
+            lanePrTag = resolvedTag
+          }
+          if let existingSummary = lanePrSummary,
+             existingSummary.githubPrNumber != resolvedTag.githubPrNumber || existingSummary.state != resolvedTag.state {
+            lanePrSummary = nil
+          }
+        } else if lanePrSummary == nil && laneOpenPr == nil {
+          if lanePrTag != nil { lanePrTag = nil }
+        } else if let existingSummary = lanePrSummary {
+          let summaryTag = workChatLanePrTag(from: existingSummary)
+          if lanePrTag != summaryTag { lanePrTag = summaryTag }
+        }
       }
       .task(id: pollingKey) {
         await pollIfNeeded()
@@ -3428,6 +3520,7 @@ struct WorkSessionDestinationView: View {
       onSendWithCompaction: { text, attachments, mode, enabled in
         await sendMessage(text, attachments: attachments, deliveryMode: mode, compactFirst: enabled)
       },
+      onSteerPlainText: { text in await steerPlainText(text) },
       onInterrupt: interruptSession,
       onRestoreCancelledQueue: restoreCancelledQueueAction,
       onSetUsageLimitAutoContinue: setUsageLimitAutoContinue,

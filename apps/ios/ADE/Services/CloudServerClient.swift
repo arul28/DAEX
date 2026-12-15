@@ -680,7 +680,8 @@ struct CloudServerClient {
     case unauthorized
     /// The server refused the action and said why (`account_blocked`,
     /// `out_of_hours`, `too_many_awake`, …). `message` is the sentence to show.
-    case refused(code: String, message: String)
+    /// `github`: the one-tap way out of a GitHub access refusal, when the server sent one.
+    case refused(code: String, message: String, github: CloudGitHubRefusalAction? = nil)
     /// A new computer past the plan's computers (`computer_limit`, 403):
     /// what the limit card shows, with the server's sentence.
     case computerLimit(CloudComputerLimit)
@@ -1312,6 +1313,9 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
       let code: String?
       let message: String?
       let reason: String?
+      /// A GitHub access refusal's way out (`github_app_not_installed`, `git_credential_missing`).
+      let installUrl: String?
+      let actionLabel: String?
     }
     let error: Detail?
   }
@@ -1327,10 +1331,46 @@ func cloudServerFailure(status: Int, body: Data) -> CloudServerClient.Failure {
     return .computerLimit(CloudComputerLimit(refusal: body, message: message))
   }
   if let code, CloudRefusalCode.all.contains(code) || CloudRefusalCode.reads.contains(code) || CloudRefusalCode.deleteWaits.contains(code) {
-    return .refused(code: code, message: message ?? "\(Brand.cloudName) can't do that right now.")
+    let github = CloudGitHubRefusalAction(
+      code: code,
+      reason: detail?.reason.flatMap { nonEmptyTrimmed($0) },
+      installUrl: detail?.installUrl.flatMap { nonEmptyTrimmed($0) },
+      actionLabel: detail?.actionLabel.flatMap { nonEmptyTrimmed($0) }
+    )
+    return .refused(code: code, message: message ?? "\(Brand.cloudName) can't do that right now.", github: github)
   }
   if status == 403 { return message.map { .refused(code: code ?? "forbidden", message: $0) } ?? .unauthorized }
   return .server(status, message: message)
+}
+
+/// The one-tap way out of a GitHub access refusal on a cloud start: the
+/// button's words and the GitHub page it opens. `repo_not_selected` opens the
+/// installation's repo picker; else the app's install page.
+struct CloudGitHubRefusalAction: Equatable {
+  let label: String
+  let url: URL
+
+  static let codes: Set<String> = ["github_app_not_installed", "git_credential_missing"]
+
+  init(label: String, url: URL) {
+    self.label = label
+    self.url = url
+  }
+
+  /// Nil for a refusal that isn't about GitHub access.
+  init?(code: String, reason: String?, installUrl: String?, actionLabel: String?) {
+    guard Self.codes.contains(code) else { return nil }
+    let defaultLabel: String
+    if reason == "repo_not_selected" {
+      defaultLabel = "Select repo on GitHub"
+    } else if code == "github_app_not_installed" || reason == "app_not_installed" {
+      defaultLabel = "Install on GitHub"
+    } else {
+      defaultLabel = "Connect GitHub"
+    }
+    let url = installUrl.flatMap { URL(string: $0) }.flatMap { $0.scheme == "https" && $0.host == "github.com" ? $0 : nil } ?? adeGitHubAppInstallURL
+    self.init(label: actionLabel ?? defaultLabel, url: url)
+  }
 }
 
 /// A move of a computer to the other kind, as the account server runs it

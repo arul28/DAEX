@@ -131,6 +131,39 @@ export function withAdeTerminalIdentityEnv<T extends NodeJS.ProcessEnv | Record<
   return env;
 }
 
+/**
+ * The host's own keys that must not reach a GUI app it opens, beyond those
+ * `stripHostRuntimeEnv` removes: the brain's `NODE_PATH` (its service
+ * definition points it into the app's asar) and the AppImage CLI shim's
+ * markers (`ADE_APPIMAGE_CLI` makes the AppImage start another CLI, not the
+ * window; the others make a .deb app believe it is that AppImage).
+ */
+const GUI_APP_HOST_ENV_KEYS = ["NODE_PATH", "ADE_APPIMAGE_CLI", "APPIMAGE", "APPDIR"] as const;
+
+/**
+ * A copy of `base` for opening a GUI app (the installed DAEX app, an editor,
+ * any app or URL handler): everything `stripHostRuntimeEnv` removes plus
+ * `GUI_APP_HOST_ENV_KEYS`, each only where it carries the host's own value.
+ * The brain and the installed CLI run the app binary as Node, and macOS
+ * `open` hands the caller's environment to the app it starts, so an Electron
+ * app would otherwise boot as plain Node and exit at once without a window.
+ * `ELECTRON_NO_ATTACH_CONSOLE` is the caller's choice for the app it opens
+ * and stays as `base` has it.
+ */
+export function guiAppLaunchEnv(
+  base: NodeJS.ProcessEnv = process.env,
+  hostEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const env = stripHostRuntimeEnv({ ...base }, hostEnv);
+  for (const key of GUI_APP_HOST_ENV_KEYS) {
+    if (hostEnv[key] !== undefined && env[key] === hostEnv[key]) delete env[key];
+  }
+  if (base.ELECTRON_NO_ATTACH_CONSOLE !== undefined) {
+    env.ELECTRON_NO_ATTACH_CONSOLE = base.ELECTRON_NO_ATTACH_CONSOLE;
+  }
+  return env;
+}
+
 /** A copy of `base` without the host-only keys this process carries. */
 export function userProcessEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return stripHostRuntimeEnv({ ...base });

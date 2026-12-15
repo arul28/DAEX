@@ -137,6 +137,7 @@ export function createMacDesktopWindows(deps: MacDesktopWindowsDeps) {
       ...(handedOff ? { handedOff: true } : {}),
       ...(handedOff || reply.message != null ? { message: asNullableString(reply.message) } : {}),
       ...(reply.profileDir !== undefined ? { profileDir: asNullableString(reply.profileDir) } : {}),
+      ...(typeof reply.chromium === "boolean" ? { chromium: reply.chromium } : {}),
       ...(reply.resolvedPath !== undefined ? { resolvedPath: asNullableString(reply.resolvedPath) } : {}),
     };
   };

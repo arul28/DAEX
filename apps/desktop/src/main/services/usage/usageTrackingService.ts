@@ -379,6 +379,43 @@ export function isUsageSnapshot(value: unknown): value is UsageSnapshot {
     && Array.isArray(value.errors);
 }
 
+/**
+ * How long per-provider sign-in stamps outlive the snapshot cache's TTL. The
+ * renderer keeps a just-signed-out provider for 7 days after its last reading
+ * (`SIGNED_OUT_GRACE_MS`); a restart a few days later must not lose that.
+ */
+const USAGE_PROVIDER_STAMP_TTL_MS = 8 * 24 * 60 * 60 * 1000;
+
+type UsageProviderStamps = Pick<UsageProviderStatus, "lastSuccessAt" | "lastReadingAt">;
+
+/**
+ * Only `lastSuccessAt` / `lastReadingAt` per provider from a snapshot cache too
+ * old to show. Windows, costs and states stay discarded with the snapshot.
+ */
+function readStaleProviderStamps(logger: Logger): Partial<Record<UsageProvider, UsageProviderStamps>> {
+  if (!shouldUseSnapshotCache()) return {};
+  try {
+    const parsed = safeJsonParse<unknown>(fs.readFileSync(USAGE_SNAPSHOT_CACHE_PATH, "utf8"), null);
+    if (!isRecord(parsed) || !isUsageSnapshot(parsed.snapshot)) return {};
+    const generatedAt = Date.parse(parsed.snapshot.lastPolledAt);
+    if (!Number.isFinite(generatedAt) || Date.now() - generatedAt > USAGE_PROVIDER_STAMP_TTL_MS) return {};
+    const stamps: Partial<Record<UsageProvider, UsageProviderStamps>> = {};
+    for (const provider of LIVE_QUOTA_PROVIDERS) {
+      const status = parsed.snapshot.providerStatus?.[provider];
+      if (!isRecord(status)) continue;
+      const lastSuccessAt = typeof status.lastSuccessAt === "string" ? status.lastSuccessAt : null;
+      const lastReadingAt = typeof status.lastReadingAt === "string" ? status.lastReadingAt : null;
+      if (lastSuccessAt || lastReadingAt) stamps[provider] = { lastSuccessAt, ...(lastReadingAt ? { lastReadingAt } : {}) };
+    }
+    return stamps;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      logger.debug("usage.snapshot_cache_stamps_read_failed", { error: getErrorMessage(error) });
+    }
+    return {};
+  }
+}
+
 function readCachedUsageSnapshot(logger: Logger): UsageSnapshot | null {
   if (!shouldUseSnapshotCache()) return null;
   try {
@@ -2151,12 +2188,12 @@ async function runCodexAppServerJsonRpc(args: {
         callback();
       };
       // On Windows a process start runs on the calling thread, and this one
-      // (often during a project open) held the brain ~500 ms there, so a
-      // native codex.exe starts on the off-thread spawner. A .cmd shim needs
-      // verbatim cmd.exe arguments and keeps the direct start.
-      const child: CodexRpcChild = offThreadSpawnEnabled() && !invocation.windowsVerbatimArguments
+      // (often during a project open) held the brain ~500 ms there, so both
+      // native codex.exe and .cmd shims start on the off-thread spawner.
+      const child: CodexRpcChild = offThreadSpawnEnabled()
         ? spawnOffThread(invocation.command, invocation.args, {
           envPatch: configHome ? { [PROVIDER_INSTANCE_ENV_KEY.codex]: configHome } : undefined,
+          windowsVerbatimArguments: invocation.windowsVerbatimArguments,
           keepStdinOpen: true,
         })
         : spawn(invocation.command, invocation.args, {
@@ -4369,6 +4406,21 @@ function resetCreditProviderForAccountId(accountId: string): QuotaInstanceProvid
 }
 
 /**
+ * `buildProviderStatusWindows` plus the `lastReadingAt` stamp: the poll time
+ * whenever the provider still has a reading to show (fresh or carried), else
+ * the previous stamp, so it marks when the last reading left the screen.
+ */
+function buildProviderWindows(
+  ...args: Parameters<typeof buildProviderStatusWindows>
+): ReturnType<typeof buildProviderStatusWindows> {
+  const built = buildProviderStatusWindows(...args);
+  const [, , , , prevStatus, polledAt] = args;
+  const prevReadingAt = prevStatus && typeof prevStatus === "object" ? prevStatus.lastReadingAt ?? null : null;
+  const lastReadingAt = built.windows.length > 0 ? polledAt : prevReadingAt;
+  return lastReadingAt ? { ...built, status: { ...built.status, lastReadingAt } } : built;
+}
+
+/**
  * Reconcile one provider's poll into the windows and status the snapshot
  * carries.
  *
@@ -4376,7 +4428,7 @@ function resetCreditProviderForAccountId(accountId: string): QuotaInstanceProvid
  * six leading arguments of plain data plus a heterogeneous optional run is a
  * signature where named fields read, and review, far better than position does.
  */
-function buildProviderWindows(
+function buildProviderStatusWindows(
   provider: UsageProvider,
   freshWindows: UsageWindow[],
   errors: string[],
@@ -4915,13 +4967,22 @@ export function createUsageTrackingService({
   // Track the last poll that returned real windows per provider so carried-forward
   // (stale) data can still report when it was genuinely fresh.
   const providerLastSuccess: Partial<Record<UsageProvider, string>> = {};
+  // When the snapshot cache was too old to load, its per-provider stamps still
+  // seed a signed-out provider's first status, so the popover's grace survives
+  // a restart (`readStaleProviderStamps`).
+  const providerLastReading: Partial<Record<UsageProvider, string>> = {};
+  const staleStamps = diskCachedSnapshot ? {} : readStaleProviderStamps(logger);
   for (const provider of LIVE_QUOTA_PROVIDERS) {
     const cachedStatus = diskCachedSnapshot?.providerStatus?.[provider];
     if (cachedStatus?.lastSuccessAt) {
       providerLastSuccess[provider] = cachedStatus.lastSuccessAt;
     } else if (diskCachedSnapshot && diskCachedSnapshot.windows.some((w) => w.provider === provider)) {
       providerLastSuccess[provider] = diskCachedSnapshot.lastPolledAt;
+    } else if (staleStamps[provider]?.lastSuccessAt) {
+      providerLastSuccess[provider] = staleStamps[provider]!.lastSuccessAt!;
     }
+    const staleReadingAt = staleStamps[provider]?.lastReadingAt;
+    if (staleReadingAt) providerLastReading[provider] = staleReadingAt;
   }
   const githubStatsCache = new Map<string, { fetchedAtMs: number; stats: GitHubActivityStats }>();
   const githubStatsInFlight = new Map<string, Promise<GitHubActivityStats>>();
@@ -6579,8 +6640,12 @@ export function createUsageTrackingService({
             result.windows,
             result.errors,
             prevWindows.filter((w) => w.provider === provider),
-            previousStatus ?? (providerLastSuccess[provider]
-              ? { state: "stale", lastSuccessAt: providerLastSuccess[provider]! }
+            previousStatus ?? (providerLastSuccess[provider] || providerLastReading[provider]
+              ? {
+                state: "stale",
+                lastSuccessAt: providerLastSuccess[provider] ?? null,
+                ...(providerLastReading[provider] ? { lastReadingAt: providerLastReading[provider] } : {}),
+              }
               : null),
             polledAt,
             {

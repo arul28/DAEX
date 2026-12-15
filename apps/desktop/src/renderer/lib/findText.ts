@@ -76,16 +76,23 @@ type TextRun = { node: Text; start: number };
  */
 function collectText(root: Element): { text: string; runs: TextRun[] } {
   const runs: TextRun[] = [];
-  let text = "";
+  const chunks: string[] = [];
+  let length = 0;
+  let atLineStart = true;
   const breakLine = () => {
-    if (text.length && !text.endsWith("\n")) text += "\n";
+    if (atLineStart) return;
+    chunks.push("\n");
+    length += 1;
+    atLineStart = true;
   };
   const visit = (node: Node) => {
     if (node.nodeType === Node.TEXT_NODE) {
       const value = (node as Text).data;
       if (!value) return;
-      runs.push({ node: node as Text, start: text.length });
-      text += value;
+      runs.push({ node: node as Text, start: length });
+      chunks.push(value);
+      length += value.length;
+      atLineStart = value.endsWith("\n");
       return;
     }
     if (!(node instanceof Element)) return;
@@ -99,7 +106,7 @@ function collectText(root: Element): { text: string; runs: TextRun[] } {
     if (block) breakLine();
   };
   visit(root);
-  return { text, runs };
+  return { text: chunks.join(""), runs };
 }
 
 /** The text node holding `offset`; at a node boundary, `preferEnd` picks the earlier node's end. */

@@ -1,37 +1,5 @@
-/**
- * Vercel serverless function for the /open route. Serves the SPA shell with
- * OpenGraph + Twitter tags rewritten from query params so chat-app unfurlers
- * (Slack, Discord, iMessage, Gmail, Linear) show a rich card without needing
- * to execute JavaScript.
- *
- * The SPA still hydrates and refines tags client-side via OpenPage's
- * useEffect; this function just bakes the initial HTML so unfurlers see
- * useful content on first byte.
- *
- * The function self-fetches `/index.html` rather than reading from
- * `process.cwd()` because Vercel does not bundle the static-asset build
- * output (`dist/`) into serverless-function code. The catch-all SPA rewrite
- * in vercel.json explicitly excludes paths containing a dot, so `/index.html`
- * is served as a flat static asset and won't loop back into this function.
- */
-
-import { rejectDisallowedMethod, requestMethod } from "./releaseAssets.js";
-
-type VercelQuery = Record<string, string | string[] | undefined>;
-
-type VercelReq = {
-  query: VercelQuery;
-  method?: string;
-  url?: string;
-  headers: Record<string, string | string[] | undefined>;
-};
-
-type VercelRes = {
-  status: (code: number) => VercelRes;
-  setHeader: (name: string, value: string) => void;
-  send: (body: string) => void;
-  end: (body?: string) => void;
-};
+/** Unfurlers read the first response, before OpenPage can refine the tags. */
+import type { Assets } from "../worker/assets.ts";
 
 type OpenTarget =
   | { kind: "lane"; laneId: string }
@@ -77,9 +45,8 @@ function sanitizeSearch(rawUrl: string | undefined, maxLen = MAX_FALLBACK_SEARCH
   return cleaned.length <= maxLen ? cleaned : "";
 }
 
-// Fallback HTML used when the self-fetch of /spa.html fails for any
-// reason (network error, upstream timeout). It keeps the OG meta tags for
-// unfurlers and gives real visitors a direct link into DAEX Web on /open
+// If Static Assets cannot load /spa.html, keep the OG meta tags for
+// unfurlers and give visitors a direct link into DAEX Web on /open
 // without stripping the /open pathname or query parameters.
 function fallbackShell(title: string, description: string, canonical: string, search = ""): string {
   const esc = (v: string) => escapeHtmlAttr(v);
@@ -95,7 +62,13 @@ function fallbackShell(title: string, description: string, canonical: string, se
 <meta property="og:description" content="${esc(description)}" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="${esc(canonical)}" />
+<meta property="og:image" content="https://daex.dev/og-image.png?v=7" />
+<meta property="og:image:width" content="1200" />
+<meta property="og:image:height" content="630" />
+<meta property="og:image:alt" content="DAEX offers free cloud computers and AI models. Three agents work in parallel on a checkout fix, an app review and tests." />
 <meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:image" content="https://daex.dev/og-image.png?v=7" />
+<meta name="twitter:image:alt" content="DAEX offers free cloud computers and AI models. Three agents work in parallel on a checkout fix, an app review and tests." />
 <meta name="twitter:title" content="${esc(title)}" />
 <meta name="twitter:description" content="${esc(description)}" />
 <style>
@@ -123,40 +96,35 @@ function fallbackShell(title: string, description: string, canonical: string, se
 </html>`;
 }
 
-function pickQuery(value: string | string[] | undefined): string {
-  if (Array.isArray(value)) return value[0] ?? "";
-  return value ?? "";
-}
-
 function positiveInteger(raw: string): number | undefined {
   const value = Number(raw);
   return Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
-function hasValidOwnership(query: VercelQuery): boolean | null {
-  const named = query.accountMachineKey !== undefined || query.projectId !== undefined;
-  const accountMachineKey = pickQuery(query.accountMachineKey).trim();
-  const projectId = pickQuery(query.projectId).trim();
+function hasValidOwnership(query: URLSearchParams): boolean | null {
+  const named = query.has("accountMachineKey") || query.has("projectId");
+  const accountMachineKey = (query.get("accountMachineKey") ?? "").trim();
+  const projectId = (query.get("projectId") ?? "").trim();
   if (!accountMachineKey || !projectId) return named ? null : false;
   if (accountMachineKey.length > 128 || projectId.length > 512) return null;
   if (CONTROL_CHAR_RE.test(accountMachineKey) || CONTROL_CHAR_RE.test(projectId)) return null;
   return true;
 }
 
-function hasSessionMachineHint(query: VercelQuery): boolean {
-  if (query.projectId !== undefined) return false;
-  const key = pickQuery(query.accountMachineKey).trim();
+function hasSessionMachineHint(query: URLSearchParams): boolean {
+  if (query.has("projectId")) return false;
+  const key = (query.get("accountMachineKey") ?? "").trim();
   return Boolean(key) && key.length <= 128 && !CONTROL_CHAR_RE.test(key);
 }
 
-function hasValidAccountProjectId(query: VercelQuery): boolean | null {
-  if (query.accountProjectId === undefined) return false;
-  const raw = pickQuery(query.accountProjectId).trim();
+function hasValidAccountProjectId(query: URLSearchParams): boolean | null {
+  if (!query.has("accountProjectId")) return false;
+  const raw = (query.get("accountProjectId") ?? "").trim();
   return ACCOUNT_PROJECT_ID_RE.test(raw) ? true : null;
 }
 
-function parseTarget(query: VercelQuery): OpenTarget {
-  const type = pickQuery(query.type).toLowerCase();
+function parseTarget(query: URLSearchParams): OpenTarget {
+  const type = (query.get("type") ?? "").toLowerCase();
   const sessionMachineHint = type === "session" && hasSessionMachineHint(query);
   const ownership = sessionMachineHint ? false : hasValidOwnership(query);
   const accountProject = hasValidAccountProjectId(query);
@@ -165,39 +133,39 @@ function parseTarget(query: VercelQuery): OpenTarget {
     return { kind: "unknown" };
   }
   if (type === "lane") {
-    const laneId = sanitizeOgSegment(pickQuery(query.id));
+    const laneId = sanitizeOgSegment((query.get("id") ?? ""));
     if (laneId) return { kind: "lane", laneId };
   }
   if (type === "session") {
-    const sessionId = sanitizeOgSegment(pickQuery(query.id));
+    const sessionId = sanitizeOgSegment((query.get("id") ?? ""));
     if (sessionId) {
-      const laneId = sanitizeOgSegment(pickQuery(query.lane));
+      const laneId = sanitizeOgSegment((query.get("lane") ?? ""));
       return laneId ? { kind: "session", sessionId, laneId } : { kind: "session", sessionId };
     }
   }
   if (type === "file") {
-    const path = sanitizeOgSegment(pickQuery(query.path));
+    const path = sanitizeOgSegment((query.get("path") ?? ""));
     if (path) {
-      const line = positiveInteger(pickQuery(query.line));
-      const laneId = sanitizeOgSegment(pickQuery(query.lane));
+      const line = positiveInteger((query.get("line") ?? ""));
+      const laneId = sanitizeOgSegment((query.get("lane") ?? ""));
       return { kind: "file", path, ...(line ? { line } : {}), ...(laneId ? { laneId } : {}) };
     }
   }
   if (type === "commit") {
-    const sha = sanitizeOgSegment(pickQuery(query.sha));
+    const sha = sanitizeOgSegment((query.get("sha") ?? ""));
     if (sha) {
-      const laneId = sanitizeOgSegment(pickQuery(query.lane));
+      const laneId = sanitizeOgSegment((query.get("lane") ?? ""));
       return { kind: "commit", sha, ...(laneId ? { laneId } : {}) };
     }
   }
   if (type === "artifact") {
-    const artifactId = sanitizeOgSegment(pickQuery(query.id));
+    const artifactId = sanitizeOgSegment((query.get("id") ?? ""));
     if (artifactId) return { kind: "artifact", artifactId };
   }
   if (type === "automation-run") {
-    const ruleId = pickQuery(query.rule).trim();
-    const runId = pickQuery(query.id).trim();
-    const sessionId = pickQuery(query.session).trim();
+    const ruleId = (query.get("rule") ?? "").trim();
+    const runId = (query.get("id") ?? "").trim();
+    const sessionId = (query.get("session") ?? "").trim();
     const opaque = (value: string) => value.length <= 512 && !CONTROL_CHAR_RE.test(value);
     if (ruleId && runId && opaque(ruleId) && opaque(runId) && opaque(sessionId)) {
       return {
@@ -209,40 +177,40 @@ function parseTarget(query: VercelQuery): OpenTarget {
     }
   }
   if (type === "branch") {
-    const repo = sanitizeOgSegment(pickQuery(query.repo), 80);
-    const branch = sanitizeOgSegment(pickQuery(query.branch), 80);
+    const repo = sanitizeOgSegment((query.get("repo") ?? ""), 80);
+    const branch = sanitizeOgSegment((query.get("branch") ?? ""), 80);
     if (repo && branch) {
-      const pr = positiveInteger(pickQuery(query.pr));
+      const pr = positiveInteger((query.get("pr") ?? ""));
       return pr
         ? { kind: "branch", repo, branch, pr }
         : { kind: "branch", repo, branch };
     }
   }
   if (type === "pr") {
-    const repo = sanitizeOgSegment(pickQuery(query.repo), 80);
-    const number = positiveInteger(pickQuery(query.number));
+    const repo = sanitizeOgSegment((query.get("repo") ?? ""), 80);
+    const number = positiveInteger((query.get("number") ?? ""));
     if (number && (repo.includes("/") || ownership === true || accountProject === true)) {
       return repo.includes("/") ? { kind: "pr", repo, number } : { kind: "pr", number };
     }
   }
   if (type === "linear-issue") {
-    const issue = sanitizeOgSegment(pickQuery(query.issue), 60);
+    const issue = sanitizeOgSegment((query.get("issue") ?? ""), 60);
     if (issue) {
-      const branch = sanitizeOgSegment(pickQuery(query.branch), 80);
+      const branch = sanitizeOgSegment((query.get("branch") ?? ""), 80);
       return branch ? { kind: "linear-issue", issue, branch } : { kind: "linear-issue", issue };
     }
   }
   if (type === "lane-share") {
-    const grantId = pickQuery(query.id).trim();
+    const grantId = (query.get("id") ?? "").trim();
     if (LANE_SHARE_GRANT_ID_RE.test(grantId)) return { kind: "lane-share", grantId };
   }
   if (type === "lane-share-link") {
-    const token = pickQuery(query.id).trim();
+    const token = (query.get("id") ?? "").trim();
     if (LANE_SHARE_LINK_ID_RE.test(token) || LANE_SHARE_ONCE_TOKEN_RE.test(token)) {
       return { kind: "lane-share-link", token };
     }
   }
-  if (type === "settings" && SETTINGS_ENTRY_ID_RE.test(pickQuery(query.id).toLowerCase())) {
+  if (type === "settings" && SETTINGS_ENTRY_ID_RE.test((query.get("id") ?? "").toLowerCase())) {
     return { kind: "settings" };
   }
   return { kind: "unknown" };
@@ -398,71 +366,47 @@ function rewriteOg(template: string, target: OpenTarget, url: string): string {
     );
 }
 
-// Maximum time to wait for the self-fetch of /spa.html before aborting and
-// degrading to the inline fallback shell. Prevents a hung upstream from
-// stalling the function (denial-of-wallet).
-const SELF_FETCH_TIMEOUT_MS = 2000;
-
-async function loadShellFromSelf(): Promise<string | null> {
-  // Pin the self-fetch origin to the trusted canonical origin. Deriving it
-  // from attacker-controllable x-forwarded-host/host headers would let a
-  // spoofed host make this function fetch arbitrary HTML/JS and serve it from
-  // the trusted origin (SSRF + reflected content).
-  const origin = CANONICAL_OPEN_ORIGIN;
+// Bound both the binding call and the body read, even if the binding ignores abort.
+async function readShell(assets: Assets, url: URL): Promise<string | null> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), SELF_FETCH_TIMEOUT_MS);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(null);
+      controller.abort();
+    }, 2000);
+  });
   try {
-    const res = await fetch(`${origin}/spa.html`, {
-      // Cache the empty SPA shell for 60s edge-to-edge — spa.html changes only
-      // on deploy, and avoids inheriting the prerendered homepage markup/canonical.
-      headers: { "cache-control": "max-age=60" },
-      signal: controller.signal,
-    });
-    if (!res.ok) return null;
-    return await res.text();
-  } catch {
-    return null;
+    const request = new Request(new URL("/spa.html", url), { signal: controller.signal });
+    const body = assets.fetch(request).then((shell) => shell.ok ? shell.text() : null);
+    return await Promise.race([body, deadline]);
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
   }
 }
 
-export default async function handler(req: VercelReq, res: VercelRes): Promise<void> {
-  if (rejectDisallowedMethod(req, res)) return;
-
-  const target = parseTarget(req.query);
-  const fallbackSearch = sanitizeSearch(req.url, MAX_FALLBACK_SEARCH_LENGTH);
-  const canonicalSearch = fallbackSearch.length <= MAX_CANONICAL_SEARCH_LENGTH ? fallbackSearch : "";
-  const canonical = `${CANONICAL_OPEN_ORIGIN}/open${canonicalSearch}`;
-  const { title, description } = describe(target);
-
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  // Allow CDN caching for 10 minutes; OG params are deterministic so identical
-  // URLs are cheap. Serve a stale response while revalidating for a day.
-  res.setHeader("Cache-Control", "public, max-age=600, stale-while-revalidate=86400");
-
-  if (requestMethod(req) === "HEAD") {
-    res.status(200).end();
-    return;
+export default async function open(request: Request, assets: Assets): Promise<Response> {
+  const url = new URL(request.url);
+  const target = parseTarget(url.searchParams);
+  const search = sanitizeSearch(request.url);
+  const canonical = `${CANONICAL_OPEN_ORIGIN}/open${search.length <= MAX_CANONICAL_SEARCH_LENGTH ? search : ""}`;
+  let html: string | null = null;
+  if (request.method !== "HEAD") {
+    try {
+      const shell = await readShell(assets, url);
+      if (shell) html = rewriteOg(shell, target, canonical);
+    } catch {
+      // The binding can fail independently of the Worker.
+    }
+    if (!html) {
+      const { title, description } = describe(target);
+      html = fallbackShell(title, description, canonical, search);
+    }
   }
-
-  const shell = await loadShellFromSelf();
-  if (shell) {
-    res.status(200).send(rewriteOg(shell, target, canonical));
-    return;
-  }
-  // Degraded mode: inline shell with OG + direct /open web fallback so the user
-  // can still open their exact link without losing /open or its query params.
-  res.status(200).send(fallbackShell(title, description, canonical, fallbackSearch));
+  return new Response(html, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "public, max-age=600, stale-while-revalidate=86400",
+    },
+  });
 }
-
-// Exported for unit testing.
-export {
-  CANONICAL_OPEN_ORIGIN,
-  describe as describeOpenTarget,
-  fallbackShell,
-  loadShellFromSelf,
-  parseTarget as parseOpenTarget,
-  rewriteOg,
-  sanitizeOgSegment,
-};

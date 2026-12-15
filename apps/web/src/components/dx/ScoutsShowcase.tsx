@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowRight, CalendarClock } from "lucide-react";
 import { cn } from "../../lib/cn";
@@ -19,10 +19,6 @@ type Station = {
   app: ReactNode;
   glow: string;
 };
-
-const appImg = (name: string, size = 18) => (
-  <img src={`/images/redesign/apps/${name}.webp`} alt="" width={size} height={size} className="shrink-0" style={{ width: size, height: size }} />
-);
 
 /** Real jobs people assign to Scouts: clear, scannable cards with zero fake status logs. */
 const STATIONS: Station[] = [
@@ -48,10 +44,10 @@ const STATIONS: Station[] = [
     when: "Every hour",
     summary: "Scans Gmail and Slack, drafts replies, and flags only what needs you.",
     app: (
-      <span className="flex -space-x-1">
-        {appImg("gmail")}
-        {appImg("slack")}
-      </span>
+      <>
+        <img src="/images/redesign/apps/gmail.webp" alt="" width={18} height={18} className="rounded-[5px]" />
+        <img src="/images/redesign/apps/slack.webp" alt="" width={18} height={18} className="rounded-[5px]" />
+      </>
     ),
     glow: "rgba(244,114,182,0.46)",
   },
@@ -72,34 +68,26 @@ const STATIONS: Station[] = [
 export function ScoutScene({ className }: { className?: string }) {
   const { ref, inView } = useInView<HTMLUListElement>({ threshold: 0.15, live: true });
   const motion = !useReducedMotion();
-  const [big, setBig] = useState(true);
-  useEffect(() => {
-    const query = window.matchMedia("(min-width: 640px)");
-    const sync = () => setBig(query.matches);
-    sync();
-    query.addEventListener("change", sync);
-    return () => query.removeEventListener("change", sync);
-  }, []);
 
   return (
-    <ul ref={ref} className={cn("grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 lg:grid-cols-4", className)}>
+    <ul ref={ref} className={cn("grid grid-cols-1 gap-3 sm:grid-cols-2 sm:gap-4 min-[75rem]:grid-cols-4", className)}>
       {STATIONS.map((station, i) => (
         <li
           key={station.animal}
-          className="dx-glide relative flex flex-col items-start rounded-[22px] bg-white/[0.06] p-4 ring-1 ring-white/[0.1] backdrop-blur-md sm:p-5"
+          className="dx-glide relative flex flex-col items-start rounded-[22px] bg-white/[0.06] p-4 ring-1 ring-white/[0.1] backdrop-blur-md xl:p-5"
         >
           <span
             aria-hidden
             className="pointer-events-none absolute right-2 top-2 h-[120px] w-[120px] rounded-full"
             style={{ background: `radial-gradient(closest-side, ${station.glow}, transparent)` }}
           />
-          <div className="relative flex w-full items-center gap-3">
-            <Scout animal={station.animal} size={big ? 78 : 68} play={motion && inView} state={i % 2 === 0 ? "done" : "idle"} className="shrink-0" />
+          <div className="relative flex w-full items-center gap-2 xl:gap-3">
+            <Scout animal={station.animal} size={72} play={motion && inView} state={i % 2 === 0 ? "done" : "idle"} className="shrink-0" />
             <div className="min-w-0 flex-1">
-              <p className="truncate text-[16.5px] font-semibold tracking-[-0.015em] text-white">{station.name}</p>
-              <p className="mt-0.5 flex items-center gap-1.5 text-[13px] text-[color:var(--dx-lilac)]">
-                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] bg-white/[0.08]">{station.app}</span>
-                <span className="truncate">{station.when}</span>
+              <p className="text-[16.5px] font-semibold tracking-[-0.015em] text-white">{station.name}</p>
+              <p className="mt-1 flex items-center gap-2 text-[13px] leading-snug text-[color:var(--dx-lilac)]">
+                <span className="inline-flex shrink-0 items-center gap-1">{station.app}</span>
+                <span>{station.when}</span>
               </p>
             </div>
           </div>

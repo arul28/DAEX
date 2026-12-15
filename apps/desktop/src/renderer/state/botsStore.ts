@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
-import { botBadges, mainScoutNotes, projectMainScout } from "../../shared/botRegistry";
-import { BOT_ACTIVITY_MAX_CHARS, BOT_PINS_MAX, isBotId, type BotId, type BotProjectNote, type BotRegistryParse, type BotRegistryWrite, type BotStatus, type BotSummary } from "../../shared/types/bots";
+import { botBadges, mainScoutNotes, parseBotGroups, projectMainScout, pruneBotGroups } from "../../shared/botRegistry";
+import { BOT_ACTIVITY_MAX_CHARS, BOT_GROUPS_MAX, BOT_GROUPS_ROW_MAX_CHARS, BOT_GROUP_MEMBERS_MAX, BOT_PINS_MAX, isBotId, type BotGroup, type BotId, type BotProjectNote, type BotRegistryParse, type BotRegistryWrite, type BotStatus, type BotSummary } from "../../shared/types/bots";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 
@@ -36,6 +36,8 @@ type Snapshot = {
   badges: { needsYou: number; unread: number };
   /** The account's pins (`bots.pins`), in order: scout ids and `chat:<machineKey>:<sessionId>`. */
   pins: readonly string[];
+  /** The account's groups (`bots.groups`), in order. */
+  groups: readonly BotGroup[];
   /** CTO ids that stand for another live CTO (`BotRegistryParse.merged`). */
   merged: Readonly<Record<BotId, BotId>>;
   /** Deleted scouts (`BotRegistryParse.deleted`): a project whose CTO is one has none. */
@@ -46,6 +48,7 @@ const EMPTY_MERGED: Readonly<Record<BotId, BotId>> = {};
 const EMPTY_IDS: readonly BotId[] = [];
 const EMPTY_DELETED: BotRegistryParse["deleted"] = [];
 const EMPTY_PINS: readonly string[] = [];
+const EMPTY_GROUPS: readonly BotGroup[] = [];
 const REFRESH_DEBOUNCE_MS = 300;
 
 let snapshot: Snapshot = {
@@ -55,6 +58,7 @@ let snapshot: Snapshot = {
   message: null,
   badges: { needsYou: 0, unread: 0 },
   pins: EMPTY_PINS,
+  groups: EMPTY_GROUPS,
   merged: EMPTY_MERGED,
   deleted: EMPTY_DELETED,
 };
@@ -184,7 +188,9 @@ async function read(): Promise<void> {
     }
     const read = result.value.pins ?? EMPTY_PINS;
     const pins = samePins(read, snapshot.pins) ? snapshot.pins : read;
-    emit({ ids, byId, load: "ready", message: null, badges: countBadges(byId), pins, merged: result.value.merged ?? EMPTY_MERGED, deleted: result.value.deleted ?? EMPTY_DELETED });
+    const readGroups = result.value.groups ?? EMPTY_GROUPS;
+    const groups = sameGroups(readGroups, snapshot.groups) ? snapshot.groups : readGroups;
+    emit({ ids, byId, load: "ready", message: null, badges: countBadges(byId), pins, groups, merged: result.value.merged ?? EMPTY_MERGED, deleted: result.value.deleted ?? EMPTY_DELETED });
   } catch (error) {
     if (!isAccountReadCurrent(stamp)) return;
     emit({ ...snapshot, load: snapshot.load === "ready" ? "ready" : "unavailable", message: error instanceof Error ? error.message : null });
@@ -249,7 +255,7 @@ export function refreshBots(): Promise<void> {
 
 registerAccountOwnedCache("botsStore", () => {
   queuedSends.clear();
-  emit({ ids: EMPTY_IDS, byId: new Map(), load: "idle", message: null, badges: { needsYou: 0, unread: 0 }, pins: EMPTY_PINS, merged: EMPTY_MERGED, deleted: EMPTY_DELETED });
+  emit({ ids: EMPTY_IDS, byId: new Map(), load: "idle", message: null, badges: { needsYou: 0, unread: 0 }, pins: EMPTY_PINS, groups: EMPTY_GROUPS, merged: EMPTY_MERGED, deleted: EMPTY_DELETED });
   // A mounted screen reads the new account's scouts.
   if (listeners.size > 0) scheduleRead();
 });
@@ -390,6 +396,11 @@ export function useBotPins(): readonly string[] {
   return useBotsSelector((state) => state.pins);
 }
 
+/** The account's groups, in order (scouts that are gone already dropped from members). Keeps its identity while they hold. */
+export function useBotGroups(): readonly BotGroup[] {
+  return useBotsSelector((state) => state.groups);
+}
+
 /** The scouts that need the person, and the scouts with an unread reply (muted ones never count as unread). */
 export function useBotsBadges(): Snapshot["badges"] {
   return useBotsSelector((state) => state.badges);
@@ -440,7 +451,7 @@ export function forgetBotSendQueued(botId: BotId): void {
 export async function writeBotPart(write: BotRegistryWrite): Promise<void> {
   const api = botsApi();
   if (!api) throw new Error("This build can't change scouts yet.");
-  if (write.part === "home" || write.part === "deleted") {
+  if (write.part === "home" || write.part === "deleted" || (write.part === "bot" && Boolean(write.value.deletedAt))) {
     queuedSends.delete(write.botId);
   }
   const held = snapshot.byId.get(write.botId) ?? null;
@@ -511,6 +522,48 @@ export async function updateBotPins(update: (ids: readonly string[]) => readonly
 /** Pins one item (to the end of the pinned list) or unpins it. */
 export function setBotPinned(id: string, pinned: boolean): Promise<void> {
   return updateBotPins((ids) => (pinned ? [...ids.filter((held) => held !== id), id] : ids.filter((held) => held !== id)));
+}
+
+function sameGroups(a: readonly BotGroup[], b: readonly BotGroup[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  return a.every((group, index) => {
+    const other = b[index];
+    if (!other || group.id !== other.id || group.name !== other.name || (group.collapsed === true) !== (other.collapsed === true)) return false;
+    return group.members.length === other.members.length && group.members.every((member, memberIndex) => member === other.members[memberIndex]);
+  });
+}
+
+/**
+ * Changes the account's groups (`bots.groups`, account data, no pin). Shown
+ * at once; a refused write puts the old groups back and throws its sentence.
+ * Gone scouts and unreadable entries are dropped on the way, the same rules
+ * the registry read uses.
+ */
+export async function updateBotGroups(update: (groups: readonly BotGroup[]) => readonly BotGroup[]): Promise<void> {
+  const api = botsApi();
+  if (!api) throw new Error("This build can't change groups yet.");
+  const held = snapshot.groups;
+  const raw = update(held);
+  if (raw === held) return;
+  if (raw.length > BOT_GROUPS_MAX) {
+    throw new Error(`You can have up to ${BOT_GROUPS_MAX} groups. Delete one to make another.`);
+  }
+  if (raw.some((group) => group.members.length > BOT_GROUP_MEMBERS_MAX)) {
+    throw new Error(`A group can hold up to ${BOT_GROUP_MEMBERS_MAX} items. Remove one to add another.`);
+  }
+  const next = pruneBotGroups(parseBotGroups({ v: 1, groups: raw }), (id) => snapshot.byId.has(id));
+  if (sameGroups(next, held)) return;
+  const value = { v: 1 as const, groups: next };
+  if (JSON.stringify(value).length > BOT_GROUPS_ROW_MAX_CHARS) {
+    throw new Error("Your groups are too large to sync. Remove some items or groups and try again.");
+  }
+  emit({ ...snapshot, groups: next });
+  const result = await api.registryWrite({ part: "groups", value });
+  if (!result.ok) {
+    if (snapshot.groups === next) emit({ ...snapshot, groups: held });
+    throw new Error(result.message ?? "Couldn't save the group.");
+  }
 }
 
 function applyWrite(bot: BotSummary, write: BotRegistryWrite): BotSummary | "deleted" | null {

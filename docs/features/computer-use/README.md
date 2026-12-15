@@ -62,6 +62,21 @@ Capturing is not proof: only an explicit proof call files a record.
 - `apps/ade-cli/src/services/builtInBrowser/userBrowserRouting.ts`: routes the
   runtime's page commands to the attachment.
 
+### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
+
+- `cuaMuscleMemory.ts`: flows an agent finished once, kept to replay without a
+  model (`lookupFlow`, `recordFlow`, `recordHealedStep`, `recordReplayOutcome`,
+  `pruneStaleFlows`). One file per flow in `ADE_HOME/cache/cua-muscle-memory/`,
+  named by the surface and a hash of scope and goal. At most 500 flows; 30 days
+  unused or three failed runs in a row drops one.
+- `stepFingerprint.ts`: `fingerprintElement` names a target by role, label, app
+  id, row and open dialogs, never by position; `matchStep` finds it again or
+  refuses (`unexpected_modal`, `missing_target`, `ambiguous_target`,
+  `dialogs_unknown`). Only the macOS and Windows desktop lists show dialogs, so
+  a caller on any other surface passes the open ones. A `toggle` step saves the
+  wanted state, and the match says when the switch is set already.
+- Shared: `apps/desktop/src/shared/types/cuaMuscleMemory.ts`.
+
 ### Action rows in the transcript
 
 - `apps/desktop/src/shared/computerUseActionSummary.ts`: parses one shell
@@ -120,6 +135,14 @@ same broker.
 
 ## Gotchas / fragile areas
 
+- **Muscle memory never stores typed text.** A `fill` step names the field and
+  the caller brings the value. A password, code, card or token field, or a
+  label that holds a key, refuses the whole flow. Windows and web lists do not
+  say that a field hides its text, so there only its name gives it away; a
+  caller that knows sets `sensitive` or `password`. A later label can repeat
+  what was typed (a search result), so pass the typed text as `typed`: it is
+  compared, never stored. It is a cache, not a skill: keep it out of projects
+  and prompts.
 - **Capture is not proof.** `screenshot_environment` / `record_environment`
   take `proof: false` by default and write to `.ade/cache/tmp/computer-use/`;
   `daex proof capture` / `record` set it. `daex browser record` and
@@ -134,10 +157,15 @@ same broker.
   stamps `metadata.proofSource`. In-process recorders pass `provenance` and skip
   both; a CLI capture counts as DAEX's only if `adeCaptureRegistry` still holds
   it with the same hash.
-- **Hidden browser tabs have no compositor surface.** `observe`, `screenshot`,
-  `proof` and `record` take a capture hold: the tab is parked attached just past
+- CLI observations and action follow-ups read elements by default. Request
+  `--screenshot` for pixels or `--map` for a numbered overlay on browser,
+  App Control and lane desktop observations. Handles still resolve against
+  recent observations. Browser actions that start a new main document wait
+  for DOM readiness and paint within a bounded budget.
+- **Hidden browser tabs have no compositor surface.** Image observations,
+  `screenshot`, `proof` and `record` park the tab attached just past
   every display for the capture (warmed ~120 ms if never shown), then detached.
-  With the window minimized or no window open, `observe` and action follow-ups
+  With the window minimized or no window open, optional image requests
   answer with the DOM and `screenshotUnavailable`; `screenshot` and `proof`
   (`requireScreenshot: true`) fail.
 - **Videos stream from main's loopback server**, not `protocol.handle`, which

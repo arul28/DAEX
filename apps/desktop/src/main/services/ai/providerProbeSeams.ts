@@ -11,6 +11,7 @@
  */
 
 import { spawn as nodeSpawn } from "node:child_process";
+import { offThreadSpawnEnabled, OffThreadChild, spawnOffThread, terminateOffThreadChildTree } from "../shared/offThreadSpawn";
 import { resolveCliSpawnInvocation, terminateProcessTree } from "../shared/processExecution";
 import fs from "node:fs";
 import { PROVIDER_OUTPUT_CAP_BYTES } from "./providerStatusDetails";
@@ -55,9 +56,21 @@ export type TerminateTreeLike = (child: ChildProcessLike, signal: NodeJS.Signals
  * satisfies it in every way that matters and TypeScript still wants the
  * `stdio` tuple spelled its way.
  */
-export const defaultSpawn = nodeSpawn as unknown as SpawnLike;
+export const defaultSpawn: SpawnLike = (command, args, options) => {
+  if (offThreadSpawnEnabled()) {
+    return spawnOffThread(command, args, {
+      env: options.env,
+      windowsVerbatimArguments: options.windowsVerbatimArguments,
+    });
+  }
+  return (nodeSpawn as unknown as SpawnLike)(command, args, options);
+};
 
 export const defaultTerminateTree: TerminateTreeLike = (child, signal) => {
+  if (child instanceof OffThreadChild) {
+    terminateOffThreadChildTree(child, signal);
+    return;
+  }
   terminateProcessTree(
     child as Parameters<typeof terminateProcessTree>[0],
     signal,

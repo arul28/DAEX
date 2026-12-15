@@ -349,6 +349,14 @@ vi.mock("node:crypto", async (importOriginal) => {
   };
 });
 
+vi.mock("../shared/offThreadSpawn", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../shared/offThreadSpawn")>();
+  return {
+    ...actual,
+    offThreadSpawnEnabled: () => false,
+  };
+});
+
 vi.mock("node:child_process", () => ({
   // OpenCode 2.0 orphan recovery probes the process table synchronously. The
   // harness does not launch real provider servers, so report no processes.
@@ -1214,7 +1222,7 @@ vi.mock("./copilotSdkPool", async (importOriginal) => {
           await mockState.copilotImportHandler?.(pooled, chatId, messages);
         }),
         request: vi.fn(async () => null),
-        setModel: vi.fn(async () => {}),
+        setModel: vi.fn(async () => ({ needsConfirmation: false })),
         setAutoTier: vi.fn(async () => ({ status: "unchanged" })),
         setPermissionMode: vi.fn(async () => ({ mode: "manual", error: null })),
         forkSession: vi.fn(async () => "copilot-forked-1"),

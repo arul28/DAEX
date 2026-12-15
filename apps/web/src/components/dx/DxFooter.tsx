@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { LINKS } from "../../lib/links";
+import { ProductHuntBadge } from "./Community";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { reducedMotion } from "../../lib/scrollFrame";
 import { useInstallDialog } from "../install/InstallDialogProvider";
@@ -54,6 +55,7 @@ export function DxFooter() {
             <DownloadButton position={position} className="dx-btn-sm" />
             <OpenWebButton position={position} tone="glass" className="dx-btn-sm" />
           </div>
+          <ProductHuntBadge />
         </div>
         <div className="grid grid-cols-2 gap-x-8 gap-y-10 sm:flex sm:justify-between">
           <div className="flex flex-col gap-3">
@@ -75,12 +77,14 @@ export function DxFooter() {
             <Link className={linkClass} to="/testing">Agent testing</Link>
             <Link className={linkClass} to="/prs">PRs &amp; automations</Link>
           </div>
-          <div className="flex flex-col gap-3">
+          <div className="flex flex-col gap-3 max-sm:col-start-2 max-sm:row-start-1">
             <span className="text-[13.5px] font-semibold text-white">Resources</span>
             <Link className={linkClass} to="/pricing" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_PRICING}>Pricing</Link>
             <a className={linkClass} href={LINKS.docs} target="_blank" rel="noreferrer" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_DOCS}>Docs</a>
             <a className={linkClass} href={`${LINKS.docs}/changelog`} target="_blank" rel="noreferrer" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_RELEASES}>Changelog</a>
             <a className={linkClass} href={LINKS.github} target="_blank" rel="noreferrer" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_GITHUB}>GitHub</a>
+            <a className={linkClass} href={LINKS.releases} target="_blank" rel="noreferrer" data-ade-analytics-feature={MARKETING_FEATURES.VIEW_RELEASES}>Releases</a>
+            <a className={linkClass} href={`${LINKS.github}/blob/main/LICENSE`} target="_blank" rel="noreferrer">AGPL-3.0 License</a>
           </div>
           <div className="flex flex-col gap-3">
             <span className="text-[13.5px] font-semibold text-white">Company</span>

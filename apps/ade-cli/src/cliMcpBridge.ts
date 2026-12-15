@@ -281,6 +281,7 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
   };
 
   const ensureSseEndpoint = (target: ResolvedMcpBridgeTarget): Promise<URL> => {
+    if (shutdownController.signal.aborted) return Promise.reject(new Error("MCP bridge closed"));
     const targetUrlStr = target.url.toString();
     if (sseEndpointPromise && sseTargetUrl === targetUrlStr) return sseEndpointPromise;
     if (sseEndpointPromise && sseTargetUrl !== targetUrlStr) {
@@ -693,9 +694,19 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
 
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   const inFlight = new Set<Promise<void>>();
+  // A Brain-hosted bridge can lose its duplex socket while readline is
+  // waiting for input or awaiting initialize. A close need not emit EOF.
+  const onDisconnect = () => {
+    shutdownController.abort();
+    sseStreamAbort?.abort();
+    rl.close();
+  };
+  const duplex = Object.is(input, output);
+  if (duplex) input.once("close", onDisconnect);
 
   try {
     for await (const rawLine of rl) {
+      if (shutdownController.signal.aborted) break;
       const line = rawLine.trim();
       if (!line) continue;
       let msg: unknown;
@@ -724,7 +735,10 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
         clearTimeout(drainTimer);
       }
     }
-
+  } finally {
+    if (duplex) input.off("close", onDisconnect);
+    onDisconnect();
+    await Promise.allSettled([...inFlight]);
     for (const entry of pendingSseRequests.values()) clearTimeout(entry.timer);
     pendingSseRequests.clear();
 
@@ -760,7 +774,7 @@ export async function runMcpStdioBridge(options: RunMcpStdioBridgeOptions = {}):
         clearTimeout(timer);
       }
     }
-  } finally {
+    // Buffered responses can still hit EPIPE while session teardown awaits DELETE.
     output.off("error", onOutputError);
   }
 }

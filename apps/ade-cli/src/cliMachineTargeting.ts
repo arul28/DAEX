@@ -25,6 +25,25 @@ import {
   withRemoteScreenArgs,
   withRemoteShellArgs,
 } from "./cliRemoteWork";
+import {
+  folderRemoteWork,
+  folderSyncLine,
+  folderRouteProject,
+  followFolderEdits,
+  markFolderInstalled,
+  isOutsideShellProject,
+  isTooBroadToSend,
+  namesFolderForCopy,
+  realPathOf,
+  rememberFolderRouteProject,
+  remoteFolderId,
+  shellLaneRoot,
+  shellProjectRoot,
+  withLocalFolderPath,
+  startFolderFollower,
+  stopFolderFollower,
+  syncFolderToMachine,
+} from "./cliRemoteFolder";
 import { JsonRpcError } from "./jsonrpc";
 import { commandAsPlanned } from "./cliFlagValueVerbs";
 import { THIS_MACHINE_NAME } from "../../desktop/src/shared/machineIdentity";
@@ -37,7 +56,7 @@ import type { AdeAccountMachine } from "../../desktop/src/shared/types/account";
 import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefaultNames";
 import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
-import { samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
+import { pathIsWithinRoot, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
@@ -61,6 +80,8 @@ import {
   firstStandalonePositional,
   formatChatLaunch,
   firstArray,
+  callerAppFolderOutsideLane,
+  findProjectRoots,
   getGitRemote,
   isMachineRuntimeScopedMethod,
   isRecord,
@@ -392,6 +413,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   let workCopySync: "none" | "discard" | null = null;
   let scratch = false;
   let terminatorArgs: string[] | null = null;
+  // `daex expo preview --machine <Mac> --project-root <the person's own folder>`: the folder goes as a folder copy.
+  let appFolder: string | null = null;
   // The subcommand wherever it sits (`ade shell --machine m start …`).
   const subArgs = parsed.command.slice(1);
   const subcommand = firstStandalonePositional(subArgs)?.toLowerCase() ?? "";
@@ -487,7 +510,27 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
         continue;
       }
     }
+    if ((primary === "apple" || primary === "expo") && (flag === "--project-root" || flag === "--root") && appFolder === null) {
+      const value = inline ?? command[index + 1];
+      if (value?.trim() && !value.startsWith("-") && fs.existsSync(path.resolve(value)) && namesFolderForCopy(value)) {
+        if (inline == null) index += 1;
+        appFolder = value.trim();
+        continue;
+      }
+    }
     kept.push(token);
+  }
+  // Read as the command's folder only on another Mac: the other cases keep it where it was typed.
+  const oneMac = Boolean(machine) && !isCloudLaneMachineSelector(machine) && !machine!.includes(",");
+  const hoistAppFolder = appFolder !== null && oneMac && !parsed.options.projectRoot?.trim() && !parsed.options.workspaceRoot?.trim();
+  // `daex --project-root <the person's own folder> expo preview --machine <Mac>`: the same folder, read the same way,
+  // so the shell keeps its own lane (where proof is filed) instead of leaving it for that folder.
+  const leadingRoot = parsed.options.projectRoot?.trim() ?? "";
+  const leadingAppFolder = !hoistAppFolder && oneMac && (primary === "apple" || primary === "expo") && !parsed.options.workspaceRoot?.trim()
+    && Boolean(leadingRoot) && fs.existsSync(path.resolve(leadingRoot)) && namesFolderForCopy(leadingRoot);
+  if (appFolder !== null && !hoistAppFolder) {
+    const fence = kept.indexOf("--");
+    kept.splice(fence >= 0 ? fence : kept.length, 0, "--project-root", appFolder);
   }
   if (projectAlias && !machine && !allMachines) {
     throw new CliUsageError("--project picks the project on another machine; add --machine <name>, or use --project-root here.");
@@ -572,6 +615,8 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     command: kept,
     options: {
       ...parsed.options,
+      ...(hoistAppFolder ? { workspaceRoot: path.resolve(appFolder!) } : {}),
+      ...(leadingAppFolder ? { workspaceRoot: path.resolve(leadingRoot), projectRoot: null } : {}),
       machine,
       allMachines,
       machineProject: machineProject ?? projectAlias,
@@ -626,6 +671,58 @@ function machineCallScopeFor(
     );
   }
   return { kind: "repo", originUrl };
+}
+
+/** Apple reads about the machine, not the app: a folder call sends no folder for them. */
+const APPLE_FOLDER_MACHINE_ACTIONS: ReadonlySet<string> = new Set([
+  "getStatus", "runtimeList", "derivedDataList", "listDevices", "listPhysicalDevices", "deviceList", "getStreamStatus",
+]);
+
+/**
+ * The person's own app folder an Apple call on `machine` carries as a folder
+ * copy, or null for this checkout's work copy as before: a named folder
+ * that is not a checkout of this shell's repository, or a folder with no git origin
+ * (no commit there can be checked out). Never for a cloud lane, several
+ * machines, or a project picked there.
+ */
+function remoteFolderRootFor(
+  options: GlobalOptions,
+  machine: string,
+  roots: { projectRoot: string; workspaceRoot: string },
+  localOriginUrl: () => string | null,
+): string | null {
+  if (!machine.trim() || machine.includes(",") || isCloudLaneMachineSelector(machine) || options.machineProject?.trim()) return null;
+  // The `--workspace-root <folder>` a planned step for another computer carries (a lane names its checkout
+  // there, so it wins over `--project-root`), or `--project-root <folder>`.
+  const named = options.workspaceRoot?.trim() || options.projectRoot?.trim() || null;
+  if (!named) {
+    // The app folder this shell stands in, outside its lane (a chat's choice of Mac added `--machine`):
+    // that folder is the app, not the lane's code.
+    const standing = callerAppFolderOutsideLane();
+    if (standing) return standing;
+    if (localOriginUrl() && getGitRemote(roots.workspaceRoot)) return null;
+    // A project found above the app (a stray `.ade` in a broad folder) is never sent whole: the folder this runs in is.
+    return isTooBroadToSend(roots.workspaceRoot) ? process.cwd() : roots.workspaceRoot;
+  }
+  const explicit = path.resolve(named);
+  // A checkout of the shell's own repository (its lane, its primary checkout) goes as the git work copy, as before.
+  const theirs = getGitRemote(explicit);
+  const ours = getGitRemote(findProjectRoots(process.cwd()).workspaceRoot);
+  const same = theirs && ours ? peerGitRemoteIdentity(theirs) === peerGitRemoteIdentity(ours) : false;
+  return same ? null : explicit;
+}
+
+/** A call that reads or writes a folder copy there: a folder sync step, or an Apple call (folder calls pick no project). */
+function isFolderCall(method: string, params: JsonObject | undefined): boolean {
+  const call = actionCallParts(method, params);
+  if (!call) return false;
+  if (call.name === "work_copy_file") {
+    const args = isRecord(params?.arguments) ? params.arguments : {};
+    return isRecord(args.folder);
+  }
+  // A capture an Apple call of the folder made there is read back from the same project there.
+  if (call.name === "read_remote_caller_capture") return true;
+  return call.name === "run_ade_action" && call.domain === "ios_simulator" && !asString(call.args?.laneId);
 }
 
 /**
@@ -804,6 +901,46 @@ export async function createMachineRemoteConnection(
     originCache ??= { value: getGitRemote(roots.projectRoot) };
     return originCache.value;
   };
+  // A person's own app folder (`--project-root` outside this checkout, or a
+  // folder with no git origin): Apple calls carry it to the other Mac as a
+  // folder copy (cliRemoteFolder.ts), never as this checkout's work copy.
+  const folderRoot = remoteFolderRootFor(options, machine, roots, localOriginUrl);
+  const folderId = folderRoot ? remoteFolderId(folderRoot) : null;
+  // Set by the first Apple or follow call of the folder: until then this connection is an ordinary one
+  // (a non-Apple command run from the same folder keeps its own project scope and proof place).
+  let folderInUse = false;
+  /**
+   * A folder copy is the machine's, not a project's: any project there may take it. Once
+   * one has, every call of the folder goes to that same project (its preview runs there).
+   * Kept in memory once read or picked (undefined: not read yet; null: none), so a project
+   * picked again after the saved one went away is used by later calls, saved or not.
+   */
+  let folderRoute: string | null | undefined;
+  const folderScope = async (): Promise<JsonObject> => {
+    if (folderRoute === undefined) folderRoute = folderId ? folderRouteProject(await folderMachine(), folderId) : null;
+    return folderRoute ? { kind: "project", selector: folderRoute } : { kind: "anyProject", originUrl: null };
+  };
+  /**
+   * The Mac's account key: the folder's follower and project there are kept
+   * under it, so `--machine "Mac Studio"` and its key name the same ones.
+   * The name as typed when the account list cannot be read.
+   */
+  let folderMachineKey: string | null = null;
+  const folderMachine = async (): Promise<string> => {
+    if (folderMachineKey) return folderMachineKey;
+    const roster = await socketClient.request("machines.list", { includeProjects: false }).catch(() => null);
+    const listed = isRecord(roster) && roster.state === "ok" && Array.isArray(roster.machines)
+      ? roster.machines.filter(isRecord) as unknown as AdeAccountMachine[]
+      : null;
+    let key: string | null = null;
+    try {
+      key = listed ? asString(selectAccountMachine(listed, machine).machineKey) : null;
+    } catch {
+      // No such machine, or several: the call itself says so.
+    }
+    folderMachineKey = key ?? machine;
+    return folderMachineKey;
+  };
 
   /**
    * Whether this call may start a sleeping cloud computer: never under
@@ -835,22 +972,37 @@ export async function createMachineRemoteConnection(
     const { wake, mayWake } = wakeFor(method, params, rules);
     // Every budget the brain spends on the call (a start, the connects, a clone, the command), and a margin.
     const outerMs = rules.machineCallOuterBudgetMs({ timeoutMs: options.timeoutMs, label, mayWake, clone: options.machineClone === true });
+    const asFolder = folderInUse && isFolderCall(method, params);
+    const scope = asFolder ? await folderScope() : machineCallScopeFor(method, params, options, localOriginUrl);
     try {
       const answer = await socketClient.request("machines.call", {
         machine,
-        scope: machineCallScopeFor(method, params, options, localOriginUrl),
+        scope,
         request: { method, params: withoutLocalPaths(params) },
         timeoutMs: options.timeoutMs,
         ...(options.machineClone ? { clone: true } : {}),
         ...(wake !== undefined ? { wake } : {}),
       }, { timeoutMs: Math.max(options.timeoutMs, outerMs) });
       const machineName = isRecord(answer) && isRecord(answer.machine) ? asString(answer.machine.name) : null;
+      const projectThere = isRecord(answer) && isRecord(answer.project) ? asString(answer.project.projectId) : null;
+      if (asFolder && scope.kind === "anyProject" && projectThere) {
+        folderRoute = projectThere;
+        rememberFolderRouteProject(await folderMachine(), folderId!, projectThere);
+      }
       return { result: isRecord(answer) && "result" in answer ? answer.result : answer, machineName };
     } catch (error) {
-      throw machineRefusal(error, machine);
+      // The project there that took the folder is gone (closed, removed): pick one again.
+      if (!(asFolder && scope.kind === "project" && /has no project/.test(error instanceof Error ? error.message : String(error)))) {
+        throw machineRefusal(error, machine);
+      }
+      // Next call asks any project (so this retry happens at most once).
+      folderRoute = null;
+      rememberFolderRouteProject(await folderMachine(), folderId!, null);
     } finally {
       progress?.();
     }
+    // Reached only when the project there that took the folder is gone (once: the retry asks any project).
+    return await callRemoteAnswer(method, params);
   };
   const callRemote = async (method: string, params?: JsonObject): Promise<unknown> =>
     (await callRemoteAnswer(method, params)).result;
@@ -954,14 +1106,17 @@ export async function createMachineRemoteConnection(
    */
   const ensureLocalProject = async (): Promise<string> => {
     if (localProjectId) return localProjectId;
+    // A person's own folder is never made a project for proof: the proof goes
+    // to the project this command runs from (the lane's), as a proof here would.
+    const proofRoot = folderInUse ? shellProjectRoot() : roots.projectRoot;
     const registered = await socketClient.request(
       "projects.add",
-      automaticProjectRegistrationParams(roots.projectRoot),
+      automaticProjectRegistrationParams(proofRoot),
     ).catch((error: unknown) => {
       if (!isProjectNotRegisteredError(error)) throw error;
       throw new CliUsageError(
-        `${roots.projectRoot} is not a ${BRAND.NAME} project on this computer, so proof made on ${machine} has nowhere to go here. `
-        + `Run this from a project folder, add it (${BRAND.CLI} projects add ${quoteShellArg(roots.projectRoot)}), or pass --no-proof.`,
+        `${proofRoot} is not a ${BRAND.NAME} project on this computer, so proof made on ${machine} has nowhere to go here. `
+        + `Run this from a project folder, add it (${BRAND.CLI} projects add ${quoteShellArg(proofRoot)}), or pass --no-proof.`,
       );
     });
     localProjectId = isRecord(registered) ? asString(registered.projectId) : null;
@@ -1005,6 +1160,19 @@ export async function createMachineRemoteConnection(
     return localPath;
   };
 
+  /**
+   * Where the drawer here authorizes filed proof from. A folder run names the
+   * person's app folder as its workspace, but its proof is the chat's: sent
+   * without that folder, the brain files it in the chat's own lane.
+   */
+  const proofRootArgs = (): JsonObject => {
+    const args: JsonObject = proofCallerRootArgs();
+    if (folderInUse && folderRoot && typeof args.callerRoot === "string" && samePathOnPlatform(realPathOf(args.callerRoot), realPathOf(folderRoot))) {
+      return { callerRootSource: "the chat's own lane (the command named the person's app folder)" };
+    }
+    return args;
+  };
+
   const fileRemoteCapturesHere = async (params: JsonObject): Promise<unknown> => {
     const toolArgs = isRecord(params.arguments) ? params.arguments : {};
     const inputs = Array.isArray(toolArgs.inputs) ? toolArgs.inputs.filter(isRecord) : [];
@@ -1025,7 +1193,7 @@ export async function createMachineRemoteConnection(
       }
       return await callLocalProject("ade/actions/call", {
         ...params,
-        arguments: { ...toolArgs, inputs: localInputs, ...proofCallerRootArgs() },
+        arguments: { ...toolArgs, inputs: localInputs, ...proofRootArgs() },
       });
     } finally {
       // The proof is filed (copied into the store) or it failed; either way the
@@ -1397,6 +1565,145 @@ export async function createMachineRemoteConnection(
     return { ...call.params, arguments: { ...call.call, args: { ...call.args, group: { ...call.group, id: local.id } } } };
   };
 
+  /** One `work_copy_file` step of a folder sync there, its tool result unwrapped. */
+  let folderMachineName: string | null = null;
+  const folderFileCall = async (args: JsonObject): Promise<unknown> => {
+    const answer = await callRemoteAnswer("ade/actions/call", { name: "work_copy_file", arguments: args });
+    folderMachineName ??= answer.machineName;
+    return unwrapToolResult(answer.result);
+  };
+
+  /**
+   * The folder may go to another Mac: the same rule as a build here
+   * (`resolveAppleNamedFolder`: never another lane or another project's lane,
+   * DAEX's own data, a filesystem root or the home folder). A folder in the
+   * shell's own project (no git origin) may be any of it but DAEX's data or
+   * git's (`.ade`, `.daex`, `.git`), outside the shell's own lane.
+   */
+  let folderChecked = false;
+  const assertFolderMaySync = async (): Promise<void> => {
+    if (folderChecked || !folderRoot) return;
+    const root = realPathOf(folderRoot);
+    if (isTooBroadToSend(root)) {
+      throw new CliUsageError(`Nothing was sent: ${folderRoot} is too broad; name the app's own folder.`);
+    }
+    if (isOutsideShellProject(folderRoot)) {
+      const { resolveAppleNamedFolder } = await import("../../desktop/src/main/services/apple/appleWorkspace");
+      try {
+        await resolveAppleNamedFolder({
+          requested: root,
+          laneRoot: shellLaneRoot(),
+          projectRoot: shellProjectRoot(),
+          mode: "read",
+        });
+      } catch (error) {
+        throw new CliUsageError(`Nothing was sent: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      const lane = shellLaneRoot();
+      const base = lane && pathIsWithinRoot(realPathOf(lane), root) ? realPathOf(lane) : realPathOf(shellProjectRoot());
+      if (path.relative(base, root).split(/[\\/]/).some((part) => part === ".ade" || part === ".daex" || part === ".git")) {
+        throw new CliUsageError(`Nothing was sent: ${folderRoot} holds ${BRAND.NAME}'s own data; name the app's folder.`);
+      }
+    }
+    folderChecked = true;
+  };
+
+  /** Tells the other Mac its copy's packages match the folder's package lists now (null: unknown, an install starts). */
+  const markInstalled = async (dependencies: string, epoch?: number | null): Promise<void> => {
+    await markFolderInstalled(folderFileCall, folderRoot!, dependencies, epoch).catch(() => undefined);
+  };
+  /**
+   * Marks the copy's packages unknown before an install there starts, and answers the install's
+   * epoch. Throws when the mark fails: an install must not start over packages still marked current.
+   */
+  const markInstallStarting = async (): Promise<number | null> => await markFolderInstalled(folderFileCall, folderRoot!, null);
+
+  /**
+   * An Apple call for a person's own folder there: a build verb syncs the
+   * folder first (only what changed travels), every other verb but a read
+   * about the machine names the folder's copy, and an Expo preview leaves a
+   * follower running so each save reaches Metro there.
+   */
+  const callAppleInFolder = async (params: JsonObject): Promise<unknown> => {
+    folderInUse = true;
+    const toolArgs = isRecord(params.arguments) ? params.arguments : {};
+    const action = asString(toolArgs.action) ?? "";
+    const { chatSessionId: _chatSessionId, ...args } = isRecord(toolArgs.args) ? toolArgs.args : {};
+    if (action === "expoPreviewStop") {
+      // Stopping the preview stops sending edits to it.
+      stopFolderFollower(await folderMachine(), folderRoot!);
+    }
+    if (APPLE_FOLDER_MACHINE_ACTIONS.has(action)) {
+      // A status read is about the folder's copy there when it has one, else the machine's.
+      const folderStatus = action === "getStatus" || action === "deviceList" ? { remoteWorkFolder: { id: folderId! } } : {};
+      const read = await callRemote("ade/actions/call", { ...params, arguments: { ...toolArgs, args: { ...args, ...folderStatus } } });
+      return withLocalFolderPath(read, null, folderRoot!);
+    }
+    const builds = options.machineWorkCopy != null && options.machineWorkCopy.sync !== "none";
+    let synced: Awaited<ReturnType<typeof syncFolderToMachine>> | null = null;
+    if (builds) {
+      await assertFolderMaySync();
+      try {
+        synced = await syncFolderToMachine(folderFileCall, folderRoot!);
+      } catch (error) {
+        if (error instanceof CliUsageError || error instanceof CliToolError) throw error;
+        throw new CliToolError(error instanceof Error ? error.message : String(error), { machine });
+      }
+      if (options.json !== true) process.stderr.write(`${folderSyncLine(synced, folderMachineName ?? machine)}\n`);
+    }
+    // Packages added here since the copy's last install are installed there too.
+    const reinstall = action === "expoPreview" && synced?.dependenciesStale ? { install: true, reinstall: true } : {};
+    // An install that fails partway still changes the packages there: unknown until one succeeds.
+    let installEpoch: number | null = null;
+    if ("reinstall" in reinstall) {
+      try {
+        installEpoch = await markInstallStarting();
+      } catch (error) {
+        throw new CliToolError(`Nothing was installed: ${error instanceof Error ? error.message : String(error)}`, { machine });
+      }
+    }
+    const folderParams: JsonObject = { ...params, arguments: { ...toolArgs, args: { ...args, ...reinstall, remoteWork: folderRemoteWork(folderId!) } } };
+    const { params: appleCall, copyTo } = takeScreenshotCopyTarget(folderParams);
+    const proofAction = appleActionFiledAsProof(appleCall);
+    let answer: unknown;
+    try {
+      answer = proofAction
+        ? await fileRemoteAppleProofHere(appleCall, proofAction)
+        : await callRemote("ade/actions/call", appleCall);
+    } catch (error) {
+      throw new CliToolError(error instanceof Error ? error.message : String(error), { machine });
+    }
+    const failed = isRecord(answer) && (answer.isError === true || answer.ok === false);
+    if (!failed && synced && asString(appleActionResult(answer)?.dependenciesInstalledIn)) await markInstalled(synced.dependencies, installEpoch);
+    let follows = false;
+    // `--code as-is` sends nothing, so nothing follows either.
+    if (action === "expoPreview" && !failed && builds) {
+      follows = startFolderFollower({
+        machine: await folderMachine(),
+        root: folderRoot!,
+        appPath: asString(args.path),
+        mode: asString(args.mode),
+        socketPath: options.socketPath ?? null,
+        noWake: options.machineNoWake === true,
+      }).pid != null;
+      if (follows && options.json !== true) {
+        process.stderr.write(`Edits you save in ${path.basename(folderRoot!)} reach ${folderMachineName ?? machine} as you go, so Fast Refresh shows them.\n`);
+      }
+    }
+    const record = appleActionResult(answer);
+    // Dependencies went into the folder's copy there, not into the folder here.
+    const installedThere = record && asString(record.dependenciesInstalledIn)
+      ? { dependenciesInstalledIn: `${path.basename(folderRoot!)} on ${folderMachineName ?? machine}` }
+      : {};
+    const withFolder = record && synced
+      ? withAppleActionResult(answer, { ...record, ...installedThere, folderSync: { sent: synced.sent, deleted: synced.deleted, bytes: synced.bytes, ms: synced.ms, followsEdits: follows } })
+      : answer;
+    // The shot is fetched by its path there; only then are the copy's paths there shown as the folder here.
+    const brought = copyTo ? await bringRemoteScreenshotHere(withFolder, copyTo) : withFolder;
+    return withLocalFolderPath(brought, synced?.remotePath ?? null, folderRoot!);
+  };
+
   return {
     mode: "runtime-socket",
     projectRoot: roots.projectRoot,
@@ -1414,6 +1721,84 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params && isAppControlCaptureProof(params)) {
         // Observed in this chat's work copy's session there.
         return await fileRemoteAppControlProofHere(withRemoteAppControlArgs(params, roots.workspaceRoot, null));
+      }
+      if (method === "ade/actions/call" && params?.name === "work_copy_file" && isRecord(params.arguments) && params.arguments.op === "folder_follow") {
+        // `daex expo follow` (started in the background by a folder preview): edits here reach the copy there.
+        if (!folderRoot) throw new CliUsageError(`${BRAND.CLI} expo follow keeps your own app folder in step with another Mac: pass --project-root <folder>.`);
+        folderInUse = true;
+        await assertFolderMaySync();
+        const appPath = asString(params.arguments.path);
+        const mode = asString(params.arguments.mode);
+        // Changed packages are installed there at once, one install at a time (two package managers in
+        // one folder break it). A failed install (no network) is tried again a minute later with the
+        // newest package lists; a change saved during that minute waits for it.
+        let retryAt = 0;
+        let retry: ReturnType<typeof setTimeout> | null = null;
+        let stopped = false;
+        let installs: Promise<void> = Promise.resolve();
+        let installedNow: string | null = null;
+        // The package lists the newest sync asks for (null: the copy's already match). An install
+        // queued or retried for older lists is dropped, so it never records them over newer ones.
+        let wanted: string | null = null;
+        const install = async (dependencies: string): Promise<void> => {
+          if (dependencies !== wanted || dependencies === installedNow) return;
+          // An install that fails partway still changes the packages there: unknown until one succeeds.
+          installedNow = null;
+          const epoch = await markInstallStarting().catch(() => undefined);
+          const answer = epoch === undefined ? null : await callRemote("ade/actions/call", {
+            name: "run_ade_action",
+            arguments: {
+              domain: "ios_simulator",
+              action: "expoPreview",
+              args: {
+                ...(appPath ? { path: appPath } : {}),
+                ...(mode ? { mode } : {}),
+                install: true,
+                reinstall: true,
+                remoteWork: folderRemoteWork(folderId!),
+              },
+            },
+          }).catch(() => null);
+          if (!answer || (isRecord(answer) && (answer.isError === true || answer.ok === false))) {
+            retryAt = Date.now() + 60_000;
+            installLater();
+            return;
+          }
+          retryAt = 0;
+          installedNow = dependencies;
+          await markInstalled(dependencies, epoch);
+        };
+        const queueInstall = (dependencies: string): Promise<void> => (installs = installs.then(() => install(dependencies)));
+        /** Installs the newest package lists asked for once the minute after a failed install is up. */
+        const installLater = (): void => {
+          if (retry || stopped) return;
+          retry = setTimeout(() => {
+            retry = null;
+            if (wanted && !stopped) void queueInstall(wanted);
+          }, Math.max(0, retryAt - Date.now()));
+        };
+        const followed = await followFolderEdits(folderFileCall, {
+          machine: await folderMachine(),
+          root: folderRoot,
+          mode,
+          appPath,
+          // A changed package list: install it there and reload the preview on the running Metro.
+          onSync: async (synced) => {
+            wanted = synced.dependenciesStale ? synced.dependencies : null;
+            if (!wanted) return;
+            if (retryAt <= Date.now()) return await queueInstall(wanted);
+            installLater();
+          },
+        });
+        stopped = true;
+        if (retry) clearTimeout(retry);
+        await installs;
+        return { ...followed, machine };
+      }
+      if (method === "ade/actions/call" && params?.name === "run_ade_action" && folderRoot && folderId
+        && isRecord(params.arguments) && params.arguments.domain === "ios_simulator"
+        && !(isRecord(params.arguments.args) && asString(params.arguments.args.laneId))) {
+        return await callAppleInFolder(params);
       }
       if (method === "ade/actions/call" && params?.name === "work_copy_file" && isRecord(params.arguments)
         && (params.arguments.op === "push" || params.arguments.op === "pull")) {

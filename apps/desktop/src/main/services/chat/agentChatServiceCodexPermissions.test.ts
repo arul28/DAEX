@@ -12,6 +12,18 @@ import {
 } from "./agentChatService.testHarness";
 import { describe, expect, it, test, vi } from "vitest";
 
+function requestFileChange(itemId: string, changes: unknown[], grantRoot?: string) {
+  const params = { threadId: "thread-1", turnId: "turn-1" };
+  mockState.emitCodexPayload({
+    jsonrpc: "2.0", method: "item/started",
+    params: { ...params, item: { type: "fileChange", id: itemId, changes, status: "inProgress" } },
+  });
+  mockState.emitCodexPayload({
+    jsonrpc: "2.0", id: itemId, method: "item/fileChange/requestApproval",
+    params: { ...params, itemId, grantRoot },
+  });
+}
+
 describe("createAgentChatService", () => {
   describe("permission ceiling for agents", () => {
     it.each([
@@ -844,12 +856,35 @@ describe("createAgentChatService", () => {
         description: "Need approval for API_KEY=<redacted>",
       });
 
+      const edit = { path: path.join(tmpRoot, "app.ts"), kind: { type: "update", move_path: null } };
+      requestFileChange("file-first", [edit]);
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-first"
+      )).toBe(true));
+      await service.respondToInput({ sessionId: session.id, itemId: "file-first", decision: "accept_for_session" });
+      requestFileChange("file-repeat", [edit]);
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.find((payload) => payload.id === "file-repeat"))
+        .toMatchObject({ result: { decision: "acceptForSession" } }));
+      // A new destination is a new grant until the person switches to Full.
+      requestFileChange("file-switch", [{ ...edit, kind: { type: "update", move_path: path.join(tmpRoot, "new.ts") } }]);
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-switch"
+      )).toBe(true));
+      // An incomplete list is not answered by a switch, even with an in-lane root.
+      requestFileChange("file-incomplete-switch", [edit, { kind: { type: "delete" } }], tmpRoot);
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-incomplete-switch"
+      )).toBe(true));
       await service.updateSession({
         sessionId: session.id,
         permissionMode: "full-auto",
       });
 
       await vi.waitFor(() => {
+        expect(mockState.codexRequestPayloads.find((payload) => payload.id === "file-switch")).toMatchObject({
+          result: { decision: "accept" },
+        });
+        expect(mockState.codexRequestPayloads.find((payload) => payload.id === "file-incomplete-switch")).toBeUndefined();
         expect(mockState.codexRequestPayloads.find((payload) => payload.id === "cmd-switch-1")).toMatchObject({
           result: { decision: "accept" },
         });
@@ -883,6 +918,52 @@ describe("createAgentChatService", () => {
       expect(summary?.codexSandbox).toBe("danger-full-access");
     });
 
+    it("does not remember an incomplete file set as a chat-wide grant", async () => {
+      vi.mocked(mapPermissionToCodex).mockImplementation((mode) => {
+        if (mode === "edit") {
+          return { approvalPolicy: "untrusted", sandbox: "workspace-write" };
+        }
+        if (mode === "full-auto") {
+          return { approvalPolicy: "never", sandbox: "danger-full-access" };
+        }
+        return { approvalPolicy: "on-request", sandbox: "read-only" };
+      });
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({
+        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      });
+      const session = await service.createSession({
+        laneId: "lane-1",
+        provider: "codex",
+        model: "gpt-5.4",
+        permissionMode: "edit",
+      });
+
+      await service.sendMessage({
+        sessionId: session.id,
+        text: "Make the change.",
+      }, { awaitDispatch: true });
+
+      await vi.waitFor(() => {
+        expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/start")).toBe(true);
+      });
+
+      const edit = { path: path.join(tmpRoot, "app.ts"), kind: { type: "update", move_path: null } };
+      const incomplete = [edit, { kind: { type: "delete" } }];
+      requestFileChange("file-partial-1", incomplete);
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-partial-1"
+      )).toBe(true));
+      await service.respondToInput({ sessionId: session.id, itemId: "file-partial-1", decision: "accept_for_session" });
+      requestFileChange("file-partial-2", incomplete);
+      // The files this build could read are not a set the person approved:
+      // the next request may hold one this one could not read.
+      await vi.waitFor(() => expect(events.some(({ event }) =>
+        event.type === "approval_request" && event.itemId === "file-partial-2"
+      )).toBe(true));
+      expect(mockState.codexRequestPayloads.find((payload) => payload.id === "file-partial-2")).toBeUndefined();
+    });
+
     it("keeps escaped Codex command and file-change approvals manual in full-auto", async () => {
       vi.mocked(mapPermissionToCodex).mockImplementation((mode) => {
         if (mode === "full-auto") {
@@ -912,6 +993,28 @@ describe("createAgentChatService", () => {
       mockState.codexRequestPayloads = [];
 
       const outsideLane = path.dirname(tmpRoot);
+      const edit = { path: path.join(tmpRoot, "app.ts"), kind: { type: "update", movePath: null } };
+      const outside = path.join(outsideLane, "other.ts");
+      requestFileChange("in-lane", [edit, { path: path.join(tmpRoot, "new.ts"), kind: { type: "add" } }]);
+      requestFileChange("mixed", [edit, { ...edit, path: outside }]);
+      requestFileChange("move", [{ ...edit, kind: { type: "update", movePath: outside } }]);
+      requestFileChange("move-with-root", [{ ...edit, kind: { type: "update", move_path: outside } }], tmpRoot);
+      requestFileChange("incomplete", [edit, { kind: { type: "delete" } }]);
+      requestFileChange("incomplete-with-root", [edit, { kind: { type: "delete" } }], tmpRoot);
+      requestFileChange("empty", []);
+      requestFileChange("empty-with-root", [], tmpRoot);
+      requestFileChange("outside-root", [edit], outsideLane);
+      await vi.waitFor(() => {
+        expect(mockState.codexRequestPayloads.find((payload) => payload.id === "in-lane")).toMatchObject({
+          result: { decision: "accept" },
+        });
+        for (const id of [
+          "mixed", "move", "move-with-root", "incomplete", "incomplete-with-root",
+          "empty", "empty-with-root", "outside-root",
+        ]) {
+          expect(events.some(({ event }) => event.type === "approval_request" && event.itemId === id)).toBe(true);
+        }
+      });
       mockState.emitCodexPayload({
         jsonrpc: "2.0",
         id: "cmd-escape-1",

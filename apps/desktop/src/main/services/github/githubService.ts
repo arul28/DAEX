@@ -5,7 +5,7 @@ import { createRepeatedFailureGate } from "../logging/repeatedFailure";
 import { appGrantAllowsCapability, diagnoseGitTransportMissingReason, gateAppCandidates } from "../../../shared/github/githubAppGrant";
 import { createGithubAccountAppCredential } from "./githubAccountAppCredential";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
-import { GITHUB_CLI_SIGN_IN_REQUIRED, githubCliCredentialInventory, githubCliLoginEnv, githubCliOnlyFromCache } from "./githubConnectMode";
+import { GITHUB_AUTH_MISSING_MESSAGE, GITHUB_CLI_SIGN_IN_REQUIRED, GITHUB_NOT_CONNECTED_MESSAGE, githubCliCredentialInventory, githubCliLoginEnv, githubCliOnlyFromCache } from "./githubConnectMode";
 import { createGithubSessionEnv, readOwnEnvironmentGithubToken } from "./githubSessionEnv";
 import { peekGithubRepoOwnerFromGitConfig, readOriginUrlFromGitConfig } from "./gitConfigOrigin";
 import type { GitHubIssueLike, GitHubIssuePatch } from "../../../shared/laneGitHubIssue";
@@ -1356,7 +1356,10 @@ export function createGithubService({
   // for ANY `origin` remote (GitLab/Bitbucket/etc.), while `repo` is populated
   // only when origin parses as GitHub. Callers use `hasOrigin` to hide the
   // Publish-to-GitHub CTA on projects with non-GitHub remotes.
-  const detectOrigin = async (): Promise<{ repo: GitHubRepoRef | null; hasOrigin: boolean }> => {
+  // `originUnknown` marks a failed read (a timeout, a broken repo) rather than
+  // git's own "No such remote" answer (exit 2), so no caller mistakes it for a
+  // project that is not on GitHub.
+  const detectOrigin = async (): Promise<{ repo: GitHubRepoRef | null; hasOrigin: boolean; originUnknown?: boolean }> => {
     const configOriginUrl = readOriginUrlFromGitConfig(projectRoot);
     if (configOriginUrl) {
       const repo = parseGitHubRepoFromRemoteUrl(configOriginUrl);
@@ -1368,7 +1371,11 @@ export function createGithubService({
       return { repo: await resolveGithubRepoRef(res.stdout), hasOrigin: true };
     }
     const res = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8000 });
-    if (res.exitCode !== 0) return { repo: null, hasOrigin: false };
+    if (res.exitCode !== 0) {
+      return res.exitCode === 2 && !res.timedOut
+        ? { repo: null, hasOrigin: false }
+        : { repo: null, hasOrigin: false, originUnknown: true };
+    }
     const url = res.stdout.trim();
     if (!url) return { repo: null, hasOrigin: false };
     return { repo: await resolveGithubRepoRef(url), hasOrigin: true };
@@ -1637,7 +1644,7 @@ export function createGithubService({
     accountingFetchImpl: fetchGitHub,
     userAgent: "ade-desktop",
     defaultHeaders: { "x-github-api-version": GITHUB_REST_API_VERSION },
-    authMissingMessage: cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Run `gh auth login -h github.com -s repo -s workflow` or add a personal access token in Settings.",
+    authMissingMessage: cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE,
     onFallback: ({ capability, fromSource, toSource }) => {
       logger.info("github.credential_fallback_used", {
         capability,
@@ -1693,7 +1700,7 @@ export function createGithubService({
       })
       : [...candidatePool];
     if (candidates.length === 0) {
-      throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Run `gh auth login -h github.com -s repo -s workflow` or add a personal access token in Settings.");
+      throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
     }
 
     const baseUrl = "https://api.github.com";
@@ -2848,10 +2855,34 @@ export function createGithubService({
   ): Promise<PublishProjectResult> => {
     const writeAuth = await readAuthToken("write");
     const token = writeAuth.token;
+    const requestedOwner = asString(args.owner).trim() || null;
+    // With no write credential, an App-only sign-in is not "not connected":
+    // DAEX for GitHub asks for no Administration right, so its user token
+    // can read and push but GitHub refuses it a new repository. Say so, and
+    // still publish into an empty repository the person made on GitHub.
+    let appOnlyExisting: Awaited<ReturnType<typeof getRepository>> | null = null;
     if (!token) {
-      const err = new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub is not connected. Run `gh auth login -h github.com -s repo -s workflow` or add a personal access token in Settings.") as Error & { code?: string };
-      err.code = "github_not_connected";
-      throw err;
+      const readAuth = await readAuthToken("read").catch(() => null);
+      const appOnly = Boolean(readAuth?.token) && (readAuth?.source === "app" || readAuth?.source === "account_app");
+      if (!appOnly) {
+        const err = new Error(cliOnly()
+          ? GITHUB_CLI_SIGN_IN_REQUIRED
+          : GITHUB_NOT_CONNECTED_MESSAGE) as Error & { code?: string };
+        err.code = "github_not_connected";
+        throw err;
+      }
+      const appLogin = requestedOwner
+        ?? (await validateToken(readAuth!.token!, accountingTokenSource(readAuth!.source)).catch(() => null))?.userLogin
+        ?? null;
+      const existing = appLogin ? await getRepository(appLogin, args.name).catch(() => null) : null;
+      if (!existing || existing.size > 0 || existing.isPrivate !== args.isPrivate) {
+        const err = new Error(
+          `${BRAND.NAME} for GitHub can't create new repositories. Create an empty one with this name on GitHub and publish again, or sign in with the gh CLI or a token on this computer.`,
+        ) as Error & { code?: string };
+        err.code = "github_app_cannot_create_repo";
+        throw err;
+      }
+      appOnlyExisting = existing;
     }
 
     const existingRemote = await runGit(["remote", "get-url", "origin"], { cwd: projectRoot, timeoutMs: 8_000 });
@@ -2866,52 +2897,64 @@ export function createGithubService({
     // already exists". Recover by GETting the existing repo and reusing its
     // cloneUrl — but only when it's empty (size=0), so we never overwrite
     // an unrelated user repo with the same name.
-    const requestedOwner = asString(args.owner).trim() || null;
     let created: { owner: string; name: string; fullName: string; cloneUrl: string; sshUrl: string; htmlUrl: string; defaultBranch: string; isPrivate: boolean };
-    try {
-      created = await createRepository({
-        owner: requestedOwner,
-        name: args.name,
-        description: args.description,
-        isPrivate: args.isPrivate,
-      });
-    } catch (createErr) {
-      const message = createErr instanceof Error ? createErr.message : String(createErr);
-      const isNameTaken = /already exists/i.test(message);
-      if (!isNameTaken) throw createErr;
-
-      const validated = requestedOwner
-        ? null
-        : await validateToken(token, accountingTokenSource(writeAuth.source))
-            .catch(() => ({ userLogin: null as string | null }));
-      const owner = requestedOwner || validated?.userLogin;
-      if (!owner) throw createErr;
-
-      const existing = await getRepository(owner, args.name);
-      // Reuse only an empty repository with the visibility asked for: pushing
-      // a project meant to be private into a public leftover publishes it.
-      const takenReason = existing.size > 0
-        ? "already exists and contains commits"
-        : existing.isPrivate !== args.isPrivate
-          ? `already exists and is ${existing.isPrivate ? "private" : "public"}`
-          : null;
-      if (takenReason) {
-        const taken = new Error(
-          `A GitHub repo named '${owner}/${args.name}' ${takenReason}. Pick a different name.`,
-        ) as Error & { code?: string };
-        taken.code = "repo_name_taken";
-        throw taken;
-      }
+    if (appOnlyExisting) {
       created = {
-        owner: existing.owner,
-        name: existing.name,
-        fullName: existing.fullName,
-        cloneUrl: existing.cloneUrl,
-        sshUrl: existing.sshUrl,
-        htmlUrl: existing.htmlUrl,
-        defaultBranch: existing.defaultBranch,
-        isPrivate: existing.isPrivate,
+        owner: appOnlyExisting.owner,
+        name: appOnlyExisting.name,
+        fullName: appOnlyExisting.fullName,
+        cloneUrl: appOnlyExisting.cloneUrl,
+        sshUrl: appOnlyExisting.sshUrl,
+        htmlUrl: appOnlyExisting.htmlUrl,
+        defaultBranch: appOnlyExisting.defaultBranch,
+        isPrivate: appOnlyExisting.isPrivate,
       };
+    } else {
+      try {
+        created = await createRepository({
+          owner: requestedOwner,
+          name: args.name,
+          description: args.description,
+          isPrivate: args.isPrivate,
+        });
+      } catch (createErr) {
+        const message = createErr instanceof Error ? createErr.message : String(createErr);
+        const isNameTaken = /already exists/i.test(message);
+        if (!isNameTaken) throw createErr;
+
+        const validated = requestedOwner || !token
+          ? null
+          : await validateToken(token, accountingTokenSource(writeAuth.source))
+              .catch(() => ({ userLogin: null as string | null }));
+        const owner = requestedOwner || validated?.userLogin;
+        if (!owner) throw createErr;
+
+        const existing = await getRepository(owner, args.name);
+        // Reuse only an empty repository with the visibility asked for: pushing
+        // a project meant to be private into a public leftover publishes it.
+        const takenReason = existing.size > 0
+          ? "already exists and contains commits"
+          : existing.isPrivate !== args.isPrivate
+            ? `already exists and is ${existing.isPrivate ? "private" : "public"}`
+            : null;
+        if (takenReason) {
+          const taken = new Error(
+            `A GitHub repo named '${owner}/${args.name}' ${takenReason}. Pick a different name.`,
+          ) as Error & { code?: string };
+          taken.code = "repo_name_taken";
+          throw taken;
+        }
+        created = {
+          owner: existing.owner,
+          name: existing.name,
+          fullName: existing.fullName,
+          cloneUrl: existing.cloneUrl,
+          sshUrl: existing.sshUrl,
+          htmlUrl: existing.htmlUrl,
+          defaultBranch: existing.defaultBranch,
+          isPrivate: existing.isPrivate,
+        };
+      }
     }
     // Never push anywhere but the owner the user picked.
     assertGithubRepositoryOwner(requestedOwner, created);
@@ -3174,7 +3217,7 @@ export function createGithubService({
 
     getTokenOrThrow(): string {
       const token = readAuthTokenSync().token;
-      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Run `gh auth login -h github.com -s repo -s workflow` or add a personal access token in Settings.");
+      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
       return token;
     },
 
@@ -3186,7 +3229,7 @@ export function createGithubService({
 
     async getReadTokenOrThrowAsync(): Promise<string> {
       const token = (await readAuthToken("read")).token;
-      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : "GitHub auth missing. Run `gh auth login -h github.com -s repo -s workflow` or add a personal access token in Settings.");
+      if (!token) throw new Error(cliOnly() ? GITHUB_CLI_SIGN_IN_REQUIRED : GITHUB_AUTH_MISSING_MESSAGE);
       return token;
     },
 
@@ -3197,7 +3240,7 @@ export function createGithubService({
         const error = new Error(
           cliOnly()
             ? GITHUB_CLI_SIGN_IN_REQUIRED
-            : "GitHub auth missing. Run `gh auth login -h github.com -s repo -s workflow` or add a personal access token in Settings.",
+            : GITHUB_AUTH_MISSING_MESSAGE,
         ) as Error & { code?: string };
         error.code = "GITHUB_AUTH_MISSING";
         throw error;

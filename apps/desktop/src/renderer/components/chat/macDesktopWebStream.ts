@@ -1,3 +1,4 @@
+import { base64ToBytes } from "../../lib/base64";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { MacDesktopWebApi } from "../../webclient/adapter/macDesktop";
 import type { H264PushSource } from "../device/h264StreamPlayer";
@@ -26,15 +27,6 @@ export function randomMacDesktopSubscriptionId(laneId: string): string {
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   return `macdesk-${laneId}-${suffix}`;
-}
-
-function decodeBase64Bytes(data: string): Uint8Array {
-  const binary = atob(data);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
 }
 
 /**
@@ -66,7 +58,7 @@ export function createMacDesktopStreamSource(args: {
         if (closed || record.subscriptionId !== subscriptionId) return;
         if (record.kind === "config") {
           try {
-            const config = JSON.parse(new TextDecoder().decode(decodeBase64Bytes(record.data))) as {
+            const config = JSON.parse(new TextDecoder().decode(base64ToBytes(record.data))) as {
               codec?: unknown;
               width?: unknown;
               height?: unknown;
@@ -92,7 +84,7 @@ export function createMacDesktopStreamSource(args: {
           kind: "access-unit",
           keyframe: record.keyframe,
           seq: record.seq,
-          bytes: decodeBase64Bytes(record.data),
+          bytes: base64ToBytes(record.data),
         });
       }, pin) ?? (() => {});
       const offEnded = api.onStreamEnded?.((ended) => {

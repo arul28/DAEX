@@ -1,5 +1,6 @@
-import { lazy, Suspense, useCallback, useMemo, useState } from "react";
-import { ArrowRight, CircleNotch, WarningCircle } from "@phosphor-icons/react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { ArrowRight, CircleNotch, DeviceMobile, WarningCircle } from "@phosphor-icons/react";
+import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { fetchAccountStatus, accountSessionTitle, type AdeAccountSessionState } from "../../lib/account";
 import { useSignInFlow } from "../account/useSignInFlow";
 import type { ClerkSignInSetup } from "../../webclient/account/useClerkSignIn";
@@ -12,6 +13,7 @@ import { markPrivacyPolicyNoticeSeen } from "../../lib/privacyPolicyNotice";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { noteWebClientHumanInteraction } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
+import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 
 // The notice system (popover, issue report), brain repair (confirm dialog,
 // issue report), and another-device QR panel load only when shown. Imported
@@ -42,6 +44,9 @@ function LegalLink({ href, children }: { href: string; children: string }) {
   );
 }
 
+/** After this long in the browser, the card also offers the link to copy. */
+const OFFER_LINK_AFTER_MS = 30_000;
+
 function LegalAgreementLine() {
   return (
     <p className="ade-glass-legal" data-testid="sign-in-legal">
@@ -52,7 +57,7 @@ function LegalAgreementLine() {
 }
 
 /**
- * The launch gate's sign-in: a frosted card floating over the window mesh.
+ * The launch gate's sign-in card over the installer sky or a chosen scene.
  * Needs `launchGateGlass.css` and an `.ade-gate` ancestor for its tokens. The
  * sign-in state is the Account page's (`useSignInFlow`); only the drawing
  * differs. With `clerk` (ADE Web, and the page a desktop sign-in opens) the
@@ -74,7 +79,7 @@ export function GlassSignInCard({
   subtitle?: string;
   clerk?: ClerkSignInSetup;
   /**
-   * Show the "Invited by a friend?" box (`SignInInviteField`): the desktop gate
+   * Offer the optional invite field (`SignInInviteField`) on the desktop gate
    * and DAEX Web. Not the page a desktop sign-in opens in the browser: a code
    * held there would never reach the desktop that signs in.
    */
@@ -93,24 +98,42 @@ export function GlassSignInCard({
       return clerk.finish(decorate);
     },
   }, [clerk]);
-  const { phase, error, beginLogin, cancel, busy, unreadable, expired, notice, repair, signInLabel, otherDevice } = useSignInFlow({
+  const { phase, error, beginLogin, cancel, browser, busy, unreadable, expired, notice, repair, signInLabel, otherDevice } = useSignInFlow({
     onSignedIn: onSignedInHere,
     sessionState,
   });
   const blocked = busy || !configured;
+  // The browser sign-in owns the primary button while it runs: one spinner,
+  // with Cancel and the link right under it.
+  const loginActive = phase === "starting" || phase === "awaiting";
+  const [linkOffered, setLinkOffered] = useState(false);
+  useEffect(() => {
+    setLinkOffered(false);
+    if (phase !== "awaiting") return;
+    const timer = window.setTimeout(() => setLinkOffered(true), OFFER_LINK_AFTER_MS);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+  const { copy, copied } = useCopyToClipboard({ write: copyTextToClipboard });
+  const browserFailed = phase === "awaiting" && !browser.opened;
+  const offerCopy = Boolean(browser.authorizeUrl) && (browserFailed || linkOffered);
+  const primaryLabel = phase === "starting"
+    ? "Opening browser…"
+    : phase === "awaiting"
+      ? browserFailed ? "Waiting for sign-in…" : "Waiting in your browser…"
+      : signInLabel;
   const [clerkUnavailable, setClerkUnavailable] = useState(false);
   const onClerkUnavailable = useCallback(() => setClerkUnavailable(true), []);
   const showClerk = Boolean(clerk) && configured && !clerkUnavailable && !unreadable;
   return (
-    <div className="ade-glass-card" data-testid="sign-in-glass-card">
+    <div className="ade-glass-card ade-sign-in-card" data-testid="sign-in-glass-card">
       <span className="ade-glass-mark">
-        <AdeWordmark alt={BRAND.NAME} draggable={false} />
+        <AdeWordmark alt="" draggable={false} />
       </span>
       <h1 className="ade-glass-title">
         {unreadable || expired ? accountSessionTitle(sessionState) : `Sign in to ${BRAND.NAME}`}
       </h1>
       <p className="ade-glass-sub">
-        {notice ?? subtitle ?? `Free account for every computer and phone you run ${BRAND.NAME} on — includes free cloud hours and free models.`}
+        {notice ?? subtitle ?? `One ${BRAND.NAME} account for all your devices. Free models and cloud hours included.`}
       </p>
 
       {!configured ? (
@@ -166,38 +189,48 @@ export function GlassSignInCard({
               void beginLogin();
             }}
           >
-            {busy ? <CircleNotch size={16} weight="bold" className="animate-spin" /> : null}
-            {signInLabel}
+            {loginActive || otherDevice.starting ? <CircleNotch size={16} weight="bold" className="animate-spin" /> : null}
+            {primaryLabel}
             {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
           </button>
+          {loginActive ? (
+            <div className="ade-glass-login-actions" role="status" data-testid="sign-in-awaiting">
+              {browserFailed ? <span>Couldn't open your browser.</span> : null}
+              <button type="button" className="ade-glass-link" onClick={cancel}>
+                Cancel
+              </button>
+              {phase === "awaiting" && browser.authorizeUrl && !browserFailed ? (
+                <button type="button" className="ade-glass-link" onClick={() => void browser.reopen()}>
+                  Open browser again
+                </button>
+              ) : null}
+              {offerCopy && browser.authorizeUrl ? (
+                <button type="button" className="ade-glass-link" onClick={() => void copy(browser.authorizeUrl!)}>
+                  {copied ? "Link copied" : "Copy sign-in link"}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
           {otherDevice.available ? (
             <button
               type="button"
-              className="ade-glass-link"
+              className="ade-glass-link ade-glass-device"
               disabled={!configured || otherDevice.starting}
               onClick={() => void otherDevice.begin()}
             >
-              Sign in with your phone or another device
+              {otherDevice.starting
+                ? <CircleNotch size={14} weight="bold" className="animate-spin" />
+                : <DeviceMobile size={15} weight="regular" />}
+              <span>Sign in from your phone or another device</span>
             </button>
           ) : null}
         </div>
       )}
 
-      {invite && configured && !unreadable && !otherDevice.prompt ? <SignInInviteField /> : null}
+      {/* Keep drafts and held codes visible during another-device sign-in. */}
+      {invite && configured && !unreadable ? <SignInInviteField /> : null}
 
       <LegalAgreementLine />
-
-      {phase === "awaiting" ? (
-        <div className="ade-glass-awaiting">
-          <span>
-            <CircleNotch size={14} weight="bold" className="animate-spin" />
-            Finish signing in in your browser…
-          </span>
-          <button type="button" onClick={cancel}>
-            Cancel
-          </button>
-        </div>
-      ) : null}
 
       {error ? (
         <Suspense fallback={null}>

@@ -1,12 +1,9 @@
 /**
  * `ade android` text output: the formatters `cli.ts`'s output switch calls.
  *
- * Split from `cliAndroid.ts`, which keeps the plan builder and the error
- * hints. The import cycle rule of `cliMacDesktopFormat.ts` applies to `./cli`:
- *
- *   NEITHER FILE MAY USE THE OTHER'S IMPORTS AS A VALUE AT MODULE SCOPE.
+ * Shared with the fast path. Keep imports independent of the full CLI.
  */
-import { asString, isRecord, renderKeyValues, renderTable, unwrapActionEnvelope, type JsonObject } from "./cli";
+import { asString, isRecord, renderKeyValues, renderTable, unwrapActionEnvelope, type JsonObject } from "./cliObservationFormat";
 import { formatAndroidBytes } from "../../desktop/src/shared/androidFormat";
 import { ANDROID_ACCESSIBILITY_LABELS, ANDROID_ACCESSIBILITY_OPTIONS } from "../../desktop/src/shared/types/androidEmulator";
 import { proofCitationMarkdown } from "../../desktop/src/shared/proofCitation";
@@ -478,8 +475,12 @@ function elementFlags(element: JsonObject): string {
 export function formatAndroidSnapshot(value: unknown): string {
   const snapshot = record(value);
   const elements = records(snapshot.elements);
-  const shown = elements.filter((element) =>
-    elementName(element) || element.clickable === true || element.scrollable === true || element.longClickable === true);
+  const shown = elements.filter((element) => {
+    if (element.clickable || element.scrollable || element.longClickable || element.focusable || element.focused
+      || element.selected || element.checked != null || asString(element.label) || asString(element.text)) return true;
+    // Resource ids like "icon_frame" alone do not make a layout a target.
+    return asString(element.identifier) && !/^(FrameLayout|LinearLayout|ImageView)$/u.test(asString(element.role) ?? "");
+  });
   const center = (element: JsonObject) => (isRecord(element.center) ? `${element.center.x},${element.center.y}` : null);
   const lines = [
     `${elements.length} elements on screen${asString(snapshot.foregroundPackage) ? ` (${asString(snapshot.foregroundPackage)})` : ""}, `
@@ -491,7 +492,7 @@ export function formatAndroidSnapshot(value: unknown): string {
       { fullColumns: ["ref", "name"] },
     ),
   ];
-  if (shown.length < elements.length) lines.push(`${elements.length - shown.length} layout elements with no name are not listed (--json lists every element).`);
+  if (shown.length < elements.length) lines.push(`${elements.length - shown.length} layout elements omitted (--json lists every element).`);
   lines.push("Aim with --ref <ref> (or --label, --text, --identifier): daex android tap-element --ref <ref> --text");
   return lines.join("\n");
 }

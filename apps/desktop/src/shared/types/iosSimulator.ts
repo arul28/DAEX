@@ -573,6 +573,8 @@ export type AppleExpoPreviewArgs = {
   port?: number | null;
   /** Install the app's dependencies first when `node_modules` is missing. */
   install?: boolean | null;
+  /** With `install`: install even when `node_modules` is there (the app's package list changed since). */
+  reinstall?: boolean | null;
   force?: boolean | null;
   openDrawer?: boolean | null;
   /**
@@ -655,6 +657,8 @@ export type AppleExpoSendToPhoneResult = {
   previewId: string | null;
   /** One plain sentence for the person; null when `ready`. */
   message: string | null;
+  /** The technical reason behind `message`, for a "Details" disclosure. Absent from an older brain. */
+  detail?: string | null;
   projectName: string | null;
   sdkMajor: number | null;
   compatibleWithAppStoreExpoGo: boolean | null;
@@ -762,6 +766,7 @@ export type AppleReleasePreflightCheck = {
     | "cocoapods"
     | "scheme"
     | "bundleId"
+    | "appRecord"
     | "version"
     | "developmentTeam"
     | "infoPlist"
@@ -797,6 +802,7 @@ export type AppleLocalReleaseResult = {
 };
 
 export type IosSimulatorScreenshotArgs = {
+  includeDataUrl?: boolean;
   deviceUdid?: string | null;
   projectRoot?: string | null;
   laneId?: string | null;
@@ -820,7 +826,7 @@ export type IosSimulatorScreenshotArgs = {
 
 export type IosSimulatorScreenshot = {
   deviceUdid: string;
-  dataUrl: string;
+  dataUrl?: string;
   /** Absolute path of the written PNG. Agents read this instead of the data URL. */
   filePath: string;
   width: number | null;
@@ -1254,6 +1260,8 @@ export type IosScreenSnapshotProvider = {
 };
 
 export type IosScreenSnapshotArgs = {
+  includeScreenshot?: boolean;
+  includeDataUrl?: boolean;
   deviceUdid?: string | null;
   projectRoot?: string | null;
   laneId?: string | null;
@@ -1264,7 +1272,7 @@ export type IosScreenSnapshotArgs = {
 export type IosScreenSnapshot = {
   deviceUdid: string;
   capturedAt: string;
-  screenshot: IosSimulatorScreenshot;
+  screenshot: IosSimulatorScreenshot | null;
   screen: IosInspectableScreen;
   elements: IosScreenElement[];
   hitElement: IosScreenElement | null;
@@ -2570,7 +2578,10 @@ export type AppleRunTestsArgs = {
 
 export type AppleRunTestsResult = {
   passed: boolean;
+  /** The run's verdict as an exit code: 1 for a run that did not pass, even when xcodebuild exited 0. */
   exitCode: number | null;
+  /** xcodebuild's own exit code. Absent from an older brain. */
+  xcodebuildExitCode?: number | null;
   timedOut: boolean;
   deviceUdid: string;
   deviceName: string;

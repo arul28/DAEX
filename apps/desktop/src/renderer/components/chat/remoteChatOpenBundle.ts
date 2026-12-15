@@ -22,6 +22,7 @@ import {
   registerPendingProjectConfigSeed,
   seedProjectConfigCache,
 } from "../../lib/projectConfigCache";
+import { agentChatEventIdentityKey } from "../../../shared/chatHistoryMerge";
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { isReadStillOwned, registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { accountReadStamp } from "../../state/accountScopedStorage";
@@ -46,7 +47,10 @@ const cachedBundledSummaryByKey = new Map<string, CachedBundledSummary>();
 const MAX_SHARED_HISTORY_ENTRIES = 16;
 const MAX_SHARED_HISTORY_EVENTS = 200;
 const RECENT_HISTORY_TTL_MS = 2_000;
+const OPEN_HISTORY_FRESH_MS = 5_000;
 type RecentChatHistoryEntry = {
+  connectionMark?: string;
+  freshUntil: number;
   events: readonly AgentChatEventEnvelope[];
   expiresAt: number;
 };
@@ -69,6 +73,7 @@ export function publishRecentChatHistoryEvents(
   pinKey: string | null | undefined,
   sessionId: string,
   events: readonly AgentChatEventEnvelope[],
+  connectionMark?: string,
 ): readonly AgentChatEventEnvelope[] {
   const tail = sliceSharedChatHistoryEvents(events);
   if (!sessionId) return tail;
@@ -76,6 +81,8 @@ export function publishRecentChatHistoryEvents(
   recentChatHistoryByKey.delete(key);
   recentChatHistoryByKey.set(key, {
     events: tail,
+    connectionMark,
+    freshUntil: Date.now() + OPEN_HISTORY_FRESH_MS,
     expiresAt: Date.now() + RECENT_HISTORY_TTL_MS,
   });
   while (recentChatHistoryByKey.size > MAX_SHARED_HISTORY_ENTRIES) {
@@ -84,6 +91,46 @@ export function publishRecentChatHistoryEvents(
     recentChatHistoryByKey.delete(oldest);
   }
   return tail;
+}
+
+// A short freshness window covers rapid tab switches. Reconnects, a
+// different cached tail, live invalidation and account changes all bypass it.
+export function remoteHistoryFreshMs(
+  pinKey: string,
+  sessionId: string,
+  connectionMark: string,
+  events: readonly AgentChatEventEnvelope[],
+): number {
+  const entry = recentChatHistoryByKey.get(bundledKey(pinKey, sessionId));
+  if (!connectionMark || entry?.connectionMark !== connectionMark || !events.length) return 0;
+  const remaining = entry.freshUntil - Date.now();
+  if (remaining <= 0) return 0;
+  if (entry.events.at(-1) === events.at(-1)) return remaining;
+  // A restored transcript can be a structured clone. In that case require
+  // the entire shared tail to match, including payloads (sequence numbers
+  // restart across provider runs). A shorter window can hide a gap.
+  const start = events.length - entry.events.length;
+  if (start < 0 || !entry.events.length) return 0;
+  for (let i = entry.events.length - 1; i >= 0; i--) {
+    const held = entry.events[i]!;
+    const restored = events[start + i]!;
+    if (held !== restored && (held.sessionId !== restored.sessionId
+      || agentChatEventIdentityKey(held) !== agentChatEventIdentityKey(restored))) return 0;
+  }
+  return remaining;
+}
+
+type OpeningHistory = { snapshot: AgentChatEventHistorySnapshot; summary?: AgentChatSessionSummary | null };
+const openingReads = new Map<string, Promise<OpeningHistory>>();
+
+export function shareOpeningHistory(key: string, read: () => Promise<OpeningHistory>): Promise<OpeningHistory> {
+  const pending = openingReads.get(key);
+  if (pending) return pending;
+  const task = read().finally(() => {
+    if (openingReads.get(key) === task) openingReads.delete(key);
+  });
+  openingReads.set(key, task);
+  return task;
 }
 
 export function invalidateRecentChatHistoryEvents(
@@ -103,7 +150,7 @@ export function peekRecentChatHistoryEvents(
   const entry = recentChatHistoryByKey.get(key);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
-    recentChatHistoryByKey.delete(key);
+    if (entry.freshUntil <= Date.now()) recentChatHistoryByKey.delete(key);
     return null;
   }
   return entry.events;
@@ -184,6 +231,7 @@ function clearRemoteChatOpenBundleCaches(): void {
   pendingBundledSummaryByKey.clear();
   cachedBundledSummaryByKey.clear();
   recentChatHistoryByKey.clear();
+  openingReads.clear();
   pendingChatHistoryByKey.clear();
 }
 
@@ -236,8 +284,9 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
 }): Promise<AgentChatEventHistorySnapshot> {
   const { api, chatPin, sessionId, laneId, projectRoot, maxEvents, maxBytes, resumeFrom } = args;
   // On a live remote/awake-cloud pin, try the single-RTT `chat.openBundle` on
-  // non-resume opens to fetch history + summary + AI status + project config +
-  // slash commands together; older brains fall back to `getEventHistory`.
+  // non-resume opens. Keep sibling cache readers parked until history
+  // returns, then let them load any missing discovery data independently.
+  // Older brains fall back to `getEventHistory`.
   if (
     !resumeFrom
     && chatPin?.kind === "remote"
@@ -296,9 +345,10 @@ export async function readChatHistoryWithRemoteOpenBundle(args: {
         maxEvents,
         maxBytes,
         includeSummary,
-        includeAiStatus,
-        includeProjectConfig,
-        includeSlashCommands,
+        // The host awaits every requested field before returning any events.
+        includeAiStatus: false,
+        includeProjectConfig: false,
+        includeSlashCommands: false,
       }, chatPin);
       if (bundle?.history) {
         if (isReadStillOwned(chatPin.key, accountStamp)) {

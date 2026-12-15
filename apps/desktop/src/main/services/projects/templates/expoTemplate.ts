@@ -18,8 +18,14 @@ const EXPO_DEPENDENCIES = {
   "react-native": "0.88.2",
 } as const;
 
+/** The test tools too (`jest`, `@types/jest` from SDK 58's related packages; `jest-expo` follows the SDK), so `npm test` runs. */
 const EXPO_DEV_DEPENDENCIES = {
+  "@types/jest": "30.0.0",
   "@types/react": "~19.3.0",
+  jest: "~30.5.2",
+  "jest-expo": "~58.0.16",
+  // React's own test renderer for 19 (the one jest-expo uses), so the starter test survives hooks.
+  "test-renderer": "~1.3.0",
   typescript: "~6.0.3",
 } as const;
 
@@ -81,6 +87,25 @@ import App from './App';
 registerRootComponent(App);
 `;
 
+/**
+ * One test, so a new app's `npm test` has something to run (`daex apple plan
+ * test` points an Expo app with Jest at it). It really renders App, so it
+ * keeps working once the app adds hooks.
+ */
+const APP_TEST_TSX = `import { act } from 'react';
+import { createRoot } from 'test-renderer';
+
+import App from './App';
+
+test('the home screen renders', async () => {
+  const root = createRoot();
+  await act(async () => {
+    root.render(<App />);
+  });
+  expect(JSON.stringify(root.container.toJSON())).toContain('Open up App.tsx');
+});
+`;
+
 const APP_TSX = `import { StatusBar } from 'expo-status-bar';
 import { StyleSheet, Text, View } from 'react-native';
 
@@ -117,7 +142,9 @@ export function expoTemplateFiles(names: ProjectTemplateNames): ProjectTemplateF
           android: "expo start --android",
           ios: "expo start --ios",
           web: "expo start --web",
+          test: "jest",
         },
+        jest: { preset: "jest-expo" },
         dependencies: EXPO_DEPENDENCIES,
         devDependencies: EXPO_DEV_DEPENDENCIES,
       }),
@@ -146,6 +173,7 @@ export function expoTemplateFiles(names: ProjectTemplateNames): ProjectTemplateF
     { path: "tsconfig.json", contents: json({ extends: "expo/tsconfig.base", compilerOptions: { strict: true } }) },
     { path: "index.ts", contents: INDEX_TS },
     { path: "App.tsx", contents: APP_TSX },
+    { path: "App.test.tsx", contents: APP_TEST_TSX, onlyWith: "package.json" },
     { path: ".gitignore", contents: GITIGNORE },
     {
       path: "README.md",

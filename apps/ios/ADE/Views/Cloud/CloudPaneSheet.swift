@@ -310,8 +310,8 @@ final class CloudPaneStore: ObservableObject {
   var tiers: [CloudPhoneTier] { cloudPhoneTiers(account?.catalog) }
   /// The account's unit (`CloudBalanceWords`).
   var words: CloudBalanceWords { CloudBalanceWords(account) }
-  /// The hours left now, earned hours too (what the sizes card counts); nil before the account is read.
-  var hoursLeftMilli: Int? { account?.hoursLeftMilli }
+  /// The hours left now, earned hours too (what the sizes card counts); nil before the account is read or during a GitHub hold.
+  var hoursLeftMilli: Int? { account?.displayHoursLeftMilli }
 
   /// The phone may change things on this machine (a controlling device).
   var canWrite: Bool { syncService.canInvokeRemoteAction("cloud.write") }
@@ -953,7 +953,7 @@ final class CloudPaneStore: ObservableObject {
       limits = state.phoneLimits
       limitsRevision = state.revision
       ADEHaptics.success()
-    } catch CloudServerClient.Failure.refused(let code, _) where code == "limits_changed" {
+    } catch CloudServerClient.Failure.refused(let code, _, _) where code == "limits_changed" {
       actionError = "These limits changed on another device. Check them, then try again."
       if let state = try? await client.agentLimits() {
         limits = state.phoneLimits

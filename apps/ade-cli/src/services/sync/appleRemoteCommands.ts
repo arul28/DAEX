@@ -771,6 +771,10 @@ export function createAppleRemoteCommandHandlers(deps: {
         const inputDevice = laneId && APPLE_INVOKE_INPUT_METHODS.has(method) ? laneDeviceFor(laneId) : null;
         return invoke({
           ...methodArgs,
+          // Released iPhones request a frozen inspect frame with proof:false.
+          // They decode screenshot.dataUrl alongside the element list.
+          ...(method === "getScreenSnapshot" && methodArgs.proof === false && methodArgs.includeDataUrl == null
+            ? { includeDataUrl: true } : {}),
           ...(laneId ? { laneId } : {}),
           ...(inputDevice ? { deviceUdid: inputDevice } : {}),
           ...(chatSessionId ? { chatSessionId } : {}),

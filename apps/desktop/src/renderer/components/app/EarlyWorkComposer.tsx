@@ -1,3 +1,4 @@
+import { isBootComposing, subscribeBootComposition, takeBootInput } from "../../lib/bootShell";
 import React from "react";
 import { createPortal, flushSync } from "react-dom";
 import { useLocation } from "react-router-dom";
@@ -133,6 +134,7 @@ function EarlyNewChatScreen({
   /** The live route height: banners above the route come and go. */
   routeHeight: number;
 }) {
+  const composing = React.useSyncExternalStore(subscribeBootComposition, isBootComposing, isBootComposing);
   const composerFrameRef = React.useRef<HTMLDivElement>(null);
   const textRef = React.useRef<HTMLTextAreaElement>(null);
   const unmountingRef = React.useRef(false);
@@ -166,7 +168,7 @@ function EarlyNewChatScreen({
 
   React.useLayoutEffect(() => {
     const field = textRef.current;
-    if (!slot || !field) return undefined;
+    if (composing || !slot || !field) return undefined;
     // The real field's own box, text styles and attributes (`dir`, spell check,
     // the layout variant some CSS reads), as recorded.
     field.style.cssText = layout.text.style;
@@ -174,6 +176,13 @@ function EarlyNewChatScreen({
       if (!field.hasAttribute(name)) field.setAttribute(name, value);
     }
     activateEarlyComposer(projectRoot);
+    const boot = takeBootInput(projectRoot);
+    if (boot) {
+      field.value = boot.text;
+      field.setSelectionRange(boot.selectionStart, boot.selectionEnd);
+      noteEarlyComposerText(boot.text, boot.selectionStart, boot.selectionEnd);
+      if (boot.pendingKey) noteEarlyComposerPendingKey(boot.pendingKey);
+    }
     const active = document.activeElement;
     if (!active || active === document.body || active === document.documentElement) {
       field.focus({ preventScroll: true });
@@ -199,7 +208,7 @@ function EarlyNewChatScreen({
         startEarlyComposerKeyBuffer();
       }
     };
-  }, [layout.text.attributes, layout.text.style, measure, projectRoot, slot]);
+  }, [composing, layout.text.attributes, layout.text.style, measure, projectRoot, slot]);
 
   const textField = slot ? createPortal(
     <textarea

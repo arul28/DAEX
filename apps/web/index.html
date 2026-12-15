@@ -58,7 +58,7 @@
               }
               leave("https://daex.dev" + location.pathname + "?" + query + location.hash);
             } else if (location.pathname === "/") {
-              // vercel.json 301s "/" to daex.dev except for a signed-in browser or `?from=daex.dev`;
+              // The Worker redirects "/" to daex.dev except for a signed-in browser or `?from=daex.dev`;
               // a signed-in "/" that isn't bare (`?home`, a section #hash) still belongs on daex.dev.
               leave("https://daex.dev/" + location.search + location.hash);
             }
@@ -157,7 +157,8 @@
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://daex.dev" />
-    <meta property="og:image" content="https://daex.dev/og-image.png" />
+    <meta property="og:image" content="https://daex.dev/og-image.png?v=7" />
+    <meta property="og:image:alt" content="DAEX offers free cloud computers and AI models. Three agents work in parallel on a checkout fix, an app review and tests." />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
 
@@ -167,8 +168,9 @@
       name="twitter:description"
       content="Run every coding agent on your own computers and in DAEX Cloud. Free Linux, Mac and iPhone simulators."
     />
-    <meta name="twitter:image" content="https://daex.dev/og-image.png" />
+    <meta name="twitter:image" content="https://daex.dev/og-image.png?v=7" />
 
+    <meta name="twitter:image:alt" content="DAEX offers free cloud computers and AI models. Three agents work in parallel on a checkout fix, an app review and tests." />
     <meta name="theme-color" content="#0a0a0f" />
 
     <link rel="icon" href="/favicon.ico" sizes="48x48" />

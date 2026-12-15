@@ -250,8 +250,9 @@ export function registerCloudIpc(args: {
     [IPC.cloudSignInRemove, "cloud_sign_in_remove", (arg) => ({ id: arg?.id })],
   ];
   // C4: the account's GitHub sign-in (no pin), else one unauthenticated visibility read.
-  const gitPreflight = (originUrl: string | null): Promise<CloudGitPreflight> =>
+  const gitPreflight = (originUrl: string | null, options: { publicWithApp?: boolean } = {}): Promise<CloudGitPreflight> =>
     cloudGitPreflight({
+      ...options,
       vault: (key) => (credentials.signedIn() ? cloudVaultFromBridge(args.vaultBridge, key) : null),
       // The account's GitHub App sign-in also lets the new computer's git clone.
       accountApp: () => accountAppConnection({
@@ -260,12 +261,13 @@ export function registerCloudIpc(args: {
         logger,
       }),
     }, originUrl);
-  // The same check as a published call (`window.ade.cloud.gitPreflight`). The
-  // launch runs it itself; no renderer surface calls it yet.
+  // The same check as a published call (`window.ade.cloud.gitPreflight`), for
+  // the composers: they ask for an App install only where the clone needs
+  // the App, so a public repository answers `public` here.
   ipcMain.handle(IPC.cloudGitPreflight, async (event, arg?: { originUrl?: unknown }): Promise<CloudGitPreflight | null> => {
     if (!isTrustedAdeRendererSenderOrWarn(event, logger, IPC.cloudGitPreflight)) return null;
     const originUrl = typeof arg?.originUrl === "string" && arg.originUrl.length <= 2_048 ? arg.originUrl : null;
-    return await gitPreflight(originUrl);
+    return await gitPreflight(originUrl, { publicWithApp: true });
   });
   // The code from a provider's sign-in page (Claude's pasted code) for the
   // sign-in job of one ADE Cloud computer: the account server runs it on that

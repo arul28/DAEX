@@ -1,6 +1,6 @@
 ---
 name: daex-cloud
-description: "Before any DAEX Cloud work via `daex cloud`, and when this computer needs more free disk (grow it with `daex cloud resize --free`): the account (plan, computers and the plan's computer limit, credits and what the DAEX Cloud iPhone (iOS Simulator) used of them, every plan's price and what it includes, lanes, sizes, agent limits, whether a new lane can start), start, follow, retry or cancel a cloud lane at the size the work needs (Android, Docker, a Windows VM), explain a refusal, propose a cleanup (`daex cloud lanes --stale`, then free or delete a lane), manage the lanes, saved chats, CLI copies, backups and server jobs of the account, manage the computers (list, sleep, wake, a resize request, work-state, clear caches, delete). Agents start lanes; they never make a computer. Also on a DAEX Cloud computer, before you suggest a hosted service or tool the person needs and has not set up yet (a database, an email API, auth): `daex cloud recommend`."
+description: "Before DAEX Cloud work (`daex cloud`): account plan prices/features, computer/lane/agent limits, credits, Cloud iPhone (iOS Simulator) usage. Check if a new lane can start, size/start/follow/retry/cancel cloud lanes (Android, Docker, Windows VM), explain refusal, propose cleanup (`daex cloud lanes --stale`, free/delete), manage saved chats, CLI copies, backups, server jobs. Computers: list, sleep, wake, resize request, work-state, clear caches, delete. Agents start lanes, never create computers. Need free disk? `daex cloud resize --free`. On Cloud before suggesting new hosted services/tools (database, email API, auth): `daex cloud recommend`."
 ---
 
 # DAEX Cloud
@@ -120,7 +120,7 @@ Over DAEX MCP: the `daex` tool takes exactly `--machine cloud` (and `--size`) on
 | out of DAEX Cloud credits | Tell the person. Credits come back on `hours.resetsAt`. A Small computer keeps working: a lane at `--size small` still starts. |
 | DAEX Cloud can't be started by outside agents on the Free plan | Pass the sentence on to the person as it is, and stop. Only a paid plan lets outside agents use DAEX Cloud. |
 | too many of your computers are awake at once | Put a computer you aren't using to sleep (`daex cloud sleep`), then try again. |
-| Free credits need a GitHub account | The person connects GitHub in Settings › Integrations › GitHub. |
+| Connect GitHub to get your free cloud computers | The person presses Connect GitHub where it shows (the cloud meter, the prompt box, Settings › DAEX Cloud): GitHub's one screen picks repositories and authorizes, then the free credits turn on. |
 | Your GitHub account is new, so free credits start on | Tell the person the day. They can add a card (no charge) in Settings › DAEX Cloud to start now. Never add one yourself. |
 | This GitHub account already has a free plan | Tell the person. Only a paid plan gives credits here; never make another account. |
 | DAEX couldn't check your GitHub account | Try again in a few minutes. |

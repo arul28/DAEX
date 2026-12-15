@@ -461,7 +461,8 @@ import {
 import type { createLaneService } from "../../../../desktop/src/main/services/lanes/laneService";
 import type { createLaneTemplateService } from "../../../../desktop/src/main/services/lanes/laneTemplateService";
 import type { createPortAllocationService } from "../../../../desktop/src/main/services/lanes/portAllocationService";
-import { buildProviderInstancesDomainService, createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/registry";
+import { buildProviderInstancesDomainService } from "../providerInstances/providerInstancesDomain";
+import { createSessionBoardMoveActions } from "../../../../desktop/src/main/services/adeActions/sessionBoardMove";
 import { isApplePlanPrefSlot, isAppleSpendConsentResource } from "../../../../desktop/src/shared/applePlan";
 import { revokeAppleSpendGrant } from "../../../../desktop/src/main/services/apple/appleSpendRevocation";
 import { createApplePlanPrefsStore, parseHumanWriterKind } from "../../../../desktop/src/main/services/apple/applePlanPrefs";
@@ -8560,6 +8561,11 @@ function registerMiscRemoteCommands({ args, register }: RemoteCommandRegistratio
   register("appStoreConnect.setDefaultTeam", appStoreWrite, async (payload) => appStoreConnect().setDefaultTeam(payload), "runtime");
   register("appStoreConnect.removeTeam", appStoreWrite, async (payload) => appStoreConnect().removeTeam(payload), "runtime");
   register("appStoreConnect.setProjectTeam", appStoreWrite, async (payload) => appStoreConnect().setProjectTeam(payload), "runtime");
+  // The App Store Connect home: reads only (asc runs with ASC_READ_ONLY=1).
+  const appStoreRead = { viewerAllowed: true, budgetMs: APP_STORE_CONNECT_CHECK_BUDGET_MS } as const;
+  register("appStoreConnect.listApps", appStoreRead, async (payload) => appStoreConnect().listApps(payload), "runtime");
+  register("appStoreConnect.appStatus", appStoreRead, async (payload) => appStoreConnect().appStatus(payload), "runtime");
+  register("appStoreConnect.activity", { viewerAllowed: true }, async (payload) => appStoreConnect().activity(payload), "runtime");
   register("jira.listProjects", { viewerAllowed: true, observesAbort: true }, async (payload) =>
     jira().listProjects({ ...(typeof payload.query === "string" ? { query: payload.query } : {}) }));
   register("jira.listIssues", { viewerAllowed: true, observesAbort: true }, async (payload) => {

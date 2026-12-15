@@ -1,320 +1,594 @@
-/* Crisp, non-technical Apple routing & spend consent question card. */
+/*
+ * The Apple plan question card, in the DAEX iPhone page's look: deep charcoal
+ * glass, one violet accent, real app-style tiles, and the choices as one
+ * grouped list (like iOS Settings) instead of a grid of boxes. The only loud
+ * thing is the main button; the picked row gets a soft violet wash.
+ */
 
 .ade-apple-plan-card {
+  --ap-ink: #f4f2fb;
+  --ap-ink-2: rgba(236, 232, 250, 0.72);
+  --ap-ink-3: rgba(236, 232, 250, 0.5);
+  --ap-hair: rgba(255, 255, 255, 0.08);
+  --ap-hair-2: rgba(255, 255, 255, 0.14);
+  --ap-surface: #18151f;
+  --ap-group: rgba(255, 255, 255, 0.035);
+  --ap-violet: #7c5cff;
+  --ap-violet-ink: #6d4aff;
+  --ap-lilac: #c9b8ff;
+  --ap-pick: rgba(124, 92, 255, 0.14);
+  --ap-live: #5ee39b;
+  --ap-warn: #ffb15c;
+
   position: relative;
   container-type: inline-size;
-  color: var(--color-fg);
-  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
+  gap: 16px;
   width: 100%;
-  border-radius: 11px;
-  border: 1px solid var(--color-border);
-  border-top: 1.5px solid var(--color-accent);
-  background: var(--color-card);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+  padding: 18px 18px 16px;
+  border-radius: 20px;
+  border: 1px solid var(--ap-hair-2);
+  background:
+    radial-gradient(120% 80% at 0% 0%, rgba(124, 92, 255, 0.10), transparent 60%),
+    var(--ap-surface);
+  box-shadow: 0 30px 60px -30px rgba(4, 2, 14, 0.85);
+  color: var(--ap-ink);
   font-family: var(--font-sans, inherit);
+  overflow-wrap: anywhere;
 }
 
-[data-theme="light"] .ade-apple-plan-card { color-scheme: light; }
+[data-theme="light"] .ade-apple-plan-card {
+  color-scheme: light;
+  --ap-ink: #14111f;
+  --ap-ink-2: #3c3850;
+  --ap-ink-3: #6a6680;
+  --ap-hair: rgba(20, 17, 31, 0.08);
+  --ap-hair-2: rgba(20, 17, 31, 0.13);
+  --ap-surface: #ffffff;
+  --ap-group: #f7f6f2;
+  --ap-violet: #6d4aff;
+  --ap-violet-ink: #4b2fd6;
+  --ap-lilac: #4b2fd6;
+  --ap-pick: #ece6ff;
+  --ap-live: #0f8a4f;
+  --ap-warn: #b85f00;
+  background: var(--ap-surface);
+  box-shadow: 0 1px 2px rgba(20, 17, 31, 0.05), 0 24px 48px -24px rgba(20, 17, 31, 0.28);
+}
+
+/* Head: the question, one plain sentence under it, close on the right. */
 
 .ade-apple-plan-head {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px 0 12px;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ade-apple-plan-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 62ch;
 }
 
 .ade-apple-plan-asker {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--color-secondary-fg);
-}
-
-.ade-apple-plan-asker-name {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ade-apple-plan-close-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  min-height: 36px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--color-secondary-fg);
-  cursor: pointer;
-  transition: background-color 110ms ease, color 110ms ease;
-}
-
-.ade-apple-plan-close-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-  color: var(--color-fg);
-}
-
-.ade-apple-plan-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 6px 12px 11px;
-}
-
-.ade-apple-plan-title-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-}
-
-.ade-apple-plan-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  flex-shrink: 0;
-  margin-top: 1px;
-  background: var(--color-accent-muted);
-  color: var(--color-accent-text);
-}
-
-.ade-apple-plan-title-copy {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ap-ink-3);
 }
 
 .ade-apple-plan-question {
+  margin: 0;
+  font-size: 17px;
+  white-space: nowrap;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--ap-ink);
+}
+
+/* Steps down from 17px to fit one line, never under 14px (the captions are 13px). */
+.ade-apple-plan-question > span { font-size: max(14px, min(17px, calc(100cqw / (var(--q-len, 30) * 0.56)))); }
+.ade-apple-plan-question-narrow { display: none; }
+.ade-apple-plan-narrow-only { display: none; }
+
+/* Too narrow for the longest full question (47 characters) at 14px: the shorter one. */
+@container (max-width: 380px) {
+  .ade-apple-plan-question:has(.ade-apple-plan-question-narrow) .ade-apple-plan-question-full { display: none; }
+  .ade-apple-plan-question-narrow { display: inline; }
+}
+
+.ade-apple-plan-explainer {
+  margin: 0;
   font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--color-fg);
-  letter-spacing: -0.01em;
+  line-height: 1.5;
+  color: var(--ap-ink-2);
+  white-space: nowrap;
 }
 
-.ade-apple-plan-notice {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--color-secondary-fg);
-}
+/* Sections (ship card: what's missing, then how to build). */
 
-.ade-apple-plan-notice-icon {
-  flex-shrink: 0;
-  color: var(--color-warning);
-}
-
-.ade-apple-plan-options {
+.ade-apple-plan-section {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
-.ade-apple-plan-option {
+.ade-apple-plan-section-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ap-ink-2);
+}
+
+/* Ship with several Apple teams: "Apple team: Acme Inc. · Change", one team's rows below. */
+.ade-apple-plan-team {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ap-ink-2);
+}
+
+.ade-apple-plan-team strong { color: var(--ap-ink); font-weight: 600; }
+
+.ade-apple-plan-team-change {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--ap-lilac);
+  cursor: pointer;
+}
+
+.ade-apple-plan-team-change:hover { text-decoration: underline; }
+
+/* Puts the team choices on their own line, as wide as their buttons. */
+.ade-apple-plan-team-break { flex-basis: 100%; height: 0; }
+
+.ade-apple-plan-team-menu {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--ap-hair-2);
+  border-radius: 9px;
+  background: var(--ap-group);
+}
+
+.ade-apple-plan-team-menu button {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--ap-ink-2);
+  cursor: pointer;
+}
+
+.ade-apple-plan-team-menu button[data-selected="true"] { background: var(--ap-pick); color: var(--ap-ink); font-weight: 600; }
+
+.ade-apple-plan-checks {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  border-radius: 14px;
+  background: var(--ap-group);
+  border: 1px solid var(--ap-hair);
+}
+
+.ade-apple-plan-check {
   display: flex;
   align-items: center;
   gap: 10px;
-  width: 100%;
-  padding: 9px 10px;
-  border-radius: 9px;
-  border: 1px solid var(--color-border);
-  background: color-mix(in srgb, var(--color-bg) 65%, transparent);
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-  transition: border-color 110ms ease, background-color 110ms ease;
+  min-height: 40px;
+  padding: 6px 12px;
+  font-size: 13.5px;
+  color: var(--ap-ink);
 }
 
-.ade-apple-plan-option:hover:not(:has(input:disabled)) {
-  border-color: color-mix(in srgb, var(--color-accent) 45%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-}
+.ade-apple-plan-check + .ade-apple-plan-check { border-top: 1px solid var(--ap-hair); }
 
-.ade-apple-plan-option.is-selected {
-  border-color: color-mix(in srgb, var(--color-accent) 75%, transparent);
-  background: color-mix(in srgb, var(--color-accent) 10%, transparent);
-}
-
-.ade-apple-plan-option:has(input:disabled) {
-  opacity: 0.6;
-  cursor: default;
-}
-
-.ade-apple-plan-option-icon {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
+.ade-apple-plan-check-mark {
+  display: inline-grid;
+  place-items: center;
   flex-shrink: 0;
-  background: rgba(16, 185, 129, 0.14);
-  color: var(--color-success);
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  color: #fff;
+  background: #19b46a;
 }
 
-.ade-apple-plan-option-icon[data-cost="credits"] {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--color-warning);
-}
+.ade-apple-plan-check[data-ok="false"] .ade-apple-plan-check-mark { background: transparent; color: var(--ap-warn); }
 
-.ade-apple-plan-option-text {
+.ade-apple-plan-check-label { flex: 1; min-width: 0; line-height: 1.4; }
+
+/* The choices: one grouped list, hairlines between rows. */
+
+.ade-apple-plan-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  flex: 1;
+  border-radius: 16px;
+  background: var(--ap-group);
+  border: 1px solid var(--ap-hair);
 }
 
-.ade-apple-plan-option-top {
+.ade-apple-plan-row:first-child { border-radius: 15px 15px 0 0; }
+.ade-apple-plan-row:last-child { border-radius: 0 0 15px 15px; }
+.ade-apple-plan-row:only-child { border-radius: 15px; }
+
+.ade-apple-plan-row {
+  position: relative;
+  transition: background-color 140ms ease;
+}
+
+.ade-apple-plan-row + .ade-apple-plan-row { border-top: 1px solid var(--ap-hair); }
+.ade-apple-plan-row:hover:not([data-off="true"]):not([data-selected="true"]) { background: var(--ap-hair); }
+.ade-apple-plan-row[data-selected="true"] { background: var(--ap-pick); }
+
+.ade-apple-plan-row-main {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  cursor: pointer;
+}
+
+.ade-apple-plan-row[data-off="true"] .ade-apple-plan-row-main { cursor: default; }
+.ade-apple-plan-row[data-off="true"] .ade-apple-plan-tile,
+.ade-apple-plan-row[data-off="true"] .ade-apple-plan-row-text { opacity: 0.6; }
+
+.ade-apple-plan-row-main input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ade-apple-plan-row:has(input:focus-visible) {
+  outline: 2px solid var(--ap-violet, var(--color-accent));
+  outline-offset: -2px;
+}
+
+.ade-apple-plan-tile {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  color: #fff;
+  box-shadow: 0 10px 22px -12px rgba(4, 2, 14, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.ade-apple-plan-tile[data-kind="cloud"] { background: #1d1830; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12); }
+[data-theme="light"] .ade-apple-plan-tile[data-kind="cloud"] { background: #f1edff; box-shadow: inset 0 0 0 1px rgba(20, 17, 31, 0.08); }
+.ade-apple-plan-tile[data-kind="flight"] { background: none; box-shadow: 0 10px 22px -12px rgba(22, 104, 242, 0.7); overflow: hidden; }
+.ade-apple-plan-tile[data-kind="link"] { background: linear-gradient(160deg, #57e3a0, #10a35f); }
+.ade-apple-plan-tile[data-kind="expo"] { background: #0b0b10; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16); }
+.ade-apple-plan-tile[data-kind="phone"] { background: linear-gradient(160deg, #5b5866, #2b2934); }
+.ade-apple-plan-tile[data-kind="shot"] { background: linear-gradient(160deg, #ff8fb1, #e5487a); }
+.ade-apple-plan-tile[data-kind="setup"] { background: linear-gradient(160deg, #ffc46b, #f08a12); }
+
+.ade-apple-plan-row-text {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ade-apple-plan-row-title {
+  display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-}
-
-.ade-apple-plan-option-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-fg);
-}
-
-.ade-apple-plan-badge {
-  display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
+  gap: 8px;
+  font-size: 14.5px;
   font-weight: 600;
-  background: rgba(16, 185, 129, 0.14);
-  color: var(--color-success);
-}
-
-.ade-apple-plan-badge[data-cost="credits"] {
-  background: rgba(245, 158, 11, 0.14);
-  color: var(--color-warning);
+  line-height: 1.3;
+  color: var(--ap-ink);
 }
 
 .ade-apple-plan-rec {
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--color-secondary-fg);
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ap-lilac);
+  background: rgba(124, 92, 255, 0.16);
 }
 
-.ade-apple-plan-option-sub {
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--color-secondary-fg);
+.ade-apple-plan-row-sub {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ap-ink-2);
 }
+
+/* The "?" after an option's line: hover, focus or click shows what it involves. */
+.ade-apple-plan-tip {
+  position: relative;
+  display: inline-flex;
+  vertical-align: -3px;
+  margin-left: 6px;
+}
+
+.ade-apple-plan-tip-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  color: var(--ap-ink-2);
+  background: var(--ap-hair-2);
+  cursor: pointer;
+}
+
+.ade-apple-plan-tip-btn:hover,
+.ade-apple-plan-tip[data-open="true"] .ade-apple-plan-tip-btn { color: #fff; background: var(--ap-violet); }
+
+.ade-apple-plan-tip-pop {
+  position: absolute;
+  z-index: 20;
+  left: 50%;
+  top: calc(100% + 8px);
+  width: max-content;
+  max-width: min(340px, 70vw, calc(100cqw - 16px));
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #221e2c;
+  color: #ece8fa;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 20px 40px -16px rgba(4, 2, 14, 0.9);
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(calc(-50% + var(--tip-shift, 0px)), -4px);
+  transition: opacity 120ms ease, transform 120ms ease, visibility 120ms;
+  pointer-events: none;
+}
+
+/* The card sits at the bottom of the chat: lower rows open their tip upward so it is never cut off. */
+.ade-apple-plan-tip[data-up="true"] .ade-apple-plan-tip-pop {
+  top: auto;
+  bottom: calc(100% + 8px);
+  transform: translate(calc(-50% + var(--tip-shift, 0px)), 4px);
+}
+
+[data-theme="light"] .ade-apple-plan-tip-pop { background: #ffffff; color: #3c3850; border-color: rgba(20, 17, 31, 0.1); box-shadow: 0 1px 2px rgba(20, 17, 31, 0.05), 0 20px 40px -18px rgba(20, 17, 31, 0.35); }
+
+.ade-apple-plan-tip:hover .ade-apple-plan-tip-pop,
+.ade-apple-plan-tip:focus-within .ade-apple-plan-tip-pop,
+.ade-apple-plan-tip[data-open="true"] .ade-apple-plan-tip-pop {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(calc(-50% + var(--tip-shift, 0px)), 0);
+  pointer-events: auto;
+}
+
+.ade-apple-plan-tip[data-dismissed="true"] .ade-apple-plan-tip-pop {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.ade-apple-plan-tip-pop ul {
+  list-style: disc;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: normal;
+}
+
+/* "Set it up" for an option that isn't ready: green, underlined, hard to miss. */
+.ade-apple-plan-row-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ade-apple-plan-setup-link,
+.ade-apple-plan-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ade-apple-plan-setup-link {
+  color: var(--ap-live);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ade-apple-plan-text-btn { color: var(--ap-ink-2); }
+.ade-apple-plan-text-btn:hover:not(:disabled) { color: var(--ap-ink); }
+
+.ade-apple-plan-setup {
+  margin: -4px 14px 14px 64px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--ap-hair);
+}
+
+.ade-apple-plan-nowrap { white-space: nowrap; }
+
+.ade-apple-plan-setup ol {
+  list-style: decimal;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding-left: 22px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ap-ink);
+}
+
+.ade-apple-plan-setup li::marker { color: var(--ap-ink-3); font-weight: 600; }
+
+.ade-apple-plan-row-cost {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ade-apple-plan-price {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ap-ink);
+}
+
+.ade-apple-plan-price[data-cost="free"] { color: var(--ap-live); }
+.ade-apple-plan-price[data-cost="credits"] { color: var(--ap-lilac); }
+.ade-apple-plan-price[data-cost="external"] { color: var(--ap-ink-2); font-weight: 500; }
+
+.ade-apple-plan-eta {
+  font-size: 12.5px;
+  color: var(--ap-ink-3);
+}
+
+.ade-apple-plan-off {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ap-warn);
+}
+
+/* An iOS-style radio, filled violet when picked. */
+.ade-apple-plan-radio {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1.5px solid var(--ap-hair-2);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ade-apple-plan-row[data-selected="true"] .ade-apple-plan-radio {
+  border-color: var(--ap-violet);
+  box-shadow: inset 0 0 0 4px var(--ap-surface), inset 0 0 0 10px var(--ap-violet);
+}
+
+.ade-apple-plan-row[data-off="true"] .ade-apple-plan-radio { visibility: hidden; }
+
+/* Footer: remember on the left, the two buttons on the right. */
 
 .ade-apple-plan-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding-top: 2px;
+  gap: 12px;
 }
 
 .ade-apple-plan-remember {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--color-secondary-fg);
+  gap: 8px;
+  min-height: 32px;
+  font-size: 13px;
+  color: var(--ap-ink-2);
   cursor: pointer;
-  user-select: none;
 }
 
 .ade-apple-plan-remember input {
+  width: 16px;
+  height: 16px;
   margin: 0;
-  accent-color: var(--color-accent);
-}
-
-.ade-apple-plan-cap-picker {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--color-secondary-fg);
-}
-
-.ade-apple-plan-cap-picker select {
-  min-height: 36px;
-  padding: 0 6px;
-  border-radius: 5px;
-  border: 1px solid var(--color-border);
-  background: var(--color-bg);
-  color: var(--color-fg);
-  font-size: 12px;
+  accent-color: var(--ap-violet);
 }
 
 .ade-apple-plan-actions {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   margin-left: auto;
 }
 
-.ade-apple-plan-primary-btn {
+.ade-apple-plan-primary-btn,
+.ade-apple-plan-secondary-btn,
+.ade-apple-plan-fix-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  min-height: 36px;
-  padding: 0 12px;
-  border: none;
-  border-radius: 7px;
-  background: var(--color-accent);
-  color: var(--color-accent-fg);
-  font-size: 12px;
+  border-radius: 999px;
+  font-family: inherit;
   font-weight: 600;
   cursor: pointer;
-  transition: filter 110ms ease, opacity 110ms ease;
+  transition: background-color 120ms ease, color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
 }
 
-.ade-apple-plan-primary-btn:hover:not(:disabled) {
-  filter: brightness(1.08);
+.ade-apple-plan-primary-btn {
+  min-height: 38px;
+  padding: 0 18px;
+  border: 0;
+  font-size: 13.5px;
+  color: #fff;
+  background: var(--ap-violet-ink);
+  box-shadow: 0 10px 24px -12px rgba(109, 74, 255, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.2);
 }
 
-.ade-apple-plan-primary-btn:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
+.ade-apple-plan-primary-btn:hover:not(:disabled) { background: var(--ap-violet); }
+/* Can't be pressed yet: still readable, clearly off (the same as on the phone). */
+.ade-apple-plan-primary-btn:disabled { cursor: not-allowed; box-shadow: none; background: rgba(109, 74, 255, 0.3); color: rgba(255, 255, 255, 0.62); }
+[data-theme="light"] .ade-apple-plan-primary-btn:disabled { background: #e4defb; color: #4e3f9e; }
 
 .ade-apple-plan-secondary-btn {
-  display: inline-flex;
-  align-items: center;
-  min-height: 36px;
-  padding: 0 10px;
-  border: 1px solid var(--color-border);
-  border-radius: 7px;
+  min-height: 38px;
+  padding: 0 16px;
+  border: 1px solid var(--ap-hair-2);
+  font-size: 13.5px;
+  color: var(--ap-ink);
   background: transparent;
-  color: var(--color-secondary-fg);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 110ms ease, color 110ms ease;
 }
 
-.ade-apple-plan-secondary-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-  color: var(--color-fg);
+.ade-apple-plan-secondary-btn:hover:not(:disabled) { background: var(--ap-hair); }
+
+.ade-apple-plan-fix-btn {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  font-size: 12.5px;
+  color: var(--ap-lilac);
+  background: rgba(124, 92, 255, 0.16);
 }
 
-.ade-apple-plan-error {
-  padding: 0 12px 10px;
+.ade-apple-plan-fix-btn:hover:not(:disabled) { background: rgba(124, 92, 255, 0.26); }
+
+.ade-apple-plan-primary-btn:focus-visible,
+.ade-apple-plan-secondary-btn:focus-visible,
+.ade-apple-plan-fix-btn:focus-visible,
+.ade-apple-plan-tip-btn:focus-visible,
+.ade-apple-plan-setup-link:focus-visible,
+.ade-apple-plan-text-btn:focus-visible {
+  outline: 2px solid var(--ap-violet, var(--color-accent));
+  outline-offset: 2px;
 }
+
+.ade-apple-plan-error { margin-top: -4px; }
+
+/* Receipts and the expired-options row keep the app's own quiet style. */
 
 .ade-apple-plan-receipt-icon {
   display: inline-flex;
@@ -323,54 +597,70 @@
   color: var(--color-accent-text);
 }
 
-.ade-apple-plan-option input {
-  order: 1;
-  margin: 0;
-  width: 16px;
-  height: 16px;
-  accent-color: var(--color-accent);
-}
-
-.ade-apple-plan-option:has(input:focus-visible) {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
-
-.ade-apple-plan-spend {
-  display: grid;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--color-warning) 9%, transparent);
-  color: var(--color-fg);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.ade-apple-plan-spend .ade-apple-plan-remember {
-  color: inherit;
-  min-height: 32px;
-  font-weight: 550;
-}
-
-.ade-apple-plan-cap-picker, .ade-apple-plan-actions, .ade-apple-plan-recovery {
+.ade-apple-plan-recovery {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
   align-items: center;
-}
-
-.ade-apple-plan-recovery {
+  gap: 8px;
   padding: 8px;
   font-size: 13px;
   color: var(--color-fg);
 }
 
-@container (max-width: 420px) {
-  .ade-apple-plan-remember, .ade-apple-plan-actions { width: 100%; }
-  .ade-apple-plan-primary-btn { flex: 1; justify-content: center; }
+.ade-apple-plan-recovery .ade-apple-plan-secondary-btn {
+  --ap-ink: var(--color-fg);
+  --ap-hair: color-mix(in srgb, var(--color-fg) 8%, transparent);
+  --ap-hair-2: var(--color-border);
+  min-height: 32px;
+}
+
+/* A remembered choice used without a card: one quiet line and Change. */
+.ade-apple-plan-remembered {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+  color: var(--color-fg);
+}
+
+.ade-apple-plan-remembered-text { color: color-mix(in srgb, var(--color-fg) 72%, transparent); }
+
+.ade-apple-plan-remembered .ade-apple-plan-text-btn {
+  --ap-ink: var(--color-fg);
+  --ap-ink-2: var(--color-accent-text);
+  --ap-violet: var(--color-accent-text);
+}
+
+/* Narrow (the smallest composer): price and time drop under the caption so every line stays on one line. */
+@container (max-width: 520px) {
+  /* Title and caption take the full width; price, time and the radio share the line under them. */
+  .ade-apple-plan-row-main { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: 6px; }
+  .ade-apple-plan-row-text { grid-column: 2 / span 2; }
+  .ade-apple-plan-row-cost { grid-column: 2; grid-row: 2; flex-direction: row; align-items: baseline; gap: 10px; text-align: left; }
+  .ade-apple-plan-radio { grid-column: 3; grid-row: 2; }
+  .ade-apple-plan-rec { display: none; }
+  /* Short words beside the radio, so price, time and radio share one line. */
+  .ade-apple-plan-wide-only { display: none; }
+  .ade-apple-plan-narrow-only { display: inline; }
+  /* Set it up opens its own Check again: the row keeps one link so it fits. */
+  .ade-apple-plan-row-links:has(.ade-apple-plan-setup-link) .ade-apple-plan-text-btn { display: none; }
+  .ade-apple-plan-check { flex-wrap: wrap; row-gap: 6px; padding-block: 8px; }
+  .ade-apple-plan-check-label { flex-basis: calc(100% - 30px); }
+  .ade-apple-plan-fix-btn { margin-left: 30px; }
+  /* Set it up steps get the row's full width so each stays one line. */
+  .ade-apple-plan-setup { margin: -4px 8px 12px; padding: 12px 12px; }
+  .ade-apple-plan-setup ol { padding-left: 20px; }
+  .ade-apple-plan-actions { width: 100%; }
+  .ade-apple-plan-primary-btn { flex: 1; }
 }
 
 @media (pointer: coarse) {
-  .ade-apple-plan-cap-picker select, .ade-apple-plan-primary-btn, .ade-apple-plan-secondary-btn, .ade-apple-plan-remember { min-height: 44px; }
+  .ade-apple-plan-primary-btn, .ade-apple-plan-secondary-btn, .ade-apple-plan-remember { min-height: 44px; }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-apple-plan-card * { transition: none !important; }
+}
+

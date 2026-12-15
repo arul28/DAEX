@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
@@ -131,18 +132,17 @@ void blit(const Frame& src, Frame& dst, int x, int y) {
   }
 }
 
-bool savePng(const Frame& frame, const std::wstring& path, std::string* error) {
+static bool encodePng(const Frame& frame, std::vector<uint8_t>& png, std::string* error) {
   if (frame.empty()) {
     if (error) *error = "no frame to save";
     return false;
   }
   ComPtr<IWICImagingFactory> factory;
   HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-  ComPtr<IWICStream> stream;
+  ComPtr<IStream> stream;
   ComPtr<IWICBitmapEncoder> encoder;
   ComPtr<IWICBitmapFrameEncode> frameEncode;
-  if (SUCCEEDED(hr)) hr = factory->CreateStream(&stream);
-  if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+  if (SUCCEEDED(hr)) hr = CreateStreamOnHGlobal(nullptr, TRUE, &stream);
   if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
   if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
   if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(&frameEncode, nullptr);
@@ -156,11 +156,78 @@ bool savePng(const Frame& frame, const std::wstring& path, std::string* error) {
   }
   if (SUCCEEDED(hr)) hr = frameEncode->Commit();
   if (SUCCEEDED(hr)) hr = encoder->Commit();
+  STATSTG stat = {};
+  if (SUCCEEDED(hr)) hr = stream->Stat(&stat, STATFLAG_NONAME);
+  if (SUCCEEDED(hr)) hr = stream->Seek({}, STREAM_SEEK_SET, nullptr);
+  if (SUCCEEDED(hr)) {
+    if (stat.cbSize.HighPart || !stat.cbSize.LowPart) hr = E_FAIL;
+    else {
+      png.resize(stat.cbSize.LowPart);
+      if (stream->Read(png.data(), stat.cbSize.LowPart, nullptr) != S_OK) hr = E_FAIL;
+    }
+  }
   if (FAILED(hr)) {
+    png.clear();
     if (error) *error = "PNG write failed (hr=" + std::to_string(static_cast<long>(hr)) + ")";
     return false;
   }
   return true;
+}
+
+static bool writePng(const std::vector<uint8_t>& png, const std::wstring& path, std::string* error) {
+  HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) {
+    if (error) *error = lastErrorText("PNG open");
+    return false;
+  }
+  DWORD written = 0;
+  bool ok = WriteFile(file, png.data(), static_cast<DWORD>(png.size()), &written, nullptr) && written == png.size();
+  if (!ok && error) *error = lastErrorText("PNG write");
+  CloseHandle(file);
+  return ok;
+}
+
+// Recording samples for idle cuts. Still images need a fingerprint that
+// includes even a one-pixel caret. Interleave four independent FNV chains.
+static std::string fingerprint(const Frame& frame) {
+  constexpr uint64_t prime = 1099511628211ULL;
+  uint64_t h[4] = {14695981039346656037ULL, static_cast<uint64_t>(frame.width),
+                   static_cast<uint64_t>(frame.height), 0};
+  const auto* bytes = frame.bgra.data();
+  size_t i = 0;
+  for (; i + sizeof(h) <= frame.bgra.size(); i += sizeof(h)) {
+    uint64_t words[4];
+    std::memcpy(words, bytes + i, sizeof(words));
+    for (int j = 0; j < 4; ++j) h[j] = (h[j] ^ words[j]) * prime;
+  }
+  uint64_t result = h[0];
+  for (int j = 1; j < 4; ++j) result = (result ^ h[j]) * prime;
+  for (; i < frame.bgra.size(); ++i) result = (result ^ bytes[i]) * prime;
+  char hex[17];
+  std::snprintf(hex, sizeof(hex), "%016llx", result);
+  return hex;
+}
+
+bool StillCapture::save(HWND target, bool reused, const std::wstring& path, Json& metrics, std::string& error) {
+  int64_t start = nowMs();
+  // Never trust a hash collision for identity. Compare first so unchanged
+  // fallback frames need only a memcmp, and hash just the changed frames.
+  bool changed = !reused && (target != window || next.width != latest.width ||
+                              next.height != latest.height || next.bgra != latest.bgra);
+  if (changed) {
+    std::swap(latest, next);
+    window = target;
+    hash = fingerprint(latest);
+    png.clear();
+  }
+  metrics["hashMs"] = nowMs() - start;
+  metrics["frameHash"] = hash;
+  metrics["frameChanged"] = changed;
+  metrics["unchanged"] = !changed;
+  start = nowMs();
+  if (png.empty() && !encodePng(latest, png, &error)) return false;
+  metrics["encodeMs"] = nowMs() - start;
+  return writePng(png, path, &error);
 }
 
 bool saveElementMap(const Frame& frame, const std::vector<MapBox>& boxes, const std::wstring& path,
@@ -216,7 +283,8 @@ bool saveElementMap(const Frame& frame, const std::vector<MapBox>& boxes, const 
   for (size_t i = 3; i < copy.bgra.size(); i += 4) copy.bgra[i] = 255;
   DeleteObject(dib);
   DeleteDC(mem);
-  return savePng(copy, path, error);
+  std::vector<uint8_t> png;
+  return encodePng(copy, png, error) && writePng(png, path, error);
 }
 
 uint64_t frameHash(const Frame& frame) {

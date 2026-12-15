@@ -18,6 +18,7 @@ import {
   normalizeVersion,
   type LayerOffer,
   type UpdateTrack,
+  type UpdatesTelemetryHooks,
 } from "./types";
 
 type RingPinKey = { appId: string; track: UpdateTrack; ringName: string; platform: string };
@@ -138,6 +139,27 @@ export async function setRingLayerOffer(
       .filter((_row, index) => (results[index]?.meta?.changes ?? 0) > 0)
       .map((row) => ({ appId, track, ringName, platform: row.platform, version: offer?.version ?? null })),
   };
+}
+
+/** One control event per changed ring pin: an offer set (keyed by its version) or cleared. */
+export function emitLayerOfferChanges(
+  options: UpdatesTelemetryHooks | undefined,
+  action: "layer_offer_set" | "layer_offer_cleared",
+  key: { appId: string; track: UpdateTrack; ringName: string },
+  changed: readonly LayerOfferChange[],
+  now: number,
+): void {
+  const { appId, track, ringName } = key;
+  for (const change of changed) {
+    options?.onControlEvent?.(
+      null,
+      { action, track, ring: ringName, platform: change.platform },
+      action === "layer_offer_set"
+        ? `${appId}:${track}:${ringName}:${change.platform}:${change.version ?? ""}`
+        : `${appId}:${track}:${ringName}:${change.platform}`,
+      now,
+    );
+  }
 }
 
 /** Platforms whose pins carry fast signed layers; their pins follow the release only when marked auto. */

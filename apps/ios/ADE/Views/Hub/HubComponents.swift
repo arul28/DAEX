@@ -871,6 +871,83 @@ func buildHubProjectPresentation(
   isSwitching: Bool
 ) -> HubProjectPresentation {
   guard let roster else {
+    return makeHubProjectPresentation(project: project, roster: nil, isActive: isActive, isSwitching: isSwitching)
+  }
+  // Rows' "2m ago" labels are minute-bucketed (`hubRelativeTimestamp`), so a
+  // card built from the same inputs in the same minute is the same card.
+  let key = HubProjectPresentationMemoKey(
+    project: project,
+    roster: roster,
+    isActive: isActive,
+    isSwitching: isSwitching,
+    minuteBucket: hubMinuteBucket()
+  )
+  let now = Date()
+  return hubProjectPresentationMemo.value(id: project.id, key: key, isFresh: { $0.isFresh(at: now) }) {
+    HubClockBoundValue(
+      value: makeHubProjectPresentation(project: project, roster: roster, isActive: isActive, isSwitching: isSwitching),
+      chats: roster.chats,
+      now: now
+    )
+  }.value
+}
+
+/// The last card per project id: a Hub rebuild asks for every card, and a
+/// roster delta changes one.
+private let hubProjectPresentationMemo = WorkKeyedLastValueMemo<
+  HubProjectPresentationMemoKey,
+  HubClockBoundValue<HubProjectPresentation>
+>(capacity: 256)
+
+/// A value derived from chats whose board state also reads the clock: a
+/// snooze ends or a scheduled wake passes (`hubChatBoardState`). It is
+/// fresh from when it was made until the earliest such moment still ahead
+/// then; a clock set back before it was made also makes it stale.
+struct HubClockBoundValue<Value> {
+  let value: Value
+  let madeAt: Date
+  let validUntil: Date?
+
+  init(value: Value, chats: [RemoteRosterChat], now: Date) {
+    self.value = value
+    madeAt = now
+    var earliest: Date?
+    for chat in chats {
+      // Matching `isSessionSnoozed` and `workScheduledWakeIsPending`.
+      let snoozeEnds = chat.snoozedUntil.flatMap { workParsedDate($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      let wakeLapses = workParsedDate(chat.nextWakeAt)?.addingTimeInterval(120)
+      for edge in [snoozeEnds, wakeLapses].compactMap({ $0 }) where edge > now {
+        earliest = min(earliest ?? edge, edge)
+      }
+    }
+    validUntil = earliest
+  }
+
+  func isFresh(at now: Date) -> Bool {
+    now >= madeAt && validUntil.map { now < $0 } ?? true
+  }
+}
+
+private struct HubProjectPresentationMemoKey: Equatable {
+  let project: MobileProjectSummary
+  let roster: RemoteRosterProject
+  let isActive: Bool
+  let isSwitching: Bool
+  let minuteBucket: Int
+}
+
+/// The minute `hubRelativeTimestamp` labels are computed for.
+func hubMinuteBucket(_ now: Date = Date()) -> Int {
+  Int(now.timeIntervalSince1970 / 60)
+}
+
+private func makeHubProjectPresentation(
+  project: MobileProjectSummary,
+  roster: RemoteRosterProject?,
+  isActive: Bool,
+  isSwitching: Bool
+) -> HubProjectPresentation {
+  guard let roster else {
     return HubProjectPresentation(
       project: project,
       isActive: isActive,
@@ -1740,7 +1817,7 @@ struct HubChatRow: View, Equatable {
 
           HubStateGlyph(state: row.boardState)
 
-          if let activity = row.activityLabel {
+          HubChatActivityLabel(chatId: row.chat.id, fallbackAt: row.chat.lastActivityAt) { activity in
             Text(activity)
               .font(.adeMono(10.5))
               .foregroundStyle(ADEColor.textMuted)
@@ -1779,6 +1856,28 @@ struct HubChatRow: View, Equatable {
   }
 }
 
+/// A chat row's activity time, kept current from `RosterChatLiveMetaStore`:
+/// a streaming chat's time moves without a roster publish, so the row's own
+/// presentation (built from the published roster) can be behind. Observes
+/// only this chat's box.
+struct HubChatActivityLabel<Label: View>: View {
+  @ObservedObject private var live: RosterChatLiveMetaBox
+  private let fallbackAt: String?
+  private let label: (String) -> Label
+
+  init(chatId: String, fallbackAt: String?, @ViewBuilder label: @escaping (String) -> Label) {
+    _live = ObservedObject(wrappedValue: RosterChatLiveMetaStore.shared.box(for: chatId))
+    self.fallbackAt = fallbackAt
+    self.label = label
+  }
+
+  var body: some View {
+    if let activity = hubRelativeTimestamp(live.lastActivityAt(fallback: fallbackAt)) {
+      label(activity)
+    }
+  }
+}
+
 // MARK: - State cards
 
 struct HubConnectingCard: View {
@@ -1787,7 +1886,7 @@ struct HubConnectingCard: View {
 
   var body: some View {
     VStack(spacing: 16) {
-      ADELoadingStateView(title: "Connecting to your machine…")
+      ADELoadingStateView(title: "Connecting to your computer…")
         .fixedSize(horizontal: false, vertical: true)
       if syncService.tailscaleOffHintVisible {
         ADETailscaleOffHintCard()
@@ -2070,8 +2169,7 @@ private let hubRelativeTimestampCache: NSCache<NSString, NSString> = {
 
 func hubRelativeTimestamp(_ value: String?) -> String? {
   guard let value, !value.isEmpty else { return nil }
-  let minuteBucket = Int(Date().timeIntervalSince1970 / 60)
-  let cacheKey = "\(minuteBucket)|\(value)" as NSString
+  let cacheKey = "\(hubMinuteBucket())|\(value)" as NSString
   if let cached = hubRelativeTimestampCache.object(forKey: cacheKey) {
     return cached as String
   }

@@ -130,6 +130,7 @@ export {
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
   CLOUD_SMALL_FAIR_USE_SENTENCE,
   CLOUD_SMALL_UNLIMITED_SENTENCE,
+  CLOUD_CONNECT_GITHUB_TITLE,
   cloudComputersPhrase,
   computerLimitSentence,
 } from "../../../account-directory/src/cloud/contract";
@@ -1166,11 +1167,35 @@ export function cloudEarnedHoursOf(account: Pick<CloudAccountState, "earnedHours
 
 /**
  * The hours work can still use now: the plan's own left plus earned ones
- * (used after the plan's). The one rule the header ring, the dashboard's
- * forecast, the sizes and the composer read.
+ * (used after the plan's). What the forecast and the composer read; what a
+ * surface shows as left is `cloudHoursShownMilli`.
  */
 export function cloudHoursLeftMilli(account: Pick<CloudAccountState, "hours" | "earnedHours"> | null | undefined): number {
   return finite(account?.hours?.leftMilli) + Math.max(0, cloudEarnedHoursOf(account).leftMilli);
+}
+
+/**
+ * No GitHub yet: the server sends the free plan's credits as 0 until GitHub is
+ * connected. What a surface still shows then, beside the note to connect
+ * first: the catalog's free amount, less what the plan already used this
+ * period (a GitHub disconnected after use), as the account will have them once
+ * it connects. Zeros for every other account, and for a free plan refused on
+ * this computer (connecting GitHub won't bring those credits back).
+ */
+export function cloudCreditsWaitingForGithub(account: CloudAccountState | null | undefined): { leftMilli: number; totalMilli: number } {
+  const none = { leftMilli: 0, totalMilli: 0 };
+  if (!account || account.rules !== "free") return none;
+  const freePlan = cloudFreePlanOf(account);
+  if (freePlan.state === "refused" || freePlan.github?.state !== "no_github") return none;
+  if (finite(account.hours?.includedMilli) > 0) return none;
+  const totalMilli = Math.max(0, finite(cloudCatalogOf(account).plans.free?.includedMilli));
+  const planUsedMilli = Math.max(0, finite(account.hours?.usedMilli) - cloudEarnedHoursOf(account).usedThisPeriodMilli);
+  return { leftMilli: Math.max(0, totalMilli - planUsedMilli), totalMilli };
+}
+
+/** The credits a surface shows as left (the header ring, "Left at this size", what they buy): usable now plus those waiting for GitHub. */
+export function cloudHoursShownMilli(account: CloudAccountState | null | undefined): number {
+  return cloudHoursLeftMilli(account) + cloudCreditsWaitingForGithub(account).leftMilli;
 }
 
 /** The name DAEX shows for a computer it made with no lane name (`cloudMachineCreator`). */

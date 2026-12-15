@@ -170,6 +170,44 @@ export class MachineNotFoundError extends Error {
   }
 }
 
+/**
+ * "No machine is called X", with the one closest name (a typo: "Mac Stuido",
+ * "MacBok") or `cloud` ("clod"), never the whole roster with its keys.
+ */
+export function machineNotFoundMessage(query: string, names: readonly string[]): string {
+  const fold = (text: string) => text.toLowerCase().replace(/[\u2018\u2019']/g, "").replace(/\s+/g, " ").trim();
+  const typed = fold(query);
+  const score = (name: string): number => {
+    const folded = fold(name);
+    // A short typo of a longer name ("MacBok" for "MacBook Air") counts by its start.
+    return Math.min(editDistance(typed, folded), editDistance(typed, folded.slice(0, typed.length + 1)) + 1);
+  };
+  const limit = Math.max(2, Math.floor(typed.length / 3));
+  const ranked = [...new Set(names)].map((name) => ({ name, at: score(name) })).filter((entry) => entry.at <= limit).sort((a, b) => a.at - b.at);
+  const cloudish = editDistance(typed, "cloud") <= 2;
+  const suggestion = cloudish
+    ? ` Did you mean cloud (the ${BRAND.CLOUD_NAME})?`
+    : ranked.length && (ranked.length === 1 || ranked[0]!.at < ranked[1]!.at)
+      ? ` Did you mean "${ranked[0]!.name}"?`
+      : "";
+  return `No machine on your ${BRAND.NAME} account is called "${query}".${suggestion} `
+    + `Use --machine cloud for the ${BRAND.CLOUD_NAME}, or see your machines with ${BRAND.CLI} machines list.`;
+}
+
+function editDistance(left: string, right: string): number {
+  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    let diagonal = previous[0]!;
+    previous[0] = i;
+    for (let j = 1; j <= right.length; j += 1) {
+      const above = previous[j]!;
+      previous[j] = Math.min(previous[j]! + 1, previous[j - 1]! + 1, diagonal + (left[i - 1] === right[j - 1] ? 0 : 1));
+      diagonal = above;
+    }
+  }
+  return previous[right.length]!;
+}
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -743,11 +781,7 @@ export function createMachineConnectionPool(options: MachineConnectionPoolOption
     const fresh = pick(machines, cached !== null);
     if (fresh) return fresh;
     if (cached) return cached;
-    const known = machines.map((candidate) => `${machineName(candidate)} (${candidate.machineKey})`);
-    throw new MachineNotFoundError(
-      trimmed,
-      `No machine on your ${BRAND.NAME} account matches "${trimmed}".${known.length ? ` Machines: ${known.join(", ")}.` : ""}`,
-    );
+    throw new MachineNotFoundError(trimmed, machineNotFoundMessage(trimmed, machines.map((candidate) => machineName(candidate))));
   };
 
   return {

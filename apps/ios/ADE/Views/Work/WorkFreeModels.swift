@@ -896,6 +896,7 @@ struct WorkFreeModelsConsentSheet: View {
           fact("eye", CloudFreeModelsState.sheetLead)
           fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetReceives)
           fact("globe.americas", CloudFreeModelsState.sheetRegion)
+          fact("hand.raised", CloudFreeModelsState.sheetIPhoneTracking)
         }
         if let error {
           Text(error)
@@ -940,6 +941,10 @@ struct WorkFreeModelsConsentSheet: View {
     busy = true
     error = nil
     Task { @MainActor in
+      // Apple's question first, while the line that explains it is still on screen (once;
+      // nothing if already answered): the saved yes lets the chat send at once, and its
+      // first call must not reach the server before the answer does.
+      await CloudSponsoredStore.shared.askTrackingOnce()
       error = await onAgree()
       busy = false
     }
@@ -1038,6 +1043,7 @@ struct WorkFreeModelsLockSheet: View {
   let onDone: () -> Void
   @ObservedObject private var github = GitHubAccountConnection.shared
   @Environment(\.scenePhase) private var scenePhase
+  @State private var providerSignInOpen = false
 
   private static let recheckEvery: Duration = .seconds(30)
 
@@ -1084,8 +1090,19 @@ struct WorkFreeModelsLockSheet: View {
               .disabled(github.connecting)
               .accessibilityIdentifier("Work.FreeModelsLock.ConnectGitHub")
           }
-          WorkSponsoredCTA(title: "OK", primary: lock.reason != CloudFreeModelsLock.noGithub) { onDone() }
+          if lock.reason == CloudFreeModelsLock.tooNew {
+            // A new GitHub account waits for the unlock date; its own provider runs chats now.
+            WorkSponsoredCTA(title: "Sign in to a provider", primary: true) { providerSignInOpen = true }
+              .accessibilityIdentifier("Work.FreeModelsLock.SignInProvider")
+          }
+          WorkSponsoredCTA(
+            title: "OK",
+            primary: lock.reason != CloudFreeModelsLock.noGithub && lock.reason != CloudFreeModelsLock.tooNew
+          ) { onDone() }
             .accessibilityIdentifier("Work.FreeModelsLock.OK")
+        }
+        if lock.reason == CloudFreeModelsLock.noGithub {
+          GitHubSignInInsteadButton()
         }
       }
       .padding(20)
@@ -1096,6 +1113,11 @@ struct WorkFreeModelsLockSheet: View {
     .presentationDragIndicator(.visible)
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(Brand.name) Free Models are locked")
+    .sheet(isPresented: $providerSignInOpen) {
+      NavigationStack {
+        SettingsProviderAccountsPage(syncService: SyncMenuSafePublisher.shared.service)
+      }
+    }
     // Read once on open (the copy may be old), then cheaply while it waits.
     .task {
       SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
@@ -1136,15 +1158,28 @@ struct WorkFreeModelsLockSheet: View {
 }
 
 /// One calm line above the prompt box of a chat that runs an ADE Free Model:
-/// the account is locked (its next request is refused) or throttled for
-/// using them with no card on screen. Nothing otherwise.
+/// the account is locked (its next request is refused), throttled for using
+/// them with no card on screen, or this iPhone hasn't allowed tracking (the
+/// server runs no call for a chat this app watches without it). Nothing otherwise.
 struct WorkFreeModelsChatNotice: View {
   let state: CloudFreeModelsState
+  @ObservedObject private var store = CloudSponsoredStore.shared
 
-  private var line: (symbol: String, text: String)? {
-    if let lock = state.locked { return ("lock.fill", lock.chatLine) }
-    if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine) }
-    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine) }
+  private enum Action { case allowTracking, openSettings }
+
+  private var line: (symbol: String, text: String, action: Action?)? {
+    if let lock = state.locked { return ("lock.fill", lock.chatLine, nil) }
+    // Tracking only matters once the person said yes to these models: before that the sheet asks.
+    if state.granted {
+      if store.tracking == CloudSponsoredTracking.notDetermined {
+        return ("hand.raised", CloudFreeModelsState.trackingAskLine, .allowTracking)
+      }
+      if store.tracking != CloudSponsoredTracking.authorized {
+        return ("hand.raised.slash", CloudFreeModelsState.trackingOffLine, .openSettings)
+      }
+    }
+    if state.throttle == CloudFreeModelsState.paused { return ("pause.circle", CloudFreeModelsState.pausedLine, nil) }
+    if state.throttle != nil { return ("rectangle.on.rectangle", CloudFreeModelsState.throttleLine, nil) }
     return nil
   }
 
@@ -1159,12 +1194,30 @@ struct WorkFreeModelsChatNotice: View {
           .font(.system(size: 12))
           .foregroundStyle(ADEColor.textSecondary)
           .fixedSize(horizontal: false, vertical: true)
+        if let action = line.action {
+          Spacer(minLength: 4)
+          Button(action == .allowTracking ? "Allow" : "Settings") { run(action) }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ADEColor.accent)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("Work.FreeModels.ChatNotice.Tracking")
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(.horizontal, 6)
       .padding(.bottom, 8)
-      .accessibilityElement(children: .combine)
+      // One element to read; with a button, the button stays its own control.
+      .accessibilityElement(children: line.action == nil ? .combine : .contain)
       .accessibilityIdentifier("Work.FreeModels.ChatNotice")
+    }
+  }
+
+  private func run(_ action: Action) {
+    switch action {
+    case .allowTracking:
+      Task { @MainActor in await store.askTrackingOnce() }
+    case .openSettings:
+      if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
     }
   }
 }

@@ -252,13 +252,15 @@ export function LaneMachineChip({
             <PopItem
               icon={<span className="cl-tile" data-tone="cloud"><CloudMark size={14} bold /></span>}
               title={ADE_CLOUD_NAME}
-              sub={adeCloud.unavailableReason ?? adeCloud.detail}
+              sub={adeCloud.unavailableReason ? (adeCloud.onPublish ? "Publish to GitHub first" : adeCloud.unavailableReason) : adeCloud.detail}
               subTone={adeCloud.unavailableReason ? "warn" : undefined}
               selected={cloudSelected}
-              disabled={Boolean(adeCloud.unavailableReason)}
+              disabled={Boolean(adeCloud.unavailableReason) && !adeCloud.onPublish}
               hint={adeCloud.unavailableReason ?? "The lane gets a new computer of its own. It sleeps when idle."}
               onSelect={() => {
-                adeCloud.onSelect();
+                // Not on GitHub: the row opens Publish to GitHub, its way through.
+                if (adeCloud.unavailableReason) adeCloud.onPublish?.();
+                else adeCloud.onSelect();
                 close();
               }}
             />

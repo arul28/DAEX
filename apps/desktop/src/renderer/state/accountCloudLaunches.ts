@@ -1,3 +1,4 @@
+import { trustedGithubPageUrl } from "../../shared/github/githubDirectStateCopy";
 import { sameRepositoryNow } from "./accountProjectListStore";
 import { useSyncExternalStore } from "react";
 import {
@@ -40,6 +41,8 @@ export type AccountCloudLaunchEntry = {
   messages: CloudLaunchMessage[];
   /** The start failed before the server kept anything: the message is not sent. */
   startError: string | null;
+  /** Optional safe GitHub fix link sent by the server (e.g. `Select repo on GitHub` / `Install on GitHub`). */
+  startErrorAction?: { label: string; url: string } | null;
   /**
    * The start's answer never came (no answer, or a server error such as a
    * gateway timeout), with its error. The server may have kept the start and
@@ -517,6 +520,19 @@ function statusOf(error: unknown): number | null {
   return typeof status === "number" ? status : null;
 }
 
+/** Extracts a safe `https://github.com/...` action link from a `CloudApiError` refusal (`installUrl` + `actionLabel`). */
+function startErrorActionOf(error: unknown): { label: string; url: string } | null {
+  if (!error || typeof error !== "object") return null;
+  const detail = (error as { detail?: unknown }).detail;
+  if (!detail || typeof detail !== "object") return null;
+  const rawUrl = (detail as { installUrl?: unknown }).installUrl;
+  const url = typeof rawUrl === "string" ? trustedGithubPageUrl(rawUrl) : null;
+  if (!url) return null;
+  const rawLabel = (detail as { actionLabel?: unknown }).actionLabel;
+  const label = typeof rawLabel === "string" && rawLabel.trim() ? rawLabel.trim() : "Open on GitHub";
+  return { label, url };
+}
+
 async function runStart(launchId: string, request: CloudLaunchStartRequest, retry = false): Promise<void> {
   const api = bridge();
   if (!api) return;
@@ -526,7 +542,7 @@ async function runStart(launchId: string, request: CloudLaunchStartRequest, retr
     const record = await api.start(retry ? { ...request, retry: true } : request);
     startsInFlight.delete(launchId);
     if (accountEpoch !== epoch) return;
-    patchEntry(launchId, { record, startError: null, answerLost: null });
+    patchEntry(launchId, { record, startError: null, startErrorAction: null, answerLost: null });
   } catch (error) {
     startsInFlight.delete(launchId);
     if (accountEpoch !== epoch) return;
@@ -536,10 +552,10 @@ async function runStart(launchId: string, request: CloudLaunchStartRequest, retr
     // The card stays in progress and the poll reads the launch by id.
     const status = statusOf(error);
     if (status !== null && (status === 0 || status >= 500)) {
-      patchEntry(launchId, { answerLost: message, startError: null });
+      patchEntry(launchId, { answerLost: message, startError: null, startErrorAction: null });
     } else {
       captureCloudComputerCreate({ outcome: "failed", ...classifyCloudCreateFailure(error) });
-      patchEntry(launchId, { startError: message, answerLost: null });
+      patchEntry(launchId, { startError: message, startErrorAction: startErrorActionOf(error), answerLost: null });
     }
   }
 }
@@ -549,7 +565,7 @@ export async function retryAccountCloudLaunch(launchId: string): Promise<void> {
   const entry = snapshot.entries.find((candidate) => candidate.launchId === launchId);
   const request = entry?.request ?? entry?.record?.request ?? null;
   if (!entry || !request) return;
-  patchEntry(launchId, { startError: null, answerLost: null, record: entry.record ? { ...entry.record, state: "making", error: null } : null });
+  patchEntry(launchId, { startError: null, startErrorAction: null, answerLost: null, record: entry.record ? { ...entry.record, state: "making", error: null } : null });
   const ready = await withSentFiles(launchId, request);
   if (ready) await runStart(launchId, ready, entry.record != null);
 }

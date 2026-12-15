@@ -590,12 +590,26 @@ enum SyncDomain: String, CaseIterable, Hashable {
 
 enum SyncHydrationMessaging {
   static let initialData = "Syncing initial data..."
-  static let waitingForProjectData = "Waiting for the machine to sync project data..."
-  static let projectDataTimeout = "Timed out waiting for the machine to sync project data. Try reconnecting."
+  static let waitingForProjectData = "Waiting for the computer to sync project data..."
+  static let projectDataTimeout = "Timed out waiting for the computer to sync project data. Try reconnecting."
 
   /// A load that stopped only because the project's data has not arrived.
   static func isWait(_ message: String?) -> Bool {
     message?.trimmingCharacters(in: .whitespacesAndNewlines) == waitingForProjectData
+  }
+
+  /// A load refused only because the machine link is not live (still
+  /// connecting, reconnecting, or down). That is connection state, which the
+  /// header already shows: it must never read as "Couldn't load". Host-side
+  /// upstream errors such as "Can't reach GitHub..." must stay real failures.
+  static func isConnectivityRefusal(_ message: String?) -> Bool {
+    guard let raw = message?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return false }
+    let lowered = raw.lowercased()
+    return lowered == "not_connected"
+      || lowered.contains("requires a live connection")
+      || lowered.contains("can’t reach the machine") || lowered.contains("can't reach the machine")
+      || lowered.contains("can’t reach your machine") || lowered.contains("can't reach your machine")
+      || lowered.contains("can’t reach this machine") || lowered.contains("can't reach this machine")
   }
 }
 
@@ -639,7 +653,7 @@ struct SyncDomainFailureNotice: Equatable {
 extension SyncDomainStatus {
   /// Inline notice when the domain is in `.failed` but cached rows may still render (no empty-state card).
   func inlineHydrationFailureNotice(for domain: SyncDomain) -> SyncDomainFailureNotice? {
-    guard phase == .failed else { return nil }
+    guard phase == .failed, !SyncHydrationMessaging.isConnectivityRefusal(lastError) else { return nil }
     let raw = lastError?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let normalized = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     let title: String
@@ -655,8 +669,8 @@ extension SyncDomainStatus {
     }
     return SyncDomainFailureNotice(
       title: title,
-      message: "\(Brand.name) couldn't get fresh \(domain.contentNoun) from your machine. You're seeing the ones it loaded last.",
-      nextAction: "Tap Retry to load them again.\nIf it keeps failing, check the machine in Settings.",
+      message: "\(Brand.name) couldn't get fresh \(domain.contentNoun) from your computer. You're seeing the ones it loaded last.",
+      nextAction: "Tap Retry to load them again.\nIf it keeps failing, check the computer in Settings.",
       technicalDetail: normalized.isEmpty ? nil : normalized
     )
   }
@@ -6226,6 +6240,8 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   var rowsTruncated: Int? = nil
   /// `tool_handoff` / `browser_login_handoff`: the hold the card is about.
   var toolHold: AgentChatAdeCardToolHold? = nil
+  /// `apple_phone_link`: the link the phone opens ("Open on this iPhone").
+  var phoneLink: AgentChatAdeCardPhoneLink? = nil
 
   /// Last-resort body for a payload that could not be decoded at all.
   static let empty = AgentChatAdeCardPayload()
@@ -6233,7 +6249,7 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
   private enum CodingKeys: String, CodingKey {
     case cardId, variant, state, title, subtitle
     case metrics, rows, progress, navTarget, actions, fallbackText, turnId
-    case durationMs, degradedReason, stale, rowsTruncated, toolHold
+    case durationMs, degradedReason, stale, rowsTruncated, toolHold, phoneLink
   }
 
   init() {}
@@ -6257,12 +6273,31 @@ struct AgentChatAdeCardPayload: Decodable, Equatable {
     stale = try? container.decodeIfPresent(Bool.self, forKey: .stale)
     rowsTruncated = try? container.decodeIfPresent(Int.self, forKey: .rowsTruncated)
     toolHold = try? container.decodeIfPresent(AgentChatAdeCardToolHold.self, forKey: .toolHold)
+    phoneLink = try? container.decodeIfPresent(AgentChatAdeCardPhoneLink.self, forKey: .phoneLink)
   }
 }
 
 /// A person's hold on one of the chat's tools (`AdeCardToolHold` in
 /// `shared/adeCard.ts`). Field by field, so a newer host's extra or retyped
 /// field drops that field, never the card.
+/// `apple_phone_link`'s link, raw. `WorkApplePhoneLink` checks it before use.
+struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
+  var kind: String? = nil
+  var url: String? = nil
+  var laneId: String? = nil
+  var expiresAt: String? = nil
+
+  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    kind = try? container.decodeIfPresent(String.self, forKey: .kind)
+    url = try? container.decodeIfPresent(String.self, forKey: .url)
+    laneId = try? container.decodeIfPresent(String.self, forKey: .laneId)
+    expiresAt = try? container.decodeIfPresent(String.self, forKey: .expiresAt)
+  }
+}
+
 struct AgentChatAdeCardToolHold: Decodable, Equatable {
   var holdId: String?
   var kind: String?
@@ -8527,6 +8562,12 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
   /// this row (`workOverlayChatLaunches`). Never on the wire — not in
   /// `CodingKeys` — and nil for every ordinary session.
   var launchRail: [ChatLaunchRailSegment]? = nil
+  /// Client-only: true when this row was projected from a remote/active roster
+  /// (`RemoteRosterChat.asTerminalSessionSummary`) rather than hydrated from
+  /// the local database, so its Work row reads streaming live meta from
+  /// `RosterChatLiveMetaStore` without waiting for a roster publish. Never on
+  /// the wire — not in `CodingKeys`.
+  var isRosterProjected: Bool = false
 
   /// True when this row is a chat the CTO spawned. The host only stamps
   /// `parentIdentityKey` when there genuinely is a parent, so the key alone is
@@ -8607,7 +8648,8 @@ struct TerminalSessionSummary: Codable, Identifiable, Equatable {
       lhs.modelHandoffHistory == rhs.modelHandoffHistory,
       lhs.toolUse == rhs.toolUse,
       lhs.currentTurnStartedAt == rhs.currentTurnStartedAt,
-      lhs.launchRail == rhs.launchRail
+      lhs.launchRail == rhs.launchRail,
+      lhs.isRosterProjected == rhs.isRosterProjected
     else { return false }
     return true
   }
@@ -10960,6 +11002,8 @@ extension MobileUsageResetCreditGroup {
 struct MobileUsageProviderStatus: Codable, Equatable {
   var state: String
   var lastSuccessAt: String?
+  /// Last poll that still had a reading to show (fresh or carried). Older hosts omit it.
+  var lastReadingAt: String?
   var source: String?
   var updatedAt: String?
   var lastAttemptAt: String?

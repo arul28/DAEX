@@ -1,3 +1,5 @@
+import { base64ToBytes } from "../../lib/base64";
+import { compactChatCaches } from "../../lib/chatCacheCompaction";
 import { peekLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { describeMachineUpdatingDetail } from "../../../shared/machineUpdating";
 import { machineUpdatingVerdictForTargetNow } from "../remoteTargets/useMachineUpdatingState";
@@ -6,7 +8,7 @@ import { clearActiveSponsoredChatContext, setActiveSponsoredChatContext } from "
 import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from "./sponsored/sponsoredTurn";
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
-import { ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
+import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
 import { cloudChatFreeDefaultModelId, isFreeModelId } from "../../../shared/freeModels";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -256,6 +258,7 @@ import {
   type AgentChatPromptHistoryEntry,
 } from "./chatPromptHistory";
 import { ChatLifecyclePill } from "./ChatLifecyclePill";
+import { ChatReportingMenu } from "./ChatReportingMenu";
 import { ChatSubagentTakeoverBanner } from "./ChatSubagentTakeoverBanner";
 import { resolveModelDescriptorWithRuntimeCatalog, resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { latestContextUsageInput, toUsageViewModel, type ContextUsageViewModel } from "./usage/contextUsageModel";
@@ -275,6 +278,7 @@ import { familiesFromStatus, familiesWithoutRuntime } from "../shared/ModelPicke
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
 import {
   AgentChatMessageList,
+  chatOpensAtTail,
   ChatInfoHostContext,
 } from "./AgentChatMessageList";
 import {
@@ -296,6 +300,7 @@ const FallbackChainEditor = lazy(() =>
 import { FallbackChainMark, FallbackChainRow } from "./fallbackChain/FallbackChainMark";
 import { ChatWorkspacePathProvider, useWorkspacePathOpener } from "./chatWorkspacePaths";
 import { ChatRuntimeScopeProvider, useChatScopeDerivation } from "./ChatRuntimeScope";
+import { ChatPaneRenderBoundary } from "./ChatRenderBoundary";
 import { ChatActionsToggleBadge } from "./ChatActionsToggleBadge";
 import { chatApiPin, chatComputerAwayFailure, chatReadFailure, requireChatPin, withChatPin, type ChatReadFailure } from "./chatMachinePin";
 import { beginChatSendTiming, noteChatSendBubbleShown, noteChatSendTimingEvent, type ChatSendTimingHandle } from "./chatSendTiming";
@@ -368,7 +373,7 @@ import {
   settleChatHistoryRead,
   trimChatEventHistory,
 } from "./chatHistoryWindow";
-import { laneDisplayName } from "../../../shared/laneDisplayName";
+import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
 /** No nesting to resolve in the pane's own shell filter: one hop, the chat. */
 const NO_NESTING: ReadonlyMap<string, string> = new Map();
 /** A pane locked to one chat has no spawned children in its session list. */
@@ -497,6 +502,7 @@ import {
 } from "./closingPendingInputs";
 import { useComposerSendStart } from "./useComposerSendStart";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { useFreeModelsDraft } from "./useFreeModelsDraft";
 import { useModelUpgradeSuggestion } from "./useModelUpgradeSuggestion";
@@ -550,6 +556,17 @@ import { ComposerNoticeStack, ProviderSignInCardHolder, ProviderSignInStrip } fr
 import { CHAT_AUTH_RECOVERED_EVENT, CHAT_AUTH_RETRY_REJECTED_EVENT, CHAT_RETRY_AUTH_TURN_EVENT } from "./AgentCliAuthCard";
 import { rootAppStoreApi, selectActiveProjectRoot, selectActiveProjectStateKey, useAppStore, useRootAppStore, type WorkDraftCloudTarget } from "../../state/appStore";
 import { useWorkDraftLaneRequest } from "./useWorkDraftLaneRequest";
+import { useHomePromptHandoff } from "./useHomePromptHandoff";
+import { HomeSendCover } from "./HomeSendCover";
+import { matchesHomePromptProjectTarget, peekHomePromptHandoff, type HomePromptHandoffTarget } from "../../lib/homePromptHandoff";
+import {
+  nextStashedPreHandoffDraftId,
+  popStashedPreHandoffDraft,
+  pushStashedPreHandoffDraft,
+  removeStashedPreHandoffDraft,
+  type StashedPreHandoffDraft,
+} from "./homeHandoffDraftStash";
+
 import { cancelWorkDraftLaneRequest, type WorkDraftModelRequest } from "../../lib/workDraft";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget, type HarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { isDefaultProviderInstanceId } from "../../../shared/types/providerInstances";
@@ -634,6 +651,7 @@ import { releaseDeletedTerminalIds, rememberKnownTerminalId } from "./knownTermi
 import {
   collectDraftVisualAttachmentPaths,
   useDraftAttachmentTransfer,
+  isPortableDraftAttachment,
 } from "./draftAttachmentTransfer";
 import { chatNoticeReducer, noticeForChat, shownChatNotice, type ChatNotice } from "./chatNotice";
 import { chatQueueMachineKey, isCloudChatPin, isCloudPin, noteQueuedChatPicksSent, queuedSendSettings, savedChatComputerGone, savedChatLocation } from "../../state/cloudSavedChats";
@@ -714,6 +732,8 @@ import { getProjectConfigCached, onProjectConfigChanged } from "../../lib/projec
 import {
   clearCachedBundledSummary,
   consumePendingOpenBundleSummary,
+  remoteHistoryFreshMs,
+  shareOpeningHistory,
   invalidateRecentChatHistoryEvents,
   publishRecentChatHistoryEvents,
   readChatHistoryWithRemoteOpenBundle,
@@ -1677,6 +1697,7 @@ const OLDER_HISTORY_CURSOR_RECOVERY_INTERVAL_MS = 15_000;
 const OLDER_HISTORY_FAR_REREAD_PAGES = 32;
 
 const MAX_RETAINED_CHAT_SESSION_HISTORIES = 6;
+const LOCAL_CHAT_OPEN_TAIL_EVENTS = 120;
 /**
  * The chats a pane showed last, before the one on screen. Each keeps its
  * resident window at the selected-chat caps, so a switch back to it paints
@@ -1709,7 +1730,7 @@ const MAX_SELECTED_CHAT_SESSION_EVENTS = 20_000;
 // were never cached at all (every switch paid a full transcript re-read).
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_PER_SESSION = MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES;
 const MAX_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 24 * 1024 * 1024;
-const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 12 * 1024 * 1024;
+const IDLE_AGENT_CHAT_VIEW_CACHE_BYTES_TOTAL = 2 * 1024 * 1024;
 const IDLE_VIEW_CACHE_RECLAIM_DELAY_MS = 20_000;
 /**
  * The base wait before the active-turn loop re-reads a transcript when NOTHING
@@ -1814,7 +1835,7 @@ function chatLaunchLaneConfigFromDraft(config: NewLaneDraftConfig): ChatLaunchLa
 
 /** The lane menu's one-line definition of the row under the pointer or the arrow keys. */
 function describeDraftLaneRow(row: { isAutoCreate: boolean; isPrimary: boolean }): string {
-  if (row.isAutoCreate) return "A new branch and folder, so agents never collide.";
+  if (row.isAutoCreate) return "New branch and worktree";
   if (row.isPrimary) return "Your project folder, on the branch checked out now.";
   return "Keep working in this lane's folder and branch.";
 }
@@ -2377,6 +2398,7 @@ function cancelIdleViewCacheReclaim(): void {
 }
 
 function trimIdleAgentChatSessionViewCache(): void {
+  compactChatCaches();
   if (!AGENT_CHAT_VIEW_CACHE_ENABLED || agentChatSessionViewCacheBySessionId.size <= 1) return;
   let totalBytes = 0;
   for (const entry of agentChatSessionViewCacheBySessionId.values()) totalBytes += entry.estimatedBytes;
@@ -4665,6 +4687,38 @@ type UnsentSendRestore = {
   builtInBrowserContextItems: BuiltInBrowserContextItem[];
 };
 
+/** Builds a draft's saved copy, at save time, from one render's fields. */
+type ComposerDraftSnapshotBuilder = (
+  overrideText?: string,
+  overrideUpdatedAt?: string,
+  overrideKeepsMachineDefaults?: boolean,
+) => ComposerDraftStorageSnapshot;
+
+/** What a draft launch sent, to take out of a save of those keys queued before the box let go of it. */
+type SentDraftItemsClear = {
+  storageKeys: ReadonlySet<string>;
+  /** The builder of the render before the clear: only a save it built is stale. */
+  staleBuild: ComposerDraftSnapshotBuilder | null;
+  clear: (saved: ComposerDraftStorageSnapshot) => ComposerDraftStorageSnapshot;
+};
+
+/** A queued draft save's copy, without what a launch just sent when the save predates the clear. */
+function resolveQueuedDraftSnapshot(
+  pending: {
+    storageKey: string;
+    text: string;
+    editedAtMs: number;
+    keepsMachineDefaults: boolean;
+    snapshot: ComposerDraftStorageSnapshot | null;
+    buildSnapshot: ComposerDraftSnapshotBuilder;
+  },
+  sent: SentDraftItemsClear | null,
+): ComposerDraftStorageSnapshot {
+  if (pending.snapshot) return pending.snapshot;
+  const built = pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+  return sent?.storageKeys.has(pending.storageKey) && pending.buildSnapshot === sent.staleBuild ? sent.clear(built) : built;
+}
+
 /** False when the storage refused it (full). */
 function writeComposerDraftSnapshot(storageKey: string, snapshot: ComposerDraftStorageSnapshot): boolean {
   try {
@@ -5123,7 +5177,7 @@ async function readMachineFile(filePath: string, pin: OpenProjectBinding | null)
   if (!match) throw new Error(`${BRAND.NAME} couldn't read the file on this machine`);
   const body = match[3] ?? "";
   const bytes = match[2]
-    ? Uint8Array.from(atob(body), (char) => char.charCodeAt(0))
+    ? base64ToBytes(body)
     : new TextEncoder().encode(decodeURIComponent(body));
   return { bytes, contentType: match[1] || "application/octet-stream" };
 }
@@ -5162,7 +5216,21 @@ function draftTextLeftAfterSend(current: string, submitted: string, edit?: Submi
   return `${placeholders}${left}`;
 }
 
-export function AgentChatPane({
+/**
+ * Every host (Work, CTO, Browser, personal chats, bots) gets the same
+ * containment: a chat that throws while drawing shows a card in this pane, and
+ * whatever the host draws around the pane (the Work sidebar and session list)
+ * keeps working. Opening another chat resets it.
+ */
+export function AgentChatPane(props: React.ComponentProps<typeof AgentChatPaneContent>) {
+  return (
+    <ChatPaneRenderBoundary sessionId={props.lockSessionId ?? props.initialSessionId ?? null}>
+      <AgentChatPaneContent {...props} />
+    </ChatPaneRenderBoundary>
+  );
+}
+
+function AgentChatPaneContent({
   laneId,
   laneLabel,
   initialSessionId,
@@ -6038,9 +6106,19 @@ export function AgentChatPane({
     editedAtMs: number;
     keepsMachineDefaults: boolean;
     snapshot: ComposerDraftStorageSnapshot | null;
-    buildSnapshot: (overrideText?: string, overrideUpdatedAt?: string, overrideKeepsMachineDefaults?: boolean) => ComposerDraftStorageSnapshot;
+    buildSnapshot: ComposerDraftSnapshotBuilder;
   } | null>(null);
-  const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; promise: Promise<boolean> }>>(new Map());
+  /**
+   * The items a draft launch just sent, removed from a save of those draft
+   * keys queued before the box let go of them. The post-send text clear queues
+   * a save built from the render before the files left the box (`staleBuild`);
+   * the flush when the pane moves to the new chat would otherwise write the
+   * sent files back into the draft. A save built after that render (a restore
+   * of a failed launch, a new file) is left alone.
+   */
+  const sentDraftItemsClearRef = useRef<SentDraftItemsClear | null>(null);
+  const composerDraftBuildRef = useRef<ComposerDraftSnapshotBuilder | null>(null);
+  const inFlightHistoryBySessionRef = useRef<Map<string, { routeKey: string | null; connectionMark: string; accountGeneration?: number; promise: Promise<boolean> }>>(new Map());
   const latestComposerDraftSnapshotRef = useRef<{
     storageKey: string;
     snapshot: ComposerDraftStorageSnapshot;
@@ -6159,6 +6237,7 @@ export function AgentChatPane({
   const devinCloudLaunchInFlightRef = useRef(false);
   /** Reused when the user retries the same failed cloud draft so Cursor adopts instead of duplicating. */
   const cursorCloudIdempotencyByDraftRef = useRef(new Map<string, string>());
+  const pendingReportingChanges = useRef(new Set<string>());
   const cursorCloudBackfillAttemptedRef = useRef(new Set<string>());
   const devinCloudBackfillAttemptedRef = useRef(new Set<string>());
   // Devin cloud composer state: armed by the "Devin Cloud" machine row. The
@@ -9709,27 +9788,29 @@ export function AgentChatPane({
     return { parentId, parentTitle };
   }, [selectedSession?.orchestrationParentSessionId, selectedSession?.sessionId, sessions, sessionTitleById]);
   // Where a chat that reports back reports: its parent chat, or the CTO (or a
-  // scout), which lives on its own page and is in no session list. A chat that
-  // does not report back (a peer) gets no parent link: its Work row's hover
-  // card says who started it.
+  // scout), which lives on its own page. A peer keeps its link for handback.
   const reportingParentBotId = selectedSession?.parentIdentityKey === "cto"
     ? selectedSession.parentBotId ?? null
     : null;
   const reportingParentBot = useBot(reportingParentBotId);
   const reportingTo = useMemo((): {
+    name: string;
     label: string;
     title: string;
     target: { kind: "chat"; parentId: string } | { kind: "page"; route: string };
     unavailableReason: string | null;
   } | null => {
-    if (!spawnLineage || selectedSession?.spawnKind !== "subagent") return null;
+    if (!spawnLineage || (selectedSession?.spawnKind !== "subagent" && selectedSession?.spawnKind !== "peer")) return null;
+    const reporting = selectedSession.spawnKind === "subagent";
+    const prefix = reporting ? "Reporting to" : "Started by";
     if (selectedSession.parentIdentityKey === "cto") {
       const name = reportingParentBotId
         ? reportingParentBot?.name ?? `the ${BRAND.BOT_NOUN}`
         : "the CTO";
       return {
-        label: `Reporting to ${name}`,
-        title: `This chat reports back to ${name}. Open ${name}.`,
+        name,
+        label: `${prefix} ${name}`,
+        title: `Open ${name}`,
         target: { kind: "page", route: reportingParentBotId ? scoutRoute(reportingParentBotId) : "/cto" },
         unavailableReason: null,
       };
@@ -9741,12 +9822,12 @@ export function AgentChatPane({
     const parentKnown = Boolean(spawnLineage.parentTitle)
       || parseForeignCallerSessionId(spawnLineage.parentId) != null;
     const unavailableReason = selectedSession.orchestrationParentReachable === false && !parentKnown
-      ? "The chat it reports to is no longer available."
+      ? "The parent chat is no longer available."
       : null;
     return {
-      label: `Reporting to ${name}`,
-      title: unavailableReason
-        ?? (spawnLineage.parentTitle ? `This chat reports back to "${spawnLineage.parentTitle}". Open it.` : "This chat reports back to its parent chat. Open it."),
+      name,
+      label: `${prefix} ${name}`,
+      title: unavailableReason ?? `Open ${spawnLineage.parentTitle ?? "parent chat"}`,
       target: { kind: "chat", parentId: spawnLineage.parentId },
       unavailableReason,
     };
@@ -11158,7 +11239,7 @@ export function AgentChatPane({
 
   const loadHistory = useCallback(async (
     sessionId: string,
-    options?: { force?: boolean; skipIfInFlight?: boolean; pin?: OpenProjectBinding | null },
+    options?: { force?: boolean; skipIfInFlight?: boolean; pin?: OpenProjectBinding | null; openingTile?: boolean },
   ): Promise<boolean> => {
     // Freeze routing for this request. Reading chatRuntimePinRef after an await
     // can cross a project transition and splice the result into the wrong chat.
@@ -11166,12 +11247,17 @@ export function AgentChatPane({
       ? options.pin ?? null
       : chatRuntimePinRef.current;
     const historyRouteKey = historyPin?.key ?? activeProjectBindingKeyRef.current;
+    const connectionMark = historyPin?.kind === "remote" ? remoteConnectionMarkNow(historyPin.targetId) : "";
+    const account = historyPin?.kind === "remote" ? accountReadStamp() : null;
+    const stillCurrent = () => !account || isAccountReadCurrent(account);
     // Dedupe concurrent non-forced history reads (and deferred mount reconcile
     // timers via `skipIfInFlight`) while an `openBundle` / `getEventHistory`
     // RPC is already in flight for the same session and machine. Explicit
-    // `force: true` recovery/reconnect reads always run a fresh request.
+    // forced reads for navigation or invalidation still start a fresh request.
     const existingInFlight = inFlightHistoryBySessionRef.current.get(sessionId);
-    if ((!options?.force || options?.skipIfInFlight) && existingInFlight && existingInFlight.routeKey === historyRouteKey) {
+    if ((!options?.force || options?.skipIfInFlight) && existingInFlight
+      && existingInFlight.routeKey === historyRouteKey && existingInFlight.connectionMark === connectionMark
+      && existingInFlight.accountGeneration === account?.generation) {
       return existingInFlight.promise;
     }
     if (options?.force) {
@@ -11262,15 +11348,27 @@ export function AgentChatPane({
       };
       try {
         if (typeof agentChatApiRef.current.getEventHistory === "function") {
-          const resolvedPin = chatApiPin(historyPin, isBoundScopePaneRef.current);
-          const readSnapshot = (resumeFrom: typeof resume) => withChatPin(resolvedPin, (chatPin) =>
+          const resolvedPin = requireChatPin(chatApiPin(historyPin, isBoundScopePaneRef.current));
+          // At the bottom, draw a local tile from a tail. Keep the same
+          // window on a quick return so the refresh doesn't prepend history
+          // before paint. Larger windows, scroll restores, remote reads and
+          // recovery still get the normal budget. The list pages older rows
+          // in at idle or immediately if this doesn't fill the viewport.
+          const heldCount = eventsBySessionRef.current[sessionId]?.length ?? 0;
+          const openTail = resolvedPin?.kind === "local"
+            && options?.openingTile
+            && !isBoundScopePaneRef.current
+            && (heldCount === 0 || (heldCount === LOCAL_CHAT_OPEN_TAIL_EVENTS && olderHistoryCursorRef.current[sessionId] != null))
+            && typeof agentChatApiRef.current.getEventHistoryPage === "function"
+            && chatOpensAtTail(sessionId);
+          const readSnapshot = (resumeFrom: typeof resume) =>
             readChatHistoryWithRemoteOpenBundle({
               api: agentChatApiRef.current,
-              chatPin,
+              chatPin: resolvedPin,
               sessionId,
               laneId,
               projectRoot,
-              maxEvents: INITIAL_SELECTED_CHAT_HISTORY_EVENTS,
+              maxEvents: openTail ? LOCAL_CHAT_OPEN_TAIL_EVENTS : INITIAL_SELECTED_CHAT_HISTORY_EVENTS,
               maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
               resumeFrom,
               includeSummary: true,
@@ -11278,13 +11376,22 @@ export function AgentChatPane({
                 bundledSummarySeen = true;
                 bundledSummaryValue = summary;
               },
-            }),
-          );
-          // Diagnostics: the last read's ask and answer, for a probe of a chat
-          // open (counts only; each read replaces the previous pair).
-          markChatHistoryRead("asked", { resume: resume !== null });
-          let snapshot: AgentChatEventHistorySnapshot = await readSnapshot(resume);
-          markChatHistoryRead("answered", { resume: resume !== null, events: snapshot?.events?.length ?? 0 });
+            });
+          const read = async () => {
+            markChatHistoryRead("asked", { resume: resume !== null });
+            const snapshot = await readSnapshot(resume);
+            markChatHistoryRead("answered", { resume: resume !== null, events: snapshot?.events?.length ?? 0 });
+            return { snapshot, summary: bundledSummarySeen ? bundledSummaryValue : undefined };
+          };
+          const result = historyPin?.kind === "remote" && !isBoundScopePane && options?.skipIfInFlight
+            ? await shareOpeningHistory(JSON.stringify([account?.generation, historyRouteKey, connectionMark, sessionId, resume]), read)
+            : await read();
+          if (!stillCurrent()) return false;
+          if (result.summary !== undefined) {
+            bundledSummarySeen = true;
+            bundledSummaryValue = result.summary;
+          }
+          let snapshot: AgentChatEventHistorySnapshot = result.snapshot;
           if (resume && snapshot?.sessionId === sessionId && snapshot.resumedFromOffset === resume.offset) {
             // The delta opens with the last event this pane already had; if that
             // seam is gone (the view was trimmed or replaced meanwhile), read
@@ -11296,6 +11403,7 @@ export function AgentChatPane({
               resumed = true;
             } else {
               snapshot = await readSnapshot(null);
+              if (!stillCurrent()) return false;
             }
           }
           if (snapshot?.sessionId === sessionId && typeof snapshot.tailEndOffset === "number" && typeof snapshot.historyGeneration === "number") {
@@ -11331,6 +11439,7 @@ export function AgentChatPane({
       } catch {
         usedSnapshotPath = false;
       }
+      if (!stillCurrent()) return false;
       if (!usedSnapshotPath && isBoundScopePane) {
         // The terminal-session fallback below reads the project's runtime,
         // which has never heard of a personal chat.
@@ -11358,6 +11467,7 @@ export function AgentChatPane({
         historyResumeBySessionRef.current.delete(sessionId);
       }
 
+      if (!stillCurrent()) return false;
       // The view moved in the chat's history while this read was out (a jump
       // to a search hit, say): the read's tail would undo that move.
       if ((historyNavigationBySessionRef.current.get(sessionId) ?? 0) !== navigationAtStart) return false;
@@ -11419,7 +11529,7 @@ export function AgentChatPane({
       setOlderHistoryErrorBySession((prev) => (
         prev[sessionId] ? { ...prev, [sessionId]: null } : prev
       ));
-      const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged);
+      const sharedTail = publishRecentChatHistoryEvents(historyRouteKey, sessionId, merged, usedSnapshotPath ? connectionMark : undefined);
       resolvePendingEvents(sharedTail);
       const sessionSummary = sessionsRef.current.find((entry) => entry.sessionId === sessionId)
         ?? (initialSessionSummary?.sessionId === sessionId ? initialSessionSummary : null);
@@ -11480,7 +11590,7 @@ export function AgentChatPane({
     })();
 
     if (!settled) {
-      inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, promise: task });
+      inFlightHistoryBySessionRef.current.set(sessionId, { routeKey: historyRouteKey, connectionMark, accountGeneration: account?.generation, promise: task });
     }
     return task;
   }, [isBoundScopePane, applyNewerHistoryCursor, applyOlderHistoryCursor, bumpHeadTrim, clearSessionView, commitSessionViewState, initialSessionSummary, keepsSelectedResidentWindow, lockSessionId]);
@@ -12767,6 +12877,9 @@ export function AgentChatPane({
     setHandoffReasoningEffort((prev) => clampHandoffReasoningToModel(prev, handoffTargetDescriptor));
   }, [handoffFormActive, handoffModelId, handoffTargetDescriptor]);
 
+  // A pin can resolve after the selection. Treat it as part of the open,
+  // so pin resolution and the connection effect cannot force separate reads.
+  const historyPinRef = useRef({ sessionId: readableSessionId, pinKey: chatRuntimePinKey });
   useEffect(() => {
     if (!isTileVisible && !preloadHistory) return;
     // Null while there is no chat to read (or a launching chat has no
@@ -12777,15 +12890,45 @@ export function AgentChatPane({
     // while this pane was hidden, so the reconcile below is gap insurance
     // against the remote pump's epoch resets / `replay:false` rebinds rather
     // than the primary catch-up — fire it immediately and only once.
+    const previous = historyPinRef.current;
+    const moved = previous.sessionId === readableSessionId && previous.pinKey !== chatRuntimePinKey;
+    // A hidden preload can stop at the cached view. Leave the move for
+    // the visible pane to reconcile against the destination machine.
+    if (isTileVisible) historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
     const adopted = isTileVisible && adoptRetainedSession(readableSessionId);
     const restoredFromCache = applyCachedSessionView(readableSessionId);
     // A hidden scout needs at most the first transcript read. Leave a retained
     // stream in place until the pane is visible and can take over its events.
     if (!isTileVisible && restoredFromCache) return;
-    // When `adopted` is true alongside a cached view, run one forced reconcile
-    // immediately instead of two back-to-back history reads on the same tick.
-    const singleForceReconcile = restoredFromCache && adopted;
-    const initialRefreshOptions = { force: !restoredFromCache || singleForceReconcile };
+    const pin = chatRuntimePinRef.current;
+    // A mounted pane can own the transcript after the shared view was evicted.
+    // Validate its actual tail even on effect replay after adoption.
+    const remoteTail = pin?.kind === "remote" && !isBoundScopePane
+      && !detachedHistorySessionsRef.current.has(readableSessionId);
+    if (remoteTail) {
+      const remaining = () => remoteHistoryFreshMs(
+        pin.key, readableSessionId, remoteConnectionMarkNow(pin.targetId), eventsBySessionRef.current[readableSessionId] ?? [],
+      );
+      const freshMs = remaining();
+      if (freshMs > 0) {
+        // A silent pump gap leaves the tail unchanged. If the chat stays
+        // open until expiry and no newer read landed, reconcile it once.
+        const timer = window.setTimeout(() => {
+          if (chatRuntimePinRef.current?.key !== pin.key || remaining() > 0) return;
+          void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
+        }, freshMs);
+        return () => window.clearTimeout(timer);
+      }
+    }
+    // The view cache is keyed by session alone. Without a fresh snapshot
+    // for this pin, establish the feed now. A quick switch can otherwise
+    // cancel the deferred read and leave the next open to start it.
+    const singleForceReconcile = restoredFromCache && (adopted || moved || remoteTail);
+    const initialRefreshOptions = {
+      force: !restoredFromCache || singleForceReconcile,
+      skipIfInFlight: pin?.kind === "remote",
+      openingTile: lockedSingleSessionMode,
+    };
     // `mergeChatHistorySnapshot` dedupes, so this can never blank the view.
     const reconcileDelayMs = 650;
     let cancelled = false;
@@ -12854,7 +12997,7 @@ export function AgentChatPane({
       if (handle != null) window.clearTimeout(handle);
       cancelDeferredReconcile();
     };
-  }, [applyCachedSessionView, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
+  }, [applyCachedSessionView, chatRuntimePinKey, isBoundScopePane, isTileActive, isTileVisible, loadHistory, lockedSingleSessionMode, preloadHistory, readableSessionId]);
 
   // A new connection to the chat's computer (an ADE Cloud computer's new brain
   // after a wake, or a reconnect) starts with no feed for this chat: the brain
@@ -12883,26 +13026,15 @@ export function AgentChatPane({
     connected: Boolean(chatConnectionMark),
     agentLabel: providerDisplayLabel(selectedSession?.provider, "the agent"),
   })), [chatCloudComputer?.os, chatCloudComputerAwake, chatCloudComputerUpdating, chatConnectionMark, chatLaneChangeKind, cloudQueue.wake?.state, cloudQueue.waking, cloudQueuedBubbles.open, scopeComputerResting, selectedSession?.provider]);
-  const lastChatConnectionMarkRef = useRef(chatConnectionMark);
+  const lastChatConnectionMarkRef = useRef({ pinKey: chatRuntimePinKey, mark: chatConnectionMark });
   useEffect(() => {
     const previous = lastChatConnectionMarkRef.current;
-    lastChatConnectionMarkRef.current = chatConnectionMark;
-    if (!chatConnectionMark || previous === chatConnectionMark) return;
+    lastChatConnectionMarkRef.current = { pinKey: chatRuntimePinKey, mark: chatConnectionMark };
+    // A changed pin is handled by the open effect, including its freshness check.
+    if (!chatConnectionMark || previous.pinKey !== chatRuntimePinKey || previous.mark === chatConnectionMark) return;
     if (!isTileVisible || !readableSessionId) return;
-    void loadHistory(readableSessionId, { force: true });
-  }, [chatConnectionMark, isTileVisible, loadHistory, readableSessionId]);
-  // The chat on screen moved to another machine with the same chat selected (a
-  // new computer continued it after its own was deleted, and the account's
-  // lists now place its lane there): its transcript there is read once. The
-  // read above runs once per chat, whatever its machine.
-  const historyPinRef = useRef({ sessionId: readableSessionId, pinKey: chatRuntimePinKey });
-  useEffect(() => {
-    if (!isTileVisible || !readableSessionId) return;
-    const previous = historyPinRef.current;
-    historyPinRef.current = { sessionId: readableSessionId, pinKey: chatRuntimePinKey };
-    if (previous.sessionId !== readableSessionId || previous.pinKey === chatRuntimePinKey) return;
-    void loadHistory(readableSessionId, { force: true });
-  }, [chatRuntimePinKey, isTileVisible, loadHistory, readableSessionId]);
+    void loadHistory(readableSessionId, { force: true, skipIfInFlight: true });
+  }, [chatConnectionMark, chatRuntimePinKey, isTileVisible, loadHistory, readableSessionId]);
   // The visible pane reads the chat's provider status (models, sign-ins)
   // again when it shows, on a turn's start and end, on the chat's machine's
   // sign-in events, and on a new connection to that machine.
@@ -12982,7 +13114,12 @@ export function AgentChatPane({
         subscribe: (listener) => (retainedBinding
           ? subscribeWhenChatApiReady(
               () => agentChatApiRef.current ?? savedChatAwareAgentChatApi(window.ade?.agentChat),
-              (api) => api.onEvent(listener, retainedBinding, { forcePinned: true }),
+              (api) => api.onEvent((envelope) => {
+                if (envelope.event.type === "session_meta_updated" && envelope.event.historyInvalidated) {
+                  invalidateRecentChatHistoryEvents(retainedBinding.key, envelope.sessionId);
+                }
+                listener(envelope);
+              }, retainedBinding, { forcePinned: true }),
             )
           : () => undefined),
       });
@@ -13011,7 +13148,7 @@ export function AgentChatPane({
         && lastEventReceivedAtMsRef.current > 0
         && Date.now() - lastEventReceivedAtMsRef.current < ACTIVE_TURN_RECOVERY_INTERVAL_MS
       ) return;
-      void loadHistory(readableSessionId, { force: true });
+      void loadHistory(readableSessionId, { force: true, skipIfInFlight: chatRuntimePinRef.current?.kind === "remote" });
     };
 
     // A newly-created headless chat can become visible before its first
@@ -13057,7 +13194,7 @@ export function AgentChatPane({
         // The live subscription is delivering, so the re-read is skipped.
         delayMs = baseIntervalMs;
       } else {
-        if (!viewDetached()) void loadHistory(readableSessionId, { force: true });
+        if (!viewDetached()) void loadHistory(readableSessionId, { force: true, skipIfInFlight: chatRuntimePinRef.current?.kind === "remote" });
         delayMs = Math.min(
           delayMs * 2,
           isTileActive ? ACTIVE_TURN_RECOVERY_MAX_INTERVAL_MS : BACKGROUND_TURN_RECOVERY_MAX_INTERVAL_MS,
@@ -13154,6 +13291,10 @@ export function AgentChatPane({
   // Files kept on this device that this pane's sends copied to the chat's
   // machine: their bytes go once the bubble and the box stop showing them.
   const sentHeldAttachmentPathsRef = useRef(new Set<string>());
+  // Held files a draft launch saved on its machine, before that launch is
+  // committed: they join `sentHeldAttachmentPathsRef` (whose bytes may then go)
+  // only when the launch clears the box, so a launch that stops early keeps them.
+  const launchHeldAttachmentPathsRef = useRef(new Set<string>());
   useEffect(() => {
     releaseSentHeldAttachments(sentHeldAttachmentPathsRef.current, optimisticOutgoingMessage, attachments);
   }, [attachments, optimisticOutgoingMessage]);
@@ -13164,7 +13305,11 @@ export function AgentChatPane({
 
   // Fetch provider slash commands when session, lane, or draft provider changes.
   useEffect(() => {
-    if (!isTileActive) { setSdkSlashCommands([]); return; }
+    if (!isTileActive) {
+      setSdkSlashCommands([]);
+      setSdkSlashCommandsChatId(null);
+      return;
+    }
     if (chatScope) {
       // The personal scope answers for its own chats and its own workspace.
       let cancelledPersonal = false;
@@ -13215,13 +13360,15 @@ export function AgentChatPane({
   // arrival changes nothing. Keyed on the transcript's chat, which leads the
   // selection by one render in a prop-driven switch. With nothing cached, the
   // state's list is used as before.
-  const cachedSlashCommandsForChat = isTileActive && !isBoundScopePane && renderedSessionId
+  const cachedSlashCommandsForChat = !isBoundScopePane && renderedSessionId
     && !isDeferredComposerModelSelection(modelId, selectedSessionModelId, deferredComposerSessionIdRef.current, renderedSessionId)
     ? peekAgentChatSlashCommandsCache({ sessionId: renderedSessionId, projectRoot }, renderedChatRuntimePin)
     : undefined;
   // A read that belongs to the chat on screen is current; until it lands, the
   // cached list stands in.
-  const skillNameSource = sdkSlashCommandsChatId === renderedSessionId
+  // Parking clears the composer's actions. The hidden transcript can keep
+  // using its scoped names instead of rebuilding every skill link twice.
+  const skillNameSource = isTileActive && sdkSlashCommandsChatId === renderedSessionId
     ? sdkSlashCommands
     : cachedSlashCommandsForChat ?? sdkSlashCommands;
   const threadEntitySkillNames = useStableIdentity(
@@ -13742,8 +13889,9 @@ export function AgentChatPane({
       if (envelope.event.type === "session_meta_updated") {
         const meta = envelope.event;
         if (Array.isArray(meta.threadComments)) setThreadComments(envelope.sessionId, meta.threadComments);
-        if (meta.historyInvalidated === true && envelope.sessionId === selectedSessionIdRef.current) {
-          void loadHistory(envelope.sessionId, { force: true });
+        if (meta.historyInvalidated === true) {
+          invalidateRecentChatHistoryEvents(chatRuntimePinRef.current?.key ?? activeProjectBindingKeyRef.current, envelope.sessionId);
+          if (envelope.sessionId === selectedSessionIdRef.current) void loadHistory(envelope.sessionId, { force: true });
         }
         const summaryPatch: Partial<AgentChatSessionSummary> = {};
         if (typeof meta.title === "string" && meta.title.length > 0) summaryPatch.title = meta.title;
@@ -15199,7 +15347,7 @@ export function AgentChatPane({
     const pending = pendingComposerDraftWriteRef.current;
     pendingComposerDraftWriteRef.current = null;
     if (!pending) return;
-    const snapshot = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+    const snapshot = resolveQueuedDraftSnapshot(pending, sentDraftItemsClearRef.current);
     rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
     // Two panes on one chat flush in mount order at Quit, not in edit order:
     // the one that holds the older edit does not overwrite the newer one.
@@ -15211,6 +15359,8 @@ export function AgentChatPane({
   useEffect(() => {
     return () => {
       flushPendingComposerDraftWrite();
+      // The sent items are out of that draft now; a later draft may hold the same file again.
+      sentDraftItemsClearRef.current = null;
     };
   }, [composerDraftStorageKeyValue, flushPendingComposerDraftWrite]);
   // A window that goes away (Quit, a closed window, an update restart) never
@@ -15775,6 +15925,7 @@ export function AgentChatPane({
     ...((overrideKeepsMachineDefaults ?? draftKeepsMachineDefaultsRef.current) ? { keepsMachineDefaults: true as const } : {}),
     updatedAt: overrideUpdatedAt ?? new Date().toISOString(),
   }), [currentComposerDraftSnapshotBase, draftStore]);
+  composerDraftBuildRef.current = snapshotWithDraftText;
   latestComposerDraftSnapshotRef.current = {
     storageKey: composerDraftStorageKeyValue,
     get snapshot() { return snapshotWithDraftText(); },
@@ -15816,7 +15967,7 @@ export function AgentChatPane({
       pendingComposerDraftWriteRef.current = null;
       composerDraftWriteTimerRef.current = null;
       if (pending) {
-        const snapshot = pending.snapshot ?? pending.buildSnapshot(pending.text, new Date(pending.editedAtMs).toISOString(), pending.keepsMachineDefaults);
+        const snapshot = resolveQueuedDraftSnapshot(pending, sentDraftItemsClearRef.current);
         rememberDraftText(draftsPerSessionRef.current, pending.companionStateKey, snapshot.text, snapshot.updatedAt);
         writeComposerDraftSnapshot(pending.storageKey, snapshot);
       }
@@ -16487,6 +16638,7 @@ export function AgentChatPane({
     };
 
     const storageKeys = new Set(composerDraftStorageKeyValues);
+    sentDraftItemsClearRef.current = { storageKeys, staleBuild: composerDraftBuildRef.current, clear: clearSubmittedContent };
     // A detached renderer-owned launch callback may outlive a newer pane.
     // That pane flushes its composer draft on unmount, so persisted storage is
     // authoritative once this instance is gone.
@@ -16535,6 +16687,9 @@ export function AgentChatPane({
     setIosElementContextItems((current) => removeSubmittedDraftItems(current, snapshot.iosContextItems, sameStoredDraftItem));
     setAppControlContextItems((current) => removeSubmittedDraftItems(current, snapshot.appControlContextItems, sameStoredDraftItem));
     setBuiltInBrowserContextItems((current) => removeSubmittedDraftItems(current, snapshot.builtInBrowserContextItems, sameStoredDraftItem));
+    // The launch is committed: the held files it saved may give up their bytes.
+    for (const path of launchHeldAttachmentPathsRef.current) sentHeldAttachmentPathsRef.current.add(path);
+    launchHeldAttachmentPathsRef.current.clear();
   }, [companionStateKey, composerDraftStorageKeyValues, initialNativeControls, setAttachmentsRenumbered, updateSubmittedDraftTextEdit]);
 
   // A CLI launch has no thread until the session exists. The prompt stays in
@@ -17705,6 +17860,42 @@ export function AgentChatPane({
     // Taken at Send, before any await: a new draft asked for after this
     // keeps the screen (`launchMayOpenItsSession`).
     const newDraftMarkAtSend = markNewDraftRequests(workDraftProjectStateKey);
+    // Files Home handed over are saved now where this draft saves its own, so
+    // every launch below carries them as it carries those: files kept on this
+    // device (Home holds them for a project this window could not write to
+    // before its tab opened), and files saved on another computer (Home could
+    // not copy them before that computer was connected).
+    // One that can't be saved sends nothing: the draft keeps the message and
+    // every file.
+    // A DAEX Cloud launch uploads files from this computer itself (`carryAttachments`).
+    if (!cloudSend && snapshot.attachments.some((attachment) => !isPortableDraftAttachment(attachment) || isHeldAttachmentPath(attachment.path))) {
+      // One computer for the files and the chat: the copy waits, and the
+      // picker stays open meanwhile.
+      const filesPin = draftExecutionBindingRef.current;
+      try {
+        const deviceHeld = await prepareDeviceHeldForSend({
+          api: agentChatApiRef.current,
+          sessionId: null,
+          pin: filesPin,
+          attachments: snapshot.attachments,
+          carriesComments: false,
+          machineRests: false,
+          machineName: draftMachineDisplayNameRef.current,
+          copySavedElsewhere: true,
+        });
+        snapshot = { ...snapshot, attachments: deviceHeld.attachments };
+        for (const path of deviceHeld.stagedHeldPaths) launchHeldAttachmentPathsRef.current.add(path);
+      } catch (heldError) {
+        setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
+        return;
+      }
+      if (!paneMountedRef.current) return;
+      if ((draftExecutionBindingRef.current?.key ?? null) !== (filesPin?.key ?? null)) {
+        // The box still holds the files as they were; the next Send copies them to the new computer.
+        setError({ message: "The computer changed while your files were copying. Send again.", kind: "hint" });
+        return;
+      }
+    }
     if (cloudSend) {
       // Send is off while the label above the box shows; this is the guard.
       if (cloudSend.notice) return;
@@ -17712,7 +17903,16 @@ export function AgentChatPane({
       if (kind === "chat" && confirmCloudFreeModelSendRef.current) {
         const confirmed = await confirmCloudFreeModelSendRef.current(snapshot, {
           stillWanted: () => paneMountedRef.current,
-          onNoFreeModel: () => setError({ message: "Select a model first", kind: "hint" }),
+          onNoFreeModel: () => {
+            // No free model to fall back on: point at the two ways forward
+            // instead of a bare "Select a model" with nothing to select.
+            showToast({
+              tone: "info",
+              title: "No free model is open right now",
+              message: "Add an API key or sign in to a provider.",
+              actions: [{ label: "Open AI settings", onClick: openHarnessSettings }],
+            });
+          },
         });
         if (!confirmed) return;
         snapshot = confirmed;
@@ -17966,6 +18166,7 @@ export function AgentChatPane({
     modelId,
     onLaunchCliSession,
     onShowChatDraft,
+    openHarnessSettings,
     openLaunchedDraftSession,
     patchDraftLaunchJob,
     parallelLaunchBusy,
@@ -19684,7 +19885,9 @@ export function AgentChatPane({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [usageLimitSwitch]);
 
+  const homeHandoffSubmitSeqRef = useRef(0);
   const submit = useCallback(async (activeTurnDispatchMode?: AgentChatDispatchSteerMode) => {
+    homeHandoffSubmitSeqRef.current += 1;
     // Logged only for a plain send to a chat (`chatSendTiming.ts`); other branches drop it.
     const sendTiming = beginChatSendTiming();
     if (queueSendUntilProjectOpens(activeTurnDispatchMode)) return;
@@ -20750,7 +20953,9 @@ export function AgentChatPane({
       const deviceHeld = await prepareDeviceHeldForSend({
         api: agentChatApiRef.current,
         sessionId: selectedSessionId,
-        pin: selectedSessionId ? chatApiPinAtSend : draftExecutionBindingRef.current,
+        // A draft's first send: a personal pane has no project binding, so its
+        // adapter's own pin (`chatApiPin`) names where held files go.
+        pin: selectedSessionId ? chatApiPinAtSend : chatApiPin(draftExecutionBindingRef.current, isBoundScopePaneRef.current),
         attachments: attachmentsSnapshot,
         carriesComments: includeThreadComments && threadCommentsSessionAtSend != null,
         machineRests: chatComputerRestingAtSend,
@@ -23883,7 +24088,7 @@ export function AgentChatPane({
     selectedSessionId && renderedSessionId === selectedSessionId ? selectedEvents : EMPTY_CHAT_EVENTS,
   );
   const composerAboveSlot = useMemo(() => {
-    const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} onAction={openAdeCloudSettings} /> : null;
+    const cloudTray = adeCloudNotice ? <AdeCloudTray notice={adeCloudNotice} entry="new_chat" onAction={openAdeCloudSettings} /> : null;
     // The chat's ADE Cloud lane job (`chatLaneJob`, from the chat's own binding and lane), the one its Send reads too.
     const laneStatus = selectedSessionId && chatLaneJob ? <CloudLaneChatStatus job={chatLaneJob} /> : null;
     const tierRequests = selectedSessionId && cloudTierRequestCards.length > 0
@@ -24365,6 +24570,286 @@ export function AgentChatPane({
     pin: selectedSessionId ? activeComposerRuntimeBinding : null,
     enabled: Boolean(selectedSessionId) && !chatScope && !subagentView && !machineChipAction
       && (selectedSession?.surface ?? "work") === "work",
+  });
+
+  // Above the early return below: a hook must run on every render.
+  const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
+  const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
+  const homeHandoffWork = isWorkDraftComposer && selectedSessionId == null && workDraftKind === "chat";
+  const homeHandoffExecutionBinding = homeHandoffWork && !adeCloudMode
+    ? draftExecutionBinding
+    : projectBinding;
+  const homePrimaryLane = useMemo(() => homeHandoffWork && !adeCloudMode
+    ? findPrimaryDraftLane(draftShelfLanes.filter((lane) => lane.laneType == null || lane.laneType === "primary"))
+    : null, [homeHandoffWork, adeCloudMode, draftShelfLanes]);
+  const homeHandoffSendBlockedReason = sendBlockedReason ?? signInSendBlockReason ?? adeCloudSignInBlockReason ?? adeCloudNotice?.message ?? deletedComputerFacts?.blocked?.message ?? draftMachineConnectingMessage ?? null;
+  const homeHandoffReady = hasComposerSurface
+    && preferencesReady
+    && !loading
+    && !projectTransitionBlocksChat
+    && !busy
+    && (!homeHandoffWork || (
+      hydratedComposerDraftStorageKey === composerDraftStorageKeyValue
+      && draftMachineSelectionReconciled
+      && (adeCloudMode || draftExecutionBinding != null)
+    ))
+    && (!adeCloudMode || adeCloud.account != null || adeCloud.doBlock != null);
+  const prevSelectedSessionIdForStashRef = useRef<string | null>(selectedSessionId);
+  const homeHandoffStashKey = `${homeHandoffExecutionBinding?.key ?? projectBinding?.key ?? projectRoot ?? "personal"}\u0000${companionStateKey}`;
+  const homeHandoffStashKeyRef = useRef(homeHandoffStashKey);
+  homeHandoffStashKeyRef.current = homeHandoffStashKey;
+  // Puts a draft a Home send displaced back in the box: words, files and every context item.
+  const restoreStashedDraft = useCallback((stashed: StashedPreHandoffDraft, companionKey: string) => {
+    setAttachments(stashed.attachments);
+    setContextAttachments(stashed.contextAttachments);
+    setIosElementContextItems(stashed.iosElementContextItems);
+    setAppControlContextItems(stashed.appControlContextItems);
+    setBuiltInBrowserContextItems(stashed.builtInBrowserContextItems);
+    setDraft(stashed.text);
+    rememberDraftText(draftsPerSessionRef.current, companionKey, stashed.text);
+  }, [setAttachments, setDraft]);
+  useEffect(() => {
+    const prev = prevSelectedSessionIdForStashRef.current;
+    prevSelectedSessionIdForStashRef.current = selectedSessionId;
+    // When the person returns from a session to an empty draft composer for the
+    // same project and scope, restore any unpersisted pre-handoff draft automatically.
+    if (prev == null || selectedSessionId != null) return;
+    if (stripPendingAttachmentTokens(draftStore.get()).trim().length > 0 || hasComposerDraftContentBesidesText) return;
+    const stashed = popStashedPreHandoffDraft(homeHandoffStashKey);
+    if (stashed) restoreStashedDraft(stashed, companionStateKey);
+  }, [companionStateKey, draftStore, hasComposerDraftContentBesidesText, homeHandoffStashKey, restoreStashedDraft, selectedSessionId]);
+
+  // A Home prompt for this tab's project (by its binding, not the draft's machine yet).
+  const homeHandoffTargetsThisTab = (target: HomePromptHandoffTarget) => matchesHomePromptProjectTarget(target, {
+    rootPath: projectRoot,
+    bindingKey: projectBinding?.key,
+    accountProjectId: isAdeCloudBinding(projectBinding) ? projectBinding.projectId : null,
+  });
+  const homeSendCover = useHomePromptHandoff({
+    coverAllowed: (isWorkDraftComposer && workDraftKind === "chat")
+      || (hasComposerSurface && chatScope?.kind === "personal" && !lockSessionId),
+    chatShowing: renderedSessionId != null && (selectedEvents.length > 0 || optimisticOutgoingMessage != null),
+    // A status note that ends in "…" is progress (Waking…); any other note says why the send stopped.
+    stopped: shownNotice != null && !(shownNotice.kind === "status" && shownNotice.message.trim().endsWith("…")),
+    coverMatches: (target) => (chatScope?.kind === "personal"
+      ? target.kind === "personal"
+      : homeHandoffTargetsThisTab(target)),
+    enabled: homeHandoffWork || homeHandoffPersonal,
+    ready: homeHandoffReady,
+    isPersonal: homeHandoffPersonal,
+    projectRoot: homeHandoffWork ? (homeHandoffExecutionBinding?.rootPath ?? null) : projectRoot,
+    bindingKey: homeHandoffExecutionBinding?.key ?? null,
+    accountProjectId: isAdeCloudBinding(homeHandoffExecutionBinding) ? homeHandoffExecutionBinding.projectId : null,
+    sendBlockedReason: homeHandoffSendBlockedReason,
+    isSendBlockedExempt: sendRunsWithoutSignIn,
+    busy: busy || projectTransitionBlocksChat || chatSelectionTransitioning,
+    attachmentTransferPending: draftAttachmentTransferPending,
+    getDraftText: () => draftStore.get(),
+    getSubmitVersion: () => homeHandoffSubmitSeqRef.current,
+    prepareDestination: () => {
+      const handoff = peekHomePromptHandoff();
+      if (!handoff) return false;
+      if (!homeHandoffWork) return homeHandoffPersonal && handoff.target.kind === "personal";
+      // A parked tab's remembered "Run on" may name the right copy. Only the
+      // targeted tab can reconcile its machine and lane or claim this draft.
+      if (!draftMachineSelectionReconciled || !homeHandoffTargetsThisTab(handoff.target)) return false;
+      const cloud = isAdeCloudBinding(projectBinding);
+      if ((cloud && !adeCloud.available) || (!cloud && adeCloudStartOnDraft)) return false;
+      if (cloud !== adeCloudMode || cursorCloudMode || devinCloudMode
+        || (!cloud && selectedDraftMachineId !== boundLaneMachineId)) {
+        handleDraftShelfMachineChange(cloud ? ADE_CLOUD_MACHINE_ID : boundLaneMachineId);
+        return false;
+      }
+      if (!homeHandoffReady) return false;
+      const explicitLaneId = handoff.laneId?.trim() || null;
+      if (explicitLaneId) {
+        if (draftNewLaneConfig) clearNewLaneConfig();
+        if (!draftShelfLanes.some((lane) => lane.id === explicitLaneId)) {
+          return !draftLaneCatalogLoading;
+        }
+        if (adeCloudMode ? adeCloudLaneId !== explicitLaneId : draftShelfLaneValue !== explicitLaneId) {
+          handleShelfLaneChange(explicitLaneId);
+          return false;
+        }
+        return !draftNewLaneConfig;
+      }
+      const mode = handoff.launch.laneMode;
+      if (!mode) return true;
+      // Resolve Primary on this machine only. Moving lanes can remount the
+      // composer, so leave the prompt queued until the new draft hydrates.
+      const next = mode === "primary" ? homePrimaryLane?.id : AUTO_CREATE_LANE_OPTION.id;
+      if (!next) return !draftLaneCatalogLoading;
+      if (draftNewLaneConfig) clearNewLaneConfig();
+      if (adeCloudMode ? adeCloudLaneId !== null : draftShelfLaneValue !== next) {
+        handleShelfLaneChange(next);
+        return false;
+      }
+      return !draftNewLaneConfig;
+    },
+    applyLaunch: ({ modelId: next, launch, laneId: explicitLaneId, action }) => {
+      const chosenLaneId = explicitLaneId?.trim() || null;
+      const laneReady = chosenLaneId
+        ? draftShelfLanes.some((lane) => lane.id === chosenLaneId)
+        : launch.laneMode !== "primary" || homePrimaryLane != null;
+      if (!laneReady) {
+        setError({
+          message: chosenLaneId
+            ? "The selected worktree lane is unavailable. Choose a lane to send."
+            : `${PRIMARY_LANE_DISPLAY_NAME} is unavailable on this computer. Choose a lane to send.`,
+          kind: "status",
+        });
+      }
+      if (action || !next) return laneReady;
+      // Home sent a model nobody here is signed in to: apply it as DAEX's
+      // pick, not a person's choice, so the free-model draft can still swap
+      // in a model that runs (no "Sign in first" dead end on a first send).
+      const handoffWithoutSignIn = aiStatus?.freeModels?.nothingSignedIn === true
+        && !isFreeModelId(next)
+        && !(aiStatus.availableModelIds ?? []).includes(next);
+      const pick = latestPickHandlersRef.current.picker;
+      const applied = handoffWithoutSignIn
+        ? adeModelChangeRef.current?.(next) ?? false
+        : pick ? pick(next, launch) : latestPickHandlersRef.current.person?.(next, launch);
+      if (applied !== true) return false;
+      const permission = launch.permissionMode;
+      if (permission) {
+        const provider = launch.presetId
+          ? resolveHarnessLaunchTarget(launch.presetId, harnessPresets, modelCatalogScopeKey)?.harness
+          : resolveChatRuntimeProvider(resolveScopedModelDescriptor(next, modelCatalogScopeKey));
+        if (permission.provider !== provider || permissionModeLocked || permissionModeLockReason) return false;
+        const family = permissionLadderFamilyForProvider(provider);
+        if (family) visitedLadderFamiliesRef.current.add(family);
+        void updateNativeControls(permission.controls);
+      }
+      handleReasoningEffortChange(launch.reasoningEffort);
+      if (launch.fastMode && fastModeAllowedForComposer && modelSupportsFastMode(resolveScopedModelDescriptor(next, modelCatalogScopeKey))) {
+        setFastModeState(true, launch.fastTier);
+      }
+      return laneReady;
+    },
+    launchMatches: ({ modelId: requested, launch, laneId: explicitLaneId }) => {
+      if (requested && modelId !== requested) return false;
+      const chosenLaneId = explicitLaneId?.trim() || null;
+      if (chosenLaneId && ((adeCloudMode ? adeCloudLaneId !== chosenLaneId : draftShelfLaneValue !== chosenLaneId) || draftNewLaneConfig)) {
+        return false;
+      }
+      if (launch.pick && (adeCloudMode !== (launch.pick.kind === "cloud") || cursorCloudMode || devinCloudMode)) return false;
+      if (!chosenLaneId && launch.laneMode === "new-lane" && (!draftLaneTargetIsNew || draftNewLaneConfig)) return false;
+      if (!chosenLaneId && launch.laneMode === "primary" && (!homePrimaryLane || draftShelfLaneValue !== homePrimaryLane.id)) return false;
+      if (!requested) return true;
+      if (launch.permissionMode && launch.permissionMode.provider !== sessionProvider) return false;
+      if ((launch.presetId ?? null) !== (draftHarnessPresetId ?? null)) return false;
+      if ((launch.credentialId ?? null) !== (draftCredentialId ?? null)) return false;
+      const controls = launch.permissionMode?.controls ?? {};
+      return (Object.keys(controls) as Array<keyof NativeControlState>).every(
+        (key) => nativeControlsRef.current[key] === controls[key],
+      ) && effectiveReasoningEffort === launch.reasoningEffort
+        && fastMode === launch.fastMode
+        && (launch.fastTier !== "ultrafast" || fastTier === "ultrafast");
+    },
+    applyDraft: (text) => {
+      // Isolate the Home payload from any previously restored Work draft so
+      // earlier unsent text, attachments, or context items never leak into the
+      // Home submission. Retain a complete recoverable snapshot in memory and
+      // persist text+attachments to Saved Drafts when supported; if saving is
+      // skipped, fails, or context items exist, keep the snapshot and offer a
+      // one-click restore toast.
+      const prevRawText = draftStore.get();
+      const prevText = stripPendingAttachmentTokens(prevRawText);
+      const prevAttachments = [...attachmentsRef.current];
+      const prevContextAttachments = [...contextAttachments];
+      const prevIos = [...iosElementContextItems];
+      const prevAppControl = [...appControlContextItems];
+      const prevBrowser = [...builtInBrowserContextItems];
+      const hasContextItems = prevContextAttachments.length > 0
+        || prevIos.length > 0
+        || prevAppControl.length > 0
+        || prevBrowser.length > 0;
+      const hasNonImageAttachments = prevAttachments.some(
+        (attachment) => attachment.type !== "image" && attachment.type !== "image-url",
+      );
+      const hasUnpersistedDraftItems = hasContextItems || hasNonImageAttachments;
+      const hasPrevDraft = prevText.trim().length > 0 || prevAttachments.length > 0 || hasContextItems;
+      if (hasPrevDraft) {
+        const snapshotKey = homeHandoffStashKey;
+        const snapshotCompanionKey = companionStateKey;
+        const snapshotId = nextStashedPreHandoffDraftId();
+        const snapshot: StashedPreHandoffDraft = {
+          id: snapshotId,
+          text: prevRawText,
+          attachments: prevAttachments,
+          contextAttachments: prevContextAttachments,
+          iosElementContextItems: prevIos,
+          appControlContextItems: prevAppControl,
+          builtInBrowserContextItems: prevBrowser,
+        };
+        pushStashedPreHandoffDraft(snapshotKey, snapshot);
+        const notifyRecoverable = (detail: string) => {
+          showToast({
+            id: `home-handoff-stashed-draft:${snapshotId}`,
+            tone: "info",
+            title: "Previous draft kept",
+            message: detail,
+            actions: [{
+              label: "Restore draft",
+              onClick: () => {
+                if (selectedSessionIdRef.current != null || homeHandoffStashKeyRef.current !== snapshotKey) {
+                  return;
+                }
+                const kept = removeStashedPreHandoffDraft(snapshotKey, snapshotId);
+                if (!kept) return;
+                restoreStashedDraft(kept, snapshotCompanionKey);
+                setComposerFocusRequest((current) => current + 1);
+              },
+            }],
+          });
+        };
+        const draftPin = activeComposerRuntimeBinding;
+        const persistableAttachments = prevAttachments.filter(
+          (attachment) => attachment.type === "image" || attachment.type === "image-url",
+        );
+        const canPersistToDrafts = !isAccountAnsweredPin(draftPin)
+          && !hasUnpersistedDraftItems
+          && typeof window.ade?.agentChat?.drafts?.create === "function"
+          && (prevText.trim().length > 0 || persistableAttachments.length > 0);
+        if (canPersistToDrafts) {
+          void withChatPin(draftPin, (chatPin) => window.ade.agentChat.drafts.create({
+            text: prevText,
+            ...(persistableAttachments.length > 0 ? { attachments: persistableAttachments } : {}),
+            modelId: modelId || undefined,
+          }, chatPin))
+            .then(() => {
+              removeStashedPreHandoffDraft(snapshotKey, snapshotId);
+            })
+            .catch((error: unknown) => {
+              captureError(error, { fingerprint: ["home-handoff", "stash-to-drafts"], level: "warning", handled: true });
+              notifyRecoverable("Couldn't save your previous draft to Drafts, so it was kept in memory.");
+            });
+        } else {
+          notifyRecoverable("Your earlier draft was kept in memory and will restore on your next new chat.");
+        }
+        setAttachments([]);
+        setContextAttachments([]);
+        setIosElementContextItems([]);
+        setAppControlContextItems([]);
+        setBuiltInBrowserContextItems([]);
+      }
+      setDraft(text);
+      rememberDraftText(draftsPerSessionRef.current, companionStateKey, text);
+    },
+    addAttachments: (incoming) => {
+      for (const attachment of incoming) addAttachment(attachment);
+    },
+    focusComposer: () => setComposerFocusRequest((current) => current + 1),
+    submit: () => {
+      void submit();
+    },
+    onOpenShell: () => {
+      void launchShellForDraftLane();
+    },
+    onOpenImport: () => {
+      setImportBrowserOpen(true);
+    },
   });
 
   // A personal pane has no lane by design; everything below handles that.
@@ -25333,6 +25818,29 @@ export function AgentChatPane({
       ) : null}
     </>
   ));
+  const changeReporting = (spawnKind: "peer" | "subagent") => {
+    if (!composerSessionId || !selectedSession) return;
+    const sessionId = composerSessionId;
+    // The banner and the menu can both request this change. Wait for
+    // the host's answer before offering the inverse action.
+    if (pendingReportingChanges.current.has(sessionId)) return;
+    pendingReportingChanges.current.add(sessionId);
+    const shownAt = new Date().toISOString();
+    void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
+      sessionId,
+      spawnKind,
+    }, chatPin)).then((updated) => {
+      patchSessionSummary(sessionId, {
+        spawnKind: updated.spawnKind ?? spawnKind,
+        subagentTakeoverPromptShownAt: updated.subagentTakeoverPromptShownAt ?? shownAt,
+      });
+      void refreshSessions({ force: true }).catch(() => {});
+    }).catch((err) => {
+      setError(plainErrorText(err, `${BRAND.NAME} couldn't change reporting.`));
+    }).finally(() => {
+      pendingReportingChanges.current.delete(sessionId);
+    });
+  };
   // One way back from what covers the chat: a member's transcript goes back to
   // the team board it came from, a subagent's or the board itself to this
   // chat, and a spawned chat to the chat that started it.
@@ -25352,12 +25860,28 @@ export function AgentChatPane({
     subagentView,
     teamBoard.open,
     reportingTo,
+    composerSessionId,
+    selectedSession?.title,
+    freeModelChat,
+    selectedSession?.subagentTakeoverPromptShownAt,
     chatActionsOpen,
     chatRuntimePin,
-  ], () => headerBack ? (
+  ], () => headerBack?.reporting && reportingTo && selectedSession && composerSessionId ? (
+    <ChatReportingMenu
+      key={composerSessionId}
+      parentName={reportingTo.name}
+      handBackBlocked={freeModelChat ? ADE_FREE_MODELS_REPORTING_CHANGE_SHORT : null}
+      chatName={selectedSession.title?.trim() || "Untitled chat"}
+      reporting={selectedSession.spawnKind === "subagent"}
+      label={headerBack.label}
+      title={headerBack.title}
+      onOpen={headerBack.onBack}
+      onChange={() => changeReporting(selectedSession.spawnKind === "subagent" ? "peer" : "subagent")}
+    />
+  ) : headerBack ? (
     <button
       type="button"
-      data-testid={headerBack.reporting ? "chat-header-reporting-to" : "chat-header-back"}
+      data-testid="chat-header-back"
       onClick={headerBack.onBack ?? undefined}
       disabled={!headerBack.onBack}
       aria-disabled={!headerBack.onBack}
@@ -25651,31 +26175,7 @@ export function AgentChatPane({
         style={layoutVariant === "grid-tile"
           ? { width: "100%" }
           : { width: "100%", maxWidth: "var(--chat-column,52rem)", marginLeft: "auto", marginRight: "auto" }}
-        onTakeOver={() => {
-          const sessionId = composerSessionId;
-          const previousShownAt = selectedSession.subagentTakeoverPromptShownAt ?? null;
-          const shownAt = new Date().toISOString();
-          patchSessionSummary(sessionId, {
-            spawnKind: "peer",
-            subagentTakeoverPromptShownAt: shownAt,
-          });
-          void withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.updateSession({
-            sessionId,
-            spawnKind: "peer",
-          }, chatPin)).then((updated) => {
-            patchSessionSummary(sessionId, {
-              spawnKind: updated.spawnKind ?? "peer",
-              subagentTakeoverPromptShownAt: updated.subagentTakeoverPromptShownAt ?? shownAt,
-            });
-            void refreshSessions({ force: true }).catch(() => {});
-          }).catch((err) => {
-            patchSessionSummary(sessionId, {
-              spawnKind: "subagent",
-              subagentTakeoverPromptShownAt: previousShownAt,
-            });
-            setError(plainErrorText(err, `${BRAND.NAME} couldn't take over the subagent.`));
-          });
-        }}
+        onTakeOver={() => changeReporting("peer")}
         onKeepReporting={() => {
           const sessionId = composerSessionId;
           const shownAt = new Date().toISOString();
@@ -26011,6 +26511,7 @@ export function AgentChatPane({
       ? inlineApprovalError.message
       : restoredPendingInputDraft(closingInputs, composerSessionId, itemId)?.errorMessage ?? null
   );
+
   const composerElement = (
       <LiveDraftComposer
             draftStore={draftStore}
@@ -26035,7 +26536,11 @@ export function AgentChatPane({
             sdkSlashCommands={sdkSlashCommands}
             modelId={subagentComposerModel?.modelId ?? (modelId || (launchProvidesComposerFallback && chatLaunch?.modelId ? chatLaunch.modelId : ""))}
             // Only a new draft asks for a pick; an existing chat's model is still being read.
-            modelEmptyLabel={renderedSessionId ? "Loading model…" : undefined}
+            modelEmptyLabel={renderedSessionId
+              ? "Loading model…"
+              // A fresh draft whose model list is still being read: say so,
+              // not "Select model" with nothing to select yet.
+              : freeDefaultDraftOpen && !modelId && (!preferencesReady || loading) ? "Loading models…" : undefined}
             fastModeAllowed={fastModeAllowedForComposer}
             {...(!fastModeAllowedForComposer ? { onFastModeLocked: openFastModeSetting } : {})}
             // A chat launched from a saved preset is named by the preset in the
@@ -26875,6 +27380,13 @@ export function AgentChatPane({
         onDrop={popupDraftLayout ? undefined : handleChatPaneDrop}
         onDropCapture={popupDraftLayout ? undefined : clearChatPaneDropActive}
         dropOverlay={chatPaneDropActive && !popupDraftLayout ? <ChatAttachmentDropOverlay variant="pane" /> : undefined}
+        cover={(
+          <AnimatePresence>
+            {homeSendCover ? (
+              <HomeSendCover key={homeSendCover.id} text={homeSendCover.text} attachments={homeSendCover.attachments} />
+            ) : null}
+          </AnimatePresence>
+        )}
         footerClassName={compactShell ? "px-0 pb-0 pt-0" : undefined}
         overlayFooter
         bodyClassName="flex min-h-0 flex-col overflow-hidden"

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import OSLog
 import UIKit
@@ -161,15 +162,18 @@ struct MachineUpdateAttempt: Equatable {
   var pendingVersion: String?
   /// The machine's app is still downloading, which takes longer to land.
   var downloading: Bool
+  /// When the answer came back; every wait counts from here.
   var startedAt: Date
   var steps: [MachineUpdateStep] = []
   /// A Linux package the person installs by hand there.
   var manualDownloadURL: URL?
+  /// When the request left this phone; a refusal written after it is its answer.
+  var sentAt: Date?
 
   /// An app swap plus the brain restart behind it; a download first takes longer.
   var grace: TimeInterval { downloading ? 35 * 60 : 5 * 60 }
 
-  static func fromResult(_ raw: Any, name: String, now: Date) -> MachineUpdateAttempt {
+  static func fromResult(_ raw: Any, name: String, now: Date, sentAt: Date? = nil) -> MachineUpdateAttempt {
     let record = raw as? [String: Any] ?? [:]
     let ok = (record["ok"] as? Bool) == true
     let message = nonEmptyTrimmed(record["message"] as? String) ?? (ok ? "\(name) updated — reconnecting…" : "The update didn’t start.")
@@ -197,7 +201,8 @@ struct MachineUpdateAttempt: Equatable {
       downloading: ok && (route == "desktop_app" || route == "terminal") && updateApplied == false && pendingVersion != nil,
       startedAt: now,
       steps: steps,
-      manualDownloadURL: manualURL
+      manualDownloadURL: manualURL,
+      sentAt: sentAt
     )
   }
 
@@ -208,7 +213,9 @@ struct MachineUpdateAttempt: Equatable {
 
 /// The processes that held files in a Windows install folder open when an
 /// update could not replace it. `at` is the phone's clock, rebuilt from the
-/// age the machine sends.
+/// age the machine sends. `message` is set instead when the app on that
+/// machine stopped the update without a restart (agents started, the download
+/// failed): why, in plain words (`updateBlockReport.ts` on desktop).
 struct HostUpdateBlock: Equatable {
   struct Holder: Equatable {
     let pid: Int
@@ -217,6 +224,7 @@ struct HostUpdateBlock: Equatable {
   let at: Date
   let targetVersion: String?
   let holders: [Holder]
+  var message: String? = nil
 }
 
 /// What a machine's hello says about its last update: when its brain started
@@ -246,11 +254,32 @@ struct HostUpdateFacts: Equatable {
       block = HostUpdateBlock(
         at: now.addingTimeInterval(-ageMs / 1000),
         targetVersion: nonEmptyTrimmed(raw["targetVersion"] as? String),
-        holders: Array(holders.prefix(8))
+        holders: Array(holders.prefix(8)),
+        message: hostUpdateRefusalMessage(raw["message"] as? String)
       )
     }
     return HostUpdateFacts(brainStartedAt: startedAt, block: block)
   }
+
+  /// `facts` with the update report from a `brain_status` push, or nil when
+  /// the report did not change. The rest of the hello's facts stay as read.
+  static func withBlock(fromBrainStatus brain: [String: Any], over facts: HostUpdateFacts?, now: Date) -> HostUpdateFacts? {
+    let block = fromHello(brain, now: now).block
+    if sameHostUpdateBlock(block, facts?.block) { return nil }
+    var next = facts ?? HostUpdateFacts()
+    next.block = block
+    return next
+  }
+}
+
+/// The same report, read twice: `at` is rebuilt from an age each read, so it
+/// moves a little. Desktop: `sameUpdateBlock` in `shared/updateBlock.ts`.
+func sameHostUpdateBlock(_ a: HostUpdateBlock?, _ b: HostUpdateBlock?) -> Bool {
+  guard let a, let b else { return a == nil && b == nil }
+  return a.targetVersion == b.targetVersion
+    && a.message == b.message
+    && a.holders.count == b.holders.count
+    && abs(a.at.timeIntervalSince(b.at)) < 2
 }
 
 /// How long a brain that restarted after the update was sent must stay up on
@@ -262,6 +291,25 @@ private let machineUpdateRecheck: TimeInterval = 15
 /// A block's `at` is rebuilt from an age, so it can land a little before the
 /// attempt it belongs to.
 private let machineUpdateBlockClockSlack: TimeInterval = 30
+/// From when a machine's refusal can be this attempt's. A refusal's time is
+/// rebuilt from an age, which adds the reply's trip, so a refusal of this
+/// request always reads at or after its send, and the refusal of an earlier
+/// try reads before it. An attempt without its send time counts from its
+/// answer, less the slack. Same as `updateRefusalMatches` in
+/// `shared/updateBlock.ts`.
+private func machineUpdateRefusalSince(_ attempt: MachineUpdateAttempt) -> Date {
+  attempt.sentAt ?? attempt.startedAt.addingTimeInterval(-2)
+}
+
+/// A refusal's reason as one sentence, as `readUpdateBlockMessage` reads it on
+/// desktop; nil when absent or blank.
+func hostUpdateRefusalMessage(_ raw: String?) -> String? {
+  guard let raw else { return nil }
+  let collapsed = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+  guard !collapsed.isEmpty else { return nil }
+  let cut = String(collapsed.prefix(399))
+  return cut.hasSuffix(".") || cut.hasSuffix("!") || cut.hasSuffix("?") ? cut : cut + "."
+}
 
 /// "node.exe (PID 7292) had ADE’s files open." Follows "didn’t install: ".
 /// The desktop says the same (`describeUpdateBlock` in
@@ -296,6 +344,15 @@ func describeMachineUpdateAttempt(
   if live, let version = nonEmptyTrimmed(version), compareAdeVersions(version, pending) >= 0 {
     return MachineUpdateStatus(ok: true, message: "Updated to \(version).", inFlight: false)
   }
+  // The app there stopped this attempt after it answered and said why; no
+  // restart happened. The desktop says the same (`machineUpdateStatus.ts`).
+  if live, let refusal = facts?.block, let reason = refusal.message,
+     refusal.at >= machineUpdateRefusalSince(attempt),
+     refusal.targetVersion == nil || refusal.targetVersion == pending {
+    let saysRetry = reason.range(of: "\\b(retry|try again)\\b", options: [.regularExpression, .caseInsensitive]) != nil
+    let retry = saysRetry ? "" : " Tap Update to try again."
+    return MachineUpdateStatus(ok: false, message: "The update to \(pending) stopped: \(reason)\(retry)", inFlight: false)
+  }
   // Its brain restarted after the update was sent and has stayed up on the old
   // version: the install ran and failed. Say so now, not after the wait.
   let restartedAt = live ? facts?.brainStartedAt.flatMap { $0 > attempt.startedAt ? $0 : nil } : nil
@@ -305,7 +362,7 @@ func describeMachineUpdateAttempt(
   // report before it reopens the old ADE, so a brain that never restarted is
   // still reading the report of an earlier try.
   let block = restartedAt != nil
-    ? facts?.block.flatMap { $0.at >= attempt.startedAt.addingTimeInterval(-machineUpdateBlockClockSlack) ? $0 : nil }
+    ? facts?.block.flatMap { $0.message == nil && $0.at >= attempt.startedAt.addingTimeInterval(-machineUpdateBlockClockSlack) ? $0 : nil }
     : nil
   if block == nil, !restartedOnOldVersion, now.timeIntervalSince(attempt.startedAt) < attempt.grace {
     return MachineUpdateStatus(ok: true, message: attempt.message, inFlight: true)
@@ -369,6 +426,15 @@ final class MachineUpdateStore: ObservableObject {
   private var latestRequest = UUID()
   /// Moves when an in-flight update's wait ends, so its row re-reads it.
   @Published private(set) var clock = Date()
+  /// Canary-first "Update all": each machine in a rollout, by fleet key, is
+  /// either the canary (with its step) or waiting on one, never both.
+  @Published private(set) var canaryRoles: [String: MachineCanaryRole] = [:]
+  /// A rollout the canary stopped, for the surface that asked.
+  @Published var canaryStopped: MachineCanaryStopped?
+  /// Rollouts whose remainder can still be cancelled, by canary key.
+  private var rollouts: [String: MachineCanaryRollout] = [:]
+  /// Machines whose earlier, still-landing update a "Try again" waits on.
+  private var resumedAttempts: Set<String> = []
 
   private weak var syncService: SyncService?
   private weak var fleet: MachineFleet?
@@ -403,6 +469,9 @@ final class MachineUpdateStore: ObservableObject {
     var latestStable: String
     var latestBeta: String
     var impacts: [String: MachineUpdateImpact]
+    /// How a canary-first "Update all" canary comes back; nil holds it in
+    /// "Verifying health…" until Cancel.
+    var canaryVerdict: MachineCanaryVerdict? = .healthy
   }
 
   private var fixture: Fixture?
@@ -580,10 +649,11 @@ final class MachineUpdateStore: ObservableObject {
     return !canAsk(machineKey: key)
   }
 
-  /// Asked, confirming, updating, or not back yet on the version it was sent to.
+  /// Asked, confirming, updating, a canary or waiting on one, or not back yet
+  /// on the version it was sent to.
   func isBusy(_ machine: SettingsMachine) -> Bool {
     guard let key = machine.machineKey else { return false }
-    if checkingKeys.contains(key) || updatingKeys.contains(key) { return true }
+    if checkingKeys.contains(key) || updatingKeys.contains(key) || isInCanaryRollout(key) { return true }
     guard let attempt = attempts[key] else { return false }
     return describeMachineUpdateAttempt(attempt, live: machine.isLive, version: machine.appVersion, facts: machine.updateFacts, now: Date()).inFlight
   }
@@ -595,11 +665,46 @@ final class MachineUpdateStore: ObservableObject {
     return describeMachineUpdateAttempt(attempt, live: machine.isLive, version: machine.appVersion, facts: machine.updateFacts, now: Date())
   }
 
+  /// A canary of a rollout in progress, or a machine waiting on one.
+  func isInCanaryRollout(_ key: String) -> Bool {
+    canaryRoles[key] != nil
+  }
+
+  /// "Updating first (canary)…", "Verifying health…" or "Waiting for <name>…".
+  func canaryLine(for machine: SettingsMachine) -> MachineCanaryLine? {
+    guard let key = machine.machineKey else { return nil }
+    switch canaryRoles[key] {
+    case .canary(verifying: false): return MachineCanaryLine(text: "Updating first (canary)…", shortText: "Updating first", waitingFor: nil)
+    case .canary(verifying: true): return MachineCanaryLine(text: "Verifying health…", shortText: "Verifying…", waitingFor: nil)
+    case let .waiting(waiting) where waiting.released: return MachineCanaryLine(text: "Starting update…", shortText: "Starting…", waitingFor: nil)
+    case let .waiting(waiting): return MachineCanaryLine(text: "Waiting for \(waiting.canaryName)…", shortText: "Waiting…", waitingFor: waiting)
+    case nil: return nil
+    }
+  }
+
   func attempt(for machine: SettingsMachine) -> MachineUpdateAttempt? {
     machine.machineKey.flatMap { attempts[$0] }
   }
 
   func dismissAttempt(machineKey: String) {
+    attempts[machineKey] = nil
+  }
+
+  /// Whether "Stop waiting" shows: the update is still landing, this phone is
+  /// not sending it, and no canary-first rollout holds the machine back.
+  /// Desktop: `canStopWaitingForMachineUpdate`.
+  func canStopWaiting(machineKey: String, status: MachineUpdateStatus?) -> Bool {
+    guard status?.inFlight == true, !updatingKeys.contains(machineKey) else { return false }
+    if case .waiting = canaryRoles[machineKey] { return false }
+    return true
+  }
+
+  /// "Stop waiting" on a machine whose update is still landing: this phone
+  /// forgets the wait, so Update works again at once. It does not stop an
+  /// install already running there. A canary-first rollout that waits on it
+  /// stops too. Desktop: `stopWaitingForMachineUpdate` in `machineUpdates.ts`.
+  func stopWaiting(machineKey: String) {
+    if case .canary = canaryRoles[machineKey] { cancelCanaryRollout(canaryId: machineKey) }
     attempts[machineKey] = nil
   }
 
@@ -634,11 +739,16 @@ final class MachineUpdateStore: ObservableObject {
     }
   }
 
-  /// The person said yes: each machine is sent its own target version.
+  /// The person said yes: each machine is sent its own target version. Two or
+  /// more go canary-first: one updates, and the rest wait until it is back
+  /// healthy on its target (`runMachineCanaryFleetUpdate`).
   func confirm(_ confirmation: MachineUpdateConfirmation) {
     if self.confirmation?.id == confirmation.id { self.confirmation = nil }
-    for row in confirmation.rows where !updatingKeys.contains(row.target.id) {
-      run(row.target)
+    let rows = confirmation.rows.filter { !updatingKeys.contains($0.target.id) && !isInCanaryRollout($0.target.id) }
+    if rows.count > 1 {
+      startCanaryRollout(rows, origin: confirmation.origin)
+    } else {
+      rows.forEach { run($0.target) }
     }
   }
 
@@ -646,52 +756,221 @@ final class MachineUpdateStore: ObservableObject {
     if self.confirmation?.id == confirmation.id { self.confirmation = nil }
   }
 
+  // MARK: Canary-first rollout
+
+  private func startCanaryRollout(_ rows: [MachineUpdateConfirmation.Row], origin: String) {
+    let rollout = MachineCanaryRollout()
+    // Shown now, so no row offers Update before the rollout's first step runs.
+    if let canary = selectMachineCanary(rows) {
+      setCanaryPhase(.updating, canary: canary.target, waiting: rows.filter { $0.id != canary.id }.map(\.target), rollout: rollout)
+    }
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      let result = await runMachineCanaryFleetUpdate(rows, deps: MachineCanaryFleetDeps(
+        update: { [weak self] target in
+          await self?.sendOrAwaitUpdate(target) ?? .failed("\(Brand.name) could not ask \(target.name) to update.", now: Date())
+        },
+        waitForHealthy: { [weak self] target, attempt in
+          await self?.waitForCanaryHealthy(target, attempt: attempt, rollout: rollout) ?? .cancelled
+        },
+        isCancelled: { rollout.cancelled },
+        onPhase: { [weak self] phase, canary, waiting in
+          self?.setCanaryPhase(phase, canary: canary, waiting: waiting, rollout: rollout)
+        }
+      ))
+      self.finishCanaryRollout(result, origin: origin)
+    }
+  }
+
+  private func setCanaryPhase(_ phase: MachineCanaryPhase, canary: MachineUpdateTarget, waiting: [MachineUpdateTarget], rollout: MachineCanaryRollout) {
+    switch phase {
+    case .updating, .verifying:
+      rollouts[canary.id] = rollout
+      canaryRoles[canary.id] = .canary(verifying: phase == .verifying)
+      if !rollout.cancelled {
+        for machine in waiting { canaryRoles[machine.id] = .waiting(MachineCanaryWaitingOn(canaryId: canary.id, canaryName: canary.name)) }
+      }
+    case let .done(released):
+      rollouts[canary.id] = nil
+      canaryRoles[canary.id] = nil
+      // Released: each send claims its machine (`sendUpdate`); otherwise the rest is let go now.
+      if released {
+        canaryRoles = canaryRoles.mapValues { role in
+          guard case var .waiting(waiting) = role, waiting.canaryId == canary.id else { return role }
+          waiting.released = true
+          return .waiting(waiting)
+        }
+      } else {
+        clearWaiting(onCanary: canary.id)
+      }
+    }
+  }
+
+  private func clearWaiting(onCanary canaryId: String) {
+    canaryRoles = canaryRoles.filter { _, role in
+      if case let .waiting(waiting) = role { return waiting.canaryId != canaryId }
+      return true
+    }
+  }
+
+  /// "Cancel" beside a machine waiting on a canary: the machines still waiting
+  /// are not sent anything. The canary's own update, already sent, carries on.
+  func cancelCanaryRollout(canaryId: String) {
+    rollouts[canaryId]?.cancel()
+    clearWaiting(onCanary: canaryId)
+  }
+
+  private func finishCanaryRollout(_ result: MachineCanaryFleetResult, origin: String) {
+    // Nothing this rollout reserved outlives it; a newer rollout's rows are not its to clear.
+    resumedAttempts.subtract(result.sent.keys)
+    guard let canary = result.canary else { return }
+    clearWaiting(onCanary: canary.id)
+    machineUpdateLog.info("canary rollout outcome=\(result.outcome.rawValue, privacy: .public) sent=\(result.sent.count) untouched=\(result.untouched.count)")
+    ProductAnalytics.shared.captureCanaryFleetUpdate(outcome: result.outcome.rawValue)
+    guard result.stoppedByCanary else { return }
+    CrashReporting.capture(
+      result.outcome == .canaryTimeout ? MachineCanaryStopError.canaryTimeout : MachineCanaryStopError.canaryFailed,
+      context: ["area": "machine_updates.canary_stopped", "outcome": result.outcome.rawValue, "untouched": String(result.untouched.count)]
+    )
+    ADEHaptics.warning()
+    canaryStopped = MachineCanaryStopped(origin: origin, result: result)
+  }
+
+  /// "Try again" after a canary stopped the rollout: the same machines, canary
+  /// first. A canary another request holds now is left alone, never skipped.
+  func retryCanaryRollout(_ stopped: MachineCanaryStopped) {
+    dismissCanaryStopped(stopped)
+    guard let canary = stopped.result.canary,
+          !updatingKeys.contains(canary.id), !isInCanaryRollout(canary.id) else { return }
+    let rows = [canary] + stopped.result.untouched.filter { !updatingKeys.contains($0.id) && !isInCanaryRollout($0.id) }
+    if rows.count > 1 {
+      startCanaryRollout(rows, origin: stopped.origin)
+    } else {
+      Task { @MainActor [weak self] in _ = await self?.sendOrAwaitUpdate(canary.target) }
+    }
+  }
+
+  /// "Update remaining anyway": only the machines the canary left untouched,
+  /// all at once. The canary is not sent again; Try again does that.
+  func updateRemainingAnyway(_ stopped: MachineCanaryStopped) {
+    dismissCanaryStopped(stopped)
+    for row in stopped.result.untouched where !updatingKeys.contains(row.id) && !isInCanaryRollout(row.id) {
+      run(row.target)
+    }
+  }
+
+  func dismissCanaryStopped(_ stopped: MachineCanaryStopped) {
+    if canaryStopped?.id == stopped.id { canaryStopped = nil }
+  }
+
+  /// The phone's live machines, as the canary wait reads them.
+  private var liveMachines: MachineCanaryLiveState {
+    MachineCanaryLiveState(syncService: syncService, fleet: fleet)
+  }
+
+  private func waitForCanaryHealthy(_ target: MachineUpdateTarget, attempt: MachineUpdateAttempt, rollout: MachineCanaryRollout) async -> MachineCanaryVerdict {
+    if rollout.cancelled { return .cancelled }
+    #if DEBUG
+    if let fixture {
+      if let verdict = fixture.canaryVerdict { return verdict }
+      return await withCheckedContinuation { continuation in
+        rollout.onCancel = { continuation.resume(returning: .cancelled) }
+      }
+    }
+    #endif
+    let timeout = machineCanaryTimeout(attempt, now: Date(), resumed: resumedAttempts.remove(target.id) != nil)
+    let live = liveMachines
+    return await withCheckedContinuation { continuation in
+      let waiter = MachineCanaryWaiter(
+        attempt: attempt,
+        targetVersion: target.targetVersion,
+        timeoutReason: "\(target.name) wasn’t back on \(target.targetVersion) in time.",
+        readView: { live.view(for: target.id) },
+        continuation: continuation
+      )
+      rollout.onCancel = { waiter.finish(.cancelled) }
+      waiter.start(changes: live.changes, timeout: timeout)
+    }
+  }
+
+  /// Sends the update, unless an earlier one to this machine is still landing:
+  /// then that one is waited on instead of sending it twice (Try again after a
+  /// timeout).
+  private func sendOrAwaitUpdate(_ target: MachineUpdateTarget) async -> MachineUpdateAttempt {
+    // Only the same build: one landing an older build is sent the new one.
+    if let existing = attempts[target.id], existing.ok, existing.pendingVersion == target.targetVersion,
+       let view = liveMachines.view(for: target.id),
+       describeMachineUpdateAttempt(existing, live: view.live, version: view.version, facts: view.facts, now: Date()).inFlight {
+      canaryRoles[target.id] = nil
+      resumedAttempts.insert(target.id)
+      return existing
+    }
+    return await sendUpdate(target)
+  }
+
+  // MARK: Send
+
   private func run(_ target: MachineUpdateTarget) {
+    // Claimed now, so no row offers Update (or sends again) before the send starts.
+    canaryRoles[target.id] = nil
+    updatingKeys.insert(target.id)
+    Task { @MainActor [weak self] in _ = await self?.sendUpdate(target) }
+  }
+
+  /// Sends one machine its update and records the attempt.
+  private func sendUpdate(_ target: MachineUpdateTarget) async -> MachineUpdateAttempt {
+    // This send claims the machine from any rollout that held it.
+    canaryRoles[target.id] = nil
     #if DEBUG
     if fixture != nil {
       // The reply a machine sends as it restarts; nothing is sent.
-      attempts[target.id] = MachineUpdateAttempt.fromResult(
+      let attempt = MachineUpdateAttempt.fromResult(
         ["ok": true, "updateApplied": true, "targetVersion": target.targetVersion],
         name: target.name,
         now: Date()
       )
-      return
+      attempts[target.id] = attempt
+      updatingKeys.remove(target.id)
+      return attempt
     }
     #endif
     updatingKeys.insert(target.id)
     attempts[target.id] = nil
-    Task { @MainActor in
-      let attempt: MachineUpdateAttempt
-      do {
-        let raw = try await send(
-          machineUpdateAndRestartRemoteAction,
-          args: [
-            "targetVersion": target.targetVersion,
-            "requestedBy": ["machineName": UIDevice.current.name, "clientKind": "ios"],
-          ],
-          machineKey: target.id,
-          timeoutNanoseconds: Self.updateTimeoutNanoseconds
-        )
-        attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: Date())
-      } catch let error where Self.lostAnswer(error) {
-        // Sent, and the answer lost to the restart or the link: wait for the
-        // machine to come back on the version it was sent.
-        attempt = MachineUpdateAttempt(
-          ok: true,
-          message: "Lost touch with \(target.name) while it updated — checking when it’s back.",
-          pendingVersion: target.targetVersion,
-          downloading: false,
-          startedAt: Date()
-        )
-      } catch {
-        attempt = .failed(Self.sendFailureMessage(error, name: target.name), now: Date())
-      }
-      machineUpdateLog.info("update machine=\(target.id, privacy: .public) target=\(target.targetVersion, privacy: .public) ok=\(attempt.ok) pending=\(attempt.pendingVersion ?? "-", privacy: .public)")
-      updatingKeys.remove(target.id)
-      attempts[target.id] = attempt
-      if attempt.ok { ADEHaptics.success() } else { ADEHaptics.error() }
-      scheduleClock()
+    let attempt: MachineUpdateAttempt
+    // Before the send: a refusal the machine writes while its answer travels
+    // back must still belong to this attempt. Waits count from the answer.
+    let sentAt = Date()
+    do {
+      let raw = try await send(
+        machineUpdateAndRestartRemoteAction,
+        args: [
+          "targetVersion": target.targetVersion,
+          "requestedBy": ["machineName": UIDevice.current.name, "clientKind": "ios"],
+        ],
+        machineKey: target.id,
+        timeoutNanoseconds: Self.updateTimeoutNanoseconds
+      )
+      attempt = MachineUpdateAttempt.fromResult(raw, name: target.name, now: Date(), sentAt: sentAt)
+    } catch let error where Self.lostAnswer(error) {
+      // Sent, and the answer lost to the restart or the link: wait for the
+      // machine to come back on the version it was sent.
+      attempt = MachineUpdateAttempt(
+        ok: true,
+        message: "Lost touch with \(target.name) while it updated — checking when it’s back.",
+        pendingVersion: target.targetVersion,
+        downloading: false,
+        startedAt: Date(),
+        sentAt: sentAt
+      )
+    } catch {
+      attempt = .failed(Self.sendFailureMessage(error, name: target.name), now: Date())
     }
+    machineUpdateLog.info("update machine=\(target.id, privacy: .public) target=\(target.targetVersion, privacy: .public) ok=\(attempt.ok) pending=\(attempt.pendingVersion ?? "-", privacy: .public)")
+    updatingKeys.remove(target.id)
+    attempts[target.id] = attempt
+    if attempt.ok { ADEHaptics.success() } else { ADEHaptics.error() }
+    scheduleClock()
+    return attempt
   }
 
   /// The restart drops the link the reply would come back on. A reply lost

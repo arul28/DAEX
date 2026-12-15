@@ -809,7 +809,7 @@ extension ActivityDrawerModel {
         // change, often together with the other three, and each rebuild reads
         // both snapshots on the main thread.
         Publishers.Merge4(
-            syncService.$activeSessions.dropFirst().map { _ in () },
+            syncService.activeSessionsDidChange,
             syncService.$localStateRevision.dropFirst().map { _ in () },
             syncService.$workspaceSnapshotRevision.dropFirst().map { _ in () },
             AccountService.shared.$attentionSnapshotRevision.dropFirst().map { _ in () }

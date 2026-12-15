@@ -237,7 +237,7 @@ function readOwnProcessStartTimeMs(
 // on a cold or Defender-contended box (see `defaultScanText`). Timing out here
 // costs the machine its recovery identity for the whole life of the lock, and
 // this runs once per acquisition, so buy the time.
-const WINDOWS_OWN_START_TIME_TIMEOUT_MS = 10_000;
+export const WINDOWS_OWN_START_TIME_TIMEOUT_MS = 10_000;
 const WINDOWS_OWNER_MATCH_TIMEOUT_MS = 2_000;
 
 function windowsOwnStartTimeArgs(): string[] {

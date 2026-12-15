@@ -23,7 +23,6 @@ import { checkHostReachability } from "./services/sync/hostReachabilityCheck";
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../desktop/src/shared/codedError";
 import { captureError } from "../../desktop/src/shared/sentry/capture";
 import { expectedErrorKind, markExpected } from "../../desktop/src/shared/expectedError";
-import { createAdeRpcRequestHandler } from "./adeRpcServer";
 import { conditionalActionResult } from "./conditionalActionResult";
 import { CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM, CONDITIONAL_ACTION_PARAM } from "../../desktop/src/shared/conditionalActionResult";
 import { BACKGROUND_JOB_PARAM, backgroundJobFingerprint, createBackgroundActionJobs } from "./backgroundActionJobs";
@@ -41,7 +40,6 @@ import {
   getProjectWorkSummary,
 } from "../../desktop/src/main/services/projects/projectDetailService";
 import { inspectProjectPath } from "../../desktop/src/main/services/projects/projectPathInspector";
-import { createProjectScaffoldService } from "../../desktop/src/main/services/projects/projectScaffoldService";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { githubExtraHeaderGitEnv } from "../../desktop/src/main/services/git/gitTransportAuth";
 import type { SyncHostRecoveryResult } from "../../desktop/src/shared/types/syncHostRecovery";
@@ -145,7 +143,6 @@ import {
   isCtoOnlyAdeAction,
   scopeAccountStatusForRole,
 } from "../../desktop/src/main/services/adeActions/actionPolicy";
-import { buildSendNotificationAction } from "../../desktop/src/main/services/adeActions/registry";
 import { sendNotifyAsChatMessage } from "./services/push/chatMessageNotify";
 import { callerIdentityIsAgent, normalizeAdeRuntimeRole, resolveSessionBoundRole } from "./runtimeRoles";
 import { requestMachineRemovalFromUser } from "./services/account/machineRemovalRequest";
@@ -245,6 +242,7 @@ import { resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { humanHoldActiveData, humanHoldActiveMessage, toolHoldKindForAction } from "../../desktop/src/shared/types/toolHolds";
 import { machineToolHoldBlocking } from "./services/workTools/toolHolds";
 import type { SnapshotDeltaSyncResult, SnapshotSyncInput } from "../../desktop/src/main/services/projects/cloudPartialClone";
+import { afterWakeSettles } from "../../desktop/src/main/services/power/wakeSettle";
 
 type HandlerEntry = {
   handler: JsonRpcHandler & { dispose?: () => void };
@@ -442,6 +440,12 @@ export type MultiProjectRpcHandlerOptions = {
   scopeRegistry?: ProjectScopeRegistry;
   disposeScopesOnDispose?: boolean;
   onShutdown?: (() => void) | null;
+  /**
+   * The code an `exit` request ends the process with. A service brain's is 75
+   * (`brainOrderlyExitCode`): exit 0 is reserved for the clean idle exit, which
+   * its supervisor leaves stopped. Absent: 0.
+   */
+  exitRequestCode?: (() => number) | null;
   /**
    * DAEX Scouts (`services/bots/botHostRouter.ts`): `bots.call` on a scout
    * hosted here, `bots.list`, `bots.subscribeEvents` (registry and status
@@ -690,6 +694,12 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
    * omit this so they never run SQLite automation queries on their poll paths.
    */
   includeNextScheduledWake?: boolean;
+  /**
+   * The brain's clean idle exit: read the schedules now (no cache) and treat
+   * any failed read as a wake due now, so work created moments before a quit,
+   * or a schedule that could not be read, keeps the brain.
+   */
+  freshScheduledWake?: boolean;
 }): Promise<RuntimeActivitySummary> {
   // A scouts scope still starting has no turns yet: never wait on its startup
   // (it can queue behind a Git read), or the project reads below wait with it.
@@ -722,7 +732,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
   let nextScheduledWakeAtMs: number | null = null;
   if (idle && args.includeNextScheduledWake) {
     const now = Date.now();
-    if (cachedScheduledWakeRead && now - cachedScheduledWakeRead.atMs < SCHEDULED_WAKE_CACHE_TTL_MS) {
+    if (!args.freshScheduledWake && cachedScheduledWakeRead && now - cachedScheduledWakeRead.atMs < SCHEDULED_WAKE_CACHE_TTL_MS) {
       nextScheduledWakeAtMs = cachedScheduledWakeRead.value;
     } else {
       const botsScopeCached = botsRuntime ? { bootedRuntime: async () => botsRuntime } : null;
@@ -734,6 +744,7 @@ export async function readMachineRuntimeActivitySummary(args: BootedRuntimeSourc
         personalChatScope: args.personalChatScope,
         botsScope: botsScopeCached,
         minAt: now - 10 * 60_000,
+        strict: args.freshScheduledWake === true,
       }).then(
         (value) => ({ ok: true as const, value }),
         (error: unknown) => ({ ok: false as const, error }),
@@ -821,7 +832,8 @@ export async function readMachineBusyFacts(args: BootedRuntimeSources & {
 }
 
 /** A read that must never throw: one broken source never hides the others' timers. */
-function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number | null | undefined): number | null {
+/** `strict`: a failed read throws instead of reading as "no timer" (the clean idle exit). */
+function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number | null | undefined, strict = false): number | null {
   try {
     const at = read();
     return typeof at === "number" && Number.isFinite(at) ? at : null;
@@ -831,6 +843,7 @@ function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number
       projectId: runtime.projectId,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (strict) throw error;
     return null;
   }
 }
@@ -842,14 +855,18 @@ function readTimerOrNull(runtime: AdeRuntime, source: string, read: () => number
  * the no-CI warning, a merge notice to retry). Each fires on this machine, so
  * each needs it awake.
  */
-async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number): Promise<number[]> {
+async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number, strict = false): Promise<number[]> {
   const chat = runtime.agentChatService;
-  const items = await chat?.listScheduledWork?.({}).catch(() => []) ?? [];
+  const items = await chat?.listScheduledWork?.({}).catch((error: unknown) => {
+    if (strict) throw error;
+    return [];
+  }) ?? [];
   // Automations on a cron fire on this machine too, only when this computer is their home (`runsHere !== false`).
   let rules: Array<{ enabled?: boolean; runsHere?: boolean; nextRunAt?: string | null }> = [];
   try {
     rules = runtime.automationService?.list?.() ?? [];
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     rules = [];
   }
   return [
@@ -857,10 +874,10 @@ async function scheduledWakeTimesOf(runtime: AdeRuntime, minAt?: number): Promis
       ...items.filter((item) => item.status === "scheduled").map((item) => item.nextRunAt),
       ...rules.filter((rule) => rule.enabled !== false && rule.runsHere !== false).map((rule) => rule.nextRunAt),
     ].map((at) => (at ? Date.parse(at) : Number.NaN)),
-    readTimerOrNull(runtime, "scheduled_draft", () => chat?.nextScheduledDraftAt?.(minAt)),
-    readTimerOrNull(runtime, "chat_wait", () => chat?.nextChatWaitExpiryAt?.(minAt)),
-    readTimerOrNull(runtime, "chat_webhook", () => chat?.nextChatWebhookWakeAt?.(minAt)),
-    readTimerOrNull(runtime, "pr_watch", () => runtime.prWatchService?.nextDeadlineAt?.(minAt)),
+    readTimerOrNull(runtime, "scheduled_draft", () => chat?.nextScheduledDraftAt?.(minAt, { strict }), strict),
+    readTimerOrNull(runtime, "chat_wait", () => chat?.nextChatWaitExpiryAt?.(minAt), strict),
+    readTimerOrNull(runtime, "chat_webhook", () => chat?.nextChatWebhookWakeAt?.(minAt), strict),
+    readTimerOrNull(runtime, "pr_watch", () => runtime.prWatchService?.nextDeadlineAt?.(minAt), strict),
   ].filter((at): at is number => typeof at === "number" && Number.isFinite(at) && (minAt == null || at >= minAt));
 }
 
@@ -877,15 +894,17 @@ export async function readMachineNextScheduledWakeAt(args: BootedRuntimeSources 
   /** The DAEX Scouts scope (`botScope.ts`): its scouts' routines, only while it is up. */
   botsScope?: { bootedRuntime(): Promise<AdeRuntime | null> } | null;
   minAt?: number;
+  /** A failed read throws instead of reading as "none" (the clean idle exit). */
+  strict?: boolean;
 }): Promise<number | null> {
   const personal = typeof args.personalChatScope.bootedRuntime === "function"
     ? await args.personalChatScope.bootedRuntime()
     : null;
   const bots = args.botsScope ? await args.botsScope.bootedRuntime().catch(() => null) : null;
   const all = [
-    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt))).flat(),
-    ...(personal ? await scheduledWakeTimesOf(personal, args.minAt) : []),
-    ...(bots ? await scheduledWakeTimesOf(bots, args.minAt) : []),
+    ...(await mapBootedProjectRuntimes(args, (runtime) => scheduledWakeTimesOf(runtime, args.minAt, args.strict))).flat(),
+    ...(personal ? await scheduledWakeTimesOf(personal, args.minAt, args.strict) : []),
+    ...(bots ? await scheduledWakeTimesOf(bots, args.minAt, args.strict) : []),
   ];
   return all.length ? Math.min(...all) : null;
 }
@@ -938,7 +957,9 @@ export async function rearmMachineTimersAfterWake(args: BootedRuntimeSources & {
       warn("automations", error);
     }
     try {
-      // A PR may have changed while the computer slept: read every watched one now.
+      // A PR may have changed while the computer slept: read every watched one
+      // once the wake settles (`wakeSettle.ts`), after the people reconnecting.
+      if (runtime.prWatchService?.evaluate) await afterWakeSettles("pr_watch");
       await runtime.prWatchService?.evaluate?.({ force: true });
     } catch (error) {
       warn("pr_watch", error);
@@ -1364,6 +1385,7 @@ function withLentMachineServices(runtime: AdeRuntime, lend: (runtime: AdeRuntime
 }
 
 async function createMachineProjectScaffoldService() {
+  const { createProjectScaffoldService } = await import("../../desktop/src/main/services/projects/projectScaffoldService");
   const account = getMachineAccountStores(machineProjectLogger);
   const githubService = createHeadlessGitHubService(
     process.cwd(),
@@ -1413,7 +1435,8 @@ const EMPTY_PROJECT_ICON: ResolvedProjectIcon = Object.freeze({
 // artwork — projects past the budget fall back to a null icon.
 const LIST_ICON_COUNT_BUDGET = 24;
 const LIST_ICON_BYTE_BUDGET = 512 * 1024;
-const LIST_ICON_RESOLVE_BUDGET_MS = 750;
+const LIST_ICON_RESOLVE_BUDGET_MS = 175;
+const SINGLE_ICON_RESOLVE_BUDGET_MS = 750;
 /**
  * After a set or remove, one icon is resolved for one caller who is waiting
  * on it, so a cold worker start (slow on Windows) must not turn a saved icon
@@ -1477,55 +1500,103 @@ function isResolvedProjectIcon(value: unknown): value is ResolvedProjectIcon {
 // Icon discovery includes synchronous directory scans and a native rasterizer.
 // Run it outside the RPC process so the connect-critical event loop remains
 // responsive; the caller's deadline is enforced by `resolveIconBeforeDeadline`,
-// and a worker that hangs is killed at `timeoutMs`. `null` when the worker
-// failed or ran out of time, which is not an answer worth keeping.
+// and each worker has its own kill timeout. A batch failure is retried as
+// single roots before any individual failure is cached.
 type ProjectIconWorkerAnswer = { icon: ResolvedProjectIcon; recordValue: ProjectRecordIconValue | null | undefined };
 
-function runProjectIconWorker(
-  rootPath: string,
-  timeoutMs: number,
-  mode: RemoteProjectIconRecordMode,
-): Promise<ProjectIconWorkerAnswer | null> {
-  const invocation = projectIconWorkerInvocation(rootPath, mode);
-  return new Promise((resolve) => {
-    execFile(
-      invocation.command,
-      invocation.args,
-      {
-        timeout: Math.max(1, Math.floor(timeoutMs)),
+function decodeIconAnswer(parsed: unknown): ProjectIconWorkerAnswer | null {
+  if (!isResolvedProjectIcon(parsed)) return null;
+  const recordValue = (parsed as { recordValue?: unknown }).recordValue;
+  const decoded = recordValue === undefined
+    ? undefined
+    : recordValue && typeof recordValue === "object" && "dataUrl" in recordValue && typeof recordValue.dataUrl === "string"
+      ? projectRecordIconValue(recordValue.dataUrl)
+      : null;
+  return {
+    icon: { dataUrl: parsed.dataUrl, sourcePath: parsed.sourcePath, mimeType: parsed.mimeType },
+    recordValue: decoded,
+  };
+}
+
+// One CLI startup per six roots, with at most four processes across all
+// concurrent lists. A batch shares one record mode and preserves input order.
+type IconJob = {
+  solo?: boolean;
+  root: string;
+  mode: RemoteProjectIconRecordMode;
+  current: () => boolean;
+  done: (answer: ProjectIconWorkerAnswer | null) => void;
+};
+const iconQueue: IconJob[] = [];
+let iconWorkers = 0;
+let pendingLaunch: ReturnType<typeof setTimeout> | null = null;
+
+function launchIconWorkers(): void {
+  while (iconWorkers < 4 && iconQueue.length) {
+    const first = iconQueue.shift()!;
+    if (!first.current()) {
+      first.done(null);
+      continue;
+    }
+    const batch = [first];
+    let size = first.root.length;
+    // Leave room for quoting and the executable on Windows.
+    while (!first.solo && batch.length < 6 && !iconQueue[0]?.solo
+      && iconQueue[0]?.mode === first.mode && size + iconQueue[0].root.length < 12_000) {
+      const job = iconQueue.shift()!;
+      if (!job.current()) {
+        job.done(null);
+        continue;
+      }
+      size += job.root.length;
+      batch.push(job);
+    }
+    const invocation = projectIconWorkerInvocation(first.root, first.mode);
+    if (batch.length > 1) {
+      if (first.mode === "off") invocation.args.push("record:off");
+      invocation.args.push("batch", ...batch.slice(1).map((job) => job.root));
+    }
+    iconWorkers++;
+    const finish = (stdout: string | null) => {
+      let answers: unknown[] = [];
+      try {
+        const parsed: unknown = stdout ? JSON.parse(stdout) : null;
+        if (batch.length === 1) answers = [parsed];
+        else if (Array.isArray(parsed) && parsed.length === batch.length) answers = parsed;
+      } catch { /* Treat malformed output as a failed worker. */ }
+      iconWorkers--;
+      if (batch.length > 1 && answers.length === 0) {
+        // A blocked filesystem or a crashed rasterizer can take down a
+        // whole process. Isolate every root on retry, once, under the same
+        // process limit. Superseded jobs are checked again before launch.
+        for (const job of batch) iconQueue.push({ ...job, solo: true });
+      } else {
+        batch.forEach((job, index) => job.done(decodeIconAnswer(answers[index])));
+      }
+      launchIconWorkers();
+    };
+    try {
+      execFile(invocation.command, invocation.args, {
+        timeout: PROJECT_ICON_WORKER_TIMEOUT_MS,
         killSignal: "SIGKILL",
-        maxBuffer: REMOTE_ICON_MAX_DATA_URL_BYTES + PROJECT_RECORD_ICON_MAX_VALUE_BYTES + 16 * 1024,
+        maxBuffer: batch.length * (REMOTE_ICON_MAX_DATA_URL_BYTES + PROJECT_RECORD_ICON_MAX_VALUE_BYTES + 16 * 1024),
         encoding: "utf8",
         windowsHide: true,
-      },
-      (error, stdout) => {
-        if (error) {
-          resolve(null);
-          return;
-        }
-        try {
-          const parsed = JSON.parse(stdout.trim()) as unknown;
-          if (!isResolvedProjectIcon(parsed)) {
-            resolve(null);
-            return;
-          }
-          // Only the icon goes to callers; the record copy is for this brain.
-          const recordValue = (parsed as { recordValue?: unknown }).recordValue;
-          const decoded = recordValue === undefined
-            ? undefined
-            : recordValue && typeof recordValue === "object"
-                && typeof (recordValue as { dataUrl?: unknown }).dataUrl === "string"
-              ? projectRecordIconValue((recordValue as { dataUrl: string }).dataUrl)
-              : null;
-          resolve({
-            icon: { dataUrl: parsed.dataUrl, sourcePath: parsed.sourcePath, mimeType: parsed.mimeType },
-            recordValue: decoded,
-          });
-        } catch {
-          resolve(null);
-        }
-      },
-    );
+      }, (error, stdout) => finish(error ? null : stdout));
+    } catch {
+      finish(null);
+    }
+  }
+}
+
+function runProjectIconWorker(root: string, mode: RemoteProjectIconRecordMode, current: () => boolean): Promise<ProjectIconWorkerAnswer | null> {
+  return new Promise((done) => {
+    iconQueue.push({ root, mode, current, done });
+    // Gather sibling signature reads finishing in nearby event-loop turns.
+    pendingLaunch ??= setTimeout(() => {
+      pendingLaunch = null;
+      launchIconWorkers();
+    }, 5);
   });
 }
 
@@ -1552,7 +1623,7 @@ function runProjectIconWorker(
 const PROJECT_ICON_ANSWER_TTL_MS = 60 * 60_000;
 /**
  * How long a worker may run. The list's caller stops waiting at its own
- * budget (750 ms) and shows no icon, as before, but the worker finishes and
+ * budget and shows no icon, as before, but the worker finishes and
  * its answer serves the next list. Killed at the caller's budget, a worker
  * whose cold start alone took longer (775 ms on a loaded Mac, longer on
  * Windows) never answered, so the icon never came and every list paid for
@@ -1605,18 +1676,19 @@ async function resolveRemoteProjectIconInWorker(
   record: ProjectIconRecordRequest = { mode: "off" },
 ): Promise<ResolvedProjectIcon> {
   if (timeoutMs <= 0) return EMPTY_PROJECT_ICON;
-  const kept = projectIconAnswers.get(projectIconAnswerKey(rootPath, record.mode));
-  if (kept && kept.signature === await projectIconSignature(rootPath, kept.icon.sourcePath)) {
-    if (kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, timeoutMs, record);
+  const key = projectIconAnswerKey(rootPath, record.mode);
+  const kept = projectIconAnswers.get(key);
+  if (kept && kept.signature === await projectIconSignature(rootPath, kept.icon.sourcePath)
+    && projectIconAnswers.get(key) === kept) {
+    if (kept.expiresAtMs <= Date.now()) void startProjectIconResolve(rootPath, record);
     return kept.icon;
   }
-  return (await startProjectIconResolve(rootPath, timeoutMs, record)) ?? EMPTY_PROJECT_ICON;
+  return (await startProjectIconResolve(rootPath, record)) ?? EMPTY_PROJECT_ICON;
 }
 
 /** One worker per project at a time: two lists at once (a desktop and a phone connecting) share it. */
 function startProjectIconResolve(
   rootPath: string,
-  timeoutMs: number,
   record: ProjectIconRecordRequest,
 ): Promise<ResolvedProjectIcon | null> {
   const key = projectIconAnswerKey(rootPath, record.mode);
@@ -1626,7 +1698,10 @@ function startProjectIconResolve(
   const resolving = (async () => {
     // Taken before the worker reads, so a change while it runs is not hidden.
     const folders = await projectIconSignature(rootPath, null);
-    const answer = await runProjectIconWorker(rootPath, Math.max(timeoutMs, PROJECT_ICON_WORKER_TIMEOUT_MS), record.mode);
+    // Only the caller has a wait budget. Even a slow signature read can
+    // warm the next list. An icon write still cancels a queued resolve.
+    const answer = await runProjectIconWorker(rootPath, record.mode, () => projectIconResolves.get(key) === self.promise);
+    if (projectIconResolves.get(key) !== self.promise) return null;
     const icon = answer?.icon ?? null;
     // A worker that failed (it crashed, ran out of time, or printed more than
     // it may) is kept as "no icon" for a minute. Not keeping it made every
@@ -1700,7 +1775,7 @@ async function decorateProjectWithIcon<T extends { rootPath: string; gitOriginUr
     icon: await resolveIconBeforeDeadline(
       resolveRemoteProjectIconInWorker,
       record.rootPath,
-      LIST_ICON_RESOLVE_BUDGET_MS,
+      SINGLE_ICON_RESOLVE_BUDGET_MS,
       projectIconRecordRequest(record, decision, projectRecords),
     ),
   };
@@ -1731,7 +1806,6 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
   projectRecords: MachineProjectRecords | null = null,
 ): Promise<Array<T & { icon: ResolvedProjectIcon }>> {
   const icons = new Map<number, ResolvedProjectIcon>();
-  let count = 0;
   let bytes = 0;
   const startedAt = Date.now();
   const byRecency = records
@@ -1753,34 +1827,33 @@ export async function decorateProjectListWithIcons<T extends { rootPath: string;
       icons.set(index, decision.icon);
     }
   }
-  for (const { record, index } of byRecency) {
-    // A record icon past the byte budget stays empty: the local file is not the answer.
-    if (icons.has(index) || decisions.get(index)?.use === "record") continue;
-    const elapsedMs = Date.now() - startedAt;
-    if (
-      count >= LIST_ICON_COUNT_BUDGET
-      || bytes >= LIST_ICON_BYTE_BUDGET
-      || elapsedMs >= resolveBudgetMs
-    ) break;
-    const icon = await resolveIconBeforeDeadline(
+  // Start the async signature reads together. One slow folder must not
+  // hold up the next four. Only the expensive worker misses need a cap.
+  // Commit in recency order regardless of completion order.
+  const pending = byRecency.filter(({ index }) => decisions.get(index)?.use !== "record")
+    .slice(0, LIST_ICON_COUNT_BUDGET);
+  if (bytes < LIST_ICON_BYTE_BUDGET) {
+    const resolved = await Promise.all(pending.map(({ record, index }) => resolveIconBeforeDeadline(
       resolveIcon,
       record.rootPath,
-      resolveBudgetMs - elapsedMs,
+      resolveBudgetMs - (Date.now() - startedAt),
       projectIconRecordRequest(record, decisions.get(index) ?? null, projectRecords),
-    );
-    count += 1;
-    const iconBytes = icon.dataUrl
-      ? Buffer.byteLength(icon.dataUrl, "utf8")
-      : 0;
-    if (
-      iconBytes > REMOTE_ICON_MAX_DATA_URL_BYTES
-      || bytes + iconBytes > LIST_ICON_BYTE_BUDGET
-    ) {
-      icons.set(index, EMPTY_PROJECT_ICON);
-      continue;
+    )));
+    for (const [offset, icon] of resolved.entries()) {
+      const { index } = pending[offset];
+      const iconBytes = icon.dataUrl
+        ? Buffer.byteLength(icon.dataUrl, "utf8")
+        : 0;
+      if (
+        iconBytes > REMOTE_ICON_MAX_DATA_URL_BYTES
+        || bytes + iconBytes > LIST_ICON_BYTE_BUDGET
+      ) {
+        icons.set(index, EMPTY_PROJECT_ICON);
+        continue;
+      }
+      bytes += iconBytes;
+      icons.set(index, icon);
     }
-    bytes += iconBytes;
-    icons.set(index, icon);
   }
   return records.map((record, index) => ({
     ...record,
@@ -2253,7 +2326,7 @@ export function createMultiProjectRpcRequestHandler(
   const registerAccountConfigRoot = options.registerAccountConfigRoot
     ?? registerAccountConfigProjectRoot;
   const registerAccountProjects = (): void => {
-    for (const project of projectRegistry.list()) {
+    for (const project of projectRegistry.list({ skipOrigins: true })) {
       registerAccountConfigRoot(project.rootPath);
     }
   };
@@ -2594,6 +2667,7 @@ export function createMultiProjectRpcRequestHandler(
 
     const pending = (async () => {
       const scope = await scopeFor(projectId, requestedBy);
+      const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
       const handler = createAdeRpcRequestHandler({
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
@@ -2710,6 +2784,7 @@ export function createMultiProjectRpcRequestHandler(
     }
     const pending = (async () => {
       const scope = await scopeRegistry.get(projectId);
+      const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
       const handler = createAdeRpcRequestHandler({
         runtime: scope.runtime,
         serverVersion: options.serverVersion,
@@ -3768,6 +3843,7 @@ export function createMultiProjectRpcRequestHandler(
     if (botsScopeHandler?.runtime !== runtime) {
       const previous = botsScopeHandler;
       const entry = (async (): Promise<HandlerEntry> => {
+        const { createAdeRpcRequestHandler } = await import("./adeRpcServer");
         const scoped = createAdeRpcRequestHandler({ runtime, serverVersion: options.serverVersion });
         if (initializedParams) {
           await scoped({ jsonrpc: "2.0", id: "initialize-bots-scope", method: "ade/initialize", params: initializedParams });
@@ -3959,7 +4035,7 @@ export function createMultiProjectRpcRequestHandler(
         },
         adeDir: layout.adeDir,
         socketPath: layout.socketPath,
-        projectCount: projectRegistry.list().length,
+        projectCount: projectRegistry.list({ skipOrigins: true }).length,
         capabilities: sdkCapabilities(),
       };
     }
@@ -4718,6 +4794,7 @@ export function createMultiProjectRpcRequestHandler(
       const notifyArgs = isRecord(params.args) ? params.args : {};
       const chatSessionId = callerChatSessionId()
         ?? (typeof notifyArgs.sessionId === "string" ? notifyArgs.sessionId.trim() : "");
+      const { buildSendNotificationAction } = await import("../../desktop/src/main/services/adeActions/registry");
       const send = buildSendNotificationAction(
         runtime,
         (notification) => publisher.sendCustomNotification(notification),
@@ -5613,7 +5690,7 @@ export function createMultiProjectRpcRequestHandler(
     };
 
     if (method === "projects.list") {
-      const records = projectRegistry.list();
+      const records = await projectRegistry.listForRpc();
       const [decorated, presence] = await Promise.all([
         decorateProjectListWithIcons(records, undefined, undefined, projectRecords),
         readProjectFolderPresence(records),
@@ -6256,6 +6333,9 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     if (method === "runtime/desktopQuitting") {
+      // Only the desktop app's own connection speaks for a desktop quitting: it
+      // releases idle memory and arms the brain's clean idle exit.
+      if (!countedAsDesktop) return { releasedAgents: 0, keptAgents: 0, releasedMemory: false };
       const sharedScopes = options.scopeRegistry && options.disposeScopesOnDispose !== true ? options.scopeRegistry : null;
       const sources: IdleMemorySources | null = sharedScopes
         ? { listRuntimes: () => (typeof sharedScopes.listReady === "function" ? sharedScopes.listReady() : []).map((scope) => scope.runtime) }
@@ -6275,7 +6355,7 @@ export function createMultiProjectRpcRequestHandler(
         } catch {
           // Best-effort cleanup before exit.
         }
-        process.exit(0);
+        process.exit(options.exitRequestCode?.() ?? 0);
       });
       return {};
     }

@@ -26,7 +26,11 @@ public actor SimHelperRuntime {
 
     /// Handle one line. Returns false when the helper should exit.
     public func handle(line: String) async -> Bool {
-        switch SimHelperCommandParser.parse(line: line) {
+        await handle(SimHelperCommandParser.parse(line: line))
+    }
+
+    public func handle(_ parsed: Result<SimHelperCommand, SimHelperParseFailure>) async -> Bool {
+        switch parsed {
         case let .failure(failure):
             switch failure {
             case .unusable:
@@ -264,7 +268,8 @@ public actor SimHelperRuntime {
 
             case let .axDescribe(_, udid):
                 let display = await DevicePosture.accessibilityDisplay(udid: udid)
-                let displaySize = await displayPointSize(udid)
+                let metrics = await displayMetrics(udid)
+                let displaySize = metrics.map { CGSize(width: $0.pointWidth, height: $0.pointHeight) }
                 let screenTurn = await rigidScreenTurn(udid, displaySize: displaySize)
                 let description = try await offMainThread {
                     SimFrameworks.load()
@@ -278,13 +283,21 @@ public actor SimHelperRuntime {
                 }
                 // `truncated` says the walk stopped at a cap, so a reader
                 // knows elements may be missing rather than absent.
-                emit(.ok(id: id, payload: [
+                var payload: [String: Any] = [
                     "tree": String(decoding: description.json, as: UTF8.self),
                     "truncated": !description.truncatedBy.isEmpty,
                     "truncatedBy": description.truncatedBy,
                     "limits": AccessibilityBridge.limits,
                     "unplaced": description.unplaced,
-                ]))
+                ]
+                // Rigid devices have a known screen plane even without a
+                // stream. A foldable may have switched panels since capture.
+                if let size = screenTurn?.screen, let metrics, metrics.scale > 0 {
+                    payload["pointWidth"] = size.width
+                    payload["pointHeight"] = size.height
+                    payload["scale"] = metrics.scale
+                }
+                emit(.ok(id: id, payload: payload))
 
             case let .axHit(_, udid, x, y):
                 let display = await DevicePosture.accessibilityDisplay(udid: udid)
@@ -336,7 +349,11 @@ public actor SimHelperRuntime {
 
             case let .screenshot(_, udid, path):
                 let size = try await session(for: udid).screenshot(path: path)
+                // The stream is in framebuffer coordinates. Preview callers
+                // need interface-oriented pixels to match accessibility.
+                let turn = await rigidScreenTurn(udid, displaySize: CGSize(width: size.width, height: size.height))
                 emit(.ok(id: id, payload: [
+                    "screenAligned": turn?.isTurned == false,
                     "path": path,
                     "width": size.width,
                     "height": size.height,
@@ -420,7 +437,7 @@ public actor SimHelperRuntime {
 
     /// Each device's screen in points, from its device type (which never
     /// changes), read once per device.
-    private var displaySizes: [String: CGSize] = [:]
+    private var knownMetrics: [String: DeviceMetrics] = [:]
 
     /// The device's screen in points: how the accessibility reads tell a
     /// window from a full-screen app. A running session's metrics follow a
@@ -428,20 +445,25 @@ public actor SimHelperRuntime {
     /// session just to ask. Nil when neither is known, and then no window
     /// placement runs.
     private func displayPointSize(_ udid: String) async -> CGSize? {
-        if let session = sessions[udid] {
-            let metrics = await session.metrics
-            return CGSize(width: metrics.pointWidth, height: metrics.pointHeight)
-        }
-        if let known = displaySizes[udid] { return known }
-        guard let metrics = metricsLookup(udid) else { return nil }
-        let size = CGSize(width: metrics.pointWidth, height: metrics.pointHeight)
-        displaySizes[udid] = size
-        return size
+        guard let metrics = await displayMetrics(udid) else { return nil }
+        return CGSize(width: metrics.pointWidth, height: metrics.pointHeight)
     }
+
+    private func displayMetrics(_ udid: String) async -> DeviceMetrics? {
+        if let session = sessions[udid] { return await session.metrics }
+        if let known = knownMetrics[udid] { return known }
+        guard let metrics = metricsLookup(udid) else { return nil }
+        knownMetrics[udid] = metrics
+        return metrics
+    }
+
+    // The shared AX bridge holds per-read rotation and process state. Only
+    // these synchronous walks must serialize. Capture and HID stay per device.
+    private static let accessibilityQueue = DispatchQueue(label: "ADESimHelper.accessibility", qos: .userInitiated)
 
     private func offMainThread<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            Self.accessibilityQueue.async {
                 do {
                     continuation.resume(returning: try body())
                 } catch {

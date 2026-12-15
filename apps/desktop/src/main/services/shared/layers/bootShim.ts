@@ -3,12 +3,13 @@ import fs from "node:fs";
 import Module from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 import { pathIsWithinRoot } from "../../../../shared/pathContainment";
 import {
   createLayerStore,
+  resolvedLayerVersion,
   writeFileAtomicDurableSync,
   type LayerStore,
 } from "./layerStore";
@@ -259,12 +260,29 @@ function ensureLockedDynamicImportHook(): void {
         throw err;
       }
       const resolvedExternal = resolveLockedExternalModule(specifier, lockedPaths);
-      if (!resolvedExternal) {
-        const err = new Error(`Cannot dynamically import '${specifier}' within locked shell node_modules`) as NodeJS.ErrnoException;
-        err.code = "ERR_MODULE_NOT_FOUND";
-        throw err;
+      if (resolvedExternal) {
+        return { url: pathToFileURL(resolvedExternal).href, shortCircuit: true };
       }
-      return { url: pathToFileURL(resolvedExternal).href, shortCircuit: true };
+      // Also support ESM-only packages with `package.json` `"exports"` maps by
+      // delegating to `nextResolve` anchored inside each locked root and
+      // verifying the resolved file stays strictly inside that root.
+      for (const root of lockedPaths) {
+        try {
+          const anchorUrl = pathToFileURL(path.join(root, "__daex_layer_resolve__.mjs")).href;
+          const candidate = nextResolve(specifier, { parentURL: anchorUrl }) as { url?: unknown } | null | undefined;
+          if (candidate && typeof candidate.url === "string" && candidate.url.startsWith("file:")) {
+            const candidatePath = fileURLToPath(candidate.url);
+            if (isPathInsideAllowedRoots(candidatePath, [root])) {
+              return { url: candidate.url, shortCircuit: true };
+            }
+          }
+        } catch {
+          // Try next locked root.
+        }
+      }
+      const err = new Error(`Cannot dynamically import '${specifier}' within locked shell node_modules`) as NodeJS.ErrnoException;
+      err.code = "ERR_MODULE_NOT_FOUND";
+      throw err;
     },
   });
 }
@@ -289,8 +307,11 @@ function isNodeBuiltinSpecifier(specifier: string): boolean {
 
 function canonicalizePathBestEffort(filePath: string): string {
   const resolved = path.resolve(filePath);
+  // Prefer `fs.realpathSync` over `fs.realpathSync.native` because Electron's
+  // ASAR patch hooks `fs.realpathSync` while `.native` throws ENOTDIR on
+  // `app.asar/node_modules/...`, causing lexical-vs-realpath mismatches.
   try {
-    return (fs.realpathSync.native ?? fs.realpathSync)(resolved);
+    return fs.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -349,9 +370,11 @@ function resolveLockedExternalModule(
     if (typeof found === "string" && found.length > 0 && isPathInsideAllowedRoots(found, allowedNodeModulesPaths)) {
       return found;
     }
-    return null;
   }
-  // Fallback if Node ever removes `_findPath`: use createRequire with strict root containment.
+  // Fall back to `createRequire().resolve` with strict root containment so
+  // packages using `package.json` `"exports"` subpath maps (e.g.
+  // `@modelcontextprotocol/sdk/client/*`) resolve inside locked shell roots
+  // while still refusing anything outside `allowedNodeModulesPaths`.
   for (const root of allowedNodeModulesPaths) {
     try {
       const anchor = path.join(root, "__daex_layer_resolve__.cjs");
@@ -441,8 +464,13 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
       }
       // Refuse absolute, UNC, file: URL, or Windows-drive requires from inside a layer unless inside locked roots.
       if (isAbsoluteOrDriveSpecifier(specifier)) {
-        if (isPathInsideAllowedRoots(specifier, lockedPaths)) {
-          return hostRequire(specifier);
+        try {
+          const resolvedAbs = hostRequire.resolve(specifier);
+          if (isPathInsideAllowedRoots(resolvedAbs, lockedPaths)) {
+            return hostRequire(resolvedAbs);
+          }
+        } catch {
+          // Fall through to refusal.
         }
         const err = new Error(`Refused absolute module require outside shell node_modules: '${specifier}'`) as NodeJS.ErrnoException;
         err.code = "MODULE_NOT_FOUND";
@@ -472,8 +500,13 @@ export function loadVerifiedModuleFromReader(options: LoadVerifiedModuleOptions)
         return request;
       }
       if (isAbsoluteOrDriveSpecifier(request)) {
-        if (isPathInsideAllowedRoots(request, lockedPaths)) {
-          return hostRequire.resolve(request);
+        try {
+          const resolvedAbs = hostRequire.resolve(request);
+          if (isPathInsideAllowedRoots(resolvedAbs, lockedPaths)) {
+            return resolvedAbs;
+          }
+        } catch {
+          // Fall through to refusal.
         }
         const err = new Error(`Refused absolute module resolve outside shell node_modules: '${request}'`) as NodeJS.ErrnoException;
         err.code = "MODULE_NOT_FOUND";
@@ -732,9 +765,7 @@ export function runBootShim(options: RunBootShimOptions): RunBootShimResult {
   const activeLayerId = resolved.kind === "layer" ? resolved.layerId : null;
   const activeLayerSeq = resolved.kind === "layer" ? resolved.manifest.seq : null;
   const activeLayerMinSeq = resolved.kind === "layer" ? resolved.manifest.minSeq : undefined;
-  const effectiveVersion = resolved.kind === "layer"
-    ? resolved.manifest.version
-    : options.runtimeEnv.shellVersion;
+  const effectiveVersion = resolvedLayerVersion(resolved, options.runtimeEnv.shellVersion);
   const verifiedReader = resolved.kind === "layer" ? resolved.reader : null;
   const markerKey = bootMarkerKey(options.runtimeEnv.shellVersion, activeLayerId);
 

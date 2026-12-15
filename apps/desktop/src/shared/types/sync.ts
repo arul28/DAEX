@@ -153,6 +153,11 @@ export type SyncApplicationCompressionCodec =
   (typeof SYNC_APPLICATION_COMPRESSION_CODECS)[number];
 export const SYNC_APPLICATION_COMPRESSION_THRESHOLD_BYTES = 512;
 export const SYNC_CHUNKED_ENVELOPES_CAPABILITY = "chunkedEnvelopes";
+
+/** Sealed adoption can leave the relay open for a separate paired hello. */
+export const SYNC_ADOPTION_HANDOFF = "pairedHelloAfterAdoptionV1";
+/** Desktop runtime loads its catalog through projects.list. */
+export const SYNC_RPC_PROJECT_LIST = "rpcProjectListV1";
 /**
  * Hello capability a client declares when it can decode compressed envelopes
  * delivered as binary websocket frames instead of base64 inside JSON text.
@@ -243,7 +248,7 @@ export type SyncPeerMetadata = {
    * phones ignore it. See `ade-cli/src/lib/hostUpdateFacts.ts`.
    */
   startedAgoMs?: number;
-  /** Host only: what kept its last update from installing (Windows). */
+  /** Host only: what kept its last update from installing (any platform; see `SyncHostUpdateBlock`). */
   lastUpdateBlock?: SyncHostUpdateBlock;
   /** Host only: whether automatic update installation is enabled on this machine. Absent on older hosts. */
   automaticInstall?: boolean;
@@ -267,6 +272,13 @@ export type SyncHostUpdateBlock = {
   ageMs: number;
   targetVersion: string | null;
   holders: UpdateBlockHolder[];
+  /**
+   * Set when the app refused or dropped an update another computer asked for
+   * after it answered "downloading" or "installing" (agents started, the
+   * download failed): why, in plain words. The brain did not restart. Absent
+   * on the installer's report and on older hosts.
+   */
+  message?: string;
 };
 
 /** One process that held a file in the install folder open (`readUpdateBlockHolders`). */
@@ -1085,6 +1097,14 @@ export type SyncFeatureFlags = {
    */
   rosterFocusV1?: true;
   /**
+   * A `project_switch_request` on this socket moves it to the new project
+   * without a reconnect: the host announces the new project's database with
+   * `project_host_changed`. Sent only by a project host that hands its sockets
+   * over; the projectless brain and older hosts omit it, and a client then
+   * reconnects after a switch.
+   */
+  projectSwitchInPlaceV1?: boolean;
+  /**
    * The host serves `macDesktop.takeControl` and its siblings, so the hosted
    * web client may take the lane's input lease over the sync socket. Advertised
    * only when the control commands are registered, exactly like
@@ -1643,6 +1663,12 @@ export type SyncRosterDeltaPayload = {
  */
 export const SYNC_CHANGESET_ACK_WINDOW_CAPABILITY = "changesetAckWindowV1";
 
+/**
+ * Hello capability: the client rebinds its project scope on
+ * `project_host_changed`. Without it the host never sends that envelope.
+ */
+export const SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY = "projectSwitchInPlaceV1";
+
 /** Hello capability: the client applies `roster_delta.patched`. */
 export const SYNC_ROSTER_CHAT_DELTA_CAPABILITY = "rosterChatDeltaV1";
 
@@ -1673,6 +1699,39 @@ export type SyncRosterUnsubscribePayload = Record<string, never>;
 export type SyncProjectSwitchRequestPayload = {
   projectId?: string | null;
   rootPath?: string | null;
+  /**
+   * The client's current per-site cursors, in the shape of
+   * `SyncPeerMetadata.dbVersionBySite`. They replace the ones from its hello,
+   * so a switch on a long-lived socket does not replay what it already holds.
+   * Send the whole map: a site left out counts as never synced.
+   */
+  dbVersionBySite?: Record<string, number>;
+};
+
+/**
+ * `project_host_changed`: this socket is now served by `projectId`. Every
+ * `changeset_batch` after it comes from `serverDbSiteId`, until the next one.
+ *
+ * Sent to a client that declared `SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY`
+ * whenever a project host takes the socket over, whichever device asked for
+ * the switch, and before anything else that host sends. A host that did not
+ * change after a `project_switch_request` (the project was already hosted, or
+ * the switch did not complete) sends it too, with that request's id. So match
+ * `projectId` against the wanted project: another project means the switch did
+ * not land.
+ */
+export type SyncProjectHostChangedPayload = {
+  projectId: string | null;
+  rootPath: string;
+  /** As in hello_ok: keys the client's inbound changeset cursor. */
+  serverDbSiteId: string;
+  serverDbVersion: number;
+  /**
+   * The new host's features, as its hello_ok would carry them.
+   * `commandRouting.actionsUnchanged` here means the same list this socket
+   * last received.
+   */
+  features: SyncFeatureFlags;
 };
 
 export type SyncProjectForgetRequestPayload = {
@@ -2256,6 +2315,12 @@ export type SyncChangesetBatchPayload = {
   fromDbVersion: number;
   toDbVersion: number;
   changes: CrsqlChangeRow[];
+  /**
+   * Site id of the host database `fromDbVersion`/`toDbVersion` count in. A
+   * client advances only that site's cursor. Older hosts, and batches a client
+   * sends, omit it.
+   */
+  serverDbSiteId?: string;
 };
 
 export const CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE = "crsql_export_version_group_too_large";
@@ -3584,6 +3649,9 @@ export type SyncRemoteCommandAction =
   | "appStoreConnect.setDefaultTeam"
   | "appStoreConnect.removeTeam"
   | "appStoreConnect.setProjectTeam"
+  | "appStoreConnect.listApps"
+  | "appStoreConnect.appStatus"
+  | "appStoreConnect.activity"
   | "jira.listProjects"
   | "jira.listIssues"
   | "jira.getIssue"
@@ -3981,6 +4049,7 @@ export type SyncProjectCatalogEnvelope = SyncEnvelopeWithPayload<"project_catalo
 export type SyncProjectCatalogChunkEnvelope = SyncEnvelopeWithPayload<"project_catalog_chunk", SyncProjectCatalogChunkPayload>;
 export type SyncProjectSwitchRequestEnvelope = SyncEnvelopeWithPayload<"project_switch_request", SyncProjectSwitchRequestPayload>;
 export type SyncProjectSwitchResultEnvelope = SyncEnvelopeWithPayload<"project_switch_result", SyncProjectSwitchResultPayload>;
+export type SyncProjectHostChangedEnvelope = SyncEnvelopeWithPayload<"project_host_changed", SyncProjectHostChangedPayload>;
 export type SyncProjectForgetRequestEnvelope = SyncEnvelopeWithPayload<"project_forget_request", SyncProjectForgetRequestPayload>;
 export type SyncProjectForgetResultEnvelope = SyncEnvelopeWithPayload<"project_forget_result", SyncProjectForgetResultPayload>;
 export type SyncProjectSetIconRequestEnvelope = SyncEnvelopeWithPayload<"project_set_icon_request", SyncProjectSetIconRequestPayload>;
@@ -4126,6 +4195,7 @@ export type SyncEnvelope =
   | SyncProjectCatalogChunkEnvelope
   | SyncProjectSwitchRequestEnvelope
   | SyncProjectSwitchResultEnvelope
+  | SyncProjectHostChangedEnvelope
   | SyncProjectForgetRequestEnvelope
   | SyncProjectForgetResultEnvelope
   | SyncProjectSetIconRequestEnvelope

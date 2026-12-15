@@ -151,6 +151,11 @@ async function assertPackagedResolutionCliHelp() {
     }
     const isolatedCliPath = path.join(appDir, "cli.cjs");
     await fs.copyFile(cliPath, isolatedCliPath);
+    for (const entry of packagedAdeCliBuildResources()) {
+      if (/^(?:lazy-.*|bootstrap|adeRpcServer)\.cjs$/.test(entry.relativePath)) {
+        await fs.copyFile(entry.sourcePath, path.join(appDir, entry.relativePath));
+      }
+    }
     // Shipped beside cli.cjs (resources/ade-cli/ptyHostWorker.cjs): terminals
     // and the Claude usage probe run their PTYs in it.
     await fs.copyFile(path.join(path.dirname(cliPath), "ptyHostWorker.cjs"), path.join(appDir, "ptyHostWorker.cjs"));
@@ -493,6 +498,10 @@ async function assertPackagedResolutionClaudeUsageFallback({
   }
 }
 
+const shim = await fs.readFile(path.join(distRoot, "mcp-stdio-shim.cjs"), "utf8");
+if (Buffer.byteLength(shim) >= 50_000 || /require\((?!["']node:)/.test(shim)) {
+  throw new Error("[ade-cli:build] MCP shim must stay below 50 KB and use only Node built-ins");
+}
 const contents = await fs.readFile(cliPath, "utf8");
 const packageJson = JSON.parse(await fs.readFile(packageJsonPath, "utf8"));
 const expectedVersion = process.env.ADE_CLI_VERSION?.trim() || packageJson.version;
@@ -551,6 +560,12 @@ for (const entryPath of bundledRuntimeEntryPaths) {
   const metafile = JSON.parse(await fs.readFile(metafilePath, "utf8").catch(() => {
     throw new Error(`[ade-cli:build] ${path.relative(packageRoot, metafilePath)} is missing; tsup writes it (metafile: true in tsup.config.ts).`);
   }));
+  for (const outputPath of Object.keys(metafile.outputs)) {
+    if (/^lazy-.*\.cjs$/.test(path.basename(outputPath))
+      && !bundledRuntimeEntryPaths.includes(path.resolve(packageRoot, outputPath))) {
+      throw new Error(`[ade-cli:build] Missing runtime chunk: ${outputPath}`);
+    }
+  }
   const lock = JSON.parse(await fs.readFile(path.join(packageRoot, "package-lock.json"), "utf8"));
   const message = unshippedBundlePackagesMessage(findUnshippedBundlePackages({ metafile, lock }));
   if (message) throw new Error(message);
@@ -567,8 +582,12 @@ for (const entryPath of bundledRuntimeEntryPaths) {
   );
 }
 
+const implementation = [contents];
+for (const entryPath of bundledRuntimeEntryPaths) {
+  if (path.basename(entryPath).startsWith("lazy-")) implementation.push(await fs.readFile(entryPath, "utf8"));
+}
 for (const marker of ["__ade-usage-ledger-worker", "Usage ledger worker input is invalid"]) {
-  if (!contents.includes(marker)) {
+  if (!implementation.some(source => source.includes(marker))) {
     throw new Error(`[ade-cli:build] dist/cli.cjs is missing embedded usage ledger worker marker: ${marker}`);
   }
 }

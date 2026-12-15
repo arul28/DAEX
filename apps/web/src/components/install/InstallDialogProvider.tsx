@@ -69,16 +69,18 @@ export function InstallDialogProvider({ children }: { children: ReactNode }) {
       {typeof document === "undefined" || (openPlatform === null && openPhoneKind === null)
         ? null
         : createPortal(
-            <AnimatePresence>
+            // Release the phone dialog's focus and scroll lock before the desktop picker acquires them.
+            <AnimatePresence mode="wait">
               {openPlatform ? (
                 <InstallDialog
-                  key={openPlatform}
+                  key="desktop"
+                  onSelectPlatform={setOpenPlatform}
                   target={INSTALL_TARGETS[openPlatform]}
                   inviteCode={inviteCode}
                   onClose={closeInstall}
                 />
               ) : openPhoneKind ? (
-                <PhoneDialog key={`phone-${openPhoneKind}`} kind={openPhoneKind} inviteCode={inviteCode} onClose={closeInstall} />
+                <PhoneDialog key={`phone-${openPhoneKind}`} kind={openPhoneKind} onDesktop={() => openInstall("mac", { inviteCode })} inviteCode={inviteCode} onClose={closeInstall} />
               ) : null}
             </AnimatePresence>,
             document.body,

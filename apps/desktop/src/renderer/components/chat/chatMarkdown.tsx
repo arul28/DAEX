@@ -2,6 +2,7 @@ import React, { useMemo, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { HighlightedCode } from "./CodeHighlighter";
 import { MarkdownTableFrame } from "./MarkdownTable";
+import { MarkdownRenderBoundary } from "./ChatRenderBoundary";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
@@ -387,7 +388,7 @@ type ChatMarkdownProps = {
   componentOverrides?: Overrides;
 };
 
-export const ChatMarkdown = React.memo(function ChatMarkdown({ children, tone = "sky", componentOverrides }: ChatMarkdownProps): ReactNode {
+function ChatMarkdownBody({ children, tone = "sky", componentOverrides }: ChatMarkdownProps): ReactNode {
   const components = useMemo(
     () => (componentOverrides ? buildChatMarkdownComponents(tone, componentOverrides) : getDefaultChatMarkdownComponents(tone)),
     [componentOverrides, tone],
@@ -404,5 +405,14 @@ export const ChatMarkdown = React.memo(function ChatMarkdown({ children, tone = 
     >
       {processed}
     </ReactMarkdown>
+  );
+}
+
+/** The boundary sits above the body so its preprocessing is covered too: hosts such as PR bodies have no row or pane around them. */
+export const ChatMarkdown = React.memo(function ChatMarkdown(props: ChatMarkdownProps): ReactNode {
+  return (
+    <MarkdownRenderBoundary markdown={props.children}>
+      <ChatMarkdownBody {...props} />
+    </MarkdownRenderBoundary>
   );
 });

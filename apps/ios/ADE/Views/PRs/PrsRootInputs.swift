@@ -17,6 +17,7 @@ struct PrsRootInputs: Equatable {
   var supportsAutoMap = false
   var prsProjectionRevision = 0
   var prsRemoteRevision = 0
+  var githubPrSnapshotCacheRevision = 0
   var focusedMachineKey: String?
   var focusedMachineName = ""
   var focusedRunningCount = 0
@@ -43,6 +44,7 @@ struct PrsRootInputs: Equatable {
     supportsAutoMap = sync.supportsRemoteAction("prs.createLaneFromPrBranch")
     prsProjectionRevision = sync.prsProjectionRevision
     prsRemoteRevision = sync.prsRemoteRevision
+    githubPrSnapshotCacheRevision = sync.githubPrSnapshotCacheRevision
     focusedMachineKey = sync.focusedMachineKey
     focusedMachineName = sync.focusedMachineDisplayName
     focusedRunningCount = sync.activeProject.flatMap { sync.rosterProject(for: $0) }?.runningCount ?? 0

@@ -490,13 +490,7 @@ function buildConfig(
 }
 
 async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: string): Promise<void> {
-  // Recorder first: it installs rrweb where posthog-js looks for it, so the
-  // SDK never tries to load a script (and external loading is off anyway).
-  await import("posthog-js/dist/posthog-recorder");
-  const [{ posthog }, { SessionReplayExtensions, FeatureFlagsExtensions }] = await Promise.all([
-    import("posthog-js/dist/module.slim.no-external"),
-    import("posthog-js/dist/extension-bundles"),
-  ]);
+  const { posthog, SessionReplayExtensions, FeatureFlagsExtensions } = await import("./sessionReplaySdk");
   const allowed = { value: true };
   const distinctIdRef = { value: config.distinctId };
   const instance = posthog.init(

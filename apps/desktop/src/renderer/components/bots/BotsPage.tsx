@@ -4,8 +4,8 @@ import { isBotId, type BotId } from "../../../shared/types/bots";
 import { botsSnapshot, refreshBots, useBotsById, useBotsLoad } from "../../state/botsStore";
 import { PersonalChatsPage, type AdoptedChat, type MakeScoutRequest } from "../personalChats/PersonalChatsPage";
 import { machineScopedId } from "../../state/foreignMachineReads";
-import { BotRailCount, BotRailList } from "./BotRailList";
 import { forgetBotsTabPath, readBotsTabPath, rememberBotsTabPath } from "./botsTabMemory";
+import { peekHomePromptHandoff } from "../../lib/homePromptHandoff";
 import "./bots.css";
 
 const BotPage = React.lazy(() => import("./BotPage").then((m) => ({ default: m.BotPage })));
@@ -81,7 +81,8 @@ export function BotsPage({ standalone = false }: { standalone?: boolean }) {
   useLayoutEffect(() => {
     if (!enteredRef.current) {
       enteredRef.current = true;
-      const saved = readBotsTabPath();
+      const personalHandoff = peekHomePromptHandoff()?.target.kind === "personal";
+      const saved = personalHandoff ? null : readBotsTabPath();
       if (saved && location.pathname === "/bots" && !location.search) {
         const savedRoute = parseBotsRoute(saved.split("?", 1)[0] ?? "");
         const known = botsSnapshot();
@@ -125,13 +126,11 @@ export function BotsPage({ standalone = false }: { standalone?: boolean }) {
   }, [location.pathname, location.search, navigate]);
 
   const openBot = useCallback((id: BotId) => navigate(botPath(id)), [navigate]);
+  const openBotSettings = useCallback((id: BotId) => navigate(botPath(id, true)), [navigate]);
   const selectedBotId = route.kind === "bot" || route.kind === "botChat" ? route.botId : null;
-  const railTop = useCallback(
-    (query: string) => ({
-      count: <BotRailCount query={query} />,
-      list: <BotRailList query={query} selectedBotId={selectedBotId} onOpen={openBot} />,
-    }),
-    [openBot, selectedBotId],
+  const railScouts = useMemo(
+    () => ({ selectedBotId, onOpen: openBot, onOpenSettings: openBotSettings }),
+    [openBot, openBotSettings, selectedBotId],
   );
   const onChatOpened = useCallback(() => {
     if (location.pathname !== "/bots") navigate("/bots");
@@ -159,7 +158,7 @@ export function BotsPage({ standalone = false }: { standalone?: boolean }) {
       <PersonalChatsPage
         standalone={standalone}
         basePath="/bots"
-        railTop={railTop}
+        railScouts={railScouts}
         content={content}
         onChatOpened={onChatOpened}
         onNewBot={() => { setAdopt(null); setSheetOpen(true); }}

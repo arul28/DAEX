@@ -87,6 +87,17 @@ Rules:
   (`shared/sentry/logBridge.ts`); info and debug lines never leave the machine
   except in a diagnostic report's log tail.
 
+The brain's clean idle exit (`brainCleanIdleExit.ts`) writes
+`brain.clean_idle_exit` to `brain.jsonl` and flushes before it exits 0, and
+`brain.clean_idle_exit_held` (`blocker`: a closed code such as `work_running`,
+`paired_devices`, `account_other_devices` (the account has another machine),
+`account_unknown` (signed in, and the sign-in or the account's machine list
+could not be read) or `lane_shares` (a share or a share link a guest can still
+claim)) once per change while a condition holds
+it. A turn the quit kept running gives back its provider process as soon as it
+ends (`brain.quit_turn_agents_released`), and the exit looks again then. The Windows supervisor log says `exited cleanly while idle`; the
+macOS watchdog reports `idle_exited`.
+
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
 `projects.journal.jsonl`): each write holds `projects.json.lock` and records
 who wrote what, so a vanished project can be traced.
@@ -140,9 +151,21 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
   it never sends the address or the device), Traffic Cop failures
   (`reportCloudFailure(..., "updates")`: an unreachable upstream feed, a
+  GitHub feed status no kept copy covers (`updates.upstream_feed_status`,
+  `updates.upstream_manifest_status`; a failure that the public upstream cache's
+  last good copy answers is only the Worker log line
+  `updates.upstream_stale_served`, once per rest), a
   YAML that cannot be made absolute, an email lookup error, and
   `updates.layer_offer_invalid` when a stored ring layer offer cannot be read,
-  which then serves no offer; only ring, track and platform go along), and
+  which then serves no offer; only ring, track and platform go along;
+  `updates.health_unknown_machine` when a check-in names a machine key the
+  directory does not know), a machine newly reporting a failed or rolled-back
+  update (`reportDaexUpdateFailure`, `apps/account-directory/src/daexUpdatesHost.ts`:
+  fingerprint `["updates", "health_failure", ring, platform, update_kind,
+  failure_reason]`, tags `ring`, `platform`, `track`, `update_kind`,
+  `layer_applied`, `outcome`, `failure_reason`, `shell_version`,
+  `in_audience`, once per fingerprint an hour per isolate; never an account
+  or machine), and
   feature-specific warnings
   with a stable `fingerprint`. A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
@@ -237,7 +260,18 @@ builds said `tui` for the CLI; `normalizeAdeUsageClientSurface` reads it as
 `ade_update_prompted`, `ade_tool_fetched`, `ade_brain_recovered`,
 `ade_renderer_recovered`, `ade_publish_failing`, `ade_relay_suppressed`,
 `ade_account_session_unreadable`, `ade_brain_action_failed`,
-`ade_resource_pressure`.
+`ade_resource_pressure`, `cua_observe`, `cua_action`, `cua_replay`,
+`cua_jev_route`.
+
+**Computer use** (`cuaProductAnalytics.ts`): the brain's `ade/actions/call`
+reports each agent call that reads or drives a screen, by `cua_surface`. A layer
+that knows more calls `recordCuaReplay`, `recordCuaJevRoute`,
+`recordCuaFallback` or `recordCuaError`. One event is a half hour of calls with
+the same closed dimensions: weight its means by `call_count`. Sentry gets a
+warning tagged `cua.surface`, `cua.backend` and `cua.error_code` when half of a
+surface's calls within ten minutes time out, fail in the driver, read an empty
+tree or fall back (at least five), once per six hours. Never screen text,
+labels, URLs or app names.
 
 Most product work is `ade_feature_used` with an allowlisted `feature`, `action`
 and coarse `outcome` (producers in `featureProductAnalytics.ts` and the other
@@ -290,6 +324,16 @@ is `ade_feature_used` with `feature: "issues"`, `action:
 `display_completed`, `display_hidden_groups`), captured at the one writer in
 `renderer/components/app/linear/linearDisplayPreferences.ts`. No value, view,
 team, project or issue crosses; a per-control one-hour dedupe key bounds it.
+
+**Home.** The machine Home page records three renderer facts as
+`ade_feature_used` with `feature: "home"`
+(`renderer/components/home/homeAnalytics.ts`): `tab_opened` (`tab_browser`,
+`tab_music`), `widget_added` (`widget_<type>`, closed to the Home widget types)
+and `prompt_sent` when a prompt leaves the Home prompt box for a chat, by where
+it went (`dest_local`, `dest_remote`, `dest_cloud`, `dest_personal`). Never a
+prompt, file, project, computer, model, URL, layout or widget setting. A
+per-value 24-hour dedupe holds it to at most 19 events a day per installation,
+under the existing `ade_feature_used` budget.
 
 **New-chat page.** The Work tab's per-project new-chat page records two
 renderer facts as `ade_feature_used` with `feature: "work"`
@@ -449,6 +493,15 @@ closed `ade_feature_used` actions under `feature: "updates"`:
   (instant macOS `launchctl kickstart -k` bypassed `ThrottleInterval`),
   `fallback` (`kickstart -k` failed and fell back to unload/load or KeepAlive),
   or `failed`, one-hour dedupe.
+- `brain_idle_exit` (`mode: "automatic"`, `cli`): `completed` when the brain
+  made its clean idle exit after the app quit, or the coarse reason it stayed
+  (`hold_account_unknown`: signed in and the sign-in or the account's machine
+  list could not be read; `hold_other_devices`: the account has another
+  computer or DAEX Cloud computer, or this machine hosts a lane share;
+  `hold_devices`, `hold_automations`, `hold_work`, `hold_schedule`) from
+  `brainCleanIdleExit.ts`. A signed-in account with no other machine, no paired
+  device and no lane share exits like a signed-out one. One per quit at most,
+  four-hour dedupe per outcome; never which device, automation or account.
 - `automatic_whats_new` (`desktop`): `suppressed` (`mode: "automatic"`, full
   What's New overlay stayed quiet after an automatic install), `opened`
   (`mode: "manual"`, user clicked the quiet pill), or `dismissed`
@@ -487,7 +540,21 @@ Desktop events also carry common properties `platform`, `shell_version`
 (`layer_offer_rejected`, `layer_download_failed`, `layer_patch_fallback`,
 `layer_verify_failed`, `layer_stage_failed`, `layer_apply_failed`,
 `layer_revoked_revert`) and `reason` (including `file_lock_busy` on Windows)
-with stable fingerprints `["auto_update", step, reason]`. Remote update
+with stable fingerprints `["auto_update", step, reason]`. Expected safety
+declines are never Sentry issues: an offer refused by a gate (`not_newer`,
+`skipped_version`, `quarantined`, `revoked`, `seq_below_floor`, or a
+shell/schema mismatch such as `schema_changed`) is logged as
+`fastLayer.offer_skipped` / `fastLayer.offer_incompatible_shell`, and a
+boot-time `verification_failed` for `seq_below_floor` is a breadcrumb plus a
+`layer.expected_decline` Sentry log. A `layer_boot_fallback`, a signature or
+hash failure, and any other verify/stage/apply failure stay issues. Every desktop
+event tagged `area: auto_update` also carries `ring` (the rollout ring
+Traffic Cop last named, `setSentryUpdateRingResolver`). A refused update
+health check-in (`POST /updates/health` non-2xx) is a warning with
+fingerprint `["auto_update", "health_report_refused", <status>]`. The iPhone
+app reports a canary-first "Update all" the canary stopped as
+`MachineCanaryStopError` (area `machine_updates.canary_stopped`, outcome and
+untouched count only). Remote update
 liveness-probe timeouts against an unresponsive desktop bridge log
 `brain.desktop_bridge_unresponsive` (warn) and capture a scrubbed Sentry
 warning with stable fingerprint `["desktop_bridge_unresponsive_on_remote_update"]`
@@ -521,8 +588,27 @@ account (so retries dedupe):
   occurrence: `campaign_id`, `category` and `variant` (`sent`, or `held_out`
   for the campaign's ~10% holdout that gets no email; the one-time
   `launch_live` letter has no holdout). Never the address.
+- `ade_free_models_refused` for a DAEX Free Models call refused with a 403,
+  424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
+  the closed `code` (`free_models_*` or `provider_rate_limited`),
+  `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
+  `global_minute`, `daily`, `upstream`), `upstream` (gravity or fallback) and
+  `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
+  account, code and scope a UTC day. Never the prompt, chat, address or IP.
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
+- `ade_github_app_connect` for each step of the account's GitHub App connect
+  (`src/githubApp/routes.ts`, captured in `src/cloud/analytics.ts`):
+  `started`, `returned` and `connected`, with `client`, `connect_mode`
+  (`install_and_auth` | `oauth_reauth`), `status` (`ok` | `denied` | `error` |
+  `expired` | `requested`) and `setup_action` (`install` | `update` |
+  `request`). One per account, step and sign-in (the sign-in id only seeds the
+  uuid). Never a GitHub login, an installation id, a repository or a token. A
+  failed callback is also a Sentry warning tagged with its kind, client,
+  connect mode and setup action. The apps add the person's side of the same
+  funnel on `ade_feature_used` (`free_plan_github_connect`: `entry_surface`,
+  `return_status`, `repos_visible_count_bucket`; closed lists in
+  `apps/desktop/src/shared/githubConnectFunnel.ts`).
 - `ade_update_control` for every Traffic Cop change (`src/updates/`, through
   `src/daexUpdatesHost.ts`): `action` is one of the closed values in
   `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
@@ -563,9 +649,11 @@ mounted by `MarketingAnalyticsBridge.tsx`. Default-on with a browser-local
 opt-out on `/privacy`. One saved on ade-app.dev moves to daex.dev only when a
 page still loads there (a signed-in `/`); ade-app.dev pages otherwise 301 to
 daex.dev, which cannot read it. Separate `ade_marketing_*` namespace, 40 events per
-browser per UTC day. It sends straight from the browser to PostHog (no Vercel
-function, no Vercel analytics, no log drain). Production gets the public
-`VITE_POSTHOG_*` values; Preview and Development stay inert.
+browser per UTC day. The browser sends events directly to PostHog through the
+first-party `/_t/` path. The website Worker streams requests to the US ingestion
+and asset hosts, drops cookies and authorization, and never creates analytics
+events. Invocation logging is off to keep device codes and share URLs out of logs.
+Only the production build receives the public `VITE_POSTHOG_*` values.
 
 ### LLM analytics
 
@@ -591,7 +679,10 @@ than Sentry did. Release builds upload source maps with
 
 With analytics on, both the desktop window and the hosted web client (`app.daex.dev`)
 record a session replay (`renderer/lib/sessionReplay.ts`, posthog-js pinned, nothing
-loaded from a CDN). In Electron it loads only when `analytics.getReplayConfig`
+loaded from a CDN). The SDK, its extensions and the rrweb recorder load as one
+lazy module (`renderer/lib/sessionReplaySdk.ts`); importing the side-effect-only
+recorder chunk on its own made the web build export an undefined binding, which
+threw before the SDK started (no web recordings, no `$session_id`). In Electron it loads only when `analytics.getReplayConfig`
 (`registerSessionReplayIpc.ts`) returns a config; on the hosted web client it loads
 lazily after first paint when `getWebClientReplayConfig` (`webclient/preConnectAnalytics.ts`)
 returns a config (honoring opt-out, Do Not Track, bot/human gating, internal markers,
@@ -699,14 +790,14 @@ Build validation rejects a personal `phx_` key.
 - Hosted web client build (deploy-web.yml): `VITE_POSTHOG_PROJECT_TOKEN` from
   the `ADE_POSTHOG_PROJECT_TOKEN` secret (`vite.webclient.config.ts` rejects
   non-`phc_` tokens).
-- Vercel Production: `VITE_POSTHOG_PROJECT_TOKEN`, `VITE_POSTHOG_HOST`
+- Public site production build (`deploy-web.yml`, `website` job): `VITE_POSTHOG_PROJECT_TOKEN`, `VITE_POSTHOG_HOST`
   (`apps/web/vite.config.ts` rejects non-`phc_` tokens).
 - Capture origin `https://us.i.posthog.com`; management API
   `https://us.posthog.com`.
 
 The full-access personal key lives only in encrypted DAEX secrets; map it to
 `POSTHOG_PERSONAL_API_KEY` (with `POSTHOG_PROJECT_ID`, `POSTHOG_HOST`) for the
-provisioner process only. Never put it in GitHub Actions, Vercel, an app bundle,
+provisioner process only. Never put it in GitHub Actions, a Worker, an app bundle,
 an `.env` file, source control, logs or a command argument.
 
 Release workflows use a second, scoped personal key (GitHub secrets

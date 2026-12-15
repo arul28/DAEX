@@ -44,7 +44,7 @@ describe("the Windows driver shared by every open project", () => {
     for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  function setup() {
+  function setup(log = logger) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "win-driver-shared-"));
     tempDirs.push(dir);
     binary.path = path.join(dir, "ade-desktop-driver.exe");
@@ -59,7 +59,7 @@ describe("the Windows driver shared by every open project", () => {
       const events: Array<Record<string, unknown>> = [];
       const lost: string[] = [];
       const client = acquireSharedWindowsDesktopDriverClient({
-        logger,
+        logger: log,
         platform: "win32",
         adeHome: path.join(dir, "home"),
         onHealthChanged: () => {},
@@ -72,6 +72,44 @@ describe("the Windows driver shared by every open project", () => {
     };
     return { children, spawnProcess, attach };
   }
+
+  it("keeps screen contents and untrusted driver errors out of telemetry", async () => {
+    const info = vi.fn();
+    const warn = vi.fn();
+    const { children, attach } = setup({ ...logger, info, warn });
+    const { client } = attach([]);
+    await client.ensureStarted();
+    const child = children[0]!;
+    const privateData = "private-window-text";
+    const reply = async (response: Record<string, unknown>) => {
+      await settle();
+      const { id } = JSON.parse(child.stdin.read()!.toString());
+      child.stdout.write(`${JSON.stringify({ id, ...response })}\n`);
+    };
+    try {
+      const observe = client.request("observe", { laneId: privateData });
+      await reply({ ok: true, result: {
+        elements: [{ title: privateData }], frameHash: privateData, screenshotPath: privateData,
+        captureBackend: "dxgi", captureMs: 2, frameChanged: false, uiaWalkMs: privateData,
+      } });
+      await observe;
+      const wait = client.request("input", { command: "wait", payload: { text: privateData } });
+      await reply({ ok: false, error: {
+        code: privateData, message: privateData, errorCode: privateData, captureBackend: privateData,
+        fallbackReason: privateData, waitMs: 10,
+      } });
+      await expect(wait).rejects.toMatchObject({ code: privateData });
+      expect(info).toHaveBeenCalledWith("windows_desktop.performance", {
+        operation: "observe", captureBackend: "dxgi", captureMs: 2, frameChanged: false,
+      });
+      expect(warn).toHaveBeenCalledWith("windows_desktop.performance", {
+        operation: "wait", waitMs: 10, errorCode: "driver_error",
+      });
+      expect(JSON.stringify([info.mock.calls, warn.mock.calls])).not.toContain(privateData);
+    } finally {
+      client.dispose();
+    }
+  });
 
   it("starts one host for two projects, and keeps each project's lanes its own", async () => {
     const { children, spawnProcess, attach } = setup();

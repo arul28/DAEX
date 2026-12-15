@@ -3,6 +3,13 @@ import OSLog
 
 private let machineConnectionLog = Logger(subsystem: "com.ade.ios", category: "fleet")
 
+/// The `sentAt` of a heartbeat ping or pong, from one shared formatter.
+private nonisolated(unsafe) let syncHeartbeatFormatter = ISO8601DateFormatter()
+
+func syncHeartbeatSentAt() -> String {
+  syncHeartbeatFormatter.string(from: Date())
+}
+
 /// One light "roster" connection to a paired machine that is NOT the focused
 /// machine. It never replicates the project database and never switches the
 /// machine's project: it keeps the machine-wide roster live (every project's
@@ -260,7 +267,7 @@ final class MachineConnection {
     let timeout = syncService?.transportProbeTimeoutNanoseconds ?? SyncSocketTiming.transportProbeTimeoutNanoseconds
     send(type: "heartbeat", requestId: nil, payload: [
       "kind": "ping",
-      "sentAt": ISO8601DateFormatter().string(from: Date()),
+      "sentAt": syncHeartbeatSentAt(),
       "dbVersion": 0,
     ])
     linkProbeTask = Task { @MainActor [weak self] in
@@ -644,7 +651,7 @@ final class MachineConnection {
       if let dict = payload as? [String: Any], (dict["kind"] as? String) == "ping" {
         send(type: "heartbeat", requestId: pre.requestId, payload: [
           "kind": "pong",
-          "sentAt": dict["sentAt"] as? String ?? ISO8601DateFormatter().string(from: Date()),
+          "sentAt": dict["sentAt"] as? String ?? syncHeartbeatSentAt(),
           "dbVersion": 0,
         ])
       }
@@ -696,6 +703,15 @@ final class MachineConnection {
     case "provider_logins_changed":
       // The account's sign-ins are account-wide: a change seen on any machine reads them again.
       syncService?.noteProviderLoginsChanged()
+    case "brain_status":
+      // Every few seconds: an update this phone sent that the machine stopped
+      // without a restart (agents started, the download failed) says why here,
+      // while the link stays up. The rest of the hello's facts stay as read.
+      if let brain = (payload as? [String: Any])?["brain"] as? [String: Any],
+         let facts = HostUpdateFacts.withBlock(fromBrainStatus: brain, over: hostUpdateFacts, now: Date()) {
+        hostUpdateFacts = facts
+        onChange?()
+      }
     case "host_health":
       // The machine announces an install or an intentional sleep/stop in the
       // last frame before it stops.
@@ -1048,7 +1064,7 @@ final class MachineConnection {
         if silence >= interval {
           self.send(type: "heartbeat", requestId: nil, payload: [
             "kind": "ping",
-            "sentAt": ISO8601DateFormatter().string(from: Date()),
+            "sentAt": syncHeartbeatSentAt(),
             "dbVersion": 0,
           ])
         }
@@ -1162,6 +1178,7 @@ final class MachineConnection {
         return
       }
       guard let current = rosterOlderChats[projectId] else { return }
+      RosterChatLiveMetaStore.shared.ingest(page.chats)
       rosterOlderChats[projectId] = current.adding(page, isIdRequest: false)
       rosterRevision &+= 1
       onChange?()
@@ -1179,6 +1196,7 @@ final class MachineConnection {
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
           !page.chats.isEmpty
     else { return false }
+    RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     onChange?()
@@ -1221,6 +1239,7 @@ final class MachineConnection {
       rosterRevision &+= 1
       onChange?()
     }
+    RosterChatLiveMetaStore.shared.ingest(next)
     if next != rosterProjects {
       rosterProjects = next
       rosterRevision &+= 1
@@ -1244,13 +1263,26 @@ final class MachineConnection {
       var next: [RemoteRosterProject] = rosterProjects.compactMap { byId[$0.projectId] }
       let known = Set(next.map(\.projectId))
       next.append(contentsOf: projects.filter { !known.contains($0.projectId) })
+      let delivered = delta.deliveredChatRows(in: next)
+      RosterChatLiveMetaStore.shared.ingest(delivered)
       if next != rosterProjects {
+        // A streaming chat's preview or activity time alone: keep the rows
+        // without a revision or a fleet rebuild (`MachineFleet.machines`
+        // publishes on it). Those rows read the fields from
+        // `RosterChatLiveMetaStore`, fed above.
+        let liveMetaOnly = rosterChangeIsLiveMetaOnly(
+          previous: rosterProjects,
+          next: next,
+          changedProjectIds: delta.touchedProjectIds
+        )
         rosterProjects = next
-        rosterRevision &+= 1
         schedulePersistRoster()
-        onChange?()
+        if !liveMetaOnly {
+          rosterRevision &+= 1
+          onChange?()
+        }
       }
-      applyRosterFreshness(delta.deliveredChatRows(in: next))
+      applyRosterFreshness(delivered)
     }
   }
 

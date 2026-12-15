@@ -156,7 +156,25 @@ after a wake and 7 ms after that minute, with the provider's CPU meter near
 zero). The guest counts that wait as CPU time, so the brain's own CPU reading
 says busy; the provider's meter is `cpu_cores` (cores in use), not a percent.
 The brain holds its idle memory release and idle agent stops for two minutes
-after a wake (`brainIdleMemory.ts`).
+after a wake (`brainIdleMemory.ts`), from the brain's wake monitor
+(`sharedMachinePowerMonitor.ts`, which checks every second here). Its full
+collection also waits while the main thread was busy half or more of the
+last 3 s: in the minute after a wake it took 2.2 s
+(0.5 s idle), in the middle of the reconnects and overdue timers.
+Memory does not come back by itself: after 3-minute sleeps (2026-12-11) a
+147 MB heap stand-in was still slow 100 s after the wake (full collection
+26 s). A page another thread has already read is fast for the main thread too,
+so on a Linux cloud computer the brain starts one worker thread
+(`wakeMemoryReadIn.ts`, `ADE_WAKE_MEMORY_READ_IN=0` turns it off) that sees
+the wake itself (the clocks a minute apart, or its own 2 s tick a minute late)
+and reads the brain's anonymous mappings (V8 heap, malloc) back in through
+`/proc/self/mem`, 1 MB at a time, logging `brain.wake_memory_read_in`. Pages in
+swap (zram) stay there: `/proc/self/pagemap` is read first (`swappedMb`,
+`pagemap`, `pagemapMisses` in the log). With it
+the stand-in was fast from 70 s on and half its clicks waited under 24 s
+(53 s without); three readers finished no sooner than one. Code is left out
+(it grew the RSS by 64 MB), and a page never written reads as the shared zero
+page, so the brain's memory does not grow.
 
 ### The DAEX Cloud Mac (behind a switch)
 
@@ -1400,6 +1418,19 @@ the only caller of `inference.trygravity.ai`.
   asks for an ad with every turn. The account state's `freeModels.throttle`
   says `slowed` or `paused`. The daily report counts accounts slowed and
   paused (`fm_slowed`, `fm_paused`, once a stretch).
+- **Refusal events**: every call refused with a 403, 424 or 429 is also one
+  `ade_free_models_refused` PostHog event (`captureFreeModelsRefusal` in
+  `cloud/analytics.ts`, after the answer) with the closed `code`
+  (`free_models_*` or Gravity's `provider_rate_limited`), `http_status`,
+  `scope` (`gate`, `paused`, `slowed`, `account_minute`, `global_minute`,
+  `daily`, `upstream` with `upstream` gravity or fallback) and `plan`. The
+  desktop's `ade_error` keeps its coarse `rate_limit`: the server decides the
+  refusal for every client version, so it names it. Each refusal also counts
+  under the account (`fm_refused:<code>:<scope>` in `cloud_sponsored_days`,
+  with or without a PostHog token); the event goes only while that day's count
+  is at most 6, so a retry loop never floods PostHog. The day-1 emails read
+  the account's count as a sign it tried a call. The daily report's
+  `fm_refused:<code>` counts (every account together) stay the totals.
 - **Uncovered calls** (`askFreeModelCoverage` in `gravity.ts`): Gravity
   answers 403 `gravity_turn_uncovered` to a call that no recent card request
   in the chat's session covers. This happens to a turn that no app asked a
@@ -1744,6 +1775,25 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   `CloudOutOfHoursDetail`), so clients show it, not "out of credits". The same
   rule locks DAEX Free Models; for them a saved card also unlocks `no_github`
   and `used` (`freeModelsLockOf`).
+- **Connect GitHub to get your free cloud machines** (`no_github`): every
+  surface says "Connect GitHub to get your free cloud machines"
+  (`CLOUD_CONNECT_GITHUB_TITLE` in the cloud contract, also the server's sentence; no number to promise), never "0 of 0
+  credits", a red ring or "waiting". The top-bar meter still shows the free
+  plan's credits (the catalog's, since the server sends 0 until GitHub is
+  connected) with the note under them. It shows on the meter (`HeaderCloudMeter.tsx`), Settings' hero and
+  plan card, the Work and Home cloud trays, a sleeping computer's tool, the
+  Free Models sheet, the onboarding tour and the iPhone's cloud card. One
+  click, `connectGithubForCloud(entry)`, opens GitHub's one-screen Install &
+  Authorize on Desktop (system browser) and the web (same tab), with no
+  Settings detour, so a typed draft stays. The return
+  (`finishGithubConnect`) reads the account and the repositories again at
+  once; with 0 repositories it offers "Choose repos on GitHub" instead of an
+  empty list. It runs once per sign-in: from Desktop's poll, the web's return
+  page, or the status read when a web return lost its query
+  (`refreshGithubAccountApp`). Back from GitHub without finishing restores the
+  web page from the browser's cache still waiting, so `pageshow` stops the
+  wait and offers the sign-in alone (`resumeAfterBackFromGithub`). A desktop with a `gh` login or token is never asked to connect
+  GitHub for repositories, only where free credits or Free Models are held.
 - **Referrals**: one code per account (`https://ade-app.dev/invite/<CODE>`,
   `daex://invite/<CODE>`); 20 credits to both when the friend's first chat runs
   on DAEX Cloud; cap 10; refused when the two shared a computer. Redeeming is
@@ -1751,7 +1801,7 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   writes nothing, so a retry after a lost answer is safe.
 - **Invite through sign-up**: every sign-in screen (desktop gate, web app,
   iPhone sheet) has an invite box. It fills from the web app's `?invite=`, an
-  invite link on the desktop clipboard (the invite page copies it on download),
+  explicit Paste click on desktop (never reading the clipboard on focus),
   or `daex://invite/<CODE>` opened signed out. The code is held
   (`pendingInvite.ts`, iOS `PendingInvite`, 30 days) and entered right after
   sign-in (`PendingInviteRedeemer`, `redeemPendingInviteAfterSignIn`). No
@@ -2818,11 +2868,22 @@ migration `0106_cloud_repo_snapshots.sql`):
   the clean git checkout, harvested `node_modules/`, and `/home/node/.npm/_cacache`,
   enforces a mandatory 12-second clean-room verification gate, calls
   `POST /v1/instances/{forkId}/snapshot`, and deletes the temporary fork immediately
-  (and on any failure/cancellation/cron sweep).
+  (and on any failure/cancellation/cron sweep). A transient `/snapshot` error
+  (Agent 37 "busy changing state", unreachable, timeout, 5xx) keeps the scrubbed
+  fork and retries on the next job tick (about once a minute) for up to 3 minutes;
+  each retry first reads the template and adopts a revision newer than the one there
+  before this build's first call, so a build never publishes twice. A build whose base
+  is under the compatibility floor (next bullet) is not queued, and a queued one
+  stops before publishing if the floor rises.
 - **Shape-locked lookup & template updates:** `POST /cloud/launches` resolves a
   compatible `ready`/`saving` snapshot matching `instance_type`, `region`, `channel`,
   `base_template_version`, and `disk_gb <= maxDiskGb` (bumping disk transparently to
-  `max(requestedDiskGb, snapshot.disk_gb)`). Snapshot-born computers store
+  `max(requestedDiskGb, snapshot.disk_gb)`). A snapshot's base `ade@N` must be at
+  least `max(LAUNCH_BOOT_MIN_BUILD, snapshot_min_template_build)` — operators raise
+  the `cloud_settings` key `snapshot_min_template_build` on a breaking VM/entrypoint
+  change to retire older snapshots without a Worker deploy — and within the
+  channel's freshness ceiling of the active template (10 builds on Stable, 50 on
+  Beta, which ships many builds a day). Snapshot-born computers store
   `base_template_version` (`ade@N`) in `cloud_computers.template_version` so idle
   auto-update and rollback continue working cleanly without adding columns to
   `cloud_computers`.

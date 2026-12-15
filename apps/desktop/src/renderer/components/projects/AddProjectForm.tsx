@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { CheckCircle, CircleNotch, Desktop, XCircle } from "@phosphor-icons/react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CheckCircle, CircleNotch, Desktop, HardDrives, XCircle } from "@phosphor-icons/react";
 import type { RecentProjectSummary } from "../../../shared/types";
 import { extractError } from "../../lib/format";
 import { captureError } from "../../../shared/sentry/capture";
@@ -13,15 +13,9 @@ import { useAppStore } from "../../state/appStore";
 import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
 import { useAddToAccount } from "./useAddToAccount";
-import {
-  COLORS,
-  MONO_FONT,
-  SANS_FONT,
-  fgTint,
-  outlineButton,
-  primaryButton,
-} from "../lanes/laneDesignTokens";
-import { RepoField, inputStyle, sectionLabelStyle } from "./AddProjectRepoField";
+import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
+import "./projectFlow.css";
+import { RepoField } from "./AddProjectRepoField";
 import {
   copyMachines,
   existingCopiesForRepo,
@@ -46,6 +40,7 @@ import {
   type CopyJob,
 } from "./projectCopyJobs";
 import { BRAND } from "../../../shared/brand";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 
 /**
  * Opens a copy in this window. Its repository tab shows that copy; nothing
@@ -63,7 +58,7 @@ export async function openProjectCopy(target: CopyOpenTarget): Promise<void> {
 export type AddProjectFormProps = {
   /** Fills the repository, e.g. for another copy of a project that is open. */
   initialUrl?: string;
-  /** Machines ticked at first. Nothing is ticked by default. */
+  /** Machines ticked at first. Left out: this computer on the desktop, none on the web. */
   initialMachineIds?: readonly string[];
   /**
    * Adding a copy of a project that is already open: the form opens the
@@ -75,8 +70,8 @@ export type AddProjectFormProps = {
   onClose: () => void;
   /** Opens one copy of the project, once it is there. */
   onOpenProject: (target: CopyOpenTarget) => Promise<void>;
-  /** The other ways to add a project (open a folder, a new empty project), under the form. */
-  moreActions?: React.ReactNode;
+  /** True from Add until the add is done: it may still open a copy and close the host. */
+  onBusyChange?: (busy: boolean) => void;
 };
 
 type RowState =
@@ -166,9 +161,9 @@ function addOutcomeLine(state: {
   if (state.opensProjectTab) {
     return state.tickedNames.length > 0
       ? `Opens now. ${BRAND.NAME} clones it on ${listNames(state.tickedNames)} in the background.`
-      : `Opens now with no copy. When you start work on a computer, ${BRAND.NAME} clones it there.`;
+      : `Opens now. ${BRAND.NAME} clones it when you start work on a computer.`;
   }
-  if (state.tickedNames.length === 0) return "Pick a computer to put a copy on.";
+  if (state.tickedNames.length === 0) return "Choose a computer for the clone.";
   return `Opens on ${state.tickedNames[0]} when its copy is ready.`;
 }
 
@@ -198,15 +193,15 @@ export function AddProjectForm({
   onCancel,
   onClose,
   onOpenProject,
-  moreActions = null,
+  onBusyChange,
 }: AddProjectFormProps) {
   const webMode = isWebClientMode();
   const { snapshot } = useRemoteConnectionSnapshot(true);
   const { status: accountStatus, loading: accountLoading } = useAccountStatus();
   const [recents, setRecents] = useState<RecentProjectSummary[] | null>(null);
   const [urlInput, setUrlInput] = useState(initialUrl ?? "");
-  /** By `rowKey` (or a row id from `initialMachineIds`). */
-  const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? []));
+  /** By `rowKey` (or a row id from `initialMachineIds`). The desktop starts with this computer ticked; it can be unticked. */
+  const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? (webMode ? [] : [THIS_MACHINE_ID])));
   /** The parent folder of each row's copy, by `rowKey`. */
   const [parentByMachine, setParentByMachine] = useState<Record<string, string>>({});
   /** The `rowKey` of the row whose folder field is open. */
@@ -215,6 +210,8 @@ export function AddProjectForm({
   /** The machine whose copy opens once its clone ends (no project tab to open). */
   const [waitingOnId, setWaitingOnId] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
+  /** A copy is opening: the form closes once it is open. */
+  const [openingCopy, setOpeningCopy] = useState(false);
   /** Connects of chosen machines that were not connected, by account key. */
   const { states: connectStates, connect: connectKey } = useAccountMachineConnects();
   /** Add waits for chosen machines to connect. */
@@ -449,12 +446,14 @@ export function AddProjectForm({
 
   /** `notice` is said once the copy opens: the form closes with it, so the person keeps it. */
   const openTarget = async (target: CopyOpenTarget, notice?: () => void) => {
+    setOpeningCopy(true);
     try {
       await onOpenProject(target);
     } catch (error) {
       const message = extractError(error);
       if (mountedRef.current) {
         setWaitingOnId(null);
+        setOpeningCopy(false);
         setOpenError(message);
       } else {
         showToast({ tone: "error", title: "Couldn't open the project", message });
@@ -613,6 +612,12 @@ export function AddProjectForm({
   });
   // The add was handed off, or a clone still runs: the form only closes now.
   const handedOff = submitted || jobs.some((job) => job.status === "cloning");
+  // Only what can still close the form: the account add, the wait for a
+  // clone, a connect, a copy opening. A failed add leaves none of them.
+  const addPending = busy || openingCopy;
+  useEffect(() => {
+    onBusyChange?.(addPending);
+  }, [addPending, onBusyChange]);
   let addLabel = opensCopy ? "Add copy" : "Add project";
   if (connectingForAdd) addLabel = "Connecting…";
   else if (addingToAccount) addLabel = "Adding…";
@@ -620,34 +625,27 @@ export function AddProjectForm({
   else if (opensOnly) addLabel = "Open";
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 18, width: "100%" }}>
+    <div className="ade-project-form">
       <RepoField value={urlInput} onChange={setUrlInput} valid={urlValid} />
 
       {machines.length === 0 ? (
         // No computer connected (or none at all): the project goes on the
         // account, and ADE Cloud makes its copy at the first chat.
         <p style={{ margin: 0, fontSize: 12, fontFamily: SANS_FONT, color: COLORS.textMuted }}>
-          {BRAND.CLOUD_NAME} makes a copy when you send the first chat.
+          {BRAND.CLOUD_NAME} clones the repo on your first message.
         </p>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
-            <span style={sectionLabelStyle}>{opensProjectTab ? "Also put a copy on" : "Put a copy on"}</span>
+            <span className="ade-project-label">Clone on</span>
             {opensProjectTab ? (
-              <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim }}>optional</span>
+              <span style={{ fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textMuted }}>Optional</span>
             ) : null}
           </div>
           <div
             role="group"
             aria-label="Computers to put a copy on"
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              border: `1px solid ${COLORS.border}`,
-              borderRadius: 10,
-              background: fgTint(2),
-              overflow: "hidden",
-            }}
+            className="ade-project-destinations"
           >
             {machines.map((machine, index) => (
               <MachineRow
@@ -719,28 +717,23 @@ export function AddProjectForm({
         />
       ) : null}
 
-      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+      <div className="ade-project-actions">
         <button
           type="button"
-          style={outlineButton()}
+          className="kit-btn"
           onClick={handedOff ? onClose : onCancel}
         >
           {handedOff ? "Close" : "Cancel"}
         </button>
         <button
           type="button"
-          style={primaryButton({
-            opacity: canAdd ? 1 : 0.55,
-            cursor: canAdd ? "pointer" : "not-allowed",
-            minWidth: 120,
-          })}
+          className="kit-btn ade-project-primary"
           disabled={!canAdd}
           onClick={() => void handleAdd()}
         >
           {addLabel}
         </button>
       </div>
-      {moreActions}
     </div>
   );
 }
@@ -775,36 +768,6 @@ function MachineRow({
   onFolderChange: (value: string) => void;
   onRetry: (job: CopyJob) => void;
 }) {
-  const rowStyle: CSSProperties = {
-    display: "flex",
-    alignItems: "center",
-    gap: 10,
-    minHeight: 44,
-    padding: "6px 8px 6px 12px",
-    borderTop: first ? "none" : `1px solid ${COLORS.border}`,
-    fontFamily: SANS_FONT,
-    fontSize: 12.5,
-    color: COLORS.textPrimary,
-  };
-  const nameStyle: CSSProperties = {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 6,
-    width: 150,
-    flexShrink: 0,
-    overflow: "hidden",
-    whiteSpace: "nowrap",
-    fontWeight: 500,
-  };
-  const detailStyle: CSSProperties = {
-    flex: 1,
-    minWidth: 0,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
-    color: COLORS.textMuted,
-  };
-  const pathStyle: CSSProperties = { ...detailStyle, fontFamily: MONO_FONT, fontSize: 11 };
   const glyph = (node: React.ReactNode) => (
     <span aria-hidden style={{ width: 16, display: "inline-flex", justifyContent: "center", flexShrink: 0 }}>{node}</span>
   );
@@ -840,17 +803,17 @@ function MachineRow({
         const cloning = job.status === "cloning";
         lead = glyph(cloning
           ? <CircleNotch size={13} weight="bold" className="animate-spin" />
-          : <CheckCircle size={14} weight="fill" color={COLORS.success} />);
+          : <CheckCircle size={16} weight="fill" className="ade-project-ok" />);
         detail = (
-          <span style={detailStyle} title={where || undefined}>
+          <span className="ade-project-detail" title={where || undefined}>
             {cloning ? "Cloning…" : "Ready"}
-            {where ? <span style={{ fontFamily: MONO_FONT, fontSize: 11 }}> {where}</span> : null}
+            {where ? <span className="font-mono"> {where}</span> : null}
           </span>
         );
       } else {
         lead = glyph(<XCircle size={14} weight="fill" color={COLORS.danger} />);
         detail = (
-          <span style={{ ...detailStyle, color: COLORS.danger }} title={job.failure?.detail}>
+          <span className="ade-project-detail" style={{ color: COLORS.danger }} title={job.failure?.detail}>
             {job.failure?.reason ?? "Couldn't add the copy"}
             {folder.trim() && folder.trim() !== (job.parentDir ?? "") ? ` · Retry uses ${folder.trim()}` : null}
           </span>
@@ -877,13 +840,13 @@ function MachineRow({
     }
     case "connecting":
       lead = glyph(<CircleNotch size={13} weight="bold" className="animate-spin" />);
-      detail = <span style={detailStyle}>Connecting…</span>;
+      detail = <span className="ade-project-detail">Connecting…</span>;
       break;
     case "existing":
       lead = glyph(<CheckCircle size={14} weight="regular" color={COLORS.textMuted} />);
       detail = (
-        <span style={detailStyle} title={state.copy.rootPath}>
-          Already here <span style={{ fontFamily: MONO_FONT, fontSize: 11 }}>{state.copy.rootPath}</span>
+        <span className="ade-project-detail" title={state.copy.rootPath}>
+          Already here <span className="font-mono">{state.copy.rootPath}</span>
         </span>
       );
       break;
@@ -895,15 +858,15 @@ function MachineRow({
           disabled={locked}
           aria-label={`Put a copy on ${machine.name}`}
           onChange={(event) => onToggle(event.target.checked)}
-          style={{ width: 14, height: 14, margin: 1, flexShrink: 0, accentColor: "var(--color-accent)", cursor: locked ? "default" : "pointer" }}
+          className="ade-project-tick"
         />
       );
       detail = state.connectError ? (
-        <span style={{ ...detailStyle, color: COLORS.danger }} title={state.connectError}>
+        <span className="ade-project-detail" style={{ color: COLORS.danger }} title={state.connectError}>
           {state.connectError}
         </span>
       ) : (
-        <span style={{ ...pathStyle, opacity: ticked ? 1 : 0.75 }} title={destination || undefined}>
+        <span className="ade-project-detail font-mono" title={destination || undefined}>
           {destination || "Default folder"}
         </span>
       );
@@ -911,22 +874,32 @@ function MachineRow({
       break;
   }
 
+  const MachineIcon = machine.isLocal ? Desktop : HardDrives;
+  const online = machine.online || machine.accountOnline;
   const name = (
-    <span style={nameStyle}>
-      <Desktop size={13} weight="regular" aria-hidden style={{ flexShrink: 0, opacity: 0.7 }} />
-      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{machine.name}</span>
+    <span className="ade-project-machine-name">
+      <span
+        className="ade-project-well"
+        data-tone={machine.isLocal ? "local" : "remote"}
+        data-online={online ? "true" : "false"}
+        role="img"
+        aria-label={machine.online ? "Connected" : online ? "Online" : "Not connected"}
+      >
+        <MachineIcon size={17} weight="duotone" aria-hidden />
+      </span>
+      <span className="truncate" title={machine.name}>{machine.name}</span>
     </span>
   );
   // A row that can be ticked is one label: a click anywhere on it ticks it.
   const row = state.kind === "available" ? (
-    <label className="kit-row" style={{ ...rowStyle, borderRadius: 0, cursor: locked ? "default" : "pointer" }}>
+    <label className="kit-row ade-project-machine" style={{ cursor: locked ? "default" : "pointer" }}>
       {lead}
       {name}
       {detail}
       {trailing}
     </label>
   ) : (
-    <div style={rowStyle} aria-live={state.kind === "job" || state.kind === "connecting" ? "polite" : undefined}>
+    <div className="ade-project-machine" aria-live={state.kind === "job" || state.kind === "connecting" ? "polite" : undefined}>
       {lead}
       {name}
       {detail}
@@ -935,7 +908,7 @@ function MachineRow({
   );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column" }}>
+    <div style={{ borderTop: first ? "none" : `1px solid ${COLORS.border}` }}>
       {row}
       {editing && (state.kind === "available" || (state.kind === "job" && state.job.status === "failed")) && !machine.isLocal ? (
         <div style={{ padding: "0 12px 10px 38px" }}>
@@ -946,7 +919,7 @@ function MachineRow({
             aria-label={`Folder on ${machine.name}`}
             placeholder={`Folder on ${machine.name}`}
             onChange={(event) => onFolderChange(event.target.value)}
-            style={{ ...inputStyle, height: 30 }}
+            className="ade-project-input font-mono"
           />
         </div>
       ) : null}

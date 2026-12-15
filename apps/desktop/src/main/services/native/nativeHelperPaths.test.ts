@@ -1,9 +1,14 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
+import { createLayerStore, resolveLayersRootDir } from "../shared/layers/layerStore";
+import { createLayerSigner, fixtureBuiltinCompat, fixtureRuntimeEnv } from "../shared/layers/layerRelease.testFixtures";
+import type { LayerManifest } from "../shared/layers/types";
 import {
+  readInstalledDesktopAppEffective,
   resolveAdeSigningState,
   standaloneNativeHelperCandidates,
   resolveMacDesktopDriverBinary,
@@ -194,5 +199,115 @@ describe("native helper paths", () => {
       expect(resolveAdeSigningState({ platform: "win32" })).toBe("unknown");
       expect(resolveAdeSigningState({ platform: "linux" })).toBe("unknown");
     });
+  });
+});
+
+
+/**
+ * The version a brain reports for the installed app (`desktopAppVersion`). A
+ * fast update leaves the shell binary at its old version, so the active
+ * desktop layer decides it, but only when the boot shim would load that layer.
+ */
+describe("installed desktop app version with a desktop fast layer", () => {
+  const SHELL = "1.2.145-beta.12";
+  const LAYER = "1.2.145-beta.13";
+
+  function setup() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-effective-version-"));
+    const applicationsDir = path.join(root, "Applications");
+    const adeHome = path.join(root, "home", ".ade");
+    const signer = createLayerSigner();
+    const store = createLayerStore({ layersRootDir: resolveLayersRootDir(adeHome), component: "desktop" });
+
+    /** Installs `<name>.app` at `shellVersion` with its own `shell-compat.json`. */
+    const installShell = (shellVersion: string, name = "ADE") => {
+      const contents = path.join(applicationsDir, `${name}.app`, "Contents");
+      const compatDir = path.join(contents, "Resources", "app.asar.unpacked", "dist");
+      fs.rmSync(path.join(applicationsDir, `${name}.app`), { recursive: true, force: true });
+      fs.mkdirSync(compatDir, { recursive: true });
+      fs.writeFileSync(path.join(contents, "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>${shellVersion}</string></dict></plist>`);
+      fs.writeFileSync(path.join(compatDir, "shell-compat.json"), JSON.stringify(fixtureBuiltinCompat({ shellVersion })));
+      return compatDir;
+    };
+
+    /** Signs, stages and activates a desktop layer at `LAYER`, built for the `SHELL` shell. */
+    const activateLayer = (): string => {
+      const builtin = fixtureBuiltinCompat({ shellVersion: SHELL });
+      const runtimeEnv = fixtureRuntimeEnv(builtin);
+      const body = Buffer.from("module.exports = {};\n", "utf8");
+      const manifest: LayerManifest = {
+        schema: 1, component: "desktop", id: "1002145013-desktop", version: LAYER, seq: 1002145013,
+        keyId: signer.keyId, entry: "main.cjs",
+        shellCompat: { minShellVersion: SHELL, shellNativeHash: builtin.shellNativeHash, abiHash: builtin.abiHash },
+        files: [{ path: "main.cjs", sha256: crypto.createHash("sha256").update(body).digest("hex"), size: body.length }],
+      };
+      const manifestBytes = Buffer.from(JSON.stringify(manifest), "utf8");
+      const staged = store.stage({
+        manifestBytes, signatureBytes: signer.sign(manifestBytes), files: { "main.cjs": body }, keySet: signer.keySet, runtimeEnv,
+      });
+      if (!staged.ok) throw new Error(staged.detail);
+      const activated = store.activate(staged.layerId, { keySet: signer.keySet, runtimeEnv });
+      if (!activated.ok) throw new Error(activated.detail);
+      return staged.layerId;
+    };
+
+    const reportedVersion = (env: NodeJS.ProcessEnv = {}) => readInstalledDesktopAppEffective({
+      platform: "darwin",
+      env: { ADE_HOME: adeHome, ...env },
+      applicationsDirs: [applicationsDir],
+      layerKeySet: signer.keySet,
+    })?.version ?? null;
+    const cleanup = () => fs.rmSync(root, { recursive: true, force: true });
+    return { store, installShell, activateLayer, reportedVersion, cleanup };
+  }
+
+  it("reports the active layer over the shell binary, and the shell once the layer is quarantined", () => {
+    const t = setup();
+    try {
+      t.installShell(SHELL);
+      expect(t.reportedVersion()).toBe(SHELL);
+      const layerId = t.activateLayer();
+      expect(t.reportedVersion()).toBe(LAYER);
+      t.store.quarantine(layerId, "test");
+      expect(t.reportedVersion()).toBe(SHELL);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("reports a newer shell binary over an older layer", () => {
+    const t = setup();
+    try {
+      t.installShell(SHELL);
+      t.activateLayer();
+      t.installShell("1.2.145-beta.14");
+      expect(t.reportedVersion()).toBe("1.2.145-beta.14");
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("refuses the layer for a shell without its shell-compat.json", () => {
+    const t = setup();
+    try {
+      const compatDir = t.installShell(SHELL);
+      t.activateLayer();
+      fs.rmSync(path.join(compatDir, "shell-compat.json"));
+      expect(t.reportedVersion()).toBe(SHELL);
+    } finally {
+      t.cleanup();
+    }
+  });
+
+  it("leaves an Alpha app at its binary version", () => {
+    const t = setup();
+    try {
+      t.installShell(SHELL, "ADE Alpha");
+      t.activateLayer();
+      expect(t.reportedVersion({ ADE_PACKAGE_CHANNEL: "alpha" })).toBe(SHELL);
+    } finally {
+      t.cleanup();
+    }
   });
 });

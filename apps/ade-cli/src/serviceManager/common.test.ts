@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { writeBrainIdleExitRecord } from "../services/runtime/brainCleanIdleExit";
 import {
   ADE_RUNTIME_SERVICE_NAME,
   buildWindowsProcessCommandLineQueryArgs,
@@ -661,13 +662,8 @@ describe.skipIf(process.platform !== "win32")("verified kill on win32", () => {
     try {
       await once(child, "spawn");
       const pid = child.pid!;
-      // The first PowerShell and CIM start of a busy runner can pass the
-      // query's own 10 s deadline; a stand-in that is still unreadable on the
-      // third read is a real failure.
-      let read = await readWindowsProcessFacts(pid);
-      for (let attempt = 1; read.state === "unreadable" && attempt < 3; attempt += 1) {
-        read = await readWindowsProcessFacts(pid);
-      }
+      // A read that runs out of time is asked once more inside the read.
+      const read = await readWindowsProcessFacts(pid);
       if (read.state !== "found") {
         throw new Error(`the stand-in was not readable: ${read.state === "unreadable" ? read.reason : read.state}`);
       }
@@ -686,8 +682,32 @@ describe.skipIf(process.platform !== "win32")("verified kill on win32", () => {
       child.kill();
       fs.rmSync(dir, { recursive: true, force: true });
     }
-    // A ceiling for up to three reads and one kill of real PowerShell, not a wait.
-  }, 60_000);
+    // A ceiling for two reads and one kill of real PowerShell, not a wait.
+  }, 90_000);
+});
+
+describe("readWindowsProcessFacts", () => {
+  // A cold PowerShell on a slow Windows PC once ran past the read's limit, and
+  // the "unreadable" brain refused the update (`readRecordedBrain`).
+  it("asks once more when the first read ran out of time", async () => {
+    const found = JSON.stringify({ pid: 4242, startTime: "2026-12-14T10:00:00.0000000Z", commandLine: "node cli.cjs serve", parentPid: 7 });
+    const timedOut = Object.assign(new Error("spawnSync powershell.exe ETIMEDOUT"), { code: "ETIMEDOUT" });
+    const run = vi.fn()
+      .mockReturnValueOnce({ status: null, signal: "SIGTERM", error: timedOut })
+      .mockReturnValueOnce({ status: 0, stdout: found, stderr: "" });
+
+    const read = await readWindowsProcessFacts(4242, run);
+
+    expect(read).toMatchObject({ state: "found", facts: { pid: 4242, parentPid: 7 } });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not ask again when the read failed for another reason", async () => {
+    const run = vi.fn().mockReturnValue({ status: 1, stdout: "", stderr: "Access is denied." });
+
+    expect((await readWindowsProcessFacts(4242, run)).state).toBe("unreadable");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
 });
 
 
@@ -1158,6 +1178,61 @@ describe("launchd service install", () => {
     expect(launchctlCalls).toContainEqual(["kickstart", "-k", currentLaunchdDomain()]);
     // Fast kickstart -k path skips unload/bootstrap churn when the plist is unchanged.
     expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(false);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.pid).not.toBe(1234);
+  });
+
+  // An app relaunched (or a `daex` command run) inside a brain's clean idle
+  // exit: the brain still runs but no longer answers. It is waited for, never
+  // stopped or reloaded, and the next brain starts the moment it is gone.
+  it("waits for a brain mid clean idle exit, then kickstarts the next one without stopping or reloading it", async () => {
+    const homeDir = makeTempHome("ade-launchd-idle-exit-race-");
+    const adeHome = path.join(homeDir, ".ade");
+    const servicePath = launchAgentPath(homeDir);
+    fs.mkdirSync(path.dirname(servicePath), { recursive: true });
+    fs.writeFileSync(servicePath, renderLaunchdPlist(serviceCommand, homeDir), "utf8");
+    writeBrainIdleExitRecord(path.join(adeHome, "runtime"), { pid: 1234, ts: Date.now(), reason: "clean_idle_exit" });
+
+    const launchctlCalls: string[][] = [];
+    const killed: Array<{ pid: number; signal: NodeJS.Signals | number }> = [];
+    const { spawnSync: baseSpawnSync, registered } = fakeLaunchd({ initial: "running", pid: 1234 });
+    const spawnSync: ServiceManagerSpawnSync = (command, args, options) => {
+      if (command === "launchctl") launchctlCalls.push([...args]);
+      return baseSpawnSync(command, args, options);
+    };
+    // The dying brain finishes its teardown on the third look.
+    let looks = 0;
+    let exited = false;
+    const handoverPidAlive = (pid: number): boolean => {
+      if (pid !== 1234) return true;
+      if (exited) return false;
+      looks += 1;
+      if (looks < 3) return true;
+      exited = true;
+      registered.get(ADE_RUNTIME_SERVICE_NAME)!.state = "waiting";
+      return false;
+    };
+
+    const result = await install({
+      command: serviceCommand,
+      spawnSync,
+      homeDir,
+      env: { ...process.env, ADE_HOME: adeHome },
+      currentPid: 9999,
+      parentPid: () => null,
+      // It may still answer for a moment (a connection accepted just before its
+      // listener closed); that must not read as "already running".
+      responsivenessProbe: () => true,
+      handoverPidAlive,
+      sleep: async () => {},
+      terminateDeps: { kill: (pid, signal) => killed.push({ pid, signal }), pidAlive: handoverPidAlive },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(looks).toBe(3);
+    expect(killed.filter((entry) => entry.pid === 1234)).toEqual([]);
+    expect(launchctlCalls.some((args) => args[0] === "unload" && args[1] === servicePath)).toBe(false);
+    expect(launchctlCalls).toContainEqual(["kickstart", "-k", currentLaunchdDomain()]);
+    expect(registered.get(ADE_RUNTIME_SERVICE_NAME)).toMatchObject({ state: "running" });
     expect(registered.get(ADE_RUNTIME_SERVICE_NAME)?.pid).not.toBe(1234);
   });
 

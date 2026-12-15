@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AgentChatEventHistorySnapshot,
-  AgentChatOpenBundleResult,
+  AgentChatOpenBundleArgs,
   AiSettingsStatus,
   OpenProjectBinding,
 } from "../../../shared/types";
@@ -55,10 +55,14 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     invalidateAgentChatSlashCommandsCache();
   });
 
-  it("coordinates in-flight openBundle so racing cache reads issue zero duplicate RPCs", async () => {
-    const aiGetStatus = vi.fn();
-    const projectConfigGet = vi.fn();
-    const slashCommands = vi.fn();
+  it("holds discovery reads until history returns, then fetches each omitted field once", async () => {
+    const seededStatus = { providers: {} } as unknown as AiSettingsStatus;
+    const seededConfig = { baseRef: "main" } as unknown as Awaited<ReturnType<typeof window.ade.projectConfig.get>>;
+    const seededSlash = [{ name: "plan", description: "Plan", source: "sdk" as const }];
+
+    const aiGetStatus = vi.fn(async () => seededStatus);
+    const projectConfigGet = vi.fn(async () => seededConfig);
+    const slashCommands = vi.fn(async () => seededSlash);
     (globalThis as unknown as { window?: unknown }).window = {
       ade: {
         ai: { getStatus: aiGetStatus },
@@ -67,10 +71,16 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       },
     };
 
-    let releaseBundle!: (result: AgentChatOpenBundleResult) => void;
-    const openBundle = vi.fn(() => new Promise<AgentChatOpenBundleResult>((resolve) => {
-      releaseBundle = resolve;
-    }));
+    let releaseBundle!: () => void;
+    const openBundle = vi.fn(async (args: AgentChatOpenBundleArgs) => {
+      await new Promise<void>((resolve) => { releaseBundle = resolve; });
+      return {
+        history: HISTORY,
+        ...(args.includeAiStatus ? { aiStatus: seededStatus } : {}),
+        ...(args.includeProjectConfig ? { projectConfig: seededConfig } : {}),
+        ...(args.includeSlashCommands ? { slashCommands: seededSlash } : {}),
+      };
+    });
     const getEventHistory = vi.fn(async () => HISTORY);
 
     const bundleCall = readChatHistoryWithRemoteOpenBundle({
@@ -91,16 +101,10 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
       { pin: REMOTE_PIN },
     );
 
-    const seededStatus = { providers: {} } as unknown as AiSettingsStatus;
-    const seededConfig = { baseRef: "main" } as unknown as Awaited<ReturnType<typeof window.ade.projectConfig.get>>;
-    const seededSlash = [{ name: "plan", description: "Plan", source: "sdk" as const }];
-
-    releaseBundle({
-      history: HISTORY,
-      aiStatus: seededStatus,
-      projectConfig: seededConfig,
-      slashCommands: seededSlash,
-    });
+    expect(aiGetStatus).not.toHaveBeenCalled();
+    expect(projectConfigGet).not.toHaveBeenCalled();
+    expect(slashCommands).not.toHaveBeenCalled();
+    releaseBundle();
 
     const [history, ai, cfg, slash] = await Promise.all([
       bundleCall,
@@ -115,9 +119,9 @@ describe("readChatHistoryWithRemoteOpenBundle", () => {
     expect(slash).toEqual(seededSlash);
     expect(openBundle).toHaveBeenCalledTimes(1);
     expect(getEventHistory).not.toHaveBeenCalled();
-    expect(aiGetStatus).not.toHaveBeenCalled();
-    expect(projectConfigGet).not.toHaveBeenCalled();
-    expect(slashCommands).not.toHaveBeenCalled();
+    expect(aiGetStatus).toHaveBeenCalledTimes(1);
+    expect(projectConfigGet).toHaveBeenCalledTimes(1);
+    expect(slashCommands).toHaveBeenCalledTimes(1);
   });
 
   it("falls through to standalone RPCs when openBundle fails or omits a field", async () => {

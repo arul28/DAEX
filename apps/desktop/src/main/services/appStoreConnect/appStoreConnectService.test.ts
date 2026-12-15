@@ -47,6 +47,7 @@ import {
   syncAscProjectSkills,
 } from "./ascProjectSkills";
 import { createAppStoreConnectService, type AppStoreConnectVault } from "./appStoreConnectService";
+import { classifyAscActivity } from "../../../shared/appStoreConnectOverview";
 
 // A throwaway EC P-256 PKCS#8 key made for this run (never a real Apple key).
 const PEM = (generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }) as string).trim();
@@ -537,7 +538,7 @@ describe("App Store Connect key", () => {
     expect(device.values.size).toBe(0);
   });
 
-  it("enforces H1 local-only policy for all six Apple ID onboarding actions", () => {
+  it("enforces H1 local-only policy for every Apple ID onboarding action", () => {
     for (const action of [
       "appleIdStart",
       "appleIdStatus",
@@ -545,6 +546,7 @@ describe("App Store Connect key", () => {
       "appleIdSelectTeam",
       "appleIdConfirmCreate",
       "appleIdCancel",
+      "appleIdWarmSession",
     ]) {
       expect(thisDesktopOnlyRefusal("app_store_connect", action)).toEqual(expect.any(String));
     }
@@ -677,6 +679,127 @@ function run2faHelper(command: string, env: NodeJS.ProcessEnv = process.env): Pr
   });
 }
 
+describe("App Store Connect home", () => {
+  const tempRoots: string[] = [];
+  afterEach(() => {
+    for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  /** Sanitized answers in pinned asc 7.17.0's shapes (`apps list`, `status`, `builds list --fields iconAssetToken`). */
+  const ASC = {
+    apps: JSON.stringify({
+      data: [
+        { type: "apps", id: "6700000001", attributes: { name: "Acme Shop", bundleId: "com.acme.shop", sku: "ACME" }, relationships: {} },
+        { type: "apps", id: "6700000002", attributes: { name: "Trailhead", bundleId: "com.acme.trail", sku: "TRAIL" } },
+      ],
+      meta: { paging: { total: 51, limit: 50 } },
+    }),
+    status: JSON.stringify({
+      app: { id: "6700000001", bundleId: "com.acme.shop", name: "Acme Shop" },
+      summary: { health: "yellow", nextAction: "Prepare metadata and submit for review.", nextCommands: [{ command: "asc validate", mutates: false }], blockers: [] },
+      builds: { latest: { id: "b1", version: "2.4.0", buildNumber: "412", processingState: "VALID", expired: false, uploadedDate: "2026-12-11T15:53:17-08:00", platform: "IOS" } },
+      testflight: { betaReviewState: "APPROVED", internalBuildState: "IN_BETA_TESTING", externalBuildState: "IN_BETA_TESTING", submittedDate: "2026-12-11T15:55:48-08:00" },
+      appstore: { versionId: "v1", version: "1.0", state: "PREPARE_FOR_SUBMISSION", platform: "IOS", createdDate: "2026-06-03T08:41:40-07:00" },
+      review: {},
+      links: { appStoreConnect: "https://appstoreconnect.apple.com/apps/6700000001", testFlight: "https://evil.example/testflight" },
+    }),
+    builds: (template: string) => JSON.stringify({ data: [{ type: "builds", id: "b1", attributes: { iconAssetToken: { templateUrl: template, width: 152, height: 152 } } }] }),
+  };
+
+  it("reads Apple's answers as asc prints them, with only digit app IDs reaching asc, only Apple links and icons kept, and unreadable output refused in words", async () => {
+    const device = fakeDevice();
+    const calls: string[][] = [];
+    let iconTemplate = "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/ea/AppIcon76x76.png/{w}x{h}bb.{f}";
+    let statusOut = ASC.status;
+    const service = createAppStoreConnectService({
+      vault: () => null,
+      // The real file store reads settled values for these reads, like this.
+      device: () => ({ ...device.store, getSettledSync: device.store.getSync }),
+      check: accepted,
+      prepare: () => {},
+      readJson: async (credential, args) => {
+        calls.push([...args]);
+        expect(credential.privateKeyPem).toContain("PRIVATE KEY");
+        if (args[0] === "apps") return { ok: true, stdout: ASC.apps };
+        if (args[0] === "status") return { ok: true, stdout: statusOut };
+        return { ok: true, stdout: ASC.builds(iconTemplate) };
+      },
+    });
+    await service.connect(CONNECT);
+
+    const apps = await service.listApps();
+    expect(apps.apps.map((app) => [app.id, app.name, app.bundleId])).toEqual([["6700000001", "Acme Shop", "com.acme.shop"], ["6700000002", "Trailhead", "com.acme.trail"]]);
+    expect(apps.truncated).toBe(true);
+    expect(JSON.stringify(apps)).not.toContain(PEM.split("\n")[1]!);
+
+    const status = await service.appStatus({ appId: "6700000001" });
+    expect(status).toMatchObject({
+      health: "yellow",
+      nextAction: "Prepare metadata and submit for review.",
+      latestBuild: { version: "2.4.0", buildNumber: "412", processingState: "VALID", expired: false },
+      testflight: { state: "IN_BETA_TESTING", betaReviewState: "APPROVED" },
+      appStore: { version: "1.0", state: "PREPARE_FOR_SUBMISSION" },
+      review: null,
+      iconUrl: "https://is1-ssl.mzstatic.com/image/thumb/Purple221/v4/ea/AppIcon76x76.png/120x120bb.png",
+      // A link that is not App Store Connect's never reaches the page.
+      links: { appStoreConnect: "https://appstoreconnect.apple.com/apps/6700000001", testFlight: null },
+    });
+
+    // Anything but Apple's numeric app ID is refused before asc runs.
+    const before = calls.length;
+    for (const appId of ["--profile", "6700000001 --app x", "../x", ""]) {
+      await expect(service.appStatus({ appId })).rejects.toThrow(/Pick one of the listed apps/);
+    }
+    expect(calls.length).toBe(before);
+    expect(calls.every((args) => !args.some((arg) => arg.includes("..")))).toBe(true);
+
+    // An icon from anywhere but Apple's image host is dropped; unreadable output is a plain refusal.
+    iconTemplate = "https://evil.example/{w}x{h}.{f}";
+    statusOut = "not json";
+    await expect(service.appStatus({ appId: "6700000002" })).rejects.toThrow(/couldn't be read/);
+    statusOut = ASC.status;
+    expect((await service.appStatus({ appId: "6700000002" })).iconUrl).toBeNull();
+  });
+
+  it("records only what shipped and for which team, never paths or other arguments, and shows each team only its own work", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "daex-asc-activity-"));
+    tempRoots.push(root);
+    expect(classifyAscActivity(["publish", "testflight", "--app", "6700000001", "--ipa", "/Users/me/secret/App.ipa", "--group", "g1"])).toEqual({
+      kind: "upload",
+      title: "Uploaded a build and sent it to TestFlight",
+      app: "6700000001",
+    });
+    for (const args of [
+      ["builds", "list", "--app", "1"],
+      ["release", "stage", "--app", "1", "--dry-run=true"],
+      ["publish", "appstore", "--app", "1", "--dry-run"],
+      ["testflight", "groups", "list", "--name", "submit"],
+    ]) expect(classifyAscActivity(args)).toBeNull();
+    expect(classifyAscActivity(["--profile", "ci", "review", "submit", "--app=com.acme.shop", "--confirm"])).toMatchObject({ kind: "review", app: "com.acme.shop" });
+
+    const file = path.join(root, "app-store-connect-activity.jsonl");
+    const line = (team: string, title: string) => JSON.stringify({ at: "2026-12-12T10:00:00.000Z", kind: "upload", title, app: "x", team });
+    fs.writeFileSync(`${file}.1`, `${line(ISSUER, "Ours, rotated")}\n`);
+    fs.writeFileSync(file, `${line("44b2ae10-9876-41a2-b109-123456789abc", "Another team")}\n${line(ISSUER.toUpperCase(), "Ours")}\n{torn`);
+    const device = fakeDevice();
+    const service = createAppStoreConnectService({
+      vault: () => null,
+      device: () => ({ ...device.store, getSettledSync: device.store.getSync }),
+      check: accepted,
+      prepare: () => {},
+      activityFile: () => file,
+    });
+    expect((await service.activity()).entries).toEqual([]);
+    await service.connect(CONNECT);
+    const { entries } = await service.activity();
+    expect(entries.map((entry) => entry.title)).toEqual(["Ours", "Ours, rotated"]);
+    expect(entries.every((entry) => entry.team === ISSUER)).toBe(true);
+    // Just after a rotation there is no live file: the rotated lines still show.
+    fs.rmSync(file);
+    expect((await service.activity()).entries.map((entry) => entry.title)).toEqual(["Ours, rotated"]);
+  });
+});
+
 describe("Apple ID 1-click onboarding & asc project skills", () => {
   const tempRoots: string[] = [];
   afterEach(() => {
@@ -685,7 +808,7 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
 
   const TEAM_B_ISSUER = "44b2ae10-9876-41a2-b109-123456789abc";
 
-  it("enumerates providers from real asc 7.17.0 login response (B1), requires explicit team confirmation, runs 2FA + mint, and wipes temp dir", async () => {
+  it("enumerates providers from real asc 7.17.0 login response (B1), requires explicit team confirmation, runs 2FA + mint, keeps the sign-in only while a team is left, and wipes temp dir", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "daex-appleid-test-"));
     tempRoots.push(tempRoot);
     const saved: AppStoreConnectVaultCredential[] = [];
@@ -735,9 +858,9 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
       if (cmd === "web api-keys list") {
         expect(env.ASC_WEB_PASSWORD).toBeUndefined();
         expect(args).toContain("--public-provider-id");
-        expect(args).toContain(TEAM_B_ISSUER);
+        const provider = args[args.indexOf("--public-provider-id") + 1];
         expect(args).toContain("--provider-id");
-        expect(args).toContain("202");
+        expect(args).toContain(provider === TEAM_B_ISSUER ? "202" : "101");
         return {
           exitCode: 0,
           stdout: JSON.stringify({ keys: [{ id: "OTHERKEY01", name: "CI Release", kind: "team", active: true }] }),
@@ -746,11 +869,13 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
       }
       if (cmd === "web api-keys create") {
         const outDir = args[args.indexOf("--output-dir") + 1]!;
-        const p8Path = path.join(outDir, "AuthKey_9A8B7C6D5E.p8");
+        const provider = args[args.indexOf("--public-provider-id") + 1];
+        const keyId = provider === TEAM_B_ISSUER ? "9A8B7C6D5E" : "1B2C3D4E5F";
+        const p8Path = path.join(outDir, `AuthKey_${keyId}.p8`);
         fs.writeFileSync(p8Path, `${PEM}\n`, { mode: 0o600 });
         return {
           exitCode: 0,
-          stdout: JSON.stringify({ keyId: "9A8B7C6D5E", issuerId: TEAM_B_ISSUER, p8Path, name: "DAEX" }),
+          stdout: JSON.stringify({ keyId, issuerId: provider, p8Path, name: "DAEX" }),
           stderr: "",
         };
       }
@@ -788,8 +913,25 @@ describe("Apple ID 1-click onboarding & asc project skills", () => {
     expect(done.phase).toBe("completed");
     expect(saved).toHaveLength(1);
     expect(saved[0]).toMatchObject({ keyId: "9A8B7C6D5E", issuerId: TEAM_B_ISSUER, teamName: "Client Org" });
-    expect(fs.readdirSync(tempRoot)).toEqual([]);
     expect(seenEnvs.length).toBe(4);
+
+    // Acme is still to add, so the Apple sign-in stays (with its deadline)
+    // and the next team needs no second login.
+    expect(done.addTeamUntil).toEqual(expect.any(String));
+    expect(Date.parse(done.addTeamUntil!)).toBeLessThanOrEqual(Date.now() + 15 * 60_000);
+    expect(fs.readdirSync(tempRoot)).toHaveLength(1);
+    expect(manager.warmSession()?.sessionId).toBe(started.sessionId);
+    await expect(manager.selectTeam(started.sessionId, TEAM_B_ISSUER)).rejects.toThrow(/already connected/);
+
+    const second = await manager.selectTeam(started.sessionId, ISSUER);
+    expect(second.phase).toBe("completed");
+    expect(saved).toHaveLength(2);
+    expect(saved[1]).toMatchObject({ keyId: "1B2C3D4E5F", issuerId: ISSUER, teamName: "Acme, Inc." });
+    expect(seenEnvs.filter((env) => env.ASC_WEB_PASSWORD).length).toBe(1);
+    // No team left: the sign-in and its folder are gone at once.
+    expect(second.addTeamUntil).toBeNull();
+    expect(manager.warmSession()).toBeNull();
+    expect(fs.readdirSync(tempRoot)).toEqual([]);
   });
 
   it("refuses automatic key creation when provider identity cannot be confirmed (B1) or key list is truncated (M1), and parses upstream SMS phone lists (M3)", async () => {

@@ -8,7 +8,7 @@ import { accountDirectoryBase } from "./src/lib/accountDirectory";
 /**
  * Inlines small imported SVGs (the provider logos) as data URLs. Vite 4 emits
  * every SVG as its own file whatever its size, and each file is one edge
- * request on Vercel for every page view: the home page's logos alone were 49.
+ * request for every page view: the home page's logos alone were 49.
  * Base64, because the logos also go into unquoted CSS `url()`.
  */
 function inlineSmallSvgs(limit = 12 * 1024): Plugin {

@@ -1,6 +1,6 @@
 ---
 name: daex-linear
-description: "Any Linear issue task, also a chat or lane launched with one: read it, its comments and its pictures, change its state, comment, assign, label, archive, restore, delete, cancel, reopen, mark duplicate, via `daex linear` (DAEX's own connection, no API key). Not connected: `daex integrations connect linear`."
+description: "Any Linear issue, including chat/lane launch: read issue, comments and pictures, change state, comment, assign, label, archive, restore, delete, cancel, reopen, mark duplicate. `daex linear` (DAEX connection, no API key), connect via `daex integrations connect linear`."
 ---
 
 # DAEX Linear

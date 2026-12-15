@@ -2,25 +2,25 @@
    input; visibility is a pair of choice cards; owner and name read as one
    GitHub path (`owner / name`) with the owner's avatar. */
 
-.ade-gh-publish-body { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.ade-gh-publish-body { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 
 .ade-gh-publish-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .ade-gh-publish-label {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 600;
-  color: var(--kit-text-2);
+  letter-spacing: -.012em;
+  color: var(--color-fg);
 }
 .ade-gh-publish-optional { font-weight: 400; color: var(--kit-text-3); }
 .ade-gh-publish-hint { font-size: 11.5px; color: var(--kit-text-3); }
 .ade-gh-publish-hint[data-tone="crit"] { color: var(--kit-crit); }
 
-.ade-gh-publish-input,
-.ade-gh-publish-owner,
-.ade-gh-publish-textarea { height: 34px; width: 100%; box-sizing: border-box; font-size: 13px; }
-.ade-gh-publish-textarea {
+.ade-gh-publish-field .ade-gh-publish-input,
+.ade-gh-publish-field .ade-gh-publish-owner { font: 12.5px var(--font-mono); }
+.ade-gh-publish-field .ade-gh-publish-textarea {
   height: auto;
   min-height: 60px;
   padding: 8px 10px;
@@ -35,17 +35,11 @@
   align-items: center;
   gap: 8px;
 }
-.ade-gh-publish-owner {
+.ade-gh-publish-field .ade-gh-publish-owner {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 0 10px 0 7px;
-}
-.ade-gh-publish-owner:focus-within { border-color: color-mix(in srgb, var(--color-fg) 35%, transparent); }
-/* The inner input drops its own outline, so the well carries the kit input's focus ring. */
-.ade-gh-publish-owner:has(input:focus-visible) {
-  outline: 2px solid color-mix(in srgb, var(--color-fg) 60%, transparent);
-  outline-offset: 1px;
 }
 .ade-gh-publish-owner input {
   flex: 1;
@@ -85,21 +79,24 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease;
 }
 .ade-gh-publish-choice:hover:not(:disabled) { background: var(--kit-hover); }
 .ade-gh-publish-choice:disabled { cursor: not-allowed; opacity: 0.6; }
 .ade-gh-publish-choice[aria-checked="true"] {
   color: var(--color-fg);
-  border-color: color-mix(in srgb, var(--color-accent) 60%, transparent);
-  background: color-mix(in srgb, var(--color-accent) 11%, transparent);
+  border-color: color-mix(in srgb, var(--project-focus) 66%, transparent);
+  background: color-mix(in srgb, var(--project-focus) 11%, transparent);
 }
-.ade-gh-publish-choice > svg { flex: none; margin-top: 1px; }
-.ade-gh-publish-choice[aria-checked="true"] > svg { color: var(--color-accent); }
-.ade-gh-publish-choice > span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.ade-gh-publish-choice .ade-project-well { width: 30px; height: 30px; border-radius: 8px; }
+.ade-gh-publish-choice[aria-checked="false"] .ade-project-well { --well: var(--kit-text-2); }
+.ade-gh-publish-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .ade-gh-publish-choice b { font-size: 12.5px; font-weight: 600; color: var(--color-fg); }
 .ade-gh-publish-choice small { font-size: 11.5px; line-height: 1.4; }
 
+@media (max-width: 480px) {
+  .ade-gh-publish-choices, .ade-gh-publish-path { grid-template-columns: minmax(0, 1fr); }
+  .ade-gh-publish-slash { display: none; }
+}
 .ade-gh-publish-link { align-self: flex-start; gap: 5px; }
 
 /* Success: the new repository as one row. */
@@ -108,6 +105,8 @@
   align-items: center;
   gap: 12px;
   padding: 12px 14px;
+  border-color: color-mix(in srgb, var(--project-live) 25%, transparent);
+  background: color-mix(in srgb, var(--project-live) 7%, transparent);
 }
 .ade-gh-publish-repo-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .ade-gh-publish-repo-name {

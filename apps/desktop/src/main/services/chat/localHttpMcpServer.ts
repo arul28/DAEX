@@ -57,7 +57,7 @@ const loadMcpSdk = esmWithCjsFallback(
   }),
 );
 
-function hasValidBearerToken(authorization: string | undefined, token: string): boolean {
+export function hasValidBearerToken(authorization: string | undefined, token: string): boolean {
   if (!authorization) return false;
   const separator = authorization.indexOf(" ");
   if (separator === -1 || authorization.slice(0, separator).toLowerCase() !== "bearer") return false;
@@ -81,7 +81,7 @@ function writeJsonError(
   }));
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+export async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   for await (const chunk of req) {
@@ -96,7 +96,7 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-function statusCodeForRequestError(error: unknown): number {
+export function statusCodeForRequestError(error: unknown): number {
   if (error instanceof HttpRequestError) return error.statusCode;
   if (error instanceof SyntaxError) return 400;
   return 500;

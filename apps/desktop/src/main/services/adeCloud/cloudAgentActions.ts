@@ -129,7 +129,7 @@ import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, CLOUD_DAILY_LIMIT_SETTING, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
 import { countAgentMadeToday, type createCloudMachines } from "./cloudMachines";
-import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
+import { CLOUD_PHONE_MODELS, cloudPhoneDeviceOf, isCloudPhoneProviderChoice, type CloudPhoneDevice, type CloudPhoneProviderChoiceAnswer, CLOUD_PHONE_IDLE_MINUTES } from "../../../shared/cloudPhone";
 import { cloudAgentLimitsChanges, type CloudAgentLimitsStore } from "./cloudSleep";
 import { BRAND } from "../../../shared/brand";
 
@@ -669,7 +669,8 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       }
       if (!alwaysAllowBlockNotice) {
         const summary = describeCloudAlwaysAllowRule(matchedAlwaysAllow);
-        notice(`${BRAND.NAME} started "${card.title}" without asking (${summary.title} · ${summary.osLabel}). Manage in Settings › ${BRAND.CLOUD_NAME}.`);
+        // The person's own saved yes, named as theirs: what ran, which rule, and where to change it.
+        notice(`${card.title}: done using your standing approval (${summary.title} · ${summary.osLabel}), so ${BRAND.NAME} didn't ask.${card.usesHours === false ? "" : " It uses credits while it runs."} Change it in Settings › ${BRAND.CLOUD_NAME}.`);
         return { ...nothing, ...reserveSlot(), unattended: true, maker };
       }
     }
@@ -1894,7 +1895,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     const yes = await approve(args.approval, {
       action: "spend",
       title: `Start the ${BRAND.CLOUD_NAME} iPhone`,
-      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops automatically when idle (2 to 5 minutes depending on the phone).`,
+      body: `${BRAND.NAME} starts a ${BRAND.CLOUD_NAME} iPhone (${model.label}). It uses ${rateText}, billed by the second, and stops by itself after ${CLOUD_PHONE_IDLE_MINUTES} minutes with no input (5 on some phones); those minutes count.`,
       confirm: "Start the iPhone",
       newMachine: true,
       phoneStart: true,

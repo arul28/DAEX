@@ -777,6 +777,7 @@ import type {
   GitHubAppUserAuthStatus,
   GitHubAccountAppAccountStatus,
   GitHubAccountAppSignInReadResult,
+  GitHubAccountAppSignInStartArgs,
   GitHubAccountAppSignInStartResult,
   GitHubAccountAppSignOutResult,
   GithubDirectClientState,
@@ -1482,6 +1483,10 @@ declare global {
         getProject: () => Promise<ProjectInfo | null>;
         /** Drops every per-copy read kept in the preload, on a sign-out or another account. */
         dropAccountOwnedReads?: () => void;
+        getBootWindowSession?: () => Promise<{
+          binding: OpenProjectBinding | null;
+          repositoryTabs?: SavedWindowRepositoryTabs | null;
+        }>;
         getWindowSession: () => Promise<{
           windowId: number | null;
           project: ProjectInfo | null;
@@ -5430,7 +5435,7 @@ declare global {
          * ADE, and the web client before it has them, do not.
          */
         getAccountAppStatus?: () => Promise<GitHubAccountAppAccountStatus>;
-        startAccountAppSignIn?: () => Promise<GitHubAccountAppSignInStartResult>;
+        startAccountAppSignIn?: (args?: GitHubAccountAppSignInStartArgs) => Promise<GitHubAccountAppSignInStartResult>;
         readAccountAppSignIn?: (args: { signInId: string }) => Promise<GitHubAccountAppSignInReadResult>;
         signOutAccountApp?: () => Promise<GitHubAccountAppSignOutResult>;
         // Optional: an older remote runtime does not implement the budget read.
@@ -5961,6 +5966,12 @@ declare global {
         appleIdSelectTeam?: (args: { sessionId: string; publicProviderId: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdConfirmCreate?: (args: { sessionId: string; keyName?: string }) => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot>;
         appleIdCancel?: (sessionId: string) => Promise<{ ok: true }>;
+        /** A finished Apple ID sign-in that can still add another team without signing in again (local only). */
+        appleIdWarmSession?: () => Promise<import("../shared/appStoreConnect").AppleIdSignInSnapshot | null>;
+        /** The App Store Connect home: the team's apps, one app's state, and what DAEX agents shipped. */
+        listApps?: (args?: { teamId?: string; fresh?: boolean }) => Promise<import("../shared/appStoreConnectOverview").AppStoreConnectAppsResult>;
+        appStatus?: (args: { appId: string; teamId?: string; fresh?: boolean }) => Promise<import("../shared/appStoreConnectOverview").AppStoreConnectAppStatus>;
+        activity?: (args?: { teamId?: string }) => Promise<{ entries: import("../shared/appStoreConnectOverview").AppStoreConnectActivityEntry[] }>;
       };
       /** Account-wide Composio Platform app connections, Where/Projects scoping, and 3-tier approvals. */
       composioApps?: {

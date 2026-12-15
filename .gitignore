@@ -65,7 +65,7 @@ ios-signing/
 .codex/
 .pnpm-store/
 /apps/desktop/.ade
-/.ade/shipLane/
+.ade/shipLane/
 /.ade/logs/
 
 # Ephemeral orchestrator/agent hand-off files created during setup — not meant for version control

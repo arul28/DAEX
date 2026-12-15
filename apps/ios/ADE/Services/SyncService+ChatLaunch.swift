@@ -31,6 +31,15 @@ struct ChatLaunchProjectScope: Hashable {
   let rootPath: String?
 }
 
+/// The Hub also refreshes with no active project. A reconnect or a switch
+/// must start a new read even when two hosts use identical project IDs.
+struct ChatLaunchRefreshContext: Equatable {
+  let connection: UInt64
+  let account: Int
+  let selection: UInt64
+  let activeProject: ChatLaunchProjectScope
+}
+
 /// Projects other than the active one whose launches need a pull refresh.
 /// Pushed `chat_launch_event`s only reach peers of the active project, so a
 /// launch started from the Hub into another project would otherwise freeze.
@@ -558,21 +567,54 @@ extension SyncService {
   /// Called on connect, on foreground, and on a bounded tick while the Hub is
   /// on screen.
   func refreshForeignProjectChatLaunches() async {
-    let scopes = foreignChatLaunchRefreshScopes()
+    var scopes = foreignChatLaunchRefreshScopes()
     guard !scopes.isEmpty, supportsRemoteAction("chat.listLaunches"), canSendLiveRequests() else { return }
-    for scope in scopes {
-      guard let response = try? await performCommandRequest(
-        action: "chat.listLaunches",
-        args: [:],
-        disconnectOnTimeout: false,
-        targetProjectId: scope.projectId,
-        targetProjectRootPath: scope.rootPath
-      ) else { continue }
-      let snapshots = ((try? decode(response, as: [ChatLaunchLossy<ChatLaunchSnapshot>].self)) ?? [])
-        .compactMap(\.value)
-      chatLaunchStore.replaceProject(projectId: scope.projectId, projectRootPath: scope.rootPath, with: snapshots)
+    let context = chatLaunchRefreshContext
+    // Foreground, Hub and post-hello can all arrive together. Join the current
+    // batch, retaining any newly started projects it did not cover.
+    while let flight = foreignLaunchRefresh, flight.context == context {
+      await flight.task.value
+      scopes.removeAll { flight.scopes.contains($0) }
+      guard !scopes.isEmpty, chatLaunchRefreshContext == context else { return }
     }
-    flushAcceptedChatLaunchMessages()
+    let batch = scopes
+    let task = Task { @MainActor in
+      defer {
+        if self.foreignLaunchRefresh?.context == context { self.foreignLaunchRefresh = nil }
+      }
+      // Leave room on the shared transport for the first screen and chat.
+      await withTaskGroup(of: Void.self) { group in
+        for (index, scope) in batch.enumerated() {
+          if index >= 4 { await group.next() }
+          guard self.chatLaunchRefreshContext == context, self.canSendLiveRequests() else { break }
+          group.addTask { @MainActor in
+            await self.refreshForeignChatLaunches(in: scope, context: context)
+          }
+        }
+      }
+      if self.chatLaunchRefreshContext == context { self.flushAcceptedChatLaunchMessages() }
+    }
+    foreignLaunchRefresh = (context, Set(batch), task)
+    await task.value
+  }
+
+  private func refreshForeignChatLaunches(in scope: ChatLaunchProjectScope, context: ChatLaunchRefreshContext) async {
+    let before = chatLaunchStore.entries
+    guard chatLaunchRefreshContext == context,
+          let response = try? await performCommandRequest(
+            action: "chat.listLaunches",
+            args: [:],
+            disconnectOnTimeout: false,
+            targetProjectId: scope.projectId,
+            targetProjectRootPath: scope.rootPath
+          ),
+          chatLaunchRefreshContext == context,
+          let entries = try? decode(response, as: [ChatLaunchLossy<ChatLaunchSnapshot>].self)
+    else { return }
+    chatLaunchStore.replaceProject(
+      projectId: scope.projectId, projectRootPath: scope.rootPath, with: entries.compactMap(\.value),
+      foreignEntriesBeforeRead: before
+    )
   }
 
   /// Send any messages still waiting on launches the host now knows about.

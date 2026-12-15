@@ -131,19 +131,56 @@ async function postTokenForm(config: GithubOAuthConfig, form: Record<string, str
   };
 }
 
-/** The web-flow code exchange (client secret and PKCE verifier). */
+/**
+ * The web-flow code exchange (client secret, and the PKCE verifier when the
+ * authorize request sent a challenge). A code from GitHub's install page
+ * (`connect_mode` `install_and_auth`) comes with neither a challenge nor our
+ * `redirect_uri` (GitHub picks the App's callback URL), so both are left out
+ * for it: GitHub refuses a verifier it never saw a challenge for.
+ */
 export function exchangeCode(
   config: GithubOAuthConfig & { clientSecret: string },
-  args: { code: string; redirectUri: string; codeVerifier: string },
+  args: { code: string; redirectUri: string | null; codeVerifier: string | null },
   now: number,
 ): Promise<GithubTokenResult> {
   return postTokenForm(config, {
     client_id: config.clientId,
     client_secret: config.clientSecret,
     code: args.code,
-    redirect_uri: args.redirectUri,
-    code_verifier: args.codeVerifier,
+    ...(args.redirectUri ? { redirect_uri: args.redirectUri } : {}),
+    ...(args.codeVerifier ? { code_verifier: args.codeVerifier } : {}),
   }, now);
+}
+
+export type GithubInstallationCountResult = { ok: true; count: number } | { ok: false };
+
+/**
+ * `GET /user/installations` with the App's user token: how many installations
+ * of this App the person can reach (GitHub lists only this App's for its own
+ * user tokens). One page of one: `total_count` is the answer.
+ */
+export async function countUserInstallations(config: GithubOAuthConfig, accessToken: string): Promise<GithubInstallationCountResult> {
+  let response: Response;
+  try {
+    response = await fetch(`${config.apiBase}/user/installations?per_page=1`, {
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${accessToken}`,
+        "user-agent": USER_AGENT,
+        "x-github-api-version": API_VERSION,
+      },
+      signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
+    });
+  } catch {
+    return { ok: false };
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false };
+  }
+  const payload = await readJson(response);
+  const count = payload?.total_count;
+  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? { ok: true, count } : { ok: false };
 }
 
 /** A refresh. `clientSecret: null` for a token that came from the device flow. */

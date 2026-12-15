@@ -103,16 +103,71 @@ function renderShShim(args: {
     );
   }
   if (isJsEntry) {
-    // Node's compile cache, as bin/ade does: re-parsing the ~27 MB cli.cjs is
+    // Node's compile cache, as bin/ade does: re-parsing the ~19 MB cli-impl.cjs is
     // most of a cold agent `ade` call. A bad path only loses the speedup.
-    // DAEX-WINDOW: the no-`ADE_HOME` fallback names the old home (a moved one
-    // is reached through its `.ade` link; `cliDelegation.ts` reads this exact
-    // text). Write `.daex` here, and accept both there, when the window ends.
     lines.push(
+      '_ade_home=${DAEX_HOME:-${ADE_HOME:-}}',
+      'if [ -z "$_ade_home" ]; then',
+      '  _user_home=${USERPROFILE:-$HOME}',
+      '  if [ -d "$_user_home/.daex" ]; then _ade_home="$_user_home/.daex"; else _ade_home="$_user_home/.ade"; fi',
+      "fi",
       'if [ -z "${NODE_COMPILE_CACHE:-}" ] && [ -z "${NODE_DISABLE_COMPILE_CACHE:-}" ]; then',
-      '  NODE_COMPILE_CACHE="${ADE_HOME:-${USERPROFILE:-$HOME}/.ade}/cache/node-compile"; export NODE_COMPILE_CACHE',
+      '  NODE_COMPILE_CACHE="$_ade_home/cache/node-compile"; export NODE_COMPILE_CACHE',
       "fi",
     );
+    const entrySh = toSh(args.entryPath);
+    const entryDir = path.posix.dirname(entrySh);
+    const resourcesDir = path.posix.dirname(entryDir);
+    const entryBase = path.posix.basename(entrySh).toLowerCase();
+    if (entryBase === "cli.cjs") {
+      // Fast path for `daex --version` / `-v` / `version`: reads the signed
+      // sibling `version` stamp at runtime (never baked into the temp shim, so
+      // in-place app updates stay exact), failing closed to Electron whenever
+      // a compatible OTA brain layer may be active.
+      const versionFile = `${entryDir}/version`;
+      const compatUnpacked = `${resourcesDir}/app.asar.unpacked/dist/shell-compat.json`;
+      const compatCli = `${entryDir}/shell-compat.json`;
+      lines.push(
+        'if [ "$#" -eq 1 ] && [ -z "${ADE_LAYER_TEST_PUBLIC_KEY:-}" ]; then',
+        '  case "$1" in',
+        '    --version|-v|version)',
+        '      _ambig=0',
+        '      if [ -n "${DAEX_HOME:-}" ] && [ -n "${ADE_HOME:-}" ] && [ "$DAEX_HOME" != "$ADE_HOME" ]; then _ambig=1',
+        '      elif [ -z "${DAEX_HOME:-}" ] && [ -z "${ADE_HOME:-}" ] && [ -d "$_user_home/.daex" ] && [ -d "$_user_home/.ade" ] && { [ ! -L "$_user_home/.ade" ] || [ -L "$_user_home/.daex" ]; }; then _ambig=1; fi',
+        '      case "${_ade_home%/}" in */.ade|*/.ade-alpha|*/.ade-beta|*\\\\.ade|*\\\\.ade-alpha|*\\\\.ade-beta|*\\\\.ade\\\\|*\\\\.ade-alpha\\\\|*\\\\.ade-beta\\\\) _ambig=1 ;; esac',
+        `      if [ "$_ambig" -eq 0 ] && [ -f ${shellQuote(versionFile)} ]; then`,
+        `        _ver=; IFS= read -r _ver < ${shellQuote(versionFile)} || [ -n "$_ver" ] || _ver=`,
+        '        case "$_ver" in *[!A-Za-z0-9._+-]*) _ver=$(printf \'%s\' "$_ver" | tr -d \'[:space:]\') ;; esac',
+        '        if [ -n "$_ver" ] && [ "$_ver" != "0.0.0" ]; then',
+        '          _state="$_ade_home/layers/brain/state.json"; _lkg="$_state.lkg"; _ok=0',
+        '          if [ ! -e "$_state" ]; then [ ! -e "$_lkg" ] && _ok=1',
+        '          elif [ -f "$_state" ]; then',
+        '            _hc=0; _cn=0; _cur=; _pe=0',
+        '            while IFS= read -r _l || [ -n "$_l" ]; do',
+        '              case "$_l" in',
+        '                *\'"current"\'*) _hc=1; _r=${_l#*\'"current"\'}; _r=${_r#*:}; case "$_r" in *\\"*\\"*) _r=${_r#*\\"}; _cur=${_r%%\\"*} ;; *null*) _cn=1 ;; *) _hc=0 ;; esac ;;',
+        '                *\'"previousGood"\'*) case "$_l" in *\'[]\'*) _pe=1 ;; esac ;;',
+        '              esac',
+        '            done < "$_state"',
+        '            if [ "$_hc" -eq 1 ] && [ "$_pe" -eq 1 ]; then',
+        '              if [ "$_cn" -eq 1 ]; then _ok=1',
+        '              else case "$_cur" in ""|"."|".."|*[!A-Za-z0-9._-]*) ;; *)',
+        `                _cf=${shellQuote(compatUnpacked)}; [ -f "$_cf" ] || _cf=${shellQuote(compatCli)}; _sh=; _lh=`,
+        '                if [ -f "$_cf" ]; then while IFS= read -r _l || [ -n "$_l" ]; do case "$_l" in *\'"shellNativeHash"\'*) _r=${_l#*\'"shellNativeHash"\'}; _r=${_r#*:}; case "$_r" in *\\"*\\"*) _r=${_r#*\\"}; _sh=${_r%%\\"*} ;; esac; break ;; esac; done < "$_cf"; fi',
+        '                _mf="$_ade_home/layers/brain/$_cur/layer.json"',
+        '                if [ -n "$_sh" ] && [ -f "$_mf" ]; then while IFS= read -r _l || [ -n "$_l" ]; do case "$_l" in *\'"shellNativeHash"\'*) _r=${_l#*\'"shellNativeHash"\'}; _r=${_r#*:}; case "$_r" in *\\"*\\"*) _r=${_r#*\\"}; _lh=${_r%%\\"*} ;; esac; break ;; esac; done < "$_mf"; fi',
+        '                [ -n "$_lh" ] && [ "$_lh" != "$_sh" ] && _ok=1',
+        '              ;; esac; fi',
+        '            fi',
+        '          fi',
+        '          if [ "$_ok" -eq 1 ]; then printf \'ade %s\\n\' "$_ver"; exit 0; fi',
+        '        fi',
+        '      fi',
+        '      ;;',
+        '  esac',
+        'fi',
+      );
+    }
   }
   if (isJsEntry && args.nodeModulePaths.length) {
     const separator = args.pathSeparator;
@@ -164,6 +219,8 @@ export function renderAdeCliShim(args: {
       );
     }
     if (isJsEntry) {
+      // Keep these exact lines so older CLIs' `parseAdeCmdShim` continues to
+      // bypass cmd.exe for multi-line delegation during upgrade transitions.
       lines.push(
         'if not defined NODE_COMPILE_CACHE if not defined NODE_DISABLE_COMPILE_CACHE if defined ADE_HOME set "NODE_COMPILE_CACHE=%ADE_HOME%\\cache\\node-compile"',
         'if not defined NODE_COMPILE_CACHE if not defined NODE_DISABLE_COMPILE_CACHE set "NODE_COMPILE_CACHE=%USERPROFILE%\\.ade\\cache\\node-compile"',
@@ -272,8 +329,9 @@ export type InstalledAdeCliShim = {
  *   execs the entry (a Node SEA `ade` directly, a JS entry under this runtime).
  * - Windows, JS entry (the app's `ADE.exe …\cli.cjs`): `ade.cmd` for cmd and
  *   PowerShell, `ade` for Git Bash, and, when the app ships it, the native
- *   launcher as `launcher\ade.exe` for ADE_CLI_PATH. cmd.exe ends a command at
- *   its first line feed, so `ade.cmd` cut every multi-line `--prompt`.
+ *   launcher as `launcher\ade.exe` for ADE_CLI_PATH (and `launcher\daex.exe`,
+ *   its folder first on PATH, so a typed `daex` skips cmd.exe too). cmd.exe
+ *   ends a command at its first line feed, so `ade.cmd` cut every multi-line `--prompt`.
  * - Windows, native entry (the standalone `ade.exe`): ADE_CLI_PATH is that
  *   exe, its own folder goes on PATH so `ade` finds it in every shell, and
  *   the shim folder keeps only the Git Bash `ade` (which also carries the
@@ -345,9 +403,10 @@ export function installAdeCliShim(args: {
     } catch {
       // Best effort: `ade` still works.
     }
-    const launcher = installWindowsCliLauncher({
+    const launcherDir = path.join(dir, "launcher");
+    const launcherInput = {
       launcherSource: resolveWindowsCliLauncherSource({ resourcesPath: args.resourcesPath, cliEntry: args.entryPath }),
-      dir: path.join(dir, "launcher"),
+      dir: launcherDir,
       spec: electronCliLaunchSpec({
         execPath: args.execPath,
         entryPath: args.entryPath,
@@ -358,9 +417,16 @@ export function installAdeCliShim(args: {
         ].filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0),
         adeHome: args.brain.adeHome ?? resolveMachineAdeDir(),
       }),
-    });
+    };
+    const launcher = installWindowsCliLauncher(launcherInput);
     if (launcher.reason) warnLauncherFallbackOnce(launcher.reason, cmdPath);
-    return { dir, commandPath: launcher.exePath ?? cmdPath, pathDirs: [dir] };
+    if (!launcher.exePath) return { dir, commandPath: cmdPath, pathDirs: [dir] };
+    // The same launcher as `daex.exe`, and its folder first on PATH: a typed
+    // `daex` or `ade` in PowerShell or cmd then runs it instead of the `.cmd`,
+    // which costs a cmd.exe start (~25 ms on every call) and cuts a multi-line
+    // argument at its first line. The `.cmd` stays as the fallback.
+    const daexLauncher = installWindowsCliLauncher({ ...launcherInput, name: "daex" });
+    return { dir, commandPath: launcher.exePath, pathDirs: daexLauncher.exePath ? [launcherDir, dir] : [dir] };
   } catch {
     return null;
   }

@@ -70,6 +70,14 @@ export type GithubOperationCredentialCapability = GitHubCredentialCapability | "
  * before its `gh` copy because it is the sign-in ADE asks for, with rights an
  * owner reviewed. The account's credentials exist so a machine with no GitHub
  * access of its own (an ADE Cloud computer) can still work.
+ *
+ * Neither App credential creates repositories: a GitHub App user token can
+ * only do what the installation allows, and the App asks for no
+ * Administration right (`APP_REQUIRED_PERMISSIONS` in `githubAppGrant.ts`),
+ * so `POST /user/repos` refuses it. Publish (a new repository) therefore needs
+ * `environment`, `gh`, `pat` or `account_gh`; an App-only person gets
+ * `github_app_cannot_create_repo`, which Publish words plainly
+ * (`PublishToGitHubDialog`).
  */
 export const GITHUB_OPERATION_CREDENTIALS = [
   { source: "environment", capabilities: ["read", "write", "issue-write"] },

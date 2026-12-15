@@ -5,9 +5,24 @@ import SwiftUI
 // the account registry on appear, on a relay settings change and when the
 // app comes to the front; it never polls.
 
+/// The desktop rail's compact geometry, shared by scout rows, chat rows and
+/// the read-only group headers on the phone. A 24 pt avatar stays on the
+/// small still path (`BotArt.stillMaxSize`), so the dense list does no extra
+/// art decode work.
+enum ScoutsRailStyle {
+  static let inset: CGFloat = 12
+  static let rowVertical: CGFloat = 7
+  static let avatar: CGFloat = 24
+  static let avatarGap: CGFloat = 10
+  static let ruleInset: CGFloat = 46
+  static let sectionHeaderHeight: CGFloat = 30
+  static let dot: CGFloat = 7
+}
+
 /// What one scout's row says under its name.
 @MainActor
 func botRowLine(_ bot: BotSummary, home: BotHomeView) -> String {
+  if bot.status?.needsYou == true { return "Needs you" }
   switch home.kind {
   case .none:
     return "No home yet"
@@ -17,10 +32,8 @@ func botRowLine(_ bot: BotSummary, home: BotHomeView) -> String {
   default:
     break
   }
-  // "Needs you" is the row's tag; the line says where it lives.
-  if bot.status?.working == true && bot.status?.needsYou != true { return bot.status?.activity ?? "Working…" }
-  let project = bot.project?.name
-  return [home.label, project].compactMap { $0 }.joined(separator: " · ")
+  if bot.status?.working == true { return bot.status?.activity ?? "Working…" }
+  return home.label
 }
 
 /// The hairline between two rows of one part of the list, drawn by the row
@@ -29,7 +42,9 @@ struct BotsRowRule: ViewModifier {
   let shown: Bool
   func body(content: Content) -> some View {
     content.overlay(alignment: .top) {
-      if shown { Rectangle().fill(ADEKit.rule).frame(height: 0.75).padding(.leading, 70) }
+      if shown {
+        Rectangle().fill(ADEKit.rule).frame(height: 0.75).padding(.leading, ScoutsRailStyle.ruleInset)
+      }
     }
   }
 }
@@ -47,9 +62,9 @@ extension View {
   func scoutsRowSelected(_ selected: Bool) -> some View {
     background {
       if selected {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-          .fill(ADEColor.accent.opacity(0.12))
-          .padding(.horizontal, 6)
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .fill(ADEColor.accent.opacity(0.11))
+          .padding(.horizontal, 4)
       }
     }
     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -77,7 +92,7 @@ struct BotsPinButton: View {
   }
 }
 
-/// The Scouts page's two sections, Scouts and Chats (desktop `RailSections`).
+/// The Scouts page's two sections, Scouts and Chats (desktop `ProjectlessSidebar`).
 /// Both headers always stay on screen and each list scrolls on its own, so
 /// the top of the chats is in sight however many scouts there are. A collapsed
 /// section drops to the bottom, as its header alone. `showsAll` (a search)
@@ -95,7 +110,7 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
 
   @AppStorage("ade.bots.scoutsCollapsed") private var scoutsCollapsed = false
   @AppStorage("ade.bots.chatsCollapsed") private var chatsCollapsed = false
-  @ScaledMetric(relativeTo: .footnote) private var headerHeight: CGFloat = 40
+  @ScaledMetric(relativeTo: .caption) private var headerHeight: CGFloat = ScoutsRailStyle.sectionHeaderHeight
   @State private var height: CGFloat = 0
   @State private var contentHeight: [Part: CGFloat] = [:]
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -141,25 +156,23 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
         if part == .scouts { scoutsCollapsed.toggle() } else { chatsCollapsed.toggle() }
       }
     } label: {
-      HStack(spacing: 7) {
+      HStack(spacing: 5) {
         Image(systemName: "chevron.down")
-          .font(.system(size: 10, weight: .bold))
+          .font(.system(size: 9, weight: .bold))
           .foregroundStyle(ADEColor.textMuted)
           .rotationEffect(.degrees(isCollapsed ? -90 : 0))
         Text(title)
-          .font(.footnote.weight(.semibold))
+          .font(.caption.weight(.semibold))
           .foregroundStyle(ADEColor.textSecondary)
         Spacer(minLength: 8)
         if part == .scouts, isCollapsed, needsYou > 0 {
           ADEKitTag(text: needsYou == 1 ? "Needs you" : "\(needsYou) need you", tone: .warn)
         }
-        if count > 0 {
-          Text("\(count)")
-            .font(.footnote.monospacedDigit())
-            .foregroundStyle(ADEColor.textMuted)
-        }
+        Text("\(count)")
+          .font(.caption2.monospacedDigit())
+          .foregroundStyle(ADEColor.textMuted)
       }
-      .padding(.horizontal, ADEKit.inset)
+      .padding(.horizontal, ScoutsRailStyle.inset)
       .frame(height: headerHeight)
       .contentShape(Rectangle())
     }
@@ -167,7 +180,7 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
     .overlay(alignment: .top) {
       if ruled { Rectangle().fill(ADEKit.rule).frame(height: 0.75) }
     }
-    .accessibilityLabel(count > 0 ? "\(title), \(count)" : title)
+    .accessibilityLabel("\(title), \(count)")
     .accessibilityValue(isCollapsed ? "Collapsed" : "Expanded")
     .accessibilityAddTraits(.isHeader)
   }
@@ -191,8 +204,43 @@ struct ScoutsSections<Scouts: View, Chats: View>: View {
   }
 }
 
-/// The scouts, as rows of their section, in desktop's order (`botRailOrder`):
-/// the ones waiting on the person, the pinned ones, then the rest.
+/// A read-only group header row on the phone (the desktop rail edits groups;
+/// the phone shows the account's groups and who is in them).
+struct ScoutsSectionHeaderRow: View {
+  let title: String
+  let count: Int
+  var symbol: String? = nil
+  let ruleAbove: Bool
+
+  var body: some View {
+    HStack(spacing: 5) {
+      if let symbol {
+        Image(systemName: symbol)
+          .font(.system(size: 9, weight: .semibold))
+          .foregroundStyle(ADEColor.textMuted)
+          .accessibilityHidden(true)
+      }
+      Text(title)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(ADEColor.textSecondary)
+        .lineLimit(1)
+      Spacer(minLength: 8)
+      Text("\(count)")
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(ADEColor.textMuted)
+    }
+    .padding(.horizontal, ScoutsRailStyle.inset)
+    .padding(.top, 7)
+    .padding(.bottom, 2)
+    .botsListRow(ruleAbove: ruleAbove)
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isHeader)
+  }
+}
+
+/// The scouts, as rows of their section, in desktop's order: pinned first (in
+/// pin order), then the account's groups (scouts in each, in group order),
+/// then the rest (the ones waiting on the person, then the most recent).
 struct BotsListSection: View {
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
@@ -211,20 +259,30 @@ struct BotsListSection: View {
     return store.bots.filter { needle.isEmpty || $0.name.lowercased().contains(needle) || ($0.project?.name.lowercased().contains(needle) ?? false) }
   }
 
-  private func ordered(_ matches: [BotSummary]) -> [BotSummary] {
+  private enum ListEntry: Identifiable {
+    case header(id: String, title: String, count: Int, symbol: String?)
+    case bot(BotSummary)
+
+    var id: String {
+      switch self {
+      case .header(let id, _, _, _): return "h:\(id)"
+      case .bot(let bot): return "b:\(bot.id)"
+      }
+    }
+  }
+
+  private func sortedRest(_ matches: [BotSummary]) -> [BotSummary] {
     // Each date is read once, not per comparison.
     func at(_ text: String?) -> Date? { text.flatMap(BotRegistry.parseISODate) }
-    let pins = Dictionary(store.pins.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
     typealias Keyed = (bot: BotSummary, part: Int, key: Double)
     let keyed: [Keyed] = matches.map { bot in
       if bot.status?.needsYou == true {
         // The longest waiting first.
         return (bot, 0, (at(bot.status?.needsYouSince) ?? .distantFuture).timeIntervalSince1970)
       }
-      if let pin = pins[bot.id] { return (bot, 1, Double(pin)) }
       // The most recently active first.
       let last = at(bot.status?.lastReplyAt) ?? at(bot.record.createdAt) ?? .distantPast
-      return (bot, 2, -last.timeIntervalSince1970)
+      return (bot, 1, -last.timeIntervalSince1970)
     }
     return keyed.sorted { a, b in
       if a.part != b.part { return a.part < b.part }
@@ -232,6 +290,42 @@ struct BotsListSection: View {
       let order = a.bot.name.localizedCompare(b.bot.name)
       return order == .orderedSame ? a.bot.id < b.bot.id : order == .orderedAscending
     }.map(\.bot)
+  }
+
+  /// Pinned (pin order), each account group (member order), then the rest.
+  private func entries(_ matches: [BotSummary]) -> [ListEntry] {
+    let byId = Dictionary(matches.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    let pins = Dictionary(store.pins.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+    var placed = Set<String>()
+    let pinned = matches
+      .compactMap { bot -> (BotSummary, Int)? in pins[bot.id].map { (bot, $0) } }
+      .sorted { $0.1 < $1.1 }
+      .map { entry -> BotSummary in
+        placed.insert(entry.0.id)
+        return entry.0
+      }
+    var groupSections: [(id: String, name: String, bots: [BotSummary])] = []
+    for group in store.groups {
+      var bots: [BotSummary] = []
+      for member in group.members {
+        guard let bot = byId[member], !placed.contains(bot.id) else { continue }
+        placed.insert(bot.id)
+        bots.append(bot)
+      }
+      if !bots.isEmpty { groupSections.append((group.id, group.name, bots)) }
+    }
+    let rest = sortedRest(matches.filter { !placed.contains($0.id) })
+    var out: [ListEntry] = []
+    if !pinned.isEmpty {
+      out.append(.header(id: "pinned", title: "Pinned", count: pinned.count, symbol: "pin.fill"))
+      out.append(contentsOf: pinned.map { .bot($0) })
+    }
+    for group in groupSections {
+      out.append(.header(id: "group:\(group.id)", title: group.name, count: group.bots.count, symbol: nil))
+      out.append(contentsOf: group.bots.map { .bot($0) })
+    }
+    out.append(contentsOf: rest.map { .bot($0) })
+    return out
   }
 
   @ViewBuilder
@@ -295,7 +389,9 @@ struct BotsListSection: View {
         .buttonStyle(ADEKitRowButtonStyle())
         .botsListRow()
       }
-      if !store.loaded && store.loading {
+      // A cold launch shows this phone's copy at once; the spinner is only
+      // for a first read with nothing to show yet.
+      if !store.loaded && store.loading && store.bots.isEmpty {
         HStack(spacing: 10) {
           ProgressView().controlSize(.small)
           Text("Loading \(Brand.botsNoun)…")
@@ -303,8 +399,8 @@ struct BotsListSection: View {
             .foregroundStyle(ADEColor.textSecondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, ADEKit.inset)
-        .padding(.vertical, 12)
+        .padding(.horizontal, ScoutsRailStyle.inset)
+        .padding(.vertical, 10)
         .botsListRow(ruleAbove: legacyCtoProjectName != nil)
       } else if store.bots.isEmpty, let error = store.lastError {
         // A failed read is not an empty list: say so and offer the read again.
@@ -316,7 +412,7 @@ struct BotsListSection: View {
             .accessibilityHidden(true)
           VStack(alignment: .leading, spacing: 4) {
             Text("Couldn't load \(Brand.botsNoun)")
-              .font(.system(.subheadline, design: .rounded).weight(.semibold))
+              .font(.subheadline.weight(.semibold))
               .foregroundStyle(ADEColor.textPrimary)
             Text(error)
               .font(.caption)
@@ -329,8 +425,8 @@ struct BotsListSection: View {
             .fixedSize()
             .disabled(store.loading)
         }
-        .padding(.horizontal, ADEKit.inset)
-        .padding(.vertical, 11)
+        .padding(.horizontal, ScoutsRailStyle.inset)
+        .padding(.vertical, 9)
         .botsListRow(ruleAbove: legacyCtoProjectName != nil)
       } else if matches.isEmpty, !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         HStack(spacing: 10) {
@@ -343,19 +439,19 @@ struct BotsListSection: View {
             .buttonStyle(ADEKitButtonStyle(tone: .accent))
             .fixedSize()
         }
-        .padding(.horizontal, ADEKit.inset)
-        .padding(.vertical, 10)
+        .padding(.horizontal, ScoutsRailStyle.inset)
+        .padding(.vertical, 8)
         .botsListRow()
       } else if store.bots.isEmpty {
         Button(action: onNewScout) {
-          HStack(spacing: 13) {
+          HStack(spacing: ScoutsRailStyle.avatarGap) {
             ZStack {
-              Circle().fill(ADEKit.track).frame(width: 40, height: 40)
-              BotsGlyph(size: 24)
+              Circle().fill(ADEKit.track).frame(width: ScoutsRailStyle.avatar, height: ScoutsRailStyle.avatar)
+              BotsGlyph(size: 16)
             }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 1) {
               Text("Make a \(Brand.botNoun)")
-                .font(.system(.subheadline, design: .rounded).weight(.semibold))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(ADEColor.textPrimary)
               Text("A \(Brand.botNoun) keeps one chat going and does a job you give it.")
                 .font(.caption)
@@ -364,15 +460,21 @@ struct BotsListSection: View {
             }
             Spacer(minLength: 8)
           }
-          .padding(.horizontal, ADEKit.inset)
-          .padding(.vertical, 11)
+          .padding(.horizontal, ScoutsRailStyle.inset)
+          .padding(.vertical, ScoutsRailStyle.rowVertical)
           .contentShape(Rectangle())
         }
         .buttonStyle(ADEKitRowButtonStyle())
         .botsListRow(ruleAbove: legacyCtoProjectName != nil)
       } else {
-        ForEach(Array(ordered(matches).enumerated()), id: \.element.id) { index, bot in
-          row(bot, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+        let list = entries(matches)
+        ForEach(Array(list.enumerated()), id: \.element.id) { index, entry in
+          switch entry {
+          case .header(_, let title, let count, let symbol):
+            ScoutsSectionHeaderRow(title: title, count: count, symbol: symbol, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+          case .bot(let bot):
+            row(bot, ruleAbove: index > 0 || legacyCtoProjectName != nil)
+          }
         }
       }
       if let line = store.pinError ?? (store.loaded && !store.bots.isEmpty ? store.lastError : nil) {
@@ -380,7 +482,7 @@ struct BotsListSection: View {
           .font(.caption)
           .foregroundStyle(ADEColor.warning)
           .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, ADEKit.inset)
+          .padding(.horizontal, ScoutsRailStyle.inset)
           .padding(.vertical, 6)
           .botsListRow()
       }
@@ -388,7 +490,8 @@ struct BotsListSection: View {
   }
 }
 
-/// One scout: its still avatar, name, one status line and the two badges.
+/// One scout: its still avatar, name, one status line and the same plain
+/// states as the desktop rail (amber needs-you/offline line, dot at the end).
 struct BotRow: View {
   let bot: BotSummary
   let home: BotHomeView
@@ -396,13 +499,20 @@ struct BotRow: View {
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   private var line: String { botRowLine(bot, home: home) }
-  /// At accessibility text sizes the time gets its own line, so the name is
-  /// never squeezed to one letter.
-  private var stacksTime: Bool { dynamicTypeSize.isAccessibilitySize }
+  private var stacksText: Bool { dynamicTypeSize.isAccessibilitySize }
+  private var lineIsWarning: Bool { bot.badges.needsYou || home.offline }
 
   private var accessibilityText: String {
     var parts = [bot.name, line]
-    if bot.badges.needsYou { parts.append("Needs you") }
+    if bot.badges.needsYou {
+      if line != "Needs you" { parts.append("Needs you") }
+      // The line names the state; keep the unreachable home in the spoken row too.
+      switch home.kind {
+      case .none: parts.append("No home yet")
+      case .machine where home.offline: parts.append("\(home.label) is offline")
+      default: break
+      }
+    }
     if bot.badges.unread { parts.append("Unread reply") }
     if bot.muted { parts.append("Muted") }
     if pinned { parts.append("Pinned") }
@@ -410,74 +520,46 @@ struct BotRow: View {
   }
 
   var body: some View {
-    HStack(spacing: 13) {
-      ZStack(alignment: .topTrailing) {
-        // A still in a list: nothing here animates.
-        BotAvatarView(look: bot.look, size: 40, state: .still, offline: home.offline)
-        if bot.badges.unread && !bot.badges.needsYou {
-          Circle()
-            .fill(ADEColor.accent)
-            .frame(width: 10, height: 10)
-            .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 2))
-            .offset(x: 2, y: -1)
-        }
-      }
+    HStack(spacing: ScoutsRailStyle.avatarGap) {
+      // 24 pt is the small still path: no live sheet and no extra decode.
+      BotAvatarView(look: bot.look, size: ScoutsRailStyle.avatar, state: .still, offline: home.offline)
 
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
           Text(bot.name)
-            .font(.system(.subheadline, design: .rounded).weight(bot.badges.unread ? .bold : .semibold))
+            .font(.subheadline.weight(bot.badges.unread ? .semibold : .medium))
             .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(stacksTime ? 2 : 1)
+            .lineLimit(stacksText ? 2 : 1)
             .layoutPriority(1)
+          if pinned { BotsPinMark() }
           if bot.muted {
             Image(systemName: "bell.slash.fill")
-              .font(.caption2)
+              .font(.system(size: 9))
               .foregroundStyle(ADEColor.textMuted)
+              .accessibilityHidden(true)
           }
-          Spacer(minLength: 8)
-          if pinned { BotsPinMark() }
-          if !stacksTime {
-            if bot.badges.needsYou {
-              // A narrow column keeps the name and shows the state as a dot.
-              ViewThatFits(in: .horizontal) {
-                ADEKitTag(text: "Needs you", tone: .warn).fixedSize()
-                Circle().fill(ADEColor.warning).frame(width: 8, height: 8)
-              }
-            } else if let at = bot.status?.lastReplyAt {
-              timeText(at)
-                .fixedSize()
-            }
-          }
+          Spacer(minLength: 4)
         }
         Text(line)
           .font(.caption)
-          .foregroundStyle(home.offline ? ADEColor.warning : ADEColor.textSecondary)
-          .lineLimit(stacksTime ? 2 : 1)
-        if stacksTime {
-          if bot.badges.needsYou {
-            ADEKitTag(text: "Needs you", tone: .warn)
-          } else if let at = bot.status?.lastReplyAt {
-            timeText(at)
-          }
-        }
+          .foregroundStyle(lineIsWarning ? ADEColor.warning : ADEColor.textSecondary)
+          .lineLimit(stacksText ? 2 : 1)
       }
 
-      ADESettingsChevron()
+      if bot.badges.needsYou {
+        Circle().fill(ADEColor.warning).frame(width: ScoutsRailStyle.dot, height: ScoutsRailStyle.dot)
+          .accessibilityHidden(true)
+      } else if bot.badges.unread {
+        Circle().fill(ADEColor.accent).frame(width: ScoutsRailStyle.dot, height: ScoutsRailStyle.dot)
+          .accessibilityHidden(true)
+      }
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 11)
+    .padding(.horizontal, ScoutsRailStyle.inset)
+    .padding(.vertical, ScoutsRailStyle.rowVertical)
     .contentShape(Rectangle())
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(accessibilityText)
     .accessibilityHint("Opens this \(Brand.botNoun).")
-  }
-
-  private func timeText(_ at: String) -> some View {
-    Text(prCompactRelativeTime(at))
-      .font(.caption2.monospacedDigit())
-      .foregroundStyle(ADEColor.textMuted)
-      .lineLimit(1)
   }
 }
 
@@ -531,36 +613,36 @@ private struct LegacyCtoRow: View {
   let awaiting: Bool
 
   var body: some View {
-    HStack(spacing: 13) {
+    HStack(spacing: ScoutsRailStyle.avatarGap) {
       ZStack {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
           .fill(ADEKit.track)
-          .frame(width: 40, height: 40)
+          .frame(width: ScoutsRailStyle.avatar, height: ScoutsRailStyle.avatar)
         Image("CtoMark")
           .renderingMode(.template)
           .resizable()
           .scaledToFit()
-          .frame(width: 20, height: 20)
+          .frame(width: 14, height: 14)
           .foregroundStyle(ADEColor.ctoAccent)
       }
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(spacing: 6) {
-          Text(name)
-            .font(.system(.subheadline, design: .rounded).weight(.semibold))
-            .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(1)
-          Spacer(minLength: 8)
-          if awaiting { ADEKitTag(text: "Needs you", tone: .warn) }
-        }
-        Text("This project's CTO")
+      VStack(alignment: .leading, spacing: 1) {
+        Text(name)
+          .font(.subheadline.weight(.medium))
+          .foregroundStyle(ADEColor.textPrimary)
+          .lineLimit(1)
+        Text(awaiting ? "Needs you" : "This project's CTO")
           .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
+          .foregroundStyle(awaiting ? ADEColor.warning : ADEColor.textSecondary)
           .lineLimit(1)
       }
-      ADESettingsChevron()
+      Spacer(minLength: 8)
+      if awaiting {
+        Circle().fill(ADEColor.warning).frame(width: ScoutsRailStyle.dot, height: ScoutsRailStyle.dot)
+          .accessibilityHidden(true)
+      }
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 11)
+    .padding(.horizontal, ScoutsRailStyle.inset)
+    .padding(.vertical, ScoutsRailStyle.rowVertical)
     .contentShape(Rectangle())
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(awaiting ? "\(name), needs you" : name)

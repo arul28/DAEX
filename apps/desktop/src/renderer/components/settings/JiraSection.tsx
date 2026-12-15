@@ -1,6 +1,6 @@
 import { jiraErrorMessage } from "../../../shared/jiraErrors";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowSquareOut, Check, CircleNotch, Kanban, LinkBreak } from "@phosphor-icons/react";
+import { ArrowSquareOut, Check, CircleNotch, Kanban } from "@phosphor-icons/react";
 import type { JiraConnectionStatus, JiraProject } from "../../../shared/types/jira";
 import {
   JIRA_CONNECTION_CHANGED_EVENT,
@@ -14,6 +14,7 @@ import {
   credentialStorageFact,
   IntegrationCard,
   IntegrationColumns,
+  IntegrationDangerZone,
   IntegrationHero,
   IntegrationPage,
   type IntegrationFact,
@@ -237,7 +238,9 @@ export function JiraSection() {
         <p className="ade-ig-note ade-ig-foot">
           {projectBusy
             ? <><CircleNotch size={12} className="animate-spin" /> Saving…</>
-            : `Saved for this repository. Signed in to ${BRAND.NAME}, your other computers get it too.`}
+            : projectKeys.length === 0
+              ? "Choose your first Jira project above."
+              : `Saved for this repository. Signed in to ${BRAND.NAME}, your other computers get it too.`}
         </p>
       ) : null}
       <AccountSettingNotices
@@ -263,11 +266,6 @@ export function JiraSection() {
           title: account?.displayName ?? connection?.email ?? email,
           detail: connection?.email ?? email,
         } : null}
-        actions={connected ? (
-          <button type="button" className="ade-modern-btn" data-variant="ghost" data-size="sm" disabled={busy} onClick={() => void handleDisconnect()}>
-            <LinkBreak size={12} /> Disconnect
-          </button>
-        ) : null}
         facts={facts}
         topBar={{
           label: "Jira issues",
@@ -328,6 +326,17 @@ export function JiraSection() {
         )}
         {projectsCard}
       </IntegrationColumns>
+
+      {connected ? (
+        <IntegrationDangerZone
+          title="Disconnect Jira"
+          detail={`${BRAND.NAME} forgets the saved API token for this project. Issues stay in Jira.`}
+          actionLabel="Disconnect"
+          busy={busy}
+          confirm={{ title: "Disconnect Jira?", message: `${BRAND.NAME} removes the saved Jira API token for this project. You can connect again anytime.` }}
+          onConfirm={() => handleDisconnect()}
+        />
+      ) : null}
     </IntegrationPage>
   );
 }

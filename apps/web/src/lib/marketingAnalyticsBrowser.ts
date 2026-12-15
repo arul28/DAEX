@@ -252,7 +252,7 @@ function browserStorage(): StorageLike | null {
 
 /**
  * On the production site, analytics and replay go through this site's own
- * `/_t/` path, which `vercel.json` rewrites to PostHog's US hosts. Content
+ * `/_t/` path, which the site Worker forwards to PostHog's US hosts. Content
  * blockers drop requests to PostHog's own domain, and much of ADE's audience
  * runs one. Elsewhere (previews, local dev) the configured host is used.
  */

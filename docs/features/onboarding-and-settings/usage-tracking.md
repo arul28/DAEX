@@ -433,6 +433,16 @@ does.
   provider cost, plan units, compactions, and `apiEquivalentUsd` (the turn at
   list price, the one currency comparing plan and API turns). Unknown fields are
   null.
+- Trigger diagnostics are off by default. Only a host started with
+  `DAEX_USAGE_TRIGGERS=1` adds a `trigger` from the first delivered message, such as
+  `pr_watch`, `child_report`, `cto_stall_nudge` or `scheduled`. Later steers do
+  not shift the cost. `prompt` means no recognized automatic source, `unknown`
+  means no matching start or an unfamiliar continuation, and older rows lack
+  this field. Claude background turns use `claude_idle` when no explicit wake
+  is attached. Cursor resumes use `resume_turn`. Helper calls use `helper`
+  alongside `helperTask`. This records
+  why a turn started, without judging whether it was useful or sending
+  transcripts or costs to the agent issue ledger.
 - `inputTokens` is uncached input for every provider. OpenCode bills reasoning
   separately (`reasoningBilledSeparately` in `tokenSplit.ts`).
 - **Observe only**: the chat service calls `observe` and `settle`; a ledger
@@ -603,8 +613,17 @@ directory (`POST /usage-research/daily`; contract
   snapshot and records demand, never forcing a provider request. Each provider
   tile offers header visibility (eye), provider settings (cog), and the
   provider's limits page. Remote readings show `On <machine>` rather than a
-  warning "Not signed in" tag, and stale unauthed extra providers with no
-  readings are hidden.
+  warning "Not signed in" tag. An unauthed extra provider with no readings
+  stays in the popover as a dimmed "Sign-in needed" tile (and raises the chip's
+  warning dot) for 7 days after its last reading left the screen
+  (`SIGNED_OUT_GRACE_MS`, from the later of `lastSuccessAt` and
+  `lastReadingAt`, which the service stamps on every poll that still has a
+  fresh or carried reading), so a login that cannot renew does not silently
+  vanish once a month-long carried window resets; older sign-outs are hidden,
+  and the top bar never draws a ring without a reading. Those two stamps
+  survive a restart for 8 days even when the snapshot cache is too old to load
+  (`readStaleProviderStamps`). The iPhone limits sections
+  (`adeUsageQuotaProviders`) apply the same grace.
 - **One login is one row**: two config homes on one email collapse to the owner
   (`sameLoginOwner`); copies add no quota (`countProviderLogins`). Accounts are
   named by `providerAccountName` and selected by email (`--instance <email>`).

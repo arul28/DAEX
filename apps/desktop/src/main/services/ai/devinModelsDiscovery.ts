@@ -17,6 +17,7 @@
 
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { execFileOffThread, offThreadSpawnEnabled } from "../shared/offThreadSpawn";
 import { resolveAcpExecutable } from "./acpExecutables";
 import { pinnedToolNotReadyError } from "./pinnedProviderTools";
 import {
@@ -140,11 +141,26 @@ export async function discoverDevinModels(options?: {
 }): Promise<ModelDescriptor[]> {
   const binary = options?.binaryPath?.trim() || resolveAcpExecutable("devin").path;
   if (!binary) throw pinnedToolNotReadyError("devin", "Devin");
-  const { stdout } = await execFileAsync(binary, ["models", "list", "--format", "json"], {
-    timeout: options?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-    maxBuffer: MAX_BUFFER_BYTES,
-    windowsHide: true,
-  });
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  let stdout: string;
+  if (offThreadSpawnEnabled()) {
+    const result = await execFileOffThread(binary, ["models", "list", "--format", "json"], {
+      timeoutMs,
+      maxBuffer: MAX_BUFFER_BYTES,
+    });
+    if (result.error) throw result.error;
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `devin models list exited with code ${result.exitCode ?? "null"}`);
+    }
+    stdout = result.stdout;
+  } else {
+    const executed = await execFileAsync(binary, ["models", "list", "--format", "json"], {
+      timeout: timeoutMs,
+      maxBuffer: MAX_BUFFER_BYTES,
+      windowsHide: true,
+    });
+    stdout = executed.stdout;
+  }
   const models = parseDevinModels(stdout);
   cache = { at: Date.now(), models };
   return models;

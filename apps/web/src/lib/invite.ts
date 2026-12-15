@@ -22,9 +22,10 @@ export function inviteCodeFrom(raw: string | undefined): string | null {
 }
 
 /**
- * Copies the invite link, so DAEX desktop's sign-in box finds it on the
- * clipboard after a download (`SignInInviteField`). Quiet when the browser
- * says no: the page still shows the code.
+ * Copies the invite link, so after a download DAEX desktop's sign-in box
+ * takes it with one press of Paste (`SignInInviteField`; the app reads the
+ * clipboard only then). Quiet when the browser says no: the page still
+ * shows the code.
  */
 export function copyInviteLink(code: string): void {
   void navigator.clipboard?.writeText(cloudInviteLink(code)).catch(() => undefined);

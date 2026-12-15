@@ -429,13 +429,91 @@ export function connectGitHubSentence(origin: string): string {
   return `${name} isn't public on GitHub, and your DAEX account has no GitHub sign-in a cloud computer can clone it with. Connect GitHub in Settings › GitHub so your sign-in follows your DAEX account, then send again.`;
 }
 
-/** The plain sentence a launch refused for a missing App installation gives. */
-export function giveAdeAccessSentence(origin: string): string {
+/** The plain sentence a launch refused for a repository the App can't see gives. */
+export function giveAdeAccessSentence(origin: string, reason: GithubAppRefusalReason = "app_not_installed"): string {
   const [, owner = "", repo = ""] = origin.split("/");
-  return `Give DAEX access to ${owner}: install the DAEX GitHub App on ${owner} with ${repo} selected, then send again.`;
+  return reason === "repo_not_selected"
+    ? `DAEX doesn't have access to ${owner}/${repo} yet. Select it in DAEX for GitHub on GitHub.`
+    : `Install DAEX for GitHub on ${owner} to access ${owner}/${repo}.`;
 }
 
-export type ServerGitCheck = { ok: true } | { ok: false; code: "git_credential_missing" | "github_app_not_installed"; message: string; installUrl?: string };
+export type GithubAppRefusalReason = "repo_not_selected" | "app_not_installed";
+
+export type ServerGitCheck =
+  | { ok: true }
+  | { ok: false; code: "git_credential_missing"; message: string }
+  | { ok: false; code: "github_app_not_installed"; reason: GithubAppRefusalReason; message: string; installUrl: string; actionLabel: string };
+
+/**
+ * Where the App reaches a repository, in detail. `repo_not_selected`: the App
+ * is installed on the owner but this repository isn't one it was given
+ * (`manageUrl` is that installation's settings page). `app_not_installed`:
+ * no installation on the owner at all.
+ */
+export type GithubAppRepoReach =
+  | { kind: "ok" }
+  | { kind: "repo_not_selected"; manageUrl: string }
+  | { kind: "app_not_installed"; installUrl: string }
+  | { kind: "not_connected" | "unknown" | "off" };
+
+/** The settings page of the App installation on `owner`, or null when the App isn't installed there (or GitHub didn't say). Never throws. */
+async function installationManageUrl(apiBase: string, accessToken: string, owner: string): Promise<string | null> {
+  try {
+    const response = await fetch(`${apiBase}/user/installations?per_page=100`, {
+      headers: { accept: "application/vnd.github+json", authorization: `Bearer ${accessToken}`, "user-agent": "DAEX" },
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      logCloud("cloud.git_check_installations_refused", { status: response.status });
+      return null;
+    }
+    const body = await response.json().catch(() => null) as { installations?: unknown } | null;
+    const list = body?.installations;
+    const installations = Array.isArray(list) ? list as Array<{ id?: unknown; html_url?: unknown; account?: { login?: unknown } | null } | null> : [];
+    const wanted = owner.toLowerCase();
+    const inst = installations.find((entry) => typeof entry?.account?.login === "string" && entry.account.login.toLowerCase() === wanted);
+    if (!inst) return null;
+    if (typeof inst.html_url === "string" && inst.html_url.startsWith("https://github.com/")) return inst.html_url;
+    if (typeof inst.id === "number" && Number.isSafeInteger(inst.id)) return `https://github.com/settings/installations/${inst.id}`;
+    return null;
+  } catch (error) {
+    logCloud("cloud.git_check_installations_failed", { error: error instanceof Error ? error.name : "unknown" });
+    return null;
+  }
+}
+
+/**
+ * Where the account's DAEX GitHub App sign-in reaches this repository: one
+ * read of `GET /repos/{owner}/{repo}` with the App's user token and, with
+ * `locate`, on a 404 one read of `GET /user/installations` to tell
+ * "installed on the owner without this repository" from "not installed
+ * there". Never throws.
+ */
+async function githubAppRepoReachOf(env: GithubAppEnv, userId: string, origin: string, locate: boolean): Promise<GithubAppRepoReach> {
+  const [, owner, repo] = origin.split("/");
+  if (!owner || !repo) return { kind: "off" };
+  try {
+    const rt = await githubAppRuntime(env);
+    if (!rt) return { kind: "off" };
+    const outcome = await serveToken(rt, userId, { rejectedSha256: null });
+    if (outcome.kind === "not_connected" || outcome.kind === "needs_reauth") return { kind: "not_connected" };
+    if (outcome.kind !== "token") return { kind: "unknown" };
+    const response = await fetch(`${rt.config.apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
+      headers: { accept: "application/vnd.github+json", authorization: `Bearer ${outcome.token.accessToken}`, "user-agent": "DAEX" },
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
+    });
+    await response.body?.cancel().catch(() => {});
+    if (response.ok) return { kind: "ok" };
+    if (response.status !== 404) return { kind: "unknown" };
+    if (!locate) return { kind: "app_not_installed", installUrl: GITHUB_APP_INSTALL_URL };
+    const manageUrl = await installationManageUrl(rt.config.apiBase, outcome.token.accessToken, owner);
+    return manageUrl ? { kind: "repo_not_selected", manageUrl } : { kind: "app_not_installed", installUrl: GITHUB_APP_INSTALL_URL };
+  } catch (error) {
+    logCloud("cloud.git_check_app_failed", { error: error instanceof Error ? error.name : "unknown" });
+    return { kind: "unknown" };
+  }
+}
 
 /**
  * Whether the account's ADE GitHub App sign-in reaches this repository: one
@@ -444,50 +522,38 @@ export type ServerGitCheck = { ok: true } | { ok: false; code: "git_credential_m
  * so 200 is yes and 404 is "not installed there". A public repository
  * answers 200 either way; it clones without the App. `off`: no App here (or
  * no repository to ask about). `unknown`: the App was asked and didn't answer
- * clearly. Never throws.
+ * clearly. Never throws. The cheap form (no installations read) for callers
+ * that only need yes or no (`eventWakes`).
  */
 export async function githubAppRepoAccess(env: GithubAppEnv, userId: string, origin: string): Promise<"ok" | "not_installed" | "not_connected" | "unknown" | "off"> {
-  const [, owner, repo] = origin.split("/");
-  if (!owner || !repo) return "off";
-  try {
-    const rt = await githubAppRuntime(env);
-    if (!rt) return "off";
-    const outcome = await serveToken(rt, userId, { rejectedSha256: null });
-    if (outcome.kind === "not_connected" || outcome.kind === "needs_reauth") return "not_connected";
-    if (outcome.kind !== "token") return "unknown";
-    const response = await fetch(`${rt.config.apiBase}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
-      headers: { accept: "application/vnd.github+json", authorization: `Bearer ${outcome.token.accessToken}`, "user-agent": "DAEX" },
-      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
-    });
-    await response.body?.cancel().catch(() => {});
-    if (response.ok) return "ok";
-    if (response.status === 404) return "not_installed";
-    return "unknown";
-  } catch (error) {
-    logCloud("cloud.git_check_app_failed", { error: error instanceof Error ? error.name : "unknown" });
-    return "unknown";
-  }
+  const reach = await githubAppRepoReachOf(env, userId, origin, false);
+  return reach.kind === "app_not_installed" || reach.kind === "repo_not_selected" ? "not_installed" : reach.kind;
 }
 
 /**
  * C4 on the server: can a new computer clone this repository? The account's
  * git credentials first (a pasted token or a `gh` login in the vault), then
  * the ADE GitHub App sign-in, which the computer's git also uses. Refused
- * only on a clear no: the App is connected but not installed where it can
- * see a private repository ("Give ADE access to <owner>"), or nothing follows
+ * only on a clear no: the App is connected but can't see a private
+ * repository (installed on the owner without it: "Select repo on GitHub";
+ * not installed there: "Install on GitHub"), or nothing follows
  * the account and GitHub says the repository isn't public. Anything unknown
  * goes on, with a log line.
  */
 export async function serverGitCheck(env: RelayEnv & GithubAppEnv, authorization: string | null, origin: string, userId: string): Promise<ServerGitCheck> {
   const facts = await readVaultFacts(env, authorization);
   if (facts.git === "ok") return { ok: true };
-  const app = await githubAppRepoAccess(env, userId, origin);
+  // The installations read (which page fixes it) only when a refusal could follow.
+  const reach = await githubAppRepoReachOf(env, userId, origin, facts.git === "none");
+  const app = reach.kind;
   if (app === "ok") return { ok: true };
   // Refused only when the vault surely has no git credential: an unreadable vault may hold one.
-  if (app === "not_installed" && facts.git === "none") {
+  if ((reach.kind === "repo_not_selected" || reach.kind === "app_not_installed") && facts.git === "none") {
     const visibility = await githubRepoVisibility(origin);
     if (visibility !== "public") {
-      return { ok: false, code: "github_app_not_installed", message: giveAdeAccessSentence(origin), installUrl: GITHUB_APP_INSTALL_URL };
+      return reach.kind === "repo_not_selected"
+        ? { ok: false, code: "github_app_not_installed", reason: "repo_not_selected", message: giveAdeAccessSentence(origin, "repo_not_selected"), installUrl: reach.manageUrl, actionLabel: "Select repo on GitHub" }
+        : { ok: false, code: "github_app_not_installed", reason: "app_not_installed", message: giveAdeAccessSentence(origin, "app_not_installed"), installUrl: reach.installUrl, actionLabel: "Install on GitHub" };
     }
     // A public repository clones without the App; only a push would need it.
     logCloud("cloud.git_check_app_not_installed_public", {});

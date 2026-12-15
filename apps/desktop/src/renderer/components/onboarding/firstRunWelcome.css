@@ -5,9 +5,9 @@
 }
 
 .ade-fr-headline {
-  margin: 26px 0 0;
+  margin: 18px 0 0;
   font-family: ui-serif, "New York", "Iowan Old Style", Georgia, "Times New Roman", serif;
-  font-size: 40px;
+  font-size: clamp(29px, 5.4vw, 40px);
   font-weight: 400;
   line-height: 1.04;
   letter-spacing: -0.02em;
@@ -17,7 +17,7 @@
 
 .ade-fr-headline em {
   font-style: italic;
-  color: color-mix(in srgb, var(--color-accent) 72%, var(--color-fg));
+  color: var(--gate-accent-text);
 }
 
 /* The landing page's "everywhere", held still: a gradient across the word, no shimmer. */
@@ -25,10 +25,9 @@
   font-style: italic;
   background: linear-gradient(
     92deg,
-    color-mix(in srgb, var(--color-accent) 85%, #ff9ff3) 0%,
-    var(--color-accent) 38%,
-    color-mix(in srgb, var(--color-accent) 40%, #48dbfb) 72%,
-    color-mix(in srgb, var(--color-accent) 30%, #1dd1a1) 100%
+    var(--gate-accent-text),
+    color-mix(in srgb, var(--gate-accent-text) 65%, var(--color-fg)),
+    var(--gate-accent-text)
   );
   -webkit-background-clip: text;
   background-clip: text;
@@ -80,8 +79,8 @@
 }
 
 @media (max-width: 560px) {
-  .ade-fr-headline {
-    font-size: 34px;
+  .ade-fr-welcome {
+    padding: 24px 16px 18px;
   }
 }
 

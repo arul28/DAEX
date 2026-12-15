@@ -10,7 +10,8 @@ import {
   type AppleRequesterSurfaceKind,
   type AppleSpendConsentResource,
 } from "../../../shared/applePlan";
-import { applePlanWorkspace, appleWorkspacePath } from "./appleWorkspace";
+import { applePlanWorkspace, appleWorkspacePath, resolveAppleNamedFolder } from "./appleWorkspace";
+import { isPathInside } from "../shared/pathCompare";
 import { previewAppleShare } from "./unsignedIpaBuilder";
 import { cloudCreditScaleOf } from "../../../shared/cloudUnitWords";
 import { revokeAppleSpendGrant } from "./appleSpendRevocation";
@@ -64,7 +65,11 @@ export type ApplePlanRuntimeHost = {
     getDeviceSources?(args: { sessionId?: string }): ChatDeviceSourcesResult | null;
     setDeviceSource?(args: ChatSetDeviceSourceArgs): unknown;
     requestChatInput?: Parameters<typeof createApplePlanResolver>[0]["requestChatInput"];
+    tellAgent?: (chatSessionId: string, text: string) => Promise<void>;
+    recordChoiceReceipt?: Parameters<typeof createApplePlanResolver>[0]["recordChoiceReceipt"];
   } | null;
+  /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
+  lookupAscAppRecord?: Parameters<typeof createApplePlanResolver>[0]["lookupAscAppRecord"];
   getAccountId?: () => string | null;
   getAppStoreConnectStatus?: () => AppStoreConnectStatus | null;
   getCloudPhoneStatus?: (args: { approval?: { chatSessionId?: string | null }; slot?: string | null }) => Promise<CloudPhoneStatusView | null>;
@@ -87,6 +92,8 @@ export type ApplePlanRuntimeHost = {
   }>>;
   hasHumanCloudPhoneHold?: (input: { chatSessionId: string | null; laneId: string | null }) => boolean;
   resolveLaneRoot?: (laneId: string) => Promise<string | null>;
+  /** The project's Primary lane (its own checkout), for a plan asked with no lane. */
+  resolvePrimaryLaneId?: () => Promise<string | null>;
   probePhysicalIphones?: PhysicalIphoneProbe;
 };
 
@@ -416,6 +423,7 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
           udid: device.udid,
           name: device.name,
           osVersion: device.osVersion,
+          model: device.model,
           transport: device.connectionType === "wired" ? "usb" : device.connectionType === "localNetwork" ? "wifi" : "unknown",
           paired: device.readiness !== "untrusted",
           developerModeEnabled: device.developerModeStatus ? device.developerModeStatus.toLowerCase() === "enabled" : null,
@@ -427,6 +435,9 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     readChatIosOverride,
     setChatIosOverride,
     requestChatInput: host.agentChatService?.requestChatInput ?? null,
+    tellAgent: host.agentChatService?.tellAgent ?? null,
+    recordChoiceReceipt: host.agentChatService?.recordChoiceReceipt ?? null,
+    lookupAscAppRecord: host.lookupAscAppRecord ?? null,
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {
@@ -459,11 +470,29 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
         planId: typeof record.planId === "string" ? record.planId : null,
         surface,
         ...(typeof record.timeoutMs === "number" ? { timeoutMs: record.timeoutMs } : {}),
+        ...(record.change === true ? { change: true } : {}),
       };
       const projectRoot = typeof record.projectRoot === "string" ? record.projectRoot : undefined;
+      // A folder outside the lane (a person's own app folder): only a caller the
+      // brain marked as on this computer (`localCaller`: an agent here or a
+      // terminal here). Never a chat on another machine, an outside AI app, or
+      // a phone or web client, whose own folder paths mean nothing here.
+      const outsideFolders = record.localCaller === true;
+      // An agent or a terminal with no lane (a project's own checkout, opened
+      // with no lane): its Primary lane, whose worktree is that checkout. Phone
+      // previews and install links run in a lane, so a laneless plan offered
+      // none of them. The app's own picker keeps its project-wide scope.
+      if (!args.laneId?.trim() && record.agentCaller === true && host.resolvePrimaryLaneId) {
+        const primary = await host.resolvePrimaryLaneId();
+        if (primary) args.laneId = primary;
+      }
       if (intent === "share" && record.dryRun === true) {
         const workspace = await applePlanWorkspace(host, args.laneId ?? null);
-        return previewAppleShare(appleWorkspacePath(workspace, projectRoot ?? "."), {
+        const named = projectRoot?.trim();
+        const outside = named && outsideFolders && path.isAbsolute(named) && !isPathInside(path.resolve(named), workspace)
+          ? (await resolveAppleNamedFolder({ requested: named, laneRoot: args.laneId ? workspace : null, projectRoot: host.projectRoot ?? workspace, mode: "read" })).path
+          : null;
+        return previewAppleShare(outside ?? appleWorkspacePath(workspace, projectRoot ?? "."), {
           path: args.path,
           ipaPath: typeof record.ipaPath === "string" ? record.ipaPath : null,
           scheme: typeof record.scheme === "string" ? record.scheme : null,
@@ -473,11 +502,6 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
           updateLink: typeof record.updateLink === "string" ? record.updateLink : null,
         });
       }
-      // A folder outside the lane (a person's own app folder): only a caller the
-      // brain marked as on this computer (`localCaller`: an agent here or a
-      // terminal here). Never a chat on another machine, an outside AI app, or
-      // a phone or web client, whose own folder paths mean nothing here.
-      const outsideFolders = record.localCaller === true;
       return resolver.plan({ ...args, projectRoot, cwd: typeof record.cwd === "string" ? record.cwd : undefined, outsideFolders });
     },
 

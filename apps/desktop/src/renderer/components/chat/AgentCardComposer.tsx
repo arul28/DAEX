@@ -147,6 +147,10 @@ export function AgentCardComposer({
     );
   } else if (card.body.kind === "approve") {
     const approve = card.body;
+    // A one-time Claude ask can explicitly default to no. Only focus Allow
+    // when Claude's own choices recommend it, including on older hosts.
+    const focusAllow = request.source !== "claude"
+      || request.questions[0]?.options?.some((option) => option.value === "allow" && option.recommended === true) === true;
     const typedNote = note.trim();
     const deny = () => answer("decline", "decline", undefined, approve.denyNote && typedNote ? typedNote : null);
     // The provider's own extra choices (ACP's "Reject always", Copilot's
@@ -181,7 +185,7 @@ export function AgentCardComposer({
       // choices can approve, so no Allow is drawn that would go out as a cancel.
       ...(approve.allow === false
         ? []
-        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: true }]),
+        : [{ id: "accept", label: AGENT_CARD_LABELS.allow, busyLabel: AGENT_CARD_LABELS.sending, tone: "primary" as const, onClick: () => answer("accept", "accept"), testId: "agent-card-allow", autoFocus: focusAllow }]),
     ];
     body = (
       <>

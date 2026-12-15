@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { ArrowRight } from "lucide-react";
 import { Link } from "react-router-dom";
 import { LINKS } from "../../lib/links";
 import { MARKETING_CTA_LABELS, MARKETING_CTA_POSITIONS, MARKETING_FEATURES } from "../../lib/marketingAnalytics";
@@ -9,8 +10,7 @@ import { afterScrollRead, clamp01, onScrollFrame, useReducedMotion } from "../..
 import { HeroAtmosphere } from "./HeroAtmosphere";
 import { DEMO_W, DEMO_H, LiveDemo } from "../home/LiveDemo";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { CloudSignupButton, DownloadButton, OpenWebButton, PhoneActions } from "./ctas";
-import { ArrowRight } from "lucide-react";
+import { CloudSignupButton, DesktopLinkActions, DownloadButton, OpenWebButton, PhoneActions } from "./ctas";
 
 /**
  * Layer one: the dusk sky, and a rise through it. On wide screens the stage
@@ -102,46 +102,27 @@ export function DuskHero() {
             {lines[1] && <span className="block text-[color:var(--dx-lilac)]">{lines[1]}</span>}
           </h1>
 
-          {/* One unmistakable bold callout — zero scattered pills */}
           <a
             href="#cloud"
-            className="dx-free-banner group mt-4 inline-flex max-w-full flex-wrap items-center justify-center gap-x-3 gap-y-1.5 rounded-2xl px-4 py-2.5 text-center sm:flex-nowrap sm:rounded-full sm:py-2 sm:pl-2.5 sm:pr-4 md:mt-5"
+            className="dx-free-banner group mt-5 inline-flex max-w-full items-center gap-2 rounded-full py-2 pl-2.5 pr-3 text-[13px] font-semibold leading-tight tracking-[-0.015em] text-white sm:gap-3 sm:pr-4 sm:text-[16px]"
           >
-            <span className="inline-flex shrink-0 items-center rounded-full bg-[linear-gradient(135deg,#7c5cff,#34d399)] px-2.5 py-0.5 text-[11.5px] font-extrabold uppercase tracking-[0.06em] text-white shadow-[0_0_20px_rgba(124,92,255,0.65)]">
+            <span className="rounded-full bg-[linear-gradient(135deg,#7c5cff,#34d399)] px-2.5 py-1 text-[11px] font-extrabold uppercase tracking-[0.06em] shadow-[0_0_20px_rgba(124,92,255,0.5)]">
               Free
             </span>
-            <span className="text-[14.5px] font-semibold tracking-[-0.015em] text-white sm:text-[16px]">
-              Cloud Linux, Cloud Mac, iOS Simulators &amp; AI Models
-            </span>
-            <span className="hidden text-[14px] text-white/60 lg:inline">— plus your own machines</span>
-            <ArrowRight className="hidden h-4 w-4 shrink-0 text-[color:var(--dx-lilac)] transition-transform duration-200 group-hover:translate-x-0.5 sm:block" />
+            <span className="hidden sm:inline">Cloud Linux, Cloud Mac, iOS simulators &amp; AI models</span>
+            <span className="text-balance sm:hidden">Cloud computers &amp; AI models</span>
+            <ArrowRight className="h-4 w-4 shrink-0 text-[color:var(--dx-lilac)] transition-transform group-hover:translate-x-0.5" />
           </a>
 
-          <div className="mt-5 hidden flex-wrap items-center justify-center gap-3 sm:flex md:mt-6">
-            <span className="group/dl relative inline-flex">
-              <img
-                src="/images/redesign/scouts/fox.webp"
-                alt=""
-                aria-hidden
-                width={192}
-                height={192}
-                decoding="async"
-                className="pointer-events-none absolute -top-[21px] left-3.5 z-10 h-7 w-7 drop-shadow-[0_6px_10px_rgba(6,3,20,0.6)] transition-transform duration-200 group-hover/dl:-translate-y-0.5"
-              />
-              <DownloadButton position={position} />
-            </span>
-            <CloudSignupButton position={position} label="Get a free cloud computer" className="!bg-white/[0.1] !text-white !shadow-none ring-1 ring-white/25 backdrop-blur-md hover:!bg-white/[0.18]" />
-            <OpenWebButton position={position} tone="glass" />
-          </div>
-          <div className="mt-5 w-full max-w-[380px] sm:hidden">
+          <div className="mt-6 flex w-full max-w-[380px] flex-col items-center justify-center gap-3 sm:max-w-none sm:flex-row sm:flex-wrap sm:max-md:gap-2 sm:max-md:[&_.dx-btn]:!px-3 sm:max-md:[&_.dx-btn]:!text-[14px]">
             {phone ? (
-              <PhoneActions position={position} dark />
+              <PhoneActions phone={phone} position={position} />
             ) : (
-              <div className="flex w-full flex-col gap-2">
-                <DownloadButton position={position} className="w-full" />
-                <CloudSignupButton position={position} tone="glass" label="Get a free cloud computer" className="w-full" />
-                <OpenWebButton position={position} tone="glass" className="w-full" />
-              </div>
+              <>
+                <DownloadButton position={position} className="max-sm:w-full" />
+                <CloudSignupButton position={position} tone="glass" label="Free cloud computer" className="dx-glass-strong max-sm:w-full" />
+                <OpenWebButton position={position} tone="glass" className="max-sm:w-full" />
+              </>
             )}
           </div>
         </div>
@@ -177,6 +158,11 @@ export function DuskHero() {
           </div>
         </div>
         <div data-layer="fade" aria-hidden className="pointer-events-none absolute inset-x-0 bottom-0 z-[4] hidden h-[88px] bg-[linear-gradient(180deg,transparent_0%,rgba(7,6,26,0.88)_100%)] md:block" />
+        {phone && (
+          <div className="relative mt-5 md:hidden">
+            <DesktopLinkActions position={position} />
+          </div>
+        )}
         <div className="h-8 md:hidden" />
       </div>
     </section>

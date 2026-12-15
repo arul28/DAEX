@@ -26,6 +26,8 @@ export type ProjectTemplateFile = {
   path: string;
   /** Text, or bytes for a binary file (a placeholder icon). */
   contents: string | Uint8Array;
+  /** Written only when this run also wrote that file (a test that needs the new package.json's test tools). */
+  onlyWith?: string;
 };
 
 export type ScaffoldProjectTemplateInput = {

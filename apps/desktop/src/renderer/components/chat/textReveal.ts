@@ -225,9 +225,11 @@ export function beginReveal(target: string, options?: { instant?: boolean }): Re
  */
 export function retargetReveal(state: RevealState, target: string): RevealState {
   if (target === state.target) return state;
+  // V8 can compare a slice in bulk. startsWith walks a long prefix one
+  // code unit at a time on each update. Still check the entire prefix for edits.
   const grew = target.length >= state.target.length
     && state.revealed <= target.length
-    && target.startsWith(state.target);
+    && target.slice(0, state.target.length) === state.target;
   if (!grew) {
     return { target, revealed: target.length, lastFrameMs: null, carryMs: 0 };
   }

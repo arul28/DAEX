@@ -1,18 +1,17 @@
 /**
- * Vercel serverless function behind /api/region: whether this visitor's
- * country needs a yes before an advertising pixel may run (the EU and EEA,
- * the UK and Switzerland), from Vercel's own country header. The site asks
- * once per browser session before it loads Gravity's pixel
- * (`src/lib/gravityPixel.ts`), and loads it only on `{"adConsentRequired":false}`.
+ * Worker handler behind /api/region: whether this visitor's country needs a
+ * yes before an advertising pixel may run (the EU and EEA, the UK and
+ * Switzerland), from Cloudflare's own country for the request
+ * (`request.cf.country`). The site asks once per browser session before it
+ * loads Gravity's pixel (`src/lib/gravityPixel.ts`), and loads it only on
+ * `{"adConsentRequired":false}`.
  *
  * Answers only that one boolean: never the country, the address or anything
  * else about the request. An unknown country counts as one that needs a yes.
- * Never cached by a CDN, since the answer depends on the visitor.
+ * Never cached, since the answer depends on the visitor.
  *
  * Deliberately analytics-free, like the other functions here (docs/logging.md).
  */
-
-import { rejectDisallowedMethod, type VercelReq, type VercelRes } from "./releaseAssets.js";
 
 /** EU member states, the rest of the EEA, the UK and Switzerland. */
 const CONSENT_REQUIRED = new Set([
@@ -22,15 +21,17 @@ const CONSENT_REQUIRED = new Set([
   "GB", "CH",
 ]);
 
-export function adConsentRequired(countryHeader: string | string[] | undefined): boolean {
-  const country = (Array.isArray(countryHeader) ? countryHeader[0] : countryHeader)?.trim().toUpperCase() ?? "";
-  if (!/^[A-Z]{2}$/.test(country)) return true;
-  return CONSENT_REQUIRED.has(country);
+export function adConsentRequired(country: unknown): boolean {
+  const code = typeof country === "string" ? country.trim().toUpperCase() : "";
+  // Cloudflare answers `XX` (unknown) and `T1` (Tor) too: neither is a country that needs no yes.
+  if (!/^[A-Z]{2}$/.test(code) || code === "XX" || code === "T1") return true;
+  return CONSENT_REQUIRED.has(code);
 }
 
-export default function handler(req: VercelReq, res: VercelRes): void {
-  if (rejectDisallowedMethod(req, res)) return;
-  res.setHeader("Content-Type", "application/json");
-  res.setHeader("Cache-Control", "private, no-store");
-  res.status(200).end(JSON.stringify({ adConsentRequired: adConsentRequired(req.headers["x-vercel-ip-country"]) }));
+export default function region(request: Request): Response {
+  const country = (request as Request & { cf?: { country?: unknown } }).cf?.country;
+  return new Response(JSON.stringify({ adConsentRequired: adConsentRequired(country) }), {
+    status: 200,
+    headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" },
+  });
 }

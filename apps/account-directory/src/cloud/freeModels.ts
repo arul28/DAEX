@@ -1,6 +1,12 @@
-import { ADE_FREE_MODELS, adeFreeModelByAlias, adeFreeModelById, type AdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
+import {
+  ADE_FREE_MODELS,
+  ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
+  adeFreeModelByAlias,
+  adeFreeModelById,
+  type AdeFreeModel,
+} from "../../../desktop/src/shared/adeFreeModels";
 import { readBoundedBody } from "../sinkUtils";
-import type { CloudWaitUntil } from "./analytics";
+import { captureFreeModelsRefusal, type CloudWaitUntil, type FreeModelsRefusalCode, type FreeModelsRefusalEvent, type FreeModelsRefusalScope } from "./analytics";
 import {
   CLOUD_FREE_MODELS_CHAT_HEADER,
   CLOUD_FREE_MODELS_TERMS_VERSION,
@@ -45,7 +51,7 @@ import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMe
 import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
 import { fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
-import { loadAccount, logCloud, reportCloudFailure, takeRequest, type AccountRow } from "./store";
+import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
  * ADE Free Models: Gravity's hosted models (inference.trygravity.ai), paid
@@ -152,6 +158,18 @@ const STATUS: Record<CloudFreeModelsErrorCode, number> = {
   free_models_locked: 403,
   free_models_no_cards: 403,
 };
+
+/** Which rule refused, where the code alone doesn't say (`captureFreeModelsRefusal`). */
+type RefusalDetail = { scope: FreeModelsRefusalScope; upstream?: "gravity" | "fallback" };
+type Refuse = (code: CloudFreeModelsErrorCode, message?: string, status?: number, detail?: RefusalDetail) => Response;
+
+/** The scope of a refusal no call site named: the rules before any limit, the pause, the day, or an upstream's failure. */
+function defaultScope(code: FreeModelsRefusalCode, status: number): FreeModelsRefusalScope {
+  if (code === "free_models_no_cards") return status === 429 ? "slowed" : "paused";
+  if (code === "free_models_limit") return "daily";
+  if (code === "free_models_unavailable" || code === "provider_rate_limited") return "upstream";
+  return "gate";
+}
 
 /**
  * The 429s OpenCode waits out. Short sentences: the desktop's retry row shows
@@ -331,8 +349,18 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     waitUntil(settled);
     return Promise.resolve();
   };
-  const refuse = (code: CloudFreeModelsErrorCode, message?: string, status = STATUS[code]): Response => {
+  // The plan, once the account row is read: the refusal event carries it.
+  let plan: FreeModelsRefusalEvent["plan"];
+  /** `ade_free_models_refused` for a 403, 424 or 429 (`captureFreeModelsRefusal`), after the answer. */
+  const note = (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail): void => {
+    if (status !== 403 && status !== 424 && status !== 429) return;
+    captureFreeModelsRefusal(env, waitUntil, userId, {
+      code, httpStatus: status, scope: detail?.scope ?? defaultScope(code, status), upstream: detail?.upstream, plan,
+    }, now);
+  };
+  const refuse: Refuse = (code, message, status = STATUS[code], detail) => {
     void keep(countStatement(env, utcDay(now), ALL, `fm_refused:${code}`).run());
+    note(code, status, detail);
     return refusal(code, status, message);
   };
 
@@ -341,8 +369,9 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, userId, inference))) return refuse("free_models_off");
   // The stored hold (settled at the account read and each `/seen`): no GitHub call here. No row yet: nothing settled.
-  const lockFields = await env.DB.prepare("select plan, stripe_status, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id = ?")
-    .bind(userId).first<FreeModelsLockFields>();
+  const lockFields = await env.DB.prepare("select plan, stripe_status, paid_plan, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id = ?")
+    .bind(userId).first<FreeModelsLockFields & Pick<AccountRow, "paid_plan">>();
+  if (lockFields) plan = planIdOf(lockFields);
   if (!lockFields || freeModelsHoldOf(lockFields)) return refuse("free_models_locked");
   const consent = await readFreeConsent(env, userId);
   if (!freeYesHolds(consent, MACHINE)) return refuse("free_models_consent");
@@ -369,7 +398,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const emailHash = hashedEmailFor(viewer, consent.email_hash);
   if (!emailHash) {
     return refuse("free_models_consent", consent.email_hash
-      ? "DAEX Free Models need tracking allowed for DAEX on the iPhone watching this chat (iOS Settings > Privacy > Tracking)."
+      ? ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL
       : "DAEX couldn't read your account's email when you turned on DAEX Free Models. Turn them off and on again in DAEX.");
   }
   // No card asked for in too long: paused, or slowed to a few calls a minute across every chat.
@@ -386,11 +415,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       `).bind(userId, chatId, now, now).run();
       return refuse("free_models_no_cards");
     }
-    if (!(await takeRequest(env, userId, "free_models_slowed", now))) return untilNextMinute(refuse("free_models_no_cards", SLOWED_MESSAGE, 429), now);
+    if (!(await takeRequest(env, userId, "free_models_slowed", now))) return untilNextMinute(refuse("free_models_no_cards", SLOWED_MESSAGE, 429, { scope: "slowed" }), now);
   }
   const day = utcDay(now);
   // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
-  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429), now);
+  if (!(await takeRequest(env, userId, "free_models", now))) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
   // The paid fallback's limits for this call (`freeModelsFallback.ts`), read only for a call that may use it: null
   // while it is off, for an account the meter slowed or paused, and for a yes to terms that name only Gravity.
   let limits: FallbackLimits | null | undefined;
@@ -402,7 +431,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const inStretch = chat?.fallback_since != null && now - chat.fallback_since <= FALLBACK_STICKY_MS;
   const route: "fallback-first" | "gravity-first" =
     (fallbackMode(env, settings) === "only" || inStretch) && (await fallbackLimitsForCall()) ? "fallback-first" : "gravity-first";
-  const busy = () => untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429), now);
+  const busy = () => untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429, { scope: "global_minute" }), now);
   // Every account's minute at Gravity. Once it is used, a call may still go to the fallback, after every other rule.
   const gravityFull = route === "gravity-first" && !(await takeRequest(env, ALL, "free_models_all", now));
   if (gravityFull && !(await fallbackLimitsForCall())) return busy();
@@ -460,8 +489,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     if (!result) return null;
     if (result.kind === "answer") return result.response;
     if (result.kind === "cancelled") return openAiError("cancelled", "The request was cancelled.", 499);
-    if (result.kind === "unavailable") return refuse("free_models_unavailable");
-    return upstreamRefusal(result.refusal, model, refuse, "fallback");
+    if (result.kind === "unavailable") return refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
+    return upstreamRefusal(result.refusal, model, refuse, note, "fallback");
   };
 
   if (route === "fallback-first") {
@@ -516,7 +545,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   } catch (error) {
     if (request.signal?.aborted) return openAiError("cancelled", "The request was cancelled.", 499);
     reportCloudFailure("cloud.free_models.gravity_unreachable", { message: error instanceof Error ? error.message : "unknown" });
-    return (await fallbackAfterGravity("failed")) ?? refuse("free_models_unavailable");
+    return (await fallbackAfterGravity("failed")) ?? refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "gravity" });
   }
   if (refused || !upstream.ok) {
     refused ??= await readRefusal(upstream);
@@ -530,7 +559,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       const answer = await fallbackAfterGravity(failed ? "failed" : "busy");
       if (answer) return answer;
     }
-    return upstreamRefusal(refused, model, refuse, "gravity");
+    return upstreamRefusal(refused, model, refuse, note, "gravity");
   }
 
   const record = (usage: Record<string, unknown>, answeredModel: unknown) =>
@@ -707,10 +736,14 @@ const CONTEXT_ERROR = /context[\s_-]*(length|window)|maximum context|too many to
 function upstreamRefusal(
   { status, code, message }: UpstreamRefusal,
   model: AdeFreeModel,
-  refuse: (code: CloudFreeModelsErrorCode, message?: string, status?: number) => Response,
+  refuseAny: Refuse,
+  note: (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail) => void,
   upstream: "gravity" | "fallback",
 ): Response {
+  const detail: RefusalDetail = { scope: "upstream", upstream };
+  const refuse = (refusedCode: CloudFreeModelsErrorCode, words?: string, refusedStatus?: number): Response => refuseAny(refusedCode, words, refusedStatus, detail);
   if (status === 429 && code === "provider_rate_limited") {
+    note("provider_rate_limited", 429, detail);
     return openAiError("provider_rate_limited", "The model's provider is busy. Try again in a moment.", 429, "rate_limit_error");
   }
   if (status === 429) return refuse("free_models_limit", "You've reached DAEX Free Models' limit for now. Try again later.");

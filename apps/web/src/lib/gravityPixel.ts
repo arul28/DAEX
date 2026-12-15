@@ -5,7 +5,7 @@
  * - The Pixel (public pixel id, no key) records page views and the click
  *   context for Gravity. It loads only while website analytics is on, never
  *   for a browser that sends Global Privacy Control (the Pixel itself also
- *   stays quiet then), and through this site's own `/gr/` path (vercel.json
+ *   stays quiet then), and through this site's own `/gr/` path (`worker/gravity.ts`
  *   forwards it to Gravity), as Gravity's docs recommend. It also never loads
  *   for a visitor in a country where an ad pixel needs a yes first (the EU and
  *   EEA, the UK, Switzerland, or a country the site can't tell): the site asks
@@ -40,7 +40,7 @@ import { isMarketingAnalyticsEnabled } from "./marketingAnalyticsBrowser";
 export const GRAVITY_PIXEL_ID = "04ab3f30-e2fd-4e3b-9106-c07e9762f27f";
 const PIXEL_SCRIPT_ID = "gravity-pixel";
 const PIXEL_SCRIPT_SRC = "https://code.trygravity.com/gr-pix.js";
-/** This site's forwarding path to Gravity (`/gr/:path*` in vercel.json). */
+/** This site's forwarding path to Gravity (`worker/gravity.ts`). */
 const PIXEL_PROXY_PATH = "/gr/";
 /** Read by the sign-in hop in index.html too: keep the name and the `{ v, at }` shape in step. */
 export const GRAVITY_ATTRIBUTION_STORAGE_NAME = "daex.gravity.attribution.v1";

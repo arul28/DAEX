@@ -222,6 +222,20 @@ describe("RuntimeRpcClient", () => {
     expect(expectedErrorKind(faultError)).toBeNull();
   });
 
+  it.each(["bot_not_hosted_here", "bot_deleted", "no_session"])("preserves %s from an older scout host", async (code) => {
+    const transport = new MockTransport();
+    const client = new RuntimeRpcClient(transport);
+    const answer = client.call("bots.call", {});
+    transport.emitData({
+      jsonrpc: "2.0",
+      id: requestId(transport.writes[0]!),
+      error: { code: -32603, message: "Scout unavailable", data: { code } },
+    });
+    const refusal = await answer.catch((error: unknown) => error);
+    expect(refusal).toMatchObject({ code });
+    expect(expectedErrorKind(refusal)).toBe("user");
+  });
+
   it("clears pending calls when writes fail", async () => {
     const transport = new MockTransport();
     transport.writeError = new Error("broken pipe");

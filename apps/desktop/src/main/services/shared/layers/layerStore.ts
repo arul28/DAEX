@@ -490,6 +490,11 @@ export type ResolveActiveLayerResult =
     fallbackFrom: string | null;
   };
 
+/** The version a shell runs for a resolved layer: the layer's, else the built-in shell's. */
+export function resolvedLayerVersion(resolved: ResolveActiveLayerResult, shellVersion: string): string {
+  return resolved.kind === "layer" ? resolved.manifest.version : shellVersion;
+}
+
 export type LayerGcResult = {
   removedLayerDirs: string[];
   removedStagingEntries: string[];
@@ -535,6 +540,13 @@ export type LayerStore = {
     runtimeEnv: LayerRuntimeEnv;
     verifyAllFiles?: boolean;
     rejectUndeclaredFiles?: boolean;
+    /**
+     * False for a read-only answer from outside the shell that boots this
+     * component (the brain asking what the desktop runs): superseded layers
+     * are skipped but not retired, so the call never waits on the state lock.
+     * Defaults to true.
+     */
+    retireSuperseded?: boolean;
   }) => ResolveActiveLayerResult;
   resolveLayerById: (
     layerId: string,
@@ -1228,6 +1240,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
     runtimeEnv: LayerRuntimeEnv;
     verifyAllFiles?: boolean;
     rejectUndeclaredFiles?: boolean;
+    retireSuperseded?: boolean;
   }): ResolveActiveLayerResult => {
     // Fast-path fail-closed when keys are unconfigured (Wave 2 dormant state).
     if (!hasConfiguredPublicKeys(opts.keySet)) {
@@ -1271,8 +1284,40 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
       return { kind: "builtin", reason: "no_active_layer", fallbackFrom: null };
     }
 
+    const retireSupersededSelections = (retiredIds: readonly string[]): void => {
+      if (retiredIds.length === 0 || opts.retireSuperseded === false) return;
+      const retiredSet = new Set(retiredIds);
+      try {
+        withStateLock(() => {
+          const { state: latest, recoveredFromCorrupt, safetyLimitsLost } = readStateWithStatus();
+          if (recoveredFromCorrupt || safetyLimitsLost) return;
+          const nextPreviousGood = latest.previousGood.filter((id) => !retiredSet.has(id));
+          let nextCurrent = latest.current;
+          if (nextCurrent && retiredSet.has(nextCurrent)) {
+            nextCurrent = nextPreviousGood.shift() ?? null;
+          }
+          const activatedRetired = Boolean(latest.activated && retiredSet.has(latest.activated.layerId));
+          const changed = nextCurrent !== latest.current
+            || nextPreviousGood.length !== latest.previousGood.length
+            || activatedRetired;
+          if (!changed) return;
+          const { activated: _retiredActivated, ...rest } = latest;
+          writeState({
+            ...rest,
+            ...(latest.activated && !activatedRetired ? { activated: latest.activated } : {}),
+            current: nextCurrent,
+            previousGood: nextPreviousGood,
+          });
+        });
+      } catch {
+        // Best-effort cleanup; never fail boot if state lock is busy or read-only.
+      }
+    };
+
     let firstFailedId: string | null = null;
     let firstFailureReason = "no_active_layer";
+    let firstSupersededId: string | null = null;
+    const supersededIds: string[] = [];
 
     for (const candidate of candidates) {
       const dir = path.join(componentDir, candidate.id);
@@ -1299,6 +1344,7 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           }
           continue;
         }
+        retireSupersededSelections(supersededIds);
         if (firstFailedId) {
           options.onEvent?.({
             kind: "layer_boot_fallback",
@@ -1315,14 +1361,23 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
           manifest: verified.manifest,
           reader: verified.reader,
           source: candidate.source,
-          fallbackFrom: firstFailedId,
+          fallbackFrom: firstFailedId ?? firstSupersededId,
         };
+      }
+      if (verified.reason === "layer_not_newer_than_shell") {
+        supersededIds.push(candidate.id);
+        if (!firstSupersededId) {
+          firstSupersededId = candidate.id;
+        }
+        continue;
       }
       if (!firstFailedId) {
         firstFailedId = candidate.id;
         firstFailureReason = verified.reason;
       }
     }
+
+    retireSupersededSelections(supersededIds);
 
     if (firstFailedId) {
       options.onEvent?.({
@@ -1332,11 +1387,23 @@ export function createLayerStore(options: LayerStoreOptions): LayerStore {
         reason: firstFailureReason,
         fallbackTarget: "builtin",
       });
+      return {
+        kind: "builtin",
+        reason: firstFailureReason,
+        fallbackFrom: firstFailedId,
+      };
+    }
+    if (firstSupersededId) {
+      return {
+        kind: "builtin",
+        reason: "layer_not_newer_than_shell",
+        fallbackFrom: firstSupersededId,
+      };
     }
     return {
       kind: "builtin",
       reason: firstFailureReason,
-      fallbackFrom: firstFailedId,
+      fallbackFrom: null,
     };
   };
 

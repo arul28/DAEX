@@ -33,6 +33,7 @@ import {
   type TerminatePidDeps,
 } from "./common";
 import { refuseSelfServiceMutation, withoutOwnAncestors } from "./processAncestry";
+import { awaitBrainCleanIdleExit } from "../services/runtime/brainCleanIdleExit";
 import {
   installLaunchdWatchdogAgent,
   uninstallLaunchdWatchdogAgent,
@@ -247,6 +248,14 @@ export function parseLaunchdPrintPid(output: string): number | null {
  * failure being fixed here is a filesystem-I/O failure, so the job says out
  * loud that its reads are not low priority instead of inheriting a default.
  *
+ * `KeepAlive` is `{ SuccessfulExit: false }`, not `true`: launchd restarts the
+ * brain after any exit except code 0, and 0 is only the clean idle exit
+ * (`brainCleanIdleExit.ts`): after the app quits, a brain with nothing to do and
+ * nobody who could reach it leaves, and the next app launch, `daex` command or
+ * deeplink starts it again (`launchctl kickstart`, through `--install-service`).
+ * Every other orderly stop of the service brain exits 75 so it is restarted as
+ * before, and a crash restarts on its own code.
+ *
  * All three are optional keys that describe policy, not structure: a macOS old
  * enough not to know one of them still has a complete, loadable job definition
  * without it, and falls back to exactly today's behaviour.
@@ -282,7 +291,10 @@ ${plistArray([command.command, ...command.args]).split("\n").map((line) => `  ${
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>10</integer>
   <key>ProcessType</key>
@@ -370,6 +382,10 @@ export type LaunchdKickstartRestartResult = {
 };
 
 const LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS = 10_000;
+const LAUNCHD_PRINT_ASYNC_TIMEOUT_MS = 2_000;
+/** The brain records its planned stop first in its SIGTERM handler, so a slow teardown may be cut here. */
+const LAUNCHD_FAST_RESTART_GRACE_MS = 2_500;
+const LAUNCHD_FORCED_EXIT_WAIT_MS = 500;
 
 /**
  * Intentionally restarts a loaded launchd service immediately using
@@ -402,12 +418,20 @@ export function kickstartLaunchdServiceImmediate(
   return { ok: false, domain: null, error: firstError };
 }
 
-/** Non-blocking variant of `kickstartLaunchdServiceImmediate` for callers on Electron's main thread. */
+/**
+ * Non-blocking restart for callers on Electron's main thread.
+ *
+ * `kickstart -k` alone kills the brain before it can record its planned stop,
+ * so the chats at work are recovered as after a crash. This asks the running
+ * brain to stop first (SIGTERM, a short wait, then SIGKILL), then starts the
+ * next one. `-k` is only for a brain that is still there.
+ */
 export async function kickstartLaunchdServiceImmediateAsync(
   options: {
     label?: string;
     timeoutMs?: number;
     runAsync?: typeof runServiceCommandAsync;
+    terminateDeps?: TerminatePidDeps;
   } = {},
 ): Promise<LaunchdKickstartRestartResult> {
   if (!options.runAsync && runtimeServiceMutationsDisabled()) {
@@ -417,11 +441,46 @@ export async function kickstartLaunchdServiceImmediateAsync(
   const label = options.label ?? ADE_RUNTIME_SERVICE_NAME;
   const timeoutMs = options.timeoutMs ?? LAUNCHD_KICKSTART_ASYNC_TIMEOUT_MS;
   const runAsync = options.runAsync ?? runServiceCommandAsync;
+  const domains = [`gui/${uid}`, `user/${uid}`];
+  const readRunningPid = async (): Promise<number | null> => {
+    for (const domain of domains) {
+      const print = await runAsync("launchctl", ["print", `${domain}/${label}`], LAUNCHD_PRINT_ASYNC_TIMEOUT_MS);
+      if (print.status === 0) return parseLaunchdPrintPid(launchdPrintOutputText(print));
+    }
+    return null;
+  };
+  const alive = options.terminateDeps?.pidAlive ?? pidAlive;
+  let previousGone = false;
+  const previousPid = await readRunningPid();
+  // A brain that restarts itself cannot wait for its own exit.
+  if (previousPid && previousPid !== process.pid) {
+    try {
+      const outcome = await terminatePidGracefullyAsync(previousPid, {
+        platform: "darwin",
+        graceTimeoutMs: LAUNCHD_FAST_RESTART_GRACE_MS,
+        ...options.terminateDeps,
+      });
+      const deadline = Date.now() + LAUNCHD_FORCED_EXIT_WAIT_MS;
+      while (outcome === "killed" && alive(previousPid) && Date.now() < deadline) await serviceHandoverSleep(25);
+    } catch (error) {
+      // `kickstart -k` below still replaces the brain.
+      captureError(error, {
+        level: "warning",
+        tags: { area: "service_manager", platform: "darwin", step: "fast_restart_stop" },
+        fingerprint: ["service_manager", "launchd_fast_restart_stop_failed"],
+      });
+    }
+    previousGone = !alive(previousPid);
+  }
+  // With the old brain gone, KeepAlive may start the next one at any moment.
+  // `-k` would kill it; plain `kickstart` starts the job now, or does nothing
+  // when it already runs.
+  const kickstart = previousGone ? ["kickstart"] : ["kickstart", "-k"];
   let firstError: string | null = null;
-  for (const domain of [`gui/${uid}`, `user/${uid}`]) {
-    const result = await runAsync("launchctl", ["kickstart", "-k", `${domain}/${label}`], timeoutMs);
+  for (const domain of domains) {
+    const result = await runAsync("launchctl", [...kickstart, `${domain}/${label}`], timeoutMs);
     if (result.status === 0) return { ok: true, domain, error: null };
-    firstError ??= serviceManagerResultText(result) || `launchctl kickstart -k exited with status ${result.status ?? "unknown"}.`;
+    firstError ??= serviceManagerResultText(result) || `launchctl ${kickstart.join(" ")} exited with status ${result.status ?? "unknown"}.`;
   }
   return { ok: false, domain: null, error: firstError };
 }
@@ -552,6 +611,20 @@ export async function installLaunchdService(
   const plistUnchanged = existingPlist === plist;
   const forceRestart = env.ADE_FORCE_RUNTIME_SERVICE_RESTART === "1";
   let loaded = getLoadedLaunchdState(run);
+  const isAlive = deps.handoverPidAlive ?? deps.terminateDeps?.pidAlive ?? pidAlive;
+  const sleep = deps.sleep ?? serviceHandoverSleep;
+  // A brain mid clean idle exit (an app relaunched or a command run inside its
+  // teardown) is waited for, first: it may still answer a probe for a moment,
+  // and must not be taken for a running service. Once it is gone the job is
+  // loaded and stopped, and the kickstart below starts the next brain.
+  if (plistUnchanged && loaded?.running === true && await awaitBrainCleanIdleExit({
+    runtimeDir: path.join(adeHome, "runtime"),
+    pid: loaded.pid,
+    isAlive,
+    sleep,
+  })) {
+    loaded = getLoadedLaunchdState(run);
+  }
   if (!forceRestart && plistUnchanged && loaded?.running === true) {
     if (
       deps.probeResponsiveness === false
@@ -570,8 +643,6 @@ export async function installLaunchdService(
       };
     }
   }
-  const isAlive = deps.handoverPidAlive ?? deps.terminateDeps?.pidAlive ?? pidAlive;
-  const sleep = deps.sleep ?? serviceHandoverSleep;
   const timeoutMs = Math.max(0, deps.handoverTimeoutMs ?? RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS);
   const pollMs = Math.max(10, deps.handoverPollMs ?? 100);
   const pidElapsedMs = deps.pidElapsedMs ?? readPidElapsedMs;

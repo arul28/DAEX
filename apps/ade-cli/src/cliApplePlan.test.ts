@@ -8,12 +8,12 @@ import { extractMachineTargeting } from "./cliMachineTargeting";
 import { describe, expect, it, vi } from "vitest";
 import {
   extractApplePlanSubArgs,
-  formatApplePlanText,
   isApplePlanCommand,
   parseApplePlanArgs,
   stripApplePlanMachineFlags,
 } from "./cliApplePlan";
 import { buildCliPlan, expoArgsAsApple, expoCommandAsApple, parseCliArgs } from "./cli";
+import { applePlanProjectFor } from "./cliFastPath";
 
 describe("cliApplePlan", () => {
   it("detects apple plan and expo plan commands and strips --machine so planning never wakes a box", () => {
@@ -45,35 +45,12 @@ describe("cliApplePlan", () => {
       laneId: "l1",
       planId: "ap_1234",
       timeoutMs: null,
+      change: false,
       help: false,
     });
+    expect(parseApplePlanArgs(["preview", "--ask", "--change"]).change).toBe(true);
     expect(() => parseApplePlanArgs(["preview", "--path", "--ask"])).toThrow(/requires a value/i);
     expect(() => parseApplePlanArgs(["bogus-intent"])).toThrow(/Unknown plan intent/i);
-  });
-
-  it("formats stale notices, chosen argv steps, and blocked responses cleanly", () => {
-    const out = formatApplePlanText({
-      mode: "auto",
-      intent: "preview",
-      planId: "ap_new",
-      why: "Running on Mac Studio (free).",
-      stale: { code: "plan_stale", requestedPlanId: "ap_old", message: "Facts changed." },
-      chosen: { optionId: "local-mac", source: "auto", remembered: true },
-      options: [
-        {
-          id: "local-mac",
-          label: "Mac Studio · Free",
-          subtitle: "Runs locally",
-          recommended: true,
-          cost: { kind: "free", label: "Free", requiresSpendConsent: false },
-          caveats: [],
-          requires: [],
-          steps: [{ label: "Launch", argv: ["daex", "apple", "launch", "--open-drawer", "--text"] }],
-        },
-      ],
-    });
-    expect(out).toContain("Plan stale (ap_old)");
-    expect(out).toContain("daex apple launch --open-drawer --text");
   });
 });
 
@@ -106,7 +83,8 @@ describe("Apple plan execution contracts", () => {
             const plan = await resolver.plan({ intent, path: app, laneId: "lane-a" });
             for (const option of plan.options) {
               seen.add(option.id);
-              if (host === "peer") expect(option.id).not.toBe("appdrop");
+              // No builder for an install link here: listed, not ready.
+              if (host === "peer" && option.id === "appdrop") expect(option.unavailable).toBeTruthy();
               for (const step of option.steps) {
                 const parsed = parseCliArgs(step.argv.slice(1));
                 // The top-level preflight can reject flags before dispatch.
@@ -131,7 +109,7 @@ describe("Apple plan execution contracts", () => {
         }
       }
       expect([...seen]).toEqual(expect.arrayContaining(["release-local-mac", "release-peer-mac:peer", "release-cloud",
-        "share-static-proof-cloud", "share-static-proof", "appdrop", "physical-iphone:phone", "expo-go-phone", "target:mobile"]));
+        "appdrop", "physical-iphone:phone", "expo-go-phone", "target:mobile"]));
     } finally {
       platform.mockRestore();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -167,6 +145,30 @@ describe("Apple plan execution contracts", () => {
     } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // A repository can carry a stray `.ade` in an app folder (a tool's notes):
+  // `apple plan` from there must reach the registered project above it,
+  // while a folder holding a project's own database stays a project of its own.
+  it("finds an app folder's registered project past a stray .ade, never past a nested project", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-plan-home-"));
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-plan-root-")));
+    try {
+      fs.mkdirSync(path.join(root, ".daex"), { recursive: true });
+      fs.writeFileSync(path.join(root, ".daex", "ade.db"), "");
+      fs.writeFileSync(path.join(home, "projects.json"), JSON.stringify({ version: 2, projects: [{ projectId: "project_r", rootPath: root }] }));
+      const app = path.join(root, "apps", "ios");
+      fs.mkdirSync(path.join(app, ".ade", "shipLane"), { recursive: true });
+      const env = { ...process.env, ADE_HOME: home, DAEX_HOME: home };
+      expect(applePlanProjectFor(app, null, env)).toEqual({ projectId: "project_r", rootPath: root, viaFolder: false });
+      // From a shell outside every project, the named app folder picks its project.
+      expect(applePlanProjectFor(home, app, env)).toEqual({ projectId: "project_r", rootPath: root, viaFolder: true });
+      fs.writeFileSync(path.join(app, ".ade", "ade.db"), "");
+      expect(applePlanProjectFor(app, null, env)).toBeNull();
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

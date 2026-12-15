@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { ArrowSquareOut, Copy, Lightning, PaperPlaneRight } from "@phosphor-icons/react";
+import { CloudLogo } from "../remoteTargets/cloudBrand";
 import { SetupSteps, type SetupStep, type SetupStepState } from "./SetupSteps";
 import { Banner } from "../ui/notice";
 import { extractError } from "../../lib/format";
@@ -29,6 +30,7 @@ import { humanizeProvider } from "../usage/usageProviderNames";
 import { BRAND } from "../../../shared/brand";
 import { CLOUD_LAUNCH_IN_USE_CANCEL_NOTE } from "../../../shared/chatLaunch";
 import { confirmDialog } from "../ui/dialog";
+import "./projectFlow.css";
 
 /**
  * The launch's stage ids (`CloudLaunchStage.id`) by the step they show on.
@@ -138,7 +140,7 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
     return (
       <div className="mt-1 flex flex-col gap-2">
         <p className="m-0 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-          {signIn.reason ?? `Sign in from ${BRAND.NAME} desktop; it reaches ${BRAND.CLOUD_NAME}.`} Sign in from {BRAND.NAME} desktop, or pick another model.
+          {signIn.reason ? `${signIn.reason} ` : null}Sign in from {BRAND.NAME} Desktop or choose another model.
         </p>
         {wayOuts}
       </div>
@@ -198,7 +200,7 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
         <CloudSignInCodeField key={`${signIn.jobId}:${signIn.url ?? ""}`} jobId={signIn.jobId} instanceId={instanceId} className="text-[12px]" onSent={refreshAccountCloudLaunches} />
       ) : null}
       {needsCode && !signIn.jobId ? (
-        <p className="m-0 text-[12px]" style={{ color: "var(--kit-text-2)" }}>The computer isn't ready for the code yet. It asks for it in a moment.</p>
+        <p className="m-0 text-[12px]" style={{ color: "var(--kit-text-2)" }}>Waiting for the computer to request your code…</p>
       ) : null}
       {signIn.kind === "api_key" ? (
         <form
@@ -225,7 +227,7 @@ function SignInDetail({ signIn, instanceId, launchId }: { signIn: CloudLaunchSig
         </form>
       ) : null}
       {saved && !error ? (
-        <p className="m-0 text-[11.5px]" style={{ color: "var(--kit-text-3)" }}>Saved. The chat starts when the sign-in is done.</p>
+        <p className="m-0 text-[11.5px]" style={{ color: "var(--kit-text-3)" }}>Saved. Your chat starts after sign-in.</p>
       ) : null}
       {error ? (
         <Banner layout="inline" model={{ id: "cloud-setup-sign-in", tone: "error", title: "The sign-in didn't go through", detail: error }} />
@@ -478,7 +480,7 @@ export function CloudSetupCard({
   const rows: SetupStep[] = [
     {
       id: "computer",
-      title: record?.os === "mac" ? "Mac started" : "Computer started",
+      title: record?.os === "mac" ? "Start the Mac" : "Start the computer",
       state: entry.startError ? "failed" : steps.computer,
       // A DAEX Cloud Mac waits for a free Mac, then starts: the server's sentence while it does.
       detail: record?.state === "making" && record.os === "mac" && record.mac?.message ? (
@@ -494,7 +496,7 @@ export function CloudSetupCard({
         <span className="text-[11.5px]" style={{ color: "var(--kit-text-3)" }} data-testid="cloud-setup-warm-snapshot">{CLOUD_WARM_SNAPSHOT_LABEL}</span>
       ) : undefined,
     },
-    { id: "repo", title: "Cloned repo", state: steps.repo },
+    { id: "repo", title: "Clone the repository", state: steps.repo },
     {
       id: "sign-in",
       title: `Sign in to ${signIn?.label ?? providerLabel(provider)}`,
@@ -517,9 +519,10 @@ export function CloudSetupCard({
   const cardName = launchCardName(entry);
 
   return (
-    <section className="kit-card w-full" aria-label={`Getting ${BRAND.CLOUD_NAME} ready`} data-testid="ade-cloud-setup-card">
+    <section className="kit-card ade-project-cloud w-full" aria-label={`Getting ${BRAND.CLOUD_NAME} ready`} data-testid="ade-cloud-setup-card">
       <header className="kit-card-head">
-        <span className="shrink-0">{CARD_TITLE[phase]}</span>
+        <span className="ade-project-well"><CloudLogo size={14} /></span>
+        <span className="min-w-0">{CARD_TITLE[phase]}</span>
         {cardName ? (
           <span className="min-w-0 truncate font-normal" style={{ color: "var(--kit-text-3)" }} title={cardName}>{cardName}</span>
         ) : null}
@@ -577,7 +580,12 @@ export function CloudSetupCard({
               // text, so the notice hides its "›" line. The message rows above
               // already say "Not sent".
               detail: failureReason ?? `${BRAND.CLOUD_NAME} didn't say why.`,
-              actions: [{ label: "Retry", onClick: () => void retryAccountCloudLaunch(entry.launchId) }],
+              actions: [
+                ...(entry.startErrorAction
+                  ? [{ label: entry.startErrorAction.label, variant: "primary" as const, onClick: () => openExternalUrl(entry.startErrorAction!.url) }]
+                  : []),
+                { label: "Retry", onClick: () => void retryAccountCloudLaunch(entry.launchId) },
+              ],
               report: { surface: "cloud_setup_card", code: "launch_failed", technicalDetail: failureReason },
             }}
           />
@@ -612,7 +620,7 @@ export function CloudSetupCard({
             <input
               className="kit-input min-w-0 flex-1"
               data-size="sm"
-              placeholder="Add a message; it waits for the computer"
+              placeholder="Queue another message…"
               aria-label="Add a message"
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
@@ -624,7 +632,7 @@ export function CloudSetupCard({
         ) : null}
         {working && !compact ? (
           <p className="m-0 text-[11.5px]" style={{ color: "var(--kit-text-3)" }}>
-            You can close this tab. {BRAND.CLOUD_NAME} sends your message when the computer is ready.
+            You can close this tab. Your message sends when the computer is ready.
           </p>
         ) : null}
       </div>

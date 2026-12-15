@@ -225,6 +225,8 @@ export async function cachedGitRepoValue<T>(args: {
   key: string;
   cacheClass: GitRepoCacheClass;
   load: () => Promise<T>;
+  /** A nonzero exit that answers the question, keyed on the file that can change it. */
+  isKnownAnswer?: (value: T) => boolean;
   nowMs?: number;
 }): Promise<T> {
   const { commonGitDir, key, cacheClass, load } = args;
@@ -258,7 +260,7 @@ export async function cachedGitRepoValue<T>(args: {
         // (the user runs `git remote add` in a terminal, which never passes
         // through runGit), so pinning it for five minutes would leave the
         // publish affordances wrong for five minutes.
-        const failed = isFailedGitResult(value);
+        const failed = isFailedGitResult(value) && !args.isKnownAnswer?.(value);
         setRepoEntry(
           repo,
           key,

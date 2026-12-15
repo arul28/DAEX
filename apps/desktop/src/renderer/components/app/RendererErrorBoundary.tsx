@@ -5,6 +5,7 @@ import { captureError, confirmSentryDelivery } from "../../../shared/sentry/capt
 import {
   ERROR_PRIMARY_BUTTON,
   ErrorSurfaceCard,
+  ErrorSurfaceScreen,
   TechnicalDetailsFold,
 } from "./errorSurfaceKit";
 import { ReportIssueFooter } from "./ReportIssueFooter";
@@ -92,11 +93,7 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
   render() {
     if (this.state.hasError) {
       return (
-        <div className="h-screen w-screen overflow-y-auto bg-bg text-fg">
-          {/* Min-height row rather than `items-center` on the scroller: a card
-              taller than the window would otherwise be clipped at the top. */}
-          <div className="flex min-h-full items-center justify-center px-6 py-10">
-          <div className="w-full max-w-[520px]">
+        <ErrorSurfaceScreen fill="window">
             <ErrorSurfaceCard
               icon={<WarningCircle size={14} weight="bold" aria-hidden="true" />}
               headline={RENDERER_CRASH_HEADLINE}
@@ -133,9 +130,7 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
               text={this.state.message || "No error message was recorded."}
               className="mt-4"
             />
-          </div>
-          </div>
-        </div>
+        </ErrorSurfaceScreen>
       );
     }
     return this.props.children;

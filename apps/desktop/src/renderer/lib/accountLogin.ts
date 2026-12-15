@@ -45,9 +45,17 @@ export function useAccountLogin(options?: {
   error: string | null;
   beginLogin: () => Promise<void>;
   cancel: () => void;
+  /** The open attempt's sign-in page, so the card can copy or reopen it. */
+  authorizeUrl: string | null;
+  /** False when the system browser refused the handoff: show the link at once. */
+  browserOpened: boolean;
+  /** Opens the open attempt's sign-in page again. */
+  reopenBrowser: () => Promise<void>;
 } {
   const [phase, setPhase] = useState<AccountLoginPhase>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [authorizeUrl, setAuthorizeUrl] = useState<string | null>(null);
+  const [browserOpened, setBrowserOpened] = useState(true);
   const sessionIdRef = useRef<string | null>(null);
   const attemptRef = useRef(0);
   const onSignedInRef = useRef(options?.onSignedIn);
@@ -68,6 +76,8 @@ export function useAccountLogin(options?: {
     sessionIdRef.current = null;
     setPhase("idle");
     setError(null);
+    setAuthorizeUrl(null);
+    setBrowserOpened(true);
   }, []);
 
   const beginLogin = useCallback(async () => {
@@ -84,6 +94,8 @@ export function useAccountLogin(options?: {
     sessionIdRef.current = null;
     if (previousSessionId) void accountApi()?.cancelLogin({ sessionId: previousSessionId }).catch(() => {});
     setError(null);
+    setAuthorizeUrl(null);
+    setBrowserOpened(true);
     setPhase("starting");
     let sessionId: string;
     let deadlineMs: number;
@@ -98,8 +110,13 @@ export function useAccountLogin(options?: {
       const expiresAtMs = Date.parse(start.expiresAt);
       deadlineMs = (Number.isFinite(expiresAtMs) ? expiresAtMs : Date.now() + FALLBACK_LOGIN_WAIT_MS)
         + LOGIN_DEADLINE_MARGIN_MS;
-      const { openExternalUrl } = await import("./openExternal");
-      openExternalUrl(start.authorizeUrl);
+      setAuthorizeUrl(start.authorizeUrl);
+      // A refused handoff must not spin for the whole wait: the card offers
+      // the link to copy straight away instead.
+      const { tryOpenExternalUrl } = await import("./openExternal");
+      const opened = await tryOpenExternalUrl(start.authorizeUrl);
+      if (attemptRef.current !== attemptId) return;
+      setBrowserOpened(opened);
     } catch (err) {
       if (attemptRef.current !== attemptId) return;
       setPhase("error");
@@ -123,6 +140,7 @@ export function useAccountLogin(options?: {
       if (attemptRef.current !== attemptId) return;
       if (result.status === "signed_in") {
         sessionIdRef.current = null;
+        setAuthorizeUrl(null);
         publishAccountStatus(result.authStatus);
         setPhase("signed_in");
         onSignedInRef.current?.(result.authStatus);
@@ -130,6 +148,7 @@ export function useAccountLogin(options?: {
       }
       if (result.status === "expired" || result.status === "error") {
         sessionIdRef.current = null;
+        setAuthorizeUrl(null);
         publishAccountStatus(result.authStatus ?? SIGNED_OUT_ACCOUNT);
         setPhase("error");
         setError(
@@ -142,11 +161,18 @@ export function useAccountLogin(options?: {
       }
     }
     if (attemptRef.current !== attemptId) return;
+    setAuthorizeUrl(null);
     setPhase("error");
     setError("Sign-in timed out. Try again.");
   }, []);
 
-  return { phase, error, beginLogin, cancel };
+  const reopenBrowser = useCallback(async () => {
+    if (!authorizeUrl) return;
+    const { tryOpenExternalUrl } = await import("./openExternal");
+    setBrowserOpened(await tryOpenExternalUrl(authorizeUrl));
+  }, [authorizeUrl]);
+
+  return { phase, error, beginLogin, cancel, authorizeUrl, browserOpened, reopenBrowser };
 }
 
 // ---------------------------------------------------------------------------

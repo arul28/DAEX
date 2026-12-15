@@ -33,15 +33,13 @@ import { useGithubAppUserAuth } from "../../lib/useGithubAppUserAuth";
 import {
   githubSignInFailureDetail,
   cancelGithubAccountAppSignIn,
+  restartGithubAccountAppSignInAsAuthorize,
   refreshGithubAccountApp,
   signOutGithubAccountApp,
-  startGithubAccountAppSignIn,
   useGithubAccountApp,
   type GithubAccountAppSignInPhase,
 } from "../../lib/useGithubAccountApp";
-import { markGithubCloudConnectIntent } from "../../lib/githubCloudReturn";
-import { cloudAccountNow } from "../../state/cloudAccountStore";
-import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { isGithubServiceUnavailable } from "../../../shared/githubServiceHealth";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -80,6 +78,7 @@ export function GitHubAppInstallPanel({
   onAccountAppChanged,
 }: GitHubAppInstallPanelProps) {
   const compact = variant === "onboarding";
+  const pinKey = pin?.key ?? null;
   const [status, setStatus] = useState<GitHubAppInstallationStatus | null>(null);
   // Shared with the Settings connection ladder, so disconnecting here updates
   // the badge there instead of leaving it reporting a removed authorization.
@@ -189,7 +188,9 @@ export function GitHubAppInstallPanel({
         }
       }
     }
-  }, [pin, refreshAppAuth]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinKey, refreshAppAuth]);
 
   const startAppAuthorization = useCallback(async () => {
     autoRenewCountRef.current = 0;
@@ -208,7 +209,9 @@ export function GitHubAppInstallPanel({
     } finally {
       setAuthLoading(false);
     }
-  }, [pin]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinKey]);
 
   const disconnectAppAuthorization = useCallback(async () => {
     if (!window.ade?.github?.clearAppUserAuth) return;
@@ -225,7 +228,9 @@ export function GitHubAppInstallPanel({
       setDisconnecting(false);
       setDisconnectArmed(false);
     }
-  }, [pin, setAppAuth]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pinKey, setAppAuth]);
 
   const disconnectAppAuthorizationRef = useRef<(() => Promise<void>) | null>(null);
   disconnectAppAuthorizationRef.current = disconnectAppAuthorization;
@@ -370,15 +375,17 @@ export function GitHubAppInstallPanel({
     onAccountAppChanged?.();
     void loadStatus(true, { retryAfterAuthorization: true });
     if (pin) void window.ade?.prs?.reconcileNow?.(pin).catch(() => {});
-  }, [loadStatus, onAccountAppChanged, pin]);
+    // The pin's key names the machine; a rebuilt pin with the same key is the same one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadStatus, onAccountAppChanged, pinKey]);
 
   const startAccountSignIn = useCallback(() => {
     setDeviceMessage(null);
     setDeviceError(null);
-    if (freePlanGithubHold(cloudAccountNow())?.reason === "no_github") {
-      markGithubCloudConnectIntent();
-    }
-    void startGithubAccountAppSignIn(accountSignInDone);
+    connectGithubForCloud("settings", { onDone: accountSignInDone });
+  }, [accountSignInDone]);
+  const signInInstead = useCallback(() => {
+    void restartGithubAccountAppSignInAsAuthorize(accountSignInDone);
   }, [accountSignInDone]);
 
   const disconnectAccountApp = useCallback(async () => {
@@ -516,7 +523,7 @@ export function GitHubAppInstallPanel({
     </button>
   ) : null;
   const disconnectControl = useAccountFlow ? accountDisconnectControl : legacyDisconnectControl;
-  const accountFlowNotes = useAccountFlow ? accountFlowPhaseNote(accountPhase, compact) : null;
+  const accountFlowNotes = useAccountFlow ? accountFlowPhaseNote(accountPhase, compact, signInInstead) : null;
   // This machine's own sign-in is a different GitHub user than the account's:
   // ADE keeps this machine's and asks (decision C4).
   const loginMismatchNotice = !compact && accountApp?.loginMismatch && ownAccountState !== "missing" && accountApp.githubLogin ? (
@@ -852,17 +859,21 @@ function accountFlowAxis(
 }
 
 /** Where a connect through the browser stands, under the account row. */
-function accountFlowPhaseNote(phase: GithubAccountAppSignInPhase, compact: boolean): ReactNode {
+function accountFlowPhaseNote(phase: GithubAccountAppSignInPhase, compact: boolean, onSignInInstead: () => void): ReactNode {
   if (phase.kind === "waiting") {
+    const linkProps = { type: "button" as const, className: compact ? undefined : "ade-ig-link", style: compact ? deviceLinkButtonStyle : undefined };
+    const installing = phase.connectMode === "install_and_auth";
     return (
       <p className={compact ? undefined : "ade-ig-note"} style={compact ? authMessageStyle : undefined}>
-        {compact ? null : <span className="ade-ig-dot" data-tone="checking" />} Finish signing in on GitHub in your browser.{" "}
-        <button
-          type="button"
-          className={compact ? undefined : "ade-ig-link"}
-          style={compact ? deviceLinkButtonStyle : undefined}
-          onClick={() => cancelGithubAccountAppSignIn()}
-        >
+        {compact ? null : <span className="ade-ig-dot" data-tone="checking" />}{" "}
+        {installing ? "On GitHub, pick your repositories and authorize." : "Finish signing in on GitHub in your browser."}{" "}
+        {installing ? (
+          <>
+            <button {...linkProps} onClick={onSignInInstead}>Already installed? Sign in instead</button>
+            {" · "}
+          </>
+        ) : null}
+        <button {...linkProps} onClick={() => cancelGithubAccountAppSignIn()}>
           Cancel
         </button>
       </p>

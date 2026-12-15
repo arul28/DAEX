@@ -795,6 +795,9 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
   private var cancellable: AnyCancellable?
   private var pushCancellable: AnyCancellable?
   private var accountCancellable: AnyCancellable?
+  /// `SyncService.lastSyncAt` is not published (every sync batch would redraw
+  /// the whole app): this page reads it on its own clock while it is open.
+  private var lastSyncClock: AnyCancellable?
 
   func bind(to syncService: SyncService) {
     guard boundService !== syncService else {
@@ -804,6 +807,16 @@ private final class SettingsConnectionPresentationModel: ObservableObject {
 
     boundService = syncService
     refresh(from: syncService)
+    lastSyncClock = Timer.publish(every: 2, on: .main, in: .common)
+      .autoconnect()
+      .sink { [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self, let service = self.boundService else { return }
+          var next = self.diagnosticsSnapshot
+          next.lastSyncDescription = service.lastSyncAt.map(adeShortRelativeTime)
+          self.update(&self.diagnosticsSnapshot, to: next)
+        }
+      }
     cancellable = syncService.objectWillChange
       .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
       .sink { [weak self, weak syncService] _ in

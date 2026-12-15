@@ -1,3 +1,4 @@
+import { noteChatStartedForUsageAction } from "./chatStartedMarker";
 import { randomUUID } from "node:crypto";
 import type {
   AdeUsageActivityDay,
@@ -334,7 +335,10 @@ export function recordUsageInteraction(
     analyticsEligible?: boolean;
   },
 ): void {
-  if (!db || !isMeaningfulUsageAction(args.action)) return;
+  if (!isMeaningfulUsageAction(args.action)) return;
+  // Before the db check: the account's "an agent ran here" does not depend on local stats.
+  noteChatStartedForUsageAction(args.action);
+  if (!db) return;
   try {
     db.run(
       `insert into usage_events(

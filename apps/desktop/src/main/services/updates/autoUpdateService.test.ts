@@ -2417,8 +2417,8 @@ describe("createAutoUpdateService", () => {
     await vi.waitFor(() => expect(updater.quitAndInstall).toHaveBeenCalledTimes(2));
     expect(rollbackQuitAndInstall).toHaveBeenCalledWith("handoff_stale_archive");
     expect(beforeQuitAndInstall).toHaveBeenCalledTimes(2);
-    // The retry is the same request: continue the chats, from the same machine.
-    expect(beforeQuitAndInstall).toHaveBeenLastCalledWith(true, { closeAfterInstall: false });
+    // The retry must carry remote safety through to the service stop.
+    expect(beforeQuitAndInstall).toHaveBeenLastCalledWith(true, { closeAfterInstall: false, requestedRemotely: true });
     expect(readState(globalStatePath).pendingInstallUpdate).toMatchObject({
       requestedRemotely: true,
       resumedChats: [chatAtWork],
@@ -3075,7 +3075,7 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
-  it("holds an immediate automatic restart for a running turn but lets the person restart now", async () => {
+  it.each([{}, { requestedRemotely: true }])("holds an immediate automatic restart for a running turn but lets a person restart now (%j)", async (options) => {
     const prepare = vi.fn(async () => []);
     const { service, updater } = stageReadyUpdate({
       getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns: 1 }),
@@ -3085,7 +3085,7 @@ describe("createAutoUpdateService", () => {
     await expect(service.quitAndInstall(true, { automaticInstall: true })).resolves.toBe(false);
     expect(prepare).not.toHaveBeenCalled();
     expect(service.getSnapshot().status).toBe("ready");
-    await expect(service.quitAndInstall(true)).resolves.toBe(true);
+    await expect(service.quitAndInstall(true, options)).resolves.toBe(true);
     expect(updater.quitAndInstall).toHaveBeenCalledTimes(1);
     service.dispose();
   });
@@ -3136,6 +3136,9 @@ describe("createAutoUpdateService", () => {
         dedupeKey: "auto_apply_deferred:defer_unsaved_editors",
       }),
     );
+    // Nobody at this computer agreed to lose the edits, so a remote request holds too.
+    await expect(service.quitAndInstall(true, { requestedRemotely: true })).resolves.toBe(false);
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
 
     hasUnsavedEditors = false;
     await vi.advanceTimersByTimeAsync(5_000);
@@ -4831,7 +4834,7 @@ describe("autoUpdateService fast signed layers", () => {
     return { service, updater, globalStatePath };
   }
 
-  it("keeps a staged layer ready if a turn starts while drafts are saved", async () => {
+  it.each([{}, { requestedRemotely: true }])("holds an automatic staged layer if a turn starts while drafts are saved, but not a person's request (%j)", async (options) => {
     let turns = 0;
     const apply = vi.fn(async () => ({ ok: true }));
     const { service, globalStatePath } = makeService({
@@ -4846,7 +4849,7 @@ describe("autoUpdateService fast signed layers", () => {
     expect(apply).not.toHaveBeenCalled();
     expect(readState(globalStatePath).pendingInstallUpdate).toBeFalsy();
     expect(service.getSnapshot().status).toBe("ready");
-    await expect(service.quitAndInstall(true)).resolves.toBe(true);
+    await expect(service.quitAndInstall(true, options)).resolves.toBe(true);
     expect(apply).toHaveBeenCalledTimes(1);
     service.dispose();
   });

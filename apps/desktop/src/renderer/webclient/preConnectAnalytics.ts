@@ -41,6 +41,7 @@ import {
   gravityClickFromSearch,
   sanitizeGravityAttribution,
 } from "../../shared/gravityAttribution";
+import { GITHUB_CONNECT_FUNNEL_VALUES } from "../../shared/githubConnectFunnel";
 import { resolveReleaseChannel } from "../../shared/packageChannel";
 import { normalizeReplaySessionId, type ProductAnalyticsReplayConfig } from "../../shared/types/productAnalytics";
 import { webClientVersion } from "../lib/webClientMode";
@@ -735,11 +736,13 @@ export function captureWebPreConnectStep(step: WebPreConnectStep, userId: string
  */
 export function captureWebPreConnectFeature(input: {
   feature: "onboarding" | "connections";
-  action: "provider_setup" | "cloud_computer_create" | "free_plan_github_connect";
+  action: "provider_setup" | "cloud_computer_create" | "free_plan_github_connect" | "github_connect_fallback_used";
   outcome: string;
   provider?: string;
   reason?: string;
   errorCode?: string;
+  /** Closed GitHub-connect facts (`onboardingAnalytics.ts` builds them from closed unions). */
+  extra?: Record<string, string>;
   dedupeKey?: string;
   dedupeMs?: number;
 }): void {
@@ -757,9 +760,20 @@ export function captureWebPreConnectFeature(input: {
       ...(input.provider ? { provider: input.provider } : {}),
       ...(input.reason ? { reason: input.reason } : {}),
       ...(input.errorCode ? { error_code: input.errorCode } : {}),
+      ...webGithubConnectProps(input.extra),
     },
     userId,
   ).catch(() => undefined);
+}
+
+/** Only the GitHub connect funnel's closed keys and values (`githubConnectFunnel.ts`) cross from the web client. */
+function webGithubConnectProps(extra: Record<string, string> | undefined): Record<string, string> {
+  if (!extra) return {};
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(extra)) {
+    if (GITHUB_CONNECT_FUNNEL_VALUES[key]?.includes(value)) out[key] = value;
+  }
+  return out;
 }
 
 const SIGNUP_SOURCE = /^[a-z]{1,24}$/;

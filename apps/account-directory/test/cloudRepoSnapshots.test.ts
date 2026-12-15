@@ -24,6 +24,7 @@ import {
   SNAPSHOT_MAX_PER_ACCOUNT,
   SNAPSHOT_STALE_MS,
   enqueueRepoSnapshotBuild,
+  isSnapshotBaseCompatible,
   sweepRepoSnapshots,
 } from "../src/cloud/repoSnapshots";
 import {
@@ -70,6 +71,11 @@ type FakeA37State = {
   failAllForks?: boolean;
   execResult?: { exit_code: number; stdout: string; stderr: string };
   posthogEvents?: Array<Record<string, unknown>>;
+  /** Every `POST /instances/:id/snapshot`, answered or not. */
+  snapshotPosts?: number;
+  /** Queued `/snapshot` errors; `publish` publishes the revision before answering with the error. */
+  snapshotFailures?: Array<{ status: number; code: string; publish?: boolean }>;
+  snapshotFailAlways?: { status: number; code: string; publish?: boolean };
 };
 
 function installFakeAgent37Fetch(state: FakeA37State): void {
@@ -189,6 +195,16 @@ function installFakeAgent37Fetch(state: FakeA37State): void {
       }
       if (method === "POST" && sub === "snapshot") {
         const name = String(body.name ?? "");
+        state.snapshotPosts = (state.snapshotPosts ?? 0) + 1;
+        const failure = state.snapshotFailures?.shift() ?? state.snapshotFailAlways;
+        if (failure) {
+          if (failure.publish) {
+            const prior = state.templates.get(name);
+            const rev = (prior?.revision ?? 0) + 1;
+            state.templates.set(name, { name, status: "saving", revision: rev, snapshotId: `snap_${rev}`, sizeBytes: 2_100_000_000 });
+          }
+          return jsonRes({ error: { code: failure.code, message: "The computer is busy changing state. Try again in a moment." } }, failure.status);
+        }
         state.snapshots.push({ id, name, description: typeof body.description === "string" ? body.description : undefined });
         const prev = state.templates.get(name);
         const revision = (prev?.revision ?? 0) + 1;
@@ -302,6 +318,24 @@ async function setupHarness() {
   };
 
   return { DB, exec, rows, state, provider, env, req, launchBody, jobDeps };
+}
+
+/** Launches a source computer for OWNER_A, then enqueues and drives its snapshot jobs on a test clock. */
+async function snapshotJobDriver(h: Awaited<ReturnType<typeof setupHarness>>, launchId: string) {
+  const launchRes = await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody(launchId));
+  const srcId = (await launchRes.json() as CloudLaunchRecord).instanceId!;
+  const clock = { now: NOW };
+  return {
+    clock,
+    runAt: async (t: number) => {
+      clock.now = t;
+      await runCloudJobs(h.env, { ...h.jobDeps, clock: () => clock.now });
+    },
+    enqueue: async (repoOrigin: string, baseTemplateVersion: string) => await enqueueRepoSnapshotBuild(h.env, {
+      userId: OWNER_A, sourceInstanceId: srcId, repoOrigin, instanceType: "default",
+      region: "us-west", channel: "stable", baseTemplateVersion, diskGb: 8, now: clock.now,
+    }),
+  };
 }
 
 describe("Agent37 per-repo cloud snapshots", () => {
@@ -424,6 +458,16 @@ describe("Agent37 per-repo cloud snapshots", () => {
     expect(h.state.creates.slice(-2).map((c) => c.template)).toEqual([snapNameA, "ade@170"]);
     const snapAfter = h.rows("select status from cloud_repo_snapshots where id = ?", "snap_a_warm")[0];
     expect(snapAfter?.status).toBe("failed");
+
+    // VM-compat floor: raising `snapshot_min_template_build` past a ready snapshot's base sends launches cold.
+    h.exec("update cloud_repo_snapshots set status = 'ready' where id = ?", "snap_a_warm");
+    h.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", "snapshot_min_template_build", "171", NOW);
+    expect((await h.req(OWNER_A, "POST", CLOUD_PATHS.launches, h.launchBody("22222222-2222-4222-8222-222222222233"))).status).toBe(201);
+    expect(h.state.creates.at(-1)!.template).toBe("ade@170");
+    // A lower D1 floor never weakens LAUNCH_BOOT_MIN_BUILD; Beta tolerates template drift Stable does not.
+    expect(isSnapshotBaseCompatible("ade@52", "ade@55", "stable", 10)).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "stable", null)).toBe(false);
+    expect(isSnapshotBaseCompatible("ade@170", "ade@181", "beta", null)).toBe(true);
   });
 
   it("runs the background fork->scrub->snapshot pipeline, deletes forks in finally, and aborts on gate failure", async () => {
@@ -1046,5 +1090,86 @@ describe("Agent37 per-repo cloud snapshots", () => {
         tags: expect.objectContaining({ area: "cloud", failure_step: "fork", failure_code: "fork_timeout" }),
       }),
     );
+  });
+
+  it("retries a transient /snapshot error on the kept fork and adopts a revision an errored call already published", async () => {
+    const h = await setupHarness();
+    const d = await snapshotJobDriver(h, "22222222-2222-4222-8222-222222222231");
+    const runAt = d.runAt;
+    const enqueue = (baseTemplateVersion: string) => d.enqueue("github.com/acme/webapp", baseTemplateVersion);
+    const jobOf = (jobId: string) => h.rows("select step, state from cloud_jobs where job_id = ?", jobId)[0]!;
+    const rowOf = (id: string) => h.rows("select status, revision, base_template_version from cloud_repo_snapshots where id = ?", id)[0]!;
+
+    // First build: Agent 37 answers the first /snapshot with "busy changing state".
+    h.state.snapshotFailures = [{ status: 409, code: "try_again" }];
+    const first = await enqueue("ade@170");
+    await runAt(NOW); // fork + scrub
+    await runAt(NOW + 1_000); // snapshot -> try_again
+    const forkId = h.state.forks[0]!.id;
+    expect(h.state.snapshotPosts).toBe(1);
+    expect(h.state.deletedInstances).not.toContain(forkId);
+    expect(jobOf(first.jobId!)).toMatchObject({ step: "snapshot", state: "running" });
+
+    await runAt(NOW + 20_000); // retry: nothing published yet -> publishes rev 1
+    expect(h.state.snapshotPosts).toBe(2);
+    expect(h.state.deletedInstances).toContain(forkId);
+    expect(rowOf(first.snapshotId!)).toMatchObject({ status: "saving", revision: 1 });
+    for (const tpl of h.state.templates.values()) tpl.status = "ready";
+    await runAt(NOW + 60_000);
+    expect(rowOf(first.snapshotId!)).toMatchObject({ status: "ready", revision: 1 });
+
+    // Refresh: a /snapshot that publishes rev 2 but answers 504 is adopted, never published twice.
+    const tick = NOW + 3 * 60 * 60_000;
+    d.clock.now = tick;
+    h.state.snapshotFailures = [{ status: 504, code: "timeout", publish: true }];
+    const refresh = await enqueue("ade@171");
+    await runAt(tick);
+    await runAt(tick + 1_000);
+    const refreshFork = h.state.forks[1]!.id;
+    expect(h.state.snapshotPosts).toBe(3);
+    expect(h.state.deletedInstances).not.toContain(refreshFork);
+    expect(rowOf(refresh.snapshotId!)).toMatchObject({ status: "ready", revision: 1, base_template_version: "ade@170" });
+
+    await runAt(tick + 20_000);
+    expect(h.state.snapshotPosts).toBe(3);
+    expect(h.state.deletedInstances).toContain(refreshFork);
+    expect(rowOf(refresh.snapshotId!)).toMatchObject({ status: "saving", revision: 2, base_template_version: "ade@171" });
+    expect(jobOf(refresh.jobId!).step).toBe("poll");
+  });
+
+  it("fails once the /snapshot retry budget runs out or at once on a refusal, and never adopts a failed build's leftover revision", async () => {
+    const h = await setupHarness();
+    const d = await snapshotJobDriver(h, "22222222-2222-4222-8222-222222222232");
+    const runAt = d.runAt;
+    const enqueue = (repoOrigin: string) => d.enqueue(repoOrigin, "ade@170");
+
+    h.state.snapshotFailAlways = { status: 503, code: "upstream_unreachable" };
+    const busy = await enqueue("github.com/acme/webapp");
+    for (let t = NOW; t <= NOW + 5 * 60_000; t += 60_000) await runAt(t);
+    const busyFork = h.state.forks[0]!.id;
+    expect(h.state.snapshotPosts).toBeGreaterThan(1);
+    expect(h.state.deletedInstances).toContain(busyFork);
+    expect(h.state.templates.size).toBe(0);
+    expect(h.rows("select state from cloud_jobs where job_id = ?", busy.jobId)[0]?.state).toBe("failed");
+    expect(h.rows("select status from cloud_repo_snapshots where id = ?", busy.snapshotId)[0]?.status).toBe("failed");
+
+    // A 400 fails at once, even though (here) Agent 37 published a revision before refusing.
+    h.state.snapshotFailAlways = undefined;
+    h.state.snapshotFailures = [{ status: 400, code: "invalid_request", publish: true }];
+    const postsBefore = h.state.snapshotPosts ?? 0;
+    const refused = await enqueue("github.com/acme/other");
+    await runAt(d.clock.now + 1_000);
+    await runAt(d.clock.now);
+    expect(h.state.snapshotPosts).toBe(postsBefore + 1);
+    expect(h.state.deletedInstances).toContain(h.state.forks[1]!.id);
+    expect(h.rows("select state from cloud_jobs where job_id = ?", refused.jobId)[0]?.state).toBe("failed");
+
+    // The rebuild reuses that name (D1 revision 0): a retry must not adopt the failed build's leftover rev 1.
+    h.state.snapshotFailures = [{ status: 409, code: "try_again" }];
+    const rebuild = await enqueue("github.com/acme/other");
+    expect(rebuild.snapshotId).toBe(refused.snapshotId);
+    for (let i = 1; i <= 3; i += 1) await runAt(d.clock.now + 20_000);
+    expect(h.state.snapshotPosts).toBe(postsBefore + 3);
+    expect(h.rows("select status, revision from cloud_repo_snapshots where id = ?", rebuild.snapshotId)[0]).toEqual({ status: "saving", revision: 2 });
   });
 });

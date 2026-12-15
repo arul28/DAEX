@@ -518,7 +518,7 @@ describe("ProjectRegistry", () => {
     expect(updated.gitOriginUrl).toBe("git@github.com:arul28/ADE.git");
   });
 
-  it("lists the origin from the config file alone, for a project saved without one or with an origin that changed since", () => {
+  it("lists the origin from the config file alone, for a project saved without one or with an origin that changed since", async () => {
     // Other machines learn which repository a project is from this list, so a
     // record saved before the origin existed must not answer "none" forever.
     const homeDir = makeTempRoot("ade-project-registry-list-origin-");
@@ -608,7 +608,11 @@ describe("ProjectRegistry", () => {
 
     link("https://github.com/someone-else/other.git");
     clock.mockReturnValue(startMs + 14 * 60_000);
+    // The RPC list has a separate async config read. It must drop stale
+    // account links before any synchronous lookup can populate the cache.
+    const remote = (await registry.listForRpc()).find((record) => record.projectId === registered.projectId);
     const moved = registry.get(registered.projectId);
+    expect(remote).toEqual(moved);
     expect(moved?.gitOriginUrl).toBe("https://github.com/arul28/Renamed.git");
     expect(moved?.accountProjectId).toBeUndefined();
     expect(moved?.githubRepoId).toBeUndefined();

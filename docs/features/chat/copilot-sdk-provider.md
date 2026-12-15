@@ -62,8 +62,8 @@ renderer or iOS.
   standalone runtime's build installs only that package, and the CLI bundle
   inlines the SDK from there. Bump both together; `verify-built-cli.mjs`
   fails a build whose bundles name a package `apps/ade-cli` does not install.
-- `@microsoft/copilot-sdk` 2.0.8 (`apps/desktop/package.json`) ships runtime
-  1.0.121 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
+- `@microsoft/copilot-sdk` 2.0.12 (`apps/desktop/package.json`) ships runtime
+  1.0.125 (SDK protocol 4) in `@microsoft/copilot-sdk-<platform>`. DAEX pins
   it as tool `copilot` (from `package-lock.json`) and downloads it to
   `~/.ade/tools`; the installer does not carry it.
 - The worker starts it as a child process with
@@ -72,7 +72,7 @@ renderer or iOS.
   default is to load the runtime into the worker process; DAEX never does,
   since it runs its own pinned runtime with its own env and home.
 - The terminal pin `copilot-cli` (`apps/ade-cli/scripts/pins/copilot-cli.json`)
-  is 1.0.121 too, so a chat and a terminal run the same Copilot. The runtime
+  is 1.0.125 too, so a chat and a terminal run the same Copilot. The runtime
   must stay the version its SDK names (the SDK's `package.json`
   `copilotCliVersion`); move `copilot-cli` to that version with a chat bump.
   Both share `~/.copilot`, so a session one wrote can be continued in the
@@ -136,7 +136,14 @@ renderer or iOS.
   the chat holds; the chat only holds a level its model lists. The terminal
   passes the same level as `--reasoning-effort` (Claude's `ultracode` becomes
   `xhigh`). Model, effort and context tier change live via
-  `session.setModel(...)`; no restart.
+  `session.switchModel(...)`. A switch can cost an additional request to
+  convert native compacted history. The SDK's interactive-user telemetry
+  stays off. A resumed session may have incomplete event history, so DAEX
+  asks before attempting a switch there or after a compaction event.
+  A fresh session can switch immediately. If Copilot asks to compact,
+  only a person's explicit answer can retry with `compactionDecision:
+  "compact"`. Declining keeps the current model. Automatic fallback
+  cannot approve a conversion.
 - **Served-model notice.** When the reply's model differs from the picked one,
   one notice per served model ("Copilot used <served>, not <picked>…"), or the
   switch reason from `session.model_change.cause`. Never for Auto.

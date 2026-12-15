@@ -1,5 +1,5 @@
 import type { LayerTelemetryEvent } from "../shared/layers/types";
-import { captureError } from "../../../shared/sentry/capture";
+import { addSentryBreadcrumb, captureError, sendSentryLog } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 
@@ -10,6 +10,22 @@ import type { ProductAnalyticsService } from "../analytics/productAnalyticsServi
  */
 
 const CLOSED_LAYER_REASON_RE = /^[a-z0-9_]{1,64}$/;
+/** Expected post-shell-upgrade retirement, not an actual boot failure. */
+const NON_FAILURE_LAYER_REASONS = new Set(["layer_not_newer_than_shell"]);
+/**
+ * Verifier declines that are the anti-downgrade floor doing its job: a layer
+ * older than what this machine already accepted (a newer layer or a shell
+ * update raised the floor). The layer is still refused; it is a Sentry log and
+ * breadcrumb, never an issue. A boot that had to fall back because of it still
+ * reports as `layer_boot_fallback`.
+ */
+const EXPECTED_VERIFICATION_REASONS = new Set(["seq_below_floor"]);
+const MAX_REPORTED_SENTRY_KEYS = 256;
+const reportedSentryKeys = new Set<string>();
+
+export function resetLayerTelemetryDedupeForTests(): void {
+  reportedSentryKeys.clear();
+}
 
 function safeTagReason(reason: string): string {
   const normalized = reason.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
@@ -38,7 +54,21 @@ function mapLayerQuarantineOutcome(event: LayerTelemetryEvent): string {
 
 export function reportLayerTelemetryToSentry(event: LayerTelemetryEvent): void {
   const reason = safeTagReason(event.reason);
+  if (NON_FAILURE_LAYER_REASONS.has(reason)) return;
   const component = event.component;
+  if (event.kind === "verification_failed" && EXPECTED_VERIFICATION_REASONS.has(reason)) {
+    const attributes = { area: "auto_update", component, layer_event: event.kind, reason };
+    addSentryBreadcrumb("auto_update", `Layer ${event.kind} (${component}: ${reason})`, attributes);
+    sendSentryLog("info", "layer.expected_decline", attributes);
+    return;
+  }
+  const dedupeKey = `${event.kind}:${component}:${event.layerId ?? ""}:${reason}`;
+  if (reportedSentryKeys.has(dedupeKey)) return;
+  if (reportedSentryKeys.size >= MAX_REPORTED_SENTRY_KEYS) {
+    const oldest = reportedSentryKeys.values().next().value;
+    if (oldest !== undefined) reportedSentryKeys.delete(oldest);
+  }
+  reportedSentryKeys.add(dedupeKey);
   const level: "warning" | "error" = event.kind === "signature_failed"
     || event.kind === "hash_mismatch"
     || event.kind === "shim_relaunch"
@@ -76,6 +106,7 @@ export function reportLayerTelemetryToAnalytics(
   event: LayerTelemetryEvent,
   surface: "desktop" | "cli" = "desktop",
 ): void {
+  if (NON_FAILURE_LAYER_REASONS.has(safeTagReason(event.reason))) return;
   if (event.kind === "layer_boot_fallback" || event.kind === "shim_relaunch") {
     const outcome = mapLayerFallbackOutcome(event);
     analytics.captureInternal({

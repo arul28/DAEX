@@ -20,7 +20,7 @@ export function useSignInFlow({
   onSignedIn: (status: AdeAccountStatus) => void;
   sessionState: AdeAccountSessionState;
 }) {
-  const { phase, error, beginLogin, cancel } = useAccountLogin({ onSignedIn });
+  const { phase, error, beginLogin, cancel, authorizeUrl, browserOpened, reopenBrowser } = useAccountLogin({ onSignedIn });
   const otherDevice = useAccountDeviceLogin({ onSignedIn });
   const otherDeviceActive = otherDevice.phase === "starting" || otherDevice.phase === "awaiting";
   const busy = phase === "starting" || phase === "awaiting" || otherDeviceActive;
@@ -40,6 +40,12 @@ export function useSignInFlow({
       await beginLogin();
     },
     cancel,
+    /**
+     * The browser sign-in in flight: its page, whether the browser opened it,
+     * and a way to open it again. Lets a card offer "Copy sign-in link" when
+     * the handoff failed instead of spinning for the whole wait.
+     */
+    browser: { authorizeUrl, opened: browserOpened, reopen: reopenBrowser },
     busy,
     unreadable,
     expired,

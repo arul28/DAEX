@@ -1,7 +1,6 @@
 import path from "node:path";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { parseStrictFlags, type StrictFlagResult, type StrictFlagSpec } from "./cliStrictFlags";
-import { formatBytes } from "./commands/setupRender";
 
 type JsonObject = Record<string, unknown>;
 
@@ -17,6 +16,8 @@ export type AppleShareHelperHelpers = {
   rootArgs: () => JsonObject;
   laneId: string | null;
   createUsageError: (message: string) => Error;
+  /** Refuses a plain word that names no folder here (`share --dry-run friend`): exit 2, before any OS check. */
+  checkFolderWord?: (command: string, word: string, projectRoot?: string | null) => void;
 };
 
 export type AppleShareHelperPlan = {
@@ -152,6 +153,8 @@ export function tryBuildAppleSharePlan(
       formatter: "apple-share-revoke",
       minTimeoutMs: timeouts.shareRevokeMs ?? null,
       payload: {
+        // The app folder whose link it is (the person's own folder keeps its own).
+        ...root,
         ...lane,
         ...(link ? { link } : {}),
         ...(parsed.flags.all ? { all: true } : {}),
@@ -168,6 +171,9 @@ export function tryBuildAppleSharePlan(
   if (positional && positionalIsIpa && values.ipaPath) throw createUsageError("apple share: pass the .ipa as an argument or with --ipa, not both.");
   if (positional && !positionalIsIpa && values.path) throw createUsageError("apple share: pass the folder as an argument or with --path, not both.");
   if (flags.forceNewLink && values.updateLink) throw createUsageError("apple share: --new makes a new link and --update reuses one; pass only one.");
+  if (positional && !positionalIsIpa) {
+    helpers.checkFolderWord?.("apple share", positional, typeof root.projectRoot === "string" ? root.projectRoot : null);
+  }
   const ipaPath = values.ipaPath ?? (positionalIsIpa ? positional : null);
   const subPath = values.path ?? (positional && !positionalIsIpa ? positional : null);
   if (ipaPath && (flags.preferCloud || flags.clean || values.scheme || values.configuration || values.xcode)) {
@@ -274,27 +280,10 @@ export function formatAppleShareCrashesText(value: unknown): string {
 export function formatAppleShareDryRunText(value: unknown): string {
   const rec = asRecord(value);
   if (!rec) return String(value ?? "");
-  const lines: string[] = [rec.ready === false ? "Dry run: a real share would stop (nothing was built or uploaded)." : "Dry run: nothing was built or uploaded."];
-  const ipa = asRecord(rec.ipa);
-  if (ipa) {
-    lines.push(`  App:        ${String(ipa.appName ?? "App")} (${String(ipa.bundleId ?? "")}) ${ipa.shortVersion ? `v${String(ipa.shortVersion)} ` : ""}(${String(ipa.version ?? "")})`);
-    if (typeof ipa.sizeBytes === "number") lines.push(`  Size:       ${formatBytes(ipa.sizeBytes)} (AppDrop limit 500 MB)`);
-  }
-  const build = asRecord(rec.build);
-  if (build) {
-    lines.push(`  Project:    ${String(build.projectKind ?? "unknown")} in ${String(build.appDir ?? ".")}${build.containerPath ? ` (${String(build.containerPath)})` : ""}`);
-  }
-  const link = rec.linkAction === "update"
-    ? `update ${String(rec.existingShareUrl ?? "the saved link")}`
-    : rec.linkAction === "unknown"
-      ? `decided by the built app's bundle id (update ${String(rec.existingShareUrl ?? "the saved link")} if it matches, else a new public link)`
-      : "create a new public link";
-  lines.push(`  Link:       ${link}`);
-  const wouldDo = Array.isArray(rec.wouldDo) ? rec.wouldDo.filter((step): step is string => typeof step === "string") : [];
-  if (wouldDo.length) {
-    lines.push("", "A real share would:");
-    wouldDo.forEach((step, index) => lines.push(`  ${index + 1}. ${step}`));
-  }
+  const lines = ["Dry run · Nothing uploaded."];
+  if (Array.isArray(rec.wouldDo)) lines.push(...rec.wouldDo.filter((step): step is string => typeof step === "string"));
+  const appDir = asRecord(rec.build)?.appDir;
+  if (typeof appDir === "string" && appDir !== ".") lines.push(`App folder: ${appDir}`);
   const blockers = Array.isArray(rec.blockers) ? rec.blockers.filter((item): item is string => typeof item === "string") : [];
   if (blockers.length) {
     lines.push("", "Would stop on:");
@@ -306,12 +295,6 @@ export function formatAppleShareDryRunText(value: unknown): string {
   if (warnings.length) {
     lines.push("", "Free Apple ID capability warnings:");
     for (const w of warnings) lines.push(`  ! ${String(w.title ?? w.kind)}: ${String(w.detail ?? "")}`);
-  }
-  if (typeof rec.transparentNotice === "string" && rec.transparentNotice) lines.push("", rec.transparentNotice);
-  const steps = Array.isArray(rec.iphoneSetupSteps) ? rec.iphoneSetupSteps.filter((s): s is string => typeof s === "string") : [];
-  if (steps.length) {
-    lines.push("", "First-time iPhone install steps:");
-    steps.forEach((step, index) => lines.push(`  ${index + 1}. ${step}`));
   }
   return lines.join("\n");
 }
@@ -326,7 +309,8 @@ export function formatAppleShareRevokeText(value: unknown): string {
     "already-gone": "already gone on AppDrop",
     kept: "AppDrop did not delete it (still live)",
     "would-delete": "would be deleted",
-    "no-key": "no management key (still live)",
+    // Without the key nothing was asked of AppDrop, so whether the link still works is unknown.
+    "no-key": "no saved key found",
   };
   const lines = items.map((item) => `  • ${String(item.shareUrl ?? item.dropId)}${item.appName ? ` (${String(item.appName)})` : ""}: ${said[String(item.remote)] ?? String(item.remote)}${item.forgotten ? "; DAEX key removed" : ""}`);
   return [...lines, ...(lines.length ? [""] : []), String(rec.note ?? "")].join("\n").trim();

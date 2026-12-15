@@ -489,7 +489,9 @@ extension AccessibilityCoverage {
     /// still found) but is not hollow: nothing sits between its points.
     mutating func insert(_ frame: NSRect, hasWalkedChildren: Bool, role: String?) {
         if hasWalkedChildren {
-            insertContainer(frame)
+            // A collection or custom group may expose only some of its
+            // children to the walk. Its uncovered area still needs hit tests.
+            insertContainer(frame, discover: role != "Application" && role != "Window")
         } else if max(frame.width, frame.height) >= Self.barMinSide, !Self.leafRoles.contains(role ?? "") {
             insertBar(frame, hollow: role != "Image")
         } else {

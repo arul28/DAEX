@@ -1,3 +1,4 @@
+import { SYNC_ADOPTION_HANDOFF, SYNC_RPC_PROJECT_LIST } from "../../../../desktop/src/shared/types/sync";
 import type { LaneShareEvent } from "../../../../desktop/src/shared/types/laneShare";
 import type { SessionToolUseRecord } from "../../../../desktop/src/main/services/sessions/sessionToolUseRecord";
 import { cloudFreezeRefusal } from "../power/cloudDeleteFreeze";
@@ -133,6 +134,8 @@ import type {
   SyncProjectForgetResultPayload,
   SyncProjectSetIconRequestPayload,
   SyncProjectSetIconResultPayload,
+  SyncFeatureFlags,
+  SyncProjectHostChangedPayload,
   SyncProjectSwitchRequestPayload,
   SyncRosterSubscribePayload,
   SyncProjectSwitchResultPayload,
@@ -161,6 +164,7 @@ import {
   SYNC_ROSTER_PRIORITY_SNAPSHOT_CAPABILITY,
   SYNC_PIPELINED_HELLO_MAX_ENVELOPES,
   SYNC_CHANGESET_ACK_WINDOW_CAPABILITY,
+  SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY,
 } from "../../../../desktop/src/shared/types";
 import {
   PAIRED_RUNTIME_PROBE_CLOSE_REASON,
@@ -426,7 +430,7 @@ import {
 import { tryRouteAppleStreamSocket } from "./appleStreamListenerRoute";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../../desktop/src/shared/chatAttachmentLimits";
 import { readInstalledDesktopAppVersion } from "../../../../desktop/src/main/services/native/nativeHelperPaths";
-import { hostUpdateFacts } from "../../lib/hostUpdateFacts";
+import { hostUpdateFacts, readMachineUpdateBlock } from "../../lib/hostUpdateFacts";
 import { PRODUCT_NAME_PATTERN } from "../../../../desktop/src/shared/brandNames";
 import { BOTS_EVENT_ENVELOPE, botChatPayload, isBotChatPayload } from "./botRemoteCommands";
 export { selectChangesetBatchChunk } from "./changesetPump";
@@ -956,6 +960,10 @@ const CONCURRENT_READ_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
   "lanes.refreshSnapshots",
   "prs.refresh",
   "ai.cursorCloudFleet",
+  // The App Store Connect home asks Apple per app (seconds each, with asc
+  // under ASC_READ_ONLY=1); as barriers they held a phone's chat behind them.
+  "appStoreConnect.appStatus",
+  "appStoreConnect.activity",
 ]);
 
 /**
@@ -1877,6 +1885,26 @@ export function buildSyncHostProbeHelloOkPayload(args: {
   });
 }
 
+/**
+ * The command list each socket last received, by digest. Keyed by socket, not
+ * by peer, because a project switch hands the socket to another host service.
+ */
+const commandRoutingDigestBySocket = new WeakMap<WebSocket, string>();
+
+/** Peer-authored cursor map (`{}` clears prior sites), or null when absent/invalid. */
+function normalizeDbVersionBySite(value: unknown): Record<string, number> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const rawEntries = Object.entries(value);
+  if (rawEntries.length === 0) return {};
+  const entries = rawEntries.flatMap(([site, version]) => {
+    const normalizedSite = site.trim();
+    return normalizedSite && typeof version === "number" && Number.isFinite(version) && version >= 0
+      ? [[normalizedSite, Math.floor(version)] as const]
+      : [];
+  });
+  return entries.length > 0 ? Object.fromEntries(entries) : null;
+}
+
 export function buildSyncHostHelloOkPayload(args: {
   peer: SyncPeerMetadata;
   brain: SyncPeerMetadata;
@@ -1894,6 +1922,8 @@ export function buildSyncHostHelloOkPayload(args: {
   crossProjectChatEnabled: boolean;
   /** Advertise `roster` only when this ingress answers `roster_subscribe`. */
   rosterEnabled?: boolean;
+  /** Advertise only where this socket survives a project switch. */
+  projectSwitchInPlaceEnabled?: boolean;
   remoteCommandSupportedActions: string[];
   remoteCommandDescriptors: SyncRemoteCommandDescriptor[];
   localCommandDescriptors: SyncRemoteCommandDescriptor[];
@@ -2053,6 +2083,7 @@ export function buildSyncHostHelloOkPayload(args: {
       openCodeInboxSteer: true as const,
       prsStackLayeredBypass: true as const,
       rosterFocusV1: true as const,
+      ...(args.projectSwitchInPlaceEnabled ? { projectSwitchInPlaceV1: true } : {}),
       ...(args.macDesktopStreamEnabled
         ? {
             macDesktopStream: true as const,
@@ -4309,6 +4340,89 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     scheduleEnvelope(peer, hello);
   }
 
+  type HelloOkArgs = Parameters<typeof buildSyncHostHelloOkPayload>[0];
+
+  /** hello_ok for one of this host's peers: the fields that depend on the host, plus `input`. */
+  function buildPeerHelloOkPayload(
+    peer: PeerState,
+    input: Pick<HelloOkArgs, "peer" | "serverDbVersion" | "serverDbSiteId" | "projectCatalog"> & Partial<HelloOkArgs>,
+  ) {
+    return buildSyncHostHelloOkPayload({
+      brain: readBrainMetadata(),
+      heartbeatIntervalMs,
+      pollIntervalMs,
+      chunkedEnvelopes: input.peer.capabilities?.includes(SYNC_CHUNKED_ENVELOPES_CAPABILITY) === true,
+      projectCatalogEnabled: Boolean(args.projectCatalogProvider),
+      projectActionsEnabled: Boolean(
+        args.projectCatalogProvider?.browseDirectories
+          && args.projectCatalogProvider.getDefaultParentDir
+          && args.projectCatalogProvider.openProject
+          && args.projectCatalogProvider.createProject
+          && args.projectCatalogProvider.cloneProject
+          && args.projectCatalogProvider.listMyGitHubRepos,
+      ),
+      projectIconEnabled: Boolean(args.projectCatalogProvider?.setProjectIcon),
+      crossProjectChatEnabled: Boolean(args.foreignChatProvider),
+      rosterEnabled: rosterFanout.enabled,
+      // Only a shared listener hands sockets to the next host, and only
+      // replica sockets: a roster socket is closed on a switch.
+      projectSwitchInPlaceEnabled: Boolean(sharedListener) && !guestsOnly && isReplicaSyncPeer(input.peer),
+      remoteCommandSupportedActions: remoteCommandService.getSupportedActions(),
+      remoteCommandDescriptors: remoteCommandService.getDescriptors(),
+      localCommandDescriptors: localPresenceCommandDescriptors,
+      compressionThresholdBytes,
+      maxProjectCatalogEnvelopeBytes,
+      cloudRelayWssUrl: args.getCloudRelayWssUrl?.() ?? null,
+      connectionTransport: syncConnectionTransportForOrigin(peer.transportOrigin),
+      terminalInputAckEnabled: true,
+      rosterTerminalEnabled: Boolean(args.projectScopes),
+      attachmentUploadEnabled,
+      macDesktopStreamEnabled,
+      macDesktopControlEnabled,
+      ...input,
+    });
+  }
+
+  function noteCommandRoutingSent(peer: PeerState, features: SyncFeatureFlags): void {
+    const digest = features.commandRouting.actionsDigest;
+    if (digest) commandRoutingDigestBySocket.set(peer.ws, digest);
+  }
+
+  function supportsProjectSwitchInPlace(peer: PeerState): boolean {
+    return peer.metadata?.capabilities?.includes(SYNC_PROJECT_SWITCH_IN_PLACE_CAPABILITY) === true
+      && isReplicaSyncPeer(peer.metadata);
+  }
+
+  /**
+   * Tells a client which project and database this host serves on its socket.
+   * Returns false when it could not be sent; the caller must then not stream
+   * this database to the client.
+   */
+  function sendProjectHostChanged(peer: PeerState, requestId?: string | null): boolean {
+    if (!peer.metadata) return false;
+    const serverDbSiteId = args.db.sync.getSiteId();
+    const serverDbVersion = args.db.sync.getDbVersion();
+    const { features } = buildPeerHelloOkPayload(peer, {
+      peer: peer.metadata,
+      serverDbVersion,
+      serverDbSiteId,
+      projectCatalog: { projects: [] },
+      omitProjectCatalog: true,
+      runtimeChannelEnabled:
+        isRecordBackedSyncAuthKind(peer.authKind) && isRuntimeHostPairingRecord(peer.pairingRecord),
+      knownCommandRoutingDigest: commandRoutingDigestBySocket.get(peer.ws) ?? null,
+    });
+    const sent = sendRequired(peer, "project_host_changed", {
+      projectId: toOptionalString(args.projectId) ?? null,
+      rootPath: args.projectRoot,
+      serverDbSiteId,
+      serverDbVersion,
+      features,
+    } satisfies SyncProjectHostChangedPayload, requestId);
+    if (sent) noteCommandRoutingSent(peer, features);
+    return sent;
+  }
+
   /**
    * Adopt sockets handed off by the previous host service (plus any
    * connections that arrived while no host owned the shared listener). Peers
@@ -4418,10 +4532,26 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           // value can legitimately be ahead of anything recorded here.
           onCursorResolved: (info) => logPeerCursorRewound(snapshot.metadata?.deviceId ?? null, info),
         });
+        // First, and with no await since the peer was registered: everything
+        // below, and every batch from the pump, is about this host's database.
+        if (supportsProjectSwitchInPlace(peer) && !sendProjectHostChanged(peer)) {
+          // The client would credit this database to the previous one. Its
+          // reconnect gets a hello_ok that names the right one.
+          peer.relayAuthorization?.dispose();
+          peer.relayAuthorization = null;
+          peers.delete(peer);
+          try {
+            ws.close(4002, "Sync host changed projects");
+          } catch {
+            // ignore close failures
+          }
+          continue;
+        }
         // Restore live subscriptions so streaming does not silently stop for
         // a peer that never observes a disconnect. Sessions from a different
         // project simply no-op on this host; the phone that REQUESTED a
-        // project switch tears down its socket and re-subscribes on its own.
+        // project switch re-subscribes on its own, after `project_host_changed`
+        // or on a new socket.
         for (const sessionId of snapshot.subscribedSessionIds ?? []) {
           peer.subscribedSessionIds.add(sessionId);
         }
@@ -5558,6 +5688,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     return isRuntimeOnlySyncPeer(peer);
   }
 
+  /** Every outbound `changeset_batch` names the database its versions count in. */
+  function sendChangesetEnvelope(peer: PeerState, payload: SyncChangesetBatchPayload): boolean {
+    return send(peer, "changeset_batch", {
+      ...payload,
+      serverDbSiteId: args.db.sync.getSiteId(),
+    } satisfies SyncChangesetBatchPayload);
+  }
+
   function sendChangesetBatchPayload(
     peer: PeerState,
     payload: SyncChangesetBatchPayload,
@@ -5582,7 +5720,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         changes: payload.changes,
         compressionThresholdBytes,
       }))
-      : send(peer, "changeset_batch", payload);
+      : sendChangesetEnvelope(peer, payload);
     if (!sent) return null;
     batch.sentAtMs = Date.now();
     batch.attemptCount = 1;
@@ -5727,7 +5865,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     // The client rejects everything after a batch it did not apply; what was
     // sent behind this one is sent again once it is acked.
     peer.changesetBatchesInFlight = [];
-    const sent = send(peer, "changeset_batch", {
+    const sent = sendChangesetEnvelope(peer, {
       batchId: batch.batchId,
       reason: batch.reason,
       fromDbVersion: batch.fromDbVersion,
@@ -5851,6 +5989,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }, requestId);
       return;
     }
+    // The cursors from the hello are as old as the socket. The next host reads
+    // these when it adopts it, still clamped by its own delivery record.
+    const dbVersionBySite = normalizeDbVersionBySite(payload?.dbVersionBySite);
+    if (dbVersionBySite && peer.metadata && isReplicaSyncPeer(peer.metadata)) {
+      peer.metadata = { ...peer.metadata, dbVersionBySite };
+    }
     let result: SyncProjectSwitchResultPayload | null = null;
     // Which device moved this machine's hosted project: every other client
     // still on the old project is refused project-scoped requests after it.
@@ -5870,6 +6014,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         args.logger.warn("sync_host.project_switch_completion_failed", {
           message: completionError instanceof Error ? completionError.message : String(completionError),
         });
+      }
+      // No other host took this socket: the project was already hosted here, or
+      // the switch did not complete. Say so, or the client waits for a
+      // `project_host_changed` that never comes.
+      if (result.ok && !disposed && peers.has(peer) && supportsProjectSwitchInPlace(peer)) {
+        sendProjectHostChanged(peer, requestId);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -6153,6 +6303,21 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
   const stopHostGoingAwayListener = onHostGoingAwayChange(broadcastHostHealth);
 
   /**
+   * The update report's part of a status fingerprint, read at `nowMs`. The
+   * report's time is in it, so a second refusal with the same words still
+   * counts as news. The read is the cached one, and it never reads the app
+   * version: a report for a version that landed stays in the key, unchanged.
+   */
+  function brainStatusUpdateBlockKey(nowMs: number): string {
+    const block = readMachineUpdateBlock(() => null, nowMs);
+    if (!block) return "";
+    // A report dated ahead of this clock reads age 0 on every tick; its time
+    // would change each tick, so it is left out.
+    const reportedAtMs = block.ageMs > 0 ? nowMs - block.ageMs : "";
+    return `${block.targetVersion ?? ""}|${block.message ?? ""}|${block.holders.length}|${reportedAtMs}`;
+  }
+
+  /**
    * `periodic` is the 5 s timer. It paces relay peers: a frame through the
    * relay is not free, and a change reaches them through the other callers.
    */
@@ -6164,21 +6329,25 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     // that connects is sent a fresh status by its own handshake, so an idle
     // host should not pay for the build every five seconds.
     const sentAtMs = Date.now();
-    const recipients = [...peers].filter(
-      (peer) => peer.authenticated
-        && peer.ws.readyState === WebSocket.OPEN
-        && !(
-          options.periodic
-          && peer.transportOrigin === "relay-bridge"
-          && sentAtMs - peer.lastBrainStatusAtMs < RELAY_PEER_BRAIN_STATUS_INTERVAL_MS
-        ),
+    const openPeers = [...peers].filter((peer) => peer.authenticated && peer.ws.readyState === WebSocket.OPEN);
+    if (openPeers.length === 0) return;
+    // A new update report (a stopped update) goes to every peer on this tick,
+    // relay peers too: the asker waits on it.
+    const updateBlockKey = brainStatusUpdateBlockKey(sentAtMs);
+    const recipients = openPeers.filter(
+      (peer) => !(
+        options.periodic
+        && peer.transportOrigin === "relay-bridge"
+        && peer.lastBrainStatusFingerprint?.startsWith(`${updateBlockKey}:`)
+        && sentAtMs - peer.lastBrainStatusAtMs < RELAY_PEER_BRAIN_STATUS_INTERVAL_MS
+      ),
     );
     if (recipients.length === 0) return;
     // Runs from timers and event handlers alike; a failed build (the device
     // row write hit a disk I/O error) skips this status, never the process.
     try {
       const payload = buildBrainStatus();
-      const fingerprint = `${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
+      const fingerprint = `${updateBlockKey}:${payload.metrics.dbVersion}:${payload.metrics.runningSessionCount}:${payload.metrics.connectedPeerCount}:${payload.metrics.pendingChangesetPeerCount}:${payload.metrics.commandLedgerSize}:${payload.cloudRelayWssUrl ?? ""}:${payload.connectedPeers.map((p) => `${p.deviceId}:${p.dbVersion}:${p.syncLag}`).join(",")}`;
       for (const peer of recipients) {
         if (
           options.periodic
@@ -8789,6 +8958,19 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         }
         return;
       }
+      // Adoption has committed, but this socket has no RPC rights yet.
+      // Keep the auth deadline and require the normal paired proof, relay
+      // authorization and arbitration before registering a peer.
+      if (sealedAdoption && peer.transportOrigin === "relay-bridge" && hello.peer.capabilities?.includes(SYNC_ADOPTION_HANDOFF)) {
+        clearAdoptChallengeIssuancesAfterSuccessfulAuth(peer.remoteAddress);
+        send(peer.ws, "hello_ok", sealAdoptHelloOk(sealedAdoption, {
+          brain: readBrainMetadata(),
+          cloudRelayWssUrl: args.getCloudRelayWssUrl?.() ?? null,
+          ...(accountPairing ? { accountPairing } : {}),
+          pairedHelloAfterAdoption: true,
+        }), envelope.requestId);
+        return;
+      }
       peer.authenticated = true;
       ensureBotsEvents();
       peer.helloAcceptedAtMs = Date.now();
@@ -8852,44 +9034,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           lastPort: peer.remotePort,
         });
       }
-      const projectCatalog = await buildProjectCatalogPayload();
+      const omitProjectCatalog = rosterPeer || hello.peer.capabilities?.includes(SYNC_RPC_PROJECT_LIST) === true;
+      const projectCatalog = omitProjectCatalog ? { projects: [] } : await buildProjectCatalogPayload();
       if (!isPeerLifecycleCurrent(peer, lifecycleGeneration)) return;
-      const projectActionsEnabled = Boolean(
-        args.projectCatalogProvider?.browseDirectories
-          && args.projectCatalogProvider.getDefaultParentDir
-          && args.projectCatalogProvider.openProject
-          && args.projectCatalogProvider.createProject
-          && args.projectCatalogProvider.cloneProject
-          && args.projectCatalogProvider.listMyGitHubRepos,
-      );
-      const helloOkPayload = buildSyncHostHelloOkPayload({
+      const helloOkPayload = buildPeerHelloOkPayload(peer, {
         peer: hello.peer,
-        brain: readBrainMetadata(),
         serverDbVersion,
         serverDbSiteId: ownSiteId,
-        heartbeatIntervalMs,
-        pollIntervalMs,
         compression: negotiatedCompression,
-        chunkedEnvelopes: hello.peer.capabilities?.includes(SYNC_CHUNKED_ENVELOPES_CAPABILITY) === true,
         projectCatalog,
-        projectCatalogEnabled: Boolean(args.projectCatalogProvider),
-        projectActionsEnabled,
-        projectIconEnabled: Boolean(args.projectCatalogProvider?.setProjectIcon),
-        crossProjectChatEnabled: Boolean(args.foreignChatProvider),
-        rosterEnabled: rosterFanout.enabled,
-        remoteCommandSupportedActions: remoteCommandService.getSupportedActions(),
-        remoteCommandDescriptors: remoteCommandService.getDescriptors(),
-        localCommandDescriptors: localPresenceCommandDescriptors,
-        compressionThresholdBytes,
-        maxProjectCatalogEnvelopeBytes,
-        cloudRelayWssUrl: args.getCloudRelayWssUrl?.() ?? null,
         relayAuthorization: peer.relayAuthorization?.metadata() ?? null,
-        connectionTransport: syncConnectionTransportForOrigin(peer.transportOrigin),
-        terminalInputAckEnabled: true,
-        rosterTerminalEnabled: Boolean(args.projectScopes),
-        attachmentUploadEnabled,
-        macDesktopStreamEnabled,
-        macDesktopControlEnabled,
         // Runtime RPC channel + port-forward are desktop-runtime-host only,
         // even after successful pairing (phones/browsers stay on the mobile
         // command allowlist).
@@ -8897,7 +9051,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           isRecordBackedSyncAuthKind(auth.kind) && isRuntimeHostPairingRecord(authenticatedPairingRecord),
         accountPairing,
         knownCommandRoutingDigest: hello.commandRoutingDigest ?? null,
-        omitProjectCatalog: rosterPeer,
+        omitProjectCatalog,
         // A sealed (account adoption) hello is a one-off socket: run nothing.
         pipelinedHelloAccepted: sealedAdoption ? 0 : (hello.pipelined?.length ?? 0),
         knownProjectCatalogDigest: hello.projectCatalogDigest ?? null,
@@ -8917,6 +9071,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         helloOkSent = send(peer.ws, "hello_ok", helloOkPayload, envelope.requestId);
       }
       if (helloOkSent) {
+        noteCommandRoutingSent(peer, helloOkPayload.features);
         reportPeerAccepted({
           logger: args.logger,
           hello,

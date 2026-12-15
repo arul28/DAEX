@@ -10,7 +10,7 @@ import { passwordFillTarget } from "../../../shared/passwordFillTarget";
 import { generateSitePassword } from "../../../../../ade-cli/src/services/passwords/passwordCrypto";
 import type { MessagesIntegrationService } from "../messagesIntegration/messagesIntegrationService";
 import type { ReadRecentMessagesOptions } from "../messages";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -106,6 +106,8 @@ import type {
   BuiltInBrowserFindInPageResult,
   BuiltInBrowserReadTextArgs,
   BuiltInBrowserReadTextResult,
+  BuiltInBrowserConsoleLogArgs,
+  BuiltInBrowserConsoleLogResult,
   BuiltInBrowserHoverArgs,
   BuiltInBrowserNetworkLogArgs,
   BuiltInBrowserNetworkLogEntry,
@@ -204,6 +206,7 @@ import {
   narrowPageHint,
   tabUsesRecordingViewport,
 } from "./builtInBrowserRecordingViewport";
+import { pageGuard, settlePage } from "./builtInBrowserSettle";
 import { createPanelRectSettler } from "./builtInBrowserPanelRectSettler";
 import { createUrlLoader, isAllowedNavigationUrl, normalizeBrowserUrl, urlForBrowserLog } from "./builtInBrowserNavigation";
 import {
@@ -649,6 +652,7 @@ type CdpInputMouseButton = "left" | "middle" | "right" | "none";
 type CapturedPixels = { shot: BuiltInBrowserScreenshot; image: Electron.NativeImage };
 
 type ActionEffectEntry = {
+  navigation?: "loading" | "ready";
   action: string;
   tracker: AgentActionEffectTracker;
   navigationApproval: { origin: string; state: "pending" | "allowed" | "blocked" } | null;
@@ -2542,6 +2546,12 @@ export function createBuiltInBrowserService(args: {
     ): Promise<BuiltInBrowserReadTextResult> {
       return serviceForInput(input, sourceWindow).readText(input);
     },
+    getConsoleLog(
+      input: BuiltInBrowserConsoleLogArgs = {},
+      sourceWindow?: BrowserWindow | null,
+    ): Promise<BuiltInBrowserConsoleLogResult> {
+      return serviceForInput(input, sourceWindow).getConsoleLog(input);
+    },
     /**
      * Give the OS keyboard back to the window's own renderer.
      *
@@ -3008,7 +3018,9 @@ function createBuiltInBrowserWindowService(args: {
   let lastEmittedStatusKey: string | null = null;
   let lastStatusEmitAtMs = Number.NEGATIVE_INFINITY;
   let statusEmitTimer: ReturnType<typeof setTimeout> | null = null;
-  let restoringTabs = false;
+  // attachToWindow can emit status while profile migration is still running.
+  // Protect saved tabs from that first empty status until restore settles.
+  let restoringTabs = Boolean(args.restoredState?.tabs.length);
   let disposed = false;
   const tabsByWebContentsId = new Map<number, BrowserTabState>();
   const configuredWebContents = new WeakSet<WebContents>();
@@ -3053,6 +3065,9 @@ function createBuiltInBrowserWindowService(args: {
   };
 
   const emitStatus = (): void => {
+    // Async teardown (including stopInspect) can finish after dispose
+    // cleared the tabs. Never publish or persist that empty session.
+    if (disposed) return;
     cancelPendingStatusEmit();
     lastStatusEmitAtMs = Date.now();
     // Before the status is built: a claim, release or recording edge that got
@@ -4277,7 +4292,7 @@ function createBuiltInBrowserWindowService(args: {
    * waiting and fails with what the page asks for and what to do, and the
    * sign-in stays open for the person (`withHttpAuthGuard`).
    */
-  const withDialogGuard = async <T>(tab: BrowserTabState, fn: () => Promise<T>): Promise<T> => {
+  const withDialogGuard = async <T>(tab: BrowserTabState, fn: () => Promise<T>, dialogs?: string[][]): Promise<T> => {
     const wc = tab.webContents;
     return withTemporaryDebugger(wc, async () => withHttpAuthGuard(tab, async () => {
       await sendDebuggerCommand(wc, "Page.enable");
@@ -4286,6 +4301,7 @@ function createBuiltInBrowserWindowService(args: {
         const type = typeof params.type === "string" ? params.type : "alert";
         const accept = type === "alert" || type === "beforeunload";
         const message = typeof params.message === "string" ? params.message.slice(0, 500) : null;
+        if (dialogs && dialogs.length < 16) dialogs.push([type, "", message?.slice(0, 160) ?? ""]);
         void sendDebuggerCommand(wc, "Page.handleJavaScriptDialog", { accept })
           .then(() => {
             logger()?.info("built_in_browser.dialog_answered", { tabId: tab.id, type, accept, message });
@@ -4318,6 +4334,15 @@ function createBuiltInBrowserWindowService(args: {
       });
     });
 
+  const activeBatchDialogs = new WeakMap<object, string[][]>();
+  const readPageGuard = (tab: BrowserTabState, input: object, expected?: string) =>
+    pageGuard(input, (source) => evaluateInTab(cdpEvaluateDeps, tab.webContents, source, "Batch guard failed."), expected);
+  const checkDispatch = async (tab: BrowserTabState, input: object) => {
+    if (!("batchGuard" in input) || typeof input.batchGuard !== "string") return;
+    await readPageGuard(tab, input);
+    if (activeBatchDialogs.get(input)?.length) throw new Error("JavaScript dialog opened before dispatch.");
+  };
+
   const runTracedAgentAction = async (
     tab: BrowserTabState,
     action: string,
@@ -4348,7 +4373,10 @@ function createBuiltInBrowserWindowService(args: {
       // drops synthesized input to it: a click found its element, was sent,
       // and nothing happened. Hold the tab parked (attached, off screen) for
       // the whole action, as observe already does for its screenshot.
-      const result = await withCaptureSurface(tab, () => withDialogGuard(tab, fn));
+      const dialogs: string[][] = [];
+      const guarded = "batchGuard" in input && typeof input.batchGuard === "string";
+      if (guarded) activeBatchDialogs.set(input, dialogs);
+      const result = await withCaptureSurface(tab, () => withDialogGuard(tab, fn, guarded ? dialogs : undefined));
       const trace = finishActionTrace(tab, traceDraft, "ok", {
         sessionId: sessionEntry?.id ?? null,
         observationId: result.observation?.id ?? null,
@@ -4356,6 +4384,7 @@ function createBuiltInBrowserWindowService(args: {
       touchSession(sessionEntry, { lastTraceEntryId: trace.id });
       return {
         ...result,
+        ...(dialogs.length ? { batchDialogs: dialogs } : {}),
         trace,
         session: sessionEntry ? sessionSnapshot(sessionEntry) : result.session,
       };
@@ -4367,6 +4396,7 @@ function createBuiltInBrowserWindowService(args: {
       touchSession(sessionEntry, { lastTraceEntryId: trace.id });
       throw error;
     } finally {
+      activeBatchDialogs.delete(input);
       if (inFlight) tab.agentActionsInFlight = Math.max(0, tab.agentActionsInFlight - 1);
       tab.lastAgentInputAtMs = Date.now();
       if (actionEffectTrackers.get(tab) === effectEntry) actionEffectTrackers.delete(tab);
@@ -4801,9 +4831,16 @@ function createBuiltInBrowserWindowService(args: {
     // A sleeping tab sent anywhere new (an agent's navigate, a load from
     // elsewhere) is awake on that page: forget the remembered one, or status
     // would keep reporting it and the next wake would restore it over this.
+    wc.on("dom-ready", () => {
+      const tab = tabForWebContents(wc);
+      const action = tab && actionEffectTrackers.get(tab);
+      if (action?.navigation) action.navigation = "ready";
+    });
     wc.on("did-start-navigation", (details) => {
       if (!details.isMainFrame || details.isSameDocument || details.url === "about:blank") return;
       const tab = tabForWebContents(wc);
+      const action = tab && actionEffectTrackers.get(tab);
+      if (action) action.navigation = "loading";
       if (!tab?.sleeping) return;
       tab.sleeping = null;
       emitStatus();
@@ -7883,39 +7920,57 @@ function createBuiltInBrowserWindowService(args: {
     }
   };
 
+  async function waitForObservationPaint(tab: BrowserTabState): Promise<void> {
+    await withTimeout(tab.webContents.executeJavaScriptInIsolatedWorld(DEMO_VIEWPORT_ISOLATED_WORLD_ID, [{
+      code: "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+    }]), 500, "Observation paint timed out").catch((error) => {
+      logger()?.warn("built_in_browser.observation_paint_wait_failed", { tabId: tab.id, err: String(error) });
+    });
+  }
+
   async function observe(input: BuiltInBrowserObservationArgs = {}): Promise<BuiltInBrowserObservation> {
     const sessionEntry = sessionFromInput(input);
     const tab = await prepareTabCapability(input, {
       emptyMessage: "No active browser tab. Open a tab before observing.",
       consentReason: "The agent requested page content from this browser tab.",
     });
-    // One hold across the screenshot, the DOM read and the element map, so the
-    // view is parked once rather than parked and detached per capture.
-    const { screenshot, screenshotUnavailable, dom, elementMapScreenshot } = await withCaptureSurface(tab, async () => {
+    // Detached pages can stop running animation frames until reattached.
+    // Keep the surface alive through the read without taking a screenshot.
+    const resumeFrames = tabIsDetachedAndUnused(tab);
+    const capture = input.includeScreenshot !== false || input.requireScreenshot || input.includeElementMap || input.includeDataUrl || input.includeDom === false;
+    const readObservation = async () => {
+      if (!capture && resumeFrames && !tab.webContents.isDestroyed()) {
+        await waitForObservationPaint(tab);
+      }
+      const before = await readPageGuard(tab, input);
       let shot: BuiltInBrowserScreenshot | null = null;
       let unavailable: string | null = null;
-      try {
-        shot = await captureScreenshot({ tabId: tab.id });
-      } catch (error) {
-        // A DOM observation with no image is still useful to an agent, and a
-        // wait or action whose follow-up observation cannot capture has still
-        // done its job. Only a caller that needs the pixels (proof) fails here.
-        if (input.requireScreenshot === true || !isBuiltInBrowserCaptureUnavailableError(error)) throw error;
-        unavailable = error.message;
-        logger()?.warn("built_in_browser.observe_screenshot_unavailable", {
-          tabId: tab.id,
-          err: unavailable,
-        });
+      if (capture) {
+        try {
+          shot = await captureScreenshot({ tabId: tab.id });
+        } catch (error) {
+          // A DOM observation with no image is still useful to an agent, and a
+          // wait or action whose follow-up observation cannot capture has still
+          // done its job. Only a caller that needs the pixels (proof) fails here.
+          if (input.requireScreenshot === true || !isBuiltInBrowserCaptureUnavailableError(error)) throw error;
+          unavailable = error.message;
+          logger()?.warn("built_in_browser.observe_screenshot_unavailable", {
+            tabId: tab.id,
+            err: unavailable,
+          });
+        }
       }
       const effectTracker = actionEffectTrackers.get(tab)?.tracker ?? null;
       const snapshot = input.includeDom === false
         ? null
         : await readDomSnapshot(tab.webContents, input, effectTracker).catch((error) => {
+            if (!shot) throw new Error(`Browser DOM unavailable: ${error instanceof Error ? error.message : String(error)}`);
             logger()?.debug("built_in_browser.observe_dom_failed", {
               err: error instanceof Error ? error.message : String(error),
             });
             return null;
           });
+      if (!shot && !snapshot && input.includeDom !== false) throw new Error("Browser DOM unavailable: no snapshot returned.");
       // No base screenshot means no surface; the map capture would only spend
       // another timeout learning the same thing.
       const mapShot = input.includeElementMap && snapshot && shot
@@ -7926,8 +7981,11 @@ function createBuiltInBrowserWindowService(args: {
             return null;
           })
         : null;
-      return { screenshot: shot, screenshotUnavailable: unavailable, dom: snapshot, elementMapScreenshot: mapShot };
-    });
+      return { before, screenshot: shot, screenshotUnavailable: unavailable, dom: snapshot, elementMapScreenshot: mapShot };
+    };
+    const { before, screenshot, screenshotUnavailable, dom, elementMapScreenshot } = capture || resumeFrames
+      ? await withCaptureSurface(tab, readObservation)
+      : await ensureTabThawed(tab).then(readObservation);
     const diagnostics = input.includeDiagnostics === false ? null : snapshotDiagnostics(tab);
     const observation = await writeObservation(
       tab,
@@ -7939,6 +7997,8 @@ function createBuiltInBrowserWindowService(args: {
       sessionEntry?.id ?? null,
       screenshotUnavailable,
     );
+    const guard = await readPageGuard(tab, input, before);
+    if (guard) Object.assign(observation, { batchGuard: guard });
     touchSession(sessionEntry, { lastObservationId: observation.id });
     return observation;
   }
@@ -7989,7 +8049,8 @@ function createBuiltInBrowserWindowService(args: {
       const button = normalizeMouseButton(input.button);
       const clickCount = normalizeClickCount(input.clickCount);
       await withTemporaryDebugger(wc, async () => {
-        if (await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount })) return;
+        if (await clickInCrossSiteFrameAt(tab, { x, y }, { button, clickCount }, input)) return;
+        await checkDispatch(tab, input);
         await dispatchPageMouseEvent(tab, {
           type: "mousePressed",
           x,
@@ -8022,12 +8083,15 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     text: string,
     typing: ReturnType<typeof demoTypingPlan> | null,
-    options: { followFocusIntoFrames?: boolean } = {},
+    options: { followFocusIntoFrames?: boolean; input?: object } = {},
   ): Promise<void> {
     const wc = tab.webContents;
     await withTemporaryDebugger(wc, () => {
       const type = (sessionId: string | undefined) =>
-        typeDemoText(text, typing, (piece) => sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId));
+        typeDemoText(text, typing, async (piece) => {
+          if (options.input) await checkDispatch(tab, options.input);
+          return sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId);
+        });
       return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type) : type(undefined);
     });
   }
@@ -8041,7 +8105,7 @@ function createBuiltInBrowserWindowService(args: {
       // No label: what had focus is unknown, so the text may be a secret.
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { seconds: typing.seconds });
-      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true });
+      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, input });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -8064,6 +8128,7 @@ function createBuiltInBrowserWindowService(args: {
       const wc = tab.webContents;
       await withTemporaryDebugger(wc, () =>
         focusedFrameInput.withInputSession(wc, async (sessionId) => {
+          await checkDispatch(tab, input);
           await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.down, sessionId);
           await sendDebuggerCommand(wc, "Input.dispatchKeyEvent", events.up, sessionId);
         }));
@@ -8194,7 +8259,7 @@ function createBuiltInBrowserWindowService(args: {
       const element = await focusElementTarget(tab, input, { select: true, clear: true });
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(tab, input, "type", { element, label: demoTypedLabel(text, element), seconds: typing.seconds });
-      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true });
+      await insertTextForAction(tab, text, recording ? typing : null, { followFocusIntoFrames: true, input });
       emitStatus();
       return actionResult(tab, input);
     });
@@ -9203,11 +9268,13 @@ function createBuiltInBrowserWindowService(args: {
     tab: BrowserTabState,
     point: { x: number; y: number },
     options: { button: string; clickCount: number },
+    input?: object,
   ): Promise<boolean> =>
     pointFrameInput.withPointSession(tab.webContents, point, async (target) => {
       if (!target) return false;
       const { x, y } = target.point;
       await dispatchPageMouseEvent(tab, { type: "mouseMoved", x, y, button: "none" }, target.sessionId);
+      if (input) await checkDispatch(tab, input);
       await dispatchPageMouseEvent(tab, { type: "mousePressed", x, y, ...options }, target.sessionId);
       await dispatchPageMouseEvent(tab, { type: "mouseReleased", x, y, ...options }, target.sessionId);
       return true;
@@ -9263,13 +9330,15 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser element target requires selector, text, testId, elementIndex, or handle.");
     }
     const tracker = actionEffectTrackers.get(tab)?.tracker;
+    const locate = await elementLocatePayloadForInput(tab, input);
+    await checkDispatch(tab, input);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       focus: true,
       select: options.select === true,
       clear: options.clear === true,
       editableRequired: options.clear === true,
-      locate: await elementLocatePayloadForInput(tab, input),
+      locate,
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
@@ -9408,10 +9477,6 @@ function createBuiltInBrowserWindowService(args: {
     input: BuiltInBrowserAgentActionArgs,
   ): Promise<BuiltInBrowserAgentActionResult> => {
     const sessionEntry = sessionFromInput(input);
-    if (input.observe !== false) {
-      const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
-      if (waitMs > 0) await delay(waitMs);
-    }
     // The action already ran. An observation that fails after it (a full
     // disk, a scratch folder it cannot make) must not turn it into a failure:
     // the agent would run it again, and a second click is a second submit.
@@ -9419,7 +9484,38 @@ function createBuiltInBrowserWindowService(args: {
     let observationError: string | null = null;
     if (input.observe !== false) {
       try {
-        observation = await observe({ ...input, tabId: tab.id });
+        const action = actionEffectTrackers.get(tab);
+        const wc = tab.webContents;
+        if (input.waitAfterMs == null) {
+          await settlePage((source) => evaluateInTab(cdpEvaluateDeps, wc, source, "Page changed during settle."))
+            .catch((error) => logger()?.debug("built_in_browser.settle_interrupted", { err: String(error) }));
+        } else {
+          const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
+          if (waitMs > 0) await delay(waitMs);
+        }
+        if (action?.navigation && (!action.navigationApproval || action.navigationApproval.state === "allowed") && !wc.isDestroyed() && input.waitAfterMs !== 0) {
+          // Do not read the outgoing document. Bound the wait for failed
+          // loads and background tabs whose animation frames are throttled.
+          if (action.navigation === "loading") {
+            await new Promise<void>((resolve) => {
+              const finish = () => {
+                clearTimeout(timer);
+                wc.removeListener("dom-ready", finish);
+                wc.removeListener("did-stop-loading", finish);
+                wc.removeListener("destroyed", finish);
+                resolve();
+              };
+              const timer = setTimeout(finish, 3000);
+              wc.once("dom-ready", finish);
+              wc.once("did-stop-loading", finish);
+              wc.once("destroyed", finish);
+            });
+          }
+          if (!wc.isDestroyed()) {
+            await waitForObservationPaint(tab);
+          }
+        }
+        observation = await observe({ ...input, tabId: tab.id, ...("batchGuard" in input ? { batchGuard: true } : {}) });
       } catch (error) {
         observationError = error instanceof Error ? error.message : String(error);
         logger()?.warn("built_in_browser.action_observation_failed", { tabId: tab.id, err: observationError });
@@ -9466,7 +9562,7 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser observations are unavailable because no scratch root is configured.");
     }
     const keepCount = normalizeObservationKeepCount(input.keepCount);
-    const id = `obs-${Date.now()}-${randomUUID()}`;
+    const id = `obs-${Date.now()}-${randomBytes(9).toString("base64url")}`;
     const dir = observationDirectory(tab);
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
@@ -9522,7 +9618,7 @@ function createBuiltInBrowserWindowService(args: {
         deletedCount: 0,
       },
     };
-    await fs.writeFile(jsonPath, `${JSON.stringify({ ...observation, filePath, relativePath }, null, 2)}\n`, "utf8");
+    await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     observation.cleanup = await pruneObservationDirectory(dir, keepCount);
     void pruneObservationCacheRoot(
       path.join(observationRootPath!, sanitizeObservationPathSegment(args.collection.key)),
@@ -9532,7 +9628,7 @@ function createBuiltInBrowserWindowService(args: {
         err: error instanceof Error ? error.message : String(error),
       });
     });
-    await fs.writeFile(jsonPath, `${JSON.stringify(observation, null, 2)}\n`, "utf8");
+    await fs.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     return observation;
   };
 
@@ -9550,13 +9646,14 @@ function createBuiltInBrowserWindowService(args: {
       .filter((tab) => tab.openedBy !== "chat" || tab.keptByPerson === true)
       .slice(0, tabLimit());
     if (saved.length === 0) {
+      restoringTabs = false;
       logger()?.info("built_in_browser.tabs_restore_skipped", {
         collectionKey: args.collection.key,
         droppedAgentTabCount: restored.tabs.length,
       });
+      emitStatus();
       return;
     }
-    restoringTabs = true;
     const activeIndex = activeSaved ? saved.indexOf(activeSaved) : -1;
     const resolvedActiveIndex = activeIndex >= 0 ? activeIndex : 0;
     const restoredTabs = saved.map((entry, index) => {
@@ -9807,6 +9904,7 @@ function createBuiltInBrowserWindowService(args: {
     findInPage: tabCapabilities.findInPage,
     stopFindInPage: tabCapabilities.stopFindInPage,
     readText: tabCapabilities.readText,
+    getConsoleLog: tabCapabilities.getConsoleLog,
     setDevTools: tabCapabilities.setDevTools,
     setNetworkLogging: tabCapabilities.setNetworkLogging,
     getNetworkLog: tabCapabilities.getNetworkLog,

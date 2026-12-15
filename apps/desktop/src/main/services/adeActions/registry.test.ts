@@ -102,6 +102,42 @@ describe("runtime domain services behind the allowlist", () => {
     }
   });
 
+  it("reads and writes scout groups as account data, and keeps deleting a scout off registryWrite", () => {
+    const adeDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-bots-groups-"));
+    try {
+      const account = { adeDir, relay: null, getAccountUserId: () => "user_owner", getDeviceId: () => "this-machine" };
+      const settings = createAccountSettingsStore(account);
+      const services = getAdeActionDomainServices({ accountSettingsStore: settings } as never);
+      const bots = services.bots as Record<string, (...args: unknown[]) => unknown>;
+      const botId = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+      const createdAt = "2026-12-15T00:00:00.000Z";
+      expect(bots.registryWrite!({ write: {
+        part: "bot",
+        botId,
+        value: { v: 1, id: botId, kind: "bot", name: "Release", look: { animal: "fox", color: "orange" }, createdAt, createdBy: { kind: "person" } },
+      } })).toEqual({ saved: true });
+      const groups = { v: 1, groups: [{ id: "grp_release01", name: "Release", members: [botId] }] };
+
+      expect(bots.registryWrite!({ write: { part: "groups", value: groups } })).toEqual({ saved: true });
+      expect((bots.list!() as { groups: unknown }).groups).toEqual(groups.groups);
+      expect(settings.get("all", "bots.groups")).toEqual(groups);
+
+      // A delete write through the agent-facing registryWrite refuses and writes nothing.
+      const deletedAt = createdAt;
+      const recordBefore = settings.get("all", `bots.bot.${botId}`);
+      for (const write of [
+        { part: "deleted", botId, value: { v: 1, deletedAt } },
+        { part: "bot", botId, value: { v: 1, id: botId, kind: "bot", name: "Gone", look: { animal: "fox", color: "orange" }, createdAt: deletedAt, createdBy: { kind: "person" }, deletedAt } },
+      ]) {
+        expect(() => bots.registryWrite!({ write })).toThrow(/Only the user deletes/);
+      }
+      expect(settings.get("all", `bots.deleted.${botId}`)).toBeUndefined();
+      expect(settings.get("all", `bots.bot.${botId}`)).toEqual(recordBefore);
+    } finally {
+      fs.rmSync(adeDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps proof ingestion off the action domain so owner and caller-root validation cannot be skipped", () => {
     // `ade actions call computer_use_artifacts.ingest` used to reach the broker
     // directly, past `validateComputerUseOwnerClaims` and the authorized

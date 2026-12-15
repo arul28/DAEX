@@ -973,10 +973,12 @@ export function WebClientRoot({
       if (ownedLinkTarget) takeCloudLink();
       const cloudLink = ownedLinkTarget ? null : peekCloudLink();
       const githubReturn = peekGithubReturn();
-      const githubCloudReturn = githubReturn?.status === "ok" && hasGithubCloudConnectIntent();
+      // Back from GitHub to Home after a free-plan cloud hold: Home's cloud-launch
+      // card. A connect started anywhere else (a chat's draft, Settings) comes back
+      // there through the usual restore, with its toast.
+      const githubCloudReturn = githubReturn?.status === "ok" && hasGithubCloudConnectIntent()
+        && (path === "/" || path === WELCOME_PATH) && !window.location.search;
       if (githubCloudReturn) {
-        // Returning from GitHub App OAuth after a free-plan cloud hold: land
-        // directly on Home's cloud-launch surface rather than staying in Settings.
         clearPendingTarget();
         initialPath = WELCOME_PATH;
       } else if (ownedLinkTarget) {

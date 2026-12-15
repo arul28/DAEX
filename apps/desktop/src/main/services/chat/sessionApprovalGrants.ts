@@ -17,11 +17,14 @@ export function sessionApprovalGrantKey(request: PendingInputRequest | null | un
     }
     if (typeof meta.grantRoot === "string" && meta.grantRoot.trim()) return `codex:file_root:${meta.grantRoot}`;
     // Like Codex's own "don't ask again for these files": the same set of files.
+    // A list this build could not read whole names no set: a later request may
+    // hold a file this one did not show, so never remember or reuse it.
     const paths = Array.isArray(meta.paths) ? meta.paths.filter((entry): entry is string => typeof entry === "string") : [];
-    if (paths.length) return `codex:file_change:${JSON.stringify([...new Set(paths)].sort())}`;
+    if (paths.length && meta.pathsComplete !== false) return `codex:file_change:${JSON.stringify([...new Set(paths)].sort())}`;
     return null;
   }
   if (request.source === "opencode" && typeof meta.type === "string") {
+    if (meta.persistenceSupported !== true) return null;
     // An ask that names no resource names nothing to match: no grant.
     const resources = Array.isArray(meta.resources) ? meta.resources.filter((entry): entry is string => typeof entry === "string") : [];
     if (!resources.length) return null;

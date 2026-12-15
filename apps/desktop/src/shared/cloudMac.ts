@@ -122,7 +122,9 @@ function macRateNowMilli(offer: Pick<CloudMacOffer, "creditMilliPerMinute" | "ad
 /**
  * How long `leftMilli` lasts on a Mac at the price paid now (the ad price
  * while ads are on), rounded down: "1 h 40 min", "45 min", "20 h", "0 min".
- * Pass every credit the person can spend (`cloudHoursLeftMilli`).
+ * Pass every credit the person can spend (`cloudHoursLeftMilli`), or the
+ * credits a screen shows (`cloudHoursShownMilli`, with the free ones that
+ * turn on with GitHub).
  */
 export function cloudMacTimeAt(
   offer: Pick<CloudMacOffer, "creditMilliPerMinute" | "adCreditMilliPerMinute">,

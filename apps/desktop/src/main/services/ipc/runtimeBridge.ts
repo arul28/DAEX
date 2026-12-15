@@ -169,6 +169,7 @@ import {
 } from "./runtimeEventSubscriptionRegistry";
 import { validateAttachmentSourcePath } from "./attachmentSourcePathGuard";
 import { BRAND } from "../../../shared/brand";
+import { MACHINE_UPDATE_DOWNLOAD_GRACE_MS, MACHINE_UPDATE_INSTALL_GRACE_MS } from "../../../shared/machineUpdating";
 import { newClientSendId } from "../../../shared/adeCloud/chatQueue";
 import { BOTS_CALL_METHOD, createBotCallRouter, type BotCallRouterDeps } from "../bots/botCallRouter";
 import { createBotChatEventBridge, registerBotChatEventIpc } from "../bots/botChatEventBridge";
@@ -2331,6 +2332,28 @@ export function registerRuntimeBridge({
     },
   );
 
+  /**
+   * An update the machine accepted and is still landing: its block report is
+   * read while it lands, so a refusal after the answer ends the wait here
+   * (`watchHostUpdateBlock`). As long as the renderer's grace for it
+   * (`machineUpdateGraceMs`).
+   */
+  const watchAcceptedMachineUpdate = (
+    targetId: string,
+    sentAtMs: number,
+    result: RemoteRuntimeUpdateAndRestartResult,
+  ): RemoteRuntimeUpdateAndRestartResult => {
+    const pendingVersion = result.ok ? result.pendingVersion?.trim() || null : null;
+    if (pendingVersion) {
+      remoteConnectionService.watchHostUpdateBlock(targetId, {
+        forMs: result.updateApplied === false ? MACHINE_UPDATE_DOWNLOAD_GRACE_MS : MACHINE_UPDATE_INSTALL_GRACE_MS,
+        sentAtMs,
+        targetVersion: pendingVersion,
+      });
+    }
+    return result;
+  };
+
   handle(
     IPC.remoteRuntimeUpdateAndRestart,
     async (
@@ -2365,7 +2388,9 @@ export function registerRuntimeBridge({
           timeoutMs: REMOTE_MACHINE_UPDATE_TIMEOUT_MS,
         });
       }
-      return await remoteConnectionService.callMachineMethod<
+      // Before the send: a refusal written while the answer travels back belongs to it.
+      const sentAtMs = Date.now();
+      return watchAcceptedMachineUpdate(target.id, sentAtMs, await remoteConnectionService.callMachineMethod<
         RemoteRuntimeUpdateAndRestartResult
       >(
         target.id,
@@ -2386,7 +2411,7 @@ export function registerRuntimeBridge({
           timeoutMs: REMOTE_MACHINE_UPDATE_TIMEOUT_MS,
           retryOnConnectionError: false,
         },
-      );
+      ));
     },
   );
 
@@ -2412,7 +2437,8 @@ export function registerRuntimeBridge({
         );
       }
       try {
-        return await remoteConnectionService.callMachineMethod<RemoteRuntimeUpdateAndRestartResult>(
+        const sentAtMs = Date.now();
+        return watchAcceptedMachineUpdate(target.id, sentAtMs, await remoteConnectionService.callMachineMethod<RemoteRuntimeUpdateAndRestartResult>(
           target.id,
           "machine.switchUpdateTrack",
           {
@@ -2425,7 +2451,7 @@ export function registerRuntimeBridge({
           // As `updateAndRestart`: the install and restart drop the connection,
           // and a silent retry would run the switch a second time.
           { timeoutMs: REMOTE_MACHINE_UPDATE_TIMEOUT_MS, retryOnConnectionError: false },
-        );
+        ));
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!isPeerMissingMethodMessage(message)) throw error;

@@ -78,7 +78,7 @@ import { createTrackFeedPolicy } from "./updateTrackFeed";
 import type { LatestByTrackReader } from "../../../shared/latestByTrack";
 import type { UpdateTrackSwitchResult } from "../../../shared/types";
 import { InstallOnQuitDeferredError } from "./installOnQuit";
-import { captureError } from "../../../shared/sentry/capture";
+import { captureError, setSentryUpdateRingResolver } from "../../../shared/sentry/capture";
 import {
   createRecentInteractionBlocker,
   createTrueIdleGate,
@@ -407,7 +407,7 @@ type CreateAutoUpdateServiceArgs = {
    */
   beforeQuitAndInstall?: (
     resumeChats: boolean,
-    options: { closeAfterInstall: boolean; automaticInstall?: boolean },
+    options: { closeAfterInstall: boolean; automaticInstall?: boolean; requestedRemotely?: boolean },
   ) => void | Promise<UpdateInterruptedChat[] | void>;
   /** Asks this desktop's owned runtime child to shut down before the app quits. */
   stopOwnedRuntimeCooperatively?: (options?: { closeAdmission?: boolean }) => Promise<void>;
@@ -1279,6 +1279,8 @@ export function createAutoUpdateService({
   );
   let accountManagedTrack = false;
   let currentRing: string | null = null;
+  // Updater events in Sentry say which rollout ring this account is in.
+  setSentryUpdateRingResolver(() => currentRing);
   let rolloutHalted: { reason: string | null } | null = null;
   let compatHold: { target: UpdateTrack; reason: string } | null = null;
   let revokedReleases: TrafficCopRevokedRelease[] = [];
@@ -3728,8 +3730,10 @@ export function createAutoUpdateService({
         return false;
       }
       // Saving drafts can take seconds. The brain is still reachable until apply.
-      if (automatic) {
-        const blocker = await findBlockingCriticalSafety();
+      // A person confirmed a remote update with its running chats listed, so
+      // only unsaved edits and dictation hold it.
+      if (automatic || options.requestedRemotely) {
+        const blocker = await findBlockingCriticalSafety(automatic ? automaticBlockers : criticalBlockersList);
         if (blocker) {
           captureAutoApplyDeferred(blocker);
           patchSnapshot({ ...readySnapshot, autoApplyPending: null });
@@ -3919,12 +3923,12 @@ export function createAutoUpdateService({
       if (!preflightSpace("install", installTargetPath)) {
         return await abortInstall("install_preflight_failed", installReadySnapshot);
       }
-      if (options.automaticInstall) {
+      if (options.automaticInstall || options.requestedRemotely) {
         // The feed refresh and archive restore above can take several seconds;
         // re-check before any destructive prepare step so work or edits started
         // in the meantime are never silently discarded.
         let deferOutcome: AutoApplyDeferOutcome | null = null;
-        if (autoUpdatePreferences.onlyWhenIdle) {
+        if (options.automaticInstall && autoUpdatePreferences.onlyWhenIdle) {
           const evaluation = await trueIdleGate.evaluate();
           if (evaluation.error !== undefined) {
             logger.warn("autoUpdate.prepare_activity_check_failed", {
@@ -3941,7 +3945,8 @@ export function createAutoUpdateService({
             deferOutcome = mapIdleBlockerToDeferOutcome(evaluation.blockedBy, evaluation.reason);
           }
         } else {
-          deferOutcome = await findBlockingCriticalSafety();
+          // Running chats hold only an automatic install; a remote one continues them.
+          deferOutcome = await findBlockingCriticalSafety(options.automaticInstall ? automaticBlockers : criticalBlockersList);
         }
         if (deferOutcome) {
           autoApplyDeferred = true;
@@ -3958,6 +3963,7 @@ export function createAutoUpdateService({
           Promise.resolve(beforeQuitAndInstall?.(resumeChats, {
             closeAfterInstall: options.closeAfterInstall === true,
             ...(options.automaticInstall ? { automaticInstall: true } : {}),
+            ...(options.requestedRemotely ? { requestedRemotely: true } : {}),
           })),
           "install",
           `${BRAND.NAME} could not prepare to quit for the update. Try again.`,
@@ -3989,7 +3995,7 @@ export function createAutoUpdateService({
         return await abortInstall("prepare_failed", installReadySnapshot);
       }
       if (!matchesApprovedVersion()) return await abortInstall("refresh_failed", cloneSnapshot(snapshot));
-      if (options.automaticInstall) {
+      if (options.automaticInstall || options.requestedRemotely) {
         // The service brain has already stopped. main checks it immediately
         // before that stop, so only local blockers can be sampled here.
         const postPrepareBlocker = await findBlockingCriticalSafety(criticalBlockersList);

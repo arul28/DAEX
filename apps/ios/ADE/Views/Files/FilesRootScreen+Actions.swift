@@ -1,6 +1,6 @@
 import SwiftUI
 
-extension FilesRootScreen {
+extension FilesRootContent {
   var filesStatus: SyncDomainStatus {
     syncService.status(for: .files)
   }
@@ -21,15 +21,17 @@ extension FilesRootScreen {
   }
 
   var canUseLiveFileActions: Bool {
-    filesStatus.phase == .ready && syncService.connectionState == .connected
+    if let workspace = selectedWorkspace, workspace.machineName != nil {
+      if let parsed = workParseRemoteLaneId(workspace.id) {
+        return syncService.machineFleet?.isLive(parsed.machineKey) == true
+      }
+      return true
+    }
+    return syncService.connectionState == .connected && syncService.projectHostIsLive
   }
 
   var needsRepairing: Bool {
     syncService.activeHostProfile == nil && !workspaces.isEmpty
-  }
-
-  var isLoadingSkeleton: Bool {
-    filesStatus.phase == .hydrating || filesStatus.phase == .syncingInitialData
   }
 
   @MainActor
@@ -42,19 +44,29 @@ extension FilesRootScreen {
     }
   }
 
-  /// Lists the workspaces. The phone's cached list paints first; `live`
-  /// then asks this machine, then the other live machines (in parallel, each
-  /// slow or failing one adds nothing), repainting as each answers. Without
-  /// `live` (a projection bump) only the cache is re-read.
+  /// Re-reads only the phone's cached workspaces after a local projection bump
+  /// without asking any machine (so projection writes can never loop).
   @MainActor
-  func reload(refreshRemote: Bool = false, live: Bool = true) async {
-    if !live || localWorkspaces.isEmpty {
+  func reloadCachedWorkspaces() async {
+    let requestedProjectId = syncService.activeProjectId
+    let cached = await syncService.cachedFilesWorkspaces()
+    guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
+    applyWorkspaces(local: cached, localLanes: nil, final: hasLoadedWorkspaces)
+  }
+
+  /// Lists the workspaces. The phone's cached list paints first, then asks this
+  /// machine and the other live machines (in parallel, each slow or failing one
+  /// adds nothing), repainting as each answers.
+  @MainActor
+  func reload(refreshRemote: Bool = false) async {
+    let requestedProjectId = syncService.activeProjectId
+    if localWorkspaces.isEmpty {
       let cached = await syncService.cachedFilesWorkspaces()
-      if !cached.isEmpty || !live {
-        applyWorkspaces(local: cached, localLanes: nil, final: !live && hasLoadedWorkspaces)
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
+      if !cached.isEmpty {
+        applyWorkspaces(local: cached, localLanes: nil, final: false)
       }
     }
-    guard live else { return }
     let previousSelectedWorkspaceId = selectedWorkspaceId
     do {
       if refreshRemote {
@@ -63,17 +75,22 @@ extension FilesRootScreen {
       async let loadedLanesTask = syncService.fetchLanes()
       let loadedWorkspaces = try await syncService.listWorkspaces()
       let loadedLanes = (try? await loadedLanesTask) ?? localLanes
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
       applyWorkspaces(local: loadedWorkspaces, localLanes: loadedLanes, final: false)
       if errorMessage != nil {
         errorMessage = nil
       }
+    } catch is CancellationError {
+      return
     } catch {
-      let message = error.localizedDescription
+      guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
+      let message = SyncUserFacingError.message(for: error)
       if errorMessage != message {
         errorMessage = message
       }
     }
     let remote = await filesRemoteMachineWorkspaces(syncService: syncService)
+    guard !Task.isCancelled, syncService.activeProjectId == requestedProjectId else { return }
     if remoteWorkspaces != remote.workspaces { remoteWorkspaces = remote.workspaces }
     if remoteLanes != remote.lanes { remoteLanes = remote.lanes }
     applyWorkspaces(local: localWorkspaces, localLanes: nil, final: true)

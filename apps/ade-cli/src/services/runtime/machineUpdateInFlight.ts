@@ -35,3 +35,8 @@ export function joinOrStartMachineUpdate(
   run.then(clear, clear);
   return run;
 }
+
+/** Whether an "Update & restart" run is in flight in this process (the clean idle exit waits for it). */
+export function isMachineUpdateInFlight(): boolean {
+  return inFlight != null;
+}

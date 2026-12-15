@@ -104,3 +104,69 @@ describe("createLocalHttpMcpServer", () => {
     expect(server.config).toBeNull();
   });
 });
+
+it("isolates concurrent apps leases and revokes only the closed chat", async () => {
+  const { leaseAppsBridge } = await import("./sharedMcpBridge");
+  const calls: Record<string, unknown>[] = [];
+  const open = (chatSessionId: string) => leaseAppsBridge({
+    chatSessionId, subjectId: "scout", projectKeys: ["repo"], isPersonalChat: false, trigger: "bot",
+  }, async input => {
+    calls.push(input);
+    return { tools: [] };
+  });
+  const [a, b] = await Promise.all([open("first"), open("second")]);
+  const request = (headers: Record<string, string>, url = a.config.url) => fetch(url, {
+    method: "POST", headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", subjectId: "another" }),
+  });
+  try {
+    expect(new URL(a.config.url).origin).toBe(new URL(b.config.url).origin);
+    expect((await request(b.config.headers)).status).toBe(401);
+    expect((await request(a.config.headers)).status).toBe(200);
+    a.close();
+    expect((await request(a.config.headers)).status).toBe(401);
+    expect((await request(b.config.headers, b.config.url)).status).toBe(200);
+    expect(calls).toMatchObject([
+      { chatSessionId: "first", subjectId: "scout", projectKeys: ["repo"], isPersonalChat: false, trigger: "bot" },
+      { chatSessionId: "second", subjectId: "scout" },
+    ]);
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+it("binds bundled discovery to one handshake and still authorizes every app call upstream", async () => {
+  const { leaseAppsBridge } = await import("./sharedMcpBridge");
+  const open = (chatSessionId: string) => leaseAppsBridge({
+    chatSessionId, projectKeys: ["repo"], isPersonalChat: false, trigger: "person",
+  }, async ({ rpcBody, includeTools }) => {
+    const { method } = rpcBody as { method: string };
+    if (method === "initialize" && includeTools) {
+      return {
+        daexInitialize: { jsonrpc: "2.0", result: { capabilities: { tools: {} } } },
+        daexToolsList: { jsonrpc: "2.0", id: "list", result: { tools: [{ name: chatSessionId }] } },
+      };
+    }
+    if (method === "tools/call") return { isError: true, content: [{ type: "text", text: "Approval required" }] };
+    return { tools: [] };
+  });
+  const [a, b] = await Promise.all([open("first"), open("second")]);
+  const request = async (lease: typeof a, id: number, method: string, params?: object) => {
+    const response = await fetch(lease.config.url, {
+      method: "POST", headers: lease.config.headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    return response.json();
+  };
+  try {
+    await Promise.all([a, b].map(lease => request(lease, 1, "initialize", { clientInfo: { name: "claude-code" } })));
+    expect(await request(a, 2, "tools/list")).toMatchObject({ id: 2, result: { tools: [{ name: "first" }] } });
+    expect(await request(b, 3, "tools/list", { cursor: "page2" })).toMatchObject({ result: { tools: [] } });
+    expect(await request(a, 4, "tools/list")).toMatchObject({ result: { tools: [] } });
+    expect(await request(a, 5, "tools/call", { name: "first" })).toMatchObject({ result: { isError: true } });
+  } finally {
+    a.close();
+    b.close();
+  }
+});

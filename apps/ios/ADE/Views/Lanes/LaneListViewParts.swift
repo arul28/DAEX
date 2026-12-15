@@ -13,7 +13,6 @@ private extension View {
       self.frame(maxWidth: 520)
         .padding(16)
     }
-    .adeAtmosphericBackground(.subtle)
     .adeFlatRow(insets: EdgeInsets(), separator: .hidden)
   }
 }
@@ -435,8 +434,7 @@ extension LanesTabView {
   func laneListRow(
     _ snapshot: LaneListSnapshot,
     pullRequest: LanePrTag?,
-    chips: LaneMachineChips,
-    isFirst: Bool
+    chips: LaneMachineChips
   ) -> some View {
     let laneId = snapshot.lane.id
     let pinned = pinnedLaneIds.contains(laneId)
@@ -467,11 +465,9 @@ extension LanesTabView {
     // does (a tinted rounded rectangle inset from the column's edges); the
     // phone has no selection to show.
     .background {
-      // The split owns the opaque List. Draw the subtle top wash once,
-      // behind the leading lane, and keep all other rows transparent.
-      if isFirst {
-        Color.clear.adeAtmosphericBackground(.subtle)
-      }
+      // No wash behind the leading lane: the list and its pinned state
+      // headers are flat `pageBackground`, and a tinted first row read as a
+      // different color sliding under them.
       if isDuoSelected {
         RoundedRectangle(cornerRadius: 12, style: .continuous)
           .fill(ADEColor.accent.opacity(0.12))
@@ -654,15 +650,12 @@ extension LanesTabView {
          !laneListPresentation.stateGrouping.groups.isEmpty {
         stateGroupedLaneSections(chips: chips)
       } else {
-        let firstLocalId = showsFocusedMachineLanes ? orderedSnapshots.first?.id : nil
-        let firstLaneId = firstLocalId ?? remoteSections.first?.snapshots.first?.id
         if showsFocusedMachineLanes, !orderedSnapshots.isEmpty {
           ForEach(orderedSnapshots) { snapshot in
             laneListRow(
               snapshot,
               pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
-              chips: chips,
-              isFirst: snapshot.id == firstLaneId
+              chips: chips
             )
           }
         }
@@ -671,8 +664,7 @@ extension LanesTabView {
             laneListRow(
               snapshot,
               pullRequest: nil,
-              chips: chips,
-              isFirst: snapshot.id == firstLaneId
+              chips: chips
             )
           }
         }
@@ -729,18 +721,13 @@ extension LanesTabView {
   @ViewBuilder
   func stateGroupedLaneSections(chips: LaneMachineChips) -> some View {
     let grouping = laneListPresentation.stateGrouping
-    // The first row on screen carries the top wash: never one inside a folded
-    // group, which is not drawn.
-    let firstLaneId = grouping.primary.first?.id
-      ?? grouping.groups.first { !laneStateGroupIsCollapsed($0.id) }?.snapshots.first?.id
     if !grouping.primary.isEmpty {
       Section {
         ForEach(grouping.primary) { snapshot in
           laneListRow(
             snapshot,
             pullRequest: lanePrTagsByLaneId[snapshot.lane.id],
-            chips: chips,
-            isFirst: snapshot.id == firstLaneId
+            chips: chips
           )
         }
       }
@@ -755,8 +742,7 @@ extension LanesTabView {
               pullRequest: workParseRemoteLaneId(snapshot.lane.id) == nil
                 ? lanePrTagsByLaneId[snapshot.lane.id]
                 : nil,
-              chips: chips,
-              isFirst: snapshot.id == firstLaneId
+              chips: chips
             )
           }
         }
@@ -844,7 +830,12 @@ extension LanesTabView {
     let hostReachable = !syncService.connectionState.isHostUnreachable
     if hostReachable,
       !syncService.shouldSuppressDomainHydrationNotices,
-      let hydrationNotice = laneStatus.inlineHydrationFailureNotice(for: .lanes)
+      let hydrationNotice = adeVisibleHydrationNotice(
+        laneStatus.inlineHydrationFailureNotice(for: .lanes),
+        statusError: laneStatus.lastError,
+        connecting: syncService.connectionState == .connecting,
+        hasVisibleRows: !laneSnapshots.isEmpty
+      )
     {
       ADEFlatInlineNotice(message: hydrationNotice.title, retry: { Task { await reload(refreshRemote: true) } })
         .adeFlatRow(separator: .hidden)

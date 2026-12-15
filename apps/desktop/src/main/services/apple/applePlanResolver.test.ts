@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { ENTITLEMENT_WARNING_TEMPLATES } from "./appDropShareProvider";
 import os from "node:os";
@@ -8,6 +9,8 @@ import {
   APPLE_PLAN_REMEMBER_QUESTION_ID,
   APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID,
   APPLE_PLAN_SPEND_CONFIRM_VALUE,
+  applePlanHasBlockers,
+  applePlanPriceKey,
   type MobilePlanFacts,
 } from "../../../shared/applePlan";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
@@ -180,19 +183,22 @@ describe("applePlanResolver topologies & safety contracts", () => {
 
   it("publishes only after a choice, pins the issuer on each Mac, and keeps cloud on the account default", () => {
     const facts = baseFacts();
+    facts.app.bundleIdentifier = "com.acme.app";
     facts.surface.interactive = false;
     facts.fleet.peers = rankPeerMacs([{ machineKey: "studio", name: "Studio", online: true }], null);
     facts.asc = { ...facts.asc, teamCount: 2, multiTeamUnbound: true, boundTeamId: null, boundTeamName: null };
     facts.asc.teams = [{ id: "TEAM1", name: "Acme" }, { id: "TEAM2", name: "Beta" }];
     const release = resolveMobilePlan({ intent: "ship", facts, laneId: "mine" });
     expect(release.chosen?.optionId).toBe("stop");
-    expect(release.options.map((option) => option.steps[0]?.argv)).toEqual([
+    expect(release.options.filter((option) => !option.unavailable).map((option) => option.steps[0]?.argv)).toEqual([
       ["daex", "apple", "release", "--lane", "mine", "--team", "TEAM1", "--text"],
       ["daex", "apple", "release", "--machine", "studio", "--team", "TEAM1", "--text"],
       ["daex", "apple", "release", "--machine", "cloud", "--text"],
       ["daex", "apple", "release", "--lane", "mine", "--team", "TEAM2", "--text"],
       ["daex", "apple", "release", "--machine", "studio", "--team", "TEAM2", "--text"],
     ]);
+    // The other team's cloud row stays on the card, unavailable: the cloud signs with the default only.
+    expect(release.options.find((option) => option.id === "release-cloud:team:TEAM2")?.unavailable).toBe("Default team only");
     facts.asc = { ...facts.asc, boundTeamId: "TEAM2", multiTeamUnbound: false };
     const bound = resolveMobilePlan({ intent: "ship", facts });
     expect(bound.options).toHaveLength(2);
@@ -203,12 +209,8 @@ describe("applePlanResolver topologies & safety contracts", () => {
     for (const intent of ["my-iphone", "share"] as const) {
       const delivery = resolveMobilePlan({ intent, facts, laneId: "mine" });
       expect(delivery.options.some((o) => o.id.includes("testflight"))).toBe(true);
-      expect(delivery.chosen?.optionId).toBe(intent === "share" ? "share-static-proof" : "stop");
-      const fallback = delivery.options.find((o) => o.id === delivery.fallbackOptionId);
-      if (intent === "share") {
-        expect(fallback?.steps.map((step) => step.argv[2])).toEqual(["launch", "snapshot", "proof"]);
-        expect(fallback?.steps.every((step) => step.argv.includes("mine"))).toBe(true);
-      }
+      // Nobody to ask: nothing publishes, and nothing is picked for them.
+      expect(delivery.chosen?.optionId).toBe("stop");
     }
   });
 
@@ -234,15 +236,19 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect((await test()).options[0]?.steps[0]?.argv).toContain("test");
     const phone = await resolver.plan({ intent: "my-iphone", path: "app", laneId: "l1" });
     expect(phone.options.some((option) => option.id.startsWith("physical-iphone:"))).toBe(false);
-    // Without a lane an install link's steps could not run, so none is offered.
-    expect((await resolver.plan({ intent: "share", path: "app" })).options.some((option) => option.id === "appdrop")).toBe(false);
+    // Without a lane an install link's steps could not run: it is listed, not ready.
+    expect((await resolver.plan({ intent: "share", path: "app" })).options.find((option) => option.id === "appdrop")?.unavailable).toBeTruthy();
     const share = await resolver.plan({ intent: "share", path: "app", laneId: "l1" });
     for (const plan of [phone, share]) {
       expect(plan.options.find((option) => option.id === "appdrop")?.steps[0]?.argv).toContain("--dry-run");
       expect(plan.fallbackOptionId).not.toBe("appdrop");
     }
     const ship = () => resolver.plan({ intent: "ship", path: "app" });
-    expect((await ship()).options.map((option) => option.id)).toEqual(["release-cloud"]);
+    const shipPlan = await ship();
+    expect(shipPlan.options.filter((option) => !option.fixes).map((option) => option.id)).toEqual(["release-cloud"]);
+    // No icon and no encryption answer on disk: each is an open line with its fix, and Send stays off.
+    expect(shipPlan.checklist?.filter((check) => !check.ok).map((check) => check.id)).toEqual(["export-compliance", "app-icon"]);
+    expect(applePlanHasBlockers(shipPlan)).toBe(true);
     const ios = path.join(app, "ios");
     fs.mkdirSync(ios);
     for (const name of ["project.yml", "tests.yml"]) fs.renameSync(path.join(app, name), path.join(ios, name));
@@ -326,6 +332,101 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(probeHost).toHaveBeenCalledTimes(2);
   });
 
+  it("plans the person's own app folder on every route, each step naming it, and refuses another project's lane", async () => {
+    const xcodeApp = (dir: string) => {
+      fs.mkdirSync(path.join(dir, "Own.xcodeproj"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "Own.xcodeproj", "project.pbxproj"), "SDKROOT = iphoneos;");
+    };
+    const lane = makeTempDir("apple-own-lane-");
+    const primary = makeTempDir("apple-own-primary-");
+    const own = makeTempDir("apple-own-app-");
+    xcodeApp(own);
+    const resolver = createApplePlanResolver({
+      projectId: "own", projectRoot: primary, resolveLaneRoot: async (id) => (id === "lane" ? lane : null),
+      prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "My Mac" }),
+      probeFleet: async () => [{ machineKey: "peer", name: "Peer Mac", online: true }],
+      probeCloudIphone: async () => ({
+        available: true, kindA: "ok", kindB: "ok", ratePerMin: 1, rateLabel: null, creditsLeft: 100,
+        planRulesId: null, slotHolder: null, humanHoldActive: false, reason: null,
+      }),
+      probePhysicalIphones: async () => [{ transport: "usb", name: "Phone", udid: "U1", paired: true, osVersion: "18", developerModeEnabled: true, readiness: "ready" }],
+      probeAsc: async () => ({ connected: true, defaultTeamId: "TEAM123456", teamCount: 1 }),
+    });
+    const real = fs.realpathSync(own);
+    // Every step that builds, uploads or reads the app names this folder; none falls back to the lane.
+    const namesFolder = (argv: readonly string[]) => {
+      const at = Math.max(argv.indexOf("--project-root"), argv.indexOf("--workspace-root"));
+      return at >= 0 && argv[at + 1] === real;
+    };
+    const readsApp = (argv: readonly string[]) => ["launch", "test", "run", "share", "release", "preview"].some((verb) => argv.includes(verb));
+    for (const intent of ["preview", "my-iphone", "share", "ship", "test"] as const) {
+      const plan = await resolver.plan({ intent, laneId: "lane", cwd: own, outsideFolders: true });
+      expect(plan.target.projectRoot).toBe(real);
+      for (const step of plan.options.flatMap((option) => option.steps)) {
+        // Every step on another Mac names the folder (it sends the folder there), a snapshot too.
+        const onOtherMac = step.argv.includes("--machine") && step.argv[step.argv.indexOf("--machine") + 1] !== "cloud";
+        if (readsApp(step.argv) || onOtherMac) expect(namesFolder(step.argv)).toBe(true);
+      }
+      const ids = plan.options.map((option) => option.id);
+      if (intent === "preview") expect(ids).toEqual(expect.arrayContaining(["local-mac", "peer-mac:peer", "cloud-iphone"]));
+      if (intent === "my-iphone") expect(ids).toEqual(expect.arrayContaining(["physical-iphone:U1", "appdrop", "testflight-my-iphone"]));
+      if (intent === "share") expect(ids).toEqual(expect.arrayContaining(["appdrop", "share-testflight"]));
+      if (intent === "ship") expect(ids).toContain("release-local-mac");
+    }
+
+    // A computer with no simulator: another Mac on the account gets the folder
+    // itself, free and first, with its machine key; the cloud iPhone stays the
+    // paid choice after it.
+    const windows = (cloud: boolean) => createApplePlanResolver({
+      projectId: "own-win", projectRoot: primary, resolveLaneRoot: async (id) => (id === "lane" ? lane : null),
+      prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
+      probeFleet: async () => [{ machineKey: "peer", name: "Peer Mac", online: true }],
+      probeCloudIphone: async () => ({
+        available: cloud, kindA: cloud ? "ok" : "unavailable", kindB: cloud ? "ok" : "unavailable", ratePerMin: 1, rateLabel: null,
+        creditsLeft: 100, planRulesId: null, slotHolder: null, humanHoldActive: false, reason: null,
+      }),
+    });
+    const fromWindows = await windows(true).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
+    expect(fromWindows.options.map((option) => option.id)).toEqual(["peer-mac:peer", "cloud-iphone"]);
+    expect(fromWindows.options[0]).toMatchObject({ machineKey: "peer", cost: { kind: "free", requiresSpendConsent: false } });
+    expect(namesFolder(fromWindows.options[0]!.steps[0]!.argv)).toBe(true);
+    expect(fromWindows.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--machine", "peer"]));
+    expect(fromWindows.options[1]?.cost.requiresSpendConsent).toBe(true);
+    const peerOnly = await windows(false).plan({ intent: "preview", laneId: "lane", projectRoot: own, outsideFolders: true });
+    // The cloud iPhone stays listed, not ready, so the person sees why.
+    expect(peerOnly.options.filter((option) => !option.unavailable).map((option) => option.id)).toEqual(["peer-mac:peer"]);
+    expect(peerOnly.block).toBeFalsy();
+    // An Expo folder there arrives without node_modules: its first preview installs them.
+    const expoOwn = makeTempDir("apple-own-expo-");
+    fs.writeFileSync(path.join(expoOwn, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0", react: "19.0.0", "react-native": "0.81.0" } }));
+    fs.writeFileSync(path.join(expoOwn, "app.json"), JSON.stringify({ expo: { name: "tiny" } }));
+    const expoPlan = await windows(false).plan({ intent: "preview", laneId: "lane", projectRoot: expoOwn, outsideFolders: true });
+    expect(expoPlan.options[0]?.steps[0]?.argv).toEqual(expect.arrayContaining(["--workspace-root", fs.realpathSync(expoOwn), "expo", "preview", "--machine", "peer", "--install"]));
+
+    // Another DAEX project: its own folder (the person registered their app) is
+    // planned; its lane is another chat's work, refused with the folder to name,
+    // and a shell standing in that lane never gets the caller's lane planned instead.
+    const other = makeTempDir("apple-other-project-");
+    xcodeApp(other);
+    fs.mkdirSync(path.join(other, ".daex"));
+    fs.writeFileSync(path.join(other, ".daex", "ade.db"), "");
+    const git = (...gitArgs: string[]) => execFileSync("git", gitArgs, { cwd: other, stdio: "ignore" });
+    git("init", "-q", "-b", "main");
+    git("add", "Own.xcodeproj");
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+    // A lane attached outside the project folder: only its git link says whose it is.
+    const otherLane = path.join(makeTempDir("apple-other-lane-"), "l1");
+    git("worktree", "add", "-q", otherLane);
+    const registered = await resolver.plan({ intent: "share", laneId: "lane", projectRoot: other, outsideFolders: true });
+    expect(registered.target.projectRoot).toBe(fs.realpathSync(other));
+    expect(registered.options.map((option) => option.id)).toContain("appdrop");
+    const mainFolder = new RegExp(`--project-root ${fs.realpathSync(other).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`);
+    await expect(resolver.plan({ intent: "share", laneId: "lane", projectRoot: otherLane, outsideFolders: true })).rejects.toThrow(mainFolder);
+    await expect(resolver.plan({ intent: "ship", laneId: "lane", cwd: otherLane, outsideFolders: true })).rejects.toThrow(/not planned in its place/);
+  });
+
   it("offers an Expo relay only for the App Store SDK and keeps JS tests off XCTest routes", async () => {
     const root = makeTempDir("apple-expo-plan-");
     fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" }, devDependencies: { vitest: "4" } }));
@@ -342,22 +443,150 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(test.block?.code).toBe("no_xctest_target");
     expect(test.facts.app.jsTestRunners).toContain("vitest");
     expect(test.options).toEqual([]);
-    for (const intent of ["my-iphone", "share"] as const) {
-      appStoreSdk = 54;
-      const unscoped = await resolver.plan({ intent });
-      expect(unscoped.options.some((option) => option.id === "expo-go-phone")).toBe(false);
-      const preview = await resolver.plan({ intent, laneId: "mine" });
-      expect(preview.options.find((o) => o.id === "expo-go-phone")?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--phone", "--lane", "mine", "--text"]);
-      // A friend has no DAEX Mobile: sharing leads with the install link.
-      if (intent === "share") expect(preview.options[0]?.id).toBe("appdrop");
-      expect(preview.chosen?.optionId).not.toBe("expo-go-phone");
-      appStoreSdk++;
-      const mismatch = await resolver.plan({ intent, laneId: "mine", planId: preview.planId });
-      expect(mismatch.stale?.code).toBe("plan_stale");
-      expect(mismatch.options.some((o) => o.id === "expo-go-phone")).toBe(false);
-      expect(mismatch.facts.app.expoGoPhysical).toMatchObject({ projectSdk: 54, appStoreSdk: 55, compatible: false });
-      expect(mismatch.options.some((option) => option.id === "appdrop")).toBe(true);
+    // A friend has no Expo Go: sharing is the install link or TestFlight.
+    const share = await resolver.plan({ intent: "share", laneId: "mine" });
+    expect(share.options[0]?.id).toBe("appdrop");
+    expect(share.options.some((o) => o.id === "expo-go-phone")).toBe(false);
+    appStoreSdk = 54;
+    const unscoped = await resolver.plan({ intent: "my-iphone" });
+    expect(unscoped.options.find((option) => option.id === "expo-go-phone")?.unavailable).toBe("Not set up yet");
+    const phone = await resolver.plan({ intent: "my-iphone", laneId: "mine" });
+    expect(phone.options.find((o) => o.id === "expo-go-phone")?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--phone", "--lane", "mine", "--text"]);
+    expect(phone.chosen?.optionId).not.toBe("expo-go-phone");
+    appStoreSdk++;
+    const mismatch = await resolver.plan({ intent: "my-iphone", laneId: "mine", planId: phone.planId });
+    expect(mismatch.stale?.code).toBe("plan_stale");
+    // The App Store's Expo Go is ahead of this app: listed, not ready, with what it needs.
+    expect(mismatch.options.find((o) => o.id === "expo-go-phone")?.unavailable).toBe("Needs an update");
+    expect(mismatch.facts.app.expoGoPhysical).toMatchObject({ projectSdk: 54, appStoreSdk: 55, compatible: false });
+    expect(mismatch.options.some((option) => option.id === "appdrop")).toBe(true);
+  });
+
+  it("reuses a remembered paid choice without a card only at the price the person agreed to", () => {
+    const facts = baseFacts({ host: { ...baseFacts().host, platform: "win32", readiness: "windows" as never, machineName: "PC", xcodeVersion: null, iosSdkVersion: null, hasLaneSimulator: false, laneSimulatorUdid: null } });
+    const first = resolveMobilePlan({ intent: "preview", facts });
+    const cloud = first.options.find((option) => option.id === "cloud-iphone")!;
+    expect(cloud.cost.requiresSpendConsent).toBe(true);
+    const remember = (price: string | null) => {
+      facts.preferences.resolved = { sim_target: { value: cloud.prefWrite!.value, source: "project-default", price } } as MobilePlanFacts["preferences"]["resolved"];
+    };
+    remember(applePlanPriceKey(cloud.cost));
+    const same = resolveMobilePlan({ intent: "preview", facts });
+    expect(same.mode).toBe("auto");
+    expect(same.chosen).toEqual({ optionId: "cloud-iphone", source: "saved-pref" });
+    // The price changed since they chose it: a new card, nothing chosen.
+    facts.cloudIphone = { ...facts.cloudIphone, ratePerMin: 7, rateLabel: "7 credits/min" };
+    const repriced = resolveMobilePlan({ intent: "preview", facts });
+    expect(repriced.mode).toBe("ask");
+    expect(repriced.chosen).toBeNull();
+    expect(repriced.why).toMatch(/price/i);
+    // A paid choice saved without a price (an older build) is never spent on its own.
+    remember(null);
+    const unpriced = resolveMobilePlan({ intent: "preview", facts });
+    expect(unpriced.mode).toBe("ask");
+    expect(unpriced.chosen).toBeNull();
+    // An unknown rate is never "the same price", even twice in a row.
+    facts.cloudIphone = { ...facts.cloudIphone, ratePerMin: null, rateLabel: null };
+    const unknown = resolveMobilePlan({ intent: "preview", facts }).options.find((option) => option.id === "cloud-iphone")!;
+    remember(applePlanPriceKey(unknown.cost));
+    expect(resolveMobilePlan({ intent: "preview", facts }).chosen).toBeNull();
+  });
+
+  it("never sends to TestFlight on a remembered build place: each upload is the person's Send", () => {
+    const facts = baseFacts();
+    facts.app.bundleIdentifier = "com.acme.app";
+    facts.app.release = { exportComplianceDeclared: true, appIconPresent: true };
+    facts.asc.appRecord = "found";
+    facts.preferences.resolved = { release_host: { value: "release-local-mac", source: "project-default" } } as MobilePlanFacts["preferences"]["resolved"];
+    const ship = resolveMobilePlan({ intent: "ship", facts });
+    expect(applePlanHasBlockers(ship)).toBe(false);
+    expect(ship.mode).toBe("ask");
+    expect(ship.chosen).toBeNull();
+    expect(ship.options.find((option) => option.recommended)?.id).toBe("release-local-mac");
+  });
+
+  it("a card replaced while its answer is being checked saves nothing", async () => {
+    const app = makeTempDir("apple-plan-replaced-");
+    fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+    const db = await openKvDb(path.join(app, "ade.db"), { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as Parameters<typeof openKvDb>[1]);
+    try {
+      const prefs = createApplePlanPrefsStore({ db });
+      const gate: { release: (() => void) | null } = { release: null };
+      let slowProbe = false;
+      let probesSinceSlow = 0;
+      let checking: Promise<unknown> | null = null;
+      let firstCard = true;
+      const resolver = createApplePlanResolver({
+        projectId: "replaced", projectRoot: app, resolveLaneRoot: async () => app, prefs,
+        probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "PC" }),
+        probeFleet: async () => [],
+        probeCloudIphone: async () => {
+          // The answer's own live check (after its fresh re-plan) is the slow one.
+          if (slowProbe && ++probesSinceSlow === 2) await new Promise<void>((resolve) => { gate.release = resolve; });
+          return { available: true, kindA: "ok", kindB: "ok", ratePerMin: 5, rateLabel: "5 credits/min", creditsLeft: 100, planRulesId: "paid", slotHolder: null, humanHoldActive: false, reason: null };
+        },
+        requestChatInput: async (req) => {
+          if (!firstCard) return { decision: "decline", answers: {}, responseText: null };
+          firstCard = false;
+          // The person picks the cloud iPhone and ticks "Use this next time"; the live check is slow.
+          slowProbe = true;
+          checking = Promise.resolve(req.beforeAccept?.({
+            [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"],
+            [APPLE_PLAN_REMEMBER_QUESTION_ID]: ["lane"],
+            [APPLE_PLAN_SPEND_CONFIRM_QUESTION_ID]: [APPLE_PLAN_SPEND_CONFIRM_VALUE],
+          })).then(() => "accepted", (error: Error) => error.message);
+          return await new Promise((resolve) => req.signal?.addEventListener("abort", () => resolve({ decision: "cancel", answers: {}, responseText: null })));
+        },
+      });
+      const first = resolver.plan({ intent: "preview", ask: true, laneId: "lane", chatSessionId: "chat-r", timeoutMs: 1_000 });
+      await expect(first).resolves.toMatchObject({ answerWait: { state: "waiting" } });
+      while (!gate.release) await new Promise((resolve) => setImmediate(resolve));
+      // A newer question from the same chat replaces the card mid-check.
+      const second = resolver.plan({ intent: "my-iphone", ask: true, laneId: "lane", chatSessionId: "chat-r", timeoutMs: 1_000 });
+      await second;
+      gate.release();
+      await expect(checking).resolves.toMatch(/replaced/);
+      expect(prefs.getPreferences({ projectId: "replaced", laneId: "lane", chatIosOverride: null }).resolved.sim_target).toBeUndefined();
+    } finally {
+      db.close();
     }
+  });
+
+  it("never accepts an upload while a readiness line is open, and takes a fix as a one-change answer", async () => {
+    const app = makeTempDir("apple-plan-ship-ready-");
+    fs.writeFileSync(path.join(app, "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
+    fs.writeFileSync(path.join(app, "app.json"), JSON.stringify({ expo: { name: "Notes", ios: { bundleIdentifier: "com.example.notes" } } }));
+    const attempts: Array<{ id: string; accepted: boolean; error?: string }> = [];
+    const resolver = createApplePlanResolver({
+      projectId: "ship-ready", projectRoot: app, resolveLaneRoot: async () => app, prefs: createApplePlanPrefsStore({ db: null }),
+      probeHost: async () => ({ platform: "darwin", readiness: "ready", machineName: "Mac Studio", xcodeVersion: "27.1", iosSdkVersion: "27.1" }),
+      probeFleet: async () => [],
+      probeAsc: async () => baseFacts().asc,
+      requestChatInput: async (req) => {
+        const card = req.providerMetadata?.applePlanChoice as { options: Array<{ id: string; fix?: boolean }>; checklist?: Array<{ ok: boolean; fixOptionId?: string }> };
+        const tryAnswer = async (id: string) => {
+          try {
+            await req.beforeAccept?.({ [APPLE_PLAN_OPTION_QUESTION_ID]: [id] });
+            attempts.push({ id, accepted: true });
+          } catch (error) {
+            attempts.push({ id, accepted: false, error: (error as Error).message });
+          }
+        };
+        for (const option of card.options.filter((o) => !o.fix)) await tryAnswer(option.id);
+        const fixId = card.checklist?.find((check) => !check.ok && check.fixOptionId)?.fixOptionId;
+        await tryAnswer(fixId!);
+        return { decision: "accept", answers: { [APPLE_PLAN_OPTION_QUESTION_ID]: [fixId!] }, responseText: null };
+      },
+    });
+    const plan = await resolver.plan({ intent: "ship", ask: true, laneId: "lane", chatSessionId: "chat-ship" });
+    const uploads = attempts.filter((attempt) => attempt.id.startsWith("release-"));
+    expect(uploads.length).toBeGreaterThan(0);
+    expect(uploads.every((attempt) => !attempt.accepted)).toBe(true);
+    expect(attempts.at(-1)).toMatchObject({ id: "fix-bundle-id", accepted: true });
+    // The fix's steps never upload.
+    const fix = plan.options.find((option) => option.id === plan.chosen?.optionId);
+    expect(fix?.fixes).toBe("bundle-id");
+    expect(fix?.steps.flatMap((step) => step.argv)).not.toContain("release");
   });
 
   it("runs local ready Mac automatically at $0 with argv steps", () => {
@@ -499,7 +728,11 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(plan.mode).toBe("ask");
     expect(plan.options[0]?.id).toBe("peer-mac:sim-holder");
     expect(plan.options[0]?.recommended).toBe(true);
-    expect(plan.options.some((o) => o.id === "peer-mac:asleep-mbp")).toBe(false);
+    // An asleep Mac stays on the card, not ready, with what it needs.
+    const asleepOption = plan.options.find((o) => o.id === "peer-mac:asleep-mbp");
+    expect(asleepOption?.unavailable).toBe("Asleep");
+    expect(asleepOption?.setup?.length).toBeGreaterThan(0);
+    expect(asleepOption?.recommended).toBe(false);
   });
 
   it("NEVER auto-spends Cloud credits when a saved free Mac goes offline, and auto-switches ONLY to an equal-or-cheaper free option", () => {
@@ -635,9 +868,11 @@ describe("applePlanResolver topologies & safety contracts", () => {
       }),
     });
 
-    expect(plan.mode).toBe("block");
-    expect(plan.block?.code).toBe("cloud_iphone_human_hold");
-    expect(plan.options.some((o) => o.id === "cloud-iphone")).toBe(false);
+    // Nothing to run yet: the card still posts, the phone "In use", with Check again. Never taken over.
+    expect(plan.mode).toBe("ask");
+    expect(plan.options.find((o) => o.id === "cloud-iphone")?.unavailable).toBe("In use");
+    expect(plan.options.filter((o) => !o.unavailable).map((o) => o.id)).toEqual(["check-again"]);
+    expect(plan.chosen).toBeFalsy();
   });
 
   it("enforces Free plan Kind A vs Kind B and iPhone/iPad platform restrictions", () => {
@@ -682,7 +917,7 @@ describe("applePlanResolver topologies & safety contracts", () => {
     expect(expoGoPlan.options.some((o) => o.id === "cloud-iphone")).toBe(true);
     expect(expoGoPlan.fallbackOptionId).toBe("stop");
 
-    // Free plan + native-expo -> Kind B refused -> blocked cleanly
+    // Free plan + native-expo -> Kind B refused: a setup-only card, never a pick
     const nativePlan = resolveMobilePlan({
       intent: "preview",
       facts: baseFacts({
@@ -691,8 +926,9 @@ describe("applePlanResolver topologies & safety contracts", () => {
         app: { ...baseFacts().app, stack: "native-expo", platformTargets: ["ios"] },
       }),
     });
-    expect(nativePlan.mode).toBe("block");
-    expect(nativePlan.block?.code).toBe("cloud_build_plan_required");
+    expect(nativePlan.mode).toBe("ask");
+    expect(nativePlan.options.find((o) => o.id === "cloud-iphone")?.unavailable).toBe("Needs a paid plan");
+    expect(nativePlan.options.filter((o) => !o.unavailable).map((o) => o.id)).toEqual(["check-again"]);
 
     // Paid plan + watchOS-only app -> Cloud iPhone ineligible
     const watchPlan = resolveMobilePlan({
@@ -964,22 +1200,20 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       // A credit destination never becomes the chat's automatic device.
       expect(overrideSet).toBe(false);
 
-      // The next plan preselects the saved cloud choice but asks before spending again.
-      const followUp = await resolver.plan({
-        intent: "preview",
-        ask: false,
-        laneId: "lane-2",
-        chatSessionId: "chat-2",
-      });
-      expect(followUp.mode).toBe("ask");
-      expect(followUp.chosen).toBeNull();
-      expect(followUp.options[0]?.id).toBe("cloud-iphone");
+      // A remembered paid choice is reused without a card, at the price the
+      // person agreed to; any other price is a new question on a new card.
+      const followUp = await resolver.plan({ intent: "preview", ask: false, laneId: "lane-2", chatSessionId: "chat-2" });
+      expect(followUp.mode).toBe("auto");
+      expect(followUp.chosen).toMatchObject({ optionId: "cloud-iphone", source: "saved-pref" });
 
       // A card nobody answers within the wait is NOT a refusal: it stays open,
-      // and the same command run again returns the person's later answer.
+      // the agent is told to pick nothing and end its turn, and a later pick
+      // reaches it as a message naming the command that reads it.
       let answerLater: ((value: { decision: string; answers: Record<string, string[]>; responseText: null }) => void) | null = null;
       let cardsShown = 0;
       let cardTimeout = 0;
+      let heard: ((text: string) => void) | null = null;
+      const nextTold = () => new Promise<string>((resolve) => { heard = resolve; });
       const waitResolver = createApplePlanResolver({
         projectId: "proj-wait",
         projectRoot: appDir,
@@ -988,6 +1222,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
         probeHost: async () => ({ platform: "win32", readiness: "windows", machineName: "WinPC" }),
         probeFleet: async () => [],
         probeCloudIphone: cloudFact,
+        tellAgent: async (_chat, text) => { heard?.(text); },
         requestChatInput: async (req) => {
           cardsShown += 1;
           cardTimeout = req.timeoutMs ?? 0;
@@ -1004,6 +1239,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const waitArgs = { intent: "preview" as const, ask: true, laneId: "lane-wait", chatSessionId: "chat-wait", timeoutMs: 1_000 };
       const noAnswer = await waitResolver.plan(waitArgs);
       expect(noAnswer.answerWait?.state).toBe("waiting");
+      expect(noAnswer.answerWait?.message).toContain("End your turn");
       expect(noAnswer.chosen).toBeNull();
       // The card outlives the CLI's one-second wait.
       expect(cardTimeout).toBeGreaterThanOrEqual(30 * 60_000);
@@ -1013,11 +1249,21 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       expect(cardsShown).toBe(1);
       expect(later.answerWait ?? null).toBeNull();
       expect(later.chosen).toMatchObject({ optionId: "cloud-iphone", source: "user-card", remembered: false, creditsConfirmed: true });
-      // The payment answer is used once: the next run asks again instead of reusing it.
+      // Not remembered: the next run asks again.
       const again = await waitResolver.plan(waitArgs);
       expect(cardsShown).toBe(2);
       expect(again.chosen).toBeNull();
       expect(again.answerWait?.state).toBe("waiting");
+      // A pick made after the agent ended its turn wakes it with the command,
+      // and that command reads the pick without a new card.
+      const toldLate = nextTold();
+      answerLater!({ decision: "accept", answers: { [APPLE_PLAN_OPTION_QUESTION_ID]: ["cloud-iphone"] }, responseText: null });
+      const notice = await toldLate;
+      expect(notice).toContain("DAEX Cloud iPhone");
+      expect(notice).toMatch(/Run `[^`]*apple plan preview[^`]*--ask`/);
+      const afterLate = await waitResolver.plan(waitArgs);
+      expect(cardsShown).toBe(2);
+      expect(afterLate.chosen).toMatchObject({ optionId: "cloud-iphone", source: "user-card", creditsConfirmed: true });
 
       // Unknown daily usage fails closed (never bypasses daily cap)
       store.setSpendConsent(
@@ -1207,10 +1453,8 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       });
       expect(winShare.mode).toBe("ask");
       expect(winShare.fallbackOptionId).toBe("stop");
-      const capture = winShare.options.find((o) => o.id === "share-static-proof-cloud");
-      expect(capture?.cost.requiresSpendConsent).toBe(true);
-      expect(capture?.steps.map((s) => s.argv[2])).toEqual(["launch", "snapshot", "screenshot"]);
-      expect(capture?.steps.every((s) => s.argv.includes("cloud"))).toBe(true);
+      // Sharing is the install link or TestFlight; neither starts the cloud iPhone.
+      expect(winShare.options.every((o) => !o.cost.requiresSpendConsent)).toBe(true);
 
       // `measureCloudIphoneMinutesTodayUtc` reads `CloudPhoneStatusView.recent` accurately and fails closed if truncated today
       const nowMs = Date.UTC(2026, 6, 15, 18, 0, 0);

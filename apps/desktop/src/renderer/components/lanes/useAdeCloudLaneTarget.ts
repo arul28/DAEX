@@ -1,5 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { cloudLaneLaunchStartRefusal } from "../../../shared/cloudLaneLaunch";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useAdeCloudDraft } from "../chat/useAdeCloudDraft";
 
 export { ADE_CLOUD_MACHINE_ID } from "../chat/useAdeCloudDraft";
@@ -21,18 +23,21 @@ export function useAdeCloudLaneTarget(open: boolean, originUrl: string | null, o
   }, [open, resetTier]);
   // A lane on ADE Cloud clones the project from GitHub: without a GitHub
   // origin the choice is shown, off, with the reason.
-  const originProblem = useMemo(
+  const originRefusal = useMemo(
     () => cloudLaneLaunchStartRefusal({
       args: { kind: "lane", mode: "background", launchId: "", prompt: "", cloud: { sizeId: "small" } },
       originUrl,
-    })?.message ?? null,
+    }),
     [originUrl],
   );
+  const originProblem = originRefusal?.message ?? null;
   return {
     /** ADE Cloud access is on for this account: the choice is listed. */
     offered: draft.available,
     /** Why ADE Cloud can't be picked here, or null. */
     unavailableReason: originProblem,
+    /** Not on GitHub (desktop): the off row opens Publish to GitHub instead, and the row says so. */
+    onPublish: originRefusal?.code === "no_github" && !isWebClientMode() ? askToPublishToGitHub : undefined,
     account: draft.account,
     tiers: draft.tiers,
     tierId: draft.tierId,
@@ -64,4 +69,6 @@ export type AdeCloudLaneChoice = {
   unavailableReason: string | null;
   detail: string;
   onSelect: () => void;
+  /** The project isn't on GitHub: the row opens Publish to GitHub (its way through) instead of staying off. */
+  onPublish?: () => void;
 };

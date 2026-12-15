@@ -23,6 +23,14 @@ import UIKit
 enum GitHubDirectStateAction: Equatable {
   case connect(String)
   case link(String, URL)
+  /// Connect GitHub in install mode: an existing installation opens straight
+  /// on its repo picker, for a repository DAEX can't reach yet.
+  case install(String)
+
+  var isConnect: Bool {
+    if case .connect = self { return true }
+    return false
+  }
 }
 
 struct GitHubDirectStateCopy: Equatable {
@@ -32,7 +40,7 @@ struct GitHubDirectStateCopy: Equatable {
   var secondary: GitHubDirectStateAction?
 }
 
-let adeGitHubAppInstallURL = URL(string: "https://github.com/apps/\(Brand.githubAppSlug)/installations/new")!
+let adeGitHubAppInstallURL = URL(string: githubAppInstallURLString)!
 private let githubInstallationsURL = URL(string: "https://github.com/settings/installations")!
 
 /// The words for each state a direct read can end in (spec section 5, the
@@ -108,10 +116,18 @@ func githubDirectStateCopy(
       return copy
     }
     let who = githubLogin.map { ", or check that @\($0) has access to it" } ?? ", or check that your GitHub account has access to it"
+    if error.reason == "installation_suspended" {
+      return GitHubDirectStateCopy(
+        title: "Repository not reachable",
+        body: "The \(Brand.name) GitHub App on \(ownerLabel) is suspended. Turn it back on to reach \(repo).",
+        primary: .link("Open on GitHub", installation(error.manageUrl))
+      )
+    }
     return GitHubDirectStateCopy(
-      title: "Repository not reachable",
-      body: "\(Brand.name) can't reach \(repo). Add it to the \(Brand.name) GitHub App's repositories\(who).",
-      primary: .link("Choose repositories", installation(error.manageUrl))
+      title: "Select the repo on GitHub",
+      body: "\(Brand.name) doesn't have access to \(repo) yet. Select it in the \(Brand.name) GitHub App's repositories\(who).",
+      // The installation's own page when GitHub named it; else the install flow finds it.
+      primary: error.manageUrl == nil ? .install("Select repo on GitHub") : .link("Select repo on GitHub", installation(error.manageUrl))
     )
   case .rateLimited:
     return GitHubDirectStateCopy(
@@ -141,6 +157,28 @@ func githubDirectIsPersonState(_ kind: GitHubDirectErrorKind) -> Bool {
 }
 
 // MARK: - State card
+
+/// An existing installation can leave the web sheet on GitHub's settings page.
+struct GitHubSignInInsteadButton: View {
+  @ObservedObject private var connection = GitHubAccountConnection.shared
+  var forCloudLaunch = false
+  var onConnected: @MainActor () async -> Void = {}
+
+  var body: some View {
+    if connection.offersSignInInstead && !connection.connecting {
+      Button("Already installed? Sign in instead") {
+        Task { @MainActor in
+          await connection.connect(forCloudLaunch: forCloudLaunch, mode: .authorize)
+          if connection.state.isConnected { await onConnected() }
+        }
+      }
+      .buttonStyle(.plain)
+      .font(.footnote.weight(.medium))
+      .foregroundStyle(.secondary)
+      .padding(.vertical, 6)
+    }
+  }
+}
 
 /// One state from `githubDirectStateCopy`, with its buttons. "Connect GitHub"
 /// starts the sign-in here; a link opens GitHub.
@@ -174,6 +212,9 @@ struct GitHubStateCard: View {
           Spacer(minLength: 0)
         }
         .padding(.top, 2)
+        if copy.primary?.isConnect == true || copy.secondary?.isConnect == true {
+          GitHubSignInInsteadButton()
+        }
       }
     }
     .padding(14)
@@ -192,6 +233,17 @@ struct GitHubStateCard: View {
         HStack(spacing: 6) {
           if connection.connecting { ProgressView().controlSize(.mini).tint(prominent ? .white : nil) }
           Text(connection.connecting ? "Connecting…" : label)
+        }
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: prominent))
+      .disabled(connection.connecting)
+    case .install(let label):
+      Button {
+        Task { await connection.connect(mode: .install) }
+      } label: {
+        HStack(spacing: 6) {
+          if connection.connecting { ProgressView().controlSize(.mini).tint(prominent ? .white : nil) }
+          Text(connection.connecting ? "Opening GitHub…" : label)
         }
       }
       .buttonStyle(ADEKitButtonStyle(prominent: prominent))

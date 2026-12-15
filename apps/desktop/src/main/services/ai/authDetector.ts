@@ -1191,7 +1191,8 @@ export async function verifyProviderApiKey(
   const requests = normalizedProvider === "openai"
     ? [
         request,
-        buildOpenAiVerificationRequest(keyText, "gpt-5-mini"),
+        // Backup for restricted keys without the primary model. A live model only: gpt-5-mini retired 2026-12-11.
+        buildOpenAiVerificationRequest(keyText, "gpt-6.1-terra"),
       ]
     : [request];
 
@@ -1284,7 +1285,7 @@ export async function verifyProviderApiKey(
         return {
           provider: normalizedProvider,
           ok: false,
-          message: `API key is valid, but ${BRAND.NAME} could not verify GPT-5 access with a cheap test model. Check model availability for this account.`,
+          message: `API key is valid, but ${BRAND.NAME} could not verify model access with a test model. Check model availability for this account.`,
           endpoint: listRequest.url,
           statusCode: listResponse.status,
           verifiedAt,

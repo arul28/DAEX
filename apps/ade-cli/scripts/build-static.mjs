@@ -317,9 +317,26 @@ async function readRuntimeSentinel() {
 }
 
 async function writeSeaEntry(workDir, sentryDir) {
-  const cliPath = path.join(packageRoot, "dist", "cli.cjs");
+  const originalCli = path.join(packageRoot, "dist", "cli.cjs");
+  let cliPath = originalCli;
   const seaEntryPath = path.join(workDir, "cli-sea.cjs");
-  const cliSource = await fs.readFile(cliPath, "utf8");
+  let cliSource = await fs.readFile(cliPath, "utf8");
+  // --skip-build can receive the ordinary, split desktop distribution.
+  // Resolve only its local chunks at build time, leaving native deps external.
+  if (cliSource.includes("./lazy-")) {
+    const { build } = await import("esbuild");
+    const outfile = path.join(workDir, "cli.cjs");
+    await build({
+      entryPoints: [cliPath], outfile, bundle: true, packages: "external",
+      platform: "node", target: "node22", format: "cjs", minify: true,
+      sourcemap: sourceMapsRequested(),
+    });
+    cliPath = outfile;
+  }
+  // Stamp the final bundle, so a split --skip-build input gets a map for
+  // the whole SEA instead of the small desktop entry alone.
+  if (sourceMapsRequested()) stampBundleDebugId(cliPath);
+  if (sourceMapsRequested() || cliPath !== originalCli) cliSource = await fs.readFile(cliPath, "utf8");
   const sentinel = await readRuntimeSentinel();
   const banner = `\
 var __adeSeaOriginalRequire = require;
@@ -502,8 +519,13 @@ if (!/(^|[/\\\\])cli\\.(?:ts|js|cjs)$/.test(__adeSeaArgv1)) {
   const source = droppedShebang
     ? cliSource.replace(/^#!.*\n/u, "")
     : cliSource;
-  const prefix = `${banner}\n`;
-  await fs.writeFile(seaEntryPath, `${prefix}${source}`, "utf8");
+  const shim = await fs.readFile(path.join(packageRoot, "dist/mcp-stdio-shim.cjs"), "utf8");
+  const prefix = `${banner}
+if (process.argv[2] === "--daex-mcp-stdio-shim") {
+${shim}
+} else {
+`;
+  await fs.writeFile(seaEntryPath, `${prefix}${source}\n}\n`, "utf8");
   if (sourceMapsRequested()) await writeSeaSourceMap(sentryDir, seaEntryPath, cliPath, prefix, droppedShebang);
   return seaEntryPath;
 }
@@ -513,8 +535,7 @@ if (!/(^|[/\\\\])cli\\.(?:ts|js|cjs)$/.test(__adeSeaArgv1)) {
  * debug ID before it is wrapped, so the runtime's events name the map to use.
  * Never fails the build: a runtime without readable stack traces still ships.
  */
-function stampBundleDebugId() {
-  const cliPath = path.join(packageRoot, "dist", "cli.cjs");
+function stampBundleDebugId(cliPath) {
   const result = runSentryCli(["sourcemaps", "inject", cliPath, `${cliPath}.map`], { capture: true });
   if (!result.ok) warn(`sentry-cli sourcemaps inject failed for the runtime bundle (exit ${result.status}): ${result.stderr.trim()}`);
 }
@@ -561,6 +582,7 @@ async function main() {
   process.env.ADE_CLI_VERSION = runtimeVersion;
 
   if (!args.skipBuild) {
+    process.env.ADE_SEA_BUILD = "1";
     if (process.platform === "win32") {
       const npmCli = process.env.npm_execpath
         || path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
@@ -569,8 +591,6 @@ async function main() {
       await run("npm", ["run", "build"]);
     }
   }
-
-  if (sourceMapsRequested()) stampBundleDebugId();
 
   const workDir = path.join(args.outDir, ".sea", args.target);
   const sentryDir = path.join(args.outDir, ".sentry", args.target);

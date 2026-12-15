@@ -139,9 +139,14 @@ daex runtime watchdog-check --text   # reads the heartbeat; stops a brain that h
 ```
 
 That command is the sanctioned way to deal with a wedged brain: it never opens the runtime
-socket and never starts anything, and the service supervisor restarts what it stops. Use it
-instead of finding a PID and killing it. A wedge inside the last 24h with a healthy brain now is
-history, not a live failure — report it and move on.
+socket, and the service supervisor restarts what it stops. On macOS it also asks launchd to start
+a stopped brain, except one that made the clean idle exit (`idle_exited`). Use it instead of
+finding a PID and killing it. A wedge inside the last 24h with a healthy brain now is history,
+not a live failure — report it and move on.
+
+No brain running after the app quit, with `<home>/runtime/brain-idle-exit.json` present and
+`brain.clean_idle_exit` in `brain.jsonl`, is the clean idle exit, not a failure: the next app
+launch or `daex` command starts it.
 
 ### 3.4 Port conflicts (sync host bound off its default port)
 

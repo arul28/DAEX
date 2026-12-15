@@ -53,11 +53,13 @@ import {
   createDesktopSyncDpopProof,
   normalizeSyncEndpoint,
   openSyncEnvelopeConnection,
+  parkAdoptedRelay,
   waitForSyncEnvelope,
   type OpenSyncEnvelopeConnectionOptions,
-  type SyncEnvelopeConnection,
 } from "./syncRuntimeTransport";
-import { MAX_ROUTE_ATTEMPTS } from "./pairedRuntimeRoutes";
+import { SYNC_ADOPTION_HANDOFF } from "../../../shared/types/sync";
+import { raceAdoptionRoutes } from "./raceAdoptionRoutes";
+import { MAX_ROUTE_ATTEMPTS, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 
@@ -1124,9 +1126,23 @@ export class DesktopPairedMachineStore {
     const correlationId = randomUUID();
     const failures: AccountMachineAdoptionFailure[] = [];
     const hasRelayRoute = accountAuthenticationRoutes.some((route) => route.kind === "relay");
-    for (const route of accountAuthenticationRoutes) {
-      throwIfAborted(options.signal);
-      const routeStartedAt = Date.now();
+    const raceStartedAt = Date.now();
+    const started = new Map<AccountMachineAdoptionRoute, number>();
+    const recordFailure = (route: AccountMachineAdoptionRoute, error: unknown) => {
+      if (error instanceof AccountHostIdentityVerificationError) throw error;
+      const failure = {
+        route,
+        reason: error instanceof Error ? error.message : String(error),
+        helloCode: error instanceof AccountMachineHelloRejectedError
+          ? error.helloCode
+          : null,
+        hostCode: error instanceof AccountChallengeRefusedError ? error.hostCode : null,
+      };
+      failures.push(failure);
+      logAccountRouteFailure(options.logger, failure, Date.now() - (started.get(route) ?? Date.now()));
+    };
+    const verify = async (route: AccountMachineAdoptionRoute, signal: AbortSignal) => {
+      started.set(route, Date.now());
       if (route.kind !== "relay" && !hostSigningPublicKey) {
         throw new Error(
           "Refusing to send plaintext account authentication over a direct route.",
@@ -1136,30 +1152,18 @@ export class DesktopPairedMachineStore {
         kind: route.kind,
         phase: "connecting",
       });
-      let connection: SyncEnvelopeConnection;
+      const connection = await openSyncEnvelopeConnection({
+        endpoint: route.endpoint,
+        connectTimeoutMs: route.kind !== "relay" && hasRelayRoute
+          ? Math.min(options.connectTimeoutMs ?? DIRECT_ADOPTION_ROUTE_CONNECT_TIMEOUT_MS, DIRECT_ADOPTION_ROUTE_CONNECT_TIMEOUT_MS)
+          : options.connectTimeoutMs,
+        signal,
+        createWebSocket: options.createWebSocket,
+        ...(route.kind === "relay" ? { correlationId } : {}),
+      });
+      const connectedAt = Date.now();
       try {
-        connection = await openSyncEnvelopeConnection({
-          endpoint: route.endpoint,
-          connectTimeoutMs: route.kind !== "relay" && hasRelayRoute
-            ? Math.min(options.connectTimeoutMs ?? DIRECT_ADOPTION_ROUTE_CONNECT_TIMEOUT_MS, DIRECT_ADOPTION_ROUTE_CONNECT_TIMEOUT_MS)
-            : options.connectTimeoutMs,
-          signal: options.signal,
-          createWebSocket: options.createWebSocket,
-          ...(route.kind === "relay" ? { correlationId } : {}),
-        });
-      } catch (error) {
-        throwIfAborted(options.signal);
-        const failure = {
-          route,
-          reason: error instanceof Error ? error.message : String(error),
-          helloCode: null,
-          hostCode: null,
-        };
-        failures.push(failure);
-        logAccountRouteFailure(options.logger, failure, Date.now() - routeStartedAt);
-        continue;
-      }
-      try {
+        throwIfAborted(signal);
         let adoptSessionKey: Buffer | null = null;
         let adoptAead: AdoptChannelAead = "chacha20-poly1305";
         let clientSupportedAeads: AdoptChannelAead[] = [];
@@ -1182,7 +1186,7 @@ export class DesktopPairedMachineStore {
               ADOPT_CHANNEL_CHALLENGE_TIMEOUT_MS,
               options.pairingTimeoutMs ?? DEFAULT_PAIRING_TIMEOUT_MS,
             ),
-            options.signal,
+            signal,
           );
           try {
             connection.send("account_challenge", {
@@ -1273,6 +1277,25 @@ export class DesktopPairedMachineStore {
             "Refusing to send plaintext account authentication over a direct route.",
           );
         }
+        return { route, connection, adoptSessionKey, adoptAead, clientSupportedAeads, connectedAt, verifiedAt: Date.now() };
+      } catch (error) {
+        connection.close(1000, "Account verification finished.");
+        throw error;
+      }
+    };
+    const remaining = new Set(prioritizeRaceRoutes(accountAuthenticationRoutes, existing?.endpointStates));
+    while (remaining.size) {
+      const winner = await raceAdoptionRoutes([...remaining], options.signal, verify, (route, error) => {
+        remaining.delete(route);
+        recordFailure(route, error);
+      });
+      if (!winner) break;
+      const { route, connection, adoptSessionKey, adoptAead, clientSupportedAeads } = winner;
+      remaining.delete(route);
+      const routeStartedAt = started.get(route)!;
+      let handedOff = false;
+      try {
+        throwIfAborted(options.signal);
         const accountDpop = createDesktopSyncDpopProof(proofCredentials);
         const legacyAccountAuth = {
           deviceId: localDeviceId,
@@ -1319,7 +1342,7 @@ export class DesktopPairedMachineStore {
           }
         }
         const hello: SyncHelloPayload = {
-          peer,
+          peer: route.kind === "relay" && adoptSessionKey ? { ...peer, capabilities: [SYNC_ADOPTION_HANDOFF] } : peer,
           auth: adoptSessionKey
             ? {
                 kind: "account_sealed",
@@ -1408,6 +1431,7 @@ export class DesktopPairedMachineStore {
             `Your ${BRAND.NAME} account changed before this machine could be saved.`,
           );
         }
+        throwIfAborted(options.signal);
         const saved = this.save({
           version: 1,
           hostIdentity,
@@ -1432,27 +1456,23 @@ export class DesktopPairedMachineStore {
         });
         options.logger?.info("account.pair.route_ok", {
           route: route.kind,
+          launchDelayMs: routeStartedAt - raceStartedAt,
+          transportMs: winner.connectedAt - routeStartedAt,
+          verificationMs: winner.verifiedAt - winner.connectedAt,
+          adoptionMs: Date.now() - winner.verifiedAt,
           durationMs: Date.now() - routeStartedAt,
         });
+        if (route.kind === "relay" && adoptSessionKey && helloOk.pairedHelloAfterAdoption === true) {
+          parkAdoptedRelay(connection, saved, options.signal);
+          handedOff = true;
+        }
         return saved;
       } catch (error) {
         throwIfAborted(options.signal);
         if (error instanceof AccountPairingAuthorizationError) throw error;
-        if (error instanceof AccountHostIdentityVerificationError) {
-          throw error;
-        }
-        const failure = {
-          route,
-          reason: error instanceof Error ? error.message : String(error),
-          helloCode: error instanceof AccountMachineHelloRejectedError
-            ? error.helloCode
-            : null,
-          hostCode: error instanceof AccountChallengeRefusedError ? error.hostCode : null,
-        };
-        failures.push(failure);
-        logAccountRouteFailure(options.logger, failure, Date.now() - routeStartedAt);
+        recordFailure(route, error);
       } finally {
-        connection.close(1000, "Account pairing finished.");
+        if (!handedOff) connection.close(1000, "Account pairing finished.");
       }
     }
     console.warn("[account] Account machine adoption failed on every route.", {

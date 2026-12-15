@@ -501,6 +501,9 @@ listener. The phone pairs once and stays on the same port across switches.
 3. `completeProjectConnection` stops the old host and starts the new one on the
    same port; the new host adopts open sockets. A failed switch restores the old
    host.
+   On an adopted socket whose client declared `projectSwitchInPlaceV1`, the new
+   host first sends `project_host_changed` (project, `serverDbSiteId`,
+   `serverDbVersion`, features), before any batch, chat ack or buffered frame.
 4. A project that follows another machine cannot be hosted here.
    `switchSyncHost` with `purpose: "host"` refuses before touching the old host;
    `purpose: "serve"` (status and roster reads, the startup loop) adopts the
@@ -510,6 +513,29 @@ listener. The phone pairs once and stays on the same port across switches.
 
 The viewer draft (`sync-peer-draft.json`) records the `projectSiteId` that made
 it; other projects ignore it.
+
+### Switching on the open socket
+
+A project host on the shared listener advertises
+`features.projectSwitchInPlaceV1`. The projectless brain does not: it hands no
+sockets over. Rules of the contract:
+
+- Every outbound `changeset_batch` names its database in `serverDbSiteId`. The
+  phone drops a batch from another database than the one its socket is bound to:
+  no cursor moves and no ack goes out.
+- `project_switch_request.dbVersionBySite` carries the phone's whole cursor map,
+  which replaces the one from its hello. The host's delivery watermark still
+  caps it.
+- `project_host_changed` without a request id means the socket moved, whichever
+  device asked. The previous host dropped its requests in flight, so the phone
+  fails them. With a request id, the host that took the switch request is still
+  serving the socket.
+- When another device moved the machine, the phone rebinds its cursor and keeps
+  its own project. It holds its outbound changes until that project is served
+  again.
+- After an accepted switch the phone waits 8 s for `project_host_changed`.
+  Another project, a timeout, a closed socket or a host without the feature all
+  end in the older path: close the socket and reconnect.
 
 Runtime-scoped project envelopes (`project_browse_request`, `_open_`,
 `_create_`, `_clone_`, `_list_my_github_repos_`, `_default_parent_dir_`,
@@ -554,12 +580,38 @@ fails closed (`machine_key_unavailable`). The outcome is
 `routeHealth.accountDirectory` in `sync.getStatus`, `daex sync status` and the
 This computer card.
 
+The heartbeat also says whether an agent ever ran on the install
+(`chatStarted`, from `usage/chatStartedMarker.ts`: a file in the DAEX home
+that a chat send, a CLI session start or any settled turn writes, in the brain
+or the desktop's in-process runtime). It is a yes or no and nothing else, and
+it does not wait on the analytics opt-in. "No" is sent only for an install
+this build saw from a fresh start (no project or personal chat when the brain
+first made the file); one used before stays unknown (null) until an agent runs.
+`0122_machine_chat_started.sql` stores it on the row, once 1 never back; older
+builds send none (null). Only
+the getting-started emails read it (`apps/account-directory/src/lifecycleEmail/campaigns.ts`,
+`welcomeEmail.ts`), so they never tell an active desktop person to send a
+first prompt.
+
 Sleep is stated, not inferred. `0006_machine_power.sql` adds `power`,
 `sleep_state` and `sleep_state_at`; the register upsert coalesces them. On
 suspend the desktop calls `machine.reportPowerTransition` within 2 s and the
 brain publishes once; headless brains infer suspend from a late 15 s tick
 (`suspendGapDetector.ts`). Clients age the announcement
 (`resolveMachinePresence`, 10-minute window).
+
+After a wake, catch-up work nobody waits on goes after the people
+reconnecting (`apps/desktop/src/main/services/power/wakeSettle.ts`): the GitHub
+relay drain, the wake's PR watch re-read and the timed default-branch pull
+call `afterWakeSettles` first. A wake is seen by the brain's wake monitor
+(`sharedMachinePowerMonitor.ts`: a second on a DAEX Cloud computer, at once
+when the desktop announces a resume), the DAEX Cloud keep-awake's wake sign,
+or at a call when the wall clock ran a minute past the monotonic clock. The held jobs wait until the wake has lasted 15 s and
+the main thread was busy less than half of the last second, then go one per
+calm second; past 90 s they go one per second regardless.
+`power.wake_settle_started` / `power.wake_settle_ended` (held jobs, longest
+wait) log each wake, and `power.wake_settle_restarted` a second sleep while
+one was still settling.
 
 A 401 forces one token refresh and one retry; only a repeated 401/403 is
 `auth_expired`. Rename is `PATCH /account/machines/:machineKey` with

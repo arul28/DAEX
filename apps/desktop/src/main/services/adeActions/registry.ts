@@ -1,4 +1,3 @@
-import { normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { isProfileProvider } from "../../../shared/providerCapabilities";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
@@ -24,14 +23,18 @@ import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { APP_STORE_CONNECT_ACTIVITY_FILE } from "../../../shared/appStoreConnectOverview";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../shared/laneGitHubIssue";
 import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
 import type { AdeCardPayload } from "../../../shared/adeCard";
+import { buildApplePhoneLinkCard } from "../apple/applePhoneLinkCard";
 import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallbackChain";
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
 import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPartStore } from "../chat/chatAttachmentParts";
 import { createHash } from "node:crypto";
+import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
+export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import { ingestSceneSnapshot } from "../scenes/sceneSnapshotIngest";
 import {
@@ -148,7 +151,6 @@ import type {
   AgentChatFileSearchResult,
   AgentChatGetTurnFileDiffArgs,
   AgentChatLaunchCliArgs,
-  AgentChatEventEnvelope,
   AgentChatLaunchCliResult,
   AgentChatParallelLaunchState,
   AgentChatSetParallelLaunchStateArgs,
@@ -262,8 +264,8 @@ import { resolveLaneOverlayContext } from "../lanes/laneOverlayContext";
 import { hideLaneTemplateSecrets } from "../lanes/laneTemplateSecrets";
 import { appendDiffTruncationNotice, MAX_DIFF_SIDE_TEXT_BYTES } from "../diffs/diffService";
 import { isPathInside } from "../shared/pathCompare";
-import { getMachineProviderInstanceStore, resolveChatInstanceId } from "../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
-import { isProviderInstanceProvider } from "../../../shared/types/providerInstances";
+import { buildProviderInstancesDomainService, resolveChatInstanceId } from "../../../../../ade-cli/src/services/providerInstances/providerInstancesDomain";
+export { buildProviderInstancesDomainService };
 import { buildUsageLimitsReport } from "../../../shared/usageLimitsReport";
 import { runGit } from "../git/git";
 // The turn diff is shared with the local ipcMain handler; see chat/turnFileDiff.ts.
@@ -293,9 +295,6 @@ import { getSourceFaviconService, type ResolveSourceFaviconsArgs } from "../chat
 import { resolveSmartLinkImage } from "../chat/smartLinkPreviewService";
 import { assertCursorCloudRenameAllowed } from "../../../shared/cursorCloudNaming";
 import { deleteSessionRowWithRuntimeCleanup } from "../sessions/deleteTerminalSession";
-import { getMachineProviderLoginRunner } from "../providerAccounts/machineProviderLoginRunner";
-import { refreshProviderAccounts } from "../providerAccounts/refreshProviderAccounts";
-import { removeProviderAccount, signOutProviderAccount } from "../providerAccounts/signOutProviderAccount";
 import { settleTerminalSession } from "../sessions/settleTerminalSession";
 import {
   getSessionLifecycleSettings,
@@ -317,7 +316,6 @@ import {
   capturePasswordsAnalytics,
   captureGhAccountSharingAnalytics,
   captureAutomationTestAnalytics,
-  captureProviderAccountSettingsChange,
   providerAccountAnalyticsCapture,
 } from "../analytics/featureProductAnalytics";
 
@@ -339,6 +337,7 @@ import {
   botRegistryChangeNeedsRegistry,
   botRegistryRowsOf,
   isBotDeleteWrite,
+  isBotScoutRegistryWrite,
   planBotRegistryChange,
   readBotRegistryChange,
   readBotRegistryWrite,
@@ -423,10 +422,9 @@ import { listIntegrationConnections, requestIntegrationConnect } from "../integr
 import { createMcpRegistryService } from "../mcp/mcpRegistryService";
 import { scanProviderMcpConfigs } from "../mcp/mcpProviderConfigScan";
 import { listMcpRegistry, mcpRegistryVaultFromStore, requestMcpServer, requestMcpServerRemoval, type McpServerRequestDeps } from "../mcp/mcpServerRequest";
-import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
+import { resolveMachineAdeDir, resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { readLocalDeviceId } from "../mcp/mcpRegistryCache";
 import { machineSecretTempFiles } from "../secrets/secretTempFiles";
-import { isClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
 import { BRAND } from "../../../shared/brand";
 import { resolveAdeLayout } from "../../../shared/adeLayout";
 
@@ -2143,11 +2141,11 @@ function buildBotsDomainService(runtime: Partial<Pick<AdeRuntime, "accountSettin
         return { bots: [], deleted: [], skipped: [] };
       }
     },
-    /** One part of one scout (`{ part, botId, value }`), or the account's pins. Never a delete: that is `deleteBot`, the person's. */
+    /** One part of one scout (`{ part, botId, value }`), or the account's pins or groups. Never a delete: that is `deleteBot`, the person's. */
     registryWrite: (args?: unknown) => {
       const raw = args && typeof args === "object" && "write" in args ? (args as { write: unknown }).write : args;
       const change = readBotRegistryChange(raw);
-      if (change.part !== "pins" && isBotDeleteWrite(change)) {
+      if (isBotScoutRegistryWrite(change) && isBotDeleteWrite(change)) {
         throw new AdeExpectedError(`Only the user deletes a ${BRAND.BOT_NOUN} (bots.deleteBot).`, "user");
       }
       return write(change);
@@ -2600,6 +2598,10 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       }
       if (!sessionService.setStatusNote(sessionId, record.note || null)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
+      }
+      const quietReportRequested = runtime.agentChatService?.requestQuietReport?.(sessionId, record.quietReport === true) ?? false;
+      if (record.quietReport === true) {
+        return { ok: true, sessionId, quietReportRequested };
       }
       return { ok: true, sessionId };
     },
@@ -4932,189 +4934,6 @@ function buildExternalSessionsDomainService(runtime: AdeRuntime): OpaqueService 
   } as OpaqueService;
 }
 
-export function buildProviderInstancesDomainService(
-  runtime: Pick<AdeRuntime, "productAnalyticsService" | "usageTrackingService">
-    & Partial<Pick<AdeRuntime, "aiIntegrationService" | "logger">>,
-): OpaqueService {
-  // Machine-local by nature: the registry names directories on THIS machine, so
-  // the store is reached through its own ADE-home accessor rather than through
-  // the runtime graph. The runtime is used only for the brain-owned analytics
-  // sink; every machine still has at least its own default account.
-  const store = getMachineProviderInstanceStore();
-  const capture = providerAccountAnalyticsCapture(runtime.productAnalyticsService, "api");
-  const withAccountUsage = (instances: ReturnType<typeof store.list>) => {
-    const usage = runtime.usageTrackingService;
-    if (!usage) return instances;
-
-    const report = buildUsageLimitsReport(usage.getUsageSnapshot(), { nowMs: Date.now() });
-    const byInstanceId = new Map<string, (typeof report.accounts)[number]>();
-    for (const account of report.accounts) {
-      if (account.instanceId) byInstanceId.set(account.instanceId, account);
-    }
-
-    return instances.map((instance) => {
-      const account = byInstanceId.get(instance.id);
-      if (!account) return instance;
-      return {
-        ...instance,
-        usage: {
-          state: account.state,
-          readAt: account.readAt,
-          note: account.note,
-          windows: account.windows.map((window) => ({
-            type: window.type,
-            label: window.label,
-            percentLeft: window.percentLeft,
-            resetsAt: window.resetsAt,
-            ...(window.unlimited === true ? { unlimited: true as const } : {}),
-            ...(typeof window.countLeft === "number" ? { countLeft: window.countLeft } : {}),
-            ...(typeof window.countTotal === "number" ? { countTotal: window.countTotal } : {}),
-          })),
-        },
-      };
-    });
-  };
-  // The registry file caches each account's email and plan from its last
-  // refresh. A brain that has never refreshed would list every account as
-  // "not signed in" until something else asked, which is what the Accounts
-  // panel shows on first open. Refresh once per process on the first list;
-  // later lists stay synchronous reads and explicit refreshes stay explicit.
-  let accountsRefreshedOnce = false;
-  return {
-    async list(args: unknown) {
-      const provider = isRecord(args) && isProviderInstanceProvider(args.provider) ? args.provider : undefined;
-      if (!accountsRefreshedOnce) {
-        accountsRefreshedOnce = true;
-        await store.refreshAccounts().catch(() => {
-          // A failed identity read must not hide the accounts themselves; the
-          // list below still returns them, marked not signed in.
-        });
-      }
-      return { instances: withAccountUsage(store.list(provider)) };
-    },
-    create(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      const result = store.create({
-        provider: input.provider,
-        label: input.label,
-        accentColor: input.accentColor,
-      });
-      capture("account_created", "completed", result.instance.provider);
-      return result;
-    },
-    async remove(args: unknown) {
-      const id = String((isRecord(args) ? args.id : "") ?? "");
-      const provider = store.get(id)?.provider;
-      const result = await removeProviderAccount(id);
-      capture("account_removed", "completed", provider);
-      return result;
-    },
-    async signOut(args: unknown) {
-      const id = String((isRecord(args) ? args.id : "") ?? "");
-      const instance = await signOutProviderAccount(id, runtime.usageTrackingService);
-      capture("account_signed_out", "completed", instance?.provider);
-      return { instance };
-    },
-    rename(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      return { instance: store.rename(String(input.id ?? ""), input.label) };
-    },
-    setDefault(args: unknown) {
-      const instance = store.setDefault(String((isRecord(args) ? args.id : "") ?? ""));
-      capture("default_selected", "completed", instance.provider);
-      return { instance };
-    },
-    loginStart(args: unknown) {
-      return {
-        login: getMachineProviderLoginRunner().start(String((isRecord(args) ? args.id : "") ?? ""), {
-          deviceAuth: isRecord(args) && args.deviceAuth === true,
-        }),
-      };
-    },
-    loginStatus(args: unknown) {
-      // A sign-in that succeeded already dropped that provider's cached
-      // answers, the signed-out mark a failed turn left included (the
-      // runner's `verify`), so the next send is not refused.
-      const login = getMachineProviderLoginRunner().status(String((isRecord(args) ? args.loginId : "") ?? ""));
-      return { login };
-    },
-    loginSubmitCode(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      return { login: getMachineProviderLoginRunner().submitCode(String(input.loginId ?? ""), String(input.code ?? "")) };
-    },
-    loginCancel(args: unknown) {
-      return { login: getMachineProviderLoginRunner().cancel(String((isRecord(args) ? args.loginId : "") ?? "")) };
-    },
-    dismissReplaced(args: unknown) {
-      return { instance: store.dismissReplaced(String((isRecord(args) ? args.id : "") ?? "")) };
-    },
-    async removeOwnLogin(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      const result = await store.removeOwnLogin({ provider: input.provider, email: input.email });
-      capture("own_login_removed", "completed", input.provider);
-      return result;
-    },
-    async restoreOwnLogin(args: unknown) {
-      const provider = isRecord(args) ? args.provider : undefined;
-      const instances = await store.restoreOwnLogin({ provider });
-      capture("own_login_restored", "completed", provider);
-      return { instances };
-    },
-    setAccent(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      const accent = input.accentColor;
-      return {
-        instance: store.setAccent(
-          String(input.id ?? ""),
-          typeof accent === "string" ? accent : null,
-        ),
-      };
-    },
-    getSettings(args: unknown) {
-      const provider = isRecord(args) ? args.provider : undefined;
-      if (!isProviderInstanceProvider(provider)) {
-        throw new Error('A provider is required: "claude" or "codex".');
-      }
-      return { settings: store.getProviderSettings(provider) };
-    },
-    setSettings(args: unknown) {
-      const input = isRecord(args) ? args : {};
-      if (!isProviderInstanceProvider(input.provider)) {
-        throw new Error('A provider is required: "claude" or "codex".');
-      }
-      const requestedSettings = isRecord(input.settings) ? input.settings : {};
-      const settings = store.setProviderSettings(input.provider, {
-        ...(Object.hasOwn(requestedSettings, "compaction") ? { compaction: requestedSettings.compaction === null ? null : normalizeCompactionSettings(requestedSettings.compaction) } : {}),
-        ...(Object.hasOwn(requestedSettings, "subagentPromptCacheTtl") ? { subagentPromptCacheTtl: requestedSettings.subagentPromptCacheTtl === "1h" ? "1h" as const : null } : {}),
-        ...(Object.hasOwn(requestedSettings, "mainPromptCacheTtl") ? { mainPromptCacheTtl: isClaudePromptCacheTtl(requestedSettings.mainPromptCacheTtl) ? requestedSettings.mainPromptCacheTtl : null } : {}),
-        ...(Object.hasOwn(requestedSettings, "onExtraUsage") ? { onExtraUsage: requestedSettings.onExtraUsage === "stop" ? "stop" as const : null } : {}),
-        ...(typeof requestedSettings.smartBalance === "boolean" ? { smartBalance: requestedSettings.smartBalance } : {}),
-        ...(typeof requestedSettings.autoStartWindows === "boolean"
-          ? { autoStartWindows: requestedSettings.autoStartWindows }
-          : {}),
-      }, typeof input.instanceId === "string" ? input.instanceId : undefined);
-      captureProviderAccountSettingsChange(capture, {
-        settings: requestedSettings,
-        provider: input.provider,
-        instanceId: typeof input.instanceId === "string" ? input.instanceId : undefined,
-      });
-      return { settings };
-    },
-    loginCommand(args: unknown) {
-      return { loginCommand: store.loginCommand(String((isRecord(args) ? args.id : "") ?? "")) };
-    },
-    async refresh(args: unknown) {
-      const provider = isRecord(args) && isProviderInstanceProvider(args.provider) ? args.provider : undefined;
-      const instanceId = isRecord(args) && typeof args.instanceId === "string" ? args.instanceId : undefined;
-      return {
-        instances: withAccountUsage(
-          await refreshProviderAccounts({ provider, instanceId }, runtime.usageTrackingService),
-        ),
-      };
-    },
-  } as OpaqueService;
-}
-
 /**
  * The project secret service, plus `request`: ask the person in a chat for a
  * secret through the private secret card. `request` needs the chat service,
@@ -5265,6 +5084,8 @@ export function appStoreConnectServiceFor(runtime: AccountDomainRuntime): AppSto
         : null),
       accountUserId: readAccountUserId,
       device: () => cloudMachineStore(),
+      // `daex asc` on this computer appends what it shipped here (cliAsc.ts).
+      activityFile: () => path.join(resolveMachineAdeLayout().adeDir, APP_STORE_CONNECT_ACTIVITY_FILE),
       logger: runtime.logger,
       record: (action, outcome) => captureAppStoreConnectAnalytics({
         analytics: runtime.productAnalyticsService,
@@ -5290,6 +5111,7 @@ function projectAppStoreConnectServiceFor(runtime: AccountDomainRuntime): Opaque
     appleIdSelectTeam: _selectTeam,
     appleIdConfirmCreate: _confirmCreate,
     appleIdCancel: _cancel,
+    appleIdWarmSession: _warm,
     ...projectActions
   } = appStoreConnectServiceFor(runtime);
   return toService(projectActions);
@@ -5386,16 +5208,14 @@ function cloudLaneLaunchHostFor(runtime: AccountDomainRuntime, machines: ReturnT
  * The ADE Cloud iPhone (`cloud_phone`): one per brain process, since every
  * runtime of a brain is the same account and NoMac keeps one phone per account.
  */
-let cloudPhoneServiceSingleton: CloudPhoneService | null = null;
-
 export function disposeCloudPhoneService(): void {
-  cloudPhoneServiceSingleton?.dispose();
-  cloudPhoneServiceSingleton = null;
+  cloudPhone.service?.dispose();
+  cloudPhone.service = null;
   cloudPhoneCapRuntimes.clear();
 }
 
 export async function stopCloudExpoForLane(laneId: string): Promise<void> {
-  await cloudPhoneServiceSingleton?.expoStop({ laneId, allSlots: true });
+  await cloudPhone.service?.expoStop({ laneId, allSlots: true });
 }
 /**
  * The project runtime each recent phone-calling chat belongs to: the phone is
@@ -5486,7 +5306,7 @@ function hasActiveCloudIphoneSpendCapInDb(
 function allowCloudPhoneAutoExtend(phone: { slot?: string }): boolean {
   // First scope auto-extend to the owning chat's project when known, so a cap on project A never disables
   // auto-extension for an unrelated uncapped project B.
-  const ownerChatId = cloudPhoneServiceSingleton?.holder(phone.slot)?.chatSessionId ?? null;
+  const ownerChatId = cloudPhone.service?.holder(phone.slot)?.chatSessionId ?? null;
   if (ownerChatId) {
     const ownerRuntime = cloudPhoneChatRuntimes.get(ownerChatId);
     if (ownerRuntime?.db) {
@@ -5543,10 +5363,10 @@ function rememberCloudPhoneChat(args: unknown, runtime: AccountDomainRuntime): v
 }
 function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService {
   registerCloudPhoneCapRuntime(runtime);
-  if (cloudPhoneServiceSingleton) return cloudPhoneServiceSingleton;
+  if (cloudPhone.service) return cloudPhone.service;
   const credentials = cloudAccessDeps(runtime);
   const auth = runtime.accountAuthService;
-  cloudPhoneServiceSingleton = createCloudPhoneService({
+  cloudPhone.service = createCloudPhoneService({
     provider: () => getCloudProvider(credentials),
     watchAccount: auth ? (changed) => {
       const offSignIn = auth.onSignedIn(() => {
@@ -5567,17 +5387,7 @@ function cloudPhoneServiceFor(runtime: AccountDomainRuntime): CloudPhoneService 
     },
   });
   process.once("exit", disposeCloudPhoneService);
-  return cloudPhoneServiceSingleton;
-}
-
-/**
- * The chat that holds this brain's live cloud iPhone, or null (no phone call
- * made the service yet, no live run, or no known chat). Read by every
- * project's tool-use record (`sessionToolUseRecord.ts`): the chat id names a
- * session of one of them.
- */
-export function cloudPhoneHolder(): { chatSessionId: string; phoneId: string; since: string } | null {
-  return cloudPhoneServiceSingleton?.holder() ?? null;
+  return cloudPhone.service;
 }
 
 /** Exposes the machine's cloud unsigned `.ipa` builder for cross-platform `apple.shareApp` fallback. */
@@ -5593,48 +5403,12 @@ export function buildCloudUnsignedIpaForRuntime(
 }
 
 /**
- * A chat's turn started or ended (its `status` started or `done` event): an
- * agent's cloud iPhone with nobody at its controls stops shortly after its
- * turn ends (`agentTurnEnded`). No phone service yet: nothing to stop.
- */
-export function noteCloudPhoneChatTurn(event: Pick<AgentChatEventEnvelope, "sessionId" | "event">): void {
-  const service = cloudPhoneServiceSingleton;
-  if (!service) return;
-  if (event.event.type === "done") service.agentTurnEnded(event.sessionId);
-  else if (event.event.type === "status" && event.event.turnStatus === "started") service.agentTurnStarted(event.sessionId);
-}
-
-/**
- * The tool-use records of every open project, told when the cloud iPhone's
- * holder may have moved. The phone is the machine's, so a call from one
- * project's chat can take it from, or stop it under, another project's chat.
- */
-const cloudPhoneHolderWatchers = new Set<() => void>();
-
-/** Calls `onChange` each time the cloud iPhone's holder may have moved. Answers the unwatch. */
-export function watchCloudPhoneHolder(onChange: () => void): () => void {
-  cloudPhoneHolderWatchers.add(onChange);
-  return () => cloudPhoneHolderWatchers.delete(onChange);
-}
-
-/** A cloud iPhone call ran: every open project checks which rows the holder moved off or onto. */
-export function noteCloudPhoneHolderMayHaveMoved(): void {
-  for (const onChange of cloudPhoneHolderWatchers) {
-    try {
-      onChange();
-    } catch (error) {
-      captureError(error, { level: "warning", tags: { area: "session_tool_use", step: "cloud_phone_holder_moved" }, fingerprint: ["session_tool_use", "cloud_phone_holder_moved"] });
-    }
-  }
-}
-
-/**
  * Whether this brain's live cloud iPhone keeps its cloud computer awake
  * (`CloudPhoneService.keepsComputerAwake`): the computer's keep-awake asks
  * once a minute. False with no read at all until a phone call made the service.
  */
 export async function cloudPhoneKeepsComputerAwake(): Promise<boolean> {
-  const service = cloudPhoneServiceSingleton;
+  const service = cloudPhone.service;
   if (!service) return false;
   const holderBefore = service.holder()?.chatSessionId ?? null;
   try {
@@ -6207,32 +5981,6 @@ function cloudBrainMakerBase(runtime: AccountDomainRuntime, machines: ReturnType
  * brain answers the same; making a machine goes to the desktop attached to
  * this brain.
  */
-type CloudCardChatService = NonNullable<AdeRuntime["agentChatService"]>;
-export type CloudCardChatTarget = {
-  chat: CloudCardChatService;
-  projectRoot?: string | null;
-  projectScoutId?: string | null;
-  projectId?: string | null;
-};
-
-/**
- * The brain's way to find the runtime that holds a chat
- * (`crossScopeChats.locateChat`), set once it runs; null in the desktop and
- * the CLI's in-process fallback, which hold one project. A cloud card an agent
- * asks with `--project-root` for another project or over machine-scoped
- * `cloud.call` runs without the asking chat's own service.
- */
-let cloudCardChatLocator: ((chatSessionId: string) => Promise<CloudCardChatTarget | CloudCardChatService | null>) | null = null;
-
-export function setCloudCardChatLocator(
-  locator: (chatSessionId: string) => Promise<CloudCardChatTarget | CloudCardChatService | null>,
-): () => void {
-  cloudCardChatLocator = locator;
-  return () => {
-    if (cloudCardChatLocator === locator) cloudCardChatLocator = null;
-  };
-}
-
 function normalizeChatTarget(
   value: CloudCardChatTarget | CloudCardChatService | null | undefined,
 ): CloudCardChatTarget | null {
@@ -6661,11 +6409,12 @@ function savedChatReads(credentials: CloudAccessDeps): {
  */
 const composioWarmSyncByHome = new Map<string, number>();
 const COMPOSIO_WARM_SYNC_TTL_MS = 5 * 60_000;
-/** After the brain builds the domain: soon, then again for an account still loading its sign-in. */
+/** After the brain's first action call: soon, then again for an account still loading its sign-in. */
 const COMPOSIO_STARTUP_WARM_DELAYS_MS = [5_000, 60_000];
 const composioStartupWarmScheduled = new Set<string>();
 
-function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
+/** The account client and cache warm-up the Composio domain and its startup warm-up share. */
+function composioAccountParts(runtime: AccountDomainRuntime) {
   const layout = resolveMachineAdeLayout();
   const signedIn = () => runtime.accountAuthService?.getStatus().signedIn === true;
   const client = createComposioAccountClient({
@@ -6697,15 +6446,30 @@ function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueSe
         });
     }
   };
-  // A chat attaches the connected-apps bridge only when this cache already
-  // names an app, and the cache otherwise fills only on a bridge call or a
-  // Settings read: a computer nobody opened Settings on (a DAEX Cloud
-  // computer) never got one. Warmed shortly after the brain builds this,
-  // once per computer, and again for an account still loading its sign-in.
-  if (!composioStartupWarmScheduled.has(layout.adeDir)) {
-    composioStartupWarmScheduled.add(layout.adeDir);
-    for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
-  }
+  return { layout, client, warmActiveCache };
+}
+
+/**
+ * A chat attaches the connected-apps bridge only when this cache already
+ * names an app, and the cache otherwise fills only on a bridge call or a
+ * Settings read: a computer nobody opened Settings on (a DAEX Cloud computer)
+ * never got one. Warmed shortly after the brain's first action call, once per
+ * computer, and again for an account still loading its sign-in. Called on
+ * every `getAdeActionDomainServices` as well as by the domain's builder: a
+ * project's domains are built lazily, and a computer may never read this one.
+ */
+function scheduleComposioStartupWarm(runtime: AccountDomainRuntime): void {
+  // The home alone (remembered): the full layout also builds Windows pipe paths, on every call.
+  const adeDir = resolveMachineAdeDir();
+  if (composioStartupWarmScheduled.has(adeDir)) return;
+  composioStartupWarmScheduled.add(adeDir);
+  const { warmActiveCache } = composioAccountParts(runtime);
+  for (const delay of COMPOSIO_STARTUP_WARM_DELAYS_MS) setTimeout(warmActiveCache, delay).unref?.();
+}
+
+function buildComposioAppsDomainService(runtime: AccountDomainRuntime): OpaqueService | null {
+  scheduleComposioStartupWarm(runtime);
+  const { layout, client, warmActiveCache } = composioAccountParts(runtime);
   return toService(buildComposioAppsDomain({
     adeHome: layout.adeDir,
     client,
@@ -6997,6 +6761,23 @@ function buildIosSimulatorDomainService(
               : runtime.agentChatService
                 ? (input) => runtime.agentChatService!.requestChatInput(input)
                 : undefined,
+            // A pick made after the agent moved on is told to it, in DAEX's words.
+            tellAgent: cloudApprovals?.tellAgent
+              ?? (runtime.agentChatService
+                ? async (chatSessionId: string, text: string) => {
+                    await runtime.agentChatService!.messageSession({
+                      sessionId: chatSessionId,
+                      kind: "wake",
+                      text,
+                      metadata: { hostContinuation: { reason: "card_answer" } },
+                    });
+                  }
+                : undefined),
+            // A remembered choice used without a card leaves a one-line receipt in its chat.
+            recordChoiceReceipt: async (chatSessionId, receipt) => {
+              const holder = await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger);
+              holder?.chat.recordAnsweredCard?.({ chatSessionId, ...receipt });
+            },
           }
         : null,
       getAccountId: () => runtime.accountAuthService?.getStatus().userId ?? null,
@@ -7005,6 +6786,13 @@ function buildIosSimulatorDomainService(
           return appStoreConnectServiceFor(runtime).getPlanningStatus();
         } catch {
           return null;
+        }
+      },
+      lookupAscAppRecord: async ({ bundleId, teamId }) => {
+        try {
+          return await appStoreConnectServiceFor(runtime).lookupAppRecord({ bundleId, teamId });
+        } catch {
+          return { state: "unchecked", reason: "couldn't reach App Store Connect", keyRefused: false };
         }
       },
       getCloudPhoneStatus: async (args) => {
@@ -7034,6 +6822,16 @@ function buildIosSimulatorDomainService(
       resolveLaneRoot: async (laneId) => {
         const lane = await resolveLane(runtime, laneId).catch(() => null);
         return lane?.worktreePath?.trim() || null;
+      },
+      resolvePrimaryLaneId: async () => {
+        try {
+          const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false });
+          return lanes.find((lane) => lane.laneType === "primary")?.id ?? null;
+        } catch (error) {
+          // The plan stays laneless (no phone or install-link routes); say why in the log.
+          runtime.logger.warn("apple_plan.primary_lane_unresolved", { error: error instanceof Error ? error.message : String(error) });
+          return null;
+        }
       },
       listAccountMachines: async () => {
         if (!runtime.accountAuthService || runtime.accountAuthService.getStatus().signedIn !== true) return [];
@@ -7076,48 +6874,140 @@ function buildIosSimulatorDomainService(
   }
   return {
     ...(runtime.iosSimulatorService ?? {}),
+    ...applePhoneLinkPosting(runtime),
     ...planMethods,
   };
+}
+
+/**
+ * An install link or phone preview an agent made from its chat leaves an
+ * "Open on this iPhone" card in that chat (`applePhoneLinkCard.ts`). The chat
+ * id is the caller's own, stamped by the RPC server. A card that can't be
+ * posted never fails the share or the preview.
+ */
+function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
+  const sim = runtime.iosSimulatorService;
+  if (!sim) return {};
+  const post = (chatSessionId: string | null | undefined, link: Parameters<typeof buildApplePhoneLinkCard>[0]): void => {
+    const chat = chatSessionId?.trim();
+    if (!chat) return;
+    void (async () => {
+      const holder = await resolveChatHolding(chat, localChatHolding(runtime), runtime.logger);
+      if (holder && typeof holder.chat.emitAdeCard === "function") {
+        await holder.chat.emitAdeCard({ sessionId: chat, card: buildApplePhoneLinkCard(link) });
+      }
+    })().catch((error) => runtime.logger.warn("apple.phone_link_card_failed", { error: getErrorMessage(error) }));
+  };
+  return {
+    shareApp: async (...callArgs: Parameters<typeof sim.shareApp>) => {
+      const result = await sim.shareApp(...callArgs);
+      const shareArgs = callArgs[0];
+      const shared = result as { shareUrl?: unknown; appName?: unknown };
+      if (!shareArgs?.dryRun && typeof shared.shareUrl === "string" && shared.shareUrl.startsWith("https://")) {
+        post(shareArgs?.chatSessionId, { kind: "install_link", url: shared.shareUrl, appName: typeof shared.appName === "string" ? shared.appName : null });
+      }
+      return result;
+    },
+    expoPreview: async (...callArgs: Parameters<typeof sim.expoPreview>) => {
+      const result = await sim.expoPreview(...callArgs);
+      const previewArgs = callArgs[0];
+      const phone = (result as { phonePreview?: { ready?: boolean; projectName?: string | null } }).phonePreview;
+      const laneId = previewArgs?.laneId?.trim();
+      if (previewArgs?.physicalPreview === true && phone?.ready === true && laneId) {
+        post(previewArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
+      }
+      return result;
+    },
+    // Windows, Linux and Macs without a simulator turn `expo preview --phone`
+    // into a tunnel start; it posts the same card for the agent's chat.
+    expoTunnelStart: async (...callArgs: Parameters<typeof sim.expoTunnelStart>) => {
+      const result = await sim.expoTunnelStart(...callArgs);
+      const tunnelArgs = callArgs[0] as (Parameters<typeof sim.expoTunnelStart>[0] & { chatSessionId?: string | null }) | undefined;
+      const opened = result as { laneId?: unknown; phonePreview?: { ready?: boolean; projectName?: string | null; compatibleWithAppStoreExpoGo?: boolean | null } };
+      const phone = opened.phonePreview;
+      const laneId = typeof opened.laneId === "string" ? opened.laneId.trim() : "";
+      if (tunnelArgs?.agentCaller === true && phone?.ready === true && phone.compatibleWithAppStoreExpoGo !== false && laneId) {
+        post(tunnelArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
+      }
+      return result;
+    },
+  };
+}
+
+type DomainServiceBuilder = () => OpaqueService | null | undefined;
+
+/**
+ * Each domain is built the first time it is read, then kept on the returned
+ * object. Every action call asks for this map and reads one or two domains,
+ * and building all of them (about 70, some copying a whole service object)
+ * cost about 30 ms a call on a DAEX Cloud computer: a phone or window that
+ * reconnects after a wake asks for each chat's summary at once, and the
+ * builds alone held the brain's main thread for over a second. A domain whose
+ * builder throws now fails only the calls that read it. `Object.keys` builds
+ * nothing; reading every value (`Object.values`, a spread) builds them all.
+ */
+function lazyDomainServices(
+  builders: Partial<Record<AdeActionDomain, DomainServiceBuilder>>,
+): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
+  const services: Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> = {};
+  for (const [domain, build] of Object.entries(builders) as Array<[AdeActionDomain, DomainServiceBuilder]>) {
+    Object.defineProperty(services, domain, {
+      enumerable: true,
+      configurable: true,
+      get: () => {
+        const value = build();
+        Object.defineProperty(services, domain, { value, enumerable: true, configurable: true, writable: true });
+        return value;
+      },
+    });
+  }
+  return services;
 }
 
 export function getAdeActionDomainServices(
   runtime: AdeRuntime,
 ): Partial<Record<AdeActionDomain, OpaqueService | null | undefined>> {
+  // The two domain builds with a side effect every call relied on while every
+  // domain was built eagerly: run them here so a lazy domain never skips them.
+  scheduleComposioStartupWarm(runtime);
+  registerCloudPhoneCapRuntime(runtime);
   const automationsEnabled = areAutomationsEnabledForPackagedState(Boolean(runtime.isPackaged));
-  return {
-    account: runtime.accountAuthService
+  let cloud: ReturnType<typeof buildCloudDomainBundle> | null = null;
+  const cloudBundle = () => (cloud ??= buildCloudDomainBundle(runtime));
+  return lazyDomainServices({
+    account: () => runtime.accountAuthService
       ? toService(createAccountActionDomainService(
           runtime.accountAuthService,
           runtime.productAnalyticsService ?? undefined,
         ))
       : null,
-    attention: toService(buildAttentionDomainService(runtime)),
-    keep_awake: toService(buildKeepAwakeDomainService(runtime)),
-    settings: toService(buildSettingsDomainService(runtime)),
-    remote_mcp: toService(buildRemoteMcpDomainService(runtime)),
-    lane_share: toService(buildLaneShareDomainService(runtime)),
-    lane: toService(buildLaneDomainService(runtime)),
-    proxy: toService(buildProxyDomainService(runtime)),
-    git: toService(runtime.gitService),
-    diff: toService(runtime.diffService),
-    conflicts: toService(runtime.conflictService),
-    pr: toService(buildPrDomainService(runtime)),
-    tests: toService(runtime.testService),
-    chat: toService(buildChatDomainService(runtime)),
-    keybindings: toService(runtime.keybindingsService),
-    ai: toService(buildAiDomainService(runtime)),
-    onboarding: toService(runtime.onboardingService),
-    automation_planner: automationsEnabled ? toService(runtime.automationPlannerService) : null,
-    cto_state: toService(buildCtoStateDomainService(runtime)),
-    cto_memory: toService(buildCtoMemoryDomainService(runtime)),
-    bots: buildBotsDomainService(runtime),
-    session: toService(buildSessionDomainService(runtime)),
-    operation: toService(runtime.operationService),
-    ade_project: toService(runtime.adeProjectService),
-    project_config: toService(runtime.projectConfigService),
-    project_secret: toService(buildProjectSecretDomainService(runtime)),
-    passwords: toService(buildPasswordsDomainService(runtime)),
-    messages: runtime.builtInBrowserService
+    attention: () => toService(buildAttentionDomainService(runtime)),
+    keep_awake: () => toService(buildKeepAwakeDomainService(runtime)),
+    settings: () => toService(buildSettingsDomainService(runtime)),
+    remote_mcp: () => toService(buildRemoteMcpDomainService(runtime)),
+    lane_share: () => toService(buildLaneShareDomainService(runtime)),
+    lane: () => toService(buildLaneDomainService(runtime)),
+    proxy: () => toService(buildProxyDomainService(runtime)),
+    git: () => toService(runtime.gitService),
+    diff: () => toService(runtime.diffService),
+    conflicts: () => toService(runtime.conflictService),
+    pr: () => toService(buildPrDomainService(runtime)),
+    tests: () => toService(runtime.testService),
+    chat: () => toService(buildChatDomainService(runtime)),
+    keybindings: () => toService(runtime.keybindingsService),
+    ai: () => toService(buildAiDomainService(runtime)),
+    onboarding: () => toService(runtime.onboardingService),
+    automation_planner: () => automationsEnabled ? toService(runtime.automationPlannerService) : null,
+    cto_state: () => toService(buildCtoStateDomainService(runtime)),
+    cto_memory: () => toService(buildCtoMemoryDomainService(runtime)),
+    bots: () => buildBotsDomainService(runtime),
+    session: () => toService(buildSessionDomainService(runtime)),
+    operation: () => toService(runtime.operationService),
+    ade_project: () => toService(runtime.adeProjectService),
+    project_config: () => toService(runtime.projectConfigService),
+    project_secret: () => toService(buildProjectSecretDomainService(runtime)),
+    passwords: () => toService(buildPasswordsDomainService(runtime)),
+    messages: () => runtime.builtInBrowserService
       ? toService(buildMessagesDomain({
           bridge: runtime.builtInBrowserService,
           requestChatInput: runtime.agentChatService ? (input) => runtime.agentChatService!.requestChatInput(input) : null,
@@ -7127,38 +7017,34 @@ export function getAdeActionDomainServices(
           resolveContactHandles: (query) => getSharedMacAppsService().resolveContactHandlesIfConnected(query),
         }))
       : null,
-    mac_apps: buildMacAppsDomainService(runtime),
-    composio_apps: buildComposioAppsDomainService(runtime),
-    integration_connect: buildIntegrationConnectDomainService(runtime),
-    app_store_connect: projectAppStoreConnectServiceFor(runtime),
-    ...(() => {
-      const cloudBundle = buildCloudDomainBundle(runtime);
-      return {
-        cloud: cloudBundle.service,
-        cloud_phone: toService(cloudPhoneDomainFor(runtime, cloudBundle.approvePhoneStart)),
-        ios_simulator: toService(buildIosSimulatorDomainService(runtime, cloudBundle.service)),
-      };
-    })(),
-    mcp_registry: buildMcpRegistryDomainService(runtime),
-    account_settings: buildAccountSettingsDomainService(runtime),
-    account_vault: buildAccountVaultDomainService(runtime),
-    linear_credentials: toService(runtime.linearCredentialService),
-    linear_oauth: buildLinearOAuthDomainService(runtime),
-    linear_agent: buildLinearAgentDomainService(runtime),
-    linear_issue_tracker: toService(buildLinearIssueTrackerDomainService(runtime)),
-    github: buildGithubDomainService(runtime),
-    jira: toService(runtime.jiraService),
-    issues: toService(runtime.issueTrackerService),
-    usage: buildUsageDomainService(runtime),
-    analytics: toService(runtime.productAnalyticsService),
-    storage: toService(buildStorageDomainService(runtime)),
-    project_health: toService(buildProjectHealthDomainService(runtime)),
-    archive: toService(createArchiveService(runtime)),
-    budget: toService(runtime.budgetCapService),
+    mac_apps: () => buildMacAppsDomainService(runtime),
+    composio_apps: () => buildComposioAppsDomainService(runtime),
+    integration_connect: () => buildIntegrationConnectDomainService(runtime),
+    app_store_connect: () => projectAppStoreConnectServiceFor(runtime),
+    // One bundle for all three: the phone and simulator domains ask the cloud domain.
+    cloud: () => cloudBundle().service,
+    cloud_phone: () => toService(cloudPhoneDomainFor(runtime, cloudBundle().approvePhoneStart)),
+    ios_simulator: () => toService(buildIosSimulatorDomainService(runtime, cloudBundle().service)),
+    mcp_registry: () => buildMcpRegistryDomainService(runtime),
+    account_settings: () => buildAccountSettingsDomainService(runtime),
+    account_vault: () => buildAccountVaultDomainService(runtime),
+    linear_credentials: () => toService(runtime.linearCredentialService),
+    linear_oauth: () => buildLinearOAuthDomainService(runtime),
+    linear_agent: () => buildLinearAgentDomainService(runtime),
+    linear_issue_tracker: () => toService(buildLinearIssueTrackerDomainService(runtime)),
+    github: () => buildGithubDomainService(runtime),
+    jira: () => toService(runtime.jiraService),
+    issues: () => toService(runtime.issueTrackerService),
+    usage: () => buildUsageDomainService(runtime),
+    analytics: () => toService(runtime.productAnalyticsService),
+    storage: () => toService(buildStorageDomainService(runtime)),
+    project_health: () => toService(buildProjectHealthDomainService(runtime)),
+    archive: () => toService(createArchiveService(runtime)),
+    budget: () => toService(runtime.budgetCapService),
     // Actions start an install the plain way only: the options that skip the
     // unsaved-work hold or pose as an automatic or remote install are for the
     // app's own callers.
-    update: runtime.autoUpdateService
+    update: () => runtime.autoUpdateService
       ? toService({
           ...runtime.autoUpdateService,
           // `true`, or `{ resumeChats: true }` from an automation's args object.
@@ -7168,8 +7054,8 @@ export function getAdeActionDomainServices(
           ),
         })
       : null,
-    file: toService(buildFileDomainService(runtime)),
-    pty: runtime.ptyService ? toService({
+    file: () => toService(buildFileDomainService(runtime)),
+    pty: () => runtime.ptyService ? toService({
       ...runtime.ptyService,
       dispose(args: PtyDisposeArgs) {
         return args.confirmProcessExit === true
@@ -7177,29 +7063,29 @@ export function getAdeActionDomainServices(
           : runtime.ptyService.dispose(args);
       },
     }) : null,
-    terminal: toService(buildTerminalDomainService(runtime)),
-    layout: toService(buildLayoutDomainService(runtime)),
-    tiling_tree: toService(buildTilingTreeDomainService(runtime)),
-    remote_work: toService(buildRemoteWorkDomainService(runtime)),
-    machine_stats: toService(buildMachineStatsDomainService(runtime)),
-    work_tools: toService(runtime.workToolsStateService),
-    computer_use_artifacts: toService(buildComputerUseArtifactsDomainService(runtime)),
+    terminal: () => toService(buildTerminalDomainService(runtime)),
+    layout: () => toService(buildLayoutDomainService(runtime)),
+    tiling_tree: () => toService(buildTilingTreeDomainService(runtime)),
+    remote_work: () => toService(buildRemoteWorkDomainService(runtime)),
+    machine_stats: () => toService(buildMachineStatsDomainService(runtime)),
+    work_tools: () => toService(runtime.workToolsStateService),
+    computer_use_artifacts: () => toService(buildComputerUseArtifactsDomainService(runtime)),
     // One private macOS screen per lane. The domain's own readers and its
     // platform gate live beside the service in `macDesktopActionDomain.ts`.
-    mac_desktop: toService(buildMacDesktopDomainService(runtime)),
+    mac_desktop: () => toService(buildMacDesktopDomainService(runtime)),
     // One Android emulator per lane. The argument readers live beside the
     // service in `androidActionDomain.ts`; null service = no domain.
-    android_emulator: toService(buildAndroidDomainService(runtime)),
-    app_control: toService(runtime.appControlService),
-    built_in_browser: toService(runtime.builtInBrowserService),
-    automations: automationsEnabled ? toService(buildAutomationsDomainService(runtime)) : null,
-    issue: toService(buildIssueDomainService(runtime)),
-    search: toService(buildSearchDomainService(runtime)),
-    "external-sessions": toService(buildExternalSessionsDomainService(runtime)),
-    provider_instances: toService(buildProviderInstancesDomainService(runtime)),
+    android_emulator: () => toService(buildAndroidDomainService(runtime)),
+    app_control: () => toService(runtime.appControlService),
+    built_in_browser: () => toService(runtime.builtInBrowserService),
+    automations: () => automationsEnabled ? toService(buildAutomationsDomainService(runtime)) : null,
+    issue: () => toService(buildIssueDomainService(runtime)),
+    search: () => toService(buildSearchDomainService(runtime)),
+    "external-sessions": () => toService(buildExternalSessionsDomainService(runtime)),
+    provider_instances: () => toService(buildProviderInstancesDomainService(runtime)),
     // The sign-ins the account keeps for ADE Cloud; the brain's one service answers.
-    provider_logins: toService(buildProviderLoginsDomainService()),
-  };
+    provider_logins: () => toService(buildProviderLoginsDomainService()),
+  });
 }
 
 /**

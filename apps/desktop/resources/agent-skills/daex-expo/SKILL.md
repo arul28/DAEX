@@ -1,6 +1,6 @@
 ---
 name: daex-expo
-description: "Expo / React Native apps: make a new Expo (or SwiftUI) app offline in milliseconds, run it on the lane's iOS simulator in Expo Go with Fast Refresh (`daex expo preview`), get a compiled build when it has custom native code, and release to TestFlight with no Expo account."
+description: "Expo/React Native: create Expo or SwiftUI app offline in milliseconds, run Expo Go with Fast Refresh on lane iOS simulator (`daex expo preview`), compiled build with custom native code, release to TestFlight without Expo account."
 ---
 
 # DAEX Expo
@@ -9,10 +9,16 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
-and path on the chosen steps. `--ask` waits up to 5 minutes; `No answer yet`
-(exit 3) is not a refusal: the card stays open, so run the same command again
-to read the answer (see **daex-apple**). See **daex-apple** for simulator
-controls and proof. An Expo app tests with Jest or Vitest, not XCTest.
+and path on the chosen steps. The choice is the person's: never pick for
+them. If `--ask` prints `Waiting for the person's answer` (exit 3), nothing
+ran: pick nothing, open no other card, and end your turn with "Waiting for your
+answer below." Their pick arrives as a message with the command
+to continue. A remembered choice runs without a card; don't ask again (to
+change it, run the plan with `--change --ask`). If asked, explain the options
+in two or three plain sentences and offer to walk the person through setup
+one step at a time (no jargon: "virtual iPhone", "install link"). See
+**daex-apple** for waiting, simulator controls and proof. An Expo app tests
+with Jest or Vitest, not XCTest.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an
 iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
@@ -37,9 +43,12 @@ starter. It needs no network, asks no questions and takes a few milliseconds:
 - A starter outside the project (`/tmp/x/my-app`) previews on your lane's
   simulator: `daex expo preview --project-root /tmp/x/my-app --install`.
   A fresh starter has no `node_modules`, so the first preview needs
-  `--install` (the plan adds it). A folder outside the lane runs only on this
-  Mac's simulator; to share it, release it or use another machine, open it as
-  its own project (`daex projects add <folder>`).
+  `--install` (the plan adds it). Every route works for that folder: the
+  simulator, Expo Go or an install link on an iPhone, the DAEX Cloud iPhone
+  (its own credit card), another Mac on the account (free; the folder is
+  sent there and saves follow it) and TestFlight. Each planned step carries
+  `--project-root <folder>`. Registering it (`daex projects add`) is never
+  needed and takes no route away.
 - `expo preview|stop|status|init` refuse an unknown flag (`--instal`,
   `--prot 9999`) with exit 2 and a did-you-mean; nothing runs.
 
@@ -84,7 +93,8 @@ iPhone or `daex apple share --dry-run` to review AppDrop. An archived SDK
 working on the simulator does not establish compatibility on a phone.
 
 After approval, `daex expo preview --phone` publishes a temporary Metro relay.
-Open it from DAEX Mobile with Relay enabled. Keep the link private. On a Mac
+Once it's ready, the chat gets an **Open on this iPhone** card: have the person
+tap it in DAEX Mobile with Relay enabled. Keep the link private. On a Mac
 this also previews on the simulator. On Windows and Linux the CLI starts
 Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
 and Metro. Close the relay with `daex apple expo-tunnel-stop`.
@@ -109,7 +119,11 @@ automatically.
   (paid plan). See **daex-apple** (`references/cloud-iphone.md`) for live rates,
   timers, and tunnels.
 - **Another Mac:** `--machine "<Mac>"` syncs your code and runs Metro beside
-  that Mac's simulator (add `--install` the first time).
+  that Mac's simulator (add `--install` the first time). For the person's own
+  folder (`--project-root <folder>`, no repo needed) only changed files are
+  sent, and a background `daex expo follow` sends each save after it, so Fast
+  Refresh works; it stops after 2 hours with no edit or with `daex expo stop`. A changed
+  `package.json` or lockfile is installed there on the next save or preview.
 
 ## When Expo Go cannot run the app
 

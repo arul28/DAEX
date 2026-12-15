@@ -24,6 +24,7 @@ export type GithubCommentApi = {
     path: string;
     body?: unknown;
     repo?: GitHubRepoRef;
+    capability?: "read" | "write";
   }) => Promise<{ data: T }>;
 };
 
@@ -222,7 +223,7 @@ export async function resolveReactableSubjectId(args: {
   throw new Error("Comment does not belong to the target PR.");
 }
 
-function positiveGithubId(raw: unknown): number | null {
+export function positiveGithubId(raw: unknown): number | null {
   const value = Number(raw);
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
@@ -259,6 +260,11 @@ export function toPrComment(
   };
 }
 
+const COMMENT_SOURCE_BY_TYPENAME: Partial<Record<string, GithubCommentSource>> = {
+  PullRequestReviewComment: "review",
+  IssueComment: "issue",
+};
+
 export function createPrCommentMutations(args: {
   githubService: GithubCommentApi;
   resolveWriteViewerLogin: () => Promise<string | null>;
@@ -275,6 +281,38 @@ export function createPrCommentMutations(args: {
     }
   };
 
+  /**
+   * The REST id of a comment, from its number or its GraphQL node id (a
+   * review-thread reply returns a node id). A node id also names its kind,
+   * which then picks the endpoint.
+   */
+  const resolveCommentId = async (
+    repo: GitHubRepoRef,
+    raw: string,
+  ): Promise<{ id: number; source: GithubCommentSource | null } | null> => {
+    const numeric = positiveGithubId(raw);
+    if (numeric != null) return { id: numeric, source: null };
+    const nodeId = raw.trim();
+    if (!/^[A-Za-z0-9_=-]{4,128}$/.test(nodeId)) return null;
+    const { data } = await args.githubService.apiRequest<{
+      data?: { node?: { __typename?: unknown; databaseId?: unknown } | null } | null;
+    }>({
+      method: "POST",
+      path: "/graphql",
+      // A query: a POST would otherwise ask for write credentials.
+      capability: "read",
+      repo,
+      body: {
+        query: "query AdeCommentDatabaseId($id: ID!) { node(id: $id) { __typename ... on IssueComment { databaseId } ... on PullRequestReviewComment { databaseId } } }",
+        variables: { id: nodeId },
+      },
+    });
+    const node = data?.data?.node;
+    const id = positiveGithubId(node?.databaseId);
+    if (id == null) return null;
+    return { id, source: COMMENT_SOURCE_BY_TYPENAME[asString(node?.__typename)] ?? null };
+  };
+
   const updateGithubCommentByCoords = async (updateArgs: {
     repoOwner: string;
     repoName: string;
@@ -283,10 +321,12 @@ export function createPrCommentMutations(args: {
     body: string;
     source: GithubCommentSource;
   }): Promise<PrComment> => {
-    const commentId = positiveGithubId(updateArgs.commentId);
-    if (commentId == null) throw new Error("Invalid comment id.");
     const repo: GitHubRepoRef = { owner: updateArgs.repoOwner, name: updateArgs.repoName };
-    const endpoint = GITHUB_COMMENT_ENDPOINTS[updateArgs.source];
+    const resolved = await resolveCommentId(repo, updateArgs.commentId);
+    if (resolved == null) throw new Error("Invalid comment id.");
+    const commentId = resolved.id;
+    const source = resolved.source ?? updateArgs.source;
+    const endpoint = GITHUB_COMMENT_ENDPOINTS[source];
     const commentPath = endpoint.apiPath(repo, commentId);
     const { data: existing } = await args.githubService.apiRequest<GithubCommentPayload>({
       method: "GET",
@@ -307,7 +347,7 @@ export function createPrCommentMutations(args: {
       repo,
     });
     if (updateArgs.prNumber != null) args.forgetActivityInputs(repo, updateArgs.prNumber);
-    return toPrComment(updateArgs.source, data, String(positiveGithubId(data.id) ?? commentId));
+    return toPrComment(source, data, String(positiveGithubId(data.id) ?? commentId));
   };
 
   return { updateGithubCommentByCoords };

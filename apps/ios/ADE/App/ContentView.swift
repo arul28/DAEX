@@ -56,12 +56,130 @@ private enum RootTab: String, Hashable, CaseIterable, Identifiable {
   }
 }
 
+/// Every `SyncService` value the root draws, presents or navigates from.
+/// `RootContentView` re-renders for nothing else the service publishes, so a
+/// value its body reads (an `.onChange` or `.task` key, a sheet's binding, a
+/// badge) must be here too. Reads inside actions need no field.
+private struct RootSyncInputs: Equatable {
+  // Which root shows, and what covers it.
+  let shouldShowProjectHub: Bool
+  let projectHostContentMayBeStale: Bool
+  let shouldShowProjectHostRecovery: Bool
+  let accountConnectSuccessLabel: String?
+  // Tab badges.
+  let runningChatSessionCount: Int
+  let ctoIsAwaitingInput: Bool
+  /// Read by the Scouts badge only while the CTO waits (`scoutsTabBadge`).
+  let awaitingCtoBotId: String?
+  // Deep links.
+  let linearIssueNavigationId: String?
+  let filesNavigationId: String?
+  let laneNavigationId: String?
+  let workLaneNavigationId: String?
+  let prNavigationId: String?
+  // Sheets and panes.
+  let settingsPresented: Bool
+  let attentionDrawerPresented: Bool
+  let linearPanePresented: Bool
+  let cursorCloudPanePresented: Bool
+  let cloudPanePresented: Bool
+  let githubIssuesPanePresented: Bool
+  let machineWakePresented: Bool
+
+  @MainActor
+  init(_ sync: SyncService) {
+    shouldShowProjectHub = sync.shouldShowProjectHub
+    projectHostContentMayBeStale = sync.projectHostContentMayBeStale
+    shouldShowProjectHostRecovery = sync.shouldShowProjectHostRecovery
+    accountConnectSuccessLabel = sync.accountConnectSuccessLabel
+    runningChatSessionCount = sync.runningChatSessionCount
+    let ctoWaits = sync.ctoAttention.isAwaitingInput
+    ctoIsAwaitingInput = ctoWaits
+    awaitingCtoBotId = ctoWaits ? sync.activeProjectCtoBotId : nil
+    linearIssueNavigationId = sync.requestedLinearIssueNavigation?.id
+    filesNavigationId = sync.requestedFilesNavigation?.id
+    laneNavigationId = sync.requestedLaneNavigation?.id
+    workLaneNavigationId = sync.requestedWorkLaneNavigation?.id
+    prNavigationId = sync.requestedPrNavigation?.id
+    settingsPresented = sync.settingsPresented
+    attentionDrawerPresented = sync.attentionDrawerPresented
+    linearPanePresented = sync.linearPanePresented
+    cursorCloudPanePresented = sync.cursorCloudPanePresented
+    cloudPanePresented = sync.cloudPanePresented
+    githubIssuesPanePresented = sync.githubIssuesPanePresented
+    machineWakePresented = sync.pendingMachineWake != nil
+  }
+}
+
+/// The app root: a thin shell that turns `SyncService`'s publishes into
+/// `RootSyncInputs`; the root behind it is `.equatable()` on them (the Work
+/// tab's pattern). Built in the publish's own update, never a turn later, so a
+/// deep link's Hub close and tab change still land in one frame.
 struct ContentView: View {
-  @ObservedObject private var bots = BotsStore.shared
   /// `SyncService`, observed through the menu-safe publisher: every screen's
   /// menus sit under the root (see `SyncMenuSafePublisher`).
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
+
+  var body: some View {
+    let syncService = syncPublishes.service
+    RootContentView(syncService: syncService, inputs: RootSyncInputs(syncService))
+      .equatable()
+  }
+}
+
+/// Re-renders `content` on every (menu-safe) publish: for a sheet whose own
+/// views read `SyncService` without observing it.
+private struct SyncObservingContent<Content: View>: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  let content: (SyncService) -> Content
+
+  init(@ViewBuilder content: @escaping (SyncService) -> Content) {
+    self.content = content
+  }
+
+  var body: some View {
+    content(syncPublishes.service)
+  }
+}
+
+/// The access gate, observing the service itself: its credential state can
+/// read the keychain, so the root's inputs never ask for it.
+private struct RootAccessGate: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  @EnvironmentObject private var accountService: AccountService
+  let onContinue: () -> Void
+
+  init(onContinue: @escaping () -> Void) {
+    self.onContinue = onContinue
+  }
+
+  var body: some View {
+    let syncService = syncPublishes.service
+    let warmingCredentials = syncService.launchCredentialWarmupPending
+    let credentialState: PairedHostCredentialState = warmingCredentials
+      ? .notPaired
+      : syncService.pairedHostCredentialState
+    MobileAccessGateView(
+      accountConfigured: accountService.isConfigured,
+      accountLoading: accountService.phase == .loading || warmingCredentials,
+      accountSignedIn: accountService.isSignedIn,
+      hasPairedHost: credentialState.isUsable,
+      credentialUnreadable: credentialState == .credentialUnreadable,
+      onContinue: onContinue
+    )
+  }
+}
+
+private struct RootContentView: View, Equatable {
+  @ObservedObject private var bots = BotsStore.shared
+  /// Deliberately not observed: what the body reads from it is in `inputs`.
+  let syncService: SyncService
+  let inputs: RootSyncInputs
+
+  nonisolated static func == (lhs: RootContentView, rhs: RootContentView) -> Bool {
+    lhs.inputs == rhs.inputs && lhs.syncService === rhs.syncService
+  }
+
   @EnvironmentObject private var accountService: AccountService
   @EnvironmentObject private var appUpdateAdvisor: AppUpdateAdvisor
   @State private var selectedTab: RootTab = {
@@ -117,6 +235,7 @@ struct ContentView: View {
   // Split the root into explicit `some View` stages. As one expression this
   // chain exceeds the Swift type-checker's budget; each stage stays bounded.
   var body: some View {
+    let _ = ScrollDiagnostics.shared.count(.rootBody)
     rootWithChrome
       // An invite held at sign-in (a `daex://invite` link, the sign-in sheet's box) is entered once signed in,
       // and tried again each time the app comes back to the front while one is still held (no answer before).
@@ -217,7 +336,9 @@ struct ContentView: View {
           .environmentObject(syncService)
       }
       .sheet(isPresented: syncService.bindings.cloudPanePresented) {
-        CloudPaneSheet(syncService: syncService)
+        // Its cards read the service (an invite link opened while it shows,
+        // a requested section, what the computer allows) without observing it.
+        SyncObservingContent { CloudPaneSheet(syncService: $0) }
           .environmentObject(syncService)
       }
       .sheet(isPresented: syncService.bindings.githubIssuesPanePresented) {
@@ -246,23 +367,12 @@ struct ContentView: View {
     // mounted: if the hub stays alive under the project tabs it continues
     // rebuilding roster cards while the user scrolls Work chat detail.
     if !hasMobileAccess {
-      let warmingCredentials = syncService.launchCredentialWarmupPending
-      let credentialState: PairedHostCredentialState = warmingCredentials
-        ? .notPaired
-        : syncService.pairedHostCredentialState
-      MobileAccessGateView(
-        accountConfigured: accountService.isConfigured,
-        accountLoading: accountService.phase == .loading || warmingCredentials,
-        accountSignedIn: accountService.isSignedIn,
-        hasPairedHost: credentialState.isUsable,
-        credentialUnreadable: credentialState == .credentialUnreadable,
-        onContinue: {
-          mobileLaunchAccess.grantAccess()
-          if syncService.hasPairedHost, syncService.connectionState.isHostUnreachable {
-            Task { await syncService.reconnectIfPossible(userInitiated: true) }
-          }
+      RootAccessGate {
+        mobileLaunchAccess.grantAccess()
+        if syncService.hasPairedHost, syncService.connectionState.isHostUnreachable {
+          Task { await syncService.reconnectIfPossible(userInitiated: true) }
         }
-      )
+      }
     } else if syncService.shouldShowProjectHub {
       HubScreen()
     } else {
@@ -564,7 +674,7 @@ struct AccountConnectStatusToast: View {
 /// `PRIVACY_POLICY_VERSION` (`apps/desktop/src/shared/legalLinks.ts`) so the
 /// notice shows once again. Per device: a notice, not a consent.
 enum PrivacyPolicyNotice {
-  static let version = "2026-12-09"
+  static let version = "2026-12-15"
   static let changesURL = URL(string: "https://daex.dev/privacy#changes")!
   static let seenVersionKey = "ade.privacyPolicyNotice.seenVersion"
 

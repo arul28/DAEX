@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,7 +79,10 @@ function readWebclientEntryGraph(outputDir = defaultOutputDir) {
     if (!reference) continue;
     checkedReferences.push(reference);
 
-    const chunkName = path.basename(new URL(reference, "https://webclient.invalid/").pathname);
+    const fileName = path.basename(new URL(reference, "https://webclient.invalid/").pathname);
+    // Vite emits [name]-[hash:8]. The hash can contain a banned word by chance
+    // (e.g. "Pdf" in index-C3NPdf3K.js), so check only the logical chunk name.
+    const chunkName = fileName.replace(/-[\w-]{8}(?=\.(?:js|css)$)/, "");
     if (forbiddenChunkName.test(chunkName)) {
       throw new Error(`Webclient entry references forbidden heavy chunk: ${reference}`);
     }
@@ -131,6 +135,46 @@ function checkWebclientEntry(outputDir = defaultOutputDir) {
 
   if (checkedReferences.length === 0) {
     throw new Error("Webclient entry check found no script, modulepreload, or stylesheet references");
+  }
+
+  checkWebclientChunkExports(outputDir);
+}
+
+/**
+ * Verifies every emitted JS chunk parses as a valid ES module with no undefined
+ * export bindings (catches Rolldown chunk-splitting bugs like missing
+ * `posthog_recorder_exports` or `katex_min_exports` before deploy).
+ */
+function checkWebclientChunkExports(outputDir = defaultOutputDir) {
+  const assetsDir = path.join(outputDir, "assets");
+  if (!fs.existsSync(assetsDir)) {
+    throw new Error(`Webclient chunk export check could not find ${assetsDir}`);
+  }
+  const validator = [
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const vm = require('node:vm');",
+    "const dir = process.argv[1];",
+    "const files = fs.readdirSync(dir).filter((f) => f.endsWith('.js'));",
+    "if (files.length === 0) { console.error('No JS chunks found in assets directory'); process.exit(1); }",
+    "const errors = [];",
+    "for (const file of files) {",
+    "  const code = fs.readFileSync(path.join(dir, file), 'utf8');",
+    "  try { new vm.SourceTextModule(code, { identifier: file }); }",
+    "  catch (err) { errors.push(`${file}: ${err instanceof Error ? err.message : String(err)}`); }",
+    "}",
+    "if (errors.length > 0) { console.error(errors.join('\\n')); process.exit(1); }",
+    "console.log(`Webclient chunk export check: ${files.length} JS chunks valid`);",
+  ].join("\n");
+  try {
+    const out = execFileSync(process.execPath, ["--no-warnings", "--experimental-vm-modules", "-e", validator, assetsDir], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (out.trim()) console.log(out.trim());
+  } catch (error) {
+    const stderr = error && typeof error === "object" && "stderr" in error ? String(error.stderr ?? "").trim() : "";
+    throw new Error(`Webclient chunk export check failed:\n${stderr || (error instanceof Error ? error.message : String(error))}`);
   }
 }
 

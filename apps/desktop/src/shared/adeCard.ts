@@ -66,6 +66,12 @@ export type AdeCardVariant =
   | "mcp_app"
   /** A chat's tool in a person's hands: an agent's hand-off or a person's take-over (`./types/toolHolds.ts`). */
   | "tool_handoff"
+  /**
+   * The app an agent just made ready for a phone (an install link, an Expo Go
+   * preview), as an "Open on this iPhone" button on DAEX Mobile. Desktop shows
+   * `fallbackText`. See {@link AdeCardPhoneLink}.
+   */
+  | "apple_phone_link"
   | (string & {});
 
 /** Semantic row glyph. Surfaces map these to their own icon vocabulary. */
@@ -156,7 +162,19 @@ export type AdeCardPayload = {
   rowsTruncated?: number;
   /** On `tool_handoff` and `browser_login_handoff`: which hold the card is, so a surface can take it over or hand it back. */
   toolHold?: AdeCardToolHold | null;
+  /** On `apple_phone_link`: what the phone opens. */
+  phoneLink?: AdeCardPhoneLink | null;
 };
+
+/**
+ * What an `apple_phone_link` card opens on the phone. An install link carries
+ * its https URL (Safari). An Expo Go preview never does: its link carries its
+ * own access token, so the phone fetches it for `laneId` with the
+ * controller-only `apple.previewLink`, as the lane's mobile tools do.
+ */
+export type AdeCardPhoneLink =
+  | { kind: "install_link"; url: string; expiresAt?: string | null }
+  | { kind: "expo_go"; laneId: string; expiresAt?: string | null };
 
 /** A `tool_handoff` card's hold (`./types/toolHolds.ts`), flat so every client decodes it without that module. */
 export type AdeCardToolHold = {

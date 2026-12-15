@@ -1155,9 +1155,16 @@ export async function startServerLaunch(
   if (deps.gitCheck) {
     const git = await deps.gitCheck(parsed.project.origin);
     if (!git.ok) {
-      logCloud("cloud.launch_refused_git", { userId, launchId, reason: git.code });
-      // `github_app_not_installed` carries the page that installs the App (`installUrl`).
-      return fail(git.code, git.message, 403, git.installUrl ? { installUrl: git.installUrl } : undefined);
+      // A refusal a person can fix (install the App, connect GitHub), but one a
+      // regression in the GitHub connect would multiply: Sentry sees one per
+      // code an hour (`reportCloudFailure`), with the code as a tag only.
+      reportCloudFailure(`cloud.launch_refused_git.${git.code}`, { userId, launchId, reason: git.code }, "cloud_git");
+      // `github_app_not_installed` carries the page that fixes it (`installUrl`: the
+      // App's install page, or the installation's settings when only this repository
+      // is missing), why (`reason`) and the button's words (`actionLabel`).
+      return fail(git.code, git.message, 403, git.code === "github_app_not_installed"
+        ? { installUrl: git.installUrl, reason: git.reason, actionLabel: git.actionLabel }
+        : undefined);
     }
   }
 
@@ -1300,6 +1307,7 @@ export async function startServerLaunch(
       instanceType: size.type as "default" | "vm",
       channel: effectiveChannel,
       activeTemplateVersion,
+      minTemplateBuild: targets.snapshotMinBuild ?? null,
       maxDiskGb: size.diskMaxGb,
       enabled: true,
     })

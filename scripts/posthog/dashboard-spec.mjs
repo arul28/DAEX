@@ -29,6 +29,11 @@ export const EVENTS = Object.freeze({
   ACCOUNT_SESSION_UNREADABLE: "ade_account_session_unreadable",
   // One per resource-pressure episode, from the machine brain's five-minute sample.
   RESOURCE_PRESSURE: "ade_resource_pressure",
+  // Computer use: half-hour rollups, so every sum weighs by `call_count`.
+  CUA_OBSERVE: "cua_observe",
+  CUA_ACTION: "cua_action",
+  CUA_REPLAY: "cua_replay",
+  CUA_JEV_ROUTE: "cua_jev_route",
   // Recorded server-side by the account-directory Worker's Clerk webhook.
   SIGNED_UP: "ade_signed_up",
   ACCOUNT_DELETED: "ade_account_deleted",
@@ -41,9 +46,13 @@ export const EVENTS = Object.freeze({
   CLOUD_REFERRAL: "ade_cloud_referral",
   CLOUD_FREE_PLAN: "ade_cloud_free_plan",
   CLOUD_SIGN_IN_STEP: "ade_cloud_sign_in_step",
+  // The account's GitHub App connect (`githubApp/routes.ts`, captured in `cloud/analytics.ts`).
+  GITHUB_APP_CONNECT: "ade_github_app_connect",
   CLOUD_IDLE_CLEANUP: "ade_cloud_idle_cleanup",
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
+  FREE_MODELS_REFUSED: "ade_free_models_refused",
+  JEV_BONUS: "ade_jev_bonus",
   UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
   MARKETING_SCREEN_VIEWED: "ade_marketing_screen_viewed",
@@ -86,6 +95,8 @@ const eventFormula = (events) => events
 
 export const PROPERTIES = Object.freeze({
   SURFACE: "surface",
+  // A server-side flow's step (`ade_github_app_connect`: started | returned | connected).
+  STEP: "step",
   SCREEN: "screen",
   FEATURE: "feature",
   ACTION: "action",
@@ -149,6 +160,8 @@ export const PROPERTIES = Object.freeze({
   MACHINE_ID: "machine_id",
   ERROR_CODE: "error_code",
   CODE: "code",
+  // Which DAEX Free Models rule refused a call (`ade_free_models_refused`).
+  SCOPE: "scope",
   // A closed bucket of a count: "0", "1", "2_5", "6_plus".
   COUNT_BUCKET: "count_bucket",
   // The welcome email's form: `start` (no computer yet) or `first_chat`.
@@ -159,6 +172,19 @@ export const PROPERTIES = Object.freeze({
   KIND: "kind",
   SEVERITY: "severity",
   EXCEPTION_FINGERPRINT: "$exception_fingerprint",
+  // Computer use (`cua_*`): the screen an agent drove, not the DAEX client (`surface`).
+  CUA_SURFACE: "cua_surface",
+  ACTION_KIND: "action_kind",
+  SAFETY_BLOCKED: "safety_blocked",
+  CALL_COUNT: "call_count",
+  DURATION_MS: "duration_ms",
+  P95_MS: "p95_ms",
+  EST_TOKENS: "est_tokens",
+  // `ade_jev_bonus`: answered calls are sampled, so counts sum the weight.
+  RESULT: "result",
+  REASON: "reason",
+  SAMPLE_WEIGHT: "sample_weight",
+  PLAN: "plan",
 });
 
 /**
@@ -223,6 +249,7 @@ const BACKGROUND_EVENT_NAMES = Object.freeze([
   EVENTS.BRAIN_RECOVERED, EVENTS.RENDERER_RECOVERED, EVENTS.PUBLISH_FAILING, EVENTS.RELAY_SUPPRESSED,
   EVENTS.ACCOUNT_SESSION_UNREADABLE, EVENTS.TOOL_FETCHED, EVENTS.BRAIN_ACTION_FAILED,
   EVENTS.RESOURCE_PRESSURE,
+  EVENTS.CUA_OBSERVE, EVENTS.CUA_ACTION, EVENTS.CUA_REPLAY, EVENTS.CUA_JEV_ROUTE,
   EVENTS.MOBILE_ERROR, EVENTS.EXCEPTION, "$identify",
 ]);
 /**
@@ -360,6 +387,8 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.SIGNED_UP, EVENTS.ACCOUNT_DELETED, EVENTS.WELCOME_EMAIL_SENT, EVENTS.LIFECYCLE_EMAIL_SENT,
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
+  EVENTS.GITHUB_APP_CONNECT,
+  EVENTS.FREE_MODELS_REFUSED, EVENTS.JEV_BONUS,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -411,7 +440,7 @@ function trends({
               },
             }
           : {}),
-      filterTestAccounts: false,
+      filterTestAccounts: !includeInternal,
     },
   };
 }
@@ -432,7 +461,7 @@ function funnel({ series, dateFrom = "-90d", windowInterval = 7, windowUnit = "d
         funnelWindowInterval: windowInterval,
         funnelWindowIntervalUnit: windowUnit,
       },
-      filterTestAccounts: false,
+      filterTestAccounts: true,
     },
   };
 }
@@ -468,7 +497,7 @@ function retention({
         retentionReference: "total",
         totalIntervals: intervals,
       },
-      filterTestAccounts: false,
+      filterTestAccounts: true,
     },
   };
 }
@@ -485,18 +514,20 @@ function eventsTable({ event, select, properties = [], dateFrom = "-90d", limit 
       after: dateFrom,
       orderBy: ["timestamp DESC"],
       limit,
+      filterTestAccounts: true,
     },
   };
 }
 
 /**
  * A HogQL table. The query names its events and properties the same way a
- * HogQL filter does, so the validator checks them against the catalog.
+ * HogQL filter does, so the validator checks them against the catalog. Its
+ * `{filters}` placeholder applies the project's test account filters.
  */
 function hogqlTable(query) {
   return {
     kind: "DataTableNode",
-    source: { kind: "HogQLQuery", query },
+    source: { kind: "HogQLQuery", query, filters: { filterTestAccounts: true } },
   };
 }
 
@@ -1224,6 +1255,35 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
+          "github-connect-server-funnel",
+          "GitHub connect funnel (server)",
+          "Every GitHub App connect the account server started → GitHub sent the person back → the grant was saved, within one day (`ade_github_app_connect`). Server-side, so no ad blocker or page unload loses a step. Break down by `connect_mode` (install_and_auth: GitHub's one-screen Install & Authorize; oauth_reauth: the sign-in alone) to compare them.",
+          funnel({
+            series: ["started", "returned", "connected"].map((step) => eventNode(EVENTS.GITHUB_APP_CONNECT, step, {
+              properties: [eventProperty(PROPERTIES.STEP, step)],
+            })),
+            windowInterval: 1,
+          }),
+        ),
+        insight(
+          "github-connect-free-credits-funnel",
+          "Connect GitHub to free credits funnel",
+          "\"Connect GitHub\" clicked in an app (`entry_surface` says where) → back from GitHub → the free credits turned on, within one day (`ade_feature_used`, action `free_plan_github_connect`). The last step carries `repos_visible_count_bucket`: 0 means the sign-in sees no repository yet.",
+          funnel({
+            series: [
+              ["started", "Connect GitHub clicked"],
+              ["returned", "Back from GitHub"],
+              ["unlocked", "Free credits on"],
+            ].map(([outcome, label]) => eventNode(EVENTS.FEATURE_USED, label, {
+              properties: [
+                eventProperty(PROPERTIES.ACTION, "free_plan_github_connect"),
+                eventProperty(PROPERTIES.OUTCOME, outcome),
+              ],
+            })),
+            windowInterval: 1,
+          }),
+        ),
+        insight(
           "desktop-sign-in-funnel",
           "Desktop sign-in funnel",
           "ADE account sign-ins started on desktop or the CLI → completed, within one day (`ade_feature_used`, feature `account_sign_in`).",
@@ -1545,6 +1605,7 @@ export const dashboardSpec = Object.freeze({
             `  and ifNull(toString(person.properties.${PROPERTIES.IS_INTERNAL}), '') != 'true'`,
             `  and ifNull(toString(properties.${PROPERTIES.REVIEW_CONTEXT}), '') != 'app_review'`,
             `  and ifNull(toString(properties.${PROPERTIES.ENVIRONMENT}), '') != 'ci'`,
+            "  and {filters}",
             "group by domain, action",
             "order by first_seen desc",
             "limit 50",
@@ -1575,6 +1636,19 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
+          "free-models-refusals-by-code-and-scope",
+          "DAEX Free Models refusals by code and scope",
+          "Accounts a DAEX Free Models call was refused for (403, 424 or 429, `ade_free_models_refused`), by closed code and scope, last 14 days: no ad asked for (slowed or paused), the account's or every account's minute, the day, Gravity's `provider_rate_limited`, or a gate. Splits the desktop's `rate_limit` failures by cause. Capped at 6 events per account, code and scope a day.",
+          trends({
+            series: [eventNode(EVENTS.FREE_MODELS_REFUSED, "Accounts", { math: "dau" })],
+            breakdowns: [PROPERTIES.CODE, PROPERTIES.SCOPE],
+            dateFrom: "-14d",
+            interval: "day",
+            display: "ActionsBarValue",
+            breakdownLimit: 30,
+          }),
+        ),
+        insight(
           "failed-turns-by-provider-and-kind",
           "Failed agent turns by provider and kind",
           "Failed turns (`$ai_generation` with `$ai_is_error`) over the last 14 days, by provider and the turn's closed `error_kind`: timeout, server_overloaded, context_too_long, model_unavailable, process_exited, plan, rate_limit, permission, network and the rest. Builds before this kind existed have none.",
@@ -1586,6 +1660,62 @@ export const dashboardSpec = Object.freeze({
             display: "ActionsBarValue",
             breakdownLimit: 30,
           }),
+        ),
+      ],
+    },
+    {
+      key: "computer-use",
+      name: "ADE · Computer use",
+      description: "How fast and how reliable each screen is that agents read and drive (`cua_observe`, `cua_action`), and who the Jev bonus refuses. Each event is a half hour of calls, so every figure weighs by `call_count`.",
+      pinned: false,
+      insights: [
+        insight(
+          "cua-calls-by-surface",
+          "Computer use speed and failures by screen",
+          "Reads and actions per screen over the last 14 days: calls, mean time, the worst half hour's p95, about how many tokens each read costs the agent, and the share of calls that failed.",
+          hogqlTable([
+            `select event, properties.${PROPERTIES.CUA_SURFACE} as screen, sum(toFloat(properties.${PROPERTIES.CALL_COUNT})) as calls,`,
+            `  round(sum(toFloat(properties.${PROPERTIES.DURATION_MS}) * toFloat(properties.${PROPERTIES.CALL_COUNT})) / calls) as mean_ms,`,
+            `  max(toFloat(properties.${PROPERTIES.P95_MS})) as worst_p95_ms,`,
+            `  round(sum(toFloat(properties.${PROPERTIES.EST_TOKENS}) * toFloat(properties.${PROPERTIES.CALL_COUNT}))`,
+            `    / sumIf(toFloat(properties.${PROPERTIES.CALL_COUNT}), isNotNull(properties.${PROPERTIES.EST_TOKENS}))) as tokens_per_read,`,
+            `  round(100 * sumIf(toFloat(properties.${PROPERTIES.CALL_COUNT}), isNotNull(properties.${PROPERTIES.ERROR_CODE})) / calls, 1) as failed_pct`,
+            "from events",
+            `where event in ('${EVENTS.CUA_OBSERVE}', '${EVENTS.CUA_ACTION}') and timestamp > now() - interval 14 day and {filters}`,
+            "group by event, screen",
+            "order by calls desc",
+            "limit 50",
+          ].join("\n")),
+        ),
+        insight(
+          "cua-failures-by-code",
+          "Computer use failures by screen and code",
+          "What failed on each screen over the last 14 days, by action and authored error code. `uncoded` is a failure the service gave no code.",
+          hogqlTable([
+            `select properties.${PROPERTIES.CUA_SURFACE} as screen, ifNull(properties.${PROPERTIES.ACTION_KIND}, 'read') as action,`,
+            `  properties.${PROPERTIES.ERROR_CODE} as code, properties.${PROPERTIES.SAFETY_BLOCKED} as safety_blocked,`,
+            `  sum(toFloat(properties.${PROPERTIES.CALL_COUNT})) as calls, count(distinct coalesce(properties.${PROPERTIES.MACHINE_ID}, distinct_id)) as machines`,
+            "from events",
+            `where event in ('${EVENTS.CUA_OBSERVE}', '${EVENTS.CUA_ACTION}') and timestamp > now() - interval 14 day`,
+            `  and isNotNull(properties.${PROPERTIES.ERROR_CODE}) and {filters}`,
+            "group by screen, action, code, safety_blocked",
+            "order by calls desc",
+            "limit 50",
+          ].join("\n")),
+        ),
+        insight(
+          "jev-bonus-by-result",
+          "Jev bonus calls and refusals",
+          "Jev calls on DAEX's key over the last 14 days, by plan, text or vision, and why one was refused. Answered calls are sampled, so `calls` is an estimate; a refusal counts once per account, reason and hour.",
+          hogqlTable([
+            `select properties.${PROPERTIES.RESULT} as result, properties.${PROPERTIES.REASON} as reason, properties.${PROPERTIES.PLAN} as plan, properties.${PROPERTIES.MODE} as mode,`,
+            `  sum(toFloat(properties.${PROPERTIES.SAMPLE_WEIGHT})) as calls, count(distinct distinct_id) as accounts`,
+            "from events",
+            `where event = '${EVENTS.JEV_BONUS}' and timestamp > now() - interval 14 day and {filters}`,
+            "group by result, reason, plan, mode",
+            "order by calls desc",
+            "limit 50",
+          ].join("\n")),
         ),
       ],
     },

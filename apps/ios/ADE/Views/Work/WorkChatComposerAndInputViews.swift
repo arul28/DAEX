@@ -1307,6 +1307,8 @@ struct WorkStructuredQuestionCard: View {
   /// Provider to fall back on when the parsed question carries no `source`
   /// (legacy `structured_question` envelopes). Usually the session provider.
   var fallbackProvider: String? = nil
+  /// The computer this chat runs on, named in an Apple plan card's phone steps.
+  var applePlanMacName: String? = nil
   /// Hard ceiling for the card's total laid-out height, computed from the space
   /// actually available (keyboard included). The card never exceeds it — the
   /// option list scrolls internally instead. 0 until measured.
@@ -1322,6 +1324,11 @@ struct WorkStructuredQuestionCard: View {
   /// Optional override for opening "What agents may do" (used by previews);
   /// defaults to presenting `CloudLimitsSheet` backed by `SyncService.shared`.
   var onOpenCloudLimits: (() -> Void)? = nil
+  /// The chat's last error, for the Apple plan card's expired-options state.
+  var answerError: String? = nil
+  /// The Apple plan card's Refresh options: closes the card, then asks the
+  /// chat for fresh choices for that intent.
+  var onRefreshApplePlan: (@MainActor (String) async -> Bool)? = nil
 
   @State private var showingCloudLimits = false
 
@@ -1431,6 +1438,18 @@ struct WorkStructuredQuestionCard: View {
             _ = await onDecline()
           },
           onOpenLimits: openCloudLimits
+        )
+      } else if let planCard = question.applePlanCard {
+        WorkApplePlanCard(
+          card: planCard,
+          busy: busy,
+          maxCardHeight: maxCardHeight,
+          onAnswer: { answers in await onSubmitAll(answers, nil) },
+          onDecline: { await onDecline() },
+          answerError: answerError,
+          onRefresh: onRefreshApplePlan,
+          requestId: question.id,
+          macName: applePlanMacName
         )
       } else {
         standardQuestionBody

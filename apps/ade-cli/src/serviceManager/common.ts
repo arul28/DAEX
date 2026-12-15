@@ -336,12 +336,18 @@ export function packagedCliNodeModulePaths(
  * compiles the bundle before any of its code runs, so nothing inside it can
  * reach the entry file. Node writes the cache when the brain exits gracefully,
  * not when it is killed, and it ignores a directory it cannot use.
+ *
+ * A brain that runs from TypeScript source gets no cache. Node writes one file
+ * for each loaded module, on the main thread, and the source is thousands of
+ * modules: on Windows that write stopped a new brain for 5 to 47 seconds just
+ * after it opened its socket, with the first client already waiting.
  */
-function runtimeCompileCacheEnv(env: Record<string, string>): Record<string, string> {
+function runtimeCompileCacheEnv(env: Record<string, string>, entry?: string): Record<string, string> {
   // Node disables the cache when this variable is set at all, even to an empty value.
   if (process.env.NODE_DISABLE_COMPILE_CACHE !== undefined) return {};
   const explicit = process.env.NODE_COMPILE_CACHE?.trim();
   if (explicit) return { NODE_COMPILE_CACHE: explicit };
+  if (entry && /\.ts$/i.test(entry)) return {};
   return { NODE_COMPILE_CACHE: defaultRuntimeCompileCacheDir(env) };
 }
 
@@ -361,7 +367,7 @@ function runtimeEnvironment(entry?: string): Record<string, string> | undefined 
       env[key] = value;
     }
   }
-  Object.assign(env, runtimeCompileCacheEnv(env));
+  Object.assign(env, runtimeCompileCacheEnv(env, entry));
   // A service started from a process without NODE_PATH (the desktop, a
   // Windows task) still has to load the packaged CLI's externals.
   const packagedPaths = entry ? packagedCliNodeModulePaths(entry) : [];
@@ -475,7 +481,12 @@ export type WindowsPowerShell = (
 const WINDOWS_PROCESS_GONE_EXIT = 3;
 const WINDOWS_PROCESS_NOT_PROVEN_EXIT = 4;
 const WINDOWS_PROCESS_KILL_FAILED_EXIT = 5;
-const WINDOWS_PROCESS_QUERY_TIMEOUT_MS = 10_000;
+/**
+ * A cold PowerShell start on a fresh or slow Windows PC takes 11-16 s (seen in
+ * a real cloud Windows test). Under this limit a slow read became "unreadable",
+ * and an update refused itself with "Could not verify the brain process".
+ */
+export const WINDOWS_PROCESS_QUERY_TIMEOUT_MS = 30_000;
 
 function windowsProcessFilter(pid: number): string {
   if (!Number.isInteger(pid) || pid <= 0) {
@@ -584,7 +595,7 @@ function verifiedKillOutcome(result: ServiceManagerProcessResult): PidStopOutcom
 }
 
 /** The default `WindowsPowerShell`: `powershell.exe`, run asynchronously so the caller's event loop keeps turning. */
-function runWindowsPowerShellAsync(args: string[]): Promise<ServiceManagerProcessResult> {
+export function runWindowsPowerShellAsync(args: string[]): Promise<ServiceManagerProcessResult> {
   return new Promise((resolve) => {
     let command: string;
     try {
@@ -610,14 +621,26 @@ function runWindowsPowerShellAsync(args: string[]): Promise<ServiceManagerProces
   });
 }
 
-/** Reads the facts of `pid` in one PowerShell call. */
+/** Whether PowerShell was stopped by its time limit (`spawnSync` and `execFile` say it differently). */
+function timedOut(result: ServiceManagerProcessResult): boolean {
+  if (result.status !== null) return false;
+  const error = result.error as (NodeJS.ErrnoException & { killed?: boolean }) | undefined;
+  return error?.code === "ETIMEDOUT" || error?.killed === true || result.signal === "SIGTERM";
+}
+
+/**
+ * Reads the facts of `pid` in one PowerShell call. A read that ran out of time
+ * is asked once more: the second start is warm, and a read changes nothing.
+ */
 export async function readWindowsProcessFacts(
   pid: number,
   run: WindowsPowerShell = runWindowsPowerShellAsync,
 ): Promise<WindowsProcessRead> {
+  const args = buildWindowsProcessReadArgs(pid);
   let result: ServiceManagerProcessResult;
   try {
-    result = await run(buildWindowsProcessReadArgs(pid));
+    result = await run(args);
+    if (timedOut(result)) result = await run(args);
   } catch (error) {
     return { state: "unreadable", reason: error instanceof Error ? error.message : String(error) };
   }

@@ -116,15 +116,25 @@ After download, Squirrel.Mac fetches the ZIP through a loopback server and
 ShipIt replaces and relaunches the app. `apps/desktop/package.json` sets
 `NSAppSleepDisabled: true` in `build.mac.extendInfo` (checked by
 `validate-mac-artifacts.mjs`) so macOS App Nap does not suspend Electron's main
-runloop and wedge local IPC servers (`desktop-bridge.sock`, `gh-token-*.sock`)
-while unattended or display-locked, without blocking normal display/system
-sleep. Volume checks: the updater cache before
+runloop and wedge `desktop-bridge.sock` while unattended or display-locked,
+without blocking normal display/system sleep. The `gh` token endpoint is not in
+Electron main: the brain starts agent shells and serves `gh-token-<pid>.sock`
+(desktop main opens one only for an in-process project runtime). Keep the key:
+on a hidden Electron 44 app on macOS 27 (2026-12-14) it made no measurable
+difference to idle CPU (0.16% with and without it over 300 s), to timers (1 s
+intervals within 3 ms) or to bridge replies (2 ms), so removing it gains
+nothing, while the wedge it fixed (a display-locked Mac Studio, #3263) cannot
+be reproduced without locking the screen. Volume checks: the updater cache before
 download, `process.execPath` before install. The launchd plist keeps
 `ThrottleInterval` at 10 s as crash-loop protection during `.app` swaps, while
 intentional updates and takeovers use `launchctl kickstart -k`
 (`kickstartLaunchdServiceImmediate` / `kickstartLaunchdServiceImmediateAsync`
 in `apps/ade-cli/src/serviceManager/installLaunchd.ts`, falling back cleanly to
 unload/load on error) so Brain handovers restart immediately without waiting 10 s.
+The async entry asks the running Brain to stop first (SIGTERM, 2.5 s cap, then
+SIGKILL), so it records its planned stop and its chats continue. A plain
+`kickstart` then starts the next Brain and leaves one that KeepAlive already
+started alone; `-k` is only for a Brain that is still there.
 
 **Windows**: per-user NSIS with `latest.yml` + blockmap. `app-update.yml` comes
 from the build's publish config and must match `ADE_RELEASE_REPOSITORY` (default
@@ -148,7 +158,11 @@ from the build's publish config and must match `ADE_RELEASE_REPOSITORY` (default
   `apps/ade-cli/src/lib/hostUpdateFacts.ts`), and another computer's Machines
   card names the blocker
   (`renderer/components/remoteTargets/machineUpdateStatus.ts`; the phone has
-  the same rules in `MachineUpdateStore.swift`).
+  the same rules in `MachineUpdateStore.swift`). On every platform the app
+  also writes this file (`kind: "refused"`, with a `message`) when an update
+  another computer asked for stops after the app answered
+  (`updateBlockReport.ts`; see
+  [Remote runtime](../remote-runtime/README.md#machineupdateandrestart)).
 - **In-place updates do only what an update needs** (`-Updating`): stop the
   service, refresh the terminal shim, leave PATH, link handlers, associations
   and the firewall rule. The relaunched app reinstalls and restarts the service
@@ -158,7 +172,11 @@ from the build's publish config and must match `ADE_RELEASE_REPOSITORY` (default
   (`apps/ade-cli/src/serviceManager/installWindows.ts`) refuses to stop a brain
   whose recorded command differs from the one DAEX would launch.
   `checkWindowsServiceRemovable` runs it read-only, so `remoteUpdateInstall.ts`
-  answers `failed` with the reason instead of dying. Builds that cannot
+  answers `failed` with the reason instead of dying. The process read
+  (`readWindowsProcessFacts`, `serviceManager/common.ts`) gives PowerShell
+  30 s and tries once more after a timeout, so a slow, busy PC does not refuse
+  the update with "Could not verify the brain process". In the app it runs
+  async, so it does not block the main process. Builds that cannot
   self-install (`isWindowsSelfInstallBlocked`) are updated through a remote
   terminal ([Remote runtime](../remote-runtime/README.md#machineupdateandrestart)).
 - `ADE_WINDOWS_PUBLIC_RELEASE_ENABLED=1` gates publishing Windows release
@@ -204,8 +222,10 @@ Beta is an update track of the normal install, not a separate app: same
   computer (Desktop, headless Brain, CLI) syncs the canonical track from
   `GET /updates/policy` into `~/.ade/update-track.json`, and DAEX Cloud follows
   it too (returning safely to Stable once Stable's version and `DB_COMPAT_LEVEL`
-  catch up to the persistent disk). When signed out, Settings and
-  `daex update track [stable|beta]` manage `~/.ade/update-track.json` locally.
+  catch up to the persistent disk). `daex update track [stable|beta]` on any
+  signed-in computer sets that same account choice. When signed out, Settings
+  and `daex update track [stable|beta]` manage `~/.ade/update-track.json` on
+  this computer only.
 - **Traffic Cop feed and instant kill switch**: packaged builds and CLI
   updaters query `/updates/feed/:track/:filename` (with Bearer auth when signed
   in, omitted when signed out; `Authorization` is strictly cleared before
@@ -214,6 +234,10 @@ Beta is an update track of the normal install, not a separate app: same
   (`rollout_halted`) pauses updates quietly without showing a network-error
   banner. When the account server is unreachable or unconfigured, clients fall
   back seamlessly to direct GitHub feeds (`releases/latest` and `beta-feed`).
+  An unpinned feed comes from the server's public upstream cache, so a GitHub
+  `429` serves the last good copy; with no copy the server answers
+  `503 upstream_busy` with `Retry-After` (no halt header), which clients treat
+  as an outage and fall back the same way.
 - **Update health check-ins** (`updateHealthReporter.ts`): once a packaged
   launch's boot is healthy (`daex:layer-healthy`) and its post-update
   transaction finished, Desktop sends `POST /updates/health` for the running
@@ -223,6 +247,13 @@ Beta is an update track of the normal install, not a separate app: same
   `install_not_landed`). At most once per version and outcome (sent keys in
   `<userData>/update-health-reports.json`); signed out, offline or no machine
   key sends nothing and tries again next launch; 5 s timeout, never blocks.
+  The machine key is the directory key (`sync-cloud-relay.json`, the one
+  `machines.machine_key` holds), never the push-relay key: sending the wrong
+  one made every check-in a `403 unknown_machine` up to `1.2.145-beta.7`. A
+  non-2xx answer is a scrubbed Sentry warning (fingerprint
+  `["auto_update", "health_report_refused", <status>]`, tags `http_status`,
+  `outcome`, `update_kind`, `failure_reason`, `track`, `platform`,
+  `shell_version`, `ring`), once per status and outcome per launch.
   Traffic Cop uses the check-ins for its auto-brake and staged
   `founder -> friends -> default` promotion, both observe-only until the owner
   turns them on (`rollout-rings.mjs policy`; see
@@ -388,8 +419,8 @@ Beta is an update track of the normal install, not a separate app: same
     the windows: no quit, no Brain stop, terminals keep running.
     `desktop_and_brain` persists drafts, the update workspace (windows + SSH
     tabs) and `pendingInstallUpdate` (`automatic: true` from True Idle),
-    activates Brain then Desktop, restarts the Brain (`launchctl kickstart -k`
-    on macOS; cooperative JSON-RPC `shutdown` under the Windows supervisor +
+    activates Brain then Desktop, restarts the Brain (graceful stop, then
+    `launchctl kickstart` on macOS; cooperative JSON-RPC `shutdown` under the Windows supervisor +
     `runtime/info` readiness probe on Windows via
     `restartWindowsBrainServiceImmediateAsync`), releases the Electron
     single-instance lock (`app.releaseSingleInstanceLock()`), and relaunches
@@ -434,7 +465,9 @@ Beta is an update track of the normal install, not a separate app: same
     menu's install dialog, or the update-required screen), as a manual full
     update does. Automatic applies, the one-click apply and reload, remote
     requests (`requestedRemotely`) and CLI/action requests (the action
-    passes no options) keep the hold. A track switch shipped as a layer
+    passes no options) keep the hold. Running chats hold only automatic
+    installs: a remote `Update` lists them before the person confirms, and
+    they continue after the restart. A track switch shipped as a layer
     follows the layer's path (`via` in `updateRestartAction`): a
     renderer-only switch reloads on the click, a fast-layer switch always
     opens the dialog. The top banner never shows for a fast layer.
@@ -520,9 +553,21 @@ Beta is an update track of the normal install, not a separate app: same
   target, and one canary (of either track) gates the whole set. Needs
   attention's "Update all" never reads done for a stopped rollout (the
   stopped dialog says why). While any rollout is out, this computer's own
-  restart waits for it.
+  restart waits for it. The iPhone app's "Update all" (Settings › Machines
+  and General) runs the same rules
+  (`apps/ios/ADE/Services/MachineCanaryFleetUpdate.swift`, wired in
+  `MachineUpdateStore.swift`): lowest-impact canary first, a wait on the
+  phone's live machine state (debounced change events, no polling) that
+  ends just before the attempt's own grace, "Updating first (canary)…",
+  "Verifying health…" and "Waiting for <canary>…" with Cancel on each row,
+  and a stopped alert with Try again or Update remaining anyway. A Try again
+  after a timeout waits on the canary's install still landing instead of
+  sending it twice.
 - `daex brain update` with `latest` follows the machine's track;
-  `daex update track [stable|beta]` inspects or updates the track.
+  `daex update track [stable|beta]` inspects or switches the account's one
+  choice when signed in (every signed-in computer and DAEX Cloud) and this
+  computer's saved choice when signed out. Each computer picks up the chosen
+  track on its next update check and installs under its own update settings.
 
 Beta builds come from `.github/workflows/beta.yml`.
 
@@ -725,6 +770,15 @@ work; this section is the wire contract it reads.
   Electron's event loop was wedged), the brain fails fast with a clear restart
   message, logs `brain.desktop_bridge_unresponsive` (warn), and captures a
   scrubbed Sentry warning (`desktop_bridge_unresponsive_on_remote_update`).
+- **Closed app opened by the brain**: with the app closed, the brain opens it
+  (`openApp`; macOS `open -g -a`, Windows `cmd /c start`, Linux the AppImage)
+  and waits up to 60 s for it on the bridge. The brain is the app binary run
+  as Node, and macOS `open` passes the caller's environment to the app, so
+  every launch goes through `guiAppLaunchEnv` (`shared/hostRuntimeEnv.ts`):
+  without it the app inherits `ELECTRON_RUN_AS_NODE=1`, starts as plain Node
+  and exits without a window. The CLI's own app launches (`daex desktop open`,
+  `daex setup`, `daex open daex://…`) and the brain's computer-use `open -a`
+  use the same helper.
 - **Quit deadline** during handoff: a soft mark at 10 s, 15 s after Squirrel
   signals staging complete, and a hard bound of 5 min on macOS (60 s
   elsewhere). Escalation logs `autoUpdate.quit_escalated` and calls
@@ -778,7 +832,10 @@ as "Installed" once it is `ready` or `parked`.
 - A `ready` update shows a floating prompt (**Restart and update**, or **Restart
   and switch to Stable/Beta** when the build is on the other track;
   `updateRestartAction.ts` names it once for every surface). Dismissal hides it
-  for that version this session.
+  for that version this session. With automatic updates on, the prompt does
+  not show: the top-bar button and the True Idle countdown carry the update.
+  It still shows for a manual install (**Download update**) and for a track
+  switch.
 - Recovery banners: "DAEX update didn't finish — Restart to retry" (parked) and
   "DAEX update did not install — Restart to retry" (did not land), dismissed by
   failure signature.
@@ -875,6 +932,19 @@ unreadable or corrupt file counts as off.
   (`Needs attention`), the top-bar `Connections` indicator + popover (`Manual
   updates` hint), and Settings › General › `Every machine` (`Manual updates`
   tag).
+- **Reported app version after a fast layer**: the brain reports the version
+  the installed app runs, not only the shell binary's version
+  (`readInstalledDesktopAppEffective` in `nativeHelperPaths.ts`). It is used
+  for `desktopAppVersion`, the sync `appVersion`, the clear of the Windows
+  update block, the "app behind" check of `machine.updateAndRestart`,
+  `daex doctor` and `daex setup`. For the updatable stable app on macOS and
+  Windows, `resolveDesktopLayerVersionForShell` (`activeLayers.ts`) asks the
+  desktop layer store with the shell's own `shell-compat.json` and baked keys.
+  It reports the layer's version only when the boot shim loads that layer.
+  A quarantined, invalid or superseded layer, a newer shell binary, or an
+  Alpha or Beta app gives the shell binary's version. The answer is cached
+  against `layers/desktop/state.json`. Paths, the macOS app swap and the
+  Windows rescue still use the shell binary (`readInstalledDesktopApp`).
 
 **Installing on quit**: with automatic install on, quitting installs a
 downloaded update only when that stops nothing (`decideInstallOnQuit`,

@@ -1,3 +1,4 @@
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { AppleLogo, CaretDown, Check, Info, SlidersHorizontal, Warning } from "@phosphor-icons/react";
 import { MachinePlatformLogo } from "../remoteTargets/MachineIdentity";
 import { useSponsoredCardOnScreen } from "./sponsored/sponsoredOnScreen";
@@ -23,6 +24,8 @@ import { usePortalContainer } from "../ui/portalContainer";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { Z_LAYERS } from "../ui/zLayers";
 import type { AdeCloudTrayAction, AdeCloudTrayNotice } from "./useAdeCloudDraft";
+import type { GithubConnectEntrySurface } from "../../../shared/githubConnectFunnel";
+import { GitHubAccessCard } from "../projects/GitHubAccessCard";
 import {
   CloudFreeGithubHold,
   cloudFreeCreditsHoldActions,
@@ -285,6 +288,8 @@ export const TRAY_ACTION_LABEL: Record<AdeCloudTrayAction, string> = {
   github: "Connect GitHub",
   "computer-limit": "See your options",
   "ads-on": "Turn on ads",
+  publish: "Publish to GitHub",
+  retry: "Try again",
 };
 
 /**
@@ -294,12 +299,30 @@ export const TRAY_ACTION_LABEL: Record<AdeCloudTrayAction, string> = {
  */
 export function AdeCloudTray({
   notice,
+  entry,
   onAction,
 }: {
   notice: AdeCloudTrayNotice;
+  /** Where a GitHub fix was clicked, for the connect funnel. */
+  entry: GithubConnectEntrySurface;
   onAction: (action: AdeCloudTrayAction) => void;
 }) {
   if (notice.hold) return <AdeCloudGithubHoldTray hold={notice.hold} onAction={onAction} />;
+  // DAEX for GitHub can't reach this repository: its one-click fix, never "Connect GitHub".
+  if (notice.githubAccess) {
+    return (
+      <GitHubAccessCard
+        compact
+        state={notice.githubAccess.state}
+        entry={entry}
+        repo={notice.githubAccess.repo}
+        owner={notice.githubAccess.owner}
+        manageUrl={notice.githubAccess.manageUrl}
+        className="adec-tray px-3 py-2"
+        testId="cloud-github-access"
+      />
+    );
+  }
   return <AdeCloudTrayLine notice={notice} onAction={onAction} />;
 }
 
@@ -311,6 +334,7 @@ export function AdeCloudTray({
 function AdeCloudGithubHoldTray({ hold, onAction }: { hold: CloudFreeGithubHoldFacts; onAction: (action: AdeCloudTrayAction) => void }) {
   const plusIncludedMilli = useCloudAccount(true)?.catalog?.plans?.plus?.includedMilli ?? null;
   const { busy, addCard } = useCloudFreeUnlock({ purpose: "credits" });
+  const { connecting } = useGithubAccountApp();
   return (
     <div className="adec-hold-tray" data-ade-cloud-tray data-ade-cloud-hold={hold.reason}>
       <CloudFreeGithubHold
@@ -321,6 +345,7 @@ function AdeCloudGithubHoldTray({ hold, onAction }: { hold: CloudFreeGithubHoldF
           addCard: () => void addCard(),
           cardBusy: busy,
           connectGithub: () => onAction("github"),
+          connecting,
           seePlans: () => onAction("upgrade"),
           checkAgain: refreshCloudAccount,
         })}

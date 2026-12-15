@@ -210,7 +210,7 @@ struct LanesTabView: View, Equatable {
 
   var lanesProjectionReloadKey: String? {
     guard isActive else { return nil }
-    return "\(inputs.activeProjectId ?? "")|\(syncService.lanesProjectionRevision)"
+    return "\(inputs.activeProjectId ?? "")|\(syncService.lanesProjectionRevision)|\(syncService.connectionState == .connected)"
   }
 
   var primaryBranchReloadKey: String? {
@@ -233,8 +233,12 @@ struct LanesTabView: View, Equatable {
     return syncService.requestedLaneNavigation?.id
   }
 
-  var body: some View {
-    let _ = ScrollDiagnostics.shared.count(.lanesBody)
+  var lanesRecoveryKey: String? {
+    guard isActive else { return nil }
+    return inputs.activeProjectId ?? ""
+  }
+
+  private var lanesRootContent: some View {
     Group {
       // The Duo's inner display has room for the list beside a lane's detail;
       // every other size keeps the phone's push navigation.
@@ -266,6 +270,17 @@ struct LanesTabView: View, Equatable {
       guard !Task.isCancelled else { return }
       laneLiveActionWaitIsLong = true
     }
+    // Showing Lanes (a tab switch or a project open) checks the connection the
+    // way Settings used to by accident; it never blocks the list.
+    .task(id: lanesRecoveryKey) {
+      guard lanesRecoveryKey != nil else { return }
+      syncService.recoverConnectionsIfStale(reason: "lanes.appear")
+    }
+  }
+
+  var body: some View {
+    let _ = ScrollDiagnostics.shared.count(.lanesBody)
+    lanesRootContent
     .task(id: primaryBranchReloadKey) {
       guard primaryBranchReloadKey != nil else { return }
       await refreshPrimaryBranches(force: false)

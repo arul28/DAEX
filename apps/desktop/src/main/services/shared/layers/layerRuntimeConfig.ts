@@ -16,14 +16,16 @@ export type ResolvedLayerRuntime = {
   builtinShellCompat: BuiltinShellCompat | null;
 };
 
-const compatCache = new Map<string, BuiltinShellCompat | null>();
+const compatCache = new Map<string, BuiltinShellCompat>();
 
 /** `shell-compat.json` candidates under a packaged `Resources` directory. */
 export function resourcesShellCompatCandidates(resourcesDir: string): string[] {
+  // Prefer the unpacked plain-file mirror before `app.asar` so Electron-as-node
+  // CLI invocations do not pay ~8-10 ms parsing the full 150 MB ASAR index.
   return [
-    path.join(resourcesDir, "app.asar", "dist", SHELL_COMPAT_FILENAME),
     path.join(resourcesDir, "app.asar.unpacked", "dist", SHELL_COMPAT_FILENAME),
     path.join(resourcesDir, "ade-cli", SHELL_COMPAT_FILENAME),
+    path.join(resourcesDir, "app.asar", "dist", SHELL_COMPAT_FILENAME),
   ];
 }
 
@@ -39,12 +41,12 @@ export function resolveLayerRuntime(options: {
   const candidates = options.candidatePaths
     ?? (options.resourcesDir ? resourcesShellCompatCandidates(options.resourcesDir) : []);
   const cacheKey = `${options.shellVersion}\n${candidates.join("\n")}`;
-  let builtinShellCompat = compatCache.get(cacheKey);
-  if (builtinShellCompat === undefined) {
-    builtinShellCompat = candidates.length > 0
-      ? readBuiltinShellCompat({ candidatePaths: candidates, expectedShellVersion: options.shellVersion })
-      : null;
-    compatCache.set(cacheKey, builtinShellCompat);
+  let builtinShellCompat = compatCache.get(cacheKey) ?? null;
+  if (!builtinShellCompat && candidates.length > 0) {
+    builtinShellCompat = readBuiltinShellCompat({ candidatePaths: candidates, expectedShellVersion: options.shellVersion });
+    // Only a found contract is kept: a miss (a file briefly locked or being
+    // replaced by an update) is read again next time.
+    if (builtinShellCompat) compatCache.set(cacheKey, builtinShellCompat);
   }
   return {
     keySet: builtinShellCompat ? signing.keySet : null,

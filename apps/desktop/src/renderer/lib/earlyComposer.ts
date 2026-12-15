@@ -1,3 +1,4 @@
+import { isBootComposing, rememberBootShell, subscribeBootComposition, takeBootInput } from "./bootShell";
 import { COMPOSER_DRAFT_STORAGE_KEY_PREFIX, storedDraftHasContent } from "../state/composerDraftPresenceStore";
 import { composerTypingQuietRemainingMs, noteComposerTypingActivity } from "./composerTypingActivity";
 
@@ -517,6 +518,7 @@ export function recordEarlyComposerLayout(dock: HTMLElement, projectRoot: string
   };
   try {
     window.localStorage.setItem(EARLY_COMPOSER_LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+    rememberBootShell(projectRoot, textField);
     return true;
   } catch {
     return false;
@@ -750,6 +752,15 @@ export function noteEarlyComposerComposing(composing: boolean): void {
  * when Enter (`pendingKey`) has been pressed.
  */
 export function whenEarlyComposerSettled(): Promise<void> {
+  if (isBootComposing()) {
+    return new Promise<void>((resolve) => {
+      const unsubscribe = subscribeBootComposition(() => {
+        if (isBootComposing()) return;
+        unsubscribe();
+        resolve();
+      });
+    }).then(whenEarlyComposerSettled);
+  }
   const typingQuietRemaining = () => {
     if (state.retired || state.projectRoot == null || state.pendingKey != null || state.text.length === 0) {
       return 0;
@@ -893,7 +904,14 @@ export type EarlyComposerClaim = {
  * project's draft composer).
  */
 export function claimEarlyComposer(projectRoot: string | null): EarlyComposerClaim | null {
-  if (state.retired || state.projectRoot == null || state.projectRoot !== projectRoot) return null;
+  if (state.retired) return null;
+  // A warm Work import can mount directly, without the Suspense fallback.
+  const boot = takeBootInput(projectRoot);
+  if (boot) {
+    state.retired = true;
+    return boot;
+  }
+  if (state.projectRoot == null || state.projectRoot !== projectRoot) return null;
   state.retired = true;
   stopKeyBuffer?.();
   noteEarlyComposerComposing(false);

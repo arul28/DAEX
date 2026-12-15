@@ -30,7 +30,8 @@ export function AnotherDeviceSignInPanel({
       return true;
     },
   });
-  const quiet: CSSProperties = { opacity: 0.72 };
+  // Secondary, but still readable over the gate sky and the Account page.
+  const quiet: CSSProperties = { opacity: 0.88 };
   const textButton: CSSProperties = {
     border: 0,
     padding: "4px 6px",

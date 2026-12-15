@@ -47,7 +47,7 @@ function encodeVlq(value: number): string {
  * the source, line, column and name fields are relative to the previous
  * segment, and the segments stay the same, so they are kept as written.
  */
-export function shiftMap(original: RawMap, escapedColumnsByLine: Map<number, number[]>): RawMap {
+export function shiftMap(original: RawMap, escapedColumnsByLine: Map<number, number[]>, expansion = ESCAPE_GROWTH): RawMap {
   const mappings = original.mappings.split(";").map((line, lineIndex) => {
     const escapedColumns = escapedColumnsByLine.get(lineIndex);
     if (!escapedColumns) return line;
@@ -67,7 +67,7 @@ export function shiftMap(original: RawMap, escapedColumnsByLine: Map<number, num
       }
       column += value & 1 ? -(value >>> 1) : value >>> 1;
       let growth = 0;
-      for (const escaped of escapedColumns) if (escaped < column) growth += ESCAPE_GROWTH;
+      for (const escaped of escapedColumns) if (escaped < column) growth += expansion;
       const shifted = column + growth;
       const out = encodeVlq(shifted - previousShifted) + segment.slice(length);
       previousShifted = shifted;

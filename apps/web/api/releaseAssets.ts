@@ -1,10 +1,9 @@
 /**
  * Resolution logic and handler plumbing shared by the download endpoints
  * (download.ts, install.ts). Everything here is dependency-free and directly
- * unit testable (see releaseAssets.test.ts) — the Vercel request/response
- * types at the bottom are structural shapes, not imports of a runtime.
+ * unit testable (see releaseAssets.test.ts).
  *
- * Two shapes of release asset exist, and they need different handling:
+ * Three shapes of release asset exist, and they need different handling:
  *
  *   Stable-named  — install.sh, install.ps1, SHA256SUMS. Their filenames
  *                   never change, so GitHub's own
@@ -80,7 +79,7 @@ export const BRAIN_TARGETS: Readonly<
   "win32-x64": { asset: "daex-win32-x64.exe", legacyAsset: "ade-win32-x64.exe", platform: "win32", arch: "x64" },
 });
 
-/** Install scripts, keyed by the `script` param the rewrite supplies. */
+/** Install scripts, keyed by the `script` param the router supplies. */
 export const INSTALL_SCRIPTS: Readonly<Record<string, { asset: string; platform: string }>> =
   Object.freeze({
     sh: { asset: "install.sh", platform: "unix" },
@@ -126,7 +125,7 @@ function lookup<T>(table: Readonly<Record<string, T>>, key: string | undefined):
 }
 
 /**
- * Maps the query the vercel.json rewrites produce onto a descriptor, or null
+ * Maps the Worker's route parameters onto a descriptor, or null
  * for anything unrecognized (which the handler answers with the releases page
  * rather than an error — an unknown slug is still someone trying to download).
  */
@@ -242,65 +241,12 @@ export async function resolveBrainRedirect(
   return { location: url, resolved: true, cacheControl: REDIRECT_CACHE_CONTROL };
 }
 
-/* -------------------------------------------------------------------------
- * Vercel handler plumbing.
- *
- * Both download endpoints answer with the same 302 shape, so the request and
- * response types, the query flattener and the redirect writer live here rather
- * than being hand-rolled in each handler.
- * ---------------------------------------------------------------------- */
-
-export type VercelQuery = Record<string, string | string[] | undefined>;
-
-export type VercelReq = {
-  query: VercelQuery;
-  method?: string;
-  headers: Record<string, string | string[] | undefined>;
-};
-
-export type VercelRes = {
-  status: (code: number) => VercelRes;
-  setHeader: (name: string, value: string) => void;
-  end: (body?: string) => void;
-};
-
-/** Vercel hands repeated query params through as arrays; take the first. */
-export function pickQuery(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
-}
-
-/** The only verbs a redirect endpoint has an answer for. */
-export const REDIRECT_ALLOWED_METHODS = "GET, HEAD";
-
-/** Normalized verb. A missing method is treated as GET, which is what a bare
- *  fetch means; Vercel always supplies one in production. */
-export function requestMethod(req: VercelReq): string {
-  return (typeof req.method === "string" ? req.method : "GET").toUpperCase();
-}
-
-/**
- * Answers anything that is not GET or HEAD with 405 and reports that it did.
- * Callers must run this *before* resolving a redirect and before recording any
- * analytics: a POST to a download route is not a download, and counting one
- * would inflate the funnel with traffic no human generated.
- */
-export function rejectDisallowedMethod(req: VercelReq, res: VercelRes): boolean {
-  const method = requestMethod(req);
-  if (method === "GET" || method === "HEAD") return false;
-  res.setHeader("Allow", REDIRECT_ALLOWED_METHODS);
-  // Never let a CDN pin a 405 to the path.
-  res.setHeader("Cache-Control", FALLBACK_CACHE_CONTROL);
-  res.status(405).end("Method Not Allowed");
-  return true;
-}
-
-/** The shared 302. Referrer-Policy keeps the visitor's page URL off github.com
- *  when the browser follows the hop. */
-export function sendRedirect(res: VercelRes, location: string, cacheControl: string): void {
-  res.setHeader("Location", location);
-  res.setHeader("Cache-Control", cacheControl);
-  res.setHeader("Referrer-Policy", "no-referrer");
-  res.status(302).end(`Redirecting to ${location}`);
+/** Keep the originating page and any user code off the next hop. */
+export function sendRedirect(location: string, cacheControl: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: { Location: location, "Cache-Control": cacheControl, "Referrer-Policy": "no-referrer" },
+  });
 }
 
 /** Fetches the latest release JSON, bounded and unauthenticated. */
@@ -308,13 +254,17 @@ export async function fetchLatestRelease(): Promise<unknown> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), GITHUB_API_TIMEOUT_MS);
   try {
-    const response = await fetch(RELEASES_LATEST_API, {
+    // One edge cache entry serves every platform. Shared egress IPs often
+    // hit GitHub’s anonymous quota, so never cache a rate-limit response.
+    const options = {
+      cf: { cacheEverything: true, cacheTtlByStatus: { "200": 300, "400-599": -1 } },
       headers: {
         accept: "application/vnd.github+json",
         "user-agent": "daex.dev-download-redirect",
       },
       signal: controller.signal,
-    });
+    };
+    const response = await fetch(RELEASES_LATEST_API, options);
     if (!response.ok) throw new Error(`GitHub API responded ${response.status}`);
     return await response.json();
   } finally {

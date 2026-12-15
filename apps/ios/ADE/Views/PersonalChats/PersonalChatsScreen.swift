@@ -236,6 +236,13 @@ struct PersonalChatsScreen: View {
   private var selection: Binding<ScoutsSelection?> { shown ?? $ownSelection }
 
   private func openScout(_ id: String) {
+    // Its own computer starts dialing on the tap, while the page opens.
+    if let bot = bots.bot(id) {
+      let home = syncService.botHomeView(bot)
+      if home.kind == .machine, !home.live, let key = home.fleetKey {
+        machineFleet.ensureLive(machineKey: key)
+      }
+    }
     selection.wrappedValue = .scout(id)
   }
 
@@ -552,8 +559,8 @@ struct PersonalChatsScreen: View {
           .buttonStyle(ADEKitButtonStyle(tone: .accent))
       }
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 10)
+    .padding(.horizontal, ScoutsRailStyle.inset)
+    .padding(.vertical, 8)
   }
 
   @MainActor
@@ -716,6 +723,27 @@ private struct PersonalChatRow: View {
     normalizedWorkChatSessionStatus(session: nil, summary: summary)
   }
 
+  /// The same attention test the list uses for ordering: a summary can say
+  /// `awaiting-input` without the boolean helper being set.
+  private var isAwaiting: Bool {
+    summary.awaitingInput == true || summary.status == "awaiting-input" || status == "awaiting-input"
+  }
+
+  /// The normalized status, so the stale seven-day check still applies to saved chats.
+  private var isActive: Bool {
+    status == "active"
+  }
+
+  /// The rail's plain states: an active turn or a wait on the person.
+  private var statusWord: String? {
+    if isAwaiting { return "Needs you" }
+    if isActive { return "Working" }
+    return nil
+  }
+
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  private var stacksText: Bool { dynamicTypeSize.isAccessibilitySize }
+
   private var title: String {
     let value = summary.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     return value.isEmpty ? "New chat" : value
@@ -742,13 +770,8 @@ private struct PersonalChatRow: View {
     return "\(providerLabel(summary.provider)) · \(modelLabel)"
   }
 
-  /// The model, when the preview line does not already say it. A row never
-  /// names its machine.
-  private var metaLine: String? {
-    subtitle == modelContext ? nil : modelContext
-  }
-
   private var accessibilityStatus: String {
+    if isAwaiting { return "Needs you" }
     switch status {
     case "active": return "Working"
     // "Needs you", not "Needs your input": the shared status vocabulary
@@ -777,64 +800,64 @@ private struct PersonalChatRow: View {
   }
 
   var body: some View {
-    HStack(spacing: 13) {
+    HStack(spacing: ScoutsRailStyle.avatarGap) {
       ZStack(alignment: .bottomTrailing) {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
           .fill(ADEKit.track)
-          .frame(width: 40, height: 40)
+          .frame(width: ScoutsRailStyle.avatar, height: ScoutsRailStyle.avatar)
           .overlay(
             WorkProviderBareLogo(
               provider: summary.provider,
               fallbackSymbol: providerIcon(summary.provider),
               tint: providerTint(summary.provider),
-              size: 19
+              size: 13
             )
           )
-        Circle()
-          .fill(workChatStatusTint(status))
-          .frame(width: 9, height: 9)
-          .overlay(Circle().stroke(ADEKit.surface, lineWidth: 2))
+        if statusWord != nil {
+          Circle()
+            .fill(isAwaiting ? ADEColor.warning : workChatStatusTint(status))
+            .frame(width: ScoutsRailStyle.dot, height: ScoutsRailStyle.dot)
+            .overlay(Circle().stroke(ADEColor.pageBackground, lineWidth: 1.5))
+        }
       }
 
-      VStack(alignment: .leading, spacing: 4) {
-        // The title gets the row: the time never wraps, and the machine moves
-        // to the quiet meta line, where a narrow column cannot squeeze both.
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+      VStack(alignment: .leading, spacing: 1) {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
           Text(title)
-            .font(.system(.subheadline, design: .rounded).weight(.semibold))
+            .font(.subheadline.weight(isAwaiting ? .semibold : .medium))
             .foregroundStyle(ADEColor.textPrimary)
-            .lineLimit(2)
+            .lineLimit(stacksText ? 2 : 1)
             .layoutPriority(1)
+          if pinned { BotsPinMark() }
           if summary.archivedAt != nil {
             Image(systemName: "archivebox.fill")
-              .font(.caption2)
+              .font(.system(size: 9))
               .foregroundStyle(ADEColor.textMuted)
               .accessibilityLabel("Archived")
           }
-          Spacer(minLength: 8)
-          if pinned { BotsPinMark() }
+          Spacer(minLength: 4)
           Text(prCompactRelativeTime(summary.lastActivityAt))
             .font(.caption2.monospacedDigit())
             .foregroundStyle(ADEColor.textMuted)
             .lineLimit(1)
             .fixedSize()
         }
-        Text(subtitle)
-          .font(.caption)
-          .foregroundStyle(ADEColor.textSecondary)
-          .lineLimit(1)
-        if let metaLine {
-          Text(metaLine)
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(1)
+        HStack(spacing: 4) {
+          if let statusWord {
+            Text(statusWord)
+              .font(.caption.weight(.medium))
+              .foregroundStyle(isAwaiting ? ADEColor.warning : ADEColor.accent)
+              .fixedSize()
+          }
+          Text(subtitle)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .lineLimit(stacksText ? 2 : 1)
         }
       }
-
-      ADESettingsChevron()
     }
-    .padding(.horizontal, ADEKit.inset)
-    .padding(.vertical, 11)
+    .padding(.horizontal, ScoutsRailStyle.inset)
+    .padding(.vertical, ScoutsRailStyle.rowVertical)
     .contentShape(Rectangle())
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(accessibilityLabel)
@@ -911,7 +934,9 @@ struct PersonalChatNewScreen: View {
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
   @State private var provider = "claude"
-  @State private var modelId = "claude-sonnet-5"
+  /// Empty until a saved pick, the machine's defaults or a free default fills it:
+  /// a new person with no provider never sees Claude picked while catalogs load.
+  @State private var modelId = ""
   @State private var runtimeMode = workDefaultRuntimeMode(provider: "claude")
   @State private var reasoningEffort = ""
   @State private var codexFastMode = false
@@ -931,7 +956,9 @@ struct PersonalChatNewScreen: View {
     // A DAEX Cloud computer belongs to one lane (or a CTO): a chat with no
     // project started there would strand when it sleeps, so it is no choice
     // here, as on desktop and the web. Chats already on one still list.
-    if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey) {
+    // No computer known or connected: no phantom "This machine" to pick.
+    if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
+       syncService.focusedMachineKey != nil || syncService.connectionState == .connected {
       options.append(WorkNewChatMachineOption(
         machineKey: nil,
         name: syncService.focusedMachineDisplayName,
@@ -1036,12 +1063,20 @@ struct PersonalChatNewScreen: View {
           .foregroundStyle(ADEColor.danger)
           .padding(.horizontal, 20)
           .padding(.bottom, 8)
+      } else if machineOptions.isEmpty {
+        // A projectless chat runs on a computer: say so instead of a Send that never lights.
+        Text("Connect a computer to start a projectless chat.")
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 20)
+          .padding(.bottom, 8)
       }
       composer
     }
     .adeScreenBackground()
     .navigationTitle("New chat")
     .navigationBarTitleDisplayMode(.inline)
+    .task(id: "\(selectedMachine?.id ?? "")|\(canCreateChat)") { await fillModelFromComputerIfNeeded() }
     .onChange(of: machineOptions.map(\.id)) { _, _ in
       if !machineOptions.contains(where: { $0.machineKey == selectedMachineKey }) {
         selectedMachineKey = machineOptions.first?.machineKey
@@ -1086,18 +1121,18 @@ struct PersonalChatNewScreen: View {
       attachments: $attachments,
       placeholder: "Message \(Brand.name)…",
       acceptsPastedImages: false,
-      sendEnabled: canCreateChat && !busy && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      sendEnabled: canCreateChat && !busy && !modelId.isEmpty && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       sending: busy,
       sendAccessibilityLabel: "Start chat",
-      disabledSendAccessibilityLabel: canCreateChat
-        ? "Enter a message to start"
-        : "Connect to a compatible \(Brand.name) machine to start a chat",
+      disabledSendAccessibilityLabel: !canCreateChat
+        ? "Connect a computer to start a projectless chat"
+        : modelId.isEmpty ? "Choose a model to start" : "Enter a message to start",
       dictationTargetId: "personal-new-chat",
       onSend: { Task { await create() } },
       menu: { startDictation in
         ADEMenu {
           Button { modelPickerPresented = true } label: {
-            Label("Model · \(workKnownModelDisplayName(modelId) ?? modelId)", systemImage: "cpu")
+            Label("Model · \(modelLabel)", systemImage: "cpu")
           }
           .disabled(!canChooseModel || busy)
           if SpeechDictationService.isAvailable {
@@ -1132,7 +1167,7 @@ struct PersonalChatNewScreen: View {
               tint: providerTint(provider),
               size: 15
             )
-            Text(workKnownModelDisplayName(modelId) ?? modelId)
+            Text(modelLabel)
               .font(.caption.weight(.semibold))
               .lineLimit(1)
             Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
@@ -1144,14 +1179,33 @@ struct PersonalChatNewScreen: View {
         }
         .buttonStyle(.plain)
         .disabled(!canChooseModel || busy)
-        .accessibilityLabel("Model, \(workKnownModelDisplayName(modelId) ?? modelId)")
+        .accessibilityLabel("Model, \(modelLabel)")
         .accessibilityHint(canChooseModel
           ? "Opens the model picker."
-          : "Connect to a compatible \(Brand.name) machine to choose a model.")
+          : "Connect a computer to choose a model.")
       }
     )
     .padding(.horizontal, 16)
     .padding(.bottom, 10)
+  }
+
+  /// The model chip's words: "Choose a model" until one is set.
+  private var modelLabel: String {
+    modelId.isEmpty ? "Choose a model" : workKnownModelDisplayName(modelId) ?? modelId
+  }
+
+  /// No saved pick: the connected computer's own launch defaults, so the chip
+  /// never shows a provider the person hasn't signed in to.
+  @MainActor
+  private func fillModelFromComputerIfNeeded() async {
+    guard modelId.isEmpty, selectedMachine?.machineKey == nil, canCreateChat else { return }
+    guard let defaults = await syncService.fetchChatLaunchDefaults(), modelId.isEmpty else { return }
+    let nextProvider = workNormalizedChatProvider(defaults.provider)
+    guard !defaults.modelId.isEmpty else { return }
+    provider = nextProvider
+    modelId = defaults.modelId
+    runtimeMode = workDefaultRuntimeMode(provider: nextProvider)
+    reasoningEffort = defaults.reasoningEffort ?? ""
   }
 
   @MainActor

@@ -215,6 +215,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // a protected branch.
   new RegExp(String.raw`^${PRODUCT_NAME_PATTERN} Cloud isn't available on this account yet\.$`),
   new RegExp(String.raw`^${PRODUCT_NAME_PATTERN} Cloud sets up GitHub repositories only, and this project has no GitHub origin\.$`),
+  new RegExp(String.raw`^${PRODUCT_NAME_PATTERN} Cloud needs this project on GitHub\.$`),
   /^Refusing to clean up protected branch "/,
   /^A move to .+ may have landed\. Retry it, or open .+ to check, or dismiss it\.$/,
   // Added from Sentry traffic, 2026-11-17. Marked where thrown now; the text
@@ -241,7 +242,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // Added from Sentry traffic, 2026-12-08. Marked where thrown now; patterns
   // cover desktop IPC / older brains across RPC.
   new RegExp(String.raw`^Refusing to access ${PRODUCT_NAME_PATTERN} runtime paths$`),
-  /^This (?:scout|bot) has no chat yet\. Open it once to start one\.$/,
+  /(?:^|\bbots\.call(?: failed)?(?: \(code -?\d+\))?: )(?:no_session: )?This (?:scout|bot) has no chat yet\. Open it once to start one\.(?: Details: .*"code"\s*:\s*"no_session".*)?$/,
 ];
 
 /**

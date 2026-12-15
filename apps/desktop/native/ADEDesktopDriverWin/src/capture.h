@@ -2,7 +2,8 @@
 //
 // Two sources, one frame type:
 //
-// * the whole desktop of this session (Mode A, the private screen): GDI
+// * the whole desktop of this session (Mode A, the private screen): DXGI
+//   duplication or Windows.Graphics.Capture for stills, backed by GDI
 //   `BitBlt` from the screen DC: about 25 ms for 1280x800 in a child
 //   session, and the one source that keeps working when the session's host
 //   window is hidden.
@@ -17,6 +18,7 @@
 #include "common.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -51,8 +53,24 @@ bool captureWindow(HWND hwnd, Frame& out, std::string* error);
 // Copies `src` into `dst` at (x, y), clipped.
 void blit(const Frame& src, Frame& dst, int x, int y);
 
-// Writes a PNG through WIC. COM must be initialized on the calling thread.
-bool savePng(const Frame& frame, const std::wstring& path, std::string* error);
+// One per lane, serialized by the engine's operation lock. Media and maps
+// don't advance this ring. An unchanged request still owns its output file.
+class DesktopCapture;
+struct StillCapture {
+  StillCapture();
+  ~StillCapture();
+  Frame latest, next;
+  HWND window = nullptr;
+  std::string hash;
+  std::vector<uint8_t> png;
+  std::unique_ptr<DesktopCapture> desktop;
+  void resetDesktop();
+
+  // Only for the private session's entire desktop. A valid duplication
+  // timeout can reuse latest without a GPU readback or a second hash.
+  bool screen(const RECT& area, bool cursor, bool& reused, Json& metrics, std::string& error);
+  bool save(HWND target, bool reused, const std::wstring& path, Json& metrics, std::string& error);
+};
 
 // Draws numbered boxes over a copy of the frame, for `observe --map`.
 struct MapBox {

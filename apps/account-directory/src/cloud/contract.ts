@@ -1478,6 +1478,9 @@ const plusCreditsWords = (plusIncludedMilli: number, creditScale: number | null)
     ? "Pick a plan in Settings › DAEX Cloud › Plans for credits every month."
     : `Plus gives you ${Math.round((plusIncludedMilli * creditScale) / 1000).toLocaleString("en-US")} credits a month.`;
 
+/** What connecting GitHub gets a free account: the same line on every client, with no number to promise. */
+export const CLOUD_CONNECT_GITHUB_TITLE = "Connect GitHub to get your free cloud computers";
+
 /**
  * The server's sentence for each GitHub rule that holds the free hours. The
  * same words go in the out-of-credits refusal, which any app reads, so `used`
@@ -1487,7 +1490,7 @@ const plusCreditsWords = (plusIncludedMilli: number, creditScale: number | null)
 export function cloudFreeGithubSentence(state: CloudFreePlanGithubState, facts: { oldEnoughAt: number | null; plusIncludedMilli: number }): string | null {
   switch (state) {
     case "no_github":
-      return "Free credits need a GitHub account. Connect GitHub to start; DAEX Cloud uses it to get your code.";
+      return `${CLOUD_CONNECT_GITHUB_TITLE}. ${BRAND.CLOUD_NAME} clones your code from GitHub.`;
     case "too_new":
       return facts.oldEnoughAt != null
         ? `Your GitHub account is new, so free credits start on ${formatCloudFreeGithubDay(facts.oldEnoughAt)}. Add a card (no charge) to start now.`
@@ -2346,7 +2349,7 @@ export const isCloudRefusalCode = (code: unknown): code is CloudRefusalCode =>
 export const CLOUD_COMPUTER_UNAVAILABLE_SENTENCE = "This lane's computer isn't available right now, so DAEX can't wake it or send it messages. The lane, its work and its chats are kept.";
 
 /** `plan_past_due`: a paid plan whose last payment failed; its computers are suspended until the card works. */
-export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this machine because your last payment didn't go through, so DAEX can't wake it right now. Update your card in Manage billing.";
+export const CLOUD_PLAN_PAST_DUE_SENTENCE = "DAEX Cloud suspended this computer because your last payment didn't go through, so DAEX can't wake it right now. Update your card in Manage billing.";
 
 /**
  * The GET routes a blocked account still reads (`readOnly`): everything it

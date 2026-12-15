@@ -13,7 +13,7 @@ type SendState =
   | { kind: "idle" }
   | { kind: "sending" }
   | { kind: "sent" }
-  | { kind: "refused"; message: string };
+  | { kind: "refused"; message: string; detail?: string | null };
 
 /**
  * "Send to my iPhone" for the lane's running Expo preview.
@@ -92,7 +92,7 @@ export function AppleExpoPhoneBar({
       return;
     }
     if (previewKeyRef.current !== key) return;
-    setSend(result.ready ? { kind: "sent" } : { kind: "refused", message: result.message ?? "Couldn't send it. Try again." });
+    setSend(result.ready ? { kind: "sent" } : { kind: "refused", message: result.message ?? "Couldn't send it. Try again.", detail: result.detail ?? null });
   };
 
   const name = projectName ?? "This app";
@@ -108,7 +108,15 @@ export function AppleExpoPhoneBar({
       className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-2 font-sans text-xs text-fg"
     >
       <DeviceMobile size={16} weight="duotone" className="shrink-0 text-accent" aria-hidden />
-      <span className="min-w-0 flex-[1_1_14rem]" role="status" aria-live="polite">{sentence}</span>
+      <span className="min-w-0 flex-[1_1_14rem]" role="status" aria-live="polite">
+        {sentence}
+        {send.kind === "refused" && send.detail ? (
+          <details className="mt-1 text-muted-fg">
+            <summary className="cursor-pointer">Details</summary>
+            {send.detail}
+          </details>
+        ) : null}
+      </span>
       <Button
         variant={send.kind === "sent" ? "outline" : "primary"}
         size="sm"

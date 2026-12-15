@@ -91,7 +91,24 @@ struct SettingsAppStoreConnectPreviewHost: View {
               ],
               appsCount: 4
             )
-            : SettingsAppStoreConnectStatus(connected: false, offHere: false)
+            : SettingsAppStoreConnectStatus(connected: false, offHere: false),
+          previewApps: connected ? [
+            (.init(id: "6700000001", name: "Acme Shop", bundleId: "com.acme.shop"),
+             .init(appId: "6700000001", health: "green", nextAction: "No action needed.",
+                   appStore: .init(version: "2.3.1", state: "READY_FOR_DISTRIBUTION"),
+                   testflight: .init(state: "IN_BETA_TESTING"),
+                   latestBuild: .init(version: "2.4.0", buildNumber: "412", processingState: "VALID", expired: false))),
+            (.init(id: "6700000002", name: "Trailhead", bundleId: "com.acme.trailhead"),
+             .init(appId: "6700000002", health: "yellow", nextAction: "Waiting for App Review.",
+                   appStore: .init(version: "1.2.0", state: "WAITING_FOR_REVIEW"),
+                   testflight: .init(state: "IN_BETA_TESTING"),
+                   latestBuild: .init(version: "1.2.0", buildNumber: "88", processingState: "VALID", expired: false))),
+            (.init(id: "6700000004", name: "Pocket Notes", bundleId: "com.acme.pocketnotes"),
+             .init(appId: "6700000004", health: "red", nextAction: "Fix the rejected version and submit again.",
+                   appStore: .init(version: "1.0", state: "REJECTED"),
+                   testflight: .init(state: "EXPIRED"),
+                   latestBuild: .init(version: "0.9.0", buildNumber: "23", processingState: "VALID", expired: true))),
+          ] : []
         )
       }
     }

@@ -657,6 +657,13 @@ struct WorkCloudLaunchSetupCard: View {
           .textSelection(.enabled)
           .padding(.top, 8)
       }
+      if entry.failed, !entry.cancelled, let github = entry.startGitHubAction {
+        // GitHub access is the blocker: one tap to the page that fixes it, then Retry.
+        WorkChatLaunchCapsuleButton(title: github.label, symbol: "arrow.up.right.square", primary: true) {
+          openURL(github.url)
+        }
+        .padding(.top, 8)
+      }
       if entry.deleteOwed != nil {
         // A cancel sent again tries the delete at once.
         Button {

@@ -250,26 +250,71 @@ struct CloudHero: View {
   /// The phone's own account read carries `pricing` (the ad price) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
+  @ObservedObject private var github = GitHubAccountConnection.shared
+  /// A paired phone with no DAEX sign-in: Connect GitHub signs in to DAEX first (GitHub joins the account).
+  @State private var signingIn = false
+
+  /// The way to the free credits: the balance line above says what they are, so no title here.
+  private var connectGitHub: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      Button(github.connecting ? "Connecting…" : "Connect GitHub") {
+        if github.state == .signedOut {
+          signingIn = true
+          return
+        }
+        Task { @MainActor in
+          await github.connect(forCloudLaunch: true)
+          if github.state.isConnected { await store.refresh() }
+        }
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+      .disabled(github.connecting)
+      .sheet(isPresented: $signingIn) { AccountSignInView(finishesOnSignIn: true) }
+      GitHubSignInInsteadButton(forCloudLaunch: true) { await store.refresh() }
+      if let problem = github.problem {
+        Text(problem).font(.footnote).foregroundStyle(CloudBrandColor.skyText2)
+      }
+    }
+  }
+
   var body: some View {
     if let account = store.account {
       let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
       let words = CloudBalanceWords(account)
       VStack(alignment: .leading, spacing: 16) {
         header(account)
-        balance(account, words: words)
-        // No disk: each size has its own disk maximum, and only one
-        // computer's nearly full disk is ever shown (on its own page).
-        if accountStore.account?.pricing != nil {
-          // Pricing v3, each fact once: the computers header has the count and
-          // Sizes the hours at each size; what happens at zero is one line here.
-          if !account.outOfHours, let line = runOutSentence(account, words: words) {
-            Text(line)
-              .font(.system(size: 12))
+        if account.needsGitHubForFreeCredits, account.hours.leftMilli <= 0 {
+          // The free credits connecting turns on, then the one thing to do first (the desktop's hero and meter).
+          let waiting = account.creditsWaitingForGitHub
+          if waiting.leftMilli > 0 {
+            waitingBalance(waiting.leftMilli, words: words)
+          } else {
+            Text("Free \(words.unit) with GitHub")
+              .font(.system(size: 13))
               .foregroundStyle(CloudBrandColor.skyText2)
-              .fixedSize(horizontal: false, vertical: true)
+          }
+          connectGitHub
+          if let left = account.earnedHours?.leftMilli, left > 0 {
+            Text("\(words.amount(left)) left from invites")
+              .font(.subheadline.weight(.medium))
+              .foregroundStyle(CloudBrandColor.skyText)
           }
         } else {
-          meters(account, words: words)
+          balance(account, words: words)
+          // No disk: each size has its own disk maximum, and only one
+          // computer's nearly full disk is ever shown (on its own page).
+          if accountStore.account?.pricing != nil {
+            // Pricing v3, each fact once: the computers header has the count and
+            // Sizes the hours at each size; what happens at zero is one line here.
+            if !account.outOfHours, let line = runOutSentence(account, words: words) {
+              Text(line)
+                .font(.system(size: 12))
+                .foregroundStyle(CloudBrandColor.skyText2)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+          } else {
+            meters(account, words: words)
+          }
         }
       }
       .padding(16)
@@ -346,6 +391,29 @@ struct CloudHero: View {
     guard account.freeRulesApply, account.hours.includedMilli <= 0, (account.catalog?.plans.free.includedMilli ?? 0) > 0 else { return false }
     // A GitHub check that passed (`ok`) holds nothing, as on the desktop's hero.
     return cloudFreeGithubLine(account) != nil || account.freePlan?.state == "refused"
+  }
+
+  /// No GitHub yet: the free credits as the desktop's hero shows them, with
+  /// no bar (nothing is on yet). The connect card goes under it.
+  private func waitingBalance(_ leftMilli: Int, words: CloudBalanceWords) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text(words.leftTitle)
+        .font(.system(size: 12))
+        .foregroundStyle(CloudBrandColor.skyText2)
+      HStack(alignment: .firstTextBaseline, spacing: 8) {
+        Text(words.number(leftMilli))
+          .font(.system(size: 44, weight: .medium))
+          .tracking(-1.2)
+          .foregroundStyle(CloudBrandColor.skyText)
+          .lineLimit(1)
+          .minimumScaleFactor(0.6)
+        Text("\(words.free) with GitHub")
+          .font(.system(size: 13))
+          .foregroundStyle(CloudBrandColor.skyText2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      .accessibilityElement(children: .combine)
+    }
   }
 
   private func balance(_ account: CloudPhoneAccount, words: CloudBalanceWords) -> some View {
@@ -660,17 +728,6 @@ struct CloudNotices: View {
       if let account = store.account {
         if account.billing?.notice == "past_due" {
           ADESettingsNotice(message: "A payment didn't go through, so your plan follows the free plan's limits until it's paid.", tone: .crit)
-        } else if account.outOfHours, cloudFreeGithubHoldLine(account) != nil,
-                  account.freePlan?.github?.state == "no_github" {
-          // The hero explains the GitHub hold. Keep just the action here.
-          Button(github.connecting ? "Connecting…" : "Connect GitHub") {
-            Task { @MainActor in
-              await github.connect(forCloudLaunch: true)
-              if github.state.isConnected { await store.refresh() }
-            }
-          }
-          .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
-          .disabled(github.connecting)
         }
         if account.atComputerLimit, let limit = account.computerLimit {
           // Every computer of the plan is taken: a new lane would be refused.
@@ -1003,7 +1060,8 @@ struct CloudSizesCard: View {
   /// The phone's own read carries `pricing` (both prices) for this phone's country.
   @ObservedObject private var accountStore = AccountCloudStore.shared
 
-  private var leftMilli: Int { account.hoursLeftMilli }
+  /// Time at each size from the credits the page shows (with the free ones that turn on with GitHub, as on desktop).
+  private var leftMilli: Int? { account.shownHoursLeftMilli }
   private var words: CloudBalanceWords { CloudBalanceWords(account) }
 
   var body: some View {
@@ -1055,16 +1113,18 @@ struct CloudSizesCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 0) {
-        Text(CloudMacWords.timeAt(offer, leftMilli: leftMilli, ad: adWords))
-          .font(.system(size: adWords != nil ? 24 : 20, weight: .semibold))
-          .monospacedDigit()
-          .foregroundStyle(CloudBrandColor.mark)
-          .lineLimit(1)
-          .minimumScaleFactor(0.6)
-        Text("left on it")
-          .font(.system(size: 11))
-          .foregroundStyle(ADEColor.textMuted)
+      if let leftMilli {
+        VStack(alignment: .trailing, spacing: 0) {
+          Text(CloudMacWords.timeAt(offer, leftMilli: leftMilli, ad: adWords))
+            .font(.system(size: adWords != nil ? 24 : 20, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(CloudBrandColor.mark)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+          Text("left on it")
+            .font(.system(size: 11))
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
     }
     .padding(.horizontal, ADEKit.inset)
@@ -1084,7 +1144,6 @@ struct CloudSizesCard: View {
   private func phoneRow(_ adWords: CloudAdPriceWords, pair: CloudRatePair) -> some View {
     let ads = adWords.pricing.showsTwoPrices && adWords.pricing.ads.on
     let rateNow = adWords.pricing.phone.map { Double($0.rateMilli) } ?? (ads ? pair.adMilli : pair.fullMilli)
-    let minutes = rateNow > 0 ? Int((Double(leftMilli) / rateNow).rounded(.down)) : nil
     return HStack(alignment: .center, spacing: 12) {
       Image(systemName: "iphone")
         .font(.system(size: 13, weight: .medium))
@@ -1107,16 +1166,19 @@ struct CloudSizesCard: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       Spacer(minLength: 8)
-      VStack(alignment: .trailing, spacing: 0) {
-        Text(minutes.map { "\($0.formatted(.number.locale(Locale(identifier: "en_US")))) min" } ?? "Unlimited")
-          .font(.system(size: minutes == nil ? 18 : 24, weight: .semibold))
-          .monospacedDigit()
-          .foregroundStyle(CloudBrandColor.mark)
-          .lineLimit(1)
-          .minimumScaleFactor(0.6)
-        Text(minutes == nil ? "this month" : "left on it")
-          .font(.system(size: 11))
-          .foregroundStyle(ADEColor.textMuted)
+      if let leftMilli {
+        let minutes = rateNow > 0 ? Int((Double(leftMilli) / rateNow).rounded(.down)) : nil
+        VStack(alignment: .trailing, spacing: 0) {
+          Text(minutes.map { "\($0.formatted(.number.locale(Locale(identifier: "en_US")))) min" } ?? "Unlimited")
+            .font(.system(size: minutes == nil ? 18 : 24, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(CloudBrandColor.mark)
+            .lineLimit(1)
+            .minimumScaleFactor(0.6)
+          Text(minutes == nil ? "this month" : "left on it")
+            .font(.system(size: 11))
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
     }
     .padding(.horizontal, ADEKit.inset)
@@ -1156,16 +1218,18 @@ struct CloudSizesCard: View {
       Spacer(minLength: 8)
       // What the credits left buy at the price paid now (the ad price while ads are on).
       let now = tier.atPriceNow(cloudPricing())
-      VStack(alignment: .trailing, spacing: 0) {
-        Text(now.hoursLeftLabel(leftMilli))
-          .font(.system(size: now.usesHours ? 24 : 18, weight: .semibold))
-          .monospacedDigit()
-          .foregroundStyle(CloudBrandColor.mark)
-          .lineLimit(1)
-          .minimumScaleFactor(0.7)
-        Text(now.usesHours ? "left on it" : "this month")
-          .font(.system(size: 11))
-          .foregroundStyle(ADEColor.textMuted)
+      if let leftMilli {
+        VStack(alignment: .trailing, spacing: 0) {
+          Text(now.hoursLeftLabel(leftMilli))
+            .font(.system(size: now.usesHours ? 24 : 18, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(CloudBrandColor.mark)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+          Text(now.usesHours ? "left on it" : "this month")
+            .font(.system(size: 11))
+            .foregroundStyle(ADEColor.textMuted)
+        }
       }
     }
     .padding(.horizontal, ADEKit.inset)

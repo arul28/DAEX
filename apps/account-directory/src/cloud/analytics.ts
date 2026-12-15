@@ -1,5 +1,6 @@
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
-import type { CloudPlanId, CloudTierId } from "./contract";
+import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
+import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { logCloud, type CloudEnv } from "./store";
 
 /**
@@ -257,6 +258,55 @@ export function captureCloudFreePlan(env: CloudEnv, waitUntil: CloudWaitUntil, u
   })());
 }
 
+/* ---- The account's GitHub App connect (`githubApp/routes.ts`) ---- */
+
+/**
+ * - `started`: a connect opened GitHub (`connect_mode`: `install_and_auth`, GitHub's
+ *   one-screen Install & Authorize; `oauth_reauth`, the sign-in alone).
+ * - `returned`: GitHub sent the person back (`status`: `ok`, `denied`, `error`,
+ *   `expired`, or `requested` when an organization's owners must approve; `setup_action`
+ *   after the install page).
+ * - `connected`: the person confirmed and the account's grant is saved.
+ * Never a GitHub login, an installation id, a repository or a token.
+ */
+export type GithubAppConnectStep = "started" | "returned" | "connected";
+
+export type GithubAppConnectEvent = {
+  step: GithubAppConnectStep;
+  client: GithubAppClientKind;
+  connectMode: GithubAppConnectMode;
+  status?: GithubAppClientReturnStatus;
+  setupAction?: GithubAppSetupAction | null;
+};
+
+/** One `ade_github_app_connect` per account, step and sign-in (`signInId`, hashed into the uuid, never sent). */
+export function captureGithubAppConnect(
+  env: AnalyticsEnv,
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: GithubAppConnectEvent,
+  signInId: string,
+  now: number,
+): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_github_app_connect",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-github-app-connect-v1:${userId}:${event.step}:${signInId}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: event.client,
+        step: event.step,
+        connect_mode: event.connectMode,
+        ...(event.status ? { status: event.status } : {}),
+        ...(event.setupAction ? { setup_action: event.setupAction } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
 /* ---- A cloud start's provider sign-in step (`signIns.ts`, `launches.ts`) ---- */
 
 /**
@@ -436,6 +486,82 @@ export function captureCloudPhone(env: CloudEnv, waitUntil: CloudWaitUntil, user
   })());
 }
 
+/* ---- DAEX Free Models refusals (`freeModels.ts`) ---- */
+
+/** The refusal's closed code: what the call's answer says in `error.code`. */
+export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_limited";
+
+/**
+ * Which rule refused, for the codes that several rules share:
+ * - `gate`: a rule before any limit (switch, GitHub lock, yes, watcher, country);
+ * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
+ * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
+ * - `daily`: the account's day (`free_models_limit`, a 403);
+ * - `upstream`: Gravity or the paid fallback refused or failed (with `upstream`).
+ */
+export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "upstream";
+
+export type FreeModelsRefusalEvent = {
+  code: FreeModelsRefusalCode;
+  /** Only 403, 424 and 429 refusals are recorded. */
+  httpStatus: 403 | 424 | 429;
+  scope: FreeModelsRefusalScope;
+  upstream?: "gravity" | "fallback";
+  /** The account's plan when the refusal read it (`planIdOf`); absent before that read. */
+  plan?: CloudPlanId;
+};
+
+/** Events one account sends a UTC day for one code and scope: enough to say which refusal fired, never a retry loop's every call. */
+export const FREE_MODELS_REFUSAL_EVENTS_PER_DAY = 6;
+
+/** The account's day count of one refusal (`cloud_sponsored_days`, under the account): also read as a sign of work (`lifecycleEmail/campaigns.ts`). */
+export const freeModelsRefusalKind = (code: FreeModelsRefusalCode, scope: FreeModelsRefusalScope): string => `fm_refused:${code}:${scope}`;
+
+/**
+ * A DAEX Free Models call refused with a 403, 424 or 429. Always counted for
+ * the account, code and scope a UTC day (`freeModelsRefusalKind`), so the
+ * server knows the account tried a call even when the refusal came before any
+ * other row. While that day's count is at most
+ * `FREE_MODELS_REFUSAL_EVENTS_PER_DAY`, also one `ade_free_models_refused`
+ * with its closed code and scope (the desktop's `ade_error` sees only
+ * `rate_limit`), one uuid per account, code, scope and minute. Closed values
+ * only: never the prompt, the chat, the model's words, an address or an IP.
+ * After the answer (`waitUntil`); a failure never touches the call.
+ */
+export function captureFreeModelsRefusal(
+  env: AnalyticsEnv & { DB: D1Database },
+  waitUntil: CloudWaitUntil,
+  userId: string,
+  event: FreeModelsRefusalEvent,
+  now: number,
+): void {
+  const day = new Date(now).toISOString().slice(0, 10);
+  const minute = Math.floor(now / MINUTE_MS) * MINUTE_MS;
+  hold(waitUntil, (async () => {
+    const counted = await env.DB.prepare(`
+      insert into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, ?, 1)
+      on conflict (day, user_id, kind) do update set count = count + 1
+      returning count
+    `).bind(day, userId, freeModelsRefusalKind(event.code, event.scope)).first<{ count: number }>();
+    if (!env.POSTHOG_PROJECT_TOKEN?.trim() || (counted?.count ?? Infinity) > FREE_MODELS_REFUSAL_EVENTS_PER_DAY) return;
+    await sendAnalyticsEvent(env, {
+      event: "ade_free_models_refused",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-free-models-refused-v1:${userId}:${event.code}:${event.scope}:${minute}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        code: event.code,
+        http_status: event.httpStatus,
+        scope: event.scope,
+        ...(event.upstream ? { upstream: event.upstream } : {}),
+        ...(event.plan ? { plan: event.plan } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
 /* ---- Update rollout rings, kill switch, and Cloud update/rollback lifecycle ---- */
 
 export type UpdateControlAction =
@@ -500,6 +626,63 @@ export function captureUpdateControl(
         ...(event.platform ? { platform: event.platform } : {}),
         ...(event.reason ? { reason: event.reason } : {}),
         ...(userId ? {} : { $process_person_profile: false }),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/* ---- The Jev bonus (`jevBonus.ts`) ---- */
+
+/** Answered calls sent to PostHog: one in this many, carried as `sample_weight`. */
+const JEV_SAMPLE_WEIGHT = 100;
+const JEV_REFUSAL_KEYS_MAX = 1_000;
+/** Refusals this isolate already sent this hour: a client that retries in a loop costs one event. */
+const jevRefusalsSent = new Set<string>();
+
+export type JevBonusCall = {
+  status: number;
+  /** Why the call got no answer; absent on an answer. */
+  reason?: string;
+  plan?: CloudPlanId;
+  mode?: "text" | "vision";
+  inputTokens?: number;
+  durationMs: number;
+};
+
+/**
+ * One `ade_jev_bonus` per account, reason and hour for a call with no answer,
+ * and a sample of the answered ones: at the fleet's daily ceiling, one event a
+ * call would be the largest event ADE sends. Sum `sample_weight` to count calls.
+ */
+export function captureJevBonus(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, call: JevBonusCall, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  const refusalKey = call.reason
+    ? `${userId}:${call.reason}:${call.mode ?? ""}:${Math.floor(now / HOUR_MS)}`
+    : null;
+  if (refusalKey) {
+    if (jevRefusalsSent.has(refusalKey)) return;
+    if (jevRefusalsSent.size >= JEV_REFUSAL_KEYS_MAX) jevRefusalsSent.clear();
+    jevRefusalsSent.add(refusalKey);
+  } else if (Math.random() * JEV_SAMPLE_WEIGHT >= 1) {
+    return;
+  }
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_jev_bonus",
+      distinct_id: await accountDistinctId(userId),
+      uuid: refusalKey ? await uuidFromSeed(`ade-jev-bonus-v1:${refusalKey}`) : crypto.randomUUID(),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        result: call.reason ? "refused" : "answered",
+        status: call.status,
+        ...(call.reason ? { reason: call.reason } : {}),
+        ...(call.plan ? { plan: call.plan } : {}),
+        ...(call.mode ? { mode: call.mode } : {}),
+        ...(call.inputTokens !== undefined ? { input_tokens: call.inputTokens } : {}),
+        latency_ms: call.durationMs,
+        sample_weight: refusalKey ? 1 : JEV_SAMPLE_WEIGHT,
         $geoip_disable: true,
       },
     });

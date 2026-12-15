@@ -5,7 +5,7 @@ permissions, subagents and background shells. Read before changing
 `apps/desktop/src/main/services/opencode/**`, the OpenCode block of
 `agentChatService.ts`, or `openCodeEventMapper.ts`.
 
-DAEX pins `@opencode/cli` and `@opencode/client` at **2.4.3** exactly
+DAEX pins `@opencode/cli` and `@opencode/client` at **2.5.1** exactly
 (`apps/desktop/package.json`, `apps/ade-cli/package.json`). There is no 1.x
 path.
 
@@ -254,7 +254,10 @@ endpoint that cannot read them rejects every request.
 - `permission.asked` (parent or child) becomes an approval card keyed by the
   tool call id; a child ask is attributed to the subagent and marks it blocked.
   The reply goes to `permission.reply` with the asking session and request id.
-  "Allow always" saves a project-scoped OpenCode rule.
+  OpenCode 2.4.4 added managed approval policies. When `metadata.required`
+  is true, even a read-only Plan command needs a fresh answer. DAEX offers
+  and reuses chat-wide approvals only when the request includes a nonempty
+  `save` list and does not require a fresh answer.
 - The `question` tool arrives as `form.created` and maps to the structured
   question card (options → single choice, multiselect → multiple, `custom` →
   free text, boolean → yes/no); the answer goes to `session.form.reply` by

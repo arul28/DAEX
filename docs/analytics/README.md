@@ -6,7 +6,7 @@ properties it may carry (beyond the common ones listed at the top of the file).
 `docs/logging.md` holds the privacy rules, consent, budgets and architecture;
 this folder is the catalog.
 
-Event names (`ade_*`), survey prefixes (`[ade:pmf]`), and the names of PostHog
+Event names (`ade_*`, `cua_*` for computer use), survey prefixes (`[ade:pmf]`), and the names of PostHog
 objects (dashboards `ADE · …`, transformations, scouts) keep the old product
 name on purpose: renaming them would break every series and saved query.
 
@@ -91,7 +91,8 @@ product analytics and never goes to PostHog. The pieces:
   checked field by field and carried between DAEX's sites as `?daex_gr=`
   (base64url JSON, 30 days at most).
 - **daex.dev** (`apps/web/src/lib/gravityPixel.ts`): loads Gravity's pixel
-  through `/gr/` (vercel.json forwards it to `api.trygravity.com/proxy/`),
+  through `/gr/` (the site Worker, `apps/web/worker/gravity.ts`, forwards it to
+  `api.trygravity.com/proxy/` with only the pixel's own `_gr` cookies),
   keeps a landing click in local storage, and adds it to links into the web
   app. Desktop and CLI sign-ins open `daex.dev/continue?to=<sign-in URL>`
   first (`withSiteAttributionHop`, handled in `apps/web/index.html`), which adds
@@ -244,7 +245,9 @@ them in PostHog and update this list in the same branch.
   `environment = 'ci'`. Do not count `ade_signed_up` or `ade_marketing_*` as
   someone who used the app. Count installs with `uniq(properties.machine_id)`.
   The provisioned dashboards apply the first three filters
-  (`scripts/posthog/dashboard-spec.mjs`). CI and the cloud template check
+  (`scripts/posthog/dashboard-spec.mjs`) and also turn on the project's test
+  account filters (`filterTestAccounts`), except the ingested-volume cards,
+  which count DAEX's own installs on purpose. CI and the cloud template check
   send nothing; a development build that opts in sends `is_internal: true`.
 - **Transformation "Mark ADE team accounts internal"**: sets
   `is_internal: true` (and `is_internal_source: account`) on every event from a
@@ -361,6 +364,12 @@ them in PostHog and update this list in the same branch.
   the machine list; it stays signed in) or `shown_again`, outcome `completed`
   or `failure`, once per action and outcome a session. Earlier builds sent
   nothing for machine actions.
+- **iPhone canary-first Update all** is counted from the first iOS build after
+  2026-12-13: `ade_mobile_feature_used` with `feature: updates`, `action:
+  canary_fleet_update` and outcome `completed`, `canary_failed`,
+  `canary_timeout` or `cancelled` (the desktop's `canary_fleet_update` words),
+  once per outcome a session. Earlier iPhone builds sent every machine at once
+  and nothing for it.
 - **Linux installs on 2026-11-08 to 2026-11-10 are mostly not people.**
   Linux machines on builds 1.2.198 and 1.2.130-beta.1 to beta.4 sent
   `ade_app_installed` with no `environment` and no `is_internal`, so the

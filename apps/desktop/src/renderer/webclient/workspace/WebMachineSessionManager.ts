@@ -432,6 +432,8 @@ export class WebMachineSessionManager {
         version: state === "live" ? session?.client?.getBrainAppVersion() ?? null : null,
         // The install the machine announced, kept through the restart it causes.
         hostUpdating: session?.client?.getHostUpdating?.() ?? null,
+        // Beside the live version only, as on desktop (`remoteConnectionService`).
+        hostUpdateBlock: state === "live" ? session?.client?.getHostUpdateBlock?.() ?? null : null,
         hostGoingAway: session?.client?.getHostGoingAway?.() ?? null,
         route: status?.endpoint
           ? {

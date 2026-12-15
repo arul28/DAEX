@@ -2129,6 +2129,10 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsMachineUpdates = "settings-machine-updates"
   /// The Mac Studio's page with its ADE card and Update & restart.
   case settingsMachineUpdatePage = "settings-machine-update-page"
+  /// After Update all → confirm: held on its canary (Verifying health), the other row waiting with Cancel.
+  case settingsMachineUpdatesCanary = "settings-machine-updates-canary"
+  /// After Update all → confirm: stopped by its canary (Try again or Update remaining anyway).
+  case settingsMachineUpdatesCanaryStopped = "settings-machine-updates-canary-stopped"
   /// Settings › Agents with three spend caps and spend so far. See
   /// `SpendCapPreviewHost` (`SettingsSpendCapPage.swift`).
   case settingsSpendCap = "settings-spend-cap"
@@ -2293,6 +2297,19 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cloudIphoneIdleNoMac = "cloud-iphone-idle-nomac"
   case cloudIphoneIdleRevyl = "cloud-iphone-idle-revyl"
   case cloudIphoneIdleEnded = "cloud-iphone-idle-ended"
+  /// The Apple plan card (`daex apple plan <intent> --ask`) in the real chat,
+  /// one per intent, plus an older brain's card. See `WorkApplePlanCard.swift`.
+  case applePlanPreview = "apple-plan-preview"
+  case applePlanTest = "apple-plan-test"
+  case applePlanMyIphone = "apple-plan-my-iphone"
+  case applePlanShare = "apple-plan-share"
+  case applePlanShip = "apple-plan-ship"
+  case applePlanShipTeams = "apple-plan-ship-teams"
+  case applePlanSetup = "apple-plan-setup"
+  case applePlanLegacy = "apple-plan-legacy"
+  /// The preview card after the brain refused an answer: its options expired.
+  case applePlanExpired = "apple-plan-expired"
+  case applePlanLink = "apple-plan-link"
 
   /// `-adePreviewScreen <value>`. Matches the shape `simctl launch` and the
   /// Xcode scheme editor both use for launch arguments.
@@ -2425,6 +2442,13 @@ struct ADEPreviewScreenHost: View {
       SettingsMachinesPreviewHost(showsUpdates: true)
     case .settingsMachineUpdatePage:
       SettingsMachinesPreviewHost(showsPage: true, showsUpdates: true)
+    case .settingsMachineUpdatesCanary:
+      SettingsMachinesPreviewHost(showsUpdates: true, canaryVerdict: nil)
+    case .settingsMachineUpdatesCanaryStopped:
+      SettingsMachinesPreviewHost(
+        showsUpdates: true,
+        canaryVerdict: .failed("Still on 1.2.128-beta.1 — the update to 1.2.128-beta.2 didn’t install on that machine.")
+      )
     case .workLoadNotice:
       WorkLoadNoticePreviewHost()
     case .toasts:
@@ -2880,6 +2904,16 @@ struct ADEPreviewScreenHost: View {
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ready","device":"iphone","readyAt":@UP,"idleSeconds":300}"#)
     case .cloudIphoneIdleEnded:
       CloudIphoneIdlePreviewHost(phone: #"{"id":"preview-phone-revyl","state":"ended","device":"iphone","endReason":"idle","idleSeconds":300}"#)
+    case .applePlanPreview: WorkApplePlanCardPreview(variant: "preview")
+    case .applePlanTest: WorkApplePlanCardPreview(variant: "test")
+    case .applePlanMyIphone: WorkApplePlanCardPreview(variant: "my-iphone")
+    case .applePlanShare: WorkApplePlanCardPreview(variant: "share")
+    case .applePlanShip: WorkApplePlanCardPreview(variant: "ship")
+    case .applePlanShipTeams: WorkApplePlanCardPreview(variant: "ship-teams")
+    case .applePlanSetup: WorkApplePlanCardPreview(variant: "setup")
+    case .applePlanLegacy: WorkApplePlanCardPreview(variant: "legacy")
+    case .applePlanExpired: WorkApplePlanCardPreview(variant: "preview", expired: true)
+    case .applePlanLink: WorkApplePhoneLinkPreview()
     }
   }
 }
@@ -5250,6 +5284,53 @@ struct HubComposerPreviewHost: View {
         HubInlineComposer(expanded: $expanded, onCreated: { _ in })
       }
     }
+  }
+}
+#endif
+
+#if DEBUG
+/// `apple-plan-*`: the real chat with an Apple plan card open
+/// (`WorkApplePlanCardFixtures`), through the real parser and strip.
+struct WorkApplePlanCardPreview: View {
+  let variant: String
+  var expired = false
+
+  var body: some View {
+    let (question, detail) = WorkApplePlanCardFixtures.detailText(variant)
+    let transcript = [
+      WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Let me try the app.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "It builds. Pick where you want it.", turnId: "turn-1", itemId: "a1")),
+      WorkPreviewData.envelope(sequence: 3, event: .approvalRequest(description: question, detail: detail, itemId: "apple-plan-1", turnId: "turn-1")),
+    ]
+    let error = expired ? "These options have expired. That choice isn't available any more." : nil
+    var chatView = workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: error)
+    if error != nil { chatView.errorNoticeTitle = workCardAnswerErrorTitle }
+    chatView.onSteerPlainText = { _ in true }
+    return NavigationStack { chatView }
+  }
+}
+#endif
+
+#if DEBUG
+/// `apple-plan-link`: the links a computer posts back after a plan card was
+/// answered on this iPhone, decoded through the real `ade_card` path.
+struct WorkApplePhoneLinkPreview: View {
+  private static func card(_ json: String) -> WorkAdeCardModel {
+    let payload = (try? JSONDecoder().decode(AgentChatAdeCardPayload.self, from: Data(json.utf8))) ?? .empty
+    return makeWorkAdeCardModel(from: payload)
+  }
+
+  var body: some View {
+    let install = Self.card(#"{"cardId":"apple-phone-link:install_link:mock-1","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to install it on this iPhone.","phoneLink":{"kind":"install_link","url":"https://appdrop.example/i/abc123"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Pulse is ready to install: https://appdrop.example/i/abc123"}"#)
+    let expo = Self.card(#"{"cardId":"apple-phone-link:expo_go:mock-2","variant":"apple_phone_link","state":"terminal","title":"Pulse is ready","subtitle":"Tap to open it in Expo Go.","phoneLink":{"kind":"expo_go","laneId":"lane-preview-1","expiresAt":"2099-01-01T00:00:00Z"},"actions":[{"id":"open_on_phone","label":"Open on this iPhone","kind":"primary"}],"fallbackText":"Your preview is ready in Expo Go. Open it from DAEX on your iPhone."}"#)
+    let transcript = [
+      WorkPreviewData.envelope(sequence: 1, event: .userMessage(text: "Put it on my phone.", attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: nil, processed: true)),
+      WorkPreviewData.envelope(sequence: 2, event: .assistantText(text: "Building the install link now.", turnId: "turn-1", itemId: "a1")),
+      WorkPreviewData.envelope(sequence: 3, event: .adeCard(install)),
+      WorkPreviewData.envelope(sequence: 4, event: .assistantText(text: "The Expo preview is up too.", turnId: "turn-1", itemId: "a2")),
+      WorkPreviewData.envelope(sequence: 5, event: .adeCard(expo)),
+    ]
+    return NavigationStack { workPreviewChatSessionView(transcript: transcript, artifacts: [], errorMessage: nil) }
   }
 }
 #endif

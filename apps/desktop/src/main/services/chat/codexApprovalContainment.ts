@@ -123,6 +123,35 @@ export function codexApprovalPathStaysWithinRoot(
   }
 }
 
+/**
+ * A file request's paths, checked against the worktree.
+ *
+ * `paths` is the item's own list: an array once the item was read (empty when
+ * the list could not be read whole), `null` when no item was read at all. A
+ * requested grant root is binding and a host policy still requires it. With no
+ * item to read, the request's grant root is the only evidence ADE has; with an
+ * item, every path is checked and an incomplete list always asks. A grant root
+ * never stands in for a list this build could not read: that is how an
+ * unreadable outside path would slip through.
+ */
+export function codexFileApprovalStaysWithinRoot(
+  root: string,
+  grantRoot: unknown,
+  paths: unknown,
+  allowItemPaths: boolean,
+): boolean {
+  if (grantRoot != null && (typeof grantRoot !== "string" || !codexApprovalPathStaysWithinRoot(root, grantRoot))) return false;
+  if (paths == null) return grantRoot != null;
+  if (!Array.isArray(paths) || !paths.length) return false;
+  if (grantRoot == null && !allowItemPaths) return false;
+  return paths.every((file) => {
+    if (typeof file !== "string" || !file || file !== file.trim()) return false;
+    const stripped = stripExtendedLengthPrefix(file);
+    if (process.platform === "win32" && /^[a-z]:(?![/\\])/i.test(stripped)) return false;
+    return codexApprovalPathStaysWithinRoot(root, file);
+  });
+}
+
 /** A permission path, which may be relative to the request's own `cwd`. */
 export function codexPermissionPathStaysWithinRoot(
   root: string,

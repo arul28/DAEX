@@ -149,34 +149,78 @@ func workRemoteMachineRepos(
   var repos: [WorkRemoteMachineRepo] = []
   for machine in machines {
     let copies = account?.onMachine(machine.machineKey) ?? (ids: [], main: nil)
-    let matches = machine.projects.filter { project in
-      if copies.ids.contains(project.projectId) { return true }
-      let otherIdentity = workRepoIdentity(originUrl: project.repoOriginUrl)
-      if let account, let otherIdentity {
-        if workRepoHost(originUrl: project.repoOriginUrl) != account.host { return false }
-        if account.identities.contains(otherIdentity) { return true }
-      }
-      return fleetProjectsMatch(
-        identity: identity,
-        folder: folderKey,
-        otherIdentity: otherIdentity,
-        otherFolder: hubProjectFolderKey(project.rootPath, displayName: project.displayName)
-      )
-    }
-    let accountMatches = matches.filter { copies.ids.contains($0.projectId) }
-    let mainCopy = copies.main.flatMap { main in accountMatches.first { $0.projectId == main } }
-    guard let project = mainCopy ?? workPickLiveCheckout(accountMatches.isEmpty ? matches : accountMatches) else { continue }
-    repos.append(WorkRemoteMachineRepo(
+    let memoKey = WorkRemoteRepoMemoKey(
       machineKey: machine.machineKey,
       machineName: machine.name,
-      projectId: project.projectId,
-      rootPath: project.rootPath,
-      lanes: project.lanes,
-      chats: project.chats.filter { $0.archived != true && !$0.isIdentityChat }
-    ))
+      projects: machine.projects,
+      identity: identity,
+      folderKey: folderKey,
+      accountHost: account?.host,
+      accountIdentities: account?.identities,
+      copyIds: copies.ids,
+      mainCopy: copies.main
+    )
+    let repo = workRemoteRepoMemo.value(id: machine.machineKey, key: memoKey) {
+      workRemoteMachineRepo(machine: machine, identity: identity, folderKey: folderKey, account: account, copies: copies)
+    }
+    if let repo { repos.append(repo) }
   }
   return repos
 }
+
+/// One machine's checkout of the repository for `workRemoteMachineRepos`.
+private func workRemoteMachineRepo(
+  machine: MachineFleet.Machine,
+  identity: String?,
+  folderKey: String?,
+  account: WorkAccountCopies?,
+  copies: (ids: Set<String>, main: String?)
+) -> WorkRemoteMachineRepo? {
+  let matches = machine.projects.filter { project in
+    if copies.ids.contains(project.projectId) { return true }
+    let otherIdentity = workRepoIdentity(originUrl: project.repoOriginUrl)
+    if let account, let otherIdentity {
+      if workRepoHost(originUrl: project.repoOriginUrl) != account.host { return false }
+      if account.identities.contains(otherIdentity) { return true }
+    }
+    return fleetProjectsMatch(
+      identity: identity,
+      folder: folderKey,
+      otherIdentity: otherIdentity,
+      otherFolder: hubProjectFolderKey(project.rootPath, displayName: project.displayName)
+    )
+  }
+  let accountMatches = matches.filter { copies.ids.contains($0.projectId) }
+  let mainCopy = copies.main.flatMap { main in accountMatches.first { $0.projectId == main } }
+  guard let project = mainCopy ?? workPickLiveCheckout(accountMatches.isEmpty ? matches : accountMatches) else { return nil }
+  return WorkRemoteMachineRepo(
+    machineKey: machine.machineKey,
+    machineName: machine.name,
+    projectId: project.projectId,
+    rootPath: project.rootPath,
+    lanes: project.lanes,
+    chats: project.chats.filter { $0.archived != true && !$0.isIdentityChat }
+  )
+}
+
+/// Everything one machine's `workRemoteMachineRepo` reads. `projects` is the
+/// machine's roster array, which the fleet hands over unchanged between
+/// roster deltas, so an unchanged machine compares in constant time.
+private struct WorkRemoteRepoMemoKey: Equatable {
+  let machineKey: String
+  let machineName: String
+  let projects: [RemoteRosterProject]
+  let identity: String?
+  let folderKey: String?
+  let accountHost: String?
+  let accountIdentities: Set<String>?
+  let copyIds: Set<String>
+  let mainCopy: String?
+}
+
+/// The last repo per machine: `WorkRootSyncInputs` asks on every SyncService
+/// publish.
+private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteMachineRepo?>(capacity: 16)
 
 /// The account project of the focused folder, for `workRemoteMachineRepos`.
 struct WorkAccountCopies {

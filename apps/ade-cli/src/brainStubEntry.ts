@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// Apply DAEX_* -> ADE_* alias resolution (honoring DAEX_ENV_MIRROR) before
+// reading ADE_HOME for layer discovery so the stub and CLI agree on the home.
+import "../../desktop/src/shared/envAliasesInit";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -8,28 +11,55 @@ import { resolveMachineAdeDir } from "./services/projects/machineLayout";
 // entry bundles is part of the shell's `shellNativeHash`
 // (scripts/release-tools/layers/shell-compat.mjs).
 import { resolveActiveSkillsLayerRoot } from "../../desktop/src/main/services/shared/layers/activeLayers";
+import { loadVerifiedModuleFromReader } from "../../desktop/src/main/services/shared/layers/bootShim";
 import { runEntry } from "../../desktop/src/main/services/shared/layers/execStub";
-import { resolveLayerRuntime } from "../../desktop/src/main/services/shared/layers/layerRuntimeConfig";
-import { resolveLayersRootDir } from "../../desktop/src/main/services/shared/layers/layerStore";
+import { resolveLayerRuntime, type ResolvedLayerRuntime } from "../../desktop/src/main/services/shared/layers/layerRuntimeConfig";
+import { createLayerStore, resolveLayersRootDir } from "../../desktop/src/main/services/shared/layers/layerStore";
+import { resolveLayerEntryRelativePath } from "../../desktop/src/main/services/shared/layers/layerVerifier";
+import { LAYER_STATE_FILENAME } from "../../desktop/src/main/services/shared/layers/types";
 import { computeRuntimeBuildHash } from "./services/runtime/runtimeBuildIdentity";
 
 declare const __ADE_VERSION__: string | undefined;
+
+type PackagedFastPathModule = {
+  runPackagedFastPath?: (argv: string[]) => boolean | Promise<boolean>;
+};
 
 /**
  * Permanent Brain / CLI boot stub (`Resources/ade-cli/cli.cjs` in packaged apps).
  *
  * Keeps the launchd plist and Windows startup launcher path immutable across
  * updates (zero service-file churn). At startup:
- * 1. Resolves active verified `brain` layer (fail-closed when signing keys are
+ * 1. For lightweight fast-path commands (`--version`, read-only `apple`/`expo plan`),
+ *    resolves the active verified `brain` layer (or built-in) and runs the tiny
+ *    `cli-fast.cjs` (~48 KB) before ever touching the ~18 MB `cli-impl.cjs` or
+ *    skills layers. Any unhandled case falls back cleanly to the full path.
+ * 2. Resolves active verified `brain` layer (fail-closed when signing keys are
  *    empty/unconfigured in Wave 2, falling back immediately to `cli-impl.cjs`).
- * 2. Sets `ADE_RUNTIME_BUILD_HASH` in-process (to active `layerId` or the
+ * 3. Sets `ADE_RUNTIME_BUILD_HASH` in-process (to active `layerId` or the
  *    SHA-256 of built-in `cli-impl.cjs`), clearing any stale `DAEX_RUNTIME_BUILD_HASH`
  *    inherited from pre-Wave-2 service definitions.
- * 3. Sets `ADE_AGENT_SKILLS_DIRS` in-process to the active verified `skills`
+ * 4. Sets `ADE_AGENT_SKILLS_DIRS` in-process to the active verified `skills`
  *    layer root unless already explicitly set by the caller.
- * 4. Executes the verified `brain` layer strictly from memory with `m.paths`
+ * 5. Executes the verified `brain` layer strictly from memory with `m.paths`
  *    locked to the shell's `app.asar/node_modules` (or requires `cli-impl.cjs`).
  */
+
+/**
+ * Check for file existence without triggering Electron's ASAR archive header
+ * parser: a normal `fs.existsSync(".../app.asar")` under `ELECTRON_RUN_AS_NODE`
+ * opens and parses the entire ~150 MB ASAR index (~8-10 ms on every CLI call).
+ */
+function existsNoAsar(filePath: string): boolean {
+  const proc = process as NodeJS.Process & { noAsar?: boolean };
+  const previous = proc.noAsar;
+  proc.noAsar = true;
+  try {
+    return fs.existsSync(filePath);
+  } finally {
+    proc.noAsar = previous;
+  }
+}
 
 function isPackagedCliDir(stubDir: string): boolean {
   // Never allow an env var to downgrade packaged detection (would expose
@@ -37,9 +67,9 @@ function isPackagedCliDir(stubDir: string): boolean {
   if (path.basename(stubDir).toLowerCase() !== "ade-cli") return false;
   const resourcesDir = path.dirname(stubDir);
   return (
-    fs.existsSync(path.join(resourcesDir, "app.asar"))
-    || fs.existsSync(path.join(resourcesDir, "app-arm64.asar"))
-    || fs.existsSync(path.join(resourcesDir, "app-x64.asar"))
+    existsNoAsar(path.join(resourcesDir, "app.asar"))
+    || existsNoAsar(path.join(resourcesDir, "app-arm64.asar"))
+    || existsNoAsar(path.join(resourcesDir, "app-x64.asar"))
   );
 }
 
@@ -52,20 +82,33 @@ function resolveLockedNodeModules(stubDir: string, isPackaged: boolean): string[
   return fs.existsSync(fallback) ? [fallback] : [];
 }
 
-function runBrainStub(): void {
-  const stubDir = __dirname;
-  const builtinCliPath = path.join(stubDir, "cli-impl.cjs");
-  const shellVersion = typeof __ADE_VERSION__ === "string" && __ADE_VERSION__.trim()
-    ? __ADE_VERSION__.trim()
-    : "0.0.0";
-  const packaged = isPackagedCliDir(stubDir);
-  const adeHome = resolveMachineAdeDir(process.env);
-  const layersRootDir = resolveLayersRootDir(adeHome);
+function isFastPathCandidateArgv(argv: readonly string[]): boolean {
+  if (argv.length === 0) return false;
+  const first = argv[0]!;
+  if (first === "--version" || first === "-v" || first === "version") return true;
+  if (first.startsWith("-") && (argv.includes("--version") || argv.includes("-v") || argv.includes("version"))) {
+    return true;
+  }
+  if (argv[0] === "runtime" && argv[1] === "status") return true;
+  if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
+    && ["observe", "snapshot", "click", "tap", "tap-element", "batch"].includes(argv[1] ?? "")) return true;
+  return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
+}
+
+function runFullBrainStub(context: {
+  stubDir: string;
+  builtinCliPath: string;
+  shellVersion: string;
+  packaged: boolean;
+  layersRootDir: string;
+  layerRuntime?: ResolvedLayerRuntime;
+}): void {
+  const { stubDir, builtinCliPath, shellVersion, packaged, layersRootDir } = context;
   // Baked keys + the shell's native/ABI contract. Missing `shell-compat.json`
   // (dev or pre-Wave-3 builds) means no layer can prove it fits this shell:
   // refuse layers and run `cli-impl.cjs`. Plain Node can not read inside
   // `app.asar`, so the unpacked mirror and `Resources/ade-cli/` copy count too.
-  const layerRuntime = resolveLayerRuntime({
+  const layerRuntime = context.layerRuntime ?? resolveLayerRuntime({
     isPackaged: packaged,
     env: process.env,
     shellVersion,
@@ -108,7 +151,7 @@ function runBrainStub(): void {
           component: "brain";
           layerId: string | null;
           shellVersion: string;
-          layerRuntime: typeof layerRuntime;
+          layerRuntime: ResolvedLayerRuntime;
           layerExecPath: string;
           builtinWorkerDirs: readonly string[];
           layersRootDir: string;
@@ -157,6 +200,145 @@ function runBrainStub(): void {
       }
     },
   });
+}
+
+/**
+ * Invokes `mod.runPackagedFastPath(argv)` and calls `fallback()` at most once
+ * when the fast path declines or throws — never catching exceptions thrown by
+ * `fallback()` itself (which would re-enter full layer boot and burn strikes).
+ */
+function invokeFastPathModule(
+  mod: PackagedFastPathModule,
+  argv: string[],
+  fallback: () => void,
+): void {
+  if (typeof mod?.runPackagedFastPath !== "function") {
+    fallback();
+    return;
+  }
+  let outcome: boolean | Promise<boolean>;
+  try {
+    outcome = mod.runPackagedFastPath(argv);
+  } catch {
+    fallback();
+    return;
+  }
+  if (outcome && typeof (outcome as Promise<boolean>).then === "function") {
+    void (outcome as Promise<boolean>).then(
+      (handled) => {
+        if (!handled) fallback();
+      },
+      () => {
+        fallback();
+      },
+    );
+    return;
+  }
+  if (!outcome) {
+    fallback();
+  }
+}
+
+function loadBuiltinFastModule(builtinFastPath: string): PackagedFastPathModule | null {
+  if (!fs.existsSync(builtinFastPath)) return null;
+  try {
+    return require(builtinFastPath) as PackagedFastPathModule;
+  } catch {
+    return null;
+  }
+}
+
+function runBrainStub(): void {
+  const stubDir = __dirname;
+  const builtinCliPath = path.join(stubDir, "cli-impl.cjs");
+  const builtinFastPath = path.join(stubDir, "cli-fast.cjs");
+  const shellVersion = typeof __ADE_VERSION__ === "string" && __ADE_VERSION__.trim()
+    ? __ADE_VERSION__.trim()
+    : "0.0.0";
+  const packaged = isPackagedCliDir(stubDir);
+  const adeHome = resolveMachineAdeDir(process.env);
+  const layersRootDir = resolveLayersRootDir(adeHome);
+  const argv = process.argv.slice(2);
+
+  if (isFastPathCandidateArgv(argv)) {
+    const brainStatePath = path.join(layersRootDir, "brain", LAYER_STATE_FILENAME);
+    const hasBrainLayerState = fs.existsSync(brainStatePath) || fs.existsSync(`${brainStatePath}.lkg`);
+    if (!hasBrainLayerState) {
+      const fastMod = loadBuiltinFastModule(builtinFastPath);
+      if (fastMod) {
+        invokeFastPathModule(fastMod, argv, () => (
+          runFullBrainStub({ stubDir, builtinCliPath, shellVersion, packaged, layersRootDir })
+        ));
+        return;
+      }
+    } else {
+      const layerRuntime = resolveLayerRuntime({
+        isPackaged: packaged,
+        env: process.env,
+        shellVersion,
+        resourcesDir: packaged ? path.dirname(stubDir) : null,
+      });
+      const fallback = () => runFullBrainStub({
+        stubDir,
+        builtinCliPath,
+        shellVersion,
+        packaged,
+        layersRootDir,
+        layerRuntime,
+      });
+      const store = createLayerStore({ layersRootDir, component: "brain" });
+      const resolved = store.resolveActive({
+        keySet: layerRuntime.keySet,
+        runtimeEnv: layerRuntime.runtimeEnv,
+      });
+      if (resolved.kind === "layer") {
+        // Match `activeLayers.ts`: verify the layer's primary `cli.cjs` entry
+        // as well as `cli-fast.cjs` so a damaged update cannot report a version
+        // that normal execution would reject and fall back to built-in.
+        const primaryEntry = resolveLayerEntryRelativePath(resolved.reader, "cli.cjs");
+        const fastEntry = primaryEntry
+          ? resolveLayerEntryRelativePath(resolved.reader, "cli-fast.cjs")
+          : null;
+        let fastMod: PackagedFastPathModule | null = null;
+        if (primaryEntry && fastEntry) {
+          try {
+            resolved.reader.readFile(primaryEntry);
+            resolved.reader.readFile(fastEntry);
+            (globalThis as { __daexBrainBoot?: { component: "brain"; layerId: string } }).__daexBrainBoot = {
+              component: "brain",
+              layerId: resolved.layerId,
+            };
+            process.env.ADE_RUNTIME_BUILD_HASH = resolved.layerId;
+            delete process.env.DAEX_RUNTIME_BUILD_HASH;
+            const loaded = loadVerifiedModuleFromReader({
+              reader: resolved.reader,
+              entryRelPath: fastEntry,
+              allowedNodeModulesPaths: resolveLockedNodeModules(stubDir, packaged),
+              virtualBaseDir: resolved.dir,
+            });
+            fastMod = loaded.exports as PackagedFastPathModule;
+          } catch {
+            fastMod = null;
+          }
+        }
+        if (fastMod) {
+          invokeFastPathModule(fastMod, argv, fallback);
+          return;
+        }
+        fallback();
+        return;
+      }
+      const fastMod = loadBuiltinFastModule(builtinFastPath);
+      if (fastMod) {
+        invokeFastPathModule(fastMod, argv, fallback);
+        return;
+      }
+      fallback();
+      return;
+    }
+  }
+
+  runFullBrainStub({ stubDir, builtinCliPath, shellVersion, packaged, layersRootDir });
 }
 
 runBrainStub();

@@ -13,8 +13,9 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Deterministic capability & decision resolver for Apple/mobile work.
   Inspects local Mac readiness, peer Macs, DAEX Cloud iPhone eligibility,
   app stack & capabilities, App Store Connect state, saved preferences,
-  and physical iPhone availability. Plan runs here and lists
-  remote targets. Put --machine on the action. --here selects this Mac once.
+  and physical iPhone availability. Plan always runs on this computer
+  (--here is accepted and changes nothing) and lists remote targets. Put
+  --machine on the action, or --here to run the action on this Mac once.
 
     $ daex apple plan preview --ask --text
     $ daex apple plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]
@@ -24,18 +25,25 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
     --ask                  Post a clean non-technical question card if a decision or credit spend is needed.
     --path <dir>           Target a specific app in the workspace.
     --project-root <dir>   Discover apps in this folder: in the lane, or the person's own app folder
-                           outside the project (never another lane or DAEX project). Its steps name it too.
+                           outside the project, a project id too (never another lane). Its steps name it.
     --lane, --lane-id <id> Lane scope for saved defaults and simulator checks.
     --plan <planId>        Verify a previous plan is still current (flags plan_stale if facts changed).
-    --timeout-ms <ms>      How long --ask waits for the person's pick (default 5 minutes).
+    --change               With --ask: show the card again to change a remembered choice.
+    --timeout-ms <ms>      How long --ask waits for the person's pick (default 90 seconds).
     --json | --text        One or the other, not both.
 
-  No answer within the wait prints "No answer yet" and exits 3: nothing ran
-  and the card stays open for 30 minutes. Run the same command again to read
-  the person's answer. Every option that spends credits asks each time.
+  No answer within the wait prints "Waiting for the person's answer" and
+  exits 3: nothing ran and the card stays open. Pick nothing, open no other
+  card, and end your turn with "Waiting for your answer below."
+  Their pick arrives in the chat as a message with the command to continue.
+  With a remembered choice, the plan returns it without opening a card (a
+  paid one only at the price the person agreed to; otherwise it asks again).
+  It doesn't run the steps: run them yourself. The chat shows a receipt.
 
-  Run from an app folder outside the lane, the plan uses that folder; from a
-  folder it may not use, it plans the lane and says which folder it used.
+  Run from an app folder outside the lane, the plan uses that folder, with
+  every route (simulator, iPhone, install link, cloud iPhone, TestFlight).
+  From an app folder it may not use (another lane), it stops and names the
+  folder to use; it never plans the lane's app instead.
 `,
   run: `${ADE_BANNER}
   Install a development build on your iPhone with Xcode and devicectl.
@@ -252,9 +260,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   snapshot: `${ADE_BANNER}
   iOS Simulator: snapshot
 
-  Captures screenshot + ADEInspector/accessibility elements for the current
-  simulator screen. Use this before asking an agent to find the current screen
-  in SwiftUI code. Aliases: look, screen, elements.
+  Reads ADEInspector and accessibility elements from the simulator.
+  Add --screenshot for a scratch PNG path. Aliases: look, screen, elements.
 
     $ daex apple snapshot --text
 
@@ -1256,16 +1263,15 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   frame: `${ADE_BANNER}
   Apple device: frame
 
-  Grabs one decoded frame from the running stream. Cheaper than screenshot,
-  which round-trips simctl. Fails with APPLE_STREAM_NOT_RUNNING when no stream
-  is active; screenshot does not need one.
+  Reads the simulator framebuffer with or without a viewer. Falls back to
+  screenshot capture when the helper cannot supply a screen-aligned image.
 
     $ daex apple frame --text
     $ daex apple frame --out shot.png --text
 
   Flags:
     --out, --out-path <p>  File path; relative to the build root.
-    --lane, --lane-id <id> Lane whose stream to read.
+    --lane, --lane-id <id> Lane whose simulator to read.
 `,
   button: `${ADE_BANNER}
   Apple device: button
@@ -1610,7 +1616,7 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   Flags:
     --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
     --project-root <dir>   An app folder of the person's own outside the project (an agent on this
-                           computer; never another lane or DAEX project). Runs on the lane's simulator.
+                           computer; never another lane). Runs on the lane's simulator or the phone.
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.

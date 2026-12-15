@@ -1,5 +1,6 @@
 import fs from "node:fs";
 
+import { captureError } from "../../../shared/sentry/capture";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import {
   reportTrafficCopUpdateHealth,
@@ -17,8 +18,10 @@ import { writeFileAtomic } from "../state/durableFile";
  *
  * At most one send per `(version, outcome)` per machine: a sent key is kept
  * in a small file beside the app's state, so ordinary restarts never resend.
- * Signed out, offline, or no machine key: skipped silently and tried again
- * on a later launch. Never throws, never blocks the caller (5 s timeout).
+ * Signed out, offline, or no machine key: skipped and tried again on a later
+ * launch. A non-2xx answer (403 `machine_not_registered`, 5xx) is a scrubbed
+ * Sentry warning, at most once per status and outcome per launch. Never
+ * throws, never blocks the caller (5 s timeout).
  */
 
 export const UPDATE_HEALTH_REPORT_TIMEOUT_MS = 5_000;
@@ -38,6 +41,8 @@ export type UpdateHealthReporterDeps = {
   send?: typeof reportTrafficCopUpdateHealth;
   platform?: TrafficCopPlatform;
   logger?: Pick<Logger, "info" | "warn">;
+  /** Sentry hook for a server refusal; defaults to `captureError`. */
+  captureRefusal?: typeof captureError;
 };
 
 export type UpdateHealthReporter = {
@@ -65,6 +70,32 @@ export function createFileSentKeysStore(filePath: string): SentKeysStore {
 
 export function createUpdateHealthReporter(deps: UpdateHealthReporterDeps): UpdateHealthReporter {
   const inFlight = new Set<string>();
+  // One Sentry warning per (status, outcome) per process: a refusal repeats on every launch otherwise.
+  const capturedRefusals = new Set<string>();
+
+  const captureRefusal = (report: TrafficCopUpdateHealthReport, status: number): void => {
+    const statusClass = status >= 500 ? "5xx" : String(status);
+    const dedupe = `${statusClass}:${report.outcome}`;
+    if (capturedRefusals.has(dedupe)) return;
+    capturedRefusals.add(dedupe);
+    (deps.captureRefusal ?? captureError)(new Error(`Update health check-in refused (HTTP ${statusClass})`), {
+      handled: true,
+      level: "warning",
+      tags: {
+        area: "auto_update",
+        step: "health_report",
+        http_status: statusClass,
+        outcome: report.outcome,
+        update_kind: report.updateKind ?? "full",
+        failure_reason: report.failureReason ?? "none",
+        track: report.track,
+        platform: deps.platform ?? process.platform,
+        shell_version: report.shellVersion ?? "unknown",
+      },
+      fingerprint: ["auto_update", "health_report_refused", statusClass],
+      extra: { version: report.version },
+    });
+  };
 
   const remember = (key: string): void => {
     const kept = deps.store.read().filter((entry) => entry !== key);
@@ -84,7 +115,12 @@ export function createUpdateHealthReporter(deps: UpdateHealthReporterDeps): Upda
     });
     const accessToken = auth?.accessToken?.trim();
     const machineKey = auth?.machineKey?.trim();
-    if (!baseUrl || !accessToken || !machineKey) return "skipped";
+    if (!baseUrl || !accessToken) return "skipped";
+    if (!machineKey) {
+      // Signed in without a directory machine key: the server would refuse it, so say why it was skipped.
+      deps.logger?.info("autoUpdate.health_report_skipped", { outcome: report.outcome, reason: "no_machine_key" });
+      return "skipped";
+    }
     const { ok, status } = await (deps.send ?? reportTrafficCopUpdateHealth)({
       baseUrl,
       accessToken,
@@ -97,9 +133,11 @@ export function createUpdateHealthReporter(deps: UpdateHealthReporterDeps): Upda
     if (ok || status === 400) {
       remember(key);
       deps.logger?.info("autoUpdate.health_reported", { version: report.version, outcome: report.outcome, status });
+      if (!ok) captureRefusal(report, status);
       return ok ? "sent" : "failed";
     }
-    deps.logger?.info("autoUpdate.health_report_refused", { outcome: report.outcome, status });
+    deps.logger?.warn("autoUpdate.health_report_refused", { outcome: report.outcome, status });
+    captureRefusal(report, status);
     return "failed";
   };
 

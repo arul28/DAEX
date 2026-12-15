@@ -16,9 +16,13 @@ import { GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY } from "../../../shared/types";
 import { GITHUB_OWNER_NOT_FOUND_CODE } from "../../../shared/githubApiPath";
 import { Dialog, type DialogAction } from "../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
+import "./projectFlow.css";
 import "./PublishToGitHubDialog.css";
 import { useOnlineCopyPins } from "../../state/repositoryScope";
 import { BRAND } from "../../../shared/brand";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { showToast } from "../app/toast/toastStore";
+import { GitHubAccessCard } from "./GitHubAccessCard";
 
 const GITHUB_CLASSIC_TOKEN_NEW_URL =
   `https://github.com/settings/tokens/new?description=${BRAND.NAME}%20desktop%20PR%20workflows&scopes=repo,workflow`;
@@ -27,7 +31,10 @@ export type PublishToGitHubDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   defaultRepoName: string;
-  onPublished: () => void;
+  /** Runs once the repository exists (before the person closes the done screen). */
+  onPublished: (result: PublishProjectResult) => void;
+  /** The computers that clone the project once it is published: the description names them. */
+  copyToNames?: readonly string[];
 };
 
 type PublishError = { code: string; message: string };
@@ -93,8 +100,8 @@ function publishLogin(status: { connected: boolean; userLogin: string | null; wr
 }
 
 const VISIBILITY = [
-  { value: true, label: "Private", detail: "Only you and people you invite", icon: LockSimple },
-  { value: false, label: "Public", detail: "Anyone on the internet can see it", icon: GlobeHemisphereWest },
+  { value: true, label: "Private", detail: "Only you and people you add", icon: LockSimple },
+  { value: false, label: "Public", detail: "Anyone can see it", icon: GlobeHemisphereWest },
 ] as const;
 
 /** GitHub's avatar for a login, or the GitHub mark while the owner is blank or not a login yet. */
@@ -125,6 +132,7 @@ export function PublishToGitHubDialog({
   onOpenChange,
   defaultRepoName,
   onPublished,
+  copyToNames = [],
 }: PublishToGitHubDialogProps) {
   // Publish is offered for a project with no GitHub remote, which has one
   // copy: the tab's. Every call goes to that copy's machine.
@@ -142,6 +150,9 @@ export function PublishToGitHubDialog({
   const [publishedPrivate, setPublishedPrivate] = useState(true);
 
   const [connectMode, setConnectMode] = useState(false);
+  // Connect mode opens on the Connect GitHub card; the gh CLI / token form is one quiet link away.
+  const [showTokenForm, setShowTokenForm] = useState(false);
+  const github = useGithubAccountApp();
   const [tokenDraft, setTokenDraft] = useState("");
   const [tokenSaving, setTokenSaving] = useState(false);
   const [tokenError, setTokenError] = useState<TokenError | null>(null);
@@ -163,6 +174,7 @@ export function PublishToGitHubDialog({
     setError(null);
     setSuccess(null);
     setConnectMode(false);
+    setShowTokenForm(false);
     setTokenDraft("");
     setTokenSaving(false);
     setTokenError(null);
@@ -189,6 +201,7 @@ export function PublishToGitHubDialog({
   const canSubmit = ownerValidation.ok && validation.ok && !pending && pin != null;
 
   const handleSubmit = useCallback(async () => {
+    const pin = pinRef.current;
     if (!ownerValidation.ok || !validation.ok || pending || !pin) return;
     setPending(true);
     setError(null);
@@ -201,6 +214,7 @@ export function PublishToGitHubDialog({
       }, pin);
       setPublishedPrivate(isPrivate);
       setSuccess(result);
+      onPublished(result);
     } catch (err) {
       const code = extractCodeFromMessage(err);
       if (code === "github_not_connected") {
@@ -212,6 +226,11 @@ export function PublishToGitHubDialog({
           .catch(() => null);
         if (status) setStoreUnreadable(status.credentialStoreUnreadable === true);
         setConnectMode(true);
+      } else if (code === "github_app_cannot_create_repo") {
+        setError({
+          code,
+          message: `${BRAND.NAME} for GitHub can't create new repositories.`,
+        });
       } else if (code === "remote_already_exists") {
         setError({
           code,
@@ -227,7 +246,7 @@ export function PublishToGitHubDialog({
     } finally {
       setPending(false);
     }
-  }, [description, isPrivate, ownerValidation.ok, pending, pin, trimmedName, trimmedOwner, validation.ok]);
+  }, [description, isPrivate, onPublished, ownerValidation.ok, pending, trimmedName, trimmedOwner, validation.ok]);
 
   const handleSaveToken = useCallback(async () => {
     const token = tokenDraft.trim();
@@ -235,6 +254,7 @@ export function PublishToGitHubDialog({
       setTokenError({ message: "Paste a personal access token first.", kind: "hint" });
       return;
     }
+    const pin = pinRef.current;
     setTokenSaving(true);
     setTokenError(null);
     try {
@@ -255,7 +275,7 @@ export function PublishToGitHubDialog({
     } finally {
       setTokenSaving(false);
     }
-  }, [pin, tokenDraft]);
+  }, [tokenDraft]);
 
   // After a failed publish, put the cursor where the fix goes. The fields are
   // disabled while publishing, so this waits for `pending` to clear.
@@ -265,9 +285,21 @@ export function PublishToGitHubDialog({
   }, [error, pending]);
 
   const handleDone = useCallback(() => {
-    onPublished();
     onOpenChange(false);
-  }, [onOpenChange, onPublished]);
+  }, [onOpenChange]);
+
+  // Closing before it published drops the copies that waited on it: say so,
+  // once, instead of letting them vanish.
+  const closeUnpublished = useCallback((next: boolean) => {
+    if (!next && !success && copyToNames.length > 0) {
+      showToast({
+        tone: "info",
+        title: "Copies not made",
+        message: `Publish to GitHub to copy it to ${copyToNames.join(", ")}.`,
+      });
+    }
+    onOpenChange(next);
+  }, [copyToNames, onOpenChange, success]);
 
   // The repair lives in the Connections panel, which is a header popover — this
   // modal has to get out of its way first.
@@ -281,11 +313,13 @@ export function PublishToGitHubDialog({
     const repoPrivate = success.isPrivate ?? publishedPrivate;
     return (
       <Dialog
+        panelClassName="ade-project-panel"
+        material="none"
         open={open}
         onOpenChange={(next) => (next ? onOpenChange(true) : handleDone())}
         title="Published to GitHub"
         description={pushed ? "The repository is live and this project pushes to it." : "The repository is ready. Nothing was pushed yet."}
-        icon={<CheckCircle size={16} weight="fill" />}
+        icon={<CheckCircle size={20} weight="fill" className="ade-project-ok" />}
         tone="success"
         size="md"
         focusKey="success"
@@ -335,14 +369,62 @@ export function PublishToGitHubDialog({
           id: "publish-github-not-connected",
           tone: "warning",
           icon: <GithubLogo size={16} weight="fill" />,
-          title: storeUnreadable ? GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY.title : "GitHub isn't connected",
+          title: storeUnreadable ? GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY.title : "Use the gh CLI or a token",
           detail: storeUnreadable
             ? GITHUB_CREDENTIAL_STORE_UNREADABLE_COPY.detail
-            : "Run gh auth login with the repo and workflow scopes, or paste a personal access token.",
+            : "Sign in with gh auth login (repo and workflow scopes) on this computer, or paste a personal access token.",
         }}
       />
     );
     const back = () => setConnectMode(false);
+
+    // Nothing connected: the Connect GitHub card first, the CLI and token behind one link.
+    if (!storeUnreadable && !showTokenForm) {
+      return (
+        <Dialog
+          panelClassName="ade-project-panel"
+          material="none"
+          open={open}
+          onOpenChange={closeUnpublished}
+          title="Connect GitHub"
+          description="Use a GitHub account with permission to create repositories."
+          icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
+          size="md"
+          focusKey="connect-card"
+          actions={[{ label: "Back", variant: "secondary", onClick: back }]}
+        >
+          <div className="ade-gh-publish-body">
+            {!github.connected ? (
+              <GitHubAccessCard
+                state="not_connected"
+                entry="repo_picker"
+                description="Connect GitHub to publish and get your free cloud computers."
+                onUseCli={() => setShowTokenForm(true)}
+                onConnected={() => {
+                  setConnectMode(false);
+                  if (!pinRef.current) return;
+                  void window.ade.github.getStatus({ forceRefresh: true }, pinRef.current).then((status) => {
+                    const login = publishLogin(status);
+                    if (login) setOwner((current) => (current.trim() ? current : login));
+                  }).catch(() => {});
+                }}
+              />
+            ) : (
+              <Banner
+                layout="inline"
+                model={{
+                  id: "publish-github-app-only",
+                  tone: "info",
+                  title: `${BRAND.NAME} for GitHub can't create new repositories`,
+                  detail: "Sign in with the gh CLI or a token on this computer to publish.",
+                  actions: [{ label: "Use gh CLI · Paste a token", onClick: () => setShowTokenForm(true) }],
+                }}
+              />
+            )}
+          </div>
+        </Dialog>
+      );
+    }
 
     // Unreadable is NOT "not connected": the saved sign-in may still be on disk,
     // just unopenable here. Saving a token over it would destroy a credential
@@ -361,17 +443,19 @@ export function PublishToGitHubDialog({
             disabled: tokenDraft.trim().length === 0,
             busy: tokenSaving,
           },
-          { label: "Back", variant: "secondary", onClick: back, disabled: tokenSaving },
+          { label: "Back", variant: "secondary", onClick: () => setShowTokenForm(false), disabled: tokenSaving },
         ];
 
     const detected = tokenDraft.trim() ? detectTokenType(tokenDraft.trim()) : null;
     return (
       <Dialog
+        panelClassName="ade-project-panel"
+        material="none"
         open={open}
-        onOpenChange={onOpenChange}
+        onOpenChange={closeUnpublished}
         title="Connect GitHub"
-        description="Publishing needs a GitHub sign-in that can make repositories."
-        icon={<GithubLogo size={16} weight="fill" />}
+        description="Use a GitHub account with permission to create repositories."
+        icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
         size="md"
         focusKey="connect"
         initialFocusRef={storeUnreadable ? undefined : tokenRef}
@@ -411,7 +495,7 @@ export function PublishToGitHubDialog({
                 data-size="sm"
                 onClick={() => void window.ade.app.openExternal(GITHUB_CLASSIC_TOKEN_NEW_URL)}
               >
-                Make a token on GitHub
+                Create a token on GitHub
                 <ArrowSquareOut size={11} />
               </button>
               {tokenError ? (
@@ -436,11 +520,15 @@ export function PublishToGitHubDialog({
   const nameInvalid = !validation.ok && name.length > 0;
   return (
     <Dialog
+      panelClassName="ade-project-panel"
+      material="none"
       open={open}
-      onOpenChange={onOpenChange}
+      onOpenChange={closeUnpublished}
       title="Publish to GitHub"
-      description="Make a new repository and push this project to it."
-      icon={<GithubLogo size={16} weight="fill" />}
+      description={copyToNames.length > 0
+        ? `Push it to GitHub so ${copyToNames.join(", ")} can get a copy.`
+        : "Create a repository and push this project to it."}
+      icon={<GithubLogo size={20} weight="fill" className="ade-project-symbol" />}
       size="md"
       focusKey="form"
       initialFocusRef={nameRef}
@@ -454,7 +542,7 @@ export function PublishToGitHubDialog({
           disabled: !canSubmit && !pending,
           busy: pending,
         },
-        { label: "Cancel", variant: "secondary", onClick: () => onOpenChange(false), disabled: pending },
+        { label: "Cancel", variant: "secondary", onClick: () => closeUnpublished(false), disabled: pending },
       ]}
     >
       <form
@@ -505,7 +593,7 @@ export function PublishToGitHubDialog({
               {!ownerValidation.ok ? ownerValidation.reason : !validation.ok ? validation.reason : null}
             </span>
           ) : (
-            <span className="ade-gh-publish-hint" id="ade-gh-publish-repo-hint">Your account or an organization you belong to.</span>
+            <span className="ade-gh-publish-hint" id="ade-gh-publish-repo-hint">Use your account or organization.</span>
           )}
         </div>
 
@@ -555,8 +643,8 @@ export function PublishToGitHubDialog({
                   }}
                   disabled={pending}
                 >
-                  <Icon size={16} weight={selected ? "fill" : "regular"} />
-                  <span>
+                  <span className="ade-project-well"><Icon size={17} weight={selected ? "fill" : "regular"} aria-hidden /></span>
+                  <span className="ade-gh-publish-copy">
                     <b>{option.label}</b>
                     <small>{option.detail}</small>
                   </span>
@@ -566,7 +654,44 @@ export function PublishToGitHubDialog({
           </div>
         </div>
 
-        {error ? (
+        {pin == null && open ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "publish-github-offline",
+              tone: "warning",
+              report: false,
+              title: "This computer is offline",
+              detail: "Publish works once the computer with this project is back online.",
+            }}
+          />
+        ) : null}
+        {error?.code === "github_app_cannot_create_repo" ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "publish-github-app-cannot-create",
+              tone: "info",
+              report: false,
+              title: error.message,
+              detail: "Create an empty repository with this name on GitHub and publish again, or use the gh CLI or a token on this computer.",
+              actions: [
+                {
+                  label: "Create on GitHub",
+                  href: `https://github.com/new?name=${encodeURIComponent(trimmedName)}${trimmedOwner ? `&owner=${encodeURIComponent(trimmedOwner)}` : ""}&visibility=${isPrivate ? "private" : "public"}`,
+                },
+                {
+                  label: "Use gh CLI · Paste a token",
+                  onClick: () => {
+                    setError(null);
+                    setShowTokenForm(true);
+                    setConnectMode(true);
+                  },
+                },
+              ],
+            }}
+          />
+        ) : error ? (
           <Banner
             layout="inline"
             model={{

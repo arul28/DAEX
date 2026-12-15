@@ -33,7 +33,7 @@ export function uncachedInputTokens(
  * | Pi | Yes | piSdkEventMapper.ts reads `usage.reasoning`; pi-ai's `Usage.reasoning` is "a subset of `output`: `output` already includes these tokens". |
  * | Grok | Yes | fixtures/grok.live-turn.jsonl: the reply "OK" has `output_tokens` 24 with `reasoning_tokens` 23, and `totalTokens` 22442 = input 22418 + output 24. |
  * | Copilot | Yes | fixtures/copilot.model-probe.json: `outputTokens` 53 with `thoughtTokens` 47, and `totalTokens` 18626 = input 18573 + output 53. |
- * | Qwen | Yes | localUsageLedgers.historyScanners.test.ts Qwen row: `outputTokens` 110 with `thoughtsTokens` 89, and `totalTokens` 13143 = input 13033 + output 110. |
+ * | Qwen | Yes | `readQwenUsageRow` reconciles each request against its total before live and history aggregation, including separately reported thoughts once. |
  * | Kimi | Yes | Kimi sends the same ACP `usage` block as Copilot (acpDialects/shared.ts `readAcpPromptUsage`); no live capture yet. |
  * | Cursor | Yes | Cursor's dashboard bills input, output, and cache only (cursorDashboardUsage.ts `parseEvent`); there is no reasoning line to add. |
  */

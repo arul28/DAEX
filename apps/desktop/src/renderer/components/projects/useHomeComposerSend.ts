@@ -1,0 +1,286 @@
+import { useCallback, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
+import { BRAND } from "../../../shared/brand";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { peekHomePromptHandoff, queueHomePromptHandoff, setPendingWorktreeHomeSend, type HomePromptHandoffAction } from "../../lib/homePromptHandoff";
+import type { QuickPromptProjectPick } from "../../../shared/quickPrompt";
+import type { HomePickerSelection } from "../home/homeProjectPickerModel";
+import { arePathsEqual } from "../../lib/pathUtils";
+import { plainErrorText } from "../../lib/plainError";
+import { isSupersededRemoteOpenError, useAppStore } from "../../state/appStore";
+import type { useOptionalWebWorkspace, useWebMachines } from "../../webclient/workspace/WebWorkspaceContext";
+import { ACCOUNT_MACHINE_TARGET_PREFIX } from "../app/projectTabGrouping";
+import type { HomeComposerSubmitPayload } from "../home/HomeComposer";
+import { openHomeWorkDraft } from "./openHomeWorkDraft";
+
+type WebMachine = ReturnType<typeof useWebMachines>[number];
+
+export type HomeShelfActionPayload = {
+  action: HomePromptHandoffAction;
+  target: HomePickerSelection;
+  pick: QuickPromptProjectPick;
+  laneMode: "new-lane" | "primary" | null;
+  laneId: string | null;
+};
+
+/**
+ * Sends a Home prompt to its destination: opens the project (a personal chat,
+ * DAEX Cloud, a remote copy or a local folder), opens its Work draft, and
+ * queues the prompt for that pane (`homePromptHandoff.ts`). True when the
+ * prompt is on its way; false keeps it on Home, with `setRowError` saying why.
+ */
+export function useHomeComposerSend(args: {
+  webMode: boolean;
+  workspace: ReturnType<typeof useOptionalWebWorkspace>;
+  activeWebMachine: WebMachine | null;
+  webMachineByKey: ReadonlyMap<string, WebMachine>;
+  webMachineByAccountKey: ReadonlyMap<string, WebMachine>;
+  projectRootPath: string | null;
+  setRowError: (message: string | null) => void;
+  /** A send held for a worktree prompt went out: clear Home's box. */
+  onWorktreeSendConsumed: () => void;
+}): {
+  submit: (payload: HomeComposerSubmitPayload) => Promise<boolean>;
+  openShelfAction: (payload: HomeShelfActionPayload) => Promise<boolean>;
+  submitting: boolean;
+} {
+  const {
+    webMode,
+    workspace,
+    activeWebMachine,
+    webMachineByKey,
+    webMachineByAccountKey,
+    projectRootPath,
+    setRowError,
+    onWorktreeSendConsumed,
+  } = args;
+  const navigate = useNavigate();
+  const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
+  const switchRemoteProject = useAppStore((s) => s.switchRemoteProject);
+  const cancelNewTab = useAppStore((s) => s.cancelNewTab);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+
+  const submit = useCallback(async (payload: HomeComposerSubmitPayload): Promise<boolean> => {
+    if (submittingRef.current) return false;
+    // One prompt on its way at a time: a second would replace the first, which
+    // Home has already cleared. It is taken within moments, or comes back here.
+    if (peekHomePromptHandoff()) {
+      setRowError("Your last prompt is still opening. Send this one in a moment.");
+      return false;
+    }
+    submittingRef.current = true;
+    setRowError(null);
+    setSubmitting(true);
+    const store = useAppStore.getState();
+    const { target, text, modelId, attachments, launch, laneId } = payload;
+    const { pick } = launch;
+    // Seed Work with the exact machine too. A null machine would first mount
+    // the user's saved "Start on" copy and hydrate its draft and lane list.
+    const prompt = { text, modelId, attachments, launch, laneId, ...(payload.action ? { action: payload.action } : {}) };
+
+    try {
+      if (target.kind === "personal") {
+        try {
+          if (webMode) {
+            if (!workspace || !activeWebMachine) {
+              setRowError("No online computer is available for personal chats right now.");
+              return false;
+            }
+            const targetId = await workspace.connectMachineEntry(activeWebMachine);
+            await workspace.adapter.activateChats(targetId);
+          } else {
+            cancelNewTab();
+          }
+          queueHomePromptHandoff({ ...prompt, target: { kind: "personal" } });
+          navigate("/bots");
+          return true;
+        } catch (error) {
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open personal chats.`));
+          return false;
+        }
+      }
+
+      const finishLocalOpen = (requestedRootPath: string): boolean => {
+        const latest = useAppStore.getState();
+        const activeRootPath = latest.project?.rootPath ?? null;
+        const activeBinding = latest.projectBinding;
+        const matchesProject = activeRootPath != null && arePathsEqual(activeRootPath, requestedRootPath);
+        const matchesBinding = activeBinding == null
+          || (activeBinding.kind === "local" && arePathsEqual(activeBinding.rootPath, requestedRootPath));
+        if (!matchesProject || !matchesBinding) return false;
+        const activeBindingKey = activeBinding?.key ?? null;
+        if (!openHomeWorkDraft(laneId ?? "", THIS_MACHINE_ID)) return false;
+        queueHomePromptHandoff({
+          ...prompt,
+          target: { kind: "project", rootPath: activeRootPath, bindingKey: activeBindingKey },
+        });
+        navigate("/work");
+        return true;
+      };
+
+      if (!pick) return false;
+      if (pick.kind === "cloud") {
+        if (!isAdeCloudBinding(pick.binding)) return false;
+        try {
+          const { projectId, gitOriginUrl } = pick.binding;
+          const requested = openAdeCloudTabFor(store.openRemoteProjectTabs, {
+            accountProjectId: projectId,
+            displayName: target.displayName,
+            gitOriginUrl,
+            iconDataUrl: pick.binding.iconDataUrl,
+          });
+          const { key } = adeCloudBinding(requested);
+          await store.openAdeCloudProject(requested);
+          const latest = useAppStore.getState();
+          const activeBinding = latest.projectBinding;
+          if (!isAdeCloudBinding(activeBinding) || activeBinding.key !== key) return false;
+          if (!openHomeWorkDraft(laneId ?? "", activeBinding.targetId, key)) return false;
+          queueHomePromptHandoff({
+            ...prompt,
+            target: { kind: "project", accountProjectId: activeBinding.projectId, bindingKey: key },
+          });
+          navigate("/work");
+          return true;
+        } catch (error) {
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName} on ${BRAND.CLOUD_NAME}.`));
+          return false;
+        }
+      }
+
+      if (pick.kind === "remote" && target.kind === "project") {
+        const { targetId, projectId } = pick;
+        const finishRemoteOpen = (expectedTargetId: string, openedBinding?: { key: string; targetId: string; projectId: string; rootPath?: string | null } | null): boolean => {
+          const latest = useAppStore.getState();
+          const activeBinding = latest.projectBinding;
+          const matchesStore = activeBinding?.kind === "remote"
+            && !isAdeCloudBinding(activeBinding)
+            && activeBinding.targetId === expectedTargetId
+            && activeBinding.projectId === projectId;
+          const adapterKey = webMode && workspace
+            && openedBinding != null
+            && openedBinding.targetId === expectedTargetId
+            && openedBinding.projectId === projectId
+            && workspace.adapter.getActiveBinding()?.key === openedBinding.key
+            ? openedBinding.key
+            : null;
+          const resolvedBindingKey = matchesStore ? activeBinding.key : adapterKey;
+          if (!resolvedBindingKey) return false;
+          const resolvedRootPath = matchesStore
+            ? (latest.project?.rootPath ?? activeBinding.rootPath ?? null)
+            : (openedBinding?.rootPath ?? null);
+          if (!openHomeWorkDraft(laneId ?? "", expectedTargetId, resolvedBindingKey)) return false;
+          queueHomePromptHandoff({
+            ...prompt,
+            target: {
+              kind: "project",
+              rootPath: resolvedRootPath,
+              bindingKey: resolvedBindingKey,
+              accountProjectId: target.row.kind === "account" ? target.row.key : null,
+            },
+          });
+          navigate("/work");
+          return true;
+        };
+        try {
+          if (webMode && workspace) {
+            const machineKey = targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)
+              ? targetId.slice(ACCOUNT_MACHINE_TARGET_PREFIX.length)
+              : null;
+            const machine = machineKey
+              ? webMachineByAccountKey.get(machineKey) ?? null
+              : webMachineByKey.get(targetId) ?? null;
+            if (machine) {
+              const connectedTargetId = await workspace.connectMachineEntry(machine);
+              const opened = await workspace.adapter.openProject(connectedTargetId, projectId);
+              return finishRemoteOpen(connectedTargetId, opened);
+            }
+            setRowError("This computer is offline. Choose another destination or try again.");
+            return false;
+          }
+          if (targetId.startsWith(ACCOUNT_MACHINE_TARGET_PREFIX)) {
+            setRowError("This computer is offline. Choose another destination or try again.");
+            return false;
+          }
+          await switchRemoteProject(targetId, projectId);
+          return finishRemoteOpen(targetId);
+        } catch (error) {
+          if (isSupersededRemoteOpenError(error)) return false;
+          setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
+          return false;
+        }
+      }
+
+      if (pick.kind !== "local") return false;
+      try {
+        const inspection = target.kind === "local-folder"
+          ? await window.ade.project.inspectPath(pick.rootPath).catch(() => null)
+          : null;
+        const rootPath = inspection?.kind === "ade-managed-worktree" && inspection.parent?.rootPath
+          ? inspection.parent.rootPath
+          : inspection?.kind === "repo-root" && inspection.worktreeRoot
+            ? inspection.worktreeRoot
+            : pick.rootPath;
+        if (projectRootPath && arePathsEqual(projectRootPath, rootPath) && store.projectBinding?.kind !== "remote") {
+          cancelNewTab();
+        } else {
+          await switchProjectToPath(rootPath);
+        }
+        const opened = finishLocalOpen(rootPath);
+        const wtPrompt = useAppStore.getState().worktreeOpenPrompt;
+        if (!opened && wtPrompt) {
+          setPendingWorktreeHomeSend({
+            ...prompt,
+            parentRoot: wtPrompt.inspection.parent?.rootPath ?? null,
+            worktreeRoot: wtPrompt.inspection.worktreeRoot ?? rootPath,
+            ...(payload.action ? {} : { onConsumed: onWorktreeSendConsumed }),
+          });
+        }
+        return opened;
+      } catch (error) {
+        setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open ${target.displayName}.`));
+        return false;
+      }
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
+  }, [
+    activeWebMachine,
+    cancelNewTab,
+    navigate,
+    onWorktreeSendConsumed,
+    projectRootPath,
+    setRowError,
+    switchProjectToPath,
+    switchRemoteProject,
+    webMachineByAccountKey,
+    webMachineByKey,
+    webMode,
+    workspace,
+  ]);
+
+  const openShelfAction = useCallback(
+    (payload: HomeShelfActionPayload): Promise<boolean> =>
+      submit({
+        text: "",
+        modelId: null,
+        attachments: [],
+        target: payload.target,
+        launch: {
+          fastMode: false,
+          pick: payload.pick,
+          laneMode: payload.laneMode,
+          reasoningEffort: null,
+          fastTier: null,
+          permissionMode: null,
+        },
+        laneId: payload.laneId,
+        action: payload.action,
+      }),
+    [submit],
+  );
+
+  return { submit, openShelfAction, submitting };
+}

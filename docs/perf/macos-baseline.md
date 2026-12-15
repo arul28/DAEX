@@ -766,6 +766,16 @@ you add a poll, a timer, a spawn, a read or a background job.
   60 wakeups a second. `apps/desktop/src/renderer/lib/caretRest.ts` rests the
   caret after 10 s without input, with `caret-animation: manual` in CSS. Apply
   the same rule to any other idle animation or ticker.
+- **A flag on `<html>` must not restyle the document.** The rest flag flips on
+  the first key after every 10 s rest, so Cmd+Shift+N paid for every rule that
+  reacts to it: an attribute-substring selector with a pseudo-element
+  (`[class*="placeholder:text-"]::placeholder`) restyles an element's whole
+  subtree on any class change; a universal subject under the flag
+  (`html.caret-resting .x *`) restyles everything; and theme watchers that
+  observe `<html>` class changes and read `getComputedStyle` force that restyle
+  at once. The rest flag is now the `data-caret-resting` attribute, which no
+  theme watcher observes. Name the elements a root flag changes, and toggle a
+  data attribute rather than a root class for anything that is not a theme.
 - **No backdrop-filter that stays on the page.** On macOS, one element with a
   `backdrop-filter` anywhere on the page, even an invisible one, makes
   Chromium redraw the whole window for every change: a streamed word, a caret,

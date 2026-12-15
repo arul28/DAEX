@@ -40,7 +40,9 @@ struct PrDetailView: View {
     initialTab: PrDetailTab = .overview,
     remoteLaneLink: PrRemoteLaneLink? = nil,
     machineContext: PrMachineContext = .single,
-    onRemoteLinksChanged: (@MainActor () async -> Void)? = nil
+    onRemoteLinksChanged: (@MainActor () async -> Void)? = nil,
+    embedded: Bool = false,
+    embeddedHeaderAccessory: AnyView? = nil
   ) {
     self.prId = prId
     self.transitionNamespace = transitionNamespace
@@ -50,6 +52,8 @@ struct PrDetailView: View {
     self.remoteLaneLink = remoteLaneLink
     self.machineContext = machineContext
     self.onRemoteLinksChanged = onRemoteLinksChanged
+    self.embedded = embedded
+    self.embeddedHeaderAccessory = embeddedHeaderAccessory
     _selectedTab = State(initialValue: initialTab)
   }
 
@@ -108,12 +112,17 @@ struct PrDetailView: View {
   /// On screen rather than covered by a pushed page: the live checks poll
   /// only runs while someone can see it.
   @State private var isOnScreen = false
+  /// Tracks the initial `prsRemoteRevision` seen when this view mounted and
+  /// the last revision successfully applied, so a `prs_updated` webhook even
+  /// during the first startup load forces a newer request (`minRemoteRevision`).
+  @State private var initialPrsRemoteRevision: Int?
+  @State private var lastObservedPrsRemoteRevision = -1
 
   /// How often checks are re-read while CI runs and the PR is on screen. A
   /// read is two GitHub calls on the host; CI that is still running after
   /// `liveChecksSlowAfter` is likely queued or stuck, so it is asked less.
-  private static let liveChecksInterval: Duration = .seconds(45)
-  private static let liveChecksSlowInterval: Duration = .seconds(120)
+  private static let liveChecksInterval: Duration = .seconds(15)
+  private static let liveChecksSlowInterval: Duration = .seconds(60)
   private static let liveChecksSlowAfter: Duration = .seconds(600)
 
   /// How long a warm detail cache entry is considered fresh. Within this window
@@ -142,7 +151,7 @@ struct PrDetailView: View {
   }
 
   private var isLive: Bool {
-    prsStatus.phase == .ready && syncService.connectionState == .connected
+    syncService.connectionState == .connected && syncService.projectHostIsLive
   }
 
   private var canRunPrActions: Bool {
@@ -191,7 +200,10 @@ struct PrDetailView: View {
   }
 
   private var requestedRepoScope: PrDetailRouteScope? {
-    PrDetailRouteScope(repoOwner: requestedRepoOwner, repoName: requestedRepoName)
+    PrDetailRouteScope(
+      repoOwner: requestedRepoOwner ?? routedGitHubCoordinates?.repoOwner,
+      repoName: requestedRepoName ?? routedGitHubCoordinates?.repoName
+    )
   }
 
   private var hasPrDetailData: Bool {
@@ -356,9 +368,10 @@ struct PrDetailView: View {
   ) -> PullRequestListItem {
     let detail = snapshot?.detail
     let status = snapshot?.status
+    let filesPopulated = snapshot?.hasPopulatedArrayPart("files") == true
     let files = snapshot?.files ?? []
-    let additions = files.reduce(0) { $0 + $1.additions }
-    let deletions = files.reduce(0) { $0 + $1.deletions }
+    let additions = filesPopulated ? files.reduce(0) { $0 + $1.additions } : (githubItem?.additions ?? 0)
+    let deletions = filesPopulated ? files.reduce(0) { $0 + $1.deletions } : (githubItem?.deletions ?? 0)
     return PullRequestListItem(
       id: prId,
       laneId: "",
@@ -473,10 +486,6 @@ struct PrDetailView: View {
   /// merge-state fields.
 
 
-  private var visibleTabs: [PrDetailTab] {
-    [.overview, .files, .checks]
-  }
-
   private var displayedState: String {
     isCurrentPrDraft ? "draft" : (snapshot?.status?.state ?? currentPr.state)
   }
@@ -552,13 +561,37 @@ struct PrDetailView: View {
       // reload from, and a reload would replace it with "unavailable".
       if WorkRootPreviewFixture.active != nil, hasSeededFromWarmCache, hasPrDetailData { return }
       #endif
-      // Webhooks bump the projection revision; once the freshness window lapses
-      // (or when a cached snapshot is still missing its detail), refresh live.
-      let needLiveSidecars = shouldFetchPrDetailLiveSidecars(
-        hasLoadedLiveSidecars: hasLoadedLiveSidecars,
-        refreshRemote: false
-      ) || snapshot?.detail == nil || !syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
-      await reload(includeLiveSidecars: needLiveSidecars)
+      // A real `prs_updated` webhook while this detail is mounted bypasses the
+      // 25s freshness window (after a brief 250ms burst coalesce) so check
+      // completions and review comments land in real time. Record
+      // `initialPrsRemoteRevision` synchronously on first entry while advancing
+      // `lastObservedPrsRemoteRevision` only after an uncancelled refresh
+      // applies, so a webhook during startup or an interrupted reload still
+      // requires a newer request (`minRemoteRevision`).
+      let currentRemoteRev = syncService.prsRemoteRevision
+      if initialPrsRemoteRevision == nil {
+        initialPrsRemoteRevision = currentRemoteRev
+      }
+      let baselineRev = lastObservedPrsRemoteRevision >= 0
+        ? lastObservedPrsRemoteRevision
+        : (initialPrsRemoteRevision ?? currentRemoteRev)
+      let remoteWebhookArrived = currentRemoteRev != baselineRev
+      if remoteWebhookArrived {
+        try? await Task.sleep(for: .milliseconds(250))
+        guard !Task.isCancelled else { return }
+      }
+      let needLiveSidecars = remoteWebhookArrived
+        || !hasLoadedLiveSidecars
+        || snapshot?.detail == nil
+        || !syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
+      let didApply = await reload(
+        includeLiveSidecars: needLiveSidecars,
+        minRemoteRevision: remoteWebhookArrived ? currentRemoteRev : nil
+      )
+      guard !Task.isCancelled else { return }
+      if !remoteWebhookArrived || didApply {
+        lastObservedPrsRemoteRevision = currentRemoteRev
+      }
     }
     .modifier(PrDetailPresentations(view: self))
   }
@@ -575,18 +608,18 @@ struct PrDetailView: View {
       }
   }
 
-  /// "#1304 · Open · arul28", the pane header's line under its title.
+  /// "#1304 · arul28", the pane header's compact line beside "Pull Request"
+  /// (state rides as a colored `PrStatePill` with the title directly below).
   private var embeddedStatus: String? {
     guard !isAwaitingInitialPrDetail, !isPrDetailUnavailable else { return nil }
     var parts: [String] = []
     if let number = displayedPrNumber ?? (currentPr.githubPrNumber > 0 ? currentPr.githubPrNumber : nil) {
       parts.append("#\(number)")
     }
-    parts.append(lanePrStateLabel(displayedState))
     if let author = snapshot?.detail?.author.login ?? githubItem?.author, !author.isEmpty {
       parts.append(author)
     }
-    return parts.joined(separator: " · ")
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
   /// The sheets and confirmations both layouts present. A modifier so the
@@ -899,15 +932,11 @@ struct PrDetailView: View {
 
   // MARK: - Next step (desktop Merge card parity)
 
-  /// Counted the way the Checks tab sorts them (`prCheckConclusionKind`), so
+  /// Counted the way the Checks tab sorts them (`prChecksSummaryStats`), so
   /// the bar and the tab never disagree on what failed.
   private var checkCounts: (failing: Int, pending: Int, passing: Int) {
-    let kinds = (snapshot?.checks ?? []).map(prCheckConclusionKind)
-    return (
-      kinds.filter { $0 == .failure }.count,
-      kinds.filter { $0 == .pending }.count,
-      kinds.filter { $0 == .success }.count
-    )
+    let stats = prChecksSummaryStats(checks: snapshot?.checks ?? [], overallChecksStatus: nil)
+    return (stats.fail, stats.pending, stats.pass)
   }
 
   private var nextStep: PrNextStep {
@@ -1051,160 +1080,208 @@ struct PrDetailView: View {
   /// Fetches every snapshot part and sidecar by PR row id, recording failures in
   /// `unavailableDetailParts` instead of turning errors into silent empty lists.
   @MainActor
-  private func loadLegacyRowBasedDetail(sidecarPrId: String, snapshotPrId: String?) async {
+  private func loadLegacyRowBasedDetail(sidecarPrId: String, snapshotPrId: String?) async -> Bool {
     let previous = snapshot
-    var cancellations: [() -> Void] = []
-    defer { cancellations.forEach { $0() } }
+    final class CancellationBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var handlers: [() -> Void] = []
+      private var cancelled = false
+
+      func add(_ handler: @escaping () -> Void) {
+        lock.lock()
+        let shouldCancelNow = cancelled
+        if !shouldCancelNow { handlers.append(handler) }
+        lock.unlock()
+        if shouldCancelNow { handler() }
+      }
+
+      func cancelAll() {
+        lock.lock()
+        cancelled = true
+        let list = handlers
+        handlers.removeAll()
+        lock.unlock()
+        list.forEach { $0() }
+      }
+    }
+    let cancelBox = CancellationBox()
     func fetch<T>(_ action: String, enabled: Bool = true, _ work: @escaping () async throws -> T) -> Task<Result<T, Error>, Never>? {
       guard enabled, syncService.supportsRemoteAction(action) else { return nil }
       let task = Task<Result<T, Error>, Never> {
         do { return .success(try await work()) }
         catch { return .failure(error) }
       }
-      cancellations.append { task.cancel() }
+      cancelBox.add { task.cancel() }
       return task
     }
 
-    // Always query individual status/checks/reviews/comments endpoints rather
-    // than `prs.getDetailBundle`: the bundle settles sub-failures into empty
-    // arrays without reporting which parts failed, which would wipe cached rows.
-    let detailTask = fetch("prs.getDetail") { try await syncService.fetchPullRequestDetail(prId: sidecarPrId) }
-    let filesTask = fetch("prs.getFiles") { try await syncService.fetchPullRequestFiles(prId: sidecarPrId) }
-    let statusTask = fetch("prs.getStatus") { try await syncService.fetchPullRequestStatus(prId: sidecarPrId) }
-    let checksTask = fetch("prs.getChecks") { try await syncService.fetchPullRequestChecks(prId: sidecarPrId) }
-    let reviewsTask = fetch("prs.getReviews") { try await syncService.fetchPullRequestReviews(prId: sidecarPrId) }
-    let commentsTask = fetch("prs.getComments") { try await syncService.fetchPullRequestComments(prId: sidecarPrId) }
-    let commitsTask = fetch("prs.getCommits") { try await syncService.fetchPullRequestCommits(prId: sidecarPrId) }
-    let reviewThreadsTask = fetch("prs.getReviewThreads") { try await syncService.fetchPullRequestReviewThreads(prId: sidecarPrId) }
-    let actionRunsTask = fetch("prs.getActionRuns") { try await syncService.fetchPullRequestActionRuns(prId: sidecarPrId) }
-    let activityTask = fetch("prs.getActivity") { try await syncService.fetchPullRequestActivity(prId: sidecarPrId) }
-    let deploymentsTask = fetch("prs.getDeployments") { try await syncService.fetchPullRequestDeployments(prId: sidecarPrId) }
-    let capabilitiesTask = fetch("prs.getMobileSnapshot") { try await syncService.fetchPrMobileSnapshot().capabilities[sidecarPrId] }
+    return await withTaskCancellationHandler {
+      // Always query individual status/checks/reviews/comments endpoints rather
+      // than `prs.getDetailBundle`: the bundle settles sub-failures into empty
+      // arrays without reporting which parts failed, which would wipe cached rows.
+      let detailTask = fetch("prs.getDetail") { try await syncService.fetchPullRequestDetail(prId: sidecarPrId) }
+      let filesTask = fetch("prs.getFiles") { try await syncService.fetchPullRequestFiles(prId: sidecarPrId) }
+      let statusTask = fetch("prs.getStatus") { try await syncService.fetchPullRequestStatus(prId: sidecarPrId) }
+      let checksTask = fetch("prs.getChecks") { try await syncService.fetchPullRequestChecks(prId: sidecarPrId) }
+      let reviewsTask = fetch("prs.getReviews") { try await syncService.fetchPullRequestReviews(prId: sidecarPrId) }
+      let commentsTask = fetch("prs.getComments") { try await syncService.fetchPullRequestComments(prId: sidecarPrId) }
+      let commitsTask = fetch("prs.getCommits") { try await syncService.fetchPullRequestCommits(prId: sidecarPrId) }
+      let reviewThreadsTask = fetch("prs.getReviewThreads") { try await syncService.fetchPullRequestReviewThreads(prId: sidecarPrId) }
+      let actionRunsTask = fetch("prs.getActionRuns") { try await syncService.fetchPullRequestActionRuns(prId: sidecarPrId) }
+      let activityTask = fetch("prs.getActivity") { try await syncService.fetchPullRequestActivity(prId: sidecarPrId) }
+      let deploymentsTask = fetch("prs.getDeployments") { try await syncService.fetchPullRequestDeployments(prId: sidecarPrId) }
+      let capabilitiesTask = fetch("prs.getMobileSnapshot") { try await syncService.fetchPrMobileSnapshot().capabilities[sidecarPrId] }
 
-    var unavailable: [String] = []
-    var populatedParts: Set<String> = []
-    for part in ["checks", "reviews", "comments", "files"] where previous?.hasPopulatedArrayPart(part) == true {
-      populatedParts.insert(part)
-    }
-    var nextDetail = previous?.detail
-    var nextFiles = previous?.files ?? []
-    var nextStatus = previous?.status
-    var nextChecks = previous?.checks ?? []
-    var nextReviews = previous?.reviews ?? []
-    var nextComments = previous?.comments ?? []
-    var nextCommits = previous?.commits
+      var unavailable: [String] = []
+      var succeededPrimaryParts = 0
+      var populatedParts: Set<String> = []
+      for part in ["checks", "reviews", "comments", "files"] where previous?.hasPopulatedArrayPart(part) == true {
+        populatedParts.insert(part)
+      }
+      var nextDetail = previous?.detail
+      var nextFiles = previous?.files ?? []
+      var nextStatus = previous?.status
+      var nextChecks = previous?.checks ?? []
+      var nextReviews = previous?.reviews ?? []
+      var nextComments = previous?.comments ?? []
+      var nextCommits = previous?.commits
 
-    func noteFailure(_ part: String, _ error: Error) {
-      unavailable.append(part)
-      prDetailLog.warning("legacy PR detail part '\(part, privacy: .public)' failed: \(error.localizedDescription, privacy: .public)")
-    }
+      func noteFailure(_ part: String, _ error: Error) {
+        unavailable.append(part)
+        prDetailLog.warning("legacy PR detail part '\(part, privacy: .public)' failed: \(error.localizedDescription, privacy: .public)")
+      }
 
-    if let detailTask {
-      switch await detailTask.value {
-      case .success(let value): nextDetail = value
-      case .failure(let error): noteFailure("detail", error)
+      if let detailTask {
+        switch await detailTask.value {
+        case .success(let value): nextDetail = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("detail", error)
+        }
       }
-    }
-    if let filesTask {
-      switch await filesTask.value {
-      case .success(let value):
-        nextFiles = value
-        populatedParts.insert("files")
-      case .failure(let error): noteFailure("files", error)
+      if let filesTask {
+        switch await filesTask.value {
+        case .success(let value):
+          nextFiles = value
+          populatedParts.insert("files")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("files", error)
+        }
       }
-    }
-    if let statusTask {
-      switch await statusTask.value {
-      case .success(let value): nextStatus = value
-      case .failure(let error): noteFailure("status", error)
+      if let statusTask {
+        switch await statusTask.value {
+        case .success(let value): nextStatus = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("status", error)
+        }
       }
-    }
-    if let checksTask {
-      switch await checksTask.value {
-      case .success(let value):
-        nextChecks = value
-        populatedParts.insert("checks")
-      case .failure(let error): noteFailure("checks", error)
+      if let checksTask {
+        switch await checksTask.value {
+        case .success(let value):
+          nextChecks = value
+          populatedParts.insert("checks")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("checks", error)
+        }
       }
-    }
-    if let reviewsTask {
-      switch await reviewsTask.value {
-      case .success(let value):
-        nextReviews = value
-        populatedParts.insert("reviews")
-      case .failure(let error): noteFailure("reviews", error)
+      if let reviewsTask {
+        switch await reviewsTask.value {
+        case .success(let value):
+          nextReviews = value
+          populatedParts.insert("reviews")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("reviews", error)
+        }
       }
-    }
-    if let commentsTask {
-      switch await commentsTask.value {
-      case .success(let value):
-        nextComments = value
-        populatedParts.insert("comments")
-      case .failure(let error): noteFailure("comments", error)
+      if let commentsTask {
+        switch await commentsTask.value {
+        case .success(let value):
+          nextComments = value
+          populatedParts.insert("comments")
+          succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("comments", error)
+        }
       }
-    }
-    if let commitsTask {
-      switch await commitsTask.value {
-      case .success(let value): nextCommits = value
-      case .failure(let error): noteFailure("commits", error)
+      if let commitsTask {
+        switch await commitsTask.value {
+        case .success(let value): nextCommits = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("commits", error)
+        }
       }
-    }
-    if let reviewThreadsTask {
-      switch await reviewThreadsTask.value {
-      case .success(let value): reviewThreads = value
-      case .failure(let error): noteFailure("review_threads", error)
-      }
-    }
-    if let actionRunsTask {
-      switch await actionRunsTask.value {
-      case .success(let value): actionRuns = value
-      case .failure(let error): noteFailure("action_runs", error)
-      }
-    }
-    if let activityTask {
-      switch await activityTask.value {
-      case .success(let value): activityEvents = value
-      case .failure(let error): noteFailure("activity", error)
-      }
-    }
-    if let deploymentsTask {
-      switch await deploymentsTask.value {
-      case .success(let value): deployments = value
-      case .failure(let error):
-        prDetailLog.warning("PR deployments fetch failed: \(error.localizedDescription, privacy: .public)")
-      }
-    }
-    if let capabilitiesTask {
-      switch await capabilitiesTask.value {
-      case .success(let value):
-        if let value { capabilities = value }
-      case .failure(let error):
-        prDetailLog.warning("PR capabilities fetch failed: \(error.localizedDescription, privacy: .public)")
-      }
-    }
+      var nextReviewThreads: [PrReviewThread]?
+      var nextActionRuns: [PrActionRun]?
+      var nextActivityEvents: [PrActivityEvent]?
+      var nextDeployments: [PrDeployment]?
+      var nextCapabilities: PrActionCapabilities?
 
-    guard !Task.isCancelled else { return }
-    let merged = PullRequestSnapshot(
-      detail: nextDetail,
-      status: nextStatus,
-      checks: nextChecks,
-      reviews: nextReviews,
-      comments: nextComments,
-      files: nextFiles,
-      commits: nextCommits,
-      populatedArrayParts: populatedParts
-    )
-    if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
-      snapshot = merged
-      if let snapshotPrId {
-        await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
+      if let reviewThreadsTask {
+        switch await reviewThreadsTask.value {
+        case .success(let value): nextReviewThreads = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("review_threads", error)
+        }
       }
+      if let actionRunsTask {
+        switch await actionRunsTask.value {
+        case .success(let value): nextActionRuns = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("action_runs", error)
+        }
+      }
+      if let activityTask {
+        switch await activityTask.value {
+        case .success(let value): nextActivityEvents = value; succeededPrimaryParts += 1
+        case .failure(let error): noteFailure("activity", error)
+        }
+      }
+      if let deploymentsTask {
+        switch await deploymentsTask.value {
+        case .success(let value): nextDeployments = value
+        case .failure(let error):
+          prDetailLog.warning("PR deployments fetch failed: \(error.localizedDescription, privacy: .public)")
+        }
+      }
+      if let capabilitiesTask {
+        switch await capabilitiesTask.value {
+        case .success(let value):
+          if let value { nextCapabilities = value }
+        case .failure(let error):
+          prDetailLog.warning("PR capabilities fetch failed: \(error.localizedDescription, privacy: .public)")
+        }
+      }
+
+      guard !Task.isCancelled else { return false }
+      let merged = PullRequestSnapshot(
+        detail: nextDetail,
+        status: nextStatus,
+        checks: nextChecks,
+        reviews: nextReviews,
+        comments: nextComments,
+        files: nextFiles,
+        commits: nextCommits,
+        populatedArrayParts: populatedParts
+      )
+      if let nextReviewThreads { reviewThreads = nextReviewThreads }
+      if let nextActionRuns { actionRuns = nextActionRuns }
+      if let nextActivityEvents { activityEvents = nextActivityEvents }
+      if let nextDeployments { deployments = nextDeployments }
+      if let nextCapabilities { capabilities = nextCapabilities }
+      if merged.detail != nil || merged.status != nil || !merged.checks.isEmpty || !merged.files.isEmpty || !merged.reviews.isEmpty || !merged.comments.isEmpty || !populatedParts.isEmpty {
+        snapshot = merged
+        if let snapshotPrId {
+          await syncService.savePullRequestSnapshotCache(prId: snapshotPrId, snapshot: merged)
+          guard !Task.isCancelled else { return false }
+        }
+      }
+      unavailableDetailParts = unavailable
+      return succeededPrimaryParts > 0 || merged.detail != nil
+    } onCancel: {
+      cancelBox.cancelAll()
     }
-    unavailableDetailParts = unavailable
   }
 
   @MainActor
-  private func reload(refreshRemote: Bool = false, includeLiveSidecars: Bool? = nil) async {
+  @discardableResult
+  private func reload(
+    refreshRemote: Bool = false,
+    includeLiveSidecars: Bool? = nil,
+    minRemoteRevision: Int? = nil
+  ) async -> Bool {
     detailLoadInFlight = true
     defer { detailLoadInFlight = false }
     let requestedPrNumber = routedPrNumber
@@ -1221,6 +1298,8 @@ struct PrDetailView: View {
           } else {
             try await syncService.refreshPullRequestSnapshots()
           }
+        } catch is CancellationError {
+          return false
         } catch {
           refreshError = error
         }
@@ -1294,9 +1373,10 @@ struct PrDetailView: View {
           let mobileDetail = try await syncService.fetchPrMobileGithubDetail(
             repoOwner: coords.repoOwner,
             repoName: coords.repoName,
-            githubPrNumber: coords.githubPrNumber
+            githubPrNumber: coords.githubPrNumber,
+            minRemoteRevision: minRemoteRevision
           )
-          guard !Task.isCancelled else { return }
+          guard !Task.isCancelled else { return false }
           let unavailable = Set(mobileDetail.unavailableParts)
           let merged = prMergeMobileGithubSnapshot(
             incoming: mobileDetail.snapshot,
@@ -1352,17 +1432,19 @@ struct PrDetailView: View {
               snapshot = prMergeLocalPullRequestSnapshot(local: fresh, current: snapshot)
             }
           }
-          await loadLegacyRowBasedDetail(sidecarPrId: sidecarPrId, snapshotPrId: snapshotPrId)
-          liveLoadSucceeded = true
+          liveLoadSucceeded = await loadLegacyRowBasedDetail(sidecarPrId: sidecarPrId, snapshotPrId: snapshotPrId)
         }
       } else if !isLive {
         unavailableDetailParts = []
       }
       errorMessage = refreshError?.localizedDescription
+    } catch is CancellationError {
+      return false
     } catch {
       errorMessage = error.localizedDescription
     }
 
+    guard !Task.isCancelled else { return false }
     recomputeDerivedModels()
 
     if liveLoadSucceeded {
@@ -1373,6 +1455,7 @@ struct PrDetailView: View {
       storeWarmCache()
     }
     hasAttemptedInitialLoad = true
+    return liveLoadSucceeded
   }
 
   // MARK: - Live checks
@@ -1467,33 +1550,45 @@ struct PrDetailView: View {
   private func seedFromWarmCacheIfNeeded() {
     guard !hasSeededFromWarmCache, !hasPrDetailData else { return }
     hasSeededFromWarmCache = true
-    guard
-      let entry = syncService.prDetailWarmEntry(for: prId),
-      prDetailWarmEntryMatchesRequestedScope(entry, requestedRepoScope: requestedRepoScope)
-    else { return }
-    pr = entry.pr
-    githubItem = entry.githubItem
-    snapshot = entry.snapshot
-    reviewThreads = entry.reviewThreads
-    actionRuns = entry.actionRuns
-    activityEvents = entry.activityEvents
-    deployments = entry.deployments
-    capabilities = entry.capabilities
-    unavailableDetailParts = entry.unavailableParts
-    // Treat the cache as a successful prior load so the UI shows content (not
-    // the skeleton/unavailable states) while the background refresh runs.
-    hasAttemptedInitialLoad = true
-    // Only suppress the cold sidecar fan-out when the cached entry is still
-    // FRESH and complete (has a real detail and no unavailable parts). A stale
-    // or partial entry seeds the visuals for an instant render but leaves
-    // `hasLoadedLiveSidecars == false`, so `.task` performs a full refresh.
-    if entry.snapshot?.detail != nil,
-      entry.unavailableParts.isEmpty,
-      syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
-    {
-      hasLoadedLiveSidecars = true
+    if let entry = syncService.prDetailWarmEntry(for: prId),
+       prDetailWarmEntryMatchesRequestedScope(entry, requestedRepoScope: requestedRepoScope) {
+      pr = entry.pr
+      githubItem = entry.githubItem
+      snapshot = entry.snapshot
+      reviewThreads = entry.reviewThreads
+      actionRuns = entry.actionRuns
+      activityEvents = entry.activityEvents
+      deployments = entry.deployments
+      capabilities = entry.capabilities
+      unavailableDetailParts = entry.unavailableParts
+      // Treat the cache as a successful prior load so the UI shows content (not
+      // the skeleton/unavailable states) while the background refresh runs.
+      hasAttemptedInitialLoad = true
+      // Only suppress the cold sidecar fan-out when the cached entry is still
+      // FRESH and complete (has a real detail and no unavailable parts). A stale
+      // or partial entry seeds the visuals for an instant render but leaves
+      // `hasLoadedLiveSidecars == false`, so `.task` performs a full refresh.
+      if entry.snapshot?.detail != nil,
+        entry.unavailableParts.isEmpty,
+        syncService.prDetailWarmEntryIsFresh(for: prId, within: Self.detailFreshnessWindow)
+      {
+        hasLoadedLiveSidecars = true
+      }
+      recomputeDerivedModels()
+      return
     }
-    recomputeDerivedModels()
+    // Cold open fallback: seed title, state, author, branches, and diff stats
+    // from the cached GitHub PR list so frame 0 renders real metadata instead
+    // of a blank skeleton while `prs.getMobileGithubDetail` is in flight.
+    if let cachedItem = syncService.cachedGitHubPrItem(
+      prId: prId,
+      repoOwner: requestedRepoScope?.repoOwner,
+      repoName: requestedRepoScope?.repoName,
+      prNumber: routedPrNumber
+    ) {
+      githubItem = cachedItem
+      recomputeDerivedModels()
+    }
   }
 
   /// Snapshot the current fully-loaded detail state into the service warm cache.
@@ -1813,7 +1908,11 @@ struct PrDetailView: View {
           canLinkLane: canMapCurrentPr,
           onCreateLane: presentCreateLane,
           onLinkLane: { if let githubItem { laneLinkItem = githubItem } },
-          showsTitle: false
+          showsTitle: context == .pane,
+          state: context == .pane ? displayedState : nil,
+          additions: currentPr.additions,
+          deletions: currentPr.deletions,
+          compact: context == .pane
         )
       },
       overflow: { moreMenuItems }
@@ -2184,10 +2283,6 @@ struct PrDuoDetailModel {
     return (["#\(number)", stateTitle] + [author].compactMap { $0 }.filter { !$0.isEmpty })
       .joined(separator: " · ")
   }
-
-  var failingChecks: Int {
-    checks.filter { prCheckConclusionKind($0) == .failure }.count
-  }
 }
 
 struct PrDuoNotice: Identifiable, Equatable {
@@ -2505,27 +2600,121 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     }
   }
 
-  /// Overview / Files / Checks. Checks carries its failing count.
+  /// Desktop-grade compact pill tab strip: Overview, Files + count, and Checks
+  /// with color-coded live CI status (red failing count, amber running progress,
+  /// or green passing count).
   private var tabPicker: some View {
-    Picker("Section", selection: Binding(
-      get: { tab == .activity ? .overview : tab },
-      set: { next in
-        guard next != tab else { return }
-        ADEHaptics.light()
-        dock = nil
-        tab = next
+    let activeTab: PrDetailTab = tab == .activity ? .overview : tab
+    return HStack(spacing: 4) {
+      prTabButton(.overview, isSelected: activeTab == .overview) {
+        Text(PrDetailTab.overview.title)
       }
-    )) {
-      Text(PrDetailTab.overview.title).tag(PrDetailTab.overview)
-      Text(model.files.isEmpty ? PrDetailTab.files.title : "\(PrDetailTab.files.title) \(model.files.count)")
-        .tag(PrDetailTab.files)
-      Text(model.failingChecks > 0 ? "\(PrDetailTab.checks.title) · \(model.failingChecks)" : PrDetailTab.checks.title)
-        .tag(PrDetailTab.checks)
+      prTabButton(.files, isSelected: activeTab == .files) {
+        HStack(spacing: 4) {
+          Text(PrDetailTab.files.title)
+          if !model.files.isEmpty {
+            Text(verbatim: "\(model.files.count)")
+              .font(.adeMono(10.5, weight: .semibold))
+              .foregroundStyle(activeTab == .files ? ADEColor.textPrimary.opacity(0.75) : ADEColor.textMuted)
+          }
+        }
+      }
+      prTabButton(.checks, isSelected: activeTab == .checks) {
+        HStack(spacing: 4) {
+          Text(PrDetailTab.checks.title)
+          checksTabBadge
+        }
+      }
     }
-    .pickerStyle(.segmented)
-    // Across the column, like Lanes' Overview | Git: one style for a
-    // detail's sections.
+    .padding(3)
+    .background(ADEColor.textPrimary.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10, style: .continuous)
+        .stroke(ADEFlat.hairline.opacity(0.65), lineWidth: 0.6)
+    )
     .frame(maxWidth: .infinity)
+  }
+
+  private func prTabButton<Label: View>(
+    _ target: PrDetailTab,
+    isSelected: Bool,
+    @ViewBuilder label: () -> Label
+  ) -> some View {
+    Button {
+      guard target != tab else { return }
+      ADEHaptics.light()
+      dock = nil
+      withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) {
+        tab = target
+      }
+    } label: {
+      label()
+        .font(.footnote.weight(isSelected ? .semibold : .medium))
+        .foregroundStyle(isSelected ? ADEColor.textPrimary : ADEColor.textSecondary)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity)
+        .frame(height: 30)
+        .background(
+          isSelected
+            ? AnyShapeStyle(ADEColor.cardBackground)
+            : AnyShapeStyle(Color.clear),
+          in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+            .stroke(isSelected ? ADEColor.textPrimary.opacity(0.08) : .clear, lineWidth: 0.6)
+        )
+        .shadow(color: isSelected ? .black.opacity(0.14) : .clear, radius: 3, y: 1)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+  }
+
+  @ViewBuilder
+  private var checksTabBadge: some View {
+    let overall = model.overallChecksStatus?.lowercased()
+    let hasMissingRequired = !model.missingRequired.isEmpty
+    if !model.checks.isEmpty || hasMissingRequired {
+      let stats = prChecksSummaryStats(
+        checks: model.checks,
+        overallChecksStatus: model.overallChecksStatus
+      )
+      if stats.fail > 0 {
+        HStack(spacing: 2) {
+          Circle()
+            .fill(ADEColor.danger)
+            .frame(width: 6, height: 6)
+          Text(verbatim: "\(stats.fail)")
+            .font(.adeMono(10.5, weight: .bold))
+            .foregroundStyle(ADEColor.dangerText)
+        }
+      } else if stats.pending > 0 {
+        HStack(spacing: 2) {
+          Circle()
+            .fill(ADEColor.warning)
+            .frame(width: 6, height: 6)
+          Text(verbatim: "\(stats.pass)/\(stats.total)")
+            .font(.adeMono(10, weight: .semibold))
+            .foregroundStyle(ADEColor.warningText)
+        }
+      } else if hasMissingRequired || overall == "pending" {
+        HStack(spacing: 2) {
+          Circle()
+            .fill(ADEColor.warning)
+            .frame(width: 6, height: 6)
+          if hasMissingRequired {
+            Text(verbatim: "\(model.missingRequired.count)")
+              .font(.adeMono(10, weight: .semibold))
+              .foregroundStyle(ADEColor.warningText)
+          }
+        }
+      } else if stats.pass > 0 && overall != "not_run" {
+        Image(systemName: "checkmark.circle.fill")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundStyle(ADEColor.success)
+      }
+    }
   }
 
   @ViewBuilder
@@ -2587,8 +2776,6 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       }
       .adeFlatList()
       .listSectionSpacing(.compact)
-      // Rows scroll clear of the dock's row along the bottom.
-      .contentMargins(.bottom, showsRowDock ? 84 : 24, for: .scrollContent)
       .adeScrollDiagnosticsSurface(.prDetail, key: "pr-detail-\(context)")
       .refreshable { await actions.refresh() }
       // Only the overview scrolls in a reading column. The dock and rail
@@ -2598,19 +2785,11 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
       // The ticks and a column of bubbles keep a strip of their own on the
       // trailing edge, so neither ever covers a row.
       .safeAreaInset(edge: .trailing, spacing: 0) { trailingStrip }
-      .overlay(alignment: .bottom) {
-        if showsRowDock {
-          rowDock
-            // Beside the edge bar (a Work chat's pane, the PRs tab, the
-            // closed display) the row's capsules end on the rail's bottom
-            // line, level with the composer (8 = the row's own pad).
-            .duoEdgeBarAlignedBottom(contentBottomPadding: 8)
-            // The closed display's rail: the same line, from the window's
-            // bottom edge (a Work chat's composer does the same).
-            .padding(.bottom, compactEdgeRail && !duo.hasEdgeBar ? DuoEdgeBar.bottomInset - 8 : 0)
-            .ignoresSafeArea(.container, edges: compactEdgeRail && !duo.hasEdgeBar ? .bottom : [])
-        }
-      }
+      .modifier(PrRowDockOverlay(
+        enabled: showsRowDock,
+        compactEdgeRail: compactEdgeRail,
+        hasEdgeBar: duo.hasEdgeBar
+      ) { rowDock })
       .onGeometryChange(for: CGSize.self, of: { $0.size }) { size in
         overviewSize = size
       }
@@ -3049,8 +3228,15 @@ struct PrDuoDetail<Header: View, Overflow: View>: View {
     }
     .adeFlatList()
     .listSectionSpacing(.compact)
-    .contentMargins(.bottom, 24, for: .scrollContent)
     .refreshable { await actions.refresh() }
+    .modifier(PrRowDockOverlay(
+      // Checks has no vertical side-dock, so keep the row dock available in
+      // non-selecting Checks whenever the PR is ready (even if Overview already
+      // measured a wide pane for its own vertical dock).
+      enabled: (showsRowDock || (isReady && context == .pane)) && !selecting,
+      compactEdgeRail: compactEdgeRail,
+      hasEdgeBar: duo.hasEdgeBar
+    ) { rowDock })
   }
 
   @ViewBuilder
@@ -3199,5 +3385,31 @@ private struct PrDockCardPopover<Card: View>: ViewModifier {
 
   func body(content: Content) -> some View {
     content.popover(isPresented: $isPresented, arrowEdge: arrowEdge) { card() }
+  }
+}
+
+private struct PrRowDockOverlay<Dock: View>: ViewModifier {
+  let enabled: Bool
+  let compactEdgeRail: Bool
+  let hasEdgeBar: Bool
+  @ViewBuilder let dock: () -> Dock
+
+  func body(content: Content) -> some View {
+    content
+      // Rows scroll clear of the dock's row along the bottom.
+      .contentMargins(.bottom, enabled ? 84 : 24, for: .scrollContent)
+      .overlay(alignment: .bottom) {
+        if enabled {
+          dock()
+            // Beside the edge bar (a Work chat's pane, the PRs tab, the
+            // closed display) the row's capsules end on the rail's bottom
+            // line, level with the composer (8 = the row's own pad).
+            .duoEdgeBarAlignedBottom(contentBottomPadding: 8)
+            // The closed display's rail: the same line, from the window's
+            // bottom edge (a Work chat's composer does the same).
+            .padding(.bottom, compactEdgeRail && !hasEdgeBar ? DuoEdgeBar.bottomInset - 8 : 0)
+            .ignoresSafeArea(.container, edges: compactEdgeRail && !hasEdgeBar ? .bottom : [])
+        }
+      }
   }
 }

@@ -10,7 +10,7 @@
  * credits; every unit word comes from `UNIT`.
  *
  * Both files are plain data with no Worker code, so the site bundles only
- * the values it uses. `vercel.json`'s ignore step watches them too, so a
+ * the values it uses. `deploy-web.yml` watches them too, so a
  * price change redeploys the site.
  */
 import {

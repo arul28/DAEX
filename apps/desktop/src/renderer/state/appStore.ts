@@ -4599,22 +4599,28 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         };
     pendingRemoteSwitch = { transition, targetId, projectId };
     remoteOpenSupersededByHome = null;
-    set((prev) => ({
-      projectTransition: transition,
-      projectTransitionError: null,
-      // A first open veils the window: no warm tab's open is pending any more.
-      ...(warmBinding ? {} : { remoteOpenPendingKey: null }),
-      ...(outgoingProjectKey
-        ? {
-            laneSelectionByProject: {
-              ...prev.laneSelectionByProject,
-              [outgoingProjectKey]: outgoingSelection,
-            },
-          }
-        : {}),
-    }));
-    if (warmBinding) {
-      if (options?.carryWorkView) carryWorkViewToCopy(outgoingBinding, warmBinding);
+    set((prev) => {
+      const laneSelectionByProject = outgoingProjectKey
+        ? { ...prev.laneSelectionByProject, [outgoingProjectKey]: outgoingSelection }
+        : prev.laneSelectionByProject;
+      if (warmBinding && !options?.carryWorkView) {
+        // Reopening the current tab must also see its just-stashed selection.
+        return {
+          ...remoteFrontState(prev, warmBinding, outgoingProjectKey, laneSelectionByProject),
+          laneSelectionByProject,
+          remoteOpenPendingKey: warmBinding.key,
+        };
+      }
+      return {
+        projectTransition: transition,
+        projectTransitionError: null,
+        laneSelectionByProject,
+        ...(!warmBinding ? { remoteOpenPendingKey: null } : {}),
+      };
+    });
+    // Carry needs the outgoing selection stashed before copying the view.
+    if (warmBinding && options?.carryWorkView) {
+      carryWorkViewToCopy(outgoingBinding, warmBinding);
       set((prev) => ({
         ...remoteFrontState(prev, warmBinding, outgoingProjectKey),
         remoteOpenPendingKey: warmBinding.key,
@@ -5017,14 +5023,17 @@ function remoteFrontState(
   prev: AppState,
   incomingBinding: RemoteOpenProjectBinding,
   outgoingProjectKey: string | null,
+  selections = prev.laneSelectionByProject,
 ): Partial<AppState> {
   const binding = reuseTabBinding([prev.projectBinding, ...prev.openRemoteProjectTabs], incomingBinding);
   const projectKey = normalizeProjectKey(binding.key);
+  const surface = _projectSurfaceStores.get(projectKey)?.getState();
   const cachedLanes =
-    prev.laneCacheByProject[projectKey]
+    surface?.laneCacheByProject[projectKey]
+    ?? prev.laneCacheByProject[projectKey]
     ?? readPersistedLaneCache(projectKey);
   const restoredSelection =
-    prev.laneSelectionByProject[projectKey]
+    selections[projectKey]
     ?? {
       laneId: cachedLanes?.lanes[0]?.id ?? null,
       sessionId: null,
@@ -5040,10 +5049,10 @@ function remoteFrontState(
   // so nothing that reads the open tabs renders again for the switch.
   const openRemoteProjectTabs = withTabEntry(prev.openRemoteProjectTabs, binding);
   // The same copy in front already (a warm switch confirming itself): its project object stays.
-  const project = prev.projectBinding?.key === binding.key
-    && prev.project?.rootPath === binding.rootPath
-    && prev.project.displayName === binding.displayName
-    ? prev.project
+  const existingProject = surface?.project ?? (prev.projectBinding?.key === binding.key ? prev.project : null);
+  const project = existingProject?.rootPath === binding.rootPath
+    && existingProject.displayName === binding.displayName
+    ? existingProject
     : { rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" };
   return {
     project,

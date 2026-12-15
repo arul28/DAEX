@@ -4,6 +4,7 @@ import { createGithubIssueOps } from "../../desktop/src/main/services/github/git
 import { markExpectedGithubFailure } from "../../desktop/src/main/services/github/githubExpectedFailure";
 import { createRepeatedFailureGate } from "../../desktop/src/main/services/logging/repeatedFailure";
 import { resolveGithubRepoRef } from "../../desktop/src/main/services/github/githubSshAlias";
+import { resolveGitDirViaFs } from "../../desktop/src/main/services/git/gitHeadFs";
 import { gitPushError } from "../../desktop/src/main/services/git/gitPushFailure";
 import { githubRepoRefFromRemoteUrl } from "../../desktop/src/shared/githubRemote";
 import { STEER_NO_LONGER_QUEUED_MESSAGE } from "../../desktop/src/shared/steerOrder";
@@ -108,16 +109,7 @@ import { createBrainLogger } from "./services/runtime/brainLogger";
 import { GITHUB_CLI_SIGN_IN_REQUIRED, githubCliCredentialInventory, githubCliLoginEnv, githubCliOnlyFromCache } from "../../desktop/src/main/services/github/githubConnectMode";
 import { brainLogPath, resolveMachineAdeDir } from "./services/projects/machineLayout";
 import type { AdeRuntimePaths } from "./bootstrap";
-import {
-  createHeadlessLinearCredentialService,
-  type HeadlessLinearCredentialService,
-} from "./services/linear/headlessLinearCredentialService";
-import { createLinearClient as createLinearClientImpl } from "../../desktop/src/main/services/cto/linearClient";
-import { createLinearIssueTracker as createLinearIssueTrackerImpl } from "../../desktop/src/main/services/cto/linearIssueTracker";
-import { createFileService as createFileServiceImpl } from "../../desktop/src/main/services/files/fileService";
-import { createPrService as createPrServiceImpl } from "../../desktop/src/main/services/prs/prService";
-import { uploadHostedPrProofFile } from "../../desktop/src/main/services/prs/prBodyProofStaging";
-import { createAutomationSecretService as createAutomationSecretServiceImpl } from "../../desktop/src/main/services/automations/automationSecretService";
+import type { HeadlessLinearCredentialService } from "./services/linear/headlessLinearCredentialService";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { ghConfigDir } from "./services/credentials/ghConfigDir";
 import { createExpiringPromiseCache } from "../../desktop/src/shared/expiringPromiseCache";
@@ -215,7 +207,7 @@ type HeadlessAgentChatMessageArgs = {
   kind?: HeadlessAgentChatMessageKind;
 };
 
-type HeadlessLinearDeps = {
+export type HeadlessLinearDeps = {
   projectRoot: string;
   adeDir: string;
   paths: AdeRuntimePaths;
@@ -240,7 +232,7 @@ type HeadlessLinearDeps = {
   onPrHotRefreshChanged?: () => void;
 };
 
-type HeadlessLinearServices = {
+export type HeadlessLinearServices = {
   githubService: HeadlessGitHubService;
   linearCredentialService: HeadlessLinearCredentialService;
   linearClient: ReturnType<typeof createLinearClient>;
@@ -719,7 +711,12 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
     // The folder is in the key: linked worktrees share the common git dir, and
     // with `extensions.worktreeConfig` each can name its own origin.
     configKey
-      ? { key: `remote-url:origin:${repoKey}:${configKey}`, cacheClass: "stable" }
+      ? {
+        key: `remote-url:origin:${repoKey}:${configKey}`,
+        cacheClass: "stable",
+        // A remote add changes configKey. Keep other failures on the short TTL.
+        isKnownAnswer: (answer) => !answer.timedOut && /no such remote/i.test(answer.stderr),
+      }
       : { key: `remote-url:origin:${repoKey}`, cacheClass: "volatile" },
   );
   if (result.exitCode === 0 || gitSaysNoOrigin(result)) {
@@ -754,9 +751,21 @@ async function readGitOriginStateAsync(projectRoot: string, logger?: Pick<Logger
 async function repoConfigFileKey(projectRoot: string): Promise<string | null> {
   const commonGitDir = await gitCommonDirFor(projectRoot);
   if (!commonGitDir) return null;
-  try {
-    const stat = await fs.promises.stat(path.join(commonGitDir, "config"), { bigint: true });
+  const gitDir = await resolveGitDirViaFs(projectRoot);
+  if (!gitDir) return null;
+  const stamp = async (file: string) => {
+    const stat = await fs.promises.stat(file, { bigint: true });
     return `${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+  };
+  try {
+    // A linked checkout may add its first origin in config.worktree alone.
+    // Key absence too, so creation and deletion both invalidate the result.
+    const common = await stamp(path.join(commonGitDir, "config"));
+    const local = await stamp(path.join(gitDir, "config.worktree")).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+      throw error;
+    });
+    return `${common}:${local}`;
   } catch {
     return null;
   }
@@ -3225,7 +3234,7 @@ export function createHeadlessGitHubService(
   return service;
 }
 
-function createHeadlessAgentChatService(
+export function createHeadlessAgentChatService(
   projectRoot: string,
   githubService: HeadlessGitHubService,
   linearIssueTracker: ReturnType<typeof createLinearIssueTracker>,
@@ -3656,98 +3665,6 @@ function createHeadlessAgentChatService(
     setComputerUseArtifactBrokerService() {
       // no-op in headless mode
       void projectRoot;
-    },
-  };
-}
-
-export function createHeadlessLinearServices(
-  args: HeadlessLinearDeps,
-): HeadlessLinearServices {
-  const automationSecretService = createAutomationSecretServiceImpl({
-    adeDir: args.adeDir,
-    logger: args.logger,
-  });
-  const linearCredentialService =
-    createHeadlessLinearCredentialService({
-      adeDir: args.adeDir,
-      logger: args.logger,
-      getAccountVault: args.getAccountVault,
-      getAccountUserId: args.getAccountUserId,
-      getDeviceId: args.getDeviceId,
-    });
-  const githubService = createHeadlessGitHubService(
-    args.projectRoot,
-    args.logger,
-    {
-      onStatusChanged: args.onGitHubStatusChanged,
-      githubRelaySecretReader: (ref) => automationSecretService.getSecret(ref),
-      getAccountAccessToken: args.getAccountAccessToken,
-      getAccountVault: args.getAccountVault,
-      getAccountUserId: args.getAccountUserId,
-      getAccountDirectoryBaseUrl: args.getAccountDirectoryBaseUrl,
-      getAccountSetting: args.getAccountSetting,
-    },
-  );
-  const linearClient = createLinearClientImpl({
-    credentials: linearCredentialService,
-    logger: args.logger,
-  });
-  const issueTracker = createLinearIssueTrackerImpl({ client: linearClient, displayStore: args.db, logger: args.logger });
-  const fileService = createFileServiceImpl({
-    laneService: args.laneService,
-    projectRoot: args.projectRoot,
-    onLaneWorktreeMutation: () => {},
-  });
-  const prService = createPrServiceImpl({
-    db: args.db,
-    logger: args.logger,
-    projectId: args.projectId,
-    projectRoot: args.projectRoot,
-    laneService: args.laneService,
-    operationService: args.operationService,
-    githubService,
-    projectConfigService: args.projectConfigService,
-    conflictService: args.conflictService,
-    openExternal: args.openExternal ?? (async () => {}),
-    // Posts the "PR opened" card (and, through the published hook, proof) onto
-    // the lane's Linear issues. Without it the brain skipped Linear entirely.
-    getLinearIssueTracker: () => issueTracker,
-    refreshDefaultBranchAfterMerge: args.refreshDefaultBranchAfterMerge,
-    onHotRefreshChanged: () => args.onPrHotRefreshChanged?.(),
-    uploadHostedProofFile: args.getAccountAccessToken && args.getAccountDirectoryBaseUrl
-      ? async (filePath, contentType) => {
-          const baseUrl = args.getAccountDirectoryBaseUrl?.()?.trim() || "";
-          if (!baseUrl) throw new Error("DAEX Cloud proof upload requires an account directory URL.");
-          return await uploadHostedPrProofFile(filePath, contentType, {
-            baseUrl,
-            getAccessToken: () => args.getAccountAccessToken!(),
-          });
-        }
-      : null,
-  });
-  const agentChatService = createHeadlessAgentChatService(
-    args.projectRoot,
-    githubService,
-    issueTracker,
-  );
-
-  return {
-    linearCredentialService,
-    githubService,
-    linearClient,
-    linearIssueTracker: issueTracker,
-    fileService,
-    prService,
-    agentChatService,
-    dispose: () => {
-      const swallow = (fn: () => void) => {
-        try {
-          fn();
-        } catch {
-          /* ignore */
-        }
-      };
-      swallow(() => fileService.dispose());
     },
   };
 }

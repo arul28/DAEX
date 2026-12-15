@@ -1,6 +1,8 @@
+import path from "node:path";
 import { asString, resolveCliPathArg } from "./lib/cliRequest";
 import { nearestFlag } from "./cliStrictFlags";
 import {
+  APPLE_PLAN_WAITING_LINE,
   isMobilePlanIntent,
   MOBILE_PLAN_INTENTS,
   type MobilePlan,
@@ -23,6 +25,8 @@ export type ApplePlanParsedArgs = {
   laneId: string | null;
   planId: string | null;
   timeoutMs: number | null;
+  /** The person asked to change a remembered choice: show the card again. */
+  change: boolean;
   help: boolean;
 };
 
@@ -41,7 +45,7 @@ const PLAN_LEADING_VALUE_FLAGS = new Set([
 ]);
 
 /** Every flag `apple plan` takes, for the did-you-mean on a typo. */
-const PLAN_FLAGS = ["--ask", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
+const PLAN_FLAGS = ["--ask", "--change", "--here", "--path", "--project-root", "--root", "--workspace-root", "--lane", "--lane-id", "--plan", "--timeout-ms", "--help", "--json", "--text"];
 
 export function applePlanHelpText(): string {
   return [
@@ -52,20 +56,24 @@ export function applePlanHelpText(): string {
     `  $ ${BRAND.CLI} expo plan <preview|my-iphone|share|ship|test> [--ask] [--json|--text]`,
     "",
     "Options:",
-    "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick",
+    "  --ask             If a real choice or credit cost is involved, post a clean question card and wait for the pick.",
+    "                    A remembered choice (\"Use this next time\") runs without a card; the chat shows a receipt",
+    "  --change          With --ask: the person wants to change a remembered choice, so show the card again",
+    "  --here            Accepted: a plan always runs on this computer",
     "  --path <dir>      Target a specific app subfolder in a monorepo",
     "  --project-root <dir>  Plan this app folder: in the lane, or your own folder outside the project",
     "                    (an agent on this computer; never another lane's worktree or another DAEX project).",
     "                    Run from an app folder outside the lane, the plan uses that folder.",
     "  --lane <id>       Lane ID (defaults to current chat/worktree lane)",
     "  --plan <planId>   Check whether a previous plan is still fresh (`plan_stale` + fresh plan if facts changed)",
-    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 300000 = 5 minutes). The card stays",
-    "                    open for 30 minutes either way: run the same command again to read a later answer",
+    "  --timeout-ms <ms> How long `--ask` waits for a pick (default 90000 = 90 seconds). The card stays",
+    "                    open either way. With no answer by then: pick nothing and end your turn with",
+    "                    one short line; the person's pick arrives in the chat as a message",
     "  --json | --text   Machine-readable MobilePlan JSON or compact human summary (one, not both)",
     "",
     "Exit codes:",
     "  0  A route was chosen, the person said Not now, or the plan needs no answer",
-    "  3  No answer yet (the card is still open) or the card closed unanswered. Never a refusal",
+    "  3  Waiting for the person (the card is still open) or the card closed unanswered. Never a refusal",
   ].join("\n");
 }
 
@@ -158,6 +166,7 @@ export function parseApplePlanArgs(
   let laneId: string | null = defaults.laneId ?? null;
   let planId: string | null = null;
   let timeoutMs: number | null = null;
+  let change = false;
   let help = false;
 
   const takeValue = (args: readonly string[], idx: number, flag: string): { value: string; nextIdx: number } => {
@@ -184,6 +193,15 @@ export function parseApplePlanArgs(
       ask = true;
       continue;
     }
+    if (token === "--change") {
+      change = true;
+      continue;
+    }
+    // Output flags belong to the CLI, which reads them itself: never "unknown" here.
+    if (token === "--text" || token === "--json") continue;
+    // A plan always runs on this computer, so `--here` (an action's "use this
+    // computer once") is accepted and changes nothing.
+    if (token === "--here") continue;
     // `--workspace-root` names the folder to plan too (a Windows agent's habit of the global flag).
     if (/^--(?:root|project-root|workspace-root)(?:=|$)/.test(token)) {
       if (projectRoot) throw new Error("Pass one --project-root.");
@@ -231,11 +249,17 @@ export function parseApplePlanArgs(
     const lower = token.toLowerCase();
     if (!intent) {
       if (!isMobilePlanIntent(lower)) {
-        throw new Error(`Unknown plan intent '${token}'. Expected one of: ${MOBILE_PLAN_INTENTS.join(", ")}.`);
+        const near = nearestFlag(lower, MOBILE_PLAN_INTENTS);
+        throw new Error(`Unknown plan intent '${token}'.${near ? ` Did you mean ${near}?` : ""} Expected one of: ${MOBILE_PLAN_INTENTS.join(", ")}.`);
       }
       intent = lower;
     } else {
-      throw new Error(`Unexpected extra argument '${token}'. Usage: ${BRAND.CLI} apple plan <${MOBILE_PLAN_INTENTS.join("|")}> [--ask]`);
+      // A flag typed without its dashes (`ask`, `text`) or a second intent.
+      const nearFlag = isMobilePlanIntent(lower) ? null : nearestFlag(`--${lower.replace(/^-+/, "")}`, PLAN_FLAGS);
+      const hint = isMobilePlanIntent(lower)
+        ? " A plan takes one intent."
+        : nearFlag ? ` Did you mean ${nearFlag}?` : "";
+      throw new Error(`Unexpected extra argument '${token}'.${hint} Usage: ${BRAND.CLI} apple plan <${MOBILE_PLAN_INTENTS.join("|")}> [--ask]`);
     }
   }
 
@@ -247,6 +271,7 @@ export function parseApplePlanArgs(
     laneId,
     planId,
     timeoutMs,
+    change,
     help,
   };
 }
@@ -290,11 +315,11 @@ export function formatApplePlanText(raw: unknown): string {
   if (plan.answerWait) {
     lines.push("");
     if (plan.answerWait.state === "waiting") {
-      const until = plan.answerWait.answerableUntil ? new Date(plan.answerWait.answerableUntil) : null;
-      const time = until && Number.isFinite(until.getTime())
-        ? until.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
-      lines.push(`No answer yet. The card stays open in the chat${time ? ` until ${time}` : ""}.`);
-      lines.push("Nothing ran. Run this same command again to read the person's answer; do not pick for them.");
+      // The choice is the person's: nothing is taken for them, free or paid.
+      lines.push("Waiting for the person's answer. The card stays open in the chat; nothing ran.");
+      lines.push("Pick nothing and open no other card. End your turn now with one short line:");
+      lines.push(`  "${APPLE_PLAN_WAITING_LINE}."`);
+      lines.push("Their pick arrives in this chat as a message with the command to continue.");
     } else {
       lines.push(`${plan.answerWait.message || "No answer. The card closed without a pick and nothing ran."} Ask the person in the chat before planning again.`);
     }
@@ -307,9 +332,17 @@ export function formatApplePlanText(raw: unknown): string {
     return lines.join("\n");
   }
 
+  if (plan.checklist?.length) {
+    lines.push("");
+    lines.push("Before it can upload:");
+    for (const check of plan.checklist) {
+      lines.push(`  [${check.ok ? "ok" : "open"}] ${check.label}${!check.ok && check.fixOptionId ? ` (fix: ${check.fixOptionId})` : ""}`);
+    }
+  }
+
   if (chosenOption) {
     lines.push("");
-    lines.push(`Chosen: ${chosenOption.label}${plan.chosen?.remembered ? " (saved)" : ""}`);
+    lines.push(`Chosen: ${chosenOption.label}${plan.chosen?.source === "saved-pref" ? " (the person's remembered choice; the chat shows it)" : plan.chosen?.remembered ? " (saved)" : ""}`);
     if (chosenOption.steps.length > 0) {
       lines.push("Next steps:");
       for (const step of chosenOption.steps) {
@@ -319,12 +352,17 @@ export function formatApplePlanText(raw: unknown): string {
     for (const caveat of chosenOption.caveats) {
       lines.push(`Note: ${caveat}`);
     }
+    if (plan.chosen?.source === "saved-pref") {
+      lines.push(`If the person asks to change it, run this plan again with --change --ask.`);
+    }
   } else if ((plan.options ?? []).length > 0) {
     lines.push("");
-    lines.push("Options:");
+    lines.push("Options (explain them in plain words if asked; never pick for the person):");
     for (const opt of plan.options ?? []) {
       const rec = opt.recommended ? " (Recommended)" : "";
-      lines.push(`  - [${opt.id}] ${opt.label}${rec} — ${opt.subtitle}`);
+      const off = opt.unavailable ? ` [not ready: ${opt.unavailable}]` : "";
+      lines.push(`  - [${opt.id}] ${opt.label}${rec}${off} — ${opt.subtitle}`);
+      for (const step of opt.unavailable ? opt.setup ?? [] : []) lines.push(`    setup: ${step}`);
       for (const caveat of opt.caveats ?? []) lines.push(`    ${caveat}`);
     }
     lines.push(`Fallback (headless): ${plan.fallbackOptionId ?? "stop"}`);
@@ -353,7 +391,9 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
   // The shell's folder is a hint, inside the lane or out of it: the brain plans
   // an app folder outside the lane only when this caller may name one, and
   // otherwise plans the lane and says which folder it used.
-  const useCwd = !appPath && !parsedPlan.laneId;
+  // A relative `--path` from a shell outside the lane is relative to that
+  // shell's folder: the cwd goes too, and the brain uses it only then.
+  const useCwd = (!appPath || !path.isAbsolute(appPath)) && !parsedPlan.laneId;
   const chatSessionId = asString(process.env.ADE_CHAT_SESSION_ID) ?? asString(process.env.DAEX_CHAT_SESSION_ID);
   return {
     intent: parsedPlan.intent,
@@ -364,5 +404,6 @@ export function applePlanActionArgs(parsedPlan: ApplePlanParsedArgs, globalProje
     ...(chatSessionId ? { chatSessionId } : {}),
     ...(parsedPlan.planId ? { planId: parsedPlan.planId } : {}),
     ...(parsedPlan.timeoutMs ? { timeoutMs: parsedPlan.timeoutMs } : {}),
+    ...(parsedPlan.change ? { change: true } : {}),
   };
 }

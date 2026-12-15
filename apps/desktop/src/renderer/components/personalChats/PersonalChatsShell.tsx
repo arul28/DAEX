@@ -17,7 +17,6 @@ export function PersonalChatsShell({
   onOpenMobileList,
   onCloseMobileList,
   sidebar,
-  contextMenu,
   content,
   fallbackMain,
 }: {
@@ -26,7 +25,6 @@ export function PersonalChatsShell({
   onOpenMobileList: () => void;
   onCloseMobileList: () => void;
   sidebar: React.ReactNode;
-  contextMenu: React.ReactNode;
   content: React.ReactNode | null;
   fallbackMain: React.ReactNode;
 }) {
@@ -63,7 +61,6 @@ export function PersonalChatsShell({
           borderColor: "var(--shell-sidebar-border)",
         }}
       />
-      {contextMenu}
       {content ? (
         <main className="ade-chat-scene-plane relative flex min-w-0 flex-1 flex-col" data-testid="bots-content">
           <button

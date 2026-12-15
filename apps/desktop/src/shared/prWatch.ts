@@ -125,6 +125,8 @@ export type PrWatchState = {
   passed: boolean;
   remarksThrough: string | null;
   remarkIds: string[];
+  /** Last seen bot summaries on this head. Missing on older watches. */
+  botSummaryDigests?: Record<string, string>;
   conflicting: boolean;
   /** A CI check has reported on the current head (so "no checks" is never news for it). */
   checksSeen: boolean;
@@ -206,7 +208,7 @@ export function isPrWatchRemarkAuthorRelevant(author: string, authorIsBot?: bool
   return identity.role === "human" || identity.role === "agent-reviewer";
 }
 
-function isAgentReviewer(remark: PrWatchRemark): boolean {
+export function isAgentReviewer(remark: PrWatchRemark): boolean {
   return classifyPrAuthor(remark.author, remark.authorIsBot).role === "agent-reviewer";
 }
 

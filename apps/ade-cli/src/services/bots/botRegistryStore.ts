@@ -23,7 +23,7 @@ import {
   type BotRegistryRowInput,
 } from "../../../../desktop/src/shared/botRegistry";
 import { BRAND } from "../../../../desktop/src/shared/brand";
-import { BOTS_LIMIT_SENTENCE, planBotRegistryChange } from "../../../../desktop/src/main/services/bots/botRegistryWrites";
+import { BOTS_LIMIT_SENTENCE, isBotScoutRegistryWrite, planBotRegistryChange } from "../../../../desktop/src/main/services/bots/botRegistryWrites";
 import {
   isBotId,
   type BotId,
@@ -59,7 +59,7 @@ export type BotRegistryStore = {
    * when this brain has no account store, a row names a bad id, or the scout
    * was deleted (only another delete may write to a deleted scout).
    */
-  write(writes: readonly BotRegistryChange[]): Promise<void>;
+  write(writes: readonly BotRegistryChange[], linkingLocalScope?: string | null): Promise<void>;
   /** Called on every change of the account's `bots.*` rows (a remote sync or a write here). */
   onChange(listener: () => void): () => void;
   /** Tell the store the settings may have changed (the runtime's settings-changed path). */
@@ -169,15 +169,26 @@ export function createBotRegistryStore(args: {
 
   const read = (): BotRegistryParse => readNow().parse;
 
-  const write = async (writes: readonly BotRegistryChange[]): Promise<void> => {
+  const botRegistryWriteRefusal = (entry: BotRegistryChange): string => {
+    switch (entry.part) {
+      case "pins":
+        return "The account didn't take the change to your pins. Try again.";
+      case "groups":
+        return "The account didn't take the change to your groups. Try again.";
+      default:
+        return `The account didn't take the change to ${BRAND.BOT_NOUN} ${entry.botId}. Try again.`;
+    }
+  };
+
+  const write: BotRegistryStore["write"] = async (writes, linkingLocalScope) => {
     if (!writes.length) return;
     const settings = args.settings();
     if (!settings) {
       throw new Error(`This computer isn't signed in to a ${BRAND.NAME} account, so it can't change ${BRAND.BOTS_NOUN}.`);
     }
-    // The account's pins name no scout; every other change is one scout's.
+    // The account's pins and groups name no scout; every other change is one scout's.
     for (const entry of writes) {
-      if (entry.part !== "pins" && !isBotId(entry.botId)) throw new Error(`Not a ${BRAND.BOT_NOUN} id: ${String(entry.botId)}.`);
+      if (isBotScoutRegistryWrite(entry) && !isBotId(entry.botId)) throw new Error(`Not a ${BRAND.BOT_NOUN} id: ${String(entry.botId)}.`);
     }
     // New scouts: the account holds its cap in its own write (`BOTS_LIMIT_SENTENCE`).
     const before = read();
@@ -189,13 +200,9 @@ export function createBotRegistryStore(args: {
       // Planned against the registry as it stands now (an earlier row of this
       // batch may have made the scout): the tombstone, the account cap and the
       // project CTO's `cto.homeMachine` mirror are the shared rules.
-      for (const row of planBotRegistryChange(entry, read())) {
+      for (const row of planBotRegistryChange(entry, read(), linkingLocalScope)) {
         const ok = settings.set(row.scope, row.key, row.value);
-        if (!ok) {
-          throw new Error(entry.part === "pins"
-            ? "The account didn't take the change to your pins. Try again."
-            : `The account didn't take the change to ${BRAND.BOT_NOUN} ${entry.botId}. Try again.`);
-        }
+        if (!ok) throw new Error(botRegistryWriteRefusal(entry));
       }
     }
     fireIfChanged();

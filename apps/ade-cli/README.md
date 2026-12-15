@@ -512,6 +512,7 @@ EOF
 ade chat message session-id --kind auto --text "status/context"
 ade chat steer session-id --text "active-turn context"
 ade chat steer session-id --text "active-turn context" --dispatch interrupt   # atomic active-turn delivery: inline | interrupt; omit to stage for the next turn (Claude and Cursor take both; a Cursor cloud run declines inline and stages)
+ade chat note --quiet-report "Waiting for CI"             # managed Work chat only, routine progress with an existing watch or scheduled wake
 ade chat note "testing desktop auth fallback"               # update Work status (aim for 6 words or fewer; truncated past 72 characters); add --session <id> to target explicitly
 ade chat ask "Which account should I use?"                 # flag this chat Needs you (no card in the chat); add --session <id> to target explicitly
 ade chat pending session-id --text                         # questions/approvals the chat is blocked on, with options and the respond command
@@ -727,6 +728,8 @@ ade help --json                                     # the command catalog as JSO
 
 ### Browser, App Control and Work tools scoping
 
+- **Reading controls.** `daex browser observe --tab <id> --text`, `daex app-control observe --text` and `daex screen observe --text` list controls without saving a screenshot. Add `--screenshot` for pixels or `--map` for a numbered image. Pass the handle exactly as printed. Older handles work until their observation expires.
+- **iOS snapshots.** `daex apple snapshot` reads the accessibility tree. Use `daex apple snapshot --screenshot` when you need a PNG path too. Image bytes stay out of agent JSON.
 - **`ade browser`** needs no token: any process on this machine may use it, like `ade mac-desktop`. From a chat, the runtime tags each call with the chat and its lane (or the personal tab collection), so the chat owns the tabs it opens and a `--lane` is dropped. From a plain terminal, `--lane` is kept and the call owns no tab. `--force` is reserved and refused, and calls from another machine's brain are refused. With no ADE window here, `open` / `new-tab` / `panel` go to a desktop that has the lane pinned.
 - **The browser where the user sits.** When the user drives the chat from another computer, page commands (`open`, `observe`, `click`, `fill`, `text`, `claim`, …) run in the ADE browser of the desktop that sent the chat its last message, and the first `--text` line says so (`browser: on <machine>, the computer the user sits at`). If that desktop does not take the command within 4 s, it runs here and says so. `--here` picks this machine; `upload`, `har` and `record` need it, because their file is here. See `docs/features/remote-runtime/README.md`.
 - **`ade browser attach` / `detach`** and the page commands of a chat attached to the user's own browser never reach ADE's browser, so the runtime checks them itself: the caller must be a live chat of this project and may name only its own chat (`docs/features/computer-use/README.md`, "Attach to the user's own browser").

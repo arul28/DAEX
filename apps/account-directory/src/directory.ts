@@ -176,6 +176,13 @@ type RegisterInput = {
   updateTrack: CloudUpdateChannel | null;
   /** The running DAEX version reported on heartbeat (e.g. "1.2.142-beta.8"). Null from older hosts. */
   runningVersion: string | null;
+  /**
+   * Whether an agent has run on this install (the brain's
+   * `chatStartedMarker.ts`): 1 or 0, null from hosts too old to say. Read only
+   * by the getting-started emails, which must not tell an active desktop
+   * person to send a first prompt (`lifecycleEmail/campaigns.ts`).
+   */
+  chatStarted: 0 | 1 | null;
   retainRelayEndpoints: boolean;
   /**
    * Set only for a deliberate, user-initiated link — never on the periodic
@@ -517,6 +524,9 @@ function parseRegisterInput(value: unknown): RegisterInput | null {
   const adeHome = parseAdeHome(value.adeHome);
   const updateTrack = value.updateTrack === "stable" || value.updateTrack === "beta" ? value.updateTrack : null;
   const runningVersion = boundedDisplayText(value.runningVersion, MAX_UPDATE_TARGET_VERSION_CHARS);
+  // Anything but a boolean is "does not say", never a refusal: an older or
+  // odd host still registers.
+  const chatStarted = value.chatStarted === true ? 1 : value.chatStarted === false ? 0 : null;
   const retainRelayEndpoints = value.retainRelayEndpoints ?? false;
   const pairing = value.pairing ?? false;
   const pairingGrant = optionalString(value, "pairingGrant");
@@ -559,6 +569,7 @@ function parseRegisterInput(value: unknown): RegisterInput | null {
     adeHome,
     updateTrack,
     runningVersion,
+    chatStarted,
     retainRelayEndpoints,
     pairing,
     pairingGrant,
@@ -956,6 +967,8 @@ async function touchUnchangedMachine(
        and (? is null or channel is ?)
        and (? is null or ade_home is ?)
        and (? is null or running_version is ?)
+       -- The upsert's sticky yes: a stored 1 stays whatever comes in.
+       and (? is null or chat_started = 1 or chat_started is ?)
        and update_track is ?
        -- The upsert always writes the update fields: an install beat stamps
        -- them, any other beat clears them. Only a beat with nothing to clear
@@ -978,6 +991,7 @@ async function touchUnchangedMachine(
     input.channel, input.channel,
     input.adeHome, input.adeHome,
     input.runningVersion, input.runningVersion,
+    input.chatStarted, input.chatStarted,
     input.updateTrack,
     input.updateState,
   ).run();
@@ -1050,7 +1064,8 @@ function upsertMachineStatement(
       user_id, machine_key, device_id, name, platform, device_type, pubkey,
       reachable_endpoints, power, sleep_state, sleep_state_at,
       last_seen_at, created_at, hardware_id, channel, ade_home,
-      update_state, update_target_version, update_state_at, custom_name, update_track, running_version
+      update_state, update_target_version, update_state_at, custom_name, update_track, running_version,
+      chat_started
     )
     -- A new row for an ADE Cloud computer lists under the computer's name
     -- (its lane), not its host name. The computer's metadata names the row
@@ -1060,7 +1075,7 @@ function upsertMachineStatement(
       (select nullif(trim(c.name), '') from cloud_computers c
         where c.user_id = ? and c.machine_key = ? and c.deleted_at is null
         order by c.created_at desc limit 1),
-      ?, ?
+      ?, ?, ?
      where (exists (select 1 from machines where user_id = ? and machine_key = ?)
         or (select count(*) from machines where user_id = ?) < ?)
        ${unlessForgotten ? "and not exists (select 1 from forgotten_machines where user_id = ? and machine_key = ?)" : ""}
@@ -1094,6 +1109,12 @@ function upsertMachineStatement(
       update_track = excluded.update_track,
       -- Coalesced like channel/ade_home: older hosts omit it; newer beats update it.
       running_version = coalesce(excluded.running_version, machines.running_version),
+      -- Once yes, always yes: a reinstall's fresh marker, or a beat from an
+      -- older build, must not make an active computer read as unused again.
+      chat_started = case
+        when machines.chat_started = 1 then 1
+        else coalesce(excluded.chat_started, machines.chat_started)
+      end,
       reachable_endpoints = case
         when ? = 1
           and json_valid(machines.reachable_endpoints)
@@ -1145,6 +1166,7 @@ function upsertMachineStatement(
     input.machineKey,
     input.updateTrack,
     input.runningVersion,
+    input.chatStarted,
     args.userId,
     input.machineKey,
     args.userId,

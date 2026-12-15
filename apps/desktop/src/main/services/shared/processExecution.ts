@@ -400,6 +400,13 @@ export function terminateProcessTree(
     // field means "not tracked", and reading it as "already exited" refuses the
     // kill and leaks the tree.
     if ((child.exitCode ?? null) !== null || (child.signalCode ?? null) !== null) return false;
+    // An OffThreadChild kills its tree on the spawner's worker thread using the
+    // real ChildProcess handle (no main-thread taskkill spawn, and safe even
+    // before the spawned pid message reaches the caller).
+    const offThreadKillTree = (child as { killTree?: unknown }).killTree;
+    if (typeof offThreadKillTree === "function") {
+      return (offThreadKillTree as (sig: NodeJS.Signals) => boolean).call(child, signal);
+    }
     if (typeof child.pid !== "number") return killChildDirectly(child, signal);
     // `taskkill` exiting 0 means the kill was dispatched, not that every
     // descendant is gone, so it cannot stand in for signaling the child we

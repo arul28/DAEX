@@ -45,8 +45,8 @@ import { scrubFreeTextThenCut } from "../shared/sentry/scrub";
 import { registerSentryDiagnosticAttachment, registerSentryDiagnosticContext } from "../shared/sentry/diagnostics";
 import { setSentryEventMirror, setSentryMachineIdResolver, setSentryUserResolver } from "../shared/sentry/eventFilter";
 import { loadMachineTelemetryId, machineTelemetryIdReader, peekMachineTelemetryId } from "./services/analytics/machineTelemetryId";
-import { staleLaneDays } from "../shared/laneCleanup";
 import { saveWindowDraftsBeforeQuit } from "./saveWindowDraftsBeforeQuit";
+import { connectCuaAnalytics } from "./services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "./services/analytics/exceptionProductAnalytics";
 
 if (app.isPackaged && process.env.ADE_RUNTIME_PACKAGED === undefined) {
@@ -198,7 +198,6 @@ import {
   type WindowsTitleBarOverlayTheme,
 } from "./windowAppearance";
 import type { openKvDb } from "./services/state/kvDb";
-import { createRegisteredSyncPeerGate } from "./services/state/syncPeerCompactionGate";
 import { ensureAdeDirs } from "./services/state/projectState";
 import {
   persistableRemoteProjectIconDataUrl,
@@ -220,8 +219,6 @@ import type { createLaneService, LaneDeleteTeardownDeps } from "./services/lanes
 import { createProxyService, type ProxyService } from "../../../ade-cli/src/services/proxy/proxyService";
 import { setHarnessProxyStarter } from "./services/chat/harnessLaunchPrepare";
 import { configureAppChromeUserAgentFallback } from "./services/builtInBrowser/builtInBrowserChromeIdentity";
-import { terminalShellPreferenceStoreFor } from "./services/pty/terminalShells";
-import { createSupervisedPtyLoader } from "./services/pty/supervisedPtyHost";
 import {
   normalizePtyDataSubscriptions,
   setPtyDataSubscriptionsForSender,
@@ -236,14 +233,11 @@ import {
   setAppControlFrameLanesListener,
   shouldSendAppControlFrameToWebContents,
 } from "./services/appControl/appControlFrameSubscriptions";
-import { appControlFrameEventLaneId } from "../shared/appControlFrameDemand";
-import { createProcessRegistryService } from "./services/runtime/processRegistryService";
 import { createExternalFilesWorkspaceRegistry, createFileService, type FileServiceLaneAdapter } from "./services/files/fileService";
 import type { createConflictService } from "./services/conflicts/conflictService";
 // `./services/processes/orphanedAgentProcessReaper` is loaded lazily in deferred startup.
 import type { createTestService } from "./services/tests/testService";
 import type { createGitOperationsService } from "./services/git/gitOperationsService";
-import { readHeadShaViaFs } from "./services/git/gitHeadFs";
 import type { SearchService } from "./services/search/searchService";
 import {
   GitUntrustedFolderError,
@@ -254,7 +248,6 @@ import {
 } from "./services/git/git";
 import { ACTION_NOT_CALLABLE_CODE, codedError, GIT_UNTRUSTED_FOLDER_CODE, isCodedError, isUnsupportedAdeActionError, PROJECT_FOLDER_TOO_SLOW_CODE } from "../shared/codedError";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../shared/expectedError";
-import { createJobEngine } from "./services/jobs/jobEngine";
 import { createTranscriptionService } from "./services/transcription/transcriptionService";
 import { installEditableContextMenu } from "./editorContextMenu";
 import { createAppCommandSender } from "./appCommandDispatch";
@@ -274,16 +267,12 @@ import {
 } from "./services/ai/cliExecutableResolver";
 import { applyOsSpellCheckerLanguages } from "./services/window/spellCheckerLanguages";
 // `./services/chat/cursorSdkPool` and `./services/chat/cursorSdkWorkerOrphans` are loaded lazily on shutdown / deferred startup.
-import { createChatRuntimeBudget } from "./services/chat/chatRuntimeBudget";
 import { createGithubService } from "./services/github/githubService";
 import { createProjectScaffoldService } from "./services/projects/projectScaffoldService";
 import { createProjectTabDragService } from "./services/projects/projectTabDragService";
-import { consumeFirstOpenStabilityMarker } from "./services/projects/projectLocalDatabase";
 import type { createPrService } from "./services/prs/prService";
 // `./services/prs/prBodyProofStaging` is loaded lazily when a PR proof upload runs.
 import type { createPrPollingService } from "./services/prs/prPollingService";
-import { createTerminalWatchService } from "./services/pty/terminalWatchService";
-import { openExternalUrl } from "./services/shared/externalLinks";
 import { armLaunchQuiet } from "./services/shared/launchQuiet";
 import {
   CaptureHelper,
@@ -320,10 +309,8 @@ import {
   ProjectRegistry,
   recordLocalProjectDatabaseIdentity,
 } from "../../../ade-cli/src/services/projects/projectRegistry";
-import { localLinkOwnership } from "../../../ade-cli/src/services/projects/localLinkOwnership";
 import { projectRegistryDiagnosticAttachment } from "../../../ade-cli/src/services/projects/projectRegistryJournal";
 import { isRemoteMachineEvent } from "./sentry/desktopDiagnostics";
-import { buildRosterSnapshot } from "../../../ade-cli/src/services/sync/rosterBuilder";
 import { activeCompileCacheDir, flushActiveCompileCache, scheduleStaleCompileCachePrune } from "../../../ade-cli/src/services/runtime/compileCachePrune";
 import {
   detectDefaultBaseRef,
@@ -351,12 +338,9 @@ import {
   selectUpdateWorkspaceRestore,
   type UpdateWorkspaceWindowState,
 } from "./services/updates/updateWorkspace";
-import { createAdeProjectService } from "./services/projects/adeProjectService";
-import { createConfigReloadService } from "./services/projects/configReloadService";
 import { IPC } from "../shared/ipc";
 import { readRuntimeActionRequest } from "./services/ipc/ipcTimeouts";
 import { resolveAdeLayout } from "../shared/adeLayout";
-import { createLaneRuntimeEnvResolver, createSessionLinearEnvResolver } from "./services/pty/terminalSessionEnv";
 import { mobileProjectRepositoryIdentityFromGitOrigin } from "../shared/syncMobileProjectIdentity";
 import type {
   OpenProjectBinding,
@@ -410,7 +394,6 @@ import net from "node:net";
 // marks a packaged bundle as packaged, which `shared/accountDirectory` reads,
 // so main keeps that import, at the same point in the order.
 import "../../../ade-cli/src/lib/packagedRuntimeFlag";
-import { createEventBuffer } from "../../../ade-cli/src/eventBuffer";
 import type { AdeRuntime, AdeRuntimePaths } from "../../../ade-cli/src/bootstrap";
 import {
   startJsonRpcServer,
@@ -476,14 +459,10 @@ import {
   createRoutedCredentialStore,
   createUnavailableCredentialStore,
 } from "../../../ade-cli/src/services/credentials/credentialStoreRouting";
-import { createKeybindingsService } from "./services/keybindings/keybindingsService";
-import { createAgentToolsService } from "./services/agentTools/agentToolsService";
 import { createAdeCliService } from "./services/cli/adeCliService";
 import { runAdeCliAutoInstall } from "./services/cli/adeCliAutoInstall";
 import { createDevToolsService } from "./services/devTools/devToolsService";
-import { createOnboardingService } from "./services/onboarding/onboardingService";
 import type { createAutomationService } from "./services/automations/automationService";
-import { createProjectSecretService } from "./services/secrets/projectSecretService";
 import { sameRepository } from "../shared/repositoryAliases";
 import { initApiKeyStore, saveOfferedApiKey } from "./services/ai/apiKeyStore";
 import type { createAutomationIngressService } from "./services/automations/automationIngressService";
@@ -495,9 +474,9 @@ import {
   type AccountRollupFetcher,
 } from "./services/usage/usageTrackingService";
 import { PENDING_FOLLOW_UP_MS } from "./services/usage/peerLiveQuota";
+import { chatStartedMarkerFile, noteChatStarted, setChatStartedMarkerFile } from "./services/usage/chatStartedMarker";
 import { bootedUsageScopeRoot } from "./services/usage/bootedUsageScope";
 import { createMuseQuotaStore } from "./services/usage/museLiveQuota";
-import { createBudgetCapService } from "./services/usage/budgetCapService";
 import {
   markMachineStateMigrationComplete,
   readMachineRegistryRecentProjects,
@@ -508,10 +487,9 @@ import {
   runMachineTrustResetMigration,
 } from "./services/runtime/machineTrustResetMigration";
 import { isTerminalSessionDone, sessionRestedAt } from "../shared/types/sessions";
-import { getSessionWithChatProjection } from "./services/sessions/chatSessionProjection";
 import { createLinearCredentialService } from "./services/cto/linearCredentialService";
 import { createAccountVaultBridge } from "./services/account/accountVaultBridge";
-import { createMcpRegistryAuthTokenResolver } from "./services/mcp/mcpRegistryService";
+import type { createMcpRegistryAuthTokenResolver } from "./services/mcp/mcpOAuthRenewal";
 import { MCP_SECRET_VAULT_KIND } from "../shared/mcpRegistry";
 import { getOrCreateLocalAccountMachineIdentity } from "./services/account/localMachineIdentity";
 import { stampCustomNotificationLinkOwner } from "../shared/customNotificationLink";
@@ -531,11 +509,8 @@ import {
 } from "./rendererCrashRecovery";
 import { forgetRendererMemory, noteRendererPageStarted, rendererMemoryAnalytics, takeRendererCrashState, type RendererRecoveryOutcome } from "./rendererMemoryLedger";
 import { isWindowLoadTargetGone } from "./windowLoadTarget";
-import { createLinearClient } from "./services/cto/linearClient";
-import { createLinearIssueTracker, type LinearIssueTracker } from "./services/cto/linearIssueTracker";
-import { createLinearLiveStatusService, type LinearLiveStatusService } from "./services/cto/linearLiveStatusService";
-import { createLinearChatLinkPublisher, publishLinearLaneCard } from "./services/cto/linearLaneCardService";
-import { createComputerUseArtifactBrokerService } from "./services/computerUse/computerUseArtifactBrokerService";
+import type { LinearIssueTracker } from "./services/cto/linearIssueTracker";
+import type { LinearLiveStatusService } from "./services/cto/linearLiveStatusService";
 import {
   respondToArtifactProtocolRequest,
   type ArtifactServeRefusal,
@@ -544,31 +519,15 @@ import {
 } from "./services/computerUse/artifactStreamProtocol";
 import { createArtifactMediaServer } from "./services/computerUse/artifactMediaServer";
 import { respondToSceneProtocolRequest } from "./services/scenes/sceneDocumentStore";
-import { createIosSimulatorService } from "./services/ios/iosSimulatorService";
 // `./services/appStoreConnect/ascProcess` is loaded lazily when reading ASC credentials.
 import {
   APP_STORE_CONNECT_VAULT_KEY,
   APP_STORE_CONNECT_VAULT_KIND,
   APP_STORE_CONNECT_VAULT_SCOPE,
 } from "../shared/appStoreConnect";
-import { createMacDesktopService } from "./services/macDesktop/macDesktopService";
-import { createAndroidEmulatorService } from "./services/android/androidEmulatorService";
-import { sqlAndroidLaneDeviceRepo } from "./services/android/androidLaneRelease";
-import { resolveScrcpyServerJarPath } from "./services/android/scrcpyServer";
-import { createAndroidStreamHub } from "./services/android/androidStream";
-import { createMacDesktopLogger } from "./services/macDesktop/macDesktopLogger";
-import { createWindowsDesktopSeatAdapter } from "./services/windowsDesktop/windowsDesktopSeatProvider";
-import { createLinuxDesktopSeatAdapter } from "./services/linuxDesktop/linuxDesktopSeatProvider";
-import { feedDemoTrackFromChatEvent } from "./services/demoVideo/demoTrackRegistry";
-import { createAppleStreamRelayForService } from "./services/ios/appleStreamRelayForService";
-import { hasAppleLocalViewer } from "./services/ios/appleLocalViewers";
-import { setActiveAppleStreamRouter } from "../../../ade-cli/src/services/sync/appleStreamListenerRoute";
-import { DEFAULT_APPLE_REMOTE_BITRATE_KBPS } from "../shared/appleDeviceSettings";
-import { createAppControlService } from "./services/appControl/appControlService";
 import { createAppControlScreencastRecorderHost } from "./services/appControl/appControlScreencastRecorderHost";
-import { createChromiumDemoEngine } from "./services/demoVideo/chromiumDemoEngine";
-import { createDemoEngineSet } from "./services/demoVideo/demoEngines";
-import { resolveSessionLaneId } from "./services/lanes/resolveSessionLaneId";
+import type { ChromiumDemoEngine } from "./services/demoVideo/chromiumDemoEngine";
+import { isDemoEngineInputPath } from "./services/demoVideo/demoMp4Source";
 import { createBuiltInBrowserService } from "./services/builtInBrowser/builtInBrowserService";
 import { createBuiltInBrowserHandoffSessionListener } from "./services/builtInBrowser/builtInBrowserHandoffSession";
 import { BUILT_IN_BROWSER_DISK_CACHE_BYTES, BUILT_IN_BROWSER_PARTITION } from "./services/builtInBrowser/builtInBrowserConstants";
@@ -627,6 +586,7 @@ import {
   runNativeUpdateInstall,
 } from "./services/updates/nativeUpdateInstall";
 import { createRemoteUpdateInstaller, type RemoteUpdateInstaller } from "./services/updates/remoteUpdateInstall";
+import { createUpdateBlockReportWriter } from "./services/updates/updateBlockReport";
 import {
   createFileSentKeysStore,
   createUpdateHealthReporter,
@@ -738,12 +698,6 @@ const mainBootMarks: Record<string, number> = {
 const markMainBoot = (name: string): void => {
   mainBootMarks[name] ??= Math.round(process.uptime() * 1000);
 };
-
-/** One warm-runtime budget for every project context in this process. */
-const chatRuntimeBudget = createChatRuntimeBudget();
-
-/** One Android stream hub (the emulators' live pictures) for every project context in this process. */
-const androidStreamHub = createAndroidStreamHub();
 
 /** The desktop's windows, in a project service's App Control frame demand. */
 const APP_CONTROL_WINDOWS_FRAME_DEMAND_SOURCE = "desktop-windows";
@@ -893,6 +847,9 @@ initMainSentry({
 // `reg` per launch, off the main thread, and only when something reports;
 // events sent before it answers go without the tag.
 const telemetryAdeDir = resolveMachineAdeDir();
+// The same file the brain's account publisher reads (`chatStartedMarker.ts`):
+// a turn this process runs in-process still reaches the account directory.
+setChatStartedMarkerFile(chatStartedMarkerFile(telemetryAdeDir));
 setSentryMachineIdResolver(() => peekMachineTelemetryId(telemetryAdeDir));
 if (isMainSentryStarted() || Boolean(resolveProductAnalyticsEndpoint())) {
   void loadMachineTelemetryId(telemetryAdeDir);
@@ -1410,7 +1367,7 @@ async function createWindow(args: {
   // BrowserWindow's icon option). Cached across windows so multi-window opens
   // do not re-stat or re-decode the image.
   const isDev = !!process.env.VITE_DEV_SERVER_URL;
-  const icon = resolveWindowIcon(isDev);
+  const icon = process.platform === "darwin" ? undefined : resolveWindowIcon(isDev);
 
   const defaultWindowBounds = isDev
     ? { width: 1460, height: 880 }
@@ -1466,13 +1423,8 @@ async function createWindow(args: {
 
   const wcId = win.webContents.id;
   let revealed = !deferRevealUntilRendererReady;
-  let revealFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let revealHardCapTimer: ReturnType<typeof setTimeout> | null = null;
   const clearRevealTimers = (): void => {
-    if (revealFallbackTimer) {
-      clearTimeout(revealFallbackTimer);
-      revealFallbackTimer = null;
-    }
     if (revealHardCapTimer) {
       clearTimeout(revealHardCapTimer);
       revealHardCapTimer = null;
@@ -1519,6 +1471,7 @@ async function createWindow(args: {
   if (deferRevealUntilRendererReady) {
     pendingWindowRevealByWebContentsId.set(wcId, showWindowOnce);
     win.once("show", () => {
+      markMainBoot("firstShownMs");
       if (revealed) return;
       revealed = true;
       clearRevealTimers();
@@ -1535,10 +1488,10 @@ async function createWindow(args: {
       consumeRelaunchForeground();
     });
     win.once("ready-to-show", () => {
-      if (revealed || revealFallbackTimer) return;
-      revealFallbackTimer = setTimeout(showWindowOnce, 1_600);
-      revealFallbackTimer.unref?.();
+      markMainBoot("firstReadyToShowMs");
     });
+    // ready-to-show can be just the splash. Let the renderer signal once
+    // its input is live, retaining the hard cap for a failed startup.
     revealHardCapTimer = setTimeout(showWindowOnce, 3_000);
     revealHardCapTimer.unref?.();
     win.once("closed", () => {
@@ -1591,9 +1544,15 @@ async function createWindow(args: {
     });
   });
 
-  // Set macOS Dock icon (dev builds only; packaged macOS uses the .app icon)
-  if (process.platform === "darwin" && icon && !icon.isEmpty()) {
-    app.dock?.setIcon(icon);
+  // The macOS development icon needs a large PNG decode and a synchronous
+  // Dock update. Neither belongs between BrowserWindow creation and loadURL.
+  // Packaged macOS already uses the application bundle's icon.
+  if (process.platform === "darwin" && isDev && !windowIconResolved) {
+    win.once("show", () => setImmediate(() => {
+      if (windowIconResolved || win.isDestroyed()) return;
+      const dockIcon = resolveWindowIcon(true);
+      if (dockIcon) app.dock?.setIcon(dockIcon);
+    }));
   }
 
   win.setMenuBarVisibility(false);
@@ -2887,7 +2846,23 @@ app.whenReady().then(async () => {
   // The Chromium demo engine (renders `.aderaw` captures on any OS). One per
   // desktop, shared by the built-in browser's recorder, App Control and the
   // runtime daemon (over the bridge below), so jobs queue on one hidden renderer.
-  const chromiumDemoEngine = createChromiumDemoEngine({ logger: builtInBrowserBridgeLogger });
+  let demoEngine: ChromiumDemoEngine | undefined;
+  let demoDisposed = false;
+  const getDemoEngine = async () => {
+    const { createChromiumDemoEngine } = await import("./services/demoVideo/chromiumDemoEngine");
+    if (demoDisposed) throw new Error("The Chromium demo engine was shut down.");
+    return demoEngine ??= createChromiumDemoEngine({ logger: builtInBrowserBridgeLogger });
+  };
+  const chromiumDemoEngine: ChromiumDemoEngine = {
+    id: "chromium",
+    canRead: isDemoEngineInputPath,
+    analyze: async (...args) => (await getDemoEngine()).analyze(...args),
+    render: async (...args) => (await getDemoEngine()).render(...args),
+    dispose() {
+      demoDisposed = true;
+      demoEngine?.dispose();
+    },
+  };
   // Passwords live in this computer's brain, account-wide (`passwords.call`,
   // no project needed). Values come back only for a fill, into main.
   const localPasswords = createLocalPasswordsAccess(async (action, args) =>
@@ -3475,6 +3450,7 @@ app.whenReady().then(async () => {
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  connectCuaAnalytics(productAnalyticsService, "desktop");
   if (bootHandle) {
     flushLayerBootTelemetry({
       events: bootHandle.drainBootEvents(),
@@ -3687,22 +3663,29 @@ app.whenReady().then(async () => {
     getRootPath: () => bootedUsageScopeRoot([...projectContexts.values()]),
     logger: localRuntimeLogger,
   });
-  const resolveMcpAuthToken = createMcpRegistryAuthTokenResolver({
-    adeHome: machineAdeLayout.adeDir,
-    readSecret: async (key) => {
-      const result = await accountVaultBridge.get("all", MCP_SECRET_VAULT_KIND, key);
-      return result.ok ? result.value : null;
-    },
-    writeSecret: async (key, value, refreshOwner) => (await accountVaultBridge.set(
-      "all",
-      MCP_SECRET_VAULT_KIND,
-      key,
-      value,
-      refreshOwner ? { refreshOwner } : undefined,
-    )).ok,
-    getVault: () => accountVaultBridge,
-    logger: localRuntimeLogger,
-  });
+  // Keep one shared token resolver, initialized only by an in-process
+  // project. Normal desktop launches delegate these requests to the Brain.
+  let mcpResolver: ReturnType<typeof createMcpRegistryAuthTokenResolver> | undefined;
+  const resolveMcpAuthToken: ReturnType<typeof createMcpRegistryAuthTokenResolver> = async (...args) => {
+    const { createMcpRegistryAuthTokenResolver } = await import("./services/mcp/mcpOAuthRenewal");
+    mcpResolver ??= createMcpRegistryAuthTokenResolver({
+      adeHome: machineAdeLayout.adeDir,
+      readSecret: async (key) => {
+        const result = await accountVaultBridge.get("all", MCP_SECRET_VAULT_KIND, key);
+        return result.ok ? result.value : null;
+      },
+      writeSecret: async (key, value, refreshOwner) => (await accountVaultBridge.set(
+        "all",
+        MCP_SECRET_VAULT_KIND,
+        key,
+        value,
+        refreshOwner ? { refreshOwner } : undefined,
+      )).ok,
+      getVault: () => accountVaultBridge,
+      logger: localRuntimeLogger,
+    });
+    return mcpResolver(...args);
+  };
   // Carry this machine's OS-level suspend/resume into the brain, which has no
   // such hook of its own and owns the account-directory publisher. Registered
   // here rather than lazily so the beat is already wired the first time the lid
@@ -4704,7 +4687,7 @@ app.whenReady().then(async () => {
   };
   const prepareAutoUpdateInstall = async (
     resumeRequested: boolean,
-    { closeAfterInstall, automaticInstall }: { closeAfterInstall: boolean; automaticInstall?: boolean },
+    { closeAfterInstall, automaticInstall, requestedRemotely }: { closeAfterInstall: boolean; automaticInstall?: boolean; requestedRemotely?: boolean },
   ): Promise<UpdateInterruptedChat[]> => {
     updateLogger.info("autoUpdate.prepare_quit_and_install_start", {
       serviceManaged: shouldRepairRuntimeServiceOnFallback,
@@ -4755,7 +4738,7 @@ app.whenReady().then(async () => {
       const version = autoUpdateService.getSnapshot().version;
       if (version) await installOnQuit.confirmBeforeServiceStop(version);
     }
-    if (automaticInstall && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
+    if ((automaticInstall || requestedRemotely) && (getTotalDirtyBufferCount() > 0 || hasActiveVoiceDictation())) {
       updateLogger.info("autoUpdate.prepare_auto_apply_deferred_for_unsaved_work", {
         unsavedEditors: getTotalDirtyBufferCount(),
         voiceDictationActive: hasActiveVoiceDictation(),
@@ -4915,10 +4898,10 @@ app.whenReady().then(async () => {
     }
   };
   const getTrafficCopAuthContext = async (): Promise<TrafficCopAuthContext | null> => {
-    const ctx = await resolveSharedTrafficCopContext({
-      secretsDir: machineAdeLayout.secretsDir,
-      readMachineKey: () => readNotificationMachineKey(),
-    });
+    // Its default reader sends the directory machine key (`sync-cloud-relay.json`),
+    // which Traffic Cop checks against `machines.machine_key`. Never the
+    // push-relay key: the directory does not know it, so `/updates/health` answered 403.
+    const ctx = await resolveSharedTrafficCopContext({ secretsDir: machineAdeLayout.secretsDir });
     return ctx.auth;
   };
   const crashRefereeForHooks = desktopCrashReferee;
@@ -5262,13 +5245,28 @@ app.whenReady().then(async () => {
       }
     }, 30_000).unref();
   }
+  // Why an update another computer asked for stopped, for the brain to pass
+  // on (`hostUpdateFacts.ts`). A refusal for a version this app now runs is
+  // over: a fast layer or a full install landed it.
+  const updateBlockReport = createUpdateBlockReportWriter({ runtimeDir: machineAdeLayout.runtimeDir, logger: updateLogger });
+  void updateBlockReport.clearIfLanded(runningAppVersion);
   remoteUpdateInstaller = createRemoteUpdateInstaller({
     getService: () => autoUpdateService,
     // The same gate as the update checks themselves: a development or channel
     // build has no feed of its own, so the brain updates its standalone runtime.
     supported: hasUpdateFeed,
-    // Only a service-managed app uninstalls its service before installing.
-    preflightInstall: shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable : undefined,
+    // Tell the peer why we cannot restart before acknowledging the request.
+    // Running chats are no reason to refuse: the asking computer listed them
+    // before the person confirmed, and they continue after the restart.
+    preflightInstall: async () => {
+      // The same work `prepareAutoUpdateInstall` puts a remote install off
+      // for: said here, so the asking computer hears it in the answer.
+      if (getTotalDirtyBufferCount() > 0) {
+        return { ok: false, message: "Unsaved edits are open in the editor on that computer. Save or close them, then retry." };
+      }
+      if (hasActiveVoiceDictation()) return { ok: false, message: "Voice dictation is running on that computer. Retry when it finishes." };
+      return shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable() : { ok: true };
+    },
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.
     checkTrackSwitch: async (target) => checkTrackSwitch({
       target,
@@ -5280,6 +5278,7 @@ app.whenReady().then(async () => {
       logger: updateLogger,
     }),
     readSkippedVersions: readDesktopSkippedVersions,
+    blockReport: updateBlockReport,
     logger: updateLogger,
   });
   // The brain owns the turn-following lock so it survives this app quitting.
@@ -5764,11 +5763,66 @@ app.whenReady().then(async () => {
     preserveRecentOrder?: boolean;
     userSelectedProject?: boolean;
   }): Promise<AppContext> => {
+    // `gh` and `git` in agent shells and chats ask for the current account
+    // token on every run (githubShellShim.ts). The brain starts agent shells
+    // and serves that endpoint, so desktop main opens its own only here, for
+    // the shells this runtime starts. A dev app's `process.resourcesPath` is
+    // Electron's own; the launcher it copies as `gh.exe` is in the app's
+    // `resources/native`.
+    configureGithubShellShim({
+      env: process.env,
+      logger: getMachineMainLogger(),
+      resourcesPath: app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), "resources"),
+    });
     // Loaded here, not at the top: only an in-process project runtime (tests,
     // the opt-in desktop sync host) reaches this, so normal daemon-backed builds
     // dead-code-eliminate the entire graph.
     const [
       {
+        staleLaneDays,
+        createRegisteredSyncPeerGate,
+        terminalShellPreferenceStoreFor,
+        createSupervisedPtyLoader,
+        appControlFrameEventLaneId,
+        createProcessRegistryService,
+        readHeadShaViaFs,
+        createJobEngine,
+        consumeFirstOpenStabilityMarker,
+        createTerminalWatchService,
+        openExternalUrl,
+        createAdeProjectService,
+        createConfigReloadService,
+        createKeybindingsService,
+        createAgentToolsService,
+        createOnboardingService,
+        createProjectSecretService,
+        createBudgetCapService,
+        getSessionWithChatProjection,
+        DEFAULT_APPLE_REMOTE_BITRATE_KBPS,
+        resolveSessionLaneId,
+        createLaneRuntimeEnvResolver,
+        createSessionLinearEnvResolver,
+        createLinearClient,
+        createLinearIssueTracker,
+        createLinearLiveStatusService,
+        createLinearChatLinkPublisher,
+        publishLinearLaneCard,
+        createComputerUseArtifactBrokerService,
+        createIosSimulatorService,
+        createMacDesktopService,
+        createAndroidEmulatorService,
+        sqlAndroidLaneDeviceRepo,
+        resolveScrcpyServerJarPath,
+        createMacDesktopLogger,
+        createWindowsDesktopSeatAdapter,
+        createLinuxDesktopSeatAdapter,
+        feedDemoTrackFromChatEvent,
+        createAppleStreamRelayForService,
+        hasAppleLocalViewer,
+        createAppControlService,
+        createDemoEngineSet,
+        androidStreamHub,
+        chatRuntimeBudget,
         createAgentChatService,
         listMachineProviderAccountChatLoad,
         writeSessionLinearIssueContextFile,
@@ -5839,10 +5893,18 @@ app.whenReady().then(async () => {
         createCtoStateService,
         createCtoMemoryService,
       },
+      { setActiveAppleStreamRouter },
+      { localLinkOwnership },
+      { buildRosterSnapshot },
+      { createEventBuffer },
       { createAdeRpcRequestHandler },
       { createProjectHealthService, createProjectHealthTurnStateReader },
     ] = await Promise.all([
       import("./inProcessProjectRuntimeModules"),
+      import("../../../ade-cli/src/services/sync/appleStreamListenerRoute"),
+      import("../../../ade-cli/src/services/projects/localLinkOwnership"),
+      import("../../../ade-cli/src/services/sync/rosterBuilder"),
+      import("../../../ade-cli/src/eventBuffer"),
       import("../../../ade-cli/src/adeRpcServer"),
       import("../../../ade-cli/src/services/projects/projectHealth/projectHealthService"),
     ]);
@@ -6941,6 +7003,12 @@ app.whenReady().then(async () => {
           return null;
         }
       },
+      callAppsMcp: async (input) => {
+        const host = buildAdeActionRuntimeForAutomations();
+        const call = host && getAdeActionDomainServices(host).composio_apps?.mcpCall;
+        if (typeof call !== "function") throw new Error("Connected apps unavailable");
+        return call(input);
+      },
       machineAdeHome: machineAdeLayout.adeDir,
       resolveMcpAuthToken,
       runtimeBudget: chatRuntimeBudget,
@@ -7014,11 +7082,14 @@ app.whenReady().then(async () => {
         feedDemoTrackFromChatEvent(event);
         emitProjectEvent(projectRoot, IPC.agentChatEvent, event);
       },
-      onTurnSettled: (event) => captureAgentTurnSettledAnalytics({
-        analytics: productAnalyticsService,
-        projectId,
-        event,
-      }),
+      onTurnSettled: (event) => {
+        noteChatStarted();
+        captureAgentTurnSettledAnalytics({
+          analytics: productAnalyticsService,
+          projectId,
+          event,
+        });
+      },
       requestSessionAttention: (request) =>
         requestSessionAttentionForRuntime(buildAdeActionRuntimeForAutomations(), request),
       onClaudeHooksIgnored: (event) => captureClaudeHooksIgnoredAnalytics({
@@ -12815,9 +12886,7 @@ app.whenReady().then(async () => {
   };
 
   // Windows and Linux attach the menu to each window, so it is in place before
-  // the first one. macOS installs it right after the first window is created
-  // (below, next to `createWindow`): the menu bar's symbol reads then overlap
-  // the page load instead of coming before the window. The timer is a guard
+  // the first one. macOS installs it on the first show. The timer is a guard
   // for a launch that never gets that far.
   let applicationMenuInstalled = false;
   const installApplicationMenuOnce = (): void => {
@@ -13445,22 +13514,6 @@ app.whenReady().then(async () => {
     analytics: productAnalyticsService,
     logger: getMachineMainLogger(),
   });
-  // `gh` and `git` in this window's agent shells and chats ask for the current
-  // account token on every run (githubShellShim.ts); off, they get a frozen one.
-  // A dev app's `process.resourcesPath` is Electron's own; the launcher it
-  // copies as `gh.exe` is in the app's `resources/native`. Deferred via
-  // setImmediate so shim disk writes / launcher copies and socket binding do
-  // not block first window creation.
-  const githubShellShimResourcesPath = app.isPackaged
-    ? process.resourcesPath
-    : path.join(app.getAppPath(), "resources");
-  setImmediate(() => {
-    configureGithubShellShim({
-      env: process.env,
-      logger: getMachineMainLogger(),
-      resourcesPath: githubShellShimResourcesPath,
-    });
-  });
   // Direct GitHub reads with that sign-in (no machine). Account-scoped: no pin.
   registerGithubDirectIpc({
     tokenClient: accountGithubAppClient,
@@ -13865,6 +13918,8 @@ app.whenReady().then(async () => {
     onRendererRecovery: reportRendererRecovery,
     onRendererGaveUp: (kind, detail) => startupRecovery?.noteWindowFailed(kind, detail),
     onCreated: (createdWindow) => {
+      // Keep Edit/clipboard shortcuts live from the first visible frame.
+      createdWindow.once("show", installApplicationMenuOnce);
       attachWheelZoom(createdWindow);
       registerWindowSession(createdWindow, null, initialRemoteProjectBinding);
       // Every launch reopens the saved repository tabs, after an update too.
@@ -13877,7 +13932,6 @@ app.whenReady().then(async () => {
     onCloseRequested: handleMainWindowCloseRequested,
     hidden: quitInstallLaunch,
   });
-  installApplicationMenuOnce();
   // Node loads its `fetch` code on the first call: about 10 ms of main thread.
   // The first call came from the window's own launch reads (ADE Cloud access,
   // analytics), inside its wait for its session. Make that first call now, a

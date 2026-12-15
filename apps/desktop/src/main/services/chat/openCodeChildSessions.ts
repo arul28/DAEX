@@ -258,6 +258,8 @@ export function buildOpenCodePermissionRequest(
       providerMetadata: {
         type: action,
         resources,
+        // Managed policy can require a fresh decision or disable saved approvals.
+        persistenceSupported: ask.metadata?.required !== true && Boolean(ask.save?.length),
         metadata: ask.metadata ?? {},
         callId: ask.source?.id ?? null,
         childSessionId: context.child ? ask.sessionID : null,

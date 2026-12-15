@@ -10,6 +10,20 @@ enum RemoteProjectChoiceIcon {
   case asset(String)
 }
 
+private struct EmptyGitHubRepositories: View {
+  let search: String
+
+  var body: some View {
+    if search.isEmpty {
+      InlineProjectNotice(message: "No repositories on that GitHub sign-in.", tone: .muted)
+      Link("Choose repos on GitHub", destination: adeGitHubAppInstallURL)
+        .buttonStyle(ProjectSecondaryButtonStyle())
+    } else {
+      InlineProjectNotice(message: "No repository matches \"\(search)\".", tone: .muted)
+    }
+  }
+}
+
 /// The repositories one computer can list through its GitHub sign-in. A pick
 /// adds the repository to the ADE account; copies come after.
 struct ProjectGitHubRepoPicker: View {
@@ -30,7 +44,9 @@ struct ProjectGitHubRepoPicker: View {
 
   @State private var repos: [MobileGitHubRepoSummary] = []
   @State private var search = ""
-  @State private var loading = false
+  @State private var loading = true
+  /// The newest read: a late answer from an older one changes nothing.
+  @State private var requestId = 0
   @State private var errorMessage: String?
   @State private var pickedId: String?
 
@@ -57,6 +73,7 @@ struct ProjectGitHubRepoPicker: View {
             }
           }
         )
+        GitHubSignInInsteadButton { onAccountConnected?() }
       }
       if loading && repos.isEmpty {
         ProgressView("Loading repositories…")
@@ -67,7 +84,7 @@ struct ProjectGitHubRepoPicker: View {
         InlineProjectNotice(message: errorMessage, tone: .danger)
       }
       if !loading && errorMessage == nil && repos.isEmpty {
-        InlineProjectNotice(message: search.isEmpty ? "No repositories on that GitHub sign-in." : "No repository matches \"\(search)\".", tone: .muted)
+        EmptyGitHubRepositories(search: search)
       }
       ADESettingsRows {
         ForEach(repos) { repo in
@@ -98,7 +115,9 @@ struct ProjectGitHubRepoPicker: View {
         .disabled(isSubmitting)
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
-    .task(id: search) {
+    // A new search, or repositories picked on GitHub (an App install or
+    // update), reads the list again.
+    .task(id: "\(search)#\(accountGitHub.installationsRevision)") {
       // A pause while typing, so one search sends one request.
       if !search.isEmpty {
         try? await Task.sleep(nanoseconds: 300_000_000)
@@ -110,16 +129,20 @@ struct ProjectGitHubRepoPicker: View {
 
   private func load() async {
     let query = search
+    requestId += 1
+    let request = requestId
     loading = true
     errorMessage = nil
-    // Only the current search ends the spinner or shows an error.
-    defer { if query == search { loading = false } }
+    // Only the newest read ends the spinner or shows an error: a new search
+    // or a new install reads again, and an older answer arriving late is dropped.
+    defer { if request == requestId { loading = false } }
     do {
       let next = try await syncService.listMachineGitHubRepos(search: query, onMachine: machineKey)
-      guard query == search else { return }
+      // A newer search may still be in its typing pause (no new request yet): its text wins too.
+      guard request == requestId, query == search, !Task.isCancelled else { return }
       repos = next
     } catch {
-      guard query == search, !Task.isCancelled, !(error is CancellationError) else { return }
+      guard request == requestId, query == search, !Task.isCancelled, !(error is CancellationError) else { return }
       errorMessage = SyncUserFacingError.message(for: error)
     }
   }
@@ -143,6 +166,10 @@ struct ProjectAccountGitHubRepoPicker: View {
   @State private var listedFor: String?
   /// A public repository added by its address: no GitHub sign-in needed.
   @State private var address = ""
+  /// The typed address is being checked on GitHub before it is saved.
+  @State private var checkingAddress = false
+  /// GitHub said DAEX can't reach the typed address: its state card, with the one-tap fix.
+  @State private var addressError: GitHubDirectError?
 
   private var shown: [GitHubDirectRepository] {
     let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -175,7 +202,7 @@ struct ProjectAccountGitHubRepoPicker: View {
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
         } else if shown.isEmpty {
-          InlineProjectNotice(message: search.isEmpty ? "No repositories on that GitHub sign-in." : "No repository matches \"\(search)\".", tone: .muted)
+          EmptyGitHubRepositories(search: search)
         }
         ADESettingsRows {
           ForEach(shown) { repo in
@@ -207,18 +234,26 @@ struct ProjectAccountGitHubRepoPicker: View {
             .keyboardType(.URL)
             .submitLabel(.done)
             .onSubmit(addAddress)
+            .onChange(of: address) { _, _ in addressError = nil }
+        }
+        if let addressError {
+          if let copy = githubDirectStateCopy(addressError, githubLogin: connection.state.login) {
+            GitHubStateCard(copy: copy)
+          } else {
+            InlineProjectNotice(message: "No repository at that address on GitHub.", tone: .muted)
+          }
         }
         Button {
           addAddress()
         } label: {
-          if isSubmitting && pickedId == "address" {
+          if checkingAddress || (isSubmitting && pickedId == "address") {
             ProgressView().controlSize(.small)
           } else {
             Text("Add")
           }
         }
         .buttonStyle(ProjectSecondaryButtonStyle())
-        .disabled(isSubmitting || Self.repoOfAddress(address) == nil)
+        .disabled(isSubmitting || checkingAddress || Self.repoOfAddress(address) == nil)
         .frame(maxWidth: .infinity, alignment: .trailing)
       }
       if let onCloneURL {
@@ -257,18 +292,44 @@ struct ProjectAccountGitHubRepoPicker: View {
   }
 
   private func addAddress() {
-    guard !isSubmitting, let repo = Self.repoOfAddress(address) else { return }
+    guard !isSubmitting, !checkingAddress, let repo = Self.repoOfAddress(address) else { return }
+    addressError = nil
+    // No GitHub connection: a public address is kept as typed, and the first chat clones it.
+    guard connection.state.isConnected, let ref = GitHubDirectRepoRef(owner: repo.owner, name: repo.name) else {
+      pickAddress(owner: repo.owner, name: repo.name, isPrivate: false, defaultBranch: nil)
+      return
+    }
+    checkingAddress = true
+    Task { @MainActor in
+      let answer = await GitHubDirectClient.shared.lookUpRepository(ref)
+      checkingAddress = false
+      // The person typed another address meanwhile: this answer is old.
+      guard Self.repoOfAddress(address).map({ $0.owner == repo.owner && $0.name == repo.name }) == true else { return }
+      switch answer {
+      case .success(let found):
+        pickAddress(owner: found.owner, name: found.name, isPrivate: found.isPrivate, defaultBranch: found.defaultBranch)
+      case .failure(let failure) where githubDirectIsPersonState(failure.kind) || failure.kind == .notFound:
+        // DAEX couldn't clone it: say why, with the one-tap fix, instead of saving it.
+        addressError = failure
+      case .failure:
+        // GitHub didn't answer (rate limit, outage): keep the address as typed.
+        pickAddress(owner: repo.owner, name: repo.name, isPrivate: false, defaultBranch: nil)
+      }
+    }
+  }
+
+  private func pickAddress(owner: String, name: String, isPrivate: Bool, defaultBranch: String?) {
     pickedId = "address"
     onPick(MobileGitHubRepoSummary(
-      owner: repo.owner,
-      name: repo.name,
-      fullName: "\(repo.owner)/\(repo.name)",
-      isPrivate: false,
+      owner: owner,
+      name: name,
+      fullName: "\(owner)/\(name)",
+      isPrivate: isPrivate,
       pushedAt: nil,
-      defaultBranch: "",
-      htmlUrl: "https://github.com/\(repo.owner)/\(repo.name)",
-      cloneUrl: "https://github.com/\(repo.owner)/\(repo.name).git",
-      sshUrl: "git@github.com:\(repo.owner)/\(repo.name).git"
+      defaultBranch: defaultBranch ?? "",
+      htmlUrl: "https://github.com/\(owner)/\(name)",
+      cloneUrl: "https://github.com/\(owner)/\(name).git",
+      sshUrl: "git@github.com:\(owner)/\(name).git"
     ))
   }
 
@@ -806,54 +867,6 @@ struct RemoteProjectCloneForm: View {
           let derived = projectNameFromGitHubUrl(url)
     else { return }
     name = derived
-  }
-}
-
-struct RemoteProjectSuccessView: View {
-  let title: String
-  let detail: String?
-  let notice: String?
-  let canOpen: Bool
-  let onStay: () -> Void
-  let onOpen: () -> Void
-
-  var body: some View {
-    VStack(spacing: 18) {
-      Image(systemName: "checkmark.circle.fill")
-        .font(.system(size: 44, weight: .semibold))
-        .foregroundStyle(ADEColor.success)
-      VStack(spacing: 6) {
-        Text(title)
-          .font(.system(.title3, design: .rounded).weight(.bold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .multilineTextAlignment(.center)
-        if let detail, !detail.isEmpty {
-          Text(detail)
-            .font(projectTextIsPath(detail) ? .system(.caption, design: .monospaced) : .system(size: 13.5))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(3)
-            .multilineTextAlignment(.center)
-        }
-      }
-      if let notice {
-        InlineProjectNotice(message: notice, tone: .muted)
-      }
-      HStack(spacing: 10) {
-        Button("Done", action: onStay)
-          .buttonStyle(ProjectSecondaryButtonStyle())
-        if canOpen {
-          Button("Open", action: onOpen)
-            .buttonStyle(ProjectPrimaryButtonStyle())
-        }
-      }
-    }
-    .padding(24)
-    .frame(maxWidth: .infinity)
-    .background(ADEColor.cardBackground.opacity(0.72), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .stroke(ADEColor.success.opacity(0.38), lineWidth: 1)
-    )
   }
 }
 

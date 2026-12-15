@@ -1,6 +1,12 @@
 import { create } from "zustand";
+import { renumberAttachmentTokens } from "../../../shared/attachmentLabels";
+import { mergeAttachments, type AgentChatFileRef } from "../../../shared/types";
 import { captureHomeWidgetAdded } from "./homeAnalytics";
 import { markFoundHere } from "../../onboarding/foundFeatures";
+import { subscribeHomePromptHandoffExpired } from "../../lib/homePromptHandoff";
+import { showToast } from "../app/toast/toastStore";
+import { onAccountScope } from "../../state/accountScopedStorage";
+import { heldAttachmentsToCarry, restoreCarriedHeldAttachments, type CarriedHeldAttachment } from "../chat/heldChatAttachments";
 
 /**
  * The home page's widget layout: which widgets, in what order, at what size,
@@ -35,7 +41,7 @@ export const HOME_LAYOUTS_STORAGE_KEY = "ade.home.layouts.v2";
  * changes in a way every user should see: the next launch puts the new stack
  * in as "Default" and shows it, once (see the file header).
  */
-export const HOME_DEFAULT_STACK_VERSION = 2;
+export const HOME_DEFAULT_STACK_VERSION = 3;
 
 /** Cycles saved layouts while the home page shows; rebindable in keybindings. */
 export const HOME_LAYOUT_KEYBINDING = { id: "home.layout.next", fallback: "Mod+Shift+L" } as const;
@@ -90,7 +96,14 @@ export type HomeApp = "appleMusic" | "spotify";
 
 export const HOME_APPS: readonly HomeApp[] = ["appleMusic", "spotify"];
 
+export type HomeMode = "chat" | "hybrid" | "dashboard";
+export type HomeChatMode = "chat" | "hybrid";
+
+export const HOME_MODES: readonly HomeMode[] = ["chat", "hybrid", "dashboard"];
+
 export type HomeLayout = {
+  /** Which home experience shows: Chat Focus, Prompt + Widgets, or Dashboard. */
+  mode: HomeMode;
   items: HomeLayoutItem[];
   columns: 3 | 4;
   appearance: HomeAppearance;
@@ -102,15 +115,52 @@ const WIDGET_TYPES = new Set<HomeWidgetType>([
   "projects", "running", "activity", "limits", "prs", "clock", "pomodoro", "clipboard", "machine", "heatmap", "shipped", "feed", "nowPlaying", "tips",
 ]);
 
-export function defaultHomeLayout(): HomeLayout {
+function normalizeHomeMode(value: unknown, fallback: HomeMode): HomeMode {
+  return HOME_MODES.includes(value as HomeMode) ? (value as HomeMode) : fallback;
+}
+
+function normalizeHomeChatMode(value: unknown): HomeChatMode {
+  return value === "hybrid" ? "hybrid" : "chat";
+}
+
+/** The mode itself when it is a chat mode ("chat" or "hybrid"); undefined for the dashboard. */
+function chatModeOf(mode: HomeMode): HomeChatMode | undefined {
+  return mode === "chat" || mode === "hybrid" ? mode : undefined;
+}
+
+/** The chat mode the Chat | Dashboard switch returns to: the active one, else the one stored. */
+function resolveLastChatMode(active: HomeLayout, stored: unknown): HomeChatMode {
+  return chatModeOf(active.mode) ?? normalizeHomeChatMode(stored);
+}
+
+/** The Projects card is always kept on Home so the person can always open a project. */
+export function isRequiredHomeWidget(type: HomeWidgetType): boolean {
+  return type === "projects";
+}
+
+/** True when removing `id` will not drop the last required widget from `items`. */
+export function canRemoveHomeWidget(items: readonly HomeLayoutItem[], id: string): boolean {
+  const target = items.find((item) => item.id === id);
+  if (!target || !isRequiredHomeWidget(target.type)) return true;
+  return items.filter((item) => item.type === target.type).length > 1;
+}
+
+export function defaultHomeLayout(mode: HomeMode = "chat"): HomeLayout {
+  const items: HomeLayoutItem[] = mode === "chat"
+    ? [
+        { id: "projects", type: "projects", size: "s" },
+        { id: "heatmap", type: "heatmap", size: "s" },
+      ]
+    : [
+        { id: "projects", type: "projects", size: "m" },
+        { id: "running", type: "running", size: "s", stacked: true },
+        { id: "prs", type: "prs", size: "s" },
+        { id: "heatmap", type: "heatmap", size: "w" },
+        { id: "clock", type: "clock", size: "s" },
+      ];
   return {
-    items: [
-      { id: "projects", type: "projects", size: "m" },
-      { id: "running", type: "running", size: "s", stacked: true },
-      { id: "prs", type: "prs", size: "s" },
-      { id: "heatmap", type: "heatmap", size: "w" },
-      { id: "clock", type: "clock", size: "s" },
-    ],
+    mode,
+    items,
     columns: 3,
     appearance: { cardOpacity: null, cardBlur: null },
     hiddenApps: [],
@@ -122,8 +172,8 @@ function clampOrNull(value: unknown, min: number, max: number): number | null {
   return Math.round(Math.min(max, Math.max(min, value)));
 }
 
-export function normalizeHomeLayout(value: unknown): HomeLayout {
-  const fallback = defaultHomeLayout();
+export function normalizeHomeLayout(value: unknown, fallbackMode: HomeMode = "dashboard"): HomeLayout {
+  const fallback = defaultHomeLayout(fallbackMode);
   if (!value || typeof value !== "object") return fallback;
   const raw = value as Record<string, unknown>;
   const seen = new Set<string>();
@@ -151,8 +201,14 @@ export function normalizeHomeLayout(value: unknown): HomeLayout {
     });
   }
   const appearance = (raw.appearance && typeof raw.appearance === "object" ? raw.appearance : {}) as Record<string, unknown>;
+  const resolvedMode = normalizeHomeMode(raw.mode, fallbackMode);
+  const resolvedItems = Array.isArray(raw.items) ? items : fallback.items;
+  const ensuredItems = resolvedItems.some((item) => item.type === "projects")
+    ? resolvedItems
+    : [{ id: seen.has("projects") ? newItemId("projects") : "projects", type: "projects" as const, size: resolvedMode === "chat" ? "s" as const : "m" as const }, ...resolvedItems];
   return {
-    items: Array.isArray(raw.items) ? items : fallback.items,
+    mode: resolvedMode,
+    items: ensuredItems,
     columns: raw.columns === 4 ? 4 : 3,
     appearance: {
       cardOpacity: clampOrNull(appearance.cardOpacity, 0, 100),
@@ -169,6 +225,8 @@ export type HomeLayouts = {
   /** The shipped default stack this store has already taken (see HOME_DEFAULT_STACK_VERSION). */
   defaultStack: number;
   activeId: string;
+  /** The chat-side mode the header's "Chat | Dashboard" switch returns to. */
+  lastChatMode?: HomeChatMode;
   presets: HomeLayoutPreset[];
 };
 
@@ -183,12 +241,13 @@ export const HOME_LAYOUT_PRESETS_MAX = 12;
 /** What a stored store may hold: the user's layouts, plus the shipped "Default". */
 export const HOME_LAYOUT_PRESETS_STORED_MAX = HOME_LAYOUT_PRESETS_MAX + 1;
 
-function defaultLayouts(): HomeLayouts {
+function defaultLayouts(mode: HomeMode = "chat"): HomeLayouts {
   return {
     version: 2,
     defaultStack: HOME_DEFAULT_STACK_VERSION,
     activeId: DEFAULT_PRESET_ID,
-    presets: [{ id: DEFAULT_PRESET_ID, name: "Default", layout: defaultHomeLayout() }],
+    lastChatMode: normalizeHomeChatMode(mode),
+    presets: [{ id: DEFAULT_PRESET_ID, name: "Default", layout: defaultHomeLayout(mode) }],
   };
 }
 
@@ -200,10 +259,16 @@ function defaultLayouts(): HomeLayouts {
  * bound counts it, and every store this build writes has the "Default" among
  * its presets.
  */
-function withShippedDefaultStack(layouts: HomeLayouts): HomeLayouts {
+function withShippedDefaultStack(layouts: HomeLayouts, mode: HomeMode = "dashboard"): HomeLayouts {
   const others = layouts.presets.filter((preset) => preset.id !== DEFAULT_PRESET_ID);
-  const shipped: HomeLayoutPreset = { id: DEFAULT_PRESET_ID, name: uniqueName("Default", others), layout: defaultHomeLayout() };
-  return { version: 2, defaultStack: HOME_DEFAULT_STACK_VERSION, activeId: DEFAULT_PRESET_ID, presets: [shipped, ...others] };
+  const shipped: HomeLayoutPreset = { id: DEFAULT_PRESET_ID, name: uniqueName("Default", others), layout: defaultHomeLayout(mode) };
+  return {
+    version: 2,
+    defaultStack: HOME_DEFAULT_STACK_VERSION,
+    activeId: DEFAULT_PRESET_ID,
+    lastChatMode: layouts.lastChatMode ?? normalizeHomeChatMode(mode),
+    presets: [shipped, ...others],
+  };
 }
 
 /** The layouts the user saved themselves: every preset but the shipped "Default" one. */
@@ -238,7 +303,7 @@ function storedDefaultStack(stored: unknown): number {
  */
 export function normalizeHomeLayouts(stored: unknown, legacy?: unknown): HomeLayouts {
   if (stored && typeof stored === "object" && Array.isArray((stored as { presets?: unknown }).presets)) {
-    const raw = stored as { activeId?: unknown; presets: unknown[] };
+    const raw = stored as { activeId?: unknown; lastChatMode?: unknown; presets: unknown[] };
     const seen = new Set<string>();
     const presets: HomeLayoutPreset[] = [];
     for (const entry of raw.presets) {
@@ -247,26 +312,32 @@ export function normalizeHomeLayouts(stored: unknown, legacy?: unknown): HomeLay
       const id = typeof preset.id === "string" && preset.id ? preset.id.slice(0, 64) : null;
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      presets.push({ id, name: cleanPresetName(preset.name) ?? "Untitled", layout: normalizeHomeLayout(preset.layout) });
+      // Existing saved presets without an explicit `mode` stay on Dashboard (zero disruption).
+      presets.push({ id, name: cleanPresetName(preset.name) ?? "Untitled", layout: normalizeHomeLayout(preset.layout, "dashboard") });
     }
     if (presets.length > 0) {
       const activeId = typeof raw.activeId === "string" && seen.has(raw.activeId) ? raw.activeId : presets[0]!.id;
       const stack = storedDefaultStack(stored);
-      const layouts: HomeLayouts = { version: 2, defaultStack: Math.max(1, stack), activeId, presets };
-      return stack >= HOME_DEFAULT_STACK_VERSION ? layouts : withShippedDefaultStack(layouts);
+      const active = presets.find((preset) => preset.id === activeId)?.layout ?? presets[0]!.layout;
+      const lastChatMode = resolveLastChatMode(active, raw.lastChatMode);
+      const layouts: HomeLayouts = { version: 2, defaultStack: Math.max(1, stack), activeId, lastChatMode, presets };
+      return stack >= HOME_DEFAULT_STACK_VERSION ? layouts : withShippedDefaultStack(layouts, active.mode);
     }
   }
   // Nothing usable in version 2. The version 1 layout is this computer's own
-  // arrangement: it becomes a preset, and the shipped stack opens the page.
+  // arrangement: it becomes a preset, and the shipped stack opens on Dashboard
+  // so existing users never lose their widget home unexpectedly.
   if (legacy != null) {
     return withShippedDefaultStack({
       version: 2,
       defaultStack: 1,
       activeId: DEFAULT_PRESET_ID,
-      presets: [{ id: "previous", name: "Previous layout", layout: normalizeHomeLayout(legacy) }],
-    });
+      lastChatMode: "chat",
+      presets: [{ id: "previous", name: "Previous layout", layout: normalizeHomeLayout(legacy, "dashboard") }],
+    }, "dashboard");
   }
-  return defaultLayouts();
+  // Brand-new users (no prior Home layout saved) default to Chat Focus.
+  return defaultLayouts("chat");
 }
 
 function parseStored(key: string): unknown {
@@ -444,8 +515,12 @@ type HomeLayoutStore = {
   layout: HomeLayout;
   presets: HomeLayoutPreset[];
   activeId: string;
+  /** The last chat-oriented mode ("chat" or "hybrid") for the header's Chat | Dashboard switch. */
+  lastChatMode: HomeChatMode;
   editing: boolean;
   setEditing: (editing: boolean) => void;
+  setMode: (mode: HomeMode) => void;
+  switchChatDashboard: (tab: "chat" | "dashboard") => void;
   moveCell: (fromId: string, toId: string, side: "before" | "after") => void;
   nudgeCell: (id: string, delta: -1 | 1) => void;
   resize: (id: string, size: HomeWidgetSize) => void;
@@ -476,28 +551,39 @@ type HomeLayoutStore = {
 };
 
 export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
-  const save = (presets: HomeLayoutPreset[], activeId: string) => {
-    const layouts: HomeLayouts = { version: 2, defaultStack: HOME_DEFAULT_STACK_VERSION, activeId, presets };
+  const save = (presets: HomeLayoutPreset[], activeId: string, nextLastChatMode?: HomeChatMode) => {
+    const active = (presets.find((preset) => preset.id === activeId) ?? presets[0]!).layout;
+    const lastChatMode: HomeChatMode = nextLastChatMode ?? chatModeOf(active.mode) ?? get().lastChatMode;
+    const layouts: HomeLayouts = { version: 2, defaultStack: HOME_DEFAULT_STACK_VERSION, activeId, lastChatMode, presets };
     writeStoredLayouts(layouts);
-    set({ presets, activeId, layout: activeLayout(layouts) });
+    set({ presets, activeId, layout: active, lastChatMode });
   };
-  const commit = (layout: HomeLayout) => {
+  const commit = (layout: HomeLayout, nextLastChatMode?: HomeChatMode) => {
     const { presets, activeId } = get();
-    save(presets.map((preset) => (preset.id === activeId ? { ...preset, layout } : preset)), activeId);
+    save(presets.map((preset) => (preset.id === activeId ? { ...preset, layout } : preset)), activeId, nextLastChatMode);
   };
   const withItems = (items: HomeLayoutItem[]) => commit({ ...get().layout, items });
-  const initial = typeof window === "undefined" ? defaultLayouts() : readStoredLayouts();
+  const initial = typeof window === "undefined" ? defaultLayouts("chat") : readStoredLayouts();
+  const initialActive = activeLayout(initial);
+  const initialLastChatMode = resolveLastChatMode(initialActive, initial.lastChatMode);
   return {
-    layout: activeLayout(initial),
+    layout: initialActive,
     presets: initial.presets,
     activeId: initial.activeId,
+    lastChatMode: initialLastChatMode,
     editing: false,
     setEditing: (editing) => set({ editing }),
+    setMode: (mode) => commit({ ...get().layout, mode }, chatModeOf(mode)),
+    switchChatDashboard: (tab) => {
+      const target: HomeMode = tab === "dashboard" ? "dashboard" : get().lastChatMode;
+      commit({ ...get().layout, mode: target }, chatModeOf(target));
+    },
     moveCell: (fromId, toId, side) => withItems(moveCell(get().layout.items, fromId, toId, side)),
     nudgeCell: (id, delta) => withItems(nudgeCell(get().layout.items, id, delta)),
     resize: (id, size) => withItems(get().layout.items.map((item) => (item.id === id ? { ...item, size } : item))),
     remove: (id) => {
       const items = get().layout.items;
+      if (!canRemoveHomeWidget(items, id)) return;
       const index = items.findIndex((item) => item.id === id);
       if (index < 0) return;
       const removed = items[index]!;
@@ -517,7 +603,7 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
         return shrink ? { ...item, size: shrink.size } : item;
       });
       const replaceAt = options?.replaceId ? items.findIndex((item) => item.id === options.replaceId) : -1;
-      if (replaceAt >= 0) {
+      if (replaceAt >= 0 && canRemoveHomeWidget(items, items[replaceAt]!.id)) {
         const replaced = items[replaceAt]!;
         items = items.filter((item) => item.id !== replaced.id);
         // The new widget takes the replaced one's place; its stack stays under it.
@@ -556,7 +642,7 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
       const hidden = get().layout.hiddenApps.filter((entry) => entry !== app);
       commit({ ...get().layout, hiddenApps: shown ? hidden : [...hidden, app] });
     },
-    reset: () => commit(defaultHomeLayout()),
+    reset: () => commit(defaultHomeLayout(get().layout.mode)),
     switchPreset: (id) => {
       const { presets, activeId } = get();
       if (id !== activeId && presets.some((preset) => preset.id === id)) save(presets, id);
@@ -595,5 +681,148 @@ export const useHomeLayoutStore = create<HomeLayoutStore>((set, get) => {
 /** Another window saved layouts: show what it saved (edit mode stays as it is here). */
 export function reloadHomeLayoutsFromStorage(): void {
   const layouts = readStoredLayouts();
-  useHomeLayoutStore.setState({ presets: layouts.presets, activeId: layouts.activeId, layout: activeLayout(layouts) });
+  const active = activeLayout(layouts);
+  useHomeLayoutStore.setState({
+    presets: layouts.presets,
+    activeId: layouts.activeId,
+    layout: active,
+    lastChatMode: resolveLastChatMode(active, layouts.lastChatMode),
+  });
+}
+
+type HomeComposerDraftStore = {
+  ownerUserId: string | null;
+  draft: string;
+  /** Files the composer already saved, as the refs a Work draft holds. */
+  attachments: AgentChatFileRef[];
+  setDraft: (next: string) => void;
+  setAttachments: (updater: AgentChatFileRef[] | ((current: AgentChatFileRef[]) => AgentChatFileRef[])) => void;
+  syncOwner: (userId: string | null) => void;
+};
+
+/** The Home draft kept across a same-tab redirect (the web's GitHub connect): this tab only, minutes only, its account only. */
+const REDIRECT_DRAFT_KEY = "ade.home.composerDraft.redirect.v1";
+const REDIRECT_DRAFT_TTL_MS = 20 * 60_000;
+/** Base64 characters of held files the redirect carries: well under a tab's session storage. */
+const REDIRECT_HELD_MAX_CHARS = 3_000_000;
+
+/** `held`: the bytes of files kept on this device, which the web holds in memory only. */
+type RedirectDraft = { userId: string; draft: string; attachments: AgentChatFileRef[]; held: CarriedHeldAttachment[]; at: number };
+
+/**
+ * Takes the draft a redirect kept for `userId` (once), or null. Another
+ * account's live draft stays for that account; an unreadable or expired one
+ * is dropped.
+ */
+function takeRedirectDraft(userId: string | null): RedirectDraft | null {
+  if (!userId) return null;
+  try {
+    const raw = window.sessionStorage.getItem(REDIRECT_DRAFT_KEY);
+    if (!raw) return null;
+    const kept = liveRedirectDraft(raw);
+    if (kept && kept.userId !== userId) return null;
+    window.sessionStorage.removeItem(REDIRECT_DRAFT_KEY);
+    return kept;
+  } catch {
+    return null;
+  }
+}
+
+/** The stored redirect draft if it reads and hasn't run out, else null. */
+function liveRedirectDraft(raw: string): RedirectDraft | null {
+  let parsed: Partial<RedirectDraft> | null;
+  try {
+    parsed = JSON.parse(raw) as Partial<RedirectDraft> | null;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed.userId !== "string" || typeof parsed.draft !== "string" || typeof parsed.at !== "number") return null;
+  if (Date.now() - parsed.at > REDIRECT_DRAFT_TTL_MS) return null;
+  return {
+    userId: parsed.userId,
+    draft: parsed.draft,
+    attachments: Array.isArray(parsed.attachments) ? parsed.attachments : [],
+    held: Array.isArray(parsed.held) ? parsed.held : [],
+    at: parsed.at,
+  };
+}
+
+/**
+ * Keeps an unsent Home prompt and attached files alive if Home temporarily
+ * unmounts (e.g., creating or cloning a project via the picker), while still
+ * clearing automatically when the signed-in account changes or signs out.
+ * A same-tab redirect (the web's GitHub connect) keeps it through the reload
+ * (`keepHomeComposerDraftForRedirect`); the first owner read after the reload
+ * takes it back for the same account only.
+ */
+export const useHomeComposerDraftStore = create<HomeComposerDraftStore>((set) => ({
+  ownerUserId: null,
+  draft: "",
+  attachments: [],
+  setDraft: (draft) => set({ draft }),
+  setAttachments: (updater) => set((state) => ({
+    attachments: typeof updater === "function" ? updater(state.attachments) : updater,
+  })),
+  syncOwner: (userId) => set((state) => {
+    if (state.ownerUserId === userId) return state;
+    if (state.ownerUserId === null) {
+      const kept = state.draft || state.attachments.length ? null : takeRedirectDraft(userId);
+      if (!kept) return { ownerUserId: userId };
+      restoreCarriedHeldAttachments(kept.held);
+      return { ownerUserId: userId, draft: kept.draft, attachments: kept.attachments };
+    }
+    return { ownerUserId: userId, draft: "", attachments: [] };
+  }),
+}));
+
+// A Home prompt no pane took goes back on Home, always: into an empty box, or
+// under what was typed since, its file references renumbered for the merged
+// list. Nothing waits on a toast the person might miss.
+subscribeHomePromptHandoffExpired((handoff) => {
+  const store = useHomeComposerDraftStore.getState();
+  const typed = store.draft.trim().length > 0 || store.attachments.length > 0;
+  const merged = mergeAttachments(store.attachments, [...handoff.attachments]);
+  const restoredText = renumberAttachmentTokens(handoff.text, handoff.attachments, merged);
+  store.setAttachments(merged);
+  store.setDraft(store.draft.trim() ? `${store.draft}\n\n${restoredText}` : restoredText);
+  showToast({
+    tone: "warning",
+    title: "Your prompt didn't send",
+    message: typed ? "It's back on Home, under what you typed." : "It's back on Home.",
+  });
+});
+
+// A sign-out or another account drops the kept draft and its file bytes. The
+// first account read after the reload (from unknown, or from signed out) keeps
+// it for that account to take back.
+onAccountScope((_next, previous) => {
+  if (previous) dropHomeComposerDraftForRedirect();
+});
+
+/** The redirect didn't happen after all: nothing to bring back. */
+export function dropHomeComposerDraftForRedirect(): void {
+  try {
+    window.sessionStorage.removeItem(REDIRECT_DRAFT_KEY);
+  } catch {
+    // Nothing kept.
+  }
+}
+
+/** Before a same-tab redirect: keeps the Home draft for this account until the page comes back. */
+export function keepHomeComposerDraftForRedirect(): void {
+  const { ownerUserId, draft, attachments } = useHomeComposerDraftStore.getState();
+  if (!ownerUserId || (!draft.trim() && attachments.length === 0)) return;
+  const kept: RedirectDraft = { userId: ownerUserId, draft, attachments, held: [], at: Date.now() };
+  const held = heldAttachmentsToCarry(attachments.map((attachment) => attachment.path), REDIRECT_HELD_MAX_CHARS);
+  try {
+    window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify({ ...kept, held }));
+    return;
+  } catch {
+    // Too big with the files' bytes: keep the rest, and those files say to attach them again.
+  }
+  try {
+    if (held.length > 0) window.sessionStorage.setItem(REDIRECT_DRAFT_KEY, JSON.stringify(kept));
+  } catch {
+    // No session storage: the draft can't outlive the redirect.
+  }
 }

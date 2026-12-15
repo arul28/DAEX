@@ -410,6 +410,7 @@ struct CloudPhoneAccount: Decodable, Equatable {
 
   struct EarnedHours: Decodable, Equatable {
     let leftMilli: Int
+    let usedThisPeriodMilli: Int?
   }
 
   struct FreePlan: Decodable, Equatable {
@@ -1524,7 +1525,7 @@ extension SyncService {
         // Reconcile lost/timed-out wake answers (e.g. a slow wake-update) against the computer's live state.
         let retryable: Bool
         switch startFailure {
-        case .transport, .server(524, _), .refused("try_again", _): retryable = true
+        case .transport, .server(524, _), .refused("try_again", _, _): retryable = true
         default: retryable = false
         }
         if retryable, case .found(let after) = await Self.cloudOwnRead(client, instanceId: box.id), after.isAwake || after.isComingUp {
@@ -1544,7 +1545,7 @@ extension SyncService {
           : "This account has no \(Brand.cloudName) access, so \(name) can't wake.")
       case .unauthorized: return .failed("\(Brand.cloudName) did not accept this sign-in. Sign in again to wake \(name).")
       // The server said no and why (blocked, out of hours, too many awake): its sentence.
-      case .refused(_, let message): return .failed(message)
+      case .refused(_, let message, _): return .failed(message)
       case .computerLimit(let limit): return .failed(limit.headline)
       case .inviteRefused(_, let message): return .failed(message)
       case .transport: return .failed("\(Brand.cloudName) did not answer. Check the connection and try again.")

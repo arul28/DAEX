@@ -387,6 +387,8 @@ export type MacDesktopOpenResult = {
   message?: string | null;
   /** Windows private seat: the lane-private browser profile the driver added. */
   profileDir?: string | null;
+  /** Linux: the app is a Chromium-family browser (it speaks the DevTools protocol). */
+  chromium?: boolean;
   /** Windows: the executable the target resolved to (App Paths), or null. */
   resolvedPath?: string | null;
 };
@@ -400,6 +402,14 @@ export type LaneScreenOpenResult = {
   laneId: string;
   appName: string | null;
   windows: Array<{ id: number; title: string | null }>;
+  /**
+   * Linux, with `remoteDebugging` only: the lane browser's profile, whose
+   * `DevToolsActivePort` names its loopback CDP port. The brain reads it to
+   * attach the chat and never passes it on.
+   */
+  devToolsProfileDir?: string;
+  /** The chat's `daex browser` commands now drive this page over CDP. */
+  browserAttached?: boolean;
 };
 
 /** `ade screen focus|minimize|close --window <id>`. Windows hosts only. */
@@ -488,11 +498,13 @@ export type MacDesktopElement = {
 };
 
 export type MacDesktopObservation = {
+  /** Sample of the live capture, absent without a matching stream. */
+  frameHash?: string;
   id: string;
   laneId: string;
   capturedAt: string;
   /** Host-absolute path to the screenshot. Opaque to clients. */
-  screenshotPath: string;
+  screenshotPath: string | null;
   /** Host-absolute path to the numbered element map, when `--map` was asked. */
   mapPath: string | null;
   /**
@@ -542,6 +554,7 @@ export type MacDesktopObservation = {
 export type MacDesktopWalkStop = "timeout" | "stalled" | "node_cap" | "limit";
 
 export type MacDesktopObserveArgs = {
+  includeScreenshot?: boolean;
   laneId: string;
   /** Limit the tree to one parked window instead of the whole display. */
   windowId?: number | null;
@@ -1878,7 +1891,7 @@ export type DesktopSeatProvider = {
     windowId: number | null;
     limit: number;
     map: boolean;
-    screenshotPath: string;
+    screenshotPath: string | null;
     mapPath?: string;
     caption?: string;
   }): Promise<DesktopSeatReply>;

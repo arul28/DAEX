@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
-  ArrowsOut,
   CaretDown,
   Check,
+  CheckCircle,
   CircleNotch,
-  Desktop,
   FolderSimple,
   Plus,
-  X,
   GithubLogo,
 } from "@phosphor-icons/react";
 import {
@@ -19,19 +17,20 @@ import {
 } from "../../../shared/types";
 import { ONBOARDING_CHAT_WINDOW_DAYS, ONBOARDING_CHAT_WINDOW_MS } from "../../../shared/onboardingChatWindow";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
-import { DAEX_IPHONE_APP_URL } from "../../../shared/productLinks";
 import { extractError, relativeWhen } from "../../lib/format";
 import { arePathsEqual } from "../../lib/pathUtils";
 import { RECENT_PROJECTS_CHANGED_EVENT } from "../../lib/recentProjectsEvents";
+import { rememberFirstRunPreferredProject } from "../../lib/homePromptHandoff";
 import { chatImportKey, queueChatImports } from "../../onboarding/pendingChatImports";
 import { requestAddProject } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
 import { ProviderLogo } from "../shared/ProviderLogos";
-import { AdeQrCode } from "../ui/AdeQrCode";
-import { Dialog } from "../ui/dialog";
 import { Banner, noticeKindModel, type NoticeKind } from "../ui/notice";
 import { PortalContainerContext } from "../ui/portalContainer";
 import { FirstRunChatPicker, type ChatListState } from "./FirstRunChatPicker";
+import { FirstRunGithubStrip, useFirstRunGithub, type FirstRunGithubStripHandle } from "./FirstRunGithubStrip";
+import { accountInitials, useAccountStatus } from "../../lib/account";
+import type { AdeAccountStatus } from "../../../shared/types";
 import { firstRunAgents } from "./firstRunAgentModel";
 import "./firstRun.css";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -82,8 +81,7 @@ export function FirstRunWelcome({
         <em>One</em> app that runs <span className="ade-fr-everywhere">everywhere</span>.
       </h1>
       <p className="ade-fr-lede">
-        Run Claude, Codex, Cursor and more side by side, from your computer or your phone. No subscription
-        yet? Start with a free model.
+        Run Claude, Codex and more side by side on your computer or phone. Start with a free model.
       </p>
       <ul className="ade-fr-providers" aria-label={`Coding agents ${BRAND.NAME} runs`}>
         {agents.map((agent, index) => (
@@ -137,16 +135,16 @@ type DiscoveryState =
   | { phase: "ready"; machineName: string; projects: OnboardingProjectCandidate[] }
   | { phase: "unavailable" };
 
-function pluralize(count: number, one: string, many: string): string {
+export function pluralize(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`;
 }
 
-function folderName(folder: string): string {
+export function folderName(folder: string): string {
   return basenameCrossPlatform(folder) || folder;
 }
 
 /** A chosen folder as-is, where the app cannot resolve it to its project (the browser preview). */
-function folderCandidate(rootPath: string): OnboardingProjectCandidate {
+export function folderCandidate(rootPath: string): OnboardingProjectCandidate {
   return {
     rootPath,
     name: folderName(rootPath),
@@ -161,8 +159,12 @@ function folderCandidate(rootPath: string): OnboardingProjectCandidate {
   };
 }
 
-/** What setup added: every root, in the order shown. `fromGithub`: open Home's Add project window next. */
-export type FirstRunResult = { rootPaths: string[]; fromGithub?: boolean };
+/**
+ * What setup added: every root, in the order shown. `fromGithub`: open Home's
+ * Add project window next. `skipped`: the person left with nothing chosen
+ * (Skip, or Continue with no project), which the funnel counts as a skip.
+ */
+export type FirstRunResult = { rootPaths: string[]; fromGithub?: boolean; skipped?: boolean };
 
 /**
  * Adds the chosen projects to this computer's recent projects and queues the
@@ -194,26 +196,28 @@ export async function addFirstRunProjects(
 }
 
 /**
- * Where setup lands. A first run opens the project worked on last, where the
- * guided tour starts with a first message ready to send; with none added it
- * stays on Home. A replay over an open project keeps it open and adds the new
- * ones as tabs beside it, unopened. "Open a project from GitHub" goes to Home
- * and its Add project window instead.
+ * Where setup lands. A first run stays directly on Chat-First Home with the
+ * top imported project pre-selected in the Project Picker (no abrupt project
+ * jump). A replay over an open project keeps it open and adds the new ones as
+ * tabs beside it, unopened. "Open from GitHub" goes to Home and its
+ * Add project window instead.
  */
-export function showFirstRunProjects(result: FirstRunResult): void {
+export function showFirstRunProjects(result: FirstRunResult, options?: { landOnHome?: boolean }): void {
   const store = useAppStore.getState();
   if (result.fromGithub) {
     if (store.project) store.openNewTab();
     requestAddProject();
     return;
   }
-  const first = result.rootPaths[0];
-  if (!first) return;
-  if (!store.project) {
-    // A project that can't open says so itself; Home stays, with it in the list.
-    void store.switchProjectToPath(first).catch(() => undefined);
+  const first = result.rootPaths[0] ?? null;
+  if (options?.landOnHome || !store.project || store.showWelcome) {
+    if (first) rememberFirstRunPreferredProject(first);
+    if (options?.landOnHome && store.project && !store.showWelcome) {
+      store.openNewTab();
+    }
     return;
   }
+  if (!first) return;
   store.setOpenProjectTabRoots((current) => [
     ...current,
     ...result.rootPaths.filter((rootPath) => !current.some((open) => arePathsEqual(open, rootPath))),
@@ -245,6 +249,11 @@ export function FirstRunProjects({
 
   const [error, setError] = useState<{ message: string; kind: NoticeKind } | null>(null);
   const [discoveryRetry, setDiscoveryRetry] = useState(0);
+  const { status: accountStatus } = useAccountStatus();
+  const github = useFirstRunGithub({ signedUpWithGithub: accountStatus.provider === "github" });
+  const githubStripRef = useRef<FirstRunGithubStripHandle | null>(null);
+  /** "Open from GitHub" before GitHub is connected: the line that points up at Connect GitHub. */
+  const [githubCue, setGithubCue] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -358,9 +367,6 @@ export function FirstRunProjects({
     loadChats(rootPath);
   }, [loadChats]);
   const closePicker = useCallback(() => setPickerRoot(null), []);
-  const [qrOpen, setQrOpen] = useState(false);
-  const openQr = useCallback(() => setQrOpen(true), []);
-  const closeQr = useCallback(() => setQrOpen(false), []);
 
   const allSelected = addable.length > 0 && chosen.length === addable.length;
   const toggleAll = useCallback(() => {
@@ -400,7 +406,7 @@ export function FirstRunProjects({
   const finish = useCallback(async (fromGithub = false) => {
     const next = fromGithub ? { fromGithub } : {};
     if (!chosen.length && !importingInAde.length) {
-      onDone({ rootPaths: [], ...next });
+      onDone({ rootPaths: [], ...next, ...(fromGithub ? {} : { skipped: true }) });
       return;
     }
     setBusy(true);
@@ -420,16 +426,42 @@ export function FirstRunProjects({
     0,
   );
   const laneTotal = chosen.reduce((sum, project) => sum + project.laneCount, 0);
+  const hasWork = chosen.length > 0 || importingInAde.length > 0;
+  const anyRecentChats = projects.some((project) => project.recentChatCount > 0);
+  // One purple button per card: Connect GitHub leads while GitHub is missing
+  // and nothing is picked; otherwise the bottom button does.
+  const githubLeads = github.state === "not_connected" && !hasWork;
+
+  // Before GitHub is connected there are no repositories to open: stay on
+  // this card and point at Connect GitHub instead of leaving setup.
+  const openFromGithub = useCallback(() => {
+    if (github.state === "not_connected") {
+      setGithubCue(true);
+      githubStripRef.current?.cue();
+      return;
+    }
+    void finish(true);
+  }, [finish, github.state]);
+  useEffect(() => {
+    if (github.state !== "not_connected") setGithubCue(false);
+  }, [github.state]);
 
   return (
     <div ref={cardRef} className="ade-glass-card ade-fr-projects" data-testid="first-run-projects">
-      <header className="ade-fr-head">
-        <span className="ade-fr-eyebrow">{machineName ? `Set up ${machineName}` : "Set up this computer"}</span>
-        <h1 className="ade-fr-title">Bring your projects in</h1>
-        <p className="ade-fr-sub">
-          {BRAND.NAME} found these on this computer. Pick the ones you want to work on. You can bring their recent chats too.
-        </p>
+      <header className="ade-fr-head ade-fr-project-head">
+        <span className="ade-glass-mark">
+          <AdeWordmark draggable={false} />
+        </span>
+        <div>
+          <h1 className="ade-fr-title">Choose your projects</h1>
+          <p className="ade-fr-sub">
+            Add projects from {machineName || "this computer"}.{anyRecentChats ? " Recent chats are optional." : ""}
+          </p>
+        </div>
+        {accountStatus.signedIn ? <SignedInPill status={accountStatus} /> : null}
       </header>
+
+      <FirstRunGithubStrip ref={githubStripRef} github={github} primary={githubLeads} />
 
       <section className="ade-fr-list" aria-label="Projects found on this computer">
         <div className="ade-fr-list-head">
@@ -473,7 +505,7 @@ export function FirstRunProjects({
           {discovery.phase === "ready" && !projects.length ? (
             <div className="ade-fr-empty">
               <FolderSimple size={18} />
-              <span>Choose a folder with a git repository to start.</span>
+              <span>Choose a folder with a Git repository.</span>
             </div>
           ) : null}
         </div>
@@ -481,16 +513,22 @@ export function FirstRunProjects({
         <div className="ade-fr-adds">
           <button type="button" className="ade-fr-add" onClick={() => void addFolder()} disabled={busy}>
             <Plus size={13} weight="bold" />
-            Add another folder
+            Add a folder
           </button>
-          <button type="button" className="ade-fr-add" onClick={() => void finish(true)} disabled={busy}>
+          <button
+            type="button"
+            className="ade-fr-add"
+            onClick={openFromGithub}
+            disabled={busy || github.state === "loading"}
+          >
             <GithubLogo size={14} />
-            Open a project from GitHub
+            Open from GitHub
           </button>
+          {githubCue ? (
+            <span className="ade-fr-github-cue" role="status">Connect GitHub above to browse your repos</span>
+          ) : null}
         </div>
       </section>
-
-      <DevicesStrip onExpandQr={openQr} />
 
       {error ? (
         <Banner
@@ -506,35 +544,75 @@ export function FirstRunProjects({
       ) : null}
 
       <footer className="ade-fr-foot">
-        <button type="button" className="ade-glass-link" onClick={onSkip} disabled={busy}>
-          Skip
-        </button>
+        {/* Skip sits beside the primary only when that primary adds something. */}
+        {hasWork ? (
+          <button type="button" className="ade-glass-link" onClick={onSkip} disabled={busy}>
+            Skip for now
+          </button>
+        ) : null}
         <span className="ade-fr-summary" aria-live="polite">
           {[
-            chosen.length ? pluralize(chosen.length, "project", "projects") : null,
             laneTotal ? pluralize(laneTotal, "lane", "lanes") : null,
             chatTotal ? `${pluralize(chatTotal, "chat", "chats")} to import` : null,
           ].filter(Boolean).join(" · ") || null}
         </span>
-        <button
-          type="button"
-          className="ade-glass-primary ade-fr-cta"
-          onClick={() => void finish()}
-          disabled={busy || discovery.phase === "loading"}
-        >
-          {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
-          {chosen.length ? `Add ${pluralize(chosen.length, "project", "projects")}` : `Open ${BRAND.NAME}`}
-          {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
-        </button>
+        {githubLeads ? (
+          <button
+            type="button"
+            className="ade-glass-secondary ade-fr-cta ade-fr-cta--quiet"
+            onClick={() => void finish()}
+            disabled={busy}
+          >
+            Continue to {BRAND.NAME}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="ade-glass-primary ade-fr-cta"
+            onClick={() => void finish()}
+            disabled={busy || discovery.phase === "loading"}
+          >
+            {busy ? <CircleNotch size={15} weight="bold" className="animate-spin" /> : null}
+            {chosen.length ? `Open ${pluralize(chosen.length, "project", "projects")}` : `Continue to ${BRAND.NAME}`}
+            {busy ? null : <ArrowRight size={16} weight="bold" className="ade-glass-primary-arrow" />}
+          </button>
+        )}
       </footer>
 
-      <PhoneQrLightbox open={qrOpen} onClose={closeQr} container={gateEl} />
     </div>
   );
 }
 
+/**
+ * Who is signed in, at the top right of "Choose your projects": the avatar
+ * (or initials), the name or email, and a green check.
+ */
+function SignedInPill({ status }: { status: AdeAccountStatus }) {
+  // The URL that failed to load, so a new picture is tried again.
+  const [failedImage, setFailedImage] = useState<string | null>(null);
+  const label = status.name?.trim() || status.email?.trim() || "Signed in";
+  const image = status.imageUrl && status.imageUrl !== failedImage ? status.imageUrl : null;
+  return (
+    <span
+      className="ade-fr-account"
+      data-testid="first-run-account"
+      title={status.email ? `Signed in as ${status.email}` : "Signed in"}
+    >
+      <span className="ade-fr-account-avatar" aria-hidden="true">
+        {image ? (
+          <img src={image} alt="" draggable={false} referrerPolicy="no-referrer" onError={() => setFailedImage(image)} />
+        ) : (
+          accountInitials(status)
+        )}
+      </span>
+      <span className="ade-fr-account-name">{label}</span>
+      <CheckCircle size={15} weight="fill" className="ade-fr-account-check" aria-label="Signed in" />
+    </span>
+  );
+}
+
 /** The line over the projects list: still looking, none, all already in ADE, or how many are new. */
-function listHeadline(loading: boolean, found: number, addable: number, inAde: number): string {
+export function listHeadline(loading: boolean, found: number, addable: number, inAde: number): string {
   if (loading) return "Looking for your projects…";
   if (!found) return "No projects found yet";
   if (!addable) return inAde === 1 ? `Your project is already in ${BRAND.NAME}` : `All ${inAde} of your projects are already in ${BRAND.NAME}`;
@@ -548,7 +626,7 @@ function listHeadline(loading: boolean, found: number, addable: number, inAde: n
  * the list, discovery's count stands in; once read, the list is the truth
  * (it drops empty and ADE-made sessions discovery's quick count includes).
  */
-function importCounts(
+export function importCounts(
   project: OnboardingProjectCandidate,
   chatList: ChatListState | undefined,
   excluded: ReadonlySet<string> | undefined,
@@ -563,7 +641,7 @@ function importCounts(
   return { total: project.recentChatCount, included: project.recentChatCount - (excluded?.size ?? 0) };
 }
 
-function ProjectRow({
+export function ProjectRow({
   project,
   checked,
   importing,
@@ -614,7 +692,7 @@ function ProjectRow({
       className="ade-fr-row"
       data-checked={checked ? "true" : undefined}
       data-in-ade={project.inAde ? "true" : undefined}
-      style={{ animationDelay: `${Math.min(index, 8) * 35}ms` }}
+      style={{ animationDelay: `${Math.min(index, 6) * 22}ms` }}
     >
       <button
         type="button"
@@ -689,9 +767,9 @@ function ProjectRow({
             <span className="ade-fr-import-label">
               {importOn
                 ? narrowed
-                  ? `Importing ${included} of ${chatsLabel}`
-                  : `Importing ${chatsLabel}`
-                : `Import ${chatsLabel}?`}
+                  ? `${included} of ${chatsLabel}`
+                  : `${chatsLabel} selected`
+                : `Import ${chatsLabel}`}
             </span>
             <CaretDown size={10} weight="bold" className="ade-fr-import-caret" aria-hidden="true" />
           </button>
@@ -742,96 +820,3 @@ function useProjectIcon(rootPath: string): string | null {
   return icon;
 }
 
-const PHONE_QR_TITLE = `Install ${BRAND.NAME} on your iPhone`;
-
-/**
- * The cross-machine half of tier one, shown to everyone: ADE is the same on
- * every device you sign in to. A QR for the phone (click for a bigger one),
- * one line for a computer.
- */
-function DevicesStrip({ onExpandQr }: { onExpandQr: () => void }) {
-  return (
-    <section className="ade-fr-devices" aria-label="Your other devices">
-      <div className="ade-fr-device">
-        <button
-          type="button"
-          className="ade-fr-qr"
-          aria-label={`Show a larger QR code for ${BRAND.NAME} on iPhone`}
-          title="Show larger"
-          onClick={onExpandQr}
-        >
-          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={58} />
-          <span className="ade-fr-qr-zoom" aria-hidden="true">
-            <ArrowsOut size={11} weight="bold" />
-          </span>
-        </button>
-        <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">Your phone</span>
-          <span className="ade-fr-device-sub">Scan to get {BRAND.NAME} for iPhone.</span>
-        </span>
-      </div>
-      <div className="ade-fr-device">
-        <span className="ade-fr-device-glyph">
-          <Desktop size={20} weight="duotone" />
-        </span>
-        <span className="ade-fr-device-text">
-          <span className="ade-fr-device-title">Another computer</span>
-          <span className="ade-fr-device-sub">Sign in to {BRAND.NAME} there. Its chats and lanes show up here.</span>
-        </span>
-      </div>
-    </section>
-  );
-}
-
-/**
- * The phone QR, big enough to scan from across a desk, in a pane of the
- * gate's own glass. The shared `Dialog` (portalled into the gate, so it draws
- * over the card with the gate's tokens) owns the scrim, the focus trap and
- * Escape; setup's Escape-to-skip leaves keys from an open dialog alone.
- */
-function PhoneQrLightbox({
-  open,
-  onClose,
-  container,
-}: {
-  open: boolean;
-  onClose: () => void;
-  /** The gate root. */
-  container: HTMLElement | null;
-}) {
-  const closeRef = useRef<HTMLButtonElement | null>(null);
-  return (
-    <Dialog
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) onClose();
-      }}
-      title={`${BRAND.NAME} for iPhone`}
-      hideHeader
-      hideClose
-      container={container}
-      initialFocusRef={closeRef}
-      width={292}
-      bodyPadding={false}
-      scrollBody={false}
-      panelClassName="ade-fr-qr-panel"
-      // The gate's glass pane (`firstRunDevices.css`) instead of the dialog's card material.
-      material="none"
-      panelStyle={{ overflow: "visible" }}
-      bodyStyle={{ overflow: "visible" }}
-    >
-      <div className="ade-fr-qr-content">
-        <button ref={closeRef} type="button" className="ade-fr-qr-close" aria-label="Close" onClick={onClose}>
-          <X size={13} weight="bold" />
-        </button>
-        <span className="ade-fr-qr-big">
-          <AdeQrCode value={DAEX_IPHONE_APP_URL} title={PHONE_QR_TITLE} size={196} />
-        </span>
-        <span className="ade-fr-qr-caption">
-          <span className="ade-fr-device-title">{BRAND.NAME} for iPhone</span>
-          <span className="ade-fr-device-sub">Point your iPhone camera at the code to install it.</span>
-        </span>
-      </div>
-    </Dialog>
-  );
-}

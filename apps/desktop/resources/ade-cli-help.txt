@@ -506,11 +506,12 @@ Pull requests
     $ daex prs list-open --text                     List every open GitHub PR in the repo, keyed by head branch
     $ daex prs create --lane <lane> --base main     Open a GitHub PR from a lane; prints GitHub + DAEX URLs
                                                     --lane takes the lane's id or name; inside a lane it defaults to it
-    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file pr.md
+    $ daex prs create --lane <lane> --title "fix(web): new chats no longer spike CPU" --body-file <temp>/pr.md
+                                                    <temp> = the OS temp folder: a new file in the lane makes create refuse.
                                                     The text: "## Why", "## What changed", "## Evidence", "## Not checked".
                                                     Proof cited in it (![caption](ade-proof://<id>), or a proof-compare
                                                     block) is uploaded into the text. Prints what a reader will miss.
-    $ daex prs body <pr> --body-file pr.md          Replace the PR text; same upload and same notes (--file works too)
+    $ daex prs body <pr> --body-file <temp>/pr.md   Replace the PR text; same upload and same notes (--file works too)
     $ daex prs create --lane <lane> --label ready --label ship
                                                     Add labels once it exists (repeat, or a,b)
     $ daex prs create --lane <lane> --close-linear-issue-on-merge
@@ -736,6 +737,7 @@ Work chats
                                                     --step "<model>[:effort][@account|@auto]" (repeat, in order),
                                                     --end wait|stop, --return-when-reset, --on <triggers>.
                                                     Session defaults to your own chat. See: daex chat fallback --help
+    $ daex chat note --quiet-report "Waiting for checks" # Managed chat only. Save routine progress without waking the parent this turn when a PR watch or scheduled wake is armed.
     $ daex chat note "testing desktop auth fallback" # Update the Work status line (aim for 6 words or fewer; truncated past 72 characters)
     $ daex chat activity debugging                   Name what this turn is doing when DAEX's own detection (from tool calls) cannot tell; use clear to remove it
                                                     Values: planning | exploring | implementing | testing | debugging | reviewing | shipping | monitoring. Agent callers need a bound DAEX Work chat; --session may target that chat or a tracked terminal it owns. CTO callers may target sessions explicitly.
@@ -1805,7 +1807,7 @@ Expo: preview on the lane's simulator (also: daex expo preview)
   Flags:
     --path <dir>           The Expo app, relative to the lane. Default: the lane, else its one Expo app.
     --project-root <dir>   An app folder of the person's own outside the project (an agent on this
-                           computer; never another lane or DAEX project). Runs on the lane's simulator.
+                           computer; never another lane). Runs on the lane's simulator or the phone.
     --expo-go | --build    Force a route. Default: Expo Go unless the app needs its own build.
     --install              Install dependencies first (the lockfile's package manager; npm when none).
     --port <n>             Metro's port. Default: the running Metro's, else a free one.
@@ -2145,6 +2147,7 @@ App Control
     $ daex app-control show --floating --text      ...or as the floating card over the chat
 
   Observe, then act (the same loop as "daex browser"):
+    $ daex app-control observe --text              Read DOM handles, add --screenshot for pixels
     $ daex app-control observe --map --text        Screenshot + numbered element map + handles
     $ daex app-control observe --no-dom --text     Screenshot only, no element list
     $ daex app-control click --handle obs-...:e:7  Click a handle from the last observation
@@ -2422,7 +2425,7 @@ DAEX browser
     $ daex browser session end <session-id>
 
   Page controls:
-    $ daex browser observe --tab <tab-id>  Save scratch screenshot + DOM observation
+    $ daex browser observe --tab <tab-id>  Read DOM elements, add --screenshot for pixels
     $ daex browser observe --tab <tab-id> --map
     $ daex browser trace --tab <tab-id> --text
     $ daex browser click --tab <tab-id> --x 120 --y 420
@@ -2462,6 +2465,8 @@ DAEX browser
     $ daex browser text --tab <tab-id> --text          Read the page's text (main content)
     $ daex browser text --tab <tab-id> --offset 20000 --text
     $ daex browser text --tab <tab-id> --selector "#content" --max-chars 5000
+    $ daex browser console --tab <tab-id> --text       Read recent console logs (read-only)
+    $ daex browser console --tab <tab-id> --errors --limit 20 --text
     $ daex browser find --tab <tab-id> "checkout"
     $ daex browser find-stop --tab <tab-id>
     $ daex browser devtools --tab <tab-id> --mode bottom
@@ -2529,8 +2534,10 @@ DAEX browser
     --diagnostics, --no-diagnostics
                          Include or skip console/network diagnostics in observations.
     --max-elements <n>   Cap DOM elements captured per observation (default 80).
-    --limit <n>          Trace/network entries to show for browser trace or network, or
-                         downloads for browser downloads (default 20/50).
+    --limit <n>          Trace/console/network entries to show (default 20/50), or
+                         downloads for browser downloads.
+    --level <lvl>        Console level filter for browser console (error, warning, info, debug, log).
+    --errors             Only error-level entries for browser console (or failed entries for network/har).
     --device <preset>    Emulation preset for browser emulate/open: desktop, iphone-17,
                          iphone-17-pro, iphone-17-pro-max, ipad, pixel, responsive.
     --width/--height <n> Custom emulation viewport for browser emulate.
@@ -2612,9 +2619,24 @@ Update
     $ daex update --version v1.2.140                Install that release (on the machine's own track)
     $ daex update status                            This machine's version and last update, and the open app's updater
     $ daex update check                             Whether this machine's release is there (changes nothing)
+    $ daex update track                             Which track this computer follows, and the account's
+    $ daex update track beta                        Switch the account to Beta
+    $ daex update track stable                      Switch the account back to Stable
+
+  Stable and Beta are update tracks of the same install; a build's version
+  says which (X.Y.Z-beta.N is Beta). Signed in, one choice covers every
+  signed-in computer and DAEX Cloud: `daex update track beta` on any of
+  them switches them all, and no machine keeps the other track by choice. Each
+  computer picks up the choice on its next update check and installs that
+  track's build under its own update settings (or now, with `daex update` on
+  it); until then it keeps running its current build. A computer whose local
+  databases are newer than the target track holds safely on its current track
+  until that track's build catches up. Signed out, the choice is this computer
+  only.
 
   To update another machine, run `daex update` on it, or press Update &
-  restart for it in the DAEX app or on the phone.
+  restart for it in the DAEX app or on the phone. `daex update track`
+  is the one command that moves the whole account's track.
 
   If the brain on this machine does not start, run `daex brain update`: it
   updates the runtime without the brain.

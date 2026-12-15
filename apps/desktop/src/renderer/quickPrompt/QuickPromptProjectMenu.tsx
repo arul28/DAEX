@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { CaretDown, Check, CircleNotch, Folder } from "@phosphor-icons/react";
+import { CaretDown, Check, CircleNotch } from "@phosphor-icons/react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { adeCloudBinding, isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { QUICK_PROMPT_COPY, type QuickPromptProjectPick } from "../../shared/quickPrompt";
@@ -14,9 +14,9 @@ import { MENU_ITEM_CLASS, MENU_LABEL_CLASS, MENU_SCROLL_CLASS, POPOVER_SURFACE_C
 import { SmartTooltip } from "../components/ui/SmartTooltip";
 import { Z_LAYERS } from "../components/ui/zLayers";
 import { plainErrorText } from "../lib/plainError";
-import { getProjectIconFromCache, setProjectIconCache } from "../lib/projectIconCache";
 import { useCurrentProject } from "../lib/useCurrentProject";
 import { useProjectRecords } from "../lib/useProjectRecords";
+import { ProjectGlyph } from "../components/projects/ProjectGlyph";
 
 const NO_KEYS: ReadonlySet<string> = new Set();
 const NO_ROWS: readonly RecentProjectSummary[] = [];
@@ -59,32 +59,6 @@ function isCurrentRow(row: HomeProjectRow, binding: OpenProjectBinding | null, r
       ? binding?.kind === "remote" && binding.targetId === summary.remote.targetId && binding.projectId === summary.remote.projectId
       : binding?.kind !== "remote" && rootPath != null && summary.rootPath === rootPath
   ));
-}
-
-/** A project's icon: the account's, else a folder's own (read once per project). */
-function ProjectGlyph({ iconDataUrl, rootPath }: { iconDataUrl: string | null; rootPath: string | null }) {
-  const [icon, setIcon] = useState<string | null>(() => (rootPath ? getProjectIconFromCache(rootPath)?.dataUrl ?? null : null));
-  useEffect(() => {
-    const cached = rootPath ? getProjectIconFromCache(rootPath) : null;
-    setIcon(cached?.dataUrl ?? null);
-    if (iconDataUrl || !rootPath || cached) return undefined;
-    let cancelled = false;
-    void window.ade.project.resolveIcon(rootPath).then((next) => {
-      setProjectIconCache(rootPath, next);
-      if (!cancelled) setIcon(next.dataUrl);
-    }, () => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [iconDataUrl, rootPath]);
-  const src = iconDataUrl ?? icon;
-  return (
-    <span aria-hidden className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-      {src
-        ? <img src={src} alt="" draggable={false} className="h-[15px] w-[15px] rounded-[3px] object-contain" />
-        : <Folder size={14} className="text-muted-fg" />}
-    </span>
-  );
 }
 
 /** The person's projects, as Home lists them. Mounted only while the menu is open: nothing is read before. */

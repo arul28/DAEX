@@ -55,6 +55,8 @@ simulator: [ade-cloud-iphone.md](./ade-cloud-iphone.md).
 | `apps/ade-cli/src/services/workTools/workToolShowRequests.ts` | `daex apple show` / `daex ui show` on the brain. |
 | `apps/desktop/resources/agent-skills/daex-apple/SKILL.md` | Agent skill. |
 | `apps/ios/ADE/Views/Work/` | Phone viewer: `AppleDeviceViewer*.swift`, `AppleStreamSession.swift`, `AppleDeviceStream.swift`, `AppleDeviceControl.swift`, `LiveStage*.swift`. |
+| `apps/ios/ADE/Views/Work/WorkApplePlanCard.swift` | The phone's `apple plan --ask` card (`applePlanChoice`), the twin of desktop `ApplePlanCard.tsx`: same rows, icons, setup steps, ship checklist and answers. `-adePreviewScreen apple-plan-<intent>` shows each card. On an iPhone its rows use the brain's `onPhone` words ("Plug into your Mac Studio", "Install with a link"). |
+| `apps/ios/ADE/Views/Work/WorkApplePhoneLinkCard.swift` | "Open on this iPhone" (`ade_card` variant `apple_phone_link`): an install link opens in Safari; an Expo preview carries only its lane, and the phone asks `apple.previewLink` for the tokened `exp://` link on tap. `-adePreviewScreen apple-plan-link`. |
 | `apps/ios/ADE/Services/SyncService+AppleDevice.swift` | Phone `apple.*` calls, sent to the lane's machine. |
 | `apps/ios/ADE/Debug/ADEInspectorKit/` | DEBUG-only inspector kit; see [inspector.md](./inspector.md). |
 
@@ -138,24 +140,71 @@ A `--lane` with no worktree fails (`IOS_SIMULATOR_LANE_NOT_RESOLVED`).
 from it, or name it with `--project-root`. One rule decides
 (`resolveAppleNamedFolder` in `apple/appleWorkspace.ts`): the folder must
 exist and is judged by its real path; another lane's worktree, the primary
-checkout, another git worktree of this repository, any folder in another
-DAEX project, a filesystem root and the home folder are refused. Temp roots
-and home never count as a project (a beta registered `/private/tmp` once).
+checkout, another git worktree of this repository, another DAEX project's
+lane (a linked worktree under its `.ade|.daex/worktrees`, or of a repository
+with DAEX data; `findDaexLaneWorktree`), DAEX's own data folder, a
+filesystem root and the home folder are refused, each naming the folder to
+use instead. Another DAEX project's own folder is allowed: the person
+registered their app, and registering must never take a route away. Temp
+roots and home never count as a project (a beta registered `/private/tmp` once).
 Only a person, or an agent the brain marks `localCaller` (not a chat on
 another machine, not an outside AI app through DAEX MCP), may name one; the
 brain sets the mark and strips any caller copy. A plan of such a folder
-offers only this Mac's simulator routes (preview, test, launch), each with
-`--project-root`; AppDrop, a phone, a release and another machine read the
-lane's checkout, so they are left out and the plan says to open the folder
-as its own project. `launch`, `test`, `run --on` and `expo preview` check an
-agent's root with the same rule; `release` refuses one outside the lane and
-takes one inside it as the app's `--path`. From a lane shell, a leading `daex --project-root
-<folder> apple|expo …` that is in no DAEX project becomes the command's own
-`--project-root` (the app), never a project to open, so nothing is
-registered. A
+keeps every route (`withOutsidePlanRoot`): this Mac's simulator, an iPhone,
+AppDrop, another Mac on the account (free, ranked first by `rankPeerMacs`,
+with its `machineKey`), the DAEX Cloud iPhone and a release, each step naming
+the folder (`--project-root`, or the `--workspace-root` a cloud step
+carries); an Expo preview on another Mac also gets `--install`. The CLI sends
+the folder to that Mac before the build and keeps it in step after an Expo
+preview ([cross-machine agents](../sync-and-multi-device/cross-machine-agents.md#a-persons-own-app-folder-there)).
+A plan run from a folder it may not use that holds an app stops;
+it never plans the lane's app in its place. `launch`, `test`, `run --on`,
+`share`, `release`, `expo-compat` and `expo preview` check an agent's root
+with the same rule. From a lane shell, `apple launch|test|share|release|run`
+with no root build the app folder the shell stands in when that is outside
+the lane (`callerAppFolderOutsideLane`). A cloud build of a folder with no
+git repository sends its files minus the skip list (`folderFiles`). A plan
+with no lane uses the project's Primary lane, so a registered project with
+no lane still gets phone and install-link routes. From a lane shell, a
+leading `daex --project-root <folder> apple|expo …` outside the shell's
+project becomes the command's own `--project-root` (the app), never a
+project to open, so nothing is registered; a project id (`project_<id>`)
+is read as that project's folder. `apple plan` and `expo plan` read
+`--project-root <folder>` the same before `apple` or after `plan`
+(`applePlanFolderRoot`, and the bundled read in `cliFastPath.ts`): the folder
+is the app, and the plan runs in the shell's own project (its lane, or the
+project the shell stands in); only a shell outside every project runs it in
+the registered project that holds the folder (never through another lane's
+worktree). A leading `--project-root` that is a registered project's own root
+(or a project id) still names the project the command runs in. A folder that
+does not exist is refused before any brain is asked.
+A `.ade` folder in an app subfolder that holds no project database (a tool's
+notes) is passed over for the project above it, in both the CLI's root walk
+and the bundled read, but never past a nested repository. An
+absolute `--path` outside the lane names the app folder even beside a
+`--project-root` that names the lane's own folder. `--here` on a plan is
+accepted and changes nothing: a plan always runs on this computer. A
 `project.yml` with no tracked `.xcodeproj` beside it is generated by XcodeGen
 before a launch, install, test or target listing; a tracked `.xcodeproj` is
 never rewritten.
+
+**Plan cards.** `apple plan <intent> --ask` (`apple/applePlanResolver.ts`,
+card `ApplePlanCard.tsx`) lists every route that could work; one that isn't
+ready stays on the card with a plain reason (`unavailable`) and its `setup`
+steps, and only routes that can't apply (Expo Go for a SwiftUI app) are left
+out. The agent never picks: when `--ask` runs out of time it returns
+`answerWait.state: "waiting"` and ends its turn with one line, and the
+person's later pick reaches it as a chat message with the command to run
+(`tellAgent`). The card outlives the turn (also on Codex, whose turn end
+otherwise cancels ADE cards) and one chat holds one open plan card: a newer
+ask closes the older one as replaced. "Use this next time" works on any
+route; the saved choice stores its price (`applePlanPriceKey`), so a paid
+route is reused without a card only at the same price, and the chat shows a
+one-line receipt with Change (`--change`). Publishing routes never start
+ticked. The ship card carries a checklist from real release state (Apple
+account, a real bundle ID, the app record in App Store Connect via
+`lookupAppRecord`, export compliance, app icon); each open line has a
+one-change fix, and no upload is accepted while a line is open.
 
 ## Per-lane devices
 
@@ -558,6 +607,10 @@ Behavior worth knowing:
    at `<id>.mp4` ([Demo videos](../proof.md#demo-videos)). `--plain` files it as
    recorded.
 4. Every recording and screenshot files itself as proof when it stops.
+   An accessibility snapshot uses geometry from the helper when available.
+   `apple snapshot --screenshot` requests a scratch PNG. CLI output provides
+   the file path and omits the image bytes. Internal previews can opt in to
+   `includeDataUrl`.
    Recordings live under `<projectRoot>/.ade/artifacts/apple-recordings/<laneId>/`
    and are never auto-deleted. An agent may `record-delete` only its own
    recording not marked proof (`APPLE_RECORDING_PINNED`).

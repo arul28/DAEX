@@ -821,7 +821,7 @@ struct WorkIosDeviceToolTabView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       #endif
     } else {
-      let minsHint = cloudStatus?.minutes.map { words.phoneLeft($0).text }
+      let minsHint = cloudPhoneMinutesShown(cloudStatus?.minutes, account: accountStore.account).map { words.phoneLeft($0).text }
       WorkToolStateView(
         tab: .ios,
         title: isStarting ? "Starting \(Brand.cloudName) iPhone…" : "\(Brand.cloudName) iPhone",
@@ -918,12 +918,22 @@ private struct WorkIosPhonePreviewActionsBar: View {
         let unverified = published && (expoPreview.compatibleWithAppStoreExpoGo == nil || expoPreview.mismatchReason?.hasPrefix("Could not") == true)
         if expoPreview.compatibleWithAppStoreExpoGo == false && !unverified {
           let sdk = expoPreview.sdkMajor.map { " (SDK \($0))" } ?? ""
-          Label("This project\(sdk) is incompatible with the App Store version of Expo Go. Use a development build.", systemImage: "exclamationmark.triangle")
+          Label("This app needs more than Expo Go can run. Ask your agent to make a compatible preview.", systemImage: "exclamationmark.triangle")
             .font(.subheadline)
             .fixedSize(horizontal: false, vertical: true)
-          if let reason = expoPreview.mismatchReason, !reason.isEmpty {
-            Text(reason).font(.caption).foregroundStyle(ADEColor.textSecondary)
+          // The technical reason, for whoever wants it.
+          DisclosureGroup("Details") {
+            VStack(alignment: .leading, spacing: 4) {
+              Text("This project\(sdk) doesn’t run in the App Store version of Expo Go; it needs a development build.")
+              if let reason = expoPreview.mismatchReason, !reason.isEmpty {
+                Text(reason)
+              }
+            }
+            .font(.caption)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
           }
+          .font(.caption)
         } else {
           if unverified {
             Label("Couldn’t verify Expo Go compatibility. You can still try the preview.", systemImage: "info.circle")

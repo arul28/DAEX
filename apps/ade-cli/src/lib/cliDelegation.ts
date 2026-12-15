@@ -462,6 +462,8 @@ export function cliArgvAsksVersion(argv: readonly string[]): boolean {
   return flags.some((flag) => VERSION_FLAGS.has(flag)) || word === "version";
 }
 
+const CLI_DELEGATION_CHECKED_KEY = Symbol.for("daex.cliDelegationChecked");
+
 /**
  * Entry-point hook, called once at the top of the CLI bundle. Returns null when
  * this process should run normally. Otherwise the child is already running and
@@ -470,6 +472,9 @@ export function cliArgvAsksVersion(argv: readonly string[]): boolean {
  * process exits with the child's status.
  */
 export function startCliDelegationIfNeeded(): Promise<boolean> | null {
+  const globalBag = globalThis as Record<symbol, boolean | undefined>;
+  if (globalBag[CLI_DELEGATION_CHECKED_KEY]) return null;
+  globalBag[CLI_DELEGATION_CHECKED_KEY] = true;
   const guardSet = process.env[CLI_DELEGATED_ENV] === "1";
   // Read once, then drop it so agents and runtimes this CLI launches can still
   // delegate their own `ade` calls.

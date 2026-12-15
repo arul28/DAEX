@@ -1,6 +1,6 @@
 ---
 name: daex-pr-workflows
-description: "Before you open a PR or write its description, and for PR tab data, stacked PRs, checks and comments, rebase conflicts, CI fixes or merging (`daex prs`)."
+description: "Before you open a PR or write its description. PR tab data, stacked PRs, checks, comments, rebase conflicts, CI fixes, merging (`daex prs`)."
 ---
 
 # DAEX PR workflows
@@ -166,7 +166,11 @@ watches. Never sleep and re-check a PR.
 
 `<pr>` is a PR number, URL, or DAEX PR id; the watch is for your own chat. Each
 wake lists exactly what changed; act on it and end your turn — DAEX wakes you
-on the next change. Comments you post through `daex prs` never wake you.
+on the next change. If you report to a parent and only confirmed that checks
+are still running, you can add `--quiet-report` to your usual `daex chat note`
+while the watch is active. Keep normal reporting for fixes, decisions, requested
+updates and review or merge readiness. Comments you post through `daex prs`
+do not wake you.
 
 ## Close out every review thread you handle
 

@@ -420,7 +420,8 @@ that track.
   `Vary: Authorization` so per-account rings never bleed through shared caches.
 - Each isolate reuses one GitHub fallback read for ten minutes when no D1 pin
   exists. A track whose manifest fails keeps its last value (null until it has
-  one).
+  one). The isolate keeps only the settled answer and the time it was read,
+  never an in-flight read, so no request waits on I/O another request started.
 - Path and shape: `src/latestReleasesContract.ts`.
 
 ## Staged update rollout rings and kill switch
@@ -442,13 +443,26 @@ for both Beta and Stable without waiting on GitHub CDN caching.
 | `GET /updates/admin/health?track=&version=` | `CLOUD_OWNER_TOKEN` | Unique-machine counts per ring and platform, top failure reasons, auto-brake status and promotion readiness (every version pinned on the track when `version` is omitted). |
 | `GET /updates/admin/policy`, `POST /updates/admin/policy` | `CLOUD_OWNER_TOKEN` | Read or change a track's auto-brake / auto-promotion switches and thresholds. |
 | `POST /updates/admin/evaluate-rollouts` | `CLOUD_OWNER_TOKEN` | One auto-brake + auto-promotion pass (`dryRun` defaults to `true`). |
-| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. |
+| `POST /updates/admin/{assign-account,remove-account,pin-release,unpin-release,promote-ring,set-layer-offer,clear-layer-offer,sync-auto-ring,revoke,unrevoke,halt,resume}` | `CLOUD_OWNER_TOKEN` | Manage ring memberships, release pins, ring promotions, ring-only `darwin`/`win32` fast-layer offers (`--platform darwin\|win32 [--auto] [--only-if-auto]`), revocations, and halts (`scripts/release-tools/rollout-rings.mjs`). `sync-auto-ring` (what `beta.yml` runs, for `founder` only) moves a non-default ring with a pin marked auto to a new release: its full-update pins and its auto layer offer in one batch, never backwards, keeping the auto marks. `promote-ring` carries the source pins' layer offers onto target pins marked auto; `includeLayerOffers` (`--include-layers`) carries them onto every promoted pin, and `autoLayerOffer` (`--auto`) marks those pins so later manual and automatic promotions carry them too. Friends get canary protection and fast layers with one setup step, even before `friends` has a pin: `promote-ring beta founder friends --include-layers --auto`. Into `default` an offer is refused. |
 
 - **Caching invariant:** Authenticated responses always set
   `Cache-Control: private, no-store` + `Vary: Authorization`, and ring-resolved
   data is always read fresh from D1 (shared isolate caches are used only for
   public unpinned GitHub fallback reads on `/releases/latest` and global
-  unauthenticated `/client/minimum` reads). Signed-out `/updates/*` and
+  unauthenticated `/client/minimum` reads).
+- **Public upstream cache** (`src/updates/upstreamFeedCache.ts`): unpinned
+  GitHub feed and manifest files are kept by URL, as public data only, in the
+  isolate (2 minutes fresh) and the colo's Cache API (up to 6 hours). A GitHub
+  `429`, `5xx` or timeout serves the last good (`2xx`) copy and rests that URL
+  for a jittered 30 s–5 min, never shorter than GitHub's `Retry-After` (up to
+  an hour). A kept `404` answers only while fresh. Revocations,
+  halts and the account's ring are checked against the kept body on every
+  read, so a revoked build is never served from the cache. With no copy, the
+  feed answers `503 upstream_busy` with `Retry-After` for a `429` and while
+  the URL rests after one (a `5xx` or a timeout stays `502
+  upstream_unavailable`), and `/updates/manifest` answers an empty manifest.
+  The `/releases/latest` reads (including the GitHub API fallback for an old
+  Stable release) go through the same cache. Signed-out `/updates/*` and
   `/client/minimum` responses use `Cache-Control: no-store` +
   `Vary: Authorization` so instant kill switches apply immediately.
 - **Health check-ins, auto-brake and auto-promotion** (migration
@@ -494,8 +508,10 @@ for both Beta and Stable without waiting on GitHub CDN caching.
     `default` (that ring follows GitHub). Into `default` it copies only the
     platforms `default` already pins; into another ring the source must pin
     every platform the target pins (`platform_mismatch`). It goes through `promoteRing`
-    (refusing if the source pin or a halt changed since the checks), which
-    drops layer offers, so `default` never gets one. The healthy count is
+    (refusing if the source pin or a halt changed since the checks). A target
+    pin marked `auto_layer_offer` takes the source pin's layer offer (checked
+    inside the write, keeping the mark); every other pin's offer is cleared,
+    and `default` never gets an offer or a mark. The healthy count is
     across platforms; `healthyByPlatform` shows which ones were tested. Observe mode reports
     `ready_to_promote`.
   - Owner CLI: `rollout-rings.mjs health [version] [--track beta]`,
@@ -521,22 +537,31 @@ The Worker forwards it to `https://api.typesafe.ai/v1/systemone` with
 `JEV_MODEL` (default `jev-latest`) and answers unchanged, plus
 `x-ade-jev-remaining`.
 
-- Each account gets `JEV_BONUS_DAILY_LIMIT` calls a UTC day (default 500), the
-  fleet `JEV_BONUS_DAILY_GLOBAL_LIMIT` (default 100,000), in `jev_bonus_days`
-  (migration `0015`, one capped upsert per call). Over a cap: 429
-  `jev_bonus_exhausted` with `retry-after` at the next UTC midnight.
+- Calls per account and UTC day follow the DAEX plan: Free 1,500, Plus 5,000,
+  Pro 10,000, Max 15,000 (`JEV_BONUS_DAILY_LIMIT`, then `_PLUS`, `_PRO`,
+  `_MAX`; a past-due plan counts as Free). Two fleet limits bound the bill
+  whatever one account does: `JEV_BONUS_DAILY_GLOBAL_LIMIT` (500,000 calls) and
+  `JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT` (1,000,000,000 input tokens, about $42 a
+  day at $0.042 a million). All counts are rows of `jev_bonus_days` (migration
+  `0015`, one capped upsert per call). Over a cap: 429 `jev_bonus_exhausted`
+  with `retry-after` at the next UTC midnight.
+- Images are off unless the request says `TypeSafe-Danger-Zone-Images: true`:
+  JSON `assets` with base64, or multipart. At most 4 PNG or JPEG images and
+  8 references to them, `JEV_BONUS_MAX_IMAGE_BODY_BYTES` for the body (512 KB).
+  The Worker checks each image's first bytes and never stores or logs one.
 - A call TypeSafe did not answer gives its slot back. TypeSafe's 429 passes
   through; its 402 (ADE's spend cap) becomes the same 429; a refused key
-  answers 503; a refused request (400, 422 or 451) answers 400, so the brain's
+  answers 503; a refused request (400, 413, 422 or 451) answers 400, so the brain's
   bonus breaker stays closed and the Worker opens no Sentry issue (the brain
   still logs `jev.key_call_failed` once a day). The cron sweeps rows older than a week.
-- The fleet cap holds the key to about $4 a day.
 - The key is the secret `JEV_API_KEY` (`wrangler secret put JEV_API_KEY`,
   also with `--env production`). Without it the route answers 503
   `jev_unavailable`, and the brain uses its built-in rules.
 - Logs: `jev_bonus_request` with status, reason, TypeSafe's status, token
-  counts and duration, never the question or the answer. Failures ADE must fix
-  are Sentry issues, one per reason.
+  counts, plan, mode and duration, never the question, image or answer. PostHog
+  gets `ade_jev_bonus`: each refusal once per account, reason and hour, and one
+  answered call in 100 (`sample_weight`). Failures ADE must fix are Sentry
+  issues, one per reason.
 
 ## ADE Cloud timed wakes, event wakes and pull request wakes
 
@@ -1521,15 +1546,54 @@ token only. The refresh token and the client secret never leave the Worker.
 
 | Route | Who calls it | What it does |
 | --- | --- | --- |
-| `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a web-flow sign-in (state + PKCE S256) and returns the GitHub authorize URL. 10 per account per 10 minutes. |
-| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 10 minutes), exchanges the code, saves the grant. Desktop and CLI get a page; the phone gets `ade://github/connected?...`; the web gets its `returnTo`. |
-| `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`. Another account gets 404. |
+| `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a connect and returns the GitHub URL and its `connectMode` (below). 10 per account per 10 minutes. |
+| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 10 minutes), exchanges the code, then asks the person to confirm (`POST`). Desktop and CLI get a page; the phone gets `ade://github/connected?signIn&status[&setup]`; the web gets its `returnTo` with `githubSignIn`, `status` and `setup`. |
+| `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`, with `setupAction` and `connectMode`. Another account gets 404. |
 | `POST /github/app/token` | every signed-in client | The access token and `useForSec`. Renews it when due. 120 per account per hour. |
 | `GET /github/app/status` | every signed-in client | Connected or not, the state, and the GitHub login. No token. |
 | `DELETE /github/app/grant` | every signed-in client | Deletes the token at GitHub and the grant. |
 | `POST /github/app/adopt` | machines only | Moves a machine's device-flow token to the account when the account has none. |
 | `POST /github/app/retire` | machines only | Deletes a machine's old token at GitHub. Refuses the account's live token. |
-| `GET /github/app/installed` | the browser | The App's Setup URL page. Ignores `installation_id`. |
+| `GET /github/app/installed` | the browser | The App's Setup URL page (unused while the App asks for OAuth during installation: GitHub sends the browser to the callback). Ignores `installation_id`. |
+
+Which GitHub page a connect opens (`connectMode`):
+
+- `install_and_auth`: GitHub's one screen that installs DAEX for GitHub on the
+  repositories the person picks and authorizes it
+  (`/apps/daex-for-github/installations/new?state=`, the App's "Request user
+  authorization (OAuth) during installation" setting). A user token sees only
+  repositories the App is installed on, so a sign-in alone left new accounts
+  with none (the "connected, then 404" trap). GitHub takes no PKCE on this
+  page, so the code is exchanged with neither a verifier nor a
+  `redirect_uri`. The state, its 10 minutes, the constant-time redirect check
+  and the confirm page stay the same.
+- `oauth_reauth`: the sign-in alone (`/login/oauth/authorize`, PKCE S256),
+  when the account's grant already reaches an installation.
+- The body's `mode` picks one: `install`, `authorize`, or `auto` (what
+  current clients send): install unless the active grant reaches an
+  installation (`GET /user/installations`); a grant that needs signing in
+  again only signs in. No `mode` (a client from before the install flow) is
+  `authorize`, so an older app keeps the sign-in it always had.
+- GitHub's install page returns to the App's **first** callback URL, not to a
+  `redirect_uri`, so only that Worker may offer it: the var
+  `GITHUB_APP_INSTALL_CALLBACK_ORIGIN` (production: its `workers.dev`
+  hostname, which every client calls) names it; an install-mode sign-in
+  expects its callback there whichever hostname started it. Unset (a dev
+  Worker sharing the App), every mode signs in only. Change it with the App's callback URLs. GitHub shows an account
+  that already has the App its installation settings, not a way back, so
+  clients offer "Already installed? Sign in instead" (`mode: authorize`)
+  while they wait; turning on the App's "Redirect on update" also brings
+  that person back.
+- GitHub's `setup_action` comes back on the callback: `install`, `update`, or
+  `request` (an organization's owners must approve). A `request` with no code
+  connects nothing: the sign-in ends `failed` with `resultCode: "requested"`
+  and the client says a request went out. An install DAEX did not start (no
+  state, or an unknown one, with a `setup_action`) gets the "installed" page
+  and its code is never exchanged. `installation_id` is never trusted.
+- Each step is one server-side `ade_github_app_connect` (`started`,
+  `returned`, `connected`; `connect_mode`, `status`, `setup_action`). A failed
+  callback is a Sentry warning tagged with its kind, client, connect mode and
+  setup action, never a code, state or token.
 
 Renewal with one writer:
 

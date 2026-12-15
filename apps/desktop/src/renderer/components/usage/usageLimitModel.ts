@@ -415,9 +415,32 @@ export type LiveQuotaVisibility = {
   connections: AiProviderConnections | null | undefined;
   windows?: readonly UsageWindow[];
   statuses?: Partial<Record<UsageProvider, UsageProviderStatus>> | null;
+  /** Clock for the signed-out grace below; defaults to now. */
+  nowMs?: number;
 };
 
-function extraQuotaVisible(provider: UsageProvider, input: LiveQuotaVisibility): boolean {
+/**
+ * How long a signed-out extra provider stays in the popover after its last
+ * reading left the screen, as a dimmed "Sign-in needed" card. A login that
+ * cannot renew (an OpenCode console token with no refresh token) would
+ * otherwise vanish the moment its carried windows reset — up to a month after
+ * the last good poll — with no hint why. A sign-out older than this is the
+ * stale case the hide below exists for.
+ */
+const SIGNED_OUT_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+
+function signedOutRecently(status: UsageProviderStatus, nowMs: number): boolean {
+  const lastShownMs = Math.max(
+    ...[status.lastSuccessAt, status.lastReadingAt].map((iso) => (iso ? Date.parse(iso) : Number.NaN)).filter(Number.isFinite),
+  );
+  return Number.isFinite(lastShownMs) && nowMs - lastShownMs <= SIGNED_OUT_GRACE_MS;
+}
+
+function extraQuotaVisible(
+  provider: UsageProvider,
+  input: LiveQuotaVisibility,
+  surface: "header" | "popover",
+): boolean {
   if (input.windows?.some((window) => window.provider === provider)) return true;
   // With no reading, a provider with a fallback line shows that line
   // (`USAGE_READ_ELSEWHERE`), never an empty row or a status.
@@ -426,6 +449,9 @@ function extraQuotaVisible(provider: UsageProvider, input: LiveQuotaVisibility):
   // lingering with zero readings; Copilot/Grok still appear below when authed.
   const status = input.statuses?.[provider];
   if (status && status.state !== "unauthed") return true;
+  // The popover keeps a recent sign-out as a dimmed card (and the chip's warning
+  // dot follows the popover); the top bar has no ring to draw without a reading.
+  if (status && surface === "popover" && signedOutRecently(status, input.nowMs ?? Date.now())) return true;
   // Copilot and Grok sign-in is the settings connection. Cursor's connection
   // flag is an API key, not the IDE plan session, and OpenCode is not on that
   // map — those two appear once a quota reading exists.
@@ -447,7 +473,7 @@ export function quotaPopoverProviders(input: LiveQuotaVisibility): UsageProvider
     if (provider === "claude" || provider === "codex") {
       return hasLocalProviderConnectionSignal(input.connections?.[provider]);
     }
-    return extraQuotaVisible(provider, input);
+    return extraQuotaVisible(provider, input, "popover");
   });
 }
 
@@ -468,6 +494,6 @@ export function headerUsageProviders(input: LiveQuotaVisibility): UsageProvider[
     );
     primary = configured.length > 0 ? configured : CLAUDE_AND_CODEX.filter(withWindows);
   }
-  const extras = EXTRA_QUOTA_PROVIDERS.filter((provider) => extraQuotaVisible(provider, input));
+  const extras = EXTRA_QUOTA_PROVIDERS.filter((provider) => extraQuotaVisible(provider, input, "header"));
   return [...primary, ...extras];
 }

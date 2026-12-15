@@ -29,6 +29,32 @@ export type PairedRuntimeEndpointCandidate = {
   afterRelay?: boolean;
 };
 
+export const ROUTE_STAGGER_MS = 60;
+
+/** Keep the caller's trust and failure ordering, with a head start for the
+ * last working route and a two-stagger ceiling for a healthy relay. */
+export function prioritizeRaceRoutes<T extends { endpoint: string; kind: string; failing?: boolean }>(
+  candidates: readonly T[],
+  states: readonly DesktopPairedMachineEndpointState[] = [],
+): T[] {
+  const routes = [...candidates];
+  const successes = new Map(states.filter((state) => !pairedEndpointIsFailing(state))
+    .map((state) => [state.endpoint, state.lastSucceededAt ?? 0]));
+  let best = 0;
+  let latest = 0;
+  for (const [index, route] of routes.entries()) {
+    const at = successes.get(route.endpoint) ?? 0;
+    if (!route.failing && at > latest) {
+      best = index;
+      latest = at;
+    }
+  }
+  if (best) routes.unshift(...routes.splice(best, 1));
+  const relay = routes.findIndex((route) => !route.failing && route.kind === "relay");
+  if (relay > 2) routes.splice(2, 0, ...routes.splice(relay, 1));
+  return routes;
+}
+
 export const MAX_ROUTE_ATTEMPTS = 8;
 export const PAIRED_ENDPOINT_FAILURE_THRESHOLD = 2;
 

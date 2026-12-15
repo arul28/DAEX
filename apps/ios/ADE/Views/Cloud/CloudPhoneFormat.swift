@@ -63,7 +63,7 @@ func cloudFreeGithubLine(_ account: CloudPhoneAccount) -> String? {
   let words = CloudBalanceWords(account)
   switch state {
   case "no_github":
-    return "\(words.freeTitle) need a GitHub account at least 30 days old. Connect GitHub to start."
+    return "Connect GitHub to get your free cloud computers."
   case "too_new":
     if let at = github.oldEnoughAt {
       return "Your GitHub account is new, so \(words.free) start on \(cloudFreeGithubDay(at))."
@@ -692,8 +692,6 @@ struct CloudBalanceWords: Equatable {
   var cloudUnit: String { "\(Brand.cloudName) \(unit)" }
   /// "free credits".
   var free: String { "free \(unit)" }
-  /// "Free credits".
-  var freeTitle: String { "Free \(unit)" }
   /// "free cloud credits".
   var freeCloud: String { "free cloud \(unit)" }
   /// "Extra credits": past the plan, on a paid plan.
@@ -1050,7 +1048,48 @@ func cloudCapitalized(_ phrase: String) -> String {
   phrase.prefix(1).uppercased() + phrase.dropFirst()
 }
 
+/// The Cloud iPhone's minutes to show: hidden only while a GitHub hold
+/// leaves none (never "0 left" for credits that wait on GitHub). A newer
+/// read with minutes left always shows, whatever an older account read said.
+func cloudPhoneMinutesShown(_ minutes: CloudIphoneStatus.Minutes?, account: CloudPhoneAccount?) -> CloudIphoneStatus.Minutes? {
+  guard let minutes else { return nil }
+  return account?.hidesHeldBalance == true && minutes.left <= 0 ? nil : minutes
+}
+
 extension CloudPhoneAccount {
+  /// A GitHub hold is what stands between this account and its free credits.
+  /// Not for a refused free plan: connecting GitHub doesn't lift a refusal,
+  /// so its explanation shows instead.
+  var needsGitHubForFreeCredits: Bool {
+    freeRulesApply && freePlan?.state != "refused" && freePlan?.github?.state == "no_github"
+  }
+
+  /// The period total stays constant as invite credits are spent.
+  var totalHoursMilli: Int {
+    max(0, hours.includedMilli) + max(0, earnedHours?.leftMilli ?? 0) + max(0, earnedHours?.usedThisPeriodMilli ?? 0)
+  }
+
+  var hidesHeldBalance: Bool { needsGitHubForFreeCredits && hoursLeftMilli <= 0 }
+  var displayHoursLeftMilli: Int? { hidesHeldBalance ? nil : hoursLeftMilli }
+
+  /// The free credits the server holds until GitHub is connected (it sends 0
+  /// of them then): the free plan's, less what this period used before. None
+  /// for a refused free plan, which gets nothing back (desktop
+  /// `cloudCreditsWaitingForGithub`).
+  var creditsWaitingForGitHub: (leftMilli: Int, totalMilli: Int) {
+    guard needsGitHubForFreeCredits, hours.includedMilli <= 0,
+          let total = catalog?.plans.free.includedMilli, total > 0 else { return (0, 0) }
+    let planUsed = max(0, (hours.usedMilli ?? 0) - max(0, earnedHours?.usedThisPeriodMilli ?? 0))
+    return (max(0, total - planUsed), total)
+  }
+
+  /// The credits the Cloud page shows (desktop `cloudHoursShownMilli`): what
+  /// can be spent, plus the free credits that turn on with GitHub.
+  var shownHoursLeftMilli: Int? {
+    let waiting = creditsWaitingForGitHub.leftMilli
+    return waiting > 0 ? hoursLeftMilli + waiting : displayHoursLeftMilli
+  }
+
   /// The credits the person can spend, the plan's and invites', as every "hours left" and "minutes left" counts them (desktop `cloudHoursLeftMilli`).
   var hoursLeftMilli: Int { hours.leftMilli + max(0, earnedHours?.leftMilli ?? 0) }
 }

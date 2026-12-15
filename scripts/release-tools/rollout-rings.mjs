@@ -9,6 +9,7 @@
 //   node scripts/release-tools/rollout-rings.mjs assign-account arul@example.com founder --note "Arul"
 //   node scripts/release-tools/rollout-rings.mjs pin-release beta founder 1.2.143-beta.1 --from-github
 //   node scripts/release-tools/rollout-rings.mjs promote-ring beta founder friends
+//   node scripts/release-tools/rollout-rings.mjs promote-ring beta founder friends --include-layers --auto
 //   node scripts/release-tools/rollout-rings.mjs promote-ring beta friends default
 //   node scripts/release-tools/rollout-rings.mjs revoke 1.2.143-beta.1 --reason "boot crash"
 //   node scripts/release-tools/rollout-rings.mjs halt --track beta --ring default --reason "investigating"
@@ -84,8 +85,12 @@ Commands:
   unpin-release <stable|beta> <ring> [--platform <plat>] [--app daex]
       Remove a ring pin (one platform, or all platforms if --platform is omitted).
 
-  promote-ring <stable|beta> <fromRing> <toRing> [--platforms p1,p2] [--app daex]
-      Atomically copy all pinned platform manifests from <fromRing> to <toRing>.
+  promote-ring <stable|beta> <fromRing> <toRing> [--platforms p1,p2] [--include-layers [--auto]] [--app daex]
+      Atomically copy all pinned platform manifests from <fromRing> to <toRing>. A <toRing> pin marked
+      auto (set-layer-offer --auto) also takes <fromRing>'s signed layer offer; --include-layers carries
+      it onto every promoted pin, and --auto then marks them so later promotions (manual or automatic)
+      carry it too. Set up friends for fast layers in one step (works before friends has a pin):
+      promote-ring beta founder friends --include-layers --auto. 'default' never gets an offer.
 
   revoke <version> [--platform *|darwin|win32|linux-x64|linux-arm64] [--reason "..."] [--app daex]
       Instantly revoke a release version (blocks serving & pushes to clients on next poll).
@@ -190,7 +195,7 @@ const VALUE_FLAGS = new Set([
   "friends-soak-hours",
 ]);
 
-const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto", "apply"]);
+const BOOLEAN_FLAGS = new Set(["json", "from-github", "help", "auto", "only-if-auto", "no-auto", "apply", "include-layers"]);
 
 export function parseCliArgs(argv) {
   const positionals = [];
@@ -584,7 +589,9 @@ const COMMANDS = {
   },
   "promote-ring": async ({ call, appId, args, flags }) => {
     const [track, fromRing, toRing] = args;
-    if (!track || !fromRing || !toRing) throw new Error("Usage: promote-ring <stable|beta> <fromRing> <toRing>");
+    if (!track || !fromRing || !toRing) throw new Error("Usage: promote-ring <stable|beta> <fromRing> <toRing> [--include-layers [--auto]]");
+    if (flags.auto && !flags["include-layers"]) throw new Error("--auto needs --include-layers.");
+    if (flags["include-layers"] && toRing === "default") throw new Error("Layer offers are ring-only; the default ring never gets one.");
     let platforms;
     if (flags.platforms !== undefined) {
       platforms = String(flags.platforms).split(",").map((p) => p.trim()).filter(Boolean);
@@ -598,8 +605,17 @@ const COMMANDS = {
       fromRing,
       toRing,
       ...(platforms ? { platforms } : {}),
+      ...(flags["include-layers"] ? { includeLayerOffers: true } : {}),
+      ...(flags.auto ? { autoLayerOffer: true } : {}),
     });
-    return { data, print: () => console.log(`Promoted [${track}] ${fromRing} -> ${toRing}: ${data.targetVersion} (${data.promoted.map((p) => p.platform).join(", ")}).`) };
+    const layered = data.promoted.filter((p) => p.hasLayerOffer).map((p) => `${p.platform}${p.autoLayerOffer ? " (auto)" : ""}`);
+    return {
+      data,
+      print: () => console.log(
+        `Promoted [${track}] ${fromRing} -> ${toRing}: ${data.targetVersion} (${data.promoted.map((p) => p.platform).join(", ")}).`
+          + (layered.length ? ` Fast layers: ${layered.join(", ")}.` : ""),
+      ),
+    };
   },
   "set-layer-offer": async ({ call, appId, args, flags }) => {
     const [track, ringName, version] = args;

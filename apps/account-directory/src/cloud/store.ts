@@ -571,6 +571,13 @@ export async function drainPages<T>(
   }
 }
 
+/** Whether a Sentry report under `key` may go now: once an hour per isolate (`FAILURE_REPORT_INTERVAL_MS`). */
+export function admitThrottledReport(key: string, now = Date.now()): boolean {
+  if (now - (lastFailureReport.get(key) ?? 0) < FAILURE_REPORT_INTERVAL_MS) return false;
+  lastFailureReport.set(key, now);
+  return true;
+}
+
 /**
  * {@link logCloud} for a failure that's ADE's to fix: the line stays local, the event name reaches Sentry.
  * `area` tags the Sentry issue (`cloud`, `cloud-referrals`, `cloud-free-plan`) so alert rules can pick one.
@@ -586,9 +593,7 @@ export function reportCloudFailure(event: string, meta: Record<string, unknown> 
   const transient = typeof meta.message === "string" ? cloudflareTransientKindOfText(meta.message) : null;
   logCloud(event, { ...meta, ...detail, ...(transient ? { transient } : {}) });
   const throttleKey = transient ? `cloudflare-transient:${transient}` : event;
-  const now = Date.now();
-  if (now - (lastFailureReport.get(throttleKey) ?? 0) < FAILURE_REPORT_INTERVAL_MS) return;
-  lastFailureReport.set(throttleKey, now);
+  if (!admitThrottledReport(throttleKey)) return;
   if (transient) {
     Sentry.captureMessage(`Cloudflare transient: ${transient}`, {
       level: "warning",

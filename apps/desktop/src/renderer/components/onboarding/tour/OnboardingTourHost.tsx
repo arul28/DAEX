@@ -31,7 +31,7 @@ import { FLOATS_OVER_BROWSER_PROPS, modalOpen } from "../../ui/overlayState";
 import { useLaneChatHandoff } from "../../../lib/laneChatHandoff";
 import { AdeTourCursorArt } from "./AdeTourCursorArt";
 import { subscribeToolInstalled } from "../../../lib/toolsCacheEvents";
-import { FIRST_CHAT_PROMPT, pickFirstChatModel, type FirstChatModel } from "./firstChat";
+import { firstChatPrompt, pickFirstChatModel, type FirstChatModel } from "./firstChat";
 import { setOpenDraftModel } from "../../chat/draftModelSeam";
 import {
   TOUR_CARD_COUNT,
@@ -142,25 +142,48 @@ type FirstChatSetup = {
 /** Filled once per app session: a later visit to the step keeps what the user did to the draft. */
 let firstChatSetup: FirstChatSetup = null;
 
+/** Waits before reading the AI status again after a read failed. */
+const STATUS_RETRY_MS = [1_500, 4_000, 10_000] as const;
+
+/** Whether the tools cache says the free agent's (opencode) download failed. */
+function opencodeDownloadFailed(snapshot: { tools: { tool: string; status: string }[] }): boolean {
+  return snapshot.tools.some((tool) => tool.tool === "opencode" && tool.status === "failed");
+}
+
 /**
  * The first-chat step: once Work shows an empty chats list, start a new chat
  * in the primary lane with the first question in its composer and a cheap
  * model picked (`firstChat.ts`). Never sends. On the tab's own machine
- * (`pin` null), where its lanes and its status come from.
+ * (`pin` null), where its lanes and its status come from. An empty new
+ * project gets a question that starts it instead of one that describes it.
  *
  * ADE picked that model, not the user, so the draft neither remembers it as
  * the machine's default nor saves it as the composer's last-used model
  * (`rememberLaunchDefaults: false`); a model the user picks in the step is
  * theirs and sticks.
+ *
+ * A failed status read is not kept: it is read again a few times. A free
+ * model whose download fails offers to try the download again instead of
+ * saying "downloading" forever.
  */
-function useFirstChatPrefill(active: boolean): FirstChatSetup {
+function useFirstChatPrefill(active: boolean): {
+  setup: FirstChatSetup;
+  installFailed: boolean;
+  retryInstall: () => void;
+} {
   const handOff = useLaneChatHandoff(null, { startDraftInLane: true });
-  const primaryLaneId = useAppStore((state) => state.lanes.find((lane) => lane.laneType === "primary")?.id ?? null);
+  const primaryLane = useAppStore((state) => state.lanes.find((lane) => lane.laneType === "primary") ?? null);
+  const primaryLaneId = primaryLane?.id ?? null;
+  const primaryLaneRef = useRef(primaryLane);
+  primaryLaneRef.current = primaryLane;
   const [setup, setSetup] = useState<FirstChatSetup>(firstChatSetup);
+  const [statusAttempt, setStatusAttempt] = useState(0);
+  const [installFailed, setInstallFailed] = useState(false);
 
   useEffect(() => {
     if (!active || !primaryLaneId || firstChatSetup) return undefined;
     let cancelled = false;
+    let retryTimer = 0;
     let watch: TourWatch | null = null;
     const check = () => {
       // Wait for Work's chats list to say there is nothing yet.
@@ -170,7 +193,7 @@ function useFirstChatPrefill(active: boolean): FirstChatSetup {
       // A reload keeps the draft's text: filling it again would ask twice.
       if (!readOnboardingProgress().tour.firstChatFilled) {
         markFirstChatFilled();
-        handOff({ laneId: primaryLaneId, sessionId: null, prompt: FIRST_CHAT_PROMPT });
+        handOff({ laneId: primaryLaneId, sessionId: null, prompt: firstChatPrompt(primaryLaneRef.current?.status) });
       }
       void window.ade.ai.getStatus()
         .then(async (status) => {
@@ -185,33 +208,69 @@ function useFirstChatPrefill(active: boolean): FirstChatSetup {
           if (!cancelled) setSetup(firstChatSetup);
           if (model) await setOpenDraftModel({ modelId: model.id, rememberLaunchDefaults: false });
         })
-        .catch(() => undefined);
+        .catch((error: unknown) => {
+          // Not kept: the step reads the status again in a moment.
+          console.warn("[tour] AI status read failed", error);
+          firstChatSetup = null;
+          const wait = STATUS_RETRY_MS[statusAttempt];
+          if (cancelled || wait == null) return;
+          retryTimer = window.setTimeout(() => setStatusAttempt((value) => value + 1), wait);
+        });
     };
     watch = watchTourDom(check, { minIntervalMs: CHECK_INTERVAL_MS, ignoreWithin: TOUR_WATCH_IGNORE_STREAMING_CONTENT });
     return () => {
       cancelled = true;
+      window.clearTimeout(retryTimer);
       watch?.dispose();
     };
-  }, [active, handOff, primaryLaneId]);
+  }, [active, handOff, primaryLaneId, statusAttempt]);
 
   const downloading = setup?.downloading === true;
   useEffect(() => {
     if (!active || !downloading) return undefined;
-    return subscribeToolInstalled("opencode", () => {
+    const stopInstalled = subscribeToolInstalled("opencode", () => {
       if (firstChatSetup) firstChatSetup = { ...firstChatSetup, downloading: false };
+      setInstallFailed(false);
       setSetup(firstChatSetup);
     });
+    // The download can fail (network, disk): say so and offer a retry.
+    const ai = window.ade?.ai;
+    let cancelled = false;
+    void ai?.getToolsCache?.()
+      .then((snapshot) => {
+        if (!cancelled) setInstallFailed(opencodeDownloadFailed(snapshot));
+      })
+      // The tools event below still reports a failed download.
+      .catch((error: unknown) => console.warn("[tour] tools cache read failed", error));
+    const stopFailed = typeof ai?.onToolsCacheEvent === "function"
+      ? ai.onToolsCacheEvent((snapshot) => setInstallFailed(opencodeDownloadFailed(snapshot)))
+      : () => undefined;
+    return () => {
+      cancelled = true;
+      stopInstalled();
+      stopFailed();
+    };
   }, [active, downloading]);
 
-  return setup;
+  const retryInstall = useCallback(() => {
+    setInstallFailed(false);
+    void window.ade?.ai?.ensureToolsCache?.()
+      .then((snapshot) => {
+        if (opencodeDownloadFailed(snapshot)) setInstallFailed(true);
+      })
+      .catch(() => setInstallFailed(true));
+  }, []);
+
+  return { setup, installFailed: downloading && installFailed, retryInstall };
 }
 
-function firstChatLine(setup: FirstChatSetup): string | null {
+function firstChatLine(setup: FirstChatSetup, installFailed: boolean): string | null {
   if (!setup) return null;
-  if (setup.downloading) return "Your first question will run on a free model, so there's nothing to set up. It's downloading now and takes about a minute.";
-  if (setup.free) return "We filled in a first question on a free model, so there's nothing to set up. Press Send to ask it.";
+  if (installFailed) return "The free model didn't finish downloading. Check your connection and try again.";
+  if (setup.downloading) return "Your first prompt will run on a free model, so there's nothing to set up. It's downloading now and takes about a minute.";
+  if (setup.free) return "Your free model is ready. Press Send to try it.";
   if (setup.model) {
-    return `We filled in a first question on ${setup.model.label}, which is quick and cheap. Nothing runs until you send it.`;
+    return `We filled in a first prompt on ${setup.model.label}, which is quick and cheap. Nothing runs until you send it.`;
   }
   if (setup.noAgents) {
     return "Connect an agent first: the model menu here shows what's set up, "
@@ -389,8 +448,8 @@ function TourRunner({ stepId }: { stepId: string | null }) {
 
   useEffect(() => () => cursor.stop(), [cursor]);
 
-  // From the first card on, so the question is already there when its step comes.
-  const firstChat = useFirstChatPrefill(!finishing && (step.id === "where-it-runs" || step.id === "first-chat"));
+  // Filled when its own step comes, not while the first card is still being read.
+  const firstChat = useFirstChatPrefill(!finishing && step.id === "first-chat");
 
   const skip = useCallback(() => {
     skipOnboarding();
@@ -426,7 +485,11 @@ function TourRunner({ stepId }: { stepId: string | null }) {
 
   const anchorId = shownAnchor?.getAttribute(ONBOARDING_ANCHOR_ATTR) ?? null;
   const copy = stepCopy(step, anchorId);
-  const line = step.id === "first-chat" ? firstChatLine(firstChat) ?? copy.line : copy.line;
+  const firstChatStep = step.id === "first-chat";
+  const line = firstChatStep ? firstChatLine(firstChat.setup, firstChat.installFailed) ?? copy.line : copy.line;
+  const lineAction = firstChatStep && firstChat.installFailed
+    ? { label: "Try again", onClick: firstChat.retryInstall }
+    : null;
 
   return (
     <ViewportOverlayPortal layer="onboardingTour">
@@ -447,6 +510,7 @@ function TourRunner({ stepId }: { stepId: string | null }) {
             step={step}
             title={copy.title}
             line={line}
+            lineAction={lineAction}
             ask={copy.ask}
             place={copy.place}
             anchor={shownAnchor}
@@ -483,6 +547,7 @@ function TourStepOverlay({
   step,
   title,
   line,
+  lineAction,
   ask,
   place,
   anchor,
@@ -499,6 +564,8 @@ function TourStepOverlay({
   title: string;
   /** The card's sentence: the step's own, or one the host filled in (the first chat's model). */
   line: string;
+  /** A button under the line (the free model's download failed: try again). */
+  lineAction: { label: string; onClick: () => void } | null;
   ask: TourAsk | undefined;
   place: readonly TourPlace[];
   anchor: HTMLElement;
@@ -554,7 +621,7 @@ function TourStepOverlay({
       }
       const slot = slotRef.current;
       if (!slot || !cardHeight) return;
-      const card = placeCard(ring, { width: CARD_WIDTH, height: cardHeight }, frame, place, CARD_GAP);
+      const card = placeCard(ring, { width: CARD_WIDTH, height: cardHeight }, frame, place, CARD_GAP, avoidBox(step, anchor));
       slot.style.transform = translate(card.x, card.y);
       slot.dataset.placed = "true";
       cardRef.current?.setAttribute("data-side", card.side);
@@ -572,7 +639,7 @@ function TourStepOverlay({
       if (relayoutRef.current === schedule) relayoutRef.current = null;
       follow.dispose();
     };
-  }, [anchor, arrived, cursor, place, recheckRef, relayoutRef]);
+  }, [anchor, arrived, cursor, place, recheckRef, relayoutRef, step]);
 
   // Keyboard users land on the card's main button once it is placed.
   useEffect(() => {
@@ -612,6 +679,11 @@ function TourStepOverlay({
           </div>
           <h2 id={titleId} className="ade-tour-title">{title}</h2>
           <p className="ade-tour-line">{line}</p>
+          {lineAction ? (
+            <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={lineAction.onClick}>
+              {lineAction.label}
+            </button>
+          ) : null}
           {step.cloudOffer ? <TourCloudOffer /> : null}
           {doStep && ask ? (
             <p className="ade-tour-ask" role="status">
@@ -642,6 +714,22 @@ function TourStepOverlay({
       </div>
     </>
   );
+}
+
+/** The box a step's card must stay off (`TourStepDef.avoid`), padded like the ring; null when none is on screen. */
+function avoidBox(step: TourStepDef, anchor: HTMLElement): Box | null {
+  for (const id of step.avoid ?? []) {
+    const element = findVisibleAnchor(id);
+    if (!element || element === anchor) continue;
+    const frame = readFrame(element);
+    return {
+      left: frame.left - RING_PAD,
+      top: frame.top - RING_PAD,
+      width: frame.width + RING_PAD * 2,
+      height: frame.height + RING_PAD * 2,
+    };
+  }
+  return null;
 }
 
 /** The caret's offset along the card edge that faces the control, kept off the corners. */

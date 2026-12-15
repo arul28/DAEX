@@ -46,6 +46,7 @@ import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { readGitOriginUrlFromConfigOrGit } from "../projects/recentProjectSummary";
 import { gitRemoteIdentity } from "../github/githubSshAlias";
 import { resolveDefaultAdeHome, resolveProjectAdeDir } from "../../../shared/adeDirNames";
+import { findRemoteFolderCopyForLane, remoteFolderLaneState } from "./remoteWorkFolders";
 
 /** What the calling chat sends with each command. */
 export type RemoteWorkSource = {
@@ -226,6 +227,10 @@ function readRegistryAt(projectRoot: string): Registry {
  */
 export function remoteWorkLaneState(projectRoot: string, laneId: string): "live" | "gone" | "unknown" {
   if (!isRemoteWorkLaneId(laneId)) return "gone";
+  // A person's own folder from another machine (remoteWorkFolders.ts): kept per machine, not per project.
+  // An unreadable copy record is "unknown", never "gone": gone frees the lane's simulator.
+  const folder = remoteFolderLaneState(laneId);
+  if (folder !== "absent") return folder;
   try {
     const copy = readRegistryAt(projectRoot).copies.find((entry) => remoteWorkLaneIdFor(entry.owner) === laneId);
     if (!copy) return "gone";
@@ -247,7 +252,9 @@ export function findRemoteWorkCopyForLane(projectRoot: string, laneId: string): 
   if (!isRemoteWorkLaneId(laneId)) return null;
   try {
     return readRegistryAt(projectRoot).copies
-      .find((copy) => remoteWorkLaneIdFor(copy.owner) === laneId && fs.existsSync(copy.path)) ?? null;
+      .find((copy) => remoteWorkLaneIdFor(copy.owner) === laneId && fs.existsSync(copy.path))
+      // A person's own folder from another machine, whichever project here answered the call.
+      ?? findRemoteFolderCopyForLane(laneId);
   } catch (error) {
     // Unreadable: say "gone" to the lane lookups, and say so in the log.
     console.warn(`[remote_work] ${error instanceof Error ? error.message : String(error)}`);
@@ -1411,6 +1418,21 @@ export function remoteWorkCopyDrivesDevice(projectRoot: string, owner: string): 
     } catch (error) {
       console.warn(`[remote_work] could not tell whether ${owner}'s work copy drives a device`, error);
       return true;
+    }
+  }
+  return false;
+}
+
+/** Any project's device service here says the lane `laneId` (a folder copy's, which any project may run) drives a device. */
+export function remoteWorkLaneDrivesDevice(laneId: string): boolean {
+  for (const state of projectStates.values()) {
+    for (const deviceInUse of state.deviceInUse) {
+      try {
+        if (deviceInUse(laneId)) return true;
+      } catch (error) {
+        console.warn(`[remote_work] could not tell whether lane ${laneId} drives a device`, error);
+        return true;
+      }
     }
   }
   return false;

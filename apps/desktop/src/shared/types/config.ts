@@ -1558,7 +1558,7 @@ export type PinnedProviderToolStatus = {
 
 // ── Antigravity sign-in ──────────────────────────────────────────────────────
 
-/** The four `authenticate` methods Google's Antigravity ACP agent advertises (1.4.1). */
+/** Includes legacy methods that may still be recorded on disk. */
 export const ANTIGRAVITY_AUTH_METHODS = ["oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"] as const;
 export type AntigravityAuthMethod = (typeof ANTIGRAVITY_AUTH_METHODS)[number];
 
@@ -1579,6 +1579,8 @@ export function isAntigravitySignInRunning(state: { phase: AntigravitySignInPhas
  * 127.0.0.1 page it lands on back as `callbackUrl`.
  */
 export type AntigravitySignInState = {
+  /** The owning machine's pin. Older runtimes offered all four methods. */
+  supportedMethods?: readonly AntigravityAuthMethod[];
   /** Present while a flow runs or just finished; actions name it. */
   flowId: string | null;
   method: AntigravityAuthMethod | null;

@@ -138,7 +138,7 @@ export type CopilotSdkWorkerRequest =
   | { type: "send"; requestId: string; payload: { chatId: string; prompt: string; attachments?: CopilotSdkAttachment[]; mode?: "enqueue" | "immediate"; agentMode?: CopilotSdkAgentMode; displayPrompt?: string } }
   | { type: "commands"; requestId: string; payload: { chatId: string } }
   | { type: "command"; requestId: string; payload: { chatId: string; name: string; input?: string } }
-  | { type: "set_model"; requestId: string; payload: { chatId: string; model: string; reasoningEffort?: string | null; contextTier?: AgentChatCopilotContextTier; autoTier?: AgentChatCopilotAutoTier | null } }
+  | { type: "set_model"; requestId: string; payload: { chatId: string; compactionDecision?: "compact"; model: string; reasoningEffort?: string | null; contextTier?: AgentChatCopilotContextTier; autoTier?: AgentChatCopilotAutoTier | null } }
   | { type: "set_auto_tier"; requestId: string; payload: { chatId: string; autoTier: AgentChatCopilotAutoTier | null } }
   | { type: "set_permission_mode"; requestId: string; payload: { chatId: string; permissionMode: string } }
   | { type: "fork_session"; requestId: string; payload: { chatId: string; sessionId: string; throughEventId?: string; throughMessageText?: string; throughMessageOrdinal?: number } }

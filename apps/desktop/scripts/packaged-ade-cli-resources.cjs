@@ -5,7 +5,9 @@ const defaultDesktopRoot = path.resolve(__dirname, "..");
 const REQUIRED_PACKAGED_ADE_CLI_PAYLOAD_PATHS = Object.freeze([
   "cli.cjs",
   "cli-impl.cjs",
+  "cli-fast.cjs",
   "layer-exec.cjs",
+  "mcp-stdio-shim.cjs",
   "watchdogCheck.cjs",
   "bootstrap.cjs",
   "ptyHostWorker.cjs",
@@ -40,6 +42,20 @@ function packagedAdeCliResources(options = {}) {
     if (!entry || typeof entry.from !== "string" || typeof entry.to !== "string") return [];
     const destination = normalizeResourcePath(entry.to);
     if (destination !== "ade-cli" && !destination.startsWith("ade-cli/")) return [];
+    // Mirror the builder glob with concrete sibling files. Treating the
+    // entire dist directory as shipped would defeat the dependency gate.
+    if (entry.from === "../ade-cli/dist" && destination === "ade-cli" && entry.filter?.includes("lazy-*.cjs")) {
+      const root = path.resolve(desktopRoot, entry.from);
+      if (options.allowMissingSources && !fs.existsSync(root)) return [];
+      return fs.readdirSync(root, { withFileTypes: true })
+        .filter(file => file.isFile() && /^lazy-.*\.cjs$/.test(file.name))
+        .map(({ name }) => ({
+          from: entry.from + "/" + name,
+          sourcePath: path.join(root, name),
+          to: "ade-cli/" + name,
+          relativePath: name,
+        }));
+    }
     return [{
       from: entry.from,
       sourcePath: path.resolve(desktopRoot, entry.from),

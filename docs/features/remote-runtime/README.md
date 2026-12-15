@@ -114,9 +114,14 @@ See also [internal architecture](internal-architecture.md) and
   `runtimeServiceBudgets.ts` (every start timeout in one file);
   `installLaunchdWatchdog.ts`; `windowsSupervisor.ts`.
 - `apps/ade-cli/src/services/runtime/` — `brainHeartbeat.ts`,
-  `brainWatchdogCheck.ts`, `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
+  `brainWatchdogCheck.ts`, `brainCleanIdleExit.ts` (the clean idle exit: gate,
+  exit codes, record, monitor), `brainIdleMemory.ts` (quit-time and
+  quit-turn agent release), `brainStartupState.ts`, `connectWhileServiceStarts.ts`,
   `awaitRuntimeServiceEndpoint.ts`, `machineUpdateAndRestart.ts`,
   `machineUpdateInFlight.ts`, `desktopAppUpdateBridge.ts`, `hostStallRecord.ts`.
+- `apps/ade-cli/src/services/account/accountOtherMachines.ts` and
+  `apps/ade-cli/src/services/sync/headlessHostedLaneShares.ts` — the clean idle
+  exit's account-machines and hosted-shares reads.
 - `apps/ade-cli/src/services/projects/` — machine project registry, lazy
   per-project scopes (startup boots only the sync-host project),
   `projectIconResolver.ts`.
@@ -283,11 +288,20 @@ the tab back to another checkout; only a repo that lives nowhere else closes.
    with sealed `ade-adopt-v1`
    ([sync security model](../sync-and-multi-device/README.md#security-model)). A
    host-identity failure aborts at once. A connect locks only its own row; its
-   Cancel is a manual disconnect.
+   Cancel is a manual disconnect. A relay host can acknowledge
+   `pairedHelloAfterAdoptionV1` inside the sealed reply. The desktop then
+   holds the socket for up to five seconds for the same pairing and endpoint.
+   The host still requires a fresh paired hello and relay authorization before
+   granting RPC access. A host without this capability gets a separate dial.
 3. **Paired connect** dials LAN → tailnet → relay, preferring recent successes.
    After `hello_ok` it needs `features.rpcChannel`, then opens runtime JSON-RPC
    and the port-forward channel. Relay needs this client signed in to the same
    account as the host; otherwise **Sign in to DAEX**.
+   A desktop advertising `rpcProjectListV1` gets the catalog through
+   `projects.list`. The host skips the duplicate catalog in the hello, reads
+   checkout metadata asynchronously and waits up to 175 ms for icons. Up to
+   four processes resolve six roots each. A failed batch retries roots
+   individually, and slow answers can populate the cache for the next list.
 4. **SSH fallback** happens only for a paired target that came from an Advanced
    SSH route; Nearby routes are never reinterpreted as SSH.
 5. **SSH (Advanced)**: host, user, port, optional key (else ssh-agent and
@@ -506,6 +520,11 @@ sign-in cards run on the chat's machine.
 
 ### Switching to a tab on another machine
 
+A remote chat can reuse its transcript for five seconds when the project
+binding, connection and cached events still match. A new binding without a
+matching snapshot starts its own read immediately. Invalidation and reconnect
+both trigger reconciliation, as does expiry while the chat remains open.
+
 A warm tab on another machine or on DAEX Cloud comes to the front at once from
 its cached view, with no veil; its open runs behind it
 (`preload/windowBindingChanges.ts`, the one owner of which tab is in front).
@@ -621,7 +640,11 @@ Each machine connection measures itself; nothing is global.
   bootstrap (`pairedRuntimeBootstrap.ts`) uses staggered Happy Eyeballs across
   LAN, tailnet and Relay so a blackholed LAN route falls back without waiting
   out its full connect timeout, aborting and closing losing transports before
-  RPC open.
+  RPC open. Account adoption races only through host verification, then
+  sends one authenticated hello. Both paths prefer the last successful
+  endpoint for that peer, stagger alternatives by 60 ms and give a healthy
+  relay one of the first three slots. Consecutive adoption relays allow
+  400 ms for the readiness negotiation.
 - **A slow connect says so.** A connect that has not finished in 150 s reads
   "<machine> is taking longer than expected to connect. DAEX is still trying."
   A DAEX Cloud Mac the connect starts gets its own wait (about 11 minutes:
@@ -727,6 +750,76 @@ launch agent's `ThrottleInterval` is 10 s so a restart onto a half-replaced app
 retries slowly. `brainFreshnessMonitor` restarts into new code when the installed
 runtime's hash changes and holds still.
 
+### Clean idle exit
+
+After the desktop app quits, a service brain with nothing to do and nobody who
+could reach it exits, so an idle machine pays 0 MB for DAEX
+(`brainCleanIdleExit.ts`). It arms on the desktop's explicit quit
+(`runtime/desktopQuitting`, never a window reload) whatever the client count
+then: the quitting app can still hold a probe socket that closes a moment
+later. It waits 8 s (`BRAIN_CLEAN_IDLE_EXIT_GRACE_MS`; any client that connects
+disarms it), then needs zero clients. The last client leaving wakes it at once;
+otherwise it looks again every 30 s while work holds it (5 min for a schedule,
+a hosted share, or an account it could not read). A confirmed setting that holds it (another
+machine on the account, a pairing, an automation, a scout) stops the polling
+until the next quit; one that could not be read is retried. Only the desktop app's own connection can arm
+it. Every condition fails closed (an unreadable one holds the brain):
+
+- started by this channel's launchd job, systemd unit or Windows supervisor
+  (`isRuntimeServiceMainProcess`); never embedded, app-owned, hand-run or on a
+  DAEX Cloud computer;
+- no desktop or remote client and no open connection; no cloud wake hold; no
+  update in flight;
+- signed out, or signed in with no other machine on the account: the account
+  directory (`accountOtherMachines.ts`, asked last and only when every other
+  fact says exit, 5 s deadline, a good answer reused for a minute) must list
+  this machine and nothing else. No machine key, a directory error, a reply
+  that leaves this machine out, or the account changing mid-read holds it
+  (`account_unknown`); another computer or DAEX Cloud computer holds it
+  (`account_other_devices`);
+- no paired phone or computer (`sync-paired-devices.json`); no device on a sync
+  host; no lane share or share link a guest can still claim in any registered
+  project, open or not (`headlessHostedLaneShares.ts`: read-only, on a worker
+  thread with a 5 s deadline, read only when it decides; a link counts while
+  its row is kept: 30 days, or until revoked or adopted);
+- no enabled automation that runs here, no Linear rule or agent wanting events,
+  no scout, in any booted project, personal chats or the scouts scope;
+- idle activity (no turn, pending approval, terminal, CLI session, lane setup,
+  PR watch or recording; no MCP app run) and no scheduled wake (chat schedules,
+  automations, waits, chat webhooks, PR deadlines).
+
+The exit code is the contract with the supervisors. Only this exit is `0`, and
+launchd (`KeepAlive` = `{ SuccessfulExit: false }`), systemd
+(`Restart=always`, `RestartPreventExitStatus=0`, `SuccessExitStatus=75`), the
+Windows supervisor and the detached Linux supervisor leave the brain stopped on
+it. Every other orderly stop of a service brain (a stop signal, the `shutdown`
+request, a lost socket, a memory or freshness restart) exits `75` and is
+restarted as before; crashes restart on their own code. On the decision, before
+its teardown, the brain writes `<home>/runtime/brain-idle-exit.json` (its pid;
+if it cannot, it stays) and caps the teardown at 10 s
+(`BRAIN_CLEAN_IDLE_EXIT_FORCE_MS`); the next brain start deletes the record. The Windows and detached supervisors stop only on exit
+`0` with that record naming the pid that exited, so an older brain that exits
+`0` on a restart request still comes back. The macOS watchdog leaves a brain
+with that record stopped (`idle_exited`) and runs `launchctl kickstart` for any
+other stopped brain, since launchd no longer restarts an exit `0` itself.
+
+A turn the quit kept running gives back its provider process (and its MCP
+servers) about 1.5 s after it ends (`noteAgentTurnSettled` in
+`brainIdleMemory.ts`, retried at 4 s and 10 s), and the exit looks again then.
+Only a runtime quiet since that settle goes: a send that arrived after it, a
+turn start in flight, a pending approval or background work keeps it, and a
+client that connects first cancels it.
+
+The next desktop launch (`installServiceBestEffort`), `daex` command
+(`repairMachineRuntimeServiceConnection`) or deeplink starts it again through
+`serve --install-service`, which kickstarts a loaded, stopped launchd job,
+starts the systemd unit, or starts a new Windows supervisor. A launch that lands
+inside the teardown finds a running brain that does not answer, named by the
+record: the installer waits for that pid (`awaitBrainCleanIdleExit`, 100 ms
+polls) instead of stopping and reloading it, then starts the next brain, and
+the desktop's repair loop reconnects with a 100, 200, then 300 ms backoff. Login starts it as
+before (`RunAtLoad`, the Run key), and it then stays up until the next quit.
+
 A slow brain is not a broken one: the brain binds `ade.sock` before starting
 sync; installers wait `RUNTIME_SERVICE_HANDOVER_TIMEOUT_MS` (30 s, 15 s on
 Windows) and return `starting: true` for a live but quiet brain; a brain younger
@@ -756,6 +849,37 @@ guests) update and restart a machine from anywhere. One run per process
   (`runtime.updateImpact`: chats mid-turn, open CLIs and terminals; 3 s
   deadline). The client re-reads versions, confirms after reconnect, and reports
   "Still on Y" after 5 minutes (35 for a download).
+- **The app checks before it answers.** `remoteUpdateInstall.ts` runs the
+  install's own checks (agents mid-turn, unsaved editors, voice dictation, a
+  service it cannot remove) before it answers `installing` or `downloading`.
+  A refusal answers `failed` with the reason. A download that already runs
+  goes on, so the next Update starts at once.
+- **A stop after the answer reaches the asker in seconds.** When the update
+  stops after the answer (agents start before the download ends, the download
+  fails or times out, a rolled-back version, an install that does not start,
+  the app closes), the app writes `<ade home>/runtime/update-blocked.json` with
+  `kind: "refused"`, the target version and a `message`
+  (`updateBlockReport.ts`). The brain reads it on every platform every 5 s
+  (`hostUpdateFacts.ts`) and sends it as `runtimeInfo.lastUpdateBlock`. While
+  an accepted update lands, the asking desktop reads `runtime/info` every 4 s
+  on the open link only (`watchHostUpdateBlock`), and the card ends the wait
+  with the reason (`machineUpdateStatus.ts`). The web client and the phone
+  read the same fact from the sync `brain_status` push, which the brain sends
+  when the block changes (`webclient/sync/client.ts`,
+  `MachineConnection.swift`, `SyncService.swift`). A refusal counts for an
+  attempt only when it reads at or after the request left the asker: its time
+  is rebuilt from an age, which only adds the reply's trip, so the refusal of
+  an earlier try never ends a retry. A request that takes the update over
+  removes an old refusal (the installer's holder report stays); a request
+  refused at once also tells an earlier asker still waiting. The app removes a
+  refusal for the exact version it runs at launch (also after a fast layer),
+  so a refused switch to an older track still shows.
+- **Stop waiting.** A row that waits on an update offers "Stop waiting"
+  (Settings › General and Account rows; the Connections row menu, and the row
+  itself after 2 minutes; on the phone, Settings machine updates and the
+  update gate). It forgets this computer's attempt, ends a
+  canary-first rollout that waits on that machine, and does not stop an
+  install that already runs there.
 - **Where.** Settings › General update rows, **Update other machines** on the
   Account page, `MachinesBehindBanner`, and this computer's restart dialog; all
   share `components/remoteTargets/machineUpdates.ts`. The web client sends the

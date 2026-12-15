@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
-import { ChartBar, GitMerge, GitPullRequest, Gauge, Pulse, type Icon } from "@phosphor-icons/react";
+import { ChartBar, GithubLogo, GitMerge, GitPullRequest, Gauge, Pulse, type Icon } from "@phosphor-icons/react";
 import { Banner } from "../ui/notice";
 import type {
   AdeUsageDailyPoint,
@@ -38,6 +38,8 @@ import {
   type UsageGroup,
 } from "./ProjectWelcomeSidePanels";
 import { BRAND } from "../../../shared/brand";
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { askToPublishToGitHub } from "./accountProjectCopies";
 
 // ---------------------------------------------------------------------------
 // The home screen's cards. The page is a dashboard that fits the window: each
@@ -51,7 +53,7 @@ import { BRAND } from "../../../shared/brand";
 // Nothing here polls or animates.
 // ---------------------------------------------------------------------------
 
-function greetingFor(hour: number): string {
+export function greetingFor(hour: number): string {
   if (hour < 5) return "Up late";
   if (hour < 12) return "Good morning";
   if (hour < 18) return "Good afternoon";
@@ -501,6 +503,12 @@ export type HomePullRequests = {
   error: string | null;
   /** The next step for `error` when Retry is not it (connect GitHub, install the App). */
   errorAction?: { label: string; onClick: () => void } | null;
+  /**
+   * A calm state, not a failure: the project has no GitHub remote yet
+   * (`no_remote`), or GitHub isn't connected on this computer (`no_github`).
+   * The card says what to do instead of showing zeros and an error.
+   */
+  notice?: "no_remote" | "no_github" | null;
   retrying: boolean;
   retry: () => void;
 };
@@ -531,6 +539,7 @@ export function usePullRequests(projectRoot: string | null): HomePullRequests {
   readerRef.current = reader;
   const [data, setData] = useState<{ snapshot: GitHubPrSnapshot | null; tracked: PrSummary[] } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<"no_remote" | "no_github" | null>(null);
   const [retrying, setRetrying] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const requestRef = useRef(0);
@@ -545,6 +554,7 @@ export function usePullRequests(projectRoot: string | null): HomePullRequests {
   useEffect(() => {
     lastSignatureRef.current = null;
     setLoadError(null);
+    setNotice(null);
     const bridge = window.ade?.prs;
     const pin = readerRef.current;
     if (!projectRoot || !pin || !bridge?.getGitHubSnapshot) {
@@ -572,8 +582,20 @@ export function usePullRequests(projectRoot: string | null): HomePullRequests {
       ]);
       if (requestRef.current !== request) return;
       if (force) forcedInFlightRef.current = false;
-      const failed = snapshotResult.status === "rejected" || trackedResult.status === "rejected";
       const snapshot = snapshotResult.status === "fulfilled" ? snapshotResult.value : null;
+      // No GitHub remote (the snapshot answers with no repo) or no GitHub
+      // sign-in: a next step, not "couldn't read". The tracked list can't
+      // matter for a project that isn't on GitHub.
+      const snapshotReason = snapshotResult.status === "rejected"
+        ? String((snapshotResult.reason as { message?: unknown } | null)?.message ?? snapshotResult.reason ?? "")
+        : "";
+      const nextNotice: "no_remote" | "no_github" | null = snapshot && snapshot.repo == null
+        ? "no_remote"
+        : snapshotResult.status === "rejected" && /GitHub auth missing|GitHub is not connected|github_not_connected/i.test(snapshotReason)
+          ? "no_github"
+          : null;
+      setNotice(nextNotice);
+      const failed = nextNotice == null && (snapshotResult.status === "rejected" || trackedResult.status === "rejected");
       const tracked = trackedResult.status === "fulfilled" ? trackedResult.value : [];
       const signature = JSON.stringify([
         snapshot?.viewerLogin ?? null,
@@ -642,6 +664,7 @@ export function usePullRequests(projectRoot: string | null): HomePullRequests {
       ...homePullRequestLists(prs, snapshot?.viewerLogin ?? null),
       loaded: data != null,
       error: loadError,
+      notice,
       retrying,
       retry: () => {
         forceNextRef.current = true;
@@ -649,7 +672,7 @@ export function usePullRequests(projectRoot: string | null): HomePullRequests {
         setReloadKey((key) => key + 1);
       },
     };
-  }, [data, loadError, retrying]);
+  }, [data, loadError, notice, retrying]);
 }
 
 /** GitHub's own state colours, as a `data-state` the stylesheet maps per theme. */
@@ -729,6 +752,7 @@ export function PullRequestsCard({
 }) {
   const { open, recent, loaded, error: prLoadError, retrying, retry: retryPullRequests } = prs;
   const errorAction = prs.errorAction ?? { label: "Retry", onClick: retryPullRequests };
+  const notice = open.length + recent.length === 0 ? prs.notice ?? null : null;
   const counts = useMemo(() => {
     const result = { failing: 0, review: 0, ready: 0 };
     for (const pr of open) {
@@ -751,6 +775,26 @@ export function PullRequestsCard({
           <div className="ade-home-empty">
             <GitPullRequest size={18} aria-hidden />
             <span>Open a project to see its pull requests and checks.</span>
+          </div>
+        ) : notice === "no_remote" ? (
+          <div className="ade-home-empty" data-testid="home-prs-no-remote">
+            <GithubLogo size={18} aria-hidden />
+            <span>Publish this project to see its pull requests.</span>
+            <button type="button" className="ade-home-line-link" onClick={() => askToPublishToGitHub()}>
+              Publish to GitHub
+            </button>
+          </div>
+        ) : notice === "no_github" ? (
+          <div className="ade-home-empty" data-testid="home-prs-no-github">
+            <GithubLogo size={18} aria-hidden />
+            <span>Connect GitHub to see pull requests.</span>
+            <button
+              type="button"
+              className="ade-home-line-link"
+              onClick={() => connectGithubForCloud("home_card", { onDone: retryPullRequests })}
+            >
+              Connect GitHub
+            </button>
           </div>
         ) : (
           <>

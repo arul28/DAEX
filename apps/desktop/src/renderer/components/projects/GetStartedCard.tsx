@@ -1,9 +1,11 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { useEffect, useMemo, useState } from "react";
-import { CheckCircle, Cloud, DownloadSimple, GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
+import { ArrowUpRight, CheckCircle, Cloud, GithubLogo, Laptop, Lock, X } from "@phosphor-icons/react";
 import { SetupSteps, type SetupStep } from "./SetupSteps";
-import { githubSignInFailureDetail, startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
-import { markGithubCloudConnectIntent, setGithubCloudReady, useGithubCloudReady } from "../../lib/githubCloudReturn";
+import { githubSignInFailureDetail, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { setGithubCloudReady, useGithubCloudReady } from "../../lib/githubCloudReturn";
 import { useAccountGithubRepositories } from "../../lib/useAccountGithubReads";
+import { useLocalGithubReachable } from "../../lib/useLocalGithubReachable";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
@@ -21,8 +23,8 @@ import { BRAND } from "../../../shared/brand";
 
 const DONE_KEY = "ade.getStarted.done.v1";
 const INSTALL_CHIP_DISMISSED_KEY = "ade.getStarted.installChip.dismissed.v1";
-/** Where a person with no computer of their own gets ADE. */
-const ADE_DOWNLOAD_PAGE_URL = "https://daex.dev/";
+/** Where a person with no computer of their own gets DAEX. */
+export const ADE_DOWNLOAD_PAGE_URL = "https://daex.dev/download";
 
 function readFlag(key: string): boolean {
   try {
@@ -48,8 +50,8 @@ function openAccountProject(project: { id: string; name: string }): void {
 /**
  * The state of the three first steps, from what the app already holds: the
  * account's GitHub sign-in, its project list, and its ADE Cloud chats.
- * `priorWork` counts as a first chat already sent (someone with projects on
- * a computer of their own never sees the card).
+ * `priorWork` is a real chat already sent (the account's chat session count
+ * on Desktop), never a saved folder: a new folder is not a chat.
  */
 export function useGetStartedState({ priorWork }: { priorWork: boolean | null }) {
   const github = useGithubAccountApp();
@@ -63,13 +65,15 @@ export function useGetStartedState({ priorWork }: { priorWork: boolean | null })
   // Finished stays finished on this page too: a step that later changes (GitHub disconnected) doesn't bring the card back.
   const doneBefore = useMemo(() => savedKey === doneKey || readFlag(doneKey), [doneKey, savedKey]);
   const projects = list.state === "ready" ? list.projects : [];
-  const githubDone = github.connected;
+  // A `gh` login or token on this computer already reaches GitHub: no "Connect GitHub" step for it.
+  const localGithub = useLocalGithubReachable();
+  const githubDone = github.connected || localGithub === true;
   const projectDone = projects.length > 0;
   const chatDone = priorWork === true || launches.entries.some((entry) => Boolean(entry.record?.sessionId)) || cloudLanes.computers.length > 0
     || savedChats.length > 0;
   const allDone = projectDone && chatDone;
   // Unknown is not "to do": the card waits for the reads before it shows.
-  const known = github.loaded && list.state === "ready" && launches.known && priorWork != null;
+  const known = github.loaded && localGithub != null && list.state === "ready" && launches.known && priorWork != null;
   useEffect(() => {
     // Only once every read is in: a step still loading never counts as done for good.
     if (!allDone || !known || !accountProjectListUserId()) return;
@@ -107,7 +111,7 @@ export function GetStartedCard({
   const repos = useAccountGithubRepositories(githubDone && !projectDone);
   const [addingRepo, setAddingRepo] = useState<string | null>(null);
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
-  const connecting = github.phase.kind === "starting" || github.phase.kind === "waiting";
+  const connecting = github.connecting;
 
   const addRepo = async (repo: { fullName: string; htmlUrl: string | null; owner: string; name: string }) => {
     if (typeof window.ade?.project?.accountAdd !== "function") {
@@ -135,12 +139,8 @@ export function GetStartedCard({
   const steps: SetupStep[] = [
     {
       id: "github",
-      title: github.status?.githubLogin && githubDone ? `GitHub connected as ${github.status.githubLogin}` : "Connect GitHub",
-      hint: githubDone
-        ? undefined
-        : github.phase.kind === "failed"
-          ? githubSignInFailureDetail(github.phase)
-          : `Optional for public repos — connect for private repos and pull requests.`,
+      title: githubDone ? (github.status?.githubLogin ? `GitHub connected as ${github.status.githubLogin}` : "GitHub connected") : "Connect GitHub",
+      hint: !githubDone && github.phase.kind === "failed" ? githubSignInFailureDetail(github.phase) : undefined,
       state: githubDone ? "done" : connecting ? "running" : github.phase.kind === "failed" ? "failed" : "todo",
       action: githubDone ? undefined : (
         <button
@@ -148,20 +148,17 @@ export function GetStartedCard({
           className="kit-btn kit-btn-primary"
           data-size="sm"
           disabled={connecting}
-          onClick={() => {
-            markGithubCloudConnectIntent();
-            void startGithubAccountAppSignIn(() => void github.refresh());
-          }}
+          onClick={() => connectGithubForCloud("home_card")}
         >
           <GithubLogo size={13} aria-hidden />
-          {connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+          {connecting ? "Finish on GitHub…" : "Connect GitHub"}
         </button>
       ),
     },
     {
       id: "project",
       title: projectDone && firstProject ? `Added ${firstProject.owner}/${firstProject.name}` : "Add a project",
-      hint: projectDone ? undefined : `Paste any public GitHub URL, or pick from your repositories once connected.`,
+      hint: projectDone ? undefined : `Paste a public GitHub URL or choose a connected repository.`,
       state: projectDone ? "done" : "todo",
       action: projectDone ? undefined : (
         <button type="button" className={githubDone ? "kit-btn kit-btn-primary" : "kit-btn"} data-size="sm" onClick={onAddProject}>
@@ -189,7 +186,7 @@ export function GetStartedCard({
     {
       id: "chat",
       title: "Send your first chat",
-      hint: chatDone ? undefined : `The first message starts a computer on ${BRAND.CLOUD_NAME} for it.`,
+      hint: chatDone ? undefined : "Open a project and send a message.",
       state: chatDone ? "done" : "todo",
       action: chatDone || !firstProject ? undefined : (
         <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => openAccountProject(firstProject)}>
@@ -230,7 +227,8 @@ export function GithubCloudReadyCard({
   const recentRepos = useMemo(() => repos.repositories.slice(0, 3), [repos.repositories]);
 
   // Only show once GitHub is connected and a fresh cloud account confirms no policy hold blocks free credits.
-  if (!ready || !githubDone || !account || hold != null) return null;
+  // GitHub shares no repositories yet: no card. The connect toast offers "Choose repositories", and the web repo list says how to add one when it's opened.
+  if (!ready || !githubDone || !account || hold != null || (!projectDone && repos.empty)) return null;
 
   const firstProject = projects[0] ?? null;
 
@@ -260,7 +258,7 @@ export function GithubCloudReadyCard({
   return (
     <section
       className="kit-card ade-get-started"
-      aria-label="GitHub connected — your free cloud computer is ready"
+      aria-label="GitHub connected"
       data-testid="ade-github-cloud-ready"
     >
       <div className="kit-card-body flex flex-col gap-3">
@@ -268,12 +266,12 @@ export function GithubCloudReadyCard({
           <CheckCircle size={18} weight="fill" aria-hidden style={{ color: "var(--kit-ok, #22c55e)", flex: "none", marginTop: 1 }} />
           <div className="min-w-0 flex-1">
             <div className="text-[13.5px] font-semibold" style={{ color: "var(--kit-text-1)" }}>
-              GitHub connected — your free cloud computer is ready
+              GitHub connected
             </div>
             <p className="m-0 mt-0.5 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
               {firstProject
-                ? `Open ${firstProject.name} to start a free Small ${BRAND.CLOUD_NAME} computer right away.`
-                : `Pick a repository below to launch your free Small ${BRAND.CLOUD_NAME} computer right away.`}
+                ? `Open ${firstProject.name} on a free Small ${BRAND.CLOUD_NAME} computer.`
+                : `Choose a repository to start a free Small ${BRAND.CLOUD_NAME} computer.`}
             </p>
           </div>
           <button
@@ -286,35 +284,20 @@ export function GithubCloudReadyCard({
           </button>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {firstProject ? (
-            <button
-              type="button"
-              className="kit-btn kit-btn-primary"
-              data-size="sm"
-              data-testid="ade-github-cloud-ready-launch"
-              onClick={() => {
-                setGithubCloudReady(false);
-                openAccountProject(firstProject);
-              }}
-            >
-              <Cloud size={14} weight="fill" aria-hidden />
-              Start your free cloud computer
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="kit-btn kit-btn-primary"
-              data-size="sm"
-              data-testid="ade-github-cloud-ready-launch"
-              onClick={() => {
-                setGithubCloudReady(false);
-                onAddProject();
-              }}
-            >
-              <Cloud size={14} weight="fill" aria-hidden />
-              Start your free cloud computer
-            </button>
-          )}
+          <button
+            type="button"
+            className="kit-btn kit-btn-primary"
+            data-size="sm"
+            data-testid="ade-github-cloud-ready-launch"
+            onClick={() => {
+              setGithubCloudReady(false);
+              if (firstProject) openAccountProject(firstProject);
+              else onAddProject();
+            }}
+          >
+            <Cloud size={14} weight="fill" aria-hidden />
+            Start your free cloud computer
+          </button>
         </div>
         {!firstProject && recentRepos.length > 0 ? (
           <div className="ade-get-started-chips" aria-label="Quick-start repositories">
@@ -339,37 +322,26 @@ export function GithubCloudReadyCard({
 }
 
 /**
- * Equal, clean Desktop option on empty Web Home (`machines.length === 0`) so
- * desktop visitors who landed on web can run locally with no cloud needed.
+ * Quiet inline Desktop download link on empty Web Dashboard (`machines.length === 0`).
  */
 export function DesktopDownloadCard() {
   return (
-    <section
-      className="kit-card ade-get-started"
-      aria-label={`Or install ${BRAND.NAME} Desktop`}
+    <div
+      className="flex items-center gap-1.5 text-[12px]"
+      style={{ maxWidth: 520, width: "100%", flex: "none", color: "var(--kit-text-3)" }}
       data-testid="ade-desktop-download-card"
     >
-      <div className="kit-card-body flex flex-wrap items-center gap-3">
-        <Laptop size={18} aria-hidden style={{ color: "var(--kit-text-2)", flex: "none" }} />
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-semibold" style={{ color: "var(--kit-text-1)" }}>
-            Or install {BRAND.NAME} Desktop
-          </div>
-          <div className="text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-            Run locally on your own computer — no cloud needed.
-          </div>
-        </div>
-        <button
-          type="button"
-          className="kit-btn"
-          data-size="sm"
-          onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
-        >
-          <DownloadSimple size={13} aria-hidden />
-          Download {BRAND.NAME} Desktop
-        </button>
-      </div>
-    </section>
+      <Laptop size={13} aria-hidden style={{ flex: "none" }} />
+      <button
+        type="button"
+        className="inline-flex items-center gap-0.5 border-0 bg-transparent p-0 font-medium underline-offset-2 hover:underline"
+        style={{ color: "var(--kit-text-2)", cursor: "pointer" }}
+        onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+      >
+        <span>Download {BRAND.NAME} Desktop</span>
+        <ArrowUpRight size={12} aria-hidden />
+      </button>
+    </div>
   );
 }
 
@@ -384,7 +356,7 @@ export function InstallAdeChip() {
     <div className="kit-panel flex items-center gap-2 px-3 py-1.5" style={{ maxWidth: 520, width: "100%", flex: "none" }} data-testid="ade-install-chip">
       <Laptop size={14} aria-hidden style={{ color: "var(--kit-text-3)", flex: "none" }} />
       <span className="min-w-0 flex-1 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
-        Have a computer? Install {BRAND.NAME} and it shows up here by itself.
+        Install {BRAND.NAME} to see your computer here.
       </span>
       <button
         type="button"

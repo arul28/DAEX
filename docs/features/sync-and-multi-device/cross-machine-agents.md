@@ -143,6 +143,76 @@ survive between runs. A new copy waits up to 20 s, else answers
   whose menu lists the commands and Stop. Settings › Your computers lists copies
   (`remote_work.list`, `remote_work.delete`).
 
+## A person's own app folder there
+
+`daex expo preview|apple launch … --machine <Mac> --project-root <folder>`
+for a folder that is not a checkout of the shell's repository (often no git
+repository, on a Windows PC with no simulator) cannot use the git work copy.
+The CLI (`cliRemoteFolder.ts`) sends the folder itself instead. The folder is
+the `--workspace-root` a planned step carries, or `--project-root` before or
+after the verb (read as the command's workspace, so the shell keeps its lane
+and its proof drawer); with neither, the folder the command runs in when it
+has no git origin. A `.ade` folder directly in the temp folder never makes
+the temp folder a project (`findProjectRoots`).
+
+- **What may go.** The rule a build here uses (`resolveAppleNamedFolder`):
+  never another lane or another project's lane, DAEX's own data, a drive
+  root, the home folder or a temp folder (`TMPDIR`, `/tmp`, `/var/tmp`, or a
+  folder above them). A folder inside the shell's own project (no git
+  origin) is never under its `.ade`, `.daex` or `.git`, outside the shell's
+  own lane.
+
+- **What travels.** The cloud iPhone's packer lists and hashes the folder
+  (`prepareNomacDeltaSync` in `cloudPhonePack.ts`): never `.env` files, keys,
+  `node_modules`, a repository inside it or a link (also from a git
+  repository, whose listing keeps tracked links and submodules); its
+  `.gitignore` holds. A file saved again between its hash and its packing
+  makes the sync plan again.
+  Only files whose hash differs from the copy there go, as one `.tar.gz`
+  pushed in chunks (`work_copy_file` ops `folder_state`, then the push
+  steps, each with `folder`, then `folder_apply`), so the usual wake,
+  keep-awake and permission rules apply. The first folder call goes to any
+  project there; the CLI saves which one took it (a file in the temp folder,
+  per folder and Mac account key, so a name and the key match), and every
+  later call of the folder (a stop, the
+  follower, a read) goes to that project, where its preview runs, until it
+  is gone there.
+  A warm run with nothing changed sends nothing. Every apply names the
+  copy's `revision` it was planned against; a sync that lost a race (the
+  follower and a command at once) changes nothing, answers `stale`, and is
+  planned again. Deletes go before the unpack, so a rename that changes only
+  case survives a disk that ignores case. Before the copy changes, the
+  names it deletes or writes leave the saved list, so an apply that fails
+  partway (a full disk) has them sent again next time.
+- **Where it lands.** `<ADE_HOME>/remote-work/folders/<key>/files` on that
+  Mac (`remoteWorkFolders.ts`), never its projects. The key is the caller's
+  device plus the folder's id (a hash of its real path, never sent as a
+  path), so two computers never share a copy. The archive must list only
+  names in the new manifest; names, deletes and the archive name are checked
+  against the copy; a folder goes only when a delete leaves it empty (so a
+  file may take its name), so `node_modules` there stays.
+  Its lane id is `remoteWorkLaneIdFor("folder:<key>")`, so Apple calls use it
+  like a work copy (`findRemoteWorkCopyForLane` falls back to it).
+- **Edits follow.** After an Expo preview the CLI starts `daex expo follow`
+  in the background (one per folder and Mac, a lock file in the temp
+  folder, refreshed each minute and stale after five, removed on stop). It
+  watches the folder and syncs each save (150 ms debounce), so Metro there
+  Fast-Refreshes. It stops after 2 hours with no edit or 5
+  failed syncs in a row, and `daex expo stop` stops it. It also syncs once
+  when it starts, for saves made while the preview built. The copy records
+  a fingerprint of the package lists its last install used
+  (`folder_installed`), cleared before each install (one that fails partway
+  still changes the packages); while the folder's differs, a preview or a
+  save installs again there, one install per folder at a time (`expoPreview` with `reinstall`; after a failed
+  install the follower tries again a minute later with the latest lists).
+  The follower keeps the preview's mode (`--expo-go`, `--build`).
+- **Reads.** `apple status` and the device list name the folder's copy
+  (`remoteWorkFolder`), else the machine's; a capture is read back from the
+  project there that made it. Proof files in the chat's own lane here.
+- **Paths.** Answers name the person's folder, not the copy's path there.
+- **Cleanup.** The hourly sweep removes a copy unused for 7 days whose
+  simulator is not in use (`sweepRemoteFolderCopies`).
+
 ## Choosing a machine for new work
 
 Nothing moves by itself; "Least loaded" picks only when someone starts new work.

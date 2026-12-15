@@ -1,8 +1,11 @@
+import { lazyCommonJs } from "../../scripts/build/lazyCommonJs";
 import { defineConfig } from "tsup";
 import type { Plugin } from "esbuild";
-import { readFileSync } from "node:fs";
+import { nodeMcpShim } from "../desktop/src/main/services/chat/mcpStdioShim";
+import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { asciiBundleSource } from "../../scripts/build/asciiBundleSource";
 import { sharedNodeBuiltins } from "../../scripts/build/sharedNodeBuiltins";
 
@@ -36,6 +39,9 @@ const droidSdkOwnZod: Plugin = {
   },
 };
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
+// Keep the generated tool pins inside each standalone CJS/SEA entry, but
+// avoid parsing the entire multi-platform table before a tool is requested.
+const toolPins = gzipSync(readFileSync(path.join(packageRoot, "src/services/tools/toolsManifest.generated.json"))).toString("base64");
 const cliNodeModules = path.join(packageRoot, "node_modules");
 const packageJson = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8")) as { version?: string };
 const version = process.env.ADE_CLI_VERSION?.trim() || packageJson.version || "0.0.0";
@@ -60,6 +66,8 @@ export default defineConfig([
   {
     entry: {
       cli: "src/cliEntry.ts",
+      ...(process.env.ADE_SEA_BUILD === "1" || process.argv.includes("--watch") ? {} : { "lazy-cliMain": "src/cli.ts" }),
+      cliFast: "src/cliFastEntry.ts",
       brainStub: "src/brainStubEntry.ts",
       layerExec: "src/layerExecEntry.ts",
       watchdogCheck: "src/watchdogCheckEntry.ts",
@@ -91,6 +99,9 @@ export default defineConfig([
     minify: minifyBundle,
     keepNames: minifyBundle,
     clean: true,
+    async onSuccess() {
+      writeFileSync(path.join(packageRoot, "dist/mcp-stdio-shim.cjs"), nodeMcpShim);
+    },
     // @opencode/client is ESM-only (no "require" export); force-inline it so
     // the CJS runtime bundle does not emit a bare require() that packaged
     // Electron-as-node cannot resolve. @muse-code/sdk is ESM-only (zero deps)
@@ -119,7 +130,25 @@ export default defineConfig([
     // One import wrapper per Node built-in instead of one per importing module
     // (scripts/build/sharedNodeBuiltins.ts). The plugin strips `node:` itself,
     // because tsup's own plugin would run first and claim those imports.
-    esbuildPlugins: [droidSdkOwnZod, sharedNodeBuiltins()],
+    esbuildPlugins: [
+      droidSdkOwnZod,
+      sharedNodeBuiltins(),
+      // A SEA has no sibling JS files. The standalone executable embeds one
+      // bundle, as do the tiny independent workers and permanent boot shim.
+      ...(process.env.ADE_SEA_BUILD === "1" || process.argv.includes("--watch") ? [] : [
+        // Keep the fast prelude synchronous (including cli.cjs exports for
+        // require callers). A bundled require would eagerly load the full
+        // CLI's shared chunks even when the prelude answers the command.
+        {
+          name: "defer-cli-implementation",
+          setup(build) {
+            build.onResolve({ filter: /^\.\/cli$/ }, (args) =>
+              /[\\/]cliEntry\.ts$/.test(args.importer) ? { path: "./lazy-cliMain.cjs", external: true } : undefined);
+          },
+        },
+        lazyCommonJs(["cli", "lazy-cliMain", "bootstrap", "adeRpcServer"], /\/(bootstrap|adeRpcServer|initBrain|registry|projectDeviceServices|cliCloudIphone|cliDevices|syncService|macDesktopService|ctoOperatorTools|androidEmulatorService)$/),
+      ]),
+    ],
     removeNodeProtocol: false,
     plugins: [asciiBundleSource()],
     esbuildOptions(options) {
@@ -127,6 +156,7 @@ export default defineConfig([
       options.define = {
         ...(options.define ?? {}),
         __ADE_VERSION__: JSON.stringify(version),
+        __ADE_TOOL_PINS_GZIP__: JSON.stringify(toolPins),
         __ADE_UNRELEASED_VERSION__: JSON.stringify(unreleasedVersion),
         __ADE_POSTHOG_PROJECT_TOKEN__: JSON.stringify(posthogProjectToken),
         __ADE_POSTHOG_HOST__: JSON.stringify(process.env.ADE_POSTHOG_HOST?.trim() ?? ""),

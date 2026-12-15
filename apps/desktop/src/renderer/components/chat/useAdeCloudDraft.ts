@@ -1,13 +1,16 @@
+import { connectGithubForCloud } from "../../lib/githubConnect";
+import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
 import { captureError } from "../../../shared/sentry/capture";
 import {
+  CLOUD_CONNECT_GITHUB_TITLE,
   cloudCatalogOf,
   cloudHoursLeftMilli,
   cloudOutOfHours,
   type CloudAccountState,
   type CloudMachine,
 } from "../../../shared/adeCloud";
-import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock } from "../../../shared/cloudLaneLaunch";
+import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import type { AgentChatFileRef, AgentChatProvider, ChatLaunchChatArgs, ChatLaunchLaneConfig, OpenProjectBinding } from "../../../shared/types";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types/remoteRuntime";
@@ -32,7 +35,10 @@ import { settingsRouteFor } from "../settings/settingsManifest";
 import { ADE_CLOUD_FREE_SPACE_ANCHOR, ADE_CLOUD_PLAN_ANCHOR, adeCloudSettingsRoute } from "../settings/settingsHash";
 import { isAutoCreateLaneOptionId } from "../terminals/LaneCombobox";
 import { AUTO_CREATE_DRAFT_LANE_OPTION as AUTO_CREATE_LANE_OPTION, type RoutedDraftLane } from "./useDraftMachineRouting";
-import { connectGithubForCloud, freePlanGithubHold, type CloudFreeGithubHoldFacts } from "../settings/cloudDashboard/CloudFreeGithubNotice";
+import {
+  freePlanGithubHold,
+  type CloudFreeGithubHoldFacts,
+} from "../settings/cloudDashboard/CloudFreeGithubNotice";
 
 const NO_MACHINES: readonly CloudMachine[] = [];
 
@@ -52,7 +58,7 @@ export { ADE_CLOUD_MACHINE_ID };
  * (all the plan's cloud computers in use: free one up, delete a lane, or a
  * bigger plan), or the ads answer itself (`ads-on`, the Settings switch's yes).
  */
-export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on";
+export type AdeCloudTrayAction = "upgrade" | "free-space" | "settings" | "github" | "computer-limit" | "ads-on" | "publish" | "retry";
 
 /**
  * The label above the prompt box while ADE Cloud is picked and Send can't go:
@@ -71,7 +77,94 @@ export type AdeCloudTrayNotice = {
    * GitHub", instead of an out-of-credits line.
    */
   hold?: CloudFreeGithubHoldFacts;
+  /**
+   * The GitHub App is connected but can't reach this repository: the
+   * composer shows the GitHub access card (Select repo / Install on GitHub)
+   * in place of the tray, never "Connect GitHub".
+   */
+  githubAccess?: CloudGithubAccessBlock;
 };
+
+/** Why DAEX for GitHub can't reach the repository a cloud lane would clone. */
+export type CloudGithubAccessBlock = {
+  state: "repo_not_selected" | "app_not_installed" | "needs_approval";
+  owner: string;
+  /** `owner/name`. */
+  repo: string;
+  /** GitHub's own page for the fix (the installation's settings, or the install page). */
+  manageUrl: string | null;
+};
+
+/**
+ * Whether DAEX for GitHub can reach this origin's repository, asked once per
+ * repository while `enabled` (one direct diagnosis read, never on a
+ * keystroke). An App installed for selected repositories that leaves this
+ * one out is a block before Send, not a refused launch after it. No answer,
+ * or any other state, is never a block: the launch's own checks still speak.
+ */
+export function useGithubRepoAccessBlock(
+  originUrl: string | null,
+  enabled: boolean,
+  recheckKey = 0,
+): CloudGithubAccessBlock | null {
+  const repo = useMemo(() => githubRepoOf(originUrl), [originUrl]);
+  const key = repo ? `${repo.owner}/${repo.repo}`.toLowerCase() : null;
+  const [entry, setEntry] = useState<{ key: string; block: CloudGithubAccessBlock | null } | null>(null);
+  useEffect(() => {
+    if (!enabled || !repo || !key) return undefined;
+    const api = window.ade?.githubDirect;
+    if (typeof api?.request !== "function") return undefined;
+    let cancelled = false;
+    void api.request({ op: "diagnoseRepositories", params: { repos: [{ owner: repo.owner, name: repo.repo }] } }, { force: recheckKey > 0 })
+      .then((result) => {
+        if (cancelled) return;
+        if (!result.ok) {
+          setEntry({ key, block: null });
+          return;
+        }
+        const issue = result.data.issues.find((candidate) => (
+          candidate.owner.toLowerCase() === repo.owner.toLowerCase()
+          && candidate.name.toLowerCase() === repo.repo.toLowerCase()
+        ));
+        const state: CloudGithubAccessBlock["state"] | null = issue?.cause === "repo_not_selected"
+          ? "repo_not_selected"
+          : issue?.cause === "app_not_installed"
+            ? "app_not_installed"
+            : issue?.cause === "org_approval_pending"
+              ? "needs_approval"
+              : null;
+        setEntry({
+          key,
+          block: state && issue
+            ? { state, owner: repo.owner, repo: `${repo.owner}/${repo.repo}`, manageUrl: issue.fixUrl || null }
+            : null,
+        });
+      }, () => {
+        if (!cancelled) setEntry({ key, block: null });
+      });
+    return () => {
+      cancelled = true;
+    };
+    // `repo` follows `key`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, key, recheckKey]);
+  return enabled && entry && entry.key === key ? entry.block : null;
+}
+
+/** The access block as the tray's words, for a surface that shows only text. */
+export function cloudGithubAccessNotice(block: CloudGithubAccessBlock): AdeCloudTrayNotice {
+  const message = block.state === "repo_not_selected"
+    ? `${BRAND.NAME} doesn't have access to ${block.repo} yet. Select it in ${BRAND.NAME} for GitHub on GitHub.`
+    : block.state === "app_not_installed"
+      ? `Install ${BRAND.NAME} for GitHub on ${block.owner} to use ${block.repo} on ${BRAND.CLOUD_NAME}.`
+      : `${block.owner}'s owners need to approve ${BRAND.NAME} for GitHub before ${BRAND.CLOUD_NAME} can use ${block.repo}.`;
+  const short = block.state === "repo_not_selected"
+    ? "Select this repo on GitHub."
+    : block.state === "app_not_installed"
+      ? "Install on GitHub."
+      : "Waiting on approval.";
+  return { tone: "blocked", message, short, actions: [], githubAccess: block };
+}
 
 /**
  * Why the account can't start a new ADE Cloud lane now, or null. Unknown
@@ -87,6 +180,9 @@ export function adeCloudAccountBlock(
   if (!account || !block) return null;
   // Out of hours because the GitHub rule holds the free plan's: the hold, not "out of credits".
   const hold = block.code === "out_of_hours" ? freePlanGithubHold(account) : null;
+  if (hold?.reason === "no_github") {
+    return { tone: "blocked", message: CLOUD_CONNECT_GITHUB_TITLE, short: "Connect GitHub", actions: [], hold };
+  }
   if (hold) return { tone: "blocked", message: block.message, short: block.short, actions: [], hold };
   const upgrade: AdeCloudTrayAction[] = account.rules === "free" ? ["upgrade"] : [];
   // Out of credits with ads off where they're shown: with ads on, a message starts a Small for free.
@@ -119,7 +215,11 @@ export function adeCloudTrayActionRoute(action: AdeCloudTrayAction): string {
  * Runs a tray action: the computer limit card opens in place (the account
  * read gives its facts); every other action opens its Settings route.
  */
-export function runAdeCloudTrayAction(action: AdeCloudTrayAction, navigate: (route: string) => void): void {
+export function runAdeCloudTrayAction(
+  action: AdeCloudTrayAction,
+  navigate: (route: string) => void,
+  entry: "new_chat" | "home_composer" = "new_chat",
+): void {
   if (action === "computer-limit") {
     openCloudComputerLimitCard();
     return;
@@ -130,8 +230,14 @@ export function runAdeCloudTrayAction(action: AdeCloudTrayAction, navigate: (rou
     void setCloudAdsOn(true, cloudAccountNow() ?? {}).catch((error: unknown) => showCloudAdsAnswerFailure(error, "Couldn't turn on ads"));
     return;
   }
+  if (action === "publish") {
+    // Publish to GitHub opens over this screen, for the open project; Send unlocks once it has a GitHub origin.
+    askToPublishToGitHub();
+    return;
+  }
   if (action === "github") {
-    connectGithubForCloud(() => navigate(adeCloudTrayActionRoute("github")));
+    // GitHub opens in place: the typed draft stays, and Send unlocks when the account reads again.
+    connectGithubForCloud(entry);
     return;
   }
   navigate(adeCloudTrayActionRoute(action));
@@ -255,7 +361,7 @@ export function useAdeCloudDraft({
     // Pricing v3: free with ads on here (Free's Small), whatever credits are left.
     if (startView?.available && startView.on && tier.adMultiplierMilli === 0) return `${tier.label} · free with ads`;
     if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `${tier.label} · no ${words.noun} left`;
-    // Time at the price this start pays now (Settings' "Left at this size" for a chat).
+    // Time at the price this start pays now, from the credits it can spend (Settings' "Left at this size" also counts free credits that wait on GitHub).
     return `${tier.label} · ${cloudTierHoursAt({ multiplierMilli: cloudTierRateNowMilli(tier, startView) }, hoursLeftMilli ?? 0)} left at this size`;
   }, [account, hoursLeftMilli, macOffer, os, startView, tierId, tiers, words]);
 
@@ -510,12 +616,19 @@ export function useAdeCloudComposer(input: {
   const gitRefusal = gitPreflight && gitPreflight.originUrl === originUrl && gitPreflight.result && !gitPreflight.result.ok
     ? gitPreflight.result
     : null;
+  // The App counts as the account's git credential whenever it is connected,
+  // at account level. An installation for selected repositories may leave
+  // this one out: ask once, so Send stops here with the one-click fix.
+  const gitViaApp = Boolean(
+    gitPreflight && gitPreflight.originUrl === originUrl && gitPreflight.result?.ok && gitPreflight.result.via === "app",
+  );
+  const githubAccessBlock = useGithubRepoAccessBlock(originUrl, preflightWanted && gitViaApp, gitPreflightRead);
   const recheckGitPreflight = useCallback(() => setGitPreflightRead((count) => count + 1), []);
   useEffect(() => {
     if (!preflightWanted) return undefined;
     return window.ade?.github?.onStatusChanged?.(() => recheckGitPreflight()) ?? undefined;
   }, [preflightWanted, recheckGitPreflight]);
-  const refusedNow = gitRefusal != null;
+  const refusedNow = gitRefusal != null || githubAccessBlock != null;
   useEffect(() => {
     if (!preflightWanted || !refusedNow) return undefined;
     window.addEventListener("focus", recheckGitPreflight);
@@ -625,7 +738,8 @@ export function useAdeCloudComposer(input: {
       },
       originUrl,
     });
-    if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: [] };
+    // Not on GitHub: Publish is the way through, right where Send stopped (the desktop's header owns it).
+    if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: problem.code === "no_github" && !isWebClientMode() ? ["publish"] : [] };
     if (gitRefusal) {
       return {
         tone: "blocked",
@@ -634,12 +748,14 @@ export function useAdeCloudComposer(input: {
         actions: ["github"],
       };
     }
+    if (githubAccessBlock) return cloudGithubAccessNotice(githubAccessBlock);
     return null;
   }, [
     antigravityCarried,
     draft.account,
     draft.doBlock,
     gitRefusal,
+    githubAccessBlock,
     draft.tierId,
     draft.os,
     draft.macOffer,

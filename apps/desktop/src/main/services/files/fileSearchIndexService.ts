@@ -2,7 +2,7 @@ import type fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { FilesQuickOpenItem, FilesSearchTextMatch } from "../../../shared/types";
-import { scoreQuickOpenPath as scorePath } from "../../../shared/quickOpenScore";
+import { createQuickOpenScorer } from "../../../shared/quickOpenScore";
 import { destroyChildProcessStreams, hasNullByte, normalizeRelative } from "../shared/utils";
 import { terminateProcessTree } from "../shared/processExecution";
 import { pathKey } from "../shared/pathCompare";
@@ -820,15 +820,16 @@ export function createFileSearchIndexService() {
       const cached = index.quickOpenCache.get(cacheKey);
       if (cached) return cloneQuickOpenItems(cached);
 
+      const scorePath = createQuickOpenScorer(args.query, allowComposerPrefixFallback);
       const scored: FilesQuickOpenItem[] = [];
       for (const entry of index.files.values()) {
-        const score = scorePath(entry.lowerPath, args.query, allowComposerPrefixFallback);
+        const score = scorePath(entry.lowerPath);
         if (score < 0) continue;
         scored.push({ path: entry.path, score });
       }
       if (includeDirectories) {
         for (const entry of index.directories.values()) {
-          const score = scorePath(entry.lowerPath, args.query, allowComposerPrefixFallback);
+          const score = scorePath(entry.lowerPath);
           if (score < 0) continue;
           scored.push({ path: entry.path, score, isDirectory: true });
         }

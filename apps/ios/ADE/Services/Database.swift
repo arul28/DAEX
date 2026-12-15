@@ -207,6 +207,97 @@ final class DatabaseService {
   // vars directly and never call withLock.
   private let accessQueue = DispatchQueue(label: "com.ade.database", qos: .userInitiated)
 
+  // A second, read-only connection for the pure list/detail reads, behind its
+  // own queue. The file is in WAL mode, so a read on it sees the last committed
+  // state and never waits for a changeset batch holding `accessQueue` (55-120
+  // ms on a busy link). Writes, transactions and anything that must see
+  // uncommitted rows stay on `db` under `accessQueue`.
+  //
+  // LOCK ORDER: `accessQueue` -> `readQueue`, never the reverse. Only the
+  // connection lifecycle (open/close/reset, which run under `accessQueue`)
+  // takes `readQueue` while holding `accessQueue`; a read body on `readQueue`
+  // never calls `withLock`. `readDb` is touched only on `readQueue`.
+  private let readQueue = DispatchQueue(label: "com.ade.database.read", qos: .userInitiated)
+  private static let readQueueKey = DispatchSpecificKey<Bool>()
+  private var readDb: OpaquePointer?
+  /// The read path's own decoder: `decoder` is used on `accessQueue` at the
+  /// same time.
+  private let readDecoder = JSONDecoder()
+
+  private var isOnReadQueue: Bool {
+    DispatchQueue.getSpecific(key: Self.readQueueKey) == true
+  }
+
+  /// The connection the current queue reads through.
+  private var queryHandle: OpaquePointer? {
+    isOnReadQueue ? readDb : db
+  }
+
+  /// Runs a pure read on the read-only connection. Falls back to `withLock`
+  /// (the read-write connection) while the read connection is closed: during
+  /// `resetReplica`, after a failed open, or before init finished. That
+  /// fallback waits for the reset, so a read never sees the former replica.
+  /// `body` must only read: no `exec`/`execute`/`run`, no temp tables, no
+  /// writes to instance state other than lock-protected mirrors.
+  private func withReadLock<T>(_ body: () -> T) -> T {
+    var result: T?
+    readQueue.sync {
+      guard readDb != nil else { return }
+      result = body()
+    }
+    if let result { return result }
+    return withLock(body)
+  }
+
+  /// Called under `accessQueue`, after `db` is open and migrated.
+  private func openReadConnectionLocked() {
+    guard db != nil else { return }
+    readQueue.sync {
+      closeReadConnectionOnReadQueue()
+      var opened: OpaquePointer?
+      let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+      let openCode = sqlite3_open_v2(dbURL.path, &opened, flags, nil)
+      guard openCode == SQLITE_OK, let opened else {
+        let detail = sqliteMessage(opened)
+        CrashReporting.breadcrumb("database.read_connection", message: "read-only open failed; falling back to writer", data: [
+          "code": String(openCode),
+          "detail": detail,
+        ])
+        sqlite3_close(opened)
+        return
+      }
+      sqlite3_busy_timeout(opened, 5000)
+      // The schema must be readable (WAL mode set by the writer); otherwise
+      // keep every read on the read-write connection.
+      let queryOnlyCode = sqlite3_exec(opened, "pragma query_only = on", nil, nil, nil)
+      let probeCode = queryOnlyCode == SQLITE_OK
+        ? sqlite3_exec(opened, "select count(*) from sqlite_master", nil, nil, nil)
+        : queryOnlyCode
+      guard probeCode == SQLITE_OK else {
+        let detail = sqliteMessage(opened)
+        CrashReporting.breadcrumb("database.read_connection", message: "read-only probe failed; falling back to writer", data: [
+          "code": String(probeCode),
+          "detail": detail,
+        ])
+        sqlite3_close(opened)
+        return
+      }
+      readDb = opened
+    }
+  }
+
+  /// Called under `accessQueue`: waits for an in-flight read to finish.
+  private func closeReadConnectionLocked() {
+    readQueue.sync { closeReadConnectionOnReadQueue() }
+  }
+
+  private func closeReadConnectionOnReadQueue() {
+    if let readDb {
+      sqlite3_close_v2(readDb)
+      self.readDb = nil
+    }
+  }
+
   private func withLock<T>(_ body: () throws -> T) rethrows -> T {
     guard Thread.isMainThread, DatabaseService.mainThreadWaitReporter != nil else {
       return try accessQueue.sync(execute: body)
@@ -256,7 +347,13 @@ final class DatabaseService {
   private var cachedSiteIdBlob = Data()
   private var shouldCaptureLocalChanges = true
   private var syncTableInfoCache: [String: SyncTableInfo] = [:]
-  private var activeProjectIdOverride: String?
+  /// Read by the read connection's scoped queries while `setActiveProjectId`
+  /// writes it under `accessQueue`, so it lives behind its own lock.
+  private let activeProjectIdOverrideState = OSAllocatedUnfairLock<String?>(initialState: nil)
+  private var activeProjectIdOverride: String? {
+    get { activeProjectIdOverrideState.withLock { $0 } }
+    set { activeProjectIdOverrideState.withLock { $0 = newValue } }
+  }
   private(set) var initializationError: NSError?
 
   var isReady: Bool {
@@ -265,6 +362,7 @@ final class DatabaseService {
 
   init(baseURL: URL? = nil, bootstrapSQL: String? = nil, fileManager: FileManager = .default) {
     self.fileManager = fileManager
+    readQueue.setSpecific(key: Self.readQueueKey, value: true)
     let resolvedBaseURL = baseURL ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
     appURL = resolvedBaseURL.appendingPathComponent("ADE", isDirectory: true)
     dbURL = appURL.appendingPathComponent("ade.db")
@@ -285,9 +383,11 @@ final class DatabaseService {
       return
     }
     // Off the caller's thread, but first in line on the access queue, so every
-    // read after init sees the replayed values.
+    // read after init sees the replayed values. The read connection opens only
+    // after the replay: until then reads take the fallback through this queue.
     accessQueue.async { [self] in
       let touchedTables = replayPendingColumnChangesLocked()
+      openReadConnectionLocked()
       if !touchedTables.isEmpty {
         notifyDidChange(touchedTables: touchedTables)
       }
@@ -303,6 +403,7 @@ final class DatabaseService {
   }
 
   private func closeLocked() {
+    closeReadConnectionLocked()
     if let db {
       sqlite3_close(db)
       self.db = nil
@@ -336,6 +437,7 @@ final class DatabaseService {
         try openConnection(at: dbURL)
         try migrateAndPrepare()
         initializationError = nil
+        openReadConnectionLocked()
       } catch {
         closeLocked()
         initializationError = error as NSError
@@ -715,7 +817,7 @@ final class DatabaseService {
   }
 
   func fetchLanes(includeArchived: Bool) -> [LaneSummary] {
-    withLock { fetchLanesLocked(includeArchived: includeArchived) }
+    withReadLock { fetchLanesLocked(includeArchived: includeArchived) }
   }
 
   private func fetchLanesLocked(includeArchived: Bool) -> [LaneSummary] {
@@ -1048,7 +1150,7 @@ final class DatabaseService {
   }
 
   func fetchLaneListSnapshots(includeArchived: Bool) -> [LaneListSnapshot] {
-    withLock { fetchLaneListSnapshotsLocked(includeArchived: includeArchived) }
+    withReadLock { fetchLaneListSnapshotsLocked(includeArchived: includeArchived) }
   }
 
   private func fetchLaneListSnapshotsLocked(includeArchived: Bool) -> [LaneListSnapshot] {
@@ -1126,7 +1228,7 @@ final class DatabaseService {
   }
 
   func fetchLaneDetail(laneId: String) -> LaneDetailPayload? {
-    withLock { fetchLaneDetailLocked(laneId: laneId) }
+    withReadLock { fetchLaneDetailLocked(laneId: laneId) }
   }
 
   private func fetchLaneDetailLocked(laneId: String) -> LaneDetailPayload? {
@@ -1740,7 +1842,7 @@ final class DatabaseService {
   }
 
   func listWorkspaces() -> [FilesWorkspace] {
-    withLock { listWorkspacesLocked() }
+    withReadLock { listWorkspacesLocked() }
   }
 
   private func listWorkspacesLocked() -> [FilesWorkspace] {
@@ -1945,7 +2047,7 @@ final class DatabaseService {
   }
 
   func fetchDirectorySnapshot(workspaceId: String, parentPath: String, includeHidden: Bool) -> [FileTreeNode]? {
-    withLock { fetchDirectorySnapshotLocked(workspaceId: workspaceId, parentPath: parentPath, includeHidden: includeHidden) }
+    withReadLock { fetchDirectorySnapshotLocked(workspaceId: workspaceId, parentPath: parentPath, includeHidden: includeHidden) }
   }
 
   private func fetchDirectorySnapshotLocked(workspaceId: String, parentPath: String, includeHidden: Bool) -> [FileTreeNode]? {
@@ -1967,8 +2069,11 @@ final class DatabaseService {
     return decodeJson(raw, as: [FileTreeNode].self)
   }
 
-  func cacheFileContentSnapshot(workspaceId: String, path: String, blob: SyncFileBlob) throws {
-    try withLock { try cacheFileContentSnapshotLocked(workspaceId: workspaceId, path: path, blob: blob) }
+  func cacheFileContentSnapshot(workspaceId: String, path: String, blob: SyncFileBlob, replicaEpoch: Int? = nil) throws {
+    try withLock {
+      try requireReplicaEpochLocked(replicaEpoch)
+      try cacheFileContentSnapshotLocked(workspaceId: workspaceId, path: path, blob: blob)
+    }
   }
 
   private func cacheFileContentSnapshotLocked(workspaceId: String, path: String, blob: SyncFileBlob) throws {
@@ -1991,7 +2096,7 @@ final class DatabaseService {
   }
 
   func fetchFileContentSnapshot(workspaceId: String, path: String) -> SyncFileBlob? {
-    withLock { fetchFileContentSnapshotLocked(workspaceId: workspaceId, path: path) }
+    withReadLock { fetchFileContentSnapshotLocked(workspaceId: workspaceId, path: path) }
   }
 
   private func fetchFileContentSnapshotLocked(workspaceId: String, path: String) -> SyncFileBlob? {
@@ -2037,7 +2142,7 @@ final class DatabaseService {
   }
 
   func fetchFileDiffSnapshot(workspaceId: String, path: String, mode: String) -> FileDiff? {
-    withLock { fetchFileDiffSnapshotLocked(workspaceId: workspaceId, path: path, mode: mode) }
+    withReadLock { fetchFileDiffSnapshotLocked(workspaceId: workspaceId, path: path, mode: mode) }
   }
 
   private func fetchFileDiffSnapshotLocked(workspaceId: String, path: String, mode: String) -> FileDiff? {
@@ -2083,7 +2188,7 @@ final class DatabaseService {
   }
 
   func fetchFileHistorySnapshot(workspaceId: String, path: String) -> [GitFileHistoryEntry]? {
-    withLock { fetchFileHistorySnapshotLocked(workspaceId: workspaceId, path: path) }
+    withReadLock { fetchFileHistorySnapshotLocked(workspaceId: workspaceId, path: path) }
   }
 
   private func fetchFileHistorySnapshotLocked(workspaceId: String, path: String) -> [GitFileHistoryEntry]? {
@@ -2105,11 +2210,11 @@ final class DatabaseService {
   }
 
   func fetchSessions() -> [TerminalSessionSummary] {
-    withLock { fetchSessionsLocked() }
+    withReadLock { fetchSessionsLocked() }
   }
 
   func fetchSession(id sessionId: String) -> TerminalSessionSummary? {
-    withLock { fetchSessionLocked(id: sessionId) }
+    withReadLock { fetchSessionLocked(id: sessionId) }
   }
 
   private func fetchSessionsLocked() -> [TerminalSessionSummary] {
@@ -2569,13 +2674,13 @@ final class DatabaseService {
   }
 
   func fetchComputerUseArtifacts(ownerKind: String, ownerId: String) -> [ComputerUseArtifactSummary] {
-    withLock { fetchComputerUseArtifactsLocked(filter: .owner(kind: ownerKind, id: ownerId)) }
+    withReadLock { fetchComputerUseArtifactsLocked(filter: .owner(kind: ownerKind, id: ownerId)) }
   }
 
   /// One proof record by id, from any owner in the current project. An answer
   /// can cite proof another chat in the same project filed.
   func fetchComputerUseArtifact(id artifactId: String) -> ComputerUseArtifactSummary? {
-    withLock { fetchComputerUseArtifactsLocked(filter: .artifact(id: artifactId)).first }
+    withReadLock { fetchComputerUseArtifactsLocked(filter: .artifact(id: artifactId)).first }
   }
 
   private enum ComputerUseArtifactFilter {
@@ -2673,7 +2778,7 @@ final class DatabaseService {
   }
 
   func fetchPullRequests() -> [PrSummary] {
-    withLock { fetchPullRequestsLocked() }
+    withReadLock { fetchPullRequestsLocked() }
   }
 
   private func fetchPullRequestsLocked() -> [PrSummary] {
@@ -2728,7 +2833,7 @@ final class DatabaseService {
   }
 
   func fetchPullRequestListItems(forLane laneId: String?) -> [PullRequestListItem] {
-    withLock { fetchPullRequestListItemsLocked(forLane: laneId) }
+    withReadLock { fetchPullRequestListItemsLocked(forLane: laneId) }
   }
 
   private func fetchPullRequestListItemsLocked(forLane laneId: String?) -> [PullRequestListItem] {
@@ -2920,7 +3025,7 @@ final class DatabaseService {
   }
 
   func fetchPullRequestSnapshot(prId: String) -> PullRequestSnapshot? {
-    withLock { fetchPullRequestSnapshotLocked(prId: prId) }
+    withReadLock { fetchPullRequestSnapshotLocked(prId: prId) }
   }
 
   private func fetchPullRequestSnapshotLocked(prId: String) -> PullRequestSnapshot? {
@@ -3023,6 +3128,13 @@ final class DatabaseService {
     }
   }
 
+  #if DEBUG
+  /// Runs `body` holding the write lock, as a long changeset batch does.
+  func holdWriteLockForTesting(_ body: () -> Void) {
+    withLock(body)
+  }
+  #endif
+
   func executeSqlForTesting(_ sql: String) throws {
     try withLock {
       try exec(sql)
@@ -3031,7 +3143,7 @@ final class DatabaseService {
   }
 
   func hasHydratedControllerData() -> Bool {
-    withLock { hasHydratedControllerDataLocked() }
+    withReadLock { hasHydratedControllerDataLocked() }
   }
 
   private func hasHydratedControllerDataLocked() -> Bool {
@@ -3928,7 +4040,7 @@ final class DatabaseService {
   }
 
   func hasProject(id: String) -> Bool {
-    withLock { hasProjectLocked(id: id) }
+    withReadLock { hasProjectLocked(id: id) }
   }
 
   private func hasProjectLocked(id: String) -> Bool {
@@ -3987,7 +4099,7 @@ final class DatabaseService {
   }
 
   func listMobileProjects() -> [MobileProjectSummary] {
-    withLock { listMobileProjectsLocked() }
+    withReadLock { listMobileProjectsLocked() }
   }
 
   private func listMobileProjectsLocked() -> [MobileProjectSummary] {
@@ -4164,7 +4276,7 @@ final class DatabaseService {
 
   private func decodeJson<T: Decodable>(_ raw: String?, as type: T.Type) -> T? {
     guard let raw, let data = raw.data(using: .utf8) else { return nil }
-    return try? decoder.decode(T.self, from: data)
+    return try? (isOnReadQueue ? readDecoder : decoder).decode(T.self, from: data)
   }
 
   private func bindOptionalJson<T: Encodable>(_ value: T?, to statement: OpaquePointer, index: Int32) throws {
@@ -4249,7 +4361,7 @@ final class DatabaseService {
   }
 
   private func query<T>(_ sql: String, bind: ((OpaquePointer) throws -> Void)? = nil, map: (OpaquePointer) -> T) -> [T] {
-    query(with: db, sql, bind: bind, map: map)
+    query(with: queryHandle, sql, bind: bind, map: map)
   }
 
   private func query<T>(with handle: OpaquePointer?, _ sql: String, bind: ((OpaquePointer) throws -> Void)? = nil, map: (OpaquePointer) -> T) -> [T] {
@@ -4289,7 +4401,7 @@ final class DatabaseService {
 
   private func bindText(_ value: String, to statement: OpaquePointer, index: Int32) throws {
     if sqlite3_bind_text(statement, index, (value as NSString).utf8String, -1, sqliteTransient) != SQLITE_OK {
-      throw sqliteError(sqliteMessage(db))
+      throw sqliteError(sqliteMessage(sqlite3_db_handle(statement)))
     }
   }
 
@@ -4300,7 +4412,7 @@ final class DatabaseService {
     try data.withUnsafeBytes { rawBuffer in
       let bytes = rawBuffer.baseAddress
       if sqlite3_bind_blob(statement, index, bytes, Int32(data.count), sqliteTransient) != SQLITE_OK {
-        throw sqliteError(sqliteMessage(db))
+        throw sqliteError(sqliteMessage(sqlite3_db_handle(statement)))
       }
     }
   }
@@ -4320,7 +4432,7 @@ final class DatabaseService {
       try data.withUnsafeBytes { rawBuffer in
         let bytes = rawBuffer.baseAddress
         if sqlite3_bind_blob(statement, index, bytes, Int32(data.count), sqliteTransient) != SQLITE_OK {
-          throw sqliteError(sqliteMessage(db))
+          throw sqliteError(sqliteMessage(sqlite3_db_handle(statement)))
         }
       }
     case .null:
