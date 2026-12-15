@@ -206,6 +206,7 @@ import {
   narrowPageHint,
   tabUsesRecordingViewport,
 } from "./builtInBrowserRecordingViewport";
+import { pageGuard, settlePage } from "./builtInBrowserSettle";
 import { createPanelRectSettler } from "./builtInBrowserPanelRectSettler";
 import { createUrlLoader, isAllowedNavigationUrl, normalizeBrowserUrl, urlForBrowserLog } from "./builtInBrowserNavigation";
 import {
@@ -4362,7 +4363,10 @@ function createBuiltInBrowserWindowService(args: {
       // drops synthesized input to it: a click found its element, was sent,
       // and nothing happened. Hold the tab parked (attached, off screen) for
       // the whole action, as observe already does for its screenshot.
-      const result = await withCaptureSurface(tab, () => withDialogGuard(tab, fn));
+      const result = await withCaptureSurface(tab, () => withDialogGuard(tab, async () => {
+        await pageGuard(input, (source) => evaluateInTab(cdpEvaluateDeps, tab.webContents, source, "Batch guard failed."));
+        return fn();
+      }));
       const trace = finishActionTrace(tab, traceDraft, "ok", {
         sessionId: sessionEntry?.id ?? null,
         observationId: result.observation?.id ?? null,
@@ -7980,6 +7984,8 @@ function createBuiltInBrowserWindowService(args: {
       sessionEntry?.id ?? null,
       screenshotUnavailable,
     );
+    const guard = await pageGuard(input, (source) => evaluateInTab(cdpEvaluateDeps, tab.webContents, source, "Batch guard failed."));
+    if (guard) Object.assign(observation, { batchGuard: guard });
     touchSession(sessionEntry, { lastObservationId: observation.id });
     return observation;
   }
@@ -9449,10 +9455,6 @@ function createBuiltInBrowserWindowService(args: {
     input: BuiltInBrowserAgentActionArgs,
   ): Promise<BuiltInBrowserAgentActionResult> => {
     const sessionEntry = sessionFromInput(input);
-    if (input.observe !== false) {
-      const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
-      if (waitMs > 0) await delay(waitMs);
-    }
     // The action already ran. An observation that fails after it (a full
     // disk, a scratch folder it cannot make) must not turn it into a failure:
     // the agent would run it again, and a second click is a second submit.
@@ -9462,6 +9464,13 @@ function createBuiltInBrowserWindowService(args: {
       try {
         const action = actionEffectTrackers.get(tab);
         const wc = tab.webContents;
+        if (input.waitAfterMs == null) {
+          await settlePage((source) => evaluateInTab(cdpEvaluateDeps, wc, source, "Page changed during settle."))
+            .catch((error) => logger()?.debug("built_in_browser.settle_interrupted", { err: String(error) }));
+        } else {
+          const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
+          if (waitMs > 0) await delay(waitMs);
+        }
         if (action?.navigation && (!action.navigationApproval || action.navigationApproval.state === "allowed") && !wc.isDestroyed() && input.waitAfterMs !== 0) {
           // Do not read the outgoing document. Bound the wait for failed
           // loads and background tabs whose animation frames are throttled.
@@ -9484,7 +9493,7 @@ function createBuiltInBrowserWindowService(args: {
             await waitForObservationPaint(tab);
           }
         }
-        observation = await observe({ ...input, tabId: tab.id });
+        observation = await observe({ ...input, tabId: tab.id, ...("batchGuard" in input ? { batchGuard: true } : {}) });
       } catch (error) {
         observationError = error instanceof Error ? error.message : String(error);
         logger()?.warn("built_in_browser.action_observation_failed", { tabId: tab.id, err: observationError });

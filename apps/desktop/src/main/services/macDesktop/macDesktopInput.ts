@@ -140,6 +140,9 @@ export function macDesktopActionEffect(
   before: MacDesktopObservation | null,
   after: MacDesktopObservation,
 ): ComputerUseActionEffect {
+  if (before?.frameHash && after.frameHash && before.frameHash !== after.frameHash) {
+    return { status: "observed", reason: "The live display pixels changed." };
+  }
   return compareAgentEffectFingerprints(
     before ? macDesktopEffectFingerprint(before) : null,
     macDesktopEffectFingerprint(after),
@@ -231,6 +234,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       y: asNumber(replyOrigin.y, display.origin?.y ?? 0),
     };
     const observation: MacDesktopObservation = {
+      ...(typeof reply.frameHash === "string" ? { frameHash: reply.frameHash } : {}),
       id: asNullableString(reply.id) ?? `obs-${Math.random().toString(36).slice(2, 10)}`,
       laneId,
       capturedAt: asNullableString(reply.capturedAt) ?? new Date(now()).toISOString(),

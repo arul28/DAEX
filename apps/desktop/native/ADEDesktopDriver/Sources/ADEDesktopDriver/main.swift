@@ -1041,6 +1041,10 @@ final class DriverRuntime: NSObject {
             "walkMs": .int(observation.walkMs),
             "caption": request.string("caption").map(JSONValue.string) ?? .null,
         ]
+        if let hash = capture.frameHash(laneId: laneId, displayId: handle.displayId,
+                                        region: requestedWindowId == nil ? nil : parked.first?.frame) {
+            result["frameHash"] = .string(hash)
+        }
         if let captureFailure {
             result["captureError"] = .string(captureFailure)
         }

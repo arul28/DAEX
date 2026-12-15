@@ -343,3 +343,14 @@ The `dev-desktop` launcher accepts App Control's `{DAEX_APP_CONTROL_DEBUG_FLAGS}
 placeholder (and the `DAEX_APP_CONTROL_CDP_PORT` it exports) and passes the CDP
 port and render flags through to Electron, so `launch` connects on the port
 App Control expects.
+
+## Guarded input and changes
+
+```bash
+daex app-control batch --steps '[{"action":"fill","selector":"#name","value":"Ada"},{"action":"click","text":"Save"}]'
+daex app-control observe --diff
+```
+
+Send 1–32 steps for one target. Supported actions are click (handle, selector, testId, text or x and y), fill (one target plus value), clear (one target), type (text), key (key). Keep lane and device options outside the array. On a guard change, read `stoppedAt` (one-based), `completed` and the returned changes. Observe before continuing. Never replay a batch on a disconnect. Use individual steps across expected navigation or dialogs.
+
+`--diff` compares with this caller’s previous read. The first read lists all elements. Apply `added`, `changed` and `removed`, and use the current refs. An expired ref needs a fresh read. `unchanged` describes the available observation, including live pixels when reported. Verify the intended effect separately.

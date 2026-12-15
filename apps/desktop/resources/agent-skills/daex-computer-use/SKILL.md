@@ -18,13 +18,13 @@ Use CLI, APIs or tests when they establish the result. For visible behavior, use
 daex screen status --text
 daex screen start --text
 daex screen open Preview --text
-daex screen windows --text
 daex screen observe --text
+# Guarded batch and observe --diff in references/guide.md
 daex screen click "Save" --text
 daex screen wait --label "Saved" --timeout 8000 --text
 ```
 
-Use fresh handles or labels. `observe --screenshot` adds pixels, `--map` adds targets. Use `type "Ada" --target <handle>`, `press return`, `scroll down`, `drag --from <handle> --to 900,420`. Screenshot coordinates need `--local`. Confirm hit, effect and resulting state after every step. Sent input alone proves nothing.
+Use fresh handles. `observe --screenshot` adds pixels, `--map` adds targets. Use `type "Ada" --target <handle>`, `press return`, `scroll down`, `drag --from <handle> --to 900,420`. Screenshot coordinates need `--local`. Confirm hit, effect and resulting state after every step. Sent input alone proves nothing.
 
 - Mac private displays may rearrange screens. Use Accessibility first. Real input requires `screen lease --reason "…"` and approval before `--real`. Never force a lease or fight a released window or another lane. On a Cloud Mac the primary display belongs to the lane. Read `references/guide.md` before cloud grants.
 - Windows starts with `status` and its next step. Read `references/windows-desktop.md`. Shared desktop requires their yes via `start --shared --reason "…"`. Never pass `--consent`, `--allow-prompt` or `--role cto`. Leave setup, passwords, unlock and elevation to them. Open a blank file to avoid restored secrets.

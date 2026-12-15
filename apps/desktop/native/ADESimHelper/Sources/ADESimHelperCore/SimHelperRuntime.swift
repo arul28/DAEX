@@ -26,7 +26,11 @@ public actor SimHelperRuntime {
 
     /// Handle one line. Returns false when the helper should exit.
     public func handle(line: String) async -> Bool {
-        switch SimHelperCommandParser.parse(line: line) {
+        await handle(SimHelperCommandParser.parse(line: line))
+    }
+
+    public func handle(_ parsed: Result<SimHelperCommand, SimHelperParseFailure>) async -> Bool {
+        switch parsed {
         case let .failure(failure):
             switch failure {
             case .unusable:

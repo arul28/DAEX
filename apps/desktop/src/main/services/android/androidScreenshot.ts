@@ -86,6 +86,7 @@ export function writeAndroidFileNoFollow(target: string, data: string | Uint8Arr
 
 type TakeAndroidScreenshotInput = {
   preferJpeg?: boolean;
+  previewFrame?: (serial: string) => Promise<Buffer | null>;
   laneId: string;
   /** The path the caller named, or null for a file under `dataDir`. */
   outPath: string | null;
@@ -134,7 +135,13 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
   };
   // Older images print usage instead of JPEG. Fall back without ever
   // putting JPEG data in a caller's named PNG.
-  const preview = input.preferJpeg && !outPath ? await capture(true) : null;
+  const scratch = input.preferJpeg && !outPath;
+  const live = scratch && await input.previewFrame?.(serial);
+  input.signal.throwIfAborted();
+  const dimensions = live && jpegDimensions(live);
+  const preview = live && dimensions
+    ? { bytes: live, size: dimensions, extension: "jpg" }
+    : scratch ? await capture(true) : null;
   const image = preview ?? await capture(false);
   if (!image) throw new Error("The emulator " + serial + " did not return a PNG.");
   const { bytes, size } = image;

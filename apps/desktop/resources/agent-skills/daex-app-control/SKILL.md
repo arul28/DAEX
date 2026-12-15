@@ -11,15 +11,15 @@ Drive Electron through its renderer in the background. Use `"$DAEX_CLI_PATH"` fo
 daex app-control status --text
 daex app-control launch --command "npm run dev" --text
 daex app-control observe --text
+# Guarded batch and observe --diff in references/guide.md
 daex app-control click --handle <handle> --text
 daex app-control fill --selector "#name" --value "Ada" --text
-daex app-control press --key Enter --text
-daex app-control wait --text-match "Saved" --timeout-ms 8000 --text
+daex app-control wait --text-match "Saved" --text
 ```
 
 Reuse an existing session. Launch only if needed or `connect --cdp-port <port>` to an authorized running app. Only replace your own session intentionally with `--force`. Launch normally reuses its terminal. Check `windows` and `targets` before switching.
 
-`observe --text` includes compact interactive elements. `snapshot --text` gives the outline. Add `--screenshot` for pixels, `--map` for numbered targets or `observe --no-dom` for just the picture. Use fresh handles, `--text-match`, `--test-id` or `--selector`. Also available are `right-click`, `hover`, `clear`, `type`, `scroll`, `wait --load-state network-idle` and `trace`. Read hit, effect and resulting state after each step. Report only verified changes.
+`observe --text` includes compact interactive elements. `snapshot --text` gives the outline. Add `--screenshot` for pixels, `--map` for numbered targets or `observe --no-dom` for just the picture. Use handles, `--text-match`, `--test-id` or `--selector`. Try `right-click`, `hover`, `clear`, `type`, `scroll`, `wait --load-state network-idle` and `trace`. Read hit, effect and resulting state after each step. Report only verified changes.
 
 Use `logs` for terminal output, `terminal write --data "…" --submit` for ordinary prompts and `show` to display the session. Never type secrets or answer a personal prompt. Respect holds and wait for the person. See `references/guide.md` for debug flags, installed apps, terminal signals, source context, window placement, DAEX development builds and troubleshooting.
 

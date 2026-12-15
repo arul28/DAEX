@@ -425,6 +425,13 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
   /** The lane's screen, with no proof filing; `outPath` is checked against the lane's folder. */
   const captureLaneScreen = (laneId: string, outPath: string | null, preferJpeg = false) => takeAndroidScreenshot({
     preferJpeg,
+    previewFrame: async (serial) => {
+      if (await laneStreams.inputSerial(laneId) !== serial) return null;
+      return streams.previewFrame(serial, laneId).catch((error) => {
+        deps.logger?.warn("android.preview_frame_failed", { error: getErrorMessage(error) });
+        return null;
+      });
+    },
     laneId,
     outPath,
     laneRoot: () => laneRoot(laneId),
@@ -860,7 +867,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
     async screenshot(args) {
       const laneId = requireLaneId(args.laneId);
-      const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null);
+      const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null, args.proof === false);
       // Default on, as Apple's. `proof: false`: a caller on another machine
       // files it there (`cliMachineTargeting.ts`), or one that files its own.
       if (args.proof === false) return shot;

@@ -29,6 +29,7 @@ import {
   listActionsStep,
   proofCallerRootArgs,
   readFlag,
+  readCuaSteps,
   readNumberOption,
   readProofOwnerBase,
   readToolClaimArgs,
@@ -357,6 +358,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
     ...extra,
   });
 
+  if (sub === "batch") return desktopAction("screen batch", "batch", { ...laneClaim(), steps: readCuaSteps(args) });
   if (sub === "status")
     return desktopAction("screen status", "getStatus", { ...claimArgs }, "mac-desktop-status");
   if (sub === "show" || sub === "reveal") {
@@ -490,6 +492,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   }
   if (sub === "observe" || sub === "snapshot") {
     const observeArgs = {
+      ...(readFlag(args, ["--diff"]) ? { diff: true } : {}),
       includeScreenshot: readFlag(args, ["--screenshot"]),
       ...laneClaim(),
       ...(windowId() == null ? {} : { windowId: windowId() }),

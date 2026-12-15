@@ -1263,16 +1263,15 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   frame: `${ADE_BANNER}
   Apple device: frame
 
-  Grabs one decoded frame from the running stream. Cheaper than screenshot,
-  which round-trips simctl. Fails with APPLE_STREAM_NOT_RUNNING when no stream
-  is active; screenshot does not need one.
+  Reads the simulator framebuffer with or without a viewer. Falls back to
+  screenshot capture when the helper cannot supply a screen-aligned image.
 
     $ daex apple frame --text
     $ daex apple frame --out shot.png --text
 
   Flags:
     --out, --out-path <p>  File path; relative to the build root.
-    --lane, --lane-id <id> Lane whose stream to read.
+    --lane, --lane-id <id> Lane whose simulator to read.
 `,
   button: `${ADE_BANNER}
   Apple device: button

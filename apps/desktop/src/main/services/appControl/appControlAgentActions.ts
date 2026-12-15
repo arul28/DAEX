@@ -1,3 +1,4 @@
+import { pageGuard, settlePage } from "../builtInBrowser/builtInBrowserSettle";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -182,6 +183,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   const observationRootFor = (session: AppControlSession): string => {
     const projectRoot = deps.resolveProjectRoot(session.projectRoot);
     return path.join(resolveProjectAdeDir(projectRoot), deps.observationCacheDir ?? APP_CONTROL_OBSERVATION_CACHE_DIR);
+  };
+
+  const evaluatePage = (client: TClient) => async (expression: string) => {
+    const reply = await client.send<CdpRuntimeEvaluateResponse<unknown>>("Runtime.evaluate", {
+      expression, returnByValue: true, awaitPromise: true, silent: true,
+    });
+    if (reply.exceptionDetails) throw new Error("App Control page evaluation failed.");
+    return reply.result?.value;
   };
 
   const evaluateAgentDom = async (
@@ -388,6 +397,8 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
     if (observation.url) lastObservedUrl = observation.url;
     if (observation.title) lastObservedTitle = observation.title;
+    const guard = await pageGuard(input, evaluatePage(client));
+    if (guard) Object.assign(observation, { batchGuard: guard });
     deps.updateSession({ lastObservationId: observation.id });
     return observation;
   };
@@ -581,9 +592,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     input: AppControlAgentActionArgs,
   ): Promise<AppControlObservation | null> => {
     if (input.observe === false) return null;
-    const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
-    if (waitMs > 0) await delay(waitMs);
-    return observeWithClient(client, session, input);
+    if (input.waitAfterMs == null) {
+      await settlePage(evaluatePage(client))
+        .catch((error) => deps.logger.debug?.("app_control.settle_interrupted", { error: String(error) }));
+    } else {
+      const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
+      if (waitMs > 0) await delay(waitMs);
+    }
+    return observeWithClient(client, session, { ...input, ...("batchGuard" in input ? { batchGuard: true } : {}) });
   };
 
   /**
@@ -626,6 +642,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const draft = beginActionTrace(session, action, input as Record<string, unknown>);
       const tracker = createAgentActionEffectTracker();
       try {
+        await pageGuard(input, evaluatePage(client));
         await run(client, session, tracker);
         // Input has already been dispatched. A failed follow-up read must
         // never invite the caller to repeat a potentially destructive click.

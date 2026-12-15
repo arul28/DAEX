@@ -151,7 +151,6 @@ import {
   APPLE_ROTATE_UNMEASURABLE_CODE,
   APPLE_SCROLL_DIRECTIONS,
   APPLE_HARDWARE_BUTTONS,
-  APPLE_STREAM_NOT_RUNNING_CODE,
   APPLE_TEST_RUN_BUSY_CODE,
   IOS_SIMULATOR_LANE_NOT_RESOLVED_CODE,
   IOS_SIMULATOR_LAUNCH_IN_PROGRESS_CODE,
@@ -290,7 +289,6 @@ const MACOS_ONLY_MESSAGE = "iOS Simulator control is only available on macOS.";
 const SCREENSHOT_CACHE_SEGMENTS = ["cache", "ios-simulator", "screenshots"] as const;
 const SCREENSHOT_KEEP_COUNT = 20;
 /** Where a `frame` grab lands when the caller named no path. */
-const FRAME_CACHE_SEGMENTS = ["cache", "ios-simulator", "frames"] as const;
 
 /**
  * Helper `orientation` values. These match `HIDInjector`'s
@@ -6102,6 +6100,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     root: string,
     runtime: LaneRuntime,
     resolvedDevice?: IosSimulatorDevice,
+    scratchFrame = false,
   ): Promise<IosSimulatorScreenshot> => {
     const device = resolvedDevice ?? await resolveDevice(arg.deviceUdid ?? runtime.activeSession?.deviceUdid, runtime);
     const requestedOutPath = arg.outPath?.trim();
@@ -6145,9 +6144,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     let buffer: Buffer;
     try {
       const display = await duo.screenshotDisplayArgs(device.udid);
-      // An inspector preview may reuse the live stream. Keep named files,
-      // panel-specific captures and proof on the full-resolution path.
-      const preview = arg.proof === false && arg.includeDataUrl && !requestedOutPath && !display.length && runtimeStreamingUdid(device.udid);
+      // Explicit proof and panel captures keep the simctl path.
+      const preview = !display.length && (scratchFrame || (arg.proof === false && !requestedOutPath));
       const fromStream = preview && await helper().send({ type: "screenshot", udid: device.udid, path: capturePath })
         .then((payload) => payload.screenAligned === true, (error: unknown) => {
           args.logger.warn("apple.preview_stream_capture_failed", { error: getErrorMessage(error) });
@@ -7302,49 +7300,18 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
   };
 
-  /**
-   * One decoded frame from the running stream, written as a PNG.
-   *
-   * Cheaper than `screenshot`, which round-trips `simctl` and re-encodes the
-   * whole framebuffer. It needs a running stream because that is what proves
-   * the device is producing pixels at all; `screenshot` does not.
-   */
+  // Reuse the guarded writer and the orientation-aware fallback, including
+  // when the lane has never had a human viewer.
   const frame = async (frameArgs: AppleFrameArgs = {}): Promise<AppleFrameResult> => {
     assertDarwin();
     const runtime = resolveRuntime(frameArgs);
-    if (!runtime.streamStatus.running) {
-      throw new Error(`${APPLE_STREAM_NOT_RUNNING_CODE}: no live view is running${runtime.laneId ? ` on lane ${runtime.laneId}` : ""}. Start one with stream-start, or use screenshot, which needs no stream.`);
-    }
-    const deviceUdid = runtime.streamStatus.deviceUdid
-      ?? await resolveControlDeviceUdid(frameArgs.deviceUdid, runtime);
     const root = await resolveScopedRootForSession({ laneId: frameArgs.laneId }, runtime);
-    const requestedOutPath = frameArgs.outPath?.trim();
-    const cacheDirectory = path.join(resolveLaneAdeDir(root), ...FRAME_CACHE_SEGMENTS);
-    if (!requestedOutPath) ignoreCacheFolder(resolveLaneAdeDir(root));
-    const filePath = requestedOutPath
-      ? path.resolve(root, requestedOutPath)
-      : path.join(cacheDirectory, `frame-${nowIso().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.png`);
-    // The same containment rule as `screenshot`: `outPath` reaches here from an
-    // agent's tool call, so an absolute path or a `../..` tail would otherwise
-    // let a frame grab write anywhere the ADE process can.
-    if (!isPathInside(filePath, root)) {
-      throw new IosSimulatorOutPathOutsideRootError(filePath, root);
-    }
-    if (fs.existsSync(root)) {
-      try {
-        resolvePathWithinRoot(root, filePath, { allowMissing: true });
-      } catch (error) {
-        if (isPathEscapeError(error)) throw new IosSimulatorOutPathOutsideRootError(filePath, root);
-        throw error;
-      }
-    }
-    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-    const payload = await helper().send({ type: "screenshot", udid: deviceUdid, path: filePath });
-    return {
-      filePath: typeof payload.path === "string" ? payload.path : filePath,
-      width: typeof payload.width === "number" ? payload.width : 0,
-      height: typeof payload.height === "number" ? payload.height : 0,
-    };
+    const shot = await captureScreenshot({
+      deviceUdid: frameArgs.deviceUdid ?? runtime.streamStatus.deviceUdid,
+      outPath: frameArgs.outPath,
+      proof: false,
+    }, root, runtime, undefined, true);
+    return { filePath: shot.filePath, width: shot.width ?? 0, height: shot.height ?? 0 };
   };
 
   /**

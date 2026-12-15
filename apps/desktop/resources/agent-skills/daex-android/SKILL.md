@@ -29,12 +29,12 @@ In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Build only when r
 ```bash
 "$A" android launch --gradle --text
 "$A" android snapshot --text
+# Guarded batch and snapshot --diff in references/guide.md
 "$A" android tap-element --label "Sign in" --text
 "$A" android fill-element --identifier email --value ada@example.com --text
-"$A" android wait-for-element --label Welcome --timeout-ms 20000 --text
-"$A" android assert-visible --label Welcome --text
+"$A" android wait-for-element --label Welcome --text
 ```
 
-Use `install --apk <lane-path>`, `launch --package <name>`, `relaunch`, `foreground`, `app-state`, `apps`, `open-url`, `terminate` or `uninstall` as appropriate. Prefer fresh `--ref`, `--identifier`, `--label` or `--text "…"`. Points are device pixels. Use `inspect`, `tap`, `swipe`, `type`, `button back` and `key tab`. Confirm each change from the resulting state. A sent tap proves only delivery.
+Use `install --apk <lane-path>`, `launch --package <name>`, `relaunch`, `foreground`, `app-state`, `apps`, `open-url`, `terminate` or `uninstall`. Prefer fresh `--ref`, `--identifier`, `--label` or `--text "…"`. Points are device pixels. Use `inspect`, `tap`, `swipe`, `type`, `button back` and `key tab`. Verify each change. A sent tap proves only delivery.
 
 Use `android frame` for scratch. Dismiss distractions only with controls that hide them. Never accept, upgrade, start a trial or delete to stage proof. Read **daex-proof-artifacts** before showing people `screenshot --caption "…"`, `record-start --label "…"` or `proof-bundle --caption "…" --package <name>`. Verify the final screen before `record-stop`. Stop only devices you started that no chat, viewer or recording still uses. See `references/guide.md` for logcat, tests, Compose previews, foldables, device sharing and errors.

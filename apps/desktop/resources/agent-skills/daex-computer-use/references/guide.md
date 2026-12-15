@@ -625,3 +625,14 @@ It targets your own chat and reports what really happened:
   was shown. Tell the user; do not claim you opened it.
 
 `show` does not start the screen. Run `daex screen start` first.
+
+## Guarded input and changes
+
+```bash
+daex screen batch --steps '[{"action":"click","text":"Search"},{"action":"type","text":"Ada"}]'
+daex screen observe --diff
+```
+
+Send 1–32 steps for one target. Supported actions are click (text, handle or global x and y), type (text), press (key). Keep lane and device options outside the array. On a guard change, read `stoppedAt` (one-based), `completed` and the returned changes. Observe before continuing. Never replay a batch on a disconnect. Use individual steps across expected navigation or dialogs.
+
+`--diff` compares with this caller’s previous read. The first read lists all elements. Apply `added`, `changed` and `removed`, and use the current refs. An expired ref needs a fresh read. `unchanged` describes the available observation, including live pixels when reported. Verify the intended effect separately.

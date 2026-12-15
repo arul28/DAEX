@@ -16,6 +16,8 @@
  * `RESTART_WINDOW_MS` it stays down and `status` reports why.
  */
 
+import { spawn } from "node:child_process";
+import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import type { Logger } from "../logging/logger";
 import { carryExpected, markExpected } from "../../../shared/expectedError";
 import { getErrorMessage } from "../shared/utils";
@@ -101,7 +103,78 @@ export type AndroidStreamStartArgs = {
   logger?: Logger | null;
 };
 
+// A decoder belongs to a single scrcpy session and only exists during a
+// burst of agent reads. Never backpressure the control or recording sockets.
+function previewDecoder(binary: string, logger: Logger | null, ended: () => void) {
+  const child = spawn(binary, [
+    "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe", "-threads", "1",
+    "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "1",
+    "-f", "h264", "-i", "pipe:0", "-an", "-threads", "1", "-fps_mode", "passthrough",
+    "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
+  ], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  let latest: Buffer | null = null;
+  let pending: Buffer = Buffer.alloc(0);
+  let stopped = false;
+  let idle: NodeJS.Timeout | undefined;
+  const readers = new Set<(image: Buffer | null) => void>();
+  const stop = (error?: Error) => {
+    if (stopped) return;
+    stopped = true;
+    if (error) logger?.warn("android.preview_decoder_failed", { error: error.message });
+    clearTimeout(idle);
+    child.stdin.destroy();
+    child.stdout.destroy();
+    if (child.exitCode === null && !child.killed) child.kill();
+    for (const resolve of readers) resolve(null);
+    ended();
+  };
+  child.on("error", stop);
+  child.stdin.on("error", stop);
+  child.stdout.on("error", stop);
+  child.once("close", () => stop());
+  const eoi = Buffer.from([0xff, 0xd9]);
+  child.stdout.on("data", (data: Buffer) => {
+    pending = Buffer.concat([pending, data]);
+    if (pending.length > 8 * 1024 * 1024) return stop(new Error("Oversized preview image"));
+    for (let end = pending.indexOf(eoi); end !== -1; end = pending.indexOf(eoi)) {
+      latest = pending.subarray(0, end + 2);
+      pending = pending.subarray(end + 2);
+      for (const resolve of readers) resolve(latest);
+    }
+  });
+  // AUD terminates the last access unit even when the emulator goes still.
+  const delimiter = Buffer.from([0, 0, 0, 1, 9, 0xf0]);
+  return {
+    stop,
+    invalidate() { latest = null; },
+    push(packet: ScrcpyVideoPacket) {
+      if (stopped) return;
+      if (packet.config) latest = null;
+      if (child.stdin.writableLength > 2 * 1024 * 1024) return stop(new Error("Preview decoder fell behind"));
+      child.stdin.write(packet.data);
+      if (!packet.config) child.stdin.write(delimiter);
+    },
+    read(timeout: number): Promise<Buffer | null> {
+      if (stopped) return Promise.resolve(null);
+      clearTimeout(idle);
+      idle = setTimeout(stop, 30_000);
+      idle.unref();
+      if (latest) return Promise.resolve(latest);
+      return new Promise((resolve) => {
+        const done = (value: Buffer | null) => {
+          readers.delete(done);
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const timer = setTimeout(() => done(null), timeout);
+        readers.add(done);
+      });
+    },
+  };
+}
+
 type DeviceStream = {
+  preview?: ReturnType<typeof previewDecoder>;
   args: AndroidStreamStartArgs;
   session: ScrcpySession | null;
   builder: ReturnType<typeof createScrcpyRecordBuilder>;
@@ -186,6 +259,7 @@ export function createAndroidStreamHub() {
         onPacket: (packet) => {
           if (devices.get(args.serial) !== device) return;
           if (packet.config) device.lastConfigPacket = packet;
+          device.preview?.push(packet);
           for (const tap of device.packetTaps) {
             try {
               tap(packet);
@@ -216,6 +290,7 @@ export function createAndroidStreamHub() {
   };
 
   const handleSessionEnd = (device: DeviceStream, end: ScrcpySessionEnd): void => {
+    device.preview?.stop();
     device.lastEnd = end;
     device.session = null;
     if (end.reason === "stopped" || device.stopped || devices.get(device.args.serial) !== device) return;
@@ -254,6 +329,7 @@ export function createAndroidStreamHub() {
     const device = devices.get(serial);
     if (!device) return;
     devices.delete(serial);
+    device.preview?.stop();
     device.stopped = true;
     // A start still waiting for its first picture fails now, not at its timeout.
     device.firstConfig.resolve();
@@ -395,6 +471,7 @@ export function createAndroidStreamHub() {
         if ((device.args.bitRate ?? ANDROID_STREAM_DEFAULTS.bitRate) === (wanted ?? ANDROID_STREAM_DEFAULTS.bitRate)) {
           return true;
         }
+        device.preview?.stop();
         device.args = { ...device.args, bitRate: wanted };
         const session = device.session;
         device.session = null;
@@ -433,6 +510,19 @@ export function createAndroidStreamHub() {
       };
     },
 
+    async previewFrame(serial: string, laneId: string): Promise<Buffer | null> {
+      const device = devices.get(serial);
+      if (!device?.session || device.stopped || device.args.laneId !== laneId) return null;
+      if (device.preview) return device.preview.read(100);
+      const binary = resolveExecutableFromKnownLocations("ffmpeg");
+      if (!binary) return null;
+      const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; });
+      device.preview = decoder;
+      if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
+      void device.session.control.send([encodeResetVideo()]).catch((error) => decoder.stop(error));
+      return decoder.read(600);
+    },
+
     hasDisplaySize(serial: string): boolean {
       return devices.get(serial)?.displaySize != null;
     },
@@ -459,6 +549,7 @@ export function createAndroidStreamHub() {
       }
       const x = Math.min(video.width - 1, Math.max(0, event.x * scaleX));
       const y = Math.min(video.height - 1, Math.max(0, event.y * scaleY));
+      device.preview?.invalidate();
       await session.control.send([
         encodeInjectTouch({
           action: event.action,
@@ -475,13 +566,15 @@ export function createAndroidStreamHub() {
 
     /** Presses and releases one hardware key. Back also wakes a dark screen. */
     async sendKey(serial: string, key: AndroidHardwareKey): Promise<void> {
-      const { session } = runningDevice(serial);
+      const { session, device } = runningDevice(serial);
+      device.preview?.invalidate();
       await session.control.send(encodeHardwareKeyPress(key));
     },
 
     /** Parity: one key code with modifiers (`encodeKeyCombo`), on the control socket. */
     async sendKeyCombo(serial: string, keycode: number, modifiers: ReadonlyArray<{ keycode: number; meta: number }>): Promise<void> {
-      const { session } = runningDevice(serial);
+      const { session, device } = runningDevice(serial);
+      device.preview?.invalidate();
       await session.control.send(encodeKeyCombo(keycode, modifiers));
     },
 
@@ -492,7 +585,8 @@ export function createAndroidStreamHub() {
      */
     async sendText(serial: string, text: string): Promise<void> {
       if (!text) return;
-      const { session } = runningDevice(serial);
+      const { session, device } = runningDevice(serial);
+      device.preview?.invalidate();
       await session.control.send(encodeInjectText(text));
     },
 
