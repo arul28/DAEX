@@ -131,6 +131,9 @@ intentional updates and takeovers use `launchctl kickstart -k`
 (`kickstartLaunchdServiceImmediate` / `kickstartLaunchdServiceImmediateAsync`
 in `apps/ade-cli/src/serviceManager/installLaunchd.ts`, falling back cleanly to
 unload/load on error) so Brain handovers restart immediately without waiting 10 s.
+The async entry asks the running Brain to stop first (SIGTERM, 2.5 s cap, then
+SIGKILL), so it records its planned stop and its chats continue. It skips
+`kickstart -k` when KeepAlive already started the replacement.
 
 **Windows**: per-user NSIS with `latest.yml` + blockmap. `app-update.yml` comes
 from the build's publish config and must match `ADE_RELEASE_REPOSITORY` (default
@@ -415,8 +418,8 @@ Beta is an update track of the normal install, not a separate app: same
     the windows: no quit, no Brain stop, terminals keep running.
     `desktop_and_brain` persists drafts, the update workspace (windows + SSH
     tabs) and `pendingInstallUpdate` (`automatic: true` from True Idle),
-    activates Brain then Desktop, restarts the Brain (`launchctl kickstart -k`
-    on macOS; cooperative JSON-RPC `shutdown` under the Windows supervisor +
+    activates Brain then Desktop, restarts the Brain (graceful stop, then
+    `launchctl kickstart -k` on macOS; cooperative JSON-RPC `shutdown` under the Windows supervisor +
     `runtime/info` readiness probe on Windows via
     `restartWindowsBrainServiceImmediateAsync`), releases the Electron
     single-instance lock (`app.releaseSingleInstanceLock()`), and relaunches

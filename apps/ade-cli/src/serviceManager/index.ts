@@ -44,7 +44,8 @@ export {
 
 /**
  * Intentionally restarts the installed runtime service immediately:
- * - macOS: `launchctl kickstart -k` (bypasses `ThrottleInterval`).
+ * - macOS: graceful Brain stop (bounded), then `launchctl kickstart -k`
+ *   (bypasses `ThrottleInterval`) unless KeepAlive already started the next one.
  * - Windows (external caller, e.g. Desktop): cooperative Brain shutdown under
  *   the verified Windows supervisor followed by `runtime/info` readiness
  *   verification on the replacement Brain.
