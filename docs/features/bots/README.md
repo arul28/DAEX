@@ -263,7 +263,11 @@ web client and the iPhone:
   any mix of scouts and chats asks once, names how many of each, and then
   writes each scout's tombstone and record through the desktop window's own
   registry write (`deleteBotAsPerson`): only the person deletes a scout, and
-  the action bus and `daex scouts delete` still refuse.
+  the action bus and `daex scouts delete` still refuse. The iPhone Scouts list
+  uses the same compact rail language (24 pt still avatars that stay on the
+  small asset path, flat full-width rows, one status line with a plain state
+  dot, compact section headers) while keeping its lazy split lists and cached
+  reads.
 
 ### Where Scouts is reached, and making one
 
