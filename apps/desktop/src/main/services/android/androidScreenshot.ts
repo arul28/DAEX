@@ -4,6 +4,7 @@ import type { AndroidScreenshot } from "../../../shared/types/androidEmulator";
 import { isPathInside } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
 import { jpegDimensions } from "../shared/imageDimensions";
+import { recordCuaFallback } from "../analytics/cuaProductAnalytics";
 import { runAdb } from "./adb";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import { BRAND } from "../../../shared/brand";
@@ -146,6 +147,7 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
     ? { bytes: live, size: dimensions, extension: "jpg" }
     : scratch ? await capture(true).catch(() => null) : null;
   input.signal.throwIfAborted();
+  if (scratch && !preview) recordCuaFallback({ surface: "android", backend: "screenshot", kind: "capture", reason: "cua_preview_failed" });
   const image = preview ?? await capture(false);
   if (!image) throw new Error("The emulator did not return a PNG.");
   const { bytes, size } = image;

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { desktopTarget, recordCuaObserve } from "../../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { runReflexGoal, type ReflexGoal, type ReflexFrame, type ReflexModelFallback, type ReflexObservation,
   type ReflexRect, type ReflexSurfaceDriver } from "../../../desktop/src/main/services/cua/reflex";
+import { checkedOf } from "../../../desktop/src/main/services/cua/muscleMemory/stepFingerprint";
 import { reflexMemory, type ReplayScreen } from "../../../desktop/src/main/services/cua/reflex/memory";
 import { reflexPerception } from "../../../desktop/src/main/services/cua/reflex/perception";
 import { imageDimensions } from "../../../desktop/src/main/services/shared/imageDimensions";
@@ -29,6 +30,9 @@ type GoalCall = {
 };
 
 const text = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "";
+const roleOf = (node: Fields) => text(node.role, node.elementType, node.tagName);
+const labelOf = (node: Fields) => text(node.label, node.title, node.text, node.ariaLabel, node.identifier);
+
 function rectangle(value: unknown): ReflexRect | undefined {
   const box = asRecord(value);
   if (!box) return;
@@ -72,6 +76,7 @@ export async function runCuaGoal(call: GoalCall) {
   let frame: ReflexFrame | null = null;
   let viewport: ReflexRect | undefined;
   const captureFrame = async (revision: string) => {
+    signal?.throwIfAborted();
     if (input.windowId != null) return null; // Window crops use a different origin.
     const captured = mobile ? await send("frame", {}) : await read(true);
     if (!mobile && describe(captured).revision !== revision) return null;
@@ -106,13 +111,12 @@ export async function runCuaGoal(call: GoalCall) {
         ?? rectangle({ x: 0, y: 0, width: screen.width, height: screen.height });
       view = {
         revision,
+        blocked: dialogs.length > 0 || application(observation) !== app,
         elements: elements.map((node, index) => {
-          const role = text(node.role, node.elementType, node.tagName);
-          const label = text(node.label, node.title, node.text, node.ariaLabel, node.identifier);
+          const role = roleOf(node);
+          const label = labelOf(node);
           const toggle = /switch|toggle|checkbox/i.test(role) || typeof node.checked === "boolean";
-          const value = text(node.value);
-          const checked = typeof node.checked === "boolean" ? node.checked : !toggle ? undefined
-            : /^(1|true|on)$/i.test(value) ? true : /^(0|false|off)$/i.test(value) ? false : undefined;
+          const checked = toggle ? checkedOf(node) ?? undefined : undefined;
           return { ref: String(index), role, label, checked, bounds: rectangle(node.frame ?? node.bounds),
             disabled: node.disabled === true || node.enabled === false || node.password === true ||
               (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
@@ -156,7 +160,7 @@ export async function runCuaGoal(call: GoalCall) {
       signal?.throwIfAborted();
       const result = await send(method, { ...args, ...(web ? { batchGuard: before.batchGuard, waitAfterMs: 0,
         includeScreenshot: false, includeDiagnostics: false } : {}) });
-      if (result.ok === false || result.success === false || asRecord(result.effect)?.status === "waiting_for_approval"
+      if (result.focus === "none" || result.ok === false || result.success === false || asRecord(result.effect)?.status === "waiting_for_approval"
         || (Array.isArray(result.batchDialogs) && result.batchDialogs.length)) return "blocked";
       pending = (!mobile && asRecord(result.observation)) || await read();
       const after = describe(pending);
@@ -164,9 +168,9 @@ export async function runCuaGoal(call: GoalCall) {
       if (revision === after.revision) return "unconfirmed";
       if (toggle != null) {
         const was = fresh.elements[index]!;
-        const matches = after.elements.filter((el) => el.role === was.role &&
-          (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : el.label === was.label));
-        if (matches.length !== 1 || matches[0]?.checked !== !toggle) return "unconfirmed";
+        const matches = after.elements.filter((el) => roleOf(el) === roleOf(was) &&
+          (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : labelOf(el) === labelOf(was)));
+        if (matches.length !== 1 || checkedOf(matches[0]!) !== !toggle) return "unconfirmed";
       }
       return "observed";
     },

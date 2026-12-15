@@ -25,9 +25,10 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       if (!match.element || match.toggle === "unknown") return { status: "blocked" };
       if (match.toggle === "already_set") return { status: step + 1 === flow?.steps.length ? "done" : "blocked" };
       const target = observation.elements[nodes.indexOf(match.element)];
-      if (!target || target.disabled || !target.label) return { status: "blocked" };
+      if (!target || target.disabled || !target.label || (saved.action === "toggle") !== (target.checked != null)) return { status: "blocked" };
       replayed++;
-      return { status: "hit", ref: target.ref, label: target.label, risky: saved.risky };
+      return { status: "hit", ref: target.ref, label: target.label, risky: saved.risky,
+        finalToggle: saved.action === "toggle" && step + 1 === flow?.steps.length };
     },
     recordStep({ observation, step }, action, risky) {
       if (steps.length !== step || !("ref" in action)) return;

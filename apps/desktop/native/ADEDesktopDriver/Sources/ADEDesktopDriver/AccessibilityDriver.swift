@@ -586,10 +586,12 @@ final class AccessibilityDriver {
         // Read just the window children to catch an attached sheet without
         // enumerating every process and window on the machine again.
         guard reader.bool(owner, kAXMinimizedAttribute) == false,
+              reader.bool(owner, kAXModalAttribute) != true,
               let children = reader.copy(owner, kAXChildrenAttribute) as? [AXUIElement] else { return false }
         for child in children {
             guard let role = reader.string(child, kAXRoleAttribute),
-                  role != kAXSheetRole, role != kAXDialogSubrole else { return false }
+                  role != kAXSheetRole,
+                  reader.string(child, kAXSubroleAttribute) != kAXDialogSubrole else { return false }
         }
         reader.readNode(element)
         guard reader.string(element, kAXRoleAttribute) == kAXButtonRole,

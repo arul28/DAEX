@@ -238,11 +238,15 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       const started = performance.now();
       let replay: ReturnType<ReflexMuscleMemoryAdapter["match"]> | undefined;
       try {
-        replay = memory?.match(step);
+        replay = observation.blocked ? { status: "blocked" } : memory?.match(step);
       } catch {
         reportMemoryFailure("read");
       }
-      if (replay?.status === "blocked") return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier: "replay" };
+      if (replay?.status === "blocked") {
+        const tier = observation.blocked ? "local" : "replay";
+        recordCuaAction({ surface, tier, kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
+        return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier };
+      }
       if (replay?.status === "done") return { status: "done", steps, tier: "replay" };
       let decision: Decision | null = null;
       if (replay?.status === "hit") {
@@ -290,7 +294,8 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           reportMemoryFailure("write");
         }
       }
-      if (effect === "done" || (path.length > 1 && steps === path.length)) return { status: "done", steps, tier };
+      if (effect === "done" || (tier === "replay" && replay?.status === "hit" && replay.finalToggle)
+          || (path.length > 1 && steps === path.length)) return { status: "done", steps, tier };
     }
     return { status: "escalate", reason: "step_limit", steps, tier };
   } catch {

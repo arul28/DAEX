@@ -158,6 +158,9 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
   const { domain, action } = call;
   if (typeof domain !== "string" || !Object.hasOwn(methods, domain) || typeof action !== "string") return invoke(call);
   const input = record(call.args) ? call.args : {};
+  if (domain === "mac_desktop" && input.guardedPress != null) {
+    throw new Error("Guarded presses are reserved for a resolved desktop batch.");
+  }
   const goal = action === "do";
   const batch = action === "batch";
   const web = domain === "app_control" || domain === "built_in_browser";
@@ -344,6 +347,7 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
       }
       completed++;
       if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
+      if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
       if (presses && completed < plan.length) {
         timings.push(Math.round(performance.now() - started));
         continue;
@@ -365,7 +369,11 @@ export async function runCuaAction(runtime: object, caller: string, call: Fields
         try {
           observation = await read();
           current = screen(observation, current.baseline);
-        } catch { cache.delete(keyFor(observation)); throw error; }
+        } catch {
+          cache.delete(keyFor(observation));
+          return { domain, action, result: { ok: false, outcome: "stopped", completed, doNotReplay: true,
+            reason: "Could not confirm the screen after dispatch." } };
+        }
         return finish("guard", { stoppedAt: completed + 1, reason: String(error), doNotReplay: true });
       }
       if (web && String(error).includes("Batch page changed before dispatch.") && !signal?.aborted) {

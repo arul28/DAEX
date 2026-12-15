@@ -3260,6 +3260,81 @@ describe("adeRpcServer", () => {
     });
   });
 
+  it("records only confirmed native toggles and never flips an already satisfied switch on replay", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "cua-toggle-"));
+    vi.stubEnv("ADE_HOME", home);
+    try {
+      const fixture = createRuntime();
+      fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+      let settings = false;
+      let value = "0";
+      let responds = false;
+      const inputs: string[] = [];
+      const observe = async () => ({
+        laneId: "lane-1", windows: [{ id: 5, bundleId: "app.test" }],
+        elements: settings ? [{ role: "AXSwitch", title: "Dark Mode", value, handle: "switch" },
+          { role: "AXSwitch", title: "Other", value: "0", handle: "other" }]
+          : [{ role: "AXButton", label: "Settings", handle: "settings" }],
+      });
+      fixture.runtime.macDesktopService = {
+        getStatus: async () => ({ supported: true }),
+        observe,
+        click: async ({ handle }: { handle: string }) => {
+          inputs.push(handle);
+          if (handle === "settings") settings = true;
+          if (handle === "switch" && responds) value = value === "0" ? "1" : "0";
+          return { ok: true, observation: await observe() };
+        },
+      } as any;
+      const run = async () => {
+        settings = false;
+        const reply = await callTool(handler, "run_ade_action", {
+          domain: "mac_desktop", action: "do", args: { goal: "Settings -> Dark Mode" },
+        });
+        return reply.structuredContent.result;
+      };
+      expect(await run()).toMatchObject({ status: "escalate", reason: "unconfirmed" });
+      responds = true;
+      expect(await run()).toMatchObject({ status: "done", tier: "local" });
+      expect(await run()).toMatchObject({ status: "done", tier: "replay" });
+      expect(inputs).toEqual(["settings", "switch", "settings", "switch", "settings"]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a Reflex click if the live browser target changes or opens a dialog before dispatch", async () => {
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+    let reads = 0;
+    let modal = false;
+    const inputs: string[] = [];
+    fixture.runtime.builtInBrowserService = {
+      observe: async () => {
+        const changed = ++reads === 2;
+        return {
+          tabId: "tab-1", ownerLaneId: "lane-1", url: "https://example.test",
+          batchGuard: JSON.stringify([1, "https://example.test", changed && modal ? [["dialog", "", "Continue"]] : []]),
+          dom: { elements: [{ handle: "obs-1:e:0", selector: "#next", label: changed && !modal ? "Delete" : "Settings" }] },
+        };
+      },
+      click: async ({ handle }: { handle: string }) => { inputs.push(handle); return { ok: true }; },
+    };
+    for (modal of [false, true]) {
+      reads = 0;
+      const result = await callTool(handler, "run_ade_action", {
+        domain: "built_in_browser", action: "do", args: { goal: "Settings -> Appearance", noReplay: true },
+      });
+      expect(result.structuredContent.result).toMatchObject({ status: "blocked_safety", doNotReplay: true });
+      expect(inputs).toEqual([]);
+    }
+  });
+
   it("stops a scoped browser batch before a modal can redirect input, including after an uncertain dispatch", async () => {
     const fixture = createRuntime();
     fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);

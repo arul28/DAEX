@@ -172,7 +172,7 @@ function metadataOf(element: CuaLiveElement, key: string): unknown[] {
 const isDisabled = (element: CuaLiveElement): boolean =>
   element.disabled === true || element.enabled === false || metadataOf(element, "enabled").includes(false);
 
-function checkedOf(element: CuaLiveElement): boolean | null {
+export function checkedOf(element: CuaLiveElement): boolean | null {
   if (typeof element.checked === "boolean") return element.checked;
   // A web checkbox's value is what its form sends, "on" even when it is off.
   if (element.tagName) return null;

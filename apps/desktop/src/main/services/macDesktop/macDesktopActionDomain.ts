@@ -154,7 +154,9 @@ export function buildMacDesktopDomainService(runtime: MacDesktopActionRuntime): 
    * one message with one code.
    */
   const supported = async (): Promise<void> => {
-    const status = await service.getStatus();
+    // Input and observation already ensure a live driver. A capability
+    // check must not run another system permission probe before each call.
+    const status = await service.getStatus({ startDriver: false });
     if (!status.supported) throw new MacDesktopUnsupportedPlatformError(status.unsupportedReason);
   };
   const gated = <T>(run: () => Promise<T>): Promise<T> => supported().then(run);

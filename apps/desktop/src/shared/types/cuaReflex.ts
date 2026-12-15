@@ -14,6 +14,8 @@ export type ReflexElement = {
 export type ReflexObservation = {
   /** Opaque guard for this snapshot. A changed screen invalidates it. */
   revision: string;
+  /** An unexpected modal or changed app precludes even model selection. */
+  blocked?: boolean;
   elements: readonly ReflexElement[];
   /** Optional visible state, e.g. a calculator display. Never logged. */
   context?: string;
@@ -48,7 +50,7 @@ export type ReflexStep = {
 export interface ReflexMuscleMemoryAdapter {
   /** Only return hits revalidated against this observation. Carry the recorded risk head. */
   match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "done" } | {
-    status: "hit"; ref: string; label: string; risky: number;
+    status: "hit"; ref: string; label: string; risky: number; finalToggle?: boolean;
   };
   /** Buffer confirmed actions until completion of the entire goal. */
   recordStep?(step: ReflexStep, action: ReflexAction, risky: number): void;

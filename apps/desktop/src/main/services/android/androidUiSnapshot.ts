@@ -6,6 +6,7 @@ import type {
   AndroidUiSnapshot,
   AndroidUiTreeSource,
 } from "../../../shared/types/androidEmulator";
+import { recordCuaFallback } from "../analytics/cuaProductAnalytics";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage, sleep } from "../shared/utils";
 import { dumpWithAndroidCli, locateAndroidCli } from "./androidCli";
@@ -32,8 +33,10 @@ import { BRAND } from "../../../shared/brand";
 /** A cached UI tree serves this long, while no input came and the focused window is the same. */
 const UI_CACHE_TTL_MS = 5_000;
 const UI_DUMP_TIMEOUT_MS = 6_000;
-/** After a failed `android layout`, uiautomator serves for this long before the CLI is tried again. */
-const ANDROID_CLI_RETRY_MS = 60_000;
+// A cold CLI may have just finished unpacking or installing instrumentation.
+// Let the next uncached read retry instead of pinning a busy UI to idle dumps.
+const ANDROID_CLI_RETRY_MS = 3_000;
+const ANDROID_CLI_BACKOFF_MS = 60_000;
 /** The package of the server `android layout` installs and leaves running on the device. */
 const ANDROID_CLI_LAYOUT_PACKAGE = "com.android.cli.interact.instrumentation";
 
@@ -72,7 +75,7 @@ type AndroidElementFound = {
 export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   const { signal, logger, now } = deps;
   const cache = new Map<string, UiCacheEntry>();
-  const androidCliFailedAt = new Map<string, number>();
+  const retryCliAfter = new Map<string, number>();
 
   /**
    * Stops the Android CLI's layout server (`android layout` leaves it running
@@ -129,15 +132,15 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
 
   const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot> => {
     const booted = await deps.requireBooted(laneId);
-    const foreground = await readAndroidForeground(booted, signal, 2_000);
+    const foreground = await readAndroidForeground(booted, signal, 4_000);
     const cached = cache.get(laneId);
-    if (!options.fresh && cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.window === foreground.window) {
+    if (!options.fresh && foreground.window && foreground.window !== "null" && cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.window === foreground.window) {
       return { ...cached.snapshot, cached: true };
     }
     const startedAt = Date.now();
     let tree: ParsedUiTree | null = null;
     let source: AndroidUiTreeSource = "uiautomator";
-    if (Date.now() - (androidCliFailedAt.get(booted.serial) ?? 0) > ANDROID_CLI_RETRY_MS) {
+    if (Date.now() >= (retryCliAfter.get(booted.serial) ?? 0)) {
       const root = await deps.sdkRoot().catch(() => null);
       const cli = root ? await locateAndroidCli({ sdkRoot: root, env: deps.env, platform: deps.platform, forLayout: true, wait: false }) : null;
       if (cli && root) {
@@ -153,12 +156,14 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
             await stopAndroidCliServer(booted);
             tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal, timeoutMs: 2_500 });
           }
-          androidCliFailedAt.delete(booted.serial);
+          retryCliAfter.delete(booted.serial);
           source = "android-cli";
         } catch (error) {
           if (signal.aborted) throw error;
-          androidCliFailedAt.set(booted.serial, Date.now());
-          logger?.warn("android.ui_tree_cli_failed", { laneId, serial: booted.serial, elapsedMs: Date.now() - startedAt, error: getErrorMessage(error) });
+          const backoff = retryCliAfter.has(booted.serial) ? ANDROID_CLI_BACKOFF_MS : ANDROID_CLI_RETRY_MS;
+          retryCliAfter.set(booted.serial, Date.now() + backoff);
+          recordCuaFallback({ surface: "android", backend: "android_cli", kind: "tree", reason: "cua_layout_failed" });
+          logger?.warn("android.ui_tree_cli_failed", { elapsedMs: Date.now() - startedAt });
           // Its server can still hold UI automation; free it for uiautomator.
           await stopAndroidCliServer(booted);
         }
@@ -237,7 +242,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
 
     clear(): void {
       cache.clear();
-      androidCliFailedAt.clear();
+      retryCliAfter.clear();
     },
   };
 }
