@@ -63,7 +63,7 @@ function toBase64(bytes: Uint8Array): string {
 async function readAssets(raw: unknown, text: string, parts: FormData | null): Promise<Record<string, JevAsset> | null> {
   const entries = Object.entries(record(raw) ?? {});
   if (entries.length === 0 || entries.length > MAX_IMAGES) return null;
-  const assets: Record<string, JevAsset> = {};
+  const assets: Array<[string, JevAsset]> = [];
   let references = 0;
   for (const [reference, value] of entries) {
     const asset = record(value);
@@ -79,9 +79,9 @@ async function readAssets(raw: unknown, text: string, parts: FormData | null): P
     }
     const checked = base64Asset(data);
     if (!checked) return null;
-    assets[reference] = checked;
+    assets.push([reference, checked]);
   }
-  return assets;
+  return Object.fromEntries(assets);
 }
 
 export async function readJevBonusRequest(request: Request, maxImageBodyVar: string | undefined): Promise<JevBonusRead> {

@@ -1672,12 +1672,12 @@ export const dashboardSpec = Object.freeze({
         insight(
           "cua-calls-by-surface",
           "Computer use speed and failures by screen",
-          "Reads and actions per screen over the last 14 days: calls, mean time, the worst half hour's p95, tokens a read costs the agent, and the share of calls that failed.",
+          "Reads and actions per screen over the last 14 days: calls, mean time, the worst half hour's p95, about how many tokens each read costs the agent, and the share of calls that failed.",
           hogqlTable([
             `select event, properties.${PROPERTIES.CUA_SURFACE} as screen, sum(toFloat(properties.${PROPERTIES.CALL_COUNT})) as calls,`,
             `  round(sum(toFloat(properties.${PROPERTIES.DURATION_MS}) * toFloat(properties.${PROPERTIES.CALL_COUNT})) / calls) as mean_ms,`,
             `  max(toFloat(properties.${PROPERTIES.P95_MS})) as worst_p95_ms,`,
-            `  round(avg(toFloat(properties.${PROPERTIES.EST_TOKENS}))) as tokens_per_read,`,
+            `  round(sum(toFloat(properties.${PROPERTIES.EST_TOKENS}) * toFloat(properties.${PROPERTIES.CALL_COUNT})) / calls) as tokens_per_call,`,
             `  round(100 * sumIf(toFloat(properties.${PROPERTIES.CALL_COUNT}), isNotNull(properties.${PROPERTIES.ERROR_CODE})) / calls, 1) as failed_pct`,
             "from events",
             `where event in ('${EVENTS.CUA_OBSERVE}', '${EVENTS.CUA_ACTION}') and timestamp > now() - interval 14 day and {filters}`,

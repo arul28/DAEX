@@ -142,11 +142,12 @@ describe("POST /jev/systemone", () => {
   it("stops the fleet once the day's input tokens are spent, however few the calls", async () => {
     quiet();
     const calls = upstream();
-    const env = makeEnv({ JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT: "300" });
-    expect((await post(env, { sub: "user_1" })).status).toBe(200);
+    const env = makeEnv({ JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT: "1" });
+    // Together, so the second must see what the first has reserved but not yet been billed.
+    const statuses = await Promise.all(["user_1", "user_2"].map(async (sub) => (await post(env, { sub })).status));
+    expect(statuses.sort()).toEqual([200, 429]);
     expect(env.count("__input_tokens__")).toBe(300);
-    expect((await post(env, { sub: "user_2" })).status).toBe(429);
-    expect(env.count("user_2")).toBe(0);
+    expect(env.count("user_1") + env.count("user_2")).toBe(1);
     expect(calls).toHaveLength(1);
   });
 

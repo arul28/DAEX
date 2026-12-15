@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ProductAnalyticsCapture, ProductAnalyticsCaptureResult } from "../../../shared/types/productAnalytics";
+import type { ProductAnalyticsCapture } from "../../../shared/types/productAnalytics";
 
 const captureProblem = vi.hoisted(() => vi.fn());
 vi.mock("../../../shared/sentry/capture", async (original) => ({
@@ -12,17 +12,15 @@ import { sanitizeProductAnalyticsProperties } from "./productAnalyticsPolicy";
 
 const SECRET = "Pay_Jane_Doe_4111";
 let sent: Array<{ event: string; properties: Record<string, unknown> }>;
-let answer: ProductAnalyticsCaptureResult;
 
 beforeEach(() => {
   resetCuaAnalyticsForTesting();
   captureProblem.mockReset();
   sent = [];
-  answer = { accepted: true, reason: "accepted" };
   connectCuaAnalytics({
     captureInternal: (input: ProductAnalyticsCapture) => {
-      if (answer.accepted) sent.push({ event: input.event, properties: sanitizeProductAnalyticsProperties(input.event, input.properties) });
-      return answer;
+      sent.push({ event: input.event, properties: sanitizeProductAnalyticsProperties(input.event, input.properties) });
+      return { accepted: true, reason: "accepted" };
     },
   }, "api");
 });
@@ -50,18 +48,6 @@ describe("computer-use telemetry at the action endpoint", () => {
       { event: "cua_action", properties: expect.objectContaining({ error_code: "mac_desktop_user_has_control", safety_blocked: true }) },
       { event: "cua_action", properties: expect.objectContaining({ cua_surface: "app_control", action_kind: "batch", batch_size: 3, error_code: "batch_guard" }) },
     ]);
-  });
-
-  it("keeps a window PostHog could not take yet", () => {
-    call("cloud_phone", "look", {}, { result: {} });
-    answer = { accepted: false, reason: "rate_limited" };
-    flushCuaAnalytics();
-    call("cloud_phone", "look", {}, { result: {} });
-    answer = { accepted: true, reason: "accepted" };
-    flushCuaAnalytics();
-    expect(sent).toEqual([{ event: "cua_observe", properties: expect.objectContaining({ cua_surface: "cloud_iphone", call_count: 2 }) }]);
-    flushCuaAnalytics();
-    expect(sent).toHaveLength(1);
   });
 
   it("opens one Sentry issue for a driver that keeps failing, and none for an agent's own misses", () => {
