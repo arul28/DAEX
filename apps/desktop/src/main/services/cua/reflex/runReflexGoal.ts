@@ -223,6 +223,8 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
 /** Wave 3C supplies the scoped driver, the runtime Jev service, and optional adapters. */
 export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   const { goal, surface, scopeKey, maxSteps, driver, memory } = args;
+  // A satisfied switch advances the saved path without spending an action.
+  let position = 0;
   let steps = 0;
   if (!CUA_SURFACES.includes(surface) || !goal.trim() || !scopeKey.trim() || !Number.isSafeInteger(maxSteps) || maxSteps < 1) {
     return { status: "escalate", reason: "invalid_input", steps };
@@ -234,7 +236,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
     while (steps < maxSteps) {
       const observation = await driver.observe();
       if (!observation.revision.trim()) return { status: "escalate", reason: "invalid_input", steps };
-      const step = { goal, surface, scopeKey, step: steps, observation };
+      const step = { goal, surface, scopeKey, step: position, observation };
       const started = performance.now();
       let replay: ReturnType<ReflexMuscleMemoryAdapter["match"]> | undefined;
       try {
@@ -248,6 +250,10 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier };
       }
       if (replay?.status === "done") return { status: "done", steps, tier: "replay" };
+      if (replay?.status === "skip") {
+        if (++position >= 32) return { status: "escalate", reason: "step_limit", steps, tier: "replay" };
+        continue;
+      }
       let decision: Decision | null = null;
       if (replay?.status === "hit") {
         const ref = replay.ref;
@@ -285,6 +291,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       });
       if (effect === "blocked") return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: candidate.label, steps, tier };
       steps++;
+      position++;
       if (!observed) return { status: "escalate", reason: "unconfirmed", steps, tier };
       if (memory) {
         try {
@@ -295,7 +302,7 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         }
       }
       if (effect === "done" || (tier === "replay" && replay?.status === "hit" && replay.finalToggle)
-          || (path.length > 1 && steps === path.length)) return { status: "done", steps, tier };
+          || (path.length > 1 && position === path.length)) return { status: "done", steps, tier };
     }
     return { status: "escalate", reason: "step_limit", steps, tier };
   } catch {

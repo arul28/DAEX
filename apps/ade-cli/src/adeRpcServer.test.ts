@@ -3306,6 +3306,57 @@ describe("adeRpcServer", () => {
     }
   });
 
+  it("skips a satisfied switch and confirms the final replay click only on the saved destination", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "cua-replay-"));
+    vi.stubEnv("ADE_HOME", home);
+    try {
+      const fixture = createRuntime();
+      fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+      let checked = false;
+      let destination = "";
+      let page = "";
+      const clicks: string[] = [];
+      const observe = async () => ({
+        laneId: "lane-1", windows: [{ id: 5, bundleId: "app.test" }],
+        elements: page ? [{ role: "AXButton", label: page, handle: "back" }] : [
+          { role: "AXSwitch", title: "Dark Mode", checked, handle: "switch" },
+          { role: "AXButton", label: "Details", handle: "details" },
+        ],
+      });
+      const reflex = vi.fn(async () => ({ ok: true, answers: {
+        choice: checked ? "e2" : "e1", confidence: 1, risky: 0, done: page ? 1 : 0,
+      } }));
+      Object.assign(fixture.runtime, { jevService: { reflex }, macDesktopService: {
+        getStatus: async () => ({ supported: true }),
+        observe,
+        click: async ({ handle }: { handle: string }) => {
+          clicks.push(handle);
+          if (handle === "switch") checked = !checked;
+          if (handle === "details") page = destination;
+          return { ok: true, observation: await observe() };
+        },
+      } });
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+      const run = async (target: string, maxSteps: number) => {
+        page = "";
+        destination = target;
+        const reply = await callTool(handler, "run_ade_action", {
+          domain: "mac_desktop", action: "do", args: { goal: "Enable dark mode and open details", maxSteps },
+        });
+        return reply.structuredContent.result;
+      };
+      expect(await run("About", 3)).toMatchObject({ status: "done", steps: 2 });
+      Object.assign(fixture.runtime, { jevService: undefined });
+      expect(await run("About", 1)).toMatchObject({ status: "done", tier: "replay", steps: 1 });
+      expect(await run("Error", 1)).toMatchObject({ status: "escalate", reason: "step_limit" });
+      expect(clicks).toEqual(["switch", "details", "details", "details"]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a Reflex click if the live browser target changes or opens a dialog before dispatch", async () => {
     const fixture = createRuntime();
     fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);

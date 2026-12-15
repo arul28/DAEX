@@ -15,8 +15,10 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
   let started = 0;
   let replayed = 0;
   let satisfied = 0;
+  let expectedClickHash: string | undefined;
   const memory: ReflexMuscleMemoryAdapter = {
     match({ observation, step }) {
+      expectedClickHash = undefined;
       started = performance.now();
       const saved = flow?.steps[step];
       if (!saved || saved.risky == null || (saved.action !== "click" && saved.action !== "toggle")) return { status: "miss" };
@@ -24,13 +26,14 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
       const match = matchStep(saved, nodes, { surface: key.surface, dialogs });
       if (!match.matched) return { status: match.reason === "missing_target" ? "mismatch" : "blocked" };
       if (!match.element || match.toggle === "unknown") return { status: "blocked" };
-      if (match.toggle === "already_set") {
-        if (step + 1 !== flow?.steps.length) return { status: "blocked" };
-        satisfied = 1; // Verified without issuing another click.
-        return { status: "done" };
-      }
       const target = observation.elements[nodes.indexOf(match.element)];
       if (!target || target.disabled || !target.label || (saved.action === "toggle") !== (target.checked != null)) return { status: "blocked" };
+      if (match.toggle === "already_set") {
+        if (steps.length === step) steps.push(saved);
+        satisfied++;
+        return { status: step + 1 === flow?.steps.length ? "done" : "skip" };
+      }
+      if (saved.action === "click" && step + 1 === flow?.steps.length) expectedClickHash = saved.expect?.stateHash;
       replayed++;
       return { status: "hit", ref: target.ref, label: target.label, risky: saved.risky,
         finalToggle: saved.action === "toggle" && step + 1 === flow?.steps.length };
@@ -53,12 +56,15 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
   };
   return {
     memory,
-    finish(result: ReflexResult) {
+    confirmsFinalClick(hash: string) {
+      return expectedClickHash === hash;
+    },
+    finish(result: ReflexResult, lastClickHash?: string) {
       const done = result.status === "done";
-      const complete = done && steps.length === result.steps && steps.length > 0;
+      const complete = done && steps.length === result.steps + satisfied && steps.length > 0;
       if (flow) {
         const hit = done && result.tier === "replay" && replayed === result.steps;
-        if (complete && steps.length + satisfied === flow.steps.length) {
+        if (complete && steps.length === flow.steps.length) {
           for (const [index, healMs] of heals) {
             const next = steps[index]!;
             const old = flow.steps[index]!;
@@ -69,6 +75,8 @@ export function reflexMemory(key: CuaFlowKey, screen: () => ReplayScreen, typed:
         }
         recordReplayOutcome({ flowId: flow.flowId, outcome: hit || (complete && replayed + heals.size + satisfied === flow.steps.length) ? "hit" : "miss" });
       } else if (complete) {
+        const last = steps[steps.length - 1]!;
+        if (last.action === "click" && lastClickHash) last.expect = { kind: "changed", stateHash: lastClickHash };
         recordFlow({ ...key, steps, typed });
       }
     },

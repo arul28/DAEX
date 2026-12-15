@@ -49,7 +49,7 @@ export type ReflexStep = {
 
 export interface ReflexMuscleMemoryAdapter {
   /** Only return hits revalidated against this observation. Carry the recorded risk head. */
-  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "done" } | {
+  match(step: ReflexStep): { status: "miss" | "mismatch" | "blocked" | "skip" | "done" } | {
     status: "hit"; ref: string; label: string; risky: number; finalToggle?: boolean;
   };
   /** Buffer confirmed actions until completion of the entire goal. */

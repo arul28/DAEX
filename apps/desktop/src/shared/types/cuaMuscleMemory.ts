@@ -33,7 +33,7 @@ export type CuaFlowStep = {
   risky?: number;
   target: CuaTargetFingerprint;
   /** What the caller should see after the step. `label` is dropped once text was typed: it may repeat it. */
-  expect?: { kind: CuaStepExpectation; label?: string };
+  expect?: { kind: CuaStepExpectation; label?: string; stateHash?: string };
 } & (
   | { action: "click" | "fill" }
   /** On or off after the step: a blind second toggle undoes the first. */

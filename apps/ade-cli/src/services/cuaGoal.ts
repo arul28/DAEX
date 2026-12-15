@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { desktopTarget, recordCuaObserve } from "../../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { runReflexGoal, type ReflexGoal, type ReflexFrame, type ReflexModelFallback, type ReflexObservation,
@@ -41,6 +42,16 @@ function rectangle(value: unknown): ReflexRect | undefined {
       && width > 0 && height > 0) return { x, y, width, height };
 }
 
+// Match visible state across sessions, excluding transient handles, window IDs
+// and document generations. Only the digest enters the local flow cache.
+function stateHash(observation: Fields, elements: Fields[]) {
+  const state = [observation.url, observation.title, asRecord(observation.dom)?.textKey,
+    Array.isArray(observation.foreground) ? observation.foreground[1] : null,
+    elements.map((node) => [roleOf(node), labelOf(node), node.identifier, node.text, node.value,
+      node.checked, node.selected, node.expanded, node.disabled, node.enabled])];
+  return createHash("sha256").update(JSON.stringify(state)).digest("hex");
+}
+
 function application(observation: Fields) {
   if (Array.isArray(observation.windows)) {
     return observation.windows.map((w) => text(w.bundleId, w.appName)).sort().join("|");
@@ -71,6 +82,7 @@ export async function runCuaGoal(call: GoalCall) {
   const app = application(pending);
   const lane = text(pending.laneId, pending.ownerLaneId, input.laneId);
   const scopeKey = JSON.stringify([services?.projectId, lane, app, pending.deviceUdid]);
+  let lastClickHash: string | undefined;
   let current: ReplayScreen = { nodes: [], dialogs: [] };
   let view: ReflexObservation;
   let frame: ReflexFrame | null = null;
@@ -166,11 +178,18 @@ export async function runCuaGoal(call: GoalCall) {
       const after = describe(pending);
       if (after.guard.dialogs.length || application(pending) !== app) return "blocked";
       if (revision === after.revision) return "unconfirmed";
+      lastClickHash = undefined;
       if (toggle != null) {
         const was = fresh.elements[index]!;
         const matches = after.elements.filter((el) => roleOf(el) === roleOf(was) &&
           (was.selector ? el.selector === was.selector : was.identifier ? el.identifier === was.identifier : labelOf(el) === labelOf(was)));
         if (matches.length !== 1 || checkedOf(matches[0]!) !== !toggle) return "unconfirmed";
+      } else if (cache && "ref" in action) {
+        const hash = stateHash(pending, after.elements);
+        if (hash !== stateHash(before, fresh.elements)) {
+          lastClickHash = hash;
+          if (cache.confirmsFinalClick(hash)) return "done";
+        }
       }
       return "observed";
     },
@@ -184,6 +203,6 @@ export async function runCuaGoal(call: GoalCall) {
     jev: services?.jev, modelFallback: services?.chatId && services.fallback
       ? () => services.fallback!(services.chatId!, lane) : undefined,
   });
-  cache?.finish(result);
+  cache?.finish(result, lastClickHash);
   return { ...result, ok: result.status === "done", ...(result.status !== "done" ? { doNotReplay: true } : {}) };
 }

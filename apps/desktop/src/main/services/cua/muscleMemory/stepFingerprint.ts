@@ -321,7 +321,9 @@ function cleanStep(input: unknown, textWasTyped: boolean, typed: readonly string
     if (!kind) return refuse("invalid_flow");
     if (holdsSecret(text) || repeatsTyped(text, typed)) return refuse("sensitive_input");
     const label = textWasTyped || action === "fill" ? "" : normalizeName(text);
-    expect = label ? { kind, label } : { kind };
+    const stateHash = isRecord(input.expect) ? input.expect.stateHash : undefined;
+    if (stateHash != null && (typeof stateHash !== "string" || !/^[a-f0-9]{64}$/.test(stateHash))) return refuse("invalid_flow");
+    expect = { kind, ...(label ? { label } : {}), ...(stateHash ? { stateHash } : {}) };
   }
   const { risky } = input;
   if (risky != null && (typeof risky !== "number" || !(risky >= 0 && risky <= 1))) return refuse("invalid_flow");
