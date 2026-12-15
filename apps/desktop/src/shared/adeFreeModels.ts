@@ -38,6 +38,14 @@ export type AdeFreeModel = {
   maxOutputTokens: number;
   capabilities: { tools: boolean; vision: boolean; reasoning: boolean; streaming: boolean };
   /**
+   * The model's own `reasoning_effort` levels, lightest first, sent as they
+   * are (checked live on Gravity 2026-12-15; a level it doesn't know fails
+   * there). GLM always reasons, so it has no `none`.
+   */
+  reasoningTiers: readonly string[];
+  /** The level the model runs at when a call names none, so a chat that never picks one stays as it was. */
+  defaultReasoningEffort: string;
+  /**
    * The attachments besides images the model reads as file parts (OpenCode's
    * `input`). Gravity takes images and PDFs; audio fails there (a 502,
    * checked live 2026-12-10), so audio and video go as a path the agent can
@@ -48,14 +56,21 @@ export type AdeFreeModel = {
 
 const adeFreeId = (alias: string): string => `opencode/${ADE_FREE_OPENCODE_PROVIDER_ID}/${alias}`;
 
+/**
+ * Every model Gravity serves, in the picker's order; a new chat nobody picked
+ * a model for starts on the first. `deepseek-v4.1-flash` (the 1017 release)
+ * keeps its first alias: saved chats name it.
+ */
 export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
   {
-    alias: "deepseek-v4.1-flash",
-    id: adeFreeId("deepseek-v4.1-flash"),
-    displayName: "DeepSeek V4.1 Flash",
+    alias: "deepseek-v4.1-flash-1214",
+    id: adeFreeId("deepseek-v4.1-flash-1214"),
+    displayName: "DeepSeek V4.1 Flash 1214",
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
     capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["none", "low", "high", "max"],
+    defaultReasoningEffort: "high",
     mediaInput: ["pdf"],
   },
   {
@@ -65,6 +80,19 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
     capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "high", "max"],
+    defaultReasoningEffort: "max",
+    mediaInput: ["pdf"],
+  },
+  {
+    alias: "deepseek-v4.1-flash",
+    id: adeFreeId("deepseek-v4.1-flash"),
+    displayName: "DeepSeek V4.1 Flash 1017",
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["none", "low", "high", "max"],
+    defaultReasoningEffort: "high",
     mediaInput: ["pdf"],
   },
 ];

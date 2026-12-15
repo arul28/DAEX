@@ -59,6 +59,9 @@ func workFreeModelSourceLabel(_ source: String) -> String {
 struct WorkAdeFreeModel: Equatable {
   let alias: String
   let displayName: String
+  /// The model's own effort levels, lightest first, and the one it runs at with none picked.
+  let reasoningTiers: [String]
+  let defaultReasoningEffort: String
 
   /// The ADE registry id a chat's model names.
   var id: String { "opencode/\(workAdeFreeOpenCodeProviderId)/\(alias)" }
@@ -67,9 +70,20 @@ struct WorkAdeFreeModel: Equatable {
 /// The OpenCode provider every ADE Free Model runs under (`ADE_FREE_OPENCODE_PROVIDER_ID`).
 let workAdeFreeOpenCodeProviderId = "ade-free"
 
+/// In the picker's order; a new chat nobody picked a model for starts on the first.
 let workAdeFreeModels: [WorkAdeFreeModel] = [
-  WorkAdeFreeModel(alias: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash"),
-  WorkAdeFreeModel(alias: "glm-5.3-flash", displayName: "GLM 5.3 Flash"),
+  WorkAdeFreeModel(
+    alias: "deepseek-v4.1-flash-1214", displayName: "DeepSeek V4.1 Flash 1214",
+    reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high"
+  ),
+  WorkAdeFreeModel(
+    alias: "glm-5.3-flash", displayName: "GLM 5.3 Flash",
+    reasoningTiers: ["low", "high", "max"], defaultReasoningEffort: "max"
+  ),
+  WorkAdeFreeModel(
+    alias: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash 1017",
+    reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high"
+  ),
 ]
 
 /// The ADE Free Model a model id names: the registry id
@@ -300,8 +314,8 @@ func workAdeFreeAccountModelOptions(_ state: CloudFreeModelsState) -> [WorkModel
         displayName: model.displayName,
         description: "Ad-supported, free on any plan",
         isDefault: false,
-        reasoningEfforts: [],
-        defaultReasoningEffort: nil,
+        reasoningEfforts: model.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "\($0) reasoning") },
+        defaultReasoningEffort: model.defaultReasoningEffort,
         serviceTiers: []
       )
     )
@@ -893,9 +907,10 @@ struct WorkFreeModelsConsentSheet: View {
           .fixedSize(horizontal: false, vertical: true)
         }
         VStack(alignment: .leading, spacing: 8) {
-          fact("eye", CloudFreeModelsState.sheetLead)
-          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetReceives)
-          fact("globe.americas", CloudFreeModelsState.sheetRegion)
+          fact("gift", CloudFreeModelsState.sheetLead)
+          fact("megaphone", CloudFreeModelsState.sheetAds)
+          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetGravity)
+          fact("lock.open", CloudFreeModelsState.sheetPrivate)
           fact("hand.raised", CloudFreeModelsState.sheetIPhoneTracking)
         }
         if let error {

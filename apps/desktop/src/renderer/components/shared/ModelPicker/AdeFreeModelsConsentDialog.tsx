@@ -1,6 +1,6 @@
 import { BRAND } from "../../../../shared/brand";
-import { useState, type ReactNode } from "react";
-import { ChatsCircle, GlobeHemisphereWest, Megaphone, ShareNetwork } from "@phosphor-icons/react";
+import { useState } from "react";
+import { LockSimpleOpen, Megaphone, ShareNetwork } from "@phosphor-icons/react";
 import type { CloudSponsoredConsent } from "../../../../shared/adeCloud";
 import { setCloudFreeModelsConsent } from "../../../state/cloudAccountStore";
 import { ipcErrorMessage } from "../../../lib/format";
@@ -17,9 +17,8 @@ import "./adeFreeModelsConsent.css";
  * account server, so it holds on every machine, the web and the phone.
  * The owner chose a filled Agree; "Not now" stays the same size and fully visible.
  *
- * Each point is a short lead and one plain detail. Every fact here is part of
- * what the person agrees to (`CLOUD_FREE_MODELS_TERMS_VERSION` on the
- * server): shorten the words, never drop or soften a fact.
+ * The owner chose these few words (2026-12-15). What Gravity and other model
+ * providers get in full is on the Privacy page (`/privacy#sponsored`).
  */
 
 /**
@@ -27,50 +26,7 @@ import "./adeFreeModelsConsent.css";
  * it saves. Its own number, not the server's newest: bump it only with a
  * change to the text below that the server's terms version matches.
  */
-export const ADE_FREE_MODELS_SHEET_TERMS_VERSION = 2;
-
-type Fact = { tone: "ads" | "data" | "open" | "region"; icon: typeof Megaphone; lead: string; detail: ReactNode };
-
-/**
- * What these chats send Gravity, one chip each. Another model provider that
- * runs one (through OpenRouter) gets the first three, never the IP address or
- * the hashed email.
- */
-const SENT = ["Your messages", "The agent's replies", "Files and tool output it reads", "Your IP address", "Your account email, hashed"];
-
-const FACTS: readonly Fact[] = [
-  {
-    tone: "ads",
-    icon: Megaphone,
-    lead: "An ad after each finished reply",
-    detail: "In every chat that uses them, on any computer and any plan.",
-  },
-  {
-    tone: "data",
-    icon: ShareNetwork,
-    lead: "Gravity, who hosts them, and other model providers get everything these chats send the model",
-    detail: (
-      <>
-        <span className="ade-fmc-chips">
-          {SENT.map((item) => <span key={item} className="ade-fmc-chip">{item}</span>)}
-        </span>
-        Gravity keeps a license to use what is sent.
-      </>
-    ),
-  },
-  {
-    tone: "open",
-    icon: ChatsCircle,
-    lead: "They answer only while the chat is open",
-    detail: "So automations and the CLI can't use them.",
-  },
-  {
-    tone: "region",
-    icon: GlobeHemisphereWest,
-    lead: "US and Canada only",
-    detail: "Ads are for people 18 or older.",
-  },
-];
+export const ADE_FREE_MODELS_SHEET_TERMS_VERSION = 3;
 
 function AdeFreeModelsConsentDialog({ onDone }: { onDone: (answer: CloudSponsoredConsent | null) => void }) {
   const [busy, setBusy] = useState<CloudSponsoredConsent | null>(null);
@@ -85,11 +41,11 @@ function AdeFreeModelsConsentDialog({ onDone }: { onDone: (answer: CloudSponsore
     );
   };
   const title = `Use ${BRAND.NAME} Free Models?`;
-  const lead = "These models are free because ads pay for them.";
+  const lead = "Free on any plan, because ads pay for them.";
   return (
     <Dialog
       open
-      size="md"
+      size="sm"
       hideHeader
       titleInBody
       title={title}
@@ -125,17 +81,21 @@ function AdeFreeModelsConsentDialog({ onDone }: { onDone: (answer: CloudSponsore
           />
         </header>
         <ul className="ade-fmc-facts">
-          {FACTS.map(({ tone, icon: Icon, lead: factLead, detail }) => (
-            <li key={factLead} className="ade-fmc-fact" data-tone={tone}>
-              <span className="ade-fmc-icon" aria-hidden>
-                <Icon size={15} weight="duotone" />
-              </span>
-              <div className="ade-fmc-text">
-                <p className="ade-fmc-fact-lead">{factLead}</p>
-                <p className="ade-fmc-fact-detail">{detail}</p>
-              </div>
-            </li>
-          ))}
+          <li className="ade-fmc-fact">
+            <Megaphone size={18} className="ade-fmc-icon" aria-hidden />
+            <p className="ade-fmc-fact-lead">An ad after each reply</p>
+          </li>
+          <li className="ade-fmc-fact">
+            <ShareNetwork size={18} className="ade-fmc-icon" aria-hidden />
+            <div>
+              <p className="ade-fmc-fact-lead">Partially powered by our partner, Gravity</p>
+              <p className="ade-fmc-fact-detail">Gravity may collect chat info to improve its ads.</p>
+            </div>
+          </li>
+          <li className="ade-fmc-fact">
+            <LockSimpleOpen size={18} className="ade-fmc-icon" aria-hidden />
+            <p className="ade-fmc-fact-lead">Best for work that isn't private</p>
+          </li>
         </ul>
       </div>
     </Dialog>

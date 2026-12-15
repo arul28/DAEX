@@ -103,6 +103,7 @@ import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type 
 
 /** Gravity's own id for each ADE Free Model. A model can move here without an app release. */
 const GRAVITY_MODELS: Record<string, string> = {
+  "deepseek-v4.1-flash-1214": "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
   "deepseek-v4.1-flash": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
   "glm-5.3-flash": "@cf/zai-org/glm-5.3-flash",
 };

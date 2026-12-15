@@ -5510,9 +5510,11 @@ export type CloudSponsoredConsentRequest = { consent: CloudSponsoredChoice; conf
  * when it changes. Each app states the version its sheet showed with the
  * answer (`CloudFreeModelsConsentRequest.termsVersion`), and the server keeps
  * that one. Which versions still count as a yes, and which one lets a call go
- * to another model provider: `freeModelsConsent.ts`.
+ * to another model provider: `freeModelsConsent.ts`. Version 3 is a
+ * shorter sheet that leaves the other model providers and the full list of
+ * what is sent to the Privacy page; a yes to an older version still counts.
  */
-export const CLOUD_FREE_MODELS_TERMS_VERSION = 2;
+export const CLOUD_FREE_MODELS_TERMS_VERSION = 3;
 
 /**
  * ADE Free Models for this account, as `CloudAccountState.freeModels`.

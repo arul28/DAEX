@@ -36,17 +36,26 @@ import { textOnly, withAttachmentNotes } from "./freeModelsContent";
  * Each alias on the fallback: OpenRouter's model id, and the highest price
  * per million tokens a host may charge (`provider.max_price`, dollars). The
  * ceiling also sets the call's worst case, and prices a call whose answer
- * carries no cost. An alias not listed never goes to the fallback: its calls
- * get the answer they get without it.
+ * carries no cost. Every DAEX Free Model is listed; an alias that isn't never
+ * goes to the fallback: its calls get the answer they get without it.
+ *
+ * `hosts` go first, in order; the rest follow by `FALLBACK_ROUTING`. That
+ * sorts by list price alone, and an agent's steps are mostly cached input:
+ * the host with the lowest list price gives little or no discount on it.
+ * Measured 2026-12-15 on an 8-step turn of 25K tokens: DeepSeek 1017 $0.0033
+ * by list price, $0.0015 to $0.0020 on these; 1214 $0.0062 and $0.0018. GLM's
+ * lowest list price was also its cheapest turn.
  */
-type FallbackPrices = { model: string; prompt: number; completion: number };
+type FallbackPrices = { model: string; prompt: number; completion: number; hosts?: readonly string[] };
 const FALLBACK_MODELS: Record<string, FallbackPrices> = {
-  "deepseek-v4.1-flash": { model: "deepseek/deepseek-v4.1-flash-1017", prompt: 0.15, completion: 0.6 },
+  "deepseek-v4.1-flash-1214": { model: "deepseek/deepseek-v4.1-flash-1214", prompt: 0.15, completion: 0.6, hosts: ["pearl-research/fp4", "wafer/us", "inferact-vllm"] },
+  "deepseek-v4.1-flash": { model: "deepseek/deepseek-v4.1-flash-1017", prompt: 0.15, completion: 0.6, hosts: ["cohere/fp8", "modelrun/fp4", "tenstorrent/fp8", "sail-research/fp4", "pearl-research/fp4"] },
+  "glm-5.3-flash": { model: "z-ai/glm-5.3-flash", prompt: 0.15, completion: 0.5 },
 };
 
 /**
- * How OpenRouter picks the host, as a model id suffix: `:floor`, the lowest
- * price first (flex tiers included), the next cheapest when one is down.
+ * How OpenRouter picks the host past an alias's own `hosts`, as a model id
+ * suffix: `:floor`, the lowest price first (flex tiers included), the next cheapest when one is down.
  */
 const FALLBACK_ROUTING = ":floor";
 
@@ -224,7 +233,7 @@ function fallbackRequest(body: Record<string, unknown>, model: AdeFreeModel, pri
   out.stream = stream;
   if (stream) out.stream_options = { include_usage: true };
   out.model = `${prices.model}${FALLBACK_ROUTING}`;
-  out.provider = { data_collection: "deny", max_price: { prompt: prices.prompt, completion: prices.completion } };
+  out.provider = { data_collection: "deny", max_price: { prompt: prices.prompt, completion: prices.completion }, ...(prices.hosts ? { order: prices.hosts } : {}) };
   const json = JSON.stringify(out);
   const bytes = new TextEncoder().encode(json).byteLength;
   return bytes > FALLBACK_MAX_REQUEST_BYTES ? null : { json, bytes, stream, maxTokens };

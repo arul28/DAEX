@@ -187,10 +187,13 @@ struct CloudFreeModelsState: Decodable, Equatable {
 
   /// What the one-time sheet says, as the server's terms say it
   /// (`CLOUD_FREE_MODELS_TERMS_VERSION`).
-  static let sheetTitle = "\(Brand.name) Free Models show ads"
-  static let sheetLead = "These models are free because each chat that uses one shows ads."
-  static let sheetReceives = "Gravity, our ad partner, receives everything these chats send the model (your messages, the agent's replies, and the files and tool output it reads), your IP address and a hashed copy of your account email, and keeps a license to what is sent. Other model providers may run these chats too."
-  static let sheetRegion = "Available in the US and Canada only."
+  static let sheetTitle = "Use \(Brand.name) Free Models?"
+  static let sheetLead = "Free on any plan, because ads pay for them."
+  static let sheetAds = "An ad after each reply"
+  static let sheetGravity = "Partially powered by our partner, Gravity. Gravity may collect chat info to improve its ads."
+  /// The "Why this ad" sheet's privacy line, not on the one-time sheet.
+  static let whyReceives = "Chats are shared with our ad partner, Gravity: your messages, the replies, what the agent reads, your IP address and a hashed email. Gravity can keep and use these for its business, including ads. Other model providers may run some chats."
+  static let sheetPrivate = "Best for work that isn't private"
   /// The iPhone's own line, outside the terms: Gravity takes no call without the
   /// hashed email, and Apple lets this app send it only with tracking allowed.
   static let sheetIPhoneTracking = "On iPhone, Apple asks next whether \(Brand.name) may track. These models need that allowed while you watch a chat here; with it off, switch to another model."
@@ -200,7 +203,7 @@ struct CloudFreeModelsState: Decodable, Equatable {
   /// The version of the terms the sheet's text above states, sent with every
   /// answer a sheet saves. Its own number, not the server's newest: bump it
   /// only with a change to that text the server's terms version matches.
-  static let sheetTermsVersion = 2
+  static let sheetTermsVersion = 3
 }
 
 /// Why ADE Free Models are locked (`CloudFreeModelsLock`): the Free plan's

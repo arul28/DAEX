@@ -11708,7 +11708,7 @@ describe("ADE Free Models", () => {
     const state = async () => ((await (await fromPerson("GET", "/cloud/account")).json()) as CloudAccountState).freeModels;
     const code = async (response: Response) => ((await response.json()) as { error: Row }).error.code;
     expect(await code(await chat())).toBe("free_models_locked");
-    expect(await state()).toMatchObject({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash", "opencode/ade-free/glm-5.3-flash"], consent: "granted", locked: { reason: "no_github", canUnlockWithCard: true } });
+    expect(await state()).toMatchObject({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/glm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash"], consent: "granted", locked: { reason: "no_github", canUnlockWithCard: true } });
     // The card is asked for in the browser even with no GitHub (it unlocks these models, not the free credits).
     harness.net.once.push(
       { match: /GET .*\/customers\/cus_1\/payment_methods/, reply: harness.net.reply({ data: [] }) },
@@ -11915,7 +11915,7 @@ describe("ADE Free Models", () => {
 
   it("the account state has them only while the switch and keys reach the account; a no on one machine stops them and forgets where the person watched from", async () => {
     const state = async (cf?: Row) => ((await (await fromPerson("GET", "/cloud/account", undefined, cf)).json()) as CloudAccountState).freeModels;
-    expect(await state()).toEqual({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash", "opencode/ade-free/glm-5.3-flash"], available: true, consent: "granted", format: "below_reply", test: false });
+    expect(await state()).toEqual({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/glm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash"], available: true, consent: "granted", format: "below_reply", test: false });
     expect(await state({ country: "BR" })).toMatchObject({ available: false, reason: "country" });
     expect((await fromPerson("PUT", "/cloud/free-models/consent", { consent: "declined" })).status).toBe(200);
     expect([harness.row("select consent, email_hash from cloud_free_model_consent where user_id = ?", OWNER), harness.rows("select * from cloud_free_model_viewers")]).toEqual([{ consent: "declined", email_hash: null }, []]);
@@ -11979,7 +11979,8 @@ describe("ADE Free Models", () => {
 
     it.each<[string, () => void, number, string | null, Row?]>([
       ["nothing refused it: the fallback takes it", () => undefined, 200, null],
-      ["the alias is one the fallback doesn't serve", () => undefined, 429, "provider_rate_limited", { model: "ade-free/glm-5.3-flash" }],
+      ["GLM: the fallback takes it too", () => undefined, 200, null, { model: "ade-free/glm-5.3-flash" }],
+      ["DeepSeek 1214: the fallback takes it too", () => undefined, 200, null, { model: "ade-free/deepseek-v4.1-flash-1214" }],
       ["the switch is off", () => { setting("free_models_fallback", "off"); }, 429, "provider_rate_limited"],
       ["the deploy variable is unset", () => { delete (harness.env as unknown as Row).FREE_MODELS_FALLBACK; }, 429, "provider_rate_limited"],
       ["the key is missing", () => { delete (harness.env as unknown as Row).OPENROUTER_FREE_MODELS_KEY; }, 429, "provider_rate_limited"],
@@ -12006,7 +12007,9 @@ describe("ADE Free Models", () => {
       }
       // Nothing of the account or the person goes, and no host that keeps or trains on prompts.
       const sent = fallback[0]!.body;
-      expect([sent.model, sent.provider, sent.max_tokens]).toEqual(["deepseek/deepseek-v4.1-flash-1017:floor", { data_collection: "deny", max_price: { prompt: 0.15, completion: 0.6 } }, 32_000]);
+      const model = body.model === "ade-free/glm-5.3-flash" ? "z-ai/glm-5.3-flash:floor" : body.model ? "deepseek/deepseek-v4.1-flash-1214:floor" : "deepseek/deepseek-v4.1-flash-1017:floor";
+      expect([sent.model, sent.max_tokens]).toEqual([model, 32_000]);
+      expect(sent.provider).toMatchObject({ data_collection: "deny", max_price: { prompt: 0.15, completion: model.startsWith("z-ai/") ? 0.5 : 0.6 } });
       expect(Object.keys(sent).filter((key) => ["session_id", "email_hash", "user_ip", "user"].includes(key))).toEqual([]);
       expect(JSON.stringify(sent)).not.toContain(OWNER);
     });
@@ -12075,7 +12078,6 @@ describe("ADE Free Models", () => {
       ["the deploy variable allows only `on`", () => { (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "on"; }, "gravity"],
       ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, "gravity"],
       ["no room on the account's day", () => { harness.insert("cloud_free_model_spend", { day, user_id: OWNER, micros: 1_000_000, calls: 9 }); }, "gravity"],
-      ["the alias is one the fallback doesn't serve", () => undefined, "gravity", { model: "ade-free/glm-5.3-flash" }],
     ])("switch at `only`, Gravity open, %s", async (_label, arrange, goes, body = {}) => {
       (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "only";
       setting("free_models_fallback", "only");
@@ -12094,7 +12096,8 @@ describe("ADE Free Models", () => {
     it.each<[string, Array<number | undefined>, number]>([
       ["an app that states no version", [undefined], 1],
       ["an app that showed version 2", [2], 2],
-      ["an app that showed terms newer than the server knows", [99], 2],
+      ["an app that showed version 3", [3], 3],
+      ["an app that showed terms newer than the server knows", [99], 3],
       ["an older app after a yes to version 2", [2, undefined], 2],
     ])("a yes from %s is stored with the terms it showed", async (_label, versions, stored) => {
       harness.exec("delete from cloud_free_model_consent");

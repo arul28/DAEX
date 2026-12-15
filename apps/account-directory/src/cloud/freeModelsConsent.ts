@@ -51,6 +51,7 @@ export const FREE_MODELS_OLDEST_ANSWER_VERSION = 1;
 /**
  * The first terms version that names other model providers: only a yes at or
  * above it lets a call go to the paid fallback (`freeModelsFallback.ts`).
+ * Version 3's sheet names them only through the Privacy page, and counts too.
  */
 export const FREE_MODELS_OTHER_PROVIDERS_VERSION = 2;
 

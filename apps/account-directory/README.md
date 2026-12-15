@@ -1249,9 +1249,9 @@ Missing any key, the account state leaves `freeModels` out and the routes
 answer `free_models_off`.
 
 The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
-serves `deepseek-v4.1-flash` only, and only for an account whose yes is to
+serves every DAEX Free Model, and only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
-`glm-5.3-flash` call Gravity refuses, or an older yes's, gets the
+call Gravity refuses under an older yes gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
 stretch), any refusal there sends the call on to Gravity; after Gravity
 couldn't answer the call (its capacity, a call still uncovered after the

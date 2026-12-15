@@ -1342,6 +1342,46 @@ enum ModelPickerRailEntry: Identifiable, Equatable {
   }
 }
 
+/// The Free models page's mark: a promo seal reading FREE, drawn like the icons
+/// around it, outlined and filled when selected (the desktop's `FreeSeal`).
+/// The button's own label already says it.
+private struct ModelPickerFreeSeal: View {
+  let filled: Bool
+
+  private var tint: Color { filled ? ADEColor.successText : ADEColor.textSecondary }
+
+  var body: some View {
+    Text("FREE")
+      .font(.system(size: 8, weight: .bold))
+      .foregroundStyle(filled ? ADEKit.surface : tint)
+      .fixedSize()
+      .frame(width: 30, height: 30)
+      .background {
+        if filled { ModelPickerSealShape().fill(tint) }
+        ModelPickerSealShape().stroke(tint, style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
+      }
+      .accessibilityHidden(true)
+  }
+}
+
+/// A round seal with twelve points.
+private struct ModelPickerSealShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let points = 12
+    let outer = min(rect.width, rect.height) / 2
+    let inner = outer * 0.84
+    var path = Path()
+    for step in 0..<(points * 2) {
+      let radius = step.isMultiple(of: 2) ? outer : inner
+      let angle = Double.pi * Double(step) / Double(points) - Double.pi / 2
+      let point = CGPoint(x: rect.midX + radius * CGFloat(cos(angle)), y: rect.midY + radius * CGFloat(sin(angle)))
+      if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
+    }
+    path.closeSubpath()
+    return path
+  }
+}
+
 struct ModelPickerRail: View {
   let entries: [ModelPickerRailEntry]
   let selected: ModelPickerRailSelection
@@ -1418,9 +1458,7 @@ struct ModelPickerRail: View {
         .font(.system(size: 16, weight: .medium))
         .foregroundStyle(isActive ? ADEColor.textPrimary : ADEColor.textSecondary)
     case .free:
-      Image(systemName: isActive ? "gift.fill" : "gift")
-        .font(.system(size: 16, weight: .medium))
-        .foregroundStyle(isActive ? ADEColor.successText : ADEColor.textSecondary)
+      ModelPickerFreeSeal(filled: isActive)
     case .providerGroup(let key, _):
       WorkProviderBareLogo(
         provider: workRailLogoProvider(for: key),

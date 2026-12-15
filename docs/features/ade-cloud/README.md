@@ -1317,9 +1317,12 @@ the only caller of `inference.trygravity.ai`.
 - **Routes** (`CLOUD_PATHS.freeModels*`, the account's own sign-in):
   `PUT /cloud/free-models/consent` (`granted` | `declined`, per account, with
   the hashed email and the terms version the app's sheet showed, sent as
-  `termsVersion`: `CLOUD_FREE_MODELS_TERMS_VERSION` is 2 since the sheet
+  `termsVersion`: `CLOUD_FREE_MODELS_TERMS_VERSION` is 3. Version 2
   says other model providers, reached through OpenRouter, get what these
-  chats send the model too (never the IP address or the email hash). A yes
+  chats send the model too (never the IP address or the email hash);
+  version 3 is a shorter sheet that leaves those providers and the full list
+  of what is sent to the Privacy page, and asks nobody who already said yes
+  again. A yes
   is stored with the stated version, held to the newest (an app may show
   newer terms than the server knows); none (an app released before
   version 2, which showed version 1: `LEGACY_SHEET_TERMS_VERSION`), zero,
@@ -1449,8 +1452,19 @@ the only caller of `inference.trygravity.ai`.
   (`free_models_cover`, 6 an account) and day (`fm_cover_request`, 200 an
   account), and count `fm_cover_answered`, `fm_cover_fill` and
   `fm_cover_failed`.
-- **Attachments**: both models read images and PDFs through Gravity
-  (checked live on 2026-12-10). Audio fails on both in every format (502, or
+- **Models** (`ADE_FREE_MODELS`, the picker's order): DeepSeek V4.1 Flash 1214,
+  GLM 5.3 Flash and DeepSeek V4.1 Flash 1017 (alias `deepseek-v4.1-flash`, from
+  before 1214), all Gravity serves. A new chat nobody picked a model for
+  starts on the first. The server's own move from a sign-in step
+  (`SWITCH_FREE_MODEL` in `launches.ts`) goes to 1017: the chat's cloud
+  computer may run a DAEX from before 1214.
+- **Effort levels** (`reasoningTiers` in `adeFreeModels.ts`): both DeepSeek V4.1 Flash
+  models have none, low, high and max (high when a call names none), GLM 5.3
+  Flash low, high and max (max). Each is an OpenCode variant that sends
+  `reasoning_effort`, which Gravity takes (checked live on 2026-12-15) and the
+  paid fallback passes on. A level Gravity doesn't know fails there (502).
+- **Attachments**: all three models read images and PDFs through Gravity
+  (checked live on 2026-12-10, 1214 on 2026-12-15). Audio fails on GLM and 1017 in every format (502, or
   ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
   not (502); OpenCode drops every video and audio file part anyway, so both go
   to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
@@ -1487,10 +1501,10 @@ the only caller of `inference.trygravity.ai`.
   (`context_length_exceeded`, too large, or a wrong request with DAEX's words,
   never OpenRouter's); any other refusal leaves the capacity refusal's
   answer. An answer passes through as it comes (a stream untouched, as
-  Gravity's). It serves `deepseek-v4.1-flash` only
-  (`FALLBACK_MODELS`, one OpenRouter model per alias); a `glm-5.3-flash` call
-  Gravity's capacity refuses gets the answer it gets without the fallback
-  (Gravity's 429 `provider_rate_limited`, which OpenCode retries, nothing reserved). Routed by price (`FALLBACK_ROUTING`, `:floor`), with
+  Gravity's). It serves every DAEX Free Model
+  (`FALLBACK_MODELS`, one OpenRouter model per alias). Cheapest real turn
+  first: the hosts an alias names (`hosts`, the ones whose cached input is
+  cheap), then by list price (`FALLBACK_ROUTING`, `:floor`), with
   `provider.data_collection: "deny"` (no host that keeps or trains on
   prompts) and a price ceiling per million tokens (`provider.max_price`).
   Only the listed request fields pass (no account identity, no Gravity

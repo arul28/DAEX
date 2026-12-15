@@ -185,7 +185,7 @@ export function ModelsPage() {
               lines={["No account, no key.", "Free Models."]}
               line={
                 <>
-                  <span>DeepSeek V4.1 Flash and GLM 5.3 Flash.</span>
+                  <span>DeepSeek V4.1 Flash 1214 and 1017, and GLM 5.3 Flash.</span>
                   <span>Start coding immediately, supported by ads.</span>
                 </>
               }

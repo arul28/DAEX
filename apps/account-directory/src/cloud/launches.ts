@@ -4,7 +4,7 @@ import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
 import { findByUserCode, normalizeUserCode, resolveDeviceRequestOptions } from "../deviceAuthorization";
 import { sha256Hex } from "../sinkUtils";
-import { ADE_FREE_MODELS, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
+import { adeFreeModelByAlias, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
 import { noteFreeModelLaunch } from "./freeModels";
@@ -640,8 +640,12 @@ export function freeModelGateOf(free: CloudFreeModelsState | null | undefined): 
   return { kind: "ok" };
 }
 
-/** The first DAEX Free Model: what a chat switches to from its sign-in step while DAEX Free Models can take it. */
-const SWITCH_FREE_MODEL = ADE_FREE_MODELS[0]!;
+/**
+ * What a chat switches to from its sign-in step while DAEX Free Models can
+ * take it: 1017, not the picker's first. This server moves the chat whatever
+ * DAEX its cloud computer runs, and one from before 1214 can't run that.
+ */
+export const SWITCH_FREE_MODEL = adeFreeModelByAlias("deepseek-v4.1-flash")!;
 
 /**
  * OpenCode Zen's free model (no key, no ads; OpenCode is in every DAEX Cloud
