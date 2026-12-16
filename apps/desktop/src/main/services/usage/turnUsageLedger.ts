@@ -1177,7 +1177,7 @@ function projectRootKey(root: string | null | undefined): string | null {
  * an anonymous id.
  */
 export async function buildTurnUsageLedgerSummary(
-  ledger: Pick<TurnUsageLedger, "store"> | null,
+  ledger: Pick<TurnUsageLedger, "store" | "canReadTriggers"> | null,
   args: GetTurnUsageSummaryArgs,
   nowMs: number,
   options: {
@@ -1226,13 +1226,20 @@ export async function buildTurnUsageLedgerSummary(
     .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
     .map(([name]) => name);
   const recentCount = clampWhole(args.recent, 0, ADE_TURN_USAGE_MAX_RECENT, 0);
+  // Stored labels can outlive sign-out or a revoked entitlement. Check the
+  // active account after disk I/O, before returning either disclosure shape.
+  const showTriggers = (groupBy === "trigger" || recentCount > 0) && ledger.canReadTriggers?.() === true;
+  if (groupBy === "trigger" && !showTriggers) {
+    throw new Error("Turn trigger reports require private usage diagnostics on this computer.");
+  }
   // A moved project keeps the turns it had at its earlier folders.
   const scopeKeys = options.projectRoot
     ? new Set([options.projectRoot, ...previousProjectRoots(options.projectRoot)].map(projectRootKey).filter(Boolean))
     : null;
   const recentRows = (): AdeTurnUsageRecord[] => {
     const pool = scopeKeys ? turns.filter((row) => scopeKeys.has(projectRootKey(row.projectRoot))) : turns;
-    return pool.slice(-recentCount);
+    const recent = pool.slice(-recentCount);
+    return showTriggers ? recent : recent.map(({ trigger: _trigger, ...row }) => row);
   };
   const grouped = withShares(summarizeTurnUsage(turns, groupBy));
   const limit = args.limit == null ? 0 : clampWhole(args.limit, 1, ADE_TURN_USAGE_MAX_LIMIT, ADE_TURN_USAGE_MAX_LIMIT);
@@ -1262,6 +1269,7 @@ export async function buildTurnUsageLedgerSummary(
 
 export type TurnUsageLedger = {
   readonly store: TurnUsageLedgerStore;
+  canReadTriggers?(): boolean;
   /**
    * Folds a chat event into its open turn. `sessionModel` is the model the
    * session asks for right now; the ledger keeps the value it had when it
@@ -1357,6 +1365,7 @@ export function createTurnUsageLedger(args: {
 
   return {
     store: args.store,
+    canReadTriggers: recordTriggers,
     observe(sessionId, event, sessionModel) {
       try {
         const observation = observeTurnEvent(openTurns, sessionId, event, now(), sessionModel ?? null);

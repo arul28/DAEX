@@ -439,7 +439,10 @@ does.
   this with `DAEX_USAGE_TRIGGERS=0` (off) or `1` (on). Use
   `daex usage turns --group-by trigger --days 7 --text` on each computer
   (or with `--machine <name>`) to see cache reads, writes and output by provider.
-  Rows without attribution count as unknown. The first delivered message sets
+  The host checks access again when reading saved labels. Remote viewers can
+  still read ordinary usage, but only the owner's controllers can group by
+  trigger or see labels on recent turns. Rows without attribution count as
+  unknown. The first delivered message sets
   the trigger, such as
   `pr_watch`, `child_report`, `cto_stall_nudge` or `scheduled`. Later steers do
   not shift the cost. `prompt` means no recognized automatic source, `unknown`

@@ -150,6 +150,14 @@ describe("settling a turn", () => {
       expect.objectContaining({ trigger: "unknown", turns: 1, outputTokens: 42 }),
       expect.objectContaining({ trigger: "cto_stall_nudge", turns: 1, outputTokens: 42 }),
     ]));
+    enabled = false;
+    await expect(buildTurnUsageLedgerSummary(ledger, { groupBy: "trigger" }, T0 + 1_000)).rejects.toThrow(/private usage/);
+    const ordinary = await buildTurnUsageLedgerSummary(ledger, { recent: 2 }, T0 + 1_000);
+    expect(ordinary.recent).toHaveLength(2);
+    expect(ordinary.recent?.some((row) => "trigger" in row)).toBe(false);
+    enabled = true;
+    const restored = await buildTurnUsageLedgerSummary(ledger, { recent: 2 }, T0 + 1_000);
+    expect(restored.recent?.some((row) => row.trigger === "cto_stall_nudge")).toBe(true);
   });
 
   it("writes one row for a Claude turn, timed from the first event that named the turn", async () => {
