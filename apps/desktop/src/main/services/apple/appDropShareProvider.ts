@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { captureError } from "../../../shared/sentry/capture";
 import { markExpected } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
 import {
@@ -1400,21 +1403,33 @@ async function writeCrashReportAtomically(
   }
 }
 
+/** Each bundle's Info.plist under `app`: the app, its extensions, watch app and App Clip, and their extensions. */
+async function bundleInfoPlists(bundle: string, depth = 0): Promise<string[]> {
+  const found = [path.join(bundle, "Info.plist")];
+  if (depth >= 2) return found;
+  for (const container of ["PlugIns", "Extensions", "Watch", "AppClips"]) {
+    const dir = path.join(bundle, container);
+    for (const child of await fs.promises.readdir(dir).catch(() => [] as string[])) {
+      if (child.endsWith(".appex") || child.endsWith(".app")) found.push(...(await bundleInfoPlists(path.join(dir, child), depth + 1)));
+    }
+  }
+  return found;
+}
+
 /**
  * A copy of an unsigned `.ipa` with `CFBundleVersion` set to `buildNumber` in
- * the app and its extensions (AppDrop re-signs on the phone, so nothing is
- * broken). macOS only (`unzip`, `plutil`, `zip`); null when it can't be made,
- * and the caller reports AppDrop's own refusal instead.
+ * every bundle (AppDrop re-signs on the phone, so nothing is broken). macOS's
+ * own `unzip`, `plutil` and `zip`; null elsewhere or when it can't be made,
+ * and the caller re-sends the same build number instead.
  */
 async function restampIpaBuildNumber(ipaPath: string, buildNumber: string): Promise<{ ipaPath: string; dir: string } | null> {
   if (process.platform !== "darwin" || !/^\d{1,9}$/.test(buildNumber)) return null;
-  const { execFile } = await import("node:child_process");
-  const os = await import("node:os");
   const run = (cmd: string, args: string[], cwd?: string) => new Promise<void>((resolve, reject) => {
-    execFile(cmd, args, { cwd, timeout: 180_000, env: { ...process.env, COPYFILE_DISABLE: "1" } }, (error) => (error ? reject(error) : resolve()));
+    execFile(cmd, args, { cwd, timeout: 180_000, windowsHide: true, env: { ...process.env, COPYFILE_DISABLE: "1" } }, (error) => (error ? reject(error) : resolve()));
   });
-  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-restamp-ipa-"));
+  let dir: string | null = null;
   try {
+    dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-restamp-ipa-"));
     await fs.promises.chmod(dir, 0o700).catch(() => undefined);
     const stage = path.join(dir, "stage");
     await fs.promises.mkdir(stage);
@@ -1422,19 +1437,16 @@ async function restampIpaBuildNumber(ipaPath: string, buildNumber: string): Prom
     const payload = path.join(stage, "Payload");
     const apps = (await fs.promises.readdir(payload)).filter((name) => name.endsWith(".app"));
     if (apps.length !== 1) throw new Error("expected one app");
-    const app = path.join(payload, apps[0]!);
-    const plists = [path.join(app, "Info.plist")];
-    for (const ext of await fs.promises.readdir(path.join(app, "PlugIns")).catch(() => [] as string[])) {
-      if (ext.endsWith(".appex")) plists.push(path.join(app, "PlugIns", ext, "Info.plist"));
-    }
-    for (const plist of plists) {
+    for (const plist of await bundleInfoPlists(path.join(payload, apps[0]!))) {
       if (fs.existsSync(plist)) await run("/usr/bin/plutil", ["-replace", "CFBundleVersion", "-string", buildNumber, plist]);
     }
     const out = path.join(dir, "App.ipa");
     await run("/usr/bin/zip", ["-r", "-y", "-q", out, "Payload", "-x", "__MACOSX/*", "*/__MACOSX/*", "._*", "*/._*", ".DS_Store", "*/.DS_Store"], stage);
     return { ipaPath: out, dir };
-  } catch {
-    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  } catch (error) {
+    // The caller re-sends the same build number, so the share still works.
+    captureError(error, { level: "warning", handled: true, fingerprint: ["apple", "appdrop_restamp_failed"], tags: { area: "apple" } });
+    if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     return null;
   }
 }
@@ -1696,6 +1708,8 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         const { entitlementWarnings } = read;
 
         const label = input.label?.trim() ? input.label.trim().slice(0, 60) : null;
+        // Set when a restamp can't be made: the update re-sends the published build number.
+        let reuseBuildNumber = false;
         const metadataFor = () => JSON.stringify({
           ...(label ? { label } : {}),
           name: summary.name,
@@ -1703,7 +1717,7 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           version: summary.version,
           shortVersion: summary.shortVersion,
           icon: summary.icon ? summary.icon.toString("base64") : null,
-          ...(input.force ? { force: true } : {}),
+          ...(input.force || reuseBuildNumber ? { force: true } : {}),
         });
         let metadataPayload = metadataFor();
 
@@ -1747,16 +1761,21 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           let started = await startVersion();
           // An update with the published build number is refused. The person
           // never chose a build number: stamp the next one into this upload's
-          // copy (the project is untouched) and try once more.
+          // copy (the project is untouched) and try once more. Where that copy
+          // can't be made (Windows, Linux), send the same number again.
           if (started.status === 409 && !input.force) {
             const failure = await readHttpFailure(started, "Starting AppDrop version update");
             const published = /Build number (\d+) matches/i.exec(failure.message)?.[1];
-            const restamped = published ? await restampIpaBuildNumber(canonicalIpaPath, String(Number(published) + 1)) : null;
-            if (!restamped) throw failure;
-            // The archive is read into memory, so the stamped copy goes at once.
-            read = await readIpaForShare(restamped.ipaPath, ipaPath, input.projectRoot, { hardMaxBytes, maxIconBytes })
-              .finally(() => fs.promises.rm(restamped.dir, { recursive: true, force: true }).catch(() => undefined));
-            ({ archive, summary } = read);
+            if (!published) throw failure;
+            const restamped = await restampIpaBuildNumber(canonicalIpaPath, String(Number(published) + 1));
+            if (restamped) {
+              // The archive is read into memory, so the stamped copy goes at once.
+              read = await readIpaForShare(restamped.ipaPath, ipaPath, input.projectRoot, { hardMaxBytes, maxIconBytes })
+                .finally(() => fs.promises.rm(restamped.dir, { recursive: true, force: true }).catch(() => undefined));
+              ({ archive, summary } = read);
+            } else {
+              reuseBuildNumber = true;
+            }
             metadataPayload = metadataFor();
             input.beforeUpload?.();
             started = await startVersion();

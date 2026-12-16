@@ -581,7 +581,8 @@
 .ade-apple-plan-fix-btn:focus-visible,
 .ade-apple-plan-tip-btn:focus-visible,
 .ade-apple-plan-setup-link:focus-visible,
-.ade-apple-plan-text-btn:focus-visible {
+.ade-apple-plan-text-btn:focus-visible,
+.ade-install-card-btn:focus-visible {
   outline: 2px solid var(--ap-violet, var(--color-accent));
   outline-offset: 2px;
 }

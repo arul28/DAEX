@@ -651,6 +651,14 @@ export type AppleExpoPreviewResult = {
  * `expoSendToPhone`: the lane's running preview, asked for on the person's
  * phone. Never carries the link; DAEX Mobile fetches it when the person opens it.
  */
+/** "Send to my iPhone": the lane's preview, the one the person saw, and the chat whose card it posts. */
+export type AppleExpoSendToPhoneArgs = {
+  laneId: string;
+  previewId?: string | null;
+  /** The chat whose tools pane holds the button: its "Open on this iPhone" card goes there. */
+  chatSessionId?: string | null;
+};
+
 export type AppleExpoSendToPhoneResult = {
   ready: boolean;
   /** Why it was not sent; null when `ready`. */
@@ -664,6 +672,8 @@ export type AppleExpoSendToPhoneResult = {
   projectName: string | null;
   sdkMajor: number | null;
   compatibleWithAppStoreExpoGo: boolean | null;
+  /** The "Open on this iPhone" card reached the chat. Absent when none was asked for, or from an older brain. */
+  chatCardPosted?: boolean;
 };
 
 export type AppleExpoPreviewStatusArgs = {

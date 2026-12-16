@@ -17,15 +17,15 @@ struct WorkApplePhoneLink: Hashable {
 
   let target: Target
   let expiresAt: Date?
-  /// The computer running an Expo preview when it isn't the chat's (a chat
-  /// that chose another Mac's simulator). A tap asks that computer.
+  /// The fleet key (`machine:<device id>`) of the computer running an Expo
+  /// preview. A tap asks that computer, even when the chat lives on another.
   var machineKey: String? = nil
 
   static let variant = "apple_phone_link"
 
   var isExpoGo: Bool { if case .expoGo = target { return true } else { return false } }
 
-  init?(kind: String?, url: String?, laneId: String?, expiresAt: String?, machineKey: String? = nil) {
+  init?(kind: String?, url: String?, laneId: String?, expiresAt: String?, machineDeviceId: String? = nil) {
     switch kind {
     case "install_link":
       guard let raw = url?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -41,13 +41,13 @@ struct WorkApplePhoneLink: Hashable {
       return nil
     }
     self.expiresAt = expiresAt.flatMap(Self.date)
-    let machine = machineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    self.machineKey = machine.isEmpty ? nil : machine
+    let device = machineDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.machineKey = device.isEmpty ? nil : HiddenMachineStore.fleetKey(deviceId: device)
   }
 
   init?(_ raw: [String: Any]?) {
     guard let raw else { return nil }
-    self.init(kind: raw["kind"] as? String, url: raw["url"] as? String, laneId: raw["laneId"] as? String, expiresAt: raw["expiresAt"] as? String, machineKey: raw["machineKey"] as? String)
+    self.init(kind: raw["kind"] as? String, url: raw["url"] as? String, laneId: raw["laneId"] as? String, expiresAt: raw["expiresAt"] as? String, machineDeviceId: raw["machineDeviceId"] as? String)
   }
 
   private static func date(_ text: String) -> Date? {

@@ -28,6 +28,7 @@ import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../sh
 import { parseGitHubIssueListState } from "../../../shared/githubIssueList";
 import type { IntegrationConnectRequestResult } from "../../../shared/integrationConnect";
 import type { AdeCardPayload } from "../../../shared/adeCard";
+import type { AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
 import { buildApplePhoneLinkCard } from "../apple/applePhoneLinkCard";
 import type { AgentChatSetFallbackChainArgs } from "../../../shared/chatFallbackChain";
 import { readImageFileAsDataUrl } from "../chat/imageAttachmentConverter";
@@ -6880,44 +6881,56 @@ function buildIosSimulatorDomainService(
   };
 }
 
+/** This computer's sync device id (the phone's `machine:<id>` fleet key), or null when it can't be read. */
+function localMachineDeviceIdOrNull(logger: AdeRuntime["logger"]): string | null {
+  try {
+    return getOrCreateLocalAccountMachineIdentity().deviceId;
+  } catch (error) {
+    logger.warn("apple.phone_link_device_id_failed", { error: getErrorMessage(error) });
+    return null;
+  }
+}
+
+/** How long a second "Send to my iPhone" for the same preview reuses the card already posted. */
+const PHONE_LINK_CARD_DEDUPE_MS = 60_000;
+
 /**
  * An install link or phone preview an agent made from its chat leaves an
  * "Open on this iPhone" card in that chat (`applePhoneLinkCard.ts`). The chat
  * id is the caller's own, stamped by the RPC server. A card that can't be
  * posted never fails the share or the preview.
  */
-/** This computer's account machine key, or null when it can't be read (the card then names no machine). */
-function localMachineKeyOrNull(): string | null {
-  try {
-    return getOrCreateLocalAccountMachineIdentity().machineKey;
-  } catch {
-    return null;
-  }
-}
-
 function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
   const sim = runtime.iosSimulatorService;
   if (!sim) return {};
-  const post = (chatSessionId: string | null | undefined, link: Parameters<typeof buildApplePhoneLinkCard>[0]): void => {
+  /** Resolves true when the card reached the chat; never throws. */
+  const post = async (chatSessionId: string | null | undefined, link: Parameters<typeof buildApplePhoneLinkCard>[0]): Promise<boolean> => {
     const chat = chatSessionId?.trim();
-    if (!chat) return;
-    void (async () => {
+    if (!chat) return false;
+    try {
       const holder = await resolveChatHolding(chat, localChatHolding(runtime), runtime.logger);
-      if (holder && typeof holder.chat.emitAdeCard === "function") {
-        // An Expo preview lives on this computer, which may not be the chat's
-        // (a chat that chose another Mac's simulator): the phone asks this one.
-        const card = buildApplePhoneLinkCard(link.kind === "expo_go" ? { ...link, machineKey: localMachineKeyOrNull() } : link);
-        await holder.chat.emitAdeCard({ sessionId: chat, card });
-      }
-    })().catch((error) => runtime.logger.warn("apple.phone_link_card_failed", { error: getErrorMessage(error) }));
+      if (!holder || typeof holder.chat.emitAdeCard !== "function") return false;
+      // An Expo preview lives on this computer, which may not be the chat's
+      // (a chat that chose another Mac's simulator): the phone asks this one.
+      const card = buildApplePhoneLinkCard(link.kind === "expo_go" ? { ...link, machineDeviceId: localMachineDeviceIdOrNull(runtime.logger) } : link);
+      await holder.chat.emitAdeCard({ sessionId: chat, card });
+      return true;
+    } catch (error) {
+      runtime.logger.warn("apple.phone_link_card_failed", { error: getErrorMessage(error) });
+      return false;
+    }
   };
+  /** Chat, lane and preview of each recent person's send, so a double tap posts one card. */
+  const recentSendCards = new Map<string, number>();
   return {
     shareApp: async (...callArgs: Parameters<typeof sim.shareApp>) => {
       const result = await sim.shareApp(...callArgs);
       const shareArgs = callArgs[0];
       const shared = result as { shareUrl?: unknown; appName?: unknown };
       if (!shareArgs?.dryRun && typeof shared.shareUrl === "string" && shared.shareUrl.startsWith("https://")) {
-        post(shareArgs?.chatSessionId, { kind: "install_link", url: shared.shareUrl, appName: typeof shared.appName === "string" ? shared.appName : null });
+        const chatCardPosted = await post(shareArgs?.chatSessionId, { kind: "install_link", url: shared.shareUrl, appName: typeof shared.appName === "string" ? shared.appName : null });
+        // The CLI says the chat shows the card only when it really does.
+        return chatCardPosted && result && typeof result === "object" ? { ...result, chatCardPosted } : result;
       }
       return result;
     },
@@ -6927,19 +6940,27 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       const phone = (result as { phonePreview?: { ready?: boolean; projectName?: string | null } }).phonePreview;
       const laneId = previewArgs?.laneId?.trim();
       if (previewArgs?.physicalPreview === true && phone?.ready === true && laneId) {
-        post(previewArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
+        void post(previewArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
       }
       return result;
     },
     // The person's "Send to my iPhone" in a chat's tools pane: the same card in
     // that chat, so the phone shows it where they are looking, not only in the
-    // lane's tools drawer.
-    expoSendToPhone: async (...callArgs: Parameters<typeof sim.expoSendToPhone>) => {
+    // lane's tools drawer. The answer says whether the card landed, so the bar
+    // never says "open this chat" for a card that isn't there.
+    expoSendToPhone: async (...callArgs: Parameters<typeof sim.expoSendToPhone>): Promise<AppleExpoSendToPhoneResult> => {
       const result = await sim.expoSendToPhone(...callArgs);
-      const sendArgs = callArgs[0] as { laneId?: string | null; chatSessionId?: string | null } | undefined;
+      const sendArgs = callArgs[0];
       const laneId = sendArgs?.laneId?.trim();
-      if (result.ready && laneId) post(sendArgs?.chatSessionId, { kind: "expo_go", laneId, appName: result.projectName ?? null });
-      return result;
+      const chat = sendArgs?.chatSessionId?.trim();
+      if (!result.ready || !laneId || !chat) return result;
+      const key = [chat, laneId, result.previewId ?? ""].join("\u0000");
+      const at = Date.now();
+      for (const [old, postedAt] of recentSendCards) if (at - postedAt > PHONE_LINK_CARD_DEDUPE_MS) recentSendCards.delete(old);
+      if (recentSendCards.has(key)) return { ...result, chatCardPosted: true };
+      const chatCardPosted = await post(chat, { kind: "expo_go", laneId, appName: result.projectName ?? null });
+      if (chatCardPosted) recentSendCards.set(key, at);
+      return { ...result, chatCardPosted };
     },
     // Windows, Linux and Macs without a simulator turn `expo preview --phone`
     // into a tunnel start; it posts the same card for the agent's chat.

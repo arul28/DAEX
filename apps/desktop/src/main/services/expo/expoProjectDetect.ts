@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
 /**
@@ -229,23 +228,4 @@ export function expoAppDisplayName(projectDir: string): string {
   const app = read("app.json");
   const expo = app && typeof app.expo === "object" && app.expo ? app.expo as Record<string, unknown> : null;
   return text(expo?.name) ?? text(app?.name) ?? text(read("package.json")?.name) ?? path.basename(projectDir);
-}
-
-/**
- * Whether Expo's CLI on this computer is signed in, read from its own state
- * file (`$EXPO_HOME` or `~/.expo/state.json`) or an `EXPO_TOKEN`; nothing is
- * spawned. Expo Go on a real iPhone opens a relayed project only when the CLI
- * serving it and Expo Go are signed in to the same Expo account.
- */
-export function readExpoCliAccount(env: NodeJS.ProcessEnv = process.env): { signedIn: boolean; username: string | null } {
-  if (env.EXPO_TOKEN?.trim()) return { signedIn: true, username: null };
-  try {
-    const home = env.EXPO_HOME?.trim() || path.join(os.homedir(), ".expo");
-    const state = JSON.parse(fs.readFileSync(path.join(home, "state.json"), "utf8")) as { auth?: { sessionSecret?: unknown; username?: unknown } | null };
-    const auth = state?.auth;
-    const signedIn = typeof auth?.sessionSecret === "string" && auth.sessionSecret.length > 0;
-    return { signedIn, username: signedIn && typeof auth?.username === "string" && auth.username.trim() ? auth.username.trim() : null };
-  } catch {
-    return { signedIn: false, username: null };
-  }
 }

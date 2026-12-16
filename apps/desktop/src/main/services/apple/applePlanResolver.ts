@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { MachineMemoryStressLevel } from "../../../shared/types/machineStats";
 import {
   APPLE_PLAN_CARD_METADATA_KEY,
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
@@ -166,7 +167,9 @@ export type ApplePlanResolverDeps = {
   /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
   lookupAscAppRecord?: ((input: { bundleId: string; teamId: string | null }) => Promise<AscAppRecordLookup>) | null;
   /** This machine's memory stress. A free local run is picked without a card only when it is "ok". */
-  readMemoryStress?: (() => Promise<"ok" | "warn" | "critical" | null>) | null;
+  readMemoryStress?: (() => Promise<MachineMemoryStressLevel | null>) | null;
+  /** This computer's Expo CLI sign-in; null when it can't be told. */
+  readExpoAccount?: (() => { signedIn: boolean; username: string | null } | null) | null;
   introspectDynamicConfig?: DynamicExpoConfigIntrospector;
   snapshotFreshMs?: number;
   snapshotMaxStaleMs?: number;
@@ -872,6 +875,15 @@ function resolveFreeFallbackId(intent: MobilePlanIntent, options: readonly Mobil
  * for an app with its own native code, which Expo Go can't run. Shown but not
  * usable while it can't be checked or the app's Expo version doesn't fit.
  */
+
+const EXPO_PHONE_PREVIEW_STEP = "Start the phone preview and confirm it's ready";
+
+function expoGoPhoneStepLabel(signIn: boolean, username: string | null): string {
+  if (signIn) {
+    return "Expo isn't signed in on this computer, and Expo Go on a real iPhone needs it. First run `npx expo login --browser` in the app folder: the person finishes in the browser and signs in to Expo Go on the iPhone with the same account. Then start the phone preview and confirm it's ready";
+  }
+  return username ? `${EXPO_PHONE_PREVIEW_STEP}. Expo Go on the iPhone must be signed in as ${username}` : EXPO_PHONE_PREVIEW_STEP;
+}
 function expoGoPhoneOption(input: {
   facts: MobilePlanFacts;
   laneId: string | null;
@@ -903,7 +915,7 @@ function expoGoPhoneOption(input: {
   // Expo Go on a real iPhone opens a relayed project only when this computer's
   // Expo CLI and Expo Go share one Expo account. Not signed in here: the
   // first step signs in (the person finishes it in the browser).
-  const account = facts.app.expoAccount;
+  const account = facts.host.expoAccount;
   const signIn = account?.signedIn === false;
   const sameAccount = account?.username ? `Sign in to Expo Go as ${account.username}.` : "Sign in to Expo Go with your Expo account.";
   return {
@@ -940,11 +952,7 @@ function expoGoPhoneOption(input: {
     // One daex step, so it runs on the computer the plan chose. Signing in is
     // part of its label: a step of its own would not go through daex.
     steps: [{
-      label: signIn
-        ? "Expo isn't signed in on this computer, and Expo Go on a real iPhone needs it. First run `npx expo login --browser` in the app folder: the person finishes in the browser and signs in to Expo Go on the iPhone with the same account. Then start the phone preview and confirm it's ready"
-        : account?.username
-          ? `Start the phone preview and confirm it's ready. Expo Go on the iPhone must be signed in as ${account.username}`
-          : "Start the phone preview and confirm it's ready",
+      label: expoGoPhoneStepLabel(signIn, account?.username ?? null),
       argv: ["daex", ...(metroOnly ? ["apple", "expo-tunnel-start"] : ["expo", "preview", "--phone"]), ...localFlags, "--text"],
     }],
     prefWrite: { slot: input.slot, value: "expo-go-phone", label: "Expo Go" },
@@ -2452,21 +2460,25 @@ function sameRoute(a: MobilePlanOption, b: MobilePlanOption): boolean {
 const openPlanAsks = new Map<string, OpenPlanAsk>();
 
 /**
- * A free pick the person made on this chat's card, by request. The same
- * request again soon (the agent planning again after the step failed) runs
- * that pick instead of asking a second time: asking again reads as "pick
- * something else" when they only wanted it fixed. Paid picks always ask.
+ * A free pick the person made on this chat's card, by request (same key as
+ * `openPlanAsks`). The same request again soon (the agent planning again
+ * after the step failed) runs that pick instead of asking a second time:
+ * asking again reads as "pick something else" when they only wanted it
+ * fixed. Never a paid pick, a one-change fix or an upload: Ship always asks.
  */
-const RECENT_PLAN_PICK_MS = 30 * 60_000;
-const recentPlanPicks = new Map<string, { optionId: string; at: number }>();
+const recentPlanPicks = new Map<string, { option: MobilePlanOption; at: number }>();
 
-function rememberRecentPick(askKey: string, option: MobilePlanOption | null | undefined, at: number): void {
-  if (!askKey || !option || option.id === "check-again" || option.id === "stop" || option.cost.requiresSpendConsent) return;
-  recentPlanPicks.set(askKey, { optionId: option.id, at });
-  if (recentPlanPicks.size > 256) {
-    const oldest = recentPlanPicks.keys().next().value;
-    if (oldest) recentPlanPicks.delete(oldest);
-  }
+function rememberRecentPick(askKey: string, intent: MobilePlanIntent, option: MobilePlanOption | null | undefined, at: number): void {
+  if (!askKey || !option || intent === "ship" || option.fixes || option.id === "check-again" || option.id === "stop" || option.cost.requiresSpendConsent) return;
+  recentPlanPicks.set(askKey, { option, at });
+}
+
+/** The recent pick for `askKey`, when this run offers the same route, still ready. */
+function recentPickStillOffered(askKey: string, resolved: TargetedMobilePlan, nowMs: number): MobilePlanOption | null {
+  for (const [key, entry] of recentPlanPicks) if (nowMs - entry.at > APPLE_PLAN_ANSWER_KEEP_MS) recentPlanPicks.delete(key);
+  const stored = recentPlanPicks.get(askKey)?.option;
+  if (!stored) return null;
+  return resolved.options.find((option) => !option.unavailable && sameRoute(option, stored)) ?? null;
 }
 
 /** Each chat's newest `--ask` request, by arrival: probes finish out of order, cards don't. */
@@ -2914,6 +2926,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         memoryStress: deps.readMemoryStress
           ? await deps.readMemoryStress().catch(() => null)
           : null,
+        expoAccount: deps.readExpoAccount?.() ?? null,
       },
       surface: {
         kind: surfaceKind,
@@ -3080,12 +3093,10 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       return resolved;
     }
 
-    // Picked on this chat's card minutes ago and still ready: run it again, no second card.
-    const recent = !pendingAsk && !rawArgs.change && askKey ? recentPlanPicks.get(askKey) : undefined;
-    if (recent && now().getTime() - recent.at < RECENT_PLAN_PICK_MS) {
-      const again = resolved.options.find((option) => option.id === recent.optionId && !option.unavailable && !option.cost.requiresSpendConsent);
-      if (again) return { ...resolved, mode: "auto", chosen: { optionId: again.id, source: "user-card", recentPick: true } };
-    }
+    // Picked on this chat's card minutes ago and still offered as the same route: run it again, no second card.
+    const again = !pendingAsk && !rawArgs.change && askKey && rawArgs.intent !== "ship"
+      ? recentPickStillOffered(askKey, resolved, now().getTime()) : null;
+    if (again) return { ...resolved, mode: "auto", chosen: { optionId: again.id, source: "user-card", recentPick: true } };
 
     if (!chatSessionId || !deps.requestChatInput || !interactive) {
       return resolved;
@@ -3228,7 +3239,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     if (picked && picked.publishes && !picked.fixes && rawArgs.intent === "ship" && applePlanHasBlockers(resolved)) {
       return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "This app isn't ready to upload yet. Nothing ran; fix the open lines first." } };
     }
-    rememberRecentPick(askKey, picked, now().getTime());
+    rememberRecentPick(askKey, rawArgs.intent, picked, now().getTime());
     return answered;
   };
 

@@ -14,7 +14,6 @@ import {
 } from "../expo/expoProjectDetect";
 import { appleWorkspacePath } from "./appleWorkspace";
 import { resolveExpoCliScript } from "../expo/expoMetroService";
-import { readExpoCliAccount } from "../expo/expoProjectDetect";
 
 const MAX_DYNAMIC_CONFIG_BYTES = 256 * 1024;
 const MAX_SCAN_FILES = 120;
@@ -673,7 +672,6 @@ async function classifySingleAppDir(
     root: stack === "swiftui-xcode" && xcodeSource ? xcodeSource.root : dir,
     stack,
     ...(dependenciesInstalled !== undefined ? { dependenciesInstalled } : {}),
-    ...(expoDetection.isExpo ? { expoAccount: readExpoCliAccount() } : {}),
     xcodeSource: xcodeSource?.kind ?? null,
     hasXCTestTarget,
     jsTestRunners,

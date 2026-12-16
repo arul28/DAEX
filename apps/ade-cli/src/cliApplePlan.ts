@@ -282,6 +282,12 @@ function formatArgv(argv: readonly string[]): string {
     .join(" ");
 }
 
+const CHOSEN_SOURCE_NOTES: Partial<Record<string, string>> = {
+  "user-card": " (the person picked this on the card)",
+  "saved-pref": " (the person's remembered choice; the chat shows it)",
+  auto: " (the free, ready choice; the chat shows it with Change)",
+};
+
 export function formatApplePlanText(raw: unknown): string {
   if (!raw || typeof raw !== "object") return String(raw ?? "");
   const plan = raw as Partial<MobilePlan>;
@@ -343,7 +349,8 @@ export function formatApplePlanText(raw: unknown): string {
   if (chosenOption) {
     lines.push("");
     const source = plan.chosen?.source;
-    lines.push(`Chosen: ${chosenOption.label}${source === "user-card" ? " (the person picked this on the card)" : source === "saved-pref" ? " (the person's remembered choice; the chat shows it)" : source === "auto" ? " (the free, ready choice; the chat shows it with Change)" : plan.chosen?.remembered ? " (saved)" : ""}`);
+    const sourceNote = (source && CHOSEN_SOURCE_NOTES[source]) ?? (plan.chosen?.remembered ? " (saved)" : "");
+    lines.push(`Chosen: ${chosenOption.label}${sourceNote}`);
     if (source === "user-card" || source === "saved-pref") {
       // An agent read "Chosen" as DAEX's default and asked the person again
       // with its own question box, then asked a second time before publishing.

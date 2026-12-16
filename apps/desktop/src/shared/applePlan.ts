@@ -1,4 +1,5 @@
 import type { PendingInputRequest } from "./types/chat";
+import type { MachineMemoryStressLevel } from "./types/machineStats";
 
 /**
  * Shared contract for DAEX's deterministic Apple / Mobile capability resolver
@@ -164,8 +165,10 @@ export type MobilePlanFacts = {
     hasLaneSimulator: boolean;
     laneSimulatorUdid: string | null;
     detail: string | null;
-    /** This machine's memory stress when planned ("ok" / "warn" / "critical"); null when unread. */
-    memoryStress?: "ok" | "warn" | "critical" | null;
+    /** This machine's memory stress when planned; null when unread. */
+    memoryStress?: MachineMemoryStressLevel | null;
+    /** Whether Expo's CLI here is signed in (Expo Go on a real iPhone needs the same account); null when unknown. */
+    expoAccount?: { signedIn: boolean; username: string | null } | null;
   };
   surface: {
     kind: AppleRequesterSurfaceKind;
@@ -203,8 +206,6 @@ export type MobilePlanFacts = {
     expoSdkMajor: number | null;
     /** An Expo app's node_modules exist (here or in a workspace above it). Absent for other stacks. */
     dependenciesInstalled?: boolean;
-    /** An Expo app: whether Expo's CLI on the computer running it is signed in (Expo Go on a real iPhone needs the same account). */
-    expoAccount?: { signedIn: boolean; username: string | null };
     expoGoPhysical?: {
       compatible: boolean;
       projectSdk: number | null;

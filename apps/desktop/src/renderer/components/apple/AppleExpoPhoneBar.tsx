@@ -13,7 +13,7 @@ const POLL_MS = 10_000;
 type SendState =
   | { kind: "idle" }
   | { kind: "sending" }
-  | { kind: "sent" }
+  | { kind: "sent"; inChat: boolean }
   | { kind: "refused"; message: string; detail?: string | null };
 
 /**
@@ -96,18 +96,22 @@ export function AppleExpoPhoneBar({
       return;
     }
     if (previewKeyRef.current !== key) return;
-    setSend(result.ready ? { kind: "sent" } : { kind: "refused", message: result.message ?? "Couldn't send it. Try again.", detail: result.detail ?? null });
+    setSend(result.ready ? { kind: "sent", inChat: result.chatCardPosted === true } : { kind: "refused", message: result.message ?? "Couldn't send it. Try again.", detail: result.detail ?? null });
   };
 
   const name = projectName ?? "This app";
-  const sentence = send.kind === "sent"
-    ? (chatSessionId ? `Sent. On your iPhone, open this chat and tap Open on this iPhone.` : `Sent. In ${BRAND.NAME} on your iPhone, open this lane's tools.`)
-    : send.kind === "refused"
-      ? send.message
-      : `Open ${name} in Expo Go on your iPhone.`;
-  // What the button does, for the person who wonders (hover): no link to
-  // copy, no expiry to think about up front.
-  const how = `Posts an Open on this iPhone card in this chat. On your iPhone it opens ${name} in Expo Go, live from this computer.`;
+  // The card is in the chat only when the brain says it landed; else the
+  // lane's tools on the phone hold the same button.
+  const sentLine = (inChat: boolean): string => (inChat
+    ? "Sent. On your iPhone, open this chat and tap Open on this iPhone."
+    : `Sent. In ${BRAND.NAME} on your iPhone, open this lane's tools.`);
+  let sentence = `Open ${name} in Expo Go on your iPhone.`;
+  if (send.kind === "sent") sentence = sentLine(send.inChat);
+  else if (send.kind === "refused") sentence = send.message;
+  // What the button does, for the person who wonders (hover).
+  const how = chatSessionId
+    ? `Posts an Open on this iPhone card in this chat. On your iPhone it opens ${name} in Expo Go, live from this computer.`
+    : `On your iPhone, this lane's tools in ${BRAND.NAME} get an Open on this iPhone button for ${name}.`;
 
   return (
     <div

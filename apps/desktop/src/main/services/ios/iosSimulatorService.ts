@@ -38,6 +38,7 @@ import type {
   AppleExpoPreviewStopArgs,
   AppleInstallAppArgs,
   AppleExpoPreviewStatusArgs,
+  AppleExpoSendToPhoneArgs,
   AppleExpoSendToPhoneResult,
   AppleExpoPreviewServer,
   AppleExpoSkillsArgs,
@@ -9678,7 +9679,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
      * result never carries the link: the phone fetches that through the
      * controller-only `apple.previewLink` when the person opens it.
      */
-    expoSendToPhone: async (sendArgs?: { laneId?: string | null; previewId?: string | null }): Promise<AppleExpoSendToPhoneResult> => {
+    expoSendToPhone: async (sendArgs?: Partial<AppleExpoSendToPhoneArgs>): Promise<AppleExpoSendToPhoneResult> => {
       const laneKey = sendArgs?.laneId?.trim();
       if (!laneKey) throw new Error("Choose a lane.");
       const server = newestExpoServer(expoPreviewService?.status({ laneId: laneKey }).servers ?? []);

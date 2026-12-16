@@ -1,5 +1,5 @@
 import { readLaneAndroidDevice, type AndroidLaneDeviceStore } from "../android/androidLaneDeviceStore";
-import { buildLaneAppProjectLine, type LaneAppProjectKind } from "./laneAppProjectDirective";
+import { buildLaneAppProjectLine, laneCliPrefix, type LaneAppProjectKind } from "./laneAppProjectDirective";
 import { resolveLaneAppleDeviceDirective, type LaneAppleDeviceLookup } from "./laneAppleDeviceDirective";
 
 /**
@@ -52,9 +52,7 @@ export type LaneDirectiveShell = "posix" | "powershell";
 
 /** `ade android` as the agent's shell runs it. */
 function androidCli(shell: LaneDirectiveShell): { cli: string; variable: string } {
-  return shell === "powershell"
-    ? { cli: "& \"$env:DAEX_CLI_PATH\" android", variable: "$env:DAEX_CLI_PATH" }
-    : { cli: "\"$DAEX_CLI_PATH\" android", variable: "$DAEX_CLI_PATH" };
+  return { cli: `${laneCliPrefix(shell)} android`, variable: shell === "powershell" ? "$env:DAEX_CLI_PATH" : "$DAEX_CLI_PATH" };
 }
 
 /**

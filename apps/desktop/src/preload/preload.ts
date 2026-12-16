@@ -1300,6 +1300,7 @@ import type {
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
   AppleExpoPreviewServer,
+  AppleExpoSendToPhoneArgs,
   AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
@@ -11412,7 +11413,7 @@ const adeBridge = {
       callIosSimulatorActionOr(pin, "expoPreviewStatus", { args }, async () => ({ servers: [] })),
     /** "Send to my iPhone": publish the lane's running preview for the person's phone. The result never carries the link. */
     expoSendToPhone: (
-      args: { laneId: string; previewId?: string | null; chatSessionId?: string | null },
+      args: AppleExpoSendToPhoneArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<AppleExpoSendToPhoneResult> =>
       callIosSimulatorActionOr(pin, "expoSendToPhone", { args }, async () => {

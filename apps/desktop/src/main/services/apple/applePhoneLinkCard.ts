@@ -13,7 +13,7 @@ const EXPO_PHONE_LINK_HOURS = 4;
 export function buildApplePhoneLinkCard(
   link:
     | { kind: "install_link"; url: string; appName?: string | null }
-    | { kind: "expo_go"; laneId: string; appName?: string | null; machineKey?: string | null },
+    | { kind: "expo_go"; laneId: string; appName?: string | null; machineDeviceId?: string | null },
   now: Date = new Date(),
 ): AdeCardPayload {
   const app = link.appName?.trim() || "Your app";
@@ -23,7 +23,7 @@ export function buildApplePhoneLinkCard(
       kind: "expo_go",
       laneId: link.laneId,
       expiresAt: new Date(now.getTime() + EXPO_PHONE_LINK_HOURS * 3_600_000).toISOString(),
-      ...(link.machineKey ? { machineKey: link.machineKey } : {}),
+      ...(link.machineDeviceId ? { machineDeviceId: link.machineDeviceId } : {}),
     };
   return {
     cardId: `apple-phone-link:${link.kind}:${randomUUID()}`,

@@ -15,12 +15,13 @@ import type { LaneDirectiveShell } from "./laneAndroidDeviceDirective";
 
 export type LaneAppProjectKind = "ios" | "expo";
 
-/** Which kind of app a worktree is. Must be cheap: it runs on every send. */
-export type LaneAppProjectLookup = (worktreePath: string) => LaneAppProjectKind | null;
-
 const CACHE_TTL_MS = 30_000;
 
-function hasExpoDependency(dir: string): boolean {
+/**
+ * Whether a package.json depends on `expo`: the same rule as
+ * `detectExpoProject` (expo/expoProjectDetect.ts), read synchronously.
+ */
+function dependsOnExpo(dir: string): boolean {
   try {
     const raw = fs.readFileSync(path.join(dir, "package.json"), "utf8");
     if (raw.length > 512 * 1024) return false;
@@ -31,44 +32,35 @@ function hasExpoDependency(dir: string): boolean {
   }
 }
 
-function hasXcodeProject(entries: readonly string[]): boolean {
-  return entries.some((name) => name.endsWith(".xcodeproj") || name.endsWith(".xcworkspace"));
+/** An Xcode project, workspace or XcodeGen spec, as `detectXcodeSource` (apple/applePlanAppDetect.ts) finds one. */
+function holdsXcodeSource(dir: string): boolean {
+  try {
+    return fs.readdirSync(dir).some((name) => /\.(?:xcodeproj|xcworkspace)$/.test(name) || name === "project.yml");
+  } catch {
+    return false;
+  }
 }
 
 /**
- * A top-level read only: an Expo app (`app.json` / `app.config.*` beside a
- * package.json that depends on `expo`), or an Xcode project at the root or in
- * a bare React Native `ios/` folder. A monorepo with an app deeper down gets
- * no hint; the skill still covers it.
+ * A top-level read with the plan's own rules: an Expo app, or an Xcode source
+ * at the root or in a bare React Native `ios/` folder. Synchronous because the
+ * send path is; a Swift package alone gets no hint (it may be no app at all),
+ * and a monorepo with its app deeper down is left to the skill.
  */
-export function detectLaneAppProjectKind(worktreePath: string): LaneAppProjectKind | null {
-  let entries: string[];
-  try {
-    entries = fs.readdirSync(worktreePath);
-  } catch {
-    return null;
-  }
-  const hasExpoConfig = entries.some((name) => name === "app.json" || /^app\.config\.(ts|js|mjs|cjs)$/.test(name));
-  if (hasExpoConfig && entries.includes("package.json") && hasExpoDependency(worktreePath)) return "expo";
-  if (hasXcodeProject(entries)) return "ios";
-  if (entries.includes("ios")) {
-    try {
-      if (hasXcodeProject(fs.readdirSync(path.join(worktreePath, "ios")))) return "ios";
-    } catch {
-      // Not a folder, or unreadable: no hint.
-    }
-  }
+function detectLaneAppProjectKind(worktreePath: string): LaneAppProjectKind | null {
+  if (dependsOnExpo(worktreePath)) return "expo";
+  if (holdsXcodeSource(worktreePath) || holdsXcodeSource(path.join(worktreePath, "ios"))) return "ios";
   return null;
 }
 
-/** The default lookup, cached per worktree so a send never rescans a folder. */
-export function createLaneAppProjectLookup(now: () => number = Date.now): LaneAppProjectLookup {
+/** Which kind of app a worktree is, cached per worktree so a send never rescans a folder. */
+export function createLaneAppProjectLookup(): (worktreePath: string) => LaneAppProjectKind | null {
   const cache = new Map<string, { kind: LaneAppProjectKind | null; at: number }>();
   return (worktreePath) => {
     const key = worktreePath.trim();
     if (!key) return null;
     const hit = cache.get(key);
-    const t = now();
+    const t = Date.now();
     if (hit && t - hit.at < CACHE_TTL_MS) return hit.kind;
     const kind = detectLaneAppProjectKind(key);
     if (cache.size > 256) cache.clear();
@@ -77,10 +69,15 @@ export function createLaneAppProjectLookup(now: () => number = Date.now): LaneAp
   };
 }
 
+/** The DAEX that launched the agent, as its shell runs it (`"$DAEX_CLI_PATH"` / `& "$env:DAEX_CLI_PATH"`). */
+export function laneCliPrefix(shell: LaneDirectiveShell): string {
+  return shell === "powershell" ? "& \"$env:DAEX_CLI_PATH\"" : "\"$DAEX_CLI_PATH\"";
+}
+
 /** The one line that sends app work through the plan card first. */
 export function buildLaneAppProjectLine(kind: LaneAppProjectKind, shell: LaneDirectiveShell): string {
-  const cli = shell === "powershell" ? "& \"$env:DAEX_CLI_PATH\"" : "\"$DAEX_CLI_PATH\"";
+  const cli = laneCliPrefix(shell);
   const what = kind === "expo" ? "an Expo app" : "an iOS app";
   const direct = kind === "expo" ? "`npx expo start`, `xcodebuild`, `xcrun simctl`" : "`xcodebuild`, `xcrun simctl`";
-  return `This lane is ${what}. To run, preview, test, put it on a phone, share or ship it, first run \`${cli} apple plan <preview|test|my-iphone|share|ship> --ask --text\` and let the person pick on the card; their pick is their approval, so never ask again with your own question tool; then run the steps it returns (skill \`daex-apple\`). Never start with ${direct} or a generic run skill: they skip the person's choice.`;
+  return `This lane is ${what}. To run, preview, test, put it on a phone, share or ship it, first run \`${cli} apple plan <preview|test|my-iphone|share|ship> --ask --text\` and let the person pick on the card; their pick is their approval, so never ask again with your own question tool; then run the steps it returns (skill \`daex-apple\`). If a step fails, fix that failure and run the step again; don't plan with --ask again for it. Never start with ${direct} or a generic run skill: they skip the person's choice.`;
 }

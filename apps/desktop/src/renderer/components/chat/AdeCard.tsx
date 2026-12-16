@@ -21,6 +21,7 @@ import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { AdeQrCode } from "../ui/AdeQrCode";
 import { InfoTip } from "./ApplePlanCard";
+import "./applePlanCard.css";
 import { CHAT_TRANSCRIPT_GLASS_CARD_CLASS } from "./chatTranscriptChrome";
 import {
   CHAT_CARD_BODY_TEXT,
