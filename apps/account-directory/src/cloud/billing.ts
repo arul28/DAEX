@@ -444,10 +444,10 @@ const refusedUnlockKey = async (sessionId: string): Promise<string> => `free_unl
 /** A refused session's row once the person was told; until then its kind also says why (`:taken`, `:blocked`). */
 const REFUSED_TOLD = "free_unlock_refused";
 
-/** Emails why the card was refused. A send that failed leaves the row as it is, so the backstop's next look tries again. */
+/** Emails why the card was refused. A send that failed leaves the row as it is, so the backstop's next look tries again, under one key so it arrives once. */
 async function tellCardRefused(env: CloudEnv, userId: string, refusedKey: string, taken: boolean): Promise<void> {
   // Told why only when the card is another account's: a blocked card is never named as blocked.
-  const result = await sendCloudEmail(env, { userId, subject: "Your card didn't unlock DAEX Cloud free credits", text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE });
+  const result = await sendCloudEmail(env, { userId, subject: "Your card didn't unlock DAEX Cloud free credits", text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, idempotencyKey: refusedKey });
   if (result !== "failed") await env.DB.prepare("update cloud_owner_alerts set kind = ? where alert_key = ?").bind(REFUSED_TOLD, refusedKey).run();
 }
 

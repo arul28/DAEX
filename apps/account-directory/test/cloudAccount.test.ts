@@ -3558,8 +3558,11 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     const reused = await open(OTHER, "cus_2", 88);
     const delivering = globalThis.fetch;
     let lostEmails = 0;
+    const refusalKeys = new Set<string | null>();
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (lostEmails === 0 && String(init?.body).includes("didn't unlock")) {
+      const refusal = String(init?.body).includes("didn't unlock");
+      if (refusal) refusalKeys.add(new Headers(init?.headers).get("idempotency-key"));
+      if (refusal && lostEmails === 0) {
         lostEmails += 1;
         return new Response("{}", { status: 503 });
       }
@@ -3573,6 +3576,8 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect([unlockedAt(OTHER), included(OTHER)]).toEqual([null, 0]);
     expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_shared", user_id: OWNER }]);
     expect([lostEmails, emailsTo(/didn't unlock/), emailsTo(/used again/)]).toEqual([1, 1, 1]);
+    // Both tries under one key, so Resend delivers one even when only its answer was lost.
+    expect([...refusalKeys]).toEqual([expect.stringMatching(/^free_unlock_refused:/)]);
   });
 
   it("the owner's block: only the owner token reaches it; it cuts off, stops and cancels the account, and puts its GitHub account and saved card on the block list until unblocked", async () => {
