@@ -739,6 +739,7 @@ func chatThreadEnvelopeIsTurnBoundary(_ envelope: AgentChatEventEnvelope) -> Boo
 
 /// A row `workContextUsageViewModel` reads.
 func chatThreadEnvelopeFeedsContextUsage(_ envelope: WorkChatEnvelope) -> Bool {
+  if envelope.event.startsNewProviderContext { return true }
   switch envelope.event {
   case .tokens, .done, .contextCompact:
     return true

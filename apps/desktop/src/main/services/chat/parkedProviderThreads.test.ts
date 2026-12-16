@@ -43,6 +43,20 @@ const target: ParkedThreadTarget = {
 const coldAt = new Date(NOW - 2 * HOUR).toISOString();
 
 describe("decideParkedThreadReuse", () => {
+  it("keeps the request clock across a local command while advancing the replay checkpoint", () => {
+    const history: AgentChatEventEnvelope[] = [
+      { sessionId: "s", timestamp: coldAt, sequence: 1, event: { type: "done", turnId: "a", status: "completed",
+        usage: { contextTokens: 150_000, lastRequestStartedAt: coldAt } } },
+      { sessionId: "s", timestamp: parked.lastActiveAt, sequence: 2, event: { type: "done", turnId: "b", status: "completed" } },
+    ];
+    const heard = lastHeardTurn(history)!;
+    expect(heard.heardThroughSequence).toBe(2);
+    expect(decideParkedThreadReuse({ ...parked, ...heard }, target, NOW)).toEqual({ reuse: false, reason: "cold_and_large" });
+    history.push({ sessionId: "s", timestamp: parked.lastActiveAt, sequence: 3,
+      event: { type: "done", turnId: "c", status: "completed", usage: { inputTokens: 10 } } });
+    expect(decideParkedThreadReuse({ ...parked, ...lastHeardTurn(history)! }, target, NOW)).toEqual({ reuse: true });
+  });
+
   it("checks Codex's last request against the destination window until compaction or handoff", () => {
     const row = { sessionId: "chat", timestamp: coldAt };
     const events: AgentChatEventEnvelope[] = [

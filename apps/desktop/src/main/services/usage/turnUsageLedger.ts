@@ -1005,6 +1005,17 @@ function isLongContextTurn(row: AdeTurnUsageRecord): boolean {
   return tier != null && row.contextTokens > tier;
 }
 
+function groupIdentity(row: AdeTurnUsageRecord, groupBy: AdeTurnUsageGroupBy) {
+  if (groupBy === "trigger") {
+    const trigger = row.trigger ?? "unknown";
+    return { key: `${row.provider}|${trigger}`, trigger, model: null, accountKey: null };
+  }
+  const model = groupBy === "provider" ? null : row.servedModel ?? row.requestedModel ?? null;
+  const accountKey = groupBy === "provider_account_model" || groupBy === "session" ? row.accountKey : null;
+  const key = groupBy === "session" ? row.sessionId : `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
+  return { key, model, accountKey, trigger: null };
+}
+
 export function summarizeTurnUsage(
   records: AdeTurnUsageRecord[],
   groupBy: AdeTurnUsageGroupBy = DEFAULT_ADE_TURN_USAGE_GROUP_BY,
@@ -1018,10 +1029,7 @@ export function summarizeTurnUsage(
   const bySession = groupBy === "session";
   const groups = new Map<string, Acc>();
   for (const row of records) {
-    const trigger = groupBy === "trigger" ? row.trigger ?? "unknown" : null;
-    const model = groupBy === "provider" || trigger != null ? null : (row.servedModel ?? row.requestedModel ?? null);
-    const accountKey = groupBy === "provider_account_model" || bySession ? row.accountKey : null;
-    const key = bySession ? row.sessionId : trigger != null ? `${row.provider}|${trigger}` : `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
+    const { key, trigger, model, accountKey } = groupIdentity(row, groupBy);
     let acc = groups.get(key);
     if (!acc) {
       acc = {
@@ -1290,10 +1298,15 @@ export function createTurnUsageLedger(args: {
   nowMs?: () => number;
 }): TurnUsageLedger {
   const now = args.nowMs ?? Date.now;
+  let warnedTriggerGate = false;
   const recordTriggers = (): boolean => {
     try {
       return typeof args.recordTriggers === "function" ? args.recordTriggers() : args.recordTriggers === true;
     } catch {
+      if (!warnedTriggerGate) {
+        warnedTriggerGate = true;
+        args.logger?.warn("usage.trigger_gate_failed");
+      }
       // An unavailable account must never cost the underlying usage record.
       return false;
     }
@@ -1446,7 +1459,7 @@ export function getSharedTurnUsageLedger(adeDir: string, logger?: Pick<Logger, "
     // Read the existing account entitlement locally. No access refresh,
     // upload, prompt, or background job is started by usage accounting.
     recordTriggers: process.env.DAEX_USAGE_TRIGGERS == null
-      ? () => installedAgentLedgerAccount()?.isEnabled() === true
+      ? () => installedAgentLedgerAccount()?.cachedEnabled?.() === true
       : process.env.DAEX_USAGE_TRIGGERS === "1",
   });
   sharedLedgers.set(dir, ledger);

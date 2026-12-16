@@ -161,15 +161,28 @@ function parseTranscriptMessageLine(rawLine: string): ParsedTranscriptMessageLin
 function responseTracker() {
   const claimed = new Map<string, string | null>();
   let previous: string | null = null;
+  let afterToolResult = false;
   return (row: ParsedTranscriptMessageLine): boolean => {
     const id = row.msgId;
     if (row.role === "user" || !id) {
-      previous = null;
+      const blocks = row.message.content;
+      afterToolResult = row.role === "user" && Array.isArray(blocks) && blocks.length > 0
+        && blocks.every((block) => block?.type === "tool_result");
+      if (!afterToolResult) previous = null;
       return false;
     }
     const request = typeof row.obj.requestId === "string" && row.obj.requestId.trim() ? row.obj.requestId : null;
     const last = claimed.get(id);
-    const collision = last !== undefined && (request && last ? request !== last : previous !== id);
+    // Some SDK versions stamp only part of the stream. A tool result
+    // between tool calls is not a new request. Keep the legacy run
+    // boundary when neither side has request IDs.
+    const blocks = row.message.content;
+    const streamedTool = afterToolResult && previous === id && (last || request)
+      && Array.isArray(blocks) && blocks.some((block) => block?.type === "tool_use");
+    const collision = last !== undefined && (request && last
+      ? request !== last
+      : previous !== id || (afterToolResult && !streamedTool));
+    afterToolResult = false;
     claimed.set(id, request ?? (collision ? null : last ?? null));
     previous = id;
     return collision;

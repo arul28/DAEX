@@ -139,6 +139,8 @@ export type AgentLedgerStatusSnapshot = {
 export type AgentLedgerAccount = {
   currentAccountUserId(): string | null;
   isEnabled(): boolean;
+  /** Read the cached entitlement without changing account scope or writing to disk. */
+  cachedEnabled?(): boolean;
   refreshAccess(force?: boolean): Promise<boolean>;
   record(input: AgentLedgerRecordInput): AgentLedgerRecordResult;
   listSession(sessionId: string): KeptLedgerEntry[];
@@ -916,6 +918,7 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
   return {
     currentAccountUserId,
     isEnabled,
+    cachedEnabled: () => state.enabled && !!state.account && deps.accountUserId() === state.account,
     refreshAccess,
     record,
     listSession,

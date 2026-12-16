@@ -414,7 +414,7 @@ struct WorkCompactFirstPill: View {
         .animation(.snappy(duration: 0.18), value: enabled)
         .accessibilityIdentifier("Work.Chat.Composer.CompactFirstPill")
         .accessibilityValue(enabled ? "On" : "Off")
-        .help("The cache expired after \(offer.idleSeconds < 3600 ? "5 minutes" : "an hour"). Compacting first re-sends about \(workAbbreviateCount(offer.estimatedPostTokens)) tokens instead of \(workAbbreviateCount(offer.contextTokens)).")
+        .help("The cache may have expired. Compacting uses a request and could reduce the context to about \(workAbbreviateCount(offer.estimatedPostTokens)) tokens.")
       }
     }
     .onChange(of: offer.endedAt) { _, _ in choice = nil }

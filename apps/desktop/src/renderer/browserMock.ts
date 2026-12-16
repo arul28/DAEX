@@ -10740,7 +10740,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           since,
           until,
           turns: filtered.reduce((sum, row) => sum + row.turns, 0),
-          groupBy: (args?.groupBy ?? "session") as "provider" | "provider_model" | "provider_account_model" | "session",
+          groupBy: (args?.groupBy ?? "session") as import("../shared/types/turnUsage").AdeTurnUsageGroupBy,
           rows,
           burnRates: [],
           machines: [

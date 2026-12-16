@@ -188,28 +188,36 @@ export function lastHeardTurn(envelopes: readonly AgentChatEventEnvelope[]): {
   // cold thread through.
   let reported: Extract<AgentChatEvent, { type: "done" }> | null = null;
   let contextTokens: number | null | undefined;
-  let requestStartedAt: string | null = null;
+  let lastActiveAt: string | null = null;
   for (let index = envelopes.length - 1; index >= 0; index -= 1) {
-    if (heard && contextTokens !== undefined) break;
+    if (heard && contextTokens !== undefined && lastActiveAt) break;
     const envelope = envelopes[index]!;
     const event = envelope.event;
     if (!event) continue;
     if (startsNewProviderContext(event)) break;
-    if (contextTokens === undefined) contextTokens = measuredThreadTokens(event);
-    if (event.type !== "done" || heard) continue;
-    if (event.usage && !reported) reported = event;
-    const started = nonEmptyString(event.usage?.lastRequestStartedAt);
-    if (!requestStartedAt && started && Number.isFinite(Date.parse(started))) requestStartedAt = started;
-    // An earlier request clock would make this completion look older than
-    // it is. Keep searching only for a missing size, never another clock.
-    if (event.status === "completed" && typeof envelope.sequence === "number") {
+    const measured = measuredThreadTokens(event);
+    if (contextTokens === undefined) contextTokens = measured;
+    // Codex can report its only request measurement separately from done.
+    if (event.type === "codex_token_usage" && measured != null) lastActiveAt ??= envelope.timestamp;
+    if (event.type !== "done") continue;
+    // Local commands can finish without making a request. They advance
+    // the replay checkpoint, but only provider usage moves the cache clock.
+    const usage = event.usage;
+    const started = nonEmptyString(usage?.lastRequestStartedAt);
+    if (started && Number.isFinite(Date.parse(started))) lastActiveAt ??= started;
+    if (usage && (measured != null || (usage.requestCount ?? 0) > 0 || (usage.inputTokens ?? 0) > 0
+      || (usage.cacheReadTokens ?? 0) > 0 || (usage.cacheCreationTokens ?? 0) > 0 || (usage.outputTokens ?? 0) > 0)) {
+      reported ??= event;
+      lastActiveAt ??= envelope.timestamp;
+    }
+    if (!heard && event.status === "completed" && typeof envelope.sequence === "number") {
       heard = { envelope, event };
     }
   }
   if (!heard) return null;
   return {
     heardThroughSequence: heard.envelope.sequence!,
-    lastActiveAt: requestStartedAt ?? heard.envelope.timestamp,
+    lastActiveAt: lastActiveAt ?? heard.envelope.timestamp,
     contextTokens: contextTokens ?? null,
     lastDone: reported ?? heard.event,
   };

@@ -3,7 +3,10 @@ import type { CompactFirstOffer } from "../../../shared/compactFirst";
 import { StatusChip } from "../ui/notice";
 import { formatContextTokens } from "./usage/contextUsageModel";
 
-/** The threshold is an estimate. The provider reports a cache hit only after the next request. */
+/**
+ * Toggle compaction for the next send, or dismiss the offer until a new turn.
+ * The provider reports a cache hit only after the next request.
+ */
 export function CompactFirstChip({ offer, enabled, onToggle, onDismiss }: {
   offer: CompactFirstOffer;
   enabled: boolean;

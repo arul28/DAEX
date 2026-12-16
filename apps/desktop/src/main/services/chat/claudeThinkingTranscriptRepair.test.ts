@@ -158,10 +158,14 @@ describe("repairClaudeTranscriptFileAsync", () => {
 
   it("preserves interleaved tool calls on resume while separating a later request that reused the id", async () => {
     const file = path.join(dir, "parallel.jsonl");
-    const block = (requestId: string, index: number) => JSON.stringify({
+    const block = (requestId: string | undefined, index: number) => JSON.stringify({
       ...JSON.parse(assistant("msg_shared", `a${index}`, toolUse(`tool_${index}`, "Read"))),
       requestId,
     });
+    for (const pair of [[undefined, "first"], ["first", undefined]]) {
+      const fragments = [block(pair[0], 1), toolResult("u1", "tool_1"), block(pair[1], 2)];
+      expect(repairClaudeTranscriptLines(fragments).lines).toEqual(fragments);
+    }
     const parallel = [block("first", 1), toolResult("u1", "tool_1"), block("first", 2), toolResult("u2", "tool_2")];
     const original = parallel.join("\n") + "\n";
     fs.writeFileSync(file, original);
