@@ -67,13 +67,14 @@ export function createWarmIdleCompactionScheduler<TChat>(
 
   const fire = async (chat: TChat, fireAt: number, held: number): Promise<void> => {
     const sessionId = options.sessionIdOf(chat);
+    if (claims.get(sessionId) !== held) return;
     timers.delete(sessionId);
     if (Date.now() - fireAt > WARM_IDLE_COMPACT_MAX_LATE_MS) return;
-    // The same schedule read again: no turn since, same cache, still big.
-    const stillDue = (await options.compactAt(chat)) === fireAt;
-    if (!stillDue || claims.get(sessionId) !== held || !options.isIdle(chat)) return;
-    options.logger.info("agent_chat.warm_idle_compaction", { sessionId });
     try {
+      // A slow history read (or sleep during it) can outlast the cache.
+      const stillDue = (await options.compactAt(chat)) === fireAt;
+      if (!stillDue || claims.get(sessionId) !== held || Date.now() - fireAt > WARM_IDLE_COMPACT_MAX_LATE_MS || !options.isIdle(chat)) return;
+      options.logger.info("agent_chat.warm_idle_compaction", { sessionId });
       await options.compact(chat);
     } catch (error) {
       options.logger.warn("agent_chat.warm_idle_compaction_failed", { sessionId, error: getErrorMessage(error) });

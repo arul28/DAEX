@@ -13,7 +13,7 @@ import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { StringDecoder } from "node:string_decoder";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { markFeatureFound } from "../onboarding/featureFound";
-import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, warmIdleCompactAtMs } from "../../../shared/compactFirst";
+import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, startsNewProviderContext, warmIdleCompactAtMs } from "../../../shared/compactFirst";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import type { CtoAccountCopyRoutine } from "../../../shared/ctoAccountCopy";
 import {
@@ -16374,6 +16374,10 @@ export function createAgentChatService(args: {
       keepParkedThreads?: boolean;
     },
   ): void => {
+    // Thread meters must not follow a new conversation. Save a measured
+    // Claude lifetime only with the parked pointer that earned it.
+    managed.session.promptCache = null;
+    managed.session.codexTokenUsage = null;
     if (!options?.keepParkedThreads) dropParkedProviderThreads(managed, "thread_reset");
     if (options?.dropAcpConfigSnapshot) delete managed.session.acpConfigSnapshot;
     delete managed.session.threadId;
@@ -16418,6 +16422,8 @@ export function createAgentChatService(args: {
         delete next.parkedThreadResume;
       }
       delete next.threadId;
+      delete next.promptCache;
+      delete next.codexTokenUsage;
       delete next.sdkSessionId;
       delete next.forkFromSdkSessionId;
       delete next.forkResumeSessionAt;
@@ -22390,16 +22396,6 @@ export function createAgentChatService(args: {
   // by the next send before it relies on the thread holding the conversation.
   // ---------------------------------------------------------------------------
 
-  /** The events since the chat last moved provider: the current provider's own stint. */
-  const envelopesSinceLastProviderMove = (
-    envelopes: readonly AgentChatEventEnvelope[],
-  ): readonly AgentChatEventEnvelope[] => {
-    for (let index = envelopes.length - 1; index >= 0; index -= 1) {
-      if (envelopes[index]!.event?.type === "model_handoff") return envelopes.slice(index + 1);
-    }
-    return envelopes;
-  };
-
   /**
    * The folder a kept thread is filed under, as a comparison key: one folder
    * reached two ways (macOS `/var` and `/private/var`, a drive letter's case)
@@ -22542,7 +22538,7 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     const named = savedProviderThread(managed);
     if (!named) return skip("no_thread");
-    const heard = lastHeardTurn(envelopesSinceLastProviderMove(readTranscriptEnvelopes(managed, { includeBuffered: true })));
+    const heard = lastHeardTurn(readTranscriptEnvelopes(managed, { includeBuffered: true }));
     if (!heard) {
       // Resumed from a kept thread and left again before it finished a turn:
       // what it heard is still what the kept record says.
@@ -22567,6 +22563,7 @@ export function createAgentChatService(args: {
       historyGeneration: normalizeHistoryGeneration(managed.historyGeneration),
       contextTokens: heard.contextTokens,
       lastActiveAt: heard.lastActiveAt,
+      ...(provider === "claude" && managed.session.promptCache ? { promptCache: managed.session.promptCache } : {}),
       cacheTtlMs: parkedThreadCacheTtlMs({
         provider,
         model: managed.session.model,
@@ -22607,6 +22604,7 @@ export function createAgentChatService(args: {
     if (pointer.acpSessionId) managed.seededAcpSessionId = pointer.acpSessionId;
     if (pointer.museSessionId) managed.session.museSessionId = pointer.museSessionId;
     if (parked.provider === "claude") {
+      managed.session.promptCache = parked.promptCache ?? null;
       managed.claudeFreshThreadPending = false;
       mirrorClaudeSessionPointer(managed, pointer.sdkSessionId);
     }
@@ -22759,6 +22757,7 @@ export function createAgentChatService(args: {
     managed.pendingTranscriptReplay = fit.turnCount > 0 ? fit.text : null;
     managed.parkedThreadResume = null;
     if (managed.parkedProviderThreads) delete managed.parkedProviderThreads[provider];
+    if (provider === "claude") managed.session.promptCache = null;
     persistChatState(managed);
     logger.warn("agent_chat.parked_thread_resume_missed", {
       sessionId,
@@ -27967,6 +27966,9 @@ export function createAgentChatService(args: {
       for (let index = envelopes.length - 1; index >= 0; index -= 1) {
         const envelope = envelopes[index]!;
         const event = envelope.event as AgentChatEvent & Record<string, unknown>;
+        // A pointer from before a handoff or reset belongs to the old thread.
+        if (startsNewProviderContext(event)) break;
+        if (event.type === "codex_token_usage" && provider !== "codex") continue;
         const usage = event.type === "codex_token_usage" && event.usage && typeof event.usage === "object"
           ? event.usage as Record<string, unknown>
           : null;

@@ -10,7 +10,7 @@ export type CompactFirstChoice = { sessionId: string; value: boolean; dismissed?
 /**
  * State behind the "Compact first" chip for the selected chat.
  *
- * `idleWindowOpen` turns true once the chat's prompt cache has expired
+ * `idleWindowOpen` turns true once the chat reaches its estimated cache lifetime
  * (`compactFirstEligibleAtMs`: its lifetime, or an hour when unknown). The
  * user's choice covers one send: it is kept per chat with the turn end it was
  * made after, so a new turn end drops it and a visit to another chat does not.

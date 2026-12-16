@@ -570,7 +570,8 @@ another provider's command shows no action (`providerSupportsCommandBackgroundin
   marks `compactAtTokens`. The popover offers **Compact now** for Claude,
   Codex, Pi, OpenCode (when it lists `compact`) and local Cursor
   (`manualCompactAvailable`).
-- **Compact first:** when the prompt cache expired and context ≥ 200k tokens
+- **Compact first:** when the estimated cache lifetime has elapsed and
+  measured context is at least 200k tokens
   (`COMPACT_FIRST_MIN_TOKENS`, `shared/compactFirst.ts`), a chip offers to
   compact before the next send. `chat.send` carries `compactFirst: true`.
   Claude queues the message behind a `/compact` turn; others wait for the

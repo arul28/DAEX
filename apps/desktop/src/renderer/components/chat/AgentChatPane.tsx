@@ -26219,6 +26219,8 @@ function AgentChatPaneContent({
   // Cursor only on local chats, so a chat without it has nothing to run.
   const compactionOfferable = compactionIdleMode != null
     && (!manualCompactDependsOnChat(selectedProvider) || selectedSession?.manualCompactAvailable === true);
+  // The dial can fall back to turn totals. Only the thread measurements in
+  // compactFirstOffer can establish the size for an idle compaction.
   const measuredContextTokens = selectedUsageViewModel?.state === "measured" ? selectedUsageViewModel.usedTokens : null;
   // Below the early return, so no hook here. The idle check keeps the event scan off hot renders:
   // it only runs once a chat has sat its cache window out, when no deltas stream.
@@ -26227,7 +26229,7 @@ function AgentChatPaneContent({
   // (notes, open work and recent turns carried over) when a cold send would
   // re-read a big chat.
   const idleCompactOffer = compactionOfferable && !isPersistentIdentitySurface && compactFirst.idleWindowOpen && !turnActive && !pendingInput && pendingSteers.length === 0 && measuredContextTokens != null
-    ? compactFirstOffer({ provider: selectedProvider, model: selectedSession?.model, events: selectedEvents, contextTokens: measuredContextTokens, cache: selectedSession?.promptCache, idleMs: selectedSession?.compactFirstIdleMs, minTokens: selectedSession?.compactFirstMinTokens, mode: compactionIdleMode, now: compactFirst.now })
+    ? compactFirstOffer({ provider: selectedProvider, model: selectedSession?.model, events: selectedEvents, cache: selectedSession?.promptCache, idleMs: selectedSession?.compactFirstIdleMs, minTokens: selectedSession?.compactFirstMinTokens, mode: compactionIdleMode, now: compactFirst.now })
     : null;
   const compactFirstChoice = compactFirst.choice?.sessionId === selectedSessionId ? compactFirst.choice : null;
   const compactFirstEnabled = compactFirstChoice ? compactFirstChoice.value : selectedSession?.compactionIdleMode === "always";

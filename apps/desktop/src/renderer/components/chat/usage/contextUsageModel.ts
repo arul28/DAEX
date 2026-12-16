@@ -3,6 +3,7 @@ import type {
   AgentChatEventEnvelope,
   CodexThreadTokenUsage,
 } from "../../../../shared/types";
+import { startsNewProviderContext } from "../../../../shared/compactFirst";
 import { abbreviateTokenCount } from "../../../../shared/contextCompaction";
 
 /**
@@ -204,6 +205,14 @@ export function latestContextUsageInput(
 
   for (const envelope of events) {
     const event = envelope.event;
+    if (startsNewProviderContext(event)) {
+      current = null;
+      lastRuntimeWindow = null;
+      compactionProtected = false;
+      protectedCompactionTurnId = null;
+      turnsWithExactOccupancy.clear();
+      continue;
+    }
     if (event.type === "status" && event.turnStatus === "started"
       && compactionProtected && event.turnId
       && (!protectedCompactionTurnId || event.turnId !== protectedCompactionTurnId)) {

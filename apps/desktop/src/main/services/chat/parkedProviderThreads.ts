@@ -1,6 +1,6 @@
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatProvider } from "../../../shared/types/chat";
-import { claudePromptCacheTtlOfWrites, CLAUDE_PROMPT_CACHE_TTL_MS, type ClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
-import { compactFirstIdleMs } from "../../../shared/compactFirst";
+import { claudePromptCacheTtlOfWrites, CLAUDE_PROMPT_CACHE_TTL_MS, normalizeClaudePromptCache, type ClaudePromptCache, type ClaudePromptCacheTtl } from "../../../shared/claudePromptCache";
+import { compactFirstIdleMs, measuredThreadTokens, startsNewProviderContext } from "../../../shared/compactFirst";
 import { persistedPointerState } from "./providerThreadContinuity";
 
 /**
@@ -111,8 +111,10 @@ export type ParkedProviderThread = {
   contextTokens: number | null;
   /** When the thread's last model request ran: the prompt cache's clock. */
   lastActiveAt: string;
-  /** How long its prompt cache stays warm. Null: it does not expire. */
+  /** Idle threshold for replay. Null disables age-based replay. */
   cacheTtlMs: number | null;
+  /** Measured Claude cache only. The default lifetime is not a measurement. */
+  promptCache?: ClaudePromptCache;
   parkedAt: string;
 };
 
@@ -163,7 +165,6 @@ export function parkedThreadPointerFor(
   return ref ? { pointer, ref } : null;
 }
 
-/** The newest context meter reading in `envelopes`, in tokens. */
 /**
  * The end of the last turn this chat's current provider completed, and what
  * its last turn said about the thread: when its prompt cache was last used
@@ -186,34 +187,30 @@ export function lastHeardTurn(envelopes: readonly AgentChatEventEnvelope[]): {
   // and reading its silence as "unknown size, just used" would wave a large,
   // cold thread through.
   let reported: Extract<AgentChatEvent, { type: "done" }> | null = null;
-  let contextTokens: number | null = null;
+  let contextTokens: number | null | undefined;
   let requestStartedAt: string | null = null;
   for (let index = envelopes.length - 1; index >= 0; index -= 1) {
+    if (heard && contextTokens !== undefined) break;
     const envelope = envelopes[index]!;
     const event = envelope.event;
-    // The size is the newest reading of either kind: not every provider puts
-    // it on its `done` (Codex reports a separate context meter), and a turn
-    // that streamed a larger meter and then failed outdates an older `done`.
-    if (event?.type === "context_usage") {
-      const total = event.usage?.totalTokens;
-      if (contextTokens === null && typeof total === "number" && Number.isFinite(total) && total > 0) contextTokens = total;
-      continue;
-    }
-    if (event?.type !== "done") continue;
-    const usage = event.usage;
-    if (usage && !reported) reported = event;
-    if (contextTokens === null && typeof usage?.contextTokens === "number" && Number.isFinite(usage.contextTokens)) {
-      contextTokens = usage.contextTokens;
-    }
-    const started = nonEmptyString(usage?.lastRequestStartedAt);
+    if (!event) continue;
+    if (startsNewProviderContext(event)) break;
+    if (contextTokens === undefined) contextTokens = measuredThreadTokens(event);
+    if (event.type !== "done" || heard) continue;
+    if (event.usage && !reported) reported = event;
+    const started = nonEmptyString(event.usage?.lastRequestStartedAt);
     if (!requestStartedAt && started && Number.isFinite(Date.parse(started))) requestStartedAt = started;
-    if (!heard && event.status === "completed" && typeof envelope.sequence === "number") heard = { envelope, event };
+    // An earlier request clock would make this completion look older than
+    // it is. Keep searching only for a missing size, never another clock.
+    if (event.status === "completed" && typeof envelope.sequence === "number") {
+      heard = { envelope, event };
+    }
   }
   if (!heard) return null;
   return {
     heardThroughSequence: heard.envelope.sequence!,
     lastActiveAt: requestStartedAt ?? heard.envelope.timestamp,
-    contextTokens,
+    contextTokens: contextTokens ?? null,
     lastDone: reported ?? heard.event,
   };
 }
@@ -221,10 +218,9 @@ export function lastHeardTurn(envelopes: readonly AgentChatEventEnvelope[]): {
 /**
  * How long a kept thread's prompt cache stays warm.
  *
- * - Codex signed in with ChatGPT: never expires. OpenAI's Codex lead,
- *   2026-10-21: "for logged in users across Codex & Work we keep cache forever
- *   ... guaranteed to hit the cache". Not in the API docs; the API's own
- *   default is 30 minutes, which an API-key Codex keeps.
+ * - Signed-in Codex threads are retained regardless of age. This is a
+ *   continuity policy, not a guarantee of a hit on the next request.
+ *   API-key Codex uses the normal idle window.
  * - Claude: the lifetime its last turn's cache writes used (1 hour on a
  *   subscription, 5 minutes on an API key). A turn that only read the cache
  *   kept the lifetime the chat already knew (`knownClaudeTtl`); else 1 hour.
@@ -343,8 +339,10 @@ function normalizeParkedProviderThread(value: unknown): ParkedProviderThread | n
   ) {
     return null;
   }
+  const promptCache = provider === "claude" ? normalizeClaudePromptCache(record.promptCache) : null;
   return {
     provider,
+    ...(promptCache ? { promptCache } : {}),
     pointer: named.pointer,
     ref: named.ref,
     instanceId: record.instanceId,
