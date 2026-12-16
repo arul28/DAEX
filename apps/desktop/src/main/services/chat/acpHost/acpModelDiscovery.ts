@@ -35,7 +35,6 @@
  */
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import {
   createDynamicAcpModelDescriptor,
@@ -54,7 +53,7 @@ import { resolveAcpExecutable } from "../../ai/acpExecutables";
 import { pinnedToolNotReadyError } from "../../ai/pinnedProviderTools";
 import { prepareAcpProbeSpawnPlan } from "../../ai/acpProbeSpawnPlan";
 import { ACP_HANDSHAKE_TIMEOUT_MS, createAcpConnection, initializeAcpConnection } from "./acpConnection";
-import { openAcpProbeSession } from "./acpProbeSession";
+import { ensureAcpProbeCwd, openAcpProbeSession } from "./acpProbeSession";
 import { acpDialectFor } from "./acpDialects";
 import { ACP_EFFORT_LADDER } from "./acpDialects/shared";
 import { resolveAdeCacheFile } from "../../shared/adeCacheFile";
@@ -369,8 +368,7 @@ async function probeAcpModels(provider: Exclude<AcpModelProviderGroup, "devin">,
   const dialect = acpDialectFor(provider);
   // A throwaway cwd: agents that keep a session record per cwd file the probe
   // away from every project.
-  const cwd = path.join(os.tmpdir(), "ade-acp-model-probe");
-  await fs.promises.mkdir(cwd, { recursive: true });
+  const cwd = await ensureAcpProbeCwd();
   // Discovery runs ADE's pinned copy once it is on this machine; it never
   // starts that download (a model list read must not fetch hundreds of MB).
   const executable = resolveAcpExecutable(provider, { env });

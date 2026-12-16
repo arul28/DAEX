@@ -28,8 +28,8 @@
  * 1.5.32 on 2026-12-16)
  *
  * `fixtures/antigravity.initialize.json` holds the captured `initialize`
- * (1.5.32, 2026-12-16, Windows x64; the same as 1.5.30 but for the version): adds `promptCapabilities.audio: true`
- * (1.5.27), `sessionCapabilities.fork` (1.5.23), `mcpCapabilities.http: true`
+ * (1.5.32, 2026-12-16, Windows x64; the same as 1.5.30 but for the version).
+ * Since 1.5.20 it has gained `promptCapabilities.audio: true` (1.5.27), `sessionCapabilities.fork` (1.5.23), `mcpCapabilities.http: true`
  * in default single-process mode (1.5.26), and `_meta.antigravity.autoReview`
  * (1.5.25).
  *
@@ -54,10 +54,10 @@
  * 1.5.32 (checked signed in, 2026-12-16): an edit, a command, a subagent, a
  * steer and the terminal's trust dialog behave as before. A model picked with
  * no effort opens on Google's default for it (Gemini high, Claude medium;
- * before 1.5.31 always medium). It answers -32601 to ACP's `session/options`,
+ * before 1.5.31 always medium). agy answers -32601 to ACP's `session/options`,
  * `auth/status`, `session/set_title` and `session/delete`, so the model list
  * and the sign-in check read one saved session (`acpProbeSession.ts`). Before
- * it, an `--add-dir` folder that sorted ahead of the launch folder became the
+ * 1.5.32, an `--add-dir` folder that sorted ahead of the launch folder became the
  * terminal's main folder.
  *
  * 1. ACP v1 (1.5.32). `authMethods`: oauth-personal, gemini-api-key,

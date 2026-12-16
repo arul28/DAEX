@@ -273,7 +273,7 @@ export class AcpProbeLimitError extends Error {
  * Ask one ACP agent whether it can authenticate.
  *
  * The probe never sends a prompt: `initialize` proves the binary runs and
- * speaks the protocol, and `session/new` proves the credential is live.
+ * speaks the protocol, and an opened session proves the sign-in.
  * `authenticate` is a fallback for agents that still need it after session/new
  * fails as auth. An agent that answers `-32601` to `authenticate` in that
  * fallback is still unsigned-in, because session/new already failed.
@@ -353,10 +353,10 @@ export async function probeAcpProviderAuth(
       const advertised = response.authMethods ?? [];
       const methodId = dialect.authProbe.methodId ?? advertised[0]?.id ?? null;
 
-      // `session/new` is the real gate. Qwen 0.24.0 advertises `openai` and
+      // Opening a session is the real gate. Qwen 0.24.0 advertises `openai` and
       // `openai-responses`, and answers `authenticate` with "Missing API key" even when the key
       // already lives in settings.json — that RPC is how you *submit* a key,
-      // not how you prove one is present. A successful session/new is enough.
+      // not how you prove one is present. An opened session is enough.
       try {
         await openAcpProbeSession({
           connection,

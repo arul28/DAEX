@@ -6,14 +6,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /** An agent that keeps every session it opens, as agy does. */
 function keepingAgent() {
   const saved: string[] = [];
-  const state = { signedIn: true, hang: false };
+  const state = { signedIn: true, hang: false, crash: false };
   const request = async (method: string, params?: unknown): Promise<never> => {
     // Loaded per call: a "restart" reloads the modules, error classes included.
-    const { AcpRequestTimeoutError, AcpRpcError } = await import("./acpConnection");
+    const { AcpConnectionClosedError, AcpRequestTimeoutError, AcpRpcError } = await import("./acpConnection");
     const answer = (sessionId: string) => ({ sessionId, models: { availableModels: [] } }) as never;
     if (state.hang) throw new AcpRequestTimeoutError(method, 1);
     const sessionId = (params as { sessionId?: string }).sessionId;
     if (method === "session/resume") {
+      if (state.crash) throw new AcpConnectionClosedError("antigravity exited (code 2, signal none)");
       if (sessionId && saved.includes(sessionId)) {
         if (!state.signedIn) throw new AcpRpcError(method, { code: -32000, message: "Authentication required" });
         return answer(sessionId);
@@ -24,7 +25,8 @@ function keepingAgent() {
     saved.push(`session-401-${saved.length}`);
     return answer(saved.at(-1)!);
   };
-  return { saved, state, connection: { request } };
+  const readStartupTrace = () => ({ exitCode: state.crash ? 2 : null, exitSignal: null });
+  return { saved, state, connection: { request, readStartupTrace } };
 }
 
 let home: string;
@@ -68,9 +70,24 @@ describe("openAcpProbeSession", () => {
     agent.saved.length = 0;
 
     await probe(agent);
+    vi.resetModules();
     await probe(agent);
 
     expect(agent.saved).toHaveLength(1);
+  });
+
+  it("gives up a session that takes the agent down, for one new session", async () => {
+    const agent = keepingAgent();
+    await probe(agent);
+    agent.state.crash = true;
+    await expect(probe(agent)).rejects.toThrow("exited");
+    agent.state.crash = false;
+    vi.resetModules();
+
+    await probe(agent);
+    await probe(agent);
+
+    expect(agent.saved).toHaveLength(2);
   });
 
   it("opens one replacement when the saved id cannot be updated", async () => {

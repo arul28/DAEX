@@ -616,7 +616,7 @@ export type AcpAuthProbe = {
   /**
    * False when the probe must never send `authenticate`: every method the
    * agent advertises is an interactive browser sign-in (Antigravity), so the
-   * probe only checks `session/new`.
+   * probe only opens a session.
    */
   probeMayAuthenticate?: boolean;
   /** Environment keys that also authenticate the provider. */

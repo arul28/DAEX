@@ -554,7 +554,8 @@ effort.
 
 - **Picker list.** `acpModelDiscovery.ts` warms each downloaded, signed-in
   provider in the background (`initialize`, `session/new`, `session/close`, no
-  prompt; `devin models list` for Devin), one at a time, cached in
+  prompt; Antigravity reopens its saved probe session; `devin models list` for
+  Devin), one at a time, cached in
   `userData/acp-model-catalog-cache.json` for 6 h; failures retry after 5 min.
   It probes only pins already on disk. With a live list, `modelRegistry.ts`
   serves exactly it (curated rows keep their metadata; unnamed curated rows are

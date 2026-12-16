@@ -9,12 +9,17 @@
  * answers with the same models, options and `_meta` as `session/new` and adds
  * nothing (agy 1.5.32, also with several processes on the same session).
  *
- * Only `session/new` judges the sign-in. A refused resume says nothing a
- * caller may read: agy's words carry the session id, whose digits can look
- * like an HTTP status (`isAcpAuthError` matches "401"). So any refusal goes on
- * to `session/new`, which a signed-out agent refuses without saving anything.
- * A timeout or a dead process ends the probe: opening another session then
- * would be the blank conversation this avoids.
+ * A resume that works proves the sign-in as `session/new` does: agy 1.5.32
+ * refuses both when signed out or with no API key, and accepts both offline or
+ * with a wrong key. Only `session/new` may report signed out, though. A refused
+ * resume carries the session id in agy's words, and its digits can look like
+ * an HTTP status (`isAcpAuthError` matches "401"). So any refusal goes on to
+ * `session/new`, which a signed-out agent refuses without saving anything.
+ *
+ * A timeout ends the probe and keeps the session: opening another would be the
+ * blank conversation this avoids. An agent that exits during the resume ends
+ * the probe too, but the session is given up, as `acpSession.ts` does for a
+ * chat's, so the next probe opens one new session instead of crashing again.
  */
 
 import fs from "node:fs";
@@ -23,6 +28,8 @@ import path from "node:path";
 
 import { getMachineMainLogger } from "../../logging/machineLogger";
 import { resolveAdeCacheFile } from "../../shared/adeCacheFile";
+import { getErrorMessage } from "../../shared/utils";
+import { withDeadline } from "../../shared/withTimeout";
 import { writeFileAtomicAsync } from "../../state/durableFile";
 import { AcpRequestTimeoutError, AcpRpcError, type AcpConnection } from "./acpConnection";
 import type { AcpDialect } from "./acpHostTypes";
@@ -32,8 +39,20 @@ type ProbeSessionResult = Record<string, unknown> | null;
 
 /** Session ids this process opened, for when the file cannot be written. */
 const remembered = new Map<string, string>();
+/** Sessions that took the agent down. Kept here too, for when the file cannot be written. */
+const crashed = new Set<string>();
 /** The `session/new` running now, per provider: a second probe waits and reuses its session. */
 const opening = new Map<string, Promise<unknown>>();
+
+/** With less time than this left, an answer would come too late to save the new session's id. */
+const MIN_OPEN_MS = 1_000;
+
+/** The folder of a probe's session: it belongs to no project, whichever one asked. */
+export async function ensureAcpProbeCwd(): Promise<string> {
+  const cwd = path.join(os.tmpdir(), "ade-acp-model-probe");
+  await fs.promises.mkdir(cwd, { recursive: true });
+  return cwd;
+}
 
 function storeFile(): string {
   return resolveAdeCacheFile("acp-probe-sessions.json");
@@ -46,37 +65,26 @@ async function readStored(): Promise<Record<string, string>> {
     return Object.fromEntries(
       Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0),
     );
-  } catch {
+  } catch (error) {
+    // Not written yet is the normal first run; a locked or broken file is not.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      getMachineMainLogger().warn("ai.acp_probe_session.read_failed", { error: getErrorMessage(error).slice(0, 300) });
+    }
     return {};
   }
 }
 
-async function storeSession(provider: string, sessionId: string): Promise<void> {
-  remembered.set(provider, sessionId);
+/** Saves the provider's probe session, or forgets it (null). */
+async function storeSession(provider: string, sessionId: string | null): Promise<void> {
+  if (sessionId) remembered.set(provider, sessionId);
+  else remembered.delete(provider);
   try {
     const file = storeFile();
+    const { [provider]: _previous, ...others } = await readStored();
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
-    await writeFileAtomicAsync(file, JSON.stringify({ ...(await readStored()), [provider]: sessionId }));
+    await writeFileAtomicAsync(file, JSON.stringify(sessionId ? { ...others, [provider]: sessionId } : others));
   } catch (error) {
-    getMachineMainLogger().warn("ai.acp_probe_session.save_failed", {
-      provider,
-      error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
-    });
-  }
-}
-
-/** Waits for another probe's `session/new`, whatever its outcome, up to `timeoutMs`. */
-async function waitForOpening(running: Promise<unknown>, timeoutMs: number): Promise<void> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    await Promise.race([
-      running.catch(() => undefined),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new AcpRequestTimeoutError(ACP_METHOD.sessionNew, timeoutMs)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
+    getMachineMainLogger().warn("ai.acp_probe_session.save_failed", { provider, error: getErrorMessage(error).slice(0, 300) });
   }
 }
 
@@ -86,7 +94,7 @@ async function waitForOpening(running: Promise<unknown>, timeoutMs: number): Pro
  * rejects as `connection.request` does.
  */
 export async function openAcpProbeSession(args: {
-  connection: Pick<AcpConnection, "request">;
+  connection: Pick<AcpConnection, "request" | "readStartupTrace">;
   dialect: Pick<AcpDialect, "providerId" | "probeReusesSession">;
   agentCapabilities: AcpAgentCapabilities | null | undefined;
   /** Working directory of a session that is not reused. */
@@ -105,17 +113,16 @@ export async function openAcpProbeSession(args: {
   }
 
   const provider = dialect.providerId;
-  // The saved session belongs to no project, whichever one asked first.
-  const cwd = path.join(os.tmpdir(), "ade-acp-model-probe");
-  await fs.promises.mkdir(cwd, { recursive: true });
+  const cwd = await ensureAcpProbeCwd();
+  const outOfTime = (): Error => new AcpRequestTimeoutError(ACP_METHOD.sessionNew, args.timeoutMs);
   const refused = new Set<string>();
   for (;;) {
     const running = opening.get(provider);
-    if (running) await waitForOpening(running, left());
+    if (running) await withDeadline(running.catch(() => undefined), left(), outOfTime);
     // This process's own session first: a file that can be read but not written
     // keeps naming a dead one, which would open a new session on every probe.
     const sessionId = [remembered.get(provider), (await readStored())[provider]]
-      .find((id) => id !== undefined && !refused.has(id));
+      .find((id) => id !== undefined && !refused.has(id) && !crashed.has(id));
     if (sessionId) {
       try {
         const resumed = await connection.request<ProbeSessionResult>(
@@ -125,12 +132,23 @@ export async function openAcpProbeSession(args: {
         );
         return { ...resumed, sessionId };
       } catch (error) {
-        if (!(error instanceof AcpRpcError)) throw error;
+        if (!(error instanceof AcpRpcError)) {
+          // An exit of its own, not DAEX closing the connection (a cancelled
+          // sign-in), which rejects before the process has an exit to report.
+          const { exitCode, exitSignal } = connection.readStartupTrace();
+          if (exitCode !== null || exitSignal !== null) {
+            crashed.add(sessionId);
+            await storeSession(provider, null);
+            getMachineMainLogger().warn("ai.acp_probe_session.crashed", { provider, exitCode, exitSignal });
+          }
+          throw error;
+        }
         refused.add(sessionId);
         continue;
       }
     }
     if (opening.has(provider)) continue;
+    if (left() < MIN_OPEN_MS) throw outOfTime();
     const open = (async () => {
       const created = await connection.request<ProbeSessionResult>(
         ACP_METHOD.sessionNew,

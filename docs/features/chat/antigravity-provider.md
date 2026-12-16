@@ -151,9 +151,12 @@ groups on 2026-12-11. Re-verify when the pin moves.
   failure backoff and the person's Refresh as for every ACP provider). Close
   does not delete and there is no ACP delete, so agy keeps every session, even
   an empty one, in its own history. The model list read, the sign-in check and
-  the check that ends a sign-in therefore share one saved session per DAEX
-  install (`acpProbeSession.ts`, id in `acp-probe-sessions.json`), reopened
-  with `session/resume`; DAEX's import skips it, as it has no prompt. The same answer reports every model's full ids under
+  the check that ends a sign-in therefore share one saved session
+  (`acpProbeSession.ts`, id in `acp-probe-sessions.json`), reopened with
+  `session/resume`. Each DAEX data folder keeps its own, so a computer with
+  Stable and Beta has two. A session that takes agy down is given up for a new
+  one. DAEX's import skips them, as they have no prompt. The `session/new` or
+  `session/resume` answer also reports every model's full ids under
   `models.availableModels` (`claude-opus-5-5-high`); `antigravityModelEfforts`
   reads each model's levels from them, so a model has its effort picker
   before it is selected (Gemini 4 Carbon stops at high, an Orchestrator takes
@@ -562,8 +565,8 @@ Settings › Providers › Antigravity (also the chat sign-in card and first-run
 rail), on the machine the page shows. Actions `ai.antigravitySignInStatus`,
 `…Start`, `…Complete`, `…Cancel` are remote-reachable; preload takes `pin` via
 `callPinnedOrBoundRuntimeActionOr`; the panel passes
-`useSettingsMachineScope().pin`. Every method ends with a `session/new` that
-proves the login; a flow times out after 5 min.
+`useSettingsMachineScope().pin`. Every method ends by opening the probe session,
+which proves the login; a flow times out after 5 min.
 
 | Method | What DAEX does |
 |---|---|
