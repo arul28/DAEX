@@ -1,7 +1,7 @@
 import type { AdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import type { CloudWaitUntil } from "./analytics";
 import { sendOwnerAlert } from "./blocks";
-import { barLimitMicros, barReportLine, holdAllowance, releaseHold, settleHold, usdMicros, type AllowanceHold } from "./freeModelsBar";
+import { barLimitMicros, barReportLine, holdAllowance, parkHold, parkedHolds, releaseHold, settleHold, usdMicros, type AllowanceHold } from "./freeModelsBar";
 import { ALL, type GravityEnv } from "./gravity";
 import { utcDay } from "./plans";
 import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettingValue, type CloudSettings } from "./settings";
@@ -27,9 +27,11 @@ import { attachmentSize, imagesOnly, textOnly, withAttachmentNotes } from "./fre
  * Money is bounded by the account's daily bar (`freeModelsBar.ts`): the call
  * holds an estimate of its cost before it goes, and is settled to its real
  * cost when it ends. A call the upstream refused, or a stream that broke
- * before its answer began, gives the hold back; a plain call whose answer was
- * lost, or an answered call that could not be counted, keeps it (its work may
- * have been done). There is no limit for every account together: the owner
+ * before its answer began, gives the hold back. An answer that ended without
+ * its cost (the person stopped it) is settled by the minute cron from the
+ * upstream's own record (`settleStoppedCalls`). A plain call whose answer was
+ * lost, or an answered call that could not be counted, keeps its hold (its
+ * work may have been done). There is no limit for every account together: the owner
  * gets one email a day when that passes `free_models_fallback_daily_usd`.
  */
 
@@ -83,6 +85,14 @@ const USUAL_ANSWER_TOKENS = 8_000;
  * call Gravity can't answer starts a new stretch.
  */
 export const FALLBACK_STICKY_MS = 10 * 60_000;
+/**
+ * OpenRouter's record of a stopped answer is ready 10 to 60 seconds after it
+ * (measured 2026-12-15). One still missing after this long was never billed.
+ */
+const RECORD_WAIT_MS = 10 * 60_000;
+/** Records one tick of the minute cron reads. */
+const RECORDS_PER_TICK = 50;
+const RECORD_TIMEOUT_MS = 5_000;
 /** After the upstream refused DAEX's key or its credit, calls skip the fallback this long. */
 const KEY_REFUSED_PAUSE_MS = 15 * 60_000;
 const KEY_REFUSED_AT = "free_models_fallback_refused_at";
@@ -124,13 +134,15 @@ export function fallbackCeilingLabel(env: GravityEnv): string {
 
 /**
  * What a call may cost, in micros, held before it goes: its text at
- * `BYTES_PER_TOKEN`, its images, and a usual answer, at the price ceiling with
- * nothing cached. The output limit isn't used: it is many times a usual
- * answer, and holding that much would refuse people with a third of their day
- * left. The settle corrects it either way.
+ * `BYTES_PER_TOKEN` and its images, at the price ceiling with nothing cached,
+ * and a usual answer, or the longest it may write. The longest is many times
+ * a usual one: holding it for a call alone would refuse people with a third
+ * of their day left, so it is held only beside other running calls
+ * (`holdAllowance`). The settle corrects it either way.
  */
-function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxTokens: number }): number {
-  return Math.ceil(sent.inputTokens * prices.prompt + Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS) * prices.completion);
+function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxTokens: number }): { usual: number; most: number } {
+  const withAnswer = (tokens: number) => Math.ceil(sent.inputTokens * prices.prompt + tokens * prices.completion);
+  return { usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)), most: withAnswer(sent.maxTokens) };
 }
 
 /** The call ended: its hold becomes `realMicros`. The owner hears once a day when every account together passed the amount set. */
@@ -138,6 +150,49 @@ async function settleFallback(env: GravityEnv, hold: AllowanceHold, alias: strin
   const all = await settleHold(env, hold, alias, realMicros, settings, now, waitUntil);
   const warnAt = usdMicros(settings.free_models_fallback_daily_usd);
   if (all >= warnAt) await alertSpend(env, hold.day, all, warnAt, now, waitUntil);
+}
+
+/** The upstream's id of an answer, to read its cost later (`settleStoppedCalls`). */
+const generationIdOf = (answer: Response): string | null => {
+  const id = answer.headers.get("x-generation-id");
+  return id && /^[\w-]{1,120}$/.test(id) ? id : null;
+};
+
+/** What the upstream billed for an answer, in micros; null: it has no record of it (yet). Throws when it couldn't say. */
+async function billedMicros(env: GravityEnv, generationId: string): Promise<number | null> {
+  const answer = await fetch(`${FALLBACK_BASE}/generation?id=${encodeURIComponent(generationId)}`, {
+    headers: { authorization: `Bearer ${env.OPENROUTER_FREE_MODELS_KEY!.trim()}`, accept: "application/json" },
+    signal: AbortSignal.timeout(RECORD_TIMEOUT_MS),
+  });
+  if (answer.status === 404) return null;
+  const cost = answer.ok ? ((await answer.json()) as { data?: { total_cost?: unknown } }).data?.total_cost : undefined;
+  if (typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) throw new Error(`record answered ${answer.status} with no cost`);
+  return costMicros(cost);
+}
+
+/**
+ * The minute cron: each answer that ended without its cost, settled to what
+ * the upstream billed for it. With no record after `RECORD_WAIT_MS` it was
+ * never billed, and costs nothing; while the upstream can't say, it waits as
+ * long, then counts at its guess.
+ */
+export async function settleStoppedCalls(env: GravityEnv, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+  if (!keySet(env)) return;
+  const parked = await parkedHolds(env, RECORDS_PER_TICK);
+  if (!parked.length) return;
+  const settings = await readCloudSettings(env);
+  await Promise.all(parked.map(async (hold) => {
+    const waited = now - hold.stoppedAt >= RECORD_WAIT_MS;
+    let micros: number | null;
+    try {
+      micros = (await billedMicros(env, hold.generationId)) ?? (waited ? 0 : null);
+    } catch (error) {
+      if (!waited) return;
+      reportCloudFailure("cloud.free_models.record_unread", { message: error instanceof Error ? error.message : "unknown" });
+      micros = hold.micros;
+    }
+    if (micros !== null) await settleFallback(env, hold, hold.alias, micros, settings, now, waitUntil);
+  }));
 }
 
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(2)}`;
@@ -229,6 +284,9 @@ function fallbackFetch(env: GravityEnv, json: string, stream: boolean, signal: A
   });
 }
 
+/** A cost the upstream states in dollars, in micros, rounded up. */
+const costMicros = (usd: number): number => Math.ceil(Math.round(usd * 1e9) / 1_000);
+
 /**
  * A call's real cost in micros: the cost the upstream reported in its usage
  * (`usage.cost`, dollars), or with none its tokens at the price ceiling.
@@ -237,7 +295,7 @@ function fallbackFetch(env: GravityEnv, json: string, stream: boolean, signal: A
  * and tool calls; a plain answer's whole body) as tokens, at the ceiling.
  */
 function realCostMicros(prices: FallbackPrices, usage: Record<string, unknown> | null, sent: { inputTokens: number; answerBytes: number }): number {
-  if (usage && typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) return Math.ceil(Math.round(usage.cost * 1e9) / 1_000);
+  if (usage && typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) return costMicros(usage.cost);
   if (usage) {
     reportCloudFailure("cloud.free_models.cost_missing", { model: prices.model });
     return Math.ceil(tokenCount(usage.prompt_tokens ?? usage.input_tokens) * prices.prompt + tokenCount(usage.completion_tokens ?? usage.output_tokens) * prices.completion);
@@ -393,10 +451,15 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
   `).bind(now - FALLBACK_STICKY_MS, now, call.userId, call.chatId).run().catch((error: unknown) => {
     reportCloudFailure("cloud.free_models.fallback_stretch_failed", { message: error instanceof Error ? error.message : "unknown" });
   });
-  // The hold becomes the call's real cost, and its tokens count as any call's. Its usage never rides on
-  // the chat's next card: that is Gravity's own calls' usage only.
+  // The hold becomes the call's real cost, and its tokens count as any call's. An answer that ended without its
+  // cost waits for the upstream's record of it. Its usage never rides on the chat's next card: that is Gravity's
+  // own calls' usage only.
+  const generationId = generationIdOf(answer);
   const ended = (usage: Record<string, unknown> | null, answerBytes: number) => call.keep((async () => {
-    await settleFallback(env, hold, model.alias, realCostMicros(prices, usage, { inputTokens: sent.inputTokens, answerBytes }), call.limits.settings, Date.now(), defer)
+    const micros = realCostMicros(prices, usage, { inputTokens: sent.inputTokens, answerBytes });
+    await (!usage && generationId
+      ? parkHold(env, hold, model.alias, generationId, micros, Date.now())
+      : settleFallback(env, hold, model.alias, micros, call.limits.settings, Date.now(), defer))
       .catch((error: unknown) => {
         // The hold stays, and counts as spent at its estimate.
         reportCloudFailure("cloud.free_models.settle_failed", { message: error instanceof Error ? error.message : "unknown" });
@@ -409,7 +472,9 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
   try {
     text = await answer.text();
   } catch (error) {
-    // The work was done and its answer lost: the hold stays, and counts as spent. The person stopped it, or hears it failed.
+    // The work was done and its answer lost: it waits for the upstream's record, or with none the hold stays, and
+    // counts as spent. The person stopped it, or hears it failed.
+    if (generationId) await ended(null, 0);
     if (call.signal?.aborted) return { kind: "cancelled" };
     reportCloudFailure("cloud.free_models.fallback_body_failed", { message: error instanceof Error ? error.message : "unknown" });
     return { kind: "unavailable" };

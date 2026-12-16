@@ -187,7 +187,7 @@ async function freeRowsFor(env: GravityEnv, userId: string): Promise<{ freeRows:
   try {
     const settings = await readCloudSettings(env);
     if (!(await inferenceReaches(env, userId, await inferenceSwitch(env, settings)))) return { freeRows: "zen", offered: NONE_OFFERED };
-    return { freeRows: "all", offered: new Set((await offeredFreeModels(env, userId, settings)).map((model) => model.alias)) };
+    return { freeRows: "all", offered: new Set((await offeredFreeModels(env, userId, settings, Date.now())).map((model) => model.alias)) };
   } catch (error) {
     reportCloudFailure("cloud.models.free_switch_unreadable", { message: error instanceof Error ? error.message : "unknown" });
     return { freeRows: "zen", offered: NONE_OFFERED };

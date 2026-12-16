@@ -21,6 +21,7 @@ import {
   clientIp,
   clientUa,
   countStatement,
+  countOf,
   countUnder,
   gravitySessionId,
   hashedEmailFor,
@@ -216,7 +217,7 @@ export async function routeFreeModels(request: Request, path: string, env: Gravi
   }
   if (path === CLOUD_PATHS.freeModelsModels) {
     if (request.method !== "GET") return openAiError("not_found", "Use GET for the model list.", 404);
-    return handleModels(env, userId);
+    return handleModels(env, userId, now);
   }
   if (path === CLOUD_PATHS.freeModelsConsent || path === CLOUD_PATHS.freeModelsSeen) {
     const allowed = path === CLOUD_PATHS.freeModelsConsent ? "PUT" : "POST";
@@ -248,9 +249,9 @@ async function ownKeyReaches(env: GravityEnv, userId: string, settings: CloudSet
   return settings.free_models_own_key === "all" || isTester(env, userId);
 }
 
-/** The DAEX Free Models this account is offered: each one has a host it may use now. */
-export async function offeredFreeModels(env: GravityEnv, userId: string, settings: CloudSettings): Promise<AdeFreeModel[]> {
-  const ownKey = await ownKeyReaches(env, userId, settings);
+/** The DAEX Free Models this account is offered: each one has a host it may use now, and that answers (not a refused key). */
+export async function offeredFreeModels(env: GravityEnv, userId: string, settings: CloudSettings, now: number): Promise<AdeFreeModel[]> {
+  const ownKey = (await ownKeyReaches(env, userId, settings)) && (await fallbackLimits(env, now, settings)) !== null;
   return ADE_FREE_MODELS.filter((model) => GRAVITY_MODELS[model.alias] || (ownKey && servedOnOwnKey(model.alias)));
 }
 
@@ -265,7 +266,7 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
   const outside = outsideInferenceCountries(env, who.country);
   const [locked, meter, offered, bar] = await Promise.all([
-    freeModelsLockOf(env, account), readFreeModelMeter(env, userId), offeredFreeModels(env, userId, settings), readFreeModelsBar(env, userId, settings, now),
+    freeModelsLockOf(env, account), readFreeModelMeter(env, userId), offeredFreeModels(env, userId, settings, now), readFreeModelsBar(env, userId, settings, now),
   ]);
   const throttle = throttleOf(meter, now);
   return {
@@ -367,12 +368,12 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
 }
 
 /** `GET /v1/models`: the ADE Free Models by the names OpenCode calls them. */
-async function handleModels(env: GravityEnv, userId: string): Promise<Response> {
+async function handleModels(env: GravityEnv, userId: string, now: number): Promise<Response> {
   const settings = await readCloudSettings(env);
   if (!(await inferenceReaches(env, userId, await inferenceSwitch(env, settings)))) return refusal("free_models_off");
   return json({
     object: "list",
-    data: (await offeredFreeModels(env, userId, settings)).map((model) => ({ id: model.alias, object: "model", created: 0, owned_by: "ade-free" })),
+    data: (await offeredFreeModels(env, userId, settings, now)).map((model) => ({ id: model.alias, object: "model", created: 0, owned_by: "ade-free" })),
   });
 }
 
@@ -498,8 +499,9 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const noRoom = async (): Promise<Response> => (barEmpty(await readFreeModelsBar(env, userId, settings, Date.now()))
     ? refuse("free_models_limit", DAY_USED_MESSAGE)
     : untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now));
-  /** Takes the call's place at Gravity: every account's minute there, then the account's own day there. */
+  /** Takes the call's place at Gravity: every account's minute there, and the account's own day there. A used-up day takes none of the minute. */
   const takeGravity = async (): Promise<"ok" | "minute" | "day"> => {
+    if ((await countOf(env, day, userId, "fm_gravity")) >= GRAVITY_DAILY_REQUESTS) return "day";
     if (!(await takeRequest(env, ALL, "free_models_all", now))) return "minute";
     return (await countUnder(env, day, userId, "fm_gravity", GRAVITY_DAILY_REQUESTS)) ? "ok" : "day";
   };
@@ -519,6 +521,8 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       meterCallStatement(env, userId, now),
     ]);
   };
+  /** DAEX's key refused this call for room on the account's bar alone. */
+  let ownKeyFull = false;
   const viaFallback = async (gravity: FallbackCall["gravity"], count: () => Promise<void>): Promise<Response | null> => {
     const callLimits = await fallbackLimitsForCall();
     if (!callLimits) return null;
@@ -529,7 +533,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     });
     if (!result) return null;
     // Gravity may still take the call; a model with no other upstream says why.
-    if (result.kind === "no_room") return gravity === "never" ? noRoom() : null;
+    if (result.kind === "no_room") {
+      ownKeyFull = true;
+      return gravity === "never" ? noRoom() : null;
+    }
     if (result.kind === "answer") return result.response;
     if (result.kind === "cancelled") return openAiError("cancelled", "The request was cancelled.", 499);
     if (result.kind === "unavailable") return refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
@@ -561,10 +568,14 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const place = await takeGravity();
   // Every account's minute is Gravity's capacity: with nowhere else to go, the call waits.
   if (place === "minute") return (await fallbackAfterGravity("busy", countCall)) ?? busy();
-  // The account's day at Gravity: its other calls run on DAEX's key, off the same bar.
+  // The account's day at Gravity: its other calls run on DAEX's key, off the same bar. Only a full bar is worth a wait.
   if (place === "day") {
-    return (await fallbackAfterGravity("failed", countCall))
-      ?? ((await fallbackLimitsForCall()) ? noRoom() : refuse("free_models_limit", DAY_USED_MESSAGE, undefined, { scope: "gravity_daily" }));
+    const answer = await fallbackAfterGravity("failed", countCall);
+    if (answer) return answer;
+    if (ownKeyFull) return noRoom();
+    return (await fallbackLimitsForCall())
+      ? refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" })
+      : refuse("free_models_limit", DAY_USED_MESSAGE, undefined, { scope: "gravity_daily" });
   }
   await countCall();
 

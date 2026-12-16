@@ -20,6 +20,8 @@ import { tokenCount } from "./freeModelsStream";
  * last of the bar: a call goes only while what is spent and held is under the
  * limit, and the day can pass it by about one call's cost. The bar a person
  * sees counts spent money, and a hold only once it is too old to be running.
+ * A call that ended without its cost (the person stopped it) keeps its hold
+ * until the upstream's own record of it is ready (`parkHold`).
  */
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -30,7 +32,9 @@ const HOLD_STALE_MS = 15 * 60_000;
 const BAR_STEPS = [50, 80, 100] as const;
 
 export type FreeModelsBar = { day: string; usedMicros: number; limitMicros: number };
-export type AllowanceHold = { id: string; day: string; userId: string; micros: number };
+export type AllowanceHold = { id: string; day: string; userId: string };
+/** A hold whose call ended without its cost, with the upstream's id of that answer. */
+export type ParkedHold = AllowanceHold & { micros: number; alias: string; generationId: string; stoppedAt: number };
 
 export const usdMicros = (usd: string): number => Math.round(Number(usd) * 1_000_000);
 
@@ -56,25 +60,43 @@ export function usageOfBar(bar: FreeModelsBar): CloudFreeModelsUsage {
 }
 
 /**
- * Holds `micros` of the account's day for a call about to go, or null when
- * what is spent and held already fills it. One statement, so two calls at
- * once never both read the same room.
+ * Holds part of the account's day for a call about to go, or null when what
+ * is spent and held already fills it: `usual`, what such a call costs, or
+ * `most`, the most it can, while another call of the account runs, so many
+ * at once can't each cost more than they held. One statement, so two calls
+ * at once never both read the same room.
  */
-export async function holdAllowance(env: GravityEnv, userId: string, micros: number, limitMicros: number, now: number): Promise<AllowanceHold | null> {
+export async function holdAllowance(env: GravityEnv, userId: string, cost: { usual: number; most: number }, limitMicros: number, now: number): Promise<AllowanceHold | null> {
   const day = utcDay(now);
   const id = crypto.randomUUID();
   const result = await env.DB.prepare(`
     insert into cloud_free_model_holds (id, day, user_id, micros, created_at)
-    select ?1, ?2, ?3, ?4, ?5
+    select ?1, ?2, ?3, case when exists (
+      select 1 from cloud_free_model_holds where day = ?2 and user_id = ?3 and stopped_at is null and created_at >= ?7
+    ) then ?8 else ?4 end, ?5
     where coalesce((select micros + gravity_micros from cloud_free_model_spend where day = ?2 and user_id = ?3), 0)
       + coalesce((select sum(micros) from cloud_free_model_holds where day = ?2 and user_id = ?3), 0) < ?6
-  `).bind(id, day, userId, micros, now, limitMicros).run();
-  return (result.meta?.changes ?? 0) > 0 ? { id, day, userId, micros } : null;
+  `).bind(id, day, userId, cost.usual, now, limitMicros, now - HOLD_STALE_MS, cost.most).run();
+  return (result.meta?.changes ?? 0) > 0 ? { id, day, userId } : null;
 }
 
 /** The call did no work: its hold goes back. */
 export async function releaseHold(env: GravityEnv, hold: AllowanceHold): Promise<void> {
   await env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id).run();
+}
+
+/** The call ended without its cost: its hold stays, at the best guess, until the upstream's record of the answer says what it was. */
+export async function parkHold(env: GravityEnv, hold: AllowanceHold, alias: string, generationId: string, guessMicros: number, now: number): Promise<void> {
+  await env.DB.prepare("update cloud_free_model_holds set micros = ?, alias = ?, generation_id = ?, stopped_at = ? where id = ?")
+    .bind(Math.max(0, Math.ceil(guessMicros)), alias, generationId, now, hold.id).run();
+}
+
+/** The parked holds, oldest first: one indexed read when there are none. */
+export async function parkedHolds(env: GravityEnv, limit: number): Promise<ParkedHold[]> {
+  return (await env.DB.prepare(`
+    select id, day, user_id as userId, micros, alias, generation_id as generationId, stopped_at as stoppedAt
+    from cloud_free_model_holds where stopped_at is not null order by stopped_at limit ?
+  `).bind(limit).all<ParkedHold>()).results ?? [];
 }
 
 const spendStatement = (env: GravityEnv, day: string, userId: string, micros: number, gravityMicros: number, calls: number) => env.DB.prepare(`

@@ -605,7 +605,8 @@ account (so retries dedupe):
   50%, 80% and 100% used (`src/cloud/freeModelsBar.ts`), once each a UTC day:
   `percent_used`, `plan` and `top_model` (the alias that used the most). Never
   money. Sentry gets `cloud.free_models.settle_failed`, `.cost_missing` (a paid
-  answer with no cost) and `.fallback_refused` (OpenRouter refused DAEX's key).
+  answer with no cost), `.record_unread` (a stopped answer counted at its guess)
+  and `.fallback_refused` (OpenRouter refused DAEX's key).
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 - `ade_github_app_connect` for each step of the account's GitHub App connect

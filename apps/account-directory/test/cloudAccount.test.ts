@@ -12,6 +12,7 @@ import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_DRIVE_SAVING_SENTENCE, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
 import { deleteAllAccountChats } from "../src/cloud/chats";
 import { CLOUD_MENTION_SNAPSHOT_MAX_BYTES } from "../../desktop/src/shared/cloudMentionSnapshot";
+import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { pruneSponsored } from "../src/cloud/sponsoredReport";
 import { STALE_CLAIM_MS } from "../src/cloud/sponsoredTurns";
 import { PROOFS_A_DAY, handlePublicPricing, settlePhoneAtEnd } from "../src/cloud/adPrice";
@@ -11472,6 +11473,8 @@ describe("ADE Free Models", () => {
   /** The paid fallback's calls (`freeModelsFallback.ts`), and its answer. */
   let fallback: Call[];
   let fallbackUpstream: () => Response | Promise<Response>;
+  /** Its record of an answer's cost. */
+  let fallbackRecord: () => Response;
   const setting = (key: string, value: string) => harness.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", key, value, NOW);
   const chat = (body: Row = {}, headers: Record<string, string> = {}) => harness.send(OWNER, "POST", CHAT, {
     model: "ade-free/deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }], stream: true, ...body,
@@ -11495,6 +11498,7 @@ describe("ADE Free Models", () => {
     upstream = streamed;
     fallback = [];
     fallbackUpstream = () => new Response("{}", { status: 503 });
+    fallbackRecord = () => new Response("{}", { status: 404 });
     const inner = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -11502,6 +11506,7 @@ describe("ADE Free Models", () => {
         inference.push({ url, authorization: new Headers(init?.headers).get("authorization"), body: JSON.parse(String(init?.body)) as Row });
         return upstream();
       }
+      if (url.startsWith("https://openrouter.ai/api/v1/generation?")) return fallbackRecord();
       if (url.startsWith("https://openrouter.ai/")) {
         fallback.push({ url, authorization: new Headers(init?.headers).get("authorization"), body: JSON.parse(String(init?.body)) as Row });
         return fallbackUpstream();
@@ -12216,6 +12221,51 @@ describe("ADE Free Models", () => {
       expect([answers.map((response) => response.status).sort(), fallback.length, holds()]).toEqual([[200, 429, 429], 1, []]);
       expect(spend()).toEqual([{ user_id: "*", micros: 250_000, calls: 1 }, { user_id: OWNER, micros: 850_000, calls: 2 }]);
       expect(await bar()).toBe(0);
+    });
+
+    it("beside a running call, a call holds the most it can cost", async () => {
+      setting("free_models_own_key", "all");
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      fallbackUpstream = async () => { await held; return fallbackStream(0.01)(); };
+      const first = chat(SOL);
+      await vi.waitFor(() => expect(holds()).toHaveLength(1));
+      const others = [chat(SOL), chat(SOL), chat(SOL)];
+      // $1 a day: a usual Sol answer holds 8 cents and the longest 32, so the fourth finds 72 cents held and goes.
+      await vi.waitFor(() => expect(holds()).toHaveLength(4));
+      const fifth = await chat(SOL);
+      expect([fifth.status, await code(fifth), fallback.length]).toEqual([429, "free_models_limit", 4]);
+      release();
+      await Promise.all([first, ...others].map(async (call) => (await call).text()));
+      expect(holds()).toEqual([]);
+    });
+
+    it.each<[string, () => Response, number, number | null]>([
+      ["the upstream's record is there: what it billed", () => Response.json({ data: { total_cost: 0.02 } }), 60_000, 20_000],
+      ["no record yet: it waits", () => new Response("{}", { status: 404 }), 60_000, null],
+      ["no record after ten minutes: it was never billed", () => new Response("{}", { status: 404 }), 11 * 60_000, 0],
+      ["the upstream can't say: it waits", () => new Response("{}", { status: 503 }), 60_000, null],
+    ])("an answer the person stopped is settled later, and only once, when %s", async (_label, record, after, micros) => {
+      fallbackUpstream = () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode('data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n')) }), {
+        status: 200, headers: { "content-type": "text/event-stream", "x-generation-id": "gen-1" },
+      });
+      fallbackRecord = record;
+      const reader = (await chat()).body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      // Held, not spent: the bar doesn't move on a guess.
+      expect([spend(), holds().length, await bar()]).toEqual([[], 1, 100]);
+      for (const _ of [1, 2]) await settleStoppedCalls(harness.env, NOW + after, undefined);
+      expect(spend()).toEqual(micros === null ? [] : [{ user_id: "*", micros, calls: 1 }, { user_id: OWNER, micros, calls: 1 }]);
+      expect(holds()).toHaveLength(micros === null ? 1 : 0);
+    });
+
+    it("past the account's day at Gravity, a call DAEX's key can't take fails at once, never waits, and takes none of everyone's minute", async () => {
+      harness.insert("cloud_sponsored_days", { day, user_id: OWNER, kind: "fm_gravity", count: 2900 });
+      fallbackUpstream = () => new Response("{}", { status: 503 });
+      const response = await chat();
+      expect([response.status, await code(response), response.headers.get("retry-after")]).toEqual([424, "free_models_unavailable", null]);
+      expect(harness.rows("select count from cloud_request_windows where bucket = 'free_models_all'")).toEqual([]);
     });
 
     it("a hold nobody settled counts as spent after 15 minutes", async () => {

@@ -1467,7 +1467,8 @@ the only caller of `inference.trygravity.ai`.
   `daex cloud hours` prints it.
   A call on DAEX's key first holds an estimate in `cloud_free_model_holds` (its
   text at 3 bytes a token, 1,600 tokens an image, at most 8,000 tokens of
-  answer, at the price ceiling), in one statement that fails while spent and
+  answer, at the price ceiling; beside another running call of the account,
+  its full output limit), in one statement that fails while spent and
   held money fill the day: calls at once can pass the limit by about one call.
   The settle replaces the hold with the real cost, so a running call never
   moves the bar. A hold older than 15 minutes counts as spent.
@@ -1549,7 +1550,8 @@ the only caller of `inference.trygravity.ai`.
   the request itself (400, 413, 422) is the person's answer
   (`context_length_exceeded`, too large, or a wrong request with DAEX's words,
   never OpenRouter's); any other refusal leaves the capacity refusal's
-  answer. An answer passes through as it comes (a stream untouched, as
+  answer, or past the account's day at Gravity `free_models_unavailable` at
+  once (only an account whose other running calls hold its bar waits). An answer passes through as it comes (a stream untouched, as
   Gravity's). It serves every DAEX Free Model
   (`FALLBACK_MODELS`, one OpenRouter model per alias). Cheapest real turn
   first: the hosts an alias names (`hosts`, the ones whose cached input is
@@ -1568,9 +1570,14 @@ the only caller of `inference.trygravity.ai`.
   bounded by each account's bar (above) and by nothing for every account
   together, so the OpenRouter balance is the only overall cap. When the call
   ends its hold becomes the cost OpenRouter reported (`usage.cost`), or with
-  none the tokens at the ceiling (Sentry `cloud.free_models.cost_missing`), or
-  for a stream stopped with no usage its estimated input and the text streamed
-  back (content, reasoning, tool calls) at the ceiling. A call OpenRouter
+  none the tokens at the ceiling (Sentry `cloud.free_models.cost_missing`). An
+  answer that ended without its usage (the person stopped it) keeps its hold,
+  and the minute cron settles it from OpenRouter's record of it
+  (`settleStoppedCalls`, `GET /generation`): the record comes 10 to 60 seconds
+  later (measured 2026-12-15), and one still missing after 10 minutes was never
+  billed and costs nothing. Only with no id of the answer, or no reply about it
+  for 10 minutes, does its estimated input and the text streamed back (content,
+  reasoning, tool calls) count, at the ceiling. A call OpenRouter
   refused, or a stream that broke before its answer began, gives its hold
   back; a plain call whose answer was lost (the connection broke, or its
   body couldn't be read) keeps it, since its work may have been done,
@@ -1586,7 +1593,8 @@ the only caller of `inference.trygravity.ai`.
   first, and only a new refusal of Gravity's capacity starts a new stretch. A
   refused key or no credit reaches Sentry
   (`cloud.free_models.fallback_refused`), emails the owner once a day, and
-  skips the fallback for 15 minutes; that call, like the ones after it, gets
+  skips the fallback for 15 minutes, in which Terra and Sol are listed to
+  nobody; that call, like the ones after it, gets
   the answer it gets without the fallback. The owner is
   emailed once a day when every account together passed
   `free_models_fallback_daily_usd` (default $20); it stops nobody. The fallback's usage never rides on a
