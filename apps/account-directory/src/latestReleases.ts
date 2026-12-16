@@ -42,7 +42,7 @@ const READ_INTERVAL_MS = 10 * 60_000;
 
 /** One public GitHub read through the shared upstream cache (`updates/upstreamFeedCache.ts`). */
 async function readPublicUpstream(url: string, headers?: Record<string, string>) {
-  const answer = await sharedUpstreamFeedCache.read(url, (u) => fetchUpstreamOnce(u, undefined, headers));
+  const answer = await sharedUpstreamFeedCache.read(url, (u) => fetchUpstreamOnce(u, headers));
   if (!answer) throw new Error("upstream_unreachable");
   if (answer.kind === "resting") throw new Error("upstream_resting");
   return answer;

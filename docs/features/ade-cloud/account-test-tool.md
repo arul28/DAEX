@@ -248,9 +248,16 @@ held out), anyone with a lifecycle email in the last 7 days, and anyone with
 the welcome email in the last 7 days or still to come. The CSV stays outside
 the repo.
 
-The day-1 nudges (`no_computer_day1`, `no_chat_day1`, category `onboarding`)
-run from the cron, 18 to 36 hours after sign-up, for accounts the day-2
-welcome email hasn't reached. `no_computer_day1`: no computer of its own, no
+The day-1 nudges (`no_github_day1`, `no_computer_day1`, `no_chat_day1`,
+category `onboarding`) run from the cron, 18 to 36 hours after sign-up, for
+accounts the day-2 welcome email hasn't reached. An account gets at most one:
+they run in that order, and one that went, or whose send failed and may have
+gone, rules the rest out (an account held out of one can still get another).
+`no_github_day1`: the Free plan's credits wait for a GitHub account
+(`free_github_hold` `no_github`), with no paid plan, no GitHub connected
+since (the App's grant, a claim, or Clerk's GitHub sign-in), no block, and no
+work anywhere (as for `no_chat_day1`, silent computers included); its link
+opens Settings, DAEX Cloud in the web app. `no_computer_day1`: no computer of its own, no
 DAEX Cloud computer and no project. `no_chat_day1`: a computer, a DAEX Cloud
 computer or a project, and no work anywhere: no computer of the account's
 saying an agent ran on it (`machines.chat_started`, sent on every heartbeat by

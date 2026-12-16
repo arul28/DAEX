@@ -252,6 +252,7 @@ import {
 import { ACTION_NOT_CALLABLE_CODE, codedError, GIT_UNTRUSTED_FOLDER_CODE, isCodedError, isUnsupportedAdeActionError, PROJECT_FOLDER_TOO_SLOW_CODE } from "../shared/codedError";
 import { AdeExpectedError, expectedErrorKind, markExpected } from "../shared/expectedError";
 import { createTranscriptionService } from "./services/transcription/transcriptionService";
+import { registerVoiceCaptureIpc } from "./services/transcription/voiceCaptureCoordinator";
 import { installEditableContextMenu } from "./editorContextMenu";
 import { createAppCommandSender } from "./appCommandDispatch";
 import {
@@ -13515,6 +13516,18 @@ app.whenReady().then(async () => {
     appVersion: runningAppVersion,
     releaseChannel: analyticsReleaseChannel,
   });
+  // Cross-window voice dictation ownership/status and temporary macOS recording
+  // menu bar item (microphone + audio capture stay local to the owning renderer).
+  const voiceCapture = registerVoiceCaptureIpc({
+    logger: getMachineMainLogger(),
+    windows: () => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && !isCloudPhoneViewWindow(win)),
+    focusWindow: (win) => {
+      if (win.isDestroyed()) return;
+      activateAdeApp();
+      foregroundAttentionWindow(win);
+    },
+  });
+  app.on("will-quit", () => voiceCapture.dispose());
   // The home page's clipboard, machine-health and weather widgets.
   registerHomeWidgetsIpc({
     logger: getMachineMainLogger(),

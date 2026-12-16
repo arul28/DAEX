@@ -20,6 +20,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   gif: "image/gif",
   bmp: "image/bmp",
   svg: "image/svg+xml",
+  avif: "image/avif",
   mp4: "video/mp4",
   m4v: "video/mp4",
   webm: "video/webm",

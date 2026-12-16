@@ -1,4 +1,6 @@
+import { BRAND } from "./brand";
 import type { AgentChatApprovalDecision, PendingInputOption, PendingInputRequest } from "./types/chat";
+import { isUserOnlyConsentCard } from "./types/macDesktop";
 import { buildAnswers, isQuestionKind, optionsForQuestion } from "./pendingInputAnswers";
 
 /**
@@ -50,6 +52,15 @@ export function describePendingInputForAgent(sessionId: string, request: Pending
   const lines: string[] = [`Item ${itemId} (${request.kind}): ${heading}`];
   const answerable = pendingInputIsAnswerable(request);
   const questions = request.questions ?? [];
+
+  if (isUserOnlyConsentCard(request.providerMetadata)) {
+    const description = request.description?.trim();
+    if (description && clip(description, MAX_QUESTION_CHARS) !== heading) {
+      lines.push(`  ${clip(description, MAX_QUESTION_CHARS)}`);
+    }
+    lines.push(`  Answer in ${BRAND.NAME} (only the person may answer this card).`);
+    return lines.join("\n");
+  }
 
   if (!answerable) {
     const description = request.description?.trim();

@@ -152,6 +152,7 @@ import { normalizeBuiltInBrowserRemoteViewport } from "../../../shared/builtInBr
 import {
   BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS,
   BUILT_IN_BROWSER_TAB_LIMIT_DEFAULT,
+  MAX_BROWSER_WAIT_TIMEOUT_MS,
   isRedactedBuiltInBrowserQueryParam,
 } from "../../../shared/types/builtInBrowser";
 import {
@@ -342,7 +343,6 @@ const MAX_BROWSER_SESSIONS = 80;
 const DEFAULT_ACTION_OBSERVE_DELAY_MS = 150;
 const MAX_ACTION_OBSERVE_DELAY_MS = 5_000;
 const DEFAULT_BROWSER_WAIT_TIMEOUT_MS = 5_000;
-const MAX_BROWSER_WAIT_TIMEOUT_MS = 60_000;
 const DEFAULT_BROWSER_NETWORK_IDLE_MS = 500;
 const MAX_BROWSER_NETWORK_IDLE_MS = 10_000;
 const DEFAULT_TAB_LEASE_TTL_MS = 10 * 60_000;

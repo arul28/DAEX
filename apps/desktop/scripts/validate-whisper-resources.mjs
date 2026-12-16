@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +17,27 @@ const MAX_CONTEXTUAL_TERMS = 100;
 function transcribeBinaryNamesForHost() {
   const exeSuffix = process.platform === "win32" ? ".exe" : "";
   return [`transcribe-cli${exeSuffix}`];
+}
+
+// The warm worker mode compiled into transcribe-cli (`--ade-server`). Without
+// it dictation still works, one process per recording, so a missing worker is
+// a warning unless ADE_SPEECH_WORKER_REQUIRED=1.
+function probeWorkerMode(binaryPath) {
+  return new Promise((resolve) => {
+    execFile(binaryPath, ["--ade-server", "--probe"], { timeout: 15_000, windowsHide: true }, (error, stdout) => {
+      if (error) {
+        resolve(null);
+        return;
+      }
+      try {
+        const line = String(stdout).split(/\r?\n/).find((entry) => entry.startsWith("{"));
+        const probe = line ? JSON.parse(line) : null;
+        resolve(probe?.type === "probe" ? probe : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
 }
 
 function fail(message) {
@@ -116,7 +138,8 @@ async function main() {
   // A transcribe.cpp CLI binary for the host platform must be present + executable.
   const binary = await firstExistingBinary();
   if (!binary) {
-    if (process.platform === "win32" && process.env.ADE_WINDOWS_TEST_BUILD === "1") {
+    if (process.platform === "win32" && process.env.ADE_WINDOWS_TEST_BUILD === "1" &&
+        process.env.ADE_SPEECH_WORKER_REQUIRED !== "1") {
       console.warn(
         "[whisper-resources] Local Windows test build: transcribe-cli is not bundled; voice transcription will be unavailable.",
       );
@@ -130,12 +153,22 @@ async function main() {
     fail(`Expected transcribe.cpp CLI binary to be executable: ${binary.candidate}`);
   }
 
+  const probe = await probeWorkerMode(binary.candidate);
+  if (!probe) {
+    const message =
+      `transcribe-cli has no DAEX worker mode (--ade-server): ${binary.candidate}. ` +
+      "Rebuild it with materialize:whisper-resources; dictation falls back to one process per recording.";
+    if (process.env.ADE_SPEECH_WORKER_REQUIRED === "1") fail(message);
+    console.warn(`[whisper-resources] ${message}`);
+  }
+
   const modelSummary = modelStat
     ? `speech model (${Math.round(modelStat.size / 1024 / 1024)} MB), `
     : "model deferred to runtime download, ";
   console.log(
     `[whisper-resources] Validated voice glossary, ${modelSummary}` +
-      `and host CLI binary (${path.basename(binary.candidate)}).`,
+      `and host CLI binary (${path.basename(binary.candidate)}` +
+      `${probe ? `, worker protocol ${probe.protocol} source ${probe.source}` : ", no worker mode"}).`,
   );
 }
 

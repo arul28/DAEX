@@ -3939,10 +3939,42 @@ const LANE_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
  * lanes share is refused with both, and a ref that matches nothing is handed
  * on unchanged so the service's own "Lane not found" answers it.
  */
+function normalizeBranchRefForMatch(branchRef: string | null | undefined): string {
+  const trimmed = asOptionalTrimmedString(branchRef);
+  if (!trimmed) return "";
+  return trimmed.replace(/^refs\/heads\//i, "");
+}
+
+function closestLanesForRef(
+  lanes: ReadonlyArray<{ id: string; name?: string | null; branchRef?: string | null }>,
+  ref: string,
+): Array<{ id: string; name?: string | null; branchRef?: string | null }> {
+  const needle = normalizeBranchRefForMatch(ref).toLowerCase();
+  const tokens = needle.split(/[^a-z0-9]+/i).filter((token) => token.length >= 2);
+  return lanes
+    .map((lane) => {
+      const name = (asOptionalTrimmedString(lane.name) ?? "").toLowerCase();
+      const branch = normalizeBranchRefForMatch(lane.branchRef).toLowerCase();
+      const id = lane.id.toLowerCase();
+      let score = 0;
+      if (needle && (name.includes(needle) || branch.includes(needle) || id.includes(needle))) score += 10;
+      if (needle && ((name.length >= 3 && needle.includes(name)) || (branch.length >= 3 && needle.includes(branch)))) score += 6;
+      for (const token of tokens) {
+        if (name.includes(token) || branch.includes(token)) score += 2;
+      }
+      return { lane, score };
+    })
+    .filter((entry) => entry.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+    .map((entry) => entry.lane);
+}
+
 async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<string> {
   const trimmed = ref.trim();
   if (LANE_ID_SHAPE.test(trimmed)) return trimmed;
-  const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => []);
+  const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => null);
+  if (lanes === null) return trimmed;
   if (lanes.some((lane) => lane.id === trimmed)) return trimmed;
   const needle = trimmed.toLowerCase();
   const named = lanes.filter((lane) => asOptionalTrimmedString(lane.name)?.toLowerCase() === needle);
@@ -3953,7 +3985,38 @@ async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<
       `${named.length} lanes are named "${trimmed}": ${named.map((lane) => `${lane.name} (${lane.id})`).join(", ")}. Pass the lane id.`,
     );
   }
-  return trimmed;
+  const branchNeedle = normalizeBranchRefForMatch(trimmed);
+  if (branchNeedle) {
+    const exactBranch = lanes.filter((lane) => normalizeBranchRefForMatch(lane.branchRef) === branchNeedle);
+    const byBranch = exactBranch.length > 0
+      ? exactBranch
+      : lanes.filter((lane) => normalizeBranchRefForMatch(lane.branchRef).toLowerCase() === branchNeedle.toLowerCase());
+    if (byBranch.length === 1) return byBranch[0]!.id;
+    if (byBranch.length > 1) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        `${byBranch.length} lanes use branch "${branchNeedle}": ${byBranch.map((lane) => `${lane.name || lane.id} (${lane.id})`).join(", ")}. Pass the lane id.`,
+      );
+    }
+  }
+  if (lanes.length === 0) {
+    throw new JsonRpcError(
+      JsonRpcErrorCode.invalidParams,
+      `No lane matches "${trimmed}" (this project has no active lanes).`,
+    );
+  }
+  const closest = closestLanesForRef(lanes, trimmed);
+  const shown = closest.length ? closest : lanes.slice(0, 3);
+  const summary = shown
+    .map((lane) => {
+      const branch = normalizeBranchRefForMatch(lane.branchRef);
+      return `${asOptionalTrimmedString(lane.name) || lane.id}${branch ? ` [${branch}]` : ""} (${lane.id})`;
+    })
+    .join(", ");
+  throw new JsonRpcError(
+    JsonRpcErrorCode.invalidParams,
+    `No lane matches "${trimmed}". ${closest.length ? "Closest" : "Active"} lane(s): ${summary}. Pass --lane <id|name|branch>, or run \`daex lanes list --text\`.`,
+  );
 }
 
 async function defaultPrTitleForLane(runtime: AdeRuntime, laneId: string, baseBranch?: string | null): Promise<string> {

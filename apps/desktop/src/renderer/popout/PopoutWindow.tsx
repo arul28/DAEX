@@ -1,3 +1,4 @@
+import { globalVoiceRecorder } from "../services/globalVoiceRecorder";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HashRouter } from "react-router-dom";
 import { APP_WILL_QUIT_EVENT } from "../../shared/appWillQuit";
@@ -270,6 +271,7 @@ function PopoutLoader() {
 }
 
 export function PopoutApp() {
+  useEffect(() => globalVoiceRecorder.connect(), []);
   return (
     <AppearanceRoot>
       <HashRouter>

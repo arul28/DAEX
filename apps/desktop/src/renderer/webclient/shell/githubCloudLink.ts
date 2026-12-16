@@ -1,4 +1,9 @@
-import { isGithubAppSetupAction, type GithubAppSetupAction } from "../../../../../account-directory/src/githubApp/contract";
+import {
+  GITHUB_APP_CONFIRM_TTL_MS,
+  GITHUB_APP_SIGN_IN_TTL_MS,
+  isGithubAppSetupAction,
+  type GithubAppSetupAction,
+} from "../../../../../account-directory/src/githubApp/contract";
 import { GITHUB_CONNECT_RETURN_STATUSES, type GithubConnectReturnStatus } from "../../../shared/githubConnectFunnel";
 import { createLinkStash } from "./linkStash";
 
@@ -13,7 +18,8 @@ import { createLinkStash } from "./linkStash";
  */
 
 const INTENT_KEY = "ade-web:github-cloud-connect-intent";
-const INTENT_TTL_MS = 20 * 60_000;
+/** As long as a sign-in can take (GitHub's leg, then the confirm page), and five minutes to spare. */
+const INTENT_TTL_MS = GITHUB_APP_SIGN_IN_TTL_MS + GITHUB_APP_CONFIRM_TTL_MS + 5 * 60_000;
 
 const RETURN_KEY = "ade-web:github-oauth-return";
 const RETURN_TTL_MS = 10 * 60_000;

@@ -1,12 +1,13 @@
 import { authenticate } from "../callerToken";
 import { refuseSignedOutMachine } from "../machineGrants";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
-import { clerkAccount } from "../laneShares/clerkAccount";
+import { readClerkUser, type ClerkUserFacts } from "../cloud/email";
 import { logGithubApp } from "../logging";
 import { readBoundedBody, readBoundedFormData } from "../sinkUtils";
 import { matchTrustedWebClientOrigin, trustedWebClientOrigins } from "../trustedOrigin";
 import {
   GITHUB_APP_ADOPT_LIMIT_PER_HOUR,
+  GITHUB_APP_CONFIRM_TTL_MS,
   GITHUB_APP_MAX_BODY_BYTES,
   GITHUB_APP_PATHS,
   GITHUB_APP_RETIRE_LIMIT_PER_HOUR,
@@ -513,7 +514,7 @@ function installElsewherePage(setupAction: GithubAppSetupAction | null): Respons
 /**
  * `GET /github/app/callback?code&state` (or `?error&state`). The state finds
  * the sign-in by its hash and is spent by one conditional update, so it works
- * once and only within ten minutes. The code is exchanged with the client
+ * once and only within the hour. The code is exchanged with the client
  * secret and the PKCE verifier; the token's `GET /user` names the GitHub
  * user.
  *
@@ -532,6 +533,12 @@ function installElsewherePage(setupAction: GithubAppSetupAction | null): Respons
  * not saved here. The tokens wait sealed on the sign-in row, and the page asks
  * the person to connect the named GitHub login to the named ADE account
  * (`handleConfirm` saves it).
+ *
+ * The one exception: the GitHub user who came back is the one Clerk verified
+ * for this very DAEX account. Then a forwarded link proves nothing new (the
+ * same person owns both sides), and the grant is saved at once. Never when
+ * Clerk has no verified GitHub, can't be asked, or names another id, nor when
+ * the account is connected to a different GitHub user now: that swap is asked.
  */
 async function handleCallback(request: Request, env: GithubAppEnv, url: URL, waitUntil?: WaitUntil): Promise<Response> {
   const rt = await githubAppRuntime(env);
@@ -655,6 +662,7 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     logGithubApp({ event: "github_app.account_age_save_failed", userId: row.user_id, message: error instanceof Error ? error.message : "unknown" });
   });
   const confirm = randomBase64Url(32);
+  // Held sealed on the row before anything else is asked, so a request that dies leaves the token to the hourly sweep.
   const held = await rt.db.prepare(`
     update github_app_sign_ins set status = 'confirming', github_login = ?, github_user_id = ?, tokens_sealed = ?, confirm_hash = ?, expires_at = ?
     where id = ? and status = 'exchanging'
@@ -663,7 +671,7 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     user.user.id,
     await seal(rt.key, JSON.stringify(exchanged.tokens), signInTokensAad(row.id, row.user_id)),
     await sha256Hex(confirm),
-    Date.now() + GITHUB_APP_SIGN_IN_TTL_MS,
+    Date.now() + GITHUB_APP_CONFIRM_TTL_MS,
     row.id,
   ).run();
   if ((held.meta?.changes ?? 0) !== 1) {
@@ -671,16 +679,37 @@ async function handleCallback(request: Request, env: GithubAppEnv, url: URL, wai
     if (waitUntil) waitUntil(dropped); else await dropped;
     return failurePage("used");
   }
+  const account = await clerkUserOrNull(env, row.user_id);
+  // Read after Clerk's answer, so another sign-in that finished meanwhile is seen.
   const previous = await loadGrant(rt.db, row.user_id);
-  const account = await clerkAccount(env, row.user_id);
+  const replacesOther = previous != null && previous.github_user_id !== user.user.id;
+  if (account?.githubAccount?.id === user.user.id && !replacesOther) {
+    if (!await claimConfirm(rt.db, row.id)) return failurePage("used");
+    return saveSignIn(env, rt, row, user.user, exchanged.tokens, { confirmedBy: "clerk_match", account, redirectStatus: 302 }, waitUntil);
+  }
   return confirmPage({
-    identity: { githubLogin: user.user.login, adeAccount: maskEmail(account?.verifiedEmails[0]) },
-    replacedLogin: previous && previous.github_user_id !== user.user.id ? previous.github_login : null,
+    identity: { githubLogin: user.user.login, adeAccount: maskEmail(account?.emails[0]) },
+    replacedLogin: replacesOther ? previous.github_login : null,
     action: GITHUB_APP_PATHS.callback,
     signInId: row.id,
     confirm,
     returnTarget: returnTarget(row),
     approvalPending: setupAction === "request",
+  });
+}
+
+/** Ends a sign-in's wait for its confirm, once: its held tokens are the caller's to save or drop. */
+async function claimConfirm(db: D1Database, signInId: string): Promise<boolean> {
+  const claim = await db.prepare("update github_app_sign_ins set status = 'exchanging', confirm_hash = null where id = ? and status = 'confirming'")
+    .bind(signInId).run();
+  return (claim.meta?.changes ?? 0) === 1;
+}
+
+/** The account's Clerk user, or null when Clerk can't say. Never proof of anything then: the confirm page asks. */
+async function clerkUserOrNull(env: GithubAppEnv, userId: string): Promise<ClerkUserFacts | null> {
+  return readClerkUser(env, userId).catch((error: unknown) => {
+    logGithubApp({ event: "github_app.clerk_read_failed", userId, message: error instanceof Error ? error.name : "unknown" });
+    return null;
   });
 }
 
@@ -714,9 +743,7 @@ async function handleConfirm(request: Request, env: GithubAppEnv, waitUntil?: Wa
     return failurePage(row && row.status !== "confirming" && row.status !== "pending" ? "used" : "unknown");
   }
   const now = Date.now();
-  const claim = await rt.db.prepare("update github_app_sign_ins set status = 'exchanging', confirm_hash = null where id = ? and status = 'confirming'")
-    .bind(row.id).run();
-  if ((claim.meta?.changes ?? 0) !== 1 || !row.tokens_sealed || row.github_user_id == null || !row.github_login) {
+  if (!await claimConfirm(rt.db, row.id) || !row.tokens_sealed || row.github_user_id == null || !row.github_login) {
     return failurePage("used");
   }
   let tokens: GithubTokens;
@@ -741,10 +768,27 @@ async function handleConfirm(request: Request, env: GithubAppEnv, waitUntil?: Wa
   }
 
   const user: GithubUser = { id: row.github_user_id, login: row.github_login };
+  return saveSignIn(env, rt, row, user, tokens, { confirmedBy: "page", redirectStatus: 303 }, waitUntil);
+}
+
+/**
+ * Saves a sign-in's held tokens as the account's grant, ends the row, and
+ * sends the person back. The row is `exchanging`: its caller claimed it.
+ */
+async function saveSignIn(
+  env: GithubAppEnv,
+  rt: GithubAppRuntime,
+  row: SignInRow,
+  user: GithubUser,
+  tokens: GithubTokens,
+  /** `page`: the person pressed Connect. `clerk_match`: the GitHub user is the one Clerk verified for the account. */
+  how: { confirmedBy: "page" | "clerk_match"; account?: ClerkUserFacts | null; redirectStatus: 302 | 303 },
+  waitUntil?: WaitUntil,
+): Promise<Response> {
   const { saved, previous } = await saveGrant(rt, row.user_id, user, tokens, "web_flow", Date.now());
   if (!saved) {
     await finishSignIn(rt, row, "failed", "error");
-    return failureResponse(row, "error", 303);
+    return failureResponse(row, "error", how.redirectStatus);
   }
   // C13: one live chain per account. Delete the previous token at GitHub
   // (that one token, never the whole authorization).
@@ -763,13 +807,14 @@ async function handleConfirm(request: Request, env: GithubAppEnv, waitUntil?: Wa
     replaced: previous ? (replacedLogin ? "other_github_user" : "same_github_user") : "none",
     connectMode: row.connect_mode,
     setupAction: row.setup_action ?? undefined,
+    confirmedBy: how.confirmedBy,
   });
   captureConnectStep(env, waitUntil, row, "connected");
 
   const location = clientReturn(row, "ok");
-  if (location) return redirect(location, 303);
-  const account = await clerkAccount(env, row.user_id);
-  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.verifiedEmails[0]) }, replacedLogin, row.setup_action === "request");
+  if (location) return redirect(location, how.redirectStatus);
+  const account = how.account !== undefined ? how.account : await clerkUserOrNull(env, row.user_id);
+  return connectedPage({ githubLogin: user.login, adeAccount: maskEmail(account?.emails[0]) }, replacedLogin, row.setup_action === "request");
 }
 
 // ---------------------------------------------------------------------------

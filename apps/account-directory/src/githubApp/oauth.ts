@@ -196,7 +196,16 @@ export function refreshTokens(config: GithubOAuthConfig, refreshToken: string, n
 /** `createdAt`: when the GitHub account was made (ms), when GitHub's answer named it (`GET /user` does; the token check's user doesn't). */
 export type GithubUser = { id: number; login: string; createdAt?: number | null };
 export type GithubUserResult = { ok: true; user: GithubUser } | { ok: false; kind: "invalid_token" | "transient" };
-export type PublicGithubUserResult = { ok: true; user: GithubUser } | { ok: false; kind: "not_found" | "transient" };
+/** Why a public read failed, for the log and Sentry: `code` is a closed code, `status` 0 when GitHub never answered. */
+export type PublicGithubUserFailure = {
+  kind: "not_found" | "transient";
+  /** `rate_limited`, `http_<status>`, `timeout`, `unreachable`, `bad_answer` or `bad_id`. */
+  code: string;
+  status: number;
+  /** GitHub's `x-ratelimit-remaining`, when it sent one. */
+  rateLimitRemaining: number | null;
+};
+export type PublicGithubUserResult = { ok: true; user: GithubUser } | ({ ok: false } & PublicGithubUserFailure);
 
 const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 
@@ -236,16 +245,28 @@ export async function readGithubUser(config: GithubOAuthConfig, accessToken: str
   return user ? { ok: true, user } : { ok: false, kind: "transient" };
 }
 
+function rateLimitRemainingOf(response: Response): number | null {
+  const raw = response.headers.get("x-ratelimit-remaining")?.trim();
+  return raw && /^\d+$/.test(raw) ? Number(raw) : null;
+}
+
 /**
  * `GET /user/{id}` without any user OAuth token: public GitHub profile lookup
  * by numeric user id, used to verify `id` and read `created_at` for a
  * Clerk-verified GitHub identity when no GitHub App grant exists yet.
+ *
+ * Sent with no credentials, so it shares the Worker's egress IP with everyone
+ * else's 60 requests an hour. The App's client id and secret are not sent to
+ * lift that: GitHub documents them for public data only for OAuth Apps, and
+ * this is a GitHub App.
  */
 export async function readPublicGithubUser(
   config: Pick<GithubOAuthConfig, "apiBase">,
   githubUserId: number,
 ): Promise<PublicGithubUserResult> {
-  if (!Number.isSafeInteger(githubUserId) || githubUserId <= 0) return { ok: false, kind: "not_found" };
+  if (!Number.isSafeInteger(githubUserId) || githubUserId <= 0) {
+    return { ok: false, kind: "not_found", code: "bad_id", status: 0, rateLimitRemaining: null };
+  }
   let response: Response;
   try {
     response = await fetch(`${config.apiBase}/user/${githubUserId}`, {
@@ -256,19 +277,26 @@ export async function readPublicGithubUser(
       },
       signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
     });
-  } catch {
-    return { ok: false, kind: "transient" };
+  } catch (error) {
+    const code = error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unreachable";
+    return { ok: false, kind: "transient", code, status: 0, rateLimitRemaining: null };
   }
-  if (response.status === 404) {
-    await response.body?.cancel().catch(() => {});
-    return { ok: false, kind: "not_found" };
-  }
+  const { status } = response;
+  const rateLimitRemaining = rateLimitRemainingOf(response);
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    return { ok: false, kind: "transient" };
+    // GitHub's primary limit is a 403 with none left; its secondary limits are a 429, or a 403 with `retry-after`.
+    const rateLimited = status === 429 || (status === 403 && (rateLimitRemaining === 0 || response.headers.has("retry-after")));
+    return {
+      ok: false,
+      kind: status === 404 ? "not_found" : "transient",
+      code: rateLimited ? "rate_limited" : `http_${status}`,
+      status,
+      rateLimitRemaining,
+    };
   }
   const user = parseUser(await readJson(response));
-  if (!user || user.id !== githubUserId) return { ok: false, kind: "transient" };
+  if (!user || user.id !== githubUserId) return { ok: false, kind: "transient", code: "bad_answer", status, rateLimitRemaining };
   return { ok: true, user };
 }
 

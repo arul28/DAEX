@@ -25,7 +25,7 @@ runs:
     - id: keys
       shell: bash
       env:
-        TRANSCRIBE_HASH: ${{ hashFiles('apps/desktop/scripts/materialize-whisper-resources.mjs') }}
+        TRANSCRIBE_HASH: ${{ hashFiles('apps/desktop/scripts/materialize-whisper-resources.mjs', 'apps/desktop/native/ADETranscribeServer/ade_server.cpp') }}
         NATIVE_HASH: ${{ hashFiles('apps/desktop/native/ADEDesktopDriver/**', 'apps/desktop/native/ADECaptureHelper/**', 'apps/desktop/native/ADENotchHelper/**', 'apps/desktop/native/ADESimHelper/**', 'apps/desktop/native/ADEMedia/**', 'apps/desktop/native/ADEMusicHostMac/**', 'apps/desktop/scripts/build-mac-desktop-driver.mjs', 'apps/desktop/scripts/build-capture-helper.mjs', 'apps/desktop/scripts/build-notch-helper.mjs', 'apps/desktop/scripts/build-sim-helper.mjs', 'apps/desktop/scripts/build-ade-media.mjs', 'apps/desktop/scripts/build-music-host-mac.mjs', 'apps/desktop/scripts/native-helper-cache.mjs', '!apps/desktop/native/**/.build*/**') }}
       run: |
         echo "transcribe-darwin=transcribe-cli-darwin-universal-$TRANSCRIBE_HASH" >> "$GITHUB_OUTPUT"

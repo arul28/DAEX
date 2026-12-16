@@ -55,6 +55,7 @@ Folder names keep `ade` (`docs/features/ade-cloud/`, `docs/features/ade-mcp/`,
 | `apps/desktop/src/main/services/conflicts/` | `docs/features/conflicts/README.md` | — |
 | `apps/desktop/src/main/services/files/` | `docs/features/files-and-editor/README.md` | `ade-perf-work` |
 | `apps/desktop/src/main/services/history/` | `docs/features/history/README.md` | — |
+| `apps/desktop/src/main/services/analytics/`, `scripts/posthog/`, `docs/analytics/` (keywords: posthog, analytics, funnel, telemetry) | `docs/analytics/README.md` | — |
 | `apps/desktop/src/main/services/onboarding/`, `services/config/` | `docs/features/onboarding-and-settings/README.md` | `ade-perf-boot` |
 | `apps/desktop/src/main/services/pty/`, `sessions/`, `processes/` | `docs/features/terminals-and-sessions/README.md` | `ade-perf-work` |
 | `apps/desktop/src/main/services/sync/` | `docs/features/sync-and-multi-device/README.md` | — |

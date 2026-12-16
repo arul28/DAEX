@@ -973,7 +973,7 @@
       ],
       "owner": "apps/account-directory/src/lifecycleEmail/engine.ts",
       "source": "server",
-      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_computer_day1, no_chat_day1, no_computer_day3, weekly_digest, first_success_next_step, winback_whats_new or launch_live. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed; launch_live has no holdout), so a return within 7 days can be compared between the two.",
+      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_github_day1, no_computer_day1, no_chat_day1, no_computer_day3, weekly_digest, first_success_next_step, winback_whats_new or launch_live. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed; launch_live has no holdout), so a return within 7 days can be compared between the two.",
       "properties": [
         "campaign_id",
         "category",
@@ -1056,7 +1056,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A step of the free plan per computer and its GitHub and sponsored-Small rules (claimed, refused, github_too_new, small_lapsed, ...). One per account, step and day; the computer's id is never sent.",
+      "purpose": "A step of the free plan per computer and its GitHub and sponsored-Small rules (claimed, refused, github_too_new, small_lapsed, ...). The free plan's card page: card_unlock_started, card_unlocked, card_refused (the card already unlocked another account, or is blocked), card_unlock_incomplete (left, or its bank check failed, with no card saved) and card_unlock_not_succeeded (finished, but Stripe didn't save the card). One per account, step and day; the computer's id is never sent, nor any card detail.",
       "properties": [
         "client",
         "step",

@@ -1,3 +1,4 @@
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import React from "react";
 import { useAccountSettingsSync } from "../../lib/useAccountSettingsSync";
@@ -2673,6 +2674,7 @@ function LaunchGate({ children }: { children: React.ReactNode }) {
 }
 
 export function App() {
+  React.useEffect(() => globalVoiceRecorder.connect(), []);
   const projectRoot = useAppStore(selectActiveProjectRoot);
 
   // Account-scoped preferences follow the signed-in account between machines.
