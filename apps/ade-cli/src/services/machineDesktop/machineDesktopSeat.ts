@@ -3,10 +3,10 @@
  * (the lane screens' `createMacDesktopService`) built for the machine, apart
  * from every project runtime's and the scouts'.
  *
- * - Its own helper process (the service spawns one per instance) and, on
- *   Windows and Linux, its own helper home (`<ADE home>/machine-desktop/seat`),
- *   so its parked-window and owned-session records and its X server sweep
- *   never touch a project's lane screens.
+ * - The service owns its session files and scratch directories. Linux keeps
+ *   its X server sweep separate. Windows uses the machine's shared helper for
+ *   its one private child session, just like each attached project. Its driver
+ *   routes events by owner and reconciles the union of all owners' displays.
  * - Never the primary display: `isCloudMac: false` keeps even a DAEX Cloud
  *   Mac on a virtual display (the host refuses a session that is not one).
  * - No chat to ask (`requestChatInput` absent: no agent lease can be
@@ -56,7 +56,7 @@ export async function createMachineDesktopSeat(args: {
     logger: args.logger,
     platform,
     seat: platform === "win32"
-      ? createWindowsDesktopSeatAdapter({ logger: args.logger, adeHome: seatHome })
+      ? createWindowsDesktopSeatAdapter({ logger: args.logger, adeHome: args.adeDir })
       : platform === "linux"
         ? createLinuxDesktopSeatAdapter({ logger: args.logger, adeHome: seatHome })
         : null,

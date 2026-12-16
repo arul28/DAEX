@@ -358,6 +358,24 @@ describe("machine desktop input", () => {
     expect(windows.seat.pointerButton).not.toHaveBeenCalled();
   });
 
+  it("lets a desktop go idle when its viewer disconnects while the stream starts", async () => {
+    const h = harness();
+    const { sessionId } = await startedSession(h);
+    const sink = { connectionId: "conn-a", sendRecord: () => true, sendEnded: () => {}, pendingBytes: () => 0 };
+    h.stream.subscribe.mockImplementationOnce(async () => {
+      // The fan-out releases its pending owner but still returns the start result.
+      h.host.releaseConnection("conn-a");
+      return { ok: true, width: 1440, height: 900, codec: "avc1" };
+    });
+    await h.call("machineDesktop.streamSubscribe", { sessionId, subscriptionId: "pending" }, { sink });
+    const status = () => h.call("machineDesktop.status", { sessionId }, { connectionId: "conn-b" });
+    expect(await status()).toMatchObject({ state: "running", viewers: 0 });
+    h.advance(61_000);
+    h.runSweep();
+    await vi.waitFor(() => expect(h.seat.stop).toHaveBeenCalledTimes(1));
+    expect(await status()).toMatchObject({ state: "ended", endedReason: "idle" });
+  });
+
   it("gives control back and ends streams the moment the socket closes", async () => {
     const h = harness();
     const { sessionId } = await startedSession(h);

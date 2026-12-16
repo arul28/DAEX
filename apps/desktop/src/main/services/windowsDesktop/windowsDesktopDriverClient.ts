@@ -225,7 +225,11 @@ export function acquireSharedWindowsDesktopDriverClient(deps: {
 
   const request: MacDesktopDriverClient["request"] = async (op, payload = {}, options = {}) => {
     const laneId = typeof payload.laneId === "string" ? payload.laneId : null;
-    if (laneId) laneOwner.set(laneId, attachment);
+    // A takeover closes another owner's display. Keep its event route until
+    // display-destroyed reaches the service that still has the live viewer.
+    if (laneId && (op !== MAC_DESKTOP_DRIVER_OPS.destroyDisplay || !laneOwner.has(laneId))) {
+      laneOwner.set(laneId, attachment);
+    }
     if (op === MAC_DESKTOP_DRIVER_OPS.reconcileDisplays) {
       const live = new Set<string>(Array.isArray(payload.liveLaneIds) ? payload.liveLaneIds.map(String) : []);
       for (const other of attachments) {

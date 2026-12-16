@@ -3,7 +3,7 @@
  * `machineDesktopHost.ts` owns the sessions and every change of their state.
  */
 import type { MacDesktopDisplay, MacDesktopLeaseState } from "../../../../desktop/src/shared/types/macDesktop";
-import type { SyncMacDesktopStreamEndedPayload } from "../../../../desktop/src/shared/types/sync";
+import type { SyncMacDesktopStreamEndedPayload, SyncMacDesktopStreamSubscribeResult } from "../../../../desktop/src/shared/types/sync";
 import type {
   MachineDesktopEndedReason,
   MachineDesktopKind,
@@ -27,7 +27,7 @@ export type SessionRecord = {
   display: { width: number; height: number; scale: number | null; origin: { x: number; y: number } } | null;
   lease: SessionLease | null;
   /** key `${connectionId}\n${subscriptionId}` */
-  subscriptions: Map<string, { connectionId: string; subscriptionId: string }>;
+  subscriptions: Map<string, { connectionId: string; subscriptionId: string; result: SyncMacDesktopStreamSubscribeResult }>;
   endedReason?: MachineDesktopEndedReason;
   error?: string | null;
   /** Physical only. */

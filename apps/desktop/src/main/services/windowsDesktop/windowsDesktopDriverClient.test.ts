@@ -150,10 +150,15 @@ describe("the Windows driver shared by every open project", () => {
     // B gets the PC-wide event, never A's lane.
     expect(projectB.events.map((event) => event.event)).toEqual(["windows-state-changed"]);
 
-    // After A destroys its screen, a reconcile may clean that lane up.
-    const destroy = projectA.client.request("display.destroy", { laneId: "lane-a" });
-    reply((await sent()).id, {});
+    // B takes over the PC by closing A's private display. Only A owns
+    // the viewer that must be retired when the helper confirms destruction.
+    const destroy = projectB.client.request("display.destroy", { laneId: "lane-a" });
+    const destroySent = await sent();
+    host.stdout.write(`${JSON.stringify({ event: "display-destroyed", laneId: "lane-a", reason: "stopped" })}\n`);
+    reply(destroySent.id, {});
     await destroy;
+    expect(projectA.events.at(-1)?.event).toBe("display-destroyed");
+    expect(projectB.events.map((event) => event.event)).toEqual(["windows-state-changed"]);
     liveA.splice(0);
     expect(await reconcileFromB()).toEqual([]);
   });

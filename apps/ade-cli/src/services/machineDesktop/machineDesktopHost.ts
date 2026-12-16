@@ -4,10 +4,10 @@
  *
  * Each session is a machine-scoped synthetic seat owner (`mdesk-<hex>`) in a
  * desktop seat service of its own (`machineDesktopSeat.ts`), separate from
- * every project's lane screens and from the scouts' screens: it has its own
- * helper process, its own helper home, no chat, no agent action domain and no
- * proof filing. Nothing outside the sync commands (`machineDesktopRemoteCommands.ts`)
- * holds a reference to it.
+ * every project's lane screens and from the scouts' screens. It has its own
+ * session files, no chat, no agent action domain and no proof filing. Windows
+ * uses the installation's shared helper, with events routed to the owner of
+ * each display. Only sync commands reach these sessions.
  *
  * Lifecycle is explicit: `start` makes a session, `stop` ends it. A backstop
  * ends a session nobody watches or controls for `idleTimeoutMs`, and the seat's
@@ -169,6 +169,9 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
 
   const fileSend = deps.inbox ? createMachineDesktopFileSend({ inbox: deps.inbox, now, logger: deps.logger }) : null;
   const sessions = new Map<string, SessionRecord>();
+  // A socket can close even before the seat's stream exists. Keep the key
+  // reserved until subscribe settles so a retry cannot inherit its reader.
+  const startingViewers = new Map<string, { session: SessionRecord; connectionId: string; subscriptionId: string; cancelled: boolean }>();
   const ended: SessionRecord[] = [];
   let seat: MachineDesktopSeat | null = null;
   let seatPromise: Promise<MachineDesktopSeat> | null = null;
@@ -277,6 +280,11 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     session.lease = null;
     session.heldBy = null;
     fileSend?.controlChanged(session.id, null);
+    for (const pending of startingViewers.values()) {
+      if (pending.session !== session) continue;
+      pending.cancelled = true;
+      currentStreamOf(session)?.unsubscribe(pending.subscriptionId, pending.connectionId);
+    }
     for (const { subscriptionId, connectionId } of session.subscriptions.values()) {
       currentStreamOf(session)?.unsubscribe(subscriptionId, connectionId);
     }
@@ -742,38 +750,59 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       }
       const connectionId = sink.connectionId;
       const key = `${connectionId}\n${subscriptionId}`;
-      // The fan-out may end a stream itself (display gone, error): the viewer
-      // count follows it.
-      const tracked: MacDesktopSyncStreamSink = {
-        ...sink,
-        sendEnded: (endedPayload) => {
-          session.subscriptions.delete(key);
-          if (!session.subscriptions.size) touch(session);
-          sink.sendEnded(streamEndedFor(session, endedPayload));
-        },
-      };
-      const viewerLabel = cleanLabel(payload.viewerLabel);
-      const result = await (session.kind === "physical" ? physicalOf().stream : await ensureStream()).subscribe({
-        laneId: session.id,
-        subscriptionId,
-        connectionId,
-        ...(viewerLabel ? { viewerLabel } : {}),
-        ...(payload.acknowledgements === true ? { acknowledgements: true } : {}),
-        sink: tracked,
-      });
-      if (sessions.get(session.id) !== session || session.state !== "running") {
-        currentStreamOf(session)?.unsubscribe(subscriptionId, connectionId);
-        fail(CODES.sessionNotFound, "That desktop has ended.");
+      const existing = session.subscriptions.get(key);
+      if (existing) return { ...existing.result, sessionId: session.id };
+      if (startingViewers.has(key) || liveSessions().some((candidate) => candidate.subscriptions.has(key))) {
+        fail(CODES.invalidArgs, "This screen subscription is already in use.");
       }
-      session.subscriptions.set(key, { connectionId, subscriptionId });
-      touch(session);
-      return { ...result, sessionId: session.id };
+      const pending = { session, connectionId, subscriptionId, cancelled: false };
+      startingViewers.set(key, pending);
+      try {
+        const stream = session.kind === "physical" ? physicalOf().stream : await ensureStream();
+        if (pending.cancelled || session.state !== "running") {
+          fail(CODES.sessionNotFound, "That desktop viewer has closed.");
+        }
+        const viewerLabel = cleanLabel(payload.viewerLabel);
+        const result = await stream.subscribe({
+          laneId: session.id,
+          subscriptionId,
+          connectionId,
+          ...(viewerLabel ? { viewerLabel } : {}),
+          ...(payload.acknowledgements === true ? { acknowledgements: true } : {}),
+          sink: {
+            ...sink,
+            sendEnded: (endedPayload) => {
+              pending.cancelled = true;
+              if (session.subscriptions.delete(key) && !session.subscriptions.size) touch(session);
+              sink.sendEnded(streamEndedFor(session, endedPayload));
+            },
+          },
+        });
+        if (sessions.get(session.id) !== session || session.state !== "running") {
+          stream.unsubscribe(subscriptionId, connectionId);
+          fail(CODES.sessionNotFound, "That desktop has ended.");
+        }
+        // A cancelled fan-out still resolves with its original start result.
+        if (!pending.cancelled) {
+          session.subscriptions.set(key, { connectionId, subscriptionId, result });
+          touch(session);
+        }
+        return { ...result, sessionId: session.id };
+      } finally {
+        startingViewers.delete(key);
+      }
     },
 
     streamUnsubscribe(caller: MachineDesktopCaller, payload: Record<string, unknown>): { ok: boolean } {
       const subscriptionId = text(payload.subscriptionId);
       if (!subscriptionId) fail(CODES.invalidArgs, "streamUnsubscribe needs subscriptionId.");
       const key = `${caller.connectionId}\n${subscriptionId}`;
+      const pending = startingViewers.get(key);
+      if (pending) {
+        pending.cancelled = true;
+        currentStreamOf(pending.session)?.unsubscribe(subscriptionId, caller.connectionId);
+        return { ok: true };
+      }
       const session = liveSessions().find((candidate) => candidate.subscriptions.has(key));
       // Only the subscribing socket may end it: the key includes the connection.
       if (!session) return { ok: false };
@@ -902,6 +931,9 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     releaseConnection(connectionId: string): void {
       const id = text(connectionId);
       if (!id) return;
+      for (const pending of startingViewers.values()) {
+        if (pending.connectionId === id) pending.cancelled = true;
+      }
       stream?.releaseConnection(id);
       physical?.stream.releaseConnection(id);
       for (const session of liveSessions()) {

@@ -19,7 +19,9 @@ and lane-share guests reach neither.
 
 macOS creates a virtual display. Linux starts a headless Xvfb session.
 Windows requires a configured private desktop seat and can use only one at
-a time. A busy seat never falls back to the owner's desktop.
+a time. The Windows helper uses the same DAEX installation and unattended
+sign-in configuration as lane screens. The machine desktop keeps its own
+session files. A busy seat never falls back to the owner's desktop.
 
 The iPhone offers **Fit** by default when the host advertises
 `capabilities.private.fitSupported`. The viewer measures the space for the
