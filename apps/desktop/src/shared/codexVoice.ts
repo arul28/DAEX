@@ -153,7 +153,8 @@ export function buildCodexVoicePrompt(preferences: CodexVoicePreferences): strin
 
 /** Plans that include Codex voice, per OpenAI's Codex pricing page. An unknown plan is allowed. */
 export function codexPlanIncludesVoice(planType: string | null | undefined): boolean {
-  const plan = planType?.trim().toLowerCase();
+  // The account cache carries a display label, the app server a plan slug.
+  const plan = planType?.trim().toLowerCase().replace(/^chatgpt +/, "").replace(/[ -]+/g, "_");
   if (!plan) return true;
   return plan !== "free" && plan !== "go" && plan !== "free_workspace";
 }

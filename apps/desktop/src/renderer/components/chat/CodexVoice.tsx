@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Microphone, MicrophoneSlash, PhoneDisconnect, Waveform } from "@phosphor-icons/react";
 import type { AgentChatCodexRealtimeCaption, OpenProjectBinding } from "../../../shared/types";
-import { formatCodexVoiceDuration, type CodexVoicePreferences } from "../../../shared/codexVoice";
+import { codexPlanIncludesVoice, formatCodexVoiceDuration, type CodexVoicePreferences } from "../../../shared/codexVoice";
+import { peekAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { cn } from "../ui/cn";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { microphonePermissionGuidance } from "./microphonePermissionGuidance";
@@ -62,6 +63,7 @@ type VoiceMedia = {
 };
 
 export type CodexVoiceController = {
+  canStart: boolean;
   phase: Phase;
   muted: boolean;
   startedAt: number | null;
@@ -209,6 +211,14 @@ export function useCodexVoice({
   const scope = useChatPaneScope();
   const scout = scope?.kind === "bot";
   const pin = chatApiPin(runtimePin, scout);
+  // Recheck the exact machine's cache during a pane switch. The composer's
+  // auth hook can still hold the previous machine's answer for one render.
+  const authPin = scout ? api.codex.voiceSettingsPin : runtimePin;
+  const status = sessionId && authPin ? peekAiStatusCached(authPin.rootPath, authPin) : null;
+  const account = status?.providerConnections?.codex;
+  const canStart = preferences.enabled && status?.availableProviders.codex === true
+    && (!account || (account.authAvailable && (!account.signInState || account.signInState === "signed-in")))
+    && codexPlanIncludesVoice(account?.accountPlan);
   const machine = scout
     ? JSON.stringify([scope.modelCatalogScopeKey, scope.cloudMachine?.machineKey, scope.cloudMachine?.targetId])
     : pin?.key ?? "";
@@ -279,7 +289,7 @@ export function useCodexVoice({
 
   const adopted = useRef<string | null>(null);
   useEffect(() => {
-    if (!existingCall || adopted.current === existingCall.transferId || existingCall.sessionId !== sessionId || existingCall.machine !== machine) return;
+    if (!canStart || !existingCall || adopted.current === existingCall.transferId || existingCall.sessionId !== sessionId || existingCall.machine !== machine) return;
     let cancelled = false;
     // Defer adoption through Strict Mode's mount/cleanup probe.
     queueMicrotask(() => {
@@ -305,7 +315,7 @@ export function useCodexVoice({
       setPhase("live");
     });
     return () => { cancelled = true; };
-  }, [api, existingCall, machine, sessionId, teardown]);
+  }, [api, canStart, existingCall, machine, sessionId, teardown]);
 
   // A closing window cannot run React cleanup; end the call on the way out.
   useEffect(() => {
@@ -315,7 +325,7 @@ export function useCodexVoice({
   }, [teardown]);
 
   const start = useCallback(async () => {
-    if (!sessionId || connectionRef.current) return;
+    if (!canStart || !sessionId || connectionRef.current) return;
     attemptRef.current += 1;
     const attempt = attemptRef.current;
     setPhase("connecting");
@@ -420,7 +430,7 @@ export function useCodexVoice({
       teardown(true);
       onErrorRef.current?.(`Voice could not start: ${cleanError(error)}`);
     }
-  }, [api, sessionId, teardown]);
+  }, [api, canStart, sessionId, teardown]);
 
   const stop = useCallback(() => teardown(true), [teardown]);
   const startVoice = useCallback(() => void start(), [start]);
@@ -510,6 +520,7 @@ export function useCodexVoice({
   // One object per change, so the voice bar and button skip the composer's
   // renders (every keystroke) while nothing about the call moved.
   return useMemo(() => ({
+    canStart,
     phase,
     muted,
     startedAt,
@@ -521,12 +532,13 @@ export function useCodexVoice({
     stop,
     toggleMute,
     detach,
-  }), [captions, detach, micLevel, muted, phase, speaking, startVoice, startedAt, stop, toggleMute, working]);
+  }), [canStart, captions, detach, micLevel, muted, phase, speaking, startVoice, startedAt, stop, toggleMute, working]);
 }
 
 /** The toolbar control: starts voice, and ends it while a session is live. */
 export function CodexVoiceButton({ voice, className }: { voice: CodexVoiceController; className?: string }) {
   const active = voice.phase !== "idle";
+  if (!active && !voice.canStart) return null;
   return (
     <SmartTooltip
       forceEnabled
