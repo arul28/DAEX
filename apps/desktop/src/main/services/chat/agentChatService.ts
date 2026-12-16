@@ -96718,9 +96718,10 @@ export function createAgentChatService(args: {
    * ADE's own cleanups (a failed import, a closed side chat) leave it off.
    */
   const deleteSession = async (
-    { sessionId }: AgentChatDeleteArgs,
+    args: AgentChatDeleteArgs = {} as AgentChatDeleteArgs,
     deleteOptions: { remember?: boolean; localOnly?: boolean } = {},
   ): Promise<AgentChatDeleteResult> => {
+    const sessionId = args?.sessionId;
     const trimmedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!trimmedSessionId.length) {
       throw new Error("Chat session id is required.");
@@ -97026,7 +97027,8 @@ export function createAgentChatService(args: {
     return { recoverable };
   };
 
-  const archiveSession = async ({ sessionId }: AgentChatArchiveArgs): Promise<void> => {
+  const archiveSession = async (args: AgentChatArchiveArgs = {} as AgentChatArchiveArgs): Promise<void> => {
+    const sessionId = args?.sessionId;
     const trimmedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!trimmedSessionId.length) throw new Error("Chat session id is required.");
     warmIdleCompaction.clear(trimmedSessionId);

@@ -12,6 +12,9 @@ import { PRODUCT_NAME_PATTERN } from "../brandNames";
 
 export type BuiltInBrowserProvider = "cdp";
 
+/** Ceiling for `built_in_browser.wait` (`--timeout-ms`). Shared by desktop and the CLI bridge client. */
+export const MAX_BROWSER_WAIT_TIMEOUT_MS = 120_000;
+
 /**
  * Windows: an ADE desktop app started as administrator makes its bridge pipe
  * admit administrators only, so the background service (the plain user) is

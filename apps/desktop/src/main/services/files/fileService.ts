@@ -1015,8 +1015,17 @@ export function createFileService({
       throw new Error("External path must be absolute.");
     }
 
-    const realPath = await nonAsarFs.promises.realpath(trimmedPath);
-    const stat = await nonAsarFs.promises.stat(realPath);
+    let realPath: string;
+    let stat: fs.Stats;
+    try {
+      realPath = await nonAsarFs.promises.realpath(trimmedPath);
+      stat = await nonAsarFs.promises.stat(realPath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+        throw markExpected(new Error("That file is no longer there.", { cause: error }), "user");
+      }
+      throw error;
+    }
     if (!stat.isFile() && !stat.isDirectory()) {
       throw new Error("External path must be a file or directory.");
     }

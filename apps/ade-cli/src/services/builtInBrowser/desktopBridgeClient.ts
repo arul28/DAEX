@@ -3,7 +3,11 @@ import { JsonRpcClient, JsonRpcResponseError } from "../../lib/jsonRpcClient";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import { MAX_HANDOFF_TIMEOUT_MS } from "../../../../desktop/src/main/services/builtInBrowser/builtInBrowserHandoff";
 import { DEMO_RECORDING_STOP_TIMEOUT_MS } from "../../../../desktop/src/shared/demoVideo/demoContract";
-import { ELEVATED_DESKTOP_MESSAGE, ELEVATED_DESKTOP_TITLE } from "../../../../desktop/src/shared/types/builtInBrowser";
+import {
+  ELEVATED_DESKTOP_MESSAGE,
+  ELEVATED_DESKTOP_TITLE,
+  MAX_BROWSER_WAIT_TIMEOUT_MS,
+} from "../../../../desktop/src/shared/types/builtInBrowser";
 import {
   isBuiltInBrowserBridgeServedMethod,
   isBuiltInBrowserDesktopBridgeMethod,
@@ -266,13 +270,21 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
  * How long one bridge call may take.
  *
  * Everything the browser does is a page interaction and fits the flat budget —
- * except `waitForHandoff`, which is *supposed* to sit there while a human signs
- * in. Its budget is the handoff window the caller asked for plus slack, so the
- * transport cannot report a timeout for a handoff that is still open. And
- * `stopRecording`, which answers only after the demo video is made.
+ * except `wait` (when given a custom `timeoutMs`), `waitForHandoff` (which sits
+ * while a human signs in), and `stopRecording` (which answers only after the
+ * demo video is made). Each gets its requested window (capped at the service's
+ * own ceiling) plus transport slack.
  */
-function bridgeCallTimeoutMs(method: string, params: unknown): number {
+export function bridgeCallTimeoutMs(method: string, params: unknown): number {
   if (method === "stopRecording") return DEMO_RECORDING_STOP_TIMEOUT_MS + REQUEST_TIMEOUT_MS;
+  if (method === "wait") {
+    const requested = params && typeof params === "object" && !Array.isArray(params)
+      ? (params as { timeoutMs?: unknown }).timeoutMs
+      : null;
+    if (typeof requested !== "number" || !Number.isFinite(requested)) return REQUEST_TIMEOUT_MS;
+    const window = Math.min(MAX_BROWSER_WAIT_TIMEOUT_MS, Math.max(0, Math.floor(requested)));
+    return Math.max(REQUEST_TIMEOUT_MS, window + REQUEST_TIMEOUT_MS);
+  }
   if (method !== "waitForHandoff") return REQUEST_TIMEOUT_MS;
   const requested = params && typeof params === "object" && !Array.isArray(params)
     ? (params as { timeoutMs?: unknown }).timeoutMs
