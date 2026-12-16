@@ -906,14 +906,14 @@ function(inputArg) {
   let target = rawTarget && rawTarget.node && rawTarget.node.nodeType === Node.ELEMENT_NODE ? rawTarget.node : null;
   const targetContext = rawTarget && rawTarget.ctx ? rawTarget.ctx : contexts[0];
   let scrolledIntoView = false;
-  // An action (a locate that focuses) also scrolls a target whose center it
-  // cannot reach; a wait or an assert only reads, so only a target fully out
+  // Focus and pointer actions also scroll a target whose center the agent
+  // cannot reach. A wait or an assert only reads, so only a target fully out
   // of the window moves for it, as before. "instant", because a smooth-scroll
   // container would still be moving when the point is read below.
   if (
     target
     && typeof target.scrollIntoView === "function"
-    && (!intersectsViewport(target, targetContext) || (shouldFocus && !centerReachable(target, targetContext)))
+    && (!intersectsViewport(target, targetContext) || ((shouldFocus || input.pointer === true) && !centerReachable(target, targetContext)))
   ) {
     target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     scrolledIntoView = true;

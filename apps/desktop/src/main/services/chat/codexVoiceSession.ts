@@ -86,8 +86,8 @@ function isSpokenStop(text: string): boolean {
   // Voice can finalize the request and its retraction as one segment.
   // Require an explicit correction and a complete stop clause. "Stop the
   // server" or a fragment from a still-changing transcript is not a stop.
-  const correction = /(?:^|[.,!?…—–])\s*no[\s,.!…—–]+([^.!?…]+)[.!?…\s]*$/i.exec(text);
-  return STOP.test(utterance(text)) || (correction !== null && STOP.test(utterance(correction[1]!)));
+  const parts = text.split(/\b(?:no|wait)\b/i);
+  return STOP.test(utterance(parts.at(-1)!.replace(/[—–]/g, " ")));
 }
 function utterance(text: string): string {
   return text.toLowerCase().replaceAll("’", "'").replace(/[.,!?…\s]+/g, " ").trim();
@@ -316,6 +316,7 @@ export function createCodexVoiceSessions<
     const metadata = voiceInputMetadata(session);
     const framed = `${VOICE_REQUEST_FRAME}\n\n${text}`;
     const running = deps.chatIsRunning(chat);
+    if (running && INCOMPLETE_STEER.test(utterance(text))) return;
     const inline = running && activeTurnDispatchModes(chat.session.provider).includes("inline");
     // A queued request is answered by the turn after the running one, so the
     // running turn's end must not be spoken as its answer.
@@ -438,7 +439,6 @@ export function createCodexVoiceSessions<
       return;
     }
     if (session.mode === "host") {
-      if (deps.chatIsRunning(chat) && INCOMPLETE_STEER.test(utterance(text))) return;
       void routeRequest(chat, session, text);
       return;
     }

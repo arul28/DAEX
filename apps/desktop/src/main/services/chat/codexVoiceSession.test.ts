@@ -348,8 +348,11 @@ describe("createCodexVoiceSessions", () => {
     }
   });
 
-  it.each(["stop", "cancel that!", "hold on, stop", "No, stop!", "Open Settings, then Reports. No, stop.",
-    "Open settings then reports, no, stop"])("interrupts once for %s across transcript and handoff", async (text) => {
+  it.each([
+    "stop", "cancel that!", "hold on, stop", "No, stop!", "Open Settings, then Reports. No, stop.",
+    "Open settings then reports, no, stop", "Open Settings, no, no, stop.", "Open Twitter, but wait, stop",
+    "Open Twitter but wait stop.", "Wait, stop!", "Open settings then reports no stop",
+  ])("interrupts once for %s across transcript and handoff", async (text) => {
     const harness = hostedVoiceHarness({ chatIsRunning: true });
     const { chat, sessions, interrupt, sendMessage, steer } = harness;
     const sessionId = chat.session.id;
