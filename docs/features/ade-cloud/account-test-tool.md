@@ -251,7 +251,8 @@ the repo.
 The day-1 nudges (`no_github_day1`, `no_computer_day1`, `no_chat_day1`,
 category `onboarding`) run from the cron, 18 to 36 hours after sign-up, for
 accounts the day-2 welcome email hasn't reached. An account gets at most one:
-they run in that order, and the shared cap holds the rest back.
+they run in that order, and one that went, or whose send failed and may have
+gone, rules the rest out (an account held out of one can still get another).
 `no_github_day1`: the Free plan's credits wait for a GitHub account
 (`free_github_hold` `no_github`), with no paid plan, no GitHub connected
 since (the App's grant, a claim, or Clerk's GitHub sign-in), no block, and no

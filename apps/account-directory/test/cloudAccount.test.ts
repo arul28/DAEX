@@ -3554,8 +3554,17 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect((await stripeWebhook({ id: "evt_late", type: "checkout.session.completed", data: { object: mine } })).status).toBe(200);
     expect(unlockedAt(OWNER)).toBe(first);
 
-    // The same card on a second account, again with no webhook: refused through every look, told once.
+    // The same card on a second account, again with no webhook: refused through every look, told once the email goes out.
     const reused = await open(OTHER, "cus_2", 88);
+    const delivering = globalThis.fetch;
+    let lostEmails = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (lostEmails === 0 && String(init?.body).includes("didn't unlock")) {
+        lostEmails += 1;
+        return new Response("{}", { status: 503 });
+      }
+      return delivering(input, init);
+    });
     for (let look = 0; look < 3; look += 1) {
       clock += 3 * HOUR;
       await runStripeBackstop(harness.env, clock, () => undefined);
@@ -3563,7 +3572,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect((await stripeWebhook({ id: "evt_late_reuse", type: "checkout.session.completed", data: { object: reused } })).status).toBe(200);
     expect([unlockedAt(OTHER), included(OTHER)]).toEqual([null, 0]);
     expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_shared", user_id: OWNER }]);
-    expect([emailsTo(/didn't unlock/), emailsTo(/used again/)]).toEqual([1, 1]);
+    expect([lostEmails, emailsTo(/didn't unlock/), emailsTo(/used again/)]).toEqual([1, 1, 1]);
   });
 
   it("the owner's block: only the owner token reaches it; it cuts off, stops and cancels the account, and puts its GitHub account and saved card on the block list until unblocked", async () => {

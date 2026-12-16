@@ -441,6 +441,16 @@ function setupErrorOf(intent: StripeObject | null): { errorCode?: string; declin
 
 const refusedUnlockKey = async (sessionId: string): Promise<string> => `free_unlock_refused:${(await sha256Hex(sessionId)).slice(0, 32)}`;
 
+/** A refused session's row once the person was told; until then its kind also says why (`:taken`, `:blocked`). */
+const REFUSED_TOLD = "free_unlock_refused";
+
+/** Emails why the card was refused. A send that failed leaves the row as it is, so the backstop's next look tries again. */
+async function tellCardRefused(env: CloudEnv, userId: string, refusedKey: string, taken: boolean): Promise<void> {
+  // Told why only when the card is another account's: a blocked card is never named as blocked.
+  const result = await sendCloudEmail(env, { userId, subject: "Your card didn't unlock DAEX Cloud free credits", text: taken ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE });
+  if (result !== "failed") await env.DB.prepare("update cloud_owner_alerts set kind = ? where alert_key = ?").bind(REFUSED_TOLD, refusedKey).run();
+}
+
 /**
  * The free plan's card Checkouts this customer opened since `sinceMs`, newest
  * first, each with its SetupIntent: what the backstop reads when the
@@ -448,7 +458,7 @@ const refusedUnlockKey = async (sessionId: string): Promise<string> => `free_unl
  */
 export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, userId: string, sinceMs: number): Promise<StripeObject[]> {
   const list = await stripeRequest(env, "GET",
-    `/checkout/sessions?customer=${encodeURIComponent(customerId)}&created[gte]=${Math.floor(sinceMs / 1000)}&limit=20&expand[]=data.setup_intent`);
+    `/checkout/sessions?customer=${encodeURIComponent(customerId)}&created[gte]=${Math.floor(sinceMs / 1000)}&limit=100&expand[]=data.setup_intent`);
   return ((Array.isArray(list.data) ? list.data : []) as StripeObject[]).filter((session) => {
     const metadata = objectOf(session.metadata);
     return session.mode === "setup" && textOf(metadata?.ade_purpose) === FREE_UNLOCK_PURPOSE && textOf(metadata?.ade_user_id) === userId;
@@ -460,8 +470,9 @@ export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, us
  * succeeded), so the free hours unlock, if the card's fingerprint isn't
  * already another account's free unlock or on the block list. The webhook and
  * the backstop both call it, so it may run again for one session: the unlock
- * and the card's claim are once-only in SQL, and a refused session is kept
- * (`refusedUnlockKey`, a row that sends nothing) so the person hears it once.
+ * and the card's claim are once-only in SQL, an account already unlocked
+ * claims no second card, and a refused session is kept (`refusedUnlockKey`, a
+ * row that alerts nobody) so the person hears it once.
  * True when this call unlocked the account.
  */
 export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject, now: number, waitUntil: CloudWaitUntil): Promise<boolean> {
@@ -481,7 +492,14 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     return false;
   }
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
-  if (await env.DB.prepare("select 1 as one from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ one: number }>()) return false;
+  const known = await env.DB.prepare(`
+    select (select kind from cloud_owner_alerts where alert_key = ?) as refused, (select free_card_unlocked_at from cloud_accounts where user_id = ?) as unlocked_at
+  `).bind(refusedKey, userId).first<{ refused: string | null; unlocked_at: number | null }>();
+  if (known?.unlocked_at != null) return false;
+  if (known?.refused != null) {
+    if (known.refused !== REFUSED_TOLD) await tellCardRefused(env, userId, refusedKey, known.refused.endsWith(":taken"));
+    return false;
+  }
   const intent = await stripeRequest(env, "GET", `/setup_intents/${encodeURIComponent(setupIntentId)}?expand[]=payment_method`);
   if (intent.status !== "succeeded") {
     logCloud("cloud.free_unlock_not_succeeded", { userId, status: textOf(intent.status), ...setupErrorOf(intent) });
@@ -501,12 +519,11 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     // Off the customer, so the next try can pick another card in Checkout.
     const paymentMethodId = textOf(paymentMethod?.id);
     if (paymentMethodId) await detachRefusedCard(env, userId, paymentMethodId);
-    const first = await env.DB.prepare("insert into cloud_owner_alerts (alert_key, kind, user_id, created_at) values (?, 'free_unlock_refused', null, ?) on conflict (alert_key) do nothing")
-      .bind(refusedKey, now).run();
+    const first = await env.DB.prepare("insert into cloud_owner_alerts (alert_key, kind, user_id, created_at) values (?, ?, null, ?) on conflict (alert_key) do nothing")
+      .bind(refusedKey, `${REFUSED_TOLD}:${claim}`, now).run();
     if ((first.meta.changes ?? 0) !== 1) return false;
     captureCloudFreePlan(env, waitUntil, userId, "card_refused", null, now);
-    // Told why only when the card is another account's: a blocked card is never named as blocked.
-    await sendCloudEmail(env, { userId, subject: "Your card didn't unlock DAEX Cloud free credits", text: claim === "taken" ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE });
+    await tellCardRefused(env, userId, refusedKey, claim === "taken");
     return false;
   }
   const account = await loadAccount(env, userId, now);
