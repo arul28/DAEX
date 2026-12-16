@@ -27,7 +27,11 @@ function build(): ScreenControl {
     scoutOf: (chat) => (chat === CHAT ? SCOUT : null),
     saved: {
       isOff: (botId) => off.has(botId),
-      setOff: (botId, next) => void (next ? off.add(botId) : off.delete(botId)),
+      setOff: (botId, next) => {
+        if (next) off.add(botId);
+        else off.delete(botId);
+        return true;
+      },
     },
     inputOrigin: () => origin,
     cloud: false,

@@ -51,8 +51,8 @@ export function onScreenControlChanged(listener: (event: ScreenControlEvent) => 
 export type ScreenControlDeps = Omit<CopilotServiceDeps, "isScout"> & {
   /** The Scout whose own chat this is, or null. */
   scoutOf(chatSessionId: string): BotId | null;
-  /** Keeps an `off` over a restart. Every other pick ends with the brain. */
-  saved?: { isOff(botId: BotId): boolean; setOff(botId: BotId, off: boolean): void };
+  /** Keeps an `off` over a restart. Every other pick ends with the brain. `setOff` says if it was saved. */
+  saved?: { isOff(botId: BotId): boolean; setOff(botId: BotId, off: boolean): boolean };
 };
 
 export type ScreenControl = ReturnType<typeof createScreenControl>;
@@ -307,7 +307,8 @@ export function createScreenControl(deps: ScreenControlDeps) {
       const turnedOn = mode !== "off" && !screenControlIsOn(state(botId, chat));
       picks.set(botId, mode);
       problems.delete(botId);
-      deps.saved?.setOff(botId, mode === "off");
+      const saved = deps.saved?.setOff(botId, mode === "off") ?? true;
+      if (!saved && mode === "off") problems.set(botId, `Off until ${BRAND.NAME} restarts. ${BRAND.NAME} could not save it, so choose Off again.`);
       tell({ botId, state: state(botId, chat), ...(turnedOn ? { turnedOn } : {}) });
       if (!chat) return state(botId, null);
       chats.set(chat, botId);

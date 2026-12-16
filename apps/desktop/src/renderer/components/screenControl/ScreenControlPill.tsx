@@ -14,8 +14,10 @@ export function ScreenControlModes({ state, onPick }: { state: ScreenControlStat
   useLayoutEffect(() => {
     const list = listRef.current;
     const opener = document.activeElement;
-    list?.querySelector<HTMLElement>("[aria-checked='true']")?.focus({ preventScroll: true });
+    // A frame later: a menu is hidden until it has its place, and cannot take focus before.
+    const placed = requestAnimationFrame(() => list?.querySelector<HTMLElement>("[aria-checked='true']")?.focus({ preventScroll: true }));
     return () => {
+      cancelAnimationFrame(placed);
       if (list?.contains(document.activeElement) && opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
     };
   }, []);
