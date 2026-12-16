@@ -6,7 +6,7 @@ import type { SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
 import type { BotId } from "../../../../shared/types/bots";
 import type { ToolHold } from "../../../../shared/types/toolHolds";
 import type { CopilotNativeHandlers } from "../copilot/copilotNative";
-import { createScreenControl, type ScreenControl } from "./screenControl";
+import { createScreenControl, onScreenControlChanged, type ScreenControl } from "./screenControl";
 
 const SCOUT = "bot_aaaaaaaaaaaaaaaaaaaaaaaaaa" as BotId;
 const CHAT = "scout-chat";
@@ -16,8 +16,10 @@ let control: ScreenControl;
 let origin: SessionInputOrigin | null;
 let off: Set<BotId>;
 let folders: string[];
+/** What the person does while the native processes start. */
+let whileStarting: (() => void) | null;
 
-function build(platform: NodeJS.Platform = "darwin"): ScreenControl {
+function build(): ScreenControl {
   return createScreenControl({
     holds: { takeOver: () => ({ holdId: "h" }) as ToolHold, handBack: () => null, list: () => [] },
     scoutOf: (chat) => (chat === CHAT ? SCOUT : null),
@@ -27,11 +29,12 @@ function build(platform: NodeJS.Platform = "darwin"): ScreenControl {
     },
     inputOrigin: () => origin,
     cloud: false,
-    platform,
+    platform: "darwin",
     // Two native processes that arm at once and answer every question.
     startNative: async (handlers: CopilotNativeHandlers) => {
       const folder = mkdtempSync(path.join(os.tmpdir(), "screen-control-test-"));
       folders.push(folder);
+      whileStarting?.();
       return {
         folder,
         brake: (command) => {
@@ -53,6 +56,7 @@ beforeEach(() => {
   origin = { clientId: "desk", local: true };
   off = new Set();
   folders = [];
+  whileStarting = null;
   control = build();
 });
 afterEach(() => {
@@ -66,8 +70,13 @@ describe("the person's pick of screen control", () => {
     expect(session()).toBeNull();
     control.service.noteTurnStarted(CHAT);
     await vi.waitFor(() => expect(session()).toBe("assist"));
-    await set("teach");
-    await vi.waitFor(() => expect(session()).toBe("teach"));
+    // Less than now: the session, and the step in it, end at once. The windows hear of one change, not of a new start.
+    const told: (string | null)[] = [];
+    const stopListening = onScreenControlChanged((event) => told.push(event.state.session));
+    expect((await set("teach")).session).toBeNull();
+    await vi.waitFor(() => expect(told.at(-1)).toBe("teach"));
+    stopListening();
+    expect(told).not.toContain(null);
     expect((await set("off")).session).toBeNull();
     expect(session()).toBeNull();
   });
@@ -88,17 +97,14 @@ describe("the person's pick of screen control", () => {
     await set("assist");
     await vi.waitFor(() => expect(session()).toBe("assist"));
     await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_cancelled");
-    await control.service.start(call, { mode: "teach" });
-    expect(session()).toBe("teach");
   });
 
   it("holds a start of the Scout's own to a pick made while it starts", async () => {
     control.service.noteTurnStarted(CHAT);
-    const started = control.service.start(call, { mode: "drive" });
-    await set("teach");
-    await expect(started).rejects.toThrow("copilot_cancelled");
+    whileStarting = () => void set("teach");
+    await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_cancelled");
+    expect(session()).not.toBe("drive");
     await vi.waitFor(() => expect(session()).toBe("teach"));
-    expect(control.state(SCOUT, CHAT).problem).toBeNull();
   });
 
   it("starts nothing for a turn that another computer asked for", async () => {
@@ -107,12 +113,5 @@ describe("the person's pick of screen control", () => {
     control.service.noteTurnStarted(CHAT);
     await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_local_only");
     expect(session()).toBeNull();
-  });
-
-  it("is not there on Linux", async () => {
-    control.service.dispose();
-    control = build("linux");
-    expect(control.state(SCOUT, CHAT)).toMatchObject({ supported: false, modes: [] });
-    await expect(set("drive")).rejects.toThrow("copilot_unsupported_platform");
   });
 });

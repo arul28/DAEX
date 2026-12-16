@@ -36,10 +36,26 @@ export function popoutOffered(): boolean {
   return typeof window !== "undefined" && typeof window.ade?.popout?.open === "function";
 }
 
+/**
+ * The adoption fact (`docs/logging.md`): a person popped out a chat or a Scout.
+ * Only which of the two; once a day each. A Scout's window that opens by
+ * itself counts as its `copilot_session`.
+ */
+function capturePoppedOut(kind: PopoutTarget["kind"]): void {
+  const outcome = kind === "scout" ? "popout_scout" : "popout_chat";
+  void window.ade?.analytics?.capture({
+    event: "ade_feature_used",
+    properties: { feature: "work", action: "chat_popped_out", outcome, source: "renderer_route" },
+    dedupeKey: `chat_popped_out:${outcome}`,
+    minimumIntervalMs: 24 * 60 * 60_000,
+  }).catch(() => undefined);
+}
+
 /** Opens the chat's window, or brings the one it has forward. */
 export async function popOutChat(target: PopoutTarget): Promise<void> {
   const result = await window.ade.popout?.open(target, zoomFactorForDisplay(getStoredZoomLevel())).catch(() => null);
-  if (!result?.ok) showToast({ tone: "error", title: POPOUT_COPY.openFailed });
+  if (result?.ok) capturePoppedOut(target.kind);
+  else showToast({ tone: "error", title: POPOUT_COPY.openFailed });
 }
 
 export type PopoutAction = { label: string; isOpen: boolean; run: () => void };

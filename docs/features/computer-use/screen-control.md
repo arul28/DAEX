@@ -31,8 +31,10 @@ mode that this build's co-pilot does not have (`COPILOT_MODES`) is dimmed.
   (`thisDesktop`), and the action policy refuses an agent.
 - **Off** stops the session at once and refuses the Scout's own start. It stays
   off after a restart (`screen_control_off:<botId>`).
-- **Another mode** starts or changes the session at once during a turn. Between
-  turns no session can run, so the next turn starts with the mode.
+- **Another mode** starts or changes the session during a turn. A quieter one
+  also ends the step in progress at once, with one that waits for its
+  countdown. Between turns no session can run, so the next turn starts with the
+  mode.
 - **The pick is the most that the Scout may take.** The Scout can start a
   quieter mode.
 - **No pick yet:** the Scout can start by itself when the person asks it to.

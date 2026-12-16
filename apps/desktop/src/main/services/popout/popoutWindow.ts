@@ -3,6 +3,7 @@ import { BRAND } from "../../../shared/brand";
 import type { PopoutWindowState } from "../../../shared/popout";
 import { IPC } from "../../../shared/ipc";
 import { ADE_WINDOW_BACKGROUND_COLOR } from "../../windowAppearance";
+import type { Logger } from "../logging/logger";
 import type { PopoutEvents, PopoutHandle, Rect, SizeLimits } from "./popoutWindowController";
 
 /**
@@ -11,10 +12,10 @@ import type { PopoutEvents, PopoutHandle, Rect, SizeLimits } from "./popoutWindo
  * main never picks it to show something in, and it does not keep DAEX running
  * after the last project window closes.
  */
+const popoutWindows = new WeakSet<BrowserWindow>();
+
 /** A page that does not answer its close is gone after this. */
 const CLOSE_LIMIT_MS = 2_000;
-
-const popoutWindows = new WeakSet<BrowserWindow>();
 
 export function isPopoutWindow(win: BrowserWindow): boolean {
   return popoutWindows.has(win);
@@ -56,9 +57,9 @@ export function createPopoutWindow(args: {
   limits: SizeLimits;
   events: Pick<PopoutEvents, "onGone">;
   decorate?: (win: BrowserWindow) => void;
-  log: (event: string, fields: Record<string, unknown>) => void;
+  logger: Pick<Logger, "info" | "warn">;
 }): PopoutHandle & { readonly window: BrowserWindow } {
-  const { platform, log } = args;
+  const { platform, logger } = args;
   const mac = platform === "darwin";
   const win = new BrowserWindow({
     ...popoutWindowOptions(platform),
@@ -84,7 +85,7 @@ export function createPopoutWindow(args: {
   win.webContents.on("will-navigate", (event, url) => {
     if (url.split("#")[0] === ownPage) return;
     event.preventDefault();
-    log("popout.navigation_refused", {});
+    logger.info("popout.navigation_refused", {});
   });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-attach-webview", (event) => event.preventDefault());
@@ -96,13 +97,13 @@ export function createPopoutWindow(args: {
     args.events.onGone();
   };
   win.webContents.on("render-process-gone", (_event, details) => {
-    log("popout.renderer_gone", { reason: details.reason });
+    logger.warn("popout.renderer_gone", { reason: details.reason });
     onGone();
     if (!win.isDestroyed()) win.destroy();
   });
   win.once("closed", onGone);
   void win.loadURL(args.url).catch((error: unknown) => {
-    log("popout.load_failed", { error: error instanceof Error ? error.message : String(error) });
+    logger.warn("popout.load_failed", { error: error instanceof Error ? error.message : String(error) });
     if (!win.isDestroyed()) win.destroy();
   });
 

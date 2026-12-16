@@ -84,7 +84,7 @@ export function registerPopout(args: {
         bounds,
         limits,
         decorate: args.decorate,
-        log,
+        logger,
         events: {
           onGone: () => {
             args.releaseSession(handle.windowId);

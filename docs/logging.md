@@ -358,6 +358,15 @@ agent team) records `ade_feature_used` with `feature: "work"`, `action:
 the chat, a member or a post. A per-kind 24-hour dedupe holds it to at most 2 a
 day per installation, under the existing `ade_feature_used` budget.
 
+**Popped-out chats.** A person who pops a chat or a Scout out into its own
+window records `ade_feature_used` with `feature: "work"`, `action:
+"chat_popped_out"` and `outcome` `popout_chat` or `popout_scout`, from the
+renderer (`renderer/components/popout/popoutChats.tsx`). Never the chat, the
+Scout or a title. A per-outcome 24-hour dedupe holds it to at most 2 a day per
+installation, under the existing `ade_feature_used` budget. The screen control
+mode is in `copilot_session`, which also counts a Scout's window that opens by
+itself.
+
 **Scouts.** The brain records two content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready

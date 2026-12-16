@@ -136,6 +136,9 @@ export function createScreenControl(deps: ScreenControlDeps) {
       const due = [...queued];
       queued.clear();
       for (const [id, session] of due) {
+        // A start says how it ended. Between two modes there is no session for
+        // a moment, and a window must not take that for a new start.
+        if (starts.has(session) && chats.has(session)) continue;
         const next = state(id, session);
         if (told.get(id) !== JSON.stringify(next)) tell({ botId: id, state: next });
       }
@@ -288,6 +291,10 @@ export function createScreenControl(deps: ScreenControlDeps) {
       if (mode === "off") inner.stop({ chatSessionId: chat });
       else {
         noteSessionInputOrigin(chat, input.inputOrigin);
+        // A switch waits for the step in progress. A quieter pick ends that
+        // step too, also one that waits for its countdown.
+        const now = inner.status({ chatSessionId: chat });
+        if (now.mine && now.mode && rank(now.mode) > rank(mode)) inner.stop({ chatSessionId: chat });
         // The pill answers now; the session follows, and says so itself.
         void apply(botId, chat, true);
       }
