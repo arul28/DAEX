@@ -7645,6 +7645,13 @@ async function runTool(args: {
         // MCP app label survives, and only from the `ade` CLI with no chat binding.
         ? armWaitArgsWithoutCallerProvenance(session, safeObject(toolArgs.args))
         : safeObject(toolArgs.args);
+    // MCP connections dispatch CLI actions directly, outside paired-device
+    // Sync. Ordinary usage is readable, but trigger reports are local diagnostics.
+    if (domain === "usage" && action === "getTurnUsageSummary"
+      && !isAgentCallerOnThisComputer(session)
+      && (argsList || hasScalarArg || providedObjectArgs.groupBy === "trigger")) {
+      scopeAccessDenied("Turn trigger reports are private to the owner's devices.", "run_ade_action:usage.getTurnUsageSummary");
+    }
     // `inputOrigin` names the desktop a person is talking from, and show
     // requests follow it. Only a user client may say where that person is.
     // Only the DAEX app of this computer may say that the person is here.

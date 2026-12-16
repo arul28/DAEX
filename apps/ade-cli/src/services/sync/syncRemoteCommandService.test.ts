@@ -166,6 +166,18 @@ function makePairingConnectInfo(
 }
 
 describe("createSyncRemoteCommandService", () => {
+  it("keeps usage triggers off viewer summaries even when the request claims controller access", async () => {
+    const getTurnUsageSummary = vi.fn().mockResolvedValue({ turns: 1, recent: [{ turnId: "t", trigger: "pr_watch" }] });
+    const { service } = createService({ usageTrackingService: { getTurnUsageSummary } });
+    const grouped = makePayload("usage.getTurnUsageSummary", { groupBy: "trigger", controller: true });
+    const recent = makePayload("usage.getTurnUsageSummary", { recent: 1 });
+    for (const context of [{}, { controller: true, readOnly: true }]) {
+      await expect(service.execute(grouped, context)).rejects.toThrow(/owner/);
+      await expect(service.execute(recent, context)).resolves.toEqual({ turns: 1, recent: [{ turnId: "t" }] });
+    }
+    await expect(service.execute(grouped, { controller: true })).resolves.toMatchObject({ recent: [{ trigger: "pr_watch" }] });
+  });
+
   it("revokes only the host project's selected Apple spending scope and exposes inherited grants", async () => {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "apple-revoke-"));
     const logger = { debug: vi.fn(), warn: vi.fn(), error: vi.fn(), info: vi.fn() };

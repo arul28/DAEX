@@ -1,3 +1,4 @@
+import { installedAgentLedgerAccount } from "./agentLedgerAccount";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -104,6 +105,7 @@ export function turnUsageTrigger(metadata?: AgentChatEventMetadata | null): Turn
 /** What the ledger saw of one turn before its `done` arrived. */
 export type TurnUsageObservation = {
   trigger?: TurnUsageTrigger;
+  triggerScope?: string | null;
   firstSeenAtMs: number;
   /**
    * The model the session asked for when the turn began. A model switch while
@@ -1004,6 +1006,17 @@ function isLongContextTurn(row: AdeTurnUsageRecord): boolean {
   return tier != null && row.contextTokens > tier;
 }
 
+function groupIdentity(row: AdeTurnUsageRecord, groupBy: AdeTurnUsageGroupBy) {
+  if (groupBy === "trigger") {
+    const trigger = row.trigger ?? "unknown";
+    return { key: `${row.provider}|${trigger}`, trigger, model: null, accountKey: null };
+  }
+  const model = groupBy === "provider" ? null : row.servedModel ?? row.requestedModel ?? null;
+  const accountKey = groupBy === "provider_account_model" || groupBy === "session" ? row.accountKey : null;
+  const key = groupBy === "session" ? row.sessionId : `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
+  return { key, model, accountKey, trigger: null };
+}
+
 export function summarizeTurnUsage(
   records: AdeTurnUsageRecord[],
   groupBy: AdeTurnUsageGroupBy = DEFAULT_ADE_TURN_USAGE_GROUP_BY,
@@ -1017,12 +1030,11 @@ export function summarizeTurnUsage(
   const bySession = groupBy === "session";
   const groups = new Map<string, Acc>();
   for (const row of records) {
-    const model = groupBy === "provider" ? null : (row.servedModel ?? row.requestedModel ?? null);
-    const accountKey = groupBy === "provider_account_model" || bySession ? row.accountKey : null;
-    const key = bySession ? row.sessionId : `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
+    const { key, trigger, model, accountKey } = groupIdentity(row, groupBy);
     let acc = groups.get(key);
     if (!acc) {
       acc = {
+        ...(trigger != null ? { trigger } : {}),
         provider: row.provider,
         accountKey,
         model,
@@ -1166,7 +1178,7 @@ function projectRootKey(root: string | null | undefined): string | null {
  * an anonymous id.
  */
 export async function buildTurnUsageLedgerSummary(
-  ledger: Pick<TurnUsageLedger, "store"> | null,
+  ledger: Pick<TurnUsageLedger, "store" | "triggerScope"> | null,
   args: GetTurnUsageSummaryArgs,
   nowMs: number,
   options: {
@@ -1215,15 +1227,25 @@ export async function buildTurnUsageLedgerSummary(
     .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
     .map(([name]) => name);
   const recentCount = clampWhole(args.recent, 0, ADE_TURN_USAGE_MAX_RECENT, 0);
+  // Stored labels can outlive sign-out or a revoked entitlement. Check the
+  // active account after disk I/O, before returning either disclosure shape.
+  const scope = groupBy === "trigger" ? ledger.triggerScope?.() : null;
+  if (groupBy === "trigger" && !scope) {
+    throw new Error("Turn trigger reports require private usage diagnostics on this computer.");
+  }
+  // Only an explicit trigger report carries labels. Keep other accounts'
+  // usage in the totals as unknown without exposing their diagnostic labels.
+  const visibleTurn = ({ triggerScope, trigger, ...row }: AdeTurnUsageRecord): AdeTurnUsageRecord =>
+    scope && scope === (triggerScope ?? "host") && trigger ? { ...row, trigger } : row;
   // A moved project keeps the turns it had at its earlier folders.
   const scopeKeys = options.projectRoot
     ? new Set([options.projectRoot, ...previousProjectRoots(options.projectRoot)].map(projectRootKey).filter(Boolean))
     : null;
   const recentRows = (): AdeTurnUsageRecord[] => {
     const pool = scopeKeys ? turns.filter((row) => scopeKeys.has(projectRootKey(row.projectRoot))) : turns;
-    return pool.slice(-recentCount);
+    return pool.slice(-recentCount).map(visibleTurn);
   };
-  const grouped = withShares(summarizeTurnUsage(turns, groupBy));
+  const grouped = withShares(summarizeTurnUsage(scope ? turns.map(visibleTurn) : turns, groupBy));
   const limit = args.limit == null ? 0 : clampWhole(args.limit, 1, ADE_TURN_USAGE_MAX_LIMIT, ADE_TURN_USAGE_MAX_LIMIT);
   const kept = limit > 0 ? grouped.slice(0, limit) : grouped;
   const rows = groupBy === "session" ? nameSessionRows(kept, allRowsRead, options) : kept;
@@ -1251,6 +1273,7 @@ export async function buildTurnUsageLedgerSummary(
 
 export type TurnUsageLedger = {
   readonly store: TurnUsageLedgerStore;
+  triggerScope?(): string | null;
   /**
    * Folds a chat event into its open turn. `sessionModel` is the model the
    * session asks for right now; the ledger keeps the value it had when it
@@ -1280,13 +1303,26 @@ export type TurnUsageLedger = {
 };
 
 export function createTurnUsageLedger(args: {
-  /** Local diagnostics only. Off unless the host explicitly opts in. */
-  recordTriggers?: boolean;
+  /** The active account can change while the machine ledger stays open. */
+  triggerScope?: () => string | null;
   store: TurnUsageLedgerStore;
   logger?: Pick<Logger, "warn"> | null;
   nowMs?: () => number;
 }): TurnUsageLedger {
   const now = args.nowMs ?? Date.now;
+  let warnedTriggerGate = false;
+  const triggerScope = (): string | null => {
+    try {
+      return args.triggerScope?.() ?? null;
+    } catch {
+      if (!warnedTriggerGate) {
+        warnedTriggerGate = true;
+        args.logger?.warn("usage.trigger_gate_failed");
+      }
+      // An unavailable account must never cost the underlying usage record.
+      return null;
+    }
+  };
   const openTurns = new Map<string, TurnUsageObservation>();
   const settledKeys = new Set<string>();
   /** Session id to its recent turns' start times, by turn id. Both maps are least recently used first. */
@@ -1333,12 +1369,14 @@ export function createTurnUsageLedger(args: {
 
   return {
     store: args.store,
+    triggerScope,
     observe(sessionId, event, sessionModel) {
       try {
         const observation = observeTurnEvent(openTurns, sessionId, event, now(), sessionModel ?? null);
         const turnId = toOptionalString((event as { turnId?: unknown }).turnId);
         if (observation && turnId) rememberTurnStart(sessionId, turnId, observation.firstSeenAtMs);
-        if (args.recordTriggers && observation && !observation.trigger) {
+        if (observation && observation.triggerScope === undefined) observation.triggerScope = triggerScope();
+        if (observation?.triggerScope && !observation.trigger) {
           // Inline steers and queued messages do not start a new turn.
           if (event.type === "user_message" && (!event.deliveryState || event.deliveryState === "delivered")) {
             observation.trigger = turnUsageTrigger(event.metadata);
@@ -1362,7 +1400,9 @@ export function createTurnUsageLedger(args: {
         // A turn that sent no event before `done` started no later than now.
         rememberTurnStart(session.id, event.turnId, observation?.firstSeenAtMs ?? nowMs);
         const record = buildTurnUsageRecord({ session, event, observation, projectRoot, nowMs });
-        if (args.recordTriggers) {
+        const scope = triggerScope();
+        if (scope && (!observation || observation.triggerScope === scope)) {
+          record.triggerScope = scope;
           // The idle reader creates these IDs. An attached scheduled wake wins.
           record.trigger = observation?.trigger
             ?? (session.provider === "claude" && event.turnId.startsWith("claude-idle-") ? "claude_idle" : "unknown");
@@ -1385,7 +1425,11 @@ export function createTurnUsageLedger(args: {
       try {
         if (!toOptionalString(call.session?.id) || !toOptionalString(call.provider)) return null;
         const record = buildSideCallRecord({ ...call, account: sideCallAccount(call) }, now(), randomUUID());
-        if (args.recordTriggers) record.trigger = "helper";
+        const scope = triggerScope();
+        if (scope) {
+          record.triggerScope = scope;
+          record.trigger = "helper";
+        }
         args.store.appendTurn(record);
         return record;
       } catch (error) {
@@ -1432,7 +1476,13 @@ export function getSharedTurnUsageLedger(adeDir: string, logger?: Pick<Logger, "
   const ledger = createTurnUsageLedger({
     store: createTurnUsageLedgerStore({ dir, logger }),
     logger,
-    recordTriggers: process.env.DAEX_USAGE_TRIGGERS === "1",
+    // Read the existing account entitlement locally. No access refresh,
+    // upload, prompt, or background job is started by usage accounting.
+    triggerScope: () => {
+      const override = process.env.DAEX_USAGE_TRIGGERS;
+      if (override != null) return override === "1" ? "host" : null;
+      return installedAgentLedgerAccount()?.cachedTriggerScope?.() ?? null;
+    },
   });
   sharedLedgers.set(dir, ledger);
   return ledger;

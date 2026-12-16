@@ -751,6 +751,8 @@ struct WorkUsageSummary: Hashable {
 }
 
 struct WorkContextUsageViewModel: Equatable {
+  /// Only an exact occupancy can qualify a chat for idle compaction.
+  var isContextSnapshot: Bool = false
   var compactAtTokens: Int? = nil
   var compactAtSource: String? = nil
   var provider: String
@@ -2957,6 +2959,13 @@ struct WorkChatEnvelope: Identifiable, Equatable {
 }
 
 enum WorkChatEvent: Equatable {
+  var startsNewProviderContext: Bool {
+    guard case .systemNotice(let kind, _, _, _, _) = self else { return false }
+    return kind == AgentChatNoticeKind.modelHandoff.rawValue
+      || kind == "conversation_reset"
+      || kind == AgentChatNoticeKind.ctoContextRefreshed.rawValue
+  }
+
   case userMessage(text: String, attachments: [AgentChatFileRef]?, turnId: String?, steerId: String?, deliveryState: String?, processed: Bool?)
   case userMessageResolution(
     steerId: String,

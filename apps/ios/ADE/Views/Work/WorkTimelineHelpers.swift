@@ -6592,6 +6592,15 @@ func workContextUsageViewModel(
   var snapshotTurnIds = Set<String>()
 
   for envelope in sortedWorkChatEnvelopes(transcript) {
+    if envelope.event.startsNewProviderContext {
+      latestUsage = nil
+      latestContextSampleId = nil
+      usageState = .measured
+      compactionProtected = false
+      protectedCompactionTurnId = nil
+      snapshotTurnIds.removeAll()
+      continue
+    }
     switch envelope.event {
     case .contextCompact(let summary, let isInProgress, let postTokens, let turnId, _):
       if workCompactSummaryHeader(summary).contains("state:failed") {
@@ -6764,6 +6773,7 @@ private func makeWorkContextUsageViewModel(
   }
 
   return WorkContextUsageViewModel(
+    isContextSnapshot: usage.isContextSnapshot,
     compactAtTokens: usage.compactAtTokens,
     compactAtSource: usage.compactAtSource,
     provider: provider,

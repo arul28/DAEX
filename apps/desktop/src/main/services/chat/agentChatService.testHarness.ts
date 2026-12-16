@@ -2073,6 +2073,7 @@ function installClaudeWakeupFixture(args: {
 
 function installClaudeResponseFixture(args: {
   sdkSessionId: string;
+  cacheWrite5mTokens?: number;
   responseText: string | ((turn: number) => Promise<string> | string);
   compactAfterTurn?: number;
 }) {
@@ -2115,7 +2116,14 @@ function installClaudeResponseFixture(args: {
         subtype: "success",
         is_error: false,
         session_id: args.sdkSessionId,
-        usage: { input_tokens: 1, output_tokens: 1 },
+        usage: {
+          input_tokens: 1,
+          output_tokens: 1,
+          ...(args.cacheWrite5mTokens ? {
+            cache_creation_input_tokens: args.cacheWrite5mTokens,
+            cache_creation: { ephemeral_5m_input_tokens: args.cacheWrite5mTokens, ephemeral_1h_input_tokens: 0 },
+          } : {}),
+        },
       };
     })()),
     close: vi.fn(),

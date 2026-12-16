@@ -318,7 +318,7 @@ import type {
   WriteTextAtomicArgs,
 } from "../../../../desktop/src/shared/types";
 import { isAdeUsageCostBreakdownBy, isAdeUsageRangePreset, isAdeUsageScope, normalizeCtoArchiveQuery, normalizeCtoRecallArgs, type AdeUsageCostBreakdownBy } from "../../../../desktop/src/shared/types";
-import { isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
+import { ADE_TURN_USAGE_GROUP_BY, isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
 import type { UsageResetCreditKind } from "../../../../desktop/src/shared/types";
 import { SHELL_BLOCK_RUN_ENV } from "../../../../desktop/src/shared/types/sync";
 import { readBranchRunsArgs, requirePrGithubCoords } from "../../../../desktop/src/shared/types/prs";
@@ -9866,11 +9866,11 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     const provider = asTrimmedString(payload.provider);
     return args.usageTrackingService.getModelCatalog(provider ? { provider } : {});
   });
-  register("usage.getTurnUsageSummary", { viewerAllowed: true }, async (payload) => {
+  register("usage.getTurnUsageSummary", { viewerAllowed: true }, async (payload, context) => {
     if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");
     const groupBy = asTrimmedString(payload.groupBy);
     if (groupBy && !isAdeTurnUsageGroupBy(groupBy)) {
-      throw new Error("usage.getTurnUsageSummary groupBy must be provider, provider_model, provider_account_model, or session.");
+      throw new Error(`usage.getTurnUsageSummary groupBy must be one of ${ADE_TURN_USAGE_GROUP_BY.join(", ")}.`);
     }
     const days = typeof payload.days === "number" && Number.isFinite(payload.days) ? payload.days : undefined;
     const recent = typeof payload.recent === "number" && Number.isFinite(payload.recent) ? payload.recent : undefined;
@@ -9878,7 +9878,13 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     const limit = typeof payload.limit === "number" && Number.isFinite(payload.limit) ? payload.limit : undefined;
     const provider = asTrimmedString(payload.provider);
     const accountId = asTrimmedString(payload.accountId);
-    return await args.usageTrackingService.getTurnUsageSummary({
+    // Trigger labels describe activity across projects. Only the host's
+    // own controller may request them, even when the host records them.
+    const ownDevice = context.controller === true && context.readOnly !== true && !context.author;
+    if (groupBy === "trigger" && !ownDevice) {
+      throw new Error("Turn trigger reports are available only on the owner's devices.");
+    }
+    const summary = await args.usageTrackingService.getTurnUsageSummary({
       ...(days != null ? { days } : {}),
       ...(groupBy && isAdeTurnUsageGroupBy(groupBy) ? { groupBy } : {}),
       ...(recent != null ? { recent } : {}),
@@ -9887,6 +9893,8 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
       ...(sinceMs != null ? { sinceMs } : {}),
       ...(limit != null ? { limit } : {}),
     });
+    if (ownDevice || !summary.recent) return summary;
+    return { ...summary, recent: summary.recent.map(({ trigger: _trigger, ...row }) => row) };
   });
   register("usage.getModelDetail", { viewerAllowed: true }, async (payload) => {
     if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");

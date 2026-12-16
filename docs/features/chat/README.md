@@ -2430,7 +2430,14 @@ saved before this change.
 (`parkOutgoingProviderThread`): its pointer, the account, preset, key and
 worktree it ran under, the last turn it finished (`heardThroughSequence`), its
 context size and its prompt-cache lifetime. They are saved with the chat and
-survive a restart. A move back resumes it unless:
+survive a restart. Claude's measured cache lifetime stays with the saved
+thread. The clock uses the latest request time when available and otherwise
+the completed turn's timestamp. Idle compaction and transcript-based thread
+recovery stop at a handoff or reset. Codex's size comes from the last request's input count.
+Successful compaction replaces the old size with the reported result or
+leaves it unknown until the next measurement.
+
+A move back resumes it unless:
 
 - the account, preset, key, Pi profile or worktree changed;
 - the history was rewritten since (an edit or rerun of a turn, a rewind);
@@ -2438,8 +2445,9 @@ survive a restart. A move back resumes it unless:
   missed would not all fit in the room it leaves (a thread of unknown size
   counts as 80% full);
 - it is both cold (past its cache lifetime) and over 100k tokens, where
-  re-reading it at full price costs more than a compact replay. A signed-in
-  Codex thread never goes cold.
+  re-reading it at full price costs more than a compact replay. DAEX keeps signed-in
+  Codex threads regardless of age. This preserves continuity even when
+  the provider does not reuse the cached prompt.
 
 A move back that names no account returns to the account the kept thread
 lives in, while that account is still signed in. Cloud agents (Cursor Cloud,
@@ -2588,6 +2596,10 @@ never changed). Other providers have one identity per machine.
 - A Claude resume never quietly starts blank: a missing thread is copied from
   the account with the newest copy (`ensureClaudeThreadInSessionHome`), else
   continuity recovery.
+- Before Claude resumes, DAEX keeps parallel tool calls together when the
+  provider request and message IDs match, even if a tool result came back
+  between calls. It separates distinct requests that reused a message ID.
+  Older transcripts without request IDs use the order of assistant and user rows.
 - **Injection happens once, in `buildAgentRuntimeEnv`.**
 - A removed account falls back to the default and forgets the thread pointer.
   Removing an account deletes nothing on disk.

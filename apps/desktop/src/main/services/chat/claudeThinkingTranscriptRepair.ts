@@ -131,6 +131,8 @@ function parseTranscriptMessageLine(rawLine: string): ParsedTranscriptMessageLin
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
+  // Recent CLIs also store API cache snapshots with nested messages.
+  if (obj.type != null && obj.type !== "assistant" && obj.type !== "user") return null;
   const rawMessage = obj.message;
   if (!rawMessage || typeof rawMessage !== "object" || Array.isArray(rawMessage)) return null;
   const message = rawMessage as Record<string, unknown>;
@@ -149,72 +151,76 @@ function parseTranscriptMessageLine(rawLine: string): ParsedTranscriptMessageLin
 }
 
 /**
- * Pure transform over the raw JSONL lines of a Claude SDK transcript.
- *
- * Walks message entries in order. A "response" is a maximal run of consecutive
- * assistant entries uninterrupted by a user message (matching how the SDK
- * groups streamed blocks into one model response). If a `message.id` is reused
- * by a response after it was already used by an earlier one, every entry of the
- * later response is rewritten to a fresh unique id.
- *
- * Lines that are not changed are returned byte-for-byte unchanged, so a healthy
- * transcript round-trips identically (no write). Idempotent: running it on an
- * already-repaired transcript reports no change.
+ * Claude can finish a tool while it is still streaming other tool calls
+ * from the same request. The interleaved tool_result is a user row, but
+ * changing the following block's message id would split one response on
+ * resume and invalidate the cached conversation. Use the provider request
+ * id when present. Older transcripts only have consecutive assistant runs.
+ * Both the streaming preflight and the rewrite use the same boundaries.
  */
+function responseTracker() {
+  const claimed = new Map<string, string | null>();
+  let previous: string | null = null;
+  let afterToolResult = false;
+  return (row: ParsedTranscriptMessageLine): boolean => {
+    const id = row.msgId;
+    if (row.role === "user" || !id) {
+      const blocks = row.message.content;
+      afterToolResult = row.role === "user" && Array.isArray(blocks) && blocks.length > 0
+        && blocks.every((block) => block?.type === "tool_result");
+      if (!afterToolResult) previous = null;
+      return false;
+    }
+    const request = typeof row.obj.requestId === "string" && row.obj.requestId.trim() ? row.obj.requestId : null;
+    const last = claimed.get(id);
+    // Some SDK versions stamp only part of the stream. A tool result
+    // between tool calls is not a new request. Keep the legacy run
+    // boundary when neither side has request IDs.
+    const blocks = row.message.content;
+    const streamedTool = afterToolResult && previous === id && (last || request)
+      && Array.isArray(blocks) && blocks.some((block) => block?.type === "tool_use");
+    const collision = last !== undefined && (request && last
+      ? request !== last
+      : previous !== id || (afterToolResult && !streamedTool));
+    afterToolResult = false;
+    claimed.set(id, request ?? (collision ? null : last ?? null));
+    previous = id;
+    return collision;
+  };
+}
+
+/** Keep unchanged lines byte-for-byte intact and rekey only the colliding response. */
 export function repairClaudeTranscriptLines(
   lines: string[],
   makeId: () => string = defaultMakeId,
 ): { changed: boolean; lines: string[]; result: ClaudeTranscriptRepairResult } {
   let out: string[] | null = null;
 
-  // Message ids already claimed by a response we've fully entered.
-  const claimedIds = new Set<string>();
-  const reusedIds = new Set<string>();
+  const collides = responseTracker();
+  const replacements = new Map<string, string>();
   let responsesRekeyed = 0;
-  let changed = false;
-
-  let insideAssistantRun = false;
-  let runReplacementId: string | null = null;
-
   for (let i = 0; i < lines.length; i += 1) {
     const parsed = parseTranscriptMessageLine(lines[i] ?? "");
     if (!parsed) continue;
-
-    if (parsed.role === "user") {
-      insideAssistantRun = false;
-      runReplacementId = null;
-      continue;
-    }
-
+    const collision = collides(parsed);
     const { obj, message, msgId } = parsed;
-    if (!insideAssistantRun) {
-      // First entry of a new model response.
-      insideAssistantRun = true;
-      if (msgId && claimedIds.has(msgId)) {
-        // This id already belonged to an earlier response → collision. Mint a
-        // fresh id for this whole response so it stays a separate message.
-        runReplacementId = makeId();
-        reusedIds.add(msgId);
-        claimedIds.add(runReplacementId);
-        responsesRekeyed += 1;
-      } else {
-        runReplacementId = null; // keep the original id (or absent id) as-is
-        if (msgId) claimedIds.add(msgId);
-      }
+    if (parsed.role !== "assistant" || !msgId) continue;
+    if (collision) {
+      replacements.set(msgId, makeId());
+      responsesRekeyed += 1;
     }
-
-    if (runReplacementId && msgId !== runReplacementId) {
-      message.id = runReplacementId;
+    const replacement = replacements.get(msgId);
+    if (replacement) {
+      message.id = replacement;
       out ??= lines.slice();
       out[i] = JSON.stringify(obj);
-      changed = true;
     }
   }
-
+  const changed = out !== null;
   return {
     changed,
     lines: out ?? lines,
-    result: { repaired: changed, responsesRekeyed, reusedMessageIds: reusedIds.size },
+    result: { repaired: changed, responsesRekeyed, reusedMessageIds: replacements.size },
   };
 }
 
@@ -317,24 +323,10 @@ export async function resolveClaudeSdkTranscriptPathAsync(
  * collisions without buffering lines in memory or blocking the event loop.
  */
 async function hasDuplicateAssistantMessageIdAsync(filePath: string): Promise<boolean> {
-  const claimedIds = new Set<string>();
-  let insideAssistantRun = false;
-
+  const collides = responseTracker();
   return await scanTextLinesAsync(filePath, (rawLine) => {
     const parsed = parseTranscriptMessageLine(rawLine);
-    if (!parsed) return false;
-    if (parsed.role === "user") {
-      insideAssistantRun = false;
-      return false;
-    }
-    if (!insideAssistantRun) {
-      insideAssistantRun = true;
-      if (parsed.msgId && claimedIds.has(parsed.msgId)) {
-        return true;
-      }
-      if (parsed.msgId) claimedIds.add(parsed.msgId);
-    }
-    return false;
+    return parsed ? collides(parsed) : false;
   });
 }
 

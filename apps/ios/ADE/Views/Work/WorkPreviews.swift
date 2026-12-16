@@ -380,7 +380,8 @@ private enum WorkPreviewData {
           outputTokens: 3120,
           cacheReadTokens: 9200,
           cacheCreationTokens: 430,
-          costUsd: 0.0842
+          costUsd: 0.0842,
+          contextTokens: 28_050
         ),
         turnId: "turn-1",
         model: "claude-sonnet-5",

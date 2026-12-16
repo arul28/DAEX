@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 
+import { compactFirstOffer } from "../../../shared/compactFirst";
+import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   decideParkedThreadReuse,
+  lastHeardTurn,
   type ParkedProviderThread,
   type ParkedThreadTarget,
 } from "./parkedProviderThreads";
@@ -40,6 +43,45 @@ const target: ParkedThreadTarget = {
 const coldAt = new Date(NOW - 2 * HOUR).toISOString();
 
 describe("decideParkedThreadReuse", () => {
+  it("keeps the request clock across a local command while advancing the replay checkpoint", () => {
+    const history: AgentChatEventEnvelope[] = [
+      { sessionId: "s", timestamp: coldAt, sequence: 1, event: { type: "done", turnId: "a", status: "completed",
+        usage: { contextTokens: 150_000, lastRequestStartedAt: coldAt } } },
+      { sessionId: "s", timestamp: parked.lastActiveAt, sequence: 2, event: { type: "done", turnId: "b", status: "completed" } },
+    ];
+    const heard = lastHeardTurn(history)!;
+    expect(heard.heardThroughSequence).toBe(2);
+    expect(decideParkedThreadReuse({ ...parked, ...heard }, target, NOW)).toEqual({ reuse: false, reason: "cold_and_large" });
+    history.push({ sessionId: "s", timestamp: parked.lastActiveAt, sequence: 3,
+      event: { type: "done", turnId: "c", status: "completed", usage: { inputTokens: 10 } } });
+    expect(decideParkedThreadReuse({ ...parked, ...lastHeardTurn(history)! }, target, NOW)).toEqual({ reuse: true });
+  });
+
+  it("checks Codex's last request against the destination window until compaction or handoff", () => {
+    const row = { sessionId: "chat", timestamp: coldAt };
+    const events: AgentChatEventEnvelope[] = [
+      { ...row, sequence: 1, event: { type: "codex_token_usage", usage: { last: { inputTokens: 310_000 }, total: { inputTokens: 9_000_000 } } } },
+      { ...row, sequence: 2, event: { type: "done", turnId: "a", status: "completed" } },
+      { ...row, sequence: 3, event: { type: "codex_context_compaction", turnId: "a", state: "failed", trigger: "auto" } },
+    ];
+    const heard = lastHeardTurn(events)!;
+    expect(compactFirstOffer({ provider: "codex", events, now: NOW })?.contextTokens).toBe(310_000);
+    const decision = decideParkedThreadReuse(
+      { ...parked, ...heard, provider: "codex", cacheTtlMs: null },
+      { ...target, provider: "codex" }, NOW,
+    );
+    expect(decision).toMatchObject({ reuse: false, reason: "too_large_for_model" });
+
+    events.push({ ...row, sequence: 4, event: { type: "codex_context_compaction", turnId: "a", state: "completed", trigger: "auto" } });
+    expect(lastHeardTurn(events)?.contextTokens).toBeNull();
+    expect(compactFirstOffer({ provider: "codex", events, now: NOW })).toBeNull();
+
+    events.push({ ...row, sequence: 5, event: { type: "model_handoff", fromProvider: "codex", toProvider: "claude" } });
+    expect(lastHeardTurn(events)).toBeNull();
+    events.push({ ...row, sequence: 6, event: { type: "done", turnId: "b", status: "completed", usage: { inputTokens: 310_000, outputTokens: 200 } } });
+    expect(compactFirstOffer({ provider: "claude", events, now: NOW })).toBeNull();
+  });
+
   it.each<[string, Partial<ParkedProviderThread>, Partial<ParkedThreadTarget>, string | true]>([
     ["warm and small", {}, {}, true],
     ["warm and large", { contextTokens: 150_000 }, {}, true],

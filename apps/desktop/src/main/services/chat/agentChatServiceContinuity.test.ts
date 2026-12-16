@@ -1136,6 +1136,14 @@ describe("explicit provider-thread continuity recovery", () => {
     fs.rmSync(metadataPath(acp.id), { force: true });
     fs.rmSync(metadataPath(acp.id) + ".lkg", { force: true });
     sessionService.setResumeCommand(acp.id, "chat:qwen:" + acp.id);
+    // The old provider's last meter cannot identify the new thread if the
+    // metadata disappeared between a handoff and its first request.
+    fs.writeFileSync(transcriptPath(acp.id), [
+      { type: "codex_token_usage", usage: { threadId: "previous-codex-thread" } },
+      { type: "model_handoff", fromProvider: "codex", toProvider: "qwen" },
+    ].map((event, index) => JSON.stringify({
+      sessionId: acp.id, timestamp: new Date().toISOString(), sequence: index + 1, event,
+    })).join("\n") + "\n");
     service.reconcileThreadPointerFromRedundantSources(acp.id);
     expect(readPersistedChatState(acp.id).acpSessionId).toBeUndefined();
     expect(readPersistedChatState(acp.id).continuityRecovery).toMatchObject({

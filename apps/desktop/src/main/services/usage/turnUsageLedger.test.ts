@@ -124,10 +124,50 @@ function usageWindow(
 
 function newLedger(recordTriggers = false) {
   const store = createTurnUsageLedgerStore({ dir, nowMs: now });
-  return { store, ledger: createTurnUsageLedger({ store, nowMs: now, recordTriggers }) };
+  return { store, ledger: createTurnUsageLedger({ store, nowMs: now, triggerScope: () => recordTriggers ? "host" : null }) };
 }
 
 describe("settling a turn", () => {
+  it("checks private attribution at settlement and keeps basic usage when account access changes", async () => {
+    let owner: string | null = "first";
+    const store = createTurnUsageLedgerStore({ dir, nowMs: now });
+    const ledger = createTurnUsageLedger({ store, nowMs: now, triggerScope: () => owner });
+    for (const turnId of ["revoked", "switched", "allowed"]) {
+      owner = "first";
+      ledger.observe("s1", {
+        type: "user_message", turnId, text: "private text",
+        metadata: { hostContinuation: { reason: "cto_stall_nudge" } },
+      });
+      if (turnId === "revoked") owner = null;
+      if (turnId === "switched") owner = "second";
+      ledger.settle({ session: session(), event: done({ turnId, usage: { outputTokens: 42 } }) });
+    }
+    const records = await store.readTurns();
+    expect(records.find((r) => r.turnId === "revoked")).not.toHaveProperty("trigger");
+    expect(records.find((r) => r.turnId === "switched")).not.toHaveProperty("trigger");
+    expect(JSON.stringify(records)).not.toContain("private text");
+    const summary = await buildTurnUsageLedgerSummary(ledger, { groupBy: "trigger" }, T0 + 1_000);
+    expect(summary.rows).toHaveLength(2);
+    expect(summary.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ trigger: "unknown", turns: 2, outputTokens: 84 }),
+      expect.objectContaining({ trigger: "cto_stall_nudge", turns: 1, outputTokens: 42 }),
+    ]));
+    owner = null;
+    await expect(buildTurnUsageLedgerSummary(ledger, { groupBy: "trigger" }, T0 + 1_000)).rejects.toThrow(/private usage/);
+    const ordinary = await buildTurnUsageLedgerSummary(ledger, { recent: 2 }, T0 + 1_000);
+    expect(ordinary.recent).toHaveLength(2);
+    expect(ordinary.recent?.some((row) => "trigger" in row)).toBe(false);
+    owner = "second";
+    const other = await buildTurnUsageLedgerSummary(ledger, { groupBy: "trigger", recent: 3 }, T0 + 1_000);
+    expect(other.rows).toMatchObject([{ trigger: "unknown", turns: 3 }]);
+    expect(other.recent?.some(row => "trigger" in row || "triggerScope" in row)).toBe(false);
+    owner = "first";
+    const normal = await buildTurnUsageLedgerSummary(ledger, { recent: 3 }, T0 + 1_000);
+    expect(normal.recent?.some(row => "trigger" in row || "triggerScope" in row)).toBe(false);
+    const restored = await buildTurnUsageLedgerSummary(ledger, { groupBy: "trigger", recent: 3 }, T0 + 1_000);
+    expect(restored.recent?.some((row) => row.trigger === "cto_stall_nudge")).toBe(true);
+  });
+
   it("writes one row for a Claude turn, timed from the first event that named the turn", async () => {
     const { store, ledger } = newLedger(true);
     clock = T0 - 10_000;

@@ -1383,7 +1383,7 @@ final class HiddenMachineStore: ObservableObject {
   /// keys built from an address, site or name, which have no stable identity.
   /// The fleet key of a machine with this device identity (the inverse of
   /// `identity(fromFleetKey:)`).
-  static func fleetKey(deviceId: String) -> String {
+  nonisolated static func fleetKey(deviceId: String) -> String {
     "machine:\(deviceId.lowercased())"
   }
 

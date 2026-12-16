@@ -5464,6 +5464,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex usage stats --since 2026-08-01T00:00:00Z --until 2026-08-08T00:00:00Z
     $ daex usage turns --days 14 --text             Per-turn ledger by provider, account, model
     $ daex usage turns --group-by provider --recent 20  Add the 20 newest turns
+    $ daex usage turns --group-by trigger --days 7 --text  What started each provider's turns
     $ daex usage turns --group-by session --provider codex --limit 10 --text  Which chats used Codex, and on which computer
     $ daex usage stats --by lane --range 30d --text  ${BRAND.NAME} chat spend by chat, lane, or account
     $ daex usage stats --provider claude --model claude-opus-5-5 --text  One model's cost, trend, price
@@ -41174,7 +41175,23 @@ export function formatUsageTurns(value: unknown): string {
     lines.push(`Computers  ${machines.slice(0, 4).map((machine) => `${asString(machine.machineName) ?? asString(machine.machineKey) ?? "?"}${machine.isLocal === true ? " (this one)" : ""} ${shareText(machine.shareOfTokens)}`).join(" · ")}`);
   }
   lines.push("");
-  if (groupBy === "session") {
+  if (groupBy === "trigger") {
+    lines.push(renderTable(
+      ["provider", "started by", "turns", "helpers", "cache read", "cache write", "output", "value"],
+      rows.map((row) => [
+        asString(row.provider) ?? "",
+        asString(row.trigger) ?? "unknown",
+        String(row.turns ?? 0),
+        String(row.helperCalls ?? 0),
+        tokensText(Number(row.cacheReadTokens) || 0),
+        tokensText(Number(row.cacheWriteTokens) || 0),
+        tokensText(Number(row.outputTokens) || 0),
+        Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
+      ]),
+      `No ${BRAND.NAME} chat turns in this range.`,
+    ));
+    lines.push("Unknown includes turns recorded without attribution. Prompt means no automatic source was identified.");
+  } else if (groupBy === "session") {
     lines.push(renderTable(
       ["session", "project", "role", "model", "turns", "fresh", "cached", "2x ctx", "value", "share"],
       rows.map((row) => {
