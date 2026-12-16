@@ -252,6 +252,7 @@ export function formatAndroidScreenshot(value: unknown): string {
   return [
     renderKeyValues(`${BRAND.NAME} Android screenshot`, [
       ["size", shot.width && shot.height ? `${shot.width}x${shot.height}` : null],
+      ["screenshotScale", shot.screenshotScale ? `${shot.screenshotScale}x (device pixels)` : null],
       ["bytes", shot.bytes],
       ["captured", shot.capturedAt],
       ["caption", shot.caption],
@@ -294,7 +295,9 @@ export function formatAndroidAction(value: unknown): string {
   if (action === "uninstall" && result.uninstalled === false) return `android uninstall: ${String(result.packageName)} was not installed`;
   if (action === "record-delete" && result.deleted === false) return `android record-delete: no recording ${String(result.id)}`;
   const detail = Object.hasOwn(ANDROID_ACTION_DETAIL, action) ? ANDROID_ACTION_DETAIL[action]!(result) : "";
-  return `android ${action} ${detail}`.trimEnd() + " done";
+  const effect = record(result.effect);
+  const status = effect.changed === false ? "unchanged" : asString(effect.status);
+  return `android ${action} ${detail}`.trimEnd() + " done" + (status ? `\neffect: ${status}` : "");
 }
 
 /** `settings`: what the emulator reports after the read or the change. */
@@ -483,6 +486,7 @@ export function formatAndroidSnapshot(value: unknown): string {
   });
   const center = (element: JsonObject) => (isRecord(element.center) ? `${element.center.x},${element.center.y}` : null);
   const lines = [
+    `screenshotScale: ${snapshot.screenshotScale ?? 1}x (device pixels)`,
     `${elements.length} elements on screen${asString(snapshot.foregroundPackage) ? ` (${asString(snapshot.foregroundPackage)})` : ""}, `
       + `read by ${asString(snapshot.source) ?? "?"} in ${snapshot.durationMs ?? "?"} ms${snapshot.cached === true ? " (cached; --fresh reads again)" : ""}.`,
     renderTable(
@@ -492,7 +496,7 @@ export function formatAndroidSnapshot(value: unknown): string {
       { fullColumns: ["ref", "name"] },
     ),
   ];
-  if (shown.length < elements.length) lines.push(`${elements.length - shown.length} layout elements omitted (--json lists every element).`);
+  if (shown.length < elements.length) lines.push(`truncated: true (showing ${shown.length} of ${elements.length}). ${elements.length - shown.length} layout elements omitted (--json lists every element).`);
   lines.push("Aim with --ref <ref> (or --label, --text, --identifier): daex android tap-element --ref <ref> --text");
   return lines.join("\n");
 }

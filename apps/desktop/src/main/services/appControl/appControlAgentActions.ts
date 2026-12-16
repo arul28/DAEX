@@ -1,3 +1,4 @@
+import { editableFocus, requireEditingFocus, viewportMetrics, webGeometry, dragPath, drawPath } from "../builtInBrowser/webInput";
 import { pageGuard, settlePage } from "../builtInBrowser/builtInBrowserSettle";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -386,6 +387,8 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       .then((result) => (result as { result?: { value?: unknown } } | null)?.result?.value)
       .catch(() => null);
     const observation = await writeObservation(session, screenshot, input, dom, elementMapScreenshot, diagnostics);
+    const metrics = await evaluatePage(client)(viewportMetrics).catch(() => null);
+    Object.assign(observation, webGeometry(metrics, screenshot?.width));
     if (visibility === "hidden") {
       // Not written into the JSON on disk: it describes this capture's
       // conditions, and the caller reads it from the result.
@@ -684,6 +687,13 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
 
   const agentClick = async (input: AppControlAgentClickArgs): Promise<AppControlAgentActionResult> =>
     runAgentAction("click", input, async (client, session, tracker) => {
+      const path = dragPath(input);
+      if (path) {
+        await captureActionBaseline(client, input, tracker);
+        await deps.enablePageDomain(client);
+        await checkDispatch(client, input);
+        return drawPath(path, (event) => client.send("Input.dispatchMouseEvent", event));
+      }
       const point = await resolveAgentPoint(client, session, input, tracker);
       await noteDemoAction(client, session, "click", {
         point: { x: point.x, y: point.y },
@@ -768,6 +778,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const recording = await noteDemoAction(client, session, "type", { seconds: typing.seconds });
       await deps.enablePageDomain(client);
       await typeDemoText(text, recording ? typing : null, async (piece) => {
+        requireEditingFocus(await evaluatePage(client)(editableFocus));
         await checkDispatch(client, input);
         return client.send("Input.insertText", { text: piece });
       });

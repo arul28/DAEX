@@ -243,10 +243,12 @@ export function formatIosSimSnapshot(value: unknown): string {
           ? `${screen.width}x${screen.height} @${screen.scale ?? 1}x`
           : null,
       ],
+      ["screenshotScale", snapshot.screenshotScale ? `${snapshot.screenshotScale}x (pixels per device point)` : null],
       ["elements", hasElements ? elements.length : null],
       ["providers", providerSummary],
-      ["truncated", truncatedProvider ? `yes (${truncatedBy.join(", ") || "a cap"})` : null],
+      ["truncated", truncatedProvider || snapshot.truncated ? `true (showing ${elements.length} of ${snapshot.totalCount ?? "unknown"})` : null],
     ]),
+    asString(snapshot.webKitError) ? `warning: ${snapshot.webKitError}` : "",
     // Printed raw rather than as a table cell: agents Read this path back,
     // and the key/value renderer truncates long values.
     filePath ? `file: ${filePath}` : "",
@@ -361,6 +363,7 @@ export function formatActionAnswerLines(
   const nextReason = asString(next?.reason);
   let effectLine: string;
   if (status === "observed") effectLine = `effect: observed — ${reason || "the screen changed"}`;
+  else if (effect?.changed === false) effectLine = "effect: unchanged — the screen image stayed the same";
   else if (status === "unconfirmed") {
     // A `next:` line replaces the generic advice with the specific step.
     effectLine = `effect: unconfirmed — ${reason || "nothing on screen changed"}${nextReason ? "" : "; observe again before you continue"}`;
@@ -373,9 +376,26 @@ export function formatActionAnswerLines(
   return [hit, effectLine, `next: ${nextReason}${nextCommand ? ` — run: ${nextCommand}` : ""}`];
 }
 
+// Omit credentials, arbitrary query strings and fragments from link hints.
+function linkHint(href: unknown): string | null {
+  if (typeof href !== "string") return null;
+  try {
+    const url = new URL(href);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    const id = url.searchParams.get("id");
+    return url.host + url.pathname + (id && /^\d{1,16}$/.test(id) ? "?id=" + id : "");
+  } catch {
+    return null;
+  }
+}
+
+function webScale(observation: JsonObject | null) {
+  return observation?.screenshotScale ? `${Number(Number(observation.screenshotScale).toFixed(3))}x (pixels per CSS pixel)` : null;
+}
+
 /** The rows of a DOM element list, shared by the browser and App Control. */
 function domElementTable(elements: JsonObject[]): string {
-  const rows = elements.slice(0, 12).map((element) => {
+  const rows = elements.map((element) => {
     const center = firstRecord(element, ["center"]);
     const x = typeof center?.x === "number" ? Math.round(center.x) : "";
     const y = typeof center?.y === "number" ? Math.round(center.y) : "";
@@ -385,11 +405,11 @@ function domElementTable(elements: JsonObject[]): string {
       element.role ?? element.tagName,
       element.label ?? element.text ?? element.value,
       x === "" || y === "" ? "" : `${x},${y}`,
-      element.selector,
+      linkHint(element.href) ?? element.selector,
     ];
   });
   return renderTable(
-    ["#", "handle", "role/tag", "label", "center", "selector"],
+    ["#", "handle", "role/tag", "label", "center", "href / selector"],
     rows,
     "(no DOM elements)",
     { fullColumns: ["handle"] },
@@ -450,6 +470,7 @@ export function formatAppControlObservation(value: unknown, action = false): str
     ["url", observation?.url],
     ["title", observation?.title],
     ["image", observation?.filePath ?? observation?.relativePath],
+    ["screenshotScale", webScale(observation)],
     ["element map", firstRecord(observation ?? {}, ["elementMap"])?.filePath],
     ["trace", trace?.id],
     [
@@ -517,6 +538,7 @@ export function formatBrowserObservation(value: unknown): string {
     ["url", observation.url ?? status?.url],
     ["title", observation.title ?? status?.title],
     ["image", observation.filePath ?? observation.relativePath],
+    ["screenshotScale", webScale(observation)],
     ["screenshot unavailable", observation.screenshotUnavailable],
     ["element map", elementMap?.filePath ?? elementMap?.relativePath],
     [

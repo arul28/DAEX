@@ -203,6 +203,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       width: tree.width,
       height: tree.height,
       foregroundPackage: foreground.foregroundPackage,
+      ...{ screenshotScale: 1, coordinateSpace: "device pixels", truncated: false, totalCount: tree.elements.length },
       elements: tree.elements,
     };
     assertAvailable(laneId);

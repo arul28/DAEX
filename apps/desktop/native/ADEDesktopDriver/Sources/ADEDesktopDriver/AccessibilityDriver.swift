@@ -780,6 +780,16 @@ final class AccessibilityDriver {
             .flatMap { WindowControl.stringAttribute($0, kAXRoleAttribute) }
     }
 
+    // A window can be key while its page has no first responder for editing.
+    func hasEditingFocus(pid: pid_t) -> Bool {
+        guard let field = Self.elementAttribute(Self.shortReadApp(pid), kAXFocusedUIElementAttribute) else { return false }
+        AXUIElementSetMessagingTimeout(field, AXTimeouts.walkRead)
+        let role = WindowControl.stringAttribute(field, kAXRoleAttribute) ?? ""
+        if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role) { return true }
+        var writable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable) == .success && writable.boolValue
+    }
+
     /// The dialog's button for Escape (cancel) or Return (default): its own
     /// attribute (an alert, a sheet), then the Open and Save panels' fixed
     /// identifiers, `CancelButton` and `OKButton`, which hold in every

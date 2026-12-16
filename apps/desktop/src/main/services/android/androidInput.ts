@@ -27,7 +27,7 @@ import { ANDROID_HARDWARE_KEYCODES } from "./scrcpyControl";
  * Node built-ins and relative imports only, so it runs under `tsx`.
  */
 
-const SWIPE_DEFAULT_MS = 300;
+const SWIPE_DEFAULT_MS = 180;
 const SWIPE_STEP_MS = 16;
 /** How long `rotate` waits for the display to turn before it returns anyway. */
 const ROTATE_SETTLE_MS = 2_000;
@@ -120,7 +120,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const fromY = finiteNumber(args.fromY, "fromY");
       const toX = finiteNumber(args.toX, "toX");
       const toY = finiteNumber(args.toY, "toY");
-      const durationMs = Math.min(10_000, Math.max(0, typeof args.durationMs === "number" && Number.isFinite(args.durationMs) ? args.durationMs : SWIPE_DEFAULT_MS));
+      const durationMs = Math.min(10_000, Math.max(48, typeof args.durationMs === "number" && Number.isFinite(args.durationMs) ? args.durationMs : SWIPE_DEFAULT_MS));
       const serial = await deps.inputSerial(laneId);
       if (!serial || !streams.hasDisplaySize(serial)) {
         const booted = await requireBooted(laneId);
@@ -132,7 +132,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         ]);
         return;
       }
-      const steps = Math.max(1, Math.round(durationMs / SWIPE_STEP_MS));
+      const steps = Math.ceil(durationMs / SWIPE_STEP_MS);
       await touch(serial, [{ action: "down", x: fromX, y: fromY }]);
       try {
         for (let step = 1; step <= steps; step += 1) {
@@ -142,7 +142,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         }
       } finally {
         // Always lift the finger, or the device keeps a pointer down.
-        await touch(serial, [{ action: "up", x: toX, y: toY }]).catch(() => undefined);
+        await touch(serial, [{ action: "up", x: toX, y: toY }]);
       }
     },
 

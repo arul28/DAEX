@@ -255,12 +255,21 @@ extension DriverRuntime {
                             windows.axWindow(for: window).map { CFEqual($0, focused) } ?? false
                         }
                 }
-                if resolvedIndex == .null, modifiers.isEmpty,
-                   !windows.stalls.isStalled(pid: pid),
-                   let focused = accessibility.focusedWindow(pid: pid),
-                   isLaneWindow(focused),
+                let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
+                if let focused, !isLaneWindow(focused) {
+                    throw DriverError(code: DriverErrorCode.noWindow, message: "Keyboard focus is outside the lane. Click the lane window first.")
+                }
+                if resolvedIndex == .null, modifiers.isEmpty, let focused,
                    let pressed = accessibility.pressDialogButton(in: focused, pid: pid, key: key) {
                     return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed)]
+                }
+                // Never activate Safari on the person's display to silence an
+                // unhandled key. Verify the lane and first responder instead.
+                let name = key.lowercased()
+                let editing = (KeyCodes.flags(for: modifiers).contains(.maskCommand) && ["a", "z"].contains(name))
+                    || ["delete", "backspace", "forwarddelete", "return", "enter"].contains(name)
+                if (focused == nil && !appBelongsToLane) || (editing && (focused == nil || !accessibility.hasEditingFocus(pid: pid))) {
+                    throw DriverError(code: DriverErrorCode.noWindow, message: "No focused editing control in the lane window. Click a text field or use a matching menu action first.")
                 }
             }
             try accessibility.press(pid: pid, key: key, modifiers: modifiers)

@@ -4877,7 +4877,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
+  const webKitWarnings = new WeakMap<object, string | null>();
   const getStatus = async (statusArgs: IosSimulatorStatusArgs = {}): Promise<IosSimulatorStatus> => {
+    const status = await readStatus(statusArgs);
+    const warning = webKitWarnings.get(resolveRuntime(statusArgs));
+    return warning ? Object.assign({}, status, { lastSnapshotWarning: warning }) : status;
+  };
+
+  const readStatus = async (statusArgs: IosSimulatorStatusArgs): Promise<IosSimulatorStatus> => {
     const runtime = resolveRuntime(statusArgs);
     const nowMs = Date.now();
     if (runtime.cachedStatus.inflight) return runtime.cachedStatus.inflight;
@@ -6299,6 +6306,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // produce their own artifact — the proof bundle's `screen.png` and the
     // inspector hit-test still — which would otherwise file a second, duplicate
     // row for the same pixels.
+    Object.assign(shot, { screenshotScale: await deviceScreenScale(shot.deviceUdid), coordinateSpace: "device points" });
     if (arg.proof === false) return shot;
     return { ...shot, proofArtifactId: fileScreenshotAsProof(shot, arg, runtime) };
   };
@@ -6653,7 +6661,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     );
     // Each element carries the ref `tap-element --ref` matches, so a caller
     // never has to pass the tree-position `id`, which moves with the layout.
-    return { ...snapshot, elements: snapshot.elements.map((element) => ({ ...element, ref: buildElementRef(element) })) };
+    const truncated = snapshot.providers.some((provider) => provider.truncated);
+    const webKitError = snapshot.elements.some((element) =>
+      /a problem repeatedly occurred|reloaded because a problem occurred/i.test(element.label ?? ""))
+      ? "Safari reported a WebKit page failure. Reload the page or reopen the URL." : null;
+    const diagnostics = {
+      truncated, shownCount: snapshot.elements.length,
+      totalCount: truncated ? null : snapshot.elements.length,
+      screenshotScale: snapshot.screen.scale, coordinateSpace: "device points", webKitError,
+    };
+    if (!tapQuery) webKitWarnings.set(runtime, webKitError);
+    return { ...diagnostics, ...snapshot, elements: snapshot.elements.map((element) => ({ ...element, ref: buildElementRef(element) })) };
   };
 
   /**
@@ -7367,6 +7385,23 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   const helperGesture = <T>(gesture: (send: SimHelperTransport["send"]) => Promise<T>): Promise<T> =>
     helper().sendGesture(gesture);
 
+  // Keep both hashes and the input in one helper slot. A failed probe must
+  // never cause an already delivered gesture to be retried.
+  const measureInput = async (send: SimHelperTransport["send"], udid: string, enabled: boolean, input: () => Promise<void>) => {
+    const probe = async (before?: string) => {
+      const reply = await send({ type: "input-frame", udid, before }).catch(() => null);
+      return typeof reply?.hash === "string" ? reply.hash : null;
+    };
+    const before = enabled ? await probe() : null;
+    await input();
+    if (!before) return undefined;
+    const after = await probe(before);
+    if (!after) return undefined;
+    return before === after
+      ? { status: "unconfirmed" as const, changed: false, reason: "screen image unchanged" }
+      : { status: "observed" as const, changed: true, reason: "the screen image changed" };
+  };
+
   /**
    * A tap, as the helper wants it: a begin and an end at the same point.
    *
@@ -7375,7 +7410,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * the same unit idb's `ui tap` took — so no call site had to change its
    * coordinates when the engine did.
    */
-  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false) =>
+  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false, measure = false) =>
     helperGesture(async (send) => {
       if (compare) {
         try {
@@ -7389,9 +7424,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
         }
       }
-      await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
-      await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
-      return undefined;
+      return measureInput(send, deviceUdid, measure, async () => {
+        await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+        await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+      });
     });
 
   /** `paceMs`: the pause between keys while a recording runs, so the video shows typing. */
@@ -7412,30 +7448,31 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     deviceUdid: string,
     input: { startX: number; startY: number; endX: number; endY: number; durationMs?: number | null },
     space: HelperPointSpace,
-  ): Promise<void> => {
+    measure = false,
+  ) => {
     const requestedMs = input.durationMs ?? DEFAULT_SWIPE_DURATION_MS;
     if (!Number.isFinite(requestedMs)) throw new Error("durationMs must be a number.");
-    // A gesture holds the helper for every simulator on this Mac, so it ends
-    // well inside the control slot's timeout.
-    const durationMs = Math.min(requestedMs, MAX_SWIPE_DURATION_MS);
-    const steps = Math.max(2, Math.min(60, Math.round(Math.max(durationMs, 1) / DRAG_STEP_MS)));
-    const stepDelayMs = Math.max(0, Math.round(durationMs / steps));
-    await helperGesture(async (send) => {
-      await send({ type: "touch", udid: deviceUdid, phase: "begin", x: input.startX, y: input.startY, space });
-      for (let step = 1; step < steps; step += 1) {
-        const progress = step / steps;
-        await send({
-          type: "touch",
-          udid: deviceUdid,
-          phase: "move",
-          x: input.startX + ((input.endX - input.startX) * progress),
-          y: input.startY + ((input.endY - input.startY) * progress),
-          space,
-        });
-        if (stepDelayMs > 0) await delay(stepDelayMs);
+    const durationMs = Math.max(48, Math.min(requestedMs, MAX_SWIPE_DURATION_MS));
+    const steps = Math.ceil(durationMs / DRAG_STEP_MS);
+    return helperGesture((send) => measureInput(send, deviceUdid, measure, async () => {
+      let x = input.startX;
+      let y = input.startY;
+      await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
+      try {
+        // Give UIKit a frame to register down. Schedule against the start so
+        // helper round trips do not accumulate into a slow drag.
+        const start = performance.now();
+        for (let step = 1; step <= steps; step++) {
+          const remaining = start + durationMs * step / steps - performance.now();
+          if (remaining > 0) await delay(remaining);
+          x = input.startX + (input.endX - input.startX) * step / steps;
+          y = input.startY + (input.endY - input.startY) * step / steps;
+          await send({ type: "touch", udid: deviceUdid, phase: "move", x, y, space });
+        }
+      } finally {
+        await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
       }
-      await send({ type: "touch", udid: deviceUdid, phase: "end", x: input.endX, y: input.endY, space });
-    });
+    }));
   };
 
   /** A finger held down at one point for `durationMs`, then lifted, as one gesture. */
@@ -7459,7 +7496,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     enqueueControl: (action, runControl, timeoutMs) => enqueueControl(action, runControl, timeoutMs),
     helperGesture: (gesture) => helperGesture(gesture),
     helperTap: async (deviceUdid, x, y, space) => { await helperTap(deviceUdid, x, y, space); },
-    helperSwipe: (deviceUdid, input, space) => helperSwipe(deviceUdid, input, space),
+    helperSwipe: async (deviceUdid, input, space) => { await helperSwipe(deviceUdid, input, space); },
     helperHold: (deviceUdid, x, y, durationMs, space) => helperHold(deviceUdid, x, y, durationMs, space),
     getScreenSnapshot: (snapshotArgs) => getScreenSnapshot(snapshotArgs),
     touchDevice: (deviceUdid) => maintenance?.touch(deviceUdid),
@@ -7491,7 +7528,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return enqueueControl("tap", async () => {
       // Whoever taps now, a live finger still held on this lane comes up first.
       await liftLiveTouch(runtime.key, "tap", runtime.laneId);
-      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare);
+      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare, point.source !== "user");
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "tap", x, y, source: point.source, noRecord: point.noRecord, chatSessionId: point.chatSessionId });
       return { ok: true as const, ...(effect ? { effect } : {}) };
@@ -7780,6 +7817,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const checkFocus = options.checkFocus !== false && input.source !== "user";
     return enqueueControl("text", async () => {
       const focused = checkFocus ? await readFocusedElement(deviceUdid).catch(() => undefined) : undefined;
+      if (focused === null || (focused && /^(?:AX)?(?:button|image|statictext|window|link|switch)$/i.test(focused.role ?? focused.elementType ?? ""))) {
+        throw new AdeExpectedError("No text field has keyboard focus. Tap a field first or use fill-element.", "user");
+      }
       const pace = appleTypingPace(runtime.key, input.text);
       const startedAtMs = Date.now();
       await helperType(deviceUdid, input.text, pace?.paceMs);
@@ -7799,14 +7839,6 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         ...(pace ? { startedAtMs, seconds: pace.seconds } : {}),
       });
       if (focused === undefined) return { ok: true };
-      if (focused === null) {
-        return {
-          ok: true,
-          focus: "none",
-          focused: null,
-          message: "No element had keyboard focus, so the text most likely went nowhere. Tap the field first, or use fill-element, which taps it and reads it back.",
-        };
-      }
       return { ok: true, focus: "field", focused: describeElement(focused) };
     });
   };
@@ -7842,23 +7874,25 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const deviceUdid = await resolveControlDeviceUdid(input.deviceUdid, runtime);
     const label = [...modifierNames, input.key.trim().toLowerCase()].join("+");
     return enqueueControl("text", async () => {
-      const send = (phase: "down" | "up", code: number) => helper().send({ type: "key", udid: deviceUdid, phase, usage: code });
-      const held: number[] = [];
-      try {
-        for (const modifier of modifiers) {
-          await send("down", modifier);
-          held.push(modifier);
+      const effect = await helperGesture((transport) => measureInput(transport, deviceUdid, input.source !== "user", async () => {
+        const send = (phase: "down" | "up", code: number) => transport({ type: "key", udid: deviceUdid, phase, usage: code });
+        const held: number[] = [];
+        try {
+          for (const modifier of modifiers) {
+            await send("down", modifier);
+            held.push(modifier);
+          }
+          await send("down", usage);
+          await send("up", usage);
+        } finally {
+          for (const modifier of held.reverse()) {
+            await send("up", modifier).catch(() => undefined);
+          }
         }
-        await send("down", usage);
-        await send("up", usage);
-      } finally {
-        for (const modifier of held.reverse()) {
-          await send("up", modifier).catch(() => undefined);
-        }
-      }
+      }));
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "type", text: `[${label}]`, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
-      return { ok: true, key: label };
+      return { ok: true, action: "key", key: label, ...(effect ? { effect } : {}) };
     });
   };
 
@@ -7879,11 +7913,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // Still validated rather than ignored: a caller passing a nonsense delta
       // has a bug, and silently accepting it hides it.
       if (deltaValue != null && (!Number.isFinite(deltaValue) || deltaValue <= 0)) throw new Error("delta must be a positive number.");
-      await helperSwipe(deviceUdid, { startX, startY, endX, endY, durationMs }, inputPointSpace(input.source));
+      const effect = await helperSwipe(deviceUdid, { startX, startY, endX, endY, durationMs }, inputPointSpace(input.source), input.source !== "user");
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "drag", x: endX, y: endY, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
       // Named, so the answer does not read as a tap.
-      return { ok: true, action };
+      return { ok: true, action, ...(effect ? { effect } : {}) };
     });
   };
 

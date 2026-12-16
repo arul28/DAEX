@@ -2213,7 +2213,9 @@ function cuaBatchHelp(key: string): string | null {
   return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
     $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
 
-  Use --steps - to read JSON from stdin. Run 1–32 steps on one target.
+  Use --steps - to read JSON from stdin. Run 1–32 steps or up to 64 drags on one target.
+  Draw with {"action":"drag","fromX":10,"fromY":40,"toX":50,"toY":80}
+  or {"action":"drag","points":[[10,40],[20,60],[50,80]]}.
   On a detected dialog or navigation change check stoppedAt
   and observe before continuing. Never replay a batch after a disconnect.
 `;
@@ -7252,12 +7254,12 @@ export function readCuaSteps(args: string[]): unknown[] {
     try {
       // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
       const steps: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
-      if (Array.isArray(steps) && steps.length && steps.length <= 32) return steps;
+      if (Array.isArray(steps) && steps.length && (steps.length <= 32 || (steps.length <= 64 && steps.every((step) => isRecord(step) && step.action === "drag")))) return steps;
     } catch {
       throw new CliUsageError("batch --steps requires a JSON array.");
     }
   }
-  throw new CliUsageError("batch --steps requires 1–32 actions.");
+  throw new CliUsageError("batch --steps requires 1–32 actions or up to 64 drags.");
 }
 
 /**
@@ -7513,6 +7515,12 @@ export function readNumberOption(
   names: string[],
   fallback?: number,
 ): number | undefined {
+  // Consume signed numeric tokens as values, but never swallow the next flag.
+  const index = args.findIndex((arg) => names.some((name) => arg === name || arg.startsWith(name + "=")));
+  const next = args[index + 1];
+  if (index >= 0 && names.includes(args[index]!) && next?.startsWith("-") && !Number.isFinite(Number(next))) {
+    throw new CliUsageError(`${args[index]} requires a number.`);
+  }
   const value = readValue(args, names);
   if (value == null) return fallback;
   const parsed = Number(value);
@@ -44470,6 +44478,7 @@ function formatIosSimStatus(value: unknown): string {
       ["supported", status.supported],
       ["platform", status.platform],
       ["lane device", laneDeviceText],
+      ["last snapshot warning", status.lastSnapshotWarning],
       [
         claimed || activeIsLanes ? "active device" : "booted, not this lane's",
         activeDevice.name && !(activeIsLanes && !claimed)
@@ -45071,7 +45080,7 @@ function saveScreenshotResult(
   result: unknown,
   outPath: string | null,
   surface: "browser" | "app-control" = "browser",
-): { savedPath: string; width: number | null; height: number | null; bytes: number; warning?: string } {
+): { savedPath: string; width: number | null; height: number | null; bytes: number; screenshotScale?: number; devicePixelRatio?: number; coordinateSpace?: string; warning?: string } {
   const unwrapped = unwrapActionEnvelope(result);
   const shot = isRecord(unwrapped) ? unwrapped : {};
   const dataUrl = asString(shot.dataUrl);
@@ -45101,6 +45110,9 @@ function saveScreenshotResult(
   const warning = asString(shot.warning);
   return {
     savedPath,
+    ...(typeof shot.screenshotScale === "number" ? { screenshotScale: shot.screenshotScale } : {}),
+    ...(typeof shot.devicePixelRatio === "number" ? { devicePixelRatio: shot.devicePixelRatio } : {}),
+    ...(typeof shot.coordinateSpace === "string" ? { coordinateSpace: shot.coordinateSpace } : {}),
     width: typeof shot.width === "number" ? shot.width : null,
     height: typeof shot.height === "number" ? shot.height : null,
     bytes: bytes.length,
@@ -45287,7 +45299,7 @@ function formatBrowserStatus(value: unknown): string {
     return minutes < 60 ? `idle ${minutes}m` : `idle ${Math.round(minutes / 60)}h`;
   };
   const callerChatSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
-  // Every tab is listed. `claimable` is free (no owner, or a lease that
+  // `claimable` is free (no owner, or a lease that
   // lapsed): claim it to drive it. `heldByOtherChat` is another chat's: leave
   // it alone unless the task needs it. Full ids, never truncated ones that
   // look copyable and are not.
@@ -45389,7 +45401,10 @@ function formatBrowserStatus(value: unknown): string {
     ].join("\n");
   }
   const route = isRecord(status.route) ? status.route : null;
-  const showMachines = tabs.some((tab) => isRecord(tab.machine));
+  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth ||
+    (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
+  const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
+  const showMachines = listed.some((tab) => isRecord(tab.machine));
   const pendingSignInSummaries = ownTabs
     .map((tab) => {
       const note = httpSignInForTab(tab);
@@ -45428,7 +45443,7 @@ function formatBrowserStatus(value: unknown): string {
     "",
     renderTable(
       ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", "title", "url"],
-      tabs.map((tab) => [
+      listed.map((tab) => [
         asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
         tab.id,
         ...(showMachines ? [machineLabel(tab.machine) ?? ""] : []),
@@ -45441,6 +45456,7 @@ function formatBrowserStatus(value: unknown): string {
       "Browser tabs\n(no browser tabs)",
       { fullColumns: ["tab", "machine", "owner"] },
     ),
+    ...(tabs.length > listed.length ? [`${tabs.length - listed.length} more tabs (browser status --json lists all).`] : []),
     ...(tabs.length > 0
       ? ["", "Close your own tabs when done. Any agent may close any tab, but check the owner first: prefer this chat's tabs and free ones, leave a tab another chat holds unless the task needs it, and never close a tab the user opened or kept without asking."]
       : []),
@@ -50890,6 +50906,7 @@ async function runParsedCli(
           ? `${surface === "browser" ? browserTargetLine(unwrapActionEnvelope(result)) : ""}${renderKeyValues(surface === "browser" ? `${BRAND.NAME} browser screenshot` : `${BRAND.NAME} App Control screenshot`, [
             ["saved", saved.savedPath],
             ["size", saved.width && saved.height ? `${saved.width}x${saved.height}` : null],
+            ["screenshotScale", saved.screenshotScale ? `${Number(saved.screenshotScale.toFixed(3))}x (pixels per CSS pixel)` : null],
             ["bytes", saved.bytes],
           ])}\n${saved.warning ? `warning: ${saved.warning}\n` : ""}`
           : formatOutput(saved, parsed.options, undefined),

@@ -80,6 +80,17 @@ actor FrameCapture {
         return io
     }
 
+    /// Read the same surface without starting an encoder, stream or idle timer.
+    func stillHash(udid: String, screenID: UInt32?) -> Int? {
+        guard let io = try? deviceIO(udid) else { return nil }
+        io.perform(NSSelectorFromString("updateIOPorts"))
+        guard let ports = try? findFramebufferDescriptors(io: io) else { return nil }
+        descriptors = ports
+        preferredScreenID = screenID
+        defer { descriptors.removeAll() }
+        return frameStamp()?.hash
+    }
+
     /// Hash the actual pixels feeding the stream on demand. H.264 packets
     /// change even when the screen is still. Never retain a recycled surface.
     func frameStamp() -> FrameStamp? {
