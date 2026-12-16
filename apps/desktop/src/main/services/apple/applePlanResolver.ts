@@ -900,13 +900,19 @@ function expoGoPhoneOption(input: {
         : facts.app.dependenciesInstalled === false
           ? { unavailable: "Packages missing", setup: ["Its packages aren’t installed yet.", "Ask me to install them.", "Then ask me again."] }
           : null;
+  // Expo Go on a real iPhone opens a relayed project only when this computer's
+  // Expo CLI and Expo Go share one Expo account. Not signed in here: the
+  // first step signs in (the person finishes it in the browser).
+  const account = facts.app.expoAccount;
+  const signIn = account?.signedIn === false;
+  const sameAccount = account?.username ? `Sign in to Expo Go as ${account.username}.` : "Sign in to Expo Go with your Expo account.";
   return {
     id: "expo-go-phone",
     label: preview ? "Your iPhone, with Expo Go" : "Expo Go",
     subtitle: "Scan a code with your iPhone.",
     needs: [
       "Get Expo Go from the App Store. Free.",
-      "Scan the code with your camera.",
+      signIn ? "Sign in to Expo here and in Expo Go." : sameAccount,
       "Runs from your computer while it’s on.",
       preview ? "Changes show up right away." : "It isn’t installed as its own app.",
     ],
@@ -916,8 +922,8 @@ function expoGoPhoneOption(input: {
       subtitle: "Changes show up right away.",
       needs: [
         "Get Expo Go from the App Store. Free.",
+        signIn ? `Sign in to Expo on ${facts.host.platform === "darwin" ? "your Mac" : "your computer"} and Expo Go.` : sameAccount,
         `Runs from ${hostPlace(facts.host)} while it’s on.`,
-        "It isn’t installed as its own app.",
       ],
     },
     eta: "About 1 min",
@@ -931,10 +937,18 @@ function expoGoPhoneOption(input: {
       ...(compatibility && !compatibility.compatible ? [compatibility.reason] : []),
     ],
     ...(off ?? {}),
-    steps: [{
-      label: "Start the phone preview and confirm it's ready",
-      argv: ["daex", ...(metroOnly ? ["apple", "expo-tunnel-start"] : ["expo", "preview", "--phone"]), ...localFlags, "--text"],
-    }],
+    steps: [
+      ...(signIn ? [{
+        label: "Sign in to Expo on this computer first (Expo Go on a real iPhone needs it). It opens the browser; tell the person to finish there and to sign in to Expo Go on the iPhone with the same account",
+        argv: ["npx", "expo", "login", "--browser"],
+      }] : []),
+      {
+        label: account?.username
+          ? `Start the phone preview and confirm it's ready. Expo Go on the iPhone must be signed in as ${account.username}`
+          : "Start the phone preview and confirm it's ready",
+        argv: ["daex", ...(metroOnly ? ["apple", "expo-tunnel-start"] : ["expo", "preview", "--phone"]), ...localFlags, "--text"],
+      },
+    ],
     prefWrite: { slot: input.slot, value: "expo-go-phone", label: "Expo Go" },
   };
 }
@@ -2439,6 +2453,24 @@ function sameRoute(a: MobilePlanOption, b: MobilePlanOption): boolean {
 /** One open card per chat, lane, intent and app: a re-run joins it and reads its answer. */
 const openPlanAsks = new Map<string, OpenPlanAsk>();
 
+/**
+ * A free pick the person made on this chat's card, by request. The same
+ * request again soon (the agent planning again after the step failed) runs
+ * that pick instead of asking a second time: asking again reads as "pick
+ * something else" when they only wanted it fixed. Paid picks always ask.
+ */
+const RECENT_PLAN_PICK_MS = 30 * 60_000;
+const recentPlanPicks = new Map<string, { optionId: string; at: number }>();
+
+function rememberRecentPick(askKey: string, option: MobilePlanOption | null | undefined, at: number): void {
+  if (!askKey || !option || option.id === "check-again" || option.id === "stop" || option.cost.requiresSpendConsent) return;
+  recentPlanPicks.set(askKey, { optionId: option.id, at });
+  if (recentPlanPicks.size > 256) {
+    const oldest = recentPlanPicks.keys().next().value;
+    if (oldest) recentPlanPicks.delete(oldest);
+  }
+}
+
 /** Each chat's newest `--ask` request, by arrival: probes finish out of order, cards don't. */
 const latestPlanAsk = new Map<string, number>();
 let planAskCounter = 0;
@@ -3050,6 +3082,13 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       return resolved;
     }
 
+    // Picked on this chat's card minutes ago and still ready: run it again, no second card.
+    const recent = !pendingAsk && !rawArgs.change && askKey ? recentPlanPicks.get(askKey) : undefined;
+    if (recent && now().getTime() - recent.at < RECENT_PLAN_PICK_MS) {
+      const again = resolved.options.find((option) => option.id === recent.optionId && !option.unavailable && !option.cost.requiresSpendConsent);
+      if (again) return { ...resolved, mode: "auto", chosen: { optionId: again.id, source: "user-card", recentPick: true } };
+    }
+
     if (!chatSessionId || !deps.requestChatInput || !interactive) {
       return resolved;
     }
@@ -3191,6 +3230,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     if (picked && picked.publishes && !picked.fixes && rawArgs.intent === "ship" && applePlanHasBlockers(resolved)) {
       return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "This app isn't ready to upload yet. Nothing ran; fix the open lines first." } };
     }
+    rememberRecentPick(askKey, picked, now().getTime());
     return answered;
   };
 

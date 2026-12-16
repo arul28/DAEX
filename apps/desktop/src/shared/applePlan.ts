@@ -203,6 +203,8 @@ export type MobilePlanFacts = {
     expoSdkMajor: number | null;
     /** An Expo app's node_modules exist (here or in a workspace above it). Absent for other stacks. */
     dependenciesInstalled?: boolean;
+    /** An Expo app: whether Expo's CLI on the computer running it is signed in (Expo Go on a real iPhone needs the same account). */
+    expoAccount?: { signedIn: boolean; username: string | null };
     expoGoPhysical?: {
       compatible: boolean;
       projectSdk: number | null;
@@ -377,6 +379,8 @@ export type MobilePlanChosen = {
   /** The person confirmed this run's credit cost on the card. */
   creditsConfirmed?: boolean;
   declined?: boolean;
+  /** `user-card` reused: the person picked this on this chat's card minutes ago, so no second card. */
+  recentPick?: boolean;
 };
 
 export type MobilePlanBlock = {

@@ -349,6 +349,11 @@ export function formatApplePlanText(raw: unknown): string {
       // with its own question box, then asked a second time before publishing.
       lines.push("That pick is the person's approval for these steps, publishing included. Don't ask again or open your own question; run the steps now.");
     }
+    if (plan.chosen?.recentPick) {
+      // An agent whose step failed planned again with --ask and the person
+      // had to pick the same thing twice.
+      lines.push("They picked it minutes ago in this chat. If it failed, fix that failure and run the steps again; plan with --change only if they ask for something else.");
+    }
     if (chosenOption.steps.length > 0) {
       lines.push("Next steps:");
       for (const step of chosenOption.steps) {
