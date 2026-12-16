@@ -1,4 +1,4 @@
-import { countStatement, ALL, type GravityEnv } from "./gravity";
+import { ALL, type GravityEnv } from "./gravity";
 import { captureFreeModelsBar, type CloudWaitUntil } from "./analytics";
 import type { CloudFreeModelsUsage } from "./contract";
 import { utcDay } from "./plans";
@@ -176,9 +176,16 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
         .bind(day, userId).first<{ kind: string }>(),
     ]);
     for (const percent of crossed) {
-      const first = await env.DB.prepare("insert into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, ?, 1) on conflict do nothing").bind(day, userId, `fm_bar:${percent}`).run();
-      if (!first.meta?.changes) continue;
-      await countStatement(env, day, ALL, `fm_bar:${percent}`).run();
+      const kind = `fm_bar:${percent}`;
+      const [, first] = await env.DB.batch([
+        env.DB.prepare(`
+          insert into cloud_sponsored_days (day, user_id, kind, count)
+          select ?1, ?2, ?3, 1 where not exists (select 1 from cloud_sponsored_days where day = ?1 and user_id = ?4 and kind = ?3)
+          on conflict (day, user_id, kind) do update set count = count + 1
+        `).bind(day, ALL, kind, userId),
+        env.DB.prepare("insert into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, ?, 1) on conflict do nothing").bind(day, userId, kind),
+      ]);
+      if (!first?.meta?.changes) continue;
       captureFreeModelsBar(env, waitUntil, userId, {
         percent, day, plan: account ? planIdOf(account) : undefined, topModel: top?.kind.slice(MODEL_KIND.length),
       }, now);
