@@ -1,4 +1,5 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
+import { adeFreeModelById } from "../../../shared/adeFreeModels";
 import { BRAND } from "../../../shared/brand";
 import { cloudMacOfferOf } from "../../../shared/cloudMac";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
@@ -80,6 +81,12 @@ function notchPageAvailable(): boolean {
   return notchSupported ?? isMacRuntimeTarget();
 }
 
+/** The account may pick GPT-6.2 Sol as a DAEX Free Model (opened to testers first). */
+function freeGptOffered(): boolean {
+  const state = cloudAccountNow()?.freeModels;
+  return state?.available === true && state.modelIds.some((id) => adeFreeModelById(id)?.alias === "gpt-6.2-sol");
+}
+
 /**
  * Retired ids, never to be reused: a stored "seen" mark for one stays in the
  * account's seen map and matches no page, so it does nothing.
@@ -97,6 +104,13 @@ function notchPageAvailable(): boolean {
  *   (all 2026-12-14).
  */
 export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
+  {
+    id: "free-gpt-models",
+    added: "2026-12-16",
+    title: "GPT-6 for free",
+    available: freeGptOffered,
+    ...lazyPage(() => import("./pages/FreeGptModelsAnnouncement")),
+  },
   {
     id: "start-from-home",
     added: "2026-12-14",
@@ -208,7 +222,8 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     id: "free-models",
     added: "2026-12-03",
     title: "Free models",
-    available: () => cloudAccountNow()?.freeModels?.available === true,
+    // The GPT page says the same and more, so an account gets one of the two.
+    available: () => cloudAccountNow()?.freeModels?.available === true && !freeGptOffered(),
     ...lazyPage(() => import("./pages/FreeModelsAnnouncement")),
   },
   {

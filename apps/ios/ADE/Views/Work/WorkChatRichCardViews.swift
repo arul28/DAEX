@@ -1647,13 +1647,31 @@ struct WorkFileChangeCardView: View, Equatable {
 
 struct WorkEventCardView: View, Equatable {
   nonisolated static func == (lhs: WorkEventCardView, rhs: WorkEventCardView) -> Bool {
-    lhs.card == rhs.card
+    lhs.card == rhs.card && lhs.canSwitchModel == rhs.canSwitchModel
   }
 
   let card: WorkEventCardModel
   var onOpenFile: ((String) -> Void)? = nil
   var onOpenPr: ((Int) -> Void)? = nil
   var onCompact: (() -> Void)? = nil
+  /// Opens the chat's model picker; nil where its model can't change.
+  var onSwitchModel: (() -> Void)? = nil
+  let canSwitchModel: Bool
+
+  init(
+    card: WorkEventCardModel,
+    onOpenFile: ((String) -> Void)? = nil,
+    onOpenPr: ((Int) -> Void)? = nil,
+    onCompact: (() -> Void)? = nil,
+    onSwitchModel: (() -> Void)? = nil
+  ) {
+    self.card = card
+    self.onOpenFile = onOpenFile
+    self.onOpenPr = onOpenPr
+    self.onCompact = onCompact
+    self.onSwitchModel = card.offersModelSwitch ? onSwitchModel : nil
+    canSwitchModel = self.onSwitchModel != nil
+  }
 
   var navigationTargets: WorkNavigationTargets? {
     guard card.kind == "completionReport" else { return nil }
@@ -1680,8 +1698,8 @@ struct WorkEventCardView: View, Equatable {
         message: card.body ?? workUnfinishedTurnFallbackBody,
         nextAction: card.nextAction,
         technicalDetail: card.technicalDetail,
-        retryTitle: nil,
-        retry: nil
+        retryTitle: "Switch model",
+        retry: onSwitchModel
       )
     } else {
       defaultBody

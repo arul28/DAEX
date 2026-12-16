@@ -1,6 +1,7 @@
 import { memo, useCallback, useMemo } from "react";
 import { FREE_MODEL_BADGE_LABELS, type FreeModelBadge as FreeModelBadgeKind } from "../../../../shared/freeModels";
 import { FreeModelBadge } from "./FreeModelBadge";
+import { adeFreeModelById } from "../../../../shared/adeFreeModels";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import { Brain, Check, ImageSquare, Lightning, LockSimple, SignIn, Star } from "@phosphor-icons/react";
 import {
@@ -169,6 +170,7 @@ export const ModelListRow = memo(function ModelListRow({
     && model.supportedContextTiers?.includes("long_context") === true;
   const details = modelDetailLine(model, { omitProvider: omitProviderInDetail, omitContext: showCopilotContextChip });
   const localBadge = isLocalModel(model);
+  const newBadge = adeFreeModelById(model.id)?.isNew === true;
   const maxModeBadge = model.cursorMaxModeOnly === true;
   // An older version of a model the provider has replaced (ADE-300).
   const newerVersion = useMemo(() => newerVersionOf(model.id), [model.id]);
@@ -353,7 +355,7 @@ export const ModelListRow = memo(function ModelListRow({
           aria-disabled={!isAvailable || (Boolean(lockedLine) && lockedDimmed) || undefined}
           aria-selected={isActive}
           aria-current={isFocused ? "true" : undefined}
-          aria-label={`${model.displayName}${sub ? `, ${sub}` : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
+          aria-label={`${model.displayName}${sub ? `, ${sub}` : ""}${freeBadge ? `, ${FREE_MODEL_BADGE_LABELS[freeBadge].toLowerCase()}` : ""}${newBadge ? ", new" : ""}${maxModeBadge ? ", max mode only" : ""}${model.copilotCustomSource ? `, from ${model.copilotCustomSource}` : ""}${model.retiringNote ? `, retiring. ${model.retiringNote}` : ""}${newerVersion ? `, previous version of ${newerVersion.displayName}` : ""}${isActive ? ", selected" : ""}${!isAvailable || (lockedLine && lockedDimmed) ? ", unavailable" : needsSignIn ? ", not signed in" : ""}${lockedLine ? `, locked. ${lockedLine}` : ""}${
             // This label replaces the descendants' accessible names, so the
             // badge beside the chip is otherwise invisible to a screen reader —
             // and "the server gave you a different tier" is exactly the kind of
@@ -425,6 +427,14 @@ export const ModelListRow = memo(function ModelListRow({
                   className="inline-flex shrink-0 items-center rounded-full border border-fg/[0.10] px-1.5 py-px text-[9px] font-medium leading-none text-muted-fg/80"
                 >
                   Not signed in
+                </span>
+              ) : null}
+              {newBadge ? (
+                <span
+                  data-model-picker-new="true"
+                  className="inline-flex shrink-0 items-center rounded-full bg-violet-500/[0.16] px-1.5 py-px text-[9px] font-medium leading-none text-violet-200 [[data-theme=light]_&]:text-violet-700"
+                >
+                  New
                 </span>
               ) : null}
               {freeBadge ? <FreeModelBadge badge={freeBadge} /> : null}

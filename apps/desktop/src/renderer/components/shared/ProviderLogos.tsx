@@ -17,13 +17,14 @@ import {
   OpenRouter,
   Qwen,
   XAI,
+  ZAI,
 } from "@lobehub/icons";
 import {
   parseDynamicCursorModelRef,
   parseDynamicDroidModelRef,
   type ProviderFamily,
 } from "../../../shared/modelRegistry";
-import { ADE_FREE_OPENCODE_PROVIDER_ID } from "../../../shared/adeFreeModels";
+import { ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelById } from "../../../shared/adeFreeModels";
 import { lobeProviderIconSrc } from "../../lib/lobeProviderIconSrc";
 import { cn } from "../ui/cn";
 import { adeWordmarkSrc } from "../ui/AdeWordmark";
@@ -269,6 +270,9 @@ export function ProviderLogo({
     // DAEX Free Models' OpenCode provider (`shared/adeFreeModels.ts`).
     case ADE_FREE_OPENCODE_PROVIDER_ID:
       return <DaexRoundMark size={size} className={className} />;
+    // One colour, the text's: as a static file it would be black on the dark theme.
+    case "zai":
+      return <ZAI size={size} className={c} />;
     case "xai":
       return <XAI.Avatar size={size} className={c} />;
     case "grok":
@@ -348,6 +352,9 @@ export function ModelRowLogo({
   // so each row is visually distinguishable inside the OpenCode rail.
   if (fam === "opencode" && openCodeProviderId) {
     const sub = openCodeProviderId.trim().toLowerCase();
+    // A DAEX Free Model wears its maker's mark; the DAEX mark stays on their tab.
+    const adeFree = sub === ADE_FREE_OPENCODE_PROVIDER_ID ? adeFreeModelById(modelId) : null;
+    if (adeFree) return <ProviderLogo family={adeFree.maker} size={size} className={className} />;
     if (sub === "anthropic") return <Claude.Avatar size={size} className={c} />;
     if (sub === "openai") return <OpenAI size={size} className={lobeMarkClass(cn("opacity-95", className))} />;
     if (sub === "google") return <Gemini.Color size={size} className={c} />;

@@ -285,6 +285,7 @@
 		E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */; };
 		E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */; };
 		E5C0000000000000000F7EE1 /* WorkFreeModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000F7EE1 /* WorkFreeModels.swift */; };
+		E5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift */; };
 		E1000000000000000000002D /* WorkChatRichCardViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000002D /* WorkChatRichCardViews.swift */; };
 		E10000000000000000007B01 /* WorkTeamBoardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000007B01 /* WorkTeamBoardView.swift */; };
 		E20000000000000000000F06 /* WorkTurnWorkDisclosure.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F06 /* WorkTurnWorkDisclosure.swift */; };
@@ -906,6 +907,7 @@
 		D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignIn.swift; path = ADE/Views/Work/WorkProviderSignIn.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProviderSignInSteps.swift; path = ADE/Views/Work/WorkProviderSignInSteps.swift; sourceTree = "<group>"; };
 		D5C0000000000000000F7EE1 /* WorkFreeModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkFreeModels.swift; path = ADE/Views/Work/WorkFreeModels.swift; sourceTree = "<group>"; };
+		D5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkFreeModelsDayBar.swift; path = ADE/Views/Work/WorkFreeModelsDayBar.swift; sourceTree = "<group>"; };
 		D1000000000000000000002D /* WorkChatRichCardViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkChatRichCardViews.swift; path = ADE/Views/Work/WorkChatRichCardViews.swift; sourceTree = "<group>"; };
 		D10000000000000000007B01 /* WorkTeamBoardView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkTeamBoardView.swift; path = ADE/Views/Work/WorkTeamBoardView.swift; sourceTree = "<group>"; };
 		D20000000000000000000F06 /* WorkTurnWorkDisclosure.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkTurnWorkDisclosure.swift; path = ADE/Views/Work/WorkTurnWorkDisclosure.swift; sourceTree = "<group>"; };
@@ -1893,6 +1895,7 @@
 				D10000000000000000C0A7B9 /* WorkProviderSignIn.swift */,
 				D5C0000000000000000C5002 /* WorkProviderSignInSteps.swift */,
 				D5C0000000000000000F7EE1 /* WorkFreeModels.swift */,
+				D5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift */,
 				D1000000000000000000002D /* WorkChatRichCardViews.swift */,
 				D10000000000000000007B01 /* WorkTeamBoardView.swift */,
 				D20000000000000000000F06 /* WorkTurnWorkDisclosure.swift */,
@@ -3118,6 +3121,7 @@
 				E10000000000000000C0A7B9 /* WorkProviderSignIn.swift in Sources */,
 				E5C0000000000000000C5002 /* WorkProviderSignInSteps.swift in Sources */,
 				E5C0000000000000000F7EE1 /* WorkFreeModels.swift in Sources */,
+				E5C0000000000000000F7EE2 /* WorkFreeModelsDayBar.swift in Sources */,
 				E1000000000000000000002D /* WorkChatRichCardViews.swift in Sources */,
 				E10000000000000000007B01 /* WorkTeamBoardView.swift in Sources */,
 				E20000000000000000000F06 /* WorkTurnWorkDisclosure.swift in Sources */,

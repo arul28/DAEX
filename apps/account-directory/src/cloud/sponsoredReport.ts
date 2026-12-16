@@ -38,8 +38,9 @@ export async function pruneSponsored(env: GravityEnv, scheduledTime: number): Pr
     // ADE Free Models (`freeModels.ts`): where a person watched a chat from, after a day; a chat served, after a week.
     env.DB.prepare("delete from cloud_free_model_viewers where seen_at < ?").bind(now - TURN_TTL_MS),
     env.DB.prepare("delete from cloud_free_model_chats where last_at < ?").bind(now - FREE_MODEL_CHAT_KEEP_MS),
-    // The paid fallback's day rows (money, per account and in all), after 35 days.
+    // The daily bar's rows (money, per account and in all, and what calls held), after 35 days.
     env.DB.prepare("delete from cloud_free_model_spend where day < ?").bind(utcDay(now - FREE_MODEL_SPEND_KEEP_MS)),
+    env.DB.prepare("delete from cloud_free_model_holds where day < ?").bind(utcDay(now - FREE_MODEL_SPEND_KEEP_MS)),
     // Pricing v3 (`adPrice.ts`): a proof after two days (past any window; only its dedupe used it), and a
     // computer's or phone's row two days after its last change, unless it holds the work of a computer awake now.
     env.DB.prepare("delete from cloud_ad_proofs where at < ?").bind(now - AD_PROOF_KEEP_MS),

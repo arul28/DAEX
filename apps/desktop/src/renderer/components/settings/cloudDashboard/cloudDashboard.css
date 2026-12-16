@@ -973,3 +973,19 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 /* The invite window (InviteFriendsDialogHost): the card's body, one column, no card padding of its own. */
 .adecd-invite-dialog .adecd-invite-body { grid-template-columns: 1fr; padding: 0; }
 .adecd-invite-dialog .adecd-invite-stats dd { font-size: 15px; white-space: nowrap; }
+
+/* Today's DAEX Free Models, as a second bar under the credits (`FreeModelsDayBar`), in the hero's night colours. */
+.adecd-hero-balance .ade-fm-day {
+  gap: 7px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+.adecd-hero-balance .ade-fm-day-head { font-size: 12px; color: var(--adecd-fg-2); }
+.adecd-hero-balance .ade-fm-day-title,
+.adecd-hero-balance .ade-fm-day-left { color: var(--adecd-fg); }
+.adecd-hero-balance .ade-fm-day-reset { color: var(--adecd-fg-2); }
+.adecd-hero-balance .ade-fm-day .kit-meter { height: 8px; background: rgba(255, 255, 255, 0.1); }
+.adecd-hero-balance .ade-fm-day .kit-meter:not([data-level]) > span { background: linear-gradient(90deg, #8b5cf6 0%, #e15fa3 100%); }
+.adecd-hero-balance .ade-fm-day .kit-meter[data-level="warn"] > span { background: #fcd34d; }
+.adecd-hero-balance .ade-fm-day .kit-meter[data-level="crit"] > span { background: #f87171; }

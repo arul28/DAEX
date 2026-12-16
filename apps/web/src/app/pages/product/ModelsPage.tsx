@@ -70,7 +70,6 @@ function Stats() {
 const FREE = [
   { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", context: "128K context", note: "The newest DeepSeek Flash, and where new free chats start." },
   { id: "x-zhipu-color", name: "GLM 5.3 Flash", context: "128K context", note: "Built-in coding model ready the second you open DAEX." },
-  { id: "deepseek", name: "DeepSeek V4.1 Flash 1017", context: "128K context", note: "Fast edits, full-repo reads, and multi-file fixes with zero API setup." },
 ];
 
 /** Clean editorial cards for the built-in Free Models (no fake app picker chrome). */
@@ -81,7 +80,7 @@ function FreeModelsGrid() {
       {FREE.map((model) => (
         <li
           key={model.name}
-          className="flex flex-col justify-between rounded-[22px] bg-[#141122] sm:first:col-span-2 p-6 text-white shadow-[0_30px_60px_-30px_rgba(20,17,31,0.65)] ring-1 ring-white/[0.1]"
+          className="flex flex-col justify-between rounded-[22px] bg-[#141122] p-6 text-white shadow-[0_30px_60px_-30px_rgba(20,17,31,0.65)] ring-1 ring-white/[0.1]"
         >
           <div className="flex items-start justify-between gap-3">
             <span className="grid h-12 w-12 shrink-0 place-items-center rounded-[14px] bg-white/[0.08] ring-1 ring-white/[0.14]">
@@ -105,7 +104,7 @@ function Ways() {
   const ways: Array<{ title: string; line: string; Icon: typeof Bot; tint: string; marks: string[] }> = [
     { title: "Sign in with your plan", line: "Claude, ChatGPT, Cursor, Copilot and more.", Icon: UserRound, tint: "dxp-tint-violet", marks: ["claude", "codex", "cursor", "copilot", "grok", "opencode"] },
     { title: "Add any API key", line: "OpenRouter, Groq, Together and 200+ more.", Icon: KeyRound, tint: "dxp-tint-blue", marks: ["openrouter", "x-groq", "x-together-color", "x-mistral-color", "x-gemini-color", "ollama"] },
-    { title: "Or use the Free Models", line: "No account and no key. Supported by ads.", Icon: Gift, tint: "dxp-tint-rose", marks: ["deepseek", "x-zhipu-color"] },
+    { title: "Or use the Free Models", line: "No AI account and no key. Supported by ads.", Icon: Gift, tint: "dxp-tint-rose", marks: ["deepseek", "x-zhipu-color"] },
   ];
   return (
     <section className="dx-sheet dxp-tint-lilac relative text-[color:var(--dx-ink)]">
@@ -183,10 +182,10 @@ export function ModelsPage() {
         <Container className="grid grid-cols-1 items-center gap-10 py-[clamp(48px,6vw,84px)] lg:grid-cols-[minmax(0,0.82fr)_minmax(0,1.18fr)] lg:gap-14">
           <div>
             <Title
-              lines={["No account, no key.", "Free Models."]}
+              lines={["No AI account, no key.", "Free Models."]}
               line={
                 <>
-                  <span>DeepSeek V4.1 Flash 1214 and 1017, and GLM 5.3 Flash.</span>
+                  <span>DeepSeek V4.1 Flash and GLM 5.3 Flash.</span>
                   <span>Start coding immediately, supported by ads.</span>
                 </>
               }

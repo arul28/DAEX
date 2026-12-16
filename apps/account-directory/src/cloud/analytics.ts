@@ -496,10 +496,11 @@ export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_li
  * - `gate`: a rule before any limit (switch, GitHub lock, yes, watcher, country);
  * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
  * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
- * - `daily`: the account's day (`free_models_limit`, a 403);
+ * - `daily`: the account's daily bar is used up (`free_models_limit`, a 403);
+ * - `gravity_daily`: the account's day at Gravity is used up, for a person whose yes names only Gravity (a 403);
  * - `upstream`: Gravity or the paid fallback refused or failed (with `upstream`).
  */
-export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "upstream";
+export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "gravity_daily" | "upstream";
 
 export type FreeModelsRefusalEvent = {
   code: FreeModelsRefusalCode;
@@ -556,6 +557,33 @@ export function captureFreeModelsRefusal(
         scope: event.scope,
         ...(event.upstream ? { upstream: event.upstream } : {}),
         ...(event.plan ? { plan: event.plan } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/** An account's daily bar crossed a step (`freeModelsBar.ts`). `topModel` is a DAEX Free Model's alias. */
+export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: CloudPlanId; topModel?: string };
+
+/**
+ * One `ade_free_models_bar` per account, UTC day and step: how many people
+ * come near the end of their day, on which plan and with which model. Closed
+ * values only: never money, a chat or an address.
+ */
+export function captureFreeModelsBar(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, event: FreeModelsBarEvent, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_free_models_bar",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-free-models-bar-v1:${userId}:${event.day}:${event.percent}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        percent_used: event.percent,
+        ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.topModel ? { top_model: event.topModel } : {}),
         $geoip_disable: true,
       },
     });

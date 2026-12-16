@@ -1978,6 +1978,7 @@ func workModelBrandKey(
   if topLevelProvider == "claude" { return "claude" }
   if topLevelProvider == "codex" { return "codex" }
   if topLevelProvider == "pi" { return "pi" }
+  if let free = workAdeFreeModel(modelId: modelId) { return free.maker.logoKey }
 
   let provider = providerKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   switch provider {

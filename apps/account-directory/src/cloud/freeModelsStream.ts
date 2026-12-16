@@ -80,7 +80,7 @@ const usageOf = (chunk: Record<string, unknown> | null): FoundUsage | null =>
   chunk?.usage && typeof chunk.usage === "object" ? { usage: chunk.usage as Usage, model: chunk.model } : null;
 
 /** Reads a stream's lines for the last one that carries a `usage` object (Gravity's, with `include_usage`). */
-function usageReader() {
+export function usageReader() {
   let found: FoundUsage | null = null;
   const lines = streamLines((line) => {
     if (!line.startsWith("data:") || !/"usage"\s*:\s*\{/.test(line)) return;
@@ -100,7 +100,7 @@ function usageReader() {
  * the text the model wrote (content, reasoning, tool calls), never fewer than
  * its tokens. A line too long to read counts as text in full.
  */
-function fallbackAnswerReader() {
+export function fallbackAnswerReader() {
   const encoder = new TextEncoder();
   let found: FoundUsage | null = null;
   let textBytes = 0;
@@ -144,39 +144,17 @@ function deltaText(choice: unknown, encoder: TextEncoder): number {
 }
 
 /**
- * Passes Gravity's stream through untouched, reading only its lines that
- * carry a `usage` object (the last chunk, with `include_usage`). `done` gets
- * the last one when the stream ends.
+ * An upstream's stream, passed through untouched while `lines` reads it:
+ * `ended` runs once however the stream ends (done, broken, or stopped by the
+ * person), with what `lines` found, so the call is always charged.
  */
-export function usageWatcher(done: (usage: Usage, model: unknown) => Promise<unknown>): TransformStream<Uint8Array, Uint8Array> {
-  const lines = usageReader();
-  return new TransformStream({
-    transform(chunk, controller) {
-      controller.enqueue(chunk);
-      lines.push(chunk);
-    },
-    async flush() {
-      const last = lines.end();
-      if (last) await done(last.usage, last.model);
-    },
-  });
-}
-
-/**
- * The paid fallback's stream (OpenRouter's), passed through untouched: `ended` runs once
- * however the stream ends (done, broken, or stopped by the person), with the
- * last usage seen (or null) and the text bytes the model wrote, so the call's
- * reservation is always settled.
- */
-export function fallbackStream(source: ReadableStream<Uint8Array>, ended: (usage: Usage | null, textBytes: number) => Promise<unknown>): ReadableStream<Uint8Array> {
-  const lines = fallbackAnswerReader();
+export function watchedStream<Read>(source: ReadableStream<Uint8Array>, lines: { push(chunk: Uint8Array): void; end(): Read }, ended: (read: Read) => Promise<unknown>): ReadableStream<Uint8Array> {
   const reader = source.getReader();
   let over = false;
   const finish = async () => {
     if (over) return;
     over = true;
-    const read = lines.end();
-    await ended(read.usage, read.textBytes);
+    await ended(lines.end());
   };
   return new ReadableStream<Uint8Array>({
     async pull(controller) {

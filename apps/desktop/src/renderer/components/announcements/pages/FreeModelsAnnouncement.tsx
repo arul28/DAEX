@@ -14,7 +14,7 @@ export default function FreeModelsAnnouncement({ close }: AnnouncementPageProps)
       sentence="Pick DeepSeek or GLM and start, with no AI account or key. Ads pay for it."
       scout={cat}
       callouts={[
-        { spot: "top-left", icon: <Key weight="fill" />, tint: TINT.green, title: "No account, no key", detail: "Pick DeepSeek or GLM and start" },
+        { spot: "top-left", icon: <Key weight="fill" />, tint: TINT.green, title: "No AI account, no key", detail: "Pick DeepSeek or GLM and start" },
         { spot: "bottom-right", icon: <Megaphone weight="fill" />, tint: TINT.amber, title: "Ads pay for it", detail: "You pay nothing" },
       ]}
       action={{ tipId: "free-models", label: "Try it in a new chat" }}

@@ -8,6 +8,7 @@ import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
 import { handlePublicPrProofRequest, isPublicPrProofRequest } from "./cloud/prProof";
 import { runAccountErasureRepeats } from "./accountErasure";
+import { settleStoppedCalls } from "./cloud/freeModelsFallback";
 import { pruneSponsored } from "./cloud/sponsoredReport";
 import { syncAllSmallRates } from "./cloud/sponsoredSmall";
 import { expireAccountTests } from "./cloud/ownerAccounts";
@@ -352,6 +353,9 @@ export default Sentry.withSentry(sentryOptions, {
         // people watched from (IP, user agent, device) and reply answers a day
         // old, for every account. Nothing on other ticks.
         settle("cloud_sponsored_prune", () => pruneSponsored(env, event.scheduledTime)),
+        // DAEX Free Models on DAEX's own key: answers the person stopped, settled to what the upstream
+        // billed (`cloud/freeModelsFallback.ts`). One indexed read when there are none.
+        settle("cloud_free_models_stopped", () => settleStoppedCalls(env, Date.now(), (promise) => ctx.waitUntil(promise))),
         // The server launcher's records past their week (and a draft's day),
         // with their files. One indexed read when none is due.
         settle("cloud_launches", () => expireCloudLaunches(env)),

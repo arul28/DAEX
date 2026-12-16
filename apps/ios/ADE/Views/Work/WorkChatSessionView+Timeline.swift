@@ -797,7 +797,8 @@ extension WorkChatSessionView {
           } else if errorMessage == nil {
             errorMessage = "Couldn’t start compacting. Try again."
           }
-        } }
+        } },
+        onSwitchModel: openModelPicker
       )
       .equatable()
     }

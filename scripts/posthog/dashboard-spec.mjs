@@ -56,6 +56,7 @@ export const EVENTS = Object.freeze({
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
   FREE_MODELS_REFUSED: "ade_free_models_refused",
+  FREE_MODELS_BAR: "ade_free_models_bar",
   JEV_BONUS: "ade_jev_bonus",
   UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
@@ -166,6 +167,9 @@ export const PROPERTIES = Object.freeze({
   CODE: "code",
   // Which DAEX Free Models rule refused a call (`ade_free_models_refused`).
   SCOPE: "scope",
+  // How much of the day's DAEX Free Models an account used (`ade_free_models_bar`: 50, 80, 100), and the model that used the most.
+  PERCENT_USED: "percent_used",
+  TOP_MODEL: "top_model",
   // A closed bucket of a count: "0", "1", "2_5", "6_plus".
   COUNT_BUCKET: "count_bucket",
   // The welcome email's form: `start` (no computer yet) or `first_chat`.
@@ -400,7 +404,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
   EVENTS.GITHUB_APP_CONNECT,
-  EVENTS.FREE_MODELS_REFUSED, EVENTS.JEV_BONUS,
+  EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.JEV_BONUS,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -1654,6 +1658,19 @@ export const dashboardSpec = Object.freeze({
           trends({
             series: [eventNode(EVENTS.FREE_MODELS_REFUSED, "Accounts", { math: "dau" })],
             breakdowns: [PROPERTIES.CODE, PROPERTIES.SCOPE],
+            dateFrom: "-14d",
+            interval: "day",
+            display: "ActionsBarValue",
+            breakdownLimit: 30,
+          }),
+        ),
+        insight(
+          "free-models-daily-bar-by-step-and-model",
+          "DAEX Free Models: who runs low",
+          "Accounts whose daily bar of DAEX Free Models passed 50, 80 or 100 percent used (`ade_free_models_bar`), by step and the model that used the most, last 14 days. At 100 every DAEX Free Model stops for the account until midnight UTC. Each account counts once per step a day.",
+          trends({
+            series: [eventNode(EVENTS.FREE_MODELS_BAR, "Accounts", { math: "dau" })],
+            breakdowns: [PROPERTIES.PERCENT_USED, PROPERTIES.TOP_MODEL],
             dateFrom: "-14d",
             interval: "day",
             display: "ActionsBarValue",

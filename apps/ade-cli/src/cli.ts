@@ -52,6 +52,7 @@ import {
 } from "../../desktop/src/shared/laneShareRights";
 import { LANE_SHARE_GRANT_ID_PATTERN } from "../../desktop/src/shared/laneShareDirectory";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
+import { adeFreeResetTime, adeFreeUsageNow } from "../../desktop/src/shared/adeFreeModels";
 import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
 import { cloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isCloudMacInstanceId } from "../../desktop/src/shared/cloudMac";
@@ -5927,7 +5928,8 @@ ${ASC_HELP}`,
 
   Computers
 
-    $ daex cloud hours --text                     Plan, credits left, reset date, earned ones
+    $ daex cloud hours --text                     Plan, credits left, reset date, earned ones,
+                                                    and what is left today of ${BRAND.NAME} Free Models
     $ daex cloud phone-provider                   Testers only: who runs your ${BRAND.CLOUD_NAME} iPhones now, and
                                                     auto's usual order
     $ daex cloud phone-provider <auto|nomac|revyl> Testers only: pick who runs them (the next one starts there).
@@ -25515,7 +25517,16 @@ function formatCloudAccount(value: unknown): string {
   const out = v3
     ? "out of credits (bigger computers and the iPhone stop; Small keeps working on paid plans, and on Free in chats with ads)"
     : "out of credits (Small keeps working; bigger computers and the iPhone stop)";
-  return (hours.state === "zero" ? `${plan}: ${out}. ${left}` : `${plan}: ${left}`) + smallLine + earnedLine + freeLine + githubLine;
+  return (hours.state === "zero" ? `${plan}: ${out}. ${left}` : `${plan}: ${left}`) + smallLine + earnedLine + freeLine + githubLine + freeModelsLine(account.freeModels);
+}
+
+/** DAEX Free Models' daily bar, for an account that has them on: "Free Models: 62% left, resets 7:00 PM". */
+function freeModelsLine(freeModels: unknown): string {
+  if (!isRecord(freeModels) || freeModels.available !== true || freeModels.consent !== "granted" || isRecord(freeModels.locked)) return "";
+  const usage = freeModels.usage;
+  if (!isRecord(usage) || typeof usage.leftPercent !== "number" || typeof usage.resetsAt !== "number") return "";
+  const now = adeFreeUsageNow({ leftPercent: usage.leftPercent, resetsAt: usage.resetsAt }, Date.now());
+  return `\nFree Models: ${now.leftPercent}% left, resets ${adeFreeResetTime(now.resetsAt)}${now.leftPercent === 0 ? ` (${BRAND.NAME} Free Models don't run until then)` : ""}`;
 }
 
 /** Where the person enters a friend's invite: the app only, never a terminal. */

@@ -130,8 +130,10 @@ struct CloudFreeModelsState: Decodable, Equatable {
   /// Used a long time with no card asked for in their chats
   /// (`CloudFreeModelsThrottle`): `slowed`, then `paused`. Nil: running normally, or a value this app doesn't know.
   let throttle: String?
+  /// What is left of the day's allowance. Nil from a server that doesn't send it.
+  let usage: CloudFreeModelsUsage?
 
-  init(modelIds: [String], available: Bool, reason: String? = nil, consent: String? = nil, format: CloudSponsoredFormat = .belowReply, test: Bool = false, locked: CloudFreeModelsLock? = nil, throttle: String? = nil) {
+  init(modelIds: [String], available: Bool, reason: String? = nil, consent: String? = nil, format: CloudSponsoredFormat = .belowReply, test: Bool = false, locked: CloudFreeModelsLock? = nil, throttle: String? = nil, usage: CloudFreeModelsUsage? = nil) {
     self.modelIds = modelIds
     self.available = available
     self.reason = reason
@@ -140,9 +142,10 @@ struct CloudFreeModelsState: Decodable, Equatable {
     self.test = test
     self.locked = locked
     self.throttle = throttle
+    self.usage = usage
   }
 
-  private enum CodingKeys: String, CodingKey { case modelIds, available, reason, consent, format, test, locked, throttle }
+  private enum CodingKeys: String, CodingKey { case modelIds, available, reason, consent, format, test, locked, throttle, usage }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -156,7 +159,12 @@ struct CloudFreeModelsState: Decodable, Equatable {
     locked = c.lenient(CloudFreeModelsLock.self, forKey: .locked)
     let throttleRaw = c.lenient(String.self, forKey: .throttle)
     throttle = throttleRaw == Self.slowed || throttleRaw == Self.paused ? throttleRaw : nil
+    usage = c.lenient(CloudFreeModelsUsage.self, forKey: .usage)
   }
+
+  /// The day's allowance to draw in the DAEX Cloud card: only for an account
+  /// that uses these models, where they run (`freeModelsUsageInCards`).
+  var usageInCards: CloudFreeModelsUsage? { available && granted && locked == nil ? usage : nil }
 
   var granted: Bool { consent == CloudSponsoredState.granted }
 
@@ -185,10 +193,12 @@ struct CloudFreeModelsState: Decodable, Equatable {
     consent != CloudSponsoredState.declined && lists(modelId)
   }
 
-  /// The same state with only the models a computer on this DAEX version runs.
-  func runnable(onVersion version: String?) -> CloudFreeModelsState {
+  /// The same state with only the models a picker lists for a computer on this
+  /// DAEX version and a chat on `current`. Without `usage`, which moves often
+  /// and changes no row.
+  func listed(onVersion version: String?, current: String?) -> CloudFreeModelsState {
     CloudFreeModelsState(
-      modelIds: modelIds.filter { workComputerRunsAdeFreeModel($0, version: version) },
+      modelIds: workListedAdeFreeModelIds(modelIds, version: version, current: current),
       available: available, reason: reason, consent: consent, format: format, test: test, locked: locked, throttle: throttle
     )
   }
@@ -212,6 +222,22 @@ struct CloudFreeModelsState: Decodable, Equatable {
   /// answer a sheet saves. Its own number, not the server's newest: bump it
   /// only with a change to that text the server's terms version matches.
   static let sheetTermsVersion = 3
+}
+
+/// What is left today of an account's DAEX Free Models (`CloudFreeModelsUsage`):
+/// one percentage for every model, and when it is full again.
+struct CloudFreeModelsUsage: Decodable, Equatable {
+  /// 0 to 100.
+  let leftPercent: Int
+  /// Milliseconds since 1970.
+  let resetsAt: Double
+
+  var resetDate: Date { Date(timeIntervalSince1970: resetsAt / 1000) }
+
+  /// As it is at `now`: an answer read before its reset reads as full again (`adeFreeUsageNow`).
+  func at(_ now: Date) -> (leftPercent: Int, resets: Date) {
+    now < resetDate ? (max(0, min(100, leftPercent)), resetDate) : (100, workAdeFreeNextReset(after: now))
+  }
 }
 
 /// Why ADE Free Models are locked (`CloudFreeModelsLock`): the Free plan's

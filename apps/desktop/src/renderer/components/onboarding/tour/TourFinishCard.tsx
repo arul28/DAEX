@@ -4,7 +4,7 @@ import { openAdeTips } from "../tips/adeTipsEvents";
 import { FLOATS_OVER_BROWSER_PROPS, modalOpen } from "../../ui/overlayState";
 import { CloudLogo } from "../../remoteTargets/cloudBrand";
 import { ProviderLogo } from "../../shared/ProviderLogos";
-import { ADE_FREE_MODELS } from "../../../../shared/adeFreeModels";
+import { ADE_FREE_DEFAULT_MODEL_IDS, adeFreeModelById } from "../../../../shared/adeFreeModels";
 import { BRAND } from "../../../../shared/brand";
 import { anchorRadius, followAnchor, isAnchorVisible, prefersReducedMotion, readFrame, translate } from "./anchorGeometry";
 import { UnlockButtons } from "./TourCloudOffer";
@@ -136,9 +136,9 @@ export function TourFinishCard({
             {freeModels ? (
               <li data-locked={freeModelsLocked ? "true" : undefined}>
                 <span className="ade-tour-offer-art" data-art="models" aria-hidden>
-                  {ADE_FREE_MODELS.slice(0, 2).map((model) => (
+                  {ADE_FREE_DEFAULT_MODEL_IDS.slice(0, 2).flatMap((id) => adeFreeModelById(id) ?? []).map((model) => (
                     <span key={model.id} className="ade-tour-offer-chip">
-                      <ProviderLogo family={model.alias.startsWith("glm") ? "zai" : model.alias.split("-")[0] ?? ""} size={14} />
+                      <ProviderLogo family={model.maker} size={14} />
                       {model.displayName}
                     </span>
                   ))}

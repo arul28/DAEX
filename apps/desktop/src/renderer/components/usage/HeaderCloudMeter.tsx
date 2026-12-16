@@ -29,6 +29,7 @@ import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { NoticeActions } from "../ui/notice";
 import { refreshCloudAccount } from "../../state/cloudAccountStore";
 import { cn } from "../ui/cn";
+import { FreeModelsDayBar, freeModelsUsageInCards } from "./FreeModelsDayBar";
 import { USAGE_NUMERIC_CLASS, USAGE_TEXT, usageLeftLevel, usageLeftLevelColor } from "./usageDesign";
 import { BRAND } from "../../../shared/brand";
 
@@ -170,6 +171,7 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
   ];
   const level = usageLeftLevel(pct);
   const github = githubHoldOf(state);
+  const freeModelsUsage = freeModelsUsageInCards(state.freeModels);
   return (
     <section className="usage-cloud-deck" aria-label={BRAND.CLOUD_NAME}>
       <div className="usage-cloud-head">
@@ -224,6 +226,7 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
       {github ? <div className="mt-1"><HeldCloudCredits hold={github.hold} state={state} onNavigate={onNavigate} /></div> : null}
       </>
       )}
+      {freeModelsUsage ? <FreeModelsDayBar usage={freeModelsUsage} title={`${BRAND.NAME} Free Models`} /> : null}
     </section>
   );
 }

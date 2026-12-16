@@ -112,7 +112,7 @@ struct WorkSponsoredWhySheet: View {
 
   private var valueLine: String {
     if case .freeModels = context {
-      return "Ads cover the AI model cost so you can chat for free on any computer."
+      return "Ads help pay for the AI model so you can chat for free on any computer."
     }
     if discountPct > 0 {
       return "Keeping ads on saves you \(discountPct)% on \(Brand.cloudName) computers and Cloud iPhone — it's how we keep cloud compute so affordable."
@@ -125,7 +125,7 @@ struct WorkSponsoredWhySheet: View {
 
   private var optOutLine: String {
     if case .freeModels = context {
-      return "You can turn off \(Brand.name) Free Models anytime in Settings › \(Brand.cloudName), or pick any other model in the model picker — local chats never show ads."
+      return "You can turn off \(Brand.name) Free Models anytime in Settings › \(Brand.cloudName), or pick any other model in the model picker."
     }
     if isFreePlan {
       return "You can turn ads off anytime in Settings › \(Brand.cloudName). You can always keep using \(Brand.name) on your own computers for free with zero ads, or use your credits for ad-free cloud time."
