@@ -51,7 +51,8 @@
 }
 
 .ade-screen-menu { width: 292px; padding: 4px; border-radius: 10px; }
-.ade-screen-modes { display: flex; flex-direction: column; font-family: var(--font-sans); color: var(--color-fg); }
+/* Positioned, or the glass highlight draws over the first row. */
+.ade-screen-modes { position: relative; display: flex; flex-direction: column; font-family: var(--font-sans); color: var(--color-fg); }
 .ade-screen-mode {
   display: flex;
   align-items: flex-start;

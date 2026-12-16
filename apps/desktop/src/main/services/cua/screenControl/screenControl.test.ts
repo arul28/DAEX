@@ -92,6 +92,15 @@ describe("the person's pick of screen control", () => {
     expect(session()).toBe("teach");
   });
 
+  it("holds a start of the Scout's own to a pick made while it starts", async () => {
+    control.service.noteTurnStarted(CHAT);
+    const started = control.service.start(call, { mode: "drive" });
+    await set("teach");
+    await expect(started).rejects.toThrow("copilot_cancelled");
+    await vi.waitFor(() => expect(session()).toBe("teach"));
+    expect(control.state(SCOUT, CHAT).problem).toBeNull();
+  });
+
   it("starts nothing for a turn that another computer asked for", async () => {
     await set("drive");
     origin = { clientId: "phone", local: false };

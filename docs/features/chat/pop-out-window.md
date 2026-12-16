@@ -33,14 +33,16 @@ bar keeps the left edge and the width, and stays on the window's nearer edge of
 the display.
 
 **Back to DAEX** closes the window and opens that exact chat or Scout in a
-project window. **Close** only closes it. The windows close with the last
+project window. **Close** only closes it. Both close the page in the normal way,
+so it saves its draft and ends its call. The window and DAEX share one draft for
+the chat. The windows close with the last
 project window.
 
 ## When a Scout takes the screen
 
 A Scout's window opens by itself, and DAEX's windows minimize, in two cases:
 
-1. Its [screen control](../computer-use/screen-control.md) goes from Off to a mode.
+1. The person turns its [screen control](../computer-use/screen-control.md) on (`turnedOn` on the brain's `screen` event).
 2. Its session starts while a DAEX window covers half of its display or more.
 
 DAEX's windows minimize only after the Scout's window is on screen. Back to DAEX

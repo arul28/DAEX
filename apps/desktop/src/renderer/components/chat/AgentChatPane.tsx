@@ -4755,6 +4755,12 @@ function composerDraftContent(snapshot: ComposerDraftStorageSnapshot, defaults: 
   ));
 }
 
+/** `draft` with the model and controls of `from`: what is left to compare is what the person wrote and attached. */
+function withLaunchChoicesOf(draft: ComposerDraftStorageSnapshot, from: ComposerDraftStorageSnapshot): ComposerDraftStorageSnapshot {
+  const { modelId, reasoningEffort, fastMode, fastTier, cursorCloudServiceTier, executionMode, controls, keepsMachineDefaults } = from;
+  return { ...draft, modelId, reasoningEffort, fastMode, fastTier, cursorCloudServiceTier, executionMode, controls, keepsMachineDefaults };
+}
+
 /** Whether the saved draft at `storageKey` was edited after `snapshot`. */
 function storedComposerDraftIsNewer(storageKey: string, snapshot: ComposerDraftStorageSnapshot): boolean {
   const pendingAt = Date.parse(snapshot.updatedAt);
@@ -15513,8 +15519,8 @@ function AgentChatPaneContent({
     sendsInDoubt.clear();
   }, [flushPendingComposerDraftWrite, putUnsentSendInSavedDraft]);
 
-  // Another window on this project (a second project window, or the quick
-  // prompt pop-up, which shows this same box) saved this draft: a send there
+  // Another window on this project (a second project window, the quick prompt
+  // pop-up, or this chat's own window) saved this draft: a send there
   // cleared it, or an edit there changed it. Read it again, so this box never
   // shows, and sends a second time, what that window already sent, and its
   // next save never puts older words back over newer ones. A window's own
@@ -15527,7 +15533,6 @@ function AgentChatPaneContent({
   // empty, not as the words this box kept in memory.
   const composerDraftExternalReloadRef = useRef<{ dropsText: boolean } | null>(null);
   useEffect(() => {
-    if (!isWorkDraftComposer) return undefined;
     const keys = new Set(composerDraftStorageKeyValues);
     const onStorage = (event: StorageEvent) => {
       if (!event.key || !keys.has(event.key)) return;
@@ -15547,6 +15552,9 @@ function AgentChatPaneContent({
       // Every saved field counts (context, target, model, controls), so a
       // change there is read too and never written back over by this box.
       const current = latestComposerDraftSnapshotRef.current?.snapshot ?? null;
+      // A chat's model and controls are the chat's own, and a read-back leaves
+      // them: a difference there alone would make two windows read for ever.
+      if (current && !isWorkDraftComposer) incoming = withLaunchChoicesOf(incoming, current);
       const incomingContent = composerDraftContent(incoming, initialNativeControls);
       if (current && incomingContent != null && incomingContent === composerDraftContent(current, initialNativeControls)) return;
       composerDraftExternalReloadRef.current = { dropsText: false };

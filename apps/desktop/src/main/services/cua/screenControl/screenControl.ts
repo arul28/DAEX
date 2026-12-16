@@ -64,7 +64,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
   const picks = new Map<BotId, ScreenControlMode>();
   const problems = new Map<string, string>();
   const turns = new Set<string>();
-  /** A start of ours in progress, by chat. */
+  /** A start in progress, ours or the Scout's, by chat. */
   const starts = new Map<string, Promise<void>>();
   /** What each Scout's windows heard last, so nothing is said twice. */
   const told = new Map<string, string>();
@@ -149,6 +149,16 @@ export function createScreenControl(deps: ScreenControlDeps) {
 
   // ── Starting ─────────────────────────────────────────────────────────────
 
+  /** `run` is the chat's last start, until it ends. It never rejects. */
+  function track(chat: string, run: Promise<void>): Promise<void> {
+    const tracked = run.finally(() => {
+      if (starts.get(chat) === tracked) starts.delete(chat);
+      note(chat);
+    });
+    starts.set(chat, tracked);
+    return tracked;
+  }
+
   /** Brings the session to the pick. `asked`: the person chose just now, so a session of the Scout's own mode changes too. */
   function apply(botId: BotId, chat: string, asked: boolean): Promise<void> {
     const run = (starts.get(chat) ?? Promise.resolve()).then(async () => {
@@ -173,12 +183,8 @@ export function createScreenControl(deps: ScreenControlDeps) {
         const left = inner.status({ chatSessionId: chat });
         if (left.mine && left.mode && rank(left.mode) > rank(pickOf(botId) ?? pick)) inner.stop({ chatSessionId: chat });
       }
-    }).finally(() => {
-      if (starts.get(chat) === run) starts.delete(chat);
-      note(chat);
     });
-    starts.set(chat, run);
-    return run;
+    return track(chat, run);
   }
 
   const refusedOff = () => new CopilotError("copilot_cancelled",
@@ -200,17 +206,24 @@ export function createScreenControl(deps: ScreenControlDeps) {
       };
       check();
       chats.set(chat, botId);
-      // A start of ours is not another Scout.
-      await starts.get(chat);
-      check();
-      const started = await inner.start(call, input);
-      if (pickOf(botId) === "off") {
-        inner.stop(call);
-        throw refusedOff();
-      }
-      problems.delete(botId);
-      note(chat);
-      return started;
+      const start = async () => {
+        check();
+        const started = await inner.start(call, input);
+        try {
+          // The person can choose while it starts: never louder than the pick.
+          check();
+        } catch (error) {
+          inner.stop(call);
+          throw error;
+        }
+        problems.delete(botId);
+        return started;
+      };
+      // One start of this chat at a time: ours is not another Scout to the
+      // co-pilot, and a pick during this one waits for it and then applies.
+      const run = (starts.get(chat) ?? Promise.resolve()).then(start);
+      track(chat, run.then(() => undefined, () => undefined));
+      return run;
     },
 
     noteTurnStarted(chat: string): void {
