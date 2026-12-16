@@ -430,7 +430,6 @@ import {
   ATTACHMENT_UPLOAD_PATH,
   createAttachmentUploadRegistry,
   type AttachmentUploadRegistry,
-  type AttachmentUploadTicket,
 } from "./attachmentUploadService";
 import { tryRouteAppleStreamSocket } from "./appleStreamListenerRoute";
 import { MAX_CHAT_ATTACHMENT_BYTES } from "../../../../desktop/src/shared/chatAttachmentLimits";
@@ -10324,28 +10323,6 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
 
     getBootstrapToken(): string {
       return bootstrapToken;
-    },
-
-    /**
-     * Mint an upload ticket for a caller that reached this host over the
-     * runtime RPC channel rather than the sync command channel — a paired
-     * desktop going through `chat.createAttachmentUpload` on the ADE action
-     * registry. Same registry instance either way, because only the request
-     * handler holding that map can redeem what it issues.
-     *
-     * Deliberately NOT gated on `attachmentUploadEnabled`. That flag answers a
-     * narrower question — whether this host's `remoteCommandService` registered
-     * the sync COMMAND, which an injected or embedded service may not — while
-     * the HTTP route itself is served unconditionally by whichever listener
-     * this host is behind. Gating here would refuse tickets the route would
-     * happily redeem, with a reason that is not the real one.
-     */
-    issueAttachmentUploadTicket(args: {
-      projectRoot: string;
-      filename: string;
-      deviceId?: string | null;
-    }): AttachmentUploadTicket {
-      return attachmentUploads.issue(args);
     },
 
     setLocalActiveLanePresence(laneIds: string[]): void {

@@ -173,6 +173,7 @@ import {
   REQUIRED_SEND_MAX_BUFFERED_BYTES,
   type SyncForeignChatTranscriptResolver,
   type SyncProjectCatalogProvider,
+  syncConnectionTransportForOrigin,
   type TerminalInputDedupeLedger,
 } from "./syncHostService";
 import { resolveDeviceDisplayName } from "./deviceRegistryService";
@@ -2614,6 +2615,8 @@ export function createBrainProjectActionsSyncHandler(
           const negotiatedCompression = negotiateSyncApplicationCompression(hello.compression);
           const chunkedEnvelopes = hello.peer.capabilities?.includes(SYNC_CHUNKED_ENVELOPES_CAPABILITY) === true;
           const binaryEnvelopes = hello.peer.capabilities?.includes(SYNC_BINARY_ENVELOPES_CAPABILITY) === true;
+          const runtimeChannelEnabled =
+            recordBackedAuth && isRuntimeHostPairingRecord(authenticatedPairingRecord);
           const helloOkPayload = buildSyncHostHelloOkPayload({
             peer: hello.peer,
             brain,
@@ -2659,8 +2662,13 @@ export function createBrainProjectActionsSyncHandler(
             accountPairing,
             // Advertise the runtime RPC channel + port-forward only to paired
             // desktop runtime-hosts (phones/browsers stay on the allowlist).
-            runtimeChannelEnabled:
-              recordBackedAuth && isRuntimeHostPairingRecord(authenticatedPairingRecord),
+            runtimeChannelEnabled,
+            // A desktop mints upload tickets over that channel, and the shared
+            // listener redeems them for any project, so no host is needed.
+            // The relay carries no HTTP; the transport tells a desktop to use
+            // the base64 command there.
+            attachmentUploadEnabled: runtimeChannelEnabled,
+            connectionTransport: syncConnectionTransportForOrigin(transportOrigin),
             projectHost: redactSyncHostReadinessSnapshot(
               // Hello runs for every reconnect, including the reconnect storm a
               // down host causes. Keep it off the synchronous scan.

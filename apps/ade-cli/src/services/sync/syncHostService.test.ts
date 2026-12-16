@@ -563,7 +563,9 @@ describe("brain project actions fallback handler", () => {
         pairing.secret,
         "client-account-token",
       );
-      await waitForEnvelope(envelopes, "hello_ok", "spoofed-hello");
+      const hello = await waitForEnvelope(envelopes, "hello_ok", "spoofed-hello");
+      // A desktop must not be offered the HTTP upload route through the relay.
+      expect(hello.payload).toMatchObject({ connectionTransport: "relay" });
       await expect(closed).resolves.toEqual({
         code: 4003,
         reason: "DAEX Relay account proof expired",

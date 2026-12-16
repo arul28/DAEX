@@ -2901,9 +2901,9 @@ async function saveAgentChatTempAttachment(
  *
  * This is how a mobile or browser sync client stages a file-shaped attachment;
  * a paired DESKTOP arrives instead through the runtime RPC channel, on the ADE
- * action registry's `chat.createAttachmentUpload`. Both mint from the host's
- * one `AttachmentUploadRegistry` — the registry half reaches it through
- * `syncHostService.issueAttachmentUploadTicket`, which is this same
+ * action registry's `chat.createAttachmentUpload`. Both mint from the
+ * listener's one `AttachmentUploadRegistry` — the registry half reaches it
+ * through `syncService.issueAttachmentUploadTicket`, which is this same
  * `args.attachmentUploads` instance — because only the HTTP request handler
  * holding that map can redeem what it issues.
  *
