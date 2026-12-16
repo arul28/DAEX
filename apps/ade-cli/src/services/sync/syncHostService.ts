@@ -989,11 +989,14 @@ export function isSyncCommandReadOnly(action: string): boolean {
 }
 
 /**
- * Commands that run longer than the message timeout and answer after their
- * envelope returns: `machine.updateAndRestart` waits on a download, an install
- * and the app's answer, for up to fifteen minutes.
+ * Machine updates and private desktop setup can spend minutes downloading
+ * packages. Acknowledge first and send the result later so other commands
+ * can use this connection throughout the install.
  */
-const DETACHED_COMMAND_ACTIONS: ReadonlySet<string> = new Set([MACHINE_UPDATE_AND_RESTART_ACTION]);
+const DETACHED_COMMAND_ACTIONS: ReadonlySet<string> = new Set([
+  MACHINE_UPDATE_AND_RESTART_ACTION,
+  "machineDesktop.setup",
+]);
 
 export function isConcurrentReadEnvelope(envelope: ParsedSyncEnvelope): boolean {
   // Opening a chat reads its transcript and records the subscription on this

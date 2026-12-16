@@ -87,7 +87,7 @@ struct MachineDesktopFileStatus: View {
             line("Sending \(name)")
             ProgressView(value: fraction).accessibilityLabel("Sending \(name)")
           }
-          Button("Cancel", action: onCancel).fontWeight(.medium)
+          Button("Cancel", action: onCancel).fontWeight(.semibold).frame(minHeight: 44)
         }
       case .saving(let name):
         HStack(spacing: 12) {
@@ -96,22 +96,47 @@ struct MachineDesktopFileStatus: View {
         }
       case .saved(let name, let path):
         Button(action: onDismiss) {
-          VStack(alignment: .leading, spacing: 3) {
-            line("Saved \(name)")
-            Text(path).font(.footnote).foregroundStyle(.secondary).lineLimit(3).truncationMode(.middle)
+          HStack(spacing: 12) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 3) {
+              line("Saved \(name)")
+              Text(path).font(.footnote).foregroundStyle(.secondary).lineLimit(3).truncationMode(.middle)
+            }
+            closeMark
           }
+          .frame(minHeight: 44)
+          .contentShape(.rect)
         }
         .accessibilityHint("Dismisses this message")
       case .failed(let message):
-        Button(action: onDismiss) { Text(message) }
-          .accessibilityHint("Dismisses this message")
+        Button(action: onDismiss) {
+          HStack(spacing: 12) {
+            Text(message)
+            closeMark
+          }
+          .frame(minHeight: 44)
+          .contentShape(.rect)
+        }
+        .accessibilityHint("Dismisses this message")
       }
     }
     .font(.callout)
+    .buttonStyle(.plain)
+    .foregroundStyle(.primary)
+    .tint(.primary)
     .multilineTextAlignment(.leading)
-    .padding(12)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 8)
     .background(.regularMaterial, in: .rect(cornerRadius: 14))
     .frame(maxWidth: 420)
+    .padding(.horizontal, 12)
+  }
+
+  private var closeMark: some View {
+    Image(systemName: "xmark")
+      .font(.footnote.weight(.semibold))
+      .foregroundStyle(.secondary)
+      .accessibilityHidden(true)
   }
 
   private func line(_ text: String) -> some View {

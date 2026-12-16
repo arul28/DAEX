@@ -795,6 +795,8 @@ private struct MachineDesktopPlayer: View {
           } label: {
             Text(message).font(.callout).padding(12).background(.regularMaterial, in: .rect(cornerRadius: 14))
           }
+          .buttonStyle(.plain)
+          .foregroundStyle(.primary)
           .frame(maxWidth: .infinity, alignment: .center)
           .padding(.top, 68)
         } else if installing {

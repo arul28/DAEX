@@ -17,6 +17,8 @@ import { PROVIDER_ACCOUNT_REMOTE_COMMANDS } from "../../../../desktop/src/shared
 import { PAIRED_RUNTIME_PROBE_CLOSE_REASON } from "../../../../desktop/src/shared/types/pairedRuntime";
 import { MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS } from "../../../../desktop/src/shared/syncMobileCompatibility";
 import { CONNECTION_ATTEMPT_RESERVATION_TTL_MS, SYNC_HOST_CHAT_ACTIVE_BACKGROUND_BACKPRESSURE_BYTES, SYNC_HOST_CHAT_TRANSCRIPT_DELTA_MAX_BYTES, SYNC_HOST_CHAT_TRANSCRIPT_MAX_RECORD_BYTES, SYNC_HOST_PRIORITY_MAX_CHANGESET_DEFER_MS, buildSyncHostHelloOkPayload, createSyncHostService, createTerminalInputDedupeLedger, adoptedSyncHostCursorForPeer, isRuntimeOnlySyncPeer, isRuntimeHostPairingRecord, resolveSyncHostInboundProjectScope, selectChangesetBatchChunk } from "./syncHostService";
+import { createMachineDesktopHost } from "../machineDesktop/machineDesktopHost";
+import { getProcessMachineDesktopHost, setProcessMachineDesktopHost } from "../machineDesktop/machineDesktopProcessHost";
 import { createBrainProjectActionsSyncHandler } from "./brainProjectActionsSyncHandler";
 import { createSyncRosterFanout, createSyncRosterPeerState, type SyncRosterPeerState } from "./syncRosterFanout";
 import { createSyncArtifactReads, runSyncFileServiceRequest } from "./syncFileRequests";
@@ -4773,7 +4775,9 @@ describe("sync host account authentication", () => {
    * verify against that SAME instance, because `createSyncPinStore` caches its
    * record and a second instance would never see the write.
    */
-  it("projectless brain: pairs a phone against the PIN written through the shared machine store", async () => {
+  async function withProjectlessPhone(
+    run: (phone: WebSocket, replies: ParsedSyncEnvelope[]) => Promise<void>,
+  ) {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const secretsDir = path.join(projectRoot, "secrets");
     fs.mkdirSync(secretsDir, { recursive: true });
@@ -4852,10 +4856,47 @@ describe("sync host account authentication", () => {
       // what a projectless machine owes its phone.
       await expect(waitForEnvelope(second.envelopes, "hello_ok", "projectless-hello"))
         .resolves.toBeTruthy();
+      await run(client, second.envelopes);
     } finally {
       client?.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       cleanup();
+    }
+  }
+
+  it("projectless brain: pairs a phone using the shared store and answers heartbeats during private desktop setup", async () => {
+    const prior = getProcessMachineDesktopHost();
+    const desktop = createMachineDesktopHost({
+      logger: createDiscoveryLogger(),
+      createSeat: () => { throw new Error("unexpected display"); },
+      createStream: () => { throw new Error("unexpected capture"); },
+    });
+    let finish!: () => void;
+    const installing = new Promise<void>((resolve) => { finish = resolve; });
+    vi.spyOn(desktop, "setup").mockImplementation(async () => {
+      await installing;
+      return { installed: true };
+    });
+    setProcessMachineDesktopHost(desktop);
+    try {
+      await withProjectlessPhone(async (phone, replies) => {
+        phone.send(encodeSyncEnvelope({
+          type: "command", requestId: "install",
+          payload: { commandId: "install", action: "machineDesktop.setup", args: { allowPrompt: true } },
+        }));
+        expect((await waitForEnvelope(replies, "command_ack", "install")).payload).toMatchObject({ accepted: true });
+        phone.send(encodeSyncEnvelope({
+          type: "heartbeat", requestId: "alive", payload: { kind: "ping", sentAt: new Date().toISOString(), dbVersion: 0 },
+        }));
+        expect((await waitForEnvelope(replies, "heartbeat", "alive")).payload).toMatchObject({ kind: "pong" });
+        finish();
+        expect((await waitForEnvelope(replies, "command_result", "install")).payload)
+          .toMatchObject({ ok: true, result: { installed: true } });
+      });
+    } finally {
+      finish();
+      setProcessMachineDesktopHost(prior);
+      await desktop.dispose();
     }
   });
 

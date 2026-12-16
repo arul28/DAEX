@@ -172,6 +172,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
   const ended: SessionRecord[] = [];
   let seat: MachineDesktopSeat | null = null;
   let seatPromise: Promise<MachineDesktopSeat> | null = null;
+  let installing: ReturnType<MachineDesktopSeat["setupLinuxDesktop"]> | null = null;
   let stream: MachineDesktopStreamFanout | null = null;
   let unsubscribeSeat: (() => void) | null = null;
   let sweepHandle: unknown = null;
@@ -645,7 +646,17 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       if (platform !== "linux") {
         fail(CODES.setupRequired, "This computer's desktop setup has to be done at the computer itself.");
       }
-      return await (await ensureSeat()).setupLinuxDesktop({ allowPrompt: payload.allowPrompt !== false });
+      const desktop = await ensureSeat();
+      if (payload.allowPrompt !== true) return await desktop.setupLinuxDesktop({ allowPrompt: false });
+      // A second phone or a reconnect can ask while apt is still running.
+      // Share that installation, keeping read-only checks independent.
+      if (installing) return await installing;
+      installing = desktop.setupLinuxDesktop({ allowPrompt: true });
+      try {
+        return await installing;
+      } finally {
+        installing = null;
+      }
     },
 
     /** The real displays and windows a physical session can show. Refuses while sharing is off. */

@@ -1588,29 +1588,44 @@ export function createBrainProjectActionsSyncHandler(
               }
             : undefined;
           acceptCommand();
-          try {
-            const result = await runMachineDesktopRemoteCommand(
-              getProcessMachineDesktopHost(),
-              action,
-              (commandArgs ?? {}) as Record<string, unknown>,
-              {
-                peer: pairedPeer,
-                connectionId: peer.screenConnectionId,
-                deviceId: peer.metadata?.deviceId ?? null,
-                ...(sink ? { sink } : {}),
-              },
-            );
-            if (!isCurrent()) return;
-            send(peer.ws, "command_result", { commandId, ok: true, result }, envelope.requestId);
-          } catch (error) {
-            args.logger.warn("sync_brain.machine_desktop_failed", {
-              action,
-              commandId,
-              code: error instanceof Error ? (error as { code?: unknown }).code ?? null : null,
+          const runDesktop = async (): Promise<void> => {
+            try {
+              const result = await runMachineDesktopRemoteCommand(
+                getProcessMachineDesktopHost(),
+                action,
+                (commandArgs ?? {}) as Record<string, unknown>,
+                {
+                  peer: pairedPeer,
+                  connectionId: peer.screenConnectionId,
+                  deviceId: peer.metadata?.deviceId ?? null,
+                  ...(sink ? { sink } : {}),
+                },
+              );
+              if (!isCurrent()) return;
+              send(peer.ws, "command_result", { commandId, ok: true, result }, envelope.requestId);
+            } catch (error) {
+              args.logger.warn("sync_brain.machine_desktop_failed", {
+                action,
+                commandId,
+                code: error instanceof Error ? (error as { code?: unknown }).code ?? null : null,
+              });
+              if (!isCurrent()) return;
+              // The code is the contract (`MACHINE_DESKTOP_*`), so it survives.
+              send(peer.ws, "command_result", commandErrorResult(commandId, error), envelope.requestId);
+            }
+          };
+          // A Linux package install can outlast the phone's heartbeat timeout.
+          // Keep its replies tied to this socket, but let heartbeats and reads
+          // run while it installs. Other desktop actions stay ordered.
+          if (action === "machineDesktop.setup") {
+            void runDesktop().catch((error) => {
+              args.logger.warn("sync_brain.machine_setup_reply_failed", {
+                commandId,
+                errorType: error instanceof Error ? error.name : typeof error,
+              });
             });
-            if (!isCurrent()) return;
-            // The code is the contract (`MACHINE_DESKTOP_*`), so it survives.
-            send(peer.ws, "command_result", commandErrorResult(commandId, error), envelope.requestId);
+          } else {
+            await runDesktop();
           }
           break;
         }
