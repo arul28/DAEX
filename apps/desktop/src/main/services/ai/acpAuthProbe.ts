@@ -3,7 +3,8 @@
  *
  * `authDetector` can only read a credential file off disk, so it reports
  * `verified: false` and says so. This module asks the agent itself: it spawns
- * the CLI with the dialect's own argv, runs `initialize`, then `session/new`.
+ * the CLI with the dialect's own argv, runs `initialize`, then `session/new`
+ * (Antigravity reopens its one saved probe session, `acpProbeSession.ts`).
  * A successful session is the proof. `authenticate` is only a fallback, and
  * only for methods that are not a TTY login — Qwen's `openai` method fails
  * that RPC when the key already lives in settings.json.
@@ -35,6 +36,7 @@ import {
   ACP_HANDSHAKE_TIMEOUT_MS,
 } from "../chat/acpHost/acpConnection";
 import { acpDialectFor } from "../chat/acpHost/acpDialects";
+import { openAcpProbeSession } from "../chat/acpHost/acpProbeSession";
 import { ACP_METHOD } from "../chat/acpHost/acpProtocolTypes";
 import type { Logger } from "../logging/logger";
 import {
@@ -356,11 +358,13 @@ export async function probeAcpProviderAuth(
       // already lives in settings.json — that RPC is how you *submit* a key,
       // not how you prove one is present. A successful session/new is enough.
       try {
-        await connection.request(
-          ACP_METHOD.sessionNew,
-          { cwd, mcpServers: [] },
-          { timeoutMs: within(ACP_DEFAULT_REQUEST_TIMEOUT_MS) },
-        );
+        await openAcpProbeSession({
+          connection,
+          dialect,
+          agentCapabilities: response.agentCapabilities,
+          cwd,
+          timeoutMs: within(ACP_DEFAULT_REQUEST_TIMEOUT_MS),
+        });
         return { state: "ready", message: null };
       } catch (error) {
         if (ranOutOfLimit(error)) {

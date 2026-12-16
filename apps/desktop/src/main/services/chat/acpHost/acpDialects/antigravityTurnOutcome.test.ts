@@ -146,6 +146,7 @@ describe("antigravityTurnOutcome", () => {
 
   it.each([
     ["agy's own quota sentence", "Agent execution terminated due to error.\nYou have exhausted your quota on this model."],
+    ["a Claude or GPT quota with no error details", "Agent execution terminated due to error.\nthird-party quota reached"],
     ["a Gemini Enterprise quota reason", "RESOURCE_EXHAUSTED (code 429): quota exceeded [reason:GEMINI_ENTERPRISE_USER_QUOTA_EXHAUSTED]"],
   ])("fails %s as a quota", async (_name, error) => {
     const failure = await outcomeFor([[PLANNER, "Working."], [ERROR, error]]);

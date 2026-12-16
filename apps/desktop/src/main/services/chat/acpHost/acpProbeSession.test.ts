@@ -1,0 +1,94 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+/** An agent that keeps every session it opens, as agy does. */
+function keepingAgent() {
+  const saved: string[] = [];
+  const state = { signedIn: true, hang: false };
+  const request = async (method: string, params?: unknown): Promise<never> => {
+    // Loaded per call: a "restart" reloads the modules, error classes included.
+    const { AcpRequestTimeoutError, AcpRpcError } = await import("./acpConnection");
+    const answer = (sessionId: string) => ({ sessionId, models: { availableModels: [] } }) as never;
+    if (state.hang) throw new AcpRequestTimeoutError(method, 1);
+    const sessionId = (params as { sessionId?: string }).sessionId;
+    if (method === "session/resume") {
+      if (sessionId && saved.includes(sessionId)) {
+        if (!state.signedIn) throw new AcpRpcError(method, { code: -32000, message: "Authentication required" });
+        return answer(sessionId);
+      }
+      throw new AcpRpcError(method, { code: -32603, message: `Failed to read session ${sessionId}` });
+    }
+    if (!state.signedIn) throw new AcpRpcError(method, { code: -32000, message: "Authentication required" });
+    saved.push(`session-401-${saved.length}`);
+    return answer(saved.at(-1)!);
+  };
+  return { saved, state, connection: { request } };
+}
+
+let home: string;
+
+beforeEach(() => {
+  home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-probe-session-"));
+  vi.stubEnv("ADE_HOME", home);
+  vi.resetModules();
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+async function probe(agent: ReturnType<typeof keepingAgent>) {
+  const { openAcpProbeSession } = await import("./acpProbeSession");
+  return openAcpProbeSession({
+    connection: agent.connection as never,
+    dialect: { providerId: "antigravity", probeReusesSession: true },
+    agentCapabilities: { sessionCapabilities: { resume: {} } },
+    cwd: home,
+    timeoutMs: 5_000,
+  });
+}
+
+describe("openAcpProbeSession", () => {
+  it("leaves one saved session behind, across concurrent probes and a restart", async () => {
+    const agent = keepingAgent();
+    const opened = await Promise.all([probe(agent), probe(agent), probe(agent)]);
+    vi.resetModules();
+    opened.push(await probe(agent));
+
+    expect(agent.saved).toHaveLength(1);
+    expect(new Set(opened.map((session) => session?.sessionId))).toEqual(new Set(agent.saved));
+  });
+
+  it("replaces a session the agent no longer has, once", async () => {
+    const agent = keepingAgent();
+    await probe(agent);
+    agent.saved.length = 0;
+
+    await probe(agent);
+    await probe(agent);
+
+    expect(agent.saved).toHaveLength(1);
+  });
+
+  it("reports signed out without opening or forgetting a session", async () => {
+    const agent = keepingAgent();
+    await probe(agent);
+    agent.state.signedIn = false;
+    await expect(probe(agent)).rejects.toMatchObject({ method: "session/new", code: -32000 });
+    agent.state.signedIn = true;
+    await probe(agent);
+
+    expect(agent.saved).toHaveLength(1);
+  });
+
+  it("does not open another session when the saved one times out", async () => {
+    const agent = keepingAgent();
+    await probe(agent);
+    agent.state.hang = true;
+
+    await expect(probe(agent)).rejects.toMatchObject({ method: "session/resume" });
+  });
+});

@@ -1180,6 +1180,13 @@ export type AcpDialectBase = {
    */
   readonly loadFailureOpensNewSession?: boolean;
 
+  /**
+   * True when the agent keeps every session it opens, even an empty one after
+   * `session/close`, so a model list read or a sign-in check must reuse one
+   * saved session instead of opening its own (`acpProbeSession.ts`).
+   */
+  readonly probeReusesSession?: boolean;
+
   /** Absent when the agent takes no reasoning effort through a config option. */
   readonly reasoningEffortOption?: AcpReasoningEffortOption;
 
