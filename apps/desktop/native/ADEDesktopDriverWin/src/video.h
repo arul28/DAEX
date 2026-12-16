@@ -47,23 +47,39 @@ class H264Encoder {
   ~H264Encoder();
   bool open(int width, int height, int fps, int bitrateKbps, std::string* error);
   void close();
+  // Pre-capture frame admission when a bitrate cap is active. Always returns
+  // true when uncapped or when a keyframe is forced/pending. `timestamp100ns`
+  // uses the same monotonic 100ns clock passed to `encode`.
+  bool shouldEncodeFrame(int64_t timestamp100ns, bool forceKeyframe = false);
   // Encodes one NV12 frame. `onUnit(annexB, keyframe)` runs for each output.
   bool encode(const std::vector<uint8_t>& nv12, int64_t timestamp100ns,
               const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit, std::string* error);
   void forceKeyframe();
+  // Sets a positive bitrate cap in kbps, or restores the uncapped default
+  // bitrate when `bitrateKbps <= 0`.
   bool setBitrateKbps(int bitrateKbps);
+  int capBitrateKbps() const;
   int width() const { return width_; }
   int height() const { return height_; }
 
  private:
-  bool drain(const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit, std::string* error);
+  bool drain(int64_t timestamp100ns, const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit,
+             std::string* error);
+  void advancePacingLocked(int64_t timestamp100ns);
+  void accountEmittedBytesLocked(int64_t timestamp100ns, size_t bytes);
   Microsoft::WRL::ComPtr<IMFTransform> mft_;
   std::vector<uint8_t> sequenceHeader_;
   int width_ = 0;
   int height_ = 0;
   int fps_ = 30;
+  int defaultBitrateKbps_ = 0;
+  int capBitrateKbps_ = 0;
+  int64_t encodedFrames_ = 0;
+  bool halfSize_ = false;
+  double pacingTokensBits_ = 0.0;
+  int64_t pacingLastTs100ns_ = -1;
   bool keyframeRequested_ = false;
-  std::mutex mutex_;
+  mutable std::mutex mutex_;
 };
 
 // Finds the SPS in an Annex-B unit and returns `avc1.PPCCLL`, or "".

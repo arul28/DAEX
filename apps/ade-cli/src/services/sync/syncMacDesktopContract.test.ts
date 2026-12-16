@@ -90,6 +90,15 @@ function createService() {
     observation: null,
     trace: null,
   }));
+  const pointerButton = vi.fn(async (_args: Record<string, unknown>) => ({
+    ok: true as const,
+    action: "mouseDown",
+    mode: "real" as const,
+    silent: true as const,
+    resolved: null,
+    observation: null,
+    trace: null,
+  }));
   const service = createSyncRemoteCommandService({
     laneService: {},
     prService: {},
@@ -107,12 +116,14 @@ function createService() {
       click,
       move,
       releaseInput,
+      pointerButton,
     },
     macDesktopSyncStream: { subscribe, unsubscribe },
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   } as never);
   return {
     service,
+    pointerButton,
     getStatus,
     start,
     stop,
@@ -505,6 +516,48 @@ describe("macDesktop web takeover contract", () => {
     expect(args).not.toHaveProperty("homeY");
     // And the identity is still the host's own, not the caller's assertion.
     expect(args.silent).toBe(true);
+  });
+
+  /**
+   * A held press is the one input that stays down between calls, so its point
+   * is never optional and never unchecked, and a `local` flag cannot move it
+   * off the point the display check saw.
+   */
+  it("routes a held press with a checked point and the host's own identity", async () => {
+    const { service, pointerButton, getDisplay } = createService();
+    getDisplay.mockResolvedValue({ ...fixture.status.display!, origin: { x: 0, y: 0 } });
+
+    await service.execute(makePayload("macDesktop.input", {
+      laneId: fixture.laneId,
+      call: {
+        kind: "mouseDown",
+        args: { laneId: fixture.laneId, x: 300, y: 200, local: true, button: "left", modifiers: ["cmd"], controllerId: "tab-token-1", holderId: "forged" },
+      },
+    }), CONTROL_CONTEXT);
+    await service.execute(makePayload("macDesktop.input", {
+      laneId: fixture.laneId,
+      call: { kind: "mouseUp", args: { laneId: fixture.laneId, x: 900, y: 600, controllerId: "tab-token-1" } },
+    }), CONTROL_CONTEXT);
+
+    expect(pointerButton.mock.calls.map(([args]) => args)).toEqual([
+      { laneId: fixture.laneId, x: 300, y: 200, button: "left", modifiers: ["cmd"], silent: true, controllerId: "web:conn-1:tab-token-1", state: "down" },
+      { laneId: fixture.laneId, x: 900, y: 600, silent: true, controllerId: "web:conn-1:tab-token-1", state: "up" },
+    ]);
+
+    await expect(service.execute(makePayload("macDesktop.input", {
+      laneId: fixture.laneId,
+      call: { kind: "mouseDown", args: { laneId: fixture.laneId, controllerId: "tab-token-1" } },
+    }), CONTROL_CONTEXT)).rejects.toThrow(/requires x and y/);
+    await expect(service.execute(makePayload("macDesktop.input", {
+      laneId: fixture.laneId,
+      call: { kind: "mouseDown", args: { laneId: fixture.laneId, x: 10, y: -1, controllerId: "tab-token-1" } },
+    }), CONTROL_CONTEXT)).rejects.toThrow(/outside the lane's display/);
+    getDisplay.mockResolvedValueOnce(null as never);
+    await expect(service.execute(makePayload("macDesktop.input", {
+      laneId: fixture.laneId,
+      call: { kind: "mouseDown", args: { laneId: fixture.laneId, x: 10, y: 10, controllerId: "tab-token-1" } },
+    }), CONTROL_CONTEXT)).rejects.toThrow(/needs the lane's display/);
+    expect(pointerButton).toHaveBeenCalledTimes(2);
   });
 
   it("bounds text at 4 KiB and refuses points off the display", async () => {

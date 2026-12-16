@@ -314,7 +314,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   }
   // The rule, unless the GitHub notice above already says how it applies to you.
   if (!paid && !githubHeld) {
-    notes.push(`Free needs a GitHub account at least ${CLOUD_FREE_GITHUB_MIN_AGE_DAYS} days old, or a card on file (no charge). One free plan per GitHub account and per computer.`);
+    notes.push(`Free needs a GitHub account. If it is under ${CLOUD_FREE_GITHUB_MIN_AGE_DAYS} days old, add a card to start now (no charge). One free plan per GitHub account and per computer.`);
   }
 
   return (

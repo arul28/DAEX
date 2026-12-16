@@ -23,6 +23,7 @@ export * from "./iosSimulator";
 export * from "./agentObservation";
 export * from "./appControl";
 export * from "./macDesktop";
+export * from "./machineDesktop";
 export * from "./builtInBrowser";
 export * from "./builtInBrowserLoginImport";
 export * from "./config";

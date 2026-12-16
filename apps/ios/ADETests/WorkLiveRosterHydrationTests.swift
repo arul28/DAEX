@@ -1118,6 +1118,9 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
       service.endOutboundEnvelopeCaptureForTesting()
       service.disconnect(clearCredentials: false)
     }
+    // A reused simulator may already have offline work. A refused refresh
+    // must leave the entire pre-existing queue unchanged.
+    let queuedBefore = service.pendingOperationsForTesting().map(\.id)
     let generation = service.connectionGenerationForTesting()
 
     let refresh = Task { try await service.refreshPullRequestSnapshots() }
@@ -1146,7 +1149,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertEqual(service.connectionGenerationForTesting(), generation)
     XCTAssertEqual(service.status(for: .prs).phase, .failed)
     XCTAssertEqual(service.capturedOutboundEnvelopeCountForTesting(type: "command"), 1, "must not retry the same request")
-    XCTAssertTrue(service.pendingOperationsForTesting().isEmpty, "must not queue the refused command for replay")
+    XCTAssertEqual(service.pendingOperationsForTesting().map(\.id), queuedBefore, "must not queue the refused command for replay")
     XCTAssertFalse(service.hasScheduledReconnectWorkForTesting())
   }
 

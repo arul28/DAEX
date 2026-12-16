@@ -316,3 +316,19 @@ vault via `PUT /cloud/sign-ins/:id`). DAEX Cloud pins never reach `CommandCaller
 - **Never close the socket to end a slow command.** Answer the one request
   (`command_timeout` for a read) and let a write finish; see
   [Command budgets](#command-budgets).
+
+## Remote viewers
+
+The [machine desktop](./machine-desktop.md) commands have runtime scope.
+Only a paired owner controller gets the `machineDesktop` hello feature.
+On iPhone, tap a connected computer in Machines to choose its desktop.
+Simulators, emulators, App Control and development browser tabs stay with
+their chat.
+
+The browser viewer sends the timestamp of its last decoded frame as
+`ifNoneMatchCapturedAt` on `workTools.readBrowserTabFrame`. A matching
+`unchanged` reply renews the watch and updates metadata without another
+image. When the response includes `navigation`, a controller can send
+`history` (back, forward, reload) or `navigate` (HTTP or HTTPS) through
+`workTools.sendBrowserTabInput`. Each action targets the watched tab.
+Switching tabs, leaving the sheet or backgrounding drops pending input.

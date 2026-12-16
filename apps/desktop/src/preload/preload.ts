@@ -15738,7 +15738,12 @@ const adeBridge = {
      * and the frames stop. Null when that machine has no such tab.
      */
     readBrowserTabFrame: async (
-      args: { tabId: string; maxWidth?: number | null; viewport?: BuiltInBrowserRemoteViewport | null },
+      args: {
+        tabId: string;
+        maxWidth?: number | null;
+        viewport?: BuiltInBrowserRemoteViewport | null;
+        ifNoneMatchCapturedAt?: string | null;
+      },
       pin?: OpenProjectBinding | null,
     ): Promise<BuiltInBrowserRemoteTabFrame | null> => {
       const runtime = await callPinnedOrBoundRuntimeActionIfBound<BuiltInBrowserRemoteTabFrame | null>(pin,

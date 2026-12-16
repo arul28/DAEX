@@ -413,6 +413,21 @@ extension DriverRuntime {
                 restoreCursor: restoreCursor,
                 verify: laneBoundsCheck(laneId: laneId)
             )
+        case "mouseDown":
+            // A press that spans requests: the `move`s that follow post
+            // `mouseDragged`, and `mouseUp` (or any release path) lifts it.
+            // The point is clamped to this lane's display like every other.
+            let target = try point("at")
+            try realInput.buttonDown(
+                laneId: laneId,
+                holderId: holderId,
+                at: target,
+                button: payload["button"]?.stringValue ?? "left",
+                modifiers: payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            )
+        case "mouseUp":
+            let target = try point("at")
+            try realInput.buttonUp(laneId: laneId, holderId: holderId, at: target)
         case "releaseCursor":
             try realInput.endCursorHold(laneId: laneId, holderId: holderId)
         case "releaseInput":

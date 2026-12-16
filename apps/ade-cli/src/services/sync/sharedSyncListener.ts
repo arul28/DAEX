@@ -109,6 +109,7 @@ export type SyncPeerHandoffSnapshot = {
   desktopStreams?: {
     connectionId: string;
     ackHandlers: Map<string, (ackId: number) => boolean>;
+    appControlAckHandlers?: Map<string, (ackId: number) => boolean>;
   };
   remoteAddress: string | null;
   remotePort: number | null;

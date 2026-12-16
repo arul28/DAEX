@@ -386,8 +386,6 @@ struct DuoWorkBoard<Card: View>: View {
   let columns: [DuoWorkBoardColumn]
   let waitingReasons: [String: WorkBoardWaitingReason]
   let laneColor: (TerminalSessionSummary) -> Color?
-  /// A chat's work copies on other machines, so its card can open a device there.
-  var remoteWork: (TerminalSessionSummary) -> [AgentChatRemoteWorkUse]? = { _ in nil }
   @ViewBuilder let card: (TerminalSessionSummary) -> Card
   @Environment(\.duoWorkFamily) private var family
 
@@ -514,18 +512,6 @@ struct DuoWorkBoard<Card: View>: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
   }
 
-  /// The tools the session uses now, by the rule its row's marks follow.
-  private static func liveToolUse(_ session: TerminalSessionSummary) -> [SessionToolUse] {
-    #if DEBUG
-    if let uses = DuoWorkPreviewState.boardToolUse[session.id] { return uses }
-    #endif
-    return liveSessionToolUse(
-      session.toolUse,
-      runtimeState: session.runtimeState,
-      currentTurnStartedAt: session.currentTurnStartedAt
-    )
-  }
-
   private func boardCard(_ session: TerminalSessionSummary, reason: WorkBoardWaitingReason?) -> some View {
     VStack(alignment: .leading, spacing: 2) {
       if let reason {
@@ -535,10 +521,6 @@ struct DuoWorkBoard<Card: View>: View {
           .padding(.top, 8)
       }
       card(session)
-      let uses = Self.liveToolUse(session)
-      if !uses.isEmpty {
-        DuoBoardScreenRow(session: session, uses: uses, remoteWork: remoteWork(session))
-      }
     }
     .padding(.horizontal, 12)
     .padding(.vertical, 2)
@@ -581,8 +563,6 @@ enum DuoWorkPreviewState {
   /// Lays the Work area out stacked (laptop) whatever the posture, for a
   /// simulator that cannot be folded that way.
   static var forceStacked = false
-  /// Tools the board's fixture chats use, by session id.
-  static var boardToolUse: [String: [SessionToolUse]] = [:]
 }
 
 struct DuoWorkPrPreview {
@@ -696,7 +676,6 @@ private struct DuoWorkPreviewHost: View {
     DuoWorkPreviewState.plain = false
     DuoWorkPreviewState.pushedCompact = false
     DuoWorkPreviewState.forceStacked = false
-    DuoWorkPreviewState.boardToolUse = [:]
     DuoWorkPreviewState.laneTools = WorkLaneToolsPreview(
       state: WorkProofPreviewData.toolChipsState,
       appleStatus: WorkProofPreviewData.toolChipsAppleStatus
@@ -727,7 +706,6 @@ private struct DuoWorkPreviewHost: View {
       DuoWorkPreviewState.compose = true
     case .board:
       DuoWorkPreviewState.sessionId = nil
-      DuoWorkPreviewState.boardToolUse = DuoWorkPreviewFixtures.boardToolUse
       UserDefaults.standard.set(DuoWorkViewMode.board.rawValue, forKey: "ade.work.duo.viewMode")
     case .grid:
       DuoWorkPreviewState.showsGrid = true
@@ -792,19 +770,6 @@ private enum DuoWorkPreviewFixtures {
   private static func iso(minutesAgo: Int) -> String {
     ISO8601DateFormatter().string(from: Date().addingTimeInterval(-Double(minutesAgo) * 60))
   }
-
-  /// One chat with a simulator, so a card shows Watch. Held, so it needs no turn.
-  static let boardToolUse: [String: [SessionToolUse]] = [
-    "wl-primary-running": [
-      SessionToolUse(
-        tool: "ios-simulator",
-        target: "iPhone 17 Pro",
-        since: iso(minutesAgo: 4),
-        lastUsedAt: iso(minutesAgo: 1),
-        held: true
-      ),
-    ],
-  ]
 
   /// The hub lane's fixture PR, shaped the way the chat's own resolver hands
   /// one to `WorkChatPrDetailsSheet`.

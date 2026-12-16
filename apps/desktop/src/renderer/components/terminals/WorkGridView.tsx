@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import type { LaneSummary, TerminalSessionSummary } from "../../../shared/types";
 import type { WorkGridSet } from "../../state/appStore";
 import { PaneTilingLayout, type PaneConfig } from "../ui/PaneTilingLayout";
 import { detectDropEdge, type DropEdge } from "../ui/paneTreeOps";
@@ -8,7 +8,6 @@ import { buildWorkSessionTilingTree } from "./workSessionTiling";
 import { GRID_SESSION_DND_MIME, MAX_WORK_GRID_TILES } from "../../lib/workGrid";
 import { getLaneAccent } from "../lanes/laneColorPalette";
 import { primarySessionLabel } from "../../lib/sessions";
-import { WorkGridTile, type OpenWorkGridTool } from "./WorkGridTile";
 
 /** Half-surface overlay rectangle for a hovered drop edge (matches FloatingPane). */
 function edgeOverlayStyle(edge: DropEdge): CSSProperties | null {
@@ -90,18 +89,18 @@ export function WorkGridView({
   gridSet,
   sessions,
   lanes,
+  activeItemId,
   renderSession,
   onAddSessionToGrid,
   onRemoveFromGrid,
   onFocusSession,
-  onOpenTool,
-  resolveRuntimePin,
   columns,
   className,
 }: {
   gridSet: WorkGridSet;
   sessions: TerminalSessionSummary[];
   lanes: LaneSummary[];
+  activeItemId: string | null;
   /** Renders the full session surface (chat or CLI) for a grid tile. */
   renderSession: (session: TerminalSessionSummary) => ReactNode;
   /** A session card was dropped onto `targetSessionId` at `edge`. */
@@ -109,10 +108,6 @@ export function WorkGridView({
   /** A tile was dragged out of the grid (released outside any pane). */
   onRemoveFromGrid: (sessionId: string) => void;
   onFocusSession: (sessionId: string) => void;
-  /** Opens a tile's simulator, desktop, app or browser; omitted = no strip. */
-  onOpenTool?: OpenWorkGridTool;
-  /** The machine a tile's session runs on; null = the tab's own. */
-  resolveRuntimePin?: (session: TerminalSessionSummary) => OpenProjectBinding | null;
   /** Tiles per row for the seed layout; omitted = near-square auto layout. */
   columns?: number;
   className?: string;
@@ -147,20 +142,12 @@ export function WorkGridView({
         hideHeaderWhenExpanded: true,
         minimizable: false,
         onPaneMouseDown: () => onFocusSession(session.id),
-        renderChildren: () => (
-          <WorkGridTile
-            session={session}
-            runtimePin={resolveRuntimePin?.(session) ?? null}
-            onOpenTool={onOpenTool}
-          >
-            {renderSession(session)}
-          </WorkGridTile>
-        ),
+        renderChildren: () => renderSession(session),
         children: null,
       };
     }
     return map;
-  }, [members, lanes, onOpenTool, renderSession, resolveRuntimePin, onFocusSession]);
+  }, [members, lanes, renderSession, onFocusSession]);
 
   // Need at least two live members to be a grid; otherwise the parent dissolves
   // the set and we render nothing here.

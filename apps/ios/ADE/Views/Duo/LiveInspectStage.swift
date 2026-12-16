@@ -22,6 +22,10 @@ import UIKit
 /// Tapping an element outlines it and shows its card with one action, "Add to
 /// chat", which goes straight into the chat's draft and confirms with a toast
 /// that can undo it. Nothing here sends.
+///
+/// One Share menu (the compact top row; the wide strip, above Done) shares
+/// or copies the picture as a PNG, with or without the markup, on every
+/// surface. It never touches the chat's draft.
 struct LiveInspectStage: View {
   @ObservedObject var model: LiveInspectMarkupModel
   var onClose: () -> Void
@@ -175,13 +179,15 @@ struct LiveInspectStage: View {
     // the tools and Done all fit the strip's height.
     let tight = strip.height < 470
     return ZStack(alignment: .topLeading) {
-      VStack(spacing: tight ? 8 : 12) {
+      VStack(spacing: tight ? 6 : 12) {
         if inlineButtons {
           closeButton(compact: tight)
         }
         Spacer(minLength: 0)
         markupTools(vertical: true, tight: tight)
         Spacer(minLength: 0)
+        // In the strip whether or not the rail carries Close and Done.
+        shareMenu(compact: tight)
         if inlineButtons {
           doneButton(compact: false, small: tight)
         }
@@ -210,9 +216,10 @@ struct LiveInspectStage: View {
   private func compactChrome(_ plan: LiveInspectStagePlan) -> some View {
     let safe = plan.compactChrome
     return VStack(spacing: 8) {
-      HStack(alignment: .center) {
+      HStack(alignment: .center, spacing: 8) {
         closeButton(compact: true)
         Spacer(minLength: 0)
+        shareMenu(compact: true)
         doneButton(compact: true)
       }
       topChip
@@ -240,6 +247,53 @@ struct LiveInspectStage: View {
     .controlSize(compact ? .regular : .large)
     .accessibilityLabel("Close Inspect")
     .accessibilityIdentifier("LiveInspect.Close")
+  }
+
+  /// Share or copy the frozen picture, for every surface. With marks drawn it
+  /// offers the picture with the markup and as frozen. Nothing is drawn,
+  /// saved or sent until an item is picked; the chat's draft is untouched.
+  private func shareMenu(compact: Bool) -> some View {
+    ADEMenu {
+      if model.canUndo {
+        shareItems(markup: true, share: "Share with Markup", copy: "Copy with Markup")
+        Divider()
+        shareItems(markup: false, share: "Share Original", copy: "Copy Original")
+      } else {
+        shareItems(markup: false, share: "Share Picture", copy: "Copy Picture")
+      }
+    } label: {
+      Image(systemName: "square.and.arrow.up")
+        .font((compact ? Font.subheadline : .body).weight(.semibold))
+        .foregroundStyle(.white)
+        .frame(width: compact ? 18 : 22, height: compact ? 18 : 22)
+    }
+    .menuStyle(.button)
+    .buttonStyle(.glass)
+    .buttonBorderShape(.circle)
+    .controlSize(compact ? .regular : .large)
+    .disabled(model.phase != .ready || model.image == nil)
+    .accessibilityLabel("Share picture")
+    .accessibilityHint("Shares or copies the frozen picture.")
+    .accessibilityIdentifier("LiveInspect.Share")
+  }
+
+  @ViewBuilder
+  private func shareItems(markup: Bool, share: String, copy: String) -> some View {
+    if let picture = model.sharePicture(markup: markup) {
+      ShareLink(
+        item: picture,
+        preview: SharePreview(picture.title, image: markup ? Image(systemName: "pencil.tip.crop.circle") : Image(uiImage: picture.image))
+      ) {
+        Label(share, systemImage: "square.and.arrow.up")
+      }
+      .accessibilityIdentifier(markup ? "LiveInspect.Share.Markup" : "LiveInspect.Share.Original")
+      Button {
+        model.copyPicture(markup: markup)
+      } label: {
+        Label(copy, systemImage: "doc.on.doc")
+      }
+      .accessibilityIdentifier(markup ? "LiveInspect.Copy.Markup" : "LiveInspect.Copy.Original")
+    }
   }
 
   /// A small "Done" capsule over a compact picture; a checkmark circle at the

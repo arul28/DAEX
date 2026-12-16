@@ -7947,6 +7947,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     startY: number;
     x: number;
     y: number;
+    second?: { x: number; y: number };
     release: ReturnType<typeof setTimeout>;
   };
   const liveTouches = new Map<string, LiveTouch>();
@@ -7959,7 +7960,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    */
   const LIVE_TOUCH_IDLE_RELEASE_MS = 4_000;
 
-  const sendTouch = (udid: string, phase: "begin" | "move" | "end", x: number, y: number): Promise<unknown> =>
+  const sendTouch = (udid: string, phase: "begin" | "move" | "end", x: number, y: number, second?: LiveTouch["second"]): Promise<unknown> =>
+    second ? helper().send({
+      type: "multi-touch", udid, phase, x1: x, y1: y, x2: second.x, y2: second.y, space: "frame" satisfies HelperPointSpace,
+    }) :
     // A viewer's finger, already on the framebuffer it draws.
     helper().send({ type: "touch", udid, phase, x, y, space: "frame" satisfies HelperPointSpace });
 
@@ -7969,7 +7973,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!held) return;
     clearTimeout(held.release);
     liveTouches.delete(laneKey);
-    await sendTouch(held.udid, "end", held.x, held.y).catch((error: unknown) => {
+    await sendTouch(held.udid, "end", held.x, held.y, held.second).catch((error: unknown) => {
       args.logger.warn("apple.live_touch_lift_failed", {
         laneId,
         reason,
@@ -7996,7 +8000,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * finger does it, so the device moves under the finger instead of replaying
    * the gesture once it lifts.
    *
-   * At most one finger per lane. A `begin` while one is held lifts the old one
+   * At most one gesture (one or two fingers) per lane. A `begin` while one is held lifts the old one
    * first; a `move` or `end` with none held (it was already lifted for being
    * idle) does nothing. A `move` to the point already held only keeps the
    * finger alive. The held state changes before the helper is called, so a
@@ -8011,6 +8015,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     phase: "begin" | "move" | "end";
     x: number;
     y: number;
+    second?: { x: number; y: number };
     source?: AppleInputSource;
     noRecord?: boolean | null;
   }): Promise<{ ok: true }> => {
@@ -8023,6 +8028,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const deviceUdid = await resolveControlDeviceUdid(input.deviceUdid, runtime);
     const x = normalizeCoordinate(input.x, "x");
     const y = normalizeCoordinate(input.y, "y");
+    const second = input.second && {
+      x: normalizeCoordinate(input.second.x, "second.x"),
+      y: normalizeCoordinate(input.second.y, "second.y"),
+    };
     const laneKey = runtime.key;
     return enqueueControl("touch", async () => {
       if (phase === "begin") {
@@ -8032,25 +8041,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           startX: x,
           startY: y,
           x,
-          y,
+          y, second,
           release: armLiveTouchRelease(laneKey, runtime),
         });
         runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
-        await sendTouch(deviceUdid, "begin", x, y);
+        await sendTouch(deviceUdid, "begin", x, y, second);
         return { ok: true };
       }
       const held = liveTouches.get(laneKey);
       if (!held) return { ok: true };
       clearTimeout(held.release);
       if (phase === "move") {
-        const still = held.x === x && held.y === y;
-        liveTouches.set(laneKey, { ...held, x, y, release: armLiveTouchRelease(laneKey, runtime) });
-        if (!still) await sendTouch(held.udid, "move", x, y);
+        const still = held.x === x && held.y === y &&
+          held.second?.x === second?.x && held.second?.y === second?.y;
+        liveTouches.set(laneKey, { ...held, x, y, second, release: armLiveTouchRelease(laneKey, runtime) });
+        if (!still) await sendTouch(held.udid, "move", x, y, second);
         return { ok: true };
       }
       liveTouches.delete(laneKey);
-      await sendTouch(held.udid, "end", x, y);
-      const moved = Math.hypot(x - held.startX, y - held.startY) > 10;
+      await sendTouch(held.udid, "end", x, y, second ?? held.second);
+      const moved = !!(second ?? held.second) || Math.hypot(x - held.startX, y - held.startY) > 10;
       noteInput(runtime, { udid: held.udid, kind: moved ? "drag" : "tap", x, y, source: input.source, noRecord: input.noRecord, chatSessionId: input.chatSessionId });
       return { ok: true };
     });

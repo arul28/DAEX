@@ -486,3 +486,64 @@ describe("runRemoteAgentBrowserCall", () => {
     expect(outcome.ok ? "" : outcome.error).toContain("No ADE browser window is open");
   });
 });
+
+describe("captureTabFrameForRuntime conditional polling over the desktop bridge", () => {
+  it.skipIf(process.platform === "win32")(
+    "forwards normalized ifNoneMatchCapturedAt and drops blank or oversized tokens",
+    async () => {
+      const socketPath = shortSocketPath("frame-cond");
+      const captureTabFrameForRuntime = vi.fn((input: Record<string, unknown>) => ({
+        tabId: String(input.tabId ?? ""),
+        navigation: { back: true, forward: false },
+        url: "https://example.test/",
+        title: "Example",
+        isLoading: false,
+        frame: null,
+        ...(input.ifNoneMatchCapturedAt ? { unchanged: true, frameCapturedAt: String(input.ifNoneMatchCapturedAt) } : {}),
+      }));
+      const { logger, waitForEvent } = createLoggerHarness();
+      const bridge = startBuiltInBrowserDesktopBridgeServer({
+        socketPath,
+        service: { captureTabFrameForRuntime } as unknown as BuiltInBrowserService,
+        logger,
+      });
+      let client: JsonRpcClient | null = null;
+      try {
+        await waitForEvent("built_in_browser_bridge.listening");
+        client = await JsonRpcClient.connect(socketPath);
+
+        const matched = await client.request("built_in_browser.captureTabFrameForRuntime", {
+          tabId: "tab-1",
+          maxWidth: 1000,
+          ifNoneMatchCapturedAt: " 2026-12-16T10:00:00.000Z ",
+        });
+        expect(captureTabFrameForRuntime).toHaveBeenLastCalledWith({
+          tabId: "tab-1",
+          maxWidth: 1000,
+          viewport: undefined,
+          ifNoneMatchCapturedAt: "2026-12-16T10:00:00.000Z",
+        });
+        expect(matched).toMatchObject({
+          tabId: "tab-1",
+          unchanged: true,
+          frameCapturedAt: "2026-12-16T10:00:00.000Z",
+          navigation: { back: true, forward: false },
+        });
+
+        await client.request("built_in_browser.captureTabFrameForRuntime", {
+          tabId: "tab-1",
+          maxWidth: 1000,
+          ifNoneMatchCapturedAt: "x".repeat(200),
+        });
+        expect(captureTabFrameForRuntime).toHaveBeenLastCalledWith({
+          tabId: "tab-1",
+          maxWidth: 1000,
+          viewport: undefined,
+        });
+      } finally {
+        client?.close();
+        bridge.dispose();
+      }
+    },
+  );
+});

@@ -57,8 +57,8 @@ final class AppleDeviceViewerModel: ObservableObject {
   }
   /// When the person last touched the picture while controlling.
   private var lastControlActivity = Date()
-  private lazy var liveTouch = AppleLiveTouchSender { [weak self] phase, point in
-    await self?.sendNow(.touch(phase: phase, at: point))
+  private lazy var liveTouch = AppleLiveTouchSender { [weak self] phase, point, second in
+    await self?.sendNow(.touch(phase: phase, at: point, second: second))
   }
   /// Fold mirroring: one fold in flight, the newest target waiting behind it.
   private lazy var folds = LatestOnlySender<AppleFoldTarget> { [weak self] target in
@@ -240,6 +240,30 @@ final class AppleDeviceViewerModel: ObservableObject {
     )
   }
 
+  /// Why an action on the device (build, rotate, appearance) is refused, or
+  /// nil. These need no live picture, only the right to drive the device.
+  var actionBlocker: String? {
+    #if DEBUG
+    if isPreview { return nil }
+    #endif
+    return appleDeviceControlBlocker(
+      hostSupportsControl: syncService?.supportsAppleDeviceControl(laneId: laneId) ?? false,
+      hasTicket: true,
+      pointMetrics: CGSize(width: 1, height: 1),
+      ownsDevice: appleStatusShowsLaneDevice(status),
+      owner: appleDeviceForeignOwner(status?.owner, viewerChatSessionId: chatSessionId),
+      streaming: true
+    )
+  }
+
+  /// The chat id that commands outside the touches carry: the same claim.
+  var commandChatSessionId: String? { inputChatSessionId }
+
+  /// The person used a control: the idle clock starts again.
+  func noteControlActivity() {
+    lastControlActivity = Date()
+  }
+
   func beginControl() {
     if let blocker = controlBlocker {
       notice = blocker
@@ -276,14 +300,16 @@ final class AppleDeviceViewerModel: ObservableObject {
   /// Whether this host takes a live finger. Fixed per ticket.
   var usesLiveTouch: Bool { stream.ticket?.liveTouch == true }
 
+  var usesMultiTouch: Bool { usesLiveTouch && stream.ticket?.multiTouch == true }
+
   /// A live finger on the picture. The latency clock starts when it lands.
   /// An `end` always goes out, so a finger is never left down.
-  func touch(_ phase: AppleTouchPhase, at point: CGPoint) {
+  func touch(_ phase: AppleTouchPhase, at point: CGPoint, second: CGPoint? = nil) {
     guard mode == .controlling || phase == .end else { return }
     let now = Date()
     lastControlActivity = now
     if phase == .begin { stream.latency.gestureSent(at: now) }
-    liveTouch.push(phase, at: point)
+    liveTouch.push(phase, at: point, second: second)
   }
 
   func send(gesture: AppleDeviceGesture, endingAt end: CGPoint) {

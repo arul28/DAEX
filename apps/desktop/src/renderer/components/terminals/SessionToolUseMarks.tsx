@@ -51,7 +51,7 @@ const HEADER_MARKS = 5;
 const ROW_MARK_SIZE = 13;
 
 /** The tools pane tab a mark opens. */
-export function toolTab(use: SessionToolUse): WorkSidebarTab | null {
+function toolTab(use: SessionToolUse): WorkSidebarTab | null {
   switch (use.tool) {
     case "ios-simulator": return "ios";
     case "android-emulator": return "android";

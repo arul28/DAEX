@@ -18,6 +18,7 @@ Deep dives in this folder:
 - [ios-companion.md](ios-companion.md) — the iPhone controller.
 - [remote-commands.md](remote-commands.md) — the command registry controllers call.
 - [devices-and-machines.md](devices-and-machines.md) — `daex devices`, `--machine`, `--code`.
+- [machine-desktop.md](machine-desktop.md) — a machine's private desktop or own screen on a paired phone or browser.
 - [cross-machine-agents.md](cross-machine-agents.md) — agents and the CLI across machines.
 - [cross-machine-session-handoff.md](cross-machine-session-handoff.md) — moving a chat to another machine.
 - [push-notifications.md](push-notifications.md) — account Activity, APNs and Live Activity.
@@ -986,7 +987,10 @@ after 30 s.
 #### Chat attachments ride HTTP, not the envelope stream
 
 `hello_ok.features.attachmentUploadV1` (`{ enabled, path, maxBytes }`) is sent
-only when `chat.createAttachmentUpload` is registered. The client mints a
+when the client can mint a ticket: `chat.createAttachmentUpload` is registered,
+or the client is a paired desktop with the runtime RPC channel. The brain's one
+listener takes uploads for every project, so the project can be closed, or the
+brain can host no project at all. The client mints a
 ticket over the socket, then `POST`s raw bytes with `Authorization: Bearer
 <ticket>` to the same port over HTTP. A ticket names one project and extension,
 lives two minutes and is spent before the first body byte. A relay route, an SSH

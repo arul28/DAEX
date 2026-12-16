@@ -206,7 +206,7 @@ import {
 import type { createSyncService } from "./services/sync/syncService";
 import type { SharedSyncListener } from "./services/sync/sharedSyncListener";
 import { createSyncStatusEventPublisher } from "./services/sync/syncStatusEventPublisher";
-import type { createSyncHostService, SyncRuntimeKind } from "./services/sync/syncHostService";
+import type { SyncRuntimeKind } from "./services/sync/syncHostService";
 import { getSharedModelPickerStore } from "./services/modelPickerStore";
 import { createAutomationIngressService, createKvIngressCursorStore } from "../../desktop/src/main/services/automations/automationIngressService";
 import { createLinearAccessTokenGetter, createLinearIngressService } from "../../desktop/src/main/services/automations/linearIngressService";
@@ -771,7 +771,6 @@ export type AdeRuntime = {
    * recording, demo videos and scene previews use it straight away.
    */
   noteDesktopAppConnected?: () => void;
-  syncHostService?: ReturnType<typeof createSyncHostService> | null;
   syncService?: ReturnType<typeof createSyncService> | null;
   pushPublisherService?: PushPublisherService | null;
   /**
@@ -5951,6 +5950,13 @@ export async function createAdeRuntime(args: {
               scroll: appControlService.scroll,
               typeText: appControlService.typeText,
               dispatchKey: appControlService.dispatchKey,
+              pointer: appControlService.pointer,
+              windows: appControlService.windows,
+              switchWindow: appControlService.switchWindow,
+              reload: appControlService.reload,
+              resizeWindow: appControlService.resizeWindow,
+              pageSize: appControlService.pageSize,
+              diagnostics: appControlService.diagnostics,
             }
           : null,
         appleDeviceService: iosSimulatorService,
@@ -6161,7 +6167,6 @@ export async function createAdeRuntime(args: {
       diffService,
       syncService,
       pushPublisherService,
-      syncHostService: syncService?.getHostService() ?? null,
       laneWorktreeLockService,
       ptyService,
       terminalWatchService,

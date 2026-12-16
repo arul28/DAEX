@@ -703,7 +703,7 @@ export type MacDesktopTypeArgs = MacDesktopControllerArgs & MacDesktopSilentArgs
 
 /**
  * Modifier names on the wire. On a Windows host `cmd` is sent as Ctrl and
- * `option` as Alt (the driver maps them), and `win` is the Windows key; a Mac
+ * `option` as Alt (the driver maps them), and `win` is the Windows key. Linux maps `win` to Super. A Mac
  * host refuses `win`.
  */
 export type MacDesktopModifier = "cmd" | "shift" | "option" | "control" | "win";
@@ -756,6 +756,33 @@ export type MacDesktopMoveArgs = MacDesktopControllerArgs & MacDesktopSilentArgs
   x: number;
   y: number;
   local?: boolean | null;
+  chatSessionId?: string | null;
+};
+
+/**
+ * One mouse button going down or coming up, and nothing else.
+ *
+ * A person on a phone drags over many calls: `down`, the pointer's `move`s
+ * (which the driver posts as drags while the button is held), then `up`. Real
+ * and silent like `move`, refused without the lease like any real input, and
+ * only on a seat whose driver keeps a held button safe (a Mac lane screen,
+ * a Linux lane screen without modifiers). Elsewhere it refuses with
+ * `MAC_DESKTOP_UNSUPPORTED_PLATFORM` and the caller sends one atomic `drag`.
+ *
+ * The driver lifts a held button by itself when the lease is cleared or
+ * changes hands, on `releaseInput`, before any atomic click or drag, and after
+ * a stretch with no event at all.
+ */
+export type MacDesktopPointerButtonArgs = MacDesktopControllerArgs & MacDesktopSilentArgs & {
+  laneId: string;
+  state: "down" | "up";
+  /** Global screen point, or display-local when `local` is true. */
+  x: number;
+  y: number;
+  local?: boolean | null;
+  button?: "left" | "right" | null;
+  /** Held with the button: a ⌘-click, a ⇧-drag. Mac seats only. */
+  modifiers?: MacDesktopModifier[] | null;
   chatSessionId?: string | null;
 };
 
@@ -1624,6 +1651,8 @@ export type LinuxDesktopSetupResult = {
   /** True when only the user can finish it (sudo needs a password, no root). */
   needsUser: boolean;
   message: string;
+  /** A report (`allowPrompt: false`) only: whether no browser is installed. Absent from an older host. */
+  browserMissing?: boolean;
 };
 
 /** Which Windows seat a lane asked for. */
@@ -2202,6 +2231,12 @@ export type MacDesktopServiceApi = {
   releaseInput(args: MacDesktopReleaseInputArgs): Promise<MacDesktopInputResult>;
   /** Real-only, always silent. Refused without the lease like any real input. */
   move(args: MacDesktopMoveArgs): Promise<MacDesktopInputResult>;
+  /**
+   * A held press for a person's drag or modifier click. See
+   * {@link MacDesktopPointerButtonArgs}. Optional: a host without it refuses
+   * the wire kind and the phone falls back to an atomic `drag` or `click`.
+   */
+  pointerButton?(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult>;
   wait(args: MacDesktopWaitArgs): Promise<MacDesktopWaitResult>;
 
   screenshot(args: MacDesktopScreenshotArgs): Promise<MacDesktopScreenshotResult>;

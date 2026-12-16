@@ -308,6 +308,8 @@ export type AppControlDispatchKeyArgs = AppControlLaneArgs & {
   location?: number | null;
   windowsVirtualKeyCode?: number | null;
   nativeVirtualKeyCode?: number | null;
+  /** Chromium editing commands sent with a keyDown (`copy`, `paste`, `selectAll`…), for macOS edit shortcuts. */
+  commands?: string[] | null;
 };
 
 export type AppControlAttachToTargetArgs = AppControlLaneArgs & {
@@ -568,6 +570,51 @@ export type AppControlWindowsResult = {
 
 export type AppControlSwitchWindowArgs = AppControlSessionTargetArgs & {
   targetId: string;
+};
+
+/**
+ * A person's pointer from a remote viewer, in viewport CSS px: one press and
+ * release with a button and a count (a double click is a click, then one with
+ * `clickCount: 2`), or a drag along a path the finger drew. Not an agent
+ * action, so it leaves no trace entry and takes no observation.
+ */
+export type AppControlPointerArgs = AppControlSessionTargetArgs & (
+  | { kind: "click"; x: number; y: number; button?: "left" | "right" | null; clickCount?: number | null }
+  | { kind: "drag"; path: Array<{ x: number; y: number }> }
+);
+
+export type AppControlReloadArgs = AppControlSessionTargetArgs & {
+  ignoreCache?: boolean | null;
+};
+
+/**
+ * The size the app's page lays out at. The app's real window does not change:
+ * Electron has no CDP command for it. `restore` puts the page back to its
+ * window's own size, and is a no-op when nothing was resized. The size ends by
+ * itself when App Control leaves that page (stop, another window, app quit).
+ */
+export type AppControlResizeWindowArgs = AppControlSessionTargetArgs & {
+  width?: number | null;
+  height?: number | null;
+  restore?: boolean | null;
+  /** The window the caller saw. Refused when the session has moved to another. */
+  targetId?: string | null;
+};
+
+export type AppControlResizeWindowResult = {
+  ok: true;
+  width: number | null;
+  height: number | null;
+  /** True while a resize is in effect that `restore` can undo. */
+  resized: boolean;
+};
+
+/** Whether the attached page takes a size, and the one in effect now. */
+export type AppControlPageSize = {
+  supported: boolean;
+  resized: boolean;
+  width: number | null;
+  height: number | null;
 };
 
 /* ---------------------------------------------------------------------------

@@ -60,7 +60,11 @@ import {
   type DemoPlan,
 } from "../../../shared/demoVideo/demoContract";
 import { DEMO_ENGINE_INPUT_EXTENSIONS } from "../demoVideo/demoMp4Source";
-import { ELEVATED_DESKTOP_MESSAGE, ELEVATED_DESKTOP_TITLE } from "../../../shared/types/builtInBrowser";
+import {
+  ELEVATED_DESKTOP_MESSAGE,
+  ELEVATED_DESKTOP_TITLE,
+  normalizeBuiltInBrowserIfNoneMatchCapturedAt,
+} from "../../../shared/types/builtInBrowser";
 import { sanitizeUpdateRequestedBy } from "../../../shared/types/remoteRuntime";
 import { normalizeUpdateTrack } from "../../../shared/updateTrack";
 import { builtInBrowserAgentPresence } from "./builtInBrowserPresence";
@@ -533,11 +537,13 @@ export function startBuiltInBrowserDesktopBridgeServer(args: {
     }
     if (name === BUILT_IN_BROWSER_CAPTURE_TAB_FRAME_METHOD) {
       const maxWidth = Number(rawParams.maxWidth);
+      const ifNoneMatchCapturedAt = normalizeBuiltInBrowserIfNoneMatchCapturedAt(rawParams.ifNoneMatchCapturedAt);
       return service.captureTabFrameForRuntime({
         tabId: normalizedString(rawParams.tabId),
         maxWidth: Number.isFinite(maxWidth) ? maxWidth : null,
         // Normalized by the service: this is the phone's picture size, untrusted.
         viewport: rawParams.viewport,
+        ...(ifNoneMatchCapturedAt ? { ifNoneMatchCapturedAt } : {}),
       });
     }
     if (name === BUILT_IN_BROWSER_SEND_TAB_INPUT_METHOD) {

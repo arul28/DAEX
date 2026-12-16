@@ -6,10 +6,12 @@ import UIKit
 // layout, keys and shortcuts), the ordered sender, and the UIKit touch and
 // key surfaces. The deck itself is `MacDesktopInputDeck.swift`.
 //
-// Everything goes out through the existing `macDesktop.input` wire kinds
-// (`move`, `click`, `scroll`, `type`, `press`, `drag`, `releaseInput`). There
-// is no press-and-hold verb on the wire, so a drag moves the pointer live and
-// the host performs the press, move and release when the finger lifts.
+// Everything goes out through the `macDesktop.input` wire kinds (`move`,
+// `click`, `scroll`, `type`, `press`, `drag`, `releaseInput`, and on newer
+// hosts `mouseDown`/`mouseUp`). A drag or a ⌘-click holds the host's button
+// where the host can (`MacDesktopPressRelay` in `MacDesktopInputHold.swift`);
+// elsewhere a drag moves the pointer live and the host performs the press,
+// move and release when the finger lifts.
 
 // MARK: - How the finger drives the screen
 
@@ -509,12 +511,36 @@ enum MacDesktopHostFamily {
     case (_, .option): return "Alt"
     case (_, .control): return "Ctrl"
     case (_, .shift): return "⇧"
+    case (.linux, .system): return "Super"
+    case (_, .system): return "Win"
     }
   }
 
-  /// The modifier toggles the deck offers. Off a Mac, `cmd` is already Ctrl.
+  func accessibilityName(_ modifier: MacDesktopModifierKey) -> String {
+    switch (self, modifier) {
+    case (.mac, _): return modifier.accessibilityName
+    case (_, .command), (_, .control): return "Control"
+    case (_, .option): return "Alt"
+    case (_, .shift): return "Shift"
+    case (.linux, .system): return "Super"
+    case (_, .system): return "Windows key"
+    }
+  }
+
+  /// The modifier toggles the deck offers. Off a Mac, `cmd` is already Ctrl,
+  /// and the Windows (Super) key joins them.
   var modifiers: [MacDesktopModifierKey] {
-    self == .mac ? [.command, .option, .control, .shift] : [.command, .option, .shift]
+    self == .mac ? [.command, .option, .control, .shift] : [.command, .option, .shift, .system]
+  }
+
+  /// The deck's key row, named the way this host's keyboard names them.
+  var keys: [MacDesktopDeckKey] {
+    switch self {
+    case .mac:
+      return MacDesktopDeckKey.row
+    case .windows, .linux:
+      return [.escape, .tab, .left, .up, .down, .right, .home, .end, .backspace, .forwardDelete, .enter]
+    }
   }
 }
 
@@ -523,6 +549,8 @@ enum MacDesktopModifierKey: String, CaseIterable, Hashable {
   case option
   case control
   case shift
+  /// Windows / Super. Windows and Linux hosts only.
+  case system = "win"
 
   var accessibilityName: String {
     switch self {
@@ -530,6 +558,7 @@ enum MacDesktopModifierKey: String, CaseIterable, Hashable {
     case .option: return "Option"
     case .control: return "Control"
     case .shift: return "Shift"
+    case .system: return "Windows key"
     }
   }
 }
@@ -551,6 +580,11 @@ struct MacDesktopDeckKey: Identifiable, Hashable {
   static let right = MacDesktopDeckKey(key: "right", symbol: "arrow.right", label: "Right", repeats: true)
   static let returnKey = MacDesktopDeckKey(key: "return", symbol: "return", label: "Return")
   static let delete = MacDesktopDeckKey(key: "backspace", symbol: "delete.left", label: "Delete", repeats: true)
+  static let backspace = MacDesktopDeckKey(key: "backspace", symbol: "delete.left", label: "Backspace", repeats: true)
+  static let forwardDelete = MacDesktopDeckKey(key: "forwarddelete", symbol: nil, label: "Del", repeats: true)
+  static let enter = MacDesktopDeckKey(key: "return", symbol: "return", label: "Enter")
+  static let home = MacDesktopDeckKey(key: "home", symbol: nil, label: "Home")
+  static let end = MacDesktopDeckKey(key: "end", symbol: nil, label: "End")
 
   static let row: [MacDesktopDeckKey] = [.escape, .tab, .left, .up, .down, .right, .delete, .returnKey]
 }
@@ -588,6 +622,9 @@ struct MacDesktopShortcut: Identifiable, Hashable {
         MacDesktopShortcut(title: "Save", symbol: "square.and.arrow.down", key: "s", modifiers: ["cmd"]),
         MacDesktopShortcut(title: "Switch app", symbol: "rectangle.stack", key: "tab", modifiers: ["option"]),
         MacDesktopShortcut(title: "Start", symbol: "square.grid.2x2", key: "escape", modifiers: ["cmd"]),
+        MacDesktopShortcut(title: "Show desktop", symbol: "menubar.dock.rectangle", key: "d", modifiers: ["win"]),
+        MacDesktopShortcut(title: "Rename", symbol: "character.cursor.ibeam", key: "f2", modifiers: []),
+        MacDesktopShortcut(title: "Refresh", symbol: "arrow.clockwise", key: "f5", modifiers: []),
         MacDesktopShortcut(title: "New tab", symbol: "plus.square.on.square", key: "t", modifiers: ["cmd"]),
         MacDesktopShortcut(title: "Close window", symbol: "xmark.square", key: "f4", modifiers: ["option"]),
       ]
@@ -601,6 +638,8 @@ struct MacDesktopShortcut: Identifiable, Hashable {
         MacDesktopShortcut(title: "Save", symbol: "square.and.arrow.down", key: "s", modifiers: ["cmd"]),
         MacDesktopShortcut(title: "Switch app", symbol: "rectangle.stack", key: "tab", modifiers: ["option"]),
         MacDesktopShortcut(title: "Terminal paste", symbol: "terminal", key: "v", modifiers: ["cmd", "shift"]),
+        MacDesktopShortcut(title: "Rename", symbol: "character.cursor.ibeam", key: "f2", modifiers: []),
+        MacDesktopShortcut(title: "Refresh", symbol: "arrow.clockwise", key: "f5", modifiers: []),
         MacDesktopShortcut(title: "New tab", symbol: "plus.square.on.square", key: "t", modifiers: ["cmd"]),
         MacDesktopShortcut(title: "Close window", symbol: "xmark.square", key: "f4", modifiers: ["option"]),
       ]
@@ -677,6 +716,15 @@ final class MacDesktopInputSender {
   private weak var holder: MacDesktopControlHolder?
   private let queue = LiveInputQueue<MacDesktopControlEvent>()
   private let send: @MainActor (String, [String: Any]) async throws -> Void
+  /// Bumped by `cancelAll`, so an answer from before it reports nothing.
+  private var generation = 0
+
+  /// A held `buttonDown` left for the host, then its answer (nil: done).
+  /// A refused held press is the relay's to settle, never a notice here.
+  var onDownWentOut: (@MainActor () -> Void)?
+  var onDownAnswered: (@MainActor (Error?) -> Void)?
+  /// Unsent input was dropped because the link fell behind.
+  var onDropped: (@MainActor () -> Void)?
 
   init(
     laneId: String,
@@ -701,7 +749,23 @@ final class MacDesktopInputSender {
         return
       }
       let call = MacDesktopControlWire.call(laneId: self.laneId, controllerId: self.controllerId, event: next)
-      try await self.send(self.laneId, call)
+      let generation = self.generation
+      let isDown: Bool
+      let isHeld: Bool
+      switch next {
+      case .buttonDown: isDown = true; isHeld = true
+      case .buttonUp: isDown = false; isHeld = true
+      default: isDown = false; isHeld = false
+      }
+      if isDown { self.onDownWentOut?() }
+      do {
+        try await self.send(self.laneId, call)
+      } catch {
+        guard isHeld, !macDesktopInputLostLease(error) else { throw error }
+        if isDown, generation == self.generation { self.onDownAnswered?(error) }
+        return
+      }
+      if isDown, generation == self.generation { self.onDownAnswered?(nil) }
     }, onFailure: { [weak self] error in
       // A single refused point or unsupported key leaves the lease intact.
       guard macDesktopInputLostLease(error) else { return }
@@ -710,13 +774,17 @@ final class MacDesktopInputSender {
     }, onOverflow: { [weak self] _ in
       // Control stays; the person sees why their last input did not land.
       self?.holder?.notice = "The connection fell behind. Unsent input was dropped."
+      self?.onDropped?()
     })
   }
 
   /// A call is in flight or input is waiting. Key repeats skip while busy.
   var isBusy: Bool { queue.isBusy }
 
-  func cancelAll() { queue.cancelAll() }
+  func cancelAll() {
+    generation += 1
+    queue.cancelAll()
+  }
 
   private static func merge(_ last: MacDesktopControlEvent, _ next: MacDesktopControlEvent) -> MacDesktopControlEvent? {
     switch (last, next) {
@@ -730,6 +798,22 @@ final class MacDesktopInputSender {
       return nil
     }
   }
+}
+
+/// The host cannot hold a button at all (an older host, a Windows screen, a
+/// paired computer): later presses go out whole. A host that only cannot hold
+/// keys with one (Linux) is a refusal, not this.
+func macDesktopInputUnsupported(_ error: Error) -> Bool {
+  let nsError = error as NSError
+  let code = (nsError.userInfo["ADEErrorCode"] as? String ?? "").uppercased()
+  let message = nsError.localizedDescription
+  if message.contains("cannot hold keys") { return false }
+  return code.contains("MAC_DESKTOP_UNSUPPORTED_PLATFORM")
+    || message.contains("does not support 'mouseDown'")
+    || message.contains("does not support 'mouseUp'")
+    || message.contains("cannot hold a mouse button")
+    || message.contains("is not a real-input command")
+    || message.contains("is not an input command")
 }
 
 /// The host refused because this phone no longer holds the screen.
@@ -750,6 +834,8 @@ final class MacDesktopTouchView: UIView {
   var onMoved: (([MacDesktopTouchSample], TimeInterval) -> Void)?
   var onEnded: (([Int], TimeInterval) -> Void)?
   var onCancelled: (() -> Void)?
+  /// The hardware keyboard's held modifiers as a touch lands (⌘-tap).
+  var onModifiers: ((UIKeyModifierFlags) -> Void)?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -767,6 +853,7 @@ final class MacDesktopTouchView: UIView {
   }
 
   override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+    onModifiers?(event?.modifierFlags ?? [])
     onBegan?(samples(touches), event?.timestamp ?? ProcessInfo.processInfo.systemUptime)
   }
 
@@ -790,9 +877,11 @@ final class MacDesktopTouchView: UIView {
 
   override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
     onEnded?(touches.map { ObjectIdentifier($0).hashValue }, event?.timestamp ?? ProcessInfo.processInfo.systemUptime)
+    onModifiers?([])
   }
 
   override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+    onModifiers?([])
     onCancelled?()
   }
 }
@@ -802,6 +891,7 @@ struct MacDesktopTouchSurface: UIViewRepresentable {
   var onMoved: ([MacDesktopTouchSample], TimeInterval) -> Void
   var onEnded: ([Int], TimeInterval) -> Void
   var onCancelled: () -> Void
+  var onModifiers: ((UIKeyModifierFlags) -> Void)? = nil
 
   func makeUIView(context: Context) -> MacDesktopTouchView {
     let view = MacDesktopTouchView()
@@ -818,6 +908,7 @@ struct MacDesktopTouchSurface: UIViewRepresentable {
     view.onMoved = onMoved
     view.onEnded = onEnded
     view.onCancelled = onCancelled
+    view.onModifiers = onModifiers
   }
 }
 

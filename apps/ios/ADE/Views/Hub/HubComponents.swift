@@ -131,9 +131,6 @@ extension EnvironmentValues {
   }
   /// The header row's tier, for the title it hosts (`HubConnectionMenu`).
   @Entry var hubHeaderTier: HubHeaderTier = .full
-  /// Add project, when the header row has no room for its own button: the
-  /// machines menu lists it instead. Nil while Add has a button.
-  @Entry var hubHeaderMenuAdd: (() -> Void)? = nil
 }
 
 @MainActor
@@ -457,10 +454,7 @@ struct HubConnectionMenu: View {
 
 /// `HubConnectionMenu` over the live connection and fleet.
 struct HubLiveConnectionMenu: View {
-  /// Opens the machines. True when the header has no room for its own Add
-  /// button, so the machines offer it.
-  let onOpenMachines: (_ offersAddProject: Bool) -> Void
-  @Environment(\.hubHeaderMenuAdd) private var menuAdd
+  let onOpenMachines: () -> Void
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
@@ -470,7 +464,7 @@ struct HubLiveConnectionMenu: View {
     HubConnectionMenu(
       status: hubConnectionStatus(syncService: syncService, machineFleet: machineFleet, account: account),
       machines: duoHomeMachines(syncService: syncService, fleet: machineFleet),
-      onOpenSettings: { onOpenMachines(menuAdd != nil) }
+      onOpenSettings: onOpenMachines
     )
   }
 }

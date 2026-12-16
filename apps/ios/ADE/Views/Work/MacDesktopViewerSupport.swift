@@ -334,6 +334,7 @@ struct MacDesktopViewerPreview {
 /// A drawn stand-in for the desktop's picture: a wallpaper, a menu bar and one
 /// window, so a screenshot shows where the picture sits.
 struct MacDesktopPreviewPicture: View {
+  var heading = "Lane screen"
   var body: some View {
     GeometryReader { proxy in
       let unit = proxy.size.width / 1000
@@ -355,7 +356,7 @@ struct MacDesktopPreviewPicture: View {
                 Circle().fill(Color.yellow.opacity(0.8)).frame(width: 12 * unit)
                 Circle().fill(Color.green.opacity(0.8)).frame(width: 12 * unit)
               }
-              Text("Lane screen")
+              Text(heading)
                 .font(.system(size: 34 * unit, weight: .bold))
                 .foregroundStyle(.black)
               ForEach(0..<5, id: \.self) { row in

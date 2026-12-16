@@ -25,7 +25,7 @@ struct HubScreen: View {
   // (one list of projects, chats from all machines inside).
   @State var fleetMerge = HubFleetMerge()
   @State private var addProjectSheetPresented = false
-  @State private var machinesSheet: HubMachinesSheetTarget?
+  @State private var machinesSheet = false
   /// What the machines sheet leads to, opened once the sheet is gone.
   @State private var afterMachinesSheet: (() -> Void)?
   /// The machine whose saved project order `projectOrder` holds.
@@ -185,7 +185,7 @@ struct HubScreen: View {
     hubIsActive && scenePhase == .active && account.identity != nil
       && !syncService.hubIsCoveredBySheet && !syncService.settingsPresented
       && !syncService.attentionDrawerPresented
-      && !composerExpanded && !selecting && !addProjectSheetPresented && machinesSheet == nil && !personalChatsPresented
+      && !composerExpanded && !selecting && !addProjectSheetPresented && !machinesSheet && !personalChatsPresented
       && locationTarget == nil && removalTarget == nil
   }
 
@@ -217,16 +217,13 @@ struct HubScreen: View {
     .sheet(isPresented: $addProjectSheetPresented) {
       RemoteProjectAddSheet().environmentObject(syncService)
     }
-    .sheet(item: $machinesSheet, onDismiss: {
+    .sheet(isPresented: $machinesSheet, onDismiss: {
       let next = afterMachinesSheet
       afterMachinesSheet = nil
       next?()
-    }) { target in
+    }) {
       HubMachinesSheet(
         syncService: syncService,
-        onAddProject: target.offersAddProject
-          ? { leaveMachines { addProjectSheetPresented = true } }
-          : nil,
         onOpenMachineSettings: { leaveMachines { syncService.presentSettings(.machines) } }
       )
     }
@@ -246,7 +243,7 @@ struct HubScreen: View {
     .onChange(of: openChatTarget?.id) { _, next in
       pendingHubChatOpen = nil
       // A chat opened from outside the app shows over the Hub, not under this.
-      if next != nil { machinesSheet = nil }
+      if next != nil { machinesSheet = false }
     }
     .overlay(alignment: .bottom) {
       if let toast = createdToast {
@@ -317,14 +314,14 @@ struct HubScreen: View {
     }
   }
 
-  private func openMachines(offersAddProject: Bool) {
+  private func openMachines() {
     ADEHaptics.light()
-    machinesSheet = HubMachinesSheetTarget(offersAddProject: offersAddProject)
+    machinesSheet = true
   }
 
   private func leaveMachines(then next: @escaping () -> Void) {
     afterMachinesSheet = next
-    machinesSheet = nil
+    machinesSheet = false
   }
 
   private func launchFreeCloudFromHub() {

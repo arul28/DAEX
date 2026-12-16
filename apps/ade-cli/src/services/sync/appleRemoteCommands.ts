@@ -77,6 +77,7 @@ export type AppleDeviceRemoteService = {
     phase: "begin" | "move" | "end";
     x: number;
     y: number;
+    second?: { x: number; y: number };
   }): Promise<unknown>;
   drag(args: {
     deviceUdid?: string | null;
@@ -622,7 +623,7 @@ export function createAppleRemoteCommandHandlers(deps: {
         // Says the viewer may send a live finger (`apple.input` kind `touch`)
         // rather than a tap or a drag replayed once the finger lifts.
         markFeatureFound("simulator-on-phone");
-        return { ...ticket, liveTouch: typeof service.touch === "function" };
+        return { ...ticket, liveTouch: typeof service.touch === "function", multiTouch: typeof service.touch === "function" };
       },
     },
     {
@@ -674,6 +675,9 @@ export function createAppleRemoteCommandHandlers(deps: {
               chatSessionId,
               source: "user",
               phase,
+              ...(payload.x2 != null || payload.y2 != null ? {
+                second: { x: requireFiniteNumber(payload.x2, "x2"), y: requireFiniteNumber(payload.y2, "y2") },
+              } : {}),
               x: requireFiniteNumber(payload.x, "x"),
               y: requireFiniteNumber(payload.y, "y"),
             });

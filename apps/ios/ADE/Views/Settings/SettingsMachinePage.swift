@@ -15,7 +15,6 @@ struct SettingsMachinePage: View {
   @State private var confirmRemove = false
   @State private var confirmWipe = false
   @State private var confirmForgetOnAccount = false
-  @State private var screensMachine: SettingsMachine?
   @State private var query = ""
 
   private var updateOrigin: String { "settings.machine:\(machineId)" }
@@ -34,8 +33,6 @@ struct SettingsMachinePage: View {
             connect: { controller.connect(machine) },
             disconnect: { controller.disconnect(machine) },
             retry: { controller.retry(machine) },
-            openScreens: settingsMachineOffersScreens(machine, syncService: syncService) ? { screensMachine = machine } : nil,
-            screensSummary: settingsMachineScreensSummary(machine, syncService: syncService),
             rename: machine.account.map { accountMachine in { controller.renaming = accountMachine } },
             forget: { confirmForget = true },
             removeFromAccount: machine.account.map { settingsMachineIsCloud($0, syncService: syncService) } != false
@@ -131,9 +128,6 @@ struct SettingsMachinePage: View {
       }
     }
     .machineUpdateConfirmation(origin: updateOrigin)
-    .sheet(item: $screensMachine) { machine in
-      SettingsMachineScreensSheet(machine: machine, syncService: syncService)
-    }
     .sheet(item: $controller.renaming) { machine in
       SettingsMachineRenameSheet(machine: machine)
         .presentationDetents([.medium, .large])
@@ -157,10 +151,6 @@ struct SettingsMachinePageActions {
   var connect: () -> Void = {}
   var disconnect: () -> Void = {}
   var retry: () -> Void = {}
-  /// Opens the lane screens; set only where this phone may watch one.
-  var openScreens: (() -> Void)?
-  /// Which screens it can open ("Desktop, iOS"), under Open a screen.
-  var screensSummary: String?
   var rename: (() -> Void)?
   /// "Unpair from this phone": only for a paired machine with no account row.
   var forget: () -> Void = {}
@@ -388,9 +378,6 @@ struct SettingsMachinePageContent: View {
         if machine.offersRetry || (!machine.isLive && error != nil) {
           SettingsMachinePrimaryButton(title: "Retry", symbol: "arrow.clockwise", action: actions.retry)
             .accessibilityLabel(machine.retrySpokenLabel)
-        } else if let openScreens = actions.openScreens {
-          SettingsMachinePrimaryButton(title: "Open a screen", symbol: "display", detail: actions.screensSummary, action: openScreens)
-            .accessibilityHint("Shows the lane screens on \(machine.title).")
         } else {
           Spacer(minLength: 0)
         }

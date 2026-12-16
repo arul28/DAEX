@@ -686,9 +686,12 @@ reverse action. Only the focused side accepts input. A tap on the other side
 changes focus and ends control of the previous side. Done or folding to the
 cover dismisses the companion and keeps the original viewer mounted.
 
-- **Watching** is default. A tap opens the floating menu (Take control,
-  keyboard, Home, hardware buttons, Turn, speed, Inspect, Placement, Reconnect,
-  Close); holding the picture 0.6 s takes control.
+- **Watching** is the default. Tap the picture to hide the controls or
+  show them again. Hold the picture to take over. The simulator and Android
+  viewers put their controls below or beside the picture, with less frequent
+  actions in More. A half-folded Duo puts controls on the free half. Hide
+  expands the picture across the whole display. Device tools include Build,
+  Relaunch, inspection, recording and a searchable log where the host allows them.
 - **Controlling** sends every touch to the simulator and defers system edge
   gestures. It ends on background, a lost picture, another chat's claim, a
   different device, a refused gesture, or 5 minutes idle. It is not offered when
@@ -700,8 +703,10 @@ cover dismisses the companion and keeps the original viewer mounted.
 - **Input** follows `useAppleDeviceInput`: a fraction of the drawn picture,
   turned back, times the helper's point metrics from the stream config. With
   `liveTouch: true` the finger streams as `apple.input` `touch` begin/move/end
-  (`AppleLiveTouchSender`), repeated every 500 ms while held. The host holds one
-  finger per lane and lifts it after 4 s without updates.
+  (`AppleLiveTouchSender`), repeated every 500 ms while held. With `multiTouch: true`,
+  a second contact travels in the same ordered gesture as `x2` and `y2`.
+  Lifting either contact ends the pair. The host lifts any remaining contacts
+  after 4 seconds without updates. Older hosts keep single-finger control.
 - Host-side, `apple.input` stamps `source: "user"` (never starts auto-record)
   and drives only the lane's claimed device (`getClaimedDevice`); a lane with no
   device is `APPLE_NO_LANE_DEVICE`.

@@ -71,9 +71,6 @@ import {
   machineRunsKind,
   onlineMacElsewhere,
   remoteDeviceStatus,
-  toolDeviceKind,
-  type OpenedDevice,
-  type ShownWorkTool,
 } from "./workToolCatalog";
 import { WORK_TOOL_COMPONENTS, preloadWorkToolPanel, type WorkToolPanelProps } from "./workToolPanels";
 import { CloudToolGate, type WorkToolOpen } from "./cloudToolGate";
@@ -192,9 +189,6 @@ export function WorkSidebar({
   maximized = false,
   onMaximizedChange,
   showOwner = false,
-  openedDevice = null,
-  onOpenedDeviceReplaced,
-  onShownToolChange,
 }: {
   active?: boolean;
   laneId: string | null;
@@ -225,12 +219,6 @@ export function WorkSidebar({
    * which.
    */
   showOwner?: boolean;
-  /** The device the person opened from a grid tile, on the machine that tile named. */
-  openedDevice?: OpenedDevice | null;
-  /** A machine chosen in the pane took effect, so that opened device ends. */
-  onOpenedDeviceReplaced?: (device: OpenedDevice) => void;
-  /** The tool the pane shows, for which session and on which machine. Null when it shows none. */
-  onShownToolChange?: (shown: ShownWorkTool | null) => void;
 }) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [selectedMode, setSelectedMode] = useState<LaneDiffMode | null>(null);
@@ -274,8 +262,6 @@ export function WorkSidebar({
     active,
     machines: toolMachines.machines,
     session: activeSession,
-    openedDevice,
-    onOpenedDeviceReplaced,
   });
   const chosenRemote = catalogState.chosenRemote;
   // A device opens even where the chat's machine cannot run it, when another
@@ -381,18 +367,6 @@ export function WorkSidebar({
     if (!tool || !isDesktopWorkTool(tool) || !chosenScreenTool || chosenScreenTool === tool) return;
     if (isAvailableWorkSidebarTab(chosenScreenTool, toolContext)) onToolChange(chosenScreenTool);
   }, [chosenScreenTool, onToolChange, tool, toolContext]);
-
-  const shownSessionId = activeSession?.id ?? null;
-  const shownKind = toolDeviceKind(effectiveTool);
-  const shownMachineKey = !shownKind ? null
-    : shownKind === "screen" && chosenScreenTool && chosenScreenTool !== effectiveTool ? undefined
-    : chosenRemote[shownKind]?.key
-      ?? (catalogState.choicesKnown || openedDevice?.kind === shownKind ? null : undefined);
-  useEffect(() => {
-    if (!onShownToolChange || !shownSessionId || !effectiveTool) return;
-    onShownToolChange({ sessionId: shownSessionId, tool: effectiveTool, machineKey: shownMachineKey });
-    return () => onShownToolChange(null);
-  }, [effectiveTool, onShownToolChange, shownMachineKey, shownSessionId]);
 
   // Hiding the native browser view is the pane's one non-React obligation: the
   // WebContentsView lives in main and keeps painting over whatever replaces it
@@ -772,13 +746,7 @@ export function WorkSidebar({
       chooseUnavailableReason={catalogState.chooseUnavailableReason}
       pendingMachineKey={openTile.kind ? catalogState.pendingMachineKeys[openTile.kind] ?? null : null}
       onChooseMachine={catalogState.chooseDeviceMachine}
-      onAskMachine={(kind, machine) => {
-        const opened = openedDevice;
-        void handoff.askMachine(kind, machine).then((sent) => {
-          // The pane follows the chat again, so it shows the switch when the agent makes it.
-          if (sent && opened) onOpenedDeviceReplaced?.(opened);
-        });
-      }}
+      onAskMachine={handoff.askMachine}
       // A screen's picture keeps its own take-control too; this one also stops the agent at the brain.
       onTakeOver={panelChatSessionId ? takeOverOpenTile : null}
       onHandBack={handoff.handBack}
@@ -802,7 +770,7 @@ export function WorkSidebar({
           pin={runtimePin}
           opened={personOpenedToolRef.current}
           // A device tool's machine: elsewhere, here, or null while this chat's choice is still being read.
-          runsElsewhere={!openTile?.kind ? false : chosenRemote[openTile.kind] ? true : catalogState.choicesKnown || openedDevice?.kind === openTile.kind ? false : null}
+          runsElsewhere={!openTile?.kind ? false : chosenRemote[openTile.kind] ? true : catalogState.choicesKnown ? false : null}
         >
           <ToolPanel {...toolProps} />
         </CloudToolGate>

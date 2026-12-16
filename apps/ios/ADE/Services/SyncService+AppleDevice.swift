@@ -187,7 +187,8 @@ extension SyncService {
       args: args,
       disconnectOnTimeout: false,
       timeoutNanoseconds: Self.appleInputTimeoutNanoseconds,
-      attemptedLiveFailurePolicy: .preserveForManualRetry
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
     )
   }
 

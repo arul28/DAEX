@@ -28,12 +28,11 @@ struct SettingsMachineOlderGroup<Row: View>: View {
 }
 
 /// Keep fixture and connected dashboards on the same search, grouping and counts.
-struct SettingsMachineGroups<Card: View, Row: View>: View {
+struct SettingsMachineGroups<Row: View>: View {
   let machines: [SettingsMachine]
   @Binding var query: String
   let updateOrigin: String?
   let needsAttention: (SettingsMachine) -> Bool
-  let card: (SettingsMachine, Bool) -> Card
   let row: (SettingsMachine) -> Row
 
   /// Online now, or already on its way: not one to list as asleep or offline.
@@ -69,7 +68,7 @@ struct SettingsMachineGroups<Card: View, Row: View>: View {
           } else {
             ADESettingsRows {
               ForEach(sections.connected) { machine in
-                card(machine, machine.id == sections.connected.first?.id)
+                row(machine)
               }
             }
           }
@@ -96,16 +95,10 @@ struct SettingsMachineGroups<Card: View, Row: View>: View {
   }
 }
 
-/// The machine dashboard: connected computers as cards, then those one tap
-/// connects, then those asleep or offline. Settings > Machines and the Hub's
-/// Machines sheet both show it.
+/// The full management list lives in Settings.
 struct SettingsMachineSections: View {
   let syncService: SyncService
   @ObservedObject var controller: SettingsMachineController
-  /// Wiped and forgotten computers, and the way into DAEX Cloud. Off on the
-  /// Hub's sheet, which is for what the person can use now.
-  var showsManagement = true
-  @State private var screensMachine: SettingsMachine?
   @State private var query = ""
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var hidden = HiddenMachineStore.shared
@@ -117,10 +110,10 @@ struct SettingsMachineSections: View {
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
       SettingsMachineGroups(
         machines: machines, query: $query, updateOrigin: Self.updateOrigin,
-        needsAttention: needsAttention, card: card, row: row
+        needsAttention: needsAttention, row: row
       )
       let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-      if showsManagement && term.isEmpty {
+      if term.isEmpty {
         SettingsCloudMachineRow()
         if !account.machineWipes.isEmpty {
           // Signed-out computers are off the account; the server says how far each wipe got.
@@ -135,8 +128,6 @@ struct SettingsMachineSections: View {
         if !account.forgottenMachines.isEmpty {
           SettingsForgottenMachinesSection(controller: controller, forgotten: account.forgottenMachines)
         }
-      } else if term.isEmpty && account.isSignedIn {
-        ADESettingsRows { SettingsCloudMachineRow(inSection: false) }
       }
     }
     .onAppear {
@@ -150,9 +141,6 @@ struct SettingsMachineSections: View {
       }
     }
     .machineUpdateConfirmation(origin: Self.updateOrigin)
-    .sheet(item: $screensMachine) { machine in
-      SettingsMachineScreensSheet(machine: machine, syncService: syncService)
-    }
     .onChange(of: machines.filter(\.isLive).map(\.id)) { _, liveIds in
       controller.retireErrors(liveMachineIds: liveIds)
     }
@@ -162,22 +150,6 @@ struct SettingsMachineSections: View {
 
   private func needsAttention(_ machine: SettingsMachine) -> Bool {
     controller.busyMachineIds.contains(machine.id) || controller.errors[machine.id] != nil
-  }
-
-  private func card(_ machine: SettingsMachine, prominent: Bool) -> some View {
-    SettingsMachineCard(
-      machine: machine,
-      prominent: prominent,
-      busy: controller.busyMachineIds.contains(machine.id),
-      error: controller.errors[machine.id],
-      updateOrigin: Self.updateOrigin,
-      onOpenScreens: settingsMachineOffersScreens(machine, syncService: syncService) ? { screensMachine = machine } : nil,
-      screensSummary: settingsMachineScreensSummary(machine, syncService: syncService),
-      onDisconnect: { controller.disconnect(machine) },
-      onRetry: { controller.retry(machine) }
-    ) {
-      SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
-    }
   }
 
   private func row(_ machine: SettingsMachine) -> some View {

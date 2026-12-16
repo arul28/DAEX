@@ -1076,6 +1076,8 @@ final class DriverRuntime: NSObject {
             )
         }
         leases.set(InputLease(laneId: laneId, holderId: holderId, expiresAtMs: expiresAtMs))
+        // A button the previous holder left down comes up before anyone else drives.
+        realInput.leaseChanged(laneId: laneId, holderId: holderId)
         return [
             "laneId": .string(laneId),
             "holderId": .string(holderId),
@@ -1087,7 +1089,9 @@ final class DriverRuntime: NSObject {
         guard let laneId = request.string("laneId") else {
             return ["cleared": .bool(false)]
         }
-        return ["cleared": .bool(leases.clear(laneId: laneId) != nil)]
+        let cleared = leases.clear(laneId: laneId) != nil
+        realInput.leaseChanged(laneId: laneId, holderId: nil)
+        return ["cleared": .bool(cleared)]
     }
 
     // -----------------------------------------------------------------------
@@ -1345,6 +1349,9 @@ final class OutputWriter {
         try? FileHandle.standardOutput.write(contentsOf: line)
     }
 }
+
+// The physical-screen mode is a process of its own and never returns here.
+PhysicalScreenMode.runIfRequested(CommandLine.arguments)
 
 // Held in a top-level binding, not `DriverRuntime().run()`: a temporary would
 // let ARC consider the runtime dead at the end of that statement, and every

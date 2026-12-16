@@ -779,9 +779,16 @@ final class LiveStageTouchTracker {
   /// A touch that started off the picture: ignored until it lifts.
   var gestureIgnored = false
 
+  func resetHold() {
+    holdTask?.cancel()
+    holdTask = nil
+    holdFired = false
+    holdCancelled = false
+  }
+
   func cancelTasks() {
     hintTask?.cancel()
-    holdTask?.cancel()
+    resetHold()
   }
 }
 
@@ -1034,12 +1041,6 @@ struct LiveStageKeyboardBar: View {
     .padding(.horizontal, 14)
     .frame(maxWidth: 560)
     .frame(maxWidth: .infinity)
-    .toolbar {
-      ToolbarItemGroup(placement: .keyboard) {
-        Spacer()
-        Button("Done") { hide() }
-      }
-    }
   }
 
   private func hide() {

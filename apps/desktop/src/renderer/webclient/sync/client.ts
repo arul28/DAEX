@@ -1633,9 +1633,18 @@ export class AdeSyncClient {
       case "macDesktop.streamEnded":
         this.emit("macDesktopStreamEnded", envelope.payload as SyncMacDesktopStreamEndedPayload);
         break;
-      case "appControl.streamFrame":
-        this.emit("appControlStreamFrame", envelope.payload as SyncAppControlStreamFramePayload);
+      case "appControl.streamFrame": {
+        const frame = envelope.payload as SyncAppControlStreamFramePayload;
+        if (typeof frame.ackId === "number" && Number.isSafeInteger(frame.ackId) && frame.ackId > 0 && this.connection.isConnected()) {
+          this.connection.send({
+            type: "appControl.streamAck",
+            projectId: envelope.projectId,
+            payload: { subscriptionId: frame.subscriptionId, ackId: frame.ackId },
+          });
+        }
+        this.emit("appControlStreamFrame", frame);
         break;
+      }
       case "appControl.streamEnded":
         this.emit("appControlStreamEnded", envelope.payload as SyncAppControlStreamEndedPayload);
         break;
