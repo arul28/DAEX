@@ -134,6 +134,15 @@ extension DriverRuntime {
                 return try backgroundCommand(laneId: laneId, command: "click", payload: payload)
             }
             let (element, record) = try resolve(payload: payload)
+            if payload["guardedPress"]?.boolValue == true {
+                guard let id = record.windowId,
+                      windows.ownership.owner(ofWindow: Int(id)) == laneId,
+                      accessibility.guardedPress(element, record: record) else {
+                    throw DriverError(code: DriverErrorCode.invalidArgument,
+                                      message: "Button, focus or window changed. Observe before continuing.")
+                }
+                return ["resolvedIndex": .int(record.index)]
+            }
             do {
                 try accessibility.click(element, record: record)
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
@@ -246,12 +255,21 @@ extension DriverRuntime {
                             windows.axWindow(for: window).map { CFEqual($0, focused) } ?? false
                         }
                 }
-                if resolvedIndex == .null, modifiers.isEmpty,
-                   !windows.stalls.isStalled(pid: pid),
-                   let focused = accessibility.focusedWindow(pid: pid),
-                   isLaneWindow(focused),
+                let focused = windows.stalls.isStalled(pid: pid) ? nil : accessibility.focusedWindow(pid: pid)
+                if let focused, !isLaneWindow(focused) {
+                    throw DriverError(code: DriverErrorCode.noWindow, message: "Keyboard focus is outside the lane. Click the lane window first.")
+                }
+                if resolvedIndex == .null, modifiers.isEmpty, let focused,
                    let pressed = accessibility.pressDialogButton(in: focused, pid: pid, key: key) {
                     return ["resolvedIndex": resolvedIndex, "pressedButton": .string(pressed)]
+                }
+                // Never activate Safari on the person's display to silence an
+                // unhandled key. Verify the lane and first responder instead.
+                let name = key.lowercased()
+                let needsResponder = (KeyCodes.flags(for: modifiers).contains(.maskCommand) && ["a", "z"].contains(name))
+                    || ["delete", "backspace", "forwarddelete", "return", "enter"].contains(name)
+                if (focused == nil && !appBelongsToLane) || (needsResponder && (focused == nil || !accessibility.hasKeyResponder(pid: pid, key: name))) {
+                    throw DriverError(code: DriverErrorCode.noWindow, message: "No focused control can handle that key in the lane window. Click the target or use a matching menu action first.")
                 }
             }
             try accessibility.press(pid: pid, key: key, modifiers: modifiers)
@@ -395,6 +413,21 @@ extension DriverRuntime {
                 restoreCursor: restoreCursor,
                 verify: laneBoundsCheck(laneId: laneId)
             )
+        case "mouseDown":
+            // A press that spans requests: the `move`s that follow post
+            // `mouseDragged`, and `mouseUp` (or any release path) lifts it.
+            // The point is clamped to this lane's display like every other.
+            let target = try point("at")
+            try realInput.buttonDown(
+                laneId: laneId,
+                holderId: holderId,
+                at: target,
+                button: payload["button"]?.stringValue ?? "left",
+                modifiers: payload["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            )
+        case "mouseUp":
+            let target = try point("at")
+            try realInput.buttonUp(laneId: laneId, holderId: holderId, at: target)
         case "releaseCursor":
             try realInput.endCursorHold(laneId: laneId, holderId: holderId)
         case "releaseInput":

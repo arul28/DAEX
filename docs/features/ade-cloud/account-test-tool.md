@@ -127,9 +127,11 @@ real one, so:
 | `gravity_ads` | `off`, `testers`, `all` | `GRAVITY_ADS` | Sponsored cards, the Index and the Free rule: nobody, the testers list, or every Free account |
 | `gravity_live` | `off`, `on` | `GRAVITY_LIVE=1` | Real ads instead of Gravity's free test ads |
 | `gravity_inference` | `off`, `testers`, `all` | `GRAVITY_INFERENCE` (and both `GRAVITY_INFERENCE_KEY` and `GRAVITY_API_KEY` set) | DAEX Free Models on any plan: nobody, the testers list, or everyone; `all` reaches non-testers only while `gravity_live` is in force |
-| `free_models_fallback` | `off`, `on`, `only` | `FREE_MODELS_FALLBACK` (and `OPENROUTER_FREE_MODELS_KEY` set) | DAEX Free Models' paid fallback: at `on`, a call Gravity couldn't answer (its capacity, a call still uncovered, unreachable, a 5xx) goes to a host DAEX pays for, under the two limits below; at `only`, every call for a model the fallback serves goes there first (to check it after a release, or through a Gravity outage), and Gravity takes the rest and any call with no room. Off: such a call waits for Gravity, as before. From `only` back to `on`, a chat returns to Gravity at most 10 minutes after its stretch began |
-| `free_models_fallback_daily_usd` | `20`, `5`, `10`, `40`, `80` | none | The fallback's spend a UTC day for every account together, in dollars. Past it, calls wait for Gravity until midnight UTC. The owner is emailed at half and at the whole of it |
-| `free_models_fallback_account_daily_usd` | `5`, `1`, `2`, `10`, `20` | none | The fallback's spend a UTC day for one account, in dollars |
+| `free_models_fallback` | `off`, `on`, `only` | `FREE_MODELS_FALLBACK` (and `OPENROUTER_FREE_MODELS_KEY` set) | DAEX Free Models' paid fallback: at `on`, a call Gravity couldn't answer (its capacity, a call still uncovered, unreachable, a 5xx) goes to a host DAEX pays for, within the account's daily bar; at `only`, every call for a model the fallback serves goes there first (to check it after a release, or through a Gravity outage), and Gravity takes the rest and any call with no room. Off: such a call waits for Gravity, as before. From `only` back to `on`, a chat returns to Gravity at most 10 minutes after its stretch began |
+| `free_models_fallback_daily_usd` | `20`, `5`, `10`, `40`, `80` | none | What DAEX's own key may spend a UTC day, for every account together, before the owner gets one email, in dollars. It stops nobody |
+| `free_models_fallback_account_daily_usd` | `3`, `1`, `2`, `5`, `10`, `20` | none | One account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar. At 0% every one stops until midnight UTC |
+| `free_models_gravity_weight_pct` | `10`, `0`, `5`, `20` | none | The percent of a Gravity call's would-be cost that comes off the bar |
+| `free_models_own_key` | `off`, `testers`, `all` | none (needs `free_models_fallback` on) | GPT-6.1 Terra and GPT-6.2 Sol, which only DAEX's own key runs: nobody, the testers list, or everyone DAEX Free Models reach |
 | `mac_computers` | `off`, `testers`, `all` | `MAC_COMPUTERS` | The DAEX Cloud Mac: nobody, the Mac's testers list, or every account. At `off` no answer says anything of the Mac; going back stops every running Mac and keeps its drive under the normal cleanup clock. Off too without `NOMAC_API_KEY` |
 | `mac_idle_stop_minutes` | `5`, `3`, `10`, `15` | none | How long a Mac waits with no work before it stops (its drive stays) |
 | `gravity_format` | `below_reply`, `above_prompt`, `inline`, `split` | none | Where cards show for every account; `split` holds each account to one of the three by its id (the same on every machine). An account set with `ad-format` keeps its own |
@@ -246,9 +248,16 @@ held out), anyone with a lifecycle email in the last 7 days, and anyone with
 the welcome email in the last 7 days or still to come. The CSV stays outside
 the repo.
 
-The day-1 nudges (`no_computer_day1`, `no_chat_day1`, category `onboarding`)
-run from the cron, 18 to 36 hours after sign-up, for accounts the day-2
-welcome email hasn't reached. `no_computer_day1`: no computer of its own, no
+The day-1 nudges (`no_github_day1`, `no_computer_day1`, `no_chat_day1`,
+category `onboarding`) run from the cron, 18 to 36 hours after sign-up, for
+accounts the day-2 welcome email hasn't reached. An account gets at most one:
+they run in that order, and one that went, or whose send failed and may have
+gone, rules the rest out (an account held out of one can still get another).
+`no_github_day1`: the Free plan's credits wait for a GitHub account
+(`free_github_hold` `no_github`), with no paid plan, no GitHub connected
+since (the App's grant, a claim, or Clerk's GitHub sign-in), no block, and no
+work anywhere (as for `no_chat_day1`, silent computers included); its link
+opens Settings, DAEX Cloud in the web app. `no_computer_day1`: no computer of its own, no
 DAEX Cloud computer and no project. `no_chat_day1`: a computer, a DAEX Cloud
 computer or a project, and no work anywhere: no computer of the account's
 saying an agent ran on it (`machines.chat_started`, sent on every heartbeat by

@@ -11,6 +11,7 @@ import {
   makeBuiltInBrowserStatus,
   makeBuiltInBrowserTab,
 } from "../chat/__fixtures__/builtInBrowserStatus";
+import { laneOnMachineKey } from "../../lib/chatMachineRouting";
 import { resetMacDesktopFrames, setMacDesktopFrame } from "../chat/macDesktopFrameStore";
 import { resetMacDesktopLiveViewLeasesForTests } from "../chat/macDesktopLiveViewLease";
 import { resetMacDesktopSupportCache } from "../terminals/useMacDesktopSupport";
@@ -201,6 +202,7 @@ describe("WorkLiveCornerCard", () => {
 function macDesktopFrame() {
   return {
     laneId: "lane-1",
+    key: laneOnMachineKey(null, null, "lane-1"),
     dataUrl: "data:image/jpeg;base64,ZnJhbWU=",
     width: 1920,
     height: 1080,

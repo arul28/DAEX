@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
@@ -27,11 +27,15 @@ import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
+import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { registerBotCaptureTarget } from "./botCaptureTarget";
 import { rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
 import { ToolHoldPinContext } from "../terminals/toolHoldUi";
 import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
 import type { WorkToolShowSurface } from "../../../shared/types/workToolShow";
+import { ChatHostContext, usePopoutFrame } from "../popout/popoutChats";
+import { PopoutHeader } from "../popout/PopoutHeader";
+import { ScoutHeaderControls, ScoutScreenPill, useScoutBar, useScoutWindow, type ScoutWindow } from "../popout/ScoutWindowControls";
 import "../cto/ctoPage.css";
 
 /** What a scout's Computer tab shows when a card's Take over asks for it. */
@@ -203,9 +207,15 @@ function BotPageBody({
 
   // Opening the scout reads its replies, and so does every reply while it is open.
   const lastReplySeq = bot.status?.lastReplySeq ?? 0;
+  // The collapsed bar shows no reply, so it reads none.
+  const frame = usePopoutFrame();
+  const scoutWindow = useScoutWindow(bot, home);
+  // Nor does a page behind it, in a window of DAEX that is out of the way.
+  const pageVisible = useDocumentVisible();
+  const repliesHidden = frame?.size === "bar" || !pageVisible;
   useEffect(() => {
-    markBotRead(botId);
-  }, [botId, lastReplySeq]);
+    if (!repliesHidden) markBotRead(botId);
+  }, [botId, lastReplySeq, repliesHidden]);
   // Its pane chimes for its own turns; the app-wide scout chime stands down.
   useEffect(() => noteBotPageOpen(botId), [botId]);
 
@@ -390,14 +400,28 @@ function BotPageBody({
   }, []);
   // A hand-off card's Take over opens the Computer tab, where the held tool's
   // pane comes up with its bar. Only for a live home: a resting one never wakes.
-  useWorkToolShowHandler(home.live ? liveSessionId : null, BOT_SHOW_SURFACES, () => {
+  // The Scout's own window has no panel, so a window of DAEX shows it (`RouteForwarder`).
+  const showComputer = useCallback(() => {
+    if (frame) {
+      navigate(`${botPath(botId)}?panel=computer`);
+      return;
+    }
     setPanelTab("computer");
     setPanelOpen(true);
+  }, [botId, frame, navigate, setPanelOpen]);
+  useWorkToolShowHandler(home.live ? liveSessionId : null, BOT_SHOW_SURFACES, () => {
+    showComputer();
     return "opened";
   });
+  const location = useLocation();
+  useEffect(() => {
+    if (frame || new URLSearchParams(location.search).get("panel") !== "computer") return;
+    showComputer();
+    navigate(location.pathname, { replace: true });
+  }, [frame, location.pathname, location.search, navigate, showComputer]);
   const docked = pageWidth === 0 || pageWidth >= CTO_PANEL_DOCK_MIN_WIDTH;
   // A scout with no home still gets the panel: its Computer tab is where it is given one (Move).
-  const panelAvailable = !settings;
+  const panelAvailable = !settings && !frame;
   const panelShown = panelAvailable && panelOpen;
   const accent = BOT_PAGE_ACCENT;
 
@@ -418,6 +442,9 @@ function BotPageBody({
     [bot.look, bot.name, sessionId],
   );
 
+  const popoutFace = <BotAvatar look={bot.look} size={24} state={avatarState} playKey={oneShot.key} offline={home.offline} playbackGroup="bot-header" />;
+  const scoutBar = useScoutBar(scoutWindow, bot.name, popoutFace);
+
   const stage = (() => {
     if (home.kind === "none") {
       return (
@@ -427,7 +454,7 @@ function BotPageBody({
           avatar="idle"
           status="No home yet"
           statusHint={`Choose the computer this ${BRAND.BOT_NOUN} lives on.`}
-          action={{ label: "Choose a computer", onClick: () => { setPanelTab("computer"); setPanelOpen(true); } }}
+          action={{ label: "Choose a computer", onClick: showComputer }}
         />
       );
     }
@@ -500,11 +527,22 @@ function BotPageBody({
   return (
     <CtoHomeBridgeProvider bridge={bridge}>
       <CtoLookProvider look={DEFAULT_CTO_AVATAR_LOOK} botLook={bot.look} cloudHome={home.kind === "cloud"} homeOffline={home.offline}>
-        <div ref={pageRef} className="ade-cto-page" style={{ "--cto-accent": accent } as React.CSSProperties} data-testid="bot-page" data-bot-id={botId}>
+        <div ref={pageRef} className="ade-cto-page" style={{ "--cto-accent": accent } as React.CSSProperties} data-testid="bot-page" data-bot-id={botId} data-tone={frame ? scoutWindow.tone : undefined}>
           <div className="ade-cto-main">
-            <BotHeaderPill
+            {frame ? (
+              <PopoutHeader
+                frame={frame}
+                title={bot.name}
+                status={statusPhrase}
+                leading={popoutFace}
+                bar={scoutBar}
+              >
+                <ScoutScreenPill scout={scoutWindow} />
+              </PopoutHeader>
+            ) : <BotHeaderPill
               bot={bot}
               home={home}
+              scoutWindow={scoutWindow}
               statusPhrase={statusPhrase}
               avatarState={avatarState}
               playKey={oneShot.key}
@@ -516,7 +554,7 @@ function BotPageBody({
                 setPanelOpen(!panelShown);
               }}
               onOpenSettings={() => navigate(settings ? botPath(botId) : botPath(botId, true))}
-            />
+            />}
             {settings ? (
               <div className="ade-cto-settings">
                 <BotSettings
@@ -531,9 +569,11 @@ function BotPageBody({
                 />
               </div>
             ) : null}
-            {!settings ? <BotCloudLaunchStrip bot={bot} home={home} /> : null}
+            {!settings && !frame ? <BotCloudLaunchStrip bot={bot} home={home} /> : null}
             <div className="ade-cto-stage" hidden={settings}>
-              <ToolHoldPinContext.Provider value={home.live ? projectPin : null}>{stage}</ToolHoldPinContext.Provider>
+              <ToolHoldPinContext.Provider value={home.live ? projectPin : null}>
+                <ChatHostContext.Provider value={scoutWindow.host}>{stage}</ChatHostContext.Provider>
+              </ToolHoldPinContext.Provider>
             </div>
           </div>
           {panelShown && docked ? panel(false) : null}
@@ -571,6 +611,7 @@ function useCtoLiveStateUnder(bridge: ReturnType<typeof createBotCtoBridge> | nu
 function BotHeaderPill({
   bot,
   home,
+  scoutWindow,
   statusPhrase,
   avatarState,
   playKey,
@@ -582,6 +623,7 @@ function BotHeaderPill({
 }: {
   bot: BotSummary;
   home: BotHomeView;
+  scoutWindow: ScoutWindow;
   statusPhrase: string | null;
   avatarState: BotAvatarState;
   playKey: string;
@@ -613,6 +655,7 @@ function BotHeaderPill({
         ) : null}
       </div>
       <div className="ade-cto-header-actions">
+        <ScoutHeaderControls scout={scoutWindow} />
         <button
           type="button"
           className="kit-icon-btn ade-cto-header-btn"

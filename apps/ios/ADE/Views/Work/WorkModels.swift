@@ -751,6 +751,8 @@ struct WorkUsageSummary: Hashable {
 }
 
 struct WorkContextUsageViewModel: Equatable {
+  /// Only an exact occupancy can qualify a chat for idle compaction.
+  var isContextSnapshot: Bool = false
   var compactAtTokens: Int? = nil
   var compactAtSource: String? = nil
   var provider: String
@@ -2474,6 +2476,9 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// span, or a merged activity phase), which draws plain `Thought`. Stamped
   /// after the cards are built (`workStampReasoningDurations`).
   var thoughtSeconds: Int? = nil
+  /// `kind == "error"`: the chat's model can't go on, so the card offers the
+  /// model picker (desktop "Switch model").
+  var offersModelSwitch = false
 
   init(
     id: String,
@@ -2954,6 +2959,13 @@ struct WorkChatEnvelope: Identifiable, Equatable {
 }
 
 enum WorkChatEvent: Equatable {
+  var startsNewProviderContext: Bool {
+    guard case .systemNotice(let kind, _, _, _, _) = self else { return false }
+    return kind == AgentChatNoticeKind.modelHandoff.rawValue
+      || kind == "conversation_reset"
+      || kind == AgentChatNoticeKind.ctoContextRefreshed.rawValue
+  }
+
   case userMessage(text: String, attachments: [AgentChatFileRef]?, turnId: String?, steerId: String?, deliveryState: String?, processed: Bool?)
   case userMessageResolution(
     steerId: String,

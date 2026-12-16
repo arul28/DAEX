@@ -226,6 +226,10 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
  * - `github_claimed`: this account's GitHub account now holds its free plan.
  * - `card_unlock_started`: the person opened the card page (no charge) for a too-new GitHub account.
  * - `card_unlocked`: a card saved with no charge unlocked a too-new GitHub account.
+ * - `card_refused`: the card was saved, but it already unlocked another account or is blocked.
+ * - `card_unlock_incomplete`: the card page was left, or its bank check failed, with no card saved (seen by the
+ *   Stripe backstop, an hour or more later; dated when the page opened).
+ * - `card_unlock_not_succeeded`: the card page finished, but Stripe didn't save the card.
  * Free's Small with sponsored cards (`sponsoredSmall.ts`), counted only when a Small computer's rate moved:
  * - `small_lapsed`: its yes had no US look for 7 days, so its Small computers went on credits (the minute
  *   tick, or a switch or test-plan change that re-rated them).
@@ -236,6 +240,7 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
 export type CloudFreePlanStep =
   | "claimed" | "restored" | "refused" | "id_unreadable" | "unclaimed_use"
   | "github_missing" | "github_too_new" | "github_used" | "github_check_failed" | "github_released" | "github_claimed" | "card_unlock_started" | "card_unlocked"
+  | "card_refused" | "card_unlock_incomplete" | "card_unlock_not_succeeded"
   | "small_lapsed" | "small_restored";
 
 /** One `ade_cloud_free_plan` per account, step and day. The computer's id is never sent. */
@@ -496,10 +501,11 @@ export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_li
  * - `gate`: a rule before any limit (switch, GitHub lock, yes, watcher, country);
  * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
  * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
- * - `daily`: the account's day (`free_models_limit`, a 403);
+ * - `daily`: the account's daily bar is used up (`free_models_limit`, a 403);
+ * - `gravity_daily`: the account's day at Gravity is used up, for a person whose yes names only Gravity (a 403);
  * - `upstream`: Gravity or the paid fallback refused or failed (with `upstream`).
  */
-export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "upstream";
+export type FreeModelsRefusalScope = "gate" | "paused" | "slowed" | "account_minute" | "global_minute" | "daily" | "gravity_daily" | "upstream";
 
 export type FreeModelsRefusalEvent = {
   code: FreeModelsRefusalCode;
@@ -556,6 +562,33 @@ export function captureFreeModelsRefusal(
         scope: event.scope,
         ...(event.upstream ? { upstream: event.upstream } : {}),
         ...(event.plan ? { plan: event.plan } : {}),
+        $geoip_disable: true,
+      },
+    });
+  })());
+}
+
+/** An account's daily bar crossed a step (`freeModelsBar.ts`). `topModel` is a DAEX Free Model's alias. */
+export type FreeModelsBarEvent = { percent: 50 | 80 | 100; day: string; plan?: CloudPlanId; topModel?: string };
+
+/**
+ * One `ade_free_models_bar` per account, UTC day and step: how many people
+ * come near the end of their day, on which plan and with which model. Closed
+ * values only: never money, a chat or an address.
+ */
+export function captureFreeModelsBar(env: AnalyticsEnv, waitUntil: CloudWaitUntil, userId: string, event: FreeModelsBarEvent, now: number): void {
+  if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+  hold(waitUntil, (async () => {
+    await sendAnalyticsEvent(env, {
+      event: "ade_free_models_bar",
+      distinct_id: await accountDistinctId(userId),
+      uuid: await uuidFromSeed(`ade-free-models-bar-v1:${userId}:${event.day}:${event.percent}`),
+      timestamp: new Date(now).toISOString(),
+      properties: {
+        client: "account",
+        percent_used: event.percent,
+        ...(event.plan ? { plan: event.plan } : {}),
+        ...(event.topModel ? { top_model: event.topModel } : {}),
         $geoip_disable: true,
       },
     });

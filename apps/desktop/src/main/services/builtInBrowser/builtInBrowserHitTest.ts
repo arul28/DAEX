@@ -661,9 +661,10 @@ export function createBrowserFocusedFrameInput(deps: BrowserFocusedFrameInputDep
    * cross-site frame's when an unfocused tab's focus is inside one, otherwise
    * undefined (the tab's own). Hold the tab's debugger around this call.
    */
-  const withInputSession = async <T>(wc: WebContents, send: (sessionId: string | undefined) => Promise<T>): Promise<T> => {
+  const withInputSession = async <T>(wc: WebContents, send: (sessionId: string | undefined) => Promise<T>, inspectFocus = false): Promise<T> => {
     const focused = typeof wc.isFocused === "function" ? wc.isFocused() : false;
-    if (focused) return send(undefined);
+    // The top session routes keystrokes when focused but cannot inspect a cross-origin child document.
+    if (focused && !inspectFocus) return send(undefined);
     const attached: string[] = [];
     try {
       const sessionId = await searchFrameWithinDeadline(

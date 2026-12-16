@@ -1,4 +1,4 @@
-import { ADE_FREE_MODELS } from "../../../desktop/src/shared/adeFreeModels";
+import { ADE_FREE_MODELS, adeFreeModelById, callerKnowsAdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import { freeModelEntry, getFreeModelDefaultIds, pickFreeDefaultModelId } from "../../../desktop/src/shared/freeModels";
 import { modelOnlyRunsInOpenCode } from "../../../desktop/src/shared/harnessRoutes";
 import {
@@ -12,8 +12,10 @@ import {
   type ModelDescriptor,
 } from "../../../desktop/src/shared/modelRegistry";
 import { readNewestSnapshot } from "../modelRegistry";
-import { CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
+import { CLOUD_KNOWN_FREE_MODELS_QUERY, CLOUD_MODELS_FREE_QUERY, CLOUD_REMOTE_SIGN_IN, type CloudCatalogModel, type CloudCatalogProvider, type CloudModelCatalog } from "./contract";
+import { offeredFreeModels } from "./freeModels";
 import type { GravityEnv } from "./gravity";
+import { readCloudSettings } from "./settings";
 import { inferenceReaches, inferenceSwitch } from "./sponsoredSwitch";
 import { fail, json } from "./http";
 import { reportCloudFailure, type CloudDb } from "./store";
@@ -34,7 +36,7 @@ import { reportCloudFailure, type CloudDb } from "./store";
  * `?freeModels=1` (`CLOUD_MODELS_FREE_QUERY`) gets free rows: an app released
  * before them gets the list it always had, with nothing it can't run. Of
  * those, the DAEX Free Models rows come only while their switch reaches the
- * account; a client still shows them only when the account state has `freeModels`.
+ * account, and only the ones the client names (`CLOUD_KNOWN_FREE_MODELS_QUERY`); a client still shows them only when the account state has `freeModels`.
  * Free rows need no sign-in: Zen's need no key, and ADE Free Models run on
  * the account's own sign-in.
  */
@@ -150,24 +152,44 @@ export async function cloudModelCatalog(env: CloudDb, freeRows: FreeRows, now = 
   return built.catalogs[freeRows];
 }
 
+/**
+ * The list without the DAEX Free Models the account isn't offered (`offered`),
+ * or the client doesn't know: it would show one as any other model, with no
+ * consent step.
+ */
+function withKnownFreeModels(catalog: CloudModelCatalog, knownAliases: string | null, offered: ReadonlySet<string>): CloudModelCatalog {
+  const known = (model: CloudCatalogModel): boolean => {
+    const free = adeFreeModelById(model.id);
+    return !free || (offered.has(free.alias) && callerKnowsAdeFreeModel(free, knownAliases));
+  };
+  if (catalog.providers.every((provider) => provider.models.every(known))) return catalog;
+  const providers = catalog.providers.map((provider) => ({ ...provider, models: provider.models.filter(known) }));
+  return { version: versionOf(providers), providers };
+}
+
 /** `GET /cloud/models`: free rows only for a client that knows them, DAEX Free Models only where their switch reaches. */
 export async function handleCloudModels(request: Request, env: GravityEnv, userId: string): Promise<Response> {
   if (request.method !== "GET") return fail("not_found", "DAEX Cloud has no such route.", 404);
-  const knowsFree = new URL(request.url).searchParams.get(CLOUD_MODELS_FREE_QUERY) === "1";
-  const freeRows: FreeRows = knowsFree ? await freeRowsFor(env, userId) : "none";
-  return json(await cloudModelCatalog(env, freeRows));
+  const query = new URL(request.url).searchParams;
+  const knowsFree = query.get(CLOUD_MODELS_FREE_QUERY) === "1";
+  const { freeRows, offered } = knowsFree ? await freeRowsFor(env, userId) : { freeRows: "none" as const, offered: NONE_OFFERED };
+  return json(withKnownFreeModels(await cloudModelCatalog(env, freeRows), query.get(CLOUD_KNOWN_FREE_MODELS_QUERY), offered));
 }
+
+const NONE_OFFERED: ReadonlySet<string> = new Set();
 
 /**
  * Zen's free rows always, and the DAEX Free Models while their switch
  * reaches the account. A switch that can't be read lists no DAEX Free Models:
  * the list still answers, with nothing the server would then refuse.
  */
-async function freeRowsFor(env: GravityEnv, userId: string): Promise<FreeRows> {
+async function freeRowsFor(env: GravityEnv, userId: string): Promise<{ freeRows: FreeRows; offered: ReadonlySet<string> }> {
   try {
-    return (await inferenceReaches(env, userId, await inferenceSwitch(env))) ? "all" : "zen";
+    const settings = await readCloudSettings(env);
+    if (!(await inferenceReaches(env, userId, await inferenceSwitch(env, settings)))) return { freeRows: "zen", offered: NONE_OFFERED };
+    return { freeRows: "all", offered: new Set((await offeredFreeModels(env, userId, settings, Date.now())).map((model) => model.alias)) };
   } catch (error) {
     reportCloudFailure("cloud.models.free_switch_unreadable", { message: error instanceof Error ? error.message : "unknown" });
-    return "zen";
+    return { freeRows: "zen", offered: NONE_OFFERED };
   }
 }

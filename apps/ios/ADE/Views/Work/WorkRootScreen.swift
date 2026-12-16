@@ -337,6 +337,10 @@ struct WorkRootSyncInputs: Equatable {
       && sync.canInvokeRemoteAction("chat.startCrossMachineHandoff")
     autoHandoffAvailable = sync.autoHandoffRulesAvailable && sync.canInvokeRemoteAction("automations.saveDraft")
     primaryListsWork = sync.focusedMachineListsWork
+    #if DEBUG
+    // The fixture owns the local rows even without a paired computer.
+    if WorkRootPreviewFixture.active != nil { primaryListsWork = true }
+    #endif
     cloudWakeFailureKey = sync.anyCloudWakeFailure?.fleetKey
     cloudWakeFailureMessage = sync.anyCloudWakeFailure?.message
     // Every paired machine with a copy whose work lists: live, reconnecting,
@@ -1544,7 +1548,94 @@ struct WorkRootListScreen: View, Equatable {
     }
   }
 
+  private func workHydrationNotice(listEmpty: Bool) -> SyncDomainFailureNotice? {
+    return inputs.hostUnreachable || inputs.suppressHydrationNotices
+      ? nil
+      : adeVisibleHydrationNotice(
+        inputs.workStatus.inlineHydrationFailureNotice(for: .work),
+        statusError: inputs.workStatus.lastError,
+        connecting: inputs.hostConnecting,
+        hasVisibleRows: !listEmpty
+      )
+  }
+
+  private var workLoadError: String? {
+    inputs.workStatus.phase == .ready && !inputs.hostUnreachable ? errorMessage : nil
+  }
+
+  @ViewBuilder
+  private var workReadFailures: some View {
+    // With no computer connected too: this read goes to the account server.
+    if cloudReadFailed {
+      workLoadFailure(
+        title: Brand.cloudName,
+        message: "\(Brand.name) couldn't read your machines and \(Brand.cloudName) computers, so a new one may be missing."
+      ) { Task { await refreshFromPullGesture() } }
+    }
+
+    if let loadError = workLoadError {
+      workLoadFailure(title: "Work view error", message: loadError) {
+        Task { await reload(refreshRemote: true) }
+      }
+    }
+  }
+
+  private var workEmptyChats: some View {
+    ADEEmptyStateView(
+      symbol: inputs.isLive ? "bubble.left.and.bubble.right" : "terminal",
+      title: workSessionEmptyStateTitle(status: selectedStatus, searchText: searchText, hasFilters: hasActiveFilters),
+      message: workSessionEmptyStateMessage(
+        status: selectedStatus,
+        searchText: searchText,
+        hasFilters: hasActiveFilters,
+        isLive: inputs.isLive,
+        cloudOnly: AccountService.shared.isSignedIn && !syncService.accountHasOwnComputer(AccountService.shared.machines)
+      ),
+      centered: true
+    ) {
+      if hasActiveFilters {
+        // The rows exist; a filter hides them. Offer the way back.
+        Button {
+          withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { clearWorkFilters() }
+        } label: {
+          Text("Clear filters").frame(minHeight: 44)
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+      } else {
+        Button {
+          pushNewChatRoute()
+        } label: {
+          Text("New chat").frame(minHeight: 44)
+        }
+        .buttonStyle(ADEKitButtonStyle(prominent: true))
+        .disabled(!canStartNewChat)
+      }
+    }
+  }
+
+  @ViewBuilder
   private var duoBoardContent: some View {
+    let empty = displaySessions.isEmpty
+    let notice = workHydrationNotice(listEmpty: empty)
+    if isLoadingSkeleton && sessions.isEmpty && optimisticSessions.isEmpty {
+      ADECardSkeleton(rows: 3).padding()
+    } else {
+      VStack(spacing: 0) {
+        if let notice {
+          ADEFlatInlineNotice(notice: notice, retry: { Task { await reload(refreshRemote: true) } })
+            .padding(.horizontal, 16)
+        }
+        workReadFailures
+        if !empty {
+          duoBoardCards
+        } else if notice == nil && !cloudReadFailed && workLoadError == nil {
+          workEmptyChats.padding()
+        }
+      }
+    }
+  }
+
+  private var duoBoardCards: some View {
     let topLevel = displaySessions.filter { sessionPresentation.topLevelDisplaySessionIds.contains($0.id) }
     let board = duoWorkBoardColumns(
       sessions: topLevel,
@@ -2332,17 +2423,9 @@ struct WorkRootListScreen: View, Equatable {
   }
 
   private func workList(proxy: ScrollViewProxy, duoColumn: Bool = false) -> some View {
-    let loadError = inputs.workStatus.phase == .ready && !inputs.hostUnreachable ? errorMessage : nil
     let launches = listedCloudLaunchEntries
     let listEmpty = displaySessions.isEmpty && launches.isEmpty
-    let hydrationNotice = inputs.hostUnreachable || inputs.suppressHydrationNotices
-      ? nil
-      : adeVisibleHydrationNotice(
-        inputs.workStatus.inlineHydrationFailureNotice(for: .work),
-        statusError: inputs.workStatus.lastError,
-        connecting: inputs.hostConnecting,
-        hasVisibleRows: !listEmpty
-      )
+    let hydrationNotice = workHydrationNotice(listEmpty: listEmpty)
     let rows = List {
         if isLoadingSkeleton && sessions.isEmpty && optimisticSessions.isEmpty {
           ForEach(0..<3, id: \.self) { _ in
@@ -2401,51 +2484,10 @@ struct WorkRootListScreen: View, Equatable {
             .listRowSeparator(.hidden)
           }
 
-          // With no computer connected too: this read goes to the account server.
-          if cloudReadFailed {
-            workLoadFailure(
-              title: Brand.cloudName,
-              message: "\(Brand.name) couldn't read your machines and \(Brand.cloudName) computers, so a new one may be missing."
-            ) { Task { await refreshFromPullGesture() } }
-          }
+          workReadFailures
 
-          if let loadError {
-            workLoadFailure(title: "Work view error", message: loadError) {
-              Task { await reload(refreshRemote: true) }
-            }
-          }
-
-          if listEmpty && hydrationNotice == nil && !cloudReadFailed && loadError == nil {
-            ADEEmptyStateView(
-              symbol: inputs.isLive ? "bubble.left.and.bubble.right" : "terminal",
-              title: workSessionEmptyStateTitle(status: selectedStatus, searchText: searchText, hasFilters: hasActiveFilters),
-              message: workSessionEmptyStateMessage(
-                status: selectedStatus,
-                searchText: searchText,
-                hasFilters: hasActiveFilters,
-                isLive: inputs.isLive,
-                cloudOnly: AccountService.shared.isSignedIn && !syncService.accountHasOwnComputer(AccountService.shared.machines)
-              ),
-              centered: true
-            ) {
-              if hasActiveFilters {
-                // The rows exist; a filter hides them. Offer the way back.
-                Button {
-                  withAnimation(reduceMotion ? nil : .snappy(duration: 0.18)) { clearWorkFilters() }
-                } label: {
-                  Text("Clear filters").frame(minHeight: 44)
-                }
-                .buttonStyle(ADEKitButtonStyle(prominent: true))
-              } else {
-                Button {
-                  pushNewChatRoute()
-                } label: {
-                  Text("New chat").frame(minHeight: 44)
-                }
-                .buttonStyle(ADEKitButtonStyle(prominent: true))
-                .disabled(!canStartNewChat)
-              }
-            }
+          if listEmpty && hydrationNotice == nil && !cloudReadFailed && workLoadError == nil {
+            workEmptyChats
             .listRowInsets(EdgeInsets(top: 24, leading: 16, bottom: 16, trailing: 16))
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)

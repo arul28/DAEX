@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { laneOnMachineKey } from "../../lib/chatMachineRouting";
 import { H264StreamView } from "../device/H264StreamView";
 import { isWebCodecsAvailable } from "../device/h264StreamPlayer";
 import { macDesktopWebApi } from "../chat/macDesktopWebStream";
@@ -20,7 +21,12 @@ import { useMacDesktopWebLiveView } from "../chat/useMacDesktopWebLiveView";
  * sentence is what shows.
  */
 export function BotScreenWebView({ botId, pin }: { botId: string; pin: OpenProjectBinding }) {
-  const live = useMacDesktopWebLiveView({ laneId: botId, runtimePin: pin, enabled: true });
+  const live = useMacDesktopWebLiveView({
+    laneId: botId,
+    runtimePin: pin,
+    laneKey: laneOnMachineKey(pin, null, botId),
+    enabled: true,
+  });
   const api = macDesktopWebApi();
   const supported = api?.supportsLiveStream?.(pin) === true && isWebCodecsAvailable();
   const [stopping, setStopping] = useState(false);

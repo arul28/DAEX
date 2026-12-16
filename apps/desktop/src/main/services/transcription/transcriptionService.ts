@@ -1,3 +1,4 @@
+import { MAX_DICTATION_PREVIEW_SAMPLES, type DictationPreview } from "../../../shared/voiceCapture";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -10,6 +11,13 @@ import {
   loadGlossary,
   type PreparedGlossary,
 } from "./dictationCleanup";
+import {
+  createPersistentTranscriber,
+  isUnsupportedCpuExit,
+  PERSISTENT_MAX_SAMPLES,
+  PersistentTranscriberError,
+  type PersistentWorkerConfig,
+} from "./persistentTranscriber";
 import {
   DEFAULT_SPEECH_MODEL_BYTES,
   type DownloadProgress,
@@ -31,6 +39,12 @@ import {
  *
  * Calls are serialized: only one transcribe process runs at a time (mirroring the
  * single-flight queue style of `services/jobs/jobEngine.ts`).
+ *
+ * Warm worker: the same binary also runs as a long-lived worker
+ * (`transcribe-cli --ade-server`, see persistentTranscriber.ts) that keeps the
+ * model loaded. `prepare` starts it, `preview` transcribes partial audio on it
+ * only when it is loaded and idle, and `transcribe` uses it first and falls
+ * back to the one-shot CLI above whenever the worker is missing or fails.
  *
  * Distribution note: the transcribe-cli BINARY is bundled under the packaged app's
  * `resources/whisper/` (small). The ~464 MB MODEL is NOT bundled — it is
@@ -93,6 +107,13 @@ export type TranscriptionService = {
    * download failure. A failed warm-up does not fail the install.
    */
   downloadModel: (onProgress?: (p: ModelInstallProgress) => void) => Promise<void>;
+  /**
+   * Return immediately if the worker cannot accept a preview. Normal startup
+   * and contention are not IPC errors.
+   */
+  preview?: (pcm: Int16Array | Float32Array) => Promise<DictationPreview>;
+  /** Start loading the warm worker in the background and keep it loaded. */
+  prepare?: () => void;
   dispose: () => void;
 };
 
@@ -107,6 +128,31 @@ const MIN_SAMPLE_RATE = 8_000;
 const MAX_SAMPLE_RATE = 48_000;
 const DEFAULT_TRANSCRIBE_PROCESS_TIMEOUT_MS = 5 * 60_000;
 const WARMUP_AUDIO_SECONDS = 0.5;
+// Warm worker defaults; each has an ADE_SPEECH_* override (see readPositiveIntEnv).
+const DEFAULT_WORKER_IDLE_MS = 5 * 60_000;
+const DEFAULT_WORKER_LOAD_TIMEOUT_MS = 2 * 60_000;
+const DEFAULT_WORKER_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_PREVIEW_TIMEOUT_MS = 20_000;
+// A worker request gets this much time plus the audio's own length (capped by
+// the process timeout), so a wedged worker falls back to the CLI quickly.
+const WORKER_REQUEST_BASE_TIMEOUT_MS = 30_000;
+
+function readPositiveIntEnv(name: string, fallback: number): number {
+  const configured = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(configured) && configured > 0 ? configured : fallback;
+}
+
+/** 16-bit samples scale by 1/32768, as the CLI's WAV reader does. */
+function toFloat32(pcm: Int16Array | Float32Array): Float32Array {
+  if (pcm instanceof Float32Array) {
+    const out = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i += 1) out[i] = Math.max(-1, Math.min(1, pcm[i]!));
+    return out;
+  }
+  const out = new Float32Array(pcm.length);
+  for (let i = 0; i < pcm.length; i += 1) out[i] = pcm[i]! / 32768;
+  return out;
+}
 
 function transcribeBinaryPath(engineDir: string): string {
   const exeSuffix = process.platform === "win32" ? ".exe" : "";
@@ -130,22 +176,8 @@ function isFile(filePath: string): boolean {
   }
 }
 
-// Windows NTSTATUS for an illegal instruction, as an unsigned 32-bit exit code.
-const STATUS_ILLEGAL_INSTRUCTION = 0xc000001d;
-
-/**
- * The binary targets AVX2 on x86-64, so an older CPU dies on its first vector
- * instruction: SIGILL on macOS/Linux, STATUS_ILLEGAL_INSTRUCTION on Windows.
- */
-function isUnsupportedCpuExit(exitCode: number | null, signal: NodeJS.Signals | null): boolean {
-  return signal === "SIGILL" || (exitCode != null && exitCode >>> 0 === STATUS_ILLEGAL_INSTRUCTION);
-}
-
 function resolveTranscribeProcessTimeoutMs(): number {
-  const configured = Number.parseInt(process.env.ADE_SPEECH_PROCESS_TIMEOUT_MS ?? "", 10);
-  return Number.isFinite(configured) && configured > 0
-    ? configured
-    : DEFAULT_TRANSCRIBE_PROCESS_TIMEOUT_MS;
+  return readPositiveIntEnv("ADE_SPEECH_PROCESS_TIMEOUT_MS", DEFAULT_TRANSCRIBE_PROCESS_TIMEOUT_MS);
 }
 
 function validateSampleRate(sampleRate: number): number {
@@ -292,6 +324,17 @@ export function createTranscriptionService({
   let queueTail: Promise<unknown> = Promise.resolve();
 
   let modelDownloadPromise: Promise<void> | null = null;
+  // Final transcriptions queued or running; previews stand aside for them.
+  let activeTranscribes = 0;
+
+  // ADE_SPEECH_WORKER=0 turns the warm worker off (one-shot CLI only).
+  const workerEnabled = process.env.ADE_SPEECH_WORKER !== "0";
+  const worker = createPersistentTranscriber({
+    logger,
+    idleUnloadMs: readPositiveIntEnv("ADE_SPEECH_WORKER_IDLE_MS", DEFAULT_WORKER_IDLE_MS),
+    loadTimeoutMs: readPositiveIntEnv("ADE_SPEECH_WORKER_LOAD_TIMEOUT_MS", DEFAULT_WORKER_LOAD_TIMEOUT_MS),
+    failureCooldownMs: readPositiveIntEnv("ADE_SPEECH_WORKER_COOLDOWN_MS", DEFAULT_WORKER_COOLDOWN_MS),
+  });
 
   const resolveBinary = (): string | null => {
     const binaryPath = transcribeBinaryPath(engineDir);
@@ -302,6 +345,26 @@ export function createTranscriptionService({
     // A truncated file does not count, so the UI offers the download again.
     if (isSpeechModelInstalled(runtimeModelDir)) return speechModelPath(runtimeModelDir);
     return isSpeechModelInstalled(engineDir) ? speechModelPath(engineDir) : null;
+  };
+
+  const workerConfig = (status: TranscriptionStatus): PersistentWorkerConfig | null => {
+    if (!workerEnabled || disposed || !status.binaryPath || !status.modelPath) return null;
+    return { binaryPath: status.binaryPath, modelPath: status.modelPath, threads: resolveTranscribeThreads() };
+  };
+
+  const finishTranscript = (raw: string, startedAt: number, via: "worker" | "cli" | "preview"): TranscriptionResult => {
+    const trimmed = raw.trim();
+    const preparedGlossary = glossary ?? loadGlossary({ isPackaged, resourcesPath });
+    const cleaned = cleanTranscript(trimmed, preparedGlossary);
+    if (via !== "preview") {
+      logger.info("transcription.done", {
+        via,
+        durationMs: Date.now() - startedAt,
+        rawLength: trimmed.length,
+        cleanedLength: cleaned.length,
+      });
+    }
+    return { raw: trimmed, cleaned };
   };
 
   const getStatus = (): TranscriptionStatus => {
@@ -481,6 +544,28 @@ export function createTranscriptionService({
     }
 
     const sampleRate = validateSampleRate(options?.sampleRate ?? TARGET_SAMPLE_RATE);
+
+    // Warm worker first (it only takes 16 kHz audio); any failure falls back to
+    // the one-shot CLI below, which reports real errors as before.
+    const config = workerConfig(status);
+    if (config && sampleRate === TARGET_SAMPLE_RATE && pcm.length <= PERSISTENT_MAX_SAMPLES && worker.isAvailable()) {
+      const startedAt = Date.now();
+      const audioMs = (pcm.length / TARGET_SAMPLE_RATE) * 1000;
+      const timeoutMs = Math.min(resolveTranscribeProcessTimeoutMs(), WORKER_REQUEST_BASE_TIMEOUT_MS + audioMs);
+      try {
+        const raw = await worker.run(config, toFloat32(pcm), timeoutMs);
+        return finishTranscript(raw, startedAt, "worker");
+      } catch (error) {
+        if (disposed) {
+          throw new TranscriptionError("transcribe_failed", "Transcription service has been disposed.");
+        }
+        logger.warn("transcription.worker_fallback", {
+          durationMs: Date.now() - startedAt,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+
     fs.mkdirSync(tmpDir, { recursive: true });
     const wavPath = path.join(tmpDir, `${randomUUID()}.wav`);
     pendingTempFiles.add(wavPath);
@@ -488,15 +573,8 @@ export function createTranscriptionService({
     try {
       fs.writeFileSync(wavPath, pcmToWavBuffer(pcm, sampleRate));
       const startedAt = Date.now();
-      const raw = (await runTranscribe(status.binaryPath, status.modelPath, wavPath)).trim();
-      const preparedGlossary = glossary ?? loadGlossary({ isPackaged, resourcesPath });
-      const cleaned = cleanTranscript(raw, preparedGlossary);
-      logger.info("transcription.done", {
-        durationMs: Date.now() - startedAt,
-        rawLength: raw.length,
-        cleanedLength: cleaned.length,
-      });
-      return { raw, cleaned };
+      const raw = await runTranscribe(status.binaryPath, status.modelPath, wavPath);
+      return finishTranscript(raw, startedAt, "cli");
     } finally {
       cleanupTempFile(wavPath);
     }
@@ -530,10 +608,17 @@ export function createTranscriptionService({
     options?: { sampleRate?: number },
   ): Promise<TranscriptionResult> => {
     // Serialize: append to the queue tail so only one transcribe-cli runs at a time.
+    activeTranscribes += 1;
     const run = queueTail.then(
       () => transcribeNow(pcm, options),
       () => transcribeNow(pcm, options),
     );
+    // Registered before any caller's handlers, so a preview sent right after
+    // this call settles already sees the count drop.
+    const settled = () => {
+      activeTranscribes -= 1;
+    };
+    void run.then(settled, settled);
     // Keep the tail resolved (never rejected) so a failed call doesn't poison the queue.
     queueTail = run.then(
       () => undefined,
@@ -542,12 +627,48 @@ export function createTranscriptionService({
     return run;
   };
 
+  const preview = async (pcm: Int16Array | Float32Array): Promise<DictationPreview> => {
+    if (!pcm?.length) throw new TranscriptionError("empty_audio", "No audio was captured.");
+    if (disposed || !worker.isAvailable() || pcm.length > MAX_DICTATION_PREVIEW_SAMPLES) return { retry: false };
+    if (activeTranscribes > 0) return { retry: true };
+    const status = getStatus();
+    const config = workerConfig(status);
+    if (!status.installed || !config) return { retry: false };
+    const startedAt = Date.now();
+    const timeoutMs = readPositiveIntEnv("ADE_SPEECH_PREVIEW_TIMEOUT_MS", DEFAULT_PREVIEW_TIMEOUT_MS);
+    try {
+      const raw = await worker.tryRun(config, toFloat32(pcm), timeoutMs);
+      return finishTranscript(raw, startedAt, "preview");
+    } catch (error) {
+      if (!(error instanceof PersistentTranscriberError)) throw error;
+      if (error.kind === "unavailable" && worker.isAvailable()) {
+        void worker.ensureReady(config).catch(() => {});
+      }
+      return { retry: worker.isAvailable() };
+    }
+  };
+
+  const prepare = (): void => {
+    if (disposed) return;
+    const config = workerConfig(getStatus());
+    if (!config || !worker.isAvailable()) return;
+    worker.touch();
+    worker.ensureReady(config).catch((error: unknown) => {
+      logger.warn("transcription.worker_prepare_failed", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
+  };
+
   return {
     transcribe,
     getStatus,
     downloadModel,
+    preview,
+    prepare,
     dispose() {
       disposed = true;
+      worker.dispose();
       for (const child of activeChildren) {
         try {
           child.kill();

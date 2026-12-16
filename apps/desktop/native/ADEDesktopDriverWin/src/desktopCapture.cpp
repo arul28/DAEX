@@ -32,12 +32,17 @@ struct CloseCapture {
 // shared seat, or return one output as though it were the virtual desktop.
 class DesktopCapture {
  public:
-  bool read(HMONITOR monitor, int width, int height, Frame& next, bool& reused, Json& metrics);
+  // `dirty`/`dirtyValid`: DXGI's dirty and move-destination rectangles for
+  // `next`, against the previous duplicated frame. Invalid on the first frame
+  // after (re)initialising and on every fallback.
+  bool read(HMONITOR monitor, int width, int height, Frame& next, bool& reused, Json& metrics,
+            std::vector<RECT>& dirty, bool& dirtyValid);
 
  private:
   bool init(HMONITOR monitor);
   bool copy(ID3D11Texture2D* texture, int width, int height, Frame& next);
   bool graphicsCapture(HMONITOR monitor, int width, int height, Frame& next);
+  bool frameMetadata(const DXGI_OUTDUPL_FRAME_INFO& info, std::vector<RECT>& dirty);
 
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
@@ -50,7 +55,10 @@ class DesktopCapture {
 
 StillCapture::StillCapture() = default;
 StillCapture::~StillCapture() = default;
-void StillCapture::resetDesktop() { desktop.reset(); }
+void StillCapture::resetDesktop() {
+  desktop.reset();
+  nextDirtyValid = false;
+}
 
 bool DesktopCapture::init(HMONITOR monitor) {
   monitor_ = monitor;
@@ -130,7 +138,35 @@ bool DesktopCapture::graphicsCapture(HMONITOR monitor, int width, int height, Fr
   }
 }
 
-bool DesktopCapture::read(HMONITOR monitor, int width, int height, Frame& next, bool& reused, Json& metrics) {
+// The rectangles DXGI says changed since the previous AcquireNextFrame: every
+// dirty rectangle and every move's destination (a move's source is unchanged).
+bool DesktopCapture::frameMetadata(const DXGI_OUTDUPL_FRAME_INFO& info, std::vector<RECT>& dirty) {
+  dirty.clear();
+  if (!info.TotalMetadataBufferSize) return false;
+  std::vector<uint8_t> buffer(info.TotalMetadataBufferSize);
+  UINT moveBytes = 0, dirtyBytes = 0;
+  if (FAILED(duplication_->GetFrameMoveRects(info.TotalMetadataBufferSize,
+                                             reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(buffer.data()), &moveBytes))) {
+    return false;
+  }
+  const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(buffer.data());
+  for (UINT i = 0; i < moveBytes / sizeof(DXGI_OUTDUPL_MOVE_RECT); ++i) dirty.push_back(moves[i].DestinationRect);
+  // Dirty rectangles follow the moves in the same buffer, RECT-aligned.
+  const UINT offset = (moveBytes + alignof(RECT) - 1) / alignof(RECT) * alignof(RECT);
+  if (offset > info.TotalMetadataBufferSize ||
+      FAILED(duplication_->GetFrameDirtyRects(info.TotalMetadataBufferSize - offset,
+                                              reinterpret_cast<RECT*>(buffer.data() + offset), &dirtyBytes))) {
+    dirty.clear();
+    return false;
+  }
+  const auto* rects = reinterpret_cast<const RECT*>(buffer.data() + offset);
+  dirty.insert(dirty.end(), rects, rects + dirtyBytes / sizeof(RECT));
+  return true;
+}
+
+bool DesktopCapture::read(HMONITOR monitor, int width, int height, Frame& next, bool& reused, Json& metrics,
+                          std::vector<RECT>& dirty, bool& dirtyValid) {
+  dirtyValid = false;
   if (monitor != monitor_ || (!duplication_ && nowMs() >= retryAt_)) {
     *this = {};
     if (!init(monitor)) retryAt_ = nowMs() + 10'000;
@@ -156,6 +192,8 @@ bool DesktopCapture::read(HMONITOR monitor, int width, int height, Frame& next, 
       ComPtr<ID3D11Texture2D> texture;
       if (info.LastPresentTime.QuadPart && SUCCEEDED(resource.As(&texture)) &&
           copy(texture.Get(), width, height, next)) {
+        // The first frame after (re)initialising has nothing to compare to.
+        dirtyValid = haveFrame_ && frameMetadata(info, dirty);
         haveFrame_ = true;
         return true;
       }
@@ -180,12 +218,16 @@ bool DesktopCapture::read(HMONITOR monitor, int width, int height, Frame& next, 
 }
 
 bool StillCapture::screen(const RECT& area, bool cursor, bool& reused, Json& metrics, std::string& error) {
+  nextDirtyValid = false;
   HMONITOR monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONULL);
   MONITORINFO info = {sizeof(info)};
   if (!cursor && monitor && GetMonitorInfoW(monitor, &info) && EqualRect(&area, &info.rcMonitor)) {
     if (!desktop) desktop = std::make_unique<DesktopCapture>();
     metrics["captureBackend"] = "dxgi";
-    if (desktop->read(monitor, area.right - area.left, area.bottom - area.top, next, reused, metrics)) return true;
+    if (desktop->read(monitor, area.right - area.left, area.bottom - area.top, next, reused, metrics, nextDirty,
+                      nextDirtyValid)) {
+      return true;
+    }
   } else {
     desktop.reset();
     metrics["fallbackReason"] = cursor ? "cursor" : "geometry";

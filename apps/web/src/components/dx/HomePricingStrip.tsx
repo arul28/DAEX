@@ -3,7 +3,6 @@ import { ArrowRight, Clock3, KeyRound, ShieldCheck } from "lucide-react";
 import { cn } from "../../lib/cn";
 import {
   PRICING_PLANS,
-  cloudComputersPhrase,
   formatCount,
   type PricingPlan,
 } from "../../lib/cloudPricing";
@@ -72,7 +71,7 @@ function CompactPlanCard({ plan, view }: { plan: PricingPlan; view: PricingView 
         </div>
 
         <p className="mt-2 text-[13px] font-medium text-[color:var(--dx-ink-3)] tabular-nums">
-          {formatCount(credits)} credits / mo · {cloudComputersPhrase(plan.computerLimit)}
+          {formatCount(credits)} credits / mo
         </p>
 
         <ul className="mt-3 space-y-2 border-t border-[color:var(--dx-hair)] pt-3 text-[13.5px] text-[color:var(--dx-ink-2)]">

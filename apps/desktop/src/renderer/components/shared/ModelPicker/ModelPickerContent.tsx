@@ -64,6 +64,8 @@ import { familyToolProvider, ProviderToolGate } from "./ProviderToolGate";
 import { useFreeModelsStatus } from "./useFreeModelsStatus";
 import { freeModelEntry, freeModelSourceLabel, isFreeModel } from "../../../../shared/freeModels";
 import { ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, isAdeFreeModelId } from "../../../../shared/adeFreeModels";
+import type { CloudFreeModelsUsage } from "../../../../shared/adeCloud";
+import { FreeModelsDayBar } from "../../usage/FreeModelsDayBar";
 import { useSmartBalanceProviders } from "../../settings/providers/accounts/useProviderInstances";
 import { isImeComposing } from "../../../lib/imeComposition";
 import { useLatestCallback } from "../../../lib/stableIdentity";
@@ -288,6 +290,8 @@ export type ModelPickerContentProps = {
    * only says why.
    */
   adeFreeLock?: AdeFreeRowLock | null;
+  /** The account's day of DAEX Free Models, for the bar on their list. Null: an older server, or none to show. */
+  adeFreeUsage?: CloudFreeModelsUsage | null;
   /**
    * The chat runs where OpenCode is always there (a new chat on ADE Cloud):
    * never "OpenCode needed", and no probe of the picker's machine for free
@@ -341,6 +345,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   runtimePin = null,
   adeFreeModelIds = NO_ADE_FREE_MODELS,
   adeFreeLock = null,
+  adeFreeUsage = null,
   openCodeAssumed = false,
 }: ModelPickerContentProps) {
   // hidePermissionRail is currently a forward-compat hook (see prop docs).
@@ -428,12 +433,12 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const withAdeFreeModels = useCallback(
     (list: readonly ModelDescriptor[]): readonly ModelDescriptor[] => {
       const allowed = new Set(adeFreeModelIds);
-      const out = list.filter((m) => !isAdeFreeModelId(m.id) || allowed.has(m.id));
+      const out = list.filter((m) => !isAdeFreeModelId(m.id));
       if (allowed.size === 0) return out.length === list.length ? list : out;
-      const present = new Set(out.map((m) => m.id));
+      // In the account's order, cheapest first, whatever order the machine listed them in.
+      const listed = new Map(list.filter((m) => allowed.has(m.id)).map((m) => [m.id, m]));
       for (const id of adeFreeModelIds) {
-        if (present.has(id)) continue;
-        const descriptor = getModelById(id);
+        const descriptor = listed.get(id) ?? getModelById(id);
         if (descriptor) out.push(descriptor);
       }
       return out;
@@ -660,8 +665,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     const sorted = sortModelItems(
       pool.map((m) => ({ modelId: m.id, _model: m })),
       { favoriteModelIds: favoriteSet, groupFavorites: true },
-    );
-    return sorted.map((entry) => entry._model);
+    ).map((entry) => entry._model);
+    // DAEX Free Models stay cheapest first: a favorite doesn't move up there.
+    if (selection === "free") return [...pool.filter((m) => isAdeFreeModelId(m.id)), ...sorted.filter((m) => !isAdeFreeModelId(m.id))];
+    return sorted;
   }, [
     harnessesActive,
     searchActive,
@@ -772,6 +779,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     if (providerTabs.length <= 1 || !activeProviderTabKey) return candidateModels;
     return providerTabs.find((tab) => tab.key === activeProviderTabKey)?.models ?? candidateModels;
   }, [activeProviderTabKey, candidateModels, providerTabs]);
+
+  // The Free page on DAEX Free Models: their tab, or the whole page when they are its only source.
+  const showAdeFreeBar = freeActive
+    && (providerTabs.length > 1 ? activeProviderTabKey : providerTabs[0]?.key) === `free:${ADE_FREE_MODELS_SOURCE_ID}`;
 
   const [focusedIndex, setFocusedIndex] = useState(0);
   const focusRowOnNextRenderRef = useRef(false);
@@ -1399,6 +1410,13 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                   </button>
                 );
               })}
+            </div>
+          ) : null}
+
+          {showAdeFreeBar && adeFreeUsage ? (
+            <div className="flex shrink-0 flex-col gap-1 px-3.5 pb-1.5 pt-1">
+              <FreeModelsDayBar usage={adeFreeUsage} />
+              <span className="text-[10px] leading-tight text-muted-fg/60">Cheapest first</span>
             </div>
           ) : null}
 

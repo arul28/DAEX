@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObjec
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { MacDesktopStreamStatus } from "../../../shared/types/macDesktop";
 import type { H264StreamSource, H264StreamStatus } from "../device/h264StreamPlayer";
-import { setMacDesktopFrame } from "./macDesktopFrameStore";
+import { setMacDesktopFrame, type MacDesktopFrameOwner } from "./macDesktopFrameStore";
 import {
   MAC_DESKTOP_LIVE_VIEW_PANE_PRIORITY,
   acquireMacDesktopLiveViewLease,
@@ -144,6 +144,8 @@ export type MacDesktopLiveView = {
 export function useMacDesktopLiveView(args: {
   laneId: string | null;
   runtimePin: OpenProjectBinding | null;
+  /** `laneOnMachineKey` of the lane on the pin's machine: its pictures are filed under it. */
+  laneKey: string | null;
   /** The pane is on screen and the display exists. Nothing starts otherwise. */
   enabled: boolean;
   chatSessionId?: string | null;
@@ -162,7 +164,7 @@ export function useMacDesktopLiveView(args: {
    */
   releaseWhenGivenUp?: boolean;
 }): MacDesktopLiveView {
-  const { laneId, runtimePin } = args;
+  const { laneId, laneKey, runtimePin } = args;
   // The hosted web client has no host-stream bridge (it watches through its own
   // viewer), so here the view stays idle instead of dialing a start that can
   // only reject and retrying it.
@@ -173,6 +175,11 @@ export function useMacDesktopLiveView(args: {
   const priority = args.priority ?? MAC_DESKTOP_LIVE_VIEW_PANE_PRIORITY;
 
   const [url, setUrl] = useState<string | null>(null);
+  /**
+   * Whose screen `url` shows: the lane and the machine that were asked for it.
+   * Kept with the address, because the pin can move before the stream does.
+   */
+  const [pictureOf, setPictureOf] = useState<MacDesktopFrameOwner | null>(null);
   const [reconnectNonce, setReconnectNonce] = useState(0);
   const [status, setStatus] = useState<MacDesktopLiveView["status"]>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -205,7 +212,7 @@ export function useMacDesktopLiveView(args: {
 
   const pinKey = runtimePin?.key ?? null;
   useEffect(() => {
-    if (!holding || !laneId) {
+    if (!holding || !laneId || !laneKey) {
       setOwnsDecoder(false);
       return undefined;
     }
@@ -213,6 +220,7 @@ export function useMacDesktopLiveView(args: {
     // chat, from the service's viewer list.
     const lease = acquireMacDesktopLiveViewLease({
       laneId,
+      laneKey,
       priority,
       chatSessionId,
       runtimePin: pinRef.current,
@@ -223,7 +231,7 @@ export function useMacDesktopLiveView(args: {
       setOwnsDecoder(false);
       lease.release();
     };
-  }, [chatSessionId, holding, laneId, pinKey, priority]);
+  }, [chatSessionId, holding, laneId, laneKey, pinKey, priority]);
 
   const wanted = ownsDecoder && enabled && Boolean(laneId);
   const wantedRef = useRef(wanted);
@@ -445,7 +453,7 @@ export function useMacDesktopLiveView(args: {
     // resets a genuine start owes the surface.
     const slowRestart = slowRestartRef.current;
     slowRestartRef.current = false;
-    if (!ownsDecoder || !enabled || !laneId) {
+    if (!ownsDecoder || !enabled || !laneId || !laneKey) {
       setUrl(null);
       setStatus("idle");
       return undefined;
@@ -466,6 +474,7 @@ export function useMacDesktopLiveView(args: {
       // already has in flight is joined rather than repeated.
       const started = await startMacDesktopLiveStream({
         laneId,
+        laneKey,
         chatSessionId,
         runtimePin: pinRef.current,
         fresh,
@@ -479,6 +488,7 @@ export function useMacDesktopLiveView(args: {
       );
       if (cancelled) return;
       if (!resolved.url) throw new Error(resolved.error ?? "The live view returned no address.");
+      setPictureOf({ laneId, key: laneKey });
       setUrl(resolved.url);
     };
 
@@ -497,12 +507,12 @@ export function useMacDesktopLiveView(args: {
       // holder releases, not by the first surface that happens to unmount. A
       // pane→corner-card hand-off must not kill the encoder under the card.
     };
-  }, [chatSessionId, enabled, laneId, ownsDecoder, restartNonce]);
+  }, [chatSessionId, enabled, laneId, laneKey, ownsDecoder, restartNonce]);
 
   /* ── Reconnect ───────────────────────────────────────────────────────── */
 
   useEffect(() => {
-    if (!laneId) return;
+    if (!laneId || !laneKey) return;
     if (!shouldRetryLiveView({ status, laneId, failures: resolveFailures })) return;
     let cancelled = false;
     const timer = setTimeout(() => {
@@ -513,6 +523,7 @@ export function useMacDesktopLiveView(args: {
         // The host returns the running transport untouched when there is one.
         const started = await startMacDesktopLiveStream({
           laneId,
+          laneKey,
           chatSessionId,
           runtimePin: pinRef.current,
         });
@@ -528,6 +539,7 @@ export function useMacDesktopLiveView(args: {
         // The budget is not renewed here: an address that resolves but never
         // draws would otherwise retry forever. A drawn frame renews it.
         setResolveFailures((failures) => failures + 1);
+        setPictureOf({ laneId, key: laneKey });
         setUrl(resolved.url);
         setStatus("starting");
         setError(null);
@@ -540,11 +552,11 @@ export function useMacDesktopLiveView(args: {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [chatSessionId, laneId, resolveFailures, status]);
+  }, [chatSessionId, laneId, laneKey, resolveFailures, status]);
 
   /* ── The shared last frame ───────────────────────────────────────────── */
 
-  useMacDesktopFrameSnapshots({ laneId, status, dimensions, canvasRef });
+  useMacDesktopFrameSnapshots({ pictureOf, status, dimensions, canvasRef });
 
   const source = useMemo<H264StreamSource | null>(() => (
     url ? { kind: "http", url, quietMs: STREAM_QUIET_MS } : null
@@ -572,14 +584,15 @@ export function useMacDesktopLiveView(args: {
  * desktop live view and the web one, so both feed the same readers.
  */
 export function useMacDesktopFrameSnapshots(args: {
-  laneId: string | null;
+  /** Whose screen the canvas draws now, taken when its stream was opened. */
+  pictureOf: MacDesktopFrameOwner | null;
   status: MacDesktopLiveView["status"];
   dimensions: { width: number; height: number } | null;
   canvasRef: MutableRefObject<HTMLCanvasElement | null>;
 }): void {
-  const { laneId, status, dimensions, canvasRef } = args;
+  const { pictureOf, status, dimensions, canvasRef } = args;
   useEffect(() => {
-    if (status !== "playing" || !laneId) return;
+    if (status !== "playing" || !pictureOf) return;
     const snapshot = () => {
       const canvas = canvasRef.current;
       if (!canvas || canvas.width === 0 || canvas.height === 0) return;
@@ -594,7 +607,7 @@ export function useMacDesktopFrameSnapshots(args: {
         return;
       }
       setMacDesktopFrame({
-        laneId,
+        ...pictureOf,
         dataUrl,
         width: canvas.width,
         height: canvas.height,
@@ -610,5 +623,5 @@ export function useMacDesktopFrameSnapshots(args: {
     snapshot();
     const timer = setInterval(snapshot, FRAME_SNAPSHOT_MS);
     return () => clearInterval(timer);
-  }, [canvasRef, dimensions, laneId, status]);
+  }, [canvasRef, dimensions, pictureOf, status]);
 }

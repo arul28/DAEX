@@ -34,6 +34,8 @@ import type { LifecycleEmailContent, LifecycleLetterContent } from "./render";
 
 export const LIFECYCLE_CAMPAIGN_IDS = [
   "winback",
+  // Before the other day-1 nudges: a tick runs them in this order, and the first one sent holds the rest back.
+  "no_github_day1",
   "no_computer_day1",
   "no_chat_day1",
   "no_computer_day3",
@@ -63,6 +65,8 @@ export type LifecycleSendContext = {
   occurrence: string;
   /** Clerk's first name, cut to one word, or null. */
   firstName: string | null;
+  /** Clerk has a verified GitHub sign-in on the account now (the stored hold may be older than that). */
+  githubLinked: boolean;
   now: number;
   /** `launch_live`: the owner's Product Hunt link for this run (`phLinkOf`), or null (a dry run without one). */
   phLink: string | null;
@@ -151,7 +155,9 @@ const WINBACK_UTM = "winback_2026_12";
  * `plans.ts`): a Small Linux computer costs no credits while it shows
  * sponsored cards (`GRAVITY_COUNTRIES`: US, Canada, UK, Australia); the
  * DAEX Cloud iPhone (`CLOUD_PHONE_ACCESS` all) and the cloud Mac
- * (`mac_computers` all) run by the minute on the monthly credits. Free keeps
+ * (`mac_computers` all) run by the minute on the monthly credits, which always
+ * need a GitHub account; a card (no charge) only skips its 30-day wait
+ * (`freePlanGithub.ts`). Free keeps
  * at most 2 cloud computers (`computerLimit`). Recheck this copy when any of
  * those change.
  */
@@ -160,7 +166,7 @@ const WINBACK_OFFER = [
   "Free iPhone Simulator minutes every month on a DAEX Cloud iPhone.",
   "Cloud Macs with Xcode for Apple builds, by the minute on the same free credits.",
 ];
-const WINBACK_OFFER_NOTE = "Free plan: up to 2 cloud computers. Free Linux time with sponsored cards is in the US, Canada, the UK and Australia; elsewhere it uses your monthly credits. Monthly credits need a linked GitHub account at least 30 days old, or a card saved with no charge.";
+const WINBACK_OFFER_NOTE = "Free plan: up to 2 cloud computers. Free Linux time with sponsored cards is in the US, Canada, the UK and Australia; elsewhere it uses your monthly credits. Monthly credits need a GitHub account 30+\u00A0days\u00A0old. Newer? Add a card (not charged).";
 
 const winback: LifecycleCampaign = {
   id: "winback",
@@ -193,10 +199,13 @@ const winback: LifecycleCampaign = {
 };
 
 // ---------------------------------------------------------------------------
-// The day-1 stall-point nudges: 18 to 36 hours after sign-up, for the two
+// The day-1 stall-point nudges: 18 to 36 hours after sign-up, for the three
 // places a new account stops. A person who sends a first prompt in the first
 // day mostly comes back; one who doesn't mostly never does, so day 3 is late.
 //
+// - `no_github_day1`: DAEX Cloud holds its free credits because no GitHub
+//   account is connected (`free_github_hold` 'no_github'). Nobody who pays,
+//   connected GitHub since, or already did any work gets it.
 // - `no_computer_day1`: nothing set up: no computer of its own (`machines`,
 //   `forgotten_machines`, removed ones in `revoked_machines`), no DAEX Cloud
 //   computer (any row, deleted too) and
@@ -209,6 +218,10 @@ const winback: LifecycleCampaign = {
 //   it could, or a removed one) keeps the account out: the server cannot tell
 //   an active person there from an idle one, and an active person must never
 //   get this email.
+//
+// One account can match two of these at once. It never gets two: one that went,
+// or may have gone, rules the others out (`otherDay1Sql`). `no_github_day1`
+// runs first; an account held out of it can still get another one.
 //
 // With the welcome email: it is due a day after sign-up. These start at 18
 // hours, so when one goes first, its claim holds the welcome email back (the
@@ -291,27 +304,41 @@ const signupDaysSql = (alias: string): string => [0, 1, 2]
 const welcomedSql = (alias: string): string =>
   `exists (select 1 from welcome_emails we where we.user_id = ${alias}.user_id and we.outcome = 'sent')`;
 
+const DAY1_CAMPAIGN_IDS = ["no_github_day1", "no_computer_day1", "no_chat_day1"] as const satisfies readonly LifecycleCampaignId[];
+type Day1CampaignId = (typeof DAY1_CAMPAIGN_IDS)[number];
+
+/**
+ * SQL: another day-1 nudge went, or may have gone, to the account
+ * `alias.user_id`. A `failed` one counts: Resend can take an email and its
+ * answer still time out, and the shared cap counts only `sending` and `sent`.
+ */
+const otherDay1Sql = (alias: string, campaignId: Day1CampaignId): string => `exists (
+  select 1 from lifecycle_email_log l where l.user_id = ${alias}.user_id and l.outcome in ('sending', 'sent', 'failed')
+    and l.campaign_id in (${DAY1_CAMPAIGN_IDS.filter((id) => id !== campaignId).map((id) => `'${id}'`).join(", ")}))`;
+
 /** What the day-1 nudges re-check at send time, in one read. */
-type Day1State = { signed_up_at: number; has_setup: number; unknown_computer: number; has_own_computer: number; has_work: number; welcomed: number };
+type Day1State = { signed_up_at: number; has_setup: number; unknown_computer: number; has_own_computer: number; has_work: number; welcomed: number; missing_github: number; other_day1: number };
 
 /** SQL: the account `alias.user_id` signed in on a computer of its own (not a DAEX Cloud computer's brain). */
 const ownComputerSql = (alias: string): string => `exists (select 1 from machines m where m.user_id = ${alias}.user_id
     and not exists (select 1 from cloud_computers c where c.user_id = m.user_id and lower(c.machine_key) = lower(m.machine_key)))`;
 
-async function day1State(db: D1Database, userId: string): Promise<Day1State | null> {
+async function day1State(db: D1Database, campaignId: Day1CampaignId, userId: string): Promise<Day1State | null> {
   return db.prepare(`
     select w.signed_up_at, ${anySetupSql("w")} as has_setup, ${unknownComputerSql("w")} as unknown_computer,
-      ${ownComputerSql("w")} as has_own_computer, ${accountWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed
+      ${ownComputerSql("w")} as has_own_computer, ${accountWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed,
+      ${missingGithubSql("w")} as missing_github, ${otherDay1Sql("w", campaignId)} as other_day1
     from welcome_emails w where w.user_id = ?
   `).bind(userId).first<Day1State>();
 }
 
-/** The cron's read for a day-1 nudge: accounts 18 to 36 hours old the welcome email hasn't reached, plus `where`. */
-async function day1Candidates(db: D1Database, campaignId: LifecycleCampaignId, where: string, now: number, limit: number): Promise<LifecycleCandidate[]> {
+/** The cron's read for a day-1 nudge: accounts 18 to 36 hours old that neither the welcome email nor another day-1 nudge reached, plus `where`. */
+async function day1Candidates(db: D1Database, campaignId: Day1CampaignId, where: string, now: number, limit: number): Promise<LifecycleCandidate[]> {
   const { results } = await db.prepare(`
     select w.user_id from welcome_emails w
     where w.signed_up_at <= ? and w.signed_up_at > ?
       and not ${welcomedSql("w")}
+      and not ${otherDay1Sql("w", campaignId)}
       and ${where}
       and ${openRowSql("w", "''")}
     order by w.signed_up_at limit ?
@@ -321,6 +348,64 @@ async function day1Candidates(db: D1Database, campaignId: LifecycleCampaignId, w
 
 const greeting = (firstName: string | null): string => (firstName ? `Hi ${firstName},` : "Hi,");
 const FOUNDER_SIGNATURE = ["Arul", "Founder, DAEX"];
+
+const NO_GITHUB_DAY1_UTM = "no_github_day1";
+/** Opens Settings, DAEX Cloud in the web app (kept through a sign-in), where Connect GitHub is one click. */
+const CONNECT_GITHUB_URL = campaignUrl(`${WEB_APP}?cloudPlan=free`, NO_GITHUB_DAY1_UTM);
+
+/**
+ * SQL: DAEX Cloud holds the free credits of the account `alias.user_id` only
+ * because no GitHub account is connected. Not a paid plan, a deleted or
+ * blocked account, a free plan refused for its computer (GitHub doesn't lift
+ * that), or a GitHub connection newer than the stored hold.
+ */
+const missingGithubSql = (alias: string): string => `(
+  exists (select 1 from cloud_accounts a where a.user_id = ${alias}.user_id and a.free_github_hold = 'no_github'
+    and a.plan <> 'paid' and a.free_refused_at is null and a.deleted_at is null)
+  and not exists (select 1 from cloud_blocks b where b.user_id = ${alias}.user_id)
+  and not exists (select 1 from github_app_grants g where g.user_id = ${alias}.user_id and g.state = 'active')
+  and not exists (select 1 from cloud_free_github_claims gc where gc.user_id = ${alias}.user_id))`;
+
+/** The day-1 letter for an account whose free DAEX Cloud credits wait for a GitHub account. */
+export function noGithubDay1Letter(firstName: string | null, signedUpAtMs: number): Omit<LifecycleLetterContent, "unsubscribeUrl" | "homeUrl"> {
+  return {
+    kind: "letter",
+    subject: "Connect GitHub to unlock your free DAEX Cloud credits",
+    preheader: "One step left before your free cloud computer.",
+    paragraphs: [
+      greeting(firstName),
+      "Your DAEX account comes with free DAEX Cloud credits every month. They start once you connect a GitHub account that is at least 30 days old.",
+      `Connect GitHub here:\n${CONNECT_GITHUB_URL}`,
+      "Then pick a repo and start an agent. It runs on a cloud computer and keeps working after you close your laptop.",
+      "If anything gets in the way, reply to this email.",
+    ],
+    signature: FOUNDER_SIGNATURE,
+    footer: `You signed up for DAEX on ${dayLabel(signedUpAtMs)}. This is a one-time email.`,
+  };
+}
+
+const noGithubDay1: LifecycleCampaign = {
+  id: "no_github_day1",
+  category: "onboarding",
+  trigger: "cron",
+  utmCampaign: NO_GITHUB_DAY1_UTM,
+  from: SUPPORT_FROM,
+  idempotencyKey: idempotencyFor("lifecycle-no-github-day1", "no_github_day1"),
+  runsAt: () => true,
+  retryAfterMs: DAY1_RETRY_AFTER_MS,
+  candidates: (db, now, limit) =>
+    day1Candidates(db, "no_github_day1", `${missingGithubSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
+  async prepare({ db, userId, firstName, githubLinked }) {
+    const state = await day1State(db, "no_github_day1", userId);
+    if (!state) return { kind: "skip", reason: "no_signup_row" };
+    if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (state.other_day1) return { kind: "skip", reason: "other_day1" };
+    if (githubLinked || !state.missing_github) return { kind: "skip", reason: "github_settled" };
+    if (state.unknown_computer) return { kind: "skip", reason: "computer_unknown" };
+    if (state.has_work) return { kind: "skip", reason: "has_work" };
+    return { kind: "send", content: noGithubDay1Letter(firstName, state.signed_up_at) };
+  },
+};
 
 const NO_COMPUTER_DAY1_UTM = "no_computer_day1";
 
@@ -352,9 +437,10 @@ const noComputerDay1: LifecycleCampaign = {
   retryAfterMs: DAY1_RETRY_AFTER_MS,
   candidates: (db, now, limit) => day1Candidates(db, "no_computer_day1", `not ${anySetupSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName }) {
-    const state = await day1State(db, userId);
+    const state = await day1State(db, "no_computer_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (state.other_day1) return { kind: "skip", reason: "other_day1" };
     if (state.has_setup) return { kind: "skip", reason: "has_setup" };
     if (state.has_work) return { kind: "skip", reason: "has_work" };
     return { kind: "send", content: noComputerDay1Letter(firstName, state.signed_up_at) };
@@ -404,9 +490,10 @@ const noChatDay1: LifecycleCampaign = {
   candidates: (db, now, limit) =>
     day1Candidates(db, "no_chat_day1", `${anySetupSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName }) {
-    const state = await day1State(db, userId);
+    const state = await day1State(db, "no_chat_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (state.other_day1) return { kind: "skip", reason: "other_day1" };
     if (!state.has_setup) return { kind: "skip", reason: "no_setup" };
     if (state.unknown_computer) return { kind: "skip", reason: "computer_unknown" };
     if (state.has_work) return { kind: "skip", reason: "has_work" };
@@ -767,6 +854,7 @@ const launchLive: LifecycleCampaign = {
 
 export const LIFECYCLE_CAMPAIGNS: Readonly<Record<LifecycleCampaignId, LifecycleCampaign>> = {
   winback,
+  no_github_day1: noGithubDay1,
   no_computer_day1: noComputerDay1,
   no_chat_day1: noChatDay1,
   no_computer_day3: noComputerDay3,

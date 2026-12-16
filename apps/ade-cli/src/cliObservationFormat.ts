@@ -1,5 +1,6 @@
 // Shared text renderers for the normal CLI and lane-local single actions.
 // Keep this module independent of the full CLI and its runtime dependencies.
+import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
 import { BRAND } from "../../desktop/src/shared/brand";
 import { USER_BROWSER_TARGET_PREFIX } from "../../desktop/src/shared/userBrowserLabels";
 import { IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON } from "../../desktop/src/shared/types/iosSimulator";
@@ -242,10 +243,12 @@ export function formatIosSimSnapshot(value: unknown): string {
           ? `${screen.width}x${screen.height} @${screen.scale ?? 1}x`
           : null,
       ],
+      ["screenshotScale", snapshot.screenshotScale ? `${snapshot.screenshotScale}x (pixels per device point)` : null],
       ["elements", hasElements ? elements.length : null],
       ["providers", providerSummary],
-      ["truncated", truncatedProvider ? `yes (${truncatedBy.join(", ") || "a cap"})` : null],
+      ["truncated", truncatedProvider || snapshot.truncated ? `true (showing ${elements.length} of ${snapshot.totalCount ?? "unknown"})` : null],
     ]),
+    asString(snapshot.webKitError) ? `warning: ${snapshot.webKitError}` : "",
     // Printed raw rather than as a table cell: agents Read this path back,
     // and the key/value renderer truncates long values.
     filePath ? `file: ${filePath}` : "",
@@ -360,6 +363,7 @@ export function formatActionAnswerLines(
   const nextReason = asString(next?.reason);
   let effectLine: string;
   if (status === "observed") effectLine = `effect: observed — ${reason || "the screen changed"}`;
+  else if (effect && "changed" in effect && effect.changed === false) effectLine = "effect: unchanged — the screen image stayed the same";
   else if (status === "unconfirmed") {
     // A `next:` line replaces the generic advice with the specific step.
     effectLine = `effect: unconfirmed — ${reason || "nothing on screen changed"}${nextReason ? "" : "; observe again before you continue"}`;
@@ -372,9 +376,26 @@ export function formatActionAnswerLines(
   return [hit, effectLine, `next: ${nextReason}${nextCommand ? ` — run: ${nextCommand}` : ""}`];
 }
 
+// Omit credentials, arbitrary query strings and fragments from link hints.
+function linkHint(href: unknown): string | null {
+  if (typeof href !== "string") return null;
+  try {
+    const url = new URL(href);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    const id = url.searchParams.get("id");
+    return url.host + url.pathname + (id && /^\d{1,16}$/.test(id) ? "?id=" + id : "");
+  } catch {
+    return null;
+  }
+}
+
+function webScale(observation: JsonObject | null) {
+  return observation?.screenshotScale ? `${Number(Number(observation.screenshotScale).toFixed(3))}x (pixels per CSS pixel)` : null;
+}
+
 /** The rows of a DOM element list, shared by the browser and App Control. */
 function domElementTable(elements: JsonObject[]): string {
-  const rows = elements.slice(0, 12).map((element) => {
+  const rows = elements.map((element) => {
     const center = firstRecord(element, ["center"]);
     const x = typeof center?.x === "number" ? Math.round(center.x) : "";
     const y = typeof center?.y === "number" ? Math.round(center.y) : "";
@@ -384,11 +405,11 @@ function domElementTable(elements: JsonObject[]): string {
       element.role ?? element.tagName,
       element.label ?? element.text ?? element.value,
       x === "" || y === "" ? "" : `${x},${y}`,
-      element.selector,
+      linkHint(element.href) ?? element.selector,
     ];
   });
   return renderTable(
-    ["#", "handle", "role/tag", "label", "center", "selector"],
+    ["#", "handle", "role/tag", "label", "center", "href / selector"],
     rows,
     "(no DOM elements)",
     { fullColumns: ["handle"] },
@@ -422,7 +443,7 @@ export function formatBrowserAction(value: unknown): string {
       ...(signin ? { noElement: "the page's login fields" } : {}),
     }),
     "",
-    formatBrowserObservation(value),
+    formatBrowserObservation(value, true),
   ].join("\n");
 }
 
@@ -449,6 +470,7 @@ export function formatAppControlObservation(value: unknown, action = false): str
     ["url", observation?.url],
     ["title", observation?.title],
     ["image", observation?.filePath ?? observation?.relativePath],
+    ["screenshotScale", webScale(observation)],
     ["element map", firstRecord(observation ?? {}, ["elementMap"])?.filePath],
     ["trace", trace?.id],
     [
@@ -458,15 +480,12 @@ export function formatAppControlObservation(value: unknown, action = false): str
   ]);
   const sections = [header];
   if (Array.isArray(observation?.warnings)) sections.push(...observation.warnings.map(String));
-  if (elements.length) sections.push("", domElementTable(elements));
+  if (elements.length) sections.push("", domElementTable(action ? elements.slice(0, 12) : elements));
+  if (action && elements.length > 12) sections.push("Showing 12 elements. Run observe for the full list.");
   return sections.join("\n");
 }
 
-/**
- * An Apple device acting command. An element action carries its match and its
- * own `effect`; a coordinate tap, drag or keystroke answers `{ ok: true }`, so
- * it gets the same not-compared sentence the element actions use.
- */
+/** Show the match and measured input effect when available. */
 export function formatAppleAction(value: unknown, action: string): string {
   const result = isRecord(value) ? value : {};
   const match = firstRecord(result, ["match"]);
@@ -496,7 +515,7 @@ export function formatAppleAction(value: unknown, action: string): string {
   ].join("\n");
 }
 
-export function formatBrowserObservation(value: unknown): string {
+export function formatBrowserObservation(value: unknown, action = false): string {
   const result = isRecord(value) ? value : {};
   const observation = firstRecord(result, ["observation"]) ?? result;
   const status = firstRecord(result, ["status"]);
@@ -516,6 +535,7 @@ export function formatBrowserObservation(value: unknown): string {
     ["url", observation.url ?? status?.url],
     ["title", observation.title ?? status?.title],
     ["image", observation.filePath ?? observation.relativePath],
+    ["screenshotScale", webScale(observation)],
     ["screenshot unavailable", observation.screenshotUnavailable],
     ["element map", elementMap?.filePath ?? elementMap?.relativePath],
     [
@@ -554,7 +574,8 @@ export function formatBrowserObservation(value: unknown): string {
   if (narrowPageHint) sections.push("", `note: ${narrowPageHint}`);
   const screenshotWarning = asString(observation.screenshotWarning);
   if (screenshotWarning) sections.push("", `warning: ${screenshotWarning}`);
-  if (elements.length) sections.push("", domElementTable(elements));
+  if (elements.length) sections.push("", domElementTable(action ? elements.slice(0, 12) : elements));
+  if (action && elements.length > 12) sections.push("Showing 12 elements. Run observe for the full list.");
   if (consoleDiagnostics.length) {
     sections.push(
       "",
@@ -631,4 +652,95 @@ function builtInBrowserHostLine(value: unknown): string {
     return `browser: on ${machine}, whose browser holds this tab. The user does not send this chat's messages from there.\n`;
   }
   return "";
+}
+
+export function formatBrainStatus(value: unknown): string {
+  const result = isRecord(value) ? value : {};
+  const runtime = isRecord(result.runtime) ? result.runtime : result;
+  const service = isRecord(result.service) ? result.service : null;
+  const starting = result.starting === true || runtime.starting === true;
+  // The readiness snapshot the phone's recovery card reads. Rendered here so a
+  // terminal on the wedged machine is told WHY phone sync has no port, instead
+  // of being shown a blank `port` row and left to guess.
+  const projectHost = isRecord(result.projectHost) ? result.projectHost : null;
+  const hostState = projectHost ? asString(projectHost.state) : null;
+  const hostConflict = projectHost && isRecord(projectHost.conflict)
+    ? projectHost.conflict
+    : null;
+  const hostOwner = hostConflict
+    ? [asString(hostConflict.ownerLabel), asString(hostConflict.projectLabel)]
+      .filter((entry): entry is string => Boolean(entry))
+      .join(" \u00b7 ")
+    : null;
+  const rendered = renderKeyValues(`${BRAND.NAME} brain`, [
+    ["ok", result.ok],
+    [
+      "endpoint",
+      runtime.running === true
+        ? "running"
+        : typeof runtime.unreachableBrainPid === "number"
+          ? `brain pid ${runtime.unreachableBrainPid} is running on a pipe name this daex does not know`
+          : "not responding",
+    ],
+    ["socket", runtime.socketPath],
+    ["endpoint note", runtime.endpointNote],
+    ["version", runtime.version],
+    // Only when it differs: one version normally, both when they drift.
+    [
+      "desktop app",
+      machineVersionsDrift({ brainVersion: asString(runtime.version), appVersion: asString(runtime.desktopAppVersion) })
+        ? asString(runtime.desktopAppVersion)
+        : null,
+    ],
+    ["pid", runtime.pid],
+    [
+      "starting",
+      starting
+        ? "yes \u00b7 the background service is up and its brain is coming up; nothing to repair"
+        : null,
+    ],
+    ["channel", runtime.packageChannel],
+    ["build", runtime.buildHash],
+    ["role", runtime.defaultRole],
+    ["project", runtime.projectRoot],
+    ["service", service ? service.message : null],
+    ["port", result.port],
+    ["connected peers", result.connectedPeers],
+    [
+      "project host",
+      hostState
+        ? `${hostState}${projectHost?.headline ? ` \u00b7 ${asString(projectHost.headline) ?? ""}` : ""}`
+        : null,
+    ],
+    ["blocking runtime", hostOwner || null],
+    [
+      "recovery",
+      hostConflict
+        ? hostConflict.recoveryEligible === true
+          ? "a paired device can stop the blocking runtime"
+          : "not eligible for a one-tap stop"
+        : null,
+    ],
+    ["last failure", result.lastFailure],
+    // The endpoint note is a sentence to read whole; it already says what the
+    // message would repeat when the brain sits on a name this ade cannot reach.
+    ["message", starting || result.message === runtime.endpointNote ? null : result.message],
+  ], ["endpoint note"]);
+  // `technicalDetail` is multi-line (pid, port, socket, command line) and would
+  // be truncated to one 96-column cell by the key/value renderer, so it gets
+  // its own block — the same shape `formatGithubAppUserAuth` uses.
+  if (!projectHost || hostState === "ready") return rendered;
+  const detailLines = [
+    asString(projectHost.body),
+    ...(asString(hostConflict?.technicalDetail) ?? "").split(/\r?\n/),
+  ]
+    .map((line) => line?.trim() ?? "")
+    .filter(Boolean);
+  if (detailLines.length === 0) return rendered;
+  return [
+    rendered,
+    "",
+    "Project host",
+    ...detailLines.map((line) => `  ${line}`),
+  ].join("\n");
 }

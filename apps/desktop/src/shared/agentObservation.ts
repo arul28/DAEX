@@ -372,6 +372,8 @@ function(inputArg) {
     const text = normalizeText(node.innerText || node.textContent).slice(0, 300) || null;
     const label = labelFor(node);
     const tagName = node.tagName ? node.tagName.toLowerCase() : null;
+    const ariaChecked = node.getAttribute("aria-checked");
+    const mixed = ariaChecked === "mixed" || (node.type === "checkbox" && node.indeterminate);
     return {
       index,
       framePath: ctx.framePath.length ? ctx.framePath : undefined,
@@ -385,7 +387,11 @@ function(inputArg) {
       selector: selectorFor(node),
       testId: testIdFor(node),
       href: tagName === "a" ? node.href : null,
-      disabled: disabledFor(node),
+      disabled: disabledFor(node) || node.getAttribute("aria-disabled") === "true",
+      mixed: Boolean(mixed),
+      checked: mixed ? null : ["true", "false"].includes(ariaChecked)
+        ? ariaChecked === "true"
+        : ["checkbox", "radio"].includes(node.type) ? node.checked : null,
       frame: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
       center: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }
     };
@@ -900,14 +906,14 @@ function(inputArg) {
   let target = rawTarget && rawTarget.node && rawTarget.node.nodeType === Node.ELEMENT_NODE ? rawTarget.node : null;
   const targetContext = rawTarget && rawTarget.ctx ? rawTarget.ctx : contexts[0];
   let scrolledIntoView = false;
-  // An action (a locate that focuses) also scrolls a target whose center it
-  // cannot reach; a wait or an assert only reads, so only a target fully out
+  // Focus and pointer actions also scroll a target whose center the agent
+  // cannot reach. A wait or an assert only reads, so only a target fully out
   // of the window moves for it, as before. "instant", because a smooth-scroll
   // container would still be moving when the point is read below.
   if (
     target
     && typeof target.scrollIntoView === "function"
-    && (!intersectsViewport(target, targetContext) || (shouldFocus && !centerReachable(target, targetContext)))
+    && (!intersectsViewport(target, targetContext) || ((shouldFocus || input.pointer === true) && !centerReachable(target, targetContext)))
   ) {
     target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
     scrolledIntoView = true;
@@ -1123,6 +1129,8 @@ export function agentEffectElementKey(element: {
   value?: string | null;
   text?: string | null;
   disabled?: boolean | null;
+  checked?: boolean | null;
+  mixed?: boolean;
   frame?: { x: number; y: number; width: number; height: number } | null;
 }): AgentEffectElementKey {
   const role = effectText(element.role);
@@ -1132,7 +1140,7 @@ export function agentEffectElementKey(element: {
   return {
     name: label ? `${role} "${label.slice(0, 40)}"` : role,
     content: hashEffectString(
-      [role, effectText(element.label), value, effectText(element.text), element.disabled === true ? "d" : ""].join("\u0000"),
+      [role, effectText(element.label), value, effectText(element.text), element.mixed ? "mixed" : element.checked ?? "", element.disabled === true ? "d" : ""].join("\u0000"),
     ),
     layout: frame
       ? hashEffectString([frame.x, frame.y, frame.width, frame.height].map(onEffectGrid).join(","))

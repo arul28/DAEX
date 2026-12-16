@@ -31,6 +31,9 @@ final class RealInput {
     private let hidSource: CGEventSource?
     /// Cancels a stale delayed restore when a later post starts its own.
     private var restoreGeneration: UInt64 = 0
+    /// A button a person pressed with `mouseDown` and has not lifted yet.
+    let heldButtons = HeldPointerButtons()
+    private var idleCheckScheduled = false
 
     init(leases: InputLeaseStore, log: @escaping (String) -> Void) {
         self.leases = leases
@@ -129,7 +132,12 @@ final class RealInput {
     ) throws {
         try authorizeRelease(laneId: laneId, holderId: holderId)
         let held = cursorHold.removeValue(forKey: laneId)
-        if let button {
+        // A `mouseDown` this driver recorded is lifted whatever `button` says:
+        // the driver knows it is down, so it never stays down.
+        if let hold = heldButtons.release(laneId: laneId) {
+            lift(hold, at: quartzCursorLocation() ?? .zero)
+            log("released a held \(hold.button.rawValue) button on lane \(laneId)")
+        } else if let button {
             let at = quartzCursorLocation() ?? .zero
             if button == "right" {
                 if let up = CGEvent(
@@ -183,16 +191,112 @@ final class RealInput {
         restoreCursor: Bool = false
     ) throws {
         try authorize(laneId: laneId, holderId: holderId)
+        // With a button held by this holder the motion is a drag: AppKit
+        // only tracks a selection or a dragged item on `mouseDragged`.
+        let hold = heldButtons.continuing(laneId: laneId, holderId: holderId)
         try posting(restore: restoreCursor) {
+            let type: CGEventType = hold.map { $0.button == .right ? .rightMouseDragged : .leftMouseDragged } ?? .mouseMoved
             guard let event = CGEvent(
                 mouseEventSource: hidSource,
-                mouseType: .mouseMoved,
+                mouseType: type,
                 mouseCursorPosition: point,
-                mouseButton: .left
+                mouseButton: hold?.button == .right ? .right : .left
             ) else {
                 throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a pointer event.")
             }
+            if let hold { event.flags = KeyCodes.flags(for: hold.modifiers) }
             postMouse(event)
+        }
+    }
+
+    /// A button goes down and stays down until `buttonUp`, `releaseInput`, a
+    /// lease change, an atomic click or drag, or `HeldPointerButtons.idleRelease`
+    /// of silence. The point was clamped to the lane's display by the caller.
+    func buttonDown(
+        laneId: String,
+        holderId: String?,
+        at point: CGPoint,
+        button: String,
+        modifiers: [String]
+    ) throws {
+        let lease = try authorize(laneId: laneId, holderId: holderId)
+        let isRight = button.lowercased() == "right"
+        guard let down = CGEvent(
+            mouseEventSource: hidSource,
+            mouseType: isRight ? .rightMouseDown : .leftMouseDown,
+            mouseCursorPosition: point,
+            mouseButton: isRight ? .right : .left
+        ) else {
+            throw DriverError(code: DriverErrorCode.internalError, message: "Could not build a press event.")
+        }
+        down.flags = KeyCodes.flags(for: modifiers)
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        let hold = HeldPointerButton(
+            laneId: laneId,
+            holderId: lease.holderId,
+            button: isRight ? .right : .left,
+            modifiers: modifiers,
+            lastActivity: Date()
+        )
+        if let previous = heldButtons.press(hold) { lift(previous, at: point) }
+        postMouse(down)
+        scheduleIdleCheck()
+    }
+
+    /// Lifts the button this holder pressed. Forgives a lapsed lease the way
+    /// `releaseInput` does, because it only undoes input. Nothing held, nothing
+    /// posted: a stray mouse-up would make the logs lie.
+    func buttonUp(
+        laneId: String,
+        holderId: String?,
+        at point: CGPoint
+    ) throws {
+        try authorizeRelease(laneId: laneId, holderId: holderId)
+        guard let hold = heldButtons.held(laneId: laneId), hold.holderId == holderId else { return }
+        heldButtons.release(laneId: laneId)
+        lift(hold, at: point)
+    }
+
+    /// The lease moved to someone else or was cleared: a button its old
+    /// holder left down comes up now.
+    func leaseChanged(laneId: String, holderId: String?) {
+        guard let hold = heldButtons.releaseUnlessHeldBy(laneId: laneId, holderId: holderId) else { return }
+        lift(hold, at: quartzCursorLocation() ?? .zero)
+        log("lease on lane \(laneId) changed; released a held \(hold.button.rawValue) button")
+    }
+
+    /// An atomic click or drag starts from nothing held.
+    private func liftHeld(laneId: String, at point: CGPoint) {
+        guard let hold = heldButtons.release(laneId: laneId) else { return }
+        lift(hold, at: point)
+    }
+
+    private func lift(_ hold: HeldPointerButton, at point: CGPoint) {
+        let isRight = hold.button == .right
+        guard let up = CGEvent(
+            mouseEventSource: hidSource,
+            mouseType: isRight ? .rightMouseUp : .leftMouseUp,
+            mouseCursorPosition: point,
+            mouseButton: isRight ? .right : .left
+        ) else { return }
+        up.flags = KeyCodes.flags(for: hold.modifiers)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        postMouse(up)
+    }
+
+    /// Lifts holds nobody has touched for `idleRelease`. One check pending at
+    /// a time; it re-arms while any hold remains.
+    private func scheduleIdleCheck() {
+        guard !idleCheckScheduled else { return }
+        idleCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + HeldPointerButtons.idleRelease / 2) { [weak self] in
+            guard let self else { return }
+            self.idleCheckScheduled = false
+            for hold in self.heldButtons.expired() {
+                self.lift(hold, at: self.quartzCursorLocation() ?? .zero)
+                self.log("released a \(hold.button.rawValue) button held idle on lane \(hold.laneId)")
+            }
+            if !self.heldButtons.isEmpty { self.scheduleIdleCheck() }
         }
     }
 
@@ -205,6 +309,7 @@ final class RealInput {
         restoreCursor: Bool = false
     ) throws {
         try authorize(laneId: laneId, holderId: holderId)
+        liftHeld(laneId: laneId, at: point)
         try posting(restore: restoreCursor) {
             let isRight = button.lowercased() == "right"
             let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
@@ -265,6 +370,7 @@ final class RealInput {
         // on this lane's display" mistake never starts a gesture at all.
         if let error = verify(from) { throw error }
         if let error = verify(to) { throw error }
+        liftHeld(laneId: laneId, at: from)
         try posting(restore: restoreCursor) {
             let steps = max(2, min(60, durationMs / 16))
             guard let down = CGEvent(

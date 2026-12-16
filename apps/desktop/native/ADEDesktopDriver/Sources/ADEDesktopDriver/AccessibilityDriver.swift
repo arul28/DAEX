@@ -576,6 +576,45 @@ final class AccessibilityDriver {
         "AXCancel", "AXDecrement", "AXIncrement", "AXScrollToVisible",
     ]
 
+    /// Recheck the cached AX object, never substitute another action or a
+    /// pointer event. An indeterminate delivery must stop the whole batch.
+    func guardedPress(_ element: AXUIElement, record: ObservedElement) -> Bool {
+        guard let focused = focusedWindow(pid: record.pid),
+              let owner = Self.elementAttribute(element, kAXWindowAttribute),
+              CFEqual(focused, owner), AXWindowBridge.windowId(of: owner) == record.windowId else { return false }
+        var reader = AXWalkReader(deadline: Date().addingTimeInterval(Double(AXTimeouts.walkRead)))
+        // Read just the window children to catch an attached sheet without
+        // enumerating every process and window on the machine again.
+        guard let observationId = newestObservationId,
+              let window = records(forObservation: observationId).first(where: {
+                  $0.role == kAXWindowRole && $0.windowId == record.windowId
+              }),
+              reader.string(owner, kAXTitleAttribute) == window.title,
+              reader.bool(owner, kAXMinimizedAttribute) == false,
+              reader.bool(owner, kAXModalAttribute) != true,
+              let children = reader.copy(owner, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        for child in children {
+            guard let role = reader.string(child, kAXRoleAttribute),
+                  role != kAXSheetRole,
+                  role != "AXHeading", role != "AXNavigationBar",
+                  reader.string(child, kAXSubroleAttribute) != kAXDialogSubrole else { return false }
+            if role == kAXToolbarRole {
+                guard reader.string(child, kAXTitleAttribute) == nil,
+                      reader.string(child, kAXDescriptionAttribute) == nil,
+                      reader.string(child, kAXIdentifierAttribute) == nil else { return false }
+            }
+        }
+        reader.readNode(element)
+        guard reader.string(element, kAXRoleAttribute) == kAXButtonRole,
+              reader.bool(element, kAXEnabledAttribute) == true,
+              reader.string(element, kAXIdentifierAttribute) == record.identifier,
+              reader.string(element, kAXTitleAttribute) == record.title,
+              reader.string(element, kAXDescriptionAttribute) == record.label,
+              reader.value(element) == record.value,
+              !reader.timedOut, !reader.outOfTime else { return false }
+        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+
     /// A press, with a per-role fallback.
     ///
     /// Trying the element's own action list beats guessing when no preferred
@@ -656,6 +695,12 @@ final class AccessibilityDriver {
             } else if setValue(element, to: existing + text) {
                 return
             }
+        }
+        // Posting is process-wide. If focus did not move to the requested
+        // field, select-all and text would land in a different responder.
+        guard let focused = Self.elementAttribute(Self.shortReadApp(record.pid), kAXFocusedUIElementAttribute),
+              CFEqual(focused, element), hasEditingFocus(pid: record.pid) else {
+            throw DriverError(code: DriverErrorCode.noWindow, message: "The requested text field did not take keyboard focus. Click it before typing.")
         }
         if clear {
             // Select-all then type over it: the only "clear" a value-less
@@ -739,6 +784,27 @@ final class AccessibilityDriver {
     private static func focusedRole(pid: pid_t) -> String? {
         elementAttribute(shortReadApp(pid), kAXFocusedUIElementAttribute)
             .flatMap { WindowControl.stringAttribute($0, kAXRoleAttribute) }
+    }
+
+    /// A plain web page or window is not evidence that a shortcut has a
+    /// handler. Lists, canvases and focused controls also receive these keys.
+    func hasKeyResponder(pid: pid_t, key: String) -> Bool {
+        if hasEditingFocus(pid: pid) { return true }
+        guard let role = Self.focusedRole(pid: pid) else { return false }
+        if ["AXList", "AXTable", "AXOutline", "AXRow", "AXCell", "AXBrowser",
+            "AXGrid", "AXCanvas", "AXImage", "AXLayoutArea", "AXGroup"].contains(role) { return true }
+        return ["enter", "return"].contains(key)
+            && ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton"].contains(role)
+    }
+
+    // A window can be key while its page has no first responder for editing.
+    func hasEditingFocus(pid: pid_t) -> Bool {
+        guard let field = Self.elementAttribute(Self.shortReadApp(pid), kAXFocusedUIElementAttribute) else { return false }
+        AXUIElementSetMessagingTimeout(field, AXTimeouts.walkRead)
+        let role = WindowControl.stringAttribute(field, kAXRoleAttribute) ?? ""
+        if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role) { return true }
+        var writable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable) == .success && writable.boolValue
     }
 
     /// The dialog's button for Escape (cancel) or Return (default): its own

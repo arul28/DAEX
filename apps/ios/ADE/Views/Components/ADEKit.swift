@@ -331,7 +331,7 @@ struct ADEProviderMark: View {
   /// drawn in the text colour. Devin's glyph is black, so it needs it too.
   static let monochrome: Set<String> = [
     "ProviderAnthropic", "ProviderCursor", "ProviderDevin", "ProviderGitHub", "ProviderKimi",
-    "ProviderOpenAI", "ProviderOpenCode", "ProviderQwen", "ProviderXAI",
+    "ProviderOpenAI", "ProviderOpenCode", "ProviderQwen", "ProviderXAI", "ProviderZai",
   ]
 
   var body: some View {

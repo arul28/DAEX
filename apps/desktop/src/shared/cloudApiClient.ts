@@ -14,6 +14,7 @@
  */
 
 import { ACCOUNT_MACHINE_KEY_HEADER } from "./accountDirectory";
+import { KNOWN_ADE_FREE_MODEL_ALIASES } from "./adeFreeModels";
 import type { RoutineEventFilter } from "./routineEventFilter";
 import type {
   AgentLedgerDeleteResponse,
@@ -30,6 +31,7 @@ import {
   CLOUD_COMPUTER_FEATURES,
   CLOUD_COMPUTER_FEATURES_HEADER,
   CLOUD_INSTANCE_HEADER,
+  CLOUD_KNOWN_FREE_MODELS_QUERY,
   CLOUD_MODELS_FREE_QUERY,
   CLOUD_PATHS,
   cloudBackupPath,
@@ -476,13 +478,15 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     }
   }
 
+  const knownFreeModels = `${CLOUD_KNOWN_FREE_MODELS_QUERY}=${encodeURIComponent(KNOWN_ADE_FREE_MODEL_ALIASES)}`;
   const launchPath = (launchId: string) => `${CLOUD_PATHS.launches}/${encodeURIComponent(launchId)}`;
   /**
    * A launch route's path with its query: every launch call says this client
    * knows OpenCode Zen's free model at a launch's sign-in step
-   * (`CLOUD_LAUNCH_ZEN_QUERY`); the server offers it only then.
+   * (`CLOUD_LAUNCH_ZEN_QUERY`); the server offers it only then. It also
+   * names the DAEX Free Models this client runs: a computer is handed only those.
    */
-  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`].join("&")}`;
+  const launchUrl = (path: string, ...query: string[]) => `${path}?${[...query, `${CLOUD_LAUNCH_ZEN_QUERY}=1`, knownFreeModels].join("&")}`;
   const instancePath = (instanceId: string) => `${CLOUD_PATHS.instances}/${encodeURIComponent(instanceId)}`;
   const automationPath = (ruleId: string) => `${CLOUD_PATHS.automations}/${encodeURIComponent(ruleId)}`;
 
@@ -696,7 +700,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     removeAccountSignIn: (signInId: string) =>
       request<CloudAccountSignIns>("DELETE", `${CLOUD_PATHS.signIns}/${encodeURIComponent(signInId)}`),
     /** Models per provider, for a picker before any computer exists. This app knows free models (their Free page and consent), so it asks for them. */
-    modelCatalog: () => request<CloudModelCatalog>("GET", `${CLOUD_PATHS.models}?${CLOUD_MODELS_FREE_QUERY}=1`),
+    modelCatalog: () => request<CloudModelCatalog>("GET", `${CLOUD_PATHS.models}?${CLOUD_MODELS_FREE_QUERY}=1&${knownFreeModels}`),
     /* ---- Lanes kept without a computer (impl-renderer-core; ADE Web) ---- */
     /** The account's lanes whose computer was freed or removed. A server from before them has none (404). */
     lanesWithoutComputer: async () =>

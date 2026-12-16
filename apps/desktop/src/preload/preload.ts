@@ -168,6 +168,12 @@ import type {
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer, CloudPhoneStatusView, CloudPhoneView } from "../shared/cloudPhone";
 import type { CloudMacViewLink } from "../shared/adeCloud";
 import { IPC } from "../shared/ipc";
+import type {
+  DictationPreview,
+  VoiceCaptureControlAction,
+  VoiceCaptureControlMessage,
+  VoiceCaptureState,
+} from "../shared/voiceCapture";
 import { ORIGIN_MIGRATION_PENDING_ARGV } from "../shared/originStorageCodec";
 import type {
   CloudKeptLaneRestoreArgs,
@@ -1300,6 +1306,7 @@ import type {
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
   AppleExpoPreviewServer,
+  AppleExpoSendToPhoneArgs,
   AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
@@ -5138,9 +5145,11 @@ function subscribeRemoteAppControlEvents(
 
 /**
  * `ade ui show` requests. Without a pin: the runtime this window is bound to,
- * local or paired. With a pin: that session's machine, which is only a second
- * stream when it is not the window's own binding — the unpinned subscription
- * already hears that one, so a pin naming it adds nothing.
+ * local or paired. With a pin: that session's machine. A pin naming the
+ * window's own binding has no second stream, so it listens on the bound one:
+ * App.tsx always passes the tab's own copy, and answering nothing there made
+ * every `ade apple show` come back `no_desktop`. The Work page skips its own
+ * listener for that pin, so nothing answers twice.
  */
 function subscribeWorkToolShowRequests(
   cb: (payload: WorkToolShowRequest) => void,
@@ -5153,7 +5162,7 @@ function subscribeWorkToolShowRequests(
     cb,
     "work tool show request",
   );
-  return removePinned ?? (() => {});
+  return removePinned ?? remoteWorkToolShowRequestFanout.subscribe(cb);
 }
 
 /** A chat's tool taken over, handed off or handed back. Same routing as show requests. */
@@ -7178,8 +7187,16 @@ const adeBridge = {
   bots: {
     list: bindInvoke<AccountSettingsResult<BotRegistryParse>>(IPC.botsList),
     registryWrite: bindInvokeWithArg<BotRegistryChange, AccountSettingsResult<true>>(IPC.botsRegistryWrite),
-    call: async <T = unknown>(request: BotsCallRequest, target: BotMachineTarget): Promise<T> =>
-      ipcRenderer.invoke(IPC.botsCall, request, target ?? null) as Promise<T>,
+    call: async <T = unknown>(request: BotsCallRequest, target: BotMachineTarget): Promise<T> => {
+      // A message says which desktop it comes from. Main decides if the scout's home is this computer (`botCallRouter`).
+      // A pick of a screen control mode says it too: the person is at this screen.
+      const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout"
+        || request.method === "setScreenControl";
+      const stamped = message
+        ? { ...request, args: { ...(request.args as Record<string, unknown>), inputOrigin: { clientId: desktopClientId, local: false } } }
+        : request;
+      return ipcRenderer.invoke(IPC.botsCall, stamped, target ?? null) as Promise<T>;
+    },
     // A plain chat made a scout on the chat's machine (`botCallRouter.adoptChat`).
     adoptChat: async (request: { target: BotMachineTarget; sessionId: string; name: string; look?: BotLook | null }): Promise<{ botId: BotId; sessionId: string }> =>
       ipcRenderer.invoke(IPC.botsAdoptChat, request) as Promise<{ botId: BotId; sessionId: string }>,
@@ -7901,6 +7918,11 @@ const adeBridge = {
         sampleRate: options?.sampleRate,
         format: options?.format ?? "int16",
       }),
+    prepare: (): void => {
+      ipcRenderer.send(IPC.transcriptionPrepare);
+    },
+    preview: (pcm: ArrayBuffer): Promise<DictationPreview> =>
+      ipcRenderer.invoke(IPC.transcriptionPreview, pcm),
     status: bindInvoke<{
       installed: boolean;
       binaryInstalled: boolean;
@@ -7939,6 +7961,60 @@ const adeBridge = {
       block?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable" | null;
       deniedBlock?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable";
     }>(IPC.transcriptionRequestMicAccess),
+    claimCapture: async (id: string): Promise<boolean> =>
+      Boolean(await ipcRenderer.invoke(IPC.transcriptionCaptureClaim, id)),
+    updateCapture: (state: VoiceCaptureState | null): void => {
+      ipcRenderer.send(IPC.transcriptionCaptureUpdate, state);
+    },
+    onCaptureState: (
+      listener: (state: VoiceCaptureState | null) => void,
+    ): (() => void) => {
+      let disposed = false;
+      let receivedPush = false;
+      const ipcListener = (
+        _event: unknown,
+        state: VoiceCaptureState | null,
+      ) => {
+        if (disposed) return;
+        receivedPush = true;
+        listener(state ?? null);
+      };
+      ipcRenderer.on(IPC.transcriptionCaptureState, ipcListener);
+      void ipcRenderer
+        .invoke(IPC.transcriptionCaptureGetState)
+        .then((snapshot: VoiceCaptureState | null) => {
+          if (disposed || receivedPush) return;
+          listener(snapshot ?? null);
+        })
+        .catch(() => {
+          // Window tearing down or host unavailable; skip initial snapshot.
+        });
+      return () => {
+        disposed = true;
+        ipcRenderer.removeListener(IPC.transcriptionCaptureState, ipcListener);
+      };
+    },
+    controlCapture: (id: string, action: VoiceCaptureControlAction): void => {
+      ipcRenderer.send(IPC.transcriptionCaptureControlRequest, {
+        id,
+        action,
+      } satisfies VoiceCaptureControlMessage);
+    },
+    onCaptureControl: (
+      listener: (id: string, action: VoiceCaptureControlAction) => void,
+    ): (() => void) => {
+      const ipcListener = (
+        _event: unknown,
+        message: VoiceCaptureControlMessage | null | undefined,
+      ) => {
+        if (!message || typeof message.id !== "string") return;
+        listener(message.id, message.action);
+      };
+      ipcRenderer.on(IPC.transcriptionCaptureControl, ipcListener);
+      return () => {
+        ipcRenderer.removeListener(IPC.transcriptionCaptureControl, ipcListener);
+      };
+    },
   },
   modelPicker: {
     getFavorites: async (pin?: OpenProjectBinding | null): Promise<{ favorites: string[] }> =>
@@ -8378,6 +8454,33 @@ const adeBridge = {
       };
     },
     report: (report: import("../shared/notch").NotchDeskReport): void => ipcRenderer.send(IPC.notchReport, report),
+  },
+  // Pop-out chats (`shared/popout.ts`): windows of this computer, so no pin.
+  // The chat in one is addressed by its own target.
+  popout: {
+    open: (target: import("../shared/popout").PopoutTarget, zoomFactor: number): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke(IPC.popoutOpen, { target, zoomFactor }),
+    openKeys: bindInvoke<string[]>(IPC.popoutGetOpenKeys),
+    onOpenKeys: (cb: (keys: string[]) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, keys: string[]) => cb(keys);
+      ipcRenderer.on(IPC.popoutOpenKeys, listener);
+      return () => ipcRenderer.removeListener(IPC.popoutOpenKeys, listener);
+    },
+    // A popped-out window's own half. Main answers these only from such a window.
+    window: {
+      state: bindInvoke<import("../shared/popout").PopoutWindowState | null>(IPC.popoutGetState),
+      onState: (cb: (state: import("../shared/popout").PopoutWindowState) => void) => {
+        const listener = (_event: Electron.IpcRendererEvent, state: import("../shared/popout").PopoutWindowState) => cb(state);
+        ipcRenderer.on(IPC.popoutState, listener);
+        return () => ipcRenderer.removeListener(IPC.popoutState, listener);
+      },
+      ready: (zoomFactor: number): void => ipcRenderer.send(IPC.popoutReady, zoomFactor),
+      setSize: (size: import("../shared/popout").PopoutSize): void => ipcRenderer.send(IPC.popoutSetSize, size),
+      setBarHeight: (height: number, up: boolean): void => ipcRenderer.send(IPC.popoutSetBarHeight, height, up),
+      close: (): void => ipcRenderer.send(IPC.popoutClose),
+      dock: bindInvoke<{ ok: boolean }>(IPC.popoutDock),
+      openInMain: bindInvokeWithArg<import("../shared/quickPrompt").QuickPromptOpenInMain, { ok: boolean }>(IPC.popoutOpenInMain),
+    },
   },
   // The quick prompt (`shared/quickPrompt.ts`): this computer's key and its
   // pop-up window, so no pin. The pop-up's own machine calls are the Work
@@ -10869,6 +10972,7 @@ const adeBridge = {
         agentChatSummaryCache.clear();
         return goal as CodexThreadGoal | null;
       },
+      listVoices: () => ipcRenderer.invoke(IPC.agentChatCodexListVoices),
       realtimeStart: async (
         args: AgentChatCodexRealtimeStartArgs,
         pin?: OpenProjectBinding | null,
@@ -11404,7 +11508,7 @@ const adeBridge = {
       callIosSimulatorActionOr(pin, "expoPreviewStatus", { args }, async () => ({ servers: [] })),
     /** "Send to my iPhone": publish the lane's running preview for the person's phone. The result never carries the link. */
     expoSendToPhone: (
-      args: { laneId: string; previewId?: string | null },
+      args: AppleExpoSendToPhoneArgs,
       pin?: OpenProjectBinding | null,
     ): Promise<AppleExpoSendToPhoneResult> =>
       callIosSimulatorActionOr(pin, "expoSendToPhone", { args }, async () => {
@@ -15699,7 +15803,12 @@ const adeBridge = {
      * and the frames stop. Null when that machine has no such tab.
      */
     readBrowserTabFrame: async (
-      args: { tabId: string; maxWidth?: number | null; viewport?: BuiltInBrowserRemoteViewport | null },
+      args: {
+        tabId: string;
+        maxWidth?: number | null;
+        viewport?: BuiltInBrowserRemoteViewport | null;
+        ifNoneMatchCapturedAt?: string | null;
+      },
       pin?: OpenProjectBinding | null,
     ): Promise<BuiltInBrowserRemoteTabFrame | null> => {
       const runtime = await callPinnedOrBoundRuntimeActionIfBound<BuiltInBrowserRemoteTabFrame | null>(pin,

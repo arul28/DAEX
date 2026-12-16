@@ -1,3 +1,4 @@
+import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import React from "react";
 import { useAccountSettingsSync } from "../../lib/useAccountSettingsSync";
@@ -104,8 +105,6 @@ import { useRemoteOpenStillConnecting } from "./useRemoteOpenWait";
 import { AppearanceRoot } from "./AppearanceRoot";
 import { AppearanceScheduleHost } from "./AppearanceScheduleHost";
 import { fgTint } from "../lanes/laneDesignTokens";
-import { WorkLoadingFallback } from "./EarlyWorkComposer";
-import { whenEarlyComposerSettled } from "../../lib/earlyComposer";
 import { notifyDesktopWindowReady, scheduleDesktopWindowReadyFallback } from "../../lib/windowReady";
 import { scheduleAfterIdleAndTyping } from "../../lib/composerTypingActivity";
 import { POST_BOOT_IDLE_OPTIONS, useAfterIdleAndTyping } from "../../hooks/useAfterIdleAndTyping";
@@ -193,10 +192,7 @@ const filesRoute = createPreloadableRoute<{ active?: boolean }>(() =>
 const FilesTab = filesRoute.Component;
 const preloadFilesTab = filesRoute.preload;
 const workRoute = createPreloadableRoute<React.ComponentProps<typeof import("../terminals/TerminalsPage").TerminalsPage>>(() =>
-  import("../terminals/TerminalsPage")
-    // A word the early prompt box is composing (IME) finishes there before the
-    // Work page replaces it (`whenEarlyComposerSettled`).
-    .then((m) => whenEarlyComposerSettled().then(() => ({ default: m.TerminalsPage })))
+  import("../terminals/TerminalsPage").then((m) => ({ default: m.TerminalsPage }))
 );
 const TerminalsPage = workRoute.Component;
 const preloadTerminalsPage = workRoute.preload;
@@ -402,12 +398,6 @@ const GuardLoadingFallback =
   isWebClientMode() || import.meta.env.MODE === "demo" ? RouteLoadingFallback : StartupSplashScreen;
 
 const LazyFallback = RouteLoadingFallback;
-
-/**
- * The Work tab's own placeholder while its chunk loads (`WorkLoadingFallback`):
- * shaped like the chat it is about to show, or, for an empty new chat, the
- * new-chat screen with a prompt box that already takes typing.
- */
 
 function isWorkRoutePath(pathname: string): boolean {
   return pathname === "/work" || pathname.startsWith("/work/") || isCtoPathname(pathname);
@@ -762,7 +752,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
             {...parkedSurfaceProps(!isWorkRoute)}
           >
             <PageErrorBoundary>
-              <React.Suspense fallback={<WorkLoadingFallback shown={workShown} />}>
+              <React.Suspense fallback={<div className="h-full w-full bg-bg" role="status" aria-label="Loading Work" />}>
                 <ProjectSidebarHold held={heldWork} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={workShown}>
                     <TerminalsPage
@@ -2684,6 +2674,7 @@ function LaunchGate({ children }: { children: React.ReactNode }) {
 }
 
 export function App() {
+  React.useEffect(() => globalVoiceRecorder.connect(), []);
   const projectRoot = useAppStore(selectActiveProjectRoot);
 
   // Account-scoped preferences follow the signed-in account between machines.

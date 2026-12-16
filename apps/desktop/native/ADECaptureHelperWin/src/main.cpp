@@ -45,9 +45,19 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 
 #include <windows.h>
 #include <objidl.h>
+
+#include <algorithm>
+// GDI+'s own headers call min and max without a namespace.
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
 #include <gdiplus.h>
 #include <dwmapi.h>
 #include <fcntl.h>
@@ -64,6 +74,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "copilot_brake.h"
+#include "copilot_stage.h"
+#include "helper_io.h"
 
 // Present in the Windows 8+ SDK; defined here so an older SDK still compiles
 // rather than silently losing the only capture path that works for Chromium and
@@ -82,7 +96,6 @@ namespace {
 constexpr UINT kMsgChord = WM_APP + 1;
 constexpr UINT kMsgCapture = WM_APP + 2;
 
-std::mutex g_stdout_mutex;
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_left_ctrl_down{false};
 std::atomic<bool> g_right_ctrl_down{false};
@@ -95,52 +108,6 @@ std::atomic<bool> g_capture_in_flight{false};
 DWORD g_main_thread_id = 0;
 HHOOK g_keyboard_hook = nullptr;
 std::wstring g_output_directory;
-
-/* ───────────────────────────── stdout ───────────────────────────── */
-
-void EmitRaw(const std::string& line) {
-  std::lock_guard<std::mutex> guard(g_stdout_mutex);
-  std::fwrite(line.data(), 1, line.size(), stdout);
-  std::fflush(stdout);
-}
-
-// Minimal JSON string escaping. The only values that ever reach it are a
-// filesystem path, a window title and an error message, but a window title is
-// attacker-influenced in the sense that any app can set one containing a quote.
-std::string JsonEscape(const std::string& value) {
-  std::string out;
-  out.reserve(value.size() + 8);
-  for (unsigned char ch : value) {
-    switch (ch) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buffer[7];
-          std::snprintf(buffer, sizeof(buffer), "\\u%04x", ch);
-          out += buffer;
-        } else {
-          out += static_cast<char>(ch);
-        }
-    }
-  }
-  return out;
-}
-
-std::string Utf8From(const std::wstring& value) {
-  if (value.empty()) return std::string();
-  int needed = WideCharToMultiByte(CP_UTF8, 0, value.c_str(),
-                                   static_cast<int>(value.size()),
-                                   nullptr, 0, nullptr, nullptr);
-  if (needed <= 0) return std::string();
-  std::string out(static_cast<size_t>(needed), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, value.c_str(), static_cast<int>(value.size()),
-                      out.data(), needed, nullptr, nullptr);
-  return out;
-}
 
 void EmitSimple(const char* type) {
   EmitRaw(std::string("{\"type\":\"") + type + "\"}\n");
@@ -426,11 +393,15 @@ std::wstring ResolveOutputDirectory() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   // Binary stdout: the default text mode turns every \n in the NDJSON stream
   // into \r\n, which the supervisor's line splitter would hand to JSON.parse
   // with a stray carriage return attached.
   _setmode(_fileno(stdout), _O_BINARY);
+
+  // The Live Screen Co-Pilot's two processes share this exe, not this loop.
+  if (argc > 1 && std::strcmp(argv[1], "--copilot-brake-v1") == 0) return copilot::RunBrake(argc, argv);
+  if (argc > 1 && std::strcmp(argv[1], "--copilot-stage-v1") == 0) return copilot::RunStage(argc, argv);
 
   g_main_thread_id = GetCurrentThreadId();
   g_output_directory = ResolveOutputDirectory();

@@ -1,3 +1,4 @@
+import { editableFocus } from "./webInput";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -2520,6 +2521,30 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     }
   });
 
+  it("limits phone navigation to a live, explicitly selected web tab", async () => {
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      await service.createTab({ url: "https://first.test/", activate: true });
+      const tabId = service.getStatus().activeTabId!;
+      await service.createTab({ url: "https://second.test/", activate: true });
+      const secondId = service.getStatus().activeTabId!;
+      const navigate = (id: string, url: string) => service.sendTabInputForRuntime({
+        tabId: id, event: { type: "navigate", url },
+      });
+      for (const address of ["file:///private", "about:blank", "https://alice@example.test/"]) {
+        await expect(navigate(tabId, address)).resolves.toEqual({ ok: false });
+      }
+      await expect(navigate("gone", "https://other.test/")).resolves.toEqual({ ok: false });
+      await expect(navigate(tabId, "https://first.test/detail")).resolves.toEqual({ ok: true });
+      const status = service.getStatus();
+      expect(status.activeTabId).toBe(secondId);
+      expect(status.tabs.find(tab => tab.id === secondId)?.url).toBe("https://second.test/");
+      expect(status.tabs.find(tab => tab.id === tabId)?.url).toBe("https://first.test/detail");
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("an agent's navigation and actions stop waiting when the page asks for an HTTP sign-in", async () => {
     const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
     try {
@@ -3287,11 +3312,74 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     }
   });
 
+  it("follows an agent opening a tab in a visible idle pane and respects input on that page", async () => {
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    const win = fakeBrowserWindow();
+    win.setFocused(true);
+    service.attachToWindow(win as unknown as Parameters<typeof service.attachToWindow>[0]);
+    try {
+      await service.createTab({ url: "https://start.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1", activate: false };
+      const first = await service.navigate({ ...agent, newTab: true, url: "https://first.test" });
+      expect(service.getStatus().activeTabId).toBe(first.targetTabId);
+      fakes.webContentsViewInstances.at(-1)!.webContents.emit("before-mouse-event", {}, { type: "mouseDown" });
+      const second = await service.createTab({ ...agent, url: "https://second.test" });
+      expect(second.targetTabId).not.toBe(first.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(first.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("refuses a saved link that changed or became covered before the click", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-target-"));
+    const url = "https://docs.test/";
+    const link = {
+      index: 1, tagName: "a", selector: "nav > a", label: "Drafts", href: url + "drafts",
+      frame: { x: 20, y: 40, width: 240, height: 32 },
+    };
+    let reachable = true;
+    let presses = 0;
+    fakes.setSendCommand(async (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") presses++;
+      if (method !== "Runtime.evaluate") return {};
+      return { result: { value: {
+        snapshot: { url, elements: [{ ...link }] }, target: { ...link }, targetReachable: reachable,
+      } } };
+    });
+    fakes.appIsReady.mockReturnValue(true);
+    fakes.appGetPath.mockReturnValue(tempDir);
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      const opened = await service.navigate({ url, newTab: true, isolated: true });
+      const tabId = opened.targetTabId!;
+      const snapshot = await service.observe({ tabId });
+      const handle = snapshot.dom!.elements[0]!.handle!;
+      const click = () => service.click({ tabId, handle, observe: false, waitAfterMs: 0 });
+      link.href = url + "publish";
+      await expect(click()).rejects.toThrow(/changed/);
+      link.href = url + "drafts";
+      reachable = false;
+      await expect(click()).rejects.toThrow(/covered/);
+      expect(presses).toBe(0);
+      reachable = true;
+      link.frame.x += 100;
+      await click();
+      expect(presses).toBe(1);
+    } finally {
+      service.dispose();
+      fakes.appIsReady.mockReturnValue(false);
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
   it("confirms redacted password text input in an isolated tab via private before/after equality without leaking the value", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-private-input-"));
     const typedValue = "example-password-one";
     let fieldValue = "";
     let acceptTyping = true;
+    let editing = false;
     const seenSalts: string[] = [];
 
     const makeSnapshot = () => ({
@@ -3321,6 +3409,9 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     });
 
     fakes.setSendCommand(async (method, params) => {
+      if (method === "Runtime.evaluate" && params?.expression === editableFocus) {
+        return { result: { value: editing } };
+      }
       if (method === "Input.insertText" && acceptTyping && typeof params?.text === "string") {
         fieldValue += params.text;
         return {};
@@ -3375,6 +3466,12 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       });
       const tabId = opened.targetTabId!;
 
+      await expect(service.typeText({
+        tabId, laneId: "lane-1", chatSessionId: "chat-1", text: "misdirected", waitAfterMs: 0,
+      })).rejects.toThrow(/focus/);
+      expect(fieldValue).toBe("");
+      seenSalts.length = 0;
+      editing = true;
       const typed = await service.typeText({
         tabId,
         laneId: "lane-1",
@@ -3428,6 +3525,176 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       service.dispose();
       fakes.appIsReady.mockReturnValue(false);
       fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it("supports backwards-compatible conditional remote browser frame polling with fresh metadata on unchanged replies", async () => {
+    vi.useFakeTimers();
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      await service.createTab({ url: "https://app.test/home", activate: true });
+      const tabId = service.getStatus().activeTabId!;
+      const wc = fakes.webContentsInstances.at(-1)!;
+      let jpegBody = "frame-v1";
+      let loading = false;
+      let back = false;
+      let forward = false;
+      wc.isLoading = () => loading;
+      wc.canGoBack = () => back;
+      wc.canGoForward = () => forward;
+      wc.capturePage = async () => {
+        const body = jpegBody;
+        const image = {
+          isEmpty: () => false,
+          toDataURL: () => "data:image/png;base64,dGVzdA==",
+          getSize: () => ({ width: 1000, height: 1500 }),
+          resize: (): unknown => image,
+          toJPEG: (): Buffer => Buffer.from(body),
+        };
+        return image;
+      };
+
+      // Warmup read (no frame captured yet): never reports `unchanged: true` even if a token was sent.
+      const warmup = service.captureTabFrameForRuntime({
+        tabId,
+        maxWidth: 1000,
+        ifNoneMatchCapturedAt: "2026-12-16T00:00:00.000Z",
+      });
+      expect(warmup).toMatchObject({
+        tabId,
+        frame: null,
+        url: "https://app.test/home",
+        navigation: { back: false, forward: false },
+      });
+      expect(warmup?.unchanged).toBeUndefined();
+
+      // Advance one 4 fps tick (250 ms) so the first frame lands.
+      await vi.advanceTimersByTimeAsync(260);
+      const first = service.captureTabFrameForRuntime({ tabId, maxWidth: 1000 });
+      expect(first?.frame?.dataUrl).toContain(Buffer.from("frame-v1").toString("base64"));
+      expect(first?.unchanged).toBeUndefined();
+      const firstToken = first!.frame!.capturedAt;
+
+      // Mutate live tab metadata without repainting the pixels.
+      wc.currentUrl = "https://app.test/settings";
+      wc.currentTitle = "Settings";
+      loading = true;
+      back = true;
+      forward = false;
+
+      // Conditional read matching `firstToken` omits `frame`, sets `unchanged: true`,
+      // and returns fresh metadata including `navigation`.
+      const unchanged = service.captureTabFrameForRuntime({
+        tabId,
+        maxWidth: 1000,
+        ifNoneMatchCapturedAt: firstToken,
+      });
+      expect(unchanged).toMatchObject({
+        tabId,
+        url: "https://app.test/settings",
+        title: "Settings",
+        isLoading: true,
+        navigation: { back: true, forward: false },
+        frame: null,
+        unchanged: true,
+        frameCapturedAt: firstToken,
+      });
+
+      // Legacy callers omitting `ifNoneMatchCapturedAt` still receive the full frame.
+      const legacy = service.captureTabFrameForRuntime({ tabId, maxWidth: 1000 });
+      expect(legacy?.frame?.capturedAt).toBe(firstToken);
+      expect(legacy?.unchanged).toBeUndefined();
+
+      // Once pixels change, the next conditional read with the old token receives the full new frame.
+      jpegBody = "frame-v2";
+      await vi.advanceTimersByTimeAsync(260);
+      const updated = service.captureTabFrameForRuntime({
+        tabId,
+        maxWidth: 1000,
+        ifNoneMatchCapturedAt: firstToken,
+      });
+      expect(updated?.unchanged).toBeUndefined();
+      expect(updated?.frame?.dataUrl).toContain(Buffer.from("frame-v2").toString("base64"));
+      expect(updated?.frame?.capturedAt).not.toBe(firstToken);
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("upgrades and downgrades remote browser maxWidth and local/remote preview fps without lease lock-in", async () => {
+    vi.useFakeTimers();
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      await service.createTab({ url: "https://wide.test/", activate: true });
+      const tabId = service.getStatus().activeTabId!;
+      const wc = fakes.webContentsInstances.at(-1)!;
+      const resizeWidths: number[] = [];
+      let captureTick = 0;
+      wc.capturePage = async () => {
+        captureTick += 1;
+        const makeImage = (width: number) => ({
+          isEmpty: () => false,
+          toDataURL: () => "data:image/png;base64,dGVzdA==",
+          getSize: () => ({ width, height: 1000 }),
+          resize: (opts: { width: number }) => {
+            resizeWidths.push(opts.width);
+            return makeImage(opts.width);
+          },
+          toJPEG: (): Buffer => Buffer.from(`w${width}`),
+        });
+        return makeImage(2000);
+      };
+
+      // Phone starts watching at maxWidth=1000.
+      service.captureTabFrameForRuntime({ tabId, maxWidth: 1000 });
+      await vi.advanceTimersByTimeAsync(260);
+      expect(resizeWidths.at(-1)).toBe(1000);
+      const phoneFrame = service.captureTabFrameForRuntime({ tabId, maxWidth: 1000 });
+      expect(phoneFrame?.frame?.width).toBe(1000);
+
+      // Wider desktop viewer joins at maxWidth=1440 (clamped to preview max 1280) -> upgrades immediately even on static pixels.
+      service.captureTabFrameForRuntime({ tabId, maxWidth: 1440 });
+      await vi.advanceTimersByTimeAsync(260);
+      expect(resizeWidths.at(-1)).toBe(1280);
+      const desktopFrame = service.captureTabFrameForRuntime({ tabId, maxWidth: 1440 });
+      expect(desktopFrame?.frame?.width).toBe(1280);
+
+      // Desktop stops polling while phone keeps polling every 500 ms -> after the 6s lease window,
+      // the remote stream steps back down to maxWidth=1000 without dropping the watch.
+      for (let elapsed = 0; elapsed < 6_500; elapsed += 500) {
+        await vi.advanceTimersByTimeAsync(500);
+        service.captureTabFrameForRuntime({ tabId, maxWidth: 1000 });
+      }
+      await vi.advanceTimersByTimeAsync(260);
+      expect(resizeWidths.at(-1)).toBe(1000);
+      const downgradedFrame = service.captureTabFrameForRuntime({ tabId, maxWidth: 1000 });
+      expect(downgradedFrame?.frame?.width).toBe(1000);
+
+      // A high-FPS local preview card joins at 12 fps, then stops -> capture rate steps back down to 4 fps.
+      const localStarted = service.startPreviewStream({ tabId, fps: 12, maxWidth: 640 });
+      expect(localStarted.fps).toBe(12);
+      const beforeLocal = captureTick;
+      await vi.advanceTimersByTimeAsync(500);
+      const capturesAt12Fps = captureTick - beforeLocal;
+      expect(capturesAt12Fps).toBeGreaterThanOrEqual(5);
+
+      const localStopped = service.stopPreviewStream({ tabId });
+      expect(localStopped.fps).toBe(4);
+      expect(localStopped.maxWidth).toBe(1000);
+      const beforeRemoteOnly = captureTick;
+      await vi.advanceTimersByTimeAsync(1_000);
+      const capturesAt4Fps = captureTick - beforeRemoteOnly;
+      expect(capturesAt4Fps).toBeLessThanOrEqual(5);
+
+      // Once all viewers stop for > 6s, remote lease expires and captures stop completely.
+      await vi.advanceTimersByTimeAsync(6_500);
+      const afterLease = captureTick;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(captureTick).toBe(afterLease);
+    } finally {
+      service.dispose();
+      vi.useRealTimers();
     }
   });
 });

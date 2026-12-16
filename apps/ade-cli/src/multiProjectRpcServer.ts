@@ -148,7 +148,7 @@ import { callerIdentityIsAgent, normalizeAdeRuntimeRole, resolveSessionBoundRole
 import { requestMachineRemovalFromUser } from "./services/account/machineRemovalRequest";
 import { captureAgentCardAnalytics } from "../../desktop/src/main/services/analytics/featureProductAnalytics";
 import { isRemoteMcpAction } from "../../desktop/src/shared/types/remoteMcp";
-import { isDesktopClientName } from "../../desktop/src/shared/runtimeClientNames";
+import { DESKTOP_CLIENT_NAMES, isDesktopClientName } from "../../desktop/src/shared/runtimeClientNames";
 import { noteDesktopQuitting, noteUserClientClosed, noteUserClientOpened, type IdleMemorySources } from "./services/runtime/brainIdleMemory";
 import {
   isRemoteRuntimeEventCategory,
@@ -3760,10 +3760,12 @@ export function createMultiProjectRpcRequestHandler(
   const botsCallCaller = () => {
     const clientName = callerClientName();
     const remoteBrain = isAgentRemoteClientName(clientName) || isRemoteBrainCallerClientName(clientName);
+    const userClient = !callerIdentityIsAgent(callerIdentity()) && isDesktopClientName(clientName) && !remoteBrain;
     return {
       role: callerRole(),
-      userClient: !callerIdentityIsAgent(callerIdentity()) && isDesktopClientName(clientName) && !remoteBrain,
+      userClient,
       remoteBrain,
+      thisDesktop: userClient && clientName === DESKTOP_CLIENT_NAMES.local && !options.peerDeviceId,
     };
   };
 

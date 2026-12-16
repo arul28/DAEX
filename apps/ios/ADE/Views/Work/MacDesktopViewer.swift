@@ -14,12 +14,15 @@ import UIKit
 /// screen can fill a tall page; it is remembered per place (`LiveStageTurns`).
 ///
 /// While watching, the picture zooms (pinch, pan, double-tap) and a single
-/// tap opens the menu. Take over hands the finger to the screen through
-/// the same `MacDesktopControlPicture` the tools sheet uses, with this view's
-/// lease, so the menu can return it (or Esc on a hardware keyboard). On a
-/// phone shown full screen, Take over turns the phone to landscape and
-/// holds it (unless the picture is already turned); Return puts back the
-/// orientation from before. Over a pane the phone never turns.
+/// tap opens the menu. Take over opens the control deck under the picture
+/// (`MacDesktopTakeoverStage`): a precision trackpad, keys, modifiers,
+/// shortcuts and the phone's keyboard, with this view's lease, so the menu
+/// can return it (or Esc on a hardware keyboard). The zoom stays through
+/// control and every touch maps through it. In Touch mode the finger on the
+/// picture is the pointer, and on a phone shown full screen Take over turns
+/// the phone to landscape and holds it (unless the picture is already
+/// turned); Return puts back the orientation from before. Over a pane the
+/// phone never turns.
 ///
 /// It runs its own live subscription under its own id. The tools sheet pauses
 /// its inline picture while a viewer it opened is up, and even if both were
@@ -58,6 +61,20 @@ struct MacDesktopViewer: View {
   @StateObject private var lease = MacDesktopControlHolder()
   /// A DAEX Cloud Mac's screen through NoMac's own viewer, instead of this view's video.
   @StateObject private var cloudMac = CloudMacScreenModel()
+  #if DEBUG
+  /// The fixture's stand-in session: never started, so it subscribes to
+  /// nothing. It only gives the deck the picture's shape (16:10).
+  @StateObject private var previewSession = MacDesktopLiveSession(
+    laneId: "preview",
+    subscriptionId: "preview",
+    viewerLabel: nil,
+    hostName: "the Mac",
+    botScreen: MacDesktopLiveSession.BotScreen(botId: "preview", machineKey: "preview", width: 1728, height: 1080)
+  )
+  #endif
+  /// This view's own safe area, read outside the stage (which ignores it).
+  /// Used for the deck when no `chromeInsets` came in.
+  @State private var ownSafeArea = EdgeInsets()
   /// The Off card's Start is in flight. Opening this viewer never starts a
   /// display; only that button does.
   @State private var starting = false
@@ -71,6 +88,8 @@ struct MacDesktopViewer: View {
   /// The Turn key from before Take over turned the phone; nil otherwise.
   @State private var controlTurnKey: String?
   @State private var menuOpen = false
+  /// Trackpad (the deck drives a pointer) or Touch (the finger is the pointer).
+  @AppStorage(MacDesktopInputMode.storageKey) private var inputModeRaw = MacDesktopInputMode.trackpad.rawValue
   @State private var hint: String?
   @State private var hintTask: Task<Void, Never>?
   #if DEBUG
@@ -157,6 +176,13 @@ struct MacDesktopViewer: View {
       picture: { stageContent },
       panel: { menuPanel }
     )
+    .background(
+      GeometryReader { proxy in
+        Color.clear
+          .onAppear { ownSafeArea = proxy.safeAreaInsets }
+          .onChange(of: proxy.safeAreaInsets) { _, next in ownSafeArea = next }
+      }
+    )
     .persistentSystemOverlays(presentation.isFullScreen && controlling ? .hidden : .automatic)
     .fullScreenCover(isPresented: Binding(
       get: { inspect != nil },
@@ -203,9 +229,11 @@ struct MacDesktopViewer: View {
       .onChange(of: lease.controlling) { _, next in
         // Without the lease the agent drives: the Cloud Mac's page goes back to watching.
         if !next { cloudMac.setControl(false) }
-        controlOrientationChanged(next)
+        controlOrientationChanged(wantsLandscape)
         updateIdleTimer()
       }
+      // Touch wants the whole width; the trackpad deck fits best upright.
+      .onChange(of: inputModeRaw) { _, _ in controlOrientationChanged(wantsLandscape) }
       // Moved off the phone's whole screen (unfolded into the pane) while
       // holding landscape: let the display go where it wants.
       .onChange(of: turnsPhone) { _, turns in
@@ -288,15 +316,15 @@ struct MacDesktopViewer: View {
     } else if let display = desktop?.display {
       if let session {
         ZStack {
-          MacDesktopControlPicture(
+          MacDesktopTakeoverStage(
             laneId: laneId,
             display: display,
             session: session,
-            placeholder: nil,
-            showsPictureStatus: false,
-            zoomable: true,
             lease: lease,
+            family: MacDesktopHostFamily(desktop),
+            inputMode: inputMode,
             cornerRadius: cornerRadius,
+            insets: deckInsets,
             onTap: { toggleMenu() }
           )
           .overlay { controlRing }
@@ -391,15 +419,32 @@ struct MacDesktopViewer: View {
     }
   }
 
+  /// What the deck keeps clear of: the stage's insets when it passed them,
+  /// else this view's own safe area. The stage ignores the safe area, so the
+  /// deck cannot read it from inside.
+  private var deckInsets: EdgeInsets { chromeInsets ?? ownSafeArea }
+
   #if DEBUG
+  /// The real takeover stage and deck over the drawn stand-in picture. No
+  /// session, no lease and no sync call: input stays on the phone (the
+  /// pointer's mark, latched keys and the trackpad's glow still answer).
+  @ViewBuilder
   private var previewStage: some View {
-    MacDesktopPreviewPicture()
-      .frame(maxWidth: .infinity)
-      .aspectRatio(16.0 / 10.0, contentMode: .fit)
-        .liveStageReportsAspect(16.0 / 10.0)
-      .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    if let display = desktop?.display {
+      MacDesktopTakeoverStage(
+        laneId: laneId,
+        display: display,
+        session: previewSession,
+        lease: lease,
+        family: MacDesktopHostFamily(desktop),
+        inputMode: inputMode,
+        cornerRadius: cornerRadius,
+        insets: deckInsets,
+        onTap: { toggleMenu() },
+        previewControlling: previewControlling
+      )
       .overlay { controlRing }
-      .onTapGesture { toggleMenu() }
+    }
   }
   #endif
 
@@ -726,11 +771,14 @@ struct MacDesktopViewer: View {
   /// timeout must not blank the ribbon or tear down the picture.
   private func refresh() async {
     guard syncService.supportsWorkToolsState(laneId: laneId) else { return }
+    let readStartedAt = Date()
     let next = try? await syncService.fetchWorkToolsLaneState(laneId: laneId)
     guard !Task.isCancelled else { return }
     readFailed = next == nil
     guard let next else { return }
     desktop = next.macDesktop
+    // A Cloud Mac's page holds the same lease; only this view's video is reconciled here.
+    if !cloudMac.inUse { lease.reconcile(next.macDesktop?.lease, readStartedAt: readStartedAt) }
     retryStoppedSessionIfNeeded()
   }
 
@@ -755,8 +803,23 @@ struct MacDesktopViewer: View {
       && !duo.isWide
   }
 
-  /// Take over turns the phone to landscape and holds it there. Return
-  /// turns it back to the orientation from before Take over.
+  private var inputMode: Binding<MacDesktopInputMode> {
+    Binding(
+      get: { MacDesktopInputMode(rawValue: inputModeRaw) ?? .trackpad },
+      set: { inputModeRaw = $0.rawValue }
+    )
+  }
+
+  /// Control in Touch mode (and a Cloud Mac's page, where the finger is
+  /// always the pointer) wants the phone on its side. The trackpad deck sits
+  /// under the picture, which an upright phone has room for.
+  private var wantsLandscape: Bool {
+    lease.controlling && (inputMode.wrappedValue == .touch || cloudMac.inUse)
+  }
+
+  /// Take over in Touch mode turns the phone to landscape and holds it there.
+  /// Return (or switching to the trackpad) turns it back to the orientation
+  /// from before.
   private func controlOrientationChanged(_ controlling: Bool) {
     guard UIDevice.current.userInterfaceIdiom == .phone else { return }
     if controlling {
@@ -894,7 +957,7 @@ private struct MacDesktopViewerReconnectRow: View {
 }
 
 /// The status card over the picture: connecting, stopped, or failed.
-private struct MacDesktopViewerStatusOverlay: View {
+struct MacDesktopViewerStatusOverlay: View {
   @ObservedObject var session: MacDesktopLiveSession
   let hostError: String?
   let onReconnect: () -> Void

@@ -1,12 +1,12 @@
+import CoreTransferable
 import UIKit
+import UniformTypeIdentifiers
 
-extension LiveInspectMarkupModel {
-  // MARK: Export
-
-  /// The still with every stroke drawn on it, at the picture's own pixel size.
-  func exportedImage() -> UIImage? {
-    guard let image, pixelSize.width > 0, pixelSize.height > 0 else { return nil }
-    guard !strokes.isEmpty else { return image }
+extension LiveInspectDrawing {
+  /// `image` with `strokes` drawn on it at `pixelSize`; the image itself when
+  /// there are none. Plain drawing, safe off the main thread.
+  static func picture(_ image: UIImage, pixelSize: CGSize, strokes: [LiveInspectStroke]) -> UIImage {
+    guard !strokes.isEmpty, pixelSize.width > 0, pixelSize.height > 0 else { return image }
     let format = UIGraphicsImageRendererFormat.default()
     format.scale = 1
     format.opaque = true
@@ -18,6 +18,42 @@ extension LiveInspectMarkupModel {
         LiveInspectDrawing.stroke(stroke, in: cg, imageSize: pixelSize)
       }
     }
+  }
+}
+
+/// The frozen picture as the share sheet sees it: a PNG and nothing else (no
+/// packet, no lane, no path). Holding one draws nothing; the PNG is made only
+/// when the person picks a share target.
+struct LiveInspectSharePicture: Transferable {
+  let image: UIImage
+  let pixelSize: CGSize
+  /// Empty for the picture as it was frozen.
+  let strokes: [LiveInspectStroke]
+  let title: String
+  let fileName: String
+
+  func rendered() -> UIImage {
+    LiveInspectDrawing.picture(image, pixelSize: pixelSize, strokes: strokes)
+  }
+
+  static var transferRepresentation: some TransferRepresentation {
+    DataRepresentation(exportedContentType: .png) { picture in
+      guard let data = picture.rendered().pngData() else {
+        throw LiveInspectFailure("The picture couldn't be encoded.")
+      }
+      return data
+    }
+    .suggestedFileName { $0.fileName }
+  }
+}
+
+extension LiveInspectMarkupModel {
+  // MARK: Export
+
+  /// The still with every stroke drawn on it, at the picture's own pixel size.
+  func exportedImage() -> UIImage? {
+    guard let image, pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+    return LiveInspectDrawing.picture(image, pixelSize: pixelSize, strokes: strokes)
   }
 
   /// One add's text block, in `visualContextFormatting.ts`'s shape: the

@@ -65,6 +65,9 @@ import {
   type BotsCallCaller,
 } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import type { BotHostPort } from "../../../../desktop/src/main/services/chat/botHostPort";
+import { noteSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
+import { onScreenControlChanged } from "../../../../desktop/src/main/services/cua/screenControl/screenControl";
+import { isScreenControlMode } from "../../../../desktop/src/shared/types/screenControl";
 import { botAskChildSessionId } from "../../../../desktop/src/main/services/chat/botAskRelay";
 import { listWebhookAutomations } from "../../../../desktop/src/main/services/automations/webhookAutomationFactory";
 import type { AutomationWebhookListEntry } from "../../../../desktop/src/shared/types/automations";
@@ -284,7 +287,7 @@ async function primaryLaneId(runtime: AdeRuntime): Promise<string> {
  * the host-only resume markers, as `personalChats.call` strips them.
  */
 function untrustedArgs(args: Record<string, unknown>): Record<string, unknown> {
-  const { runtimeActor: _actor, metadata, ...rest } = args;
+  const { runtimeActor: _actor, inputOrigin: _noted, metadata, ...rest } = args;
   if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return rest;
   const sanitized: Record<string, unknown> = { ...(metadata as Record<string, unknown>) };
   stripHostAuthoredMessageProvenance(sanitized);
@@ -319,8 +322,16 @@ function personStartMessageId(botId: BotId, requestId?: string | null): string {
 }
 
 /** Who a `bots.call` came from, as far as the router needs: the person's own client or not. */
-type LocalCaller = { userClient: boolean };
+type LocalCaller = { userClient: boolean; thisDesktop?: boolean };
 const AGENT_CALLER: LocalCaller = { userClient: false };
+
+/**
+ * Where the person is who sent this. Only the DAEX app of this computer says
+ * "here"; a message from anyone else makes it unknown again.
+ */
+function noteSender(sessionId: string, args: Record<string, unknown>, caller: LocalCaller): void {
+  noteSessionInputOrigin(sessionId, caller.thisDesktop ? args.inputOrigin : null);
+}
 
 export function createBotHostRouter(deps: BotHostRouterDeps) {
   const { registry, logger } = deps;
@@ -337,6 +348,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       }
     }
   };
+
+  // What a Scout here does on this computer's screen. Only this computer's windows need it.
+  const stopScreenControl = onScreenControlChanged((event) => emit({ kind: "screen", ...event }));
 
   /* ── Resolve ── */
 
@@ -702,6 +716,26 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           : [];
         return { botId, sessionId, laneId: summary?.laneId ?? null, toolUse, screen: await scoutScreen(botId, host, summary?.laneId ?? null) };
       }
+      case "getScreenControl": {
+        const control = host.runtime.screenControl;
+        if (!control) throw new BotCallError("Screen control isn't available here.", "unavailable");
+        return control.state(botId, await scoutSessionId(botId, host, { create: false }));
+      }
+      case "setScreenControl": {
+        // Person-only by the policy, and only from this computer: the screen is the one the person looks at.
+        const control = host.runtime.screenControl;
+        if (!control) throw new BotCallError("Screen control isn't available here.", "unavailable");
+        if (!caller.userClient || !caller.thisDesktop) {
+          throw new BotCallError(`Only the ${BRAND.NAME} app on the computer this ${BRAND.BOT_NOUN} runs on can change its screen control.`, "policy_refused", "policy");
+        }
+        if (!isScreenControlMode(args.mode)) throw new BotCallError("bots.setScreenControl needs mode: off, teach, background, assist or drive.", "invalid_params", "params");
+        return await control.set({
+          botId,
+          chatSessionId: await scoutSessionId(botId, host, { create: false }),
+          mode: args.mode,
+          inputOrigin: args.inputOrigin,
+        });
+      }
       case "ask":
         // An ask is always an ask, whatever its request id: never the person's message.
         return await host.chat.acceptBotAsk(args as unknown as BotAskArgs);
@@ -726,7 +760,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         if (!text) throw new BotCallError(`A new ${BRAND.BOT_NOUN}'s first message can't be empty.`, "invalid_params", "params");
         // Person-only by the policy; checked again here, since only the person's own client makes it their words.
         if (!caller.userClient) throw new BotCallError(`Only the user can give a new ${BRAND.BOT_NOUN} its first message. Ask it instead.`, "policy_refused", "policy");
-        return await startScoutHere(botId, host, text);
+        const started = await startScoutHere(botId, host, text);
+        if (started.started) noteSender(started.sessionId, args, caller);
+        return started;
       }
       case "streamEvents": {
         // The `personalChats.streamEvents` drain, kept to this scout's chat:
@@ -753,6 +789,19 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     switch (name) {
       case "getSummary":
         return await chat.getSessionSummary(sessionId);
+      case "startCodexRealtime":
+      case "getCodexRealtimeState":
+      case "stopCodexRealtime": {
+        // The caller can supply an offer, never choose a different chat on this home.
+        if (!caller.userClient) throw new BotCallError("Voice requires the user's client.", "policy_refused", "policy");
+        if (name === "startCodexRealtime") {
+          return await chat.startCodexRealtime({ ...args, sessionId });
+        }
+        const token = requiredArg(args, "token", name);
+        return name === "getCodexRealtimeState"
+          ? chat.getCodexRealtimeState({ sessionId, token })
+          : await chat.stopCodexRealtime({ sessionId, token });
+      }
       case "read":
         return await chat.readTranscript(sessionId, limit, typeof args.since === "string" ? args.since : undefined);
       case "getTranscript":
@@ -777,9 +826,11 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       case "slashCommands":
         return await chat.getSlashCommands({ sessionId, laneId: await host.laneId() } as never);
       case "send":
+        noteSender(sessionId, args, caller);
         // A turn may have started since the caller last looked: the message then joins it, as `chat.send` does.
         return await chat.sendMessage({ ...fromCaller(untrustedArgs(args), caller), sessionId } as never, { routeActiveToSteer: true });
       case "steer":
+        noteSender(sessionId, args, caller);
         return await chat.steer({ ...fromCaller(untrustedArgs(args), caller), sessionId } as never);
       case "interrupt":
         return await chat.interrupt({ sessionId } as never);
@@ -1189,7 +1240,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       throw new BotCallError(message, resolution.kind === "deleted" ? "bot_deleted" : "bot_not_hosted_here");
     }
     const host = await localHost(req.botId, resolution);
-    return await runLocal(req.botId, host, req.method, req.args, { userClient: caller.userClient });
+    return await runLocal(req.botId, host, req.method, req.args, { userClient: caller.userClient, thisDesktop: caller.thisDesktop });
   };
 
   /* ── The way out (`BotHostPort`) ── */
@@ -2198,6 +2249,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       brainHosts.clear();
       brainMovesPending.clear();
       stopRegistry();
+      stopScreenControl();
       leftComputers.dispose();
       listeners.clear();
       statuses.dispose();

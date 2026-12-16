@@ -299,6 +299,9 @@ final class LiveStage: ObservableObject {
     let chatSessionId: String?
     /// Opened from the Duo's tools pane, which it then sits over.
     var fromPane: Bool
+    /// An explicit full-screen choice belongs to the running stream. A fold
+    /// can change both the layout and the guest aspect before the next frame.
+    var staysFullScreen = false
     /// The viewer's fixture stand-in; always nil in a release build.
     var preview: LiveStagePreview?
     /// Source switching & ask-agent hook for the active chat.
@@ -397,6 +400,7 @@ final class LiveStage: ObservableObject {
       laneId: laneId,
       chatSessionId: chatSessionId,
       fromPane: current?.fromPane ?? false,
+      staysFullScreen: current?.staysFullScreen ?? false,
       preview: preview,
       sourceContext: current?.sourceContext
     )
@@ -466,8 +470,11 @@ final class LiveStage: ObservableObject {
   /// Above on a wide display, asks the owning chat to open its tools pane so
   /// the mounted viewer slides cleanly into place with zero reconnect.
   func setPlacement(_ arrangement: LiveStageArrangement, for context: LiveStageContext) {
+    guard context.choices.contains(arrangement), var current = session else { return }
     LiveStagePlacements.shared.setArrangement(arrangement, for: context)
-    guard arrangement != .fullScreen, var current = session else { return }
+    current.staysFullScreen = arrangement == .fullScreen
+    session = current
+    guard arrangement != .fullScreen else { return }
     if anchor == nil, let dock = current.sourceContext?.onRequestDock {
       if !current.fromPane {
         current.fromPane = true
@@ -499,7 +506,7 @@ final class LiveStage: ObservableObject {
   // MARK: The pane
 
   func setAnchor(_ rect: CGRect, slot: UUID, session id: UUID) {
-    guard session?.id == id else { return }
+    guard session?.id == id, rect.width > 0, rect.height > 0 else { return }
     anchorGrace?.cancel()
     anchorGrace = nil
     anchorSlot = slot
@@ -513,18 +520,32 @@ final class LiveStage: ObservableObject {
   func anchorGone(slot: UUID, session id: UUID) {
     guard session?.id == id, anchorSlot == slot || anchorSlot == nil else { return }
     anchorSlot = nil
-    if anchor != nil { anchor = nil }
+    guard hostIsWide else {
+      anchor = nil
+      return
+    }
+    // Keep drawing in the last valid rect until the replacement slot reports.
+    // Clearing it here exposed the chat between the two geometry callbacks.
     anchorGrace?.cancel()
     anchorGrace = Task { @MainActor [weak self] in
       try? await Task.sleep(for: .milliseconds(450))
-      guard let self, !Task.isCancelled, self.session?.id == id, self.anchor == nil else { return }
+      guard let self, !Task.isCancelled, self.session?.id == id, self.anchorSlot == nil else { return }
       self.anchorGrace = nil
       if self.hostIsWide { self.end() }
+      else { self.anchor = nil }
     }
   }
 
   func hostLayoutChanged(isWide: Bool) {
     hostIsWide = isWide
+    // The cover has no pane. A fast close/reopen must not let an old
+    // pane's delayed teardown fire on the new inner display.
+    if !isWide {
+      anchorGrace?.cancel()
+      anchorGrace = nil
+      anchorSlot = nil
+      if anchor != nil { anchor = nil }
+    }
   }
 }
 
@@ -534,8 +555,7 @@ enum LiveStagePresentation: Equatable {
   case fullScreen
   /// Over the tools pane, arranged beside or above the chat.
   case pane(LiveStageArrangement)
-  /// Nowhere for a moment (the pane is being re-laid out). Kept alive so the
-  /// stream does not reconnect.
+  /// A viewer with no visible host. A fold keeps the last visible placement.
   case hidden
 
   var isFullScreen: Bool { self == .fullScreen }
@@ -715,42 +735,31 @@ private struct LiveStageHost: ViewModifier {
   /// The picture's shape picks its placement's default.
   @ObservedObject private var picture = LiveStagePicture.shared
   @Environment(\.duoLayout) private var duo
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.colorScheme) private var colorScheme
 
   func body(content: Content) -> some View {
     content
       .overlay {
         if let session = stage.session {
-          GeometryReader { proxy in
-            let window = proxy.frame(in: .global)
-            let presentation = presentation(for: session)
-            let frame = frame(for: presentation, window: window, size: proxy.size)
-            LiveStageSessionView(
-              session: session,
-              presentation: presentation,
-              chromeInsets: presentation.isPane
-                ? paneInsets(frame: frame, size: proxy.size, window: proxy.safeAreaInsets)
-                : proxy.safeAreaInsets
-            )
-              .id(session.id)
-              .frame(width: frame.width, height: frame.height)
-              .position(x: frame.midX, y: frame.midY)
-              .opacity(presentation == .hidden ? 0 : 1)
-              .allowsHitTesting(presentation != .hidden)
-              .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: presentation)
-              .animation(reduceMotion ? nil : .spring(response: 0.42, dampingFraction: 0.86), value: stage.anchor)
-              .environment(\.liveStageClose, { stage.close() })
-              .environment(\.liveStageContext, LiveStageContext(layout: duo))
-              .environment(\.liveStagePresentation, presentation)
-              .environment(\.liveStageCanDock, stage.anchor != nil || session.sourceContext?.onRequestDock != nil)
-              .environment(\.liveStageReportAspect, { [id = session.id] aspect in
-                LiveStagePicture.shared.report(aspect, session: id)
-              })
-              .environment(\.liveStageHidesStatusBar, presentation.isFullScreen)
-              .environment(\.liveStageHostColorScheme, colorScheme)
+          GeometryReader { safe in
+            GeometryReader { proxy in
+              let window = proxy.frame(in: .global)
+              let presentation = presentation(for: session)
+              let frame = frame(for: presentation, window: window, size: proxy.size)
+              LiveStageCanvas(
+                session: session, presentation: presentation, frame: frame,
+                insets: presentation.isPane
+                  ? paneInsets(frame: frame, size: proxy.size, window: safe.safeAreaInsets)
+                  : safe.safeAreaInsets,
+                window: window, safeArea: safe.safeAreaInsets
+              )
+                .id(session.id)
+                .environment(\.liveStageContext, LiveStageContext(layout: duo))
+                .environment(\.liveStageCanDock, stage.anchor != nil || session.sourceContext?.onRequestDock != nil)
+                .environment(\.liveStageHostColorScheme, colorScheme)
+            }
+            .ignoresSafeArea(.container)
           }
-          .ignoresSafeArea(.container)
           .transition(.opacity)
         }
       }
@@ -772,12 +781,13 @@ private struct LiveStageHost: ViewModifier {
   }
 
   private func presentation(for session: LiveStage.Session) -> LiveStagePresentation {
-    guard duo.isWide else { return .fullScreen }
+    guard duo.isWide, !session.staysFullScreen else { return .fullScreen }
     let arrangement = placements.arrangement(for: LiveStageContext(layout: duo))
     if arrangement == .fullScreen { return .fullScreen }
     if stage.anchor != nil { return .pane(arrangement) }
-    // Opened on the front screen and unfolded: there is no pane to go to.
-    return session.fromPane ? .hidden : .fullScreen
+    // The compact viewer is already on screen when the inner display
+    // arrives. Keep it there until there is a real pane to dock into.
+    return .fullScreen
   }
 
   private func frame(for presentation: LiveStagePresentation, window: CGRect, size: CGSize) -> CGRect {
@@ -794,6 +804,178 @@ private struct LiveStageHost: ViewModifier {
     case .fullScreen, .hidden:
       return CGRect(origin: .zero, size: size)
     }
+  }
+}
+
+struct LiveCompareAction: Equatable {
+  let sessionID: UUID
+  let perform: () -> Void
+  func callAsFunction() { perform() }
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.sessionID == rhs.sessionID }
+}
+
+/// Comparison always keeps the original viewer mounted. The second viewer is
+/// scoped to this one session and never changes the chat's source selection.
+extension EnvironmentValues {
+  @Entry var liveCompareAction: LiveCompareAction? = nil
+  @Entry var liveComparing = false
+  @Entry var livePaneFocused = true
+  @Entry var liveSecondary = false
+}
+
+/// A screen opened directly from Machines lives inside its own modal. It
+/// never takes ownership of the Work chat's stage, dock or dismissal.
+struct MachineLiveScreen: View {
+  let session: LiveStage.Session
+  @Environment(\.dismiss) private var dismiss
+
+  var body: some View {
+    GeometryReader { safe in
+      GeometryReader { proxy in
+        LiveStageCanvas(
+          session: session, presentation: .fullScreen,
+          frame: CGRect(origin: .zero, size: proxy.size), insets: safe.safeAreaInsets,
+          window: proxy.frame(in: .global), safeArea: safe.safeAreaInsets,
+          onDismiss: { dismiss() }
+        )
+      }
+      .ignoresSafeArea(.container)
+    }
+  }
+}
+
+private struct LiveStageCanvas: View {
+  let session: LiveStage.Session
+  let presentation: LiveStagePresentation
+  let frame: CGRect
+  let insets: EdgeInsets
+  let window: CGRect
+  let safeArea: EdgeInsets
+  var onDismiss: (() -> Void)? = nil
+  @Environment(\.duoLayout) private var duo
+  @State private var companion: LiveStage.Session?
+  @State private var focusSecond = false
+
+  private func addDevice() {
+    guard duo.isWide, onDismiss != nil || LiveStage.shared.session?.id == session.id else { return }
+    let other: LiveStage.Seed
+    switch session.kind {
+    case .simulator: other = .android(nil)
+    case .android: other = .simulator(nil)
+    default: return
+    }
+    var next = LiveStage.Session(
+      seed: other, laneId: session.laneId, chatSessionId: session.chatSessionId, fromPane: false
+    )
+    #if DEBUG
+    if session.preview != nil {
+      next.preview = other.kind == .android
+        ? .android(.running)
+        : .simulator(AppleDeviceViewerPreview(status: WorkProofPreviewData.toolChipsAppleStatus, mode: .watching))
+    }
+    #endif
+    companion = next
+  }
+
+  private func finish() {
+    focusSecond = false
+    companion = nil
+  }
+
+  var body: some View {
+    let split = companion != nil && duo.isWide
+    let local = CGRect(origin: .zero, size: window.size)
+    let usable = local.inset(by: UIEdgeInsets(
+      top: safeArea.top, left: safeArea.leading, bottom: safeArea.bottom, right: safeArea.trailing
+    ))
+    ZStack(alignment: .topLeading) {
+      Color.black.opacity(split ? 1 : 0).allowsHitTesting(false)
+      device(session, rect: split ? region(in: usable, second: false) : frame, second: false, split: split)
+      if split, let companion {
+        device(companion, rect: region(in: usable, second: true), second: true, split: true)
+      }
+    }
+    .frame(width: window.width, height: window.height, alignment: .topLeading)
+    #if DEBUG
+    .onAppear {
+      if session.preview != nil, ADEPreviewScreen.requested == .deviceComparison { addDevice() }
+    }
+    #endif
+    .onChange(of: duo.isWide) { _, wide in
+      if !wide { finish() }
+    }
+  }
+
+  /// Leave the actual reserved fold clear even if it is off center.
+  private func region(in rect: CGRect, second: Bool) -> CGRect {
+    let fold = duo.fold.frame?.offsetBy(dx: -window.minX, dy: -window.minY)
+    let stacked = duo.fold.isStacked
+    let divider = stacked ? rect.midY : rect.midX
+    let start = fold.map { stacked ? $0.minY : $0.minX } ?? divider
+    let end = fold.map { stacked ? $0.maxY : $0.maxX } ?? divider
+    let axis: CGRectEdge = stacked ? .minYEdge : .minXEdge
+    let offset = (second ? end + 3 : start - 3) - (stacked ? rect.minY : rect.minX)
+    let parts = rect.divided(atDistance: max(0, offset), from: axis)
+    return second ? parts.remainder : parts.slice
+  }
+
+  private func device(_ target: LiveStage.Session, rect: CGRect, second: Bool, split: Bool) -> some View {
+    let focused = !split || second == focusSecond
+    let name = target.kind == .android ? "Android" : "iOS"
+    let placement: LiveStagePresentation = split ? .fullScreen : presentation
+    let bar: CGFloat = split ? 44 : 0
+    return VStack(spacing: 0) {
+      if split {
+        HStack {
+          Button {
+            focusSecond = second
+          } label: {
+            Label(name, systemImage: focused ? "circle.inset.filled" : "circle")
+              .font(.subheadline.weight(.semibold))
+              .foregroundStyle(focused ? Color.white : Color.secondary)
+              .frame(maxWidth: .infinity, minHeight: bar, alignment: .leading)
+              .contentShape(Rectangle())
+          }
+          .accessibilityAddTraits(focused ? .isSelected : [])
+          if second {
+            Button("Done", action: finish)
+              .frame(minWidth: 48, minHeight: bar)
+              .accessibilityLabel("End comparison")
+          }
+        }
+        .padding(.horizontal, 10)
+        .tint(.white)
+        .environment(\.colorScheme, .dark)
+        .zIndex(1)
+      }
+      LiveStageSessionView(session: target, presentation: placement, chromeInsets: split ? EdgeInsets() : insets)
+        .frame(width: rect.width, height: max(0, rect.height - bar))
+        .clipped()
+        .contentShape(Rectangle())
+        .allowsHitTesting(focused)
+        .accessibilityHidden(!focused)
+        .overlay {
+          if !focused {
+            Button { focusSecond = second } label: {
+              Color.clear.contentShape(Rectangle())
+            }
+            .accessibilityLabel("Focus " + name)
+          }
+        }
+        .environment(\.liveStagePresentation, placement)
+        .environment(\.liveStageHidesStatusBar, placement.isFullScreen)
+        .environment(\.liveStageClose, second ? finish : (onDismiss ?? { LiveStage.shared.close() }))
+        .environment(\.liveCompareAction, duo.isWide && !split ? LiveCompareAction(sessionID: session.id, perform: addDevice) : nil)
+        .environment(\.liveComparing, split)
+        .environment(\.liveSecondary, second)
+        .environment(\.livePaneFocused, focused)
+        .environment(\.liveStageReportAspect, { aspect in
+          guard !second, LiveStage.shared.session?.id == target.id else { return }
+          LiveStagePicture.shared.report(aspect, session: target.id)
+        })
+    }
+    .frame(width: rect.width, height: rect.height)
+    .position(x: rect.midX, y: rect.midY)
   }
 }
 

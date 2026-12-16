@@ -26,6 +26,7 @@ final class MacDesktopStreamContractTests: XCTestCase {
     let envelope = try XCTUnwrap(MacDesktopStreamRecordEnvelope(payload))
     XCTAssertEqual(envelope.subscriptionId, "sub-1")
     XCTAssertEqual(envelope.seq, 0)
+    XCTAssertNil(envelope.acknowledgement)
     XCTAssertEqual(envelope.kind, .config)
     XCTAssertFalse(envelope.keyframe)
     XCTAssertEqual(envelope.timestampUs, 0)
@@ -44,6 +45,7 @@ final class MacDesktopStreamContractTests: XCTestCase {
     let payload: [String: Any] = [
       "subscriptionId": "sub-1",
       "seq": 12,
+      "ackId": 787,
       "kind": "frame",
       "keyframe": true,
       "timestampUs": 1_234_567,
@@ -51,6 +53,8 @@ final class MacDesktopStreamContractTests: XCTestCase {
       "byteLength": accessUnit.count,
     ]
     let envelope = try XCTUnwrap(MacDesktopStreamRecordEnvelope(payload))
+    XCTAssertEqual(envelope.acknowledgement?["ackId"] as? Int, 787)
+    XCTAssertEqual(envelope.acknowledgement?["subscriptionId"] as? String, "sub-1")
     XCTAssertEqual(envelope.kind, .frame)
     XCTAssertTrue(envelope.keyframe)
     XCTAssertEqual(envelope.timestampUs, 1_234_567)

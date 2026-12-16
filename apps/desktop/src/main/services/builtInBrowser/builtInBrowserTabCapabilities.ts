@@ -19,6 +19,7 @@
  *
  * @module builtInBrowser/builtInBrowserTabCapabilities
  */
+import { dragPath, drawPath } from "./webInput";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -71,7 +72,11 @@ import type {
   BuiltInBrowserUploadFileArgs,
   BuiltInBrowserZoomResult,
 } from "../../../shared/types";
-import { BUILT_IN_BROWSER_PREVIEW_JPEG_QUALITY } from "../../../shared/types";
+import {
+  BUILT_IN_BROWSER_PREVIEW_JPEG_QUALITY,
+  normalizeBuiltInBrowserPreviewFps,
+  normalizeBuiltInBrowserPreviewMaxWidth,
+} from "../../../shared/types";
 import {
   agentHasElementTarget as hasElementTarget,
   isRecord,
@@ -419,6 +424,7 @@ export type BuiltInBrowserTabCapabilityDeps = {
     listener: (method: string, params: Record<string, unknown>) => void,
   ) => () => void;
   /** A synthesized mouse event at a CSS viewport point, mapped to the page's drawn scale. */
+  checkDispatch: (tab: BrowserTabState, input: object) => Promise<void>;
   dispatchPageMouseEvent: (
     tab: BrowserTabState,
     params: { type: string; x: number; y: number } & Record<string, unknown>,
@@ -1123,6 +1129,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       const wc = tab.webContents;
       const from = await resolveClickTarget(tab, input as BuiltInBrowserClickArgs);
       const to = await resolveDragDestination(tab, input);
+      const path = dragPath(input);
       // While the tab records, the drag runs at a pace a viewer can follow,
       // and the track gets its path so the drawn pointer carries the item.
       const demoSteps = Math.max(DEMO_DRAG_STEPS, Math.min(MAX_DRAG_STEPS, Math.floor(optionalFiniteNumber(input.steps) ?? 0)));
@@ -1139,6 +1146,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         );
       const pause = (ms: number) => (recording ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve());
       await withTemporaryDebugger(wc, async () => {
+        await deps.checkDispatch(tab, input);
+        if (path) return drawPath(path, (event) => dispatchPageMouseEvent(tab, event));
         await dispatchPageMouseEvent(tab, {
           type: "mouseMoved",
           x: from.x,
@@ -1603,7 +1612,25 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     laptop, a phone that locked) costs nothing for long.
   */
   const REMOTE_WATCH_LEASE_MS = 6_000;
-  const remoteWatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const REMOTE_WATCH_MAX_DEMAND_BUCKETS = 16;
+  type RemoteWatchDemand = {
+    fps: number;
+    maxWidth: number;
+    expiresAtMs: number;
+  };
+  type RemoteWatchEntry = {
+    timer: ReturnType<typeof setTimeout>;
+    /**
+     * Active `(fps, maxWidth)` demands seen on this tab within the current
+     * lease window. A wider/faster viewer upgrades the `"remote"` preview
+     * stream immediately; once its bucket expires, narrower viewers polling
+     * continuously automatically step the stream back down without thrashing.
+     */
+    demands: Map<string, RemoteWatchDemand>;
+    activeFps: number;
+    activeMaxWidth: number;
+  };
+  const remoteWatches = new Map<string, RemoteWatchEntry>();
   function watchTabForRemote(input: {
     tabId: string;
     maxWidth?: number | null;
@@ -1615,29 +1642,83 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     viewportNote?: string | null;
   } {
     const tabId = input.tabId;
-    const existing = remoteWatchTimers.get(tabId);
-    if (existing) clearTimeout(existing);
-    else {
+    const nowMs = Date.now();
+    const reqFps = normalizeBuiltInBrowserPreviewFps(input.fps ?? 4);
+    const reqWidth = normalizeBuiltInBrowserPreviewMaxWidth(input.maxWidth ?? 1280);
+    const demandKey = `${reqFps}:${reqWidth}`;
+    const entry = remoteWatches.get(tabId);
+    if (entry) {
+      clearTimeout(entry.timer);
+      for (const [key, bucket] of entry.demands) {
+        if (bucket.expiresAtMs <= nowMs) entry.demands.delete(key);
+      }
+      entry.demands.set(demandKey, {
+        fps: reqFps,
+        maxWidth: reqWidth,
+        expiresAtMs: nowMs + REMOTE_WATCH_LEASE_MS,
+      });
+      if (entry.demands.size > REMOTE_WATCH_MAX_DEMAND_BUCKETS) {
+        let oldestKey: string | null = null;
+        let oldestExpires = Infinity;
+        for (const [key, bucket] of entry.demands) {
+          if (key !== demandKey && bucket.expiresAtMs < oldestExpires) {
+            oldestExpires = bucket.expiresAtMs;
+            oldestKey = key;
+          }
+        }
+        if (oldestKey !== null) entry.demands.delete(oldestKey);
+      }
+      let nextFps = reqFps;
+      let nextMaxWidth = reqWidth;
+      for (const bucket of entry.demands.values()) {
+        if (bucket.fps > nextFps) nextFps = bucket.fps;
+        if (bucket.maxWidth > nextMaxWidth) nextMaxWidth = bucket.maxWidth;
+      }
+      if (nextFps !== entry.activeFps || nextMaxWidth !== entry.activeMaxWidth) {
+        const updated = previewStreams.updateOwner(tabId, "remote", { fps: nextFps, maxWidth: nextMaxWidth });
+        if (!updated) {
+          startPreviewStream({ tabId, fps: nextFps, maxWidth: nextMaxWidth }, "remote");
+        }
+        entry.activeFps = nextFps;
+        entry.activeMaxWidth = nextMaxWidth;
+      } else if (!previewStreams.hasOwner(tabId, "remote")) {
+        startPreviewStream({ tabId, fps: entry.activeFps, maxWidth: entry.activeMaxWidth }, "remote");
+      }
+    } else {
       remoteWatchedTabs.add(tabId);
-      startPreviewStream({ tabId, fps: input.fps ?? 4, maxWidth: input.maxWidth ?? 1280 }, "remote");
+      try {
+        startPreviewStream({ tabId, fps: reqFps, maxWidth: reqWidth }, "remote");
+      } catch (error) {
+        remoteWatchedTabs.delete(tabId);
+        throw error;
+      }
     }
     const timer = setTimeout(() => {
-      remoteWatchTimers.delete(tabId);
+      remoteWatches.delete(tabId);
       remoteWatchedTabs.delete(tabId);
       stopPreviewStream({ tabId }, "remote");
       remoteViewport.end(tabId);
     }, REMOTE_WATCH_LEASE_MS);
     (timer as { unref?: () => void }).unref?.();
-    remoteWatchTimers.set(tabId, timer);
+    if (entry) {
+      entry.timer = timer;
+    } else {
+      remoteWatches.set(tabId, {
+        timer,
+        demands: new Map([[demandKey, { fps: reqFps, maxWidth: reqWidth, expiresAtMs: nowMs + REMOTE_WATCH_LEASE_MS }]]),
+        activeFps: reqFps,
+        activeMaxWidth: reqWidth,
+      });
+    }
     const tab = tabById(tabId);
     const viewport = tab ? remoteViewport.sync(tab, input.viewport ?? null) : {};
     return { frame: latestPreviewFrames.get(tabId) ?? null, ...viewport };
   }
   function stopRemoteWatches(): void {
-    for (const [tabId, timer] of remoteWatchTimers) {
-      clearTimeout(timer);
+    for (const [tabId, entry] of remoteWatches) {
+      clearTimeout(entry.timer);
       // Before `end`: the watch is over by the time phone size comes off.
-      remoteWatchTimers.delete(tabId);
+      remoteWatches.delete(tabId);
       remoteWatchedTabs.delete(tabId);
       try {
         stopPreviewStream({ tabId }, "remote");
@@ -1652,7 +1733,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
   const remoteViewport = createRemoteViewport({
     logger,
     tabById,
-    isWatched: (tabId) => remoteWatchTimers.has(tabId),
+    isWatched: (tabId) => remoteWatches.has(tabId),
     isTabOnScreen: deps.isTabOnScreen,
     acquireDebuggerHold,
     releaseDebuggerHold,
@@ -2092,9 +2173,9 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     stopPreviewStreamsForTab: (tabId: string): void => {
       previewStreams.stopTab(tabId);
       latestPreviewFrames.delete(tabId);
-      const remoteTimer = remoteWatchTimers.get(tabId);
-      if (remoteTimer) clearTimeout(remoteTimer);
-      remoteWatchTimers.delete(tabId);
+      const remoteEntry = remoteWatches.get(tabId);
+      if (remoteEntry) clearTimeout(remoteEntry.timer);
+      remoteWatches.delete(tabId);
       remoteWatchedTabs.delete(tabId);
       remoteViewport.forget(tabId);
     },

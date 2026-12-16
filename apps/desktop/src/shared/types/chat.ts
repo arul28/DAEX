@@ -8036,7 +8036,9 @@ export type AgentChatCodexSetGoalArgs = {
  */
 export type AgentChatCodexRealtimeStartArgs = {
   sessionId: string;
-  sdp: string;
+  sdp?: string;
+  /** Only for a client that already negotiated its own WebRTC call. */
+  existingCall?: { callId: string };
   /** The user's voice settings; the brain normalizes whatever arrives. */
   preferences?: CodexVoicePreferences | null;
 };

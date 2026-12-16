@@ -546,6 +546,7 @@ final class DriverRuntime: NSObject {
         case .stopStream: return try stopStream(request)
         case .startRecording: return try startRecording(request)
         case .stopRecording: return try stopRecording(request)
+        case .frameSample: return try frameSample(request)
         }
     }
 
@@ -1039,6 +1040,7 @@ final class DriverRuntime: NSObject {
             ]),
             "windows": .array(parked.map { .object($0.asJSON()) }),
             "elements": .array(observation.elements.map { .object($0.asJSON()) }),
+            "guardedPress": .bool(true),
             "elementCount": .int(observation.elementCount),
             "truncated": .bool(observation.truncated),
             "truncatedReason": observation.truncatedReason.map { JSONValue.string($0.rawValue) } ?? .null,
@@ -1074,6 +1076,8 @@ final class DriverRuntime: NSObject {
             )
         }
         leases.set(InputLease(laneId: laneId, holderId: holderId, expiresAtMs: expiresAtMs))
+        // A button the previous holder left down comes up before anyone else drives.
+        realInput.leaseChanged(laneId: laneId, holderId: holderId)
         return [
             "laneId": .string(laneId),
             "holderId": .string(holderId),
@@ -1085,12 +1089,55 @@ final class DriverRuntime: NSObject {
         guard let laneId = request.string("laneId") else {
             return ["cleared": .bool(false)]
         }
-        return ["cleared": .bool(leases.clear(laneId: laneId) != nil)]
+        let cleared = leases.clear(laneId: laneId) != nil
+        realInput.leaseChanged(laneId: laneId, holderId: nil)
+        return ["cleared": .bool(cleared)]
     }
 
     // -----------------------------------------------------------------------
     // Capture
     // -----------------------------------------------------------------------
+
+    /// One frame-ring sample. Not use: it does not `touch` the lane, so the
+    /// idle sweep still sees a screen nobody drives.
+    private func frameSample(_ request: DriverRequest) throws -> [String: JSONValue] {
+        let laneId = try request.requireString("laneId")
+        guard let handle = displays.handle(forLane: laneId), handle.displayId != 0 else {
+            throw DriverError(
+                code: DriverErrorCode.noDisplay,
+                message: "Lane \(laneId) has no display."
+            )
+        }
+        let started = Date()
+        let sample = try capture.frameSample(laneId: laneId, displayId: handle.displayId)
+        // A ring that is not warm yet (a new brain, a lane's ring rebuilt) asks
+        // for the whole grid even when nothing moved since this driver's last sample.
+        let changed = !sample.stale
+            && (sample.changedTiles > 0 || ((request.bool("full") ?? false) && !sample.grid.isEmpty))
+        var result: [String: JSONValue] = [
+            "laneId": .string(laneId),
+            "capturedAtMs": .double((Date().timeIntervalSince1970 * 1000).rounded()),
+            "width": .int(sample.grid.width),
+            "height": .int(sample.grid.height),
+            "tileSize": .int(FrameTileGrid.tileSize),
+            "cols": .int(sample.grid.cols),
+            "rows": .int(sample.grid.rows),
+            "changed": .bool(changed),
+            "changedTiles": .int(sample.changedTiles),
+            "source": .string(sample.source),
+            "costMs": .double((Date().timeIntervalSince(started) * 1000).rounded()),
+        ]
+        if sample.stale { result["stale"] = .bool(true) }
+        if changed {
+            result["tiles"] = .string(sample.grid.base64())
+            if sample.changedTiles > 0, let dirty = sample.dirtyRects {
+                result["dirtyRects"] = .array(dirty.prefix(FrameDirtyRects.limit).map { (rect: TileRect) -> JSONValue in
+                    .object(["x": .int(rect.x), "y": .int(rect.y), "width": .int(rect.width), "height": .int(rect.height)])
+                })
+            }
+        }
+        return result
+    }
 
     private func screenshot(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
@@ -1118,8 +1165,10 @@ final class DriverRuntime: NSObject {
             throw error
         }
         touch(laneId)
+        let frame = windowId.flatMap { id in windows.listWindows(laneId: laneId).first { $0.id == id }?.frame }
         return [
             "laneId": .string(laneId),
+            "windowWidth": frame.map { .double(Double($0.width)) } ?? .null,
             "filePath": .string(path),
             "width": .int(size.width),
             "height": .int(size.height),
@@ -1160,8 +1209,13 @@ final class DriverRuntime: NSObject {
     private func setStreamRate(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
         let fps = max(1, min(60, try request.requireInt("fps")))
-        try capture.setStreamRate(laneId: laneId, fps: fps)
-        return ["fps": .int(fps)]
+        let bitrateKbps = request.int("bitrateKbps")
+        let bitrateApplied = try capture.setStreamRate(laneId: laneId, fps: fps, bitrateKbps: bitrateKbps)
+        var result: [String: JSONValue] = ["fps": .int(fps)]
+        if let bitrateKbps, bitrateApplied {
+            result["bitrateKbps"] = .int(bitrateKbps <= 0 ? 0 : max(100, min(24_000, bitrateKbps)))
+        }
+        return result
     }
 
     /// Whether the lane's live stream draws the system pointer.
@@ -1295,6 +1349,9 @@ final class OutputWriter {
         try? FileHandle.standardOutput.write(contentsOf: line)
     }
 }
+
+// The physical-screen mode is a process of its own and never returns here.
+PhysicalScreenMode.runIfRequested(CommandLine.arguments)
 
 // Held in a top-level binding, not `DriverRuntime().run()`: a temporary would
 // let ARC consider the runtime dead at the end of that statement, and every

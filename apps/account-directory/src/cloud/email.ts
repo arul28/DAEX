@@ -21,11 +21,13 @@ export type CloudEmailEnv = {
 /**
  * `kind` names the email in log lines (`idle_warning`, `hours_low`); the
  * subject never reaches a log line, since it can hold a lane or computer name.
+ * `idempotencyKey`: the same for every try at one email, so Resend sends it once
+ * (it keeps a key for a day).
  */
 export type CloudEmail =
   /** `percentUsed` draws the hours meter. */
-  | { userId: string; subject: string; text: string; percentUsed?: number; kind?: string }
-  | { owner: true; subject: string; text: string; kind?: string };
+  | { userId: string; subject: string; text: string; percentUsed?: number; kind?: string; idempotencyKey?: string }
+  | { owner: true; subject: string; text: string; kind?: string; idempotencyKey?: string };
 
 export const escapeHtml = (value: string): string => value
   .replace(/&/g, "&amp;")
@@ -263,11 +265,16 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
     }
     const response = await fetch(RESEND_URL, {
       method: "POST",
-      headers: { authorization: `Bearer ${resendKey}`, "content-type": "application/json" },
+      headers: {
+        authorization: `Bearer ${resendKey}`,
+        "content-type": "application/json",
+        ...(email.idempotencyKey ? { "idempotency-key": email.idempotencyKey } : {}),
+      },
       body: JSON.stringify({ from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) {
+    // 409 under a key: an earlier try reached Resend; that email is the one that went.
+    if (!response.ok && !(email.idempotencyKey && response.status === 409)) {
       logEmail("cloud.email_refused", { ...meta, status: response.status, ...await readResendRefusal(response) });
       return "failed";
     }

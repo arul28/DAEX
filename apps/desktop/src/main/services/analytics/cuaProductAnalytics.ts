@@ -347,7 +347,7 @@ const ACT_ACTIONS: Record<string, Record<string, CuaActionKind>> = {
 };
 
 /** This machine's screen. A call for another machine runs in that machine's brain, which answers for itself. */
-function desktopTarget(scout: boolean): { surface: CuaSurface; backend: CuaBackend } {
+export function desktopTarget(scout: boolean): { surface: CuaSurface; backend: CuaBackend } {
   const cloud = isAdeCloudComputer();
   const [surface, backend]: [CuaSurface, CuaBackend] = process.platform === "win32"
     ? ["windows_desktop", "uia"]

@@ -21,6 +21,7 @@ type AdeFreeOpenCodeModel = {
   name: string;
   limit: { context: number; output: number };
   capabilities: { tools: boolean; input: string[]; output: string[] };
+  variants: Array<{ id: string; body: { reasoning_effort: string } }>;
 };
 
 export type AdeFreeOpenCodeProviderBlock = {
@@ -33,7 +34,9 @@ export type AdeFreeOpenCodeProviderBlock = {
 /**
  * OpenCode's `ade-free` provider for one chat. Every ADE Free Model is
  * listed, with ADE's window guesses so OpenCode compacts in time, and the
- * inputs Gravity reads (text, images, PDFs).
+ * inputs Gravity reads (text, images, PDFs). Each effort level is a variant
+ * that puts `reasoning_effort` in the call; OpenCode ignores a level that no
+ * variant names.
  *
  * OpenCode 2.x keys (`package`, `settings`), as `addCustomProviders` writes
  * them: in ADE's `providers` config, the pinned 2.0.29 binary refuses a
@@ -53,6 +56,7 @@ export function adeFreeOpenCodeProviderBlock(endpoint: AdeFreeProviderEndpoint):
         input: ["text", ...(model.capabilities.vision ? ["image"] : []), ...model.mediaInput],
         output: ["text"],
       },
+      variants: model.reasoningTiers.map((effort) => ({ id: effort, body: { reasoning_effort: effort } })),
     }])),
   };
 }

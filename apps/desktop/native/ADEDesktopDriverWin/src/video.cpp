@@ -20,6 +20,15 @@ namespace {
 
 constexpr uint32_t kRecordMagic = 0xade1f00d;  // VIDEO_RECORD_MAGIC in videoRecords.ts
 constexpr size_t kHeaderBytes = 12;
+constexpr int kMinBitrateKbps = 100;
+constexpr int kMaxBitrateKbps = 24000;
+// Pre-capture adaptive pacing bounds (active only while a bitrate cap is set):
+// - Up to 250 ms of positive burst credit absorbs normal GOP keyframe/delta
+//   jitter without skipping frames when actual output is at or below the cap.
+// - Up to 2.0 s of negative debt holds full single-frame overshoot costs even
+//   at the 100 kbps floor while bounding pause length after forced keyframes.
+constexpr double kPacingMaxBurstSeconds = 0.25;
+constexpr double kPacingMaxDebtSeconds = 2.0;
 
 std::string hrText(const char* what, HRESULT hr) {
   char buf[64];
@@ -114,6 +123,13 @@ void H264Encoder::close() {
     mft_.Reset();
   }
   sequenceHeader_.clear();
+  encodedFrames_ = 0;
+  halfSize_ = false;
+  defaultBitrateKbps_ = 0;
+  capBitrateKbps_ = 0;
+  pacingTokensBits_ = 0.0;
+  pacingLastTs100ns_ = -1;
+  keyframeRequested_ = false;
 }
 
 bool H264Encoder::open(int width, int height, int fps, int bitrateKbps, std::string* error) {
@@ -126,6 +142,10 @@ bool H264Encoder::open(int width, int height, int fps, int bitrateKbps, std::str
   width_ = evenDown(width);
   height_ = evenDown(height);
   fps_ = std::max(1, fps);
+  defaultBitrateKbps_ = std::max(kMinBitrateKbps, std::min(kMaxBitrateKbps, bitrateKbps));
+  capBitrateKbps_ = 0;
+  pacingTokensBits_ = 0.0;
+  pacingLastTs100ns_ = -1;
   HRESULT hr = CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_));
   if (FAILED(hr)) {
     if (error) *error = hrText("the H.264 encoder is not available", hr);
@@ -143,14 +163,14 @@ bool H264Encoder::open(int width, int height, int fps, int bitrateKbps, std::str
     codec->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
     v.ulVal = static_cast<ULONG>(fps_);  // one keyframe a second
     codec->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
-    v.ulVal = static_cast<ULONG>(bitrateKbps) * 1000;
+    v.ulVal = static_cast<ULONG>(defaultBitrateKbps_) * 1000;
     codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
   }
   ComPtr<IMFMediaType> out;
   MFCreateMediaType(&out);
   out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
   out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-  out->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(bitrateKbps) * 1000);
+  out->SetUINT32(MF_MT_AVG_BITRATE, static_cast<UINT32>(defaultBitrateKbps_) * 1000);
   MFSetAttributeSize(out.Get(), MF_MT_FRAME_SIZE, width_, height_);
   MFSetAttributeRatio(out.Get(), MF_MT_FRAME_RATE, fps_, 1);
   MFSetAttributeRatio(out.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -190,9 +210,101 @@ bool H264Encoder::open(int width, int height, int fps, int bitrateKbps, std::str
   return true;
 }
 
+void H264Encoder::advancePacingLocked(int64_t timestamp100ns) {
+  if (capBitrateKbps_ <= 0) return;
+  if (pacingLastTs100ns_ < 0) {
+    pacingLastTs100ns_ = timestamp100ns;
+    return;
+  }
+  if (timestamp100ns <= pacingLastTs100ns_) return;
+  const double rateBps = static_cast<double>(capBitrateKbps_) * 1000.0;
+  const double dtSec = static_cast<double>(timestamp100ns - pacingLastTs100ns_) / 10'000'000.0;
+  const double maxBurstBits = rateBps * kPacingMaxBurstSeconds;
+  pacingTokensBits_ = std::min(maxBurstBits, pacingTokensBits_ + rateBps * dtSec);
+  pacingLastTs100ns_ = timestamp100ns;
+}
+
+void H264Encoder::accountEmittedBytesLocked(int64_t timestamp100ns, size_t bytes) {
+  if (capBitrateKbps_ <= 0 || bytes == 0) return;
+  advancePacingLocked(timestamp100ns);
+  const double rateBps = static_cast<double>(capBitrateKbps_) * 1000.0;
+  const double maxDebtBits = rateBps * kPacingMaxDebtSeconds;
+  pacingTokensBits_ = std::max(-maxDebtBits, pacingTokensBits_ - static_cast<double>(bytes) * 8.0);
+}
+
+bool H264Encoder::shouldEncodeFrame(int64_t timestamp100ns, bool forceKeyframe) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!mft_ || capBitrateKbps_ <= 0) return true;
+  advancePacingLocked(timestamp100ns);
+  if (forceKeyframe || keyframeRequested_) return true;
+  return pacingTokensBits_ >= 0.0;
+}
+
 void H264Encoder::forceKeyframe() {
   std::lock_guard<std::mutex> lock(mutex_);
   keyframeRequested_ = true;
+}
+
+bool H264Encoder::setBitrateKbps(int bitrateKbps) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!mft_) return false;
+  const int newCap = bitrateKbps <= 0 ? 0 : std::max(kMinBitrateKbps, std::min(kMaxBitrateKbps, bitrateKbps));
+  if (newCap == capBitrateKbps_) return true;
+  const int target = newCap > 0 ? newCap : defaultBitrateKbps_;
+  // A full resolution encoder can substantially overshoot on weak links.
+  // Use hysteresis to avoid switching repeatedly near the size boundary.
+  const bool half = newCap > 0 && width_ >= 960 && height_ >= 600 &&
+      newCap < (halfSize_ ? defaultBitrateKbps_ * 2 / 3 : defaultBitrateKbps_ / 2);
+  if (half != halfSize_) {
+    // Prepare the replacement before retiring the current transform. Screen
+    // geometry and pointer coordinates stay in full-size desktop pixels.
+    H264Encoder next;
+    if (!next.open(half ? width_ / 2 : width_, half ? height_ / 2 : height_, fps_, target, nullptr)) {
+      return false;
+    }
+    mft_.Swap(next.mft_);
+    sequenceHeader_.swap(next.sequenceHeader_);
+    halfSize_ = half;
+    encodedFrames_ = 0;
+    keyframeRequested_ = true;
+  } else {
+    ComPtr<ICodecAPI> codec;
+    if (FAILED(mft_.As(&codec)) || !codec) return false;
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_UI4;
+    v.ulVal = static_cast<ULONG>(target) * 1000;
+    if (FAILED(codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v))) return false;
+  }
+  capBitrateKbps_ = newCap;
+  pacingTokensBits_ = 0.0;
+  pacingLastTs100ns_ = -1;
+  return true;
+}
+
+int H264Encoder::capBitrateKbps() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return capBitrateKbps_;
+}
+
+// Box filter each NV12 plane. UV pairs are one chroma sample. Round the
+// output down to even dimensions, leaving at most two source pixels unused.
+static void halfNv12(const BYTE* src, BYTE* dst, int width, int height) {
+  const int w = evenDown(width / 2);
+  const int h = evenDown(height / 2);
+  for (int step : {1, 2}) {
+    for (int y = 0; y < h / step; ++y) {
+      const BYTE* a = src + y * 2 * width;
+      const BYTE* b = a + width;
+      for (int x = 0; x < w; x += step) {
+        for (int c = 0; c < step; ++c) {
+          const int i = x * 2 + c;
+          *dst++ = static_cast<BYTE>((a[i] + a[i + step] + b[i] + b[i + step] + 2) / 4);
+        }
+      }
+    }
+    if (step == 1) src += width * height;
+  }
 }
 
 bool H264Encoder::encode(const std::vector<uint8_t>& nv12, int64_t ts,
@@ -214,34 +326,44 @@ bool H264Encoder::encode(const std::vector<uint8_t>& nv12, int64_t ts,
     keyframeRequested_ = false;
   }
   ComPtr<IMFMediaBuffer> buffer;
-  HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(nv12.size()), &buffer);
+  if (nv12.size() != static_cast<size_t>(width_) * height_ * 3 / 2) {
+    if (error) *error = "unexpected NV12 frame size";
+    return false;
+  }
+  const DWORD length = static_cast<DWORD>(halfSize_
+      ? evenDown(width_ / 2) * evenDown(height_ / 2) * 3 / 2 : nv12.size());
+  HRESULT hr = MFCreateMemoryBuffer(length, &buffer);
   if (FAILED(hr)) {
     if (error) *error = hrText("MFCreateMemoryBuffer", hr);
     return false;
   }
   BYTE* dst = nullptr;
   buffer->Lock(&dst, nullptr, nullptr);
-  std::memcpy(dst, nv12.data(), nv12.size());
+  if (halfSize_) halfNv12(nv12.data(), dst, width_, height_);
+  else std::memcpy(dst, nv12.data(), length);
   buffer->Unlock();
-  buffer->SetCurrentLength(static_cast<DWORD>(nv12.size()));
+  buffer->SetCurrentLength(length);
   ComPtr<IMFSample> sample;
   MFCreateSample(&sample);
   sample->AddBuffer(buffer.Get());
-  sample->SetSampleTime(ts);
+  // The raw stream has no presentation timestamps. Keep the encoder's
+  // frame budget steady after skipped captures, independent of wall time.
+  sample->SetSampleTime(encodedFrames_++ * 10'000'000LL / fps_);
   sample->SetSampleDuration(10'000'000LL / fps_);
   hr = mft_->ProcessInput(0, sample.Get(), 0);
   if (hr == MF_E_NOTACCEPTING) {
-    if (!drain(onUnit, error)) return false;
+    if (!drain(ts, onUnit, error)) return false;
     hr = mft_->ProcessInput(0, sample.Get(), 0);
   }
   if (FAILED(hr)) {
     if (error) *error = hrText("ProcessInput", hr);
     return false;
   }
-  return drain(onUnit, error);
+  return drain(ts, onUnit, error);
 }
 
-bool H264Encoder::drain(const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit, std::string* error) {
+bool H264Encoder::drain(int64_t ts, const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit,
+                        std::string* error) {
   for (;;) {
     MFT_OUTPUT_STREAM_INFO info = {};
     mft_->GetOutputStreamInfo(0, &info);
@@ -278,7 +400,10 @@ bool H264Encoder::drain(const std::function<void(const std::vector<uint8_t>&, bo
     if (keyframe && !hasNalType(unit, 7) && !sequenceHeader_.empty()) {
       unit.insert(unit.begin(), sequenceHeader_.begin(), sequenceHeader_.end());
     }
-    if (!unit.empty()) onUnit(unit, keyframe);
+    if (!unit.empty()) {
+      accountEmittedBytesLocked(ts, unit.size());
+      onUnit(unit, keyframe);
+    }
   }
 }
 

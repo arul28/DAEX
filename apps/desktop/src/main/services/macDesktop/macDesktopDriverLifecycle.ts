@@ -83,6 +83,8 @@ export type MacDesktopDriverLifecycle = {
   ensureDriver(): Promise<DriverBackend>;
   ensureProvider(): Promise<DesktopSeatProvider>;
   activeProvider(): DesktopSeatProvider | null;
+  /** The running helper's client, or null; never starts one. For the frame ring's samples. */
+  activeClient(): MacDesktopDriverClient | null;
   hasDriver(): boolean;
   isDriverRunning(): boolean;
   driverHealth(): MacDesktopDriverHealth | null;
@@ -341,6 +343,7 @@ export function createMacDesktopDriverLifecycle(
     ensureDriver,
     async ensureProvider() { return (await ensureDriver()).provider; },
     activeProvider() { return backend && backend.client.isRunning() ? backend.provider : null; },
+    activeClient() { return backend && backend.client.isRunning() ? backend.client : null; },
     hasDriver() { return backend !== null; },
     isDriverRunning() { return Boolean(backend?.client.isRunning()); },
     driverHealth() { return backend?.client.getHealth() ?? null; },

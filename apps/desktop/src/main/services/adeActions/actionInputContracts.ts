@@ -1486,6 +1486,38 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run mac_desktop.getStreamStatus --input-json '{\"laneId\":\"lane-1\"}' --json",
     },
   },
+  copilot: {
+    getStatus: {
+      description: "Read whether a Scout uses the person's own screen now, its mode, and whether the person's hand stopped it.",
+      input: "object { }",
+      example: "daex copilot status --json",
+    },
+    start: {
+      description: "Start screen control on the person's own screen. Only a Scout on the computer the person sits at.",
+      input: "object { mode?: \"teach\" | \"background\" | \"assist\" | \"drive\" }",
+      example: "daex copilot start --mode teach",
+    },
+    look: {
+      description: "A screenshot of the person's screen without DAEX's drawings, and the texts in it. Positions are pixels of this screenshot.",
+      input: "object { displayId?: number }",
+      example: "daex copilot look --json",
+    },
+    annotate: {
+      description: "Draw on the person's screen or show a brief message with say and label.",
+      input: "object { kind: \"ring\" | \"arrow\" | \"ripple\" | \"cursor\" | \"say\", x?: number, y?: number, onText?: string, label?: string, tone?: string, id?: string }",
+      example: "daex copilot ring --on \"Export\" --label \"Press this\"",
+    },
+    input: {
+      description: "Send input or open, focus or arrange an app by name. A risky step waits for review.",
+      input: "object { op: \"click\" | \"type\" | \"press\" | \"scroll\" | \"open\" | \"focus\" | \"tile\", app?: string, placement?: string, x?: number, y?: number, onText?: string, text?: string, key?: string, modifiers?: string[], intent?: string }",
+      example: "daex copilot click --on \"Next\"",
+    },
+    do: {
+      description: "Reach a goal in small clicks, each picked from a local reading of the screen.",
+      input: "object { goal: string, maxSteps?: number, displayId?: number }",
+      example: "daex copilot do \"open the Export menu\"",
+    },
+  },
   android_emulator: {
     getSdkSetupPlan: {
       description: "Read what an Android SDK install would add on this machine: each part with its size, the licences, the free disk and acceleration. Reads Google's repository.",

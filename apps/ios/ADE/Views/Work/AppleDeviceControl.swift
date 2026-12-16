@@ -256,7 +256,7 @@ struct AppleFoldTarget: Equatable {
 /// What one control leaves the phone as. Device POINTS throughout.
 enum AppleDeviceInput: Equatable {
   /// One phase of a live finger.
-  case touch(phase: AppleTouchPhase, at: CGPoint)
+  case touch(phase: AppleTouchPhase, at: CGPoint, second: CGPoint? = nil)
   case tap(CGPoint)
   case drag(from: CGPoint, to: CGPoint, durationMs: Int)
   case type(String)
@@ -270,7 +270,11 @@ enum AppleDeviceInput: Equatable {
     var args: [String: Any] = ["laneId": laneId]
     if let chatSessionId { args["chatSessionId"] = chatSessionId }
     switch self {
-    case .touch(let phase, let point):
+    case .touch(let phase, let point, let second):
+      if let second {
+        args["x2"] = Self.round(second.x)
+        args["y2"] = Self.round(second.y)
+      }
       args["kind"] = "touch"
       args["phase"] = phase.rawValue
       args["x"] = Self.round(point.x)
@@ -376,17 +380,19 @@ enum PhoneInHand {
 final class AppleLiveTouchSender {
   static let heartbeat: Duration = .milliseconds(500)
 
-  private var pending: [(phase: AppleTouchPhase, point: CGPoint)] = []
+  private var pending: [(phase: AppleTouchPhase, point: CGPoint, second: CGPoint?)] = []
   private var busy = false
   private var heldPoint: CGPoint?
+  private var heldSecond: CGPoint?
   private var heartbeatTask: Task<Void, Never>?
-  private let send: (AppleTouchPhase, CGPoint) async -> Void
+  private let send: (AppleTouchPhase, CGPoint, CGPoint?) async -> Void
 
-  init(send: @escaping (AppleTouchPhase, CGPoint) async -> Void) {
+  init(send: @escaping (AppleTouchPhase, CGPoint, CGPoint?) async -> Void) {
     self.send = send
   }
 
-  func push(_ phase: AppleTouchPhase, at point: CGPoint) {
+  func push(_ phase: AppleTouchPhase, at point: CGPoint, second: CGPoint? = nil) {
+    heldSecond = phase == .end ? nil : second
     switch phase {
     case .begin:
       heldPoint = point
@@ -398,14 +404,14 @@ final class AppleLiveTouchSender {
       heartbeatTask?.cancel()
       heartbeatTask = nil
     }
-    enqueue(phase, at: point)
+    enqueue(phase, at: point, second: second)
   }
 
-  private func enqueue(_ phase: AppleTouchPhase, at point: CGPoint) {
+  private func enqueue(_ phase: AppleTouchPhase, at point: CGPoint, second: CGPoint?) {
     if phase == .move, let last = pending.last, last.phase == .move {
-      pending[pending.count - 1] = (phase, point)
+      pending[pending.count - 1] = (phase, point, second)
     } else {
-      pending.append((phase, point))
+      pending.append((phase, point, second))
     }
     guard !busy else { return }
     busy = true
@@ -418,7 +424,7 @@ final class AppleLiveTouchSender {
       while !Task.isCancelled {
         try? await Task.sleep(for: Self.heartbeat)
         guard !Task.isCancelled, let self, let point = self.heldPoint else { return }
-        self.enqueue(.move, at: point)
+        self.enqueue(.move, at: point, second: heldSecond)
       }
     }
   }
@@ -426,7 +432,7 @@ final class AppleLiveTouchSender {
   private func drain() async {
     while !pending.isEmpty {
       let next = pending.removeFirst()
-      await send(next.phase, next.point)
+      await send(next.phase, next.point, next.second)
     }
     busy = false
   }

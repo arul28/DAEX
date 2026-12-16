@@ -206,7 +206,7 @@ import {
 import type { createSyncService } from "./services/sync/syncService";
 import type { SharedSyncListener } from "./services/sync/sharedSyncListener";
 import { createSyncStatusEventPublisher } from "./services/sync/syncStatusEventPublisher";
-import type { createSyncHostService, SyncRuntimeKind } from "./services/sync/syncHostService";
+import type { SyncRuntimeKind } from "./services/sync/syncHostService";
 import { getSharedModelPickerStore } from "./services/modelPickerStore";
 import { createAutomationIngressService, createKvIngressCursorStore } from "../../desktop/src/main/services/automations/automationIngressService";
 import { createLinearAccessTokenGetter, createLinearIngressService } from "../../desktop/src/main/services/automations/linearIngressService";
@@ -355,6 +355,10 @@ import {
   type WorkToolsStateService,
 } from "./services/workTools/workToolsStateService";
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
+import type { CopilotGoalServices, CopilotService } from "../../desktop/src/main/services/cua/copilot/copilotService";
+import { createScreenControl, type ScreenControl } from "../../desktop/src/main/services/cua/screenControl/screenControl";
+import { createScreenControlOffFile } from "../../desktop/src/main/services/cua/screenControl/screenControlOff";
+import { createCopilotTelemetry } from "../../desktop/src/main/services/cua/copilot/copilotTelemetry";
 import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
 import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
 import { devServerRegistry } from "../../desktop/src/main/services/devServers/devServerRegistry";
@@ -362,6 +366,7 @@ import { stopChatDevServer } from "../../desktop/src/main/services/devServers/de
 import { machineSecretTempFiles } from "../../desktop/src/main/services/secrets/secretTempFiles";
 import {
   getSessionInputOrigin,
+  onSessionInputOrigin,
   RECENT_INPUT_ORIGIN_MS,
 } from "../../desktop/src/main/services/chat/sessionInputOrigins";
 import { probeLocalhostPort } from "../../desktop/src/main/services/probeLocalhostPort";
@@ -727,6 +732,11 @@ export type AdeRuntime = {
   /** The attached desktop's cloud machine making (create, copy, move), or null with no desktop. */
   getCloudDesktop?: () => CloudDesktopBridge | null;
   macDesktopService?: MacDesktopService | null;
+  /** A Scout on the person's own screen. */
+  copilotService?: CopilotService | null;
+  /** The person's side of it: the mode they chose for a Scout. */
+  screenControl?: ScreenControl | null;
+  copilotGoalServices?: ((chatSessionId: string) => CopilotGoalServices) | null;
   /**
    * The bots scope only: whose screen a chat acts on. A scout's chat, its
    * child chats and their shells answer the scout's id; any other chat
@@ -761,7 +771,6 @@ export type AdeRuntime = {
    * recording, demo videos and scene previews use it straight away.
    */
   noteDesktopAppConnected?: () => void;
-  syncHostService?: ReturnType<typeof createSyncHostService> | null;
   syncService?: ReturnType<typeof createSyncService> | null;
   pushPublisherService?: PushPublisherService | null;
   /**
@@ -2220,7 +2229,9 @@ export async function createAdeRuntime(args: {
     const laneScreenProfiles = new Map<string, string>();
     // Its tools in a person's hands go back too: nobody is left to hand them back for.
     let toolHoldsForRelease: ToolHolds | null = null;
+    let copilotForTurns: CopilotService | null = null;
     const releaseChatBrowser = (chatSessionId: string): void => {
+      copilotForTurns?.noteChatClosed(chatSessionId);
       chatBrowserLifecycleHolder.current?.(chatSessionId, "ended");
       // Its tool holds end quietly (nothing writes into a chat that ended), but an
       // agent's hand-off raised the chat's hand: lower it, a database write only.
@@ -3411,6 +3422,27 @@ export async function createAdeRuntime(args: {
     teardown.push(() => machineToolHolds.leave());
     const toolHolds = machineToolHolds.holds;
     toolHoldsForRelease = toolHolds;
+    // The Live Screen Co-Pilot. It starts no process before a Scout starts it.
+    const screenControl = createScreenControl({
+      holds: toolHolds,
+      scoutOf: (sessionId) => agentChatServiceHolder.current?.scoutIdOfThread(sessionId) ?? null,
+      saved: createScreenControlOffFile(path.join(resolveMachineAdeLayout().adeDir, "screen-control-off.json"), logger),
+      inputOrigin: getSessionInputOrigin,
+      onPersonMessage: onSessionInputOrigin,
+      cloud: isAdeCloudComputer(),
+      telemetry: createCopilotTelemetry(productAnalyticsService),
+    });
+    const copilotService = screenControl.service;
+    copilotForTurns = copilotService;
+    teardown.push(() => copilotService.dispose());
+    const copilotGoalServices = (chatSessionId: string): CopilotGoalServices => ({
+      jev: jevService,
+      modelFallback: async () => {
+        const chat = agentChatServiceHolder.current;
+        const lane = (await chat?.getSessionSummary(chatSessionId))?.laneId;
+        return chat && lane ? chat.reflexModelFallback(chatSessionId, lane) : null;
+      },
+    });
     if (macDesktopService) {
       // The lane's screen went away: there is nothing left of it to hand back.
       const unsubscribeScreenHolds = macDesktopService.subscribe((event) => {
@@ -4058,6 +4090,8 @@ export async function createAdeRuntime(args: {
           noteChatEventForMcp(mcpProjectId, event);
           linearAgentRuntime?.onChatEvent(event);
           pushEvent("runtime", event as unknown as Record<string, unknown>);
+          if (event.event.type === "done") copilotForTurns?.noteTurnEnded(event.sessionId);
+          else if (event.event.type === "status" && event.event.turnStatus === "started") copilotForTurns?.noteTurnStarted(event.sessionId);
           if (event.event.type === "done") cloudChatUploader?.noteTurnEnded(event.sessionId, event.event.status);
           else if (event.event.type === "status" && event.event.turnStatus === "started") cloudChatUploader?.noteTurnStarted(event.sessionId);
           else if (event.event.type === "session_meta_updated") cloudChatUploader?.noteRowChanged(event.sessionId);
@@ -5911,6 +5945,18 @@ export async function createAdeRuntime(args: {
               subscribeEvents: appControlEventsFromRuntimeBuffer(eventBuffer),
               getLatestFrame: appControlService.getLatestFrame,
               setFrameDemand: appControlService.setFrameDemand,
+              inspectPoint: appControlService.inspectPoint,
+              click: appControlService.click,
+              scroll: appControlService.scroll,
+              typeText: appControlService.typeText,
+              dispatchKey: appControlService.dispatchKey,
+              pointer: appControlService.pointer,
+              windows: appControlService.windows,
+              switchWindow: appControlService.switchWindow,
+              reload: appControlService.reload,
+              resizeWindow: appControlService.resizeWindow,
+              pageSize: appControlService.pageSize,
+              diagnostics: appControlService.diagnostics,
             }
           : null,
         appleDeviceService: iosSimulatorService,
@@ -6121,7 +6167,6 @@ export async function createAdeRuntime(args: {
       diffService,
       syncService,
       pushPublisherService,
-      syncHostService: syncService?.getHostService() ?? null,
       laneWorktreeLockService,
       ptyService,
       terminalWatchService,
@@ -6167,6 +6212,9 @@ export async function createAdeRuntime(args: {
       getScenePreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : null),
       getCloudDesktop: () => (desktopBridgeAttached() ? desktopBridgeHolder.cloud : null),
       macDesktopService,
+      copilotService,
+      screenControl,
+      copilotGoalServices,
       seatOwnerOfChat: scoutSeats ? (chatSessionId: string) => scoutSeats.ownerOfChat(chatSessionId) : null,
       androidEmulatorService,
       builtInBrowserService: builtInBrowserBridge,

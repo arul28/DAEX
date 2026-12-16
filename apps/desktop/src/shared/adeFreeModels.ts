@@ -1,13 +1,15 @@
 /**
- * ADE Free Models: models Gravity hosts and pays for from the sponsored cards
- * shown in the chats that use them. Anyone can pick one, on any plan and any
- * machine; every such chat shows cards. Chat only (a terminal can't show a
- * card), and only in the countries Gravity serves.
+ * ADE Free Models: models paid for by the sponsored cards shown in the chats
+ * that use them. Gravity hosts some; the rest run on DAEX's own key. Anyone
+ * can pick one, on any plan and any machine, within one daily allowance
+ * (`CloudFreeModelsUsage`); every such chat shows cards. Chat only (a
+ * terminal can't show a card), and only in the countries Gravity serves.
  *
  * They run in OpenCode through one OpenAI-compatible provider, `ade-free`,
- * that points at ADE's account server (never at Gravity: the key stays on
- * the server). The account server maps each alias to Gravity's own model id,
- * so a model can change there without an app release.
+ * that points at ADE's account server (never at a model's host: the keys stay
+ * on the server). The account server maps each alias to its hosts' own model
+ * ids, so a model can change there without an app release. A model here that
+ * has no host there is offered to nobody until it has one.
  *
  * No import of `modelRegistry` here: the registry reads this table.
  * iOS mirrors it in `WorkFreeModels.swift`; keep the two together.
@@ -16,6 +18,8 @@
 import type { AttachmentMediaKind } from "./attachmentMedia";
 import { BRAND } from "./brand";
 import type { ChatErrorPresentation } from "./chatErrorPresentation";
+import { DEV_PLACEHOLDER_VERSION } from "./updateTrack";
+import { compareUpdateVersions } from "./updateVersions";
 
 /** The OpenCode provider id every ADE Free Model runs under: `opencode/ade-free/<alias>`. */
 export const ADE_FREE_OPENCODE_PROVIDER_ID = "ade-free";
@@ -23,12 +27,34 @@ export const ADE_FREE_OPENCODE_PROVIDER_ID = "ade-free";
 /** The Free page source these rows group under. */
 export const ADE_FREE_MODELS_SOURCE_ID = "ade-free";
 
+/** Who made a model: the family its logo and name go by (`ProviderLogo`, iOS `providerAssetName`). */
+export type AdeFreeModelMaker = "deepseek" | "zai" | "openai" | "meta";
+
+export const ADE_FREE_MODEL_MAKER_LABELS: Record<AdeFreeModelMaker, string> = {
+  deepseek: "DeepSeek",
+  zai: "Z.ai",
+  openai: "OpenAI",
+  meta: "Meta",
+};
+
+/** How fast a model uses the day's allowance, cheapest first. Words, never prices: nobody pays for these. */
+export type AdeFreeModelCost = "very_low" | "low" | "medium" | "high";
+
 export type AdeFreeModel = {
   /** The model's name for OpenCode and the account server (`opencode/ade-free/<alias>`). */
   alias: string;
   /** The ADE registry id a chat's `modelId` names. */
   id: string;
   displayName: string;
+  maker: AdeFreeModelMaker;
+  cost: AdeFreeModelCost;
+  /** Wears a "New" tag in the picker. Cleared a few weeks after its release. */
+  isNew?: true;
+  /**
+   * The alias of the model that took this one's place. The picker leaves this
+   * one out wherever the newer one runs; saved chats keep working on it.
+   */
+  replacedBy?: string;
   /**
    * Gravity publishes no window size, so these are cautious guesses, sent to
    * OpenCode so it compacts in time. The server turns an over-long request
@@ -38,36 +64,134 @@ export type AdeFreeModel = {
   maxOutputTokens: number;
   capabilities: { tools: boolean; vision: boolean; reasoning: boolean; streaming: boolean };
   /**
+   * The model's own `reasoning_effort` levels, lightest first, sent as they
+   * are (checked live on Gravity 2026-12-15, and OpenRouter's
+   * `supported_efforts` for the models DAEX's key runs; a level a host doesn't
+   * know fails there). GLM, Sol and Muse always reason, so they have no `none`.
+   */
+  reasoningTiers: readonly string[];
+  /** The level the model runs at when a call names none, so a chat that never picks one stays as it was. */
+  defaultReasoningEffort: string;
+  /**
    * The attachments besides images the model reads as file parts (OpenCode's
    * `input`). Gravity takes images and PDFs; audio fails there (a 502,
    * checked live 2026-12-10), so audio and video go as a path the agent can
    * open.
    */
   mediaInput: readonly AttachmentMediaKind[];
+  /**
+   * The last release without this model: a computer on it or an older one
+   * answers "Unknown model". Absent for the two every release with DAEX Free
+   * Models knows.
+   */
+  afterRelease?: string;
 };
 
 const adeFreeId = (alias: string): string => `opencode/${ADE_FREE_OPENCODE_PROVIDER_ID}/${alias}`;
 
+/** The last release without the models DAEX's own key runs, and without Muse Ember 1.1. */
+const BEFORE_OWN_KEY_MODELS = "1.2.147-beta.1";
+
+/**
+ * Every DAEX Free Model, in the picker's order: the one that uses the day's
+ * allowance slowest first. What a new chat starts on is
+ * `ADE_FREE_DEFAULT_MODEL_IDS`, never this order. `deepseek-v4.1-flash` (the
+ * 1017 release) keeps its first alias: saved chats name it.
+ */
 export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
-  {
-    alias: "deepseek-v4.1-flash",
-    id: adeFreeId("deepseek-v4.1-flash"),
-    displayName: "DeepSeek V4.1 Flash",
-    contextWindow: 128_000,
-    maxOutputTokens: 32_000,
-    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
-    mediaInput: ["pdf"],
-  },
   {
     alias: "glm-5.3-flash",
     id: adeFreeId("glm-5.3-flash"),
     displayName: "GLM 5.3 Flash",
+    maker: "zai",
+    cost: "very_low",
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
     capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "high", "max"],
+    defaultReasoningEffort: "max",
     mediaInput: ["pdf"],
   },
+  {
+    alias: "deepseek-v4.1-flash-1214",
+    id: adeFreeId("deepseek-v4.1-flash-1214"),
+    displayName: "DeepSeek V4.1 Flash 1214",
+    maker: "deepseek",
+    cost: "very_low",
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["none", "low", "high", "max"],
+    defaultReasoningEffort: "high",
+    mediaInput: ["pdf"],
+    afterRelease: "1.2.146-beta.1",
+  },
+  {
+    alias: "deepseek-v4.1-flash",
+    id: adeFreeId("deepseek-v4.1-flash"),
+    displayName: "DeepSeek V4.1 Flash 1017",
+    maker: "deepseek",
+    cost: "very_low",
+    replacedBy: "deepseek-v4.1-flash-1214",
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["none", "low", "high", "max"],
+    defaultReasoningEffort: "high",
+    mediaInput: ["pdf"],
+  },
+  {
+    alias: "muse-ember-1.1",
+    id: adeFreeId("muse-ember-1.1"),
+    displayName: "Muse Ember 1.1",
+    maker: "meta",
+    cost: "low",
+    isNew: true,
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["minimal", "low", "medium", "high", "xhigh", "max"],
+    defaultReasoningEffort: "high",
+    mediaInput: [],
+    afterRelease: BEFORE_OWN_KEY_MODELS,
+  },
+  {
+    alias: "gpt-6.1-terra",
+    id: adeFreeId("gpt-6.1-terra"),
+    displayName: "GPT-6.1 Terra",
+    maker: "openai",
+    cost: "medium",
+    isNew: true,
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["none", "low", "medium", "high", "xhigh", "max"],
+    defaultReasoningEffort: "medium",
+    mediaInput: [],
+    afterRelease: BEFORE_OWN_KEY_MODELS,
+  },
+  {
+    alias: "gpt-6.2-sol",
+    id: adeFreeId("gpt-6.2-sol"),
+    displayName: "GPT-6.2 Sol",
+    maker: "openai",
+    cost: "high",
+    isNew: true,
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max"],
+    defaultReasoningEffort: "low",
+    mediaInput: [],
+    afterRelease: BEFORE_OWN_KEY_MODELS,
+  },
 ];
+
+/**
+ * What a new chat nobody picked a model for starts on: the first of these
+ * that its computer runs and the account is offered.
+ */
+export const ADE_FREE_DEFAULT_MODEL_IDS: readonly string[] = ["deepseek-v4.1-flash-1214", "glm-5.3-flash", "deepseek-v4.1-flash"].map(adeFreeId);
 
 const BY_ALIAS = new Map(ADE_FREE_MODELS.map((model) => [model.alias, model]));
 const BY_ID = new Map(ADE_FREE_MODELS.map((model) => [model.id, model]));
@@ -91,6 +215,63 @@ export function adeFreeModelById(modelId: string | null | undefined): AdeFreeMod
 
 export function isAdeFreeModelId(modelId: string | null | undefined): boolean {
   return adeFreeModelById(modelId) !== null;
+}
+
+/**
+ * Whether a computer on this DAEX version runs the model, so a picker offers
+ * only what the chat's computer can start. An unknown version and a dev build
+ * read as yes.
+ */
+export function computerRunsAdeFreeModel(modelId: string, version: string | null | undefined): boolean {
+  const after = adeFreeModelById(modelId)?.afterRelease;
+  const release = version?.trim();
+  if (!after || !release || release === DEV_PLACEHOLDER_VERSION || release.startsWith("0.0.0")) return true;
+  return compareUpdateVersions(release, after) > 0;
+}
+
+/**
+ * The model ids a picker lists, in its order: those of `offeredIds` (the
+ * account's) that the chat's computer runs, without one whose replacement is
+ * listed too. `currentId`, the chat's own model, always stays.
+ */
+export function listedAdeFreeModelIds(offeredIds: readonly string[], version: string | null | undefined, currentId?: string | null): string[] {
+  const offered = new Set(offeredIds);
+  const runs = ADE_FREE_MODELS.filter((model) => offered.has(model.id) && computerRunsAdeFreeModel(model.id, version));
+  const aliases = new Set(runs.map((model) => model.alias));
+  const current = adeFreeModelById(currentId)?.alias;
+  return runs.filter((model) => model.alias === current || !model.replacedBy || !aliases.has(model.replacedBy)).map((model) => model.id);
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
+/**
+ * The day's allowance as it is at `now`: an answer read before its reset
+ * reads as full again, until the next midnight UTC.
+ */
+export function adeFreeUsageNow(usage: { leftPercent: number; resetsAt: number }, now: number): { leftPercent: number; resetsAt: number } {
+  if (now < usage.resetsAt) return { leftPercent: Math.max(0, Math.min(100, usage.leftPercent)), resetsAt: usage.resetsAt };
+  return { leftPercent: 100, resetsAt: adeFreeNextReset(now) };
+}
+
+/** When the day `at` falls in ends for these models: the next midnight UTC. */
+export function adeFreeNextReset(at: number): number {
+  return (Math.floor(at / DAY_MS) + 1) * DAY_MS;
+}
+
+/** A reset in the person's own time: "7:00 PM". */
+export function adeFreeResetTime(resetsAt: number): string {
+  return new Date(resetsAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+/** What an app or a computer sends as `CLOUD_KNOWN_FREE_MODELS_QUERY`: every alias in its own table. */
+export const KNOWN_ADE_FREE_MODEL_ALIASES = ADE_FREE_MODELS.map((model) => model.alias).join(",");
+
+/**
+ * Whether the sender of that list can run the model. A release from before
+ * the list sends none, and knows only the models with no `afterRelease`.
+ */
+export function callerKnowsAdeFreeModel(model: AdeFreeModel, knownAliases: string | null): boolean {
+  return !model.afterRelease || (knownAliases ?? "").split(",").includes(model.alias);
 }
 
 /**

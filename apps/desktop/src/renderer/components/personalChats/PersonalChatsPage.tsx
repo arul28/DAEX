@@ -30,6 +30,7 @@ import { ProjectlessSidebar, type RailScoutsConfig } from "./ProjectlessSidebar"
 import { ProjectSidebarSlotProvider } from "../app/projectSidebar/ProjectSidebarSlot";
 import { CHAT_HEADER_BUTTON, errorDetail, sessionTitle } from "./sessionHelpers";
 import { SuggestionChips } from "./SuggestionChips";
+import { ChatHostContext, type ChatHost } from "../popout/popoutChats";
 import { resolvePersonalChatsCatalogTargetKey, usePersonalChatPaneScope } from "./usePersonalChatPaneScope";
 import {
   callPersonalOn,
@@ -533,6 +534,15 @@ export function PersonalChatsPage({
     [loadByMachine, machines],
   );
   const title = selectedSession ? sessionTitle(selectedSession) : "New chat";
+  const hostSession = selectedSession && !selectedSession.archivedAt ? selectedSession : null;
+  const hostSessionId = hostSession?.sessionId ?? null;
+  const hostMachineId = hostSession?.machineId ?? null;
+  const hostMachineName = hostSession?.machineName ?? null;
+  const chatHost = useMemo<ChatHost>(() => ({
+    target: hostSessionId && hostMachineId
+      ? { kind: "personal", sessionId: hostSessionId, machineId: hostMachineId, machineName: hostMachineName, title }
+      : null,
+  }), [hostMachineId, hostMachineName, hostSessionId, title]);
 
   const closeMobileList = useCallback(() => setMobileListOpen(false), []);
 
@@ -634,6 +644,7 @@ export function PersonalChatsPage({
               <div className="flex h-full items-center justify-center"><SpinnerGap size={22} className="animate-spin text-muted-fg/35" /></div>
             ) : (
               <React.Suspense fallback={<div className="flex h-full items-center justify-center"><SpinnerGap size={22} className="animate-spin text-muted-fg/35" /></div>}>
+              <ChatHostContext.Provider value={chatHost}>
               <AgentChatPane
                 key={`${paneTargetKey}:${paneGeneration}`}
                 laneId={null}
@@ -678,6 +689,7 @@ export function PersonalChatsPage({
                   messagePlaceholder: "Ask anything, or have the agent do it…",
                 }}
               />
+              </ChatHostContext.Provider>
               </React.Suspense>
             )}
           </div>

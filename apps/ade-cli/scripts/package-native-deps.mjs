@@ -336,6 +336,7 @@ async function copyLinuxDesktopDriver(bundleRoot, target) {
  * The release sets ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1.
  */
 const WINDOWS_RUNTIME_NATIVE_HELPERS = {
+  "ade-capture-helper.exe": "node apps/desktop/scripts/build-capture-helper-win.mjs",
   "ade-desktop-driver.exe": "node apps/desktop/scripts/build-windows-desktop-driver.mjs",
   "ade-cli-launcher.exe": "node apps/desktop/scripts/build-cli-launcher-win.mjs",
 };
@@ -376,6 +377,7 @@ async function copyWindowsNativeHelpers(bundleRoot, target) {
  * helper fails the job; a local package without Swift skips with a warning.
  */
 const DARWIN_RUNTIME_NATIVE_HELPERS = {
+  "ade-capture-helper": "node apps/desktop/scripts/build-capture-helper.mjs",
   "ade-sim-helper": "npm --prefix apps/desktop run build:sim-helper",
   "ade-media": "npm --prefix apps/desktop run build:ade-media",
   "ade-desktop-driver": "node apps/desktop/scripts/build-mac-desktop-driver.mjs",

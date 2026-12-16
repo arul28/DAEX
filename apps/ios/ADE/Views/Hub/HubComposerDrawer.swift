@@ -145,7 +145,10 @@ struct HubInlineComposer: View {
   @State private var destinationPickerAsSheet = false
   @State private var addProjectPresented = false
   @State private var presentedPicker: WorkComposerPicker?
-  @State private var isDictating = false
+  @EnvironmentObject private var dictationController: DictationController
+  private var isDictating: Bool {
+    dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
+  }
   // Global top edge of the destination control, so the picker popover can size
   // itself to the room above it (and never overflow the top of the screen).
   @State private var destinationControlTopY: CGFloat = 0
@@ -1154,8 +1157,7 @@ struct HubInlineComposer: View {
           draft: $draft,
           coordinator: dictationCoordinator,
           targetId: dictationTargetId,
-          showsIdleButton: false,
-          onRecordingChange: { isDictating = $0 }
+          showsIdleButton: false
         )
         .frame(maxWidth: isDictating ? .infinity : nil)
 

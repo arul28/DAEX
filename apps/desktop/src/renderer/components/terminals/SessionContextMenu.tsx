@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, type ReactNode } from "react";
+import { useMemo, useState, useRef, useEffect, type ReactNode } from "react";
 import { ContextMenuSurface } from "../ui/ContextMenu";
 import {
   Alarm,
@@ -8,6 +8,7 @@ import {
   ArrowDown,
   ArrowsLeftRight,
   ArrowUp,
+  ArrowUpRight,
   Bell,
   BellSlash,
   GearSix,
@@ -39,6 +40,7 @@ import {
   ArrowSquareOut,
 } from "@phosphor-icons/react";
 import { navigateToSpawnedChat } from "../chat/spawnNavigation";
+import { usePopoutAction } from "../popout/popoutChats";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import type {
   AgentChatSessionMetadataField,
@@ -53,7 +55,7 @@ import { type WorkBoardMoveTarget } from "../../../shared/types/chat";
 import { isTrackedAgentCliToolType } from "../../../shared/types/sessions";
 import { sessionStatusChangeModel, type SessionStatusOption } from "../../lib/sessionStatusChange";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
-import { cursorOwnsSessionName, isChatToolType } from "../../lib/sessions";
+import { cursorOwnsSessionName, isChatToolType, primarySessionLabel } from "../../lib/sessions";
 import { sessionCanonicalUiState, sessionIsMidFlight } from "../../lib/terminalAttention";
 import { useSessionMetadataGenerating } from "../../state/sessionMetadataGeneratingStore";
 import { useChatLaunchRowState } from "../../state/chatLaunchStore";
@@ -451,6 +453,13 @@ function SessionContextMenuPanel({
   const isRegeneratingMetadata = Boolean(useSessionMetadataGenerating(session.id));
   const launchRow = useChatLaunchRowState(session.id);
   const launchPending = Boolean(launchRow?.pending);
+  // The chat's own machine, as with the fallback chain.
+  const popoutAction = usePopoutAction(useMemo(
+    () => (isChat && !launchPending && binding && session.laneId
+      ? { kind: "chat" as const, sessionId: session.id, laneId: session.laneId, pin: binding, provider: null, title: primarySessionLabel(session) }
+      : null),
+    [binding, isChat, launchPending, session],
+  ));
   useEffect(() => {
     // Bail before the await when there is no automations surface at all, so a
     // window without it never schedules a state write it cannot answer.
@@ -1146,6 +1155,20 @@ function SessionContextMenuPanel({
           >
             <MenuRowIcon icon={LinkSimple} />
             Fallback chain…
+          </button>
+        ) : null}
+        {popoutAction ? (
+          <button
+            type="button"
+            data-testid="session-menu-pop-out"
+            className={MENU_ITEM_CLASS}
+            onClick={() => {
+              popoutAction.run();
+              onClose();
+            }}
+          >
+            <MenuRowIcon icon={ArrowUpRight} />
+            {popoutAction.label}
           </button>
         ) : null}
 

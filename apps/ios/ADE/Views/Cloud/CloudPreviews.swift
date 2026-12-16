@@ -541,6 +541,7 @@ enum CloudPreviews {
       "hours":{"includedMilli":600000,"usedMilli":117500,"leftMilli":482500,"percentUsed":19.6,"state":"none"},
       "extraHours":{"available":true,"enabled":false,"usedMilli":0},
       "disk":{"usedGb":17.6,"limitGb":null},
+      "freeModels":{"modelIds":["opencode/ade-free/glm-5.3-flash"],"usage":{"leftPercent":62,"resetsAt":4102444800000},"available":true,"consent":"granted"},
       "computers":{"total":4,"awake":1,"limit":10},
       "phone":\(phone),
       "recentUse":{"days":7,"usedMilli":63000},

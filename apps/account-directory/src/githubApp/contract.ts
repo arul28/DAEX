@@ -53,8 +53,14 @@ export const GITHUB_APP_SIGN_IN_ID_PATTERN = /^gs_[0-9a-f]{32}$/;
 
 export type GithubAppClientKind = "desktop" | "web" | "ios" | "cli";
 
-/** How long a sign-in link works. */
-export const GITHUB_APP_SIGN_IN_TTL_MS = 10 * 60_000;
+/**
+ * How long a sign-in link works, GitHub's own steps included: two-factor, a
+ * new account, or picking an organization's repositories can take a half hour.
+ * The link still works once.
+ */
+export const GITHUB_APP_SIGN_IN_TTL_MS = 60 * 60_000;
+/** How long the confirm page works after GitHub sent the person back (a live token waits sealed meanwhile). */
+export const GITHUB_APP_CONFIRM_TTL_MS = 10 * 60_000;
 /** The server never hands out a token with less than this left. */
 export const GITHUB_APP_TOKEN_MARGIN_MS = 20 * 60_000;
 /** A client stops this long before `useForSec` runs out. */

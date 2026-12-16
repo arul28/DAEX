@@ -34,6 +34,10 @@ export const EVENTS = Object.freeze({
   CUA_ACTION: "cua_action",
   CUA_REPLAY: "cua_replay",
   CUA_JEV_ROUTE: "cua_jev_route",
+  // The co-pilot on the person's own screen.
+  COPILOT_SESSION: "copilot_session",
+  COPILOT_BRAKE: "copilot_brake",
+  COPILOT_ANNOTATION: "copilot_annotation",
   // Recorded server-side by the account-directory Worker's Clerk webhook.
   SIGNED_UP: "ade_signed_up",
   ACCOUNT_DELETED: "ade_account_deleted",
@@ -52,6 +56,7 @@ export const EVENTS = Object.freeze({
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",
   FREE_MODELS_REFUSED: "ade_free_models_refused",
+  FREE_MODELS_BAR: "ade_free_models_bar",
   JEV_BONUS: "ade_jev_bonus",
   UPDATE_CONTROL: "ade_update_control",
   MARKETING_APP_OPENED: "ade_marketing_app_opened",
@@ -162,6 +167,9 @@ export const PROPERTIES = Object.freeze({
   CODE: "code",
   // Which DAEX Free Models rule refused a call (`ade_free_models_refused`).
   SCOPE: "scope",
+  // How much of the day's DAEX Free Models an account used (`ade_free_models_bar`: 50, 80, 100), and the model that used the most.
+  PERCENT_USED: "percent_used",
+  TOP_MODEL: "top_model",
   // A closed bucket of a count: "0", "1", "2_5", "6_plus".
   COUNT_BUCKET: "count_bucket",
   // The welcome email's form: `start` (no computer yet) or `first_chat`.
@@ -180,6 +188,14 @@ export const PROPERTIES = Object.freeze({
   DURATION_MS: "duration_ms",
   P95_MS: "p95_ms",
   EST_TOKENS: "est_tokens",
+  // The Live Screen Co-Pilot (`copilot_*`).
+  COPILOT_MODE: "copilot_mode",
+  COPILOT_END_REASON: "copilot_end_reason",
+  BRAKE_CAUSE: "brake_cause",
+  STEP_COUNT: "step_count",
+  LATENCY_MS: "latency_ms",
+  REVIEW_ALLOWED_COUNT: "review_allowed_count",
+  REVIEW_REFUSED_COUNT: "review_refused_count",
   // `ade_jev_bonus`: answered calls are sampled, so counts sum the weight.
   RESULT: "result",
   REASON: "reason",
@@ -388,7 +404,7 @@ const NON_APP_EVENTS = Object.freeze([
   EVENTS.CLOUD_ACTION, EVENTS.CLOUD_DAY, EVENTS.CLOUD_REFERRAL, EVENTS.CLOUD_FREE_PLAN,
   EVENTS.CLOUD_SIGN_IN_STEP, EVENTS.CLOUD_IDLE_CLEANUP, EVENTS.CLOUD_SAFETY, EVENTS.CLOUD_PHONE,
   EVENTS.GITHUB_APP_CONNECT,
-  EVENTS.FREE_MODELS_REFUSED, EVENTS.JEV_BONUS,
+  EVENTS.FREE_MODELS_REFUSED, EVENTS.FREE_MODELS_BAR, EVENTS.JEV_BONUS,
 ]);
 
 /** The desktop "Star ADE on GitHub" pill's facts. */
@@ -1649,6 +1665,19 @@ export const dashboardSpec = Object.freeze({
           }),
         ),
         insight(
+          "free-models-daily-bar-by-step-and-model",
+          "DAEX Free Models: who runs low",
+          "Accounts whose daily bar of DAEX Free Models passed 50, 80 or 100 percent used (`ade_free_models_bar`), by step and the model that used the most, last 14 days. At 100 every DAEX Free Model stops for the account until midnight UTC. Each account counts once per step a day.",
+          trends({
+            series: [eventNode(EVENTS.FREE_MODELS_BAR, "Accounts", { math: "dau" })],
+            breakdowns: [PROPERTIES.PERCENT_USED, PROPERTIES.TOP_MODEL],
+            dateFrom: "-14d",
+            interval: "day",
+            display: "ActionsBarValue",
+            breakdownLimit: 30,
+          }),
+        ),
+        insight(
           "failed-turns-by-provider-and-kind",
           "Failed agent turns by provider and kind",
           "Failed turns (`$ai_generation` with `$ai_is_error`) over the last 14 days, by provider and the turn's closed `error_kind`: timeout, server_overloaded, context_too_long, model_unavailable, process_exited, plan, rate_limit, permission, network and the rest. Builds before this kind existed have none.",
@@ -1700,6 +1729,35 @@ export const dashboardSpec = Object.freeze({
             `  and isNotNull(properties.${PROPERTIES.ERROR_CODE}) and {filters}`,
             "group by screen, action, code, safety_blocked",
             "order by calls desc",
+            "limit 50",
+          ].join("\n")),
+        ),
+        insight(
+          "copilot-sessions",
+          "Scouts on the person's own screen",
+          "Co-pilot sessions over the last 14 days, by mode and why each ended: steps done, and countdowns the person allowed and refused.",
+          hogqlTable([
+            `select properties.${PROPERTIES.COPILOT_MODE} as mode, properties.${PROPERTIES.COPILOT_END_REASON} as ended, count() as sessions,`,
+            `  sum(toFloat(properties.${PROPERTIES.STEP_COUNT})) as steps, round(avg(toFloat(properties.${PROPERTIES.DURATION_MS})) / 1000) as mean_seconds,`,
+            `  sum(toFloat(properties.${PROPERTIES.REVIEW_ALLOWED_COUNT})) as allowed, sum(toFloat(properties.${PROPERTIES.REVIEW_REFUSED_COUNT})) as refused`,
+            "from events",
+            `where event = '${EVENTS.COPILOT_SESSION}' and timestamp > now() - interval 14 day and {filters}`,
+            "group by mode, ended",
+            "order by sessions desc",
+            "limit 50",
+          ].join("\n")),
+        ),
+        insight(
+          "copilot-brake",
+          "The person's hand on the co-pilot's brake",
+          "Stops over the last 14 days, by mode and cause, with the time from the hardware event to the latch. Above 16 ms the brake missed its limit.",
+          hogqlTable([
+            `select properties.${PROPERTIES.COPILOT_MODE} as mode, properties.${PROPERTIES.BRAKE_CAUSE} as cause, count() as stops,`,
+            `  round(avg(toFloat(properties.${PROPERTIES.LATENCY_MS})), 2) as mean_ms, round(max(toFloat(properties.${PROPERTIES.LATENCY_MS})), 2) as worst_ms`,
+            "from events",
+            `where event = '${EVENTS.COPILOT_BRAKE}' and timestamp > now() - interval 14 day and {filters}`,
+            "group by mode, cause",
+            "order by stops desc",
             "limit 50",
           ].join("\n")),
         ),

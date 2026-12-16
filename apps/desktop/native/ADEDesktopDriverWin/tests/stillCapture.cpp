@@ -1,5 +1,5 @@
 // From a clean scratch directory under ADEDesktopDriverWin in an x64 MSVC prompt:
-// cl /std:c++17 /EHsc /DUNICODE /D_UNICODE ..\tests\stillCapture.cpp ..\src\capture.cpp ..\src\desktopCapture.cpp ..\src\common.cpp ..\src\json.cpp /link user32.lib gdi32.lib ole32.lib shell32.lib windowscodecs.lib uuid.lib
+// cl /std:c++20 /EHsc /DUNICODE /D_UNICODE ..\tests\stillCapture.cpp ..\src\capture.cpp ..\src\desktopCapture.cpp ..\src\common.cpp ..\src\json.cpp /link user32.lib gdi32.lib ole32.lib shell32.lib windowscodecs.lib uuid.lib
 // Run stillCapture.exe. No desktop, window or input access is required.
 #include "../src/capture.h"
 

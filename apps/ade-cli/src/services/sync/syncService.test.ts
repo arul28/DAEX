@@ -15,6 +15,8 @@ import {
   type ProjectlessSyncSnapshotArgs,
 } from "./projectlessSyncSnapshot";
 import { createSyncAccountDirectoryHealth } from "../../../../desktop/src/shared/types";
+import type { AttachmentUploadTicket } from "./attachmentUploadService";
+import { createSharedSyncListener } from "./sharedSyncListener";
 import { removeTestTree } from "../../test/filesystem";
 
 vi.mock("../../../../desktop/src/main/services/state/crsqliteExtension", async (importOriginal) => {
@@ -220,6 +222,44 @@ describe("createSyncService", () => {
         project.db.close();
       }
     });
+  });
+
+  it("takes an attachment upload for a project this machine does not host", async () => {
+    const projectRoot = makeTempRoot("ade-sync-service-asleep-upload-");
+    cleanupRoots.push(projectRoot);
+    const db = await openKvDb(path.join(projectRoot, ".ade", "kv.sqlite"), createLogger() as any);
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    const service = createService(db, projectRoot, { hostStartupEnabled: false, sharedSyncListener: listener });
+    try {
+      const port = await listener.ensureListening([await getUnusedPort()]);
+      expect(service.getHostService()).toBeNull();
+      const input = { projectRoot, filename: "page.webarchive" };
+      const tickets = [
+        // A paired desktop, through the action registry.
+        service.issueAttachmentUploadTicket(input),
+        // A sync client, through the command channel.
+        await service.executeRemoteCommand({
+          commandId: "upload-1",
+          action: "chat.createAttachmentUpload",
+          args: input,
+        }) as AttachmentUploadTicket,
+      ];
+      for (const ticket of tickets) {
+        const response = await fetch(`http://127.0.0.1:${port}${ticket!.path}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ticket!.ticket}` },
+          body: "saved page",
+        });
+        expect(response.status).toBe(200);
+        const { path: stored } = await response.json() as { path: string };
+        expect(path.relative(projectRoot, stored).startsWith("..")).toBe(false);
+        expect(fs.readFileSync(stored, "utf8")).toBe("saved page");
+      }
+    } finally {
+      await service.dispose();
+      await listener.close();
+      db.close();
+    }
   });
 
   it("leaves a dead brain's cluster record alone when this runtime may not host", async () => {

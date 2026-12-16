@@ -38,8 +38,10 @@ void Engine::mediaLoop(std::shared_ptr<Lane> lane) {
   const int64_t start = nowMs();
   std::vector<uint8_t> nv12;
   while (lane->mediaRun && running_) {
+    const int64_t frameStart = nowMs();
+    const int64_t streamTs = (frameStart - start) * 10'000;
     int fps;
-    bool streaming, recording, readers;
+    bool streaming, recording, readers, admitStream;
     HWND recordWindow;
     {
       std::lock_guard<std::mutex> lock(lane->media);
@@ -48,15 +50,15 @@ void Engine::mediaLoop(std::shared_ptr<Lane> lane) {
       recording = lane->recorder != nullptr;
       recordWindow = lane->recordWindow;
       fps = std::max(streaming ? lane->streamFps : 0, recording ? lane->recordFps : 0);
+      admitStream = readers && lane->encoder->shouldEncodeFrame(streamTs, lane->wantKeyframe.load());
     }
     if (!streaming && !recording) break;
-    int64_t frameStart = nowMs();
-    if (readers || recording) {
+    if (admitStream || recording) {
       // The stream always shows the whole lane; a window recording also
       // captures its window. Each consumer gets its own frame.
       Frame screenFrame, windowFrame;
       std::string err;
-      const bool wantScreen = readers || (recording && !recordWindow);
+      const bool wantScreen = admitStream || (recording && !recordWindow);
       const bool wantWindow = recording && recordWindow;
       std::unique_lock<std::recursive_mutex> operation(operationMutex_, std::try_to_lock);
       if (!operation.owns_lock()) { Sleep(10); continue; }
@@ -77,7 +79,8 @@ void Engine::mediaLoop(std::shared_ptr<Lane> lane) {
         // Frames must match the encoder's size; a window recording keeps the
         // window's first size and crops or pads later frames.
         std::lock_guard<std::mutex> lock(lane->media);
-        if (screenOk && streaming && readers && lane->streaming && lane->server && lane->encoder) {
+        const bool encodeStream = admitStream || lane->wantKeyframe.load();
+        if (encodeStream && screenOk && streaming && readers && lane->streaming && lane->server && lane->encoder) {
           const Frame& frame = screenFrame;
           Frame sized = frame;
           if (sized.width != lane->encoder->width() || sized.height != lane->encoder->height()) {
@@ -93,9 +96,12 @@ void Engine::mediaLoop(std::shared_ptr<Lane> lane) {
           auto* server = lane->server.get();
           auto& codec = lane->codec;
           bool encoded = lane->encoder->encode(nv12, ts, [&](const std::vector<uint8_t>& unit, bool key) {
-            if (key && codec.empty()) {
-              codec = avcCodecString(unit);
-              if (!codec.empty()) server->setConfig(codec);
+            if (key) {
+              const auto current = avcCodecString(unit);
+              if (!current.empty() && current != codec) {
+                codec = current;
+                server->setConfig(codec);
+              }
             }
             server->broadcast(2, key, unit);
           }, &encErr);
@@ -195,10 +201,17 @@ Json Engine::startStream(const Json& req) {
 Json Engine::setStreamRate(const Json& req) {
   auto lane = requireLane(requireString(req, "laneId"));
   int fps = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(60, requireInt(req, "fps"))));
-  std::lock_guard<std::mutex> lock(lane->media);
-  lane->streamFps = fps;
   Json out = Json::object();
   out["fps"] = fps;
+  std::lock_guard<std::mutex> lock(lane->media);
+  lane->streamFps = fps;
+  if (req["bitrateKbps"].isNumber() && lane->encoder) {
+    const int requested = static_cast<int>(req["bitrateKbps"].asInt(0));
+    const int effective = requested <= 0 ? 0 : std::max(100, std::min(24000, requested));
+    if (lane->encoder->setBitrateKbps(effective)) {
+      out["bitrateKbps"] = effective;
+    }
+  }
   return out;
 }
 

@@ -123,6 +123,11 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
   // One non-config packet is one H.264 access unit. ffmpeg emits one
   // JPEG per decoded unit in passthrough mode. Discard outstanding output
   // across input boundaries, including partially received JPEGs.
+  // Date the access unit at ingress. A slow decoder cannot turn queued
+  // video into a fresh observation just by producing output now.
+  const arrivals: number[] = [];
+  let latestAt = 0;
+  let needKeyframe = true;
   let submitted = 0;
   let decoded = 0;
   let discardThrough = 0;
@@ -156,7 +161,9 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
     for (let end = pending.indexOf(eoi); end !== -1; end = pending.indexOf(eoi)) {
       const image = pending.subarray(0, end + 2);
       pending = pending.subarray(end + 2);
-      if (++decoded <= discardThrough) continue;
+      const arrived = arrivals.shift();
+      if (++decoded <= discardThrough || arrived === undefined || performance.now() - arrived >= 250) continue;
+      latestAt = arrived;
       latest = image;
       for (const resolve of readers) resolve(latest);
     }
@@ -168,18 +175,29 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
     invalidate,
     push(packet: ScrcpyVideoPacket) {
       if (stopped) return;
-      if (packet.config) invalidate();
-      else submitted++;
+      if (packet.config) {
+        invalidate();
+        needKeyframe = true;
+      } else {
+        // A decoder joining mid-GOP drops leading deltas. Counting them
+        // would date all subsequent JPEGs against the wrong packets.
+        if (needKeyframe && !packet.keyframe) return;
+        needKeyframe = false;
+        if (arrivals.length >= 60) return stop(new Error("Preview decoder stopped producing images"));
+        arrivals.push(performance.now());
+        submitted++;
+      }
       if (child.stdin.writableLength > 2 * 1024 * 1024) return stop(new Error("Preview decoder fell behind"));
       child.stdin.write(packet.data);
       if (!packet.config) child.stdin.write(delimiter);
     },
-    read(timeout: number): Promise<Buffer | null> {
+    read(timeout: number, refresh?: () => void): Promise<Buffer | null> {
       if (stopped) return Promise.resolve(null);
       clearTimeout(idle);
       idle = setTimeout(stop, 30_000);
       idle.unref();
-      if (latest) return Promise.resolve(latest);
+      if (latest && performance.now() - latestAt < 250) return Promise.resolve(latest);
+      if (!readers.size) refresh?.();
       return new Promise((resolve) => {
         const done = (value: Buffer | null) => {
           readers.delete(done);
@@ -585,7 +603,10 @@ export function createAndroidStreamHub() {
       const screen = geometry(device);
       if (!screen || screen.width * screen.height > 16_777_216) return null;
       const checked = async (decoder: ReturnType<typeof previewDecoder>, timeout: number) => {
-        const image = await decoder.read(timeout);
+        const image = await decoder.read(timeout, () => {
+          // A still screen sends no deltas. Ask once for a current keyframe.
+          void device.session?.control.send([encodeResetVideo()]).catch((error) => decoder.stop(error));
+        });
         if (!image || device.preview !== decoder) return null;
         const size = jpegDimensions(image);
         return size?.width === screen.width && size.height === screen.height ? image : null;
@@ -596,7 +617,6 @@ export function createAndroidStreamHub() {
       const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; }, screen);
       device.preview = decoder;
       if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
-      void device.session.control.send([encodeResetVideo()]).catch((error) => decoder.stop(error));
       return checked(decoder, 600);
     },
 

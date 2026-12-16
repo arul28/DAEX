@@ -6286,8 +6286,9 @@ struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
   var url: String? = nil
   var laneId: String? = nil
   var expiresAt: String? = nil
+  var machineDeviceId: String? = nil
 
-  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt }
+  private enum CodingKeys: String, CodingKey { case kind, url, laneId, expiresAt, machineDeviceId }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -6295,6 +6296,7 @@ struct AgentChatAdeCardPhoneLink: Decodable, Equatable {
     url = try? container.decodeIfPresent(String.self, forKey: .url)
     laneId = try? container.decodeIfPresent(String.self, forKey: .laneId)
     expiresAt = try? container.decodeIfPresent(String.self, forKey: .expiresAt)
+    machineDeviceId = try? container.decodeIfPresent(String.self, forKey: .machineDeviceId)
   }
 }
 
@@ -11145,6 +11147,10 @@ struct WorkToolsBrowserTabFramePicture: Codable, Equatable {
 /// The answer to `workTools.readBrowserTabFrame`. `frame` is nil while the
 /// desktop is still starting its capture loop for the tab.
 struct WorkToolsBrowserTabFrame: Codable, Equatable {
+  struct Navigation: Codable, Equatable {
+    var back, forward: Bool
+  }
+  var navigation: Navigation?
   var tabId: String
   var url: String?
   var title: String?
@@ -11163,6 +11169,14 @@ struct WorkToolsBrowserTabFrame: Codable, Equatable {
   /// Why the page did not load. The desktop paints a failed load as a plain
   /// white page, so the card says why instead. Nil from an older host.
   var loadError: WorkToolsBrowserTabLoadError?
+  /// True when the read sent `ifNoneMatchCapturedAt` matching the host's newest
+  /// frame: `frame` is nil to skip resending the JPEG, while all tab metadata
+  /// (`url`, `title`, `isLoading`, `navigation`, viewport status,
+  /// `pendingHttpAuth`, `loadError`) is still fresh and the watch lease was
+  /// renewed. Nil on a full frame or from an older host.
+  var unchanged: Bool? = nil
+  /// When `unchanged == true`, echoes the matched `capturedAt` token.
+  var frameCapturedAt: String? = nil
 }
 
 /// A tab's failed page load, from `WorkToolsBrowserTabFrame.loadError`.
@@ -11213,6 +11227,9 @@ struct WorkToolsOpenedBrowserTab: Codable, Equatable {
 /// fractions (0–1) of the frame the person saw, so the picture's size on the
 /// phone never matters. `deltaY` is positive to scroll the page down.
 enum WorkToolsBrowserTabInputEvent: Equatable {
+  enum History: String { case back, forward, reload }
+  case history(History)
+  case navigate(String)
   case click(x: Double, y: Double)
   case scroll(x: Double, y: Double, deltaY: Double)
   /// One of Enter, Backspace, Tab, Delete, Up, Down, Left, Right.
@@ -11226,6 +11243,10 @@ enum WorkToolsBrowserTabInputEvent: Equatable {
 
   var payload: [String: Any] {
     switch self {
+    case .history(let direction):
+      return ["type": "history", "direction": direction.rawValue]
+    case .navigate(let url):
+      return ["type": "navigate", "url": url]
     case .click(let x, let y):
       return ["type": "click", "x": x, "y": y]
     case .scroll(let x, let y, let deltaY):
@@ -11453,6 +11474,9 @@ struct WorkToolsObservationPreview: Codable, Equatable {
 /// this type does not name. The stream token is deliberately absent — the host
 /// redacts it on this method and only `startStream` ever carries it.
 struct MacDesktopStatus: Codable, Equatable {
+  /// All displays the project owns, including displays with no current viewer.
+  struct Lane: Codable, Equatable { var laneId: String }
+  var lanes: [Lane]? = nil
   var windowsDesktop: WindowsDesktopHostState? = nil
   var linuxDesktop: LinuxDesktopHostFacts? = nil
   var supported: Bool
@@ -11506,6 +11530,12 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   }
 
   var subscriptionId: String
+  /// Only a host pacing its own stream issues a receipt number.
+  let ackId: Int?
+  var acknowledgement: [String: Any]? {
+    guard let ackId else { return nil }
+    return ["subscriptionId": subscriptionId, "ackId": ackId]
+  }
   var seq: Int
   var kind: Kind
   var keyframe: Bool
@@ -11519,6 +11549,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
       let encoded = payload["data"] as? String
     else { return nil }
     self.subscriptionId = subscriptionId
+    self.ackId = payload["ackId"] as? Int
     self.seq = (payload["seq"] as? NSNumber)?.intValue ?? 0
     self.kind = kind
     self.keyframe = (payload["keyframe"] as? Bool) ?? false
@@ -11613,6 +11644,9 @@ struct AppControlStreamSubscribeResult: Codable, Equatable {
   var session: AppControlSyncSession?
   var width: Int?
   var height: Int?
+  /// What `appControl.input` takes beyond tap, scroll, text and the eight
+  /// plain keys (`AppControlControlCapabilities`). Nil from an older host.
+  var control: AppControlControlCapabilities?
 }
 
 /// A pushed `appControl.streamFrame` before its base64 JPEG is decoded. The
@@ -11633,6 +11667,12 @@ struct AppControlStreamFrameEnvelope: Equatable {
   var viewportWidth: Double?
   var viewportHeight: Double?
   var base64Data: String
+  /// Only a host pacing its own stream issues a positive receipt number.
+  var ackId: Int? = nil
+  var acknowledgement: [String: Any]? {
+    guard let ackId, ackId > 0 else { return nil }
+    return ["subscriptionId": subscriptionId, "ackId": ackId]
+  }
 
   init?(_ payload: [String: Any]) {
     guard
@@ -11652,6 +11692,8 @@ struct AppControlStreamFrameEnvelope: Equatable {
     self.viewportWidth = (payload["viewportWidth"] as? NSNumber)?.doubleValue
     self.viewportHeight = (payload["viewportHeight"] as? NSNumber)?.doubleValue
     self.base64Data = encoded
+    let rawAckId = (payload["ackId"] as? NSNumber)?.intValue
+    self.ackId = (rawAckId ?? 0) > 0 ? rawAckId : nil
   }
 }
 

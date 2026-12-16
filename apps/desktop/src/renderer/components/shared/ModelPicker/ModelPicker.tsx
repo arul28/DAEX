@@ -47,7 +47,9 @@ import {
   ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE,
   ADE_FREE_MODELS_REPORTING_ROW_LINE,
   ADE_FREE_OPENCODE_PROVIDER_ID,
+  computerRunsAdeFreeModel,
   isAdeFreeModelId,
+  listedAdeFreeModelIds,
 } from "../../../../shared/adeFreeModels";
 import { showToast } from "../../app/toast/toastStore";
 import type { AdeFreeRowLock } from "./ModelPickerContent";
@@ -56,6 +58,7 @@ import { askAdeFreeModelsConsent } from "./AdeFreeModelsConsentDialog";
 import { askAdeFreeModelsUnlock } from "./AdeFreeModelsUnlockDialog";
 import { revalidateProviderAuthStatus } from "./useProviderAuthStatus";
 import { selectActiveProjectRoot, useAppStore } from "../../../state/appStore";
+import { remoteTargetVersionNow, useRemoteTargetVersion } from "../../../state/projectMachines";
 
 /** The saved preset (or ad-hoc route) a surface is running on, for the trigger. */
 export type ModelPickerActivePreset = {
@@ -333,9 +336,17 @@ export const ModelPicker = memo(function ModelPicker({
   // while the list is open: the ids it lists as available here, chat only.
   const adeFreeOffered = offersAdeFreeModels && harnessLaunchMode === "chat" && !allowCliOnlyModels;
   const adeFreeState = useCloudAccount(adeFreeOffered && open)?.freeModels ?? null;
+  // The computer the pick runs on, when it is another one (a cloud catalog's isn't `runtimePin`'s):
+  // on an older DAEX it lacks the newest free model.
+  const windowBinding = useAppStore((state) => state.projectBinding);
+  const pickBinding = runtimePin ?? windowBinding;
+  const pickTargetId = !skipRuntimeCatalogFilter && pickBinding?.kind === "remote" ? pickBinding.targetId : null;
+  const pickTargetIdRef = useRef(pickTargetId);
+  pickTargetIdRef.current = pickTargetId;
+  const pickComputerVersion = useRemoteTargetVersion(adeFreeOffered && open ? pickTargetId : null);
   // Turned off in Settings (`declined`): no rows; the Settings card turns them back on.
   const adeFreeIdsKey = adeFreeOffered && adeFreeState?.available && adeFreeState.consent !== "declined"
-    ? adeFreeState.modelIds.filter(isAdeFreeModelId).join("\n")
+    ? listedAdeFreeModelIds(adeFreeState.modelIds, pickComputerVersion, value).join("\n")
     : "";
   const adeFreeModelIds = useMemo(() => (adeFreeIdsKey ? adeFreeIdsKey.split("\n") : []), [adeFreeIdsKey]);
   const adeFreeConsentRef = useRef(adeFreeState?.consent ?? null);
@@ -620,6 +631,16 @@ export const ModelPicker = memo(function ModelPicker({
         : options;
       // A chat that reports to its parent never runs one: say why, pick nothing.
       const refusedInThisChat = (): boolean => {
+        // Its version may have arrived after the row was listed.
+        if (!computerRunsAdeFreeModel(modelId, remoteTargetVersionNow(pickTargetIdRef.current))) {
+          showToast({
+            id: "model-picker-ade-free-old-computer",
+            tone: "warning",
+            title: "Update DAEX on that computer",
+            message: "Its version is too old for this model. Pick another free model, or update it first.",
+          });
+          return true;
+        }
         if (!isAdeFreeModelId(modelId) || !adeFreeBlockedInChatRef.current) return false;
         showToast({
           id: "model-picker-ade-free-blocked",
@@ -811,6 +832,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(runtimePin ? { runtimePin } : {})}
                 {...(adeFreeModelIds.length > 0 ? { adeFreeModelIds } : {})}
                 {...(adeFreeLock ? { adeFreeLock } : {})}
+                {...(adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked && adeFreeState?.usage ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(openCodeAssumed ? { openCodeAssumed } : {})}
               />
             ) : null}
@@ -1006,7 +1028,7 @@ const ModelPickerTrigger = memo(
               cliCommand={model.cliCommand}
               modelId={model.id}
               providerModelId={model.providerModelId}
-              // A DAEX Free Model wears the DAEX mark; other OpenCode routes keep OpenCode's.
+              // A DAEX Free Model wears its maker's mark; other OpenCode routes keep OpenCode's.
               {...(model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID ? { openCodeProviderId: model.openCodeProviderId } : {})}
               size={compact ? 11 : 13}
               className="shrink-0"

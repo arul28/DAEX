@@ -15,7 +15,7 @@ import { getErrorMessage } from "../shared/utils";
 import { runAdb } from "./adb";
 import { runDeviceScript, type BootedDevice } from "./androidDeviceShell";
 import { requireLaneId } from "./androidEmulatorErrors";
-import { androidLaneFolderName, writeAndroidFileNoFollow } from "./androidScreenshot";
+import { androidLaneFolderName, parseRawScreencap, type RawFrame, writeAndroidFileNoFollow } from "./androidScreenshot";
 
 /*
  * Google Play screenshots of the lane's emulator, as Apple's "App Store Duo
@@ -72,27 +72,7 @@ export type AndroidStoreShotsDeps = {
   captureAnalytics?: (outcome: "store_screenshots") => void;
 };
 
-/** One raw capture: RGBA pixels, row by row. */
-export type RawFrame = { width: number; height: number; rgba: Buffer };
-
-/**
- * Parses `screencap`'s raw output: width, height, format (and, from Android
- * 9, a colour space), then RGBA_8888 pixels. The header size is what is left
- * after the pixels.
- */
-export function parseRawScreencap(data: Buffer): RawFrame {
-  if (data.length < 12) throw new Error("The emulator returned no screen capture.");
-  const width = data.readUInt32LE(0);
-  const height = data.readUInt32LE(4);
-  const format = data.readUInt32LE(8);
-  const pixels = width * height * 4;
-  const header = data.length - pixels;
-  if (!width || !height || (header !== 12 && header !== 16)) {
-    throw new Error(`The emulator's screen capture has an unexpected size (${width}x${height}, ${data.length} bytes).`);
-  }
-  if (format !== 1 && format !== 2) throw new Error(`The emulator's screen capture is in pixel format ${format}, not RGBA.`);
-  return { width, height, rgba: data.subarray(header, header + pixels) };
-}
+export { parseRawScreencap, type RawFrame } from "./androidScreenshot";
 
 /**
  * The 9:16 or 16:9 canvas for a screen of this size: the screen's own

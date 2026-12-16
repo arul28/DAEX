@@ -467,11 +467,18 @@ by itself.
 
 ### Voice
 
-- **Dictation:** `globalVoiceRecorder` records 16 kHz mono, transcribes locally
-  (bundled `transcribe-cli` + Parakeet model), inserts at the caret and copies.
-  Text arrives only when the recording finishes, so Enter while recording
-  finishes it into the box and sends nothing; Enter while it transcribes sends
-  once the transcript lands in that box, and not at all when no text arrives.
+- **Dictation** starts capturing 16 kHz mono audio on mic press. The composer
+  shows a live preview once audio arrives. A warm local Parakeet Ultra worker
+  decodes overlapping previews. Done transcribes the complete recording so a
+  pause or a mid-word split cannot change the final wording. A complete preview
+  followed only by digital silence can be reused. Older binaries still work on Done.
+  Enter finishes into the original draft and copies the result. A second Enter
+  during finishing sends only if the text lands in that composer. Escape or Cancel
+  leaves the draft unchanged. Recording stops automatically at five minutes.
+- While you work elsewhere, the top bar and macOS menu bar let you return,
+  finish or discard. Only status and controls travel between windows on the
+  same computer. Closing the recording window ends capture. If the original
+  chat pane is gone, the text goes to its saved draft when available.
 - **Voice conversation:** see [Voice conversations](#voice-conversations).
 
 ### Toolbar controls
@@ -570,7 +577,8 @@ another provider's command shows no action (`providerSupportsCommandBackgroundin
   marks `compactAtTokens`. The popover offers **Compact now** for Claude,
   Codex, Pi, OpenCode (when it lists `compact`) and local Cursor
   (`manualCompactAvailable`).
-- **Compact first:** when the prompt cache expired and context ≥ 200k tokens
+- **Compact first:** when the estimated cache lifetime has elapsed and
+  measured context is at least 200k tokens
   (`COMPACT_FIRST_MIN_TOKENS`, `shared/compactFirst.ts`), a chip offers to
   compact before the next send. `chat.send` carries `compactFirst: true`.
   Claude queues the message behind a `/compact` turn; others wait for the
@@ -654,8 +662,8 @@ it.
   composer, a parallel set, Cursor Cloud or the CTO. They run in OpenCode on
   the chat's machine. Outside the US and Canada they are not listed.
   - **Consent.** The first pick opens `AdeFreeModelsConsentDialog.tsx`
-    (ads, what Gravity receives, US and Canada only). The answer is per
-    account (`PUT /cloud/free-models/consent`).
+    (an ad after each reply, powered partly by Gravity, best for work that
+    isn't private). The answer is per account (`PUT /cloud/free-models/consent`).
   - **Ads.** `SponsoredReplySlot` with `freeModelChat` shows an ad per
     finished reply once the answer is `granted`, with no DAEX Cloud computer
     (`instanceId: null`). Never in a subagent view.
@@ -730,6 +738,10 @@ protocol `v3`, WebRTC) with the user's ChatGPT sign-in, desktop only.
 
 - `clientManagedHandoffs: true`: DAEX alone decides what voice says. Spoken
   requests are `user_message` with `metadata.voiceInput`.
+- A final “no, stop” or “wait, stop” cancels the running turn even when
+  recognition includes the previous request in the same sentence. A task
+  such as “stop the server” still goes to the agent. During a hosted turn,
+  isolated fragments like “into” stay in the transcript without steering it.
 - Narration (`codexVoiceNarration.ts`) speaks sentence by sentence, drops code,
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
 - A finished session leaves a `system_notice` `status: "voice_session"`

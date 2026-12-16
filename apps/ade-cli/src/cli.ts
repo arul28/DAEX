@@ -52,6 +52,7 @@ import {
 } from "../../desktop/src/shared/laneShareRights";
 import { LANE_SHARE_GRANT_ID_PATTERN } from "../../desktop/src/shared/laneShareDirectory";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
+import { adeFreeResetTime, adeFreeUsageNow } from "../../desktop/src/shared/adeFreeModels";
 import { cloudAccountComputers, formatCloudHoursRate, CLOUD_REFERRAL_ENTER_DAYS, CLOUD_REFERRAL_REWARD_LIMIT, cloudCatalogOf, cloudEarnedHoursOf, cloudFreePlanOf, cloudPlanLabelOf, formatCloudHours, readCloudReferralSummary, type CloudAccountState, type CloudCatalog } from "../../desktop/src/shared/adeCloud";
 import { cloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isCloudMacInstanceId } from "../../desktop/src/shared/cloudMac";
@@ -169,6 +170,8 @@ import { flagValueVerbRepair, withFlagValueVerbsMoved } from "./cliFlagValueVerb
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
+import { createMachineDesktopHostForMachine } from "./services/machineDesktop/machineDesktopSeat";
+import { setProcessMachineDesktopHost } from "./services/machineDesktop/machineDesktopProcessHost";
 import path from "node:path";
 import { CURSOR_HOOK_RUNNER_COMMAND, runCursorHookScript } from "../../desktop/src/main/services/chat/cursorSdkHooks";
 import {
@@ -205,6 +208,7 @@ import {
   type DoctorRow,
 } from "./commands/doctor";
 import { formatProxyStatus } from "./commands/proxy";
+import type { ShareScreenAction } from "./commands/shareScreen";
 
 import {
   formatTriageText,
@@ -230,7 +234,9 @@ import { quoteShellArg } from "../../desktop/src/shared/shell";
 import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import { MACHINE_HEALTH_DEFAULT_WAIT_MS, MACHINE_HEALTH_MAX_WAIT_MS, type MachineHealthPlan, type MachineHealthSource } from "./cliCloudHealth";
 import type { MachineWorkCopy } from "./cliRemoteWork";
-import { machineVersionsDrift } from "../../desktop/src/shared/machineVersions";
+import { formatBrainStatus } from "./cliObservationFormat";
+import { formatCuaChanges, parseCuaGoal } from "./lib/cliCua";
+export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
@@ -703,6 +709,7 @@ import {
   androidEmulatorErrorHint,
   buildAndroidPlan,
 } from "./cliAndroid";
+import { buildCopilotPlan } from "./cliCopilot";
 import {
   formatAndroidAction,
   formatAndroidSettings,
@@ -1648,6 +1655,7 @@ export type CliPlan =
   | { kind: "sdk-worker"; worker: SdkWorkerName }
   | { kind: "project-icon-worker"; rootPath: string; additionalRoots?: string[]; recordMode?: Exclude<RemoteProjectIconRecordMode, "off"> }
   | { kind: "init"; targetPath: string | null }
+  | { kind: "share-screen"; action: ShareScreenAction; control: boolean; durationMs: number | null }
   | { kind: "cursor-cloud"; rest: string[] }
   | { kind: "deeplink"; rest: string[] }
   | { kind: "skill"; rest: string[] }
@@ -2008,6 +2016,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
+    $ daex copilot start | look | ring | click     A ${BRAND.BOT_NOUN} on the user's own screen, on the same computer
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use ${BRAND.NAME}'s built-in browser pane
@@ -2201,13 +2210,17 @@ function buildHelpPlan(
 
 function cuaBatchHelp(key: string): string | null {
   const [surface, verb] = key.split(" ");
-  if (verb !== "batch" || !surface || !["browser", "app-control", "mac-desktop", "screen", "apple", "android"].includes(surface)) return null;
+  if (!surface || !["browser", "app-control", "mac-desktop", "screen", "apple", "android"].includes(surface)) return null;
   const mobile = surface === "apple" || surface === "android";
   const target = surface === "browser" ? " --tab <id>" : "";
+  if (verb === "do") return `    $ daex ${surface} do "<goal>"${target} [--max-steps 1..32] [--no-replay] [--text|--json]\n`;
+  if (verb !== "batch") return null;
   return `    $ daex ${surface} batch${target} --steps '[{"action":"type","text":"Ada"},{"action":"key","key":"Enter"}]'
     $ daex ${surface} ${mobile ? "snapshot" : "observe"}${target} --diff
 
-  Use --steps - to read JSON from stdin. Run 1–32 steps on one target.
+  Use --steps - to read JSON from stdin. Run 1–32 steps or up to 64 drags on one target.
+  Draw with {"action":"drag","fromX":10,"fromY":40,"toX":50,"toY":80}
+  or {"action":"drag","points":[[10,40],[20,60],[50,80]]}.
   On a detected dialog or navigation change check stoppedAt
   and observe before continuing. Never replay a batch after a disconnect.
 `;
@@ -2456,6 +2469,14 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex machines unforget <machine-key>        List a forgotten machine again
     $ daex machines reconnect
     $ daex machines connect <machine-key|device-id|unambiguous-name>
+    $ daex machines share-screen                  Is this computer's own screen shared with your devices?
+    $ daex machines share-screen on               Let your paired phone or browser see it (--control to
+                                                  also use it, --for 8h to end by itself)
+    $ daex machines share-screen off              Turn it off and cut off anyone watching
+
+  \`share-screen on\` works on a Mac, for the person at it: it asks for Touch ID
+  or the password, and agents cannot run it. A notice with a Stop button stays
+  on the screen while a device is connected.
 
   Machine keys and device ids are stable selectors. An exact display name is
   accepted only when it identifies one machine; ambiguous names fail with the
@@ -4494,7 +4515,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
 
-  Modifier keys: --ctrl, --alt, --shift, and --win (Windows key, Windows only).
+  Modifier keys: --ctrl, --alt, --shift, and --win (Windows key on Windows, Super on Linux).
   On Windows --cmd is sent as Ctrl and --opt as Alt; on a Mac --cmd is ⌘.
 
   Real input (hover/move, --real, or a cross-app drag): a Windows private seat,
@@ -4541,6 +4562,53 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   pass --allow-prompt or --consent itself.
 
   For the full Mac surface, run \`daex mac-desktop --help\`; the verbs match.
+`,
+  "copilot": `${ADE_BANNER}
+  Screen control
+
+  A ${BRAND.BOT_NOUN} draws and acts on the screen the person looks at. It works only
+  in a ${BRAND.BOT_NOUN}'s own chat, on the Mac or Windows computer the person sits at.
+  Their last message must come from the ${BRAND.NAME} app on that computer. Any other
+  chat uses \`daex screen\` (a private screen).
+
+  The person's hand always wins. When they move the mouse, click, scroll or
+  press a key, everything stops at once and each command answers
+  human_hold_active. Run \`daex ui wait\`, then look again.
+
+  Session:
+    $ daex copilot start --mode teach              Draw only. Every input is refused (default)
+    $ daex copilot start --mode assist             Act beside the person: each step is shown first
+    $ daex copilot start --mode drive              Act at full speed, with the brake armed
+    $ daex copilot start --mode background         Use supported controls without taking focus
+    $ daex copilot status                          The mode, and who has the screen
+    $ daex copilot stop                            End it. An acting session also ends with the turn
+
+  See and show:
+    $ daex copilot look [--display <id>]           A screenshot without the drawings, and the texts in it
+    $ daex copilot ring --on "Export" --label "Press this"
+    $ daex copilot arrow 412 220 --label "Your layers are here"
+    $ daex copilot ripple 412 220                  One short wave at a point
+    $ daex copilot cursor 412 220                  Move the ghost pointer
+    $ daex copilot say "<short message>"
+    $ daex copilot clear [<id>]                    Remove one drawing, or all
+
+  A place is <x> <y> in the pixels of the newest look, or --on "<text>" for
+  text that is on the screen one time. Colors: --tone cyan|emerald|amber|crimson.
+
+  Act (assist and drive):
+    $ daex copilot open "<app>"                    Open an installed app by name
+    $ daex copilot focus "<app>"                   Focus a running app
+    $ daex copilot tile "<app>" left|right|full|top-left|top-right|bottom-left|bottom-right
+    $ daex copilot do "open the Export menu" [--max-steps 8]
+    $ daex copilot click --on "Next"               Also --right, --double, --cmd, --shift
+    $ daex copilot type "Q3 report"                Into the control that has the keyboard
+    $ daex copilot press return                    Also press s --cmd
+    $ daex copilot scroll 400 500 --lines 10       Negative lines scroll up
+
+  A step that can send, buy, delete or allow something waits 3 seconds with a
+  Cancel button. When nobody is at the computer, it waits for Allow. Add
+  --intent "<what it does>" when the control does not say it.
+  copilot_cancelled means the person said no: ask them, do not try again.
 `,
   "android": `${ADE_BANNER}
   Android Emulator
@@ -5413,6 +5481,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex usage stats --since 2026-08-01T00:00:00Z --until 2026-08-08T00:00:00Z
     $ daex usage turns --days 14 --text             Per-turn ledger by provider, account, model
     $ daex usage turns --group-by provider --recent 20  Add the 20 newest turns
+    $ daex usage turns --group-by trigger --days 7 --text  What started each provider's turns
     $ daex usage turns --group-by session --provider codex --limit 10 --text  Which chats used Codex, and on which computer
     $ daex usage stats --by lane --range 30d --text  ${BRAND.NAME} chat spend by chat, lane, or account
     $ daex usage stats --provider claude --model claude-opus-5-5 --text  One model's cost, trend, price
@@ -5877,7 +5946,8 @@ ${ASC_HELP}`,
 
   Computers
 
-    $ daex cloud hours --text                     Plan, credits left, reset date, earned ones
+    $ daex cloud hours --text                     Plan, credits left, reset date, earned ones,
+                                                    and what is left today of ${BRAND.NAME} Free Models
     $ daex cloud phone-provider                   Testers only: who runs your ${BRAND.CLOUD_NAME} iPhones now, and
                                                     auto's usual order
     $ daex cloud phone-provider <auto|nomac|revyl> Testers only: pick who runs them (the next one starts there).
@@ -7191,6 +7261,12 @@ export function batchExitCode(value: unknown): number {
   return isRecord(result) && result.ok === true ? 0 : 1;
 }
 
+export function readCuaGoal(args: string[], literal?: readonly string[]): JsonObject {
+  const goal = parseCuaGoal(args, literal);
+  if (!goal) throw new CliUsageError('Use do "<goal>" [--max-steps 1..32] [--no-replay].');
+  return goal;
+}
+
 export function readCuaSteps(args: string[]): unknown[] {
   const value = readValue(args, ["--steps"]);
   const raw = value === "-" ? readAllStdinSync({ maxBytes: 1_048_576, label: "Batch JSON" }) : value;
@@ -7198,12 +7274,12 @@ export function readCuaSteps(args: string[]): unknown[] {
     try {
       // Windows PowerShell can prefix a UTF-8 stream with a byte order mark.
       const steps: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
-      if (Array.isArray(steps) && steps.length && steps.length <= 32) return steps;
+      if (Array.isArray(steps) && steps.length && (steps.length <= 32 || (steps.length <= 64 && steps.every((step) => isRecord(step) && step.action === "drag")))) return steps;
     } catch {
       throw new CliUsageError("batch --steps requires a JSON array.");
     }
   }
-  throw new CliUsageError("batch --steps requires 1–32 actions.");
+  throw new CliUsageError("batch --steps requires 1–32 actions or up to 64 drags.");
 }
 
 /**
@@ -7459,6 +7535,12 @@ export function readNumberOption(
   names: string[],
   fallback?: number,
 ): number | undefined {
+  // Consume signed numeric tokens as values, but never swallow the next flag.
+  const index = args.findIndex((arg) => names.some((name) => arg === name || arg.startsWith(name + "=")));
+  const next = args[index + 1];
+  if (index >= 0 && names.includes(args[index]!) && next?.startsWith("-") && !Number.isFinite(Number(next))) {
+    throw new CliUsageError(`${args[index]} requires a number.`);
+  }
   const value = readValue(args, names);
   if (value == null) return fallback;
   const parsed = Number(value);
@@ -12003,6 +12085,27 @@ const PR_SCALAR_ACTIONS: Record<string, string> = {
   "conflict-analysis": "getConflictAnalysis",
 };
 
+/**
+ * Reject REST comment ids (`discussion_r12345`, numeric ids, `PRRC_...`) passed
+ * to `--thread`, which expects a GitHub GraphQL review thread id (`PRRT_...`).
+ */
+function assertPrReviewThreadId(raw: string | null | undefined): string | null | undefined {
+  if (raw == null) return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  if (
+    /^#?discussion_r\d+$/i.test(trimmed)
+    || /^\d+$/.test(trimmed)
+    || /^PRRC_/i.test(trimmed)
+    || /#discussion_r\d+/i.test(trimmed)
+  ) {
+    throw new CliUsageError(
+      `--thread expects a GraphQL review thread id (PRRT_...), not "${trimmed}". Run \`daex prs comments <pr> --json\` to get the thread's PRRT_... id.`,
+    );
+  }
+  return trimmed;
+}
+
 function buildPrPlan(args: string[], explicitProjectRoot: string | null = null): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions")
@@ -12196,7 +12299,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "pr_reply_to_review_thread",
           withPr({
             prId: prId ?? firstPositional(args),
-            threadId: readValue(args, ["--thread", "--thread-id"]),
+            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
             body: readValue(args, ["--body"]),
           }),
         ),
@@ -12212,10 +12315,10 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "pr_resolve_review_thread",
           withPr({
             prId: requireValue(prId ?? firstPositional(args), "prId"),
-            threadId: requireValue(
+            threadId: assertPrReviewThreadId(requireValue(
               readValue(args, ["--thread", "--thread-id"]),
               "threadId",
-            ),
+            )),
           }),
         ),
       ],
@@ -12657,7 +12760,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "postReviewComment",
           collectGenericObjectArgs(args, {
             prId: id,
-            threadId: readValue(args, ["--thread", "--thread-id"]),
+            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
             body: readValue(args, ["--body"]),
           }),
         ),
@@ -12679,7 +12782,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "setReviewThreadResolved",
           collectGenericObjectArgs(args, {
             prId: id,
-            threadId: readValue(args, ["--thread", "--thread-id"]),
+            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
             resolved: !readFlag(args, ["--unresolved"]),
           }),
         ),
@@ -12819,6 +12922,11 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
 
+  if (sub === "merge") {
+    throw new CliUsageError(
+      "Unknown prs subcommand 'merge'. Did you mean `daex prs land`? (Use `daex prs auto-merge <pr> on` to arm auto-merge.)",
+    );
+  }
   return refuseUnknownSubcommand("prs", "pr", sub);
 }
 
@@ -17990,6 +18098,9 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
         "jpeg",
         "webp",
         "gif",
+        "bmp",
+        "svg",
+        "avif",
         "heic",
         "heif",
         "tif",
@@ -17997,7 +18108,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
       ].includes(ext)
     )
       return "screenshot";
-    if (["mov", "mp4", "m4v", "webm"].includes(ext)) return "video_recording";
+    if (["mov", "mp4", "m4v", "webm", "avi", "mkv", "ogv"].includes(ext)) return "video_recording";
     if (["zip", "har"].includes(ext)) return "browser_trace";
     return "browser_verification";
   };
@@ -19331,6 +19442,10 @@ function buildIosSimulatorPlan(
       })),
     ],
   });
+  if (sub === "do") return {
+    ...iosAction("apple do", "do", { deviceUdid: readIosSimulatorDevice(args), ...readCuaGoal(args) }),
+    exitCodeFromResult: batchExitCode,
+  };
   if (sub === "batch") return {
     ...iosAction("apple batch", "batch", { deviceUdid: readIosSimulatorDevice(args), steps: readCuaSteps(args) }),
     exitCodeFromResult: batchExitCode,
@@ -21354,6 +21469,10 @@ function buildAppControlSubcommandPlan(args: string[]): CliPlan {
       throw new CliUsageError(`${flag} is required and must be a number.`);
     return value;
   };
+  if (sub === "do") return {
+    kind: "execute", label: "App Control do", exitCodeFromResult: batchExitCode,
+    steps: [appControlStep("result", "do", { ...readAppControlSessionArgs(args), ...readCuaGoal(args) })],
+  };
   if (sub === "batch") return {
     kind: "execute", label: "App Control batch", exitCodeFromResult: batchExitCode,
     steps: [appControlStep("result", "batch", { ...readAppControlSessionArgs(args), steps: readCuaSteps(args) })],
@@ -22503,6 +22622,10 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
   const sub =
     firstStandalonePositional(args, BROWSER_VALUE_CARRIER_FLAGS) ?? tail.shift() ?? "status";
   if (sub === "help") return { kind: "help", text: HELP_BY_COMMAND.browser };
+  if (sub === "do") return {
+    kind: "execute", label: "browser do", exitCodeFromResult: batchExitCode,
+    steps: [actionStep("result", "built_in_browser", "do", { ...readBrowserOwnedTabTargetArgs(args), ...readCuaGoal(args, tail) })],
+  };
   if (sub === "batch") return {
     kind: "execute", label: "browser batch", exitCodeFromResult: batchExitCode,
     steps: [actionStep("result", "built_in_browser", "batch", { ...readBrowserOwnedTabTargetArgs(args), steps: readCuaSteps(args) })],
@@ -22863,6 +22986,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       steps: [
         actionStep("result", "built_in_browser", "createTab", {
           url,
+          ...(background ? { background: true } : {}),
           activate: background || (Boolean(claimArgs.laneId || claimArgs.chatSessionId) && !showPanel) ? false : undefined,
           openPanel: showPanel || (!noPanel && !claimArgs.laneId && !claimArgs.chatSessionId),
           ...isolation,
@@ -25440,7 +25564,16 @@ function formatCloudAccount(value: unknown): string {
   const out = v3
     ? "out of credits (bigger computers and the iPhone stop; Small keeps working on paid plans, and on Free in chats with ads)"
     : "out of credits (Small keeps working; bigger computers and the iPhone stop)";
-  return (hours.state === "zero" ? `${plan}: ${out}. ${left}` : `${plan}: ${left}`) + smallLine + earnedLine + freeLine + githubLine;
+  return (hours.state === "zero" ? `${plan}: ${out}. ${left}` : `${plan}: ${left}`) + smallLine + earnedLine + freeLine + githubLine + freeModelsLine(account.freeModels);
+}
+
+/** DAEX Free Models' daily bar, for an account that has them on: "Free Models: 62% left, resets 7:00 PM". */
+function freeModelsLine(freeModels: unknown): string {
+  if (!isRecord(freeModels) || freeModels.available !== true || freeModels.consent !== "granted" || isRecord(freeModels.locked)) return "";
+  const usage = freeModels.usage;
+  if (!isRecord(usage) || typeof usage.leftPercent !== "number" || typeof usage.resetsAt !== "number") return "";
+  const now = adeFreeUsageNow({ leftPercent: usage.leftPercent, resetsAt: usage.resetsAt }, Date.now());
+  return `\nFree Models: ${now.leftPercent}% left, resets ${adeFreeResetTime(now.resetsAt)}${now.leftPercent === 0 ? ` (${BRAND.NAME} Free Models don't run until then)` : ""}`;
 }
 
 /** Where the person enters a friend's invite: the app only, never a terminal. */
@@ -28819,6 +28952,7 @@ function buildCliPlanAsTyped(command: string[], options: CliPlanOptions): CliPla
     primary === "windows-desk"
   )
     return buildMacDesktopPlan(args);
+  if (primary === "copilot" || primary === "co-pilot") return buildCopilotPlan(args);
   if (primary === "android") return buildAndroidPlan(args, { remote: Boolean(options.machine?.trim()) });
   if (
     primary === "app-control" ||
@@ -31067,7 +31201,24 @@ function buildMachinesPlan(args: string[]): CliPlan {
       machine: machine.trim(),
     };
   }
-  throw new CliUsageError("machines supports list, show, rename, remove, forget, unforget, reconnect, or connect.");
+  if (sub === "share-screen") {
+    // This computer only: the permission is a file here, and turning it on
+    // asks the person at it. No brain, and no machine selector.
+    if (readValue(args, ["--machine", "--target"]) != null) {
+      throw new CliUsageError("machines share-screen is for this computer only. Run it at the computer whose screen you want to share.");
+    }
+    const control = readFlag(args, ["--control"]);
+    const duration = readValue(args, ["--for"]);
+    const action = firstStandalonePositional(args) ?? "status";
+    if ((action !== "status" && action !== "on" && action !== "off") || firstStandalonePositional(args)) {
+      throw new CliUsageError("machines share-screen supports status, on [--control] [--for <8h>], or off.");
+    }
+    if (action !== "on" && (control || duration != null)) {
+      throw new CliUsageError("--control and --for go with machines share-screen on.");
+    }
+    return { kind: "share-screen", action, control, durationMs: duration == null ? null : parseSnoozeDurationMs(duration) };
+  }
+  throw new CliUsageError("machines supports list, show, rename, remove, forget, unforget, reconnect, connect, or share-screen.");
 }
 
 /**
@@ -36544,6 +36695,15 @@ async function runServe(
       logger: headlessProjectLogger,
     });
   };
+  // A private desktop on this machine for the owner's own paired phone or
+  // browser (`machineDesktop.*`), with no project; both sync ingresses read it.
+  // Nothing starts (no helper, no display) until a device opens one.
+  const machineDesktopHost = createMachineDesktopHostForMachine({
+    adeDir: layout.adeDir,
+    logger: headlessProjectLogger,
+    machineLabel: () => os.hostname().replace(/\.local$/i, "") || null,
+  });
+  setProcessMachineDesktopHost(machineDesktopHost);
   sharedSyncListener?.setFallbackConnectionHandler(
     createBrainProjectActionsSyncHandler({
       logger: headlessProjectLogger,
@@ -38919,6 +39079,9 @@ async function runServe(
     scouts?.router.dispose();
     await scouts?.botsScope.dispose().catch(() => undefined);
     scouts?.registry.dispose();
+    // Machine desktops end with the brain (their apps quit; no hand-off).
+    setProcessMachineDesktopHost(null);
+    await machineDesktopHost.dispose().catch(() => undefined);
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
     try {
@@ -41087,7 +41250,23 @@ export function formatUsageTurns(value: unknown): string {
     lines.push(`Computers  ${machines.slice(0, 4).map((machine) => `${asString(machine.machineName) ?? asString(machine.machineKey) ?? "?"}${machine.isLocal === true ? " (this one)" : ""} ${shareText(machine.shareOfTokens)}`).join(" · ")}`);
   }
   lines.push("");
-  if (groupBy === "session") {
+  if (groupBy === "trigger") {
+    lines.push(renderTable(
+      ["provider", "started by", "turns", "helpers", "cache read", "cache write", "output", "value"],
+      rows.map((row) => [
+        asString(row.provider) ?? "",
+        asString(row.trigger) ?? "unknown",
+        String(row.turns ?? 0),
+        String(row.helperCalls ?? 0),
+        tokensText(Number(row.cacheReadTokens) || 0),
+        tokensText(Number(row.cacheWriteTokens) || 0),
+        tokensText(Number(row.outputTokens) || 0),
+        Number(row.pricedTurns) > 0 ? usdText(row.apiEquivalentUsd) : "-",
+      ]),
+      `No ${BRAND.NAME} chat turns in this range.`,
+    ));
+    lines.push("Unknown includes turns recorded without attribution. Prompt means no automatic source was identified.");
+  } else if (groupBy === "session") {
     lines.push(renderTable(
       ["session", "project", "role", "model", "turns", "fresh", "cached", "2x ctx", "value", "share"],
       rows.map((row) => {
@@ -44312,9 +44491,16 @@ function formatProofList(value: unknown): string {
  */
 function proofArtifactCitation(artifact: JsonObject): string | null {
   const id = asString(artifact.id);
+  if (!id) return null;
   // Only a picture or a video can show in an answer; a trace cannot.
+  // Match the renderer's media classification (kind or image/video MIME).
   const kind = asString(artifact.kind);
-  if (!id || (kind !== "screenshot" && kind !== "video_recording")) return null;
+  const mimeType = asString(artifact.mimeType)?.toLowerCase() ?? "";
+  const isMedia = kind === "screenshot"
+    || kind === "video_recording"
+    || mimeType.startsWith("image/")
+    || mimeType.startsWith("video/");
+  if (!isMedia) return null;
   return proofCitationMarkdown(id, asString(artifact.description) ?? asString(artifact.title));
 }
 
@@ -44403,6 +44589,7 @@ function formatIosSimStatus(value: unknown): string {
       ["supported", status.supported],
       ["platform", status.platform],
       ["lane device", laneDeviceText],
+      ["last snapshot warning", status.lastSnapshotWarning],
       [
         claimed || activeIsLanes ? "active device" : "booted, not this lane's",
         activeDevice.name && !(activeIsLanes && !claimed)
@@ -45004,7 +45191,7 @@ function saveScreenshotResult(
   result: unknown,
   outPath: string | null,
   surface: "browser" | "app-control" = "browser",
-): { savedPath: string; width: number | null; height: number | null; bytes: number; warning?: string } {
+): { savedPath: string; width: number | null; height: number | null; bytes: number; screenshotScale?: number; devicePixelRatio?: number; coordinateSpace?: string; warning?: string } {
   const unwrapped = unwrapActionEnvelope(result);
   const shot = isRecord(unwrapped) ? unwrapped : {};
   const dataUrl = asString(shot.dataUrl);
@@ -45034,6 +45221,9 @@ function saveScreenshotResult(
   const warning = asString(shot.warning);
   return {
     savedPath,
+    ...(typeof shot.screenshotScale === "number" ? { screenshotScale: shot.screenshotScale } : {}),
+    ...(typeof shot.devicePixelRatio === "number" ? { devicePixelRatio: shot.devicePixelRatio } : {}),
+    ...(typeof shot.coordinateSpace === "string" ? { coordinateSpace: shot.coordinateSpace } : {}),
     width: typeof shot.width === "number" ? shot.width : null,
     height: typeof shot.height === "number" ? shot.height : null,
     bytes: bytes.length,
@@ -45220,7 +45410,7 @@ function formatBrowserStatus(value: unknown): string {
     return minutes < 60 ? `idle ${minutes}m` : `idle ${Math.round(minutes / 60)}h`;
   };
   const callerChatSessionId = process.env.ADE_CHAT_SESSION_ID?.trim() || null;
-  // Every tab is listed. `claimable` is free (no owner, or a lease that
+  // `claimable` is free (no owner, or a lease that
   // lapsed): claim it to drive it. `heldByOtherChat` is another chat's: leave
   // it alone unless the task needs it. Full ids, never truncated ones that
   // look copyable and are not.
@@ -45322,7 +45512,10 @@ function formatBrowserStatus(value: unknown): string {
     ].join("\n");
   }
   const route = isRecord(status.route) ? status.route : null;
-  const showMachines = tabs.some((tab) => isRecord(tab.machine));
+  const relevant = tabs.filter((tab) => tab.id === activeTabId || tab.pendingHttpAuth ||
+    (callerChatSessionId && tab.ownerChatSessionId === callerChatSessionId));
+  const listed = tabs.length <= 3 ? tabs : relevant.length ? relevant : tabs.slice(0, 3);
+  const showMachines = listed.some((tab) => isRecord(tab.machine));
   const pendingSignInSummaries = ownTabs
     .map((tab) => {
       const note = httpSignInForTab(tab);
@@ -45361,7 +45554,7 @@ function formatBrowserStatus(value: unknown): string {
     "",
     renderTable(
       ["active", "tab", ...(showMachines ? ["machine"] : []), "owner", "opened by", "sign-in", "title", "url"],
-      tabs.map((tab) => [
+      listed.map((tab) => [
         asString(tab.id) === activeTabId && ownTabs.includes(tab) ? "*" : "",
         tab.id,
         ...(showMachines ? [machineLabel(tab.machine) ?? ""] : []),
@@ -45374,6 +45567,7 @@ function formatBrowserStatus(value: unknown): string {
       "Browser tabs\n(no browser tabs)",
       { fullColumns: ["tab", "machine", "owner"] },
     ),
+    ...(tabs.length > listed.length ? [`${tabs.length - listed.length} more tabs (browser status --json lists all).`] : []),
     ...(tabs.length > 0
       ? ["", "Close your own tabs when done. Any agent may close any tab, but check the owner first: prefer this chat's tabs and free ones, leave a tab another chat holds unless the task needs it, and never close a tab the user opened or kept without asking."]
       : []),
@@ -46431,96 +46625,6 @@ function brainStatusFormatter(rest: string[]): FormatterId | undefined {
   return sub === "status" || sub === "show" ? "brain-status" : undefined;
 }
 
-export function formatBrainStatus(value: unknown): string {
-  const result = isRecord(value) ? value : {};
-  const runtime = isRecord(result.runtime) ? result.runtime : result;
-  const service = isRecord(result.service) ? result.service : null;
-  const starting = result.starting === true || runtime.starting === true;
-  // The readiness snapshot the phone's recovery card reads. Rendered here so a
-  // terminal on the wedged machine is told WHY phone sync has no port, instead
-  // of being shown a blank `port` row and left to guess.
-  const projectHost = isRecord(result.projectHost) ? result.projectHost : null;
-  const hostState = projectHost ? asString(projectHost.state) : null;
-  const hostConflict = projectHost && isRecord(projectHost.conflict)
-    ? projectHost.conflict
-    : null;
-  const hostOwner = hostConflict
-    ? [asString(hostConflict.ownerLabel), asString(hostConflict.projectLabel)]
-      .filter((entry): entry is string => Boolean(entry))
-      .join(" \u00b7 ")
-    : null;
-  const rendered = renderKeyValues(`${BRAND.NAME} brain`, [
-    ["ok", result.ok],
-    [
-      "endpoint",
-      runtime.running === true
-        ? "running"
-        : typeof runtime.unreachableBrainPid === "number"
-          ? `brain pid ${runtime.unreachableBrainPid} is running on a pipe name this daex does not know`
-          : "not responding",
-    ],
-    ["socket", runtime.socketPath],
-    ["endpoint note", runtime.endpointNote],
-    ["version", runtime.version],
-    // Only when it differs: one version normally, both when they drift.
-    [
-      "desktop app",
-      machineVersionsDrift({ brainVersion: asString(runtime.version), appVersion: asString(runtime.desktopAppVersion) })
-        ? asString(runtime.desktopAppVersion)
-        : null,
-    ],
-    ["pid", runtime.pid],
-    [
-      "starting",
-      starting
-        ? "yes \u00b7 the background service is up and its brain is coming up; nothing to repair"
-        : null,
-    ],
-    ["channel", runtime.packageChannel],
-    ["build", runtime.buildHash],
-    ["role", runtime.defaultRole],
-    ["project", runtime.projectRoot],
-    ["service", service ? service.message : null],
-    ["port", result.port],
-    ["connected peers", result.connectedPeers],
-    [
-      "project host",
-      hostState
-        ? `${hostState}${projectHost?.headline ? ` \u00b7 ${asString(projectHost.headline) ?? ""}` : ""}`
-        : null,
-    ],
-    ["blocking runtime", hostOwner || null],
-    [
-      "recovery",
-      hostConflict
-        ? hostConflict.recoveryEligible === true
-          ? "a paired device can stop the blocking runtime"
-          : "not eligible for a one-tap stop"
-        : null,
-    ],
-    ["last failure", result.lastFailure],
-    // The endpoint note is a sentence to read whole; it already says what the
-    // message would repeat when the brain sits on a name this ade cannot reach.
-    ["message", starting || result.message === runtime.endpointNote ? null : result.message],
-  ], ["endpoint note"]);
-  // `technicalDetail` is multi-line (pid, port, socket, command line) and would
-  // be truncated to one 96-column cell by the key/value renderer, so it gets
-  // its own block — the same shape `formatGithubAppUserAuth` uses.
-  if (!projectHost || hostState === "ready") return rendered;
-  const detailLines = [
-    asString(projectHost.body),
-    ...(asString(hostConflict?.technicalDetail) ?? "").split(/\r?\n/),
-  ]
-    .map((line) => line?.trim() ?? "")
-    .filter(Boolean);
-  if (detailLines.length === 0) return rendered;
-  return [
-    rendered,
-    "",
-    "Project host",
-    ...detailLines.map((line) => `  ${line}`),
-  ].join("\n");
-}
 
 /**
  * `ade github app-auth status | clear | login` in --text mode.
@@ -46596,8 +46700,8 @@ function formatTextOutput(
   )
     return formatter === "lanes" ? withOtherMachinesLanesHint(value.visual, value) : value.visual;
   const compact = unwrapActionEnvelope(value);
-  if (isRecord(compact) && (typeof compact.frameHash === "string" && Array.isArray(compact.added)
-      || isRecord(compact.observation) && Array.isArray(compact.observation.added))) return JSON.stringify(compact);
+  const changes = formatCuaChanges(compact);
+  if (changes != null) return changes;
   switch (formatter) {
     case "settings-find":
       return formatSettingsFind(value);
@@ -50875,6 +50979,17 @@ async function runParsedCli(
         exitCode: 0,
       };
     }
+    if (plan.kind === "share-screen") {
+      const { runShareScreen } = await import("./commands/shareScreen");
+      const result = await runShareScreen(plan, {
+        adeDir: resolveMachineAdeLayout().adeDir,
+        fromChat: Boolean(process.env.ADE_CHAT_SESSION_ID?.trim() || process.env.DAEX_CHAT_SESSION_ID?.trim()),
+      });
+      return {
+        output: parsed.options.text ? `${result.message}\n` : formatOutput(result, parsed.options, undefined),
+        exitCode: result.ok ? 0 : 1,
+      };
+    }
     if (plan.kind === "account-login") {
       return await runAccountLogin(plan, parsed.options);
     }
@@ -50914,6 +51029,7 @@ async function runParsedCli(
           ? `${surface === "browser" ? browserTargetLine(unwrapActionEnvelope(result)) : ""}${renderKeyValues(surface === "browser" ? `${BRAND.NAME} browser screenshot` : `${BRAND.NAME} App Control screenshot`, [
             ["saved", saved.savedPath],
             ["size", saved.width && saved.height ? `${saved.width}x${saved.height}` : null],
+            ["screenshotScale", saved.screenshotScale ? `${Number(saved.screenshotScale.toFixed(3))}x (pixels per CSS pixel)` : null],
             ["bytes", saved.bytes],
           ])}\n${saved.warning ? `warning: ${saved.warning}\n` : ""}`
           : formatOutput(saved, parsed.options, undefined),

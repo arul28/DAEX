@@ -16,6 +16,7 @@ import type { MachineTailnetHttpsRoute } from "./account";
 import type { PersonalChatRemoteCommandAction } from "./personalChats";
 import type { ChatLaunchEvent } from "./chatLaunch";
 import type { BotEvent } from "./bots";
+import type { MachineDesktopFeatureFlag, MachineDesktopSyncAction } from "./machineDesktop";
 import type {
   CloneProjectInput,
   CreateProjectInput,
@@ -37,6 +38,7 @@ import type { LaneLinearIssue } from "./lanes";
 import type {
   MacDesktopClickArgs,
   MacDesktopDragArgs,
+  MacDesktopPointerButtonArgs,
   MacDesktopReleaseInputArgs,
   MacDesktopMoveArgs,
   MacDesktopPressArgs,
@@ -1112,6 +1114,12 @@ export type SyncFeatureFlags = {
    * decision), and an older host omits it and keeps the watch-only wording.
    */
   macDesktopControl?: true;
+  /**
+   * The host serves `machineDesktop.*`: a private desktop on this machine for
+   * the owner's own paired controller devices, with no project or lane
+   * (`shared/types/machineDesktop.ts`). Older hosts omit it.
+   */
+  machineDesktop?: MachineDesktopFeatureFlag;
   chatStreaming: {
     enabled: true;
   };
@@ -2883,11 +2891,29 @@ export type SyncMacDesktopStreamRecordPayload = {
   subscriptionId: string;
   /** Host-assigned, per-subscription, monotonically increasing. */
   seq: number;
+  /**
+   * Present only when the client opted in with `acknowledgements: true` on
+   * `macDesktop.streamSubscribe`. Monotonically increasing positive integer
+   * per peer (unique across resubscribes), included on both `config` and
+   * `frame` records. Client echoes it back via `macDesktop.streamAck`
+   * on receipt of the envelope, before base64 or video decoding.
+   */
+  ackId?: number;
   kind: "config" | "frame";
   keyframe: boolean;
   /** Microseconds since the subscription attached; monotonic per subscription. */
   timestampUs: number;
   data: string;
+};
+
+/**
+ * Client→host acknowledgement for a `macDesktop.streamRecord` that carried
+ * `ackId`. Validated against the peer connection, subscription, and issued
+ * sequence on the host for end-to-end pacing across TCP/relay buffers.
+ */
+export type SyncMacDesktopStreamAckPayload = {
+  subscriptionId: string;
+  ackId: number;
 };
 
 export type SyncMacDesktopStreamEndedPayload = {
@@ -2926,7 +2952,9 @@ export type SyncMacDesktopInputCall =
   | { kind: "type"; args: MacDesktopTypeArgs }
   | { kind: "press"; args: MacDesktopPressArgs }
   | { kind: "drag"; args: MacDesktopDragArgs }
-  | { kind: "releaseInput"; args: MacDesktopReleaseInputArgs };
+  | { kind: "releaseInput"; args: MacDesktopReleaseInputArgs }
+  /** A held press (`pointerButton`). Older hosts refuse these two kinds. */
+  | { kind: "mouseDown" | "mouseUp"; args: Omit<MacDesktopPointerButtonArgs, "state"> };
 
 /** A recording's status as a sync client may read it: no host file path. */
 export type SyncMacDesktopRecordingState = Omit<MacDesktopRecordingStatus, "filePath"> & { filePath: null };
@@ -3005,6 +3033,14 @@ export type SyncAppControlStreamFramePayload = {
   subscriptionId: string;
   laneId: string;
   seq: number;
+  /**
+   * Present only when the client opted in with `acknowledgements: true` on
+   * `appControl.streamSubscribe`. Monotonically increasing positive integer
+   * per stream host (unique across resubscribes). Client echoes it back via
+   * `appControl.streamAck` on receipt of the envelope, before base64 or image
+   * decoding.
+   */
+  ackId?: number;
   sessionId: string;
   cdpTargetId: string | null;
   mimeType: "image/jpeg" | "image/png";
@@ -3027,6 +3063,147 @@ export type SyncAppControlStreamEndedPayload = {
   message?: string;
 };
 
+/**
+ * Client→host acknowledgement for an `appControl.streamFrame` that carried
+ * `ackId`. Validated against the peer connection, subscription, and issued
+ * sequence on the host for end-to-end pacing across TCP/relay buffers.
+ */
+export type SyncAppControlStreamAckPayload = {
+  subscriptionId: string;
+  ackId: number;
+};
+
+/** The keys every host's `appControl.input` presses, plain (no modifiers). */
+export const SYNC_APP_CONTROL_INPUT_KEYS = [
+  "Enter", "Tab", "Backspace", "Escape", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown",
+] as const;
+
+/**
+ * Keys a host that sends `control` in its subscribe reply also presses. A host
+ * without `control` refuses them, so the phone never offers them there.
+ */
+export const SYNC_APP_CONTROL_INPUT_MORE_KEYS = ["Delete", "Home", "End", "PageUp", "PageDown", "Space"] as const;
+
+/** Held keys a shortcut may name. */
+export const SYNC_APP_CONTROL_INPUT_MODIFIERS = ["Meta", "Control", "Alt", "Shift"] as const;
+
+/**
+ * Besides a named key, a shortcut (at least one of Meta, Control or Alt held)
+ * may end in one of these characters: `Meta+a`, `Control+Shift+k`, `Meta+/`.
+ */
+export const SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS = "abcdefghijklmnopqrstuvwxyz0123456789[]\\-=,./;'`";
+
+/** At most this many points in one drag. */
+export const SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS = 64;
+
+export type SyncAppControlInputModifier = (typeof SYNC_APP_CONTROL_INPUT_MODIFIERS)[number];
+
+/**
+ * What a controller may do to the app it watches. Points and deltas are
+ * viewport CSS px. `tap`, `scroll`, `text` and a plain first-eight `key` work
+ * on every host; the rest only where the subscribe reply's `control.kinds`
+ * (and `control.keys`) name them.
+ */
+export type SyncAppControlInputEvent =
+  | { kind: "tap"; x: number; y: number }
+  /** The second click of a double click: send it right after a `tap` at the same point. */
+  | { kind: "doubleTap"; x: number; y: number }
+  /** A right click: the app's context menu. */
+  | { kind: "secondaryTap"; x: number; y: number }
+  /** Press at the first point, move through the rest, release at the last. */
+  | { kind: "drag"; points: Array<{ x: number; y: number }> }
+  | { kind: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
+  | { kind: "text"; text: string }
+  | {
+      kind: "key";
+      /** A named key, or a chord character when a modifier other than Shift is held. */
+      key: string;
+      modifiers?: SyncAppControlInputModifier[];
+    };
+
+/**
+ * What this host's `appControl.input` takes beyond the original four kinds.
+ * Absent from an older host, which takes only tap, scroll, text and the
+ * plain `SYNC_APP_CONTROL_INPUT_KEYS`.
+ */
+export type SyncAppControlControlCapabilities = {
+  kinds: Array<SyncAppControlInputEvent["kind"]>;
+  /** Named keys, plain or in a shortcut. */
+  keys: string[];
+  modifiers: SyncAppControlInputModifier[];
+  /** Characters a shortcut may end in. */
+  chordCharacters: string;
+  maxDragPoints: number;
+};
+
+/** One window of the watched app, for `appControl.windows`. */
+export type SyncAppControlWindow = {
+  id: string;
+  title: string | null;
+  active: boolean;
+};
+
+export type SyncAppControlWindowsResult = {
+  sessionId: string;
+  activeTargetId: string | null;
+  windows: SyncAppControlWindow[];
+  /**
+   * Whether `appControl.resizeWindow` works on the active window, and the size
+   * in effect, so a viewer that opens later can still offer the way back.
+   * Absent from an older host: do not offer sizes.
+   */
+  pageSize?: {
+    supported: boolean;
+    resized: boolean;
+    width: number | null;
+    height: number | null;
+  };
+};
+
+/** `appControl.resizeWindow` args beyond the lane and subscription: a size, or `restore`. */
+export type SyncAppControlResizeWindowResult = {
+  ok: true;
+  width: number | null;
+  height: number | null;
+  resized: boolean;
+};
+
+/** The app's recent console and failed requests, for `appControl.logs`. Newest last. */
+export type SyncAppControlLogsResult = {
+  capturedAt: string;
+  pendingRequestCount: number;
+  console: Array<{
+    level: "debug" | "info" | "warning" | "error";
+    message: string;
+    /** The script's file name and line, when the app reported one. */
+    source: string | null;
+    timestamp: string;
+  }>;
+  network: Array<{
+    url: string;
+    method: string | null;
+    statusCode: number | null;
+    error: string | null;
+    durationMs: number | null;
+    endedAt: string;
+  }>;
+};
+
+/**
+ * The `appControl.input` args. The host accepts it only from the connection
+ * that owns `subscriptionId`, for the lane it watches, and only while the
+ * picture named by `sessionId` and `frameSeq` is still the app's current view.
+ */
+export type SyncAppControlInputArgs = {
+  laneId: string;
+  subscriptionId: string;
+  /** `sessionId` of the frame the person acted on. */
+  sessionId: string;
+  /** `seq` of the frame the person acted on. */
+  frameSeq: number;
+  event: SyncAppControlInputEvent;
+};
+
 /** The `appControl.streamSubscribe` reply. */
 export type SyncAppControlStreamSubscribeResult = {
   ok: true;
@@ -3038,6 +3215,8 @@ export type SyncAppControlStreamSubscribeResult = {
   /** Size of the newest frame the brain holds, if any. It is sent right away. */
   width: number | null;
   height: number | null;
+  /** What `appControl.input` takes here beyond the original four kinds. Absent from older hosts. */
+  control?: SyncAppControlControlCapabilities;
 };
 
 export type SyncRunQuickCommandArgs = {
@@ -3519,6 +3698,8 @@ export type SyncRemoteCommandAction =
   | "bots.screenSubscribe"
   | "bots.screenUnsubscribe"
   | "bots.screenStop"
+  // A private desktop on this machine, no project (`shared/types/machineDesktop.ts`).
+  | MachineDesktopSyncAction
   | "cto.ensureSession"
   | "cto.getState"
   | "cto.getMemory"
@@ -3893,7 +4074,7 @@ export type SyncRemoteCommandAction =
   | "macDesktop.screenshot"
   | "macDesktop.startRecording"
   | "macDesktop.stopRecording"
-  // App Control live view. All three are read-only and viewer-allowed. Frames
+  // App Control live view. These three are read-only and viewer-allowed. Frames
   // and the end notice are pushed back on `appControl.streamFrame` /
   // `appControl.streamEnded` envelopes.
   | "appControl.status"
@@ -3902,6 +4083,16 @@ export type SyncRemoteCommandAction =
   // One host-side hit-test for a viewer's frozen inspect view. Read-only and
   // viewer-allowed like the rest of the App Control mirror.
   | "appControl.inspectPoint"
+  // A tap, scroll, text or plain key into the app the caller is watching.
+  // Controller-only and never queued.
+  | "appControl.input"
+  // The watched app's windows (read), and a controller's switch, reload,
+  // window size and log read. Each needs the caller's own live subscription.
+  | "appControl.windows"
+  | "appControl.switchWindow"
+  | "appControl.reload"
+  | "appControl.resizeWindow"
+  | "appControl.logs"
   // Apple device environment. `apple.status` and `apple.streamTicket` are
   // viewer-allowed (the phone is view-only); everything that drives or
   // provisions a device is controller-only, so a viewer role cannot tap.
@@ -4101,6 +4292,10 @@ export type SyncMacDesktopStreamEndedEnvelope = SyncEnvelopeWithPayload<
   "macDesktop.streamEnded",
   SyncMacDesktopStreamEndedPayload
 >;
+export type SyncMacDesktopStreamAckEnvelope = SyncEnvelopeWithPayload<
+  "macDesktop.streamAck",
+  SyncMacDesktopStreamAckPayload
+>;
 /** Host→client push for an App Control frame subscription. */
 export type SyncAppControlStreamFrameEnvelope = SyncEnvelopeWithPayload<
   "appControl.streamFrame",
@@ -4109,6 +4304,10 @@ export type SyncAppControlStreamFrameEnvelope = SyncEnvelopeWithPayload<
 export type SyncAppControlStreamEndedEnvelope = SyncEnvelopeWithPayload<
   "appControl.streamEnded",
   SyncAppControlStreamEndedPayload
+>;
+export type SyncAppControlStreamAckEnvelope = SyncEnvelopeWithPayload<
+  "appControl.streamAck",
+  SyncAppControlStreamAckPayload
 >;
 export type SyncChatToolResultEnvelope = SyncEnvelopeWithPayload<
   "chat_tool_result",
@@ -4236,8 +4435,10 @@ export type SyncEnvelope =
   | SyncChatEventEnvelope
   | SyncMacDesktopStreamRecordEnvelope
   | SyncMacDesktopStreamEndedEnvelope
+  | SyncMacDesktopStreamAckEnvelope
   | SyncAppControlStreamFrameEnvelope
   | SyncAppControlStreamEndedEnvelope
+  | SyncAppControlStreamAckEnvelope
   | SyncChatHistoryEnvelope
   | SyncChatToolResultEnvelope
   | SyncBrainStatusEnvelope

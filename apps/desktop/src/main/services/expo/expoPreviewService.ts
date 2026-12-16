@@ -23,7 +23,7 @@ import type { Logger } from "../logging/logger";
 import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoGoCache";
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
-import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
+import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, expoAppDisplayName, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 /**
@@ -267,7 +267,8 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
    * before the start, so a stop (or a lane's archive) that lands while Metro
    * still starts finds it: `metro.stop` queues behind that start.
    */
-  const metroLanes = new Map<string, { laneId: string | null; projectDir: string }>();
+  /** Each Metro's lane, folder and app name (read once when it starts: a status poll reads no files). */
+  const metroLanes = new Map<string, { laneId: string | null; projectDir: string; appName: string }>();
   /**
    * Per Metro key: previews that succeeded on the running Metro (reset when
    * a new one starts), and previews still using it. A failed call stops
@@ -507,7 +508,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
 
     const key = metroKey(laneId, appDir);
     assertNotDisposed();
-    metroLanes.set(key, { laneId, projectDir: appDir });
+    metroLanes.set(key, { laneId, projectDir: appDir, appName: expoAppDisplayName(appDir) });
     changeActive(key, 1);
     let server: Awaited<ReturnType<typeof metro.start>>;
     try {
@@ -527,7 +528,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       throw error;
     }
     // Again after the start: a stop that ran while it queued removed the entry.
-    metroLanes.set(key, { laneId, projectDir: appDir });
+    metroLanes.set(key, { laneId, projectDir: appDir, appName: expoAppDisplayName(appDir) });
     if (!server.reused) {
       metroUses.set(key, 0);
       const metroPort = server.port;
@@ -675,7 +676,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       const server = metro.get(key);
       const entry = metroLanes.get(key);
       if (!server || !entry) return [];
-      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt, supportsExpoGo: server.open.supportsExpoGo }];
+      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt, supportsExpoGo: server.open.supportsExpoGo, appName: entry.appName }];
     });
   }
 
@@ -724,7 +725,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     const key = metroKey(laneId, appDir);
     assertNotDisposed();
     if (args.shouldCancel?.()) throw new Error("Expo preview tunnel start was cancelled.");
-    metroLanes.set(key, { laneId, projectDir: appDir });
+    metroLanes.set(key, { laneId, projectDir: appDir, appName: expoAppDisplayName(appDir) });
     changeActive(key, 1);
     let server: Awaited<ReturnType<typeof metro.start>>;
     try {
@@ -743,7 +744,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       if (error instanceof ExpoMetroError) markExpected(error, METRO_ERROR_KINDS[error.code]);
       throw error;
     }
-    metroLanes.set(key, { laneId, projectDir: appDir });
+    metroLanes.set(key, { laneId, projectDir: appDir, appName: expoAppDisplayName(appDir) });
     if (!server.reused) {
       metroUses.set(key, 0);
       const metroPort = server.port;

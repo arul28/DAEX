@@ -60,6 +60,7 @@ final class MachineConnection {
   /// Wall time of the last frame from this machine (drives "last update").
   private(set) var lastUpdateAt: Date?
   private(set) var supportsMacDesktopStream = false
+  private(set) var supportsMachineDesktop = false
   private(set) var supportsMacDesktopControl = false
   private(set) var supportsChatStreaming = false
   private(set) var supportsChatLogV2 = false
@@ -433,6 +434,7 @@ final class MachineConnection {
       return false
     }
     supportsMacDesktopStream = featureEnabled("macDesktopStream", "mac_desktop_stream")
+    supportsMachineDesktop = (negotiation.features?["machineDesktop"] as? [String: Any])?["version"] as? Int == 1
     supportsMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
     supportsChatStreaming = featureEnabled("chatStreaming", "chat_streaming")
     supportsChatHistoryPaging = featureEnabled("chatHistoryPaging", "chat_history_paging")
@@ -695,9 +697,13 @@ final class MachineConnection {
     case "chat_event":
       await handleChatEvent(payload, generation: frameGeneration)
     case "macDesktop.streamRecord":
-      await syncService?.receiveRemoteMacDesktopRecord(payload, machineKey: machineKey) { [weak self] in
-        self?.generation == frameGeneration && self?.isLive == true
-      }
+      await syncService?.receiveRemoteMacDesktopRecord(
+        payload, machineKey: machineKey,
+        acknowledge: { [weak self] receipt in
+          _ = self?.send(type: "macDesktop.streamAck", requestId: nil, payload: receipt)
+        },
+        isCurrent: { [weak self] in self?.generation == frameGeneration && self?.isLive == true }
+      )
     case "macDesktop.streamEnded":
       syncService?.receiveRemoteMacDesktopEnded(payload, machineKey: machineKey)
     case "provider_logins_changed":

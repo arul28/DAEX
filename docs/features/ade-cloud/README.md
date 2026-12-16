@@ -1317,9 +1317,12 @@ the only caller of `inference.trygravity.ai`.
 - **Routes** (`CLOUD_PATHS.freeModels*`, the account's own sign-in):
   `PUT /cloud/free-models/consent` (`granted` | `declined`, per account, with
   the hashed email and the terms version the app's sheet showed, sent as
-  `termsVersion`: `CLOUD_FREE_MODELS_TERMS_VERSION` is 2 since the sheet
+  `termsVersion`: `CLOUD_FREE_MODELS_TERMS_VERSION` is 3. Version 2
   says other model providers, reached through OpenRouter, get what these
-  chats send the model too (never the IP address or the email hash). A yes
+  chats send the model too (never the IP address or the email hash);
+  version 3 is a shorter sheet that leaves those providers and the full list
+  of what is sent to the Privacy page, and asks nobody who already said yes
+  again. A yes
   is stored with the stated version, held to the newest (an app may show
   newer terms than the server knows); none (an app released before
   version 2, which showed version 1: `LEGACY_SHEET_TERMS_VERSION`), zero,
@@ -1347,7 +1350,7 @@ the only caller of `inference.trygravity.ai`.
   account, 550 a minute for every account together (both answered 429
   `free_models_limit` with `retry-after`, the seconds to the next minute, which
   OpenCode waits out; the desktop's retry row shows the server's sentence and
-  the wait) and 2,900 a UTC day per account (`fm_request`, a 403), the no-ads
+  the wait), the account's daily bar (below, a 403), the no-ads
   meter (below), and Gravity's 8 MiB. The alias becomes Gravity's
   model id, `n` and audio go, the output limit is held to 1-65,536, and the
   server adds `session_id` (the chat's ad session, the same hash the ads
@@ -1423,7 +1426,9 @@ the only caller of `inference.trygravity.ai`.
   `cloud/analytics.ts`, after the answer) with the closed `code`
   (`free_models_*` or Gravity's `provider_rate_limited`), `http_status`,
   `scope` (`gate`, `paused`, `slowed`, `account_minute`, `global_minute`,
-  `daily`, `upstream` with `upstream` gravity or fallback) and `plan`. The
+  `daily` for the bar, `gravity_daily` for an account whose yes names only
+  Gravity past its 2,900 calls there, `upstream` with `upstream` gravity or
+  fallback) and `plan`. The
   desktop's `ade_error` keeps its coarse `rate_limit`: the server decides the
   refusal for every client version, so it names it. Each refusal also counts
   under the account (`fm_refused:<code>:<scope>` in `cloud_sponsored_days`,
@@ -1449,8 +1454,59 @@ the only caller of `inference.trygravity.ai`.
   (`free_models_cover`, 6 an account) and day (`fm_cover_request`, 200 an
   account), and count `fm_cover_answered`, `fm_cover_fill` and
   `fm_cover_failed`.
-- **Attachments**: both models read images and PDFs through Gravity
-  (checked live on 2026-12-10). Audio fails on both in every format (502, or
+- **The daily bar** (`freeModelsBar.ts`, migration `0123`): one allowance per
+  account and UTC day, the same on every plan and for every model. 100% is
+  `free_models_fallback_account_daily_usd` (default $3) of model cost. A call on
+  DAEX's own key takes its real cost; a call on Gravity takes
+  `free_models_gravity_weight_pct` (default 10) percent of what its tokens would
+  have cost at `GRAVITY_PRICES` (an answer stopped before its usage, by its
+  request's size). At 0% every model stops until midnight UTC (a
+  403, "You've used today's DAEX Free Models"), and the chat offers another
+  model. The account state carries `usage` (`leftPercent`, `resetsAt`); money
+  never leaves the server. Shown on the picker's Free page and as a second bar
+  in the DAEX Cloud card (Usage panel, Settings, iPhone), never in a chat;
+  `daex cloud hours` prints it.
+  A call on DAEX's key first holds an estimate in `cloud_free_model_holds` (its
+  text at 3 bytes a token, 1,600 tokens an image, at most 8,000 tokens of
+  answer, at the price ceiling; beside another running call of the account,
+  its full output limit), in one statement that fails while spent and
+  held money fill the day: calls at once can pass the limit by about one call.
+  The settle replaces the hold with the real cost, so a running call never
+  moves the bar. A hold older than 15 minutes counts as spent.
+  `ade_free_models_bar` (PostHog) and `fm_bar:<step>` count accounts past 50%,
+  80% and 100%; `fm_cost:<alias>` keeps each model's micros. The owner's daily
+  report has both.
+- **Models** (`ADE_FREE_MODELS`, the picker's order, cheapest first): GLM 5.3
+  Flash, DeepSeek V4.1 Flash 1214 and 1017 (alias `deepseek-v4.1-flash`, from
+  before 1214), which Gravity hosts; Muse Ember 1.1, GPT-6.1 Terra and GPT-6.2
+  Sol, which only DAEX's own key runs. A model with no host is listed to
+  nobody: Muse waits for a paid listing on OpenRouter, and then needs only its
+  row in `FALLBACK_MODELS`, no release. Terra and Sol reach the accounts
+  `free_models_own_key` names. The picker leaves 1017 out where 1214 runs
+  (`listedAdeFreeModelIds`), except in a chat already on it. A new chat nobody
+  picked a model for starts on the first of `ADE_FREE_DEFAULT_MODEL_IDS` its
+  computer runs, never on the cheapest. Picking Terra or Sol is the person's own
+  choice of a model whose row names OpenAI, so it needs no newer yes; a yes to
+  terms that name only Gravity still never moves a GLM or DeepSeek call to
+  DAEX's key. The server's own move from a sign-in step
+  (`SWITCH_FREE_MODEL` in `launches.ts`) goes to 1017: the chat's cloud
+  computer may run a DAEX from before 1214.
+- **A computer or an app from before a model** (`afterRelease` in
+  `adeFreeModels.ts`): the web app and this server deploy on merge, computers
+  get the model with the next release. Every app and computer names the models
+  it knows (`?knownFreeModels=`, on `GET /cloud/models` and `/cloud/launches`).
+  One it doesn't name is left out of its list, and a chat started on one runs
+  on 1017 there. The pickers hide it on a connected computer whose version
+  lacks it (`computerRunsAdeFreeModel`).
+- **Effort levels** (`reasoningTiers` in `adeFreeModels.ts`): both DeepSeek V4.1 Flash
+  models have none, low, high and max (high when a call names none), GLM 5.3
+  Flash low, high and max (max). Terra has none to max (medium), Sol low to max
+  (low): the server sends that level when a call names none, since OpenAI's own
+  default costs more. Each is an OpenCode variant that sends
+  `reasoning_effort`, which Gravity takes (checked live on 2026-12-15) and the
+  paid fallback passes on. A level Gravity doesn't know fails there (502).
+- **Attachments**: all three models read images and PDFs through Gravity
+  (checked live on 2026-12-10, 1214 on 2026-12-15). Audio fails on GLM and 1017 in every format (502, or
   ignored). GLM 5.3 Flash reads video (`video_url`), DeepSeek V4.1 Flash does
   not (502); OpenCode drops every video and audio file part anyway, so both go
   to the agent as a path (`mediaInput` in `adeFreeModels.ts`,
@@ -1459,13 +1515,22 @@ the only caller of `inference.trygravity.ai`.
   each as a short note (`fitAttachments`); text alone past it is
   `free_models_too_large`. The server reads up to 16 MiB, the desktop relay's
   limit.
-- **Paid fallback** (`freeModelsFallback.ts`, migration `0090`): a call
+- **DAEX's own key** (`freeModelsFallback.ts`, migration `0090`). For Terra and
+  Sol it is the only upstream: Gravity, its minute and its card cover are not
+  asked, images go as images (PDFs as notes), up to 8 MiB is sent, and its
+  refusals are the person's answer. For the models Gravity hosts it is the paid
+  fallback: a call
   that passed every rule above and that Gravity then couldn't answer
   (Gravity's retry-safe `provider_rate_limited`, the 550 a minute for every
   account, a call still uncovered after the server's card request, Gravity
-  unreachable, or a Gravity 5xx; never a 424, where the model answered) goes
+  unreachable or not starting a stream within 60 s, a Gravity 5xx, a limit of
+  Gravity's own (any other 429), DAEX's key or account refused there (401,
+  402, 403, 423) or a model Gravity dropped; `gravityFailed` in
+  `freeModels.ts`. Never a 424, where the model answered, the person's
+  country, or a request that is itself wrong) goes
   to OpenRouter's OpenAI-compatible API instead, under the same
-  alias and with the same ads; never for the account's own minute or day, an
+  alias and with the same ads, also past the account's 2,900 calls a UTC day at
+  Gravity; never for the account's own minute or its empty bar, an
   account the meter slowed or paused, an account whose yes is to terms older
   than `FREE_MODELS_OTHER_PROVIDERS_VERSION` (read from the consent row the
   call already loads; such a call stays on Gravity and nothing is reserved),
@@ -1486,32 +1551,39 @@ the only caller of `inference.trygravity.ai`.
   the request itself (400, 413, 422) is the person's answer
   (`context_length_exceeded`, too large, or a wrong request with DAEX's words,
   never OpenRouter's); any other refusal leaves the capacity refusal's
-  answer. An answer passes through as it comes (a stream untouched, as
-  Gravity's). It serves `deepseek-v4.1-flash` only
-  (`FALLBACK_MODELS`, one OpenRouter model per alias); a `glm-5.3-flash` call
-  Gravity's capacity refuses gets the answer it gets without the fallback
-  (Gravity's 429 `provider_rate_limited`, which OpenCode retries, nothing reserved). Routed by price (`FALLBACK_ROUTING`, `:floor`), with
+  answer, or past the account's day at Gravity `free_models_unavailable` at
+  once (only an account whose other running calls hold its bar waits). An answer passes through as it comes (a stream untouched, as
+  Gravity's). It serves every DAEX Free Model
+  (`FALLBACK_MODELS`, one OpenRouter model per alias). Cheapest real turn
+  first: the hosts an alias names (`hosts`, the ones whose cached input is
+  cheap), then by list price (`FALLBACK_ROUTING`, `:floor`), with
   `provider.data_collection: "deny"` (no host that keeps or trains on
   prompts) and a price ceiling per million tokens (`provider.max_price`).
   Only the listed request fields pass (no account identity, no Gravity
-  field); the output limit is the alias's and always sent; text only (a call
+  field), with `session_id`, a scrambled id of the chat that is not the one
+  Gravity gets: it keeps the chat on one host, where its earlier messages are
+  read from the cache; the output limit is the alias's and always sent; as a
+  fallback, text only (a call
   with an image or a PDF waits for Gravity when tried first or when Gravity
   is only busy; after Gravity failed it, each such part goes as a short text
   note); at most
   1 MiB sent. Money, per UTC day in integer micros (`cloud_free_model_spend`):
-  every account together (`free_models_fallback_daily_usd`, default $20) and
-  one account (`free_models_fallback_account_daily_usd`, default $5). One
-  statement reserves the call's worst case (its bytes as sent as input tokens
-  and the output limit it carries, at the ceiling) against both and fails
-  when either has no room; when the call ends it becomes the cost OpenRouter reported
-  (`usage.cost`), or with none the tokens at the ceiling, or for a stream
-  stopped with no usage the bytes sent and the bytes of text streamed back
-  (content, reasoning, tool calls) at the ceiling. A call OpenRouter
-  refused, or a stream that broke before its answer began, gives it all
+  bounded by each account's bar (above) and by nothing for every account
+  together, so the OpenRouter balance is the only overall cap. When the call
+  ends its hold becomes the cost OpenRouter reported (`usage.cost`), or with
+  none the tokens at the ceiling (Sentry `cloud.free_models.cost_missing`). An
+  answer that ended without its usage (the person stopped it) keeps its hold,
+  and the minute cron settles it from OpenRouter's record of it
+  (`settleStoppedCalls`, `GET /generation`): the record comes 10 to 60 seconds
+  later (measured 2026-12-15), and one still missing after 10 minutes was never
+  billed and costs nothing. Only with no id of the answer, or no reply about it
+  for 10 minutes, does its estimated input and the text streamed back (content,
+  reasoning, tool calls) count, at the ceiling. A call OpenRouter
+  refused, or a stream that broke before its answer began, gives its hold
   back; a plain call whose answer was lost (the connection broke, or its
-  body couldn't be read) keeps it all, since its work may have been done,
+  body couldn't be read) keeps it, since its work may have been done,
   and a lost body answers `free_models_unavailable`. An answered call that
-  the server could not count keeps it all too. A stream asks for its
+  the server could not count keeps it too. A stream asks for its
   usage (`stream_options.include_usage`). No
   room, the switch off, or OpenRouter busy or down: the call gets the answer
   it gets without the fallback (Gravity's 429 `provider_rate_limited`, or,
@@ -1522,12 +1594,11 @@ the only caller of `inference.trygravity.ai`.
   first, and only a new refusal of Gravity's capacity starts a new stretch. A
   refused key or no credit reaches Sentry
   (`cloud.free_models.fallback_refused`), emails the owner once a day, and
-  skips the fallback for 15 minutes; that call, like the ones after it, gets
+  skips the fallback for 15 minutes, in which Terra and Sol are listed to
+  nobody; that call, like the ones after it, gets
   the answer it gets without the fallback. The owner is
-  emailed when every account's day passes half its limit (after a call
-  settles) and when a reservation failed for every account's room (the
-  day's limit has no room for the next call), once each per day and limit,
-  never in the call's time. The fallback's usage never rides on a
+  emailed once a day when every account together passed
+  `free_models_fallback_daily_usd` (default $20); it stops nobody. The fallback's usage never rides on a
   card (only Gravity's calls' does).
 - **The relay** (`apps/desktop/src/main/services/freeModels/freeModelsRelay.ts`,
   one per process, desktop main and the brain): OpenCode's `ade-free` provider
@@ -1708,7 +1779,7 @@ What the server bounds, and what only the app bounds:
 | The Free Models meter: reset only on a card request really made, once per turn and once per timed slot | |
 | A kept answer backs only from its turn's own request, and only the targets that request named | |
 | Proofs from the account's own cloud computers' networks never count; a DAEX Free Models card request from there never goes and starts no meter over, with Pricing v3 on or off | |
-| The DAEX Free Models fallback's money: per account and every account together a UTC day (`free_models_fallback_account_daily_usd`, default $5; `free_models_fallback_daily_usd`, default $20), the call's worst case reserved against both in one statement before it goes | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
+| DAEX Free Models' money: each account's daily bar (`free_models_fallback_account_daily_usd`, default $3), the call's estimate held against it in one statement before it goes; the percentage apps show | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
 | Rate buckets on every sponsored path | |
 | Timed cards: only in a turn with a send request on record (12 hours, before its reply's end; one send ask, or one the limit refused, opens it for up to one card per spacing), only for the targets it named; one per chat and one per computer or phone every `gravity_timed_minutes` (setting, default 15), the first counted from the turn's send; the account's gap; `gravity_card_daily` a UTC day (setting, default 60) | That the person used the window lately (`gravity_active_minutes`, a presence report) |
 | Routed cards: only for a lane in the server's launch record, never the parent's computer, the lane's computer still the account's, not deleted and awake at the proof's write, which comes before the partner is asked; one window, no backing, no cleared opening; the gap (`gravity_card_gap_minutes`, setting, default 5; 1 minute after no card); `gravity_routed_daily` a UTC day (setting, default 96) | Which chat made the lane (`madeBy.chatSessionId`), that the lane's own chat was saved by the lane's own computer, and that the parent chat sent is the one on screen |

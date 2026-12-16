@@ -8,6 +8,7 @@ import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
 import { handlePublicPrProofRequest, isPublicPrProofRequest } from "./cloud/prProof";
 import { runAccountErasureRepeats } from "./accountErasure";
+import { settleStoppedCalls } from "./cloud/freeModelsFallback";
 import { pruneSponsored } from "./cloud/sponsoredReport";
 import { syncAllSmallRates } from "./cloud/sponsoredSmall";
 import { expireAccountTests } from "./cloud/ownerAccounts";
@@ -68,6 +69,7 @@ import { runUpdateRolloutCron } from "./updates/rolloutGuard";
 import { handleClientMinimumRequest, isClientMinimumRequest } from "./clientMinimum";
 import { handleAccountSelfDeleteRequest, isAccountSelfDeleteRequest } from "./accountSelfDelete";
 import { runGithubAppCron } from "./githubApp/grants";
+import { retryGithubChecks } from "./cloud/freePlanGithub";
 import { runStripeBackstopCron } from "./cloud/stripeBackstop";
 import { handleUnsubscribeRequest, isUnsubscribeRequest, runWelcomeEmails, type WelcomeEmailEnv } from "./welcomeEmail";
 import { runGravityAdvertiserCron } from "./cloud/gravityAdvertiser";
@@ -326,6 +328,9 @@ export default Sentry.withSentry(sentryOptions, {
         // or cancel): minute 41 of each hour, up to 20 accounts, one Stripe read
         // each, with the webhook's own code (`cloud/stripeBackstop.ts`). Nothing on other ticks.
         settle("cloud_stripe_backstop", () => runStripeBackstopCron(env, event.scheduledTime, (promise) => ctx.waitUntil(promise))),
+        // Free accounts whose GitHub age check failed: minute 1 of every ten, up to
+        // 10 of them settled again (`cloud/freePlanGithub.ts`). Nothing on other ticks.
+        settle("cloud_free_github_checks", () => retryGithubChecks(env, event.scheduledTime, (promise) => ctx.waitUntil(promise))),
         // GitHub App sign-in: minute 17 of each hour prunes old sign-ins and
         // limit windows; 03:17 UTC also renews up to 50 grants whose refresh
         // token ends within 30 days. Every other tick makes no query.
@@ -358,6 +363,9 @@ export default Sentry.withSentry(sentryOptions, {
         // people watched from (IP, user agent, device) and reply answers a day
         // old, for every account. Nothing on other ticks.
         settle("cloud_sponsored_prune", () => pruneSponsored(env, event.scheduledTime)),
+        // DAEX Free Models on DAEX's own key: answers the person stopped, settled to what the upstream
+        // billed (`cloud/freeModelsFallback.ts`). One indexed read when there are none.
+        settle("cloud_free_models_stopped", () => settleStoppedCalls(env, Date.now(), (promise) => ctx.waitUntil(promise))),
         // The server launcher's records past their week (and a draft's day),
         // with their files. One indexed read when none is due.
         settle("cloud_launches", () => expireCloudLaunches(env)),

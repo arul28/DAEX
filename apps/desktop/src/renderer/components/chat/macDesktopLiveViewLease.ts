@@ -61,15 +61,7 @@ type LaneLease = {
   nextId: number;
 };
 
-/**
- * One bucket per lane, keyed by the lane id alone.
- *
- * Never by the runtime pin: the pane passes a null pin ("this window's
- * machine") and the card can hold the same machine resolved. Keyed by pin,
- * the two viewers of one capture would count in two buckets, and each one
- * leaving would be "the last viewer" of its own (the Apple tool's
- * 2026-09-23 bug).
- */
+/** The pane and card share a decoder by effective machine and lane. */
 const leases = new Map<string, LaneLease>();
 /**
  * Viewer stops waiting out the grace, one per lane and chat. A second release
@@ -78,7 +70,7 @@ const leases = new Map<string, LaneLease>();
  */
 const pendingStops = new Map<string, ReturnType<typeof setTimeout>>();
 /**
- * `startStream` calls still waiting on the host, one per lane and chat.
+ * `startStream` calls still waiting on the host, one per lane, machine and chat.
  *
  * A handover starts the new decoder owner while the old one's start may still
  * be in flight: the floating player asks, the pane mounts a beat later and
@@ -121,16 +113,17 @@ function normalizeChat(chatSessionId: string | null | undefined): string | null 
  * own when the last reader detaches, so a failed stop costs a grace period.
  */
 function scheduleViewerStop(
+  laneKey: string,
   laneId: string,
   chatSessionId: string | null,
   runtimePin: OpenProjectBinding | null,
 ): void {
-  const key = `${laneId}\u0000${chatSessionId ?? ""}`;
+  const key = `${laneKey}\u0000${chatSessionId ?? ""}`;
   const previous = pendingStops.get(key);
   if (previous !== undefined) clearTimeout(previous);
   const timer = setTimeout(() => {
     pendingStops.delete(key);
-    const lane = leases.get(laneId);
+    const lane = leases.get(laneKey);
     if (lane && [...lane.holders.values()].some((holder) => holder.chatSessionId === chatSessionId)) return;
     const api = globalThis.window?.ade?.macDesktop;
     if (!api?.stopStream) return;
@@ -152,11 +145,16 @@ const MAC_DESKTOP_STREAM_START_TIMEOUT_MS = 20_000;
  */
 export function startMacDesktopLiveStream(args: {
   laneId: string;
+  /**
+   * `laneOnMachineKey` of the machine asked. A start is joined only on the same
+   * machine: another machine's lane with this id is another screen.
+   */
+  laneKey: string;
   chatSessionId: string | null;
   runtimePin: OpenProjectBinding | null;
   fresh?: boolean;
 }): Promise<MacDesktopStreamStatus> {
-  const key = `${args.laneId}\u0000${normalizeChat(args.chatSessionId) ?? ""}\u0000${args.fresh ? "fresh" : ""}`;
+  const key = `${args.laneKey}\u0000${normalizeChat(args.chatSessionId) ?? ""}\u0000${args.fresh ? "fresh" : ""}`;
   const pending = pendingStarts.get(key);
   if (pending) return pending;
   // A call that never answers is a failed start, or the next ask would join it for ever.
@@ -189,6 +187,7 @@ export type MacDesktopLiveViewLease = {
 };
 
 export function acquireMacDesktopLiveViewLease(args: {
+  laneKey: string;
   laneId: string;
   /** Higher wins the decoder. Defaults to the pane's priority. */
   priority?: number;
@@ -197,11 +196,11 @@ export function acquireMacDesktopLiveViewLease(args: {
   runtimePin?: OpenProjectBinding | null;
   onDecoderOwnershipChange?: (ownsDecoder: boolean) => void;
 }): MacDesktopLiveViewLease {
-  const laneId = args.laneId;
-  let lane = leases.get(laneId);
+  const { laneId, laneKey } = args;
+  let lane = leases.get(laneKey);
   if (!lane) {
     lane = { holders: new Map(), decoderOwnerId: null, nextId: 1 };
-    leases.set(laneId, lane);
+    leases.set(laneKey, lane);
   }
   const laneRef = lane;
   const holder: LeaseHolder = {
@@ -218,26 +217,26 @@ export function acquireMacDesktopLiveViewLease(args: {
   return {
     ownsDecoder: () => laneRef.decoderOwnerId === holder.id,
     release: () => {
-      const current = leases.get(laneId);
+      const current = leases.get(laneKey);
       if (current !== laneRef) return;
       if (!laneRef.holders.delete(holder.id)) return;
       if (laneRef.holders.size === 0) {
-        leases.delete(laneId);
+        leases.delete(laneKey);
         laneRef.decoderOwnerId = null;
         holder.onDecoderOwnershipChange(false);
       } else {
         electDecoderOwner(laneRef);
       }
-      scheduleViewerStop(laneId, holder.chatSessionId, holder.runtimePin);
+      scheduleViewerStop(laneKey, laneId, holder.chatSessionId, holder.runtimePin);
     },
   };
 }
 
 /** Test seam: how many holders and who owns the decoder. */
 export function macDesktopLiveViewLeaseState(
-  laneId: string,
+  laneKey: string,
 ): { holders: number; decoderOwnerId: number | null } | null {
-  const lane = leases.get(laneId);
+  const lane = leases.get(laneKey);
   return lane ? { holders: lane.holders.size, decoderOwnerId: lane.decoderOwnerId } : null;
 }
 

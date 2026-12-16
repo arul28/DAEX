@@ -261,7 +261,7 @@ builds said `tui` for the CLI; `normalizeAdeUsageClientSurface` reads it as
 `ade_renderer_recovered`, `ade_publish_failing`, `ade_relay_suppressed`,
 `ade_account_session_unreadable`, `ade_brain_action_failed`,
 `ade_resource_pressure`, `cua_observe`, `cua_action`, `cua_replay`,
-`cua_jev_route`.
+`cua_jev_route`, `copilot_session`, `copilot_brake`, `copilot_annotation`.
 
 **Computer use** (`cuaProductAnalytics.ts`): the brain's `ade/actions/call`
 reports each agent call that reads or drives a screen, by `cua_surface`. A layer
@@ -272,6 +272,12 @@ warning tagged `cua.surface`, `cua.backend` and `cua.error_code` when half of a
 surface's calls within ten minutes time out, fail in the driver, read an empty
 tree or fall back (at least five), once per six hours. Never screen text,
 labels, URLs or app names.
+
+**Live Screen Co-Pilot** (`cua/copilot/copilotTelemetry.ts`): `copilot_session`
+once per session (mode, why it ended, steps, countdowns allowed and refused),
+`copilot_brake` per stop by the person's hand (cause, and the time from the
+event to the latch), `copilot_annotation` once per kind of drawing a session.
+Never what is on the screen, a label, a goal or an app name.
 
 Most product work is `ade_feature_used` with an allowlisted `feature`, `action`
 and coarse `outcome` (producers in `featureProductAnalytics.ts` and the other
@@ -351,6 +357,15 @@ agent team) records `ade_feature_used` with `feature: "work"`, `action:
 (`renderer/components/chat/teamBoard/teamBoardAnalytics.ts`). Never the team,
 the chat, a member or a post. A per-kind 24-hour dedupe holds it to at most 2 a
 day per installation, under the existing `ade_feature_used` budget.
+
+**Popped-out chats.** A person who pops a chat or a Scout out into its own
+window records `ade_feature_used` with `feature: "work"`, `action:
+"chat_popped_out"` and `outcome` `popout_chat` or `popout_scout`, from the
+renderer (`renderer/components/popout/popoutChats.tsx`). Never the chat, the
+Scout or a title. A per-outcome 24-hour dedupe holds it to at most 2 a day per
+installation, under the existing `ade_feature_used` budget. The screen control
+mode is in `copilot_session`, which also counts a Scout's window that opens by
+itself.
 
 **Scouts.** The brain records two content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
@@ -592,9 +607,15 @@ account (so retries dedupe):
   424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
   the closed `code` (`free_models_*` or `provider_rate_limited`),
   `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
-  `global_minute`, `daily`, `upstream`), `upstream` (gravity or fallback) and
+  `global_minute`, `daily`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
   `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
   account, code and scope a UTC day. Never the prompt, chat, address or IP.
+- `ade_free_models_bar` when an account's daily bar of DAEX Free Models passes
+  50%, 80% and 100% used (`src/cloud/freeModelsBar.ts`), once each a UTC day:
+  `percent_used`, `plan` and `top_model` (the alias that used the most). Never
+  money. Sentry gets `cloud.free_models.settle_failed`, `.cost_missing` (a paid
+  answer with no cost), `.record_unread` (a stopped answer counted at its guess)
+  and `.fallback_refused` (OpenRouter refused DAEX's key).
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 - `ade_github_app_connect` for each step of the account's GitHub App connect

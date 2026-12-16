@@ -12,6 +12,7 @@ import { deleteCloudAccount } from "../src/cloud/accountDeletion";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_BACKUP_MAX_BYTES, CLOUD_BACKUP_MAX_PART_BYTES, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_CHAT_MAX_ACCOUNT_BYTES, CLOUD_CHAT_MAX_PART_BYTES, CLOUD_CHAT_MESSAGE_TTL_MS, CLOUD_CHAT_PROOF_MAX_BYTES, CLOUD_CHAT_PROOF_MAX_PER_CHAT, CLOUD_LAUNCH_MAX_DRAFT_BYTES_PER_ACCOUNT, CLOUD_LAUNCH_MAX_FILE_BYTES, CLOUD_LAUNCH_MAX_OPEN_DRAFTS, CLOUD_SESSION_MAX_BYTES, CLOUD_OUTSIDE_AGENT_FREE_MESSAGE, CLOUD_MAC_SHAPE, CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION, CLOUD_FREE_MODELS_TERMS_VERSION, type CloudAccountState, type CloudPhoneState, type CloudCopyRecord, type CloudFreeRecord, type CloudMoveRecord, type CloudIdleHeldKind, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_LAUNCH_SIGN_IN_TIMED_OUT_KEPT, CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER, CLOUD_LAUNCH_ZEN_QUERY, CLOUD_LAUNCH_CLEANUP_DELETE_REASON, CLOUD_COMPUTER_KEPT_CODE, CLOUD_LAUNCH_FAILED_COMPUTER_KEPT, CLOUD_COMPUTER_DELETE_OWED_CODE, CLOUD_LAUNCH_DELETE_OWED, LEGACY_CLOUD_LAUNCH_SIGN_IN_TIMED_OUT, CLOUD_SIGN_IN_CODE_REFUSED, CLOUD_SIGN_IN_MAX_CODES, CLOUD_SIGN_IN_TOO_MANY_CODES, CLOUD_LAUNCH_COMPUTER_STOPPED, CLOUD_LAUNCH_OUT_OF_CREDITS, CLOUD_LAUNCH_OUT_OF_CREDITS_WAY_OUT, CLOUD_MAC_START_FAILED_SENTENCES, CLOUD_PR_WAKE_MAX_AGE_MS, type CloudModelCatalog, CLOUD_MAC_DRIVE_SAVING_SENTENCE, CLOUD_MAC_VIEW_NOT_A_MAC_SENTENCE, CLOUD_MAC_VIEW_STARTING_SENTENCE, CLOUD_MAC_VIEW_STOPPED_SENTENCE } from "../src/cloud/contract";
 import { deleteAllAccountChats } from "../src/cloud/chats";
 import { CLOUD_MENTION_SNAPSHOT_MAX_BYTES } from "../../desktop/src/shared/cloudMentionSnapshot";
+import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { pruneSponsored } from "../src/cloud/sponsoredReport";
 import { STALE_CLAIM_MS } from "../src/cloud/sponsoredTurns";
 import { PROOFS_A_DAY, handlePublicPricing, settlePhoneAtEnd } from "../src/cloud/adPrice";
@@ -41,6 +42,7 @@ import { createComputer, forkComputer, handleCloudRequest, macTimedWake } from "
 import { runCloudWakes } from "../src/cloudWake";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import { runAccountErasureRepeats } from "../src/accountErasure";
+import { retryGithubChecks } from "../src/cloud/freePlanGithub";
 import { runStripeBackstop } from "../src/cloud/stripeBackstop";
 import { handleAccountSelfDeleteRequest, type AccountSelfDeleteEnv } from "../src/accountSelfDelete";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../src/directory";
@@ -118,6 +120,11 @@ function sqliteD1() {
       if (fault?.(sql, params)) throw new Error("D1_ERROR: injected");
       // As in D1, a read in a batch answers its rows.
       if (/^\s*select\b/i.test(sql)) return { success: true, results: db.prepare(sql).all(...params), meta: { changes: 0 } };
+      // So does a write with `returning`, one row for each row it changed.
+      if (/\breturning\b/i.test(sql)) {
+        const results = db.prepare(sql).all(...params);
+        return { success: true, results, meta: { changes: results.length } };
+      }
       return { success: true, meta: { changes: Number(db.prepare(sql).run(...params).changes) } };
     },
   });
@@ -3384,6 +3391,56 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(githubClaims()).toContainEqual({ github_user_id: 506, user_id: OTHER });
   });
 
+  it("a Clerk GitHub id skips GitHub's age check only when a stored older-than-30-days account has the same or a higher id; a failed check clears from the cron", async () => {
+    withGithub();
+    harness.env.CLERK_SECRET_KEY = "sk_test_clerk";
+    const clerkIds = new Map<string, number>();
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.startsWith(`${CLERK}/users/`)) return inner(input, init);
+      const id = decodeURIComponent(url.slice(`${CLERK}/users/`.length));
+      return Response.json({ id, external_accounts: [{ provider: "oauth_github", provider_user_id: String(clerkIds.get(id)), username: "gh", verification: { status: "verified" } }] });
+    });
+    const storeAge = (githubUserId: number, ageMs: number) =>
+      harness.exec("insert into github_account_ages (github_user_id, github_created_at, checked_at, failures) values (?, ?, ?, 0)", githubUserId, clock - ageMs, clock);
+    const rateLimited = () => new Response("{}", { status: 403, headers: { "x-ratelimit-remaining": "0" } });
+    const signUp = async (user: string, githubUserId: number) => {
+      seedAccount(harness, user);
+      clerkIds.set(user, githubUserId);
+      githubCalls = 0;
+      githubUser.push(rateLimited);
+      const state = (await stateOf(user)).freePlan?.github?.state;
+      githubUser.length = 0;
+      return [state, Number(included(user)) > 0, githubCalls];
+    };
+
+    // The newest account known to be old enough, and one a moment too young just above it.
+    storeAge(1_000, 30 * DAY);
+    storeAge(2_000, 30 * DAY - 1);
+    expect(await signUp(OWNER, 999)).toEqual(["ok", true, 0]);
+    expect(githubClaims()).toEqual([{ github_user_id: 999, user_id: OWNER }]);
+    // Nothing inferred is stored, so it can never prove the next id.
+    expect(harness.row("select count(*) as n from github_account_ages where github_user_id = 999").n).toBe(0);
+    // An id above it proves nothing: GitHub is asked, and no answer grants nothing.
+    expect(await signUp(OTHER, 1_001)).toEqual(["checking", false, 1]);
+    // One odd row (a high id with an old date) never opens the rule for an id that has a newer account below it.
+    storeAge(9_000, 400 * DAY);
+    expect(await signUp(NEWCOMER, 2_001)).toEqual(["checking", false, 1]);
+
+    // With nobody coming back, the cron settles the waiting ones once their age is provable or GitHub answers.
+    harness.exec("delete from github_account_ages where github_user_id in (2000, 9000)");
+    storeAge(1_500, 31 * DAY);
+    clock += MINUTE;
+    githubUser.push(() => Response.json({ id: 2_001, login: "gh", created_at: new Date(clock - 2 * DAY).toISOString() }));
+    const cronAt = Date.UTC(2026, 11, 2, 15, 1);
+    await retryGithubChecks(harness.env, cronAt + MINUTE, () => undefined);
+    expect(included(OTHER)).toBe(0);
+    await retryGithubChecks(harness.env, cronAt, () => undefined);
+    expect([included(OTHER), included(NEWCOMER)]).toEqual([50_000, 0]);
+    expect(harness.row("select free_github_hold from cloud_accounts where user_id = ?", NEWCOMER).free_github_hold).toBe("github_too_new");
+  });
+
   /** Stripe's signed webhook, as the billing tests send it. */
   async function stripeWebhook(event: Row): Promise<Response> {
     const body = JSON.stringify(event);
@@ -3443,6 +3500,84 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_card_1", user_id: OWNER }]);
     expect(providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).map((call) => String(call.body?.subject)).filter((subject) => /used again/.test(subject)))
       .toEqual(["DAEX Cloud: a card was used again for free credits"]);
+  });
+
+  it("a card page whose completion never came: the backstop unlocks it once, refuses a card another account used once, and the late webhook changes nothing", async () => {
+    Object.assign(harness.env, { RESEND_API_KEY: "resend-key", CLERK_SECRET_KEY: "sk_test_clerk", CLOUD_ALERT_EMAIL: "owner@example.test" });
+    withGithub();
+    const inner = globalThis.fetch;
+    const sessions: Row[] = [];
+    const intents: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(`${CLERK}/users/`)) {
+        return Response.json({ id: url.split("/").pop(), primary_email_address_id: "e1", email_addresses: [{ id: "e1", email_address: "person@mail.test" }] });
+      }
+      const listed = /\/v1\/checkout\/sessions\?customer=([^&]+)/.exec(url);
+      if (listed) return Response.json({ data: sessions.filter((session) => session.customer === listed[1]) });
+      const intent = /\/v1\/setup_intents\/([^?]+)/.exec(url)?.[1];
+      if (intent) {
+        intents.push(intent);
+        return Response.json({ id: intent, status: "succeeded", payment_method: { id: `pm_${intent}`, card: { fingerprint: "fp_shared" } } });
+      }
+      return inner(input, init);
+    });
+    const open = async (user: string, customer: string, githubUserId: number) => {
+      seedAccount(harness, user, { stripe_customer_id: customer });
+      await connectGithub(user, githubUserId, 10);
+      expect((await stateOf(user)).freePlan?.github?.state).toBe("too_new");
+      harness.net.once.push(
+        { match: new RegExp(`GET .*/customers/${customer}/payment_methods`), reply: harness.net.reply({ data: [] }) },
+        { match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ id: `cs_${user}`, url: "https://checkout.stripe.test/setup" }) },
+      );
+      expect((await harness.send(user, "POST", "/cloud/billing/free-unlock", {})).status).toBe(200);
+      const session = {
+        id: `cs_${user}`, object: "checkout.session", mode: "setup", status: "complete", customer, setup_intent: { id: `seti_${user}`, status: "succeeded" },
+        created: Math.floor(clock / 1000), client_reference_id: user, metadata: { ade_user_id: user, ade_purpose: "free_unlock" },
+      };
+      sessions.push(session);
+      return session;
+    };
+    const unlockedAt = (user: string) => harness.row("select free_card_unlocked_at from cloud_accounts where user_id = ?", user).free_card_unlocked_at;
+    const emailsTo = (pattern: RegExp) => providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).filter((call) => pattern.test(String(call.body?.subject))).length;
+
+    const mine = await open(OWNER, "cus_1", 77);
+    // Another account's session on the same customer is never this account's.
+    sessions.unshift({ ...mine, id: "cs_foreign", setup_intent: "seti_foreign", client_reference_id: OTHER, metadata: { ade_user_id: OTHER, ade_purpose: "free_unlock" } });
+    await runStripeBackstop(harness.env, clock, () => undefined);
+    expect(unlockedAt(OWNER)).toBeNull();
+    clock += HOUR;
+    await runStripeBackstop(harness.env, clock, () => undefined);
+    const first = clock;
+    expect([unlockedAt(OWNER), included(), githubClaims(), intents]).toEqual([first, 50_000, [{ github_user_id: 77, user_id: OWNER }], [`seti_${OWNER}`]]);
+    clock += MINUTE;
+    expect((await stripeWebhook({ id: "evt_late", type: "checkout.session.completed", data: { object: mine } })).status).toBe(200);
+    expect(unlockedAt(OWNER)).toBe(first);
+
+    // The same card on a second account, again with no webhook: refused through every look, told once the email goes out.
+    const reused = await open(OTHER, "cus_2", 88);
+    const delivering = globalThis.fetch;
+    let lostEmails = 0;
+    const refusalKeys = new Set<string | null>();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const refusal = String(init?.body).includes("didn't unlock");
+      if (refusal) refusalKeys.add(new Headers(init?.headers).get("idempotency-key"));
+      if (refusal && lostEmails === 0) {
+        lostEmails += 1;
+        return new Response("{}", { status: 503 });
+      }
+      return delivering(input, init);
+    });
+    for (let look = 0; look < 3; look += 1) {
+      clock += 3 * HOUR;
+      await runStripeBackstop(harness.env, clock, () => undefined);
+    }
+    expect((await stripeWebhook({ id: "evt_late_reuse", type: "checkout.session.completed", data: { object: reused } })).status).toBe(200);
+    expect([unlockedAt(OTHER), included(OTHER)]).toEqual([null, 0]);
+    expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_shared", user_id: OWNER }]);
+    expect([lostEmails, emailsTo(/didn't unlock/), emailsTo(/used again/)]).toEqual([1, 1, 1]);
+    // Both tries under one key, so Resend delivers one even when only its answer was lost.
+    expect([...refusalKeys]).toEqual([expect.stringMatching(/^free_unlock_refused:/)]);
   });
 
   it("the owner's block: only the owner token reaches it; it cuts off, stops and cancels the account, and puts its GitHub account and saved card on the block list until unblocked", async () => {
@@ -4965,6 +5100,19 @@ describe("ADE Cloud server launcher", () => {
       const code = call.status === 200 ? null : ((await call.json()) as { error?: { code?: string } }).error?.code ?? null;
       if (watched) expect(code).not.toBe("free_models_not_watched");
       else expect(code).toBe("free_models_not_watched");
+    });
+
+    // The web app and this server deploy before computers get the release that adds 1214: a computer that
+    // doesn't name it would answer "Unknown model" and lose the person's first message.
+    it.each<[string, string, string]>([
+      ["a computer from before 1214 starts the chat on 1017", "?zenFreeModel=1", "opencode/ade-free/deepseek-v4.1-flash"],
+      ["a computer that names 1214 runs it", "?zenFreeModel=1&knownFreeModels=deepseek-v4.1-flash-1214%2Cglm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash-1214"],
+    ])("a launch on DeepSeek 1214: %s", async (_label, query, modelId) => {
+      freeModelsOn();
+      const chat = { ...launchBody.chat, provider: "opencode", modelId: "opencode/ade-free/deepseek-v4.1-flash-1214" };
+      expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, chat })).status).toBe(201);
+      const record = (await (await harness.send(OWNER, "GET", `/cloud/launches/${LAUNCH}${query}`)).json()) as { request: { chat: Row } };
+      expect(record.request.chat).toMatchObject({ modelId, prompt: launchBody.chat.prompt });
     });
 
     it("the move to a free model: only the person, once, the same message on the same computer", async () => {
@@ -11454,6 +11602,8 @@ describe("ADE Free Models", () => {
   /** The paid fallback's calls (`freeModelsFallback.ts`), and its answer. */
   let fallback: Call[];
   let fallbackUpstream: () => Response | Promise<Response>;
+  /** Its record of an answer's cost. */
+  let fallbackRecord: () => Response;
   const setting = (key: string, value: string) => harness.exec("insert or replace into cloud_settings (key, value, updated_at) values (?, ?, ?)", key, value, NOW);
   const chat = (body: Row = {}, headers: Record<string, string> = {}) => harness.send(OWNER, "POST", CHAT, {
     model: "ade-free/deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }], stream: true, ...body,
@@ -11477,6 +11627,7 @@ describe("ADE Free Models", () => {
     upstream = streamed;
     fallback = [];
     fallbackUpstream = () => new Response("{}", { status: 503 });
+    fallbackRecord = () => new Response("{}", { status: 404 });
     const inner = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -11484,6 +11635,7 @@ describe("ADE Free Models", () => {
         inference.push({ url, authorization: new Headers(init?.headers).get("authorization"), body: JSON.parse(String(init?.body)) as Row });
         return upstream();
       }
+      if (url.startsWith("https://openrouter.ai/api/v1/generation?")) return fallbackRecord();
       if (url.startsWith("https://openrouter.ai/")) {
         fallback.push({ url, authorization: new Headers(init?.headers).get("authorization"), body: JSON.parse(String(init?.body)) as Row });
         return fallbackUpstream();
@@ -11525,7 +11677,7 @@ describe("ADE Free Models", () => {
     }, {}, {}, 403, "free_models_not_watched"],
     ["the person watches from outside the US and Canada", () => { harness.exec("update cloud_free_model_viewers set country = 'BR'"); }, {}, {}, 403, "free_models_country"],
     // The day's limit is a refusal; the minute's limits wait (below).
-    ["the account used its day", () => { harness.insert("cloud_sponsored_days", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, kind: "fm_request", count: 2900 }); }, {}, {}, 403, "free_models_limit"],
+    ["the account used its day", () => { harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 3_000_000, calls: 9 }); }, {}, {}, 403, "free_models_limit"],
     ["the model isn't one of them", () => undefined, { model: "gpt-5.5" }, {}, 400, "free_models_unknown_model"],
     ["the request is past Gravity's size", () => undefined, { messages: [{ role: "user", content: "x".repeat(8 * 1024 * 1024) }] }, {}, 413, "free_models_too_large"],
   ])("refused, and nothing sent to Gravity, when %s", async (_label, arrange, body, headers, status, code) => {
@@ -11601,7 +11753,7 @@ describe("ADE Free Models", () => {
       }, 429, "free_models_no_cards", { scope: "slowed" }],
       ["the account's minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: minute, count: 50 }); }, 429, "free_models_limit", { scope: "account_minute" }],
       ["every account's minute together", () => { harness.insert("cloud_request_windows", { user_id: "*", bucket: "free_models_all", window_start: minute, count: 550 }); }, 429, "free_models_limit", { scope: "global_minute" }],
-      ["the account's day", () => { harness.insert("cloud_sponsored_days", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, kind: "fm_request", count: 2900 }); }, 403, "free_models_limit", { scope: "daily" }],
+      ["the account's day", () => { harness.insert("cloud_free_model_spend", { day: new Date(NOW).toISOString().slice(0, 10), user_id: OWNER, micros: 3_000_000, calls: 9 }); }, 403, "free_models_limit", { scope: "daily" }],
       ["Gravity is busy", () => { upstream = gravityAnswers(429, "provider_rate_limited"); }, 429, "provider_rate_limited", { scope: "upstream", upstream: "gravity" }],
       ["the person's limit at Gravity", () => { upstream = gravityAnswers(429, "rate_limit_error"); }, 403, "free_models_limit", { scope: "upstream", upstream: "gravity" }],
       ["Gravity fails", () => { upstream = gravityAnswers(503, "upstream_error"); }, 424, "free_models_unavailable", { scope: "upstream", upstream: "gravity" }],
@@ -11708,7 +11860,7 @@ describe("ADE Free Models", () => {
     const state = async () => ((await (await fromPerson("GET", "/cloud/account")).json()) as CloudAccountState).freeModels;
     const code = async (response: Response) => ((await response.json()) as { error: Row }).error.code;
     expect(await code(await chat())).toBe("free_models_locked");
-    expect(await state()).toMatchObject({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash", "opencode/ade-free/glm-5.3-flash"], consent: "granted", locked: { reason: "no_github", canUnlockWithCard: true } });
+    expect(await state()).toMatchObject({ modelIds: ["opencode/ade-free/glm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/deepseek-v4.1-flash"], consent: "granted", locked: { reason: "no_github", canUnlockWithCard: true } });
     // The card is asked for in the browser even with no GitHub (it unlocks these models, not the free credits).
     harness.net.once.push(
       { match: /GET .*\/customers\/cus_1\/payment_methods/, reply: harness.net.reply({ data: [] }) },
@@ -11891,12 +12043,14 @@ describe("ADE Free Models", () => {
 
   // The model list a DAEX Cloud draft picks from: an app released before free models
   // (no `?freeModels=1`) gets the list it always had; DAEX Free Models only where their switch reaches.
-  it.each<[string, string, string, boolean, boolean]>([
-    ["switch off, an older app", "off", "", false, false],
-    ["switch off, an app that knows free models", "off", "?freeModels=1", true, false],
-    ["switch on, an older app", "all", "", false, false],
-    ["switch on, an app that knows free models", "all", "?freeModels=1", true, true],
-  ])("the model list: %s", async (_label, mode, query, zenRows, adeFreeRows) => {
+  // A DAEX Free Model the app doesn't name is left out: that app would list it with no consent step.
+  it.each<[string, string, string, boolean, string[]]>([
+    ["switch off, an older app", "off", "", false, []],
+    ["switch off, an app that knows free models", "off", "?freeModels=1", true, []],
+    ["switch on, an older app", "all", "", false, []],
+    ["switch on, an app from before 1214", "all", "?freeModels=1", true, ["glm-5.3-flash", "deepseek-v4.1-flash"]],
+    ["switch on, an app that names 1214", "all", "?freeModels=1&knownFreeModels=deepseek-v4.1-flash-1214%2Cglm-5.3-flash%2Cdeepseek-v4.1-flash", true, ["glm-5.3-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"]],
+  ])("the model list: %s", async (_label, mode, query, zenRows, adeFreeAliases) => {
     setting("gravity_inference", mode);
     const catalog = (await (await fromPerson("GET", `/cloud/models${query}`)).json()) as CloudModelCatalog;
     const opencode = catalog.providers.find((provider) => provider.provider === "opencode")!;
@@ -11904,9 +12058,9 @@ describe("ADE Free Models", () => {
     // Free rows (Zen's, the fallback free model) carry `free`; an older app gets none of them.
     expect([
       opencode.models.some((model) => model.free?.badge === "free"),
-      ids.some((id) => id.startsWith("opencode/ade-free/")),
+      ids.filter((id) => id.startsWith("opencode/ade-free/")),
       opencode.models.some((model) => model.free?.badge === "ad-supported"),
-    ]).toEqual([zenRows, adeFreeRows, adeFreeRows]);
+    ]).toEqual([zenRows, adeFreeAliases.map((alias) => `opencode/ade-free/${alias}`), adeFreeAliases.length > 0]);
     // Antigravity ships curated fallback rows so DAEX Cloud drafts on desktop, web, and iOS can pick it.
     const antigravity = catalog.providers.find((provider) => provider.provider === "antigravity")!;
     expect(antigravity.defaultModelId).toBe("antigravity/gemini-4-neon");
@@ -11915,7 +12069,10 @@ describe("ADE Free Models", () => {
 
   it("the account state has them only while the switch and keys reach the account; a no on one machine stops them and forgets where the person watched from", async () => {
     const state = async (cf?: Row) => ((await (await fromPerson("GET", "/cloud/account", undefined, cf)).json()) as CloudAccountState).freeModels;
-    expect(await state()).toEqual({ modelIds: ["opencode/ade-free/deepseek-v4.1-flash", "opencode/ade-free/glm-5.3-flash"], available: true, consent: "granted", format: "below_reply", test: false });
+    expect(await state()).toEqual({
+      modelIds: ["opencode/ade-free/glm-5.3-flash", "opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/deepseek-v4.1-flash"],
+      available: true, consent: "granted", format: "below_reply", test: false, usage: { leftPercent: 100, resetsAt: Date.UTC(new Date(NOW).getUTCFullYear(), new Date(NOW).getUTCMonth(), new Date(NOW).getUTCDate() + 1) },
+    });
     expect(await state({ country: "BR" })).toMatchObject({ available: false, reason: "country" });
     expect((await fromPerson("PUT", "/cloud/free-models/consent", { consent: "declined" })).status).toBe(200);
     expect([harness.row("select consent, email_hash from cloud_free_model_consent where user_id = ?", OWNER), harness.rows("select * from cloud_free_model_viewers")]).toEqual([{ consent: "declined", email_hash: null }, []]);
@@ -11954,11 +12111,7 @@ describe("ADE Free Models", () => {
     const day = new Date(NOW).toISOString().slice(0, 10);
     const spend = () => harness.rows("select user_id, micros, calls from cloud_free_model_spend order by user_id");
     const code = async (response: Response) => ((await response.json()) as { error: Row }).error.code;
-    /**
-     * Room for one small call's worst case (its bytes as input and 32,000 output tokens at $0.15 and $0.60 a
-     * million: under $0.02), never two.
-     */
-    const ROOM = 30_000;
+    const holds = () => harness.rows("select user_id, micros from cloud_free_model_holds");
     /** The account's place in the day, every account's, the chat's `requests` and the meter's `calls`. */
     const counted = () => ({
       account: harness.rows("select count from cloud_sponsored_days where day = ? and user_id = ? and kind = 'fm_request'", day, OWNER)[0]?.count ?? 0,
@@ -11966,8 +12119,6 @@ describe("ADE Free Models", () => {
       chat: harness.rows("select requests from cloud_free_model_chats where user_id = ? and chat_id = 'chat-1'", OWNER)[0]?.requests ?? 0,
       meter: harness.rows("select calls from cloud_free_model_meters where user_id = ?", OWNER)[0]?.calls ?? 0,
     });
-    /** The spend rows that still hold money or a call (a give-back leaves zeros). */
-    const heldSpend = () => spend().filter((row) => row.micros !== 0 || row.calls !== 0);
 
     beforeEach(() => {
       Object.assign(harness.env, { OPENROUTER_FREE_MODELS_KEY: "sk-or-v1-test", FREE_MODELS_FALLBACK: "on" });
@@ -11979,14 +12130,19 @@ describe("ADE Free Models", () => {
 
     it.each<[string, () => void, number, string | null, Row?]>([
       ["nothing refused it: the fallback takes it", () => undefined, 200, null],
-      ["the alias is one the fallback doesn't serve", () => undefined, 429, "provider_rate_limited", { model: "ade-free/glm-5.3-flash" }],
+      ["GLM: the fallback takes it too", () => undefined, 200, null, { model: "ade-free/glm-5.3-flash" }],
+      ["DeepSeek 1214: the fallback takes it too", () => undefined, 200, null, { model: "ade-free/deepseek-v4.1-flash-1214" }],
       ["the switch is off", () => { setting("free_models_fallback", "off"); }, 429, "provider_rate_limited"],
       ["the deploy variable is unset", () => { delete (harness.env as unknown as Row).FREE_MODELS_FALLBACK; }, 429, "provider_rate_limited"],
       ["the key is missing", () => { delete (harness.env as unknown as Row).OPENROUTER_FREE_MODELS_KEY; }, 429, "provider_rate_limited"],
       ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 429, "provider_rate_limited"],
       ["the account is paused for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 400, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, 403, "free_models_no_cards"],
       ["the account used its minute", () => { harness.insert("cloud_request_windows", { user_id: OWNER, bucket: "free_models", window_start: Math.floor(NOW / 60_000) * 60_000, count: 50 }); }, 429, "free_models_limit"],
-      ["the account used its day", () => { harness.insert("cloud_sponsored_days", { day, user_id: OWNER, kind: "fm_request", count: 2900 }); }, 403, "free_models_limit"],
+      ["the account used its day at Gravity: the fallback takes it", () => { harness.insert("cloud_sponsored_days", { day, user_id: OWNER, kind: "fm_gravity", count: 2900 }); }, 200, null],
+      ["the account used its day at Gravity, with a yes to terms that name only Gravity", () => {
+        harness.insert("cloud_sponsored_days", { day, user_id: OWNER, kind: "fm_gravity", count: 2900 });
+        harness.exec("update cloud_free_model_consent set terms_version = 1");
+      }, 403, "free_models_limit"],
       ["nobody watches the chat", () => { harness.exec("update cloud_free_model_viewers set seen_at = ?", NOW - 11 * 60_000); }, 403, "free_models_not_watched"],
       ["the account never agreed", () => { harness.exec("delete from cloud_free_model_consent"); }, 403, "free_models_consent"],
       ["the account's yes is to terms that name only Gravity", () => { harness.exec("update cloud_free_model_consent set terms_version = 1"); }, 429, "provider_rate_limited"],
@@ -12006,14 +12162,18 @@ describe("ADE Free Models", () => {
       }
       // Nothing of the account or the person goes, and no host that keeps or trains on prompts.
       const sent = fallback[0]!.body;
-      expect([sent.model, sent.provider, sent.max_tokens]).toEqual(["deepseek/deepseek-v4.1-flash-1017:floor", { data_collection: "deny", max_price: { prompt: 0.15, completion: 0.6 } }, 32_000]);
-      expect(Object.keys(sent).filter((key) => ["session_id", "email_hash", "user_ip", "user"].includes(key))).toEqual([]);
-      expect(JSON.stringify(sent)).not.toContain(OWNER);
+      const model = body.model === "ade-free/glm-5.3-flash" ? "z-ai/glm-5.3-flash:floor" : body.model ? "deepseek/deepseek-v4.1-flash-1214:floor" : "deepseek/deepseek-v4.1-flash-1017:floor";
+      expect([sent.model, sent.max_tokens]).toEqual([model, 32_000]);
+      expect(sent.provider).toMatchObject({ data_collection: "deny", max_price: { prompt: 0.15, completion: model.startsWith("z-ai/") ? 0.5 : 0.6 } });
+      expect(Object.keys(sent).filter((key) => ["email_hash", "user_ip", "user"].includes(key))).toEqual([]);
+      for (const own of [OWNER, "chat-1", ...inference.map((call) => String(call.body.session_id))]) expect(JSON.stringify(sent)).not.toContain(own);
     });
 
     // Gravity's refusal when no recent card request in the chat's session covers the call (a launch's first
     // message, one from the CLI or an agent, a long run): the server asks for a card, then Gravity once more.
     const UNCOVERED = () => new Response(JSON.stringify({ error: { code: "gravity_turn_uncovered", message: "Request an ad for this turn, then retry." } }), { status: 403, headers: { "content-type": "application/json" } });
+    const GRAVITY_SAYS = (status: number, message: string, code: string | null = null) => () =>
+      new Response(JSON.stringify({ error: { message, param: null, code } }), { status, headers: { "content-type": "application/json" } });
     const IMAGE_TURN = { messages: [{ role: "user", content: [{ type: "text", text: "what is this?" }, { type: "image_url", image_url: { url: "data:image/png;base64,iVBORw0KGgo=" } }] }] };
     it.each<[string, Array<() => Response>, () => void, { gravity: number; cards: number; fallback: number; status: number }, Row?]>([
       ["uncovered: the server's card request covers it and Gravity answers", [UNCOVERED, streamed], () => undefined, { gravity: 2, cards: 1, fallback: 0, status: 200 }],
@@ -12028,6 +12188,17 @@ describe("ADE Free Models", () => {
         setting("free_models_fallback", "only");
       }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       ["Gravity fails with a 503: the fallback answers", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      // Headers alone are no answer: the start limit holds until the stream's first data.
+      ["Gravity opens a stream and sends nothing for a minute: the fallback answers", [() => new Response(new ReadableStream({
+        pull: () => { vi.advanceTimersByTime(60_000); vi.useRealTimers(); return new Promise<void>(() => undefined); },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })], () => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); }, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
+      ["Gravity ends a stream with nothing in it: the fallback answers", [() => new Response(new ReadableStream({ start: (controller) => controller.close() }), { headers: { "content-type": "text/event-stream" } })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, { stream: true }],
+      // Gravity's own refusals as it sends them (live 2026-12-15): no code, the status and the message say it.
+      ["Gravity's limit for the person or the account: the fallback answers", [GRAVITY_SAYS(429, "Rate limit exceeded.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity refuses DAEX's key: the fallback answers", [GRAVITY_SAYS(401, "Invalid inference API key.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["Gravity dropped the model: the fallback answers", [GRAVITY_SAYS(400, "Unsupported model.")], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }],
+      ["a request that is itself wrong: never the fallback", [GRAVITY_SAYS(400, "Invalid tool schema.")], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 400 }],
+      ["the person's country isn't served: never the fallback", [GRAVITY_SAYS(403, "Not available.", "unsupported_country_region_territory")], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 403 }],
       ["Gravity's 424 (the model answered, its count failed): never the fallback", [() => new Response("{}", { status: 424 })], () => undefined, { gravity: 1, cards: 0, fallback: 0, status: 424 }],
       ["an image turn Gravity fails: the fallback answers with a note for the image", [() => new Response("{}", { status: 503 })], () => undefined, { gravity: 1, cards: 0, fallback: 1, status: 200 }, IMAGE_TURN],
       // Busy is not failed: Gravity reads the image once it has room, so the call waits for it (a 429 OpenCode retries).
@@ -12074,8 +12245,6 @@ describe("ADE Free Models", () => {
       ["the fallback is down", () => { fallbackUpstream = () => new Response("{}", { status: 503 }); }, "fallback, then gravity"],
       ["the deploy variable allows only `on`", () => { (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "on"; }, "gravity"],
       ["the account is slowed for no ads", () => { harness.insert("cloud_free_model_meters", { user_id: OWNER, calls: 200, input_tokens: 0, since_at: NOW - HOUR, updated_at: NOW }); }, "gravity"],
-      ["no room on the account's day", () => { harness.insert("cloud_free_model_spend", { day, user_id: OWNER, micros: 1_000_000, calls: 9 }); }, "gravity"],
-      ["the alias is one the fallback doesn't serve", () => undefined, "gravity", { model: "ade-free/glm-5.3-flash" }],
     ])("switch at `only`, Gravity open, %s", async (_label, arrange, goes, body = {}) => {
       (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "only";
       setting("free_models_fallback", "only");
@@ -12087,14 +12256,15 @@ describe("ADE Free Models", () => {
       if (goes !== "fallback, then gravity") return;
       // The fallback's refusal spent nothing, and the call counts once, by Gravity, which answered it.
       expect(await response.text()).toBe(SSE);
-      expect(heldSpend()).toEqual([]);
+      expect([spend().filter((row) => row.micros !== 0), holds()]).toEqual([[], []]);
       expect(counted()).toEqual({ account: 1, all: 1, chat: 1, meter: 1 });
     });
 
     it.each<[string, Array<number | undefined>, number]>([
       ["an app that states no version", [undefined], 1],
       ["an app that showed version 2", [2], 2],
-      ["an app that showed terms newer than the server knows", [99], 2],
+      ["an app that showed version 3", [3], 3],
+      ["an app that showed terms newer than the server knows", [99], 3],
       ["an older app after a yes to version 2", [2, undefined], 2],
     ])("a yes from %s is stored with the terms it showed", async (_label, versions, stored) => {
       harness.exec("delete from cloud_free_model_consent");
@@ -12108,7 +12278,7 @@ describe("ADE Free Models", () => {
       expect([(await chat()).status, fallback.length, inference.length]).toEqual([200, 0, 1]);
     });
 
-    it("every account's minute at Gravity used: the fallback takes the call, and the chat stays there only 10 minutes from the stretch's start; with no room it waits as before", async () => {
+    it("every account's minute at Gravity used: the fallback takes the call, and the chat stays there only 10 minutes from the stretch's start; with the fallback off it waits", async () => {
       const gravityMinuteUsed = () => harness.exec("insert or replace into cloud_request_windows (user_id, bucket, window_start, count) values ('*', 'free_models_all', ?, 550)", Math.floor(clock / 60_000) * 60_000);
       const later = (ms: number) => { clock = NOW + ms; harness.exec("update cloud_free_model_viewers set seen_at = ?", clock); };
       gravityMinuteUsed();
@@ -12123,14 +12293,13 @@ describe("ADE Free Models", () => {
       later(11 * 60_000);
       expect(await (await chat()).text()).toBe(SSE);
       expect([inference.length, fallback.length]).toEqual([1, 2]);
+      // Off, a call with nowhere to go waits for Gravity's next minute, and keeps no place in the account's day.
       gravityMinuteUsed();
-      setting("free_models_fallback_account_daily_usd", "5");
-      harness.exec("update cloud_free_model_spend set micros = 5000000 where user_id = ?", OWNER);
+      setting("free_models_fallback", "off");
       const before = counted();
       const waited = await chat();
       expect([waited.status, waited.headers.get("retry-after") != null, await code(waited)]).toEqual([429, true, "free_models_limit"]);
       expect(fallback).toHaveLength(2);
-      // A call that went to no upstream keeps no place in the account's day, and the meter didn't move.
       expect(counted()).toEqual(before);
     });
 
@@ -12139,83 +12308,165 @@ describe("ADE Free Models", () => {
       ["a stream whose connection fails before its answer", {}, () => { throw new TypeError("network connection lost"); }, 429, "provider_rate_limited", "given back"],
       ["a plain call whose connection fails before its answer", { stream: false }, () => { throw new TypeError("network connection lost"); }, 429, "provider_rate_limited", "kept"],
       ["a plain call whose answer breaks while it is read", { stream: false }, () => new Response(new ReadableStream({ start: (controller) => controller.error(new TypeError("connection reset")) }), { status: 200, headers: { "content-type": "application/json" } }), 424, "free_models_unavailable", "kept"],
-    ])("Gravity busy, %s", async (_label, body, answer, status, errorCode, reservation) => {
+    ])("Gravity busy, %s", async (_label, body, answer, status, errorCode, hold) => {
       fallbackUpstream = answer;
       const response = await chat(body);
       expect([response.status, await code(response), fallback.length]).toEqual([status, errorCode, 1]);
-      // The worst case reserved: the request's bytes as sent and its 32,000 output tokens, at $0.15 and $0.60 a million.
-      const worst = Math.ceil(new TextEncoder().encode(JSON.stringify(fallback[0]!.body)).byteLength * 0.15 + 32_000 * 0.6);
-      expect(heldSpend()).toEqual(reservation === "kept" ? [{ user_id: "*", micros: worst, calls: 1 }, { user_id: OWNER, micros: worst, calls: 1 }] : []);
+      // A kept hold is the account's alone, and no money anyone was billed.
+      expect([spend(), holds()]).toEqual([[], hold === "kept" ? [{ user_id: OWNER, micros: expect.any(Number) }] : []]);
       // Gravity counted the call before its busy answer; the fallback never counts it again.
       expect(counted()).toEqual({ account: 1, all: 1, chat: 1, meter: 1 });
     });
 
-    it("a call the fallback answered keeps its reservation when its count then fails", async () => {
+    it("a call the fallback answered keeps its hold when its count then fails", async () => {
       (harness.env as unknown as Row).FREE_MODELS_FALLBACK = "only";
       setting("free_models_fallback", "only");
       // The count's own write fails, after the upstream answered.
       harness.exec("create trigger count_fails before insert on cloud_free_model_chats begin select raise(abort, 'count failed'); end");
       await chat().then((response) => response.text(), () => undefined);
       expect(fallback).toHaveLength(1);
-      const worst = Math.ceil(new TextEncoder().encode(JSON.stringify(fallback[0]!.body)).byteLength * 0.15 + 32_000 * 0.6);
-      expect(heldSpend()).toEqual([{ user_id: "*", micros: worst, calls: 1 }, { user_id: OWNER, micros: worst, calls: 1 }]);
+      expect([spend(), holds()]).toEqual([[], [{ user_id: OWNER, micros: expect.any(Number) }]]);
     });
 
-    it("two calls at once never both take the last room; a call that ends gives back all but its real cost, and one the fallback refuses gives back all", async () => {
-      // Room for exactly one more worst case on the account's day.
-      harness.insert("cloud_free_model_spend", { day, user_id: OWNER, micros: 1_000_000 - ROOM, calls: 4 });
-      harness.insert("cloud_free_model_spend", { day, user_id: "*", micros: 1_000_000 - ROOM, calls: 4 });
+    const bar = async () => ((await (await fromPerson("GET", "/cloud/account")).json()) as CloudAccountState).freeModels?.usage?.leftPercent;
+    const spent = (micros: number, gravity = 0) =>
+      harness.exec("insert or replace into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) values (?, ?, ?, 1, ?)", day, OWNER, micros, gravity);
+    const SOL = { model: "ade-free/gpt-6.2-sol" };
+
+    it("calls at once never pass the day by more than the calls that had room; a running call doesn't move the bar, and it settles to its real cost", async () => {
+      // One micro left: the first call's hold fills the day.
+      spent(600_000, 399_999);
       let release!: () => void;
       const held = new Promise<void>((resolve) => { release = resolve; });
-      fallbackUpstream = async () => { await held; return fallbackStream(0.000123)(); };
-      const first = chat();
-      const second = chat();
-      // The one with no room waits for Gravity as before: it can answer only after the other took the room.
-      const loser = await Promise.race([first, second]);
+      fallbackUpstream = async () => { await held; return fallbackStream(0.25)(); };
+      const calls = [chat(), chat(), chat()];
+      const loser = await Promise.race(calls);
       expect([loser.status, await code(loser)]).toEqual([429, "provider_rate_limited"]);
-      expect(spend().map((row) => [row.calls, (row.micros as number) > 1_000_000 - ROOM / 2])).toEqual([[5, true], [5, true]]);
+      // What runs is held, not spent.
+      expect([await bar(), holds().length]).toEqual([1, 1]);
       release();
-      const winner = await (await Promise.all([first, second])).find((response) => response.status === 200)!.text();
-      expect(winner).toContain('"cost":0.000123');
-      expect(fallback).toHaveLength(1);
-      // The stream ended: the reservation became the call's reported cost.
-      expect(spend()).toEqual([{ user_id: "*", micros: 1_000_000 - ROOM + 123, calls: 5 }, { user_id: OWNER, micros: 1_000_000 - ROOM + 123, calls: 5 }]);
-      // With room again, a call the fallback refused (down) gives everything back and waits for Gravity as before.
-      setting("free_models_fallback_account_daily_usd", "2");
+      const answers = await Promise.all(calls);
+      expect(await answers.find((response) => response.status === 200)!.text()).toContain('"cost":0.25');
+      expect([answers.map((response) => response.status).sort(), fallback.length, holds()]).toEqual([[200, 429, 429], 1, []]);
+      expect(spend()).toEqual([{ user_id: "*", micros: 250_000, calls: 1 }, { user_id: OWNER, micros: 850_000, calls: 2 }]);
+      expect(await bar()).toBe(0);
+    });
+
+    it("beside a running call, a call holds the most it can cost", async () => {
+      setting("free_models_own_key", "all");
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      fallbackUpstream = async () => { await held; return fallbackStream(0.01)(); };
+      const first = chat(SOL);
+      await vi.waitFor(() => expect(holds()).toHaveLength(1));
+      const others = [chat(SOL), chat(SOL), chat(SOL)];
+      // $1 a day: a usual Sol answer holds 8 cents and the longest 32, so the fourth finds 72 cents held and goes.
+      await vi.waitFor(() => expect(holds()).toHaveLength(4));
+      const fifth = await chat(SOL);
+      expect([fifth.status, await code(fifth), fallback.length]).toEqual([429, "free_models_limit", 4]);
+      release();
+      await Promise.all([first, ...others].map(async (call) => (await call).text()));
+      expect(holds()).toEqual([]);
+    });
+
+    it.each<[string, () => Response, number, number | null]>([
+      ["the upstream's record is there: what it billed", () => Response.json({ data: { total_cost: 0.02 } }), 60_000, 20_000],
+      ["no record yet: it waits", () => new Response("{}", { status: 404 }), 60_000, null],
+      ["no record after ten minutes: it was never billed", () => new Response("{}", { status: 404 }), 11 * 60_000, 0],
+      ["the upstream can't say: it waits", () => new Response("{}", { status: 503 }), 60_000, null],
+    ])("an answer the person stopped is settled later, and only once, when %s", async (_label, record, after, micros) => {
+      fallbackUpstream = () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode('data: {"id":"gen-1","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n')) }), {
+        status: 200, headers: { "content-type": "text/event-stream", "x-generation-id": "gen-1" },
+      });
+      fallbackRecord = record;
+      const reader = (await chat()).body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      // Held, not spent: the bar doesn't move on a guess.
+      expect([spend(), holds().length, await bar()]).toEqual([[], 1, 100]);
+      // Two runs of the cron at once, then one more.
+      for (const runs of [2, 1]) await Promise.all(Array.from({ length: runs }, () => settleStoppedCalls(harness.env, NOW + after, undefined)));
+      expect(spend()).toEqual(micros === null ? [] : [{ user_id: "*", micros, calls: 1 }, { user_id: OWNER, micros, calls: 1 }]);
+      expect(holds()).toHaveLength(micros === null ? 1 : 0);
+    });
+
+    it("past the account's day at Gravity, a call DAEX's key can't take fails at once, never waits, and takes none of everyone's minute", async () => {
+      harness.insert("cloud_sponsored_days", { day, user_id: OWNER, kind: "fm_gravity", count: 2900 });
       fallbackUpstream = () => new Response("{}", { status: 503 });
-      const down = await chat();
-      expect([down.status, await code(down), fallback.length]).toEqual([429, "provider_rate_limited", 2]);
-      expect(spend()).toEqual([{ user_id: "*", micros: 1_000_000 - ROOM + 123, calls: 5 }, { user_id: OWNER, micros: 1_000_000 - ROOM + 123, calls: 5 }]);
-      // A refused key never ends the turn: the call waits for Gravity as before, and nothing is spent.
-      fallbackUpstream = () => new Response(JSON.stringify({ error: { code: 401, message: "No auth credentials found" } }), { status: 401, headers: { "content-type": "application/json" } });
-      const refused = await chat();
-      expect([refused.status, await code(refused), fallback.length]).toEqual([429, "provider_rate_limited", 3]);
-      expect(spend()).toEqual([{ user_id: "*", micros: 1_000_000 - ROOM + 123, calls: 5 }, { user_id: OWNER, micros: 1_000_000 - ROOM + 123, calls: 5 }]);
-      // The owner's "no room left today" mail: never for one account's room, once a day for every account's.
-      // Sent after the answer (`waitUntil`): each call here waits for that work.
-      const chatAndItsWork = async () => {
-        const work: Array<Promise<unknown>> = [];
-        const response = await handleCloudRequest(new Request(`https://directory.test${CHAT}`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${tokens[OWNER]}`, "content-type": "application/json", "x-ade-chat-id": "chat-1", "cf-connecting-ip": MACHINE_IP },
-          body: JSON.stringify({ model: "ade-free/deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }], stream: true }),
-        }), harness.env, (promise) => { work.push(promise); });
-        const answered = [response.status, await code(response)];
-        await Promise.all(work);
-        return answered;
-      };
-      const noRoomMails = () => harness.rows("select alert_key from cloud_owner_alerts where kind = 'free_models_fallback_spend' and alert_key like '%:100'");
-      // Past the 15 minutes the refused key paused the fallback for, the same day.
-      clock = NOW + 16 * 60_000;
+      const response = await chat();
+      expect([response.status, await code(response), response.headers.get("retry-after")]).toEqual([424, "free_models_unavailable", null]);
+      expect(harness.rows("select count from cloud_request_windows where bucket = 'free_models_all'")).toEqual([]);
+    });
+
+    it("a hold nobody settled counts as spent after 15 minutes", async () => {
+      const hold = (age: number) => harness.exec("insert or replace into cloud_free_model_holds (id, day, user_id, micros, created_at) values ('h', ?, ?, 500000, ?)", day, OWNER, NOW - age);
+      hold(14 * 60_000);
+      expect(await bar()).toBe(100);
+      hold(16 * 60_000);
+      expect(await bar()).toBe(50);
+    });
+
+    it("a call on Gravity takes the set share of its price off the bar, and nothing off DAEX's own spend", async () => {
+      upstream = () => new Response(JSON.stringify({ id: "g", object: "chat.completion", choices: [], usage: { prompt_tokens: 2_000_000, completion_tokens: 1_000_000, prompt_tokens_details: { cached_tokens: 1_000_000 } } }), { status: 200, headers: { "content-type": "application/json" } });
+      await (await chat({ stream: false })).text();
+      // A tenth of 1M fresh input at $0.15, 1M cached at $0.003 and 1M output at $0.60.
+      expect(harness.rows("select user_id, micros, gravity_micros from cloud_free_model_spend order by user_id")).toEqual([
+        { user_id: "*", micros: 0, gravity_micros: 75_300 }, { user_id: OWNER, micros: 0, gravity_micros: 75_300 },
+      ]);
+      expect(await bar()).toBe(93);
+      // Stopped before its usage: its request still counts, 30,000 characters as 10,000 tokens at $0.15 and a tenth of that.
+      upstream = () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n')) }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      const reader = (await chat({ messages: [{ role: "user", content: "x".repeat(30_000) }] })).body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      const charged = Number(harness.row("select gravity_micros from cloud_free_model_spend where user_id = ?", OWNER).gravity_micros) - 75_300;
+      expect([charged >= 150, charged < 200]).toEqual([true, true]);
+    });
+
+    it("at 0% every model stops on both upstreams until midnight UTC", async () => {
+      setting("free_models_own_key", "all");
+      upstream = streamed;
+      spent(300_000, 700_000);
+      for (const body of [{}, { model: "ade-free/glm-5.3-flash" }, SOL]) {
+        const response = await chat(body);
+        expect([response.status, await code(response)]).toEqual([403, "free_models_limit"]);
+      }
+      expect([inference, fallback, await bar()]).toEqual([[], [], 0]);
+      clock = Date.parse(`${day}T00:00:00.000Z`) + DAY;
       harness.exec("update cloud_free_model_viewers set seen_at = ?", clock);
-      harness.exec("update cloud_free_model_spend set micros = 2000000 where user_id = ?", OWNER);
-      expect(await chatAndItsWork()).toEqual([429, "provider_rate_limited"]);
-      expect(noRoomMails()).toEqual([]);
-      harness.exec("update cloud_free_model_spend set micros = case user_id when '*' then 20000000 else 0 end");
-      expect(await chatAndItsWork()).toEqual([429, "provider_rate_limited"]);
-      expect(await chatAndItsWork()).toEqual([429, "provider_rate_limited"]);
-      expect(noRoomMails()).toEqual([{ alert_key: `free_models_fallback_spend:${day}:20000000:100` }]);
-      expect(fallback).toHaveLength(3);
+      expect([(await chat()).status, await bar()]).toEqual([200, 100]);
+    });
+
+    it("a model only DAEX's key runs goes there alone, with its images, also after a yes to terms that name only Gravity; off, it is neither listed nor run", async () => {
+      const listed = async () => ((await (await fromPerson("GET", "/cloud/account")).json()) as CloudAccountState).freeModels?.modelIds.map((id) => id.split("/").pop());
+      harness.exec("update cloud_free_model_consent set terms_version = 1");
+      setting("free_models_own_key", "off");
+      const off = await chat(SOL);
+      expect([await listed(), await code(off), fallback.length]).toEqual([["glm-5.3-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"], "free_models_unknown_model", 0]);
+      setting("free_models_own_key", "all");
+      // Muse Ember 1.1 has no host yet: named in the table, offered to nobody.
+      expect(await listed()).toEqual(["glm-5.3-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "gpt-6.1-terra", "gpt-6.2-sol"]);
+      expect(await code(await chat({ model: "ade-free/muse-ember-1.1" }))).toBe("free_models_unknown_model");
+      const answer = await chat({ ...SOL, ...IMAGE_TURN });
+      expect([answer.status, (await answer.text()).includes("[DONE]")]).toEqual([200, true]);
+      const sent = fallback[0]!.body;
+      expect([inference.length, sent.model, (sent.messages as Array<{ content: Array<{ type: string }> }>)[0]!.content[1]!.type]).toEqual([0, "openai/gpt-6.2-sol:floor", "image_url"]);
+      expect(sent.provider).toEqual({ data_collection: "deny", max_price: { prompt: 2, completion: 10 } });
+      // Down, it has nowhere else to go: never Gravity.
+      fallbackUpstream = () => new Response("{}", { status: 503 });
+      expect([(await chat(SOL)).ok, inference.length, holds()]).toEqual([false, 0, []]);
+    });
+
+    it("every account together past the warning amount: one email to the owner a day, and nobody stops", async () => {
+      Object.assign(harness.env, { RESEND_API_KEY: "re_test", CLOUD_ALERT_EMAIL: "owner@example.test" });
+      harness.insert("cloud_free_model_spend", { day, user_id: "*", micros: 20_000_000, calls: 9 });
+      for (const _ of [1, 2]) expect((await (await chat()).text()).includes('"cost":0.000123')).toBe(true);
+      await vi.waitFor(() => expect(harness.rows("select alert_key from cloud_owner_alerts where kind = 'free_models_fallback_spend' and sent_at is not null")).toEqual([{ alert_key: `free_models_fallback_spend:${day}:20000000` }]));
+      expect(harness.net.calls.filter((call) => call.url.includes("resend"))).toHaveLength(1);
+      // A refused key pauses it: the call waits for Gravity, and nothing is held.
+      fallbackUpstream = () => new Response(JSON.stringify({ error: { code: 401, message: "No auth credentials found" } }), { status: 401, headers: { "content-type": "application/json" } });
+      for (const _ of [1, 2]) expect(await code(await chat())).toBe("provider_rate_limited");
+      expect([fallback.length, holds()]).toEqual([3, []]);
     });
   });
 });

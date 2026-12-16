@@ -13,7 +13,10 @@ import type {
 import type { BuiltInBrowserRuntimeStatus } from "../../../../desktop/src/shared/types/builtInBrowserRuntimeStatus";
 // Shared, not main: this is a plain Node process, and a value-import of an
 // Electron-main module would pull `electron` into it.
-import { BUILT_IN_BROWSER_PRESENCE_EXPIRY_MS } from "../../../../desktop/src/shared/types/builtInBrowser";
+import {
+  BUILT_IN_BROWSER_PRESENCE_EXPIRY_MS,
+  normalizeBuiltInBrowserIfNoneMatchCapturedAt,
+} from "../../../../desktop/src/shared/types/builtInBrowser";
 import type {
   BuiltInBrowserRemoteInputEvent,
   BuiltInBrowserRemoteTabFrame,
@@ -181,6 +184,7 @@ export type WorkToolsStateServiceArgs = {
     tabId: string;
     maxWidth: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    ifNoneMatchCapturedAt?: string | null;
   }) => Promise<BuiltInBrowserRemoteTabFrame | null>) | null;
   /** A person's input into one browser tab from another machine (Take control). */
   sendBrowserTabInput?: ((input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }) => Promise<{ ok: boolean }>) | null;
@@ -280,7 +284,12 @@ export type WorkToolsStateService = ToolHoldActions & {
    * or the phone. Each call renews a short watch on the desktop; frames stop a
    * few seconds after the last one. Null when the tab is not on this machine.
    */
-  readBrowserTabFrame(args: { tabId?: unknown; maxWidth?: unknown; viewport?: unknown } | null): Promise<BuiltInBrowserRemoteTabFrame | null>;
+  readBrowserTabFrame(args: {
+    tabId?: unknown;
+    maxWidth?: unknown;
+    viewport?: unknown;
+    ifNoneMatchCapturedAt?: unknown;
+  } | null): Promise<BuiltInBrowserRemoteTabFrame | null>;
   /** A person's click, scroll or typing into a browser tab from another machine. */
   sendBrowserTabInput(args: { tabId?: unknown; event?: unknown } | null): Promise<{ ok: boolean }>;
   /**
@@ -996,11 +1005,13 @@ export function createWorkToolsStateService(
       // Only a well-formed viewport goes on to the desktop; without one the
       // desktop drops any phone-size layout this watch put on the tab.
       const viewport = normalizeBuiltInBrowserRemoteViewport(input?.viewport);
+      const ifNoneMatchCapturedAt = normalizeBuiltInBrowserIfNoneMatchCapturedAt(input?.ifNoneMatchCapturedAt);
       try {
         return await reader({
           tabId,
           maxWidth: Number.isFinite(maxWidth) && maxWidth > 0 ? Math.min(1_920, Math.round(maxWidth)) : null,
           ...(viewport ? { viewport } : {}),
+          ...(ifNoneMatchCapturedAt ? { ifNoneMatchCapturedAt } : {}),
         });
       } catch (error) {
         if (error instanceof DesktopBridgeUnavailableError) return null;

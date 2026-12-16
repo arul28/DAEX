@@ -6,11 +6,13 @@ import type {
   AndroidUiSnapshot,
   AndroidUiTreeSource,
 } from "../../../shared/types/androidEmulator";
+import { recordCuaFallback } from "../analytics/cuaProductAnalytics";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage, sleep } from "../shared/utils";
+import { createAndroidUiReaders } from "./androidUiReader";
 import { dumpWithAndroidCli, locateAndroidCli } from "./androidCli";
 import { readAndroidForeground } from "./androidDeviceSettings";
-import { runAdbOutput, runDeviceScript, type BootedDevice } from "./androidDeviceShell";
+import { runDeviceScript, type BootedDevice } from "./androidDeviceShell";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import {
   describeElementQuery,
@@ -22,18 +24,19 @@ import {
 import { BRAND } from "../../../shared/brand";
 
 /*
- * The lane's UI tree: read with Google's Android CLI (`android layout`) when
- * it is installed, else with `uiautomator dump`, cached for a moment, and
- * searched by the element verbs.
+ * Read the active window directly over a resident UiAutomation pipe.
+ * Keep the CLI and uiautomator dump for images without a working reader.
  *
  * Node built-ins and relative imports only, so it runs under `tsx`.
  */
 
 /** A cached UI tree serves this long, while no input came and the focused window is the same. */
 const UI_CACHE_TTL_MS = 5_000;
-const UI_DUMP_TIMEOUT_MS = 30_000;
-/** After a failed `android layout`, uiautomator serves for this long before the CLI is tried again. */
-const ANDROID_CLI_RETRY_MS = 60_000;
+const UI_DUMP_TIMEOUT_MS = 6_000;
+// A cold CLI may have just finished unpacking or installing instrumentation.
+// Let the next uncached read retry instead of pinning a busy UI to idle dumps.
+const ANDROID_CLI_RETRY_MS = 3_000;
+const ANDROID_CLI_BACKOFF_MS = 60_000;
 /** The package of the server `android layout` installs and leaves running on the device. */
 const ANDROID_CLI_LAYOUT_PACKAGE = "com.android.cli.interact.instrumentation";
 
@@ -42,7 +45,7 @@ function isKilled(text: string): boolean {
   return /^\s*Killed\s*$/mu.test(text);
 }
 
-/** The XML a `uiautomator dump /dev/tty` printed, without its trailing status line. */
+/** Extract the XML independently of tool messages on the same stream. */
 function extractUiXml(text: string): string | null {
   const start = text.indexOf("<?xml");
   const end = text.lastIndexOf("</hierarchy>");
@@ -53,6 +56,7 @@ function extractUiXml(text: string): string | null {
 type UiCacheEntry = { at: number; window: string | null; snapshot: AndroidUiSnapshot };
 
 export type AndroidUiSnapshotDeps = {
+  isTesting: (laneId: string) => boolean;
   requireBooted: (laneId: string) => Promise<BootedDevice>;
   /** The SDK root, or a throw when there is none. */
   sdkRoot: () => Promise<string>;
@@ -72,7 +76,17 @@ type AndroidElementFound = {
 export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   const { signal, logger, now } = deps;
   const cache = new Map<string, UiCacheEntry>();
-  const androidCliFailedAt = new Map<string, number>();
+  const readers = createAndroidUiReaders(signal);
+  // A read begun before a release or input cannot repopulate its old cache.
+  const generations = new Map<string, symbol>();
+  const invalidate = (laneId: string) => {
+    generations.delete(laneId);
+    cache.delete(laneId);
+  };
+  const assertAvailable = (laneId: string) => {
+    if (deps.isTesting(laneId)) throw new AndroidEmulatorFailure("ANDROID_TESTS_RUNNING", "Instrumentation tests are using UI automation on this emulator.");
+  };
+  const retryCliAfter = new Map<string, number>();
 
   /**
    * Stops the Android CLI's layout server (`android layout` leaves it running
@@ -81,28 +95,28 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
    * `android layout` starts it again.
    */
   const stopAndroidCliServer = async (booted: BootedDevice) => {
-    await runDeviceScript(booted, `am force-stop ${ANDROID_CLI_LAYOUT_PACKAGE}`, { timeoutMs: 10_000, signal }).catch(() => null);
+    await runDeviceScript(booted, `am force-stop ${ANDROID_CLI_LAYOUT_PACKAGE}`, { timeoutMs: 1_000, signal }).catch(() => null);
   };
 
   const dumpWithUiautomator = async (booted: BootedDevice): Promise<ParsedUiTree> => {
+    // Share one deadline across the dump and any instrumentation reconnect.
+    const deadline = Date.now() + UI_DUMP_TIMEOUT_MS;
+    const remaining = () => Math.max(1, deadline - Date.now());
     let lastText = "";
     let freedCliServer = false;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (attempt > 0) await sleep(500);
-      const direct = await runAdbOutput(booted, ["exec-out", "uiautomator", "dump", "/dev/tty"], { timeoutMs: UI_DUMP_TIMEOUT_MS, signal });
-      lastText = direct.text;
-      let xml = extractUiXml(lastText);
-      if (!xml && !/idle state/iu.test(lastText) && !isKilled(lastText)) {
-        // Some images cannot write to /dev/tty: write a file and read it back.
-        const viaFile = await runDeviceScript(
-          booted,
-          "uiautomator dump /data/local/tmp/ade-ui.xml >/dev/null && cat /data/local/tmp/ade-ui.xml",
-          { timeoutMs: UI_DUMP_TIMEOUT_MS, signal },
-        );
-        lastText = viaFile.text;
-        xml = extractUiXml(viaFile.stdout);
-      }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await sleep(150);
+      // A headless device has no controlling tty. Dump once to a private
+      // file and read it in the same shell, even with concurrent observers.
+      const dump = await runDeviceScript(booted, [
+        'file=$(mktemp /data/local/tmp/ade-ui.XXXXXX) || exit 1',
+        `trap 'rm -f "$file"' EXIT`,
+        'uiautomator dump "$file" >/dev/null && cat "$file"',
+      ].join("; "), { timeoutMs: remaining(), signal });
+      lastText = dump.text;
+      const xml = extractUiXml(dump.stdout);
       if (xml) return parseUiautomatorXml(xml);
+      if (/idle state/iu.test(lastText)) break;
       if (isKilled(lastText) && !freedCliServer) {
         // Another UiAutomation client holds the device: most often the CLI's layout server.
         freedCliServer = true;
@@ -123,19 +137,40 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     );
   };
 
+  const geometry = (tree: ParsedUiTree) => ({
+    screenshotScale: 1, coordinateSpace: "device pixels", truncated: false, totalCount: tree.elements.length,
+  });
+
   const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot> => {
+    const generation = generations.get(laneId) ?? Symbol();
+    generations.set(laneId, generation);
     const booted = await deps.requireBooted(laneId);
-    const foreground = await readAndroidForeground(booted, signal);
+    const startedAt = Date.now();
+    assertAvailable(laneId);
+    const live = await readers.read(laneId, booted);
+    assertAvailable(laneId);
+    signal.throwIfAborted();
+    if (live) {
+      invalidate(laneId);
+      // The root belongs to the active window. No dumpsys or cache reuse
+      // is needed, even for an element action immediately after input.
+      return {
+        laneId, source: "ui-automation", capturedAt: now().toISOString(),
+        durationMs: Date.now() - startedAt, cached: false,
+        foregroundPackage: live.elements[0]?.packageName ?? null, ...geometry(live), ...live,
+      };
+    }
+    const foreground = await readAndroidForeground(booted, signal, 4_000);
+    assertAvailable(laneId);
     const cached = cache.get(laneId);
-    if (!options.fresh && cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.window === foreground.window) {
+    if (!options.fresh && foreground.window && foreground.window !== "null" && cached && Date.now() - cached.at < UI_CACHE_TTL_MS && cached.window === foreground.window) {
       return { ...cached.snapshot, cached: true };
     }
-    const startedAt = Date.now();
     let tree: ParsedUiTree | null = null;
     let source: AndroidUiTreeSource = "uiautomator";
-    if (Date.now() - (androidCliFailedAt.get(booted.serial) ?? 0) > ANDROID_CLI_RETRY_MS) {
+    if (Date.now() >= (retryCliAfter.get(booted.serial) ?? 0)) {
       const root = await deps.sdkRoot().catch(() => null);
-      const cli = root ? await locateAndroidCli({ sdkRoot: root, env: deps.env, platform: deps.platform, forLayout: true }) : null;
+      const cli = root ? await locateAndroidCli({ sdkRoot: root, env: deps.env, platform: deps.platform, forLayout: true, wait: false }) : null;
       if (cli && root) {
         try {
           try {
@@ -147,14 +182,16 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
               throw error;
             }
             await stopAndroidCliServer(booted);
-            tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal, timeoutMs: 8_000 });
+            tree = await dumpWithAndroidCli(booted, cli.path, root, { env: deps.env, signal, timeoutMs: 2_500 });
           }
-          androidCliFailedAt.delete(booted.serial);
+          retryCliAfter.delete(booted.serial);
           source = "android-cli";
         } catch (error) {
           if (signal.aborted) throw error;
-          androidCliFailedAt.set(booted.serial, Date.now());
-          logger?.warn("android.ui_tree_cli_failed", { laneId, serial: booted.serial, elapsedMs: Date.now() - startedAt, error: getErrorMessage(error) });
+          const backoff = retryCliAfter.has(booted.serial) ? ANDROID_CLI_BACKOFF_MS : ANDROID_CLI_RETRY_MS;
+          retryCliAfter.set(booted.serial, Date.now() + backoff);
+          recordCuaFallback({ surface: "android", backend: "android_cli", kind: "tree", reason: "cua_layout_failed" });
+          logger?.warn("android.ui_tree_cli_failed", { elapsedMs: Date.now() - startedAt });
           // Its server can still hold UI automation; free it for uiautomator.
           await stopAndroidCliServer(booted);
         }
@@ -170,9 +207,13 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       width: tree.width,
       height: tree.height,
       foregroundPackage: foreground.foregroundPackage,
+      ...geometry(tree),
       elements: tree.elements,
     };
-    cache.set(laneId, { at: Date.now(), window: foreground.window, snapshot: result });
+    assertAvailable(laneId);
+    if (generation === generations.get(laneId)) {
+      cache.set(laneId, { at: Date.now(), window: foreground.window, snapshot: result });
+    }
     return result;
   };
 
@@ -205,17 +246,16 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
   return {
     snapshot,
     find,
+    warm(laneId: string, device: BootedDevice) {
+      if (!deps.isTesting(laneId)) void readers.read(laneId, device).catch(() => null);
+    },
+    async release(laneId: string) {
+      invalidate(laneId);
+      await readers.release(laneId);
+    },
 
     /** Anything that changes the screen ends the lane's cached tree. */
-    invalidate(laneId: string): void {
-      cache.delete(laneId);
-    },
-
-    /** The size of the lane's cached tree, when there is one. */
-    cachedSize(laneId: string): { width: number; height: number } | null {
-      const cached = cache.get(laneId)?.snapshot;
-      return cached?.width && cached.height ? { width: cached.width, height: cached.height } : null;
-    },
+    invalidate,
 
     /** Machine capability. Per-device fallback is reported on each snapshot. */
     async source(sdk: AndroidSdkStatus, adb: boolean): Promise<{
@@ -226,14 +266,16 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
         ? await locateAndroidCli({ sdkRoot: sdk.root, env: deps.env, platform: deps.platform, wait: false }).catch(() => null)
         : null;
       return {
-        uiTree: adb ? (cli ? "android-cli" : "uiautomator") : null,
+        uiTree: adb ? "ui-automation" : null,
         androidCli: cli ? { path: cli.path, version: cli.version } : null,
       };
     },
 
-    clear(): void {
+    async clear() {
+      await readers.clear();
+      generations.clear();
       cache.clear();
-      androidCliFailedAt.clear();
+      retryCliAfter.clear();
     },
   };
 }

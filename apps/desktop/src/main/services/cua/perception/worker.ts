@@ -134,7 +134,9 @@ export class PerceptionWorker {
     this.tail = result.then(reply => {
       // A missing helper, disabled PowerShell or missing language pack
       // must not trigger a process launch on every frame.
-      if (!this.worker && reply.reason === "unavailable" && Date.now() >= this.retryAfter) this.retryAfter = Date.now() + 60_000;
+      if (!this.worker && (reply.reason === "unavailable" || reply.reason === "timeout") && Date.now() >= this.retryAfter) {
+        this.retryAfter = Date.now() + 60_000;
+      }
     });
     return result;
   }

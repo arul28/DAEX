@@ -261,6 +261,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
     release release-display request-lease resolution reveal screenshot scroll setup show snapshot start
     status stop stream stream-status take-over takeover tap type type-text wait wait-for windows`));
   add(["android"], ANDROID_VERBS);
+  add(["copilot", "co-pilot"], words("arrow clear click cursor do help look press ring ripple scroll start status stop type"));
   add(["browser"], [...words(`
     actions activate approve-origin attach authorize claim clear-selection close close-tab connect detach
     dev-server dev-servers devservers disconnect eval evaluate exec go hand-off handoff help inspect
@@ -307,7 +308,7 @@ function buildCommandFamilyVerbs(): ReadonlyMap<string, ReadonlySet<string>> {
   add(["jira"], words(`
     help status connect disconnect projects list issues issue view show create edit comment transition assign
     label unlabel`));
-  add(["machines"], words("connect forget get info list ls reconnect remove rename repair rm show unforget unhide view"));
+  add(["machines"], words("connect forget get info list ls reconnect remove rename repair rm share-screen show unforget unhide view"));
   add(["sync"], words("devices help list-devices name pair-device refresh refresh-discovery security status web web-pair webclient"));
   add(["sync security"], words("status show get require-dpop dpop"));
   add(["projects"], words("add clone delete inspect list ls prune register remove retry rm touch"));

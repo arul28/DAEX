@@ -37,6 +37,7 @@ import {
   macDesktopDisplayName,
   type MacDesktopInputResult,
   type MacDesktopMoveArgs,
+  type MacDesktopPointerButtonArgs,
   type MacDesktopAppLeftOpen,
   type MacDesktopClaimArgs,
   type MacDesktopClickArgs,
@@ -105,6 +106,7 @@ import type {
 import { resolveAdeSigningState, resolveMacDesktopDriverBinary } from "../native/nativeHelperPaths";
 import { normalizeBrowserUrl } from "../builtInBrowser/builtInBrowserNavigation";
 import {
+  MAC_DESKTOP_DRIVER_OPS,
   MAC_DESKTOP_DRIVER_RETIRED_REASON,
   MacDesktopDriverError,
   type MacDesktopDriverClient,
@@ -121,6 +123,7 @@ import {
 } from "./macDesktopOwnership";
 import { createMacDesktopObservations, MacDesktopObservationError } from "./macDesktopObservations";
 import { createMacDesktopInput } from "./macDesktopInput";
+import { createMacDesktopFrameRings, type MacDesktopFrameRings } from "./macDesktopFrameRings";
 import { createMacDesktopDriverLifecycle, type MacDesktopDriverLifecycle } from "./macDesktopDriverLifecycle";
 import { createMacDesktopRecording, readCaptureBytes } from "./macDesktopRecording";
 import { createMacDesktopHandoff, MAC_DESKTOP_HANDOFF_FILE } from "./macDesktopHandoff";
@@ -402,6 +405,17 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    */
   noteStreamActivity(laneId: string): void;
   /**
+   * Adaptive rate cap from a constrained remote sync subscription. Clearing
+   * (`null`) restores full capture/encoder cadence when no other cap applies.
+   */
+  setStreamRateCap(
+    laneId: string,
+    ownerId: string,
+    cap: { fps?: number | null; bitrateKbps?: number | null } | null,
+  ): void;
+  /** Asks the lane's running encoder for an immediate IDR (used on sync recovery). */
+  requestStreamKeyframe(laneId: string): void;
+  /**
    * Linux only: the environment that puts a process's windows on the lane's
    * screen, for an app ADE starts in a terminal (App Control). `start` brings
    * the screen up first when it is not running; without it, a lane with no
@@ -428,9 +442,29 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    * null; the caller says how to ask for the main desktop instead.
    */
   openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null; remoteDebugging?: boolean }): Promise<LaneScreenOpenResult | null>;
+  /**
+   * Machine Desktop only (`machineDesktopHost.ts`): `start` at one exact first
+   * size instead of a preset, through the same path a restart's restore takes.
+   * The size is not saved as the resolution preference, and a display that is
+   * already running keeps its size (nothing is torn down to resize it).
+   * `unattended`: nobody is at the computer, so a Windows private start that
+   * would wait for a sign-in there refuses with `WINDOWS_DESKTOP_SETUP_REQUIRED`.
+   * Host-local and in-process: no action, IPC or RPC surface reaches it.
+   */
+  startWithInitialSize?(
+    args: MacDesktopStartArgs,
+    size: { width: number; height: number },
+    opts?: { unattended?: boolean },
+  ): Promise<MacDesktopStatus>;
   readonly resolutionSettingKey: string;
   setResolution(preset: MacDesktopResolutionPreset): void;
   getResolution(): MacDesktopResolutionPreset;
+  /**
+   * Mac and Windows seats: each lane screen's always-on frame ring (settle,
+   * effect, motion summary) and its watches, which check a predicate only
+   * after the screen moved and so cost nothing while it is still. Host-local.
+   */
+  readonly frameRings: MacDesktopFrameRings;
 };
 
 export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): MacDesktopRuntimeService {
@@ -582,6 +616,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   let lastWindowsDesktopStatus: WindowsDesktopStatus | null = null;
   let windowsLongOperationInFlight = 0;
 
+  const lastClose = new Map<string, MacDesktopDisplayDestroyedReason>();
   /**
    * The persistent record of what happened to each lane's display.
    *
@@ -592,6 +627,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   const logEvent = (payload: MacDesktopEventPayload): void => {
     switch (payload.type) {
       case "display-created":
+        lastClose.delete(payload.display.laneId);
         deps.logger.info("mac_desktop.display_created", {
           laneId: payload.display.laneId,
           displayId: payload.display.displayId,
@@ -601,6 +637,8 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         });
         return;
       case "display-destroyed":
+        lastClose.set(payload.laneId, payload.reason);
+        if (lastClose.size > 512) lastClose.delete(lastClose.keys().next().value!);
         streamAudience.delete(payload.laneId);
         deps.logger[payload.reason === "driver_lost" ? "warn" : "info"]("mac_desktop.display_destroyed", {
           laneId: payload.laneId,
@@ -719,9 +757,14 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   const requireDisplay = (laneId: string): MacDesktopDisplay => {
     const display = ownership.getDisplay(laneId);
     if (!display) {
+      const reason = lastClose.get(laneId);
+      const explanation = reason === "idle" ? " It closed after an idle timeout."
+        : reason === "driver_lost" ? " The driver or window server ended it."
+        : reason === "lane_removed" ? " Its lane was removed."
+        : reason ? " It was explicitly stopped." : "";
       throw new MacDesktopError(
         "MAC_DESKTOP_NO_DISPLAY",
-        `Lane ${laneId} has no ${productName} screen. Start one first.`,
+        `Lane ${laneId} has no ${productName} screen.${explanation} Run ${BRAND.CLI} screen start --text.`,
       );
     }
     return display;
@@ -813,6 +856,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   });
 
   const input = createMacDesktopInput({
+    activeProvider,
     now,
     logger: deps.logger,
     platform: seatPlatform,
@@ -835,6 +879,23 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       markFeatureFound("private-desktop");
     },
   });
+  // The frame rings sample through the running helper only: a ring never
+  // starts one, and a Linux seat (no `frame.sample`) gets none.
+  const frameRings = createMacDesktopFrameRings({
+    logger: deps.logger,
+    now,
+    hasDisplay: (laneId) => seatSupported && !isLinuxSeat && ownership.hasDisplay(laneId),
+    requestSample: (laneId, full) => driverLifecycle.activeClient()?.request(
+      MAC_DESKTOP_DRIVER_OPS.frameSample, { laneId, full }, { timeoutMs: 5_000 },
+    ) ?? null,
+    observe: (laneId) => input.observe({ laneId, limit: 400, background: true }),
+  });
+  /** Marks the ring before an action, so its effect is measured from the tiles. */
+  const markAction = (args: { laneId?: string | null }, label: string) => {
+    const laneId = args.laneId?.trim();
+    if (laneId) frameRings.mark(laneId, label);
+  };
+
   // The takeover fast path on the stream server goes straight to the input
   // module; bound here because input is built after streaming.
   streamingDeps.postRealInput = (args) => input.postRealInput(args);
@@ -1032,6 +1093,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     const liveRecording = recordings.get(laneId);
     streaming.forgetLane(laneId);
     observations.forgetLane(laneId);
+    frameRings.forgetLane(laneId);
     leases.releaseLane(laneId);
     recording.forgetLane(laneId);
     ownership.removeDisplay(laneId);
@@ -1211,6 +1273,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       permissions: driverLifecycle.permissions,
       displayMode: seatSupported ? driverLifecycle.displayMode : "unavailable",
       display,
+      ...(!display && laneId && lastClose.has(laneId) ? { lastCloseReason: lastClose.get(laneId) } : {}),
       windows,
       lease: laneId ? leases.get(laneId) : null,
       stream: streamStatus && streamStatus.running
@@ -1500,6 +1563,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       streaming.forgetLane(laneId);
       recording.forgetLane(laneId);
       observations.forgetLane(laneId);
+      frameRings.forgetLane(laneId);
       leases.releaseLane(laneId);
       let releasedWindows = ownership.windowCount(laneId);
       // The helper quits the app instances this lane launched before the
@@ -1626,9 +1690,8 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       if (!seatSupported) return await buildStatus(args);
       // A long Windows op serializes the helper; do not queue a bring-up or a
       // health ping behind it. Answer from the state we already have.
-      if (windowsLongOperationInFlight > 0) return await buildStatus(args);
+      if (windowsLongOperationInFlight > 0 || args.startDriver === false) return await buildStatus(args);
       if (!driverLifecycle.hasDriver()) {
-        if (args.startDriver === false) return await buildStatus(args);
         // Bring the helper up on the first read so the health card is real
         // rather than a permanent "starting". A failure to start is health,
         // not an exception.
@@ -1763,6 +1826,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           command: null,
           needsUser: false,
           message: "Everything a Linux lane screen needs is installed.",
+          browserMissing: false,
         };
       }
       if (!args.allowPrompt) {
@@ -1776,6 +1840,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
             command: null,
             needsUser: true,
             message: LINUX_DESKTOP_ENCODER_MESSAGE,
+            browserMissing: false,
           };
         }
         const command = linuxDesktopInstallCommand(installable, browserMissing);
@@ -1785,6 +1850,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           alreadyInstalled: false,
           command,
           needsUser: false,
+          browserMissing,
           message: `Missing: ${names.join(", ")}. Run ${BRAND.CLI} screen setup --allow-prompt to install, or on this machine: ${command}${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
         };
       }
@@ -1939,31 +2005,43 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
 
     async observe(args: MacDesktopObserveArgs): Promise<MacDesktopObservation> {
       assertSupported();
-      return await input.observe(args);
+      // An agent reading the screen is about to act on it: warm its ring,
+      // and again once the read has started the helper (a cold helper gives
+      // the first touch nothing to sample).
+      const laneId = args.laneId.trim();
+      frameRings.touch(laneId);
+      const observation = await input.observe(args);
+      frameRings.touch(laneId);
+      return observation;
     },
 
     async click(args: MacDesktopClickArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "click");
       return await input.click(args);
     },
 
     async type(args: MacDesktopTypeArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "type");
       return await input.type(args);
     },
 
     async press(args: MacDesktopPressArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "press");
       return await input.press(args);
     },
 
     async scroll(args: MacDesktopScrollArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "scroll");
       return await input.scroll(args);
     },
 
     async drag(args: MacDesktopDragArgs): Promise<MacDesktopInputResult> {
       assertSupported();
+      markAction(args, "drag");
       return await input.drag(args);
     },
 
@@ -1975,6 +2053,11 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     async move(args: MacDesktopMoveArgs): Promise<MacDesktopInputResult> {
       assertSupported();
       return await input.move(args);
+    },
+
+    async pointerButton(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult> {
+      assertSupported();
+      return await input.pointerButton(args);
     },
 
     async wait(args: MacDesktopWaitArgs): Promise<MacDesktopWaitResult> {
@@ -2173,6 +2256,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         sweepTimer = null;
       }
       streaming.dispose();
+      frameRings.dispose();
       driverLifecycle.dispose();
       ownership.clear();
       linuxLaunchEnvs.clear();
@@ -2198,6 +2282,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   }
 
   return Object.assign(api, {
+    frameRings,
     /**
      * Stops the owner's screen when nothing on it is in use (no window open,
      * nobody watching, no recording, no input lease) and it is past its idle
@@ -2288,6 +2373,20 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       if (!trimmed || !seatSupported) return;
       streamServer.noteActivity(trimmed);
     },
+    setStreamRateCap(
+      laneId: string,
+      ownerId: string,
+      cap: { fps?: number | null; bitrateKbps?: number | null } | null,
+    ): void {
+      const trimmed = laneId?.trim();
+      if (!trimmed || !seatSupported) return;
+      streamServer.setRemoteRateCap(trimmed, ownerId, cap);
+    },
+    requestStreamKeyframe(laneId: string): void {
+      const trimmed = laneId?.trim();
+      if (!trimmed || !seatSupported) return;
+      streamServer.requestKeyframe(trimmed);
+    },
     async startStreamForSubscription(args: {
       laneId: string;
       subscriptionId: string;
@@ -2368,6 +2467,32 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           ? { devToolsProfileDir: opened.profileDir }
           : {}),
       };
+    },
+    /** See {@link MacDesktopRuntimeService.startWithInitialSize}. */
+    async startWithInitialSize(
+      args: MacDesktopStartArgs,
+      size: { width: number; height: number },
+      opts: { unattended?: boolean } = {},
+    ): Promise<MacDesktopStatus> {
+      assertSupported();
+      const { width, height } = size;
+      // Every seat's create takes this range (Windows' helper clamps to it).
+      if (!Number.isInteger(width) || !Number.isInteger(height) || width < 640 || height < 480 || width > 3840 || height > 2160) {
+        throw new MacDesktopError("MAC_DESKTOP_INVALID_SIZE", "A first size must be whole points from 640x480 to 3840x2160.");
+      }
+      const laneId = args.laneId.trim();
+      // The same join as `start`: a second caller gets the display being made.
+      const tail = lifecycleTails.get(laneId);
+      if (tail?.kind === "start") return await (tail.done as Promise<MacDesktopStatus>);
+      try {
+        // No preset, so nothing is saved as the preference and a live display is kept.
+        return await runLifecycle(laneId, "start", () => startInternal({ ...args, resolution: null }, { width, height }, opts));
+      } catch (error) {
+        if (error instanceof MacDesktopError && error.code === UNATTENDED_SIGN_IN_CODE) {
+          throw new MacDesktopError(WINDOWS_DESKTOP_SETUP_REQUIRED_CODE, "This PC's private screen needs a sign-in at the PC first.");
+        }
+        throw error;
+      }
     },
     noteLaneScreenUse(laneId: string): void {
       const trimmed = laneId?.trim();

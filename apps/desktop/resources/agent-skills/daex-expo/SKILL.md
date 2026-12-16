@@ -25,6 +25,8 @@ iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
 previews and install links run in a lane. The starter has a placeholder icon
 and `ITSAppUsesNonExemptEncryption: false`, so the release check passes.
 
+For simulator goals use `daex apple do "<goal>"` (see daex-apple/references/guide.md).
+
 ## Make a new app
 
 When the person asks for an Expo app (or a SwiftUI app), write the bundled
@@ -98,6 +100,12 @@ tap it in DAEX Mobile with Relay enabled. Keep the link private. On a Mac
 this also previews on the simulator. On Windows and Linux the CLI starts
 Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
 and Metro. Close the relay with `daex apple expo-tunnel-stop`.
+Expo Go on a real iPhone opens a relayed app only when this computer's Expo CLI
+and Expo Go are signed in to the same Expo account; the plan's step says
+to run `npx expo login --browser` first when the CLI isn't. If the phone shows an
+error after a pick, fix that error (sign-in, packages, a restart) and run the
+same steps again. Never plan with `--ask` again for it: that re-asks a choice
+the person already made.
 While a preview runs, the person can publish the link themselves: **Open on
 this iPhone** in DAEX Mobile or **Send to my iPhone** in the desktop iOS tool.
 You never get that link. On a Mac, leave a plain preview running instead of

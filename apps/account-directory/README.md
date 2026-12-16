@@ -1000,7 +1000,17 @@ least 30 days old, one free plan per GitHub account).
   fingerprint). The free-unlock Checkout takes cards only, asks for 3D Secure
   (`request_three_d_secure=any`), and the webhook reads the fingerprint from
   the SetupIntent. A used or blocked card is refused, detached from the
-  customer, and alerts the owner. Paid plans take any card.
+  customer, and alerts the owner. Paid plans take any card. A completion that
+  never came is found by the Stripe backstop (`stripeBackstop.ts`, hourly, for
+  three days after the card page opened) with the webhook's own code. Each
+  outcome is a log line and an `ade_cloud_free_plan` step: `card_unlocked`,
+  `card_refused`, `card_unlock_incomplete`, `card_unlock_not_succeeded`.
+- **The GitHub age check** asks GitHub's public `GET /user/{id}` for a
+  Clerk-verified GitHub with no App grant, unless a stored age already proves
+  it: GitHub gives ids out in order, so an id at or below one made 30 days ago
+  is old enough. A failed check waits as `github_checking`, is logged with
+  GitHub's status and `x-ratelimit-remaining`, and is settled again by the
+  cron (minute 1 of every ten, `retryGithubChecks`).
 - **Rate limits.** 10 new computers an hour per account (creates, moves,
   copies, launches, automations) and 15 launch starts an hour. Over it: 429
   `rate_limited`.
@@ -1245,8 +1255,14 @@ every rule: `docs/features/ade-cloud/README.md` (DAEX Free Models).
 
 Minute budgets (`takeRequest`): `free_models` 50 per account,
 `free_models_all` 550 for every account together, `free_models_seen` 60 for
-`consent` and `seen`. A UTC day: 2,900 calls per account (`fm_request` in
-`cloud_sponsored_days`).
+`consent` and `seen`. A UTC day: one bar per account in dollars of model cost
+(`src/cloud/freeModelsBar.ts`, migration `0123`), the same on every plan and
+for every model. 100% is `free_models_fallback_account_daily_usd` (default
+$3); a call on DAEX's own key takes its real cost, a call on Gravity
+`free_models_gravity_weight_pct` (default 10) percent of what its tokens would
+have cost. Clients get `usage` (`leftPercent`, `resetsAt`), never money.
+Past 2,900 calls at Gravity (`fm_gravity` in `cloud_sponsored_days`, under
+Gravity's own 3,000) the account's calls go to DAEX's key.
 
 Configuration: the secret `GRAVITY_INFERENCE_KEY` (Gravity's `gr_inf_` key,
 `wrangler secret put GRAVITY_INFERENCE_KEY [--env production]`; also needs
@@ -1257,24 +1273,27 @@ off, `testers`, `all`), `GRAVITY_INFERENCE_COUNTRIES` (default `US,CA`) and
 Missing any key, the account state leaves `freeModels` out and the routes
 answer `free_models_off`.
 
-The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
-serves `deepseek-v4.1-flash` only, and only for an account whose yes is to
+DAEX's own key (`src/cloud/freeModelsFallback.ts`, migration `0090`) runs
+GPT-6.1 Terra and GPT-6.2 Sol, which Gravity doesn't host, for the accounts
+the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`).
+It is also the paid fallback of the models Gravity hosts: only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
-`glm-5.3-flash` call Gravity refuses, or an older yes's, gets the
+call Gravity refuses under an older yes gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
 stretch), any refusal there sends the call on to Gravity; after Gravity
 couldn't answer the call (its capacity, a call still uncovered after the
-server's card request, unreachable, or a 5xx), only a refusal of the request
+server's card request, unreachable or no stream within 60 s, a 5xx, a limit
+of its own, DAEX's key refused, or a model it dropped), only a refusal of the request
 itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 `FREE_MODELS_FALLBACK` (the highest the instant `free_models_fallback`
 setting may go: unset or `off` is a hard off, then `on`, then `only`, which
-sends every call it serves there first). Its spend is bounded a
-UTC day by the instant settings `free_models_fallback_daily_usd` (every
-account, default $20) and `free_models_fallback_account_daily_usd` (one
-account, default $5), kept in `cloud_free_model_spend`. It is not part of
-the month's cost estimate; the daily report has its own line.
+sends every call it serves there first). Its spend is bounded by each
+account's bar, kept in `cloud_free_model_spend` with running calls held in
+`cloud_free_model_holds`; nothing bounds every account together. Past
+`free_models_fallback_daily_usd` (default $20) in a UTC day the owner gets one
+email. It is not part of the month's cost estimate; the daily report has its own line.
 
 ## The account lane index
 
@@ -1547,7 +1566,7 @@ token only. The refresh token and the client secret never leave the Worker.
 | Route | Who calls it | What it does |
 | --- | --- | --- |
 | `POST /github/app/sign-in` | desktop, CLI, web, phone | Starts a connect and returns the GitHub URL and its `connectMode` (below). 10 per account per 10 minutes. |
-| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 10 minutes), exchanges the code, then asks the person to confirm (`POST`). Desktop and CLI get a page; the phone gets `ade://github/connected?signIn&status[&setup]`; the web gets its `returnTo` with `githubSignIn`, `status` and `setup`. |
+| `GET /github/app/callback` | the browser, from GitHub | Spends the state (once, 60 minutes), exchanges the code, then asks the person to confirm (`POST`, 10 minutes), unless the GitHub user is the one Clerk verified for the account (below). Desktop and CLI get a page; the phone gets `ade://github/connected?signIn&status[&setup]`; the web gets its `returnTo` with `githubSignIn`, `status` and `setup`. |
 | `GET /github/app/sign-in/:id` | the client that started it | `pending`, `done`, `failed` or `expired`, with `setupAction` and `connectMode`. Another account gets 404. |
 | `POST /github/app/token` | every signed-in client | The access token and `useForSec`. Renews it when due. 120 per account per hour. |
 | `GET /github/app/status` | every signed-in client | Connected or not, the state, and the GitHub login. No token. |
@@ -1565,7 +1584,7 @@ Which GitHub page a connect opens (`connectMode`):
   repositories the App is installed on, so a sign-in alone left new accounts
   with none (the "connected, then 404" trap). GitHub takes no PKCE on this
   page, so the code is exchanged with neither a verifier nor a
-  `redirect_uri`. The state, its 10 minutes, the constant-time redirect check
+  `redirect_uri`. The state, its 60 minutes, the constant-time redirect check
   and the confirm page stay the same.
 - `oauth_reauth`: the sign-in alone (`/login/oauth/authorize`, PKCE S256),
   when the account's grant already reaches an installation.
@@ -1590,6 +1609,12 @@ Which GitHub page a connect opens (`connectMode`):
   and the client says a request went out. An install DAEX did not start (no
   state, or an unknown one, with a `setup_action`) gets the "installed" page
   and its code is never exchanged. `installation_id` is never trusted.
+- The confirm page is skipped, and the grant saved at once, only when the
+  GitHub user who came back is the account's Clerk-verified one
+  (`oauth_github`): the same person owns both sides. No verified GitHub in
+  Clerk, another id, Clerk not answering, or an account connected to a
+  different GitHub user now: the page asks, as before. The
+  `sign_in_completed` log line says which (`confirmedBy`).
 - Each step is one server-side `ade_github_app_connect` (`started`,
   `returned`, `connected`; `connect_mode`, `status`, `setup_action`). A failed
   callback is a Sentry warning tagged with its kind, client, connect mode and

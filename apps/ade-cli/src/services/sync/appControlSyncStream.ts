@@ -25,199 +25,101 @@
  *
  * When no subscription is live, a frame costs one map write: the newest frame
  * per lane is kept by reference so a new viewer sees a picture at once.
+ *
+ * `input` lets a paired controller act on the app it is watching. It is tied to
+ * the caller's own live subscription and to the view it last received, so a
+ * stale picture, another lane or a closed connection reaches nothing.
  */
 
 import type {
-  AppControlEventPayload,
   AppControlInspectPointArgs,
   AppControlInspectResult,
-  AppControlScreencastFrame,
   AppControlSession,
 } from "../../../../desktop/src/shared/types/appControl";
 import type {
-  SyncAppControlSession,
+  SyncAppControlLogsResult,
+  SyncAppControlResizeWindowResult,
   SyncAppControlStatus,
   SyncAppControlStreamEndedPayload,
-  SyncAppControlStreamFramePayload,
   SyncAppControlStreamSubscribeResult,
+  SyncAppControlWindowsResult,
 } from "../../../../desktop/src/shared/types/sync";
-import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import {
+  controlCapabilities,
+  dispatchInputEvent,
+  finiteNumber,
+  frameView,
+  invalidInput,
+  parseInputEvent,
+  sameView,
+} from "./appControlSyncStreamInput";
+import {
+  APP_CONTROL_SYNC_STREAM_ACK_TIMEOUT_MS,
+  APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES,
+  APP_CONTROL_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES,
+  APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES,
+  createAppControlConnectionPacer,
+} from "./appControlSyncStreamPacing";
+import { logsReply, toFramePayload, windowsReply } from "./appControlSyncStreamReplies";
+import { cleanId, laneSession, statusSessions, toSyncAppControlSession } from "./appControlSyncStreamSessions";
+import {
+  APP_CONTROL_INPUT_NOT_CONNECTED_CODE,
+  APP_CONTROL_INPUT_STALE_VIEW_CODE,
+  APP_CONTROL_STREAM_SUBSCRIPTION_ID_TOO_LONG_CODE,
+  APP_CONTROL_STREAM_SUBSCRIPTION_LIMIT_CODE,
+  APP_CONTROL_SYNC_STREAM_DEFAULT_MAX_FPS,
+  APP_CONTROL_SYNC_STREAM_LIVE_WINDOW_MS,
+  APP_CONTROL_SYNC_STREAM_MAX_BYTES_PER_SECOND,
+  APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH,
+  APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+  APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION_LANE,
+  AppControlSyncStreamError,
+  type AppControlFrameEvent,
+  type AppControlSyncControlArgs,
+  type AppControlSyncInputArgs,
+  type AppControlSyncResizeArgs,
+  type AppControlSyncStatusSource,
+  type AppControlSyncStreamDeps,
+  type AppControlSyncStreamSubscribeArgs,
+  type ConnectionState,
+  type LaneFrame,
+  type Subscription,
+} from "./appControlSyncStreamTypes";
 
-export const APP_CONTROL_SYNC_STREAM_DEFAULT_MAX_FPS = 10;
-/** Base64 characters one subscription may receive per rolling second. */
-export const APP_CONTROL_SYNC_STREAM_MAX_BYTES_PER_SECOND = 1_500_000;
-/** Socket queue depth past which a subscription waits instead of sending. */
-export const APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES = 1024 * 1024;
-export const APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH = 128;
-/** One viewer, plus one reconnect that has not released the first yet. */
-export const APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION_LANE = 2;
-/** Across every lane: enough for a grid of lane previews, not an unbounded fan-out. */
-export const APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION = 8;
-/** A lane counts as live while its newest frame is younger than this. */
-export const APP_CONTROL_SYNC_STREAM_LIVE_WINDOW_MS = 5_000;
-
-export const APP_CONTROL_STREAM_SUBSCRIPTION_LIMIT_CODE = "app_control_stream_subscription_limit";
-export const APP_CONTROL_STREAM_SUBSCRIPTION_ID_TOO_LONG_CODE = "app_control_stream_subscription_id_too_long";
-
-export class AppControlSyncStreamError extends Error {
-  readonly code: string;
-
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = "AppControlSyncStreamError";
-    this.code = code;
-  }
-}
-
-/** Where one subscriber's frames go. The sync host owns delivery. */
-export type AppControlSyncStreamSink = {
-  connectionId: string;
-  /** False when the transport refused the frame (its backpressure gate). */
-  sendFrame(frame: SyncAppControlStreamFramePayload): boolean;
-  sendEnded(ended: SyncAppControlStreamEndedPayload): void;
-  pendingBytes(): number;
-  /**
-   * True once the socket is gone. A command routed to another project's host
-   * is not released by this host's close handler, so the fan-out checks this
-   * itself before every send.
-   */
-  isClosed?(): boolean;
+export {
+  APP_CONTROL_SYNC_STREAM_ACK_TIMEOUT_MS,
+  APP_CONTROL_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES,
+  APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES,
 };
-
-/**
- * The status shape this module reads. It accepts both the single-session
- * service (`activeSession` only) and the per-lane service (`sessions`, and a
- * `getStatus({ laneId })` that answers for that lane).
- */
-export type AppControlSyncStatusSource = {
-  /** The lane the service answered for (per-lane service only). */
-  laneId?: string | null;
-  platform?: string | null;
-  supported?: boolean | null;
-  activeSession?: AppControlSession | null;
-  sessions?: AppControlSession[] | null;
-};
-
-/** A frame event, with the lane fields a per-lane service adds. */
-type AppControlFrameEvent = Extract<AppControlEventPayload, { type: "frame" }> & {
-  laneId?: string | null;
-  frame: AppControlScreencastFrame & { laneId?: string | null };
-};
-
-/** The narrow App Control surface this module needs. */
-export type AppControlSyncSource = {
-  getStatus: (
-    args?: { laneId?: string | null; chatSessionId?: string | null },
-  ) => Promise<AppControlSyncStatusSource> | AppControlSyncStatusSource;
-  subscribeEvents: (listener: (event: AppControlEventPayload) => void) => () => void;
-  /**
-   * The lane's current picture when this module has none: a still app sends
-   * no screencast frames, so a new viewer would wait forever. The service
-   * publishes a fresh capture as a `frame` event, which fans out as usual.
-   */
-  getLatestFrame?: (args: { laneId: string }) => Promise<AppControlScreencastFrame | null>;
-  /**
-   * Element under one point of the live frame, for a remote viewer's frozen
-   * inspect view. Read-only (no click, no screenshot unless asked); the caller
-   * sends viewport coordinates and gets the host's own hit-test back.
-   */
-  inspectPoint?: (args: AppControlInspectPointArgs) => Promise<AppControlInspectResult>;
-  /**
-   * Which lanes this module has viewers for. The service streams a lane's
-   * screencast only while something wants its frames.
-   */
-  setFrameDemand?: (sourceId: string, laneIds: readonly string[]) => void;
-};
+export {
+  APP_CONTROL_INPUT_INVALID_CODE,
+  APP_CONTROL_INPUT_NOT_CONNECTED_CODE,
+  APP_CONTROL_INPUT_STALE_VIEW_CODE,
+  APP_CONTROL_STREAM_SUBSCRIPTION_ID_TOO_LONG_CODE,
+  APP_CONTROL_STREAM_SUBSCRIPTION_LIMIT_CODE,
+  APP_CONTROL_SYNC_CONNECTION_ACTIONS,
+  APP_CONTROL_SYNC_STREAM_DEFAULT_MAX_FPS,
+  APP_CONTROL_SYNC_STREAM_LIVE_WINDOW_MS,
+  APP_CONTROL_SYNC_STREAM_MAX_BYTES_PER_SECOND,
+  APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH,
+  APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION,
+  APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION_LANE,
+  AppControlSyncStreamError,
+} from "./appControlSyncStreamTypes";
+export type {
+  AppControlSyncControlArgs,
+  AppControlSyncInputArgs,
+  AppControlSyncResizeArgs,
+  AppControlSyncSource,
+  AppControlSyncStatusSource,
+  AppControlSyncStreamDeps,
+  AppControlSyncStreamSink,
+  AppControlSyncStreamSubscribeArgs,
+} from "./appControlSyncStreamTypes";
+export { appControlEventsFromRuntimeBuffer, toSyncAppControlSession } from "./appControlSyncStreamSessions";
 
 /** This module's name in the service's frame-demand registry. */
 const APP_CONTROL_SYNC_STREAM_DEMAND_SOURCE = "sync-stream";
-
-export type AppControlSyncStreamDeps = {
-  logger: Logger;
-  source: AppControlSyncSource;
-  now?: () => number;
-  setTimer?: (callback: () => void, ms: number) => unknown;
-  clearTimer?: (handle: unknown) => void;
-  maxBytesPerSecond?: number;
-  pendingLimitBytes?: number;
-};
-
-export type AppControlSyncStreamSubscribeArgs = {
-  laneId: string;
-  subscriptionId: string;
-  connectionId: string;
-  viewerLabel?: string | null;
-  maxFps?: number | null;
-  sink?: AppControlSyncStreamSink;
-};
-
-type LaneFrame = {
-  frame: AppControlScreencastFrame;
-  receivedAtMs: number;
-};
-
-type Subscription = {
-  /** The subscription's key: its connection and its client-chosen id. */
-  key: string;
-  subscriptionId: string;
-  laneId: string;
-  connectionId: string;
-  viewerLabel: string | null;
-  sink: AppControlSyncStreamSink;
-  result: SyncAppControlStreamSubscribeResult;
-  minIntervalMs: number;
-  seq: number;
-  lastSentAtMs: number | null;
-  /** Start of the current one-second byte window, and bytes sent in it. */
-  windowStartedAtMs: number;
-  windowBytes: number;
-  pending: AppControlScreencastFrame | null;
-  timer: unknown;
-  sentFrames: number;
-  droppedFrames: number;
-  ended: boolean;
-};
-
-function cleanId(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
-/** Strips host-only fields (launch command, CDP endpoint, pid, terminal ids). */
-export function toSyncAppControlSession(session: AppControlSession | null | undefined): SyncAppControlSession | null {
-  if (!session) return null;
-  return {
-    id: session.id,
-    appKind: session.appKind,
-    label: session.label,
-    laneId: session.laneId ?? null,
-    chatSessionId: session.chatSessionId ?? null,
-    provider: session.provider,
-    driver: session.driver,
-    status: session.status,
-    cdpTargetId: session.cdpTargetId ?? null,
-    startedAt: session.startedAt,
-    connectedAt: session.connectedAt ?? null,
-    lastError: session.lastError ?? null,
-  };
-}
-
-function statusSessions(status: AppControlSyncStatusSource | null | undefined): AppControlSession[] {
-  const sessions: AppControlSession[] = [];
-  const seen = new Set<string>();
-  const add = (session: AppControlSession | null | undefined) => {
-    if (!session || seen.has(session.id)) return;
-    seen.add(session.id);
-    sessions.push(session);
-  };
-  for (const session of status?.sessions ?? []) add(session);
-  add(status?.activeSession ?? null);
-  return sessions;
-}
-
-/** The lane's session in a status answer, whichever service shape it came from. */
-function laneSession(status: AppControlSyncStatusSource | null | undefined, laneId: string): AppControlSession | null {
-  return statusSessions(status).find((session) => session.laneId === laneId) ?? null;
-}
 
 /**
  * A subscription id is the client's own name for its stream, so it is only
@@ -235,17 +137,81 @@ function clampFps(value: number | null | undefined): number {
 
 export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   const now = deps.now ?? (() => Date.now());
-  const setTimer = deps.setTimer ?? ((callback: () => void, ms: number) => setTimeout(callback, ms));
+  const setTimer = deps.setTimer ?? ((callback: () => void, ms: number) => {
+    const handle = setTimeout(callback, ms);
+    handle.unref?.();
+    return handle;
+  });
   const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   const maxBytesPerSecond = Math.max(1, deps.maxBytesPerSecond ?? APP_CONTROL_SYNC_STREAM_MAX_BYTES_PER_SECOND);
   const pendingLimitBytes = Math.max(0, deps.pendingLimitBytes ?? APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES);
+  const minPendingLimitBytes = Math.min(pendingLimitBytes, APP_CONTROL_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES);
+  const ackTimeoutMs = Math.max(1, deps.ackTimeoutMs ?? APP_CONTROL_SYNC_STREAM_ACK_TIMEOUT_MS);
 
   const subscriptions = new Map<string, Subscription>();
+  const subscriptionsByLane = new Map<string, Set<Subscription>>();
+  const connections = new Map<string, ConnectionState>();
+  let nextAckId = 1;
+  let lastDemandedLanesKey: string | null = null;
   const reportFrameDemand = (): void => {
-    const laneIds = new Set<string>();
-    for (const subscription of subscriptions.values()) laneIds.add(subscription.laneId);
-    deps.source.setFrameDemand?.(APP_CONTROL_SYNC_STREAM_DEMAND_SOURCE, [...laneIds]);
+    const laneIds = [...subscriptionsByLane.keys()].sort();
+    const key = laneIds.join("\u0000");
+    if (key === lastDemandedLanesKey) return;
+    lastDemandedLanesKey = key;
+    deps.source.setFrameDemand?.(APP_CONTROL_SYNC_STREAM_DEMAND_SOURCE, laneIds);
   };
+
+  function getOrCreateConnection(connectionId: string): ConnectionState {
+    let conn = connections.get(connectionId);
+    if (!conn) {
+      conn = {
+        pacer: createAppControlConnectionPacer({
+          pendingLimitBytes,
+          minPendingLimitBytes,
+          ackTimeoutMs,
+        }),
+        subscriptions: new Set(),
+      };
+      connections.set(connectionId, conn);
+    }
+    return conn;
+  }
+
+  function isReadyForByteAndRateBudget(subscription: Subscription, nowMs: number): boolean {
+    if (!subscription.pending || subscription.ended) return false;
+    if (subscription.lastSentAtMs != null && subscription.lastSentAtMs + subscription.minIntervalMs > nowMs) {
+      return false;
+    }
+    const windowBytes = nowMs - subscription.windowStartedAtMs >= 1_000 ? 0 : subscription.windowBytes;
+    const bytes = subscription.pending.data.length;
+    if (windowBytes > 0 && windowBytes + bytes > maxBytesPerSecond) return false;
+    if (subscription.acknowledgements) {
+      const wireBytes = bytes + APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES;
+      if (!subscription.connection.pacer.canAdmitAckFrame(wireBytes, nowMs)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * When multiple subscriptions share one sync socket (e.g., 4-lane grid or
+   * reconnect overlap), pick the ready subscriber that has waited longest since
+   * its last frame so fast-arriving lanes cannot phase-lock and starve siblings.
+   */
+  function pickFairestReadySubscriber(candidate: Subscription, nowMs: number): Subscription {
+    const conn = candidate.connection;
+    if (conn.subscriptions.size <= 1) return candidate;
+    let winner = candidate;
+    let winnerLastSent = candidate.lastSentAtMs ?? -Infinity;
+    for (const sibling of conn.subscriptions) {
+      if (sibling === candidate || !isReadyForByteAndRateBudget(sibling, nowMs)) continue;
+      const siblingLastSent = sibling.lastSentAtMs ?? -Infinity;
+      if (siblingLastSent < winnerLastSent) {
+        winner = sibling;
+        winnerLastSent = siblingLastSent;
+      }
+    }
+    return winner;
+  }
   /**
    * Subscribe calls still awaiting the status read. An unsubscribe or a
    * socket close that lands meanwhile marks the entry cancelled, so the call
@@ -296,10 +262,17 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         const laneId = frameLaneId(frameEvent);
         if (!laneId) return;
         latestFrames.set(laneId, { frame: frameEvent.frame, receivedAtMs: now() });
-        for (const subscription of subscriptions.values()) {
-          if (subscription.laneId !== laneId) continue;
+        const laneSubs = subscriptionsByLane.get(laneId);
+        if (!laneSubs || laneSubs.size === 0) return;
+        for (const subscription of [...laneSubs]) {
+          if (subscription.ended) continue;
+          if (subscription.pending !== null) subscription.droppedFrames += 1;
           subscription.pending = frameEvent.frame;
-          flush(subscription);
+          // If a rate, byte-budget, or backpressure retry timer is already
+          // armed, simply replace the single pending slot (latest-frame-wins)
+          // instead of spinning `pendingBytes()` and `drain.observe()` at
+          // 60-120 Hz.
+          if (subscription.timer === null) flush(subscription);
         }
         return;
       }
@@ -322,77 +295,173 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     }, Math.max(1, Math.ceil(delayMs)));
   }
 
-  /** Sends the pending frame now if the throttle allows it, else waits. */
-  function flush(subscription: Subscription): void {
-    if (subscription.ended || disposed) return;
-    const frame = subscription.pending;
-    if (!frame) return;
-    if (subscription.sink.isClosed?.()) {
-      endSubscription(subscription, "connection_closed", undefined, { notify: false });
-      return;
-    }
-    const nowMs = now();
-    if (subscription.lastSentAtMs != null) {
-      const waitMs = subscription.lastSentAtMs + subscription.minIntervalMs - nowMs;
-      if (waitMs > 0) {
-        schedule(subscription, waitMs);
+  function flushReadySubscribersForConnection(conn: ConnectionState): void {
+    if (disposed || conn.subscriptions.size === 0) return;
+    const maxTurns = conn.subscriptions.size;
+    for (let turn = 0; turn < maxTurns; turn += 1) {
+      if (disposed || conn.subscriptions.size === 0) return;
+      const nowMs = now();
+      let ready: Subscription | null = null;
+      let fallbacks: Subscription[] | null = null;
+      for (const sub of conn.subscriptions) {
+        if (sub.ended || !sub.pending) continue;
+        if (isReadyForByteAndRateBudget(sub, nowMs)) {
+          ready = sub;
+          break;
+        }
+        (fallbacks ??= []).push(sub);
+      }
+      if (!ready) {
+        if (fallbacks) {
+          for (const fallback of fallbacks) {
+            if (disposed || fallback.ended || !fallback.pending) continue;
+            cancelTimer(fallback);
+            flush(fallback);
+          }
+        }
         return;
       }
+      cancelTimer(ready);
+      const sent = flush(ready);
+      if (!sent) return;
     }
-    if (nowMs - subscription.windowStartedAtMs >= 1_000) {
-      subscription.windowStartedAtMs = nowMs;
-      subscription.windowBytes = 0;
+  }
+
+  function acknowledgeSubscription(subscription: Subscription, ackId: number): boolean {
+    if (subscription.ended || disposed || !subscription.acknowledgements) return false;
+    const nowMs = now();
+    const conn = subscription.connection;
+    if (!conn.pacer.acknowledge(subscription.key, ackId, nowMs)) return false;
+    conn.pacer.observeDrain(subscription.sink.pendingBytes(), nowMs);
+    flushReadySubscribersForConnection(conn);
+    return true;
+  }
+
+  /** Sends the pending frame now if the throttle allows it, else waits. Returns true if a frame was sent. */
+  function flush(initialSubscription: Subscription): boolean {
+    if (initialSubscription.ended || disposed) return false;
+    if (!initialSubscription.pending) return false;
+    if (initialSubscription.sink.isClosed?.()) {
+      endSubscription(initialSubscription, "connection_closed", undefined, { notify: false });
+      return false;
     }
-    const bytes = frame.data.length;
+    const nowMs = now();
+    if (initialSubscription.lastSentAtMs != null) {
+      const waitMs = initialSubscription.lastSentAtMs + initialSubscription.minIntervalMs - nowMs;
+      if (waitMs > 0) {
+        schedule(initialSubscription, waitMs);
+        return false;
+      }
+    }
+    if (nowMs - initialSubscription.windowStartedAtMs >= 1_000) {
+      initialSubscription.windowStartedAtMs = nowMs;
+      initialSubscription.windowBytes = 0;
+    }
+    const initialBytes = initialSubscription.pending.data.length;
     // One frame larger than the whole budget still goes out on a fresh window;
     // otherwise a big screen would never be shown at all.
-    if (subscription.windowBytes > 0 && subscription.windowBytes + bytes > maxBytesPerSecond) {
-      schedule(subscription, subscription.windowStartedAtMs + 1_000 - nowMs);
-      return;
+    if (initialSubscription.windowBytes > 0 && initialSubscription.windowBytes + initialBytes > maxBytesPerSecond) {
+      schedule(initialSubscription, initialSubscription.windowStartedAtMs + 1_000 - nowMs);
+      return false;
     }
-    if (subscription.sink.pendingBytes() > pendingLimitBytes) {
-      // The socket is behind. Keep only this frame and look again later.
-      subscription.droppedFrames += 1;
-      schedule(subscription, subscription.minIntervalMs);
-      return;
+
+    // Fair turn-taking across subscriptions sharing one connection.
+    const subscription = pickFairestReadySubscriber(initialSubscription, nowMs);
+    if (subscription !== initialSubscription) {
+      if (subscription.sink.isClosed?.()) {
+        endSubscription(subscription, "connection_closed", undefined, { notify: false });
+        return flush(initialSubscription);
+      }
+      cancelTimer(subscription);
+      if (nowMs - subscription.windowStartedAtMs >= 1_000) {
+        subscription.windowStartedAtMs = nowMs;
+        subscription.windowBytes = 0;
+      }
     }
-    const payload: SyncAppControlStreamFramePayload = {
-      subscriptionId: subscription.subscriptionId,
-      laneId: subscription.laneId,
-      seq: subscription.seq,
-      sessionId: frame.sessionId,
-      cdpTargetId: frame.cdpTargetId ?? null,
-      mimeType: frame.mimeType,
-      data: frame.data,
-      width: frame.width,
-      height: frame.height,
-      scale: frame.scale,
-      ...(frame.viewportWidth != null ? { viewportWidth: frame.viewportWidth } : {}),
-      ...(frame.viewportHeight != null ? { viewportHeight: frame.viewportHeight } : {}),
-      ...(frame.devicePixelRatio != null ? { devicePixelRatio: frame.devicePixelRatio } : {}),
-      ...(frame.scaleX != null ? { scaleX: frame.scaleX } : {}),
-      ...(frame.scaleY != null ? { scaleY: frame.scaleY } : {}),
-      capturedAt: frame.capturedAt,
-    };
+
+    const frame = subscription.pending;
+    if (!frame) return false;
+    const bytes = frame.data.length;
+    const wireBytes = bytes + APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES;
+    const conn = subscription.connection;
+    if (subscription.acknowledgements && !conn.pacer.canAdmitAckFrame(wireBytes, nowMs)) {
+      // Waiting on an in-flight `appControl.streamAck`. Normal receipts wake
+      // `flushReadySubscribersForConnection` directly; arm one deadline timer
+      // so a lost receipt still recovers even on a still app.
+      const deadlineMs = conn.pacer.nextAckDeadlineMs(nowMs);
+      if (deadlineMs !== null) {
+        schedule(subscription, deadlineMs);
+        if (subscription !== initialSubscription && !initialSubscription.ended && initialSubscription.pending) {
+          schedule(initialSubscription, deadlineMs);
+        }
+      }
+      return false;
+    }
+    const currentPending = subscription.sink.pendingBytes();
+    conn.pacer.observeDrain(currentPending, nowMs);
+    const effectiveLimit = conn.pacer.effectivePendingLimit(currentPending);
+    if (currentPending > effectiveLimit || (currentPending > 0 && currentPending + bytes > effectiveLimit)) {
+      // The socket is behind. Keep only this frame and look again once it
+      // has had time to drain.
+      const retryMs = conn.pacer.backpressureRetryDelayMs(subscription.minIntervalMs, currentPending, effectiveLimit, bytes);
+      schedule(subscription, retryMs);
+      if (subscription !== initialSubscription && !initialSubscription.ended && initialSubscription.pending) {
+        schedule(initialSubscription, retryMs);
+      }
+      return false;
+    }
+    const ackId = subscription.acknowledgements ? nextAckId++ : undefined;
+    const payload = toFramePayload(subscription, frame, ackId);
     let delivered: boolean;
     try {
       delivered = subscription.sink.sendFrame(payload) !== false;
     } catch (error) {
       // A throwing sink is a dead transport. End without notifying it.
       endSubscription(subscription, "error", error instanceof Error ? error.message : String(error), { notify: false });
-      return;
+      return false;
     }
     if (!delivered) {
       subscription.droppedFrames += 1;
       schedule(subscription, subscription.minIntervalMs);
-      return;
+      if (subscription !== initialSubscription && !initialSubscription.ended && initialSubscription.pending) {
+        schedule(initialSubscription, initialSubscription.minIntervalMs);
+      }
+      return false;
+    }
+    if (ackId !== undefined) {
+      conn.pacer.recordAckedSend(subscription.key, ackId, wireBytes, nowMs);
+    }
+    const view = frameView(frame);
+    if (!subscription.view || !sameView(subscription.view, view)) {
+      subscription.view = view;
+      subscription.viewSinceSeq = subscription.seq;
     }
     subscription.seq += 1;
     subscription.sentFrames += 1;
     subscription.lastSentAtMs = nowMs;
     subscription.windowBytes += bytes;
+    const postPending = subscription.sink.pendingBytes();
+    conn.pacer.notePostSend(postPending, nowMs);
     // Only clear the slot if no newer frame replaced it during the send.
     if (subscription.pending === frame) subscription.pending = null;
+    // If another subscriber yielded its turn to `subscription`, arm its retry
+    // timer based on the post-send queue so it picks up right after this frame
+    // (or on the ACK deadline when the ACK window is full).
+    if (subscription !== initialSubscription && !initialSubscription.ended && initialSubscription.pending) {
+      const nextBytes = initialSubscription.pending.data.length;
+      const nextWireBytes = nextBytes + APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES;
+      if (!initialSubscription.acknowledgements || conn.pacer.canAdmitAckFrame(nextWireBytes, nowMs)) {
+        const nextLimit = conn.pacer.effectivePendingLimit(postPending);
+        const retryMs = postPending === 0 || postPending + nextBytes <= nextLimit
+          ? 1
+          : conn.pacer.backpressureRetryDelayMs(initialSubscription.minIntervalMs, postPending, nextLimit, nextBytes);
+        schedule(initialSubscription, retryMs);
+      } else {
+        const deadlineMs = conn.pacer.nextAckDeadlineMs(nowMs);
+        if (deadlineMs !== null) schedule(initialSubscription, deadlineMs);
+      }
+    }
+    return true;
   }
 
   function endSubscription(
@@ -403,10 +472,30 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   ): void {
     if (subscription.ended) return;
     subscription.ended = true;
-    subscriptions.delete(subscription.key);
-    reportFrameDemand();
     cancelTimer(subscription);
     subscription.pending = null;
+    subscriptions.delete(subscription.key);
+    const laneSubs = subscriptionsByLane.get(subscription.laneId);
+    if (laneSubs) {
+      laneSubs.delete(subscription);
+      if (laneSubs.size === 0) subscriptionsByLane.delete(subscription.laneId);
+    }
+    if (subscription.unregisterAckHandler) {
+      try {
+        subscription.unregisterAckHandler();
+      } catch {
+        // Best-effort cleanup; peer close clears the peer's map anyway.
+      }
+      subscription.unregisterAckHandler = null;
+    }
+    const releasedInflightAcks = subscription.connection.pacer.releaseSubscription(subscription.key);
+    subscription.connection.subscriptions.delete(subscription);
+    if (subscription.connection.subscriptions.size === 0) {
+      connections.delete(subscription.connectionId);
+    } else if (releasedInflightAcks) {
+      flushReadySubscribersForConnection(subscription.connection);
+    }
+    reportFrameDemand();
     if (options.notify) {
       try {
         subscription.sink.sendEnded({
@@ -496,11 +585,39 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   }
 
   function laneViewerCount(laneId: string): number {
-    let count = 0;
-    for (const subscription of subscriptions.values()) {
-      if (subscription.laneId === laneId) count += 1;
-    }
-    return count;
+    return subscriptionsByLane.get(laneId)?.size ?? 0;
+  }
+
+  function notConnected(): AppControlSyncStreamError {
+    return new AppControlSyncStreamError(
+      APP_CONTROL_INPUT_NOT_CONNECTED_CODE,
+      "This viewer is no longer connected to the app.",
+    );
+  }
+
+  /**
+   * The caller's own live subscription on the lane, and the lane's connected
+   * app session. With a `sessionId`, that session must be the one the person
+   * saw. Fails closed: another connection's id, another lane, a closed socket,
+   * an app that is not connected or a different app all reach nothing.
+   */
+  async function controlTarget(args: AppControlSyncControlArgs): Promise<{ subscription: Subscription; session: AppControlSession }> {
+    const subscription = subscriptions.get(subscriptionKey(args.connectionId, args.subscriptionId));
+    if (!subscription || subscription.laneId !== args.laneId) throw notConnected();
+    const session = laneSession(await readStatus(subscription.laneId), subscription.laneId);
+    // Checked after the read: the stream or the app can end while it runs.
+    if (disposed || subscription.ended || subscription.sink.isClosed?.()) throw notConnected();
+    if (!session || session.status !== "connected") throw notConnected();
+    const sessionId = cleanId(args.sessionId);
+    if (sessionId && session.id !== sessionId) throw notConnected();
+    return { subscription, session };
+  }
+
+  /** Re-checked after another await, before an action that changes the app. */
+  async function assertStillControlling(subscription: Subscription, sessionId: string): Promise<void> {
+    const session = laneSession(await readStatus(subscription.laneId), subscription.laneId);
+    if (disposed || subscription.ended || subscription.sink.isClosed?.()) throw notConnected();
+    if (!session || session.status !== "connected" || session.id !== sessionId) throw notConnected();
   }
 
   return {
@@ -555,6 +672,115 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     },
 
     /**
+     * One input from a controller into the app it is watching.
+     *
+     * Every check fails closed: the calling connection must own the live
+     * subscription, the lane must be the one it watches, the app session must
+     * be the connected one, and the frame the person acted on must still show
+     * the current window at its current size.
+     */
+    async input(args: AppControlSyncInputArgs): Promise<{ ok: true }> {
+      const { click, scroll, typeText, dispatchKey, pointer } = deps.source;
+      if (!click || !scroll || !typeText || !dispatchKey) {
+        throw new Error("App Control input is not available in this runtime.");
+      }
+      const { subscription, session } = await controlTarget(args);
+      const laneId = subscription.laneId;
+      const view = subscription.view;
+      const latest = latestFrames.get(laneId);
+      const frameSeq = args.frameSeq;
+      if (
+        !view
+        || view.sessionId !== session.id
+        || (session.cdpTargetId && view.cdpTargetId !== session.cdpTargetId)
+        || (latest && !sameView(view, frameView(latest.frame)))
+        || typeof frameSeq !== "number"
+        || !Number.isInteger(frameSeq)
+        || frameSeq < subscription.viewSinceSeq
+        || frameSeq >= subscription.seq
+      ) {
+        throw new AppControlSyncStreamError(APP_CONTROL_INPUT_STALE_VIEW_CODE, "The app changed since that picture.");
+      }
+      const event = parseInputEvent(args.event, view, { pointer: Boolean(pointer) });
+      const target = { laneId, sessionId: session.id };
+      await dispatchInputEvent({ click, scroll, typeText, dispatchKey, pointer }, target, event);
+      return { ok: true };
+    },
+
+    /**
+     * The watched app's windows. A read, but only for a caller with a live
+     * subscription on the lane: the list names what the app has open.
+     */
+    async windows(args: AppControlSyncControlArgs): Promise<SyncAppControlWindowsResult> {
+      const read = deps.source.windows;
+      if (!read) throw new Error("App Control windows are not available in this runtime.");
+      const { subscription, session } = await controlTarget({ ...args, sessionId: null });
+      const target = { laneId: subscription.laneId, sessionId: session.id };
+      return await windowsReply(deps.source, target, await read(target));
+    },
+
+    /**
+     * Moves the session to another of the app's windows. The next frame shows
+     * the new window, so input aimed at the old one is refused as stale.
+     */
+    async switchWindow(args: AppControlSyncControlArgs & { sessionId: string; targetId: string }): Promise<SyncAppControlWindowsResult> {
+      const read = deps.source.windows;
+      const change = deps.source.switchWindow;
+      if (!read || !change) throw new Error("App Control window switching is not available in this runtime.");
+      const { subscription, session } = await controlTarget(args);
+      const target = { laneId: subscription.laneId, sessionId: session.id };
+      const known = await read(target);
+      const window = known.windows.find((candidate) => candidate.id === args.targetId && candidate.type === "page");
+      if (!window) throw invalidInput("names a window the app does not have.");
+      await assertStillControlling(subscription, session.id);
+      return await windowsReply(deps.source, target, await change({ ...target, targetId: window.id }));
+    },
+
+    async reload(args: AppControlSyncControlArgs & { sessionId: string; ignoreCache?: unknown }): Promise<{ ok: true }> {
+      const run = deps.source.reload;
+      if (!run) throw new Error("App Control reload is not available in this runtime.");
+      const { subscription, session } = await controlTarget(args);
+      return await run({ laneId: subscription.laneId, sessionId: session.id, ignoreCache: args.ignoreCache === true });
+    },
+
+    /** The app page's size, from a preset the person picked, or back to its window's own. */
+    async resizeWindow(args: AppControlSyncResizeArgs): Promise<SyncAppControlResizeWindowResult> {
+      const run = deps.source.resizeWindow;
+      if (!run) throw new Error("App Control window sizes are not available in this runtime.");
+      const restore = args.restore === true;
+      const width = finiteNumber(args.width);
+      const height = finiteNumber(args.height);
+      if (!restore && (width == null || height == null)) throw invalidInput("resize needs a width and a height, or restore.");
+      const { subscription, session } = await controlTarget(args);
+      // The size goes to the window in the caller's picture, never to one the
+      // app was switched to since.
+      const targetId = subscription.view?.cdpTargetId ?? null;
+      if (subscription.view?.sessionId !== session.id || targetId !== (session.cdpTargetId ?? null)) {
+        throw new AppControlSyncStreamError(APP_CONTROL_INPUT_STALE_VIEW_CODE, "The app changed since that picture.");
+      }
+      const result = await run({
+        laneId: subscription.laneId,
+        sessionId: session.id,
+        targetId,
+        ...(restore ? { restore: true } : { width, height }),
+      });
+      return { ok: true, width: result.width, height: result.height, resized: result.resized };
+    },
+
+    /**
+     * The app's recent console messages and failed requests. Request URLs lose
+     * their query, script locations are a file name and line, and messages are
+     * clipped, so a log read is small and carries no URL tokens.
+     */
+    async logs(args: AppControlSyncControlArgs): Promise<SyncAppControlLogsResult> {
+      const read = deps.source.diagnostics;
+      if (!read) throw new Error("App Control logs are not available in this runtime.");
+      const { subscription, session } = await controlTarget({ ...args, sessionId: null });
+      const diagnostics = await read({ laneId: subscription.laneId, sessionId: session.id });
+      return logsReply(diagnostics);
+    },
+
+    /**
      * Starts forwarding the lane's frames to this sink. Idempotent per
      * `subscriptionId` on the same connection. Subscribing to a lane with no
      * session is allowed: frames start when an app attaches there.
@@ -600,6 +826,10 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         session: toSyncAppControlSession(session),
         width: latest?.frame.width ?? null,
         height: latest?.frame.height ?? null,
+        // Only where input can be sent at all; the phone reads it per subscription.
+        ...(deps.source.click && deps.source.scroll && deps.source.typeText && deps.source.dispatchKey
+          ? { control: controlCapabilities(deps.source) }
+          : {}),
       };
       // A second subscribe with the same id can land while the status read was
       // in flight. The first one wins; this one hands back its result.
@@ -611,6 +841,8 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       // subscription nothing will ever release.
       if (pendingEntry.cancelled || sink.isClosed?.()) return result;
       assertUnderSubscriptionLimits(args.connectionId, laneId, { includePending: false });
+      const connection = getOrCreateConnection(args.connectionId);
+      const acknowledgements = args.acknowledgements === true;
       const subscription: Subscription = {
         key,
         subscriptionId,
@@ -621,16 +853,34 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         result,
         minIntervalMs: 1_000 / maxFps,
         seq: 0,
+        view: null,
+        viewSinceSeq: 0,
         lastSentAtMs: null,
         windowStartedAtMs: now(),
         windowBytes: 0,
         pending: null,
         timer: null,
+        connection,
+        acknowledgements,
+        unregisterAckHandler: null,
         sentFrames: 0,
         droppedFrames: 0,
         ended: false,
       };
       subscriptions.set(key, subscription);
+      if (acknowledgements && sink.registerAckHandler) {
+        subscription.unregisterAckHandler = sink.registerAckHandler(
+          subscriptionId,
+          (ackId) => acknowledgeSubscription(subscription, ackId),
+        );
+      }
+      let laneSubs = subscriptionsByLane.get(laneId);
+      if (!laneSubs) {
+        laneSubs = new Set();
+        subscriptionsByLane.set(laneId, laneSubs);
+      }
+      laneSubs.add(subscription);
+      connection.subscriptions.add(subscription);
       reportFrameDemand();
       deps.logger.debug("app_control.sync_stream_subscribed", {
         subscriptionId,
@@ -700,6 +950,15 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       }
     },
 
+    /** Direct ACK entry point (tests and non-sink callers); fast path uses `sink.registerAckHandler`. */
+    acknowledge(subscriptionId: string, connectionId: string, ackId: number): boolean {
+      const id = cleanId(subscriptionId);
+      if (!id || !connectionId) return false;
+      const subscription = subscriptions.get(subscriptionKey(connectionId, id));
+      if (!subscription) return false;
+      return acknowledgeSubscription(subscription, ackId);
+    },
+
     /** Test seam: live subscriptions. */
     subscriptionCount(): number {
       return subscriptions.size;
@@ -725,22 +984,3 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
 }
 
 export type AppControlSyncStream = ReturnType<typeof createAppControlSyncStream>;
-
-/**
- * Reads App Control events from the runtime event buffer. The service's
- * `onEvent` callback has one slot, which the runtime uses to push
- * `{ type: "app_control_event", event }` into its buffer; subscribing to that
- * buffer is how a second consumer hears the same events without changing the
- * service.
- */
-export function appControlEventsFromRuntimeBuffer(buffer: {
-  subscribe(listener: (event: { category: string; payload: Record<string, unknown> }) => void): () => void;
-}): AppControlSyncSource["subscribeEvents"] {
-  return (listener) => buffer.subscribe((entry) => {
-    if (entry.category !== "runtime") return;
-    const payload = entry.payload;
-    if (payload?.type !== "app_control_event") return;
-    const event = payload.event as AppControlEventPayload | undefined;
-    if (event && typeof event === "object" && typeof event.type === "string") listener(event);
-  });
-}

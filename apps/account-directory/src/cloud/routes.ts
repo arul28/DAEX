@@ -19,12 +19,11 @@ import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
 import { freeModelsAccountState, routeFreeModels } from "./freeModels";
 import { endSignInFreeAt, reportNamesWork } from "./signInWait";
-import { ADE_FREE_MODELS } from "../../../desktop/src/shared/adeFreeModels";
 import { freeRuleCharges, noteComputerNetwork, rateMilliFor, smallUsesNoHours, smallUsesNoHoursToday } from "./sponsoredSmall";
 import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { matchTrustedWebClientOrigin, trustedHttpsOrigin } from "../trustedOrigin";
-import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, scheduleAfterDeleteRetry, startServerLaunch, type LaunchRouteDeps } from "./launches";
+import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, scheduleAfterDeleteRetry, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
 import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
@@ -2985,7 +2984,6 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     signInExtras: async () => {
       const account = await loadAccount(env, userId, ctx.now);
       const free = await freeModelsAccountState(env as GravityEnv, account, sponsoredRequester(request), ctx.now);
-      const model = ADE_FREE_MODELS[0];
       const gate = freeModelGateOf(free);
       // A computer of the person's own: a machine of the account that is not one of its cloud computers.
       const own = await env.DB.prepare(`
@@ -2994,7 +2992,7 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
         limit 1
       `).bind(userId).first<{ one: number }>();
       return {
-        daex: gate.kind !== "unavailable" && model ? { model: { modelId: model.id, label: model.displayName }, gate } : null,
+        daex: gate.kind !== "unavailable" ? { model: { modelId: SWITCH_FREE_MODEL.id, label: SWITCH_FREE_MODEL.displayName }, gate } : null,
         ownComputer: own != null,
       };
     },

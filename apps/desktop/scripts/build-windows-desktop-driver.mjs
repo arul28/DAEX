@@ -28,7 +28,9 @@ try {
   const temporary = path.join(scratch, "ade-desktop-driver.exe");
   const sources = fs.readdirSync(sourceRoot).filter((file) => file.endsWith(".cpp")).sort();
   execFileSync("cl.exe", [
-    "/nologo", "/std:c++17", "/EHsc", "/O2", "/MT", "/utf-8", "/W4",
+    // C++20 gives C++/WinRT (desktopCapture.cpp) the standard <coroutine>; under
+    // C++17 it includes <experimental/coroutine>, which MSVC 14.51+ rejects.
+    "/nologo", "/std:c++20", "/EHsc", "/O2", "/MT", "/utf-8", "/W4",
     "/DUNICODE", "/D_UNICODE", "/D_WIN32_WINNT=0x0A00", "/DWINVER=0x0A00",
     ...sources.map((file) => path.join(sourceRoot, file)), `/Fe:${temporary}`,
     "/link", "/SUBSYSTEM:CONSOLE",

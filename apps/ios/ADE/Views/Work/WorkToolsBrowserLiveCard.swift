@@ -31,6 +31,13 @@ struct WorkToolsBrowserLiveCard: View {
   /// Why the page did not load; the picture is then a plain white page.
   var loadError: String? = nil
 
+  var navigation: WorkToolsBrowserTabFrame.Navigation?
+  @Binding var expanded: Bool
+  let tabs: [WorkToolsBrowserTab]
+  let tabId: String
+  let selectTab: (String) -> Void
+  @State private var address = ""
+  @State private var editingAddress = false
   @State private var typed = ""
   @State private var dragIsScroll = false
   @State private var lastDragY: CGFloat?
@@ -44,41 +51,132 @@ struct WorkToolsBrowserLiveCard: View {
   private static let tapSlop: CGFloat = 8
 
   var body: some View {
-    ADEKitCard(title: "Live", hint: hint) {
-      // A failed load shows a note, not the page, so there is nothing to tap.
-      if canControl, loadError?.isEmpty != false {
-        controlToggle
+    Group {
+      if expanded {
+        VStack(spacing: 6) {
+          HStack {
+            tabPicker
+            Spacer()
+            if canControl { controlToggle }
+            expandButton
+          }
+          page
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+      } else {
+        ADEKitCard(title: "Browser", hint: hint) {
+          expandButton
+        } content: {
+          VStack(spacing: 8) {
+            page
+            HStack {
+              tabPicker
+              Spacer()
+              if canControl { controlToggle }
+            }
+          }
+        }
       }
-    } content: {
-      VStack(alignment: .leading, spacing: 10) {
-        if let loadError, !loadError.isEmpty {
-          Label("This page did not load: \(loadError). If it is a dev server, it may have stopped.", systemImage: "exclamationmark.triangle")
-            .font(.caption)
-            .foregroundStyle(ADEColor.warning)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-          picture
-        }
-        if let phoneSize {
-          sizeToggle(phoneSize)
-        }
-        if let sizeNote, !sizeNote.isEmpty {
-          Text(sizeNote)
-            .font(.caption)
-            .foregroundStyle(ADEColor.textSecondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        if inControl {
-          typingRow
-        }
-      }
+    }
+    .alert("Open address", isPresented: $editingAddress) {
+      TextField("https://", text: $address)
+        .keyboardType(.URL)
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+      Button("Cancel", role: .cancel) { address = "" }
+      Button("Go") {
+        if let destination, inControl { send(.navigate(destination)) }
+        address = ""
+      }.disabled(destination == nil)
+    } message: {
+      Text("This opens in the current tab on your computer.")
+    }
+    .onChange(of: inControl) { _, active in
+      if !active { editingAddress = false; address = ""; typed = ""; fieldFocused = false }
     }
     .onChange(of: canControl) { _, allowed in
       if !allowed { inControl = false }
     }
     .onChange(of: loadError) { _, failed in
-      if failed?.isEmpty == false { inControl = false }
+      if failed?.isEmpty == false, navigation == nil { inControl = false }
     }
+  }
+
+  @ViewBuilder private var page: some View {
+    if inControl, let navigation {
+      HStack(spacing: 0) {
+        browserAction("Back", "chevron.left") { send(.history(.back)) }.disabled(!navigation.back)
+        browserAction("Forward", "chevron.right") { send(.history(.forward)) }.disabled(!navigation.forward)
+        Button {
+          address = url ?? ""
+          editingAddress = true
+        } label: {
+          Text(url.flatMap { URL(string: $0)?.host } ?? "Address")
+            .font(.subheadline).lineLimit(1).truncationMode(.middle)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(ADEKit.track, in: Capsule())
+        }
+        .accessibilityLabel("Edit address")
+        browserAction("Reload", "arrow.clockwise") { send(.history(.reload)) }
+      }
+    }
+    if let loadError, !loadError.isEmpty {
+      Label(loadError, systemImage: "exclamationmark.triangle")
+        .font(.caption).foregroundStyle(ADEColor.warning)
+    } else {
+      picture
+        .frame(maxHeight: expanded ? .infinity : nil)
+        .layoutPriority(-1)
+      if inControl { typingRow }
+    }
+    if let phoneSize, !expanded { sizeToggle(phoneSize) }
+    if let sizeNote, !sizeNote.isEmpty {
+      Text(sizeNote).font(.caption).foregroundStyle(ADEColor.textSecondary)
+    }
+  }
+
+  private func browserAction(_ title: String, _ glyph: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: glyph).frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+    .accessibilityLabel(title)
+  }
+
+  private var expandButton: some View {
+    browserAction(expanded ? "Show browser tools" : "Expand browser",
+                  expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+      expanded.toggle()
+    }
+  }
+
+  private var tabPicker: some View {
+    ADEMenu {
+      ForEach(tabs, id: \.id) { tab in
+        Button { selectTab(tab.id) } label: {
+          Label(tab.title ?? tab.url ?? "Tab", systemImage: tab.id == tabId ? "checkmark" : "globe")
+        }
+      }
+      if expanded, let phoneSize {
+        Divider()
+        Toggle("Phone size", isOn: phoneSize)
+      }
+    } label: {
+      Label("\(tabs.count)", systemImage: "square.on.square")
+        .font(.subheadline.weight(.medium)).frame(minWidth: 44, minHeight: 44)
+    }
+    .accessibilityLabel("Browser tabs")
+  }
+
+  private var destination: String? {
+    let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+    let local = text.range(of: #"^(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::|/|$)"#,
+                           options: [.regularExpression, .caseInsensitive]) != nil
+    let candidate = text.contains("://") ? text : (local ? "http://" : "https://") + text
+    guard let url = URL(string: candidate), let scheme = url.scheme?.lowercased(),
+          ["http", "https"].contains(scheme), url.host?.isEmpty == false,
+          url.user == nil, url.password == nil else { return nil }
+    return url.absoluteString
   }
 
   private var hint: String? {
@@ -94,7 +192,7 @@ struct WorkToolsBrowserLiveCard: View {
       if !inControl { fieldFocused = false }
     } label: {
       Label(
-        inControl ? "In control" : "Take over",
+        inControl ? "Stop control" : "Take over",
         systemImage: inControl ? "hand.point.up.left.fill" : "hand.point.up.left"
       )
       .font(.caption.weight(.semibold))

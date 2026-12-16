@@ -55,10 +55,55 @@ func workFreeModelSourceLabel(_ source: String) -> String {
   workFreeModelSourceLabels[source] ?? source
 }
 
+/// Who made a DAEX Free Model (`AdeFreeModelMaker`): its name on the row, and
+/// the key its logo goes by in `providerAssetName`.
+enum WorkAdeFreeModelMaker: String, Equatable {
+  case deepseek, zai, openai, meta
+
+  var label: String {
+    switch self {
+    case .deepseek: return "DeepSeek"
+    case .zai: return "Z.ai"
+    case .openai: return "OpenAI"
+    case .meta: return "Meta"
+    }
+  }
+
+  /// `openai` folds to Codex's mark on this app's rows, so OpenAI's own has its own key.
+  var logoKey: String { self == .openai ? workOpenAIMakerLogoKey : rawValue }
+}
+
+/// How fast a model uses the day's allowance (`AdeFreeModelCost`). Words, never prices.
+enum WorkAdeFreeModelCost: Equatable {
+  case veryLow, low, medium, high
+
+  var label: String {
+    switch self {
+    case .veryLow: return "Very low cost"
+    case .low: return "Low cost"
+    case .medium: return "Medium cost"
+    case .high: return "High cost"
+    }
+  }
+}
+
 /// One ADE Free Model (`ADE_FREE_MODELS` in `shared/adeFreeModels.ts`).
 struct WorkAdeFreeModel: Equatable {
   let alias: String
   let displayName: String
+  let maker: WorkAdeFreeModelMaker
+  let cost: WorkAdeFreeModelCost
+  /// Wears a "New" tag in the picker. Cleared a few weeks after its release.
+  var isNew = false
+  /// The alias of the model that took this one's place: the picker leaves this
+  /// one out wherever the newer one runs.
+  var replacedBy: String? = nil
+  /// The model's own effort levels, lightest first, and the one it runs at with none picked.
+  let reasoningTiers: [String]
+  let defaultReasoningEffort: String
+  /// The last release without this model (`afterRelease` on the desktop). Nil
+  /// for the two every release with DAEX Free Models knows.
+  var afterRelease: String? = nil
 
   /// The ADE registry id a chat's model names.
   var id: String { "opencode/\(workAdeFreeOpenCodeProviderId)/\(alias)" }
@@ -67,10 +112,46 @@ struct WorkAdeFreeModel: Equatable {
 /// The OpenCode provider every ADE Free Model runs under (`ADE_FREE_OPENCODE_PROVIDER_ID`).
 let workAdeFreeOpenCodeProviderId = "ade-free"
 
+/// The last release without the models DAEX's own key runs (`BEFORE_OWN_KEY_MODELS`).
+private let workBeforeOwnKeyModels = "1.2.147-beta.1"
+
+/// In the picker's order: the one that uses the day's allowance slowest first.
+/// What a new chat starts on is `workAdeFreeDefaultAliases`, never this order.
 let workAdeFreeModels: [WorkAdeFreeModel] = [
-  WorkAdeFreeModel(alias: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash"),
-  WorkAdeFreeModel(alias: "glm-5.3-flash", displayName: "GLM 5.3 Flash"),
+  WorkAdeFreeModel(
+    alias: "glm-5.3-flash", displayName: "GLM 5.3 Flash", maker: .zai, cost: .veryLow,
+    reasoningTiers: ["low", "high", "max"], defaultReasoningEffort: "max"
+  ),
+  WorkAdeFreeModel(
+    alias: "deepseek-v4.1-flash-1214", displayName: "DeepSeek V4.1 Flash 1214", maker: .deepseek, cost: .veryLow,
+    reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high",
+    afterRelease: "1.2.146-beta.1"
+  ),
+  WorkAdeFreeModel(
+    alias: "deepseek-v4.1-flash", displayName: "DeepSeek V4.1 Flash 1017", maker: .deepseek, cost: .veryLow,
+    replacedBy: "deepseek-v4.1-flash-1214",
+    reasoningTiers: ["none", "low", "high", "max"], defaultReasoningEffort: "high"
+  ),
+  WorkAdeFreeModel(
+    alias: "muse-ember-1.1", displayName: "Muse Ember 1.1", maker: .meta, cost: .low, isNew: true,
+    reasoningTiers: ["minimal", "low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "high",
+    afterRelease: workBeforeOwnKeyModels
+  ),
+  WorkAdeFreeModel(
+    alias: "gpt-6.1-terra", displayName: "GPT-6.1 Terra", maker: .openai, cost: .medium, isNew: true,
+    reasoningTiers: ["none", "low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "medium",
+    afterRelease: workBeforeOwnKeyModels
+  ),
+  WorkAdeFreeModel(
+    alias: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", maker: .openai, cost: .high, isNew: true,
+    reasoningTiers: ["low", "medium", "high", "xhigh", "max"], defaultReasoningEffort: "low",
+    afterRelease: workBeforeOwnKeyModels
+  ),
 ]
+
+/// What a new chat nobody picked a model for starts on: the first of these it
+/// can run (`ADE_FREE_DEFAULT_MODEL_IDS`).
+private let workAdeFreeDefaultAliases = ["deepseek-v4.1-flash-1214", "glm-5.3-flash", "deepseek-v4.1-flash"]
 
 /// The ADE Free Model a model id names: the registry id
 /// (`opencode/ade-free/<alias>`) or OpenCode's own (`ade-free/<alias>`).
@@ -88,6 +169,46 @@ func workAdeFreeModel(modelId: String?) -> WorkAdeFreeModel? {
     return nil
   }
   return workAdeFreeModels.first { $0.alias == alias }
+}
+
+/// Whether a computer on this DAEX version runs the model
+/// (`computerRunsAdeFreeModel` on the desktop). An unknown version and a dev
+/// build read as yes.
+func workComputerRunsAdeFreeModel(_ modelId: String, version: String?) -> Bool {
+  guard let after = workAdeFreeModel(modelId: modelId)?.afterRelease,
+        let version, !version.isEmpty, !adeVersionIsDevBuild(version), !version.hasPrefix("0.0.0") else { return true }
+  return compareAdeVersions(version, after) > 0
+}
+
+/// The model ids of `offered` a picker lists (`listedAdeFreeModelIds`): those
+/// the computer runs, without one whose replacement is listed too. `current`,
+/// the chat's own model, always stays.
+func workListedAdeFreeModelIds(_ offered: [String], version: String?, current: String?) -> [String] {
+  let runs = offered.filter { workComputerRunsAdeFreeModel($0, version: version) }
+  let aliases = Set(runs.compactMap { workAdeFreeModel(modelId: $0)?.alias })
+  let currentAlias = workAdeFreeModel(modelId: current)?.alias
+  return runs.filter { id in
+    guard let model = workAdeFreeModel(modelId: id), let newer = model.replacedBy else { return true }
+    return model.alias == currentAlias || !aliases.contains(newer)
+  }
+}
+
+/// When the day `date` falls in ends for these models: the next midnight UTC (`adeFreeNextReset`).
+func workAdeFreeNextReset(after date: Date) -> Date {
+  let day: TimeInterval = 24 * 60 * 60
+  return Date(timeIntervalSince1970: ((date.timeIntervalSince1970 / day).rounded(.down) + 1) * day)
+}
+
+/// A reset in the person's own time: "7:00 PM" (`adeFreeResetTime`).
+func workAdeFreeResetTime(_ date: Date) -> String {
+  date.formatted(date: .omitted, time: .shortened)
+}
+
+/// The account server's sentence for a day's allowance used up
+/// (`DAY_USED_MESSAGE`); the minute's limits carry the same code, so only the
+/// sentence tells them apart.
+func workAdeFreeDayIsUsed(_ message: String) -> Bool {
+  message.range(of: "used today's (ADE|DAEX) Free Models", options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 func workIsAdeFreeModel(_ modelId: String?) -> Bool {
@@ -188,15 +309,15 @@ func workCloudNothingSignedIn(_ facts: WorkCloudSignInFacts?) -> Bool? {
 
 /// The free model a new DAEX Cloud chat starts on when the account has
 /// nothing to run one with there, or nil (`cloudChatFreeDefaultModelId` in
-/// `shared/freeModels.ts`): the first DAEX Free Model DAEX Cloud lists while
-/// they run for this person and they have not said no (the first message
+/// `shared/freeModels.ts`): the first of `workAdeFreeDefaultAliases` DAEX Cloud
+/// lists while they run for this person and they have not said no (the first message
 /// asks, in `submitOnCloud`), else OpenCode Zen's (`workZenFreeDefaultModelId`).
 func workCloudFreeDefaultModelId(freeModels: CloudFreeModelsState?, listedModelIds: [String]) -> String? {
   if let freeModels, freeModels.available, freeModels.locked == nil,
      freeModels.throttle != CloudFreeModelsState.paused,
      freeModels.consent != CloudSponsoredState.declined {
-    for model in workAdeFreeModels {
-      if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == model.alias }) { return id }
+    for alias in workAdeFreeDefaultAliases {
+      if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }) { return id }
     }
   }
   return workZenFreeDefaultModelId(listedModelIds: listedModelIds)
@@ -229,7 +350,7 @@ struct WorkFreeModelGroup: Identifiable, Equatable {
 }
 
 /// Every free model in the catalog, grouped by source: DAEX Free Models
-/// first, the rest in first-seen order.
+/// first (cheapest first, `workAdeFreeModels`), the rest in first-seen order.
 ///
 /// The ADE Free Models come from the account, not from a machine: their rows
 /// show only while `adeFree` lists them, says they are available and was not
@@ -271,6 +392,12 @@ func workFreeModelGroups(
       add(option, WorkFreeModelEntry(source: workAdeFreeModelsSource, badge: .adSupported))
     }
   }
+  let rank = Dictionary(uniqueKeysWithValues: workAdeFreeModels.enumerated().map { ($1.alias, $0) })
+  bySource[workAdeFreeModelsSource]?.sort {
+    let left = workAdeFreeModel(modelId: $0.id).flatMap { rank[$0.alias] } ?? Int.max
+    let right = workAdeFreeModel(modelId: $1.id).flatMap { rank[$0.alias] } ?? Int.max
+    return left < right
+  }
   // DAEX Free Models lead whenever the account offers them (the desktop's order).
   let ordered = order.filter { $0 == workAdeFreeModelsSource } + order.filter { $0 != workAdeFreeModelsSource }
   return ordered.map { WorkFreeModelGroup(source: $0, label: workFreeModelSourceLabel($0), models: bySource[$0] ?? []) }
@@ -300,8 +427,8 @@ func workAdeFreeAccountModelOptions(_ state: CloudFreeModelsState) -> [WorkModel
         displayName: model.displayName,
         description: "Ad-supported, free on any plan",
         isDefault: false,
-        reasoningEfforts: [],
-        defaultReasoningEffort: nil,
+        reasoningEfforts: model.reasoningTiers.map { AgentChatModelReasoningEffort(effort: $0, description: "\($0) reasoning") },
+        defaultReasoningEffort: model.defaultReasoningEffort,
         serviceTiers: []
       )
     )
@@ -893,9 +1020,10 @@ struct WorkFreeModelsConsentSheet: View {
           .fixedSize(horizontal: false, vertical: true)
         }
         VStack(alignment: .leading, spacing: 8) {
-          fact("eye", CloudFreeModelsState.sheetLead)
-          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetReceives)
-          fact("globe.americas", CloudFreeModelsState.sheetRegion)
+          fact("gift", CloudFreeModelsState.sheetLead)
+          fact("megaphone", CloudFreeModelsState.sheetAds)
+          fact("point.3.connected.trianglepath.dotted", CloudFreeModelsState.sheetGravity)
+          fact("lock.open", CloudFreeModelsState.sheetPrivate)
           fact("hand.raised", CloudFreeModelsState.sheetIPhoneTracking)
         }
         if let error {

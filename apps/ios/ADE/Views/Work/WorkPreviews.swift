@@ -380,7 +380,8 @@ private enum WorkPreviewData {
           outputTokens: 3120,
           cacheReadTokens: 9200,
           cacheCreationTokens: 430,
-          costUsd: 0.0842
+          costUsd: 0.0842,
+          contextTokens: 28_050
         ),
         turnId: "turn-1",
         model: "claude-sonnet-5",
@@ -1963,6 +1964,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case toolChips = "tool-chips"
   /// The simulator viewer, watching and controlling, over a drawn stand-in
   /// picture. See `AppleDeviceViewerPreview`.
+  case deviceComparison = "device-comparison"
+  case androidViewer = "android-viewer"
   case appleViewer = "apple-viewer"
   case appleViewerControl = "apple-viewer-control"
   /// The simulator drawer's phone row: a running preview with no link yet,
@@ -1973,6 +1976,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case linuxDesktopCard = "linux-desktop-card"
   case macDesktopViewer = "mac-desktop-viewer"
   case macDesktopViewerControl = "mac-desktop-viewer-control"
+  case appControlViewerControl = "app-control-viewer-control"
+  case appControlLog = "app-control-log"
   case appControlViewer = "app-control-viewer"
   /// The real chat, idle past its prompt cache, with the Compact first chip
   /// floating above the composer.
@@ -2118,6 +2123,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// The connected-machines card and MACHINES rows. See
   /// `SettingsMachinesPreviewHost`.
   case settingsMachines = "settings-machines"
+  case hubMachinePicker = "hub-machine-picker"
   /// Settings › Integrations ("Connect apps") with fixture connected apps.
   case settingsIntegrations = "settings-integrations"
   /// One machine's page. See `SettingsMachinesPreviewHost`.
@@ -2379,6 +2385,18 @@ struct ADEPreviewScreenHost: View {
       )
     case .expoPhone:
       WorkIosPhonePreviewActionsGallery()
+    case .deviceComparison:
+      Color.black
+        .onAppear {
+          let status = WorkProofPreviewData.toolChipsAppleStatus
+          LiveStage.shared.open(
+            .simulator(status), laneId: WorkProofPreviewData.laneId,
+            chatSessionId: nil, fromPane: false, onClose: nil,
+            preview: .simulator(AppleDeviceViewerPreview(status: status, mode: .watching))
+          )
+        }
+    case .androidViewer:
+      AndroidDeviceViewer(laneId: WorkProofPreviewData.laneId, preview: .running)
     case .appleViewer, .appleViewerControl:
       AppleDeviceViewer(
         laneId: WorkProofPreviewData.laneId,
@@ -2412,11 +2430,13 @@ struct ADEPreviewScreenHost: View {
           return preview
         }()
       )
-    case .appControlViewer:
+    case .appControlLog:
+      AppControlLogSheet(read: nil, preview: .preview)
+    case .appControlViewer, .appControlViewerControl:
       AppControlViewer(
         laneId: WorkProofPreviewData.laneId,
         initialState: nil,
-        preview: AppControlViewerPreview()
+        preview: AppControlViewerPreview(controlling: screen == .appControlViewerControl)
       )
     case .lanesMachines:
       LanesAcrossMachinesPreviewHost()
@@ -2426,6 +2446,8 @@ struct ADEPreviewScreenHost: View {
       WorkStreamGroupsPreviewHost()
     case .lanesRecentlyDeleted:
       LanesRecentlyDeletedPreviewHost()
+    case .hubMachinePicker:
+      HubMachinePickerPreview()
     case .settingsMachines:
       SettingsMachinesPreviewHost()
     case .settingsIntegrations:

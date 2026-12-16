@@ -2076,7 +2076,7 @@ describe("uploadChatAttachment", () => {
     const runtime = {
       projectRoot,
       agentChatService: {},
-      syncHostService: {
+      syncService: {
         issueAttachmentUploadTicket: (args: { projectRoot: string; filename: string; deviceId?: string | null }) =>
           uploads.issue(args),
       },

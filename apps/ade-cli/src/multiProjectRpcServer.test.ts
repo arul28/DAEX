@@ -1740,7 +1740,7 @@ describe("calls from another machine's agents", () => {
       });
       expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" });
       await agent({ jsonrpc: "2.0", id: 5, method: "bots.call", params: cardAnswer });
-      expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, expect.objectContaining({ userClient: false }));
+      expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, expect.objectContaining({ userClient: false, thisDesktop: false }));
       agent.dispose();
 
       const desktop = await connect({
@@ -1766,7 +1766,7 @@ describe("calls from another machine's agents", () => {
       expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" }, { userClient: true });
       // The person clicking a scout chat's card in the desktop is the user.
       await desktop({ jsonrpc: "2.0", id: 4, method: "bots.call", params: cardAnswer });
-      expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, { role: "cto", userClient: true, remoteBrain: false });
+      expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, { role: "cto", userClient: true, remoteBrain: false, thisDesktop: true });
       desktop.dispose();
 
       const embedded = await connect({

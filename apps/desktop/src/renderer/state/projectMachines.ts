@@ -388,6 +388,20 @@ export function remoteConnectionMarkNow(targetId: string | null): string {
 }
 
 
+/** `useRemoteTargetVersion` read once, for a check that runs outside render. */
+export function remoteTargetVersionNow(targetId: string | null): string | null {
+  return targetId ? sharedSnapshot?.connections.find((entry) => entry.target.id === targetId)?.version ?? null : null;
+}
+
+/** The DAEX version the target's brain reported, while it is connected; else null. Same shared feed; null target: null, and no feed. */
+export function useRemoteTargetVersion(targetId: string | null): string | null {
+  const subscribe = useMemo(
+    () => (targetId ? subscribeSharedSnapshot : () => () => undefined),
+    [targetId],
+  );
+  return useSyncExternalStore(subscribe, () => remoteTargetVersionNow(targetId), () => null);
+}
+
 /**
  * Whether slow-connection mode is on for the connection to this machine
  * (`shared/slowLinkMode.ts`). Same shared feed; null target: false, no feed.

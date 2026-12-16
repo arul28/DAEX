@@ -1,30 +1,15 @@
-/**
- * App-global voice-dictation recorder (desktop).
- *
- * The Web-Audio capture lifecycle (getUserMedia / AudioContext /
- * ScriptProcessorNode / analyser / timer) lives here as a MODULE-LEVEL
- * SINGLETON so a recording survives React unmounts: the user can start dictating
- * in a chat composer, navigate to another tab/pane, and capture keeps running.
- * The capture used to live inside `VoiceDictationButton.tsx` and died whenever
- * that component unmounted; extracting it here is what makes navigation safe.
- *
- * The recorder publishes its live state to the ROOT app store
- * (`dictationPhase`, `dictationElapsed`, `dictationLevels`) so both the
- * always-mounted header indicator and the (project-scoped) composer pill render
- * the same session. On `finish()` it transcribes via the transcription IPC,
- * inserts the cleaned text into the registered `activeDictationTarget` (if any),
- * and ALWAYS copies the cleaned text to the clipboard as a recovery net.
- */
-
-import {
-  DICTATION_WAVEFORM_BARS,
-  rootAppStoreApi,
-} from "../state/appStore";
-import { captureError } from "../../shared/sentry/capture";
+import { create } from "zustand";
+import type { VoiceCaptureState } from "../../shared/voiceCapture";
+import { microphonePermissionGuidance } from "../components/chat/microphonePermissionGuidance";
+import { BRAND } from "../../shared/brand";
+import { showToast } from "../components/app/toast/toastStore";
+import { DictationStream } from "./dictationStream";
+import workletUrl from "./dictationCapture.worklet.js?url&no-inline";
 
 const TARGET_SAMPLE_RATE = 16_000;
 
 export type GlobalVoiceRecorderError =
+  | "already_recording"
   | "mic_denied"
   | "mic_unavailable"
   | "no_audio"
@@ -38,12 +23,31 @@ const TRANSCRIPTION_ERROR_PREFIXES: ReadonlyArray<readonly [string, GlobalVoiceR
   ["empty_audio:", "no_audio"],
 ];
 
-type ErrorListener = (error: GlobalVoiceRecorderError) => void;
+function messageForError(error: GlobalVoiceRecorderError): string {
+  switch (error) {
+    case "already_recording":
+      return "Dictation is active in another window.";
+    case "mic_denied":
+      return microphonePermissionGuidance();
+    case "mic_unavailable":
+      return "Could not start the microphone.";
+    case "no_audio":
+      return "Didn't catch anything there, try again please.";
+    case "model_not_installed":
+      return "Voice model not installed.";
+    case "engine_unsupported":
+      return "Voice dictation needs a CPU with AVX2 (Intel 2013 / AMD 2015 or newer).";
+    case "transcribe_failed":
+    default:
+      return "Transcription failed. Try again.";
+  }
+}
+
 type InsertedListener = (targetId: string) => void;
 
 /**
  * Downsample mono Float32 PCM from `sourceRate` to 16 kHz and quantize to Int16.
- * Whisper expects 16 kHz mono PCM, so we decode it here rather than shipping a
+ * Parakeet expects 16 kHz mono PCM, so we decode it here rather than shipping a
  * webm/MediaRecorder blob the main process would have to transcode.
  */
 export function downsampleToInt16(input: Float32Array, sourceRate: number): Int16Array {
@@ -75,365 +79,280 @@ export function downsampleToInt16(input: Float32Array, sourceRate: number): Int1
   return out;
 }
 
+export type DictationTarget = {
+  id: string;
+  origin: string;
+  insert: (text: string, inline: boolean) => void;
+  focus: () => void;
+  onError: (message: string) => void;
+  returnToDraft?: () => void;
+  saveDraft?: (text: string) => boolean;
+};
+
+type LiveState = {
+  capture: VoiceCaptureState | null;
+  targetId: string | null;
+  preview: string;
+  inline: boolean;
+};
+
+const idle: LiveState = { capture: null, targetId: null, preview: "", inline: false };
+// Kept separate from project and app state. In particular, the meter writes
+// directly to the animation, without notifying any React subscribers.
+export const useDictation = create<LiveState>(() => idle);
+
+type Session = {
+  state: VoiceCaptureState;
+  target: DictationTarget;
+  stream: DictationStream;
+  claimed: boolean;
+  finishing: boolean;
+  lastSound: number;
+  context?: AudioContext;
+  media?: MediaStream;
+  processor?: AudioWorkletNode | ScriptProcessorNode;
+  timer?: number;
+  flush?: () => void;
+};
+
 class GlobalVoiceRecorder {
-  private mediaStream: MediaStream | null = null;
-  private audioContext: AudioContext | null = null;
-  private analyser: AnalyserNode | null = null;
-  private processor: ScriptProcessorNode | null = null;
-  private silentSink: GainNode | null = null;
-  private sourceNode: MediaStreamAudioSourceNode | null = null;
-  private chunks: Float32Array[] = [];
-  private sampleRate = TARGET_SAMPLE_RATE;
-  private rafId: number | null = null;
-  private timerId: number | null = null;
-  private elapsed = 0;
-  /** Guards against double-start while a `start()` is mid-flight (pre-getUserMedia). */
-  private starting = false;
-  /** Invalidates an optimistic start when Cancel fires before getUserMedia resolves. */
-  private startGeneration = 0;
-  private readonly errorListeners = new Set<ErrorListener>();
+  private session: Session | null = null;
+  private remote: VoiceCaptureState | null = null;
+  private readonly targets = new Map<string, DictationTarget>();
   private readonly insertedListeners = new Set<InsertedListener>();
-  private lastReportedActive = false;
-  private reportErrorCaptured = false;
+  private lastEndedId: string | null = null;
+  level = 0;
 
-  private reportDictationActiveToMain(active: boolean): void {
-    if (this.lastReportedActive === active) return;
-    if (typeof window === "undefined") return;
-    const report = window.ade?.app?.reportVoiceDictationActive;
-    if (!report) return;
-    this.lastReportedActive = active;
-    try {
-      report(active);
-    } catch (error) {
-      if (!this.reportErrorCaptured) {
-        this.reportErrorCaptured = true;
-        captureError(error, {
-          level: "warning",
-          tags: { area: "auto_update", step: "voice_dictation_sync" },
-          fingerprint: ["auto_update", "voice_dictation_sync_failed"],
-        });
-      }
+  register(target: DictationTarget) {
+    this.targets.set(target.id, target);
+    // A tab can unmount its composer entirely. Reattach only to that same
+    // draft and question, never to a second live composer with a similar key.
+    const session = this.session;
+    if (session && !this.targets.has(session.target.id) && session.target.origin === target.origin) {
+      session.target = target;
+      useDictation.setState({ targetId: target.id });
     }
+    return () => {
+      if (this.targets.get(target.id) === target) this.targets.delete(target.id);
+    };
   }
 
-  private resetSession(): void {
-    rootAppStoreApi.getState().resetDictationSession();
-    this.reportDictationActiveToMain(false);
-  }
-
-  /**
-   * Fires once the cleaned transcript went into a composer, with that
-   * composer's target id, before the session returns to idle. Going idle alone
-   * does not mean text landed: a cancel, an error or a transcript that cleans
-   * to nothing ends the same way.
-   */
-  onTranscriptInserted(listener: InsertedListener): () => void {
+  onTranscriptInserted(listener: InsertedListener) {
     this.insertedListeners.add(listener);
-    return () => {
-      this.insertedListeners.delete(listener);
-    };
+    return () => { this.insertedListeners.delete(listener); };
   }
 
-  onError(listener: ErrorListener): () => void {
-    this.errorListeners.add(listener);
-    return () => {
-      this.errorListeners.delete(listener);
-    };
+  // Connect once per window, including pop-outs without a top bar. Others get
+  // the timer and controls; PCM and partial text stay in the owning window.
+  connect() {
+    const api = window.ade?.transcription;
+    const offState = api?.onCaptureState?.((capture) => {
+      // A different window can win while our own claim is in flight.
+      // Retain its last broadcast even if it is already recording by then.
+      if (capture && capture.id === this.lastEndedId) return;
+      this.remote = capture && capture.id !== this.session?.state.id ? capture : null;
+      if (!this.session) useDictation.setState({ ...idle, capture });
+    });
+    const offControl = api?.onCaptureControl?.((id, action) => {
+      if (id === this.session?.state.id) this.control(action);
+    });
+    return () => { offState?.(); offControl?.(); };
   }
 
-  private emitError(error: GlobalVoiceRecorderError): void {
-    for (const listener of this.errorListeners) {
-      try {
-        listener(error);
-      } catch {
-        // a listener throwing must not abort teardown / other listeners
-      }
+  control(action: "focus" | "cancel" | "finish") {
+    const { capture } = useDictation.getState();
+    if (!capture) return;
+    const session = this.session;
+    if (!session) {
+      window.ade.transcription.controlCapture(capture.id, action);
+    } else if (action === "cancel") {
+      this.reset(session);
+    } else if (action === "finish") {
+      void this.finish();
+    } else {
+      const target = this.targets.get(session.target.id);
+      if (target && useDictation.getState().inline) target.focus();
+      else session.target.returnToDraft?.();
     }
   }
 
-  isRecording(): boolean {
-    return rootAppStoreApi.getState().dictationPhase === "recording";
+  private update(session: Session, patch: Partial<VoiceCaptureState>) {
+    session.state = { ...session.state, ...patch };
+    useDictation.setState({ capture: session.state });
+    window.ade.transcription.updateCapture(session.state);
   }
 
-  isBusy(): boolean {
-    return this.starting || rootAppStoreApi.getState().dictationPhase !== "idle";
+  private teardown(session: Session) {
+    clearInterval(session.timer);
+    session.timer = undefined;
+    session.media?.getTracks().forEach((track) => track.stop());
+    session.media = undefined;
+    session.processor?.disconnect();
+    session.processor = undefined;
+    if (session.context && session.context.state !== "closed") void session.context.close().catch(() => {});
+    session.context = undefined;
+    session.flush?.();
+    session.flush = undefined;
+    session.stream.stop();
+    this.level = 0;
   }
 
-  /**
-   * Begin capture. Resolves once capture is wired up (or has failed). The store
-   * is flipped to `recording` OPTIMISTICALLY by the caller before this resolves;
-   * on permission denial / failure we reset the session and emit an error so the
-   * UI can revert the optimistic pill.
-   *
-   * Starting while already recording (or starting) is a no-op — only one
-   * recording at a time.
-   */
-  async start(): Promise<void> {
-    if (this.isBusy()) return;
-    const generation = this.startGeneration + 1;
-    this.startGeneration = generation;
-    this.starting = true;
-    this.chunks = [];
-    this.elapsed = 0;
+  private reset(session: Session, error?: GlobalVoiceRecorderError) {
+    if (this.session !== session) return;
+    this.lastEndedId = session.state.id;
+    this.session = null;
+    this.teardown(session);
+    useDictation.setState({ ...idle, capture: this.remote });
+    const api = window.ade;
+    if (session.claimed) api.transcription.updateCapture(null);
+    api.app?.reportVoiceDictationActive?.(false);
+    if (error) {
+      const target = this.targets.get(session.target.id);
+      const message = messageForError(error);
+      if (target) target.onError(message);
+      else showToast({ title: message, tone: "error" });
+    }
+  }
 
-    const store = rootAppStoreApi.getState();
-    store.setDictationElapsed(0);
-    store.setDictationLevels(new Array(DICTATION_WAVEFORM_BARS).fill(0.05));
-    // Optimistic: open the pill immediately, BEFORE getUserMedia resolves. If
-    // permission is denied / capture fails below we reset the session to idle.
-    store.setDictationPhase("recording");
-    this.reportDictationActiveToMain(true);
-
+  async start(target: DictationTarget) {
+    if (this.session || useDictation.getState().capture) return;
+    const api = window.ade.transcription;
+    const id = crypto.randomUUID();
+    const session: Session = {
+      target, claimed: false, finishing: false, lastSound: 0,
+      state: { id, phase: "starting", startedAt: 0, silent: false },
+      stream: new DictationStream((pcm) => api.preview(pcm), (preview) => {
+        if (this.session === session && !session.finishing) useDictation.setState({ preview });
+      }),
+    };
+    this.session = session;
+    useDictation.setState({ ...idle, capture: session.state, targetId: target.id, inline: true });
+    window.ade.app?.reportVoiceDictationActive?.(true);
     try {
-      // On macOS, Electron hands back a silent (all-zero) track instead of
-      // throwing when the OS hasn't granted mic access, so confirm/request the
-      // system-level permission first rather than silently recording silence.
-      const ensureAccess = window.ade?.transcription?.requestMicAccess;
-      if (ensureAccess) {
-        const access = await ensureAccess();
-        if (!this.isActiveStart(generation)) return;
-        if (access.status !== "granted") {
-          this.teardown();
-          this.resetSession();
-          this.emitError(
-            access.status === "denied" || access.status === "restricted"
-              ? "mic_denied"
-              : "mic_unavailable",
-          );
-          return;
-        }
-      }
+      // Acquire the OS device and prepare audio processing independently of
+      // model loading. Do not open the microphone on hover or keep it hot.
+      const claim = api.claimCapture(id).then((claimed) => {
+        session.claimed = claimed;
+        if (claimed && !this.session) api.updateCapture(null);
+        return claimed;
+      });
+      const access = api.requestMicAccess();
+      const context = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE, latencyHint: "interactive" });
+      session.context = context;
+      let workletReady = false;
+      void context.audioWorklet?.addModule(workletUrl).then(() => { workletReady = true; }, () => {});
+      api.prepare();
+      const [claimed, permission] = await Promise.all([claim, access]);
+      if (this.session !== session) return;
+      if (!claimed) return this.reset(session, "already_recording");
+      if (permission.status !== "granted") return this.reset(session, "mic_denied");
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (!this.isActiveStart(generation)) {
-        for (const track of stream.getTracks()) {
-          track.stop();
-        }
+      const media = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
+      if (this.session !== session) {
+        media.getTracks().forEach((track) => track.stop());
         return;
       }
-      this.mediaStream = stream;
-
-      const AudioCtor =
-        window.AudioContext
-        ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!AudioCtor) {
-        throw new Error("Web Audio API is not available.");
-      }
-      const audioContext = new AudioCtor();
-      this.audioContext = audioContext;
-      this.sampleRate = audioContext.sampleRate;
-
-      const source = audioContext.createMediaStreamSource(stream);
-      this.sourceNode = source;
-
-      const analyser = audioContext.createAnalyser();
-      analyser.fftSize = 2048;
-      this.analyser = analyser;
-      source.connect(analyser);
-
-      // ScriptProcessorNode is deprecated but still the broadest Electron-safe
-      // option for dependency-free PCM capture. Migrate this to AudioWorkletNode
-      // once the renderer can bundle a worklet module without changing the
-      // downstream 16 kHz PCM pipeline.
-      const processor = audioContext.createScriptProcessor(4096, 1, 1);
-      this.processor = processor;
-      processor.onaudioprocess = (event) => {
-        const channel = event.inputBuffer.getChannelData(0);
-        this.chunks.push(new Float32Array(channel));
+      session.media = media;
+      const source = context.createMediaStreamSource(media);
+      const receive = (samples: Float32Array) => {
+        if (this.session !== session || !session.processor || !samples.length) return;
+        let sum = 0;
+        for (const v of samples) sum += v * v;
+        const rms = Math.sqrt(sum / samples.length);
+        this.level = Math.min(1, rms * 9);
+        if (rms > 0.006) session.lastSound = Date.now();
+        if (!session.state.startedAt) {
+          session.lastSound = Date.now();
+          this.update(session, { phase: "recording", startedAt: session.lastSound });
+        }
+        const full = session.stream.append(downsampleToInt16(samples, context.sampleRate), rms > 0.003);
+        if (full && !session.finishing) void this.finish();
       };
-      source.connect(processor);
-      const silentSink = audioContext.createGain();
-      silentSink.gain.value = 0;
-      this.silentSink = silentSink;
-      processor.connect(silentSink);
-      silentSink.connect(audioContext.destination);
-
-      // Phase was already flipped to "recording" optimistically above.
-      this.startWaveform();
-      this.timerId = window.setInterval(() => {
-        this.elapsed += 1;
-        rootAppStoreApi.getState().setDictationElapsed(this.elapsed);
-      }, 1000);
-    } catch (error) {
-      if (this.startGeneration !== generation) return;
-      this.teardown();
-      this.resetSession();
-      const denied = error instanceof DOMException && error.name === "NotAllowedError";
-      this.emitError(denied ? "mic_denied" : "mic_unavailable");
-    } finally {
-      this.starting = false;
-    }
-  }
-
-  /** Discard the in-flight recording and return to idle. */
-  cancel(): void {
-    this.startGeneration += 1;
-    this.teardown();
-    this.chunks = [];
-    this.elapsed = 0;
-    this.resetSession();
-  }
-
-  private isActiveStart(generation: number): boolean {
-    return (
-      this.startGeneration === generation
-      && rootAppStoreApi.getState().dictationPhase === "recording"
-    );
-  }
-
-  /**
-   * Stop capture, transcribe, insert into the active target (if any), and ALWAYS
-   * copy the cleaned transcript to the clipboard. Resets the session to idle.
-   */
-  async finish(): Promise<void> {
-    // Ignore a "done" fired during start()'s optimistic window (phase is already
-    // "recording" but the audio graph isn't wired yet) — otherwise we'd finish
-    // with zero captured chunks and surface a spurious "no audio" error.
-    if (this.starting) return;
-    if (rootAppStoreApi.getState().dictationPhase !== "recording") return;
-    const sourceRate = this.sampleRate;
-    const chunks = this.chunks;
-    this.teardown();
-
-    const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-    if (totalLength === 0) {
-      this.chunks = [];
-      this.resetSession();
-      this.emitError("no_audio");
-      return;
-    }
-    const merged = new Float32Array(totalLength);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.length;
-    }
-    this.chunks = [];
-
-    rootAppStoreApi.getState().setDictationPhase("transcribing");
-    try {
-      const pcm = downsampleToInt16(merged, sourceRate);
-      // Transfer the ArrayBuffer to main (zero-copy across the IPC boundary).
-      const result = await window.ade.transcription.transcribe(
-        pcm.buffer as ArrayBuffer,
-        { sampleRate: TARGET_SAMPLE_RATE, format: "int16" },
-      );
-      const cleaned = result.cleaned.trim();
-      if (cleaned) {
-        // Insert into the currently-registered composer if one exists; otherwise
-        // the clipboard copy below is the only landing spot.
-        const target = rootAppStoreApi.getState().activeDictationTarget;
-        if (target) {
-          try {
-            target.focus();
-          } catch {
-            // focus is best-effort
-          }
-          let inserted = false;
-          try {
-            target.insertText(cleaned);
-            inserted = true;
-          } catch {
-            // Clipboard copy below is the recovery path when the live target fails.
-          }
-          if (inserted) {
-            for (const listener of this.insertedListeners) {
-              try {
-                listener(target.id);
-              } catch {
-                // a listener throwing must not stop the others or the reset below
-              }
-            }
-          }
-        }
-        // Always copy to the clipboard as a recovery net (and the sole sink when
-        // no composer is registered).
-        if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(cleaned).catch(() => {});
-        }
-      } else if (!result.raw.trim()) {
-        this.emitError("no_audio");
+      if (workletReady) {
+        const processor = new AudioWorkletNode(context, "dictation-capture", { numberOfOutputs: 0 });
+        processor.port.onmessage = (event: MessageEvent<Float32Array | null>) => {
+          if (event.data) receive(event.data);
+          else session.flush?.();
+        };
+        processor.onprocessorerror = () => this.reset(session, "mic_unavailable");
+        session.processor = processor;
+      } else {
+        // Don't lose the first words waiting on a cold worklet load.
+        const processor = context.createScriptProcessor(512, 1, 1);
+        processor.onaudioprocess = (event) => receive(event.inputBuffer.getChannelData(0));
+        processor.connect(context.destination);
+        session.processor = processor;
       }
+      source.connect(session.processor);
+      media.getAudioTracks()[0]?.addEventListener("ended", () => {
+        if (this.session !== session || session.finishing) return;
+        if (session.state.startedAt) void this.finish();
+        else this.reset(session, "mic_unavailable");
+      });
+      const wired = Date.now();
+      session.timer = window.setInterval(() => {
+        if (!session.state.startedAt) {
+          if (Date.now() - wired > 5000) this.reset(session, "mic_unavailable");
+          return;
+        }
+        const silent = Date.now() - session.lastSound >= 30_000;
+        if (silent !== session.state.silent) this.update(session, { silent });
+      }, 1000);
+      await context.resume();
+    } catch (error) {
+      this.reset(session, error instanceof DOMException && error.name === "NotAllowedError" ? "mic_denied" : "mic_unavailable");
+    }
+  }
+
+  async finish() {
+    const session = this.session;
+    if (!session || session.finishing || session.state.phase !== "recording") return;
+    session.finishing = true;
+    this.update(session, { phase: "transcribing", silent: false });
+    try {
+      const processor = session.processor;
+      if (processor && "port" in processor) {
+        // Include the last partial block even when Done bisects an audio frame.
+        await new Promise<void>((resolve) => {
+          const timeout = window.setTimeout(resolve, 100);
+          session.flush = () => { clearTimeout(timeout); resolve(); };
+          processor.port.postMessage("flush");
+        });
+      }
+      if (this.session !== session) return;
+      this.teardown(session);
+      const result = await session.stream.finish((pcm) => window.ade.transcription.transcribe(pcm, {
+        sampleRate: TARGET_SAMPLE_RATE, format: "int16",
+      }));
+      if (this.session !== session) return;
+      const text = result.cleaned.trim();
+      if (!text) return this.reset(session, result.raw.trim() ? undefined : "no_audio");
+      const target = this.targets.get(session.target.id);
+      // Never let navigation retarget spoken text. A closed composer saves to
+      // its original draft key. Keep the existing clipboard recovery path.
+      const copied = navigator.clipboard?.writeText(text).then(() => true, () => false);
+      if (target) {
+        const inline = useDictation.getState().inline;
+        target.insert(text, inline);
+        if (inline) {
+          target.focus();
+          for (const notify of this.insertedListeners) notify(target.id);
+        } else {
+          showToast({ title: "Dictation added to the original draft", tone: "info" });
+        }
+      } else if (session.target.saveDraft?.(text)) {
+        showToast({ title: "Dictation saved to the original draft", tone: "info" });
+      } else if (await copied) {
+        showToast({ title: "Dictation copied to clipboard", tone: "info" });
+      } else {
+        showToast({ title: "Couldn’t save dictation. Copy your text here.", message: text, tone: "error", replayMask: { message: true }, durationMs: 0 });
+      }
+      this.reset(session);
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
-      // Main surfaces TranscriptionError codes as a `<code>:` message prefix.
-      const match = TRANSCRIPTION_ERROR_PREFIXES.find(([prefix]) => raw.includes(prefix));
-      this.emitError(match ? match[1] : "transcribe_failed");
-    } finally {
-      this.resetSession();
+      this.reset(session, TRANSCRIPTION_ERROR_PREFIXES.find(([prefix]) => raw.includes(prefix))?.[1] ?? "transcribe_failed");
     }
-  }
-
-  private startWaveform(): void {
-    const analyser = this.analyser;
-    if (!analyser) return;
-    const data = new Uint8Array(analyser.frequencyBinCount);
-    const tick = () => {
-      const currentAnalyser = this.analyser;
-      if (!currentAnalyser) return;
-      currentAnalyser.getByteTimeDomainData(data);
-      // Compute RMS amplitude of the current frame, then fold it into a rolling
-      // bar array so the pill shows a live, real-amplitude waveform.
-      let sumSquares = 0;
-      for (let i = 0; i < data.length; i += 1) {
-        const centered = (data[i]! - 128) / 128;
-        sumSquares += centered * centered;
-      }
-      const rms = Math.sqrt(sumSquares / data.length);
-      const amplitude = Math.max(0.05, Math.min(1, rms * 3));
-      const prev = rootAppStoreApi.getState().dictationLevels;
-      const next = prev.slice(1);
-      next.push(amplitude);
-      rootAppStoreApi.getState().setDictationLevels(next);
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
-  }
-
-  /** Stop animation + timer and fully tear down the audio graph + mic tracks. */
-  private teardown(): void {
-    if (this.rafId != null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
-    }
-    if (this.timerId != null) {
-      window.clearInterval(this.timerId);
-      this.timerId = null;
-    }
-    try {
-      this.processor?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.silentSink?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.sourceNode?.disconnect();
-    } catch {
-      // ignore
-    }
-    try {
-      this.analyser?.disconnect();
-    } catch {
-      // ignore
-    }
-    this.processor = null;
-    this.silentSink = null;
-    this.sourceNode = null;
-    this.analyser = null;
-    if (this.audioContext && this.audioContext.state !== "closed") {
-      void this.audioContext.close().catch(() => {});
-    }
-    this.audioContext = null;
-    for (const track of this.mediaStream?.getTracks() ?? []) {
-      track.stop();
-    }
-    this.mediaStream = null;
   }
 }
 
-/** The single app-global recorder instance. */
 export const globalVoiceRecorder = new GlobalVoiceRecorder();

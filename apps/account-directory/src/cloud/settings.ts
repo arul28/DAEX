@@ -42,10 +42,18 @@ export const CLOUD_SETTINGS = {
    * off without `OPENROUTER_FREE_MODELS_KEY`.
    */
   free_models_fallback: ["off", "on", "only"],
-  /** The fallback's spend a UTC day for every account together, in dollars. The first value is the start (20). */
+  /** What DAEX's own key may spend a UTC day, for every account together, before the owner gets an email, in dollars. It stops nobody. The first value is the start (20). */
   free_models_fallback_daily_usd: ["20", "5", "10", "40", "80"],
-  /** The fallback's spend a UTC day for one account, in dollars. The first value is the start (5). */
-  free_models_fallback_account_daily_usd: ["5", "1", "2", "10", "20"],
+  /** One account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar (`freeModelsBar.ts`). The first value is the start (3). */
+  free_models_fallback_account_daily_usd: ["3", "1", "2", "5", "10", "20"],
+  /** The percent of a Gravity call's would-be cost that comes off the daily bar. The first value is the start (10). */
+  free_models_gravity_weight_pct: ["10", "0", "5", "20"],
+  /**
+   * The DAEX Free Models only DAEX's own key runs (GPT-6.2 Sol, GPT-6.1
+   * Terra): nobody, the accounts in `cloud_sponsored_testers`, or everyone
+   * DAEX Free Models reach. Nothing runs while `free_models_fallback` is off.
+   */
+  free_models_own_key: ["off", "testers", "all"],
   /**
    * Pricing v3 (`adPrice.ts`): the ad price, the credit scale of 10, the
    * iPhone at 5 credits a minute and ads on every plan. `testers` reaches the

@@ -19,16 +19,22 @@ import type {
   AppControlClickArgs,
   AppControlConnectArgs,
   AppControlContextItem,
+  AppControlDiagnostics,
   AppControlDispatchKeyArgs,
   AppControlDriversResult,
   AppControlInspectPointArgs,
   AppControlInspectResult,
   AppControlLaunchArgs,
   AppControlObservationArgs,
+  AppControlPageSize,
+  AppControlPointerArgs,
   AppControlRecordStartArgs,
   AppControlRecordStopArgs,
   AppControlRecordingStatus,
   AppControlRecordingStatusArgs,
+  AppControlReloadArgs,
+  AppControlResizeWindowArgs,
+  AppControlResizeWindowResult,
   AppControlScreencastFrame,
   AppControlScrollArgs,
   AppControlSelectResult,
@@ -689,6 +695,17 @@ export function createAppControlService(serviceArgs: CreateAppControlServiceArgs
       await (await sessionController(input, "windows")).windows(input),
     switchWindow: async (input: AppControlSwitchWindowArgs): Promise<AppControlWindowsResult> =>
       await (await sessionController(input, "switchWindow")).switchWindow(input),
+    // A remote viewer's own controls (`appControl.*` over sync).
+    pointer: async (input: AppControlPointerArgs): Promise<{ ok: true }> =>
+      await (await sessionController(input, "pointer")).pointer(input),
+    reload: async (input: AppControlReloadArgs = {}): Promise<{ ok: true }> =>
+      await (await sessionController(input, "reload")).reload(input),
+    resizeWindow: async (input: AppControlResizeWindowArgs): Promise<AppControlResizeWindowResult> =>
+      await (await sessionController(input, "resizeWindow")).resizeWindow(input),
+    pageSize: async (input: AppControlSessionTargetArgs = {}): Promise<AppControlPageSize> =>
+      await (await sessionController(input, "pageSize")).pageSize(),
+    diagnostics: async (ref: AppControlLaneRef = {}): Promise<AppControlDiagnostics> =>
+      (await sessionController(ref, "diagnostics")).diagnostics(),
     // Recording (same contract as Mac Desktop's).
     startRecording,
     stopRecording,

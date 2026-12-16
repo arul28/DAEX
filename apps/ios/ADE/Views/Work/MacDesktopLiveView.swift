@@ -37,6 +37,7 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   let botScreen: BotScreen?
+  let machineDesktop: MachineDesktopTarget?
   /// The computer whose screen this is, for the waiting lines ("the Mac", "the PC").
   let hostName: String
 
@@ -65,12 +66,13 @@ final class MacDesktopLiveSession: ObservableObject {
   /// The host sends a keyframe every two seconds once its encoder runs.
   private static let firstFrameTimeout: TimeInterval = 10
 
-  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil) {
+  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil, machineDesktop: MachineDesktopTarget? = nil) {
     self.laneId = laneId
     self.subscriptionId = subscriptionId
     self.viewerLabel = viewerLabel
     self.hostName = hostName
     self.botScreen = botScreen
+    self.machineDesktop = machineDesktop
     if let botScreen, botScreen.width > 0, botScreen.height > 0 {
       pictureWidth = botScreen.width
       pictureHeight = botScreen.height
@@ -110,7 +112,9 @@ final class MacDesktopLiveSession: ObservableObject {
     if firstFrameMissed {
       // The host answers a repeated id with the live subscription, so that one ends first.
       firstFrameMissed = false
-      if let botScreen {
+      if let machineDesktop {
+        await machineDesktop.unsubscribe(subscriptionId, using: service)
+      } else if let botScreen {
         await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: subscriptionId)
       } else {
         try? await service.macDesktopStreamUnsubscribe(laneId: laneId, subscriptionId: subscriptionId)
@@ -118,6 +122,24 @@ final class MacDesktopLiveSession: ObservableObject {
       guard token == generation else { return }
       // A late frame of the old subscription may have said live.
       phase = .connecting
+    }
+    if let machineDesktop {
+      do {
+        let reply = try await machineDesktop.subscribe(subscriptionId, using: service)
+        guard token == generation else {
+          await machineDesktop.unsubscribe(subscriptionId, using: service)
+          return
+        }
+        if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+          pictureWidth = width
+          pictureHeight = height
+        }
+        subscribed()
+      } catch {
+        guard token == generation else { return }
+        retryOrFail(error.localizedDescription)
+      }
+      return
     }
     if let botScreen {
       // The home refuses a scout with no screen open: watching never starts one.
@@ -216,7 +238,10 @@ final class MacDesktopLiveSession: ObservableObject {
     firstFrameTask?.cancel()
     retryPolicy.reset()
     service.unregisterMacDesktopStream(subscriptionId: subscriptionId)
-    if let botScreen {
+    if let machineDesktop {
+      let id = subscriptionId
+      Task { await machineDesktop.unsubscribe(id, using: service) }
+    } else if let botScreen {
       let id = subscriptionId
       Task { await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: id) }
     } else if service.isLaneMachineConnected(laneId: laneId), service.supportsMacDesktopStream(laneId: laneId) {
@@ -260,7 +285,7 @@ final class MacDesktopLiveSession: ObservableObject {
       // The socket is gone; the sheet's reconnect path re-subscribes. Keep the
       // last frame on screen rather than flashing the placeholder.
       phase = .connecting
-    case "stopped", "display_destroyed":
+    case "stopped", "display_destroyed", "target_lost", "revoked":
       phase = .ended(reason: ended.reason, message: ended.message)
     default:
       retryOrFail(ended.message ?? "The desktop stream stopped.")
@@ -452,6 +477,18 @@ enum MacDesktopControlEvent: Equatable {
   case click(MacDesktopPoint)
   case drag(from: MacDesktopPoint, to: MacDesktopPoint)
   case release(button: String?)
+  /// A click with a button and a count (right click, double click).
+  case press(MacDesktopPoint, button: String, count: Int)
+  /// Scroll lines at a point.
+  case scroll(MacDesktopPoint, direction: String, amount: Int)
+  /// Text typed at the focus.
+  case type(String)
+  /// One key, with modifiers on the wire (`cmd`, `shift`, `option`, `control`, `win`).
+  case key(String, modifiers: [String])
+  /// A button held down at a point, with keys held during it, until
+  /// `buttonUp`. Hosts without it refuse the kind (`MacDesktopPressRelay`).
+  case buttonDown(MacDesktopPoint, button: String, modifiers: [String])
+  case buttonUp(MacDesktopPoint, button: String)
 }
 
 enum MacDesktopControlGesture {
@@ -493,6 +530,36 @@ enum MacDesktopControlWire {
     case .release(let button):
       kind = "releaseInput"
       if let button { args["button"] = button }
+    case .press(let point, let button, let count):
+      kind = "click"
+      args["x"] = point.x
+      args["y"] = point.y
+      args["button"] = button == "right" ? "right" : "left"
+      args["count"] = max(1, min(3, count))
+    case .scroll(let point, let direction, let amount):
+      kind = "scroll"
+      args["x"] = point.x
+      args["y"] = point.y
+      args["direction"] = direction
+      args["amount"] = max(1, min(50, amount))
+    case .type(let text):
+      kind = "type"
+      args["text"] = text
+    case .key(let key, let modifiers):
+      kind = "press"
+      args["key"] = key
+      args["modifiers"] = modifiers
+    case .buttonDown(let point, let button, let modifiers):
+      kind = "mouseDown"
+      args["x"] = point.x
+      args["y"] = point.y
+      args["button"] = button == "right" ? "right" : "left"
+      if !modifiers.isEmpty { args["modifiers"] = modifiers }
+    case .buttonUp(let point, let button):
+      kind = "mouseUp"
+      args["x"] = point.x
+      args["y"] = point.y
+      args["button"] = button == "right" ? "right" : "left"
     }
     return ["kind": kind, "args": args]
   }
@@ -537,12 +604,23 @@ final class MacDesktopPointerPump {
 /// so it goes to the machine that owns it.
 @MainActor
 final class MacDesktopControlHolder: ObservableObject {
+  let machineDesktop: MachineDesktopTarget?
+
+  init(machineDesktop: MachineDesktopTarget? = nil) {
+    self.machineDesktop = machineDesktop
+  }
+
   /// This phone's controller id for the lease, stable for the picture's life.
   let token = UUID().uuidString
   @Published private(set) var holderId: String?
   @Published private(set) var busy = false
   @Published var errorText: String?
   @Published var notice: String?
+  /// When this phone last took the lease, so a poll that began before the
+  /// take cannot read as someone else holding it.
+  private(set) var takenAt: Date?
+  /// An in-flight Take over can complete after dismissal or backgrounding.
+  private var generation = 0
   /// A press went down on the Mac and has not come up yet.
   var pressOutstanding = false
   var dragStart: MacDesktopPoint?
@@ -551,17 +629,33 @@ final class MacDesktopControlHolder: ObservableObject {
 
   func take(laneId: String, using service: SyncService) async {
     guard !busy, holderId == nil else { return }
+    let request = generation
     busy = true
     errorText = nil
     notice = nil
     defer { busy = false }
     do {
+      if let machineDesktop {
+        try await machineDesktop.take(token, using: service)
+        guard generation == request, !Task.isCancelled else {
+          await machineDesktop.release(token, using: service)
+          return
+        }
+        holderId = token
+        takenAt = Date()
+        return
+      }
       let lease = try await service.macDesktopTakeControl(
         laneId: laneId,
         controllerId: token,
         controllerLabel: MacDesktopLiveSession.defaultViewerLabel()
       )
+      guard generation == request, !Task.isCancelled else {
+        _ = try? await service.macDesktopReturnControl(laneId: laneId, controllerId: token)
+        return
+      }
       holderId = lease.holderId
+      takenAt = Date()
     } catch {
       errorText = (error as NSError).localizedDescription
     }
@@ -571,10 +665,17 @@ final class MacDesktopControlHolder: ObservableObject {
   func heartbeat(laneId: String, using service: SyncService) async {
     guard holderId != nil else { return }
     while !Task.isCancelled {
-      try? await Task.sleep(for: .seconds(20))
+      try? await Task.sleep(for: .seconds(machineDesktop == nil ? 20 : 10))
       if Task.isCancelled || holderId == nil { return }
-      let lease = try? await service.macDesktopRenewLease(laneId: laneId, controllerId: token)
-      if lease == nil {
+      let request = generation
+      let renewed: Bool
+      if let machineDesktop {
+        renewed = (try? await machineDesktop.renew(token, using: service)) == true
+      } else {
+        renewed = (try? await service.macDesktopRenewLease(laneId: laneId, controllerId: token)) != nil
+      }
+      guard !Task.isCancelled, request == generation else { return }
+      if !renewed {
         holderId = nil
         notice = "Control ended."
         return
@@ -582,15 +683,40 @@ final class MacDesktopControlHolder: ObservableObject {
     }
   }
 
+  /// The host says this phone no longer holds the screen (an input refused
+  /// for the lease). Nothing goes back: there is no lease to return.
+  func leaseLost(notice: String) {
+    guard holderId != nil else { return }
+    holderId = nil
+    pressOutstanding = false
+    dragStart = nil
+    self.notice = notice
+  }
+
+  /// A status read names a different holder than the one this phone took
+  /// (the agent took it back, another device took over): control has ended
+  /// here. Reads that began before the take, and hosts that name no holder,
+  /// say nothing.
+  func reconcile(_ snapshot: WorkToolsMacDesktopLease?, readStartedAt: Date) {
+    guard let holderId, let takenAt, readStartedAt > takenAt.addingTimeInterval(0.5) else { return }
+    guard let snapshot, let other = snapshot.holderId, other != holderId else { return }
+    leaseLost(notice: snapshot.holder == "agent" ? "The agent took the screen back." : "Someone else took control.")
+  }
+
   /// Local first. The socket call is not awaited by the key or the button:
   /// a wedged connection is the usual reason someone is trying to get out.
   func release(laneId: String, using service: SyncService) {
+    generation += 1
     guard holderId != nil else { return }
     let id = token
     let button = pressOutstanding ? "left" : nil
     holderId = nil
     pressOutstanding = false
     dragStart = nil
+    if let machineDesktop {
+      Task { await machineDesktop.release(id, using: service) }
+      return
+    }
     Task {
       let call = MacDesktopControlWire.call(
         laneId: laneId,
@@ -858,9 +984,22 @@ struct LivePictureZoom: ViewModifier {
   /// A single tap, told apart from the double-tap zoom (it waits for the
   /// second tap not to come). The viewer's menu.
   var onTap: (() -> Void)?
+  /// The zoom, when the host view keeps it (the takeover stage maps touches
+  /// through it and keeps it while control is on). Nil: this modifier's own.
+  var external: Binding<MacDesktopZoom>?
+  /// Turning the gestures off puts the picture back at 1x. The takeover stage
+  /// keeps the zoom while its own touch layer drives it.
+  var resetsWhenDisabled = true
 
   @Environment(\.livePictureViewport) private var viewport
-  @State private var zoom = MacDesktopZoom.identity
+  @State private var ownZoom = MacDesktopZoom.identity
+
+  private var zoom: MacDesktopZoom {
+    get { external?.wrappedValue ?? ownZoom }
+    nonmutating set {
+      if let external { external.wrappedValue = newValue } else { ownZoom = newValue }
+    }
+  }
   /// The last magnification seen, so each update applies only its change.
   @State private var lastMagnification: CGFloat = 1
   /// Where the picture was when the current pan began.
@@ -892,7 +1031,7 @@ struct LivePictureZoom: ViewModifier {
       .contentShape(Rectangle())
       .gesture(zoomGesture, including: enabled ? .all : .subviews)
       .onChange(of: enabled) { _, on in
-        if !on { reset() }
+        if !on, resetsWhenDisabled { reset() }
       }
   }
 
@@ -1001,6 +1140,16 @@ extension View {
   /// See `LivePictureZoom`.
   func livePictureZoom(enabled: Bool, onTap: (() -> Void)? = nil) -> some View {
     modifier(LivePictureZoom(enabled: enabled, onTap: onTap))
+  }
+
+  /// See `LivePictureZoom`, with the zoom kept by the caller.
+  func livePictureZoom(
+    enabled: Bool,
+    zoom: Binding<MacDesktopZoom>,
+    resetsWhenDisabled: Bool,
+    onTap: (() -> Void)? = nil
+  ) -> some View {
+    modifier(LivePictureZoom(enabled: enabled, onTap: onTap, external: zoom, resetsWhenDisabled: resetsWhenDisabled))
   }
 
   /// Marks a viewer's stage as the area a zoomed live picture may fill.

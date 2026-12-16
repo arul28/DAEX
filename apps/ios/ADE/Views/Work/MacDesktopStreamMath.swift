@@ -23,6 +23,21 @@ enum MacDesktopGeometry {
     guard x >= 0, y >= 0, x <= drawnWidth, y <= drawnHeight else { return nil }
     return MacDesktopPoint(x: display.originX + x / scale, y: display.originY + y / scale)
   }
+
+  /// The other way: a display-local point (0,0 at the display's top-left)
+  /// to view pixels, inside the letterbox.
+  static func viewPoint(
+    displayLocalX: Double,
+    displayLocalY: Double,
+    view: MacDesktopViewRect,
+    display: MacDesktopDisplayGeometry
+  ) -> MacDesktopPoint? {
+    guard view.width > 0, view.height > 0, display.width > 0, display.height > 0 else { return nil }
+    let scale = min(view.width / display.width, view.height / display.height)
+    let x = (view.width - display.width * scale) / 2 + displayLocalX * scale
+    let y = (view.height - display.height * scale) / 2 + displayLocalY * scale
+    return MacDesktopPoint(x: x, y: y)
+  }
 }
 
 /// Watch-mode zoom on the full-screen picture.

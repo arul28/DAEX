@@ -335,3 +335,14 @@ In Windows PowerShell, pipe the JSON to the command with `--steps -` to preserve
 Send 1–32 steps for one target. Supported actions are tap (x, y), tap-element (one of label, identifier, text or ref), type (text), key (key). Keep lane and device options outside the array. On a guard change, read `stoppedAt` (one-based), `completed` and the returned changes. Observe before continuing. Never replay a batch on a disconnect. Use individual steps across expected navigation or dialogs.
 
 `--diff` compares with this caller’s previous read. The first read lists all elements. Apply `added` and `removed`. Each `changed` entry replaces its `previousRef`. An expired ref needs a fresh read. `unchanged` describes the available observation, including live pixels when reported. Verify the intended effect separately.
+
+## Follow a goal
+
+Run `daex android do "Open Settings" --max-steps 4 --text` on the current target.
+For an exact sequence use `do "Settings -> Appearance"`. Use the visible names in order.
+The default limit is 8 clicks (1–32). Add `--no-replay` to skip reading and writing saved flows.
+Use `--json` for status, step count and decision tier. Only `done` exits zero.
+
+Reflex checks the live screen before each click. It can use saved steps, Jev, local OCR
+and the chat’s low-cost model. If it returns `blocked_safety` or `escalate`, inspect
+the current state before proceeding. Never repeat a partially delivered goal blindly.

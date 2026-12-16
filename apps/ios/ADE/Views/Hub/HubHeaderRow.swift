@@ -82,8 +82,6 @@ struct HubHeaderRow<Title: View>: View {
     title()
       .frame(height: tier.height)
       .environment(\.hubHeaderTier, tier)
-      // With no room for its own button, Add is in the machines menu.
-      .environment(\.hubHeaderMenuAdd, tier.addPlacement == .menu ? actions.onAdd : nil)
   }
 
   @ViewBuilder
@@ -106,8 +104,21 @@ struct HubHeaderRow<Title: View>: View {
       ? "\(Brand.botsTabLabel), \(actions.chatsAttentionCount) need attention"
       : Brand.botsTabLabel)
     .accessibilityHint("Opens your \(Brand.botsNoun) and the chats that aren't linked to a project.")
-    icon("gearshape", tier: tier, action: actions.onOpenSettings)
-      .accessibilityLabel("Settings")
+    if tier.addPlacement == .menu {
+      ADEMenu {
+        Button("Add project", systemImage: "plus", action: actions.onAdd)
+        Button("Settings", systemImage: "gearshape", action: actions.onOpenSettings)
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.system(size: tier.glyphSize, weight: .semibold))
+          .frame(minWidth: tier.iconWidth, maxWidth: tier.iconMaxWidth, minHeight: tier.height)
+          .contentShape(Rectangle())
+      }
+      .accessibilityLabel("More actions")
+    } else {
+      icon("gearshape", tier: tier, action: actions.onOpenSettings)
+        .accessibilityLabel("Settings")
+    }
   }
 
   private func addButton(_ tier: HubHeaderTier) -> some View {
@@ -163,7 +174,7 @@ enum HubHeaderTier: Equatable {
   case inline
   /// Add joins the icon group.
   case inlineGrouped
-  /// Add moves into the machines menu, so the other icons keep their size.
+  /// Add shares a menu with Settings, so the other icons keep their size.
   case inlineTight
   /// The machines and the icons share one capsule, and the machine count
   /// moves into the menu.

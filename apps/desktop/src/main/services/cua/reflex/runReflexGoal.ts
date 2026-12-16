@@ -1,10 +1,11 @@
 import { CUA_SURFACES, type CuaExecutionTier } from "../../../../shared/types/cuaTelemetry";
 import { captureProblem } from "../../../../shared/sentry/capture";
+import { redactSecrets } from "../../../utils/redaction";
 import type {
   ReflexAction, ReflexFrame, ReflexMuscleMemoryAdapter, ReflexOcrHit, ReflexPerceptionAdapter, ReflexPoint,
   ReflexRect, ReflexResult, ReflexStep, ReflexSurfaceDriver,
 } from "../../../../shared/types/cuaReflex";
-import { recordCuaAction, recordCuaError, recordCuaFallback, recordCuaReplay } from "../../analytics/cuaProductAnalytics";
+import { recordCuaAction, recordCuaError, recordCuaFallback } from "../../analytics/cuaProductAnalytics";
 import { type DecisionContext, locate, MIN_CONFIDENCE, pick, probability, RISK_LIMIT } from "./decisions";
 
 export type ReflexGoal = DecisionContext & {
@@ -17,6 +18,9 @@ export type ReflexGoal = DecisionContext & {
 };
 
 type Candidate = { action: ReflexAction; label: string; confidence: number };
+type Choice = Pick<Candidate, "action" | "label">;
+type HistoryEntry = { step: number; label: string; kind: ReflexAction["kind"] };
+const MIN_OCR_LEGIBILITY = 0.3;
 const MAX_CHOICES = 180;
 const reportedMemoryFailures = new Set<"read" | "write">();
 
@@ -63,9 +67,9 @@ function check(goal: string, decision: Decision): Decision | null {
 }
 
 async function choose(
-  args: ReflexGoal, state: string, tier: "jev_text" | "jev_ocr", candidates: Candidate[],
+  args: ReflexGoal, state: string, tier: "jev_text" | "jev_ocr", candidates: Choice[], checkDone = false,
 ): Promise<Decision | null> {
-  if (!candidates.length) return null;
+  if (!candidates.length && !checkDone) return null;
   const labels = candidates.slice(0, MAX_CHOICES).map((c) => c.label.slice(0, 120));
   const result = await pick(args, state, labels);
   if (!result) return null;
@@ -79,7 +83,7 @@ async function choose(
     i !== index && normalize(other.label.slice(0, 120)) === selected));
   return check(args.goal, {
     tier: result.cheap ? "cheap_model" : tier, done, risky,
-    candidate: candidate && { ...candidate, confidence: ambiguous ? 0 : Math.min(candidate.confidence, confidence) },
+    candidate: candidate && { ...candidate, confidence: ambiguous ? 0 : confidence },
   });
 }
 
@@ -159,16 +163,34 @@ async function vision(
   return null;
 }
 
-async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | null> {
+// An explicit path names each click. Only exact, unique labels qualify.
+// Unlike free-form goals it needs no model inference, but it still passes
+// through the destructive-action check and the same live dispatch guard.
+function explicitPath(step: ReflexStep): Decision | null | undefined {
+  const path = step.goal.split(/\s*(?:->|→)\s*/u);
+  if (path.length < 2) return undefined;
+  const name = path[step.step];
+  if (!name) return null;
+  const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
+  const el = matches[0];
+  if (!el || matches.length !== 1 || !el.label.trim()) return null;
+  return check(step.goal, { tier: "local", done: 0, risky: 0,
+    candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
+}
+
+async function decide(args: ReflexGoal, step: ReflexStep, history: HistoryEntry[]): Promise<Decision | null> {
+  const explicit = explicitPath(step);
+  if (explicit !== undefined) return explicit;
   const { surface, perception, driver } = args;
-  const { elements, revision, context } = step.observation;
-  const state = JSON.stringify({ goal: step.goal, step: step.step, context: context?.slice(0, 2000) });
-  const buttons: Candidate[] = [];
+  const { elements, revision } = step.observation;
+  const context = await driver.readContext?.() ?? step.observation.context;
+  const state = JSON.stringify({ goal: step.goal, step: step.step, history, context: context?.slice(0, 2000) });
+  const buttons: Choice[] = [];
   for (const el of elements) {
     if (el.disabled || !el.ref.trim() || !el.label.trim()) continue;
-    buttons.push({ label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } });
+    buttons.push({ label: el.label, action: { kind: "click", ref: el.ref } });
   }
-  const tree = await choose(args, state, "jev_text", buttons);
+  const tree = await choose(args, state, "jev_text", buttons, history.length > 0);
   if (tree || !driver.captureFrame) return tree;
 
   recordCuaFallback({ surface, kind: "tree", reason: buttons.length ? "low_confidence" : "empty_tree" });
@@ -178,16 +200,22 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
   let hits: readonly ReflexOcrHit[] = [];
   if (perception) {
     try {
-      hits = await perception.ocr(frame, "fast");
+      hits = (await perception.ocr(frame, "fast")).map((hit) => {
+        const b = hit.bounds;
+        return b ? { ...hit, bounds: { x: b.x * frame.width, y: b.y * frame.height,
+          width: b.width * frame.width, height: b.height * frame.height } } : hit;
+      });
     } catch {
       recordCuaFallback({ surface, backend: "ocr", kind: "capture", reason: "cua_ocr_failed" });
     }
-    const candidates: Candidate[] = [];
+    // Vision fast commonly scores clear text at 0.5. Legibility gates the
+    // choice list only. Even unscored hits remain in labelAt's safety scan.
+    const candidates: Choice[] = [];
     for (const hit of hits) {
       const point = { x: hit.cx, y: hit.cy };
-      if (!hit.text.trim() || !probability(hit.confidence)
+      if (!hit.text.trim() || !probability(hit.confidence) || hit.confidence < MIN_OCR_LEGIBILITY
         || !contains({ x: 0, y: 0, width: frame.width, height: frame.height }, point)) continue;
-      candidates.push({ label: hit.text, confidence: hit.confidence, action: { kind: "click", point } });
+      candidates.push({ label: hit.text, action: { kind: "click", point } });
     }
     const ocr = await choose(args, state, "jev_ocr", candidates);
     if (ocr?.candidate && !ocr.blocked && "point" in ocr.candidate.action) {
@@ -202,22 +230,37 @@ async function decide(args: ReflexGoal, step: ReflexStep): Promise<Decision | nu
 /** Wave 3C supplies the scoped driver, the runtime Jev service, and optional adapters. */
 export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   const { goal, surface, scopeKey, maxSteps, driver, memory } = args;
+  // A satisfied switch advances the saved path without spending an action.
+  let position = 0;
   let steps = 0;
+  const history: HistoryEntry[] = [];
   if (!CUA_SURFACES.includes(surface) || !goal.trim() || !scopeKey.trim() || !Number.isSafeInteger(maxSteps) || maxSteps < 1) {
     return { status: "escalate", reason: "invalid_input", steps };
   }
+  const path = goal.split(/\s*(?:->|→)\s*/u);
+  if (path.some((part) => !part.trim())) return { status: "escalate", reason: "invalid_input", steps };
   let tier: CuaExecutionTier | undefined;
   try {
     while (steps < maxSteps) {
       const observation = await driver.observe();
       if (!observation.revision.trim()) return { status: "escalate", reason: "invalid_input", steps };
-      const step = { goal, surface, scopeKey, step: steps, observation };
+      const step = { goal, surface, scopeKey, step: position, observation };
       const started = performance.now();
       let replay: ReturnType<ReflexMuscleMemoryAdapter["match"]> | undefined;
       try {
-        replay = memory?.match(step);
+        replay = observation.blocked ? { status: "blocked" } : memory?.match(step);
       } catch {
         reportMemoryFailure("read");
+      }
+      if (replay?.status === "blocked") {
+        const tier = observation.blocked ? "local" : "replay";
+        recordCuaAction({ surface, tier, kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
+        return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier };
+      }
+      if (replay?.status === "done") return { status: "done", steps, tier: "replay" };
+      if (replay?.status === "skip") {
+        if (++position >= 32) return { status: "escalate", reason: "step_limit", steps, tier: "replay" };
+        continue;
       }
       let decision: Decision | null = null;
       if (replay?.status === "hit") {
@@ -231,9 +274,9 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         }
       }
       const heal = replay && replay.status !== "miss" && !decision;
-      if (memory) recordCuaReplay({ surface, outcome: decision ? "hit" : "miss" });
-      decision ??= await decide(args, step);
+      decision ??= await decide(args, step, history);
       if (!decision) return { status: "escalate", reason: "uncertain", steps };
+      const consecutiveReplay = tier === "replay" && decision.tier === "replay";
       tier = decision.tier;
       const { candidate, blocked, risky, done } = decision;
       const fact = { surface, kind: "click" as const, tier, confidence: candidate?.confidence };
@@ -249,7 +292,9 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           return { status: "escalate", reason: "uncertain", steps, tier };
         }
       }
-      const effect = await driver.act(candidate.action, observation.revision);
+      const effect = consecutiveReplay
+        ? await driver.act(candidate.action, observation.revision, true)
+        : await driver.act(candidate.action, observation.revision);
       const observed = effect === "done" || effect === "observed";
       recordCuaAction({
         ...fact, durationMs: performance.now() - started, safetyBlocked: effect === "blocked",
@@ -257,16 +302,20 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       });
       if (effect === "blocked") return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: candidate.label, steps, tier };
       steps++;
+      position++;
       if (!observed) return { status: "escalate", reason: "unconfirmed", steps, tier };
-      if (heal && memory) {
+      history.push({ step: step.step, label: redactSecrets(candidate.label).slice(0, 120), kind: candidate.action.kind });
+      if (history.length > 10) history.shift();
+      if (memory) {
         try {
-          await memory.recordHealedStep(step, candidate.action, candidate.label, risky);
-          recordCuaReplay({ surface, outcome: "healed", healMs: performance.now() - started });
+          memory.recordStep?.(step, candidate.action, risky);
+          if (heal) await memory.recordHealedStep(step, candidate.action, candidate.label, risky);
         } catch {
           reportMemoryFailure("write");
         }
       }
-      if (effect === "done") return { status: "done", steps, tier };
+      if (effect === "done" || (tier === "replay" && replay?.status === "hit" && replay.finalToggle)
+          || (path.length > 1 && position === path.length)) return { status: "done", steps, tier };
     }
     return { status: "escalate", reason: "step_limit", steps, tier };
   } catch {

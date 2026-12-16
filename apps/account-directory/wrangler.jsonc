@@ -164,14 +164,17 @@
   // SECRET — OPENROUTER_FREE_MODELS_KEY (DAEX Free Models' paid fallback,
   // src/cloud/freeModelsFallback.ts)
   // OpenRouter's key: a call Gravity's capacity refused goes there instead,
-  // under two dollar limits a UTC day. Only this Worker holds it. Set out of
+  // and the models Gravity doesn't host (GPT-6.1 Terra, GPT-6.2 Sol) run only
+  // there, within each account's daily bar. Only this Worker holds it. Set out of
   // band, here and with `--env production`; apply
-  // migrations/0090_free_models_fallback.sql first. Var: the instant
+  // migrations/0090_free_models_fallback.sql and 0123_free_models_daily_bar.sql first. Var: the instant
   // `free_models_fallback` setting (off | on | only, starts off; `only` sends
   // every call the fallback serves there first) is held under
   // FREE_MODELS_FALLBACK (unset or `off`: a hard off). Without the key the
-  // fallback is off whatever both say. The limits are instant settings
-  // (`free_models_fallback_daily_usd`, `free_models_fallback_account_daily_usd`).
+  // fallback is off whatever both say. Instant settings:
+  // `free_models_fallback_account_daily_usd` (one account's day),
+  // `free_models_fallback_daily_usd` (the owner's warning email, stops nobody),
+  // `free_models_gravity_weight_pct`, `free_models_own_key` (who gets Sol and Terra).
   //
   // VAR — PRICING_V3 (the ad price, src/cloud/adPrice.ts)
   // The highest the instant `pricing_v3` setting (off | testers | all, starts

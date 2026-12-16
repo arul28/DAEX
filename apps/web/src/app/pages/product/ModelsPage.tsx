@@ -46,7 +46,7 @@ function Stats() {
   const stats: Array<{ to: number; suffix: string; label: ReactNode; Icon: typeof Bot }> = [
     { to: 13, suffix: "", label: "coding agents", Icon: Bot },
     { to: 200, suffix: "+", label: "model providers", Icon: Layers },
-    { to: 2, suffix: "", label: <><span className="dx-free">Free</span> Models</>, Icon: Gift },
+    { to: FREE.length, suffix: "", label: <><span className="dx-free">Free</span> Models</>, Icon: Gift },
   ];
   return (
     <Container>
@@ -68,18 +68,18 @@ function Stats() {
 }
 
 const FREE = [
-  { id: "deepseek", name: "DeepSeek V4.1 Flash", context: "1M context", note: "Fast edits, full-repo reads, and multi-file fixes with zero API setup." },
-  { id: "x-zhipu-color", name: "GLM 5.3 Flash", context: "200K context", note: "Built-in coding model ready the second you open DAEX." },
+  { id: "deepseek", name: "DeepSeek V4.1 Flash 1214", context: "128K context", note: "The newest DeepSeek Flash, and where new free chats start." },
+  { id: "x-zhipu-color", name: "GLM 5.3 Flash", context: "128K context", note: "Built-in coding model ready the second you open DAEX." },
 ];
 
-/** Clean editorial cards for the two built-in Free Models (no fake app picker chrome). */
+/** Clean editorial cards for the built-in Free Models (no fake app picker chrome). */
 function FreeModelsGrid() {
   const mounted = useMounted();
   return (
     <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
       {FREE.map((model) => (
         <li
-          key={model.id}
+          key={model.name}
           className="flex flex-col justify-between rounded-[22px] bg-[#141122] p-6 text-white shadow-[0_30px_60px_-30px_rgba(20,17,31,0.65)] ring-1 ring-white/[0.1]"
         >
           <div className="flex items-start justify-between gap-3">
@@ -104,7 +104,7 @@ function Ways() {
   const ways: Array<{ title: string; line: string; Icon: typeof Bot; tint: string; marks: string[] }> = [
     { title: "Sign in with your plan", line: "Claude, ChatGPT, Cursor, Copilot and more.", Icon: UserRound, tint: "dxp-tint-violet", marks: ["claude", "codex", "cursor", "copilot", "grok", "opencode"] },
     { title: "Add any API key", line: "OpenRouter, Groq, Together and 200+ more.", Icon: KeyRound, tint: "dxp-tint-blue", marks: ["openrouter", "x-groq", "x-together-color", "x-mistral-color", "x-gemini-color", "ollama"] },
-    { title: "Or use the Free Models", line: "No account and no key. Supported by ads.", Icon: Gift, tint: "dxp-tint-rose", marks: ["deepseek", "x-zhipu-color"] },
+    { title: "Or use the Free Models", line: "No AI account and no key. Supported by ads.", Icon: Gift, tint: "dxp-tint-rose", marks: ["deepseek", "x-zhipu-color"] },
   ];
   return (
     <section className="dx-sheet dxp-tint-lilac relative text-[color:var(--dx-ink)]">
@@ -130,16 +130,16 @@ function Ways() {
                     </ul>
                   ) : (
                     <ul className="flex w-full flex-col gap-2.5">
-                      {FREE.map((model) => (
-                        <li key={model.id} className="flex items-center gap-2.5 rounded-[16px] bg-[#16151d]/90 px-3 py-2.5 shadow-[0_18px_36px_-22px_rgba(4,2,14,0.85)] ring-1 ring-white/[0.12]">
+                      {FREE.slice(0, 2).map((model) => (
+                        <li key={model.name} className="flex items-center gap-2.5 rounded-[16px] bg-[#16151d]/90 px-3 py-2.5 shadow-[0_18px_36px_-22px_rgba(4,2,14,0.85)] ring-1 ring-white/[0.12]">
                           <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-[#242138] ring-1 ring-white/[0.14]">
                             {mounted && <ProviderMark provider={providerById(model.id)} className="h-5 w-5" />}
                           </span>
                           <span className="min-w-0 flex-1">
-                            <span className="block whitespace-nowrap text-[14.5px] font-semibold sm:text-[15px]">{model.name}</span>
+                            <span className="block whitespace-nowrap text-[14.5px] font-semibold md:text-[13px] lg:text-[15px]">{model.name}</span>
                             <span className="block text-[12.5px] text-white/60">{model.context} · No key</span>
                           </span>
-                          <span className="shrink-0 rounded-full bg-[color:var(--dx-violet)] px-2.5 py-0.5 text-[12px] font-bold text-white">Free</span>
+                          <span className="hidden shrink-0 rounded-full bg-[color:var(--dx-violet)] px-2.5 py-0.5 text-[12px] font-bold text-white xl:inline">Free</span>
                         </li>
                       ))}
                     </ul>
@@ -182,7 +182,7 @@ export function ModelsPage() {
         <Container className="grid grid-cols-1 items-center gap-10 py-[clamp(48px,6vw,84px)] lg:grid-cols-[minmax(0,0.82fr)_minmax(0,1.18fr)] lg:gap-14">
           <div>
             <Title
-              lines={["No account, no key.", "Free Models."]}
+              lines={["No AI account, no key.", "Free Models."]}
               line={
                 <>
                   <span>DeepSeek V4.1 Flash and GLM 5.3 Flash.</span>

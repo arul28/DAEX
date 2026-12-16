@@ -188,8 +188,8 @@ function runAndroidCli(
   });
 }
 
-/** A first `android layout` unpacks the CLI's bundle (~150 MB). */
-const ANDROID_CLI_LAYOUT_TIMEOUT_MS = 120_000;
+// Bound even a cold instrumentation start. A failed read can use adb.
+const ANDROID_CLI_LAYOUT_TIMEOUT_MS = 5_000;
 
 /**
  * Read the current frame immediately. Waiting for accessibility idle

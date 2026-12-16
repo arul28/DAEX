@@ -125,6 +125,12 @@ shared `hit:` / `effect:` lines ([README.md](./README.md#one-action-answer)).
 `switchWindow` re-attaches and resets the trace; a handle from another window is
 refused.
 
+The built-in browser and App Control both check saved handles when resolving
+a click or hover. If the label, link, role, text or frame changed, or the
+center is covered, observe again. Moving the same control is allowed.
+Coordinates and explicit selectors don't carry that saved identity. A page
+can still change between target resolution and delivery of the mouse event.
+
 Keys go through `keyEventsForAgentInput`: `keyDown` with `text` for typing keys
 (Enter types `"\r"`), `rawKeyDown` otherwise, plus modifiers. Live-frame input
 from the renderer (`click`, `typeText`, `scroll`, `dispatchKey`) is not reachable
@@ -194,7 +200,7 @@ A lane with no demand pauses after 5 s, keeps its CDP client and drops its cache
 frame, so the next capture is fresh. Frames are never retained in the event
 buffer.
 
-## Remote viewing
+## Remote viewing and control
 
 `appControlSyncStream.ts` forwards screencast frames over sync (no encoding):
 `appControl.status`, `appControl.streamSubscribe` (pushes
@@ -202,6 +208,23 @@ buffer.
 Each subscription is throttled to `maxFps` (default 10) and a byte budget,
 keeping only the newest frame. `SyncAppControlSession` nulls host-only fields
 (launch command, CDP endpoint, pid, terminal ids).
+
+The iPhone opens in watch mode. Take control enables taps, scrolling, text
+(up to 4 KiB per request) and keys. The subscription also advertises support
+for double-click, secondary click, drag, modified keys, window switching,
+reload, page size and the app log. Older hosts can offer only the basic actions.
+These commands require a controller and never queue offline. The connection,
+subscription, lane, app session, window and frame dimensions must still match.
+Control ends on disconnect or an app change.
+
+Page size emulates a viewport inside the app. The host window keeps its size
+and position. Original size removes the override. The current size belongs
+to the page and survives closing the viewer. Switching app windows or ending
+the app session clears it. On supported connections, `appControl.streamAck`
+limits how many outstanding frames the host sends while the link is slow.
+
+An agent can still interact with the same app during control. The hosted web
+viewer remains watch-only for App Control.
 
 ## Chat-owned terminal
 

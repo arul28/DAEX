@@ -4,7 +4,7 @@ import { unsettledPhoneMilli } from "./credits";
 import { cachedHmacSha256Key } from "./seal";
 import { findByUserCode, normalizeUserCode, resolveDeviceRequestOptions } from "../deviceAuthorization";
 import { sha256Hex } from "../sinkUtils";
-import { ADE_FREE_MODELS, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
+import { adeFreeModelByAlias, adeFreeModelById, callerKnowsAdeFreeModel, isAdeFreeModelId } from "../../../desktop/src/shared/adeFreeModels";
 import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
 import { noteFreeModelLaunch } from "./freeModels";
@@ -20,6 +20,7 @@ import {
   CLOUD_REPO_SNAPSHOT_METADATA,
   CLOUD_SNAPSHOT_ENV,
   type CloudLaunchSnapshotInfo,
+  CLOUD_KNOWN_FREE_MODELS_QUERY,
   CLOUD_LAUNCH_ZEN_QUERY,
   CLOUD_LAUNCH_JOIN_TTL_MS,
   CLOUD_LAUNCH_MAX_ARGS_BYTES,
@@ -640,8 +641,23 @@ export function freeModelGateOf(free: CloudFreeModelsState | null | undefined): 
   return { kind: "ok" };
 }
 
-/** The first DAEX Free Model: what a chat switches to from its sign-in step while DAEX Free Models can take it. */
-const SWITCH_FREE_MODEL = ADE_FREE_MODELS[0]!;
+/**
+ * What a chat switches to from its sign-in step while DAEX Free Models can
+ * take it: 1017, not the picker's first. This server moves the chat whatever
+ * DAEX its cloud computer runs, and one from before 1214 can't run that.
+ */
+export const SWITCH_FREE_MODEL = adeFreeModelByAlias("deepseek-v4.1-flash")!;
+
+/**
+ * The launch's request as its reader can run it: a computer from before one
+ * of the DAEX Free Models reads `SWITCH_FREE_MODEL` in its place, and starts
+ * the chat on that instead of failing on a model it doesn't know.
+ */
+function requestForReader(request: CloudServerLaunchRequest | null | undefined, knownAliases: string | null): CloudServerLaunchRequest | null {
+  const asked = adeFreeModelById(request?.chat?.modelId);
+  if (!request?.chat || !asked || callerKnowsAdeFreeModel(asked, knownAliases)) return request ?? null;
+  return { ...request, chat: { ...request.chat, modelId: SWITCH_FREE_MODEL.id } };
+}
 
 /**
  * OpenCode Zen's free model (no key, no ads; OpenCode is in every DAEX Cloud
@@ -2681,6 +2697,7 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
         current = (await ownLaunch(env, userId, launchId)) ?? current;
       }
       const record = recordOf(current, deps.now);
+      record.request = requestForReader(record.request, new URL(request.url).searchParams.get(CLOUD_KNOWN_FREE_MODELS_QUERY));
       await withSignInFacts(env, [{ row: current, answer: record }], deps);
       return json(await withMacFacts(env, record, userId));
     }

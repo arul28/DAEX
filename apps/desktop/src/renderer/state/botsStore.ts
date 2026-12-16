@@ -240,7 +240,7 @@ export function ensureBotsLoaded(): void {
     subscribed = true;
     api.onEvent((event) => {
       if (event.kind === "status") patchStatus(event.botId, event.status);
-      else scheduleRead();
+      else if (event.kind === "registry") scheduleRead();
     });
     window.addEventListener("focus", scheduleRead);
   }

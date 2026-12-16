@@ -1,4 +1,5 @@
 import type { PendingInputRequest } from "./types/chat";
+import type { MachineMemoryStressLevel } from "./types/machineStats";
 
 /**
  * Shared contract for DAEX's deterministic Apple / Mobile capability resolver
@@ -164,6 +165,10 @@ export type MobilePlanFacts = {
     hasLaneSimulator: boolean;
     laneSimulatorUdid: string | null;
     detail: string | null;
+    /** This machine's memory stress when planned; null when unread. */
+    memoryStress?: MachineMemoryStressLevel | null;
+    /** Whether Expo's CLI here is signed in (Expo Go on a real iPhone needs the same account); null when unknown. */
+    expoAccount?: { signedIn: boolean; username: string | null } | null;
   };
   surface: {
     kind: AppleRequesterSurfaceKind;
@@ -375,6 +380,8 @@ export type MobilePlanChosen = {
   /** The person confirmed this run's credit cost on the card. */
   creditsConfirmed?: boolean;
   declined?: boolean;
+  /** `user-card` reused: the person picked this on this chat's card minutes ago, so no second card. */
+  recentPick?: boolean;
 };
 
 export type MobilePlanBlock = {

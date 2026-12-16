@@ -30,6 +30,7 @@ import {
   proofCallerRootArgs,
   readFlag,
   readCuaSteps,
+  readCuaGoal,
   batchExitCode,
   readNumberOption,
   readProofOwnerBase,
@@ -307,7 +308,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
       // in one family and a boolean in another swallows the next positional.
       ...(readFlag(args, ["--alt", "--opt"]) ? ["option"] : []),
       ...(readFlag(args, ["--control", "--ctrl"]) ? ["control"] : []),
-      // The Windows key. A Mac host refuses it; on Windows `--cmd` is Ctrl.
+      // The Windows key or Linux Super. A Mac host refuses it.
       ...(readFlag(args, ["--win", "--windows-key", "--super"]) ? ["win"] : []),
     ];
     return pressed.length ? { modifiers: pressed } : {};
@@ -360,8 +361,10 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
     ...extra,
   });
 
+  if (sub === "do") return desktopAction("screen do", "do",
+    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), ...readCuaGoal(args) }, undefined, { exitCodeFromResult: batchExitCode });
   if (sub === "batch") return desktopAction("screen batch", "batch",
-    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args) }, undefined, { exitCodeFromResult: batchExitCode });
+    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args), ...(localPoints() ? { local: true } : {}) }, undefined, { exitCodeFromResult: batchExitCode });
   if (sub === "status")
     return desktopAction("screen status", "getStatus", { ...claimArgs }, "mac-desktop-status");
   if (sub === "show" || sub === "reveal") {

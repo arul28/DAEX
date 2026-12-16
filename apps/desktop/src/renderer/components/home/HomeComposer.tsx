@@ -5,7 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
-import { ADE_FREE_MODELS } from "../../../shared/adeFreeModels";
+import { ADE_FREE_DEFAULT_MODEL_IDS, computerRunsAdeFreeModel } from "../../../shared/adeFreeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
 import {
   cloudChatFreeDefaultModelId,
@@ -30,6 +30,7 @@ import {
 } from "../../lib/nativeLaunchControls";
 import { navigateToAppTarget } from "../../lib/openExternal";
 import { useAppStore, useRootAppStore } from "../../state/appStore";
+import { useRemoteTargetVersion } from "../../state/projectMachines";
 import { useCloudAccount } from "../../state/cloudAccountStore";
 import { defaultCloudModel, resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { localBindingFromRecent } from "../app/projectTabGrouping";
@@ -224,8 +225,10 @@ function resolveHomeDefaultModel(args: {
   freeModels: CloudFreeModelsFacts | null | undefined;
   webMode: boolean;
   isCloudTarget: boolean;
+  /** The chosen computer's DAEX, when it is another one: an older one lacks the newest free model. */
+  computerVersion: string | null;
 }): string {
-  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget } = args;
+  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget, computerVersion } = args;
   // Until this computer's model status is read, there is no default: a
   // made-up one (the app's default) would show a model nobody signed in to,
   // and send it. The box says "Loading models…" meanwhile.
@@ -235,7 +238,7 @@ function resolveHomeDefaultModel(args: {
   const nothingSignedIn = aiStatus?.freeModels?.nothingSignedIn === true;
 
   if (nothingSignedIn || (webMode && isCloudTarget && availableIds.length === 0)) {
-    const daexFreeIds = ADE_FREE_MODELS.map((model) => model.id);
+    const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion));
     const listedIds = [...new Set([...availableIds, ...daexFreeIds])];
     const cloudPick = cloudChatFreeDefaultModelId({ freeModels: freeModels ?? null, listedModelIds: listedIds });
     if (cloudPick) return cloudPick;
@@ -452,6 +455,7 @@ export default function HomeComposer({
   const cloudModels = useMemo(() => (isCloudTarget ? resolveAdeCloudDraftModelIds(cloudCatalog) : []), [cloudCatalog, isCloudTarget]);
   const destinationBinding = pick?.binding ?? null;
   const destinationScopeKey = destinationBinding?.key ?? DEFAULT_RUNTIME_CATALOG_SCOPE;
+  const computerVersion = useRemoteTargetVersion(!isCloudTarget && destinationBinding?.kind === "remote" ? destinationBinding.targetId : null);
   // Ignore status belonging to a previous destination while the new machine loads.
   const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
@@ -563,7 +567,8 @@ export default function HomeComposer({
     freeModels: cloudAccount?.freeModels ?? null,
     webMode,
     isCloudTarget,
-  }), [aiStatus, cloudAccount?.freeModels, isCloudTarget, launchDefaults?.modelId, recents, webMode]);
+    computerVersion,
+  }), [aiStatus, cloudAccount?.freeModels, computerVersion, isCloudTarget, launchDefaults?.modelId, recents, webMode]);
   const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);

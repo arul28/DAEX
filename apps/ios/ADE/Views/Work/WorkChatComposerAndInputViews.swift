@@ -974,7 +974,10 @@ struct WorkQueuedSteerRow: View {
   let onDispatchInterrupt: (@MainActor () async -> Void)?
 
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
-  @State private var isDictating = false
+  @EnvironmentObject private var dictationController: DictationController
+  private var isDictating: Bool {
+    dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
+  }
   @State private var showingDetail = false
   private var dictationTargetId: String {
     "work-steer:\(steer.id)"
@@ -997,8 +1000,7 @@ struct WorkQueuedSteerRow: View {
           DictationMicButton(
             draft: $draft,
             coordinator: dictationCoordinator,
-            targetId: dictationTargetId,
-            onRecordingChange: { isDictating = $0 }
+            targetId: dictationTargetId
           )
           .frame(maxWidth: isDictating ? .infinity : nil)
 

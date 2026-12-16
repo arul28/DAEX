@@ -58,7 +58,7 @@ export function ChatComposerShell({
         <div className="absolute bottom-[-4rem] right-[-3rem] h-36 w-52 rounded-full bg-[radial-gradient(circle,var(--chat-liquid-sheen)_0%,transparent_68%)] opacity-45" />
       </div>
       {voiceBar ? <div className="relative min-w-0 max-w-full border-b border-[color:var(--chat-panel-border)]">{voiceBar}</div> : null}
-      {pendingBanner ? <div className="relative min-w-0 max-w-full border-b border-[color:var(--chat-panel-border)]">{pendingBanner}</div> : null}
+      {pendingBanner ? <div data-chat-composer-banner="" className="relative min-w-0 max-w-full border-b border-[color:var(--chat-panel-border)]">{pendingBanner}</div> : null}
       {trays ? <div className="relative min-w-0 max-w-full border-b border-[color:var(--chat-panel-border)]">{trays}</div> : null}
       <div className="relative min-w-0 max-w-full">
         {pickerLayer}

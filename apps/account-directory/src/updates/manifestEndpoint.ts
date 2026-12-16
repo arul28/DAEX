@@ -123,9 +123,9 @@ export type UpdateFailureReport = Omit<UpdateHealthReportInput, "appId"> & { rin
  * revocations, halts and the account's ring on every read.
  */
 function readUpstream(url: string, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
-  const fetchUpstream = options.fetchUpstream ?? ((u: string) => fetchUpstreamOnce(u, options.onFailure));
+  const fetchUpstream = options.fetchUpstream ?? fetchUpstreamOnce;
   const cache = options.upstreamCache ?? (options.fetchUpstream ? null : sharedUpstreamFeedCache);
-  if (cache) return cache.read(url, fetchUpstream);
+  if (cache) return cache.read(url, fetchUpstream, options.onFailure);
   return fetchUpstream(url).then((answer) => (answer ? upstreamAnswer(answer) : null));
 }
 

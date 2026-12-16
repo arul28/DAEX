@@ -13,7 +13,7 @@ import { wrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { StringDecoder } from "node:string_decoder";
 import { githubExtraHeaderGitEnv, runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import { markFeatureFound } from "../onboarding/featureFound";
-import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, warmIdleCompactAtMs } from "../../../shared/compactFirst";
+import { COMPACT_FIRST_MIN_TOKENS, compactFirstIdleMs, compactFirstIdleMsFromEnv, compactFirstMinTokensFromEnv, compactFirstOffer, compactFirstSupportedProvider, startsNewProviderContext, warmIdleCompactAtMs } from "../../../shared/compactFirst";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
 import type { CtoAccountCopyRoutine } from "../../../shared/ctoAccountCopy";
 import {
@@ -1841,6 +1841,7 @@ import type { ComputerUseArtifactBrokerService } from "../computerUse/computerUs
 import { notifySimRecordingTurnEnded } from "../ios/recording/simRecordingService";
 import { notifyAndroidRecordingTurnEnded } from "../android/androidAutoRecord";
 import { createLaneAppleDeviceLookup, type LaneAppleDeviceLookup } from "./laneAppleDeviceDirective";
+import { createLaneAppProjectLookup } from "./laneAppProjectDirective";
 import {
   createLaneAndroidDeviceLookup,
   resolveLaneDeviceDirective,
@@ -15059,6 +15060,7 @@ export function createAgentChatService(args: {
     : createLaneAndroidDeviceLookup({ store: db?.get ? { get: db.get } : null });
   /** The shell the lane device hint writes its commands for: the one the session guidance names. */
   const laneDirectiveShell: LaneDirectiveShell = process.platform === "win32" ? "powershell" : "posix";
+  const laneAppProjectLookup = createLaneAppProjectLookup();
   /** How a launch starts the user's MCP servers (accounts, `npx` without npm, no double copies). */
   const chatUserMcp = createChatUserMcp({ projectRoot: args.projectRoot, logger });
   const chatMcpTarget = (managed: ManagedChatSession) => ({
@@ -16374,6 +16376,10 @@ export function createAgentChatService(args: {
       keepParkedThreads?: boolean;
     },
   ): void => {
+    // Thread meters must not follow a new conversation. Save a measured
+    // Claude lifetime only with the parked pointer that earned it.
+    managed.session.promptCache = null;
+    managed.session.codexTokenUsage = null;
     if (!options?.keepParkedThreads) dropParkedProviderThreads(managed, "thread_reset");
     if (options?.dropAcpConfigSnapshot) delete managed.session.acpConfigSnapshot;
     delete managed.session.threadId;
@@ -16418,6 +16424,8 @@ export function createAgentChatService(args: {
         delete next.parkedThreadResume;
       }
       delete next.threadId;
+      delete next.promptCache;
+      delete next.codexTokenUsage;
       delete next.sdkSessionId;
       delete next.forkFromSdkSessionId;
       delete next.forkResumeSessionAt;
@@ -17107,7 +17115,7 @@ export function createAgentChatService(args: {
     timeoutMs?: number;
     imagePaths?: string[];
     jsonSchema?: unknown;
-    taskType: "session_title" | "session_summary" | "handoff_summary" | "continuity_summary";
+    taskType: "session_title" | "session_summary" | "handoff_summary" | "continuity_summary" | "cua_reflex";
     /**
      * The provider account to run as: the served chat's (`sessionProviderAccount`)
      * or, before the chat exists, `newChatProviderAccount`. Omitted means the
@@ -22390,16 +22398,6 @@ export function createAgentChatService(args: {
   // by the next send before it relies on the thread holding the conversation.
   // ---------------------------------------------------------------------------
 
-  /** The events since the chat last moved provider: the current provider's own stint. */
-  const envelopesSinceLastProviderMove = (
-    envelopes: readonly AgentChatEventEnvelope[],
-  ): readonly AgentChatEventEnvelope[] => {
-    for (let index = envelopes.length - 1; index >= 0; index -= 1) {
-      if (envelopes[index]!.event?.type === "model_handoff") return envelopes.slice(index + 1);
-    }
-    return envelopes;
-  };
-
   /**
    * The folder a kept thread is filed under, as a comparison key: one folder
    * reached two ways (macOS `/var` and `/private/var`, a drive letter's case)
@@ -22542,7 +22540,7 @@ export function createAgentChatService(args: {
     const runtime = managed.runtime;
     const named = savedProviderThread(managed);
     if (!named) return skip("no_thread");
-    const heard = lastHeardTurn(envelopesSinceLastProviderMove(readTranscriptEnvelopes(managed, { includeBuffered: true })));
+    const heard = lastHeardTurn(readTranscriptEnvelopes(managed, { includeBuffered: true }));
     if (!heard) {
       // Resumed from a kept thread and left again before it finished a turn:
       // what it heard is still what the kept record says.
@@ -22567,6 +22565,7 @@ export function createAgentChatService(args: {
       historyGeneration: normalizeHistoryGeneration(managed.historyGeneration),
       contextTokens: heard.contextTokens,
       lastActiveAt: heard.lastActiveAt,
+      ...(provider === "claude" && managed.session.promptCache ? { promptCache: managed.session.promptCache } : {}),
       cacheTtlMs: parkedThreadCacheTtlMs({
         provider,
         model: managed.session.model,
@@ -22607,6 +22606,7 @@ export function createAgentChatService(args: {
     if (pointer.acpSessionId) managed.seededAcpSessionId = pointer.acpSessionId;
     if (pointer.museSessionId) managed.session.museSessionId = pointer.museSessionId;
     if (parked.provider === "claude") {
+      managed.session.promptCache = parked.promptCache ?? null;
       managed.claudeFreshThreadPending = false;
       mirrorClaudeSessionPointer(managed, pointer.sdkSessionId);
     }
@@ -22759,6 +22759,7 @@ export function createAgentChatService(args: {
     managed.pendingTranscriptReplay = fit.turnCount > 0 ? fit.text : null;
     managed.parkedThreadResume = null;
     if (managed.parkedProviderThreads) delete managed.parkedProviderThreads[provider];
+    if (provider === "claude") managed.session.promptCache = null;
     persistChatState(managed);
     logger.warn("agent_chat.parked_thread_resume_missed", {
       sessionId,
@@ -27967,6 +27968,9 @@ export function createAgentChatService(args: {
       for (let index = envelopes.length - 1; index >= 0; index -= 1) {
         const envelope = envelopes[index]!;
         const event = envelope.event as AgentChatEvent & Record<string, unknown>;
+        // A pointer from before a handoff or reset belongs to the old thread.
+        if (startsNewProviderContext(event)) break;
+        if (event.type === "codex_token_usage" && provider !== "codex") continue;
         const usage = event.type === "codex_token_usage" && event.usage && typeof event.usage === "object"
           ? event.usage as Record<string, unknown>
           : null;
@@ -33198,6 +33202,10 @@ export function createAgentChatService(args: {
     emitChatEvent: (managed, event) => emitChatEvent(managed, event),
     sendMessage: (args) => sendMessage(args, { routeActiveToSteer: true }),
     steer: (args) => steer(args),
+    interrupt: (args) => stopRequestedOrCliInterrupt({
+      ...args,
+      expectedTurnId: activeTurnIdForManaged(ensureManagedSession(args.sessionId)) ?? undefined,
+    }),
     chatIsRunning: (managed) => canRouteActiveSendToSteer(managed),
     ensureCodexRuntime: async (managed) => (
       managed.runtime?.kind === "codex" ? managed.runtime : await ensureCodexSessionRuntime(managed)
@@ -72166,6 +72174,7 @@ export function createAgentChatService(args: {
           appleLookup: laneAppleDeviceLookup,
           androidLookup: laneAndroidDeviceLookup,
           shell: laneDirectiveShell,
+          appProject: executionContext.laneWorktreePath ? laneAppProjectLookup(executionContext.laneWorktreePath) : null,
           onAppleLookupError: (error) => {
             laneAppleLookupFailed = true;
             logger.warn("agent_chat.lane_apple_device_lookup_failed", {
@@ -72214,10 +72223,10 @@ export function createAgentChatService(args: {
         // leaves the delivered content fully explained by the reads that did
         // answer, so the hint is revoked.
         const deliveredLaneDeviceKey = managed.deliveredDirectiveKeys.laneDevices ?? null;
-        const deliveredHadApple = deliveredLaneDeviceKey != null
-          && !deliveredLaneDeviceKey.startsWith("android:");
-        const deliveredHadAndroid = deliveredLaneDeviceKey != null
-          && (deliveredLaneDeviceKey.startsWith("android:") || deliveredLaneDeviceKey.includes("|android:"));
+        // Key parts: the Apple device's own key, `app:<kind>`, `android:<avd>`.
+        const deliveredParts = deliveredLaneDeviceKey?.split("|") ?? [];
+        const deliveredHadApple = deliveredParts.some((part) => !part.startsWith("android:") && !part.startsWith("app:"));
+        const deliveredHadAndroid = deliveredParts.some((part) => part.startsWith("android:"));
         if (
           deliveredLaneDeviceKey != null
           && !(deliveredHadApple && laneAppleLookupFailed)
@@ -81381,18 +81390,16 @@ export function createAgentChatService(args: {
    */
   async function refreshCtoForColdCache(managed: ManagedChatSession): Promise<void> {
     if (managed.ctoFreshThreadUnused || !compactFirstSupportedProvider(managed.session.provider ?? "")) return;
-    // Cheap first: a cache can't be cold before its idle window has passed
-    // since the chat's last event (a turn's end and the cache's last read
-    // are no later). Persisted, so it holds across a restart. Only then read
-    // the history for the measured size.
-    const idleMs = compactFirstIdleMs({
+    // Only a provider turn can keep the cache warm. Child reports and
+    // notices also move lastActivityAt. After a restart (or a long turn)
+    // let compactFirstOffer check the measured request or finish time.
+    const startedAt = Date.parse(lastTurnStartedAtBySession.get(managed.session.id) ?? "");
+    if (Number.isFinite(startedAt) && Date.now() - startedAt < compactFirstIdleMs({
       provider: managed.session.provider ?? "",
       model: managed.session.model,
       cache: managed.session.promptCache,
       idleMs: compactFirstIdleMsOverride,
-    });
-    const lastActivityMs = Date.parse(managed.session.lastActivityAt ?? "");
-    if (Number.isFinite(lastActivityMs) && Date.now() - lastActivityMs < idleMs) return;
+    })) return;
     try {
       const offer = compactFirstOffer({ ...(await compactFirstArgs(managed)), mode: "always" });
       // Checked again: a turn may have started while the history loaded.
@@ -96711,9 +96718,10 @@ export function createAgentChatService(args: {
    * ADE's own cleanups (a failed import, a closed side chat) leave it off.
    */
   const deleteSession = async (
-    { sessionId }: AgentChatDeleteArgs,
+    args: AgentChatDeleteArgs = {} as AgentChatDeleteArgs,
     deleteOptions: { remember?: boolean; localOnly?: boolean } = {},
   ): Promise<AgentChatDeleteResult> => {
+    const sessionId = args?.sessionId;
     const trimmedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!trimmedSessionId.length) {
       throw new Error("Chat session id is required.");
@@ -97019,7 +97027,8 @@ export function createAgentChatService(args: {
     return { recoverable };
   };
 
-  const archiveSession = async ({ sessionId }: AgentChatArchiveArgs): Promise<void> => {
+  const archiveSession = async (args: AgentChatArchiveArgs = {} as AgentChatArchiveArgs): Promise<void> => {
+    const sessionId = args?.sessionId;
     const trimmedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
     if (!trimmedSessionId.length) throw new Error("Chat session id is required.");
     warmIdleCompaction.clear(trimmedSessionId);
@@ -105593,6 +105602,7 @@ ${schedule.prompt}`
         appleLookup: laneAppleDeviceLookup,
         androidLookup: laneAndroidDeviceLookup,
         shell: laneDirectiveShell,
+        appProject: cwd ? laneAppProjectLookup(cwd) : null,
         onAppleLookupError: (error) => logger.warn("agent_chat.context_preview_apple_device_failed", { laneId, error: getErrorMessage(error) }),
         onAndroidLookupError: (error) => logger.warn("agent_chat.context_preview_android_device_failed", { laneId, error: getErrorMessage(error) }),
       })?.directive ?? null,
@@ -106370,6 +106380,25 @@ ${schedule.prompt}`
     notifyParentOfCliChildSpawn,
     waitForCliTurn,
     getSessionSummary,
+    async reflexModelFallback(sessionId: string, laneId: string) {
+      const managed = ensureManagedSession(sessionId);
+      if (managed.session.laneId !== laneId) return null;
+      return {
+        availableModels: await getAvailableRegistryModels(await detectAuth()),
+        provider: managed.session.provider,
+        sessionModelId: managed.session.modelId,
+        sessionModel: managed.session.model,
+        runPrompt: async (input: { modelId: string; systemPrompt: string; prompt: string; signal: AbortSignal }) => {
+          input.signal.throwIfAborted();
+          const result = await runSessionIntelligencePrompt({
+            cwd: managed.laneWorktreePath, modelId: input.modelId, systemPrompt: input.systemPrompt,
+            prompt: input.prompt, timeoutMs: 20_000, taskType: "cua_reflex",
+            providerAccount: sessionProviderAccount(managed), forChat: managed, helperTask: "cua_reflex",
+          });
+          return { text: result.text, inputTokens: result.inputTokens ?? undefined };
+        },
+      };
+    },
     /**
      * Leave the "Notified you" line in a chat whose agent sent the user a
      * message (`ade notify` from that chat). A transcript notice like any other,

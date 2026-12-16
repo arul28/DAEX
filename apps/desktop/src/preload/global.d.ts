@@ -1,4 +1,5 @@
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
+import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
 import type {
   AgentChatFallbackChainView,
@@ -169,6 +170,7 @@ import type {
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
   AppleExpoPreviewServer,
+  AppleExpoSendToPhoneArgs,
   AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
@@ -2293,6 +2295,8 @@ declare global {
           pcm: ArrayBuffer,
           options?: { sampleRate?: number; format?: "int16" | "float32" },
         ) => Promise<{ raw: string; cleaned: string }>;
+        prepare: () => void;
+        preview: (pcm: ArrayBuffer) => Promise<DictationPreview>;
         status: () => Promise<{
           installed: boolean;
           binaryInstalled: boolean;
@@ -2319,6 +2323,11 @@ declare global {
           /** What a later `NotAllowedError` would mean on this build. */
           deniedBlock?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable";
         }>;
+        claimCapture: (id: string) => Promise<boolean>;
+        updateCapture: (state: VoiceCaptureState | null) => void;
+        onCaptureState: (listener: (state: VoiceCaptureState | null) => void) => () => void;
+        controlCapture: (id: string, action: VoiceCaptureControlAction) => void;
+        onCaptureControl: (listener: (id: string, action: VoiceCaptureControlAction) => void) => () => void;
       };
       modelPicker: {
         getFavorites: (pin?: OpenProjectBinding | null) => Promise<{ favorites: string[] }>;
@@ -2640,6 +2649,25 @@ declare global {
        * The quick prompt: this computer's key and the box it opens. Optional,
        * like `captureGesture`: the hosted web client has no desktop process.
        */
+      /** Pop-out chats. Optional, like `quickPrompt`: the hosted web client has no desktop process. */
+      popout?: {
+        open: (target: import("../shared/popout").PopoutTarget, zoomFactor: number) => Promise<{ ok: boolean }>;
+        openKeys: () => Promise<string[]>;
+        onOpenKeys: (cb: (keys: string[]) => void) => () => void;
+        /** A popped-out window's own half. */
+        window: {
+          state: () => Promise<import("../shared/popout").PopoutWindowState | null>;
+          onState: (cb: (state: import("../shared/popout").PopoutWindowState) => void) => () => void;
+          /** The page is drawn at this zoom: main shows the window. */
+          ready: (zoomFactor: number) => void;
+          setSize: (size: import("../shared/popout").PopoutSize) => void;
+          /** The bar's content is this tall, in the page's pixels. */
+          setBarHeight: (height: number, up: boolean) => void;
+          close: () => void;
+          dock: () => Promise<{ ok: boolean }>;
+          openInMain: (open: import("../shared/quickPrompt").QuickPromptOpenInMain) => Promise<{ ok: boolean }>;
+        };
+      };
       quickPrompt?: {
         getStatus: () => Promise<import("../shared/quickPrompt").QuickPromptStatus>;
         setSettings: (patch: import("../shared/quickPrompt").QuickPromptSettingsPatch) => Promise<import("../shared/quickPrompt").QuickPromptStatus>;
@@ -3647,6 +3675,10 @@ declare global {
             args: AgentChatCodexSetGoalStatusArgs,
             pin: OpenProjectBinding,
           ) => Promise<CodexThreadGoal | null>;
+          /** The desktop's ChatGPT voice choices. Unavailable in the web client. */
+          listVoices?: () => Promise<import("../shared/codexVoice").CodexVoiceCatalog>;
+          /** A bound Scout adapter reads Codex sign-in on its home computer. */
+          voiceSettingsPin?: OpenProjectBinding | null;
           /** Experimental: relay a WebRTC offer for Codex voice; returns the SDP answer. */
           realtimeStart: (
             args: AgentChatCodexRealtimeStartArgs,
@@ -3939,7 +3971,7 @@ declare global {
         ) => Promise<{ servers: AppleExpoPreviewServer[] }>;
         /** Person-only: publish the lane's running preview for the person's phone. Never returns the link. */
         expoSendToPhone: (
-          args: { laneId: string; previewId?: string | null },
+          args: AppleExpoSendToPhoneArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<AppleExpoSendToPhoneResult>;
         frame: (
@@ -6253,6 +6285,7 @@ declare global {
             tabId: string;
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
+            ifNoneMatchCapturedAt?: string | null;
           },
           pin?: OpenProjectBinding | null,
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;

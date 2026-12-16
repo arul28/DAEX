@@ -568,6 +568,51 @@
       ]
     },
     {
+      "name": "copilot_session",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "One co-pilot session on the person's own screen: how it ended, how long it ran, its steps, and the countdowns that went on or were refused. Never screen text, labels, app names, goals or positions.",
+      "properties": [
+        "copilot_mode",
+        "copilot_end_reason",
+        "duration_ms",
+        "step_count",
+        "review_allowed_count",
+        "review_refused_count"
+      ]
+    },
+    {
+      "name": "copilot_brake",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "The person's hand stopped the co-pilot. latency_ms is the time from the operating system's input event to the closed latch, which must stay under 16 ms.",
+      "properties": [
+        "copilot_mode",
+        "brake_cause",
+        "latency_ms"
+      ]
+    },
+    {
+      "name": "copilot_annotation",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "Drawings of one co-pilot session, one event per kind with call_count.",
+      "properties": [
+        "copilot_mode",
+        "annotation_kind",
+        "call_count"
+      ]
+    },
+    {
       "name": "$exception",
       "platforms": [
         "desktop",
@@ -928,7 +973,7 @@
       ],
       "owner": "apps/account-directory/src/lifecycleEmail/engine.ts",
       "source": "server",
-      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_computer_day1, no_chat_day1, no_computer_day3, weekly_digest, first_success_next_step, winback_whats_new or launch_live. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed; launch_live has no holdout), so a return within 7 days can be compared between the two.",
+      "purpose": "A lifecycle email campaign reached an account, on the account's distinct id (once per account, campaign and occurrence). campaign_id: winback, no_github_day1, no_computer_day1, no_chat_day1, no_computer_day3, weekly_digest, first_success_next_step, winback_whats_new or launch_live. category: onboarding, activity, winback or product_news. variant: sent (the email went) or held_out (the campaign's fixed ~10% holdout: logged, never emailed; launch_live has no holdout), so a return within 7 days can be compared between the two.",
       "properties": [
         "campaign_id",
         "category",
@@ -1011,7 +1056,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A step of the free plan per computer and its GitHub and sponsored-Small rules (claimed, refused, github_too_new, small_lapsed, ...). One per account, step and day; the computer's id is never sent.",
+      "purpose": "A step of the free plan per computer and its GitHub and sponsored-Small rules (claimed, refused, github_too_new, small_lapsed, ...). The free plan's card page: card_unlock_started, card_unlocked, card_refused (the card already unlocked another account, or is blocked), card_unlock_incomplete (left, or its bank check failed, with no card saved) and card_unlock_not_succeeded (finished, but Stripe didn't save the card). One per account, step and day; the computer's id is never sent, nor any card detail.",
       "properties": [
         "client",
         "step",
@@ -1105,7 +1150,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A DAEX Free Models call the account server refused with a 403, 424 or 429 (apps/account-directory/src/cloud/freeModels.ts), on the account's distinct id, so the desktop's coarse ade_error rate_limit can be split by cause. code: free_models_off, free_models_consent, free_models_country, free_models_not_watched, free_models_limit, free_models_unavailable, free_models_locked, free_models_no_cards or provider_rate_limited. scope: gate, paused, slowed, account_minute, global_minute, daily or upstream (with upstream: gravity or fallback). plan when the account row was read. Closed values only, never a prompt, chat, address or IP. At most 6 per account, code and scope a UTC day.",
+      "purpose": "A DAEX Free Models call the account server refused with a 403, 424 or 429 (apps/account-directory/src/cloud/freeModels.ts), on the account's distinct id, so the desktop's coarse ade_error rate_limit can be split by cause. code: free_models_off, free_models_consent, free_models_country, free_models_not_watched, free_models_limit, free_models_unavailable, free_models_locked, free_models_no_cards or provider_rate_limited. scope: gate, paused, slowed, account_minute, global_minute, daily (the account's bar), gravity_daily or upstream (with upstream: gravity or fallback). plan when the account row was read. Closed values only, never a prompt, chat, address or IP. At most 6 per account, code and scope a UTC day.",
       "properties": [
         "client",
         "code",
@@ -1113,6 +1158,21 @@
         "scope",
         "upstream",
         "plan"
+      ]
+    },
+    {
+      "name": "ade_free_models_bar",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "An account's daily bar of DAEX Free Models passed 50, 80 or 100 percent used (apps/account-directory/src/cloud/freeModelsBar.ts), on the account's distinct id, once per step a UTC day: how many people run out, on which plan and with which model. top_model is a DAEX Free Model's alias. Closed values only, never money, a prompt, chat, address or IP.",
+      "properties": [
+        "client",
+        "percent_used",
+        "plan",
+        "top_model"
       ]
     },
     {

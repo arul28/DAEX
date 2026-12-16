@@ -104,7 +104,7 @@ function createFakeDriver(overrides: Record<string, (payload: Record<string, unk
             width: payload.width,
             height: payload.height,
             scale: 2,
-            origin: { x: 8000, y: 0 },
+            origin: { x: 0, y: 0 },
             createdAt: new Date(0).toISOString(),
           };
         case MAC_DESKTOP_DRIVER_OPS.listWindows:
@@ -682,6 +682,27 @@ describe("macDesktopService idle helper release", () => {
 });
 
 describe("macDesktopService start", () => {
+  it("rejects off-display input before dispatch and clears a stopped lane's reason only on restart", async () => {
+    const driver = createFakeDriver({
+      [MAC_DESKTOP_DRIVER_OPS.createDisplay]: () => ({
+        displayId: 7, mode: "virtual", width: 1440, height: 900, scale: 2, origin: { x: -2600, y: -500 },
+      }),
+    });
+    const { service } = makeService({ driver });
+    const laneId = "lane-1";
+    try {
+      await service.start({ laneId });
+      await expect(service.click({ laneId, x: 12, y: 34 })).rejects.toThrow(/--local/);
+      expect(driver.calls.some((call) => call.op === MAC_DESKTOP_DRIVER_OPS.input)).toBe(false);
+      await service.stop({ laneId });
+      await expect(service.observe({ laneId })).rejects.toThrow(/stopped/);
+      await service.start({ laneId });
+      expect(await service.getStatus({ laneId })).not.toHaveProperty("lastCloseReason");
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("is idempotent and serialised: two racing starts create one display", async () => {
     const driver = createFakeDriver();
     const { service, events } = makeService({ driver });
@@ -995,6 +1016,44 @@ describe("macDesktopService real input and the lease", () => {
     // And nothing narrated the user's own pointer back into the chat.
     expect(events.some((event) => event.type === "observation")).toBe(false);
     expect(result).toMatchObject({ ok: true, silent: true, observation: null, trace: null });
+    service.dispose();
+  });
+
+  it("holds a takeover's button only under its lease, on the lane's last pixel at the edge", async () => {
+    const driver = createFakeDriver();
+    const { service } = makeService({ driver });
+    const status = await service.start({ laneId: "lane-1" });
+    const display = status.display!;
+    const inputs = () => driver.calls.filter((call) => call.op === MAC_DESKTOP_DRIVER_OPS.input);
+
+    await expect(service.pointerButton!({
+      laneId: "lane-1", state: "down", x: display.origin!.x + 10, y: display.origin!.y + 10, controllerId: "ade-window:abc",
+    })).rejects.toThrow();
+    expect(inputs()).toHaveLength(0);
+
+    await service.takeControl({ laneId: "lane-1", controllerId: "ade-window:abc" });
+    await service.pointerButton!({
+      laneId: "lane-1",
+      state: "down",
+      x: display.origin!.x + display.width,
+      y: display.origin!.y + display.height,
+      modifiers: ["cmd"],
+      controllerId: "ade-window:abc",
+    });
+    await service.pointerButton!({ laneId: "lane-1", state: "up", x: display.origin!.x + 5, y: display.origin!.y + 5, controllerId: "ade-window:abc" });
+    expect(inputs().map((call) => call.payload)).toEqual([
+      expect.objectContaining({
+        command: "mouseDown",
+        mode: "real",
+        lease: { holderId: "ade-window:abc" },
+        payload: expect.objectContaining({
+          at: { x: display.origin!.x + display.width - 1, y: display.origin!.y + display.height - 1 },
+          button: "left",
+          modifiers: ["cmd"],
+        }),
+      }),
+      expect.objectContaining({ command: "mouseUp", payload: expect.objectContaining({ at: { x: display.origin!.x + 5, y: display.origin!.y + 5 } }) }),
+    ]);
     service.dispose();
   });
 

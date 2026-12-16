@@ -141,8 +141,10 @@ Reasons: `occupancy` (completed turn at ≥ 55%), `compaction` (any completed
 compaction), `overflow` (a `context_overflow` failure; the person's message is
 resent once, marked `metadata.ctoResend`), `model_fallback`, `manual` (settings
 button, `cto.refreshContext`, `cto_state.refreshContext`) and `cold_cache`
-(decided on send: an expired prompt cache on a thread big enough that Compact
-first would offer, via `refreshCtoForColdCache()`). A Cursor Cloud CTO refuses.
+(decided on send: the estimated cache lifetime has elapsed on a thread large enough that Compact
+first would offer, via `refreshCtoForColdCache()`). Child notices and other
+chat activity do not extend the cache lifetime. After a restart DAEX checks
+the recorded request or turn time. A Cursor Cloud CTO refuses.
 A person's Stop is not a failure. Settled-turn work waits 5 s for idle, then is
 kept on `ctoPendingSettledAction` and retried.
 

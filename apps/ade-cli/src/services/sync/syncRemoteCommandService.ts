@@ -13,6 +13,13 @@ import {
   machineStatsRemoteCommandDescriptors,
   runMachineStatsRemoteCommand,
 } from "./machineStatsRemoteCommands";
+import type { MachineDesktopHost } from "../machineDesktop/machineDesktopHost";
+import { getProcessMachineDesktopHost } from "../machineDesktop/machineDesktopProcessHost";
+import {
+  machineDesktopRemoteCommandDescriptors,
+  runMachineDesktopRemoteCommand,
+} from "../machineDesktop/machineDesktopRemoteCommands";
+import type { MachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
 import { buildProviderLoginsDomainService } from "../../../../desktop/src/main/services/providerLogins/providerLoginActions";
 import { PROVIDER_LOGIN_ACCOUNT_WRITES } from "../../../../desktop/src/shared/types/providerLogins";
 import { parseGitHubIssueCreateInput, parseGitHubIssueUpdate } from "../../../../desktop/src/shared/laneGitHubIssue";
@@ -298,6 +305,7 @@ import type {
   MacDesktopClickArgs,
   MacDesktopRecordingStatus,
   MacDesktopDragArgs,
+  MacDesktopPointerButtonArgs,
   MacDesktopReleaseInputArgs,
   MacDesktopMoveArgs,
   MacDesktopPressArgs,
@@ -318,7 +326,7 @@ import type {
   WriteTextAtomicArgs,
 } from "../../../../desktop/src/shared/types";
 import { isAdeUsageCostBreakdownBy, isAdeUsageRangePreset, isAdeUsageScope, normalizeCtoArchiveQuery, normalizeCtoRecallArgs, type AdeUsageCostBreakdownBy } from "../../../../desktop/src/shared/types";
-import { isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
+import { ADE_TURN_USAGE_GROUP_BY, isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
 import type { UsageResetCreditKind } from "../../../../desktop/src/shared/types";
 import { SHELL_BLOCK_RUN_ENV } from "../../../../desktop/src/shared/types/sync";
 import { readBranchRunsArgs, requirePrGithubCoords } from "../../../../desktop/src/shared/types/prs";
@@ -757,6 +765,12 @@ type SyncRemoteCommandServiceArgs = {
   ctoAccountCopyService?: () => CtoAccountCopyService | null;
   /** DAEX Scouts: the brain's scouts host and registry (`botRemoteCommands.ts`), read at each call. */
   bots?: (() => BotsSyncHost | null) | null;
+  /**
+   * The brain's machine desktop (`machineDesktop.*`), read at each command.
+   * Defaults to the process host the brain installs
+   * (`machineDesktopProcessHost.ts`); tests pass their own.
+   */
+  machineDesktop?: (() => MachineDesktopHost | null) | null;
   linearCredentialService?: ReturnType<typeof createLinearCredentialService> | null;
   linearOAuthService?: ReturnType<typeof createLinearOAuthService> | null;
   /**
@@ -893,7 +907,7 @@ export type SyncRemoteCommandExecutionContext = {
   macDesktopStream?: MacDesktopSyncStreamSink;
   /**
    * The invoking peer's transport for `appControl.streamSubscribe`, for the
-   * same reason as `macDesktopStream`.
+   * same reason as `macDesktopStream`. `appControl.input` reads its connection.
    */
   appControlStream?: AppControlSyncStreamSink;
   /**
@@ -941,6 +955,16 @@ export type SyncRemoteCommandExecutionContext = {
    * else (`workTools.readBrowserTabFrame`'s `viewport`). Absent: a viewer.
    */
   controller?: boolean;
+  /**
+   * Set only by the host, for `machineDesktop.*`: the invoking peer's pairing
+   * record (null when it is not a paired peer), whether it is a lane-share
+   * guest, and its verified device id. Absent: the machine desktop refuses.
+   */
+  machineDesktopPeer?: {
+    pairingRecord: SyncPairingRecord | null;
+    laneShareGuest?: boolean;
+    deviceId: string | null;
+  };
 };
 
 /** The turn a host-set `expectedTurnId` names, added to a guest's args. */
@@ -2877,9 +2901,9 @@ async function saveAgentChatTempAttachment(
  *
  * This is how a mobile or browser sync client stages a file-shaped attachment;
  * a paired DESKTOP arrives instead through the runtime RPC channel, on the ADE
- * action registry's `chat.createAttachmentUpload`. Both mint from the host's
- * one `AttachmentUploadRegistry` — the registry half reaches it through
- * `syncHostService.issueAttachmentUploadTicket`, which is this same
+ * action registry's `chat.createAttachmentUpload`. Both mint from the
+ * listener's one `AttachmentUploadRegistry` — the registry half reaches it
+ * through `syncService.issueAttachmentUploadTicket`, which is this same
  * `args.attachmentUploads` instance — because only the HTTP request handler
  * holding that map can redeem what it issues.
  *
@@ -6766,6 +6790,9 @@ function registerWorkToolsRemoteCommands({ args, register }: RemoteCommandRegist
     workToolsStateService.readBrowserTabFrame({
       tabId: requireString(payload.tabId, "workTools.readBrowserTabFrame requires tabId."),
       maxWidth: payload.maxWidth,
+      ...(typeof payload.ifNoneMatchCapturedAt === "string"
+        ? { ifNoneMatchCapturedAt: payload.ifNoneMatchCapturedAt }
+        : {}),
       ...(context.controller === true ? { viewport: payload.viewport } : {}),
     }));
   // Take control of a browser tab from the phone: a tap, a scroll, typing.
@@ -6895,6 +6922,9 @@ const MAC_DESKTOP_SYNC_TOKEN_MAX_LENGTH = 128;
  */
 const MAC_DESKTOP_SYNC_INPUT_KINDS = [
   "click", "move", "scroll", "type", "press", "drag", "releaseInput",
+  // A held press for a phone's drag or modifier click. Older hosts refuse the
+  // kind and the phone sends one atomic `drag` or `click` instead.
+  "mouseDown", "mouseUp",
 ] as const;
 
 type MacDesktopSyncInput = {
@@ -7393,6 +7423,16 @@ function registerMacDesktopRemoteCommands({
         }
       }
       const display = await macDesktopService.getDisplay({ laneId });
+      if (call.kind === "mouseDown" || call.kind === "mouseUp") {
+        // A held button always names its point, and the point is always
+        // checked: a press with no display to check against is refused.
+        if (!macDesktopService.pointerButton) throw new Error(`macDesktop.input does not support '${call.kind}'.`);
+        if (asOptionalNumber(inputArgs.x) === undefined || asOptionalNumber(inputArgs.y) === undefined) {
+          throw new Error(`macDesktop.input ${call.kind} requires x and y.`);
+        }
+        if (!display) throw new Error("macDesktop.input needs the lane's display.");
+        delete inputArgs.local;
+      }
       if (display) assertMacDesktopSyncPointsInDisplay(inputArgs, display);
       switch (call.kind) {
         case "click":
@@ -7409,6 +7449,12 @@ function registerMacDesktopRemoteCommands({
           return await macDesktopService.drag(inputArgs as unknown as MacDesktopDragArgs);
         case "releaseInput":
           return await macDesktopService.releaseInput(inputArgs as unknown as MacDesktopReleaseInputArgs);
+        case "mouseDown":
+        case "mouseUp":
+          return await macDesktopService.pointerButton!({
+            ...(inputArgs as unknown as Omit<MacDesktopPointerButtonArgs, "state">),
+            state: call.kind === "mouseDown" ? "down" : "up",
+          });
       }
     });
     registerMacDesktopPaneRemoteCommands(macDesktopService, register);
@@ -7420,11 +7466,13 @@ function registerMacDesktopRemoteCommands({
         throw new Error("macDesktop.streamSubscribe requires a live sync connection.");
       }
       const viewerLabel = asTrimmedString(payload.viewerLabel);
+      const acknowledgements = payload.acknowledgements === true;
       return await macDesktopSyncStream.subscribe({
         laneId: requireString(payload.laneId, "macDesktop.streamSubscribe requires laneId."),
         subscriptionId: requireString(payload.subscriptionId, "macDesktop.streamSubscribe requires subscriptionId."),
         connectionId: sink.connectionId,
         ...(viewerLabel ? { viewerLabel } : {}),
+        ...(acknowledgements ? { acknowledgements: true } : {}),
         sink,
       });
     });
@@ -7438,11 +7486,35 @@ function registerMacDesktopRemoteCommands({
 }
 
 /**
+ * A private desktop on this machine (`machineDesktop.*`), runtime-scoped: the
+ * brain's one host, served here as on the brain's projectless ingress. The
+ * host gives the pairing record and device id (`machineDesktopPeer`) and the
+ * socket's stream sink; the command module checks the caller again.
+ */
+function registerMachineDesktopRemoteCommands({ args, register }: RemoteCommandRegistrationDeps): void {
+  const host = args.machineDesktop ?? getProcessMachineDesktopHost;
+  for (const descriptor of machineDesktopRemoteCommandDescriptors()) {
+    const action = descriptor.action as MachineDesktopSyncAction;
+    register(action, { ...descriptor.policy, viewerAllowed: false, controllerAllowed: true, queueable: false }, async (payload, context) =>
+      await runMachineDesktopRemoteCommand(host(), action, payload, {
+        peer: {
+          pairingRecord: context.machineDesktopPeer?.pairingRecord ?? null,
+          laneShareGuest: context.machineDesktopPeer?.laneShareGuest === true || context.readOnly === true,
+        },
+        connectionId: context.connectionId ?? null,
+        deviceId: context.machineDesktopPeer?.deviceId ?? null,
+        ...(context.macDesktopStream ? { sink: context.macDesktopStream } : {}),
+      }), "runtime");
+  }
+}
+
+/**
  * App Control live view over the sync socket.
  *
- * All three are read-only and viewer-allowed, like the rest of the Work tools
- * mirror: the phone and the web client watch the lane's app, they do not drive
- * it. `status` answers for one lane (or project-wide without a lane);
+ * Watching is read-only and viewer-allowed, like the rest of the Work tools
+ * mirror. `input` drives the app, so it is controller-only and never queued,
+ * and the stream accepts it only for the caller's own live subscription.
+ * `status` answers for one lane (or project-wide without a lane);
  * `streamSubscribe` forwards the lane's throttled JPEG frames as
  * `appControl.streamFrame` pushes until `streamUnsubscribe` or the socket
  * closes.
@@ -7510,12 +7582,14 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
     if (!sink) throw new Error("appControl.streamSubscribe requires a live sync connection.");
     const viewerLabel = asTrimmedString(payload.viewerLabel);
     const maxFps = typeof payload.maxFps === "number" && Number.isFinite(payload.maxFps) ? payload.maxFps : null;
+    const acknowledgements = payload.acknowledgements === true;
     return await stream.subscribe({
       laneId: requireString(payload.laneId, "appControl.streamSubscribe requires laneId."),
       subscriptionId: requireString(payload.subscriptionId, "appControl.streamSubscribe requires subscriptionId."),
       connectionId: sink.connectionId,
       ...(viewerLabel ? { viewerLabel } : {}),
       ...(maxFps != null ? { maxFps } : {}),
+      ...(acknowledgements ? { acknowledgements: true } : {}),
       sink,
     });
   });
@@ -7525,6 +7599,71 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       requireString(payload.subscriptionId, "appControl.streamUnsubscribe requires subscriptionId."),
       context.appControlStream?.connectionId ?? null,
     ));
+  register("appControl.input", {
+    viewerAllowed: false,
+    controllerAllowed: true,
+    queueable: false,
+  }, async (payload, context) => {
+    const sink = context.appControlStream;
+    if (!sink || sink.isClosed?.() || context.controller !== true) {
+      throw new Error("appControl.input requires a live connection from a paired controller.");
+    }
+    return await stream.input({
+      laneId: requireString(payload.laneId, "appControl.input requires laneId."),
+      subscriptionId: requireString(payload.subscriptionId, "appControl.input requires subscriptionId."),
+      sessionId: requireString(payload.sessionId, "appControl.input requires sessionId."),
+      frameSeq: payload.frameSeq,
+      event: payload.event,
+      connectionId: sink.connectionId,
+    });
+  });
+  // The watched app's windows: a read, for any caller with its own live
+  // subscription on the lane (the stream checks that).
+  register("appControl.windows", { viewerAllowed: true }, async (payload, context) => {
+    const sink = context.appControlStream;
+    if (!sink || sink.isClosed?.()) throw new Error("appControl.windows requires a live sync connection.");
+    return await stream.windows({
+      laneId: requireString(payload.laneId, "appControl.windows requires laneId."),
+      subscriptionId: requireString(payload.subscriptionId, "appControl.windows requires subscriptionId."),
+      connectionId: sink.connectionId,
+    });
+  });
+  // A controller's own controls for the app it watches and has taken over:
+  // window switch, reload, window size, and the app's log. Each is tied to the
+  // caller's live subscription and to the app session it saw, never queued.
+  const controllerOnly = { viewerAllowed: false, controllerAllowed: true, queueable: false } as const;
+  const controlArgs = (
+    action: string,
+    payload: Record<string, unknown>,
+    context: { appControlStream?: AppControlSyncStreamSink | null; controller?: boolean },
+  ) => {
+    const sink = context.appControlStream;
+    if (!sink || sink.isClosed?.() || context.controller !== true) {
+      throw new Error(`${action} requires a live connection from a paired controller.`);
+    }
+    return {
+      laneId: requireString(payload.laneId, `${action} requires laneId.`),
+      subscriptionId: requireString(payload.subscriptionId, `${action} requires subscriptionId.`),
+      sessionId: requireString(payload.sessionId, `${action} requires sessionId.`),
+      connectionId: sink.connectionId,
+    };
+  };
+  register("appControl.switchWindow", controllerOnly, async (payload, context) =>
+    await stream.switchWindow({
+      ...controlArgs("appControl.switchWindow", payload, context),
+      targetId: requireString(payload.targetId, "appControl.switchWindow requires targetId."),
+    }));
+  register("appControl.reload", controllerOnly, async (payload, context) =>
+    await stream.reload({ ...controlArgs("appControl.reload", payload, context), ignoreCache: payload.ignoreCache }));
+  register("appControl.resizeWindow", controllerOnly, async (payload, context) =>
+    await stream.resizeWindow({
+      ...controlArgs("appControl.resizeWindow", payload, context),
+      width: payload.width,
+      height: payload.height,
+      restore: payload.restore,
+    }));
+  register("appControl.logs", controllerOnly, async (payload, context) =>
+    await stream.logs(controlArgs("appControl.logs", payload, context)));
 }
 
 /**
@@ -9866,11 +10005,11 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     const provider = asTrimmedString(payload.provider);
     return args.usageTrackingService.getModelCatalog(provider ? { provider } : {});
   });
-  register("usage.getTurnUsageSummary", { viewerAllowed: true }, async (payload) => {
+  register("usage.getTurnUsageSummary", { viewerAllowed: true }, async (payload, context) => {
     if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");
     const groupBy = asTrimmedString(payload.groupBy);
     if (groupBy && !isAdeTurnUsageGroupBy(groupBy)) {
-      throw new Error("usage.getTurnUsageSummary groupBy must be provider, provider_model, provider_account_model, or session.");
+      throw new Error(`usage.getTurnUsageSummary groupBy must be one of ${ADE_TURN_USAGE_GROUP_BY.join(", ")}.`);
     }
     const days = typeof payload.days === "number" && Number.isFinite(payload.days) ? payload.days : undefined;
     const recent = typeof payload.recent === "number" && Number.isFinite(payload.recent) ? payload.recent : undefined;
@@ -9878,7 +10017,13 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     const limit = typeof payload.limit === "number" && Number.isFinite(payload.limit) ? payload.limit : undefined;
     const provider = asTrimmedString(payload.provider);
     const accountId = asTrimmedString(payload.accountId);
-    return await args.usageTrackingService.getTurnUsageSummary({
+    // Trigger labels describe activity across projects. Only the host's
+    // own controller may request them, even when the host records them.
+    const ownDevice = context.controller === true && context.readOnly !== true && !context.author;
+    if (groupBy === "trigger" && !ownDevice) {
+      throw new Error("Turn trigger reports are available only on the owner's devices.");
+    }
+    const summary = await args.usageTrackingService.getTurnUsageSummary({
       ...(days != null ? { days } : {}),
       ...(groupBy && isAdeTurnUsageGroupBy(groupBy) ? { groupBy } : {}),
       ...(recent != null ? { recent } : {}),
@@ -9887,6 +10032,8 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
       ...(sinceMs != null ? { sinceMs } : {}),
       ...(limit != null ? { limit } : {}),
     });
+    if (ownDevice || !summary.recent) return summary;
+    return { ...summary, recent: summary.recent.map(({ trigger: _trigger, ...row }) => row) };
   });
   register("usage.getModelDetail", { viewerAllowed: true }, async (payload) => {
     if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");
@@ -9956,6 +10103,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
   registerSyncRemoteCommands({ args, register });
   registerCtoRemoteCommands({ args, register });
   registerBotRemoteCommands(args, register as Parameters<typeof registerBotRemoteCommands>[1]);
+  registerMachineDesktopRemoteCommands({ args, register });
   registerGitAndFileRemoteCommands({ args, register });
   registerTerminalRemoteCommands({ args, register });
   registerArchiveRemoteCommands({ args, register });
@@ -9993,6 +10141,14 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
      * that loses a race with a new controller simply does not match.
      */
     releaseMacDesktopConnection(connectionId: string): void {
+      // The machine desktop's streams and lease this socket held end with it.
+      try {
+        (args.machineDesktop ?? getProcessMachineDesktopHost)()?.releaseConnection(connectionId);
+      } catch (error) {
+        args.logger.warn("sync.machine_desktop_connection_release_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       // The scouts' screens this socket watched end with it too.
       try {
         args.bots?.()?.releaseScreenConnection?.(connectionId);

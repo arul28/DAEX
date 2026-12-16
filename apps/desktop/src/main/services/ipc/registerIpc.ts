@@ -1,3 +1,4 @@
+import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
 import { checkPerson } from "../passwords/personCheck";
 import { showMacPasswordAutofillMenu } from "../passwords/macPasswordAutofill";
 import { readSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
@@ -1068,6 +1069,7 @@ import {
 import { ACCOUNT_SETTINGS_UNAVAILABLE_MESSAGE, createAccountSettingsSyncService } from "../account/accountSettingsSync";
 import { BOT_SETTING_SCOPE, parseBotRows } from "../../../shared/botRegistry";
 import type { BotEvent, BotRegistryParse } from "../../../shared/types/bots";
+import type { ScreenControlEvent } from "../../../shared/types/screenControl";
 import {
   assertProjectCtoScout,
   botRegistryRowsOf,
@@ -1976,6 +1978,7 @@ function signedInAccountUserId(): string | null {
 
 export function registerIpc({
   getCtx,
+  onScoutScreenControl,
   getResourceUsageContexts,
   purgeClosedAccountCredentials,
   getSyncService,
@@ -2046,6 +2049,8 @@ export function registerIpc({
   injectedProjectRecoveryService?: ProjectRecoveryService | null;
   /** Moves a project to a new folder on this Mac (null where moving isn't offered). */
   projectMoveController?: ProjectMoveController | null;
+  /** The screen control of a Scout of this computer changed (`registerPopout`). */
+  onScoutScreenControl?: (event: ScreenControlEvent) => void;
   createWindow?: (args?: {
     projectRoot?: string | null;
     remoteBinding?: RemoteOpenProjectBinding;
@@ -9731,6 +9736,18 @@ export function registerIpc({
     return buffer;
   };
 
+  ipcMain.on(IPC.transcriptionPrepare, (event) => {
+    if (isTrustedAdeRendererSender(event)) getCtx().transcriptionService?.prepare?.();
+  });
+
+  handle(IPC.transcriptionPreview, async (_event, pcm: ArrayBuffer) => {
+    const service = getCtx().transcriptionService;
+    if (!service?.preview) return { retry: false };
+    const buffer = normalizeTranscriptionBuffer(pcm, "int16", 16_000);
+    if (buffer.byteLength > MAX_DICTATION_PREVIEW_SAMPLES * Int16Array.BYTES_PER_ELEMENT) throw new Error("Dictation preview too long");
+    return service.preview(new Int16Array(buffer));
+  });
+
   handle(
     IPC.transcriptionTranscribe,
     async (
@@ -10613,14 +10630,20 @@ export function registerIpc({
     return ctx.agentChatService.setCodexGoalStatus(withoutRendererRuntimeActor(arg));
   });
 
+  handle(IPC.agentChatCodexListVoices, async () => {
+    const { listCodexVoices } = await import("../chat/codexVoiceHost");
+    return listCodexVoices(getCtx().logger);
+  });
+
   handle(IPC.agentChatCodexRealtimeStart, async (_event, arg: AgentChatCodexRealtimeStartArgs): Promise<AgentChatCodexRealtimeStartResult> => {
     const ctx = ensureAgentChatContext();
-    if (!arg || typeof arg.sessionId !== "string" || typeof arg.sdp !== "string") {
-      throw new Error("A chat session id and a WebRTC offer are required.");
+    if (!arg || typeof arg.sessionId !== "string" || (typeof arg.sdp !== "string" && typeof arg.existingCall?.callId !== "string")) {
+      throw new Error("A chat session id and a WebRTC offer or call ID are required.");
     }
     return ctx.agentChatService.startCodexRealtime({
       sessionId: arg.sessionId,
       sdp: arg.sdp,
+      existingCall: arg.existingCall,
       preferences: arg.preferences ?? null,
     });
   });
@@ -13621,6 +13644,7 @@ export function registerIpc({
   // machine-level subscription, set up again on each new brain connection.
   let botEventStream: BotEventStream | null = null;
   const sendBotEvent = (event: BotEvent | null, live: boolean): void => {
+    if (event?.kind === "screen") onScoutScreenControl?.(event);
     for (const win of BrowserWindow.getAllWindows()) {
       try {
         if (!win.isDestroyed()) win.webContents.send(IPC.botsEvent, event, { live });

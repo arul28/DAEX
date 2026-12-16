@@ -162,6 +162,8 @@ struct AppleStreamTicket: Codable, Equatable {
   /// The host takes a live finger (`apple.input` kind `touch`). Older hosts
   /// omit it, and the viewer sends whole taps and drags instead.
   var liveTouch: Bool?
+  /// The host accepts a second contact on an existing live gesture.
+  var multiTouch: Bool?
   var expiresAt: String?
 
   /// Frame size in pixels, when the host sent a real one.

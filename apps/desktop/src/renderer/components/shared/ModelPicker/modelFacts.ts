@@ -5,7 +5,8 @@ import {
   type ProviderFamily,
 } from "../../../../shared/modelRegistry";
 import { openCodeHouseProviderName } from "../../../../shared/opencodeProviders";
-import { ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID } from "../../../../shared/adeFreeModels";
+import { ADE_FREE_MODEL_MAKER_LABELS, ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelById } from "../../../../shared/adeFreeModels";
+import type { AdeFreeModelCost } from "../../../../shared/adeFreeModels";
 import { freeModelSourceLabel } from "../../../../shared/freeModels";
 
 /**
@@ -181,10 +182,12 @@ export function modelDetailLine(model: ModelDescriptor, options?: { omitProvider
   const family = providerLabel(model.family);
   const sub = subProviderLabel(model);
   const distinctSub = sub && sub.toLowerCase() !== family.toLowerCase() ? sub : null;
-  // A DAEX Free Model is DAEX's own service: its line names that, not the
-  // harness DAEX runs it on, so a narrow row still shows the context size.
-  const ownService = model.providerRoute === "opencode" && model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID;
-  if (options?.omitProvider || ownService) {
+  // A DAEX Free Model's line names who made it and how fast it uses the day's
+  // allowance, not the harness DAEX runs it on.
+  const adeFree = model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID ? adeFreeModelById(model.id) : null;
+  if (adeFree) {
+    parts.push(ADE_FREE_MODEL_MAKER_LABELS[adeFree.maker], COST_LABELS[adeFree.cost]);
+  } else if (options?.omitProvider) {
     if (distinctSub) parts.push(distinctSub);
   } else {
     parts.push(distinctSub ? `${family} · ${distinctSub}` : family);
@@ -194,7 +197,7 @@ export function modelDetailLine(model: ModelDescriptor, options?: { omitProvider
   // Copilot's own picker group and price band, in its words.
   if (model.family === "github-copilot") {
     if (model.copilotCategory) parts.push(COPILOT_CATEGORY_LABELS[model.copilotCategory]);
-    if (model.costTier) parts.push(COPILOT_COST_LABELS[model.costTier]);
+    if (model.costTier) parts.push(COST_LABELS[model.costTier]);
   }
   return parts.join(" · ");
 }
@@ -205,7 +208,9 @@ const COPILOT_CATEGORY_LABELS: Record<NonNullable<ModelDescriptor["copilotCatego
   lightweight: "Lightweight",
 };
 
-const COPILOT_COST_LABELS: Record<NonNullable<ModelDescriptor["costTier"]>, string> = {
+/** A model's cost in words: Copilot's own price bands, and a DAEX Free Model's use of the day's allowance. */
+const COST_LABELS: Record<NonNullable<ModelDescriptor["costTier"]> | AdeFreeModelCost, string> = {
+  very_low: "Very low cost",
   low: "Low cost",
   medium: "Medium cost",
   high: "High cost",

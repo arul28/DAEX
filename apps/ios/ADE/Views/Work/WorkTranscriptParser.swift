@@ -1258,6 +1258,8 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           // not a visible timeline card for queued/started/completed states.
           event = .unknown(type: type)
         }
+      case "conversation_reset":
+        event = .systemNotice(kind: "conversation_reset", message: "New conversation", detail: nil, turnId: nil, steerId: nil)
       case "model_handoff":
         // Must produce the exact same shape as the live path in
         // `WorkEventMapping` — a replayed transcript and a streamed event have

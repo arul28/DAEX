@@ -266,11 +266,29 @@ struct WorkModelPickerSheet: View {
     scoped = PickerCatalog(groups: groups, freeGroups: freeGroups(scopedMain: groups))
   }
 
+  /// The DAEX version of the computer the chat's free model runs on. Nil when not known.
+  private var freeModelsHostVersion: String? {
+    if let connection = freeModelsHost as? MachineConnection { return connection.hostAppVersion }
+    guard freeModelsHost === syncService else { return nil }
+    return syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
+  }
+
+  /// The account's DAEX Free Models, without one the chat's computer is too old
+  /// to run or one a newer model replaced.
+  private var offeredAdeFree: CloudFreeModelsState? {
+    accountStore.account?.freeModels?.listed(onVersion: freeModelsHostVersion, current: currentModelId)
+  }
+
+  /// The Free page's DAEX tab is on screen: the day's bar, and rows cheapest first.
+  private var showsAdeFreeTab: Bool {
+    !isSearching && effectiveSelection == .free && activeFreeSource == workAdeFreeModelsSource
+  }
+
   /// The Free page lists the free machine's models only. Until that machine
   /// answers, it lists none, never the main catalog's machine's.
   private func freeGroups(scopedMain: [WorkModelCatalogGroup]) -> [WorkFreeModelGroup] {
     // The ADE Free Models come from the account: any machine, never a CLI launch.
-    let adeFree = accountStore.account?.freeModels
+    let adeFree = offeredAdeFree
     let include = cursorAvailabilityMode != .cli
     let fill = modelFilter == nil && runtimeProviderLock == nil && availableModelIds == nil
     guard separateFreeModelsHost != nil else {
@@ -282,7 +300,7 @@ struct WorkModelPickerSheet: View {
   /// Drops the ADE Free Models the account doesn't list (or that can't run in
   /// a CLI launch) from every page, so none is picked around the account's answer.
   private func gatingAdeFreeModels(_ groups: [WorkModelCatalogGroup]) -> [WorkModelCatalogGroup] {
-    let adeFree = accountStore.account?.freeModels
+    let adeFree = offeredAdeFree
     let allowed = cursorAvailabilityMode != .cli
     return groups.compactMap { group -> WorkModelCatalogGroup? in
       let providers = group.providers.compactMap { provider -> WorkModelProvider? in
@@ -515,7 +533,10 @@ struct WorkModelPickerSheet: View {
                   guard let state = accountStore.account?.freeModels, state.isLocked(model.id) else { return nil }
                   return state.locked?.rowLine
                 },
-                freeModelsLockDimmed: adeFreeModelsBlockedInChat
+                freeModelsLockDimmed: adeFreeModelsBlockedInChat,
+                freeModelsUsage: showsAdeFreeTab ? accountStore.account?.freeModels?.usage : nil,
+                syncService: syncService,
+                cheapestFirst: showsAdeFreeTab
               )
               .task(id: freeSetupTaskKey) { await checkFreeSetupIfNeeded() }
             }
@@ -564,8 +585,8 @@ struct WorkModelPickerSheet: View {
     // survives, so neither can be assumed constant for the sheet's lifetime.
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
-    // The account's ADE Free Models answer (a consent, a country) moves their rows.
-    .onChange(of: accountStore.account?.freeModels) { _, _ in rescopeCatalog() }
+    // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
+    .onChange(of: offeredAdeFree) { _, _ in rescopeCatalog() }
     .alert("This model is not available in this chat", isPresented: $blockedFreeModelNotice) {
       Button("OK", role: .cancel) {}
     } message: {
@@ -677,6 +698,11 @@ struct WorkModelPickerSheet: View {
     didPickInitialSelection = true
     // Favorites and Recents are empty for a person with nothing signed in.
     if freeStatus?.nothingSignedIn == true, showsFreeEntry {
+      selection = .free
+      return
+    }
+    // A chat on a DAEX Free Model opens where its row and the day's bar are.
+    if workIsAdeFreeModel(currentModelId), scopedFreeGroups.contains(where: { $0.source == workAdeFreeModelsSource }) {
       selection = .free
       return
     }
@@ -1200,6 +1226,11 @@ struct WorkModelPickerSheet: View {
   /// In a chat that reports to its parent, an ADE Free Model says why and
   /// opens no sheet.
   private func opensFreeModelsLock(_ model: WorkModelOption) -> Bool {
+    // The computer's version arrived after the row was listed: the list drops the row, and nothing is picked.
+    if !workComputerRunsAdeFreeModel(model.id, version: freeModelsHostVersion) {
+      rescopeCatalog()
+      return true
+    }
     if adeFreeModelsBlockedInChat, workIsAdeFreeModel(model.id) {
       blockedFreeModelNotice = true
       return true
@@ -1342,6 +1373,46 @@ enum ModelPickerRailEntry: Identifiable, Equatable {
   }
 }
 
+/// The Free models page's mark: a promo seal reading FREE, drawn like the icons
+/// around it, outlined and filled when selected (the desktop's `FreeSeal`).
+/// The button's own label already says it.
+private struct ModelPickerFreeSeal: View {
+  let filled: Bool
+
+  private var tint: Color { filled ? ADEColor.successText : ADEColor.textSecondary }
+
+  var body: some View {
+    Text("FREE")
+      .font(.system(size: 8, weight: .bold))
+      .foregroundStyle(filled ? ADEKit.surface : tint)
+      .fixedSize()
+      .frame(width: 30, height: 30)
+      .background {
+        if filled { ModelPickerSealShape().fill(tint) }
+        ModelPickerSealShape().stroke(tint, style: StrokeStyle(lineWidth: 1.3, lineJoin: .round))
+      }
+      .accessibilityHidden(true)
+  }
+}
+
+/// A round seal with twelve points.
+private struct ModelPickerSealShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let points = 12
+    let outer = min(rect.width, rect.height) / 2
+    let inner = outer * 0.84
+    var path = Path()
+    for step in 0..<(points * 2) {
+      let radius = step.isMultiple(of: 2) ? outer : inner
+      let angle = Double.pi * Double(step) / Double(points) - Double.pi / 2
+      let point = CGPoint(x: rect.midX + radius * CGFloat(cos(angle)), y: rect.midY + radius * CGFloat(sin(angle)))
+      if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
+    }
+    path.closeSubpath()
+    return path
+  }
+}
+
 struct ModelPickerRail: View {
   let entries: [ModelPickerRailEntry]
   let selected: ModelPickerRailSelection
@@ -1418,9 +1489,7 @@ struct ModelPickerRail: View {
         .font(.system(size: 16, weight: .medium))
         .foregroundStyle(isActive ? ADEColor.textPrimary : ADEColor.textSecondary)
     case .free:
-      Image(systemName: isActive ? "gift.fill" : "gift")
-        .font(.system(size: 16, weight: .medium))
-        .foregroundStyle(isActive ? ADEColor.successText : ADEColor.textSecondary)
+      ModelPickerFreeSeal(filled: isActive)
     case .providerGroup(let key, _):
       WorkProviderBareLogo(
         provider: workRailLogoProvider(for: key),
@@ -1486,6 +1555,11 @@ struct ModelPickerContentPane: View {
   var freeModelsLockLine: (WorkModelOption) -> String? = { _ in nil }
   /// Locked rows look unavailable (a chat that reports to its parent), not only locked.
   var freeModelsLockDimmed = false
+  /// What is left today of DAEX Free Models, drawn above their rows. Nil anywhere else.
+  var freeModelsUsage: CloudFreeModelsUsage? = nil
+  let syncService: SyncService
+  /// The rows are DAEX Free Models, in that order.
+  var cheapestFirst = false
 
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
@@ -1550,6 +1624,17 @@ struct ModelPickerContentPane: View {
   private var modelList: some View {
     let favoriteIds = Set(favorites)
     return ScrollView {
+      if cheapestFirst {
+        VStack(alignment: .leading, spacing: 10) {
+          if let freeModelsUsage { WorkFreeModelsDayBar(usage: freeModelsUsage, syncService: syncService) }
+          Text("Cheapest first")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+      }
       // Keep each row a direct lazy child, even for a full-catalog search.
       ADEDividedLazyRows(items: models, id: \.id) { model in
         ModelPickerListRow(
@@ -1998,9 +2083,13 @@ struct ModelPickerListRow: View {
       && onPiLogin != nil
   }
 
-  /// The caption under the name: a Pi model's context, or Copilot's facts.
+  private var adeFree: WorkAdeFreeModel? { workAdeFreeModel(modelId: model.id) }
+
+  /// The caption under the name: a DAEX Free Model's maker and cost, a Pi
+  /// model's context, or Copilot's facts.
   private var modelCaption: String? {
-    workPiModelContextLabel(for: model) ?? model.copilotFacts
+    if let adeFree { return "\(adeFree.maker.label) · \(adeFree.cost.label)" }
+    return workPiModelContextLabel(for: model) ?? model.copilotFacts
   }
 
   var body: some View {
@@ -2093,6 +2182,11 @@ struct ModelPickerListRow: View {
             .foregroundStyle(looksAvailable ? ADEColor.textPrimary : ADEColor.textMuted)
             .lineLimit(1)
           if newer != nil { previousVersionTag }
+          if adeFree?.isNew == true {
+            ADEKitTag(text: "New", tone: .neutral, keepsCase: true)
+              .layoutPriority(1)
+              .accessibilityHidden(true)
+          }
         }
         if let caption {
           Text(caption)
@@ -2132,6 +2226,7 @@ struct ModelPickerListRow: View {
   ) -> String {
     [
       model.displayName,
+      adeFree?.isNew == true ? "New" : nil,
       badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },
       modelCaption,

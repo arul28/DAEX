@@ -710,6 +710,11 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "takeoverWindows", "useSharedDesktop",
     ],
   },
+  copilot: {
+    live: "all",
+    read: ["getStatus"],
+    write: ["start", "stop", "look", "annotate", "clear", "input", "do"],
+  },
   android_emulator: {
     live: "all",
     read: [

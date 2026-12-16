@@ -1,3 +1,4 @@
+import { editableFocus, requireEditingFocus, viewportMetrics, webGeometry } from "./webInput";
 import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { existsSync, mkdirSync } from "node:fs";
@@ -137,6 +138,7 @@ import type {
 import {
   BUILT_IN_BROWSER_NO_PROJECT_WINDOW_MESSAGE,
   BUILT_IN_BROWSER_RECORDING_VIEWPORT,
+  normalizeBuiltInBrowserIfNoneMatchCapturedAt,
   BUILT_IN_BROWSER_PARKED_PREVIEW_MARGIN,
   BUILT_IN_BROWSER_PARKED_PREVIEW_MIN_HEIGHT,
   BUILT_IN_BROWSER_PARKED_PREVIEW_MIN_WIDTH,
@@ -150,6 +152,7 @@ import { normalizeBuiltInBrowserRemoteViewport } from "../../../shared/builtInBr
 import {
   BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS,
   BUILT_IN_BROWSER_TAB_LIMIT_DEFAULT,
+  MAX_BROWSER_WAIT_TIMEOUT_MS,
   isRedactedBuiltInBrowserQueryParam,
 } from "../../../shared/types/builtInBrowser";
 import {
@@ -180,7 +183,8 @@ import {
   noteAgentActionBaseline,
   noteAgentActionResolved,
   type AgentActionEffectTracker,
-  resolveAgentElementLocatePayload,
+  resolveAgentElementLocator,
+  checkObservedPointerTarget,
   agentHasElementTarget as hasElementTarget,
   applyAgentObservationHandles as applyObservationHandles,
   finiteNumber,
@@ -327,7 +331,7 @@ const ELEMENT_SCREENSHOT_TIMEOUT_MS = 2_000;
 const DEBUGGER_TIMEOUT_MS = 3_000;
 const DEFAULT_OBSERVATION_KEEP_COUNT = 3;
 const MAX_OBSERVATION_KEEP_COUNT = 20;
-const DEFAULT_OBSERVATION_MAX_ELEMENTS = 80;
+const DEFAULT_OBSERVATION_MAX_ELEMENTS = 120;
 const MAX_OBSERVATION_MAX_ELEMENTS = 200;
 const MAX_ELEMENT_MAP_ELEMENTS = 80;
 const MAX_BROWSER_CONSOLE_DIAGNOSTICS = 40;
@@ -339,7 +343,6 @@ const MAX_BROWSER_SESSIONS = 80;
 const DEFAULT_ACTION_OBSERVE_DELAY_MS = 150;
 const MAX_ACTION_OBSERVE_DELAY_MS = 5_000;
 const DEFAULT_BROWSER_WAIT_TIMEOUT_MS = 5_000;
-const MAX_BROWSER_WAIT_TIMEOUT_MS = 60_000;
 const DEFAULT_BROWSER_NETWORK_IDLE_MS = 500;
 const MAX_BROWSER_NETWORK_IDLE_MS = 10_000;
 const DEFAULT_TAB_LEASE_TTL_MS = 10 * 60_000;
@@ -931,6 +934,21 @@ function normalizeRemoteInputEvent(value: unknown): BuiltInBrowserRemoteInputEve
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   const type = record.type;
+  if (type === "history") {
+    const direction = record.direction;
+    return direction === "back" || direction === "forward" || direction === "reload" ? { type, direction } : null;
+  }
+  if (type === "navigate" && typeof record.url === "string" && record.url.length <= 4096) {
+    try {
+      const url = new URL(record.url);
+      if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) {
+        return { type, url: url.toString() };
+      }
+    } catch {
+      // Only complete web addresses can be opened by a paired controller.
+    }
+    return null;
+  }
   if (type === "click" || type === "scroll") {
     const x = Number(record.x);
     const y = Number(record.y);
@@ -2349,7 +2367,12 @@ export function createBuiltInBrowserService(args: {
      * for the brain's `work_tools.readBrowserTabFrame`, never an agent
      * command; the tab is found in whichever collection holds it.
      */
-    captureTabFrameForRuntime(input: { tabId?: string | null; maxWidth?: number | null; viewport?: unknown }): BuiltInBrowserRemoteTabFrame | null {
+    captureTabFrameForRuntime(input: {
+      tabId?: string | null;
+      maxWidth?: number | null;
+      viewport?: unknown;
+      ifNoneMatchCapturedAt?: unknown;
+    }): BuiltInBrowserRemoteTabFrame | null {
       const tabId = typeof input.tabId === "string" ? input.tabId.trim() : "";
       if (!tabId) return null;
       const service = allWindowServices().find((entry) => entry.hasLiveTab(tabId));
@@ -2358,6 +2381,7 @@ export function createBuiltInBrowserService(args: {
           tabId,
           maxWidth: input.maxWidth ?? null,
           viewport: normalizeBuiltInBrowserRemoteViewport(input.viewport),
+          ifNoneMatchCapturedAt: normalizeBuiltInBrowserIfNoneMatchCapturedAt(input.ifNoneMatchCapturedAt),
         })
         : null;
     },
@@ -2987,6 +3011,15 @@ function createBuiltInBrowserWindowService(args: {
   const tabLimit = (): number => args.getTabLimit?.() ?? BUILT_IN_BROWSER_TAB_LIMIT_DEFAULT;
   let browserSessions: BrowserSessionState[] = [];
   let activeTabId: string | null = null;
+  let lastBrowserInput = -Infinity;
+  const followNewTab = (input: BuiltInBrowserCreateTabArgs) => {
+    if (!activeTabId) return true;
+    if ("background" in input && input.background === true) return false;
+    if (visible && (input.chatSessionId || input.laneId)) {
+      return !inspecting && Date.now() - lastBrowserInput > 5_000;
+    }
+    return input.openPanel === true || input.activate !== false;
+  };
   let bounds: BuiltInBrowserFrame = { x: 0, y: 0, width: 0, height: 0 };
   let visible = false;
   /**
@@ -4819,10 +4852,11 @@ function createBuiltInBrowserWindowService(args: {
     // agent action).
     const noteHumanInput = () => {
       const tab = tabForWebContents(wc);
-      if (!tab || tab.keptByPerson || tab.openedBy !== "chat") return;
+      if (!tab || tab.id !== activeTabId || !visible) return;
       if (tab.agentActionsInFlight > 0) return;
       if (tab.lastAgentInputAtMs != null && Date.now() - tab.lastAgentInputAtMs < AGENT_INPUT_QUIET_MS) return;
-      if (tab.id !== activeTabId || !visible || !win || win.isDestroyed() || !win.isFocused()) return;
+      lastBrowserInput = Date.now();
+      if (tab.keptByPerson || tab.openedBy !== "chat" || !win || win.isDestroyed() || !win.isFocused()) return;
       keepTabForPerson(tab, "input");
     };
     wc.on("before-input-event", (_event, input) => {
@@ -4847,7 +4881,7 @@ function createBuiltInBrowserWindowService(args: {
     });
     (wc as unknown as { on: (event: string, listener: (event: unknown, mouse: { type?: string }) => void) => void })
       .on("before-mouse-event", (_event, mouse) => {
-        if (mouse?.type === "mouseDown") noteHumanInput();
+        if (mouse?.type === "mouseDown" || mouse?.type === "mouseWheel") noteHumanInput();
       });
     wc.on("page-favicon-updated", (_event, favicons: string[]) => {
       const tab = tabForWebContents(wc);
@@ -6595,6 +6629,7 @@ function createBuiltInBrowserWindowService(args: {
     tabId: string;
     maxWidth?: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    ifNoneMatchCapturedAt?: string | null;
   }): BuiltInBrowserRemoteTabFrame | null {
     const tab = tabs.find((entry) => entry.id === input.tabId && !entry.webContents.isDestroyed());
     if (!tab) return null;
@@ -6603,13 +6638,17 @@ function createBuiltInBrowserWindowService(args: {
       maxWidth: input.maxWidth ?? null,
       viewport: input.viewport ?? null,
     });
+    const ifNoneMatch = normalizeBuiltInBrowserIfNoneMatchCapturedAt(input.ifNoneMatchCapturedAt);
+    const unchanged = Boolean(ifNoneMatch && frame && frame.capturedAt === ifNoneMatch);
     const status = tabStatus(tab);
     return {
       tabId: tab.id,
+      navigation: { back: status.canGoBack, forward: status.canGoForward },
       url: status.url,
       title: status.title,
       isLoading: status.isLoading,
-      frame,
+      frame: unchanged ? null : frame,
+      ...(unchanged ? { unchanged: true, frameCapturedAt: frame!.capturedAt } : {}),
       ...viewport,
       pendingHttpAuth: status.pendingHttpAuth ?? null,
       // The reason only; the URL is already in the frame.
@@ -6662,6 +6701,23 @@ function createBuiltInBrowserWindowService(args: {
     // The tab may have closed while earlier input ran.
     if (tab.webContents.isDestroyed() || !tabs.includes(tab)) return { ok: false };
     const wc = tab.webContents;
+    // Use the same navigation, lease and handoff rules as the desktop. The
+    // phone cannot pick a new active tab or send arbitrary navigation options.
+    if (event.type === "history" || event.type === "navigate") {
+      const target = { tabId: tab.id };
+      if (event.type === "navigate") {
+        await navigate({ ...target, url: event.url, activate: false }, "started");
+      } else if (event.direction === "reload") {
+        await reload(target);
+      } else if (event.direction === "back" && wc.canGoBack()) {
+        await goBack(target);
+      } else if (event.direction === "forward" && wc.canGoForward()) {
+        await goForward(target);
+      } else {
+        return { ok: false };
+      }
+      return { ok: true };
+    }
     // The frame is the page as drawn, so a fraction of it is a fraction of the
     // page's viewport. Under a device preset or the recording viewport
     // Chromium draws the page smaller (the override's `scale`) and reads input
@@ -7333,7 +7389,7 @@ function createBuiltInBrowserWindowService(args: {
     return scopeStatusForInput(getStatus(), nextBounds);
   }
 
-  async function navigate(input: BuiltInBrowserNavigateArgs): Promise<BuiltInBrowserStatus> {
+  async function navigate(input: BuiltInBrowserNavigateArgs, waitFor: "started" | "settled" = "settled"): Promise<BuiltInBrowserStatus> {
     addSentryBreadcrumb("browser", "navigate: waiting for profile migration");
     await args.waitForProfileMigration();
     addSentryBreadcrumb("browser", "navigate: waiting for tab restore");
@@ -7353,7 +7409,6 @@ function createBuiltInBrowserWindowService(args: {
     let createNewTab = explicitNewTab
       || (reuseOwnedTab && !reusableOwnedTab)
       || (Boolean(isolation) && !input.tabId && !reusableOwnedTab);
-    const shouldActivate = input.openPanel === true || input.activate !== false || !activeTabId;
     if (createNewTab && tabs.length >= tabLimit()) {
       throw tabLimitError(input);
     }
@@ -7396,6 +7451,7 @@ function createBuiltInBrowserWindowService(args: {
     // A sign-in whose last tab just closed is still being wiped; a tab made in
     // it now would lose whatever it signs in to when the wipe lands.
     if (createNewTab && isolation) await isolatedSessions.whenReady(isolation);
+    const shouldActivate = createNewTab ? followNewTab(input) : input.openPanel === true || input.activate !== false || !activeTabId;
     const targetTabBeforeNavigate = createNewTab ? null : existingTab ?? activeTab();
     const targetIsInspectTab = Boolean(inspecting && targetTabBeforeNavigate && targetTabBeforeNavigate.id === activeTabId);
     const nextActiveTabId = shouldActivate ? existingTab?.id ?? null : activeTabId;
@@ -7403,14 +7459,14 @@ function createBuiltInBrowserWindowService(args: {
     if (switchingTabs || targetIsInspectTab) {
       await stopInspectQuietly("built_in_browser.navigate_stop_inspect_failed");
     }
-    if (switchingTabs) {
+    if (switchingTabs && (!createNewTab || followNewTab(input))) {
       clearSelectionInternal();
     }
     let tab = createNewTab ? createTabState(isolation) : null;
     if (tab) {
       stampOpenedBy(tab, input);
       tabs = [...tabs, tab];
-      if (shouldActivate) activeTabId = tab.id;
+      if (shouldActivate && followNewTab(input)) activeTabId = tab.id;
     } else if (existingTab) {
       tab = existingTab;
       if (shouldActivate) activeTabId = tab.id;
@@ -7431,8 +7487,15 @@ function createBuiltInBrowserWindowService(args: {
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
     tab.pendingRestoreUrl = null;
-    await loadUrlSafely(wc, targetUrl);
-    if (input.openPanel) {
+    // The phone serializes input on this tab. Once Chromium starts the
+    // navigation, waiting for a slow web server would block even Back.
+    if (waitFor === "started") {
+      if (!isAllowedNavigationUrl(targetUrl)) throw new Error("Unsupported browser address.");
+      void loadUrlSafely(wc, targetUrl).catch(emitError);
+    } else {
+      await loadUrlSafely(wc, targetUrl);
+    }
+    if (input.openPanel && (!createNewTab || tab.id === activeTabId)) {
       requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
@@ -7455,7 +7518,7 @@ function createBuiltInBrowserWindowService(args: {
       "The agent requested a new tab at this browser origin.",
       { waitBudgetMs: BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS },
     );
-    const willActivate = input.activate !== false || !activeTabId;
+    const willActivate = followNewTab(input);
     if (willActivate) {
       await stopInspectQuietly("built_in_browser.create_tab_stop_inspect_failed");
       clearSelectionInternal();
@@ -7471,12 +7534,12 @@ function createBuiltInBrowserWindowService(args: {
     assignTabGroupLane(tab, input);
     armAgentNavigationGuard(tab, input);
     tabs = [...tabs, tab];
-    if (willActivate) activeTabId = tab.id;
+    if (willActivate && followNewTab(input)) activeTabId = tab.id;
     attachViewsToCurrentWindow();
     if (normalizedUrl) {
       await loadUrlSafely(tab.webContents, normalizedUrl);
     }
-    if (input.openPanel) {
+    if (input.openPanel && tab.id === activeTabId) {
       requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
@@ -7519,6 +7582,7 @@ function createBuiltInBrowserWindowService(args: {
     const tab = tabs.find((entry) => entry.id === tabId);
     if (!tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
     await prepareAgentReadTabAsync(tab, input, "The agent requested access to switch to this browser tab.");
+    if (!input.chatSessionId && !input.laneId) lastBrowserInput = Date.now();
     const wasDifferentTab = tab.id !== activeTabId;
     if (wasDifferentTab) {
       await stopInspectQuietly("built_in_browser.switch_tab_stop_inspect_failed");
@@ -7820,7 +7884,11 @@ function createBuiltInBrowserWindowService(args: {
     // (pane closed, another tab active, Work home screen) is otherwise detached
     // or hidden, has no compositor surface, and both capture paths below time
     // out against it.
-    return withCaptureSurface(tab, () => captureTabScreenshot(tab));
+    return withCaptureSurface(tab, async () => {
+      const shot = await captureTabScreenshot(tab);
+      const metrics = await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
+      return { ...shot, ...webGeometry(metrics, shot.width) };
+    });
   }
 
   /**
@@ -8089,10 +8157,15 @@ function createBuiltInBrowserWindowService(args: {
     await withTemporaryDebugger(wc, () => {
       const type = (sessionId: string | undefined) =>
         typeDemoText(text, typing, async (piece) => {
+          if (options.followFocusIntoFrames) {
+            const focus = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate",
+              { expression: editableFocus, returnByValue: true, silent: true }, sessionId);
+            requireEditingFocus(focus.result?.value);
+          }
           if (options.input) await checkDispatch(tab, options.input);
           return sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId);
         });
-      return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type) : type(undefined);
+      return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type, true) : type(undefined);
     });
   }
 
@@ -9299,9 +9372,11 @@ function createBuiltInBrowserWindowService(args: {
     }
 
     const tracker = actionEffectTrackers.get(tab)?.tracker;
+    const { locate, observed } = await elementLocatorForInput(tab, input);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
-      locate: await elementLocatePayloadForInput(tab, input),
+      locate,
+      pointer: Boolean(observed),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
@@ -9311,6 +9386,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!target) {
       throw new Error("No matching browser element was found for click.");
     }
+    checkObservedPointerTarget(observed, target, record.targetReachable);
     if (target.disabled) throw new Error("Matching browser element is disabled.");
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
@@ -9330,7 +9406,7 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser element target requires selector, text, testId, elementIndex, or handle.");
     }
     const tracker = actionEffectTrackers.get(tab)?.tracker;
-    const locate = await elementLocatePayloadForInput(tab, input);
+    const { locate } = await elementLocatorForInput(tab, input);
     await checkDispatch(tab, input);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
@@ -9415,7 +9491,7 @@ function createBuiltInBrowserWindowService(args: {
     if (hasElementTarget(input)) {
       const result = await evaluateBrowserDom(tab.webContents, {
         maxElements: normalizeObservationMaxElements(input.maxElements),
-        locate: await elementLocatePayloadForInput(tab, input),
+        locate: (await elementLocatorForInput(tab, input)).locate,
       });
       const record = isRecord(result) ? result : {};
       const target = normalizeElementSnapshot(record.target);
@@ -9430,11 +9506,11 @@ function createBuiltInBrowserWindowService(args: {
     return stringOrNull(record.readyState);
   };
 
-  const elementLocatePayloadForInput = (
+  const elementLocatorForInput = (
     tab: BrowserTabState,
     input: BuiltInBrowserElementTargetInput,
-  ): Promise<Record<string, unknown>> =>
-    resolveAgentElementLocatePayload(input, (handle) =>
+  ) =>
+    resolveAgentElementLocator(input, (handle) =>
       readObservationElementHandle(tab, handle));
 
   const readObservationElementHandle = async (
@@ -9523,10 +9599,11 @@ function createBuiltInBrowserWindowService(args: {
     }
     const effectEntry = actionEffectTrackers.get(tab);
     const tracker = effectEntry?.tracker ?? createAgentActionEffectTracker();
+    const status = scopeStatusForInput(getStatus(), input);
     return {
       ok: true,
       observation,
-      status: scopeStatusForInput(getStatus(), input),
+      status: { ...status, tabs: status.tabs.filter((entry) => entry.id === tab.id) },
       trace: null,
       session: sessionEntry ? sessionSnapshot(sessionEntry) : null,
       resolved: tracker.resolved,
@@ -9591,7 +9668,13 @@ function createBuiltInBrowserWindowService(args: {
       };
     }
     const pageHint = narrowPageHint(tab, screenshot?.width ?? null);
+    const metrics = screenshot ?? await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
     const observation: BuiltInBrowserObservation = {
+      ...webGeometry({
+        devicePixelRatio: isRecord(metrics) ? metrics.devicePixelRatio : null,
+        width: dom?.viewport.width,
+      }, screenshot?.width),
+      ...(screenshot && "screenshotScale" in screenshot && screenshot.screenshotScale ? { screenshotScale: screenshot.screenshotScale } : {}),
       id,
       tabId: tab.id,
       sessionId,
@@ -9749,6 +9832,7 @@ function createBuiltInBrowserWindowService(args: {
     withTemporaryDebugger,
     onDebuggerMessage,
     dispatchPageMouseEvent,
+    checkDispatch,
     resolveClickTarget,
     focusElementTarget,
     noteDemoAction,

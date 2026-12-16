@@ -9,6 +9,7 @@ import {
   type AppleStreamUpstream,
   type AppleStreamViewerSocket,
 } from "./appleStreamRelay";
+import { createAppleStreamRelayForService } from "./appleStreamRelayForService";
 import {
   APPLE_DUO_INNER_SCREEN_ID,
   type AppleDevicePosture,
@@ -281,6 +282,777 @@ describe("createAppleStreamRelay forwarding", () => {
       Buffer.from(keyframeRecord),
       Buffer.from(deltaRecord),
     ]);
+  });
+
+  it("converges bitrate directly to measured weak-link throughput on recovery and holds raise while another viewer skips", async () => {
+    const applyBitrateCap = vi.fn(async (_args: { laneId: string; bitrateKbps: number }) => {});
+    const { relay, upstream, advance } = harness({
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap,
+    });
+    const slowTicket = relay.issue({ laneId: "lane-a" });
+    const slowSocket = fakeSocket();
+    await relay.attach(slowSocket, { ticket: slowTicket.ticket, token: slowTicket.token });
+    const fastTicket = relay.issue({ laneId: "lane-a" });
+    const fastSocket = fakeSocket();
+    await relay.attach(fastSocket, { ticket: fastTicket.ticket, token: fastTicket.token });
+
+    const ack = (socket: ReturnType<typeof fakeSocket>, n: number) =>
+      socket.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+    // Send config + a 40 KB keyframe + a delta to establish a saturated backlog.
+    const bigKeyframe = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(40_000), true);
+    const bigDelta = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(10_000), false);
+    upstream.push(configRecord);
+    upstream.push(bigKeyframe);
+    upstream.push(bigDelta);
+
+    // Fast viewer acks everything in 20 ms.
+    advance(20);
+    ack(fastSocket, 3);
+    // Slow viewer acks config at 200 ms (anchoring the busy delivery window while
+    // the 40 KB keyframe and 10 KB delta remain queued behind it).
+    advance(180);
+    ack(slowSocket, 1);
+
+    // At 600 ms total (+400 ms), slow viewer exceeds lag budget -> first stall.
+    advance(400);
+    upstream.push(deltaRecord);
+    ack(fastSocket, 4);
+    expect(applyBitrateCap).toHaveBeenLastCalledWith({ laneId: "lane-a", bitrateKbps: 1_500 });
+
+    // Slow viewer finishes receiving the 50 KB queued burst 1,000 ms after the
+    // config ack (~400 kbps link). Recovery aligns the cap directly below 400 kbps
+    // (~260 kbps) once the serialized 1,500 cap settles instead of stepping 1500 -> 900 -> 540 -> 400.
+    advance(600);
+    ack(slowSocket, 3);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const lastCall = applyBitrateCap.mock.calls.at(-1)?.[0];
+    expect(lastCall?.bitrateKbps).toBeGreaterThanOrEqual(200);
+    expect(lastCall?.bitrateKbps).toBeLessThan(400);
+
+    // While slowViewer is STILL skipping (no keyframe resumed it yet), advance past
+    // the 15 s quiet window and ack on fastViewer: the lane's cap must NOT raise.
+    const callsBeforeQuiet = applyBitrateCap.mock.calls.length;
+    advance(20_000);
+    upstream.push(deltaRecord);
+    ack(fastSocket, 5);
+    expect(applyBitrateCap).toHaveBeenCalledTimes(callsBeforeQuiet);
+  });
+
+  it("recovers via keyframe probe when applyBitrateCap is absent and expires stale throughput estimates", async () => {
+    // 1. Without `applyBitrateCap`, recovery MUST still open a keyframe probe
+    //    even if `bitrateCapKbps` is configured (no stranded skipping viewer).
+    const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+    const { relay, advance } = harness({
+      connect: () => {
+        const next = fakeUpstream();
+        upstreams.push(next);
+        return next;
+      },
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap: undefined,
+    });
+    const ticket = relay.issue({ laneId: "lane-a" });
+    const socket = fakeSocket();
+    await relay.attach(socket, { ticket: ticket.ticket, token: ticket.token });
+    const upstream = upstreams[0]!;
+    const ack = (n: number) => socket.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+    const bigKeyframe = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(40_000), true);
+    const bigDelta = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(10_000), false);
+    upstream.push(configRecord);
+    upstream.push(bigKeyframe);
+    upstream.push(bigDelta);
+    advance(200);
+    ack(1);
+    advance(400);
+    upstream.push(deltaRecord); // stalls
+    advance(600);
+    ack(3); // drains backlog with ~400 kbps measured throughput
+    expect(upstreams.length).toBeGreaterThanOrEqual(2);
+
+    // 2. With `applyBitrateCap` wired, a throughput sample older than 10 s must
+    //    expire rather than dragging down a later transient stall on recovery.
+    const applyBitrateCap = vi.fn(async () => {});
+    const second = harness({
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap,
+    });
+    const t2 = second.relay.issue({ laneId: "lane-b" });
+    const s2 = fakeSocket();
+    await second.relay.attach(s2, { ticket: t2.ticket, token: t2.token });
+    const ack2 = (n: number) => s2.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+    second.upstream.push(configRecord);
+    second.upstream.push(bigKeyframe);
+    second.upstream.push(bigDelta);
+    second.advance(50);
+    ack2(1);
+    second.advance(1_000);
+    ack2(3); // records ~400 kbps estimate at t=1050
+
+    // Advance 12 s (past 10 s expiry) on a healthy link, then hit a brief stall:
+    // cap should step down only by the default 0.6x factor (1,500), NOT slam to ~260 kbps.
+    second.advance(12_000);
+    second.upstream.push(deltaRecord);
+    second.advance(400);
+    second.upstream.push(deltaRecord);
+    expect(applyBitrateCap).toHaveBeenLastCalledWith({ laneId: "lane-b", bitrateKbps: 1_500 });
+
+    // 3. When a stale high throughput sample (> 10 s old) expires, a fresh slow
+    //    sample must replace it rather than smoothing 0.6 * old + 0.4 * new.
+    const staleCaps: number[] = [];
+    const stale = harness({
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap: async ({ bitrateKbps }) => { staleCaps.push(bitrateKbps); },
+    });
+    const t3 = stale.relay.issue({ laneId: "lane-c" });
+    const s3 = fakeSocket();
+    await stale.relay.attach(s3, { ticket: t3.ticket, token: t3.token });
+    const ack3 = (n: number) => s3.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+    // Establish 20 ms RTT, then record a queued ~8,000 kbps sample (200 KB / 200 ms).
+    stale.upstream.push(configRecord);   // seq 1
+    stale.upstream.push(keyframeRecord); // seq 2
+    stale.advance(20);
+    ack3(2);
+    const fastBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(200_000), false);
+    stale.upstream.push(deltaRecord); // seq 3
+    stale.upstream.push(fastBurst);   // seq 4
+    stale.advance(20);
+    ack3(3); // anchors busy window while fastBurst is in flight
+    stale.advance(200);
+    ack3(4); // RTT 220 ms (queueDelay 200 ms >= 40 ms) -> records ~8,000 kbps
+
+    // Expire the 8,000 kbps sample (> 10 s), then stall and drain a ~400 kbps burst.
+    stale.advance(12_000);
+    const slowBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000), false);
+    stale.upstream.push(deltaRecord); // seq 5
+    stale.upstream.push(slowBurst);   // seq 6
+    stale.advance(20);
+    ack3(5);
+    stale.advance(400);
+    stale.upstream.push(deltaRecord); // stalls -> 1,500
+    stale.advance(200);
+    ack3(6); // 30 KB / 600 ms ~= 400 kbps -> target ~260 kbps (NOT blended to ~5,000)
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(staleCaps.at(-1)).toBeLessThan(400);
+    stale.relay.dispose();
+  });
+
+  it("ignores unqueued high-RTT source spacing for saturation and keeps keyframe recovery on failed or no-op caps", async () => {
+    // 1. Healthy 100 ms RTT link sending 4 KB every 33 ms (~960 kbps source rate)
+    //    always has ~3 unacked frames in flight without queueing. A brief ACK
+    //    pause must fall back to 1,500 kbps (0.6x), NOT slam to ~624 kbps.
+    const capCalls: number[] = [];
+    const healthy = harness({
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap: async ({ bitrateKbps }) => { capCalls.push(bitrateKbps); },
+    });
+    const t1 = healthy.relay.issue({ laneId: "lane-rtt" });
+    const s1 = fakeSocket();
+    await healthy.relay.attach(s1, { ticket: t1.ticket, token: t1.token });
+    const ack1 = (n: number) => s1.emit("message", JSON.stringify({ t: "ack", n }), false);
+    const frame4k = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(4_000), false);
+
+    // Send 10 frames 33 ms apart; ACKs are processed on the first tick after 100 ms.
+    const sentSeqs: Array<{ seq: number; ackAt: number }> = [];
+    let clock = 0;
+    let seq = 0;
+    healthy.upstream.push(configRecord);
+    seq += 1;
+    sentSeqs.push({ seq, ackAt: clock + 100 });
+    for (let i = 0; i < 10; i += 1) {
+      healthy.upstream.push(i === 0 ? keyframeRecord : frame4k);
+      seq += 1;
+      sentSeqs.push({ seq, ackAt: clock + 100 });
+      healthy.advance(33);
+      clock += 33;
+      while (sentSeqs.length > 0 && sentSeqs[0]!.ackAt <= clock) {
+        ack1(sentSeqs.shift()!.seq);
+      }
+    }
+    // Brief ACK pause (> 250 ms lag) -> must take the 1,500 kbps fallback.
+    healthy.advance(400);
+    healthy.upstream.push(frame4k);
+    expect(capCalls).toEqual([1_500]);
+
+    healthy.relay.dispose();
+
+    // 2. Failed upward raise leaves confirmed cap at 1,500 so recovery with
+    //    target 1,500 immediately probes; and a no-op cap (async or sync) that
+    //    resolves without an IDR falls back to a keyframe probe at the exact
+    //    1,000 ms cooldown boundary on an idle screen.
+    const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      let failNext = false;
+      const recordedCaps: number[] = [];
+      const applyBitrateCap = async ({ bitrateKbps }: { laneId: string; bitrateKbps: number }) => {
+        recordedCaps.push(bitrateKbps);
+        if (failNext) {
+          failNext = false;
+          throw new Error("helper rejected cap");
+        }
+      };
+      const rec = harness({
+        now: () => Date.now(),
+        connect: () => {
+          const next = fakeUpstream();
+          upstreams.push(next);
+          return next;
+        },
+        bitrateCapKbps: () => 2_500,
+        applyBitrateCap,
+      });
+      const t2 = rec.relay.issue({ laneId: "lane-rec" });
+      const s2 = fakeSocket();
+      await rec.relay.attach(s2, { ticket: t2.ticket, token: t2.token });
+      const upstream = upstreams[0]!;
+      const ack2 = (n: number) => s2.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+      // Establish 20 ms RTT, stall to drop confirmed cap to 1,500, resume on IDR.
+      upstream.push(configRecord);   // seq 1
+      upstream.push(keyframeRecord); // seq 2
+      vi.advanceTimersByTime(20);
+      ack2(2);
+      upstream.push(deltaRecord);    // seq 3 (in flight)
+      vi.advanceTimersByTime(350);
+      upstream.push(deltaRecord);    // lag 330 ms > 250 ms -> stalls -> requests 1,500
+      await flushAsync();
+      expect(recordedCaps.at(-1)).toBe(1_500);
+      ack2(3);                       // catches up -> opens keyframe probe upstreams[1]
+      upstreams.at(-1)!.push(new Uint8Array([1])); // complete probe so later probes can open
+      upstream.push(keyframeRecord); // seq 4 -> resumes at confirmed 1,500
+      vi.advanceTimersByTime(20);
+      ack2(4);
+
+      // After 16 s quiet, upward raise to 1,875 rejects -> confirmed cap stays 1,500.
+      failNext = true;
+      vi.advanceTimersByTime(16_000);
+      upstream.push(deltaRecord);    // seq 5
+      vi.advanceTimersByTime(20);
+      ack2(5); // triggers raise to 1,875, which rejects
+      await flushAsync();
+      expect(recordedCaps.at(-1)).toBe(1_875);
+
+      // Now stall with a genuinely queued ~2,308 kbps burst over 508 ms (target = 1,500):
+      // because confirmed cap is still 1,500, recovery opens a keyframe probe immediately.
+      const probesBefore = upstreams.length;
+      const burst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(146_500), false);
+      upstream.push(deltaRecord); // seq 6
+      upstream.push(burst);       // seq 7
+      vi.advanceTimersByTime(20);
+      ack2(6);                    // anchors window while burst is in flight
+      vi.advanceTimersByTime(300);
+      upstream.push(deltaRecord); // stalls
+      vi.advanceTimersByTime(208); // ~146.5 KB / 508 ms ~= 2,307 kbps, queueDelay > 40 ms
+      ack2(7);                    // catches up -> wantsKeyframe -> probes immediately (T0)
+      expect(upstreams.length).toBe(probesBefore + 1);
+      upstreams.at(-1)!.push(new Uint8Array([1])); // complete probe
+
+      // Resume, then trigger a lower cap based on the smoothed estimate.
+      // 640 ms have elapsed since T0, leaving 360 ms of probe cooldown.
+      // The helper succeeds without an IDR on the now-idle screen, so the
+      // fallback timer must wait until the exact 1,000 ms cooldown boundary.
+      upstream.push(keyframeRecord); // seq 8
+      vi.advanceTimersByTime(20);    // T0 + 20
+      ack2(8);
+      const probesBeforeNoOp = upstreams.length;
+      const slowBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000), false);
+      upstream.push(deltaRecord); // seq 9
+      upstream.push(slowBurst);   // seq 10
+      vi.advanceTimersByTime(20); // T0 + 40
+      ack2(9);
+      vi.advanceTimersByTime(400); // T0 + 440
+      upstream.push(deltaRecord);  // stalls
+      vi.advanceTimersByTime(200); // T0 + 640: 30 KB / 600 ms = 400 kbps
+      ack2(10);                    // adaptToThroughput requests a lower cap
+      await flushAsync();
+      expect(upstreams.length).toBe(probesBeforeNoOp);
+      expect(recordedCaps.at(-1)).toBeLessThan(1_500);
+      vi.advanceTimersByTime(359); // T0 + 999 ms: still 1 ms inside cooldown.
+      expect(upstreams.length).toBe(probesBeforeNoOp);
+      vi.advanceTimersByTime(1);   // T0 + 1,000 ms: exact cooldown boundary, no frames/ACKs.
+      expect(upstreams.length).toBe(probesBeforeNoOp + 1);
+      rec.relay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("serializes cap RPCs (including queued restore and forget) and arms recovery fallback before RPC settles", async () => {
+    const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const deferred = () => {
+      let resolve!: (value?: unknown) => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<unknown>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      // 1. Overlapping stall cap (1,500) + recovery cap (260):
+      //    - 260 queues behind 1,500 instead of racing concurrently.
+      //    - Recovery fallback probes after 100 ms even while 1,500 is still pending.
+      //    - When 1,500 confirms and queued 260 subsequently fails, confirmed cap stays 1,500.
+      const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const capLog: Array<{ kbps: number; gate: ReturnType<typeof deferred> }> = [];
+      const h1 = harness({
+        now: () => Date.now(),
+        connect: () => {
+          const next = fakeUpstream();
+          upstreams.push(next);
+          return next;
+        },
+        bitrateCapKbps: () => 2_500,
+        applyBitrateCap: ({ bitrateKbps }) => {
+          const gate = deferred();
+          capLog.push({ kbps: bitrateKbps, gate });
+          return gate.promise;
+        },
+      });
+      const t1 = h1.relay.issue({ laneId: "lane-ser" });
+      const s1 = fakeSocket();
+      await h1.relay.attach(s1, { ticket: t1.ticket, token: t1.token });
+      const u1 = upstreams[0]!;
+      const ack1 = (n: number) => s1.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+      u1.push(configRecord);   // seq 1
+      u1.push(keyframeRecord); // seq 2
+      vi.advanceTimersByTime(20);
+      ack1(2);
+
+      const slowBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000), false);
+      u1.push(deltaRecord); // seq 3
+      u1.push(slowBurst);   // seq 4
+      vi.advanceTimersByTime(20);
+      ack1(3);
+      vi.advanceTimersByTime(400);
+      u1.push(deltaRecord); // stalls -> sends 1,500 (still in flight!)
+      expect(capLog.map((c) => c.kbps)).toEqual([1_500]);
+
+      const probesBeforeHang = upstreams.length;
+      vi.advanceTimersByTime(200); // 30 KB / 600 ms = 400 kbps -> target 260
+      ack1(4);                     // queues 260 behind in-flight 1,500; arms 100 ms fallback
+      expect(capLog.map((c) => c.kbps)).toEqual([1_500]);
+
+      // Even though 1,500 RPC has NOT settled yet, the 100 ms fallback fires a probe.
+      vi.advanceTimersByTime(99);
+      expect(upstreams.length).toBe(probesBeforeHang);
+      vi.advanceTimersByTime(1);
+      expect(upstreams.length).toBe(probesBeforeHang + 1);
+      upstreams.at(-1)!.push(new Uint8Array([1]));
+
+      // Now 1,500 succeeds -> queued 260 dispatches sequentially; 260 fails -> 1,500 stays confirmed.
+      capLog[0]!.gate.resolve();
+      await flushAsync();
+      expect(capLog.map((c) => c.kbps)).toEqual([1_500, 260]);
+
+      capLog[1]!.gate.reject(new Error("helper rejected 260"));
+      await flushAsync();
+      u1.push(keyframeRecord); // seq 5 -> resume
+      vi.advanceTimersByTime(2_100);
+      s1.sent.length = 0;
+      ack1(5);
+      const statsMsg = s1.sent
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { t: string; bitrateKbps?: number })
+        .find((entry) => entry.t === "stats");
+      expect(statsMsg?.bitrateKbps).toBe(1_500);
+
+      // An observed IDR cancels a pending recovery fallback timer before it fires.
+      // Advance past the 10 s throughput expiry so the stall takes 0.6x (900)
+      // and recovery triggers a fresh adaptToThroughput (260) with a 100 ms fallback.
+      vi.advanceTimersByTime(12_000);
+      const probesBeforeIdr = upstreams.length;
+      u1.push(deltaRecord); // seq 6
+      u1.push(slowBurst);   // seq 7
+      vi.advanceTimersByTime(20);
+      ack1(6);
+      vi.advanceTimersByTime(400);
+      u1.push(deltaRecord); // stalls -> sends 900 (pending)
+      vi.advanceTimersByTime(200);
+      ack1(7);              // adaptToThroughput queues 260 and arms 100 ms fallback
+      vi.advanceTimersByTime(50);
+      u1.push(keyframeRecord); // IDR arrives before 100 ms -> cancels fallback
+      vi.advanceTimersByTime(100);
+      expect(upstreams.length).toBe(probesBeforeIdr);
+      h1.relay.dispose();
+
+      // 2. Queued restore waits for in-flight lower cap; skips rebuild if lower cap fails;
+      //    upstream close (`forget`) drops any queued target.
+      const restoreLog: Array<{ kbps: number; gate: ReturnType<typeof deferred> }> = [];
+      const restoreUpstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const h2 = harness({
+        now: () => Date.now(),
+        connect: () => {
+          const next = fakeUpstream();
+          restoreUpstreams.push(next);
+          return next;
+        },
+        bitrateCapKbps: () => 2_500,
+        applyBitrateCap: ({ bitrateKbps }) => {
+          const gate = deferred();
+          restoreLog.push({ kbps: bitrateKbps, gate });
+          return gate.promise;
+        },
+      });
+      const tp = h2.relay.issue({ laneId: "lane-restore" });
+      const tu = h2.relay.issue({ laneId: "lane-restore" });
+      const paced = fakeSocket();
+      const unpaced = fakeSocket();
+      await h2.relay.attach(paced, { ticket: tp.ticket, token: tp.token });
+      await h2.relay.attach(unpaced, { ticket: tu.ticket, token: tu.token });
+      const u2 = restoreUpstreams[0]!;
+      const ackP = (n: number) => paced.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+      u2.push(configRecord);   // seq 1
+      u2.push(keyframeRecord); // seq 2
+      vi.advanceTimersByTime(20);
+      ackP(2);
+      u2.push(deltaRecord);    // seq 3
+      vi.advanceTimersByTime(350);
+      u2.push(deltaRecord);    // stalls -> sends 1,500 (still in flight)
+      expect(restoreLog.map((c) => c.kbps)).toEqual([1_500]);
+
+      // Paced viewer leaves while 1,500 is in flight -> restore queues behind 1,500.
+      paced.emit("close");
+      expect(restoreLog.map((c) => c.kbps)).toEqual([1_500]);
+
+      // Once 1,500 confirms, restore dispatches 2,500 sequentially.
+      restoreLog[0]!.gate.resolve();
+      await flushAsync();
+      expect(restoreLog.map((c) => c.kbps)).toEqual([1_500, 2_500]);
+      restoreLog[1]!.gate.resolve();
+      await flushAsync();
+
+      // If an in-flight lower cap fails while restore is queued, no redundant 2,500 is sent.
+      const tp2 = h2.relay.issue({ laneId: "lane-restore" });
+      const paced2 = fakeSocket();
+      await h2.relay.attach(paced2, { ticket: tp2.ticket, token: tp2.token });
+      const ackP2 = (n: number) => paced2.emit("message", JSON.stringify({ t: "ack", n }), false);
+      vi.advanceTimersByTime(5_000);
+      u2.push(keyframeRecord); // clears awaitingKeyframe (seq 3 on paced2)
+      vi.advanceTimersByTime(20);
+      ackP2(3);
+      u2.push(deltaRecord); // seq 4
+      vi.advanceTimersByTime(350);
+      u2.push(deltaRecord); // stalls -> sends 1,500
+      expect(restoreLog.map((c) => c.kbps)).toEqual([1_500, 2_500, 1_500]);
+      paced2.emit("close"); // queues restore
+      restoreLog[2]!.gate.reject(new Error("helper rejected 1500"));
+      await flushAsync();
+      expect(restoreLog.map((c) => c.kbps)).toEqual([1_500, 2_500, 1_500]);
+
+      // Upstream end (`forget`) drops any queued request when old RPC settles later.
+      const tp3 = h2.relay.issue({ laneId: "lane-restore" });
+      const paced3 = fakeSocket();
+      await h2.relay.attach(paced3, { ticket: tp3.ticket, token: tp3.token });
+      const ackP3 = (n: number) => paced3.emit("message", JSON.stringify({ t: "ack", n }), false);
+      vi.advanceTimersByTime(5_000);
+      u2.push(keyframeRecord); // clears awaitingKeyframe (seq 3 on paced3)
+      vi.advanceTimersByTime(20);
+      ackP3(3);
+      u2.push(deltaRecord); // seq 4
+      vi.advanceTimersByTime(350);
+      u2.push(deltaRecord); // sends 1,500
+      expect(restoreLog.map((c) => c.kbps)).toEqual([1_500, 2_500, 1_500, 1_500]);
+      paced3.emit("close"); // queues restore
+      u2.end(new Error("helper restarted")); // calls closeUpstream -> bitrate.forget()
+      restoreLog[3]!.gate.resolve();
+      await flushAsync();
+      expect(restoreLog.map((c) => c.kbps)).toEqual([1_500, 2_500, 1_500, 1_500]);
+      h2.relay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles superseded service caps instead of confirming stale requests (including void Android replies)", async () => {
+    const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      // 1. Real simulator service shape: { running: true, bitrateKbps }.
+      //    When a concurrent startStream supersedes 260 kbps with 1,500 kbps,
+      //    capLiveStream returns { running: true, bitrateKbps: 1500 }.
+      //    Pacing must reconcile to 1,500 (not confirm 260).
+      let serviceBitrate: number | null = 2_500;
+      const requestedCaps: number[] = [];
+      const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const relay = createAppleStreamRelayForService({
+        remoteBitrateKbpsCap: () => 2_500,
+        connect: () => {
+          const next = fakeUpstream();
+          upstreams.push(next);
+          return next;
+        },
+        service: {
+          getStreamStatus: () => ({ running: true, bitrateKbps: serviceBitrate }),
+          startStream: async () => ({
+            transport: { url: "http://127.0.0.1:52341/stream", token: "helper-token" },
+          }),
+          stopStream: async () => {},
+          capLiveStream: async ({ bitrateKbps }) => {
+            requestedCaps.push(bitrateKbps);
+            if (bitrateKbps < 1_000) {
+              // Superseded by a newer startStream at 1,500 kbps.
+              serviceBitrate = 1_500;
+              return { running: true, bitrateKbps: 1_500 };
+            }
+            serviceBitrate = bitrateKbps;
+            return { running: true, bitrateKbps };
+          },
+        },
+      });
+      const t1 = relay.issue({ laneId: "lane-sup" });
+      const s1 = fakeSocket();
+      await relay.attach(s1, { ticket: t1.ticket, token: t1.token });
+      const u1 = upstreams[0]!;
+      const ack1 = (n: number) => s1.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+      u1.push(configRecord);   // seq 1
+      u1.push(keyframeRecord); // seq 2
+      vi.advanceTimersByTime(20);
+      ack1(2);
+
+      // Stall -> 1,500 applied; then drain slow burst (~400 kbps) -> requests 260,
+      // which the service supersedes with 1,500.
+      const slowBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000), false);
+      u1.push(deltaRecord); // seq 3
+      u1.push(slowBurst);   // seq 4
+      vi.advanceTimersByTime(20);
+      ack1(3);
+      vi.advanceTimersByTime(400);
+      u1.push(deltaRecord); // stalls -> applies 1,500
+      await flushAsync();
+      vi.advanceTimersByTime(200);
+      ack1(4);              // requests ~260 -> service returns superseded { running: true, bitrateKbps: 1500 }
+      await flushAsync();
+      expect(requestedCaps.length).toBe(2);
+      expect(requestedCaps[1]).toBeLessThan(400);
+
+      u1.push(keyframeRecord); // seq 5 -> resume
+      vi.advanceTimersByTime(2_100);
+      s1.sent.length = 0;
+      ack1(5);
+      const statsMsg = s1.sent
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { t: string; bitrateKbps?: number })
+        .find((entry) => entry.t === "stats");
+      expect(statsMsg?.bitrateKbps).toBe(1_500);
+      relay.dispose();
+
+      // 2. Object reply without a reported bitrateKbps is treated as noop (not confirmed).
+      const opaqueUpstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const opaqueRelay = createAppleStreamRelayForService({
+        remoteBitrateKbpsCap: () => 2_500,
+        connect: () => {
+          const next = fakeUpstream();
+          opaqueUpstreams.push(next);
+          return next;
+        },
+        service: {
+          getStreamStatus: () => ({ running: true }),
+          startStream: async () => ({
+            transport: { url: "http://127.0.0.1:52343/stream", token: "opaque-token" },
+          }),
+          stopStream: async () => {},
+          capLiveStream: async () => ({ running: true }),
+        },
+      });
+      const to = opaqueRelay.issue({ laneId: "lane-opaque" });
+      const so = fakeSocket();
+      await opaqueRelay.attach(so, { ticket: to.ticket, token: to.token });
+      const uo = opaqueUpstreams[0]!;
+      const ackO = (n: number) => so.emit("message", JSON.stringify({ t: "ack", n }), false);
+      uo.push(configRecord);
+      uo.push(keyframeRecord);
+      vi.advanceTimersByTime(20);
+      ackO(2);
+      uo.push(deltaRecord); // seq 3
+      vi.advanceTimersByTime(350);
+      uo.push(deltaRecord); // stalls -> requests 1,500 -> { running: true } without bitrateKbps = noop
+      await flushAsync();
+      ackO(3);
+      uo.push(keyframeRecord); // seq 4
+      vi.advanceTimersByTime(2_100);
+      so.sent.length = 0;
+      ackO(4);
+      const opaqueStats = so.sent
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { t: string; bitrateKbps?: number })
+        .find((entry) => entry.t === "stats");
+      expect(opaqueStats?.bitrateKbps).toBe(2_500);
+      opaqueRelay.dispose();
+
+      // 3. Android provider shape: capLiveStream returns undefined (void) on success.
+      const androidUpstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const androidRelay = createAppleStreamRelayForService({
+        remoteBitrateKbpsCap: () => 2_500,
+        connect: () => {
+          const next = fakeUpstream();
+          androidUpstreams.push(next);
+          return next;
+        },
+        service: {
+          getStreamStatus: () => ({ running: true }),
+          startStream: async () => ({
+            transport: { url: "http://127.0.0.1:52342/stream", token: "android-token" },
+          }),
+          stopStream: async () => {},
+          capLiveStream: async () => {},
+        },
+      });
+      const ta = androidRelay.issue({ laneId: "lane-and" });
+      const sa = fakeSocket();
+      await androidRelay.attach(sa, { ticket: ta.ticket, token: ta.token });
+      const ua = androidUpstreams[0]!;
+      const ackA = (n: number) => sa.emit("message", JSON.stringify({ t: "ack", n }), false);
+      ua.push(configRecord);
+      ua.push(keyframeRecord);
+      vi.advanceTimersByTime(20);
+      ackA(2);
+      ua.push(deltaRecord); // seq 3
+      vi.advanceTimersByTime(350);
+      ua.push(deltaRecord); // stalls -> requests 1,500 -> void resolves as applied
+      await flushAsync();
+      ackA(3); // catch up
+      ua.push(keyframeRecord); // seq 4 -> resumes
+      vi.advanceTimersByTime(2_100);
+      sa.sent.length = 0;
+      ackA(4);
+      const androidStats = sa.sent
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { t: string; bitrateKbps?: number })
+        .find((entry) => entry.t === "stats");
+      expect(androidStats?.bitrateKbps).toBe(1_500);
+      androidRelay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps keyframe recovery pending across failed or timed-out probes with bounded backoff and cancels on IDR or viewer leave", async () => {
+    const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      let resolveCap!: () => void;
+      const h = harness({
+        now: () => Date.now(),
+        connect: () => {
+          const next = fakeUpstream();
+          upstreams.push(next);
+          return next;
+        },
+        bitrateCapKbps: () => 2_500,
+        applyBitrateCap: () => new Promise<void>((resolve) => { resolveCap = resolve; }),
+      });
+
+      // Viewer 1 attaches and establishes 20 ms RTT.
+      const t1 = h.relay.issue({ laneId: "lane-persist" });
+      const s1 = fakeSocket();
+      await h.relay.attach(s1, { ticket: t1.ticket, token: t1.token });
+      const u = upstreams[0]!;
+      const ack1 = (n: number) => s1.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+      u.push(configRecord);   // seq 1
+      u.push(keyframeRecord); // seq 2
+      vi.advanceTimersByTime(20);
+      ack1(2);
+
+      // Viewer 1 stalls (requesting 1,500), then Viewer 2 joins and opens probe #1.
+      const slowBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000), false);
+      u.push(deltaRecord); // seq 3
+      u.push(slowBurst);   // seq 4
+      vi.advanceTimersByTime(20);
+      ack1(3);
+      vi.advanceTimersByTime(400);
+      u.push(deltaRecord); // stalls -> sends 1,500
+      resolveCap();
+      await flushAsync();
+
+      const t2 = h.relay.issue({ laneId: "lane-persist" });
+      const s2 = fakeSocket();
+      await h.relay.attach(s2, { ticket: t2.ticket, token: t2.token });
+      expect(upstreams).toHaveLength(2); // probe #1 opened by viewer 2
+      const probe1 = upstreams[1]!;
+
+      // While probe #1 is open, Viewer 1 catches up -> requests lower cap (~260).
+      vi.advanceTimersByTime(200);
+      ack1(4);
+      // Probe #1 fails without delivering an IDR; cap RPC settles normally (no IDR).
+      probe1.end(new Error("probe failed"));
+      resolveCap();
+      await flushAsync();
+      expect(upstreams).toHaveLength(2);
+
+      // Without any more frames or ACKs, recovery retries with bounded backoff:
+      // Retry #1 after 1,000 ms -> probe #2.
+      vi.advanceTimersByTime(999);
+      expect(upstreams).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(3);
+
+      // Probe #2 times out at 3,000 ms without IDR -> Retry #2 after 2,000 ms -> probe #3.
+      vi.advanceTimersByTime(3_000);
+      expect(upstreams).toHaveLength(3);
+      vi.advanceTimersByTime(1_999);
+      expect(upstreams).toHaveLength(3);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(4);
+
+      // Probe #3 sees a byte without delivering an upstream IDR -> Retry #3 after 4,000 ms -> probe #4.
+      upstreams[3]!.push(new Uint8Array([1]));
+      vi.advanceTimersByTime(3_999);
+      expect(upstreams).toHaveLength(4);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(5);
+
+      // Probe #4 ends cleanly without IDR -> Retry #4 after 8,000 ms -> probe #5.
+      upstreams[4]!.end();
+      vi.advanceTimersByTime(7_999);
+      expect(upstreams).toHaveLength(5);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(6);
+
+      // Probe #5 fails -> capped at 30,000 ms backoff (never permanently disables recovery),
+      // and incoming deltas during the backoff window do not bypass it.
+      upstreams[5]!.end(new Error("still unhealthy"));
+      vi.advanceTimersByTime(15_000);
+      u.push(deltaRecord);
+      vi.advanceTimersByTime(14_999);
+      expect(upstreams).toHaveLength(6);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(7); // Retry #5 at 30,000 ms cap
+
+      // Actual upstream IDR resets backoff from 30 s back to 1 s; viewer leaving cancels pending timer.
+      upstreams[6]!.end(new Error("still unhealthy"));
+      u.push(keyframeRecord);
+      vi.advanceTimersByTime(1_000); // past 1 s probe cooldown (well under 30 s backoff)
+      const t3 = h.relay.issue({ laneId: "lane-persist" });
+      const s3 = fakeSocket();
+      await h.relay.attach(s3, { ticket: t3.ticket, token: t3.token });
+      expect(upstreams).toHaveLength(8); // fresh probe allowed after IDR reset
+      upstreams[7]!.end(new Error("probe failed")); // arms 1,000 ms retry timer
+      s3.emit("close"); // only viewer needing IDR leaves -> timer cancelled
+      vi.advanceTimersByTime(60_000);
+      expect(upstreams).toHaveLength(8);
+
+      h.relay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("starts capture once for a lane no matter how many viewers attach", async () => {

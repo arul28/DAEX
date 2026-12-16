@@ -710,6 +710,35 @@ final class LiveInspectMarkupModel: ObservableObject {
     return .attached
   }
 
+  // MARK: Share and copy
+
+  /// The frozen picture for the share sheet, with the markup or as frozen.
+  /// Only a description: nothing is drawn, saved or sent until a target asks.
+  func sharePicture(markup: Bool) -> LiveInspectSharePicture? {
+    guard phase == .ready, let image, pixelSize.width > 0, pixelSize.height > 0 else { return nil }
+    let source = surface == .macDesktop ? "Desktop" : surface.title
+    return LiveInspectSharePicture(
+      image: image,
+      pixelSize: pixelSize,
+      strokes: markup ? strokes : [],
+      title: markup ? "\(source) with markup" : "\(source) screen",
+      fileName: "\(Brand.name) \(source).png"
+    )
+  }
+
+  /// Puts the picture on the clipboard, with the markup or as frozen. The
+  /// draw runs off the main thread so a large desktop frame doesn't hitch.
+  func copyPicture(markup: Bool) {
+    guard let picture = sharePicture(markup: markup) else { return }
+    let marked = !picture.strokes.isEmpty
+    Task {
+      let rendered = await Task.detached(priority: .userInitiated) { picture.rendered() }.value
+      UIPasteboard.general.image = rendered
+      ADEHaptics.success()
+      showToast(.attached, marked ? "Copied with markup" : "Picture copied")
+    }
+  }
+
   func dismissToast() {
     toastGeneration += 1
     toast = nil

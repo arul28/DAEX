@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
 import { projectCtoBotId } from "./botMigration";
+import { getSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
 import type { BotHome, BotId } from "../../../../desktop/src/shared/types/bots";
 
 const HERE = "device-here";
@@ -253,6 +254,35 @@ describe("a new scout's first message", () => {
     await fresh.router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Watch the login PR." } }, person);
     await fresh.router.call({ botId: SCOUT, method: "chat.startScout", args: { text: "Watch the login PR." } }, person);
     expect(typed.landed).toEqual([{ text: "Watch the login PR.", sentBy: null }]);
+  });
+
+  it("says the person is at this computer only when its own DAEX app sent the message", async () => {
+    const { router } = setup([{ id: SCOUT, home: machineHome(HERE) }], scoutChat().chat);
+    const args = { text: "Show me.", inputOrigin: { clientId: "mine", local: true } };
+    const here = { ...person, thisDesktop: true };
+    await router.call({ botId: SCOUT, method: "chat.send", args }, here);
+    expect(getSessionInputOrigin("chat-1")).toEqual({ clientId: "mine", local: true });
+    // A phone's message, or an agent's, makes "here" unknown again.
+    await router.call({ botId: SCOUT, method: "chat.send", args }, person);
+    expect(getSessionInputOrigin("chat-1")).toBeNull();
+    await router.call({ botId: SCOUT, method: "chat.send", args }, here);
+    await router.call({ botId: SCOUT, method: "chat.send", args }, agent);
+    expect(getSessionInputOrigin("chat-1")).toBeNull();
+  });
+
+  it("lets only the person's DAEX app on this computer change a scout's screen control", async () => {
+    const { chat } = scoutChat();
+    const { router, hostScout } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
+    const set = vi.fn(async () => ({ choice: "drive" }));
+    hostScout.mockResolvedValue({ runtime: { agentChatService: chat, screenControl: { set } }, set: {} } as never);
+    const change = { botId: SCOUT, method: "setScreenControl" as const, args: { mode: "drive" } };
+    const here = { ...person, thisDesktop: true };
+    for (const caller of [person, agent, { ...agent, thisDesktop: true }]) {
+      await expect(router.call(change, caller)).rejects.toMatchObject({ code: "policy_refused" });
+    }
+    await expect(router.call({ ...change, args: { mode: "everything" } }, here)).rejects.toMatchObject({ code: "invalid_params" });
+    expect(set).not.toHaveBeenCalled();
+    await expect(router.call(change, here)).resolves.toEqual({ choice: "drive" });
   });
 
   it("gives a scout-made scout its job as its maker's ask through the port (the createBot tool)", async () => {

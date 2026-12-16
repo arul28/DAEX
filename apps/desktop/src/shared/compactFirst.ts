@@ -1,10 +1,9 @@
 import { CLAUDE_PROMPT_CACHE_TTL_MS, claudePromptCacheSinceMs, type ClaudePromptCache } from "./claudePromptCache";
-import type { AgentChatEventEnvelope } from "./types/chat";
+import { CTO_CONTEXT_REFRESHED_STATUS, type AgentChatEvent, type AgentChatEventEnvelope } from "./types/chat";
 
 // ---------------------------------------------------------------------------
-// Providers whose `/compact` is a real action ADE can run for the person, and
-// therefore the only ones the "Compact first" offer can exist for. Keep in step
-// with `providerSupportsManualCompact` (`contextCompaction.ts`).
+// Providers with an idle compaction policy. Support for a manual
+// /compact command alone does not establish a cache lifetime.
 // ---------------------------------------------------------------------------
 const COMPACT_FIRST_PROVIDERS = new Set(["claude", "codex", "pi", "opencode", "cursor"]);
 
@@ -13,12 +12,9 @@ export function compactFirstSupportedProvider(provider: string | null | undefine
 }
 
 // ---------------------------------------------------------------------------
-// How long a chat must sit idle before its prompt cache is gone.
-//
-// The offer says "the cache expired", so this number must never be shorter than
-// the real window: an early offer would cost money (the compaction would read
-// the chat at full price instead of the cached one). When the window is not
-// known, the longest one is assumed, which only makes the offer later.
+// Estimated cache lifetime for the idle policy. Even for the same thread,
+// elapsed time alone cannot confirm a cache hit or miss. Use the longest
+// configured window when the model vendor is unknown.
 //
 // Claude's is measured per chat (the turn's own cache writes say 5 minutes or
 // 1 hour; see `shared/claudePromptCache.ts`). The others are their vendor's
@@ -51,7 +47,7 @@ export function compactFirstCacheVendor(model: string | null | undefined): "anth
   return null;
 }
 
-/** How long this chat's prompt cache lives: the wait before the offer is honest. */
+/** Idle time before a large chat becomes eligible for the offer. */
 export function compactFirstIdleMs(args: {
   provider: string;
   model?: string | null;
@@ -77,7 +73,7 @@ export function compactFirstIdleMsFromEnv(env: Record<string, string | undefined
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 /**
- * When the chat's prompt cache is gone, given when its last turn ended (and
+ * When the chat reaches its idle threshold, given when its last turn ended (and
  * started, so a `since` from an earlier turn is not trusted); null with no
  * finished turn. Claude times the entry from the request that wrote or read it
  * (`since`); every other provider counts from the end of the turn, because no
@@ -94,6 +90,31 @@ export function compactFirstEligibleAtMs(
   const sinceMs = claudePromptCacheSinceMs(args.cache ?? null, turnEndedAtMs, turnStartedAtMs);
   return sinceMs == null ? null : sinceMs + idleMs;
 }
+/** A provider's size and cache clock are valid only within its own thread. */
+export function startsNewProviderContext(event: AgentChatEvent): boolean {
+  return event.type === "model_handoff" || event.type === "conversation_reset"
+    || (event.type === "system_notice" && event.status === CTO_CONTEXT_REFRESHED_STATUS);
+}
+
+/**
+ * Only measured context counts. Undefined leaves the previous reading alone.
+ * Null discards it after a compaction that reported no replacement size.
+ */
+export function measuredThreadTokens(event: AgentChatEvent): number | null | undefined {
+  if (event.type === "context_compact" && event.state !== "started" && event.state !== "failed") {
+    const post = event.postTokens;
+    return post != null && Number.isFinite(post) && post >= 0 ? post : null;
+  }
+  if (event.type === "codex_context_compaction" && event.state === "completed") return null;
+  let tokens: number | null | undefined;
+  if (event.type === "done") tokens = event.usage?.contextTokens;
+  if (event.type === "context_usage" && (!event.state || event.state === "measured")) tokens = event.usage?.totalTokens;
+  // The last Codex request includes cached input. The cumulative counter
+  // can exceed the model's window many times over.
+  if (event.type === "codex_token_usage") tokens = event.usage?.last?.inputTokens;
+  return tokens != null && Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
+}
+
 /**
  * When the chat's last finished turn ended and started. Walks back only to
  * that turn's start, so it stays cheap while deltas stream; a turn still
@@ -103,6 +124,7 @@ export function lastFinishedTurnMs(events: readonly AgentChatEventEnvelope[]): {
   let endedAtMs: number | null = null;
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const entry = events[index];
+    if (entry?.event && startsNewProviderContext(entry.event)) break;
     if (endedAtMs == null && entry?.event.type === "done") endedAtMs = finiteOrNull(Date.parse(entry.timestamp));
     else if (endedAtMs != null && entry?.event.type === "status" && entry.event.turnStatus === "started") {
       return { endedAtMs, startedAtMs: finiteOrNull(Date.parse(entry.timestamp)) };
@@ -141,7 +163,6 @@ type CompactFirstArgs = {
   /** The chat's model; Pi and OpenCode name its vendor here (their cache window follows it). */
   model?: string | null;
   events: readonly AgentChatEventEnvelope[];
-  contextTokens?: number | null;
   /** The chat's prompt cache after its last turn (`AgentChatSession.promptCache`), Claude only. */
   cache?: ClaudePromptCache | null;
   /** The resolved window from the brain's summary; overrides the table above. */
@@ -176,35 +197,29 @@ export function warmIdleCompactAtMs(args: CompactFirstArgs): number | null {
   return offer ? offer.eligibleAt - (1 - WARM_IDLE_COMPACT_FRACTION) * offer.idleMs : null;
 }
 
-function compactFirstCandidate({ provider, model, events, contextTokens, cache, idleMs: idleMsOverride, minTokens, mode = "ask" }: CompactFirstArgs): CompactFirstOffer | null {
+function compactFirstCandidate({ provider, model, events, cache, idleMs: idleMsOverride, minTokens, mode = "ask" }: CompactFirstArgs): CompactFirstOffer | null {
   if (!compactFirstSupportedProvider(provider) || mode === "never") return null;
   let endedAt: number | null = null;
   let startedAt: number | null = null;
-  let measured = contextTokens;
+  let measured: number | null = null;
   let lastPost: number | null = null;
   for (const { event, timestamp } of events) {
+    if (startsNewProviderContext(event)) {
+      startedAt = null;
+      endedAt = null;
+      lastPost = null;
+      measured = null;
+      continue;
+    }
     if (event.type === "status" && event.turnStatus === "started") {
       endedAt = null;
       startedAt = Date.parse(timestamp);
     }
-    if (event.type === "done") {
-      endedAt = Date.parse(timestamp);
-      if (contextTokens == null && event.usage?.contextTokens != null) measured = event.usage.contextTokens;
-    }
-    if (contextTokens == null && event.type === "context_usage" && (!event.state || event.state === "measured")) measured = event.usage.totalTokens;
-    // Codex reports its occupancy as the thread's per-request counter, not
-    // Claude's `context_usage`; `last.inputTokens` already includes the cached
-    // portion, so it is the number the meter shows (`contextUsageModel`).
-    if (contextTokens == null && event.type === "codex_token_usage") {
-      const lastInput = event.usage?.last?.inputTokens;
-      if (lastInput != null && Number.isFinite(lastInput) && lastInput > 0) measured = lastInput;
-    }
-    if (event.type === "context_compact" && event.state !== "started" && event.state !== "failed") {
-      if (event.postTokens != null) lastPost = event.postTokens;
-      // A compaction that reports no size (Cursor's `/compact`) leaves only the
-      // reading from before it, so nothing is known until the next turn.
-      if (contextTokens == null) measured = event.postTokens ?? null;
-    }
+    if (event.type === "done") endedAt = Date.parse(timestamp);
+    const tokens = measuredThreadTokens(event);
+    if (tokens === undefined) continue;
+    if (event.type === "context_compact" || event.type === "codex_context_compaction") lastPost = tokens;
+    measured = tokens;
   }
   if (measured == null || !Number.isFinite(measured) || measured < (minTokens ?? COMPACT_FIRST_MIN_TOKENS) || endedAt == null || !Number.isFinite(endedAt)) return null;
   const idleMs = compactFirstIdleMs({ provider, model, cache, idleMs: idleMsOverride });

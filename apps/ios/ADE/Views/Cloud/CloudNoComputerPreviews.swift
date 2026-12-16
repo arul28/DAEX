@@ -129,7 +129,7 @@ enum CloudNoComputerPreviews {
     case "duo-cloud-models-ad-current":
       // A chat on a DAEX Free Model: the current-model bar shows its name
       // and tag beside the effort and Fast labels.
-      return AnyView(CloudModelsFixture(catalog: CloudNoComputerFixtureData.freeCatalog, currentModelId: "opencode/ade-free/deepseek-v4.1-flash", currentProvider: "opencode", offersFreeModels: true))
+      return AnyView(CloudModelsFixture(catalog: CloudNoComputerFixtureData.freeCatalog, currentModelId: "opencode/ade-free/deepseek-v4.1-flash-1214", currentProvider: "opencode", offersFreeModels: true))
     case "duo-cloud-lanes":
       return AnyView(CloudLanesFixture())
     case "duo-cloud-new-chat-free":
@@ -168,7 +168,7 @@ enum CloudNoComputerFixtureData {
       {"provider":"claude","label":"Claude","remoteSignIn":"url_paste","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
       {"provider":"codex","label":"Codex","remoteSignIn":"device","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"opencode","label":"OpenCode","remoteSignIn":"api_key","defaultModelId":"opencode/opencode/big-pickle","models":[
-        {"id":"opencode/ade-free/deepseek-v4.1-flash","displayName":"DeepSeek V4.1 Flash","free":{"source":"ade-free","badge":"ad-supported"}},
+        {"id":"opencode/ade-free/deepseek-v4.1-flash-1214","displayName":"DeepSeek V4.1 Flash 1214","free":{"source":"ade-free","badge":"ad-supported"}},
         {"id":"opencode/ade-free/glm-5.3-flash","displayName":"GLM 5.3 Flash","free":{"source":"ade-free","badge":"ad-supported"}},
         {"id":"opencode/opencode/big-pickle","displayName":"Big Pickle","free":{"source":"opencode-zen","badge":"free"}}]}
     ]}
@@ -218,8 +218,8 @@ private enum CloudSignInFixture {
   @MainActor
   static func view(_ variant: String) -> AnyView? {
     let soon = Date().timeIntervalSince1970 * 1000 + 30 * 60_000 + 30_000
-    // The server's label for its first free model (`ADE_FREE_MODELS[0]`).
-    let ways = #""freeModel":{"modelId":"opencode/ade-free/deepseek-v4.1-flash","label":"DeepSeek V4.1 Flash"},"ownComputer":true"#
+    // The server's label for its first free model (`SWITCH_FREE_MODEL`).
+    let ways = #""freeModel":{"modelId":"opencode/ade-free/deepseek-v4.1-flash","label":"DeepSeek V4.1 Flash 1017"},"ownComputer":true"#
     let free = #""charge":{"free":true,"sentence":"Nothing is charged if you cancel here."}"#
     let claude = #"{"provider":"claude","label":"Claude","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true,"expiresAt":\#(soon),\#(ways),\#(free)}"#
     switch variant {
@@ -545,7 +545,7 @@ private struct CloudFreeNewChatFixture: View {
     )
     AccountProjectStore.shared.seedPreview(projects: [project], display: [:], phase: .ready, lastSuccessAt: Date())
     SyncMenuSafePublisher.shared.service.openAccountProjectScope(project.id)
-    let account: CloudPhoneAccount? = try? JSONDecoder().decode(CloudPhoneAccount.self, from: Data(#"{"plan":"free","hours":{"includedMilli":600000,"usedMilli":0,"leftMilli":600000,"percentUsed":0,"state":"none"},"freeModels":{"modelIds":["opencode/ade-free/deepseek-v4.1-flash","opencode/ade-free/glm-5.3-flash"],"available":true,"consent":null,"format":"below_reply"}}"#.utf8))
+    let account: CloudPhoneAccount? = try? JSONDecoder().decode(CloudPhoneAccount.self, from: Data(#"{"plan":"free","hours":{"includedMilli":600000,"usedMilli":0,"leftMilli":600000,"percentUsed":0,"state":"none"},"freeModels":{"modelIds":["opencode/ade-free/glm-5.3-flash","opencode/ade-free/deepseek-v4.1-flash-1214","opencode/ade-free/deepseek-v4.1-flash","opencode/ade-free/gpt-6.1-terra","opencode/ade-free/gpt-6.2-sol"],"usage":{"leftPercent":62,"resetsAt":4102444800000},"available":true,"consent":null,"format":"below_reply"}}"#.utf8))
     AccountCloudStore.shared.seedPreview(access: nil, account: account)
     AccountCloudLaunchStore.shared.seedPreview(catalog: CloudNoComputerFixtureData.freeCatalog, catalogError: nil, entries: [])
     AccountCloudLaunchStore.shared.noteAccountSignIns(CloudNoComputerFixtureData.decode(#"""
@@ -595,7 +595,7 @@ private struct CloudModelsFixture: View {
         guard reportsToParent || offersFreeModels else { return }
         // The account offers the DAEX Free Models and the person said yes, so
         // only the reporting rule keeps the rows off.
-        let account: CloudPhoneAccount? = try? JSONDecoder().decode(CloudPhoneAccount.self, from: Data(#"{"plan":"free","hours":{"includedMilli":600000,"usedMilli":0,"leftMilli":600000,"percentUsed":0,"state":"none"},"freeModels":{"modelIds":["opencode/ade-free/deepseek-v4.1-flash","opencode/ade-free/glm-5.3-flash"],"available":true,"consent":"granted","format":"below_reply"}}"#.utf8))
+        let account: CloudPhoneAccount? = try? JSONDecoder().decode(CloudPhoneAccount.self, from: Data(#"{"plan":"free","hours":{"includedMilli":600000,"usedMilli":0,"leftMilli":600000,"percentUsed":0,"state":"none"},"freeModels":{"modelIds":["opencode/ade-free/glm-5.3-flash","opencode/ade-free/deepseek-v4.1-flash-1214","opencode/ade-free/deepseek-v4.1-flash","opencode/ade-free/gpt-6.1-terra","opencode/ade-free/gpt-6.2-sol"],"usage":{"leftPercent":62,"resetsAt":4102444800000},"available":true,"consent":"granted","format":"below_reply"}}"#.utf8))
         AccountCloudStore.shared.seedPreview(access: nil, account: account)
       }
   }

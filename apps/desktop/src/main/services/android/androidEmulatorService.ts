@@ -1,3 +1,4 @@
+import { runDeviceScript } from "./androidDeviceShell";
 import { isAdeCloudMac } from "../adeCloud/cloudComputerRules";
 import os from "node:os";
 import path from "node:path";
@@ -97,6 +98,7 @@ export { stopHandedOffAndroidEmulators } from "./androidHandedOffEmulators";
 
 /** The service, plus the lane streams as the brain's stream relay drives them (phone and web viewers). */
 export type AndroidEmulatorService = AndroidEmulatorServiceApi & {
+  inputFrameHash(laneId: string): Promise<string | null>;
   /** These emulators of the lane, when idle and not pinned. Not an agent action: the settled-lane release calls it. */
   powerOffEmulators(args: { laneId: string; avdNames: ReadonlySet<string> }): Promise<{ poweredOff: Array<{ avdName: string }>; errors: Array<{ avdName: string | null; message: string }> }>;
   streamRelaySource: AppleStreamOwningService;
@@ -370,9 +372,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     emitDeviceState,
     stopLaneStream,
     isDisposed: () => disposed,
-    onBooted: (laneId) => {
+    onBooted: (laneId, booted) => {
       maintenance.started(laneId);
-      agent.onDeviceBooted(laneId);
+      agent.onDeviceBooted(laneId, booted);
     },
   });
 
@@ -426,7 +428,9 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
   const captureLaneScreen = (laneId: string, outPath: string | null, preferJpeg = false) => takeAndroidScreenshot({
     preferJpeg,
     previewFrame: async () => {
-      const serial = await laneStreams.inputSerial(laneId);
+      // A headless capture must never wait for a new scrcpy session.
+      // The decoder bounds its own wait for a fresh access unit.
+      const serial = liveStreamSerial(laneId);
       const device = deps.laneDevices.get(laneId);
       if (!serial || !device || runningFor(device.avdName)?.serial !== serial) return null;
       return streams.previewFrame(serial, laneId).catch((error) => {
@@ -800,6 +804,16 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
   });
 
   const service: AndroidEmulatorService = {
+    async inputFrameHash(laneId) {
+      // Compare raw frames on-device. Neither a video keyframe nor its packet
+      // size identifies the pixels, and no screenshot should be filed here.
+      const booted = await requireBooted(laneId);
+      const frame = await runDeviceScript(booted, "set -o pipefail; screencap 2>/dev/null | sha256sum", {
+        signal: lifetime.signal, timeoutMs: 1_000,
+      });
+      const hash = frame.stdout.match(/^([0-9a-f]{64})\s/u)?.[1];
+      return frame.exitCode === 0 && hash && !hash.startsWith("e3b0c44298fc1c14") ? hash : null;
+    },
     streamRelaySource: laneStreams.relaySource,
     streamRemoteBitrateKbpsCap: laneStreams.remoteBitrateKbpsCap,
     deviceLeaseHoldingChats: agent.leaseHoldingChats,
@@ -878,6 +892,7 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
       const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null);
       // Default on, as Apple's. `proof: false`: a caller on another machine
       // files it there (`cliMachineTargeting.ts`), or one that files its own.
+      Object.assign(shot, { screenshotScale: 1, coordinateSpace: "device pixels" });
       if (args.proof === false) return shot;
       return { ...shot, proofArtifactId: agent.fileScreenshot(laneId, shot, args.chatSessionId?.trim() || null, args.caption ?? null) };
     },
@@ -896,9 +911,11 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
 
     async frame(args) {
       const laneId = requireLaneId(args.laneId);
+      laneStreams.assertInputLive(laneId);
       const streamRunning = liveStreamSerial(laneId) !== null;
       // A scratch frame can use JPEG. Proof and named PNGs stay lossless.
       const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null, true);
+      laneStreams.assertInputLive(laneId);
       return { laneId, filePath: shot.path, width: shot.width, height: shot.height, capturedAt: shot.capturedAt, streamRunning };
     },
 

@@ -19,6 +19,14 @@ struct WhatsNewPage: Identifiable, Equatable {
 
   static let all: [WhatsNewPage] = [
     WhatsNewPage(
+      id: "free-gpt-models",
+      added: "2026-12-16",
+      headline: "GPT-6, for free.",
+      sentence: "GPT-6.2 Sol and GPT-6.1 Terra join DeepSeek and GLM, and one bar shows what you have left today.",
+      picture: "WhatsNewFreeGptModels",
+      pictureLabel: "The model picker with \(Brand.name) Free Models and what is left today"
+    ),
+    WhatsNewPage(
       id: "free-models",
       added: "2026-12-03",
       headline: "Chat for free.",
@@ -54,7 +62,11 @@ struct WhatsNewPage: Identifiable, Equatable {
 
   /// Whether this account can use it. Asked each time, never kept.
   @MainActor var isAvailable: Bool {
-    id != "free-models" || AccountCloudStore.shared.account?.freeModels?.available == true
+    guard id == "free-models" || id == "free-gpt-models" else { return true }
+    guard let state = AccountCloudStore.shared.account?.freeModels, state.available else { return false }
+    // The GPT page says the same and more, so an account gets one of the two.
+    let offersGpt = state.modelIds.contains { workAdeFreeModel(modelId: $0)?.alias == "gpt-6.2-sol" }
+    return offersGpt == (id == "free-gpt-models")
   }
 
   @MainActor static var available: [WhatsNewPage] { all.filter(\.isAvailable) }

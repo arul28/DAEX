@@ -1,6 +1,6 @@
 ---
 name: daex-apple
-description: "Boot the iOS simulator on Mac for an iOS app or SwiftUI view, or use DAEX Cloud iPhone (even Windows/Linux). Free/cloud route: `daex apple plan <intent> --ask`. Find/create lane device, stream, drive by element query, screenshots, recordings, proof, SwiftUI previews."
+description: "Run, preview, test, install on an iPhone, share or ship an iOS, SwiftUI or Expo app: start with `daex apple plan <intent> --ask`, never raw xcodebuild/simctl or a generic run skill. Simulator on Mac or DAEX Cloud iPhone (even Windows/Linux). Find/create lane device, stream, drive by element query, screenshots, recordings, proof, SwiftUI previews."
 ---
 
 # DAEX Apple development
@@ -17,10 +17,11 @@ In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Keep the selected
 ```powershell
 & "$env:DAEX_CLI_PATH" apple plan preview --ask --text
 & "$env:DAEX_CLI_PATH" apple snapshot --text
+# daex apple do "<goal>" — see references/guide.md
 # Guarded batch and snapshot --diff in references/guide.md
 ```
 
-Check the returned app root. Use only this lane or the person's standalone folder. Run the chosen steps in order with `"$A"`, preserving workspace, device and machine flags. Follow `auto` or a remembered choice at its agreed price. Never pick for someone or open a second card. Allow at least 90 seconds. Exit 3 with `waiting` means end with “Waiting for your answer below.” Resume on their returned command. If closed unanswered ask before replanning. Stop on Not now. Without a person use only the nonpublishing $0 fallback or stop. A fix approval covers just that change. Replan afterward. Recheck stale facts with `--plan <planId>`.
+Check the returned app root. Use only this lane or the person's standalone folder. Run the chosen steps in order with `"$A"`, preserving workspace, device and machine flags. Follow `auto` or a remembered choice at its agreed price. Never pick for someone or open a second card. A pick on the plan card is the person's approval for that option's steps, publishing included: never ask again with your own question tool. Allow at least 90 seconds. Exit 3 with `waiting` means end with “Waiting for your answer below.” Resume on their returned command. If closed unanswered ask before replanning. Stop on Not now. Without a person use only the nonpublishing $0 fallback or stop. A fix approval covers just that change. Replan afterward. Recheck stale facts with `--plan <planId>`.
 
 ## Run and verify
 
@@ -36,10 +37,12 @@ For a new app use `apple scaffold --template swiftui MyApp`. Use `apple launch -
 
 Confirm each effect. Use `type`, `key`, `tap`, `swipe`, `long-press`, `open-url`, `relaunch` and `terminate`. For personal steps `ui handoff apple --reason "…"`. During a hold use `ui wait`, then observe again. Never bypass a hold.
 
+For gameplay, animation or timing checks, use `apple record-start --plain` and verify the saved duration. The default demo can speed up small movements.
+
 Use `snapshot --screenshot` for image context or `frame` for scratch. Verify the correct app and final state before proof. Never capture via simctl. See **daex-proof-artifacts** for `apple screenshot`, `apple proof`, `record-start` and `record-stop --keep`. Read `references/cloud-iphone.md` before cloud use. Check `cloud status` for cost and idle limits. Run `apple stop --machine cloud` when finished or between long edits.
 
 ## Devices and distribution
 
-Read `references/guide.md` before device setup, remote builds, sharing or shipping. Selection alone never authorizes upload. `apple devices --physical` and `apple run --on my-iphone` require the chosen trusted phone. `expo preview --phone` creates a temporary relay. Use the mobile card and keep the link out of chat.
+Read `references/guide.md` before device setup, remote builds, sharing or shipping. Choosing a device or team alone never authorizes upload; a pick on the plan card does (see above). `apple devices --physical` and `apple run --on my-iphone` require the chosen trusted phone. `expo preview --phone` creates a temporary relay. Use the mobile card and keep the link out of chat.
 
-Explain `apple share --dry-run` and warnings before upload. Anyone with the link can install. Cloud builds send the source. A sleeping Cloud Mac bills once awake. Check its rate first. Use `apple share crashes` and preview `apple share revoke` with `--dry-run`. For TestFlight read **daex-asc**, confirm build and upload, then use `apple release` or `apple release --machine cloud` with the default vault team. Wait for every ship requirement.
+Explain `apple share --dry-run` and warnings before upload. Anyone with the link can install. Cloud builds send the source. A sleeping Cloud Mac bills once awake. Check its rate first. Use `apple share crashes` and preview `apple share revoke` with `--dry-run`. For TestFlight read **daex-asc**. Without a plan-card pick, confirm build and upload first. Then use `apple release` or `apple release --machine cloud` with the default vault team. Wait for every ship requirement.

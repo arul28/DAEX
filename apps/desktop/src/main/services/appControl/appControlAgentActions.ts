@@ -1,3 +1,4 @@
+import { editableFocus, requireEditingFocus, viewportMetrics, webGeometry, dragPath, drawPath } from "../builtInBrowser/webInput";
 import { pageGuard, settlePage } from "../builtInBrowser/builtInBrowserSettle";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -46,7 +47,8 @@ import {
   createAgentActionEffectTracker,
   noteAgentActionBaseline,
   noteAgentActionResolved,
-  resolveAgentElementLocatePayload,
+  resolveAgentElementLocator,
+  checkObservedPointerTarget,
   type AgentActionEffectTracker,
 } from "../../../shared/agentObservationNormalizers";
 import {
@@ -386,6 +388,8 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       .then((result) => (result as { result?: { value?: unknown } } | null)?.result?.value)
       .catch(() => null);
     const observation = await writeObservation(session, screenshot, input, dom, elementMapScreenshot, diagnostics);
+    const metrics = await evaluatePage(client)(viewportMetrics).catch(() => null);
+    Object.assign(observation, webGeometry(metrics, screenshot?.width));
     if (visibility === "hidden") {
       // Not written into the JSON on disk: it describes this capture's
       // conditions, and the caller reads it from the result.
@@ -455,11 +459,11 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     return element;
   };
 
-  const elementLocatePayloadForInput = (
+  const elementLocatorForInput = (
     session: AppControlSession,
     input: AppControlElementTargetArgs,
-  ): Promise<Record<string, unknown>> =>
-    resolveAgentElementLocatePayload(input, (handle) =>
+  ) =>
+    resolveAgentElementLocator(input, (handle) =>
       readObservationElementHandle(session, handle));
 
   const checkDispatch = async (client: TClient, input: object) => {
@@ -470,17 +474,17 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     client: TClient,
     session: AppControlSession,
     input: AppControlElementTargetArgs & AppControlObservationArgs,
-    options: { focus?: boolean; select?: boolean; clear?: boolean; editableRequired?: boolean } = {},
+    options: { pointer?: boolean; focus?: boolean; select?: boolean; clear?: boolean; editableRequired?: boolean } = {},
     tracker: AgentActionEffectTracker | null = null,
   ): Promise<AppControlElementSnapshot> => {
     if (!hasElementTarget(input)) {
       throw new Error("App Control element target requires selector, text, testId, elementIndex, or handle.");
     }
-    const locate = await elementLocatePayloadForInput(session, input);
+    const { locate, observed } = await elementLocatorForInput(session, input);
     if (options.focus || options.clear) await checkDispatch(client, input);
     const result = await evaluateAgentDom(client, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
-      ...(options.focus ? { focus: true } : {}),
+      ...(options.pointer && observed ? { pointer: true } : options.focus ? { focus: true } : {}),
       ...(options.select ? { select: true } : {}),
       ...(options.clear ? { clear: true } : {}),
       ...(options.editableRequired ? { editableRequired: true } : {}),
@@ -490,6 +494,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     if (error) throw new Error(error);
     const target = normalizeElementSnapshot(result.target);
     if (!target) throw new Error("No matching App Control element was found.");
+    if (options.pointer) checkObservedPointerTarget(observed, target, result.targetReachable);
     if (target.disabled) throw new Error("Matching App Control element is disabled.");
     noteAgentActionBaseline(tracker, result);
     noteAgentActionResolved(tracker, target, input.handle);
@@ -541,7 +546,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       await captureActionBaseline(client, input, tracker);
       return { x: point.x, y: point.y, element: null };
     }
-    const element = await locateElementTarget(client, session, input, { focus: true }, tracker);
+    const element = await locateElementTarget(client, session, input, { pointer: true, focus: true }, tracker);
     return { x: round(element.center.x), y: round(element.center.y), element };
   };
 
@@ -683,7 +688,15 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   };
 
   const agentClick = async (input: AppControlAgentClickArgs): Promise<AppControlAgentActionResult> =>
-    runAgentAction("click", input, async (client, session, tracker) => {
+    runAgentAction("dragPath" in input ? "drag" : "click", input, async (client, session, tracker) => {
+      const path = dragPath(input);
+      if (path) {
+        await captureActionBaseline(client, input, tracker);
+        await noteDemoAction(client, session, "drag", { point: path[0]!, to: path.at(-1)! });
+        await deps.enablePageDomain(client);
+        await checkDispatch(client, input);
+        return drawPath(path, (event) => client.send("Input.dispatchMouseEvent", event));
+      }
       const point = await resolveAgentPoint(client, session, input, tracker);
       await noteDemoAction(client, session, "click", {
         point: { x: point.x, y: point.y },
@@ -768,6 +781,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const recording = await noteDemoAction(client, session, "type", { seconds: typing.seconds });
       await deps.enablePageDomain(client);
       await typeDemoText(text, recording ? typing : null, async (piece) => {
+        requireEditingFocus(await evaluatePage(client)(editableFocus));
         await checkDispatch(client, input);
         return client.send("Input.insertText", { text: piece });
       });
@@ -828,7 +842,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
     const result = await evaluateAgentDom(client, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
-      ...(hasElementTarget(input) ? { locate: await elementLocatePayloadForInput(session, input) } : {}),
+      ...(hasElementTarget(input) ? { locate: (await elementLocatorForInput(session, input)).locate } : {}),
     });
     const snapshot = normalizeDomSnapshot(result.snapshot);
     if (snapshot?.url) lastObservedUrl = snapshot.url;

@@ -1038,7 +1038,7 @@ describe("createAgentChatService", () => {
       // A restart below reads the conversation back from its file.
       installRealTranscriptParser();
       const events: AgentChatEventEnvelope[] = [];
-      const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-round-trip", responseText: "Noted." });
+      const { send } = installClaudeResponseFixture({ sdkSessionId: "sdk-round-trip", responseText: "Noted.", cacheWrite5mTokens: 4_000 });
       const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" });
       await service.sendMessage({ sessionId: session.id, text: "Remember the round trip." }, { awaitDispatch: true });
@@ -1048,7 +1048,10 @@ describe("createAgentChatService", () => {
       });
 
       // A turn on another provider, which the Claude thread never heard.
+      const cache = readPersistedChatState(session.id).promptCache;
+      expect(cache).toMatchObject({ ttl: "5m" });
       await service.updateSession({ sessionId: session.id, modelId: "opencode/openai/gpt-5.4" });
+      expect(readPersistedChatState(session.id).promptCache).toBeUndefined();
       mockState.openCodePromptCalls.length = 0;
       const doneBefore = events.filter((entry) => entry.event.type === "done").length;
       await service.sendMessage({ sessionId: session.id, text: "Said while away." }, { awaitDispatch: true });
@@ -1072,6 +1075,7 @@ describe("createAgentChatService", () => {
       const persisted = readPersistedChatState(session.id);
       expect(persisted.claudeFreshThreadPending).not.toBe(true);
       expect(persisted.sdkSessionId).toBe("sdk-round-trip");
+      expect(persisted.promptCache).toEqual(cache);
 
       await restarted.sendMessage({ sessionId: session.id, text: "Still there?" }, { awaitDispatch: true });
       await vi.waitFor(() => expect(send.mock.calls.some((call) => JSON.stringify(call[0]).includes("Still there?"))).toBe(true));

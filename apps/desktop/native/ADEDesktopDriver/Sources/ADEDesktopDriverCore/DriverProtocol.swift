@@ -240,11 +240,12 @@ public struct DriverError: Codable, Equatable, Sendable, Error {
 /// | `lease.clear` | `laneId` | `{cleared}` |
 /// | `capture.screenshot` | `laneId,windowId?,path` | `MacDesktopScreenshotResult` |
 /// | `stream.start` | `laneId,fps?` | `MacDesktopStreamTransport` + `{port}` |
-/// | `stream.setRate` | `laneId,fps` | `{fps}` |
+/// | `stream.setRate` | `laneId,fps,bitrateKbps?` | `{fps,bitrateKbps?}` — `bitrateKbps` (`0` restores default) is optional |
 /// | `stream.setCursorVisible` | `laneId,visible` | `{visible}` |
 /// | `stream.stop` | `laneId` | `{stopped}` |
 /// | `record.start` | `laneId,fps?,filePath,keepIdle?,windowId?` | `{startedAt}` — with `windowId`, records that one window and needs no lane display; `laneId` is then only the key. Emits `recording-interrupted {laneId,windowId,error}` when the window's stream ends |
 /// | `record.stop` | `laneId` | `{filePath,durationMs,wallDurationMs,idleCutMs}` |
+/// | `frame.sample` | `laneId`, `full?` (whole grid even when idle) | `{laneId,capturedAtMs,width,height,tileSize,cols,rows,changed,changedTiles,tiles?,dirtyRects?,source,costMs}` — the frame ring's 64×64 tile hashes (`tiles`: base64 uint32 LE) of the lane's newest frame; `changed:false` with no `tiles` when ScreenCaptureKit delivered nothing since the last sample |
 public enum DriverOp: String, CaseIterable, Sendable {
     case health = "ping"
     case createDisplay = "display.create"
@@ -270,6 +271,7 @@ public enum DriverOp: String, CaseIterable, Sendable {
     case stopStream = "stream.stop"
     case startRecording = "record.start"
     case stopRecording = "record.stop"
+    case frameSample = "frame.sample"
 }
 
 /// One decoded request line.

@@ -20,6 +20,18 @@ import {
 import type { IosSimulatorEventPayload } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 
+// Simulate the Apple helper on any OS. Temp roots still use the host's real
+// path grammar even when a test sets process.platform to "darwin".
+vi.mock("../shared/pathCompare", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../shared/pathCompare")>();
+  const host = process.platform;
+  return {
+    ...real,
+    isPathInside: (...[file, root, platform = host]: Parameters<typeof real.isPathInside>) =>
+      real.isPathInside(file, root, platform),
+  };
+});
+
 const noopLogger: Logger = {
   debug: () => {},
   info: () => {},
@@ -510,6 +522,36 @@ describe("iosSimulatorService shutdown contract", () => {
 
 describe("iosSimulatorService Simulator.app launch visibility", () => {
 
+  it("releases both contacts on the original device before replacing a live pinch", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const helper = fakeSimHelper();
+    const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot: os.tmpdir(), logger: noopLogger });
+    try {
+      const first = { laneId: "pinch", deviceUdid: "device-1", x: 20, y: 40 };
+      await service.touch({ ...first, phase: "begin" });
+      await service.touch({ ...first, phase: "move", second: { x: 50, y: 52 } });
+      await service.touch({ ...first, phase: "move", second: { x: 85, y: 70 } });
+      const next = { ...first, deviceUdid: "device-2" };
+      await service.touch({ ...next, phase: "begin" });
+      await service.touch({ ...next, phase: "end" });
+      const contacts = helper.sent.filter(entry => entry.type === "touch" || entry.type === "multi-touch");
+      expect(contacts.map(entry => [entry.type, entry.phase, entry.udid])).toEqual([
+        ["touch", "begin", "device-1"],
+        ["multi-touch", "move", "device-1"],
+        ["multi-touch", "move", "device-1"],
+        ["multi-touch", "end", "device-1"],
+        ["touch", "begin", "device-2"],
+        ["touch", "end", "device-2"],
+      ]);
+      expect(contacts[3]).toMatchObject({ x1: 20, y1: 40, x2: 85, y2: 70, space: "frame" });
+    } finally {
+      service.dispose();
+      restoreHelper();
+      platformSpy.mockRestore();
+    }
+  });
+
   it("hands the stream address out on start and redacts it from every status read", async () => {
     // `getStreamStatus` is on the action allowlist with no ownership guard, so
     // `ade actions run ios_simulator.getStreamStatus --json` prints whatever it
@@ -688,7 +730,7 @@ describe("iosSimulatorService lane-correct build root", () => {
 
   it("refuses to fall back to the primary checkout when a named lane does not resolve", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-lane-unresolved-`);
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-lane-unresolved-"));
     writeMinimalXcodeProject(projectRoot, "Prox");
     const { run, builds } = simulatorRunMock();
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
@@ -777,7 +819,7 @@ describe("iosSimulatorService target provenance", () => {
 
   it("refuses a --bundle-id that matches nothing instead of building a different app", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-bundle-mismatch-`);
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-bundle-mismatch-"));
     writeMinimalXcodeProject(projectRoot, "Prox");
     const { run, builds } = simulatorRunMock();
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
@@ -1039,6 +1081,47 @@ describe("iosSimulatorService screenshots and platform guards", () => {
       fs.rmSync(parent, { recursive: true, force: true });
       restoreHooks();
       platformSpy.mockRestore();
+    }
+  });
+
+  it("delivers a point-space Photos swipe through the last move and compares frames around each input", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-gesture-"));
+    const { run } = simulatorRunMock();
+    const reset = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    let frame = 1;
+    let failMove = false;
+    const helper = fakeSimHelper({ onSend(command) {
+      if (command.type === "ax-focused") return { supported: true, element: null };
+      if (command.type === "input-frame") return { hash: String(frame) };
+      if (command.phase === "move" && failMove) throw new Error("lost move");
+      if (command.phase === "end") frame++;
+      return {};
+    } });
+    const restore = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger, resolveLaneWorktreePath: () => projectRoot });
+    try {
+      const device = { laneId: "lane-a", deviceUdid: "device-1" };
+      const swipe = { ...device, startX: 330, startY: 430, endX: 70, endY: 430 };
+      await expect(service.swipe(swipe)).resolves.toMatchObject({ effect: { changed: true } });
+      const touches = helper.sent.filter((command) => command.type === "touch");
+      expect(touches[0]).toMatchObject({ phase: "begin", x: 330, y: 430, space: "screen" });
+      expect(touches.slice(1, -1).length).toBeGreaterThanOrEqual(10);
+      expect(touches.at(-2)).toMatchObject({ phase: "move", x: 70, y: 430 });
+      expect(touches.at(-1)).toMatchObject({ phase: "end", x: 70, y: 430 });
+      await expect(service.tap({ ...device, x: 20, y: 50 })).resolves.toMatchObject({ effect: { changed: true } });
+      await expect(service.pressKey({ ...device, key: "return" })).resolves.toMatchObject({ effect: { changed: false } });
+      await expect(service.typeText({ ...device, text: "misdirected" })).rejects.toThrow(/focus/);
+      expect(helper.sent.some((event) => event.type === "type")).toBe(false);
+      failMove = true;
+      await expect(service.swipe(swipe)).rejects.toThrow(/lost move/);
+      expect(helper.sent.at(-1)).toMatchObject({ phase: "end" });
+    } finally {
+      service.dispose();
+      restore();
+      reset();
+      platform.mockRestore();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
     }
   });
 

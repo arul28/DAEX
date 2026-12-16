@@ -498,6 +498,8 @@ export type MacDesktopElement = {
 };
 
 export type MacDesktopObservation = {
+  /** Mac driver checks the live button and window before a batch press. */
+  guardedPress?: boolean;
   /** Sample of the live capture, absent without a matching stream. */
   frameHash?: string;
   id: string;
@@ -659,6 +661,8 @@ export type MacDesktopSilentArgs = {
 };
 
 export type MacDesktopClickArgs = MacDesktopTarget & MacDesktopControllerArgs & MacDesktopSilentArgs & {
+  /** Mac driver checks the live button and window before a batch press. */
+  guardedPress?: boolean;
   laneId: string;
   mode?: MacDesktopInputMode | null;
   button?: "left" | "right" | null;
@@ -699,7 +703,7 @@ export type MacDesktopTypeArgs = MacDesktopControllerArgs & MacDesktopSilentArgs
 
 /**
  * Modifier names on the wire. On a Windows host `cmd` is sent as Ctrl and
- * `option` as Alt (the driver maps them), and `win` is the Windows key; a Mac
+ * `option` as Alt (the driver maps them), and `win` is the Windows key. Linux maps `win` to Super. A Mac
  * host refuses `win`.
  */
 export type MacDesktopModifier = "cmd" | "shift" | "option" | "control" | "win";
@@ -752,6 +756,33 @@ export type MacDesktopMoveArgs = MacDesktopControllerArgs & MacDesktopSilentArgs
   x: number;
   y: number;
   local?: boolean | null;
+  chatSessionId?: string | null;
+};
+
+/**
+ * One mouse button going down or coming up, and nothing else.
+ *
+ * A person on a phone drags over many calls: `down`, the pointer's `move`s
+ * (which the driver posts as drags while the button is held), then `up`. Real
+ * and silent like `move`, refused without the lease like any real input, and
+ * only on a seat whose driver keeps a held button safe (a Mac lane screen,
+ * a Linux lane screen without modifiers). Elsewhere it refuses with
+ * `MAC_DESKTOP_UNSUPPORTED_PLATFORM` and the caller sends one atomic `drag`.
+ *
+ * The driver lifts a held button by itself when the lease is cleared or
+ * changes hands, on `releaseInput`, before any atomic click or drag, and after
+ * a stretch with no event at all.
+ */
+export type MacDesktopPointerButtonArgs = MacDesktopControllerArgs & MacDesktopSilentArgs & {
+  laneId: string;
+  state: "down" | "up";
+  /** Global screen point, or display-local when `local` is true. */
+  x: number;
+  y: number;
+  local?: boolean | null;
+  button?: "left" | "right" | null;
+  /** Held with the button: a ⌘-click, a ⇧-drag. Mac seats only. */
+  modifiers?: MacDesktopModifier[] | null;
   chatSessionId?: string | null;
 };
 
@@ -1620,6 +1651,8 @@ export type LinuxDesktopSetupResult = {
   /** True when only the user can finish it (sudo needs a password, no root). */
   needsUser: boolean;
   message: string;
+  /** A report (`allowPrompt: false`) only: whether no browser is installed. Absent from an older host. */
+  browserMissing?: boolean;
 };
 
 /** Which Windows seat a lane asked for. */
@@ -1809,6 +1842,21 @@ export type DesktopSeatReply = Record<string, unknown> & {
 
 
 /**
+ * What `DesktopSeatProvider.setStreamRate` confirmed on the driver.
+ *
+ * `bitrateApplied` is reported separately from `fps`: an FPS-only driver
+ * (Linux) or a driver whose encoder has not initialized yet (Windows before
+ * the first frame) can accept `fps` without applying `bitrateKbps`.
+ */
+export type MacDesktopSetStreamRateResult = {
+  fps?: number;
+  /** Confirmed bitrate cap in kbps, or `null` / `0` when driver default was restored. */
+  bitrateKbps?: number | null;
+  /** True only when the driver reported applying the requested bitrate cap or reset. */
+  bitrateApplied?: boolean;
+};
+
+/**
  * What a backend has to be able to do to host a lane's screen.
  *
  * One implementation exists: the Mac virtual-display backend in
@@ -1824,6 +1872,12 @@ export type DesktopSeatReply = Record<string, unknown> & {
  */
 export type DesktopSeatProvider = {
   readonly id: DesktopSeatProviderId;
+  /**
+   * Whether this seat's native driver supports `bitrateKbps` on `setStreamRate`
+   * (separately from `fps`). False on Linux (`linux-xvfb`, FPS-only); true on
+   * macOS and Windows.
+   */
+  readonly supportsStreamBitrate?: boolean;
   health(): Promise<DesktopSeatReply>;
   create(args: {
     laneId: string;
@@ -1909,7 +1963,13 @@ export type DesktopSeatProvider = {
   clearLease(args: { laneId: string }): Promise<void>;
   /** The backend's own loopback port for this lane's encoder, plus its format. */
   startStream(args: { laneId: string; fps: number }): Promise<DesktopSeatReply>;
-  setStreamRate(args: { laneId: string; fps: number }): Promise<void>;
+  /**
+   * Adjusts capture/encoder cadence for a running stream. `bitrateKbps` is
+   * optional (`0` restores the driver default); providers without bitrate
+   * support or drivers without an active encoder apply `fps` only and report
+   * `bitrateApplied: false`.
+   */
+  setStreamRate(args: { laneId: string; fps: number; bitrateKbps?: number | null }): Promise<MacDesktopSetStreamRateResult | void>;
   /**
    * Whether the captured stream draws the system pointer.
    *
@@ -2171,6 +2231,12 @@ export type MacDesktopServiceApi = {
   releaseInput(args: MacDesktopReleaseInputArgs): Promise<MacDesktopInputResult>;
   /** Real-only, always silent. Refused without the lease like any real input. */
   move(args: MacDesktopMoveArgs): Promise<MacDesktopInputResult>;
+  /**
+   * A held press for a person's drag or modifier click. See
+   * {@link MacDesktopPointerButtonArgs}. Optional: a host without it refuses
+   * the wire kind and the phone falls back to an atomic `drag` or `click`.
+   */
+  pointerButton?(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult>;
   wait(args: MacDesktopWaitArgs): Promise<MacDesktopWaitResult>;
 
   screenshot(args: MacDesktopScreenshotArgs): Promise<MacDesktopScreenshotResult>;

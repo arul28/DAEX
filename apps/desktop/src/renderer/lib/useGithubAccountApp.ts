@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { GITHUB_APP_CONFIRM_TTL_MS, GITHUB_APP_SIGN_IN_TTL_MS } from "../../../../account-directory/src/githubApp/contract";
 import type {
   GitHubAccountAppAccountStatus,
   GitHubAccountAppConnectMode,
@@ -33,18 +34,22 @@ import {
  * page shows. The calls take no pin (see `registerGithubAccountAppIpc.ts`).
  *
  * A connect opens GitHub in the browser and reads how it ended every two
- * seconds until the server says it ended (see `SIGN_IN_MAX_MS`). The reads
- * stop on their own; no timer runs while nothing is pending.
+ * seconds, every ten once it has taken ten minutes, until the server says it
+ * ended (see `SIGN_IN_MAX_MS`). The reads stop on their own; no timer runs
+ * while nothing is pending.
  */
 
 const SIGN_IN_POLL_MS = 2_000;
+/** Most sign-ins end within minutes; one still open after this long is read less often. */
+const SIGN_IN_SLOW_AFTER_MS = 10 * 60_000;
+const SIGN_IN_SLOW_POLL_MS = 10_000;
 /**
  * How long Settings follows a sign-in. The server decides when it ends: the
- * read says `expired` once GitHub's leg (10 minutes) or the confirm page's
- * own 10 minutes run out, so Settings keeps reading until the read is no
- * longer pending, up to both legs plus a minute.
+ * read says `expired` once GitHub's leg (an hour) or the confirm page's own
+ * 10 minutes run out, so Settings keeps reading until the read is no longer
+ * pending, up to both legs plus a minute.
  */
-const SIGN_IN_MAX_MS = 21 * 60_000;
+const SIGN_IN_MAX_MS = GITHUB_APP_SIGN_IN_TTL_MS + GITHUB_APP_CONFIRM_TTL_MS + 60_000;
 /**
  * A usable answer older than this is read again when a page that shows it
  * opens. Another computer can disconnect, or connect a different GitHub user,
@@ -70,7 +75,7 @@ export type GithubAccountAppSignInPhase =
     /**
      * - `denied`: the person cancelled on GitHub.
      * - `refused`: GitHub ended the sign-in with an error after it started.
-     * - `expired`: the link ran out, or ten minutes passed.
+     * - `expired`: the link ran out, or `SIGN_IN_MAX_MS` passed.
      * - `requested`: an organization's owners must approve the install first.
      * - `error`: the sign-in could not start.
      */
@@ -224,6 +229,8 @@ function stopPolling(): void {
 
 function schedulePoll(signInId: string, until: number, onDone: () => void): void {
   stopPolling();
+  const startedAt = until - SIGN_IN_MAX_MS;
+  const slow = Date.now() - startedAt >= SIGN_IN_SLOW_AFTER_MS;
   store.pollTimer = window.setTimeout(async () => {
     store.pollTimer = null;
     const api = accountAppApi();
@@ -243,7 +250,7 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
       || Date.now() >= until;
     // After "Sign in instead" the first tab may still finish: look every few reads, not only at the end.
     const lookNow = ended || (restartedSince != null && (pollTick += 1) % RESTARTED_GRANT_CHECK_EVERY === 0);
-    if (lookNow && await grantMadeSince(restartedSince ?? until - SIGN_IN_MAX_MS)) {
+    if (lookNow && await grantMadeSince(restartedSince ?? startedAt)) {
       if (store.phase.kind !== "waiting" || store.phase.signInId !== signInId) return;
       await completeConnect(signInId, settleGithubConnect({ signInId, returnStatus: "ok" }), store.status?.githubLogin ?? null, null, onDone);
       return;
@@ -274,7 +281,7 @@ function schedulePoll(signInId: string, until: number, onDone: () => void): void
       return;
     }
     schedulePoll(signInId, until, onDone);
-  }, SIGN_IN_POLL_MS);
+  }, slow ? SIGN_IN_SLOW_POLL_MS : SIGN_IN_POLL_MS);
 }
 
 /** Room for this computer's clock against the server's, which stamps the grant. */

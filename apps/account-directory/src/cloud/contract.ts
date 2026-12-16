@@ -376,6 +376,15 @@ export const CLOUD_PATHS = {
  */
 export const CLOUD_MODELS_FREE_QUERY = "freeModels";
 
+/**
+ * The query field an app or a computer names the DAEX Free Models it knows in
+ * (their aliases, comma-separated), on `GET /cloud/models` and on every
+ * `/cloud/launches` call. One it doesn't name is left out of its model list,
+ * and a chat started on one runs on DeepSeek V4.1 Flash 1017 there: this
+ * server and the web app deploy before computers get the release that adds it.
+ */
+export const CLOUD_KNOWN_FREE_MODELS_QUERY = "knownFreeModels";
+
 /** The header an ADE Free Models request names its chat in. */
 export const CLOUD_FREE_MODELS_CHAT_HEADER = "X-ADE-Chat-Id";
 
@@ -5510,9 +5519,11 @@ export type CloudSponsoredConsentRequest = { consent: CloudSponsoredChoice; conf
  * when it changes. Each app states the version its sheet showed with the
  * answer (`CloudFreeModelsConsentRequest.termsVersion`), and the server keeps
  * that one. Which versions still count as a yes, and which one lets a call go
- * to another model provider: `freeModelsConsent.ts`.
+ * to another model provider: `freeModelsConsent.ts`. Version 3 is a
+ * shorter sheet that leaves the other model providers and the full list of
+ * what is sent to the Privacy page; a yes to an older version still counts.
  */
-export const CLOUD_FREE_MODELS_TERMS_VERSION = 2;
+export const CLOUD_FREE_MODELS_TERMS_VERSION = 3;
 
 /**
  * ADE Free Models for this account, as `CloudAccountState.freeModels`.
@@ -5536,7 +5547,15 @@ export type CloudFreeModelsState = {
   locked?: CloudFreeModelsLock;
   /** Absent: running normally. */
   throttle?: CloudFreeModelsThrottle;
+  /** The account's daily bar. Absent: an older server. */
+  usage?: CloudFreeModelsUsage;
 };
+/**
+ * What is left of the account's DAEX Free Models today, one bar for every
+ * model and every plan. A percentage only, never money. At 0 every model is
+ * refused (`free_models_limit`, 403) until `resetsAt` (ms, midnight UTC).
+ */
+export type CloudFreeModelsUsage = { leftPercent: number; resetsAt: number };
 /**
  * Why ADE Free Models are locked for this account, as `CloudFreeModelsState.locked`:
  * the Free plan's GitHub rule (`freePlanGithub.ts`). A card saved with no
@@ -5579,7 +5598,7 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_consent`: the person hasn't agreed to the sheet.
  * - `free_models_country`: outside the countries Gravity serves.
  * - `free_models_not_watched`: nobody has the chat open in ADE (automations, a chat left running).
- * - `free_models_limit`: the person's or ADE's share of Gravity's limits is used up for now.
+ * - `free_models_limit`: the person's daily bar is used up (a 403), or a minute's limit is (a 429).
  * - `free_models_unknown_model`: not an ADE Free Model.
  * - `free_models_too_large`: past Gravity's request size.
  * - `free_models_unavailable`: Gravity refused or failed.

@@ -2163,6 +2163,15 @@ struct WorkChatSessionView: View {
     }
   }
 
+  /// Opens the chat's model picker, or nil where its model can't change.
+  var openModelPicker: (() -> Void)? {
+    !chatSummaryContext.isAvailable
+      || chatSummaryContext.sideChatModelFixed
+      || (isPersonalChat && (!personalModelCatalogAvailable || !personalSessionUpdatesAvailable))
+      ? nil
+      : { modelPickerPresented = true }
+  }
+
   var olderHistoryHeaderRowVisible: Bool {
     hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory
   }
@@ -2819,11 +2828,12 @@ struct WorkChatSessionView: View {
           !hasPendingInputGate, !isStreamingTurn, sessionStatus != "active",
           // A queued message is about to send on its own; the offer would only flash.
           pendingSteers.isEmpty,
-          let usage = composerContextMeter?.usage, usage.state == .measured,
-          let context = usage.usedTokens, context >= chatSummaryContext.compactFirstMinTokens,
-          let lastDoneIndex = transcript.lastIndex(where: { if case .done = $0.event { return true }; return false }),
-          let ended = workParsedDate(transcript[lastDoneIndex].timestamp) else { return nil }
-    let post = transcript.reversed().compactMap { entry -> Int? in
+          let usage = composerContextMeter?.usage, usage.state == .measured, usage.isContextSnapshot,
+          let context = usage.usedTokens, context >= chatSummaryContext.compactFirstMinTokens else { return nil }
+    let current = transcript.suffix(from: transcript.lastIndex(where: { $0.event.startsNewProviderContext }) ?? transcript.startIndex)
+    guard let lastDoneIndex = current.lastIndex(where: { if case .done = $0.event { return true }; return false }),
+          let ended = workParsedDate(current[lastDoneIndex].timestamp) else { return nil }
+    let post = current.reversed().lazy.compactMap { entry -> Int? in
       guard case .contextCompact(let summary, false, let tokens, _, _) = entry.event,
             !workCompactSummaryHeader(summary).contains("state:failed") else { return nil }
       return tokens
@@ -2831,9 +2841,9 @@ struct WorkChatSessionView: View {
     // A `since` older than the last turn's start is from an earlier turn (the
     // summary has not caught up); that turn restarted the cache, so its end is nearer.
     // The start of the turn that `lastDoneIndex` ended, as desktop's `lastFinishedTurnMs`.
-    let started = transcript[..<lastDoneIndex].last(where: { if case .status("started", _, _) = $0.event { return true }; return false })
+    let started = current[..<lastDoneIndex].last(where: { if case .status("started", _, _) = $0.event { return true }; return false })
       .flatMap { workParsedDate($0.timestamp) }
-    var since = chatSummaryContext.promptCacheSince ?? ended
+    var since = chatSummaryContext.provider == "claude" ? (chatSummaryContext.promptCacheSince ?? ended) : ended
     if let started, since < started { since = ended }
     return WorkCompactFirstOffer(endedAt: since, contextTokens: context, estimatedPostTokens: post ?? max(5_000, Int(Double(context) * 0.02)), mode: chatSummaryContext.compactionIdleMode, idleSeconds: chatSummaryContext.compactFirstIdleSeconds)
   }
@@ -3242,13 +3252,7 @@ struct WorkChatSessionView: View {
                 await interruptOrTakeBackCloudHeld(mode)
               }
             },
-            onOpenModelPicker: !chatSummaryContext.isAvailable
-              || chatSummaryContext.sideChatModelFixed
-              || (isPersonalChat && (
-                !personalModelCatalogAvailable || !personalSessionUpdatesAvailable
-              ))
-              ? nil
-              : { modelPickerPresented = true },
+            onOpenModelPicker: openModelPicker,
             onSelectRuntimeMode: !chatSummaryContext.isAvailable
               || chatSummaryContext.isSideChat
               || (isPersonalChat && !personalSessionUpdatesAvailable)
@@ -4654,7 +4658,10 @@ private struct WorkChatComposerDraftInput: View {
   @StateObject private var draftState = WorkChatComposerDraftState()
   @StateObject private var suggestionController = WorkComposerSuggestionController()
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
-  @State private var isDictating = false
+  @EnvironmentObject private var dictationController: DictationController
+  private var isDictating: Bool {
+    dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
+  }
   @State private var inputAttachments: [WorkChatInputAttachment] = []
   /// Set by a tap on an image or file pill; the tray opens that preview.
   @State private var attachmentPreviewRequest: UUID?
@@ -5632,8 +5639,7 @@ private struct WorkChatComposerDraftInput: View {
       draft: $draftState.text,
       coordinator: dictationCoordinator,
       targetId: dictationTargetId,
-      showsIdleButton: false,
-      onRecordingChange: { isDictating = $0 }
+      showsIdleButton: false
     )
     .frame(maxWidth: isDictating ? .infinity : nil)
   }

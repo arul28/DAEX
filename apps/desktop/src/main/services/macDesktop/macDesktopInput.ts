@@ -42,6 +42,7 @@ import {
   type MacDesktopInputMode,
   type MacDesktopInputResult,
   type MacDesktopMoveArgs,
+  type MacDesktopPointerButtonArgs,
   type MacDesktopObservation,
   type MacDesktopObserveArgs,
   type MacDesktopRealInputCommand,
@@ -206,6 +207,7 @@ export type MacDesktopInputDeps = {
   emit: (payload: MacDesktopEventPayload) => void;
   /** Starts the backend if needed. Throws the same errors the service does. */
   ensureProvider: () => Promise<DesktopSeatProvider>;
+  activeProvider?: () => DesktopSeatProvider | null;
   /** Throws `MAC_DESKTOP_NO_DISPLAY`; the display is what sizes a fallback. */
   requireDisplay: (laneId: string) => MacDesktopDisplay;
   assertPermission: (which: "screenRecording" | "accessibility") => void;
@@ -230,7 +232,15 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
   const now = deps.now;
 
   async function observeInternal(
-    args: MacDesktopObserveArgs & { caption?: string | null },
+    args: MacDesktopObserveArgs & {
+      caption?: string | null;
+      /**
+       * A watch probe's read: not retained for element handles, not counted
+       * as use of the lane and not emitted, so a watch can never expire the
+       * handles an agent is about to click.
+       */
+      background?: boolean;
+    },
   ): Promise<MacDesktopObservation> {
     const laneId = args.laneId.trim();
     const display = deps.requireDisplay(laneId);
@@ -294,6 +304,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       : [];
     const warnings = [...replyWarnings, ...strayWarnings];
     const observation: MacDesktopObservation = {
+      ...(reply.guardedPress === true ? { guardedPress: true } : {}),
       ...(typeof reply.frameHash === "string" ? { frameHash: reply.frameHash } : {}),
       id: asNullableString(reply.id) ?? `obs-${Math.random().toString(36).slice(2, 10)}`,
       laneId,
@@ -325,6 +336,17 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ...(deps.platform ? { platform: deps.platform } : {}),
       ...(display.seatMode ? { seatMode: display.seatMode } : {}),
     };
+    const { bounds, width, height } = observation.display;
+    const windowFrame = args.windowId != null ? windows.find((window) => window.id === args.windowId)?.frame : null;
+    const captureWidth = capture && args.windowId != null ? windowFrame?.width : bounds?.width;
+    Object.assign(observation, {
+      displayBounds: bounds,
+      screenshotSize: { width, height },
+      screenshotScale: captureWidth && captureWidth > 0 ? width / captureWidth : display.scale,
+      coordinateSpace: windowFrame && capture
+        ? `window-local image, add (${windowFrame.x},${windowFrame.y}) for global input`
+        : deps.platform === "darwin" ? "global points" : "desktop pixels",
+    });
     if (observation.screenshotPath) observations.writeObservationSidecar({
       imagePath: observation.screenshotPath,
       laneId,
@@ -339,12 +361,26 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         caption: observation.caption,
       });
     }
+    if (args.background) return observation;
     observations.remember(observation);
     ownership.touchDisplay(laneId);
     ownership.reconcileWindows(laneId, observation.windows);
     deps.emit({ type: "observation", laneId, observation });
     return observation;
   }
+
+  const globalPoint = (laneId: string, x: number, y: number, local = false) => {
+    const display = deps.requireDisplay(laneId);
+    const { x: left, y: top } = display.origin ?? { x: 0, y: 0 };
+    const global = local ? { x: left + x, y: top + y } : { x, y };
+    const inside = (dx: number, dy: number) => dx >= 0 && dy >= 0 && dx < display.width && dy < display.height;
+    if (!inside(global.x - left, global.y - top)) {
+      const hint = !local && inside(x, y) ? " Use --local for display-local input." : "";
+      throw deps.serviceError("MAC_DESKTOP_INVALID_ARGUMENT",
+        `Point (${x}, ${y}) is outside the lane display (global origin ${left},${top}, ${display.width}x${display.height}).${hint} Divide screenshot pixels by screenshotScale before using --local.`);
+    }
+    return global;
+  };
 
   /**
    * Turns a target into a driver payload.
@@ -381,11 +417,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     if (typeof target.x === "number" && typeof target.y === "number") {
       // The driver takes global points. A display-local point (`--local`, read
       // off the screenshot) is moved by the display's origin here.
-      const origin = target.local === true ? deps.requireDisplay(laneId).origin ?? { x: 0, y: 0 } : { x: 0, y: 0 };
       return {
         payload: {
-          x: target.x + origin.x,
-          y: target.y + origin.y,
+          ...globalPoint(laneId, target.x, target.y, target.local === true),
           ...(target.windowId != null ? { windowId: target.windowId } : {}),
         },
         element: null,
@@ -628,7 +662,10 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
   }): Promise<MacDesktopInputResult> => {
     const laneId = args.laneId;
     const display = deps.requireDisplay(laneId);
-    const seat = await deps.ensureProvider();
+    // An initial guarded observation already checked driver health. Require
+    // that live provider and retain the permission and takeover checks below.
+    const seat = args.payload.guardedPress ? deps.activeProvider?.() : await deps.ensureProvider();
+    if (!seat) throw new Error("The observed desktop driver stopped.");
     // Both modes drive the accessibility API: `real` posts a `CGEvent` at a
     // point this process resolved through that same tree.
     deps.assertPermission("accessibility");
@@ -884,7 +921,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     laneId: string;
     controllerId: string;
     chatSessionId?: string | null;
-    command: MacDesktopRealInputCommand;
+    // `mouseDown`/`mouseUp` reach the driver only through `pointerButton`,
+    // never through the loopback fast path's command list.
+    command: MacDesktopRealInputCommand | "mouseDown" | "mouseUp";
     payload: Record<string, unknown>;
   }): Promise<void> => {
     const laneId = args.laneId.trim();
@@ -931,6 +970,8 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       const laneId = args.laneId.trim();
       const target = resolveTarget(laneId, args);
       const mode = resolveMode(laneId, args.mode, target.needsPointer);
+      if (args.guardedPress && (!target.element || mode !== "accessibility" || !observations.latest(laneId)?.guardedPress
+          || args.button || args.count)) throw new Error("Guarded press requires an observed Mac button.");
       const label = target.element?.title ?? target.element?.label ?? args.text ?? "point";
       return await runAction({
         laneId,
@@ -938,7 +979,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         windowId: args.windowId,
         command: "click",
         mode,
+        skipObservation: args.guardedPress,
         payload: {
+          ...(args.guardedPress ? { guardedPress: true } : {}),
           ...target.payload,
           button: args.button ?? "left",
           count: Math.max(1, Math.min(3, Math.round(args.count ?? 1))),
@@ -1057,7 +1100,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
 
     async press(args: MacDesktopPressArgs): Promise<MacDesktopInputResult> {
       const laneId = args.laneId.trim();
-      if (deps.platform !== "win32" && (args.modifiers ?? []).includes("win")) {
+      if (deps.platform !== "win32" && deps.platform !== "linux" && (args.modifiers ?? []).includes("win")) {
         throw new Error("A Mac has no Windows key. Use --cmd, --ctrl, --alt or --shift.");
       }
       // On the Windows main desktop a key is posted in the background first,
@@ -1157,8 +1200,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
           "Pointer hover/move is not supported on the Windows shared desktop (it never moves the user's shared pointer). Use a private Windows seat (`daex screen start`) or click/type instead.",
         );
       }
-      const origin = args.local === true ? deps.requireDisplay(laneId).origin ?? { x: 0, y: 0 } : { x: 0, y: 0 };
-      const point = { x: args.x + origin.x, y: args.y + origin.y };
+      const point = globalPoint(laneId, args.x, args.y, args.local === true);
       return await runAction({
         laneId,
         action: "move",
@@ -1173,6 +1215,55 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         caption: "move",
         target: point,
       });
+    },
+
+    /**
+     * A held press. See {@link MacDesktopPointerButtonArgs}.
+     *
+     * Not `runAction`, for `releaseInput`'s reason: a person's drag sends a
+     * down and an up around sixty moves, and none of them is a thing to
+     * observe or file. The lease and display checks are `postRealInput`'s.
+     * Only seats whose driver tracks a held button take it: the Windows
+     * drivers do not, so a held button there could outlive the person.
+     */
+    async pointerButton(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult> {
+      const laneId = args.laneId.trim();
+      const display = deps.requireDisplay(laneId);
+      const seat = seatOf(laneId, display);
+      const modifiers = (args.modifiers ?? []).filter((modifier) => modifier !== "win");
+      if (seat !== "mac" && seat !== "linux") {
+        throw deps.serviceError(MAC_DESKTOP_UNSUPPORTED_PLATFORM_CODE, "This screen cannot hold a mouse button. Send one drag instead.");
+      }
+      if (seat === "linux" && modifiers.length && args.state === "down") {
+        throw deps.serviceError(MAC_DESKTOP_UNSUPPORTED_PLATFORM_CODE, "This screen cannot hold keys with a mouse button.");
+      }
+      const { x: left, y: top } = display.origin ?? { x: 0, y: 0 };
+      // The caller's point is checked against the display first (an edge is
+      // inclusive there); the last pixel row and column are where it lands.
+      const x = args.local === true ? left + args.x : args.x;
+      const y = args.local === true ? top + args.y : args.y;
+      const at = globalPoint(laneId, Math.min(x, left + display.width - 1), Math.min(y, top + display.height - 1));
+      const command = args.state === "up" ? "mouseUp" : "mouseDown";
+      await postRealInput({
+        laneId,
+        command,
+        payload: {
+          at,
+          button: args.button === "right" ? "right" : "left",
+          ...(modifiers.length && seat === "mac" ? { modifiers } : {}),
+        },
+        controllerId: (args.controllerId ?? "").trim(),
+        chatSessionId: args.chatSessionId ?? null,
+      });
+      return {
+        ok: true,
+        action: command,
+        mode: "real",
+        silent: true,
+        resolved: null,
+        observation: null,
+        trace: null,
+      };
     },
 
     /**
@@ -1295,11 +1386,22 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         path: filePath,
       });
       ownership.touchDisplay(laneId);
+      const width = asNumber(reply.width, display.width);
+      const height = asNumber(reply.height, display.height);
+      const windowWidth = asNumber(reply.windowWidth, 0);
+      const windowCapture = args.windowId != null || windowWidth > 0;
+      const geometry = {
+        displayBounds: { ...display.origin, width: display.width, height: display.height },
+        screenshotSize: { width, height },
+        screenshotScale: windowWidth > 0 ? width / windowWidth : windowCapture ? 1 : width / display.width,
+        coordinateSpace: windowCapture ? "window-local image, add window origin for global input"
+          : deps.platform === "darwin" ? "global points" : "desktop pixels",
+      };
       return {
+        ...geometry,
         laneId,
         filePath: asNullableString(reply.filePath) ?? filePath,
-        width: asNumber(reply.width, display.width),
-        height: asNumber(reply.height, display.height),
+        width, height,
         capturedAt: asNullableString(reply.capturedAt) ?? new Date(now()).toISOString(),
       };
     },

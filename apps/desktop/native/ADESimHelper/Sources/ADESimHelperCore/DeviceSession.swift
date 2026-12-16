@@ -639,6 +639,15 @@ public actor DeviceSession {
 
     // MARK: - Screenshot
 
+    func inputFrameHash() async -> Int? {
+        if let hash = await frameStamp()?.hash { return hash }
+        return await FrameCapture().stillHash(udid: udid, screenID: activeScreenID)
+    }
+
+    func frameStamp() async -> FrameCapture.FrameStamp? {
+        await engine?.frameCapture.frameStamp()
+    }
+
     /// A headless read needs neither an HTTP server nor an H.264/JPEG round trip.
     public func screenshot(path: String) async throws -> (width: Int, height: Int) {
         await followLivePanel()
