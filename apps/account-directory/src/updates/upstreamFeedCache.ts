@@ -53,7 +53,10 @@ export function reportUpdatesFailure(
 export type UpstreamFeedCache = {
   read(
     url: string,
+    /** One upstream read. A throw is a feed that never answered, as `null` is. */
     fetchUpstream: (url: string) => Promise<UpstreamFetchResult | null>,
+    /** Told of a throw only when no kept copy covers it: callers see that one. */
+    onFailure?: (event: string, meta: Record<string, unknown>) => void,
   ): Promise<UpstreamFeedRead | null>;
 };
 
@@ -201,7 +204,7 @@ export function createUpstreamFeedCache(deps: {
   };
 
   return {
-    async read(url, fetchUpstream) {
+    async read(url, fetchUpstream, onFailure) {
       const startedAt = now();
       const order = ++reads;
       const inMemory = memory.latest.get(url);
@@ -220,7 +223,11 @@ export function createUpstreamFeedCache(deps: {
         return { kind: "resting", retryAfterS: Math.ceil((rest.untilMs - startedAt) / 1000), rateLimited: rest.rateLimited };
       }
 
-      const answer = await fetchUpstream(url);
+      let unreachable: { code: string; message: string } | null = null;
+      const answer = await fetchUpstream(url).catch((error: unknown) => {
+        unreachable = { code: errorName(error), message: error instanceof Error ? error.message : String(error) };
+        return null;
+      });
       if (answer && keepable(answer.status)) {
         // A read that started before a 429 does not lift that 429's rest.
         if (!activeRateLimit(url, now())) restUntil.delete(url);
@@ -251,12 +258,16 @@ export function createUpstreamFeedCache(deps: {
         // Logged once per rest: the kept copy hides the failure from callers.
         console.warn("updates.upstream_stale_served", JSON.stringify({
           code: answer ? `http_${answer.status}` : "unreachable",
+          ...(unreachable ? { error: unreachable } : {}),
           ageS: Math.round((failedAt - newest.fetchedAtMs) / 1000),
           restS: Math.ceil(restMs / 1000),
         }));
         return toRead(newest);
       }
-      if (!answer) return null;
+      if (!answer) {
+        if (unreachable) reportUpdatesFailure(onFailure, "updates.upstream_fetch_failed", unreachable);
+        return null;
+      }
       return upstreamAnswer({ ...answer, retryAfterS: Math.ceil(restMs / 1000) });
     },
   };
@@ -272,34 +283,24 @@ function parseRetryAfterSeconds(value: string | null, nowMs = Date.now()): numbe
   return Math.max(0, Math.ceil((at - nowMs) / 1000));
 }
 
-/** One upstream read with a timeout; `null` when it never answered (the failure is reported). */
-export async function fetchUpstreamOnce(
-  url: string,
-  onFailure?: (event: string, meta: Record<string, unknown>) => void,
-  headers?: Record<string, string>,
-): Promise<UpstreamFetchResult | null> {
-  try {
-    const response = await fetch(url, {
-      ...(headers ? { headers } : {}),
-      redirect: "follow",
-      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
-    });
-    const body = await response.text();
-    const retryAfterS = parseRetryAfterSeconds(response.headers.get("retry-after"));
-    return {
-      status: response.status,
-      body,
-      contentType: response.headers.get("content-type") ?? undefined,
-      ...(retryAfterS !== undefined ? { retryAfterS } : {}),
-    };
-  } catch (error) {
-    const payload = {
-      code: error instanceof Error ? error.name : "fetch_failed",
-      message: error instanceof Error ? error.message : String(error),
-    };
-    reportUpdatesFailure(onFailure, "updates.upstream_fetch_failed", payload);
-    return null;
-  }
+/**
+ * One upstream read with a timeout. Throws when upstream never answered: the
+ * cache's `read` decides whether a kept copy covers that, and reports it if not.
+ */
+export async function fetchUpstreamOnce(url: string, headers?: Record<string, string>): Promise<UpstreamFetchResult> {
+  const response = await fetch(url, {
+    ...(headers ? { headers } : {}),
+    redirect: "follow",
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+  });
+  const body = await response.text();
+  const retryAfterS = parseRetryAfterSeconds(response.headers.get("retry-after"));
+  return {
+    status: response.status,
+    body,
+    contentType: response.headers.get("content-type") ?? undefined,
+    ...(retryAfterS !== undefined ? { retryAfterS } : {}),
+  };
 }
 
 /** This isolate's shared cache: public upstream files only (see the invariant above). */

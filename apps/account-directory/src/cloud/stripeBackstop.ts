@@ -4,7 +4,9 @@ import {
   LEFT_SUBSCRIPTION_RETRY_MS,
   applyCheckout,
   cancelLeftSubscription,
+  freeUnlockSessionsOf,
   objectOf,
+  onFreeUnlockCompleted,
   readSubscription,
   stripeRequest,
   subscriptionFactsOf,
@@ -14,6 +16,7 @@ import {
   type SubscriptionFacts,
 } from "./billing";
 import type { CloudWaitUntil } from "./analytics";
+import { freeModelsHoldOf } from "./freePlanGithub";
 import { hasAccountTest, logCloud, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
 
 /**
@@ -40,6 +43,12 @@ import { hasAccountTest, logCloud, reportCloudFailure, type AccountRow, type Clo
  *   waiting for its payment is kept as pending. A look that fails
  *   (a duplicate whose cancel failed) keeps the Checkout watched from then,
  *   so it is looked at until one succeeds.
+ *   The free plan's card page (`createFreeUnlockUrl`) is watched the same way:
+ *   while the GitHub rule still holds the account with no card on file, its
+ *   card Checkouts of those three days are read too, newest first, until one
+ *   unlocks (`onFreeUnlockCompleted`, the webhook's own code: the card's
+ *   one-account claim and its refusal hold here as well). One left with no
+ *   card saved is logged with Stripe's reason.
  * - `period`: a paid plan with a Stripe subscription whose period ended more
  *   than an hour ago, that is set to end in the next two hours, or that is
  *   past due (every six hours: its free period ends weeks away). A renewal
@@ -61,8 +70,8 @@ import { hasAccountTest, logCloud, reportCloudFailure, type AccountRow, type Clo
  *
  * Not repaired: a change in the middle of a period whose event never came (an
  * upgrade, a payment failure, a cancel set) waits for the period's end; a
- * Checkout over three days old with no subscription recorded; the free plan's
- * card Checkout (`FREE_UNLOCK_PURPOSE`).
+ * Checkout over three days old with no subscription recorded, or whose card
+ * never unlocked the free plan.
  *
  * Never touched: an account the test tool has acting as a plan (`test_plan`,
  * `test_computers`, `test_hours_milli`: `hasAccountTest`), a paid plan with no
@@ -218,6 +227,7 @@ async function inspect(env: CloudEnv, row: Candidate, now: number, waitUntil: Cl
     ? await stripeRequest(env, "GET", `/subscriptions?customer=${encodeURIComponent(row.customer!)}&status=all&limit=10&expand[]=data.latest_invoice`)
     : await stripeRequest(env, "GET", `/subscriptions/${encodeURIComponent(row.subscription!)}?expand[]=latest_invoice`);
   const checkouts = row.kind === "checkout" ? await checkoutSubscriptionsOf(env, read, row.user_id) : { apply: [], unpaid: [] };
+  const cardSessions = row.kind === "checkout" && freeModelsHoldOf(found) ? await freeUnlockSessionsOf(env, row.customer!, row.user_id, now - CHECKOUT_WATCH_MS) : [];
   // The paid invoice of Stripe's current period, which fresh hours need: a renewal's, or a pending Checkout's first.
   const facts = row.kind === "checkout" ? null : subscriptionFactsOf(env, row.subscription!, read);
   const paidInvoice = facts == null ? undefined
@@ -250,6 +260,12 @@ async function inspect(env: CloudEnv, row: Candidate, now: number, waitUntil: Cl
           reportCloudFailure("cloud.replaced_subscription_gave_up", { userId: row.user_id, subscriptionId: id });
         }
       }
+    }
+    for (const session of cardSessions) {
+      if (await onFreeUnlockCompleted(env, session, now, waitUntil) !== "unlocked") continue;
+      // A lost Stripe event, counted where the owner sees how often it happens.
+      reportCloudFailure("cloud.stripe_event_missed", { userId: row.user_id, look: row.kind, fields: "free_card_unlocked_at" });
+      break;
     }
   } else if (row.kind === "pending") {
     // Live in Stripe with its current period paid: its plan starts, as a finished Checkout's does. Live but that

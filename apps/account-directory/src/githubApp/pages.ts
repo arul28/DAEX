@@ -153,7 +153,7 @@ const FAILURES: Record<FailureKind, { title: string; lead: string; next: string;
   },
   expired: {
     title: "This link has expired",
-    lead: "A GitHub sign-in link works for 10 minutes.",
+    lead: "A GitHub sign-in link works for an hour, and its confirm page for 10 minutes.",
     next: "Start again in DAEX to get a new link.",
     status: 410,
   },
