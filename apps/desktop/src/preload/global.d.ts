@@ -169,6 +169,7 @@ import type {
   XcodeDerivedDataDeleteArgs,
   XcodeDerivedDataDeleteResult,
   AppleExpoPreviewServer,
+  AppleExpoSendToPhoneArgs,
   AppleExpoSendToPhoneResult,
   XcodeDerivedDataResult,
   AppleXcodeStatus,
@@ -3962,7 +3963,7 @@ declare global {
         ) => Promise<{ servers: AppleExpoPreviewServer[] }>;
         /** Person-only: publish the lane's running preview for the person's phone. Never returns the link. */
         expoSendToPhone: (
-          args: { laneId: string; previewId?: string | null },
+          args: AppleExpoSendToPhoneArgs,
           pin?: OpenProjectBinding | null,
         ) => Promise<AppleExpoSendToPhoneResult>;
         frame: (

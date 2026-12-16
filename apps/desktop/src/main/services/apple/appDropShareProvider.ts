@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
+import { captureError } from "../../../shared/sentry/capture";
 import { markExpected } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
 import {
@@ -1400,6 +1403,64 @@ async function writeCrashReportAtomically(
   }
 }
 
+/** Each bundle's Info.plist under `app`: the app, its extensions, watch app and App Clip, and their extensions. */
+async function bundleInfoPlists(bundle: string, depth = 0): Promise<string[]> {
+  const found = [path.join(bundle, "Info.plist")];
+  if (depth >= 2) return found;
+  for (const container of ["PlugIns", "Extensions", "Watch", "AppClips"]) {
+    const dir = path.join(bundle, container);
+    for (const child of await fs.promises.readdir(dir).catch(() => [] as string[])) {
+      if (child.endsWith(".appex") || child.endsWith(".app")) found.push(...(await bundleInfoPlists(path.join(dir, child), depth + 1)));
+    }
+  }
+  return found;
+}
+
+/** Largest unzipped app the build-number restamp will write to disk. */
+const RESTAMP_MAX_EXPANDED_BYTES = 8 * 1024 ** 3;
+
+/**
+ * A copy of an unsigned `.ipa` with `CFBundleVersion` set to `buildNumber` in
+ * every bundle (AppDrop re-signs on the phone, so nothing is broken). macOS's
+ * own `unzip`, `plutil` and `zip`; null elsewhere or when it can't be made,
+ * and the caller re-sends the same build number instead.
+ */
+async function restampIpaBuildNumber(ipaPath: string, buildNumber: string): Promise<{ ipaPath: string; dir: string } | null> {
+  if (process.platform !== "darwin" || !/^\d{1,9}$/.test(buildNumber)) return null;
+  const run = (cmd: string, args: string[], cwd?: string) => new Promise<void>((resolve, reject) => {
+    execFile(cmd, args, { cwd, timeout: 180_000, windowsHide: true, env: { ...process.env, COPYFILE_DISABLE: "1" } }, (error) => (error ? reject(error) : resolve()));
+  });
+  let dir: string | null = null;
+  try {
+    dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "daex-restamp-ipa-"));
+    await fs.promises.chmod(dir, 0o700).catch(() => undefined);
+    const stage = path.join(dir, "stage");
+    await fs.promises.mkdir(stage);
+    // The archive's own total (unzip checks each entry against it while it
+    // extracts), capped so a small, highly compressed file can't fill the disk.
+    const listing = await new Promise<string>((resolve, reject) => {
+      execFile("/usr/bin/unzip", ["-Zt", ipaPath], { timeout: 60_000, windowsHide: true }, (error, stdout) => (error ? reject(error) : resolve(String(stdout))));
+    });
+    const expanded = Number(/([\d]+) bytes uncompressed/.exec(listing)?.[1] ?? NaN);
+    if (!Number.isFinite(expanded) || expanded > RESTAMP_MAX_EXPANDED_BYTES) throw new Error("archive too large to restamp");
+    await run("/usr/bin/unzip", ["-q", ipaPath, "-d", stage]);
+    const payload = path.join(stage, "Payload");
+    const apps = (await fs.promises.readdir(payload)).filter((name) => name.endsWith(".app"));
+    if (apps.length !== 1) throw new Error("expected one app");
+    for (const plist of await bundleInfoPlists(path.join(payload, apps[0]!))) {
+      if (fs.existsSync(plist)) await run("/usr/bin/plutil", ["-replace", "CFBundleVersion", "-string", buildNumber, plist]);
+    }
+    const out = path.join(dir, "App.ipa");
+    await run("/usr/bin/zip", ["-r", "-y", "-q", out, "Payload", "-x", "__MACOSX/*", "*/__MACOSX/*", "._*", "*/._*", ".DS_Store", "*/.DS_Store"], stage);
+    return { ipaPath: out, dir };
+  } catch (error) {
+    // The caller re-sends the same build number, so the share still works.
+    captureError(error, { level: "warning", handled: true, fingerprint: ["apple", "appdrop_restamp_failed"], tags: { area: "apple" } });
+    if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    return null;
+  }
+}
+
 async function readHttpFailure(response: Response, action: string): Promise<AppDropShareError> {
   let detail = "";
   try {
@@ -1652,19 +1713,23 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
           throw error;
         });
 
-        const read = await readIpaForShare(canonicalIpaPath, ipaPath, input.projectRoot, { hardMaxBytes, maxIconBytes });
-        const { archive, summary, entitlementWarnings } = read;
+        let read = await readIpaForShare(canonicalIpaPath, ipaPath, input.projectRoot, { hardMaxBytes, maxIconBytes });
+        let { archive, summary } = read;
+        const { entitlementWarnings } = read;
 
         const label = input.label?.trim() ? input.label.trim().slice(0, 60) : null;
-        const metadataPayload = JSON.stringify({
+        // Set when a restamp can't be made: the update re-sends the published build number.
+        let reuseBuildNumber = false;
+        const metadataFor = () => JSON.stringify({
           ...(label ? { label } : {}),
           name: summary.name,
           bundleId: summary.bundleId,
           version: summary.version,
           shortVersion: summary.shortVersion,
           icon: summary.icon ? summary.icon.toString("base64") : null,
-          ...(input.force ? { force: true } : {}),
+          ...(input.force || reuseBuildNumber ? { force: true } : {}),
         });
+        let metadataPayload = metadataFor();
 
         // Resolve existing drop + manageKey from explicit link or DAEX encrypted vault
         // (keyed per bundleId inside the lane scope so multi-app lanes never clobber keys).
@@ -1694,7 +1759,7 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
         input.beforeUpload?.();
 
         if (existingDropId && existingManageKey) {
-          const started = await fetchImpl(`${origin}/api/drops/${encodeURIComponent(existingDropId)}/versions`, {
+          const startVersion = () => fetchImpl(`${origin}/api/drops/${encodeURIComponent(existingDropId!)}/versions`, {
             method: "POST",
             headers: {
               "content-type": "application/json",
@@ -1703,6 +1768,28 @@ export function createAppDropShareProvider(options: AppDropProviderOptions = {})
             body: metadataPayload,
             signal: AbortSignal.timeout(APPDROP_API_TIMEOUT_MS),
           });
+          let started = await startVersion();
+          // An update with the published build number is refused. The person
+          // never chose a build number: stamp the next one into this upload's
+          // copy (the project is untouched) and try once more. Where that copy
+          // can't be made (Windows, Linux), send the same number again.
+          if (started.status === 409 && !input.force) {
+            const failure = await readHttpFailure(started, "Starting AppDrop version update");
+            const published = /Build number (\d+) matches/i.exec(failure.message)?.[1];
+            if (!published) throw failure;
+            const restamped = await restampIpaBuildNumber(canonicalIpaPath, String(Number(published) + 1));
+            if (restamped) {
+              // The archive is read into memory, so the stamped copy goes at once.
+              read = await readIpaForShare(restamped.ipaPath, ipaPath, input.projectRoot, { hardMaxBytes, maxIconBytes })
+                .finally(() => fs.promises.rm(restamped.dir, { recursive: true, force: true }).catch(() => undefined));
+              ({ archive, summary } = read);
+            } else {
+              reuseBuildNumber = true;
+            }
+            metadataPayload = metadataFor();
+            input.beforeUpload?.();
+            started = await startVersion();
+          }
           if (started.ok) {
             const body = (await started.json()) as {
               uploadToken?: unknown;

@@ -38,6 +38,7 @@ import type {
   AppleExpoPreviewStopArgs,
   AppleInstallAppArgs,
   AppleExpoPreviewStatusArgs,
+  AppleExpoSendToPhoneArgs,
   AppleExpoSendToPhoneResult,
   AppleExpoPreviewServer,
   AppleExpoSkillsArgs,
@@ -206,6 +207,7 @@ import { lookupAscAppRecord } from "../appStoreConnect/ascAppRecordLookup";
 import { ignoreCacheFolder } from "./cacheFolderIgnore";
 import type { AppStoreConnectCredentialHere } from "../appStoreConnect/ascProcess";
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
+import { expoAppDisplayName } from "../expo/expoProjectDetect";
 import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
@@ -498,7 +500,7 @@ function phonePreviewFacts(
   // or a known native build requirement should disable the phone link.
   const verified = compat !== null && (compat.likelyNeedsDevBuild || (!compat.offline && compat.projectSdk != null && compat.appStoreSdk != null));
   return {
-    projectName: projectDir ? path.basename(projectDir) : null,
+    projectName: projectDir ? expoAppDisplayName(projectDir) : null,
     sdkMajor: sdkMajor ?? compat?.projectSdk ?? null,
     compatibleWithAppStoreExpoGo: verified ? compat.compatible : null,
     mismatchReason: verified && !compat.compatible ? compat.reason : null,
@@ -9677,7 +9679,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
      * result never carries the link: the phone fetches that through the
      * controller-only `apple.previewLink` when the person opens it.
      */
-    expoSendToPhone: async (sendArgs?: { laneId?: string | null; previewId?: string | null }): Promise<AppleExpoSendToPhoneResult> => {
+    expoSendToPhone: async (sendArgs?: Partial<AppleExpoSendToPhoneArgs>): Promise<AppleExpoSendToPhoneResult> => {
       const laneKey = sendArgs?.laneId?.trim();
       if (!laneKey) throw new Error("Choose a lane.");
       const server = newestExpoServer(expoPreviewService?.status({ laneId: laneKey }).servers ?? []);

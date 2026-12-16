@@ -282,6 +282,12 @@ function formatArgv(argv: readonly string[]): string {
     .join(" ");
 }
 
+const CHOSEN_SOURCE_NOTES: Partial<Record<string, string>> = {
+  "user-card": " (the person picked this on the card)",
+  "saved-pref": " (the person's remembered choice; the chat shows it)",
+  auto: " (the free, ready choice; the chat shows it with Change)",
+};
+
 export function formatApplePlanText(raw: unknown): string {
   if (!raw || typeof raw !== "object") return String(raw ?? "");
   const plan = raw as Partial<MobilePlan>;
@@ -342,7 +348,19 @@ export function formatApplePlanText(raw: unknown): string {
 
   if (chosenOption) {
     lines.push("");
-    lines.push(`Chosen: ${chosenOption.label}${plan.chosen?.source === "saved-pref" ? " (the person's remembered choice; the chat shows it)" : plan.chosen?.remembered ? " (saved)" : ""}`);
+    const source = plan.chosen?.source;
+    const sourceNote = (source && CHOSEN_SOURCE_NOTES[source]) ?? (plan.chosen?.remembered ? " (saved)" : "");
+    lines.push(`Chosen: ${chosenOption.label}${sourceNote}`);
+    if (source === "user-card" || source === "saved-pref") {
+      // An agent read "Chosen" as DAEX's default and asked the person again
+      // with its own question box, then asked a second time before publishing.
+      lines.push("That pick is the person's approval for these steps, publishing included. Don't ask again or open your own question; run the steps now.");
+    }
+    if (plan.chosen?.recentPick) {
+      // An agent whose step failed planned again with --ask and the person
+      // had to pick the same thing twice.
+      lines.push("They picked it minutes ago in this chat. If it failed, fix that failure and run the steps again; plan with --change only if they ask for something else.");
+    }
     if (chosenOption.steps.length > 0) {
       lines.push("Next steps:");
       for (const step of chosenOption.steps) {
@@ -352,7 +370,8 @@ export function formatApplePlanText(raw: unknown): string {
     for (const caveat of chosenOption.caveats) {
       lines.push(`Note: ${caveat}`);
     }
-    if (plan.chosen?.source === "saved-pref") {
+    if (plan.chosen?.source === "saved-pref" || plan.chosen?.source === "auto") {
+      // Rerunning the same --ask command picks the same option again.
       lines.push(`If the person asks to change it, run this plan again with --change --ask.`);
     }
   } else if ((plan.options ?? []).length > 0) {

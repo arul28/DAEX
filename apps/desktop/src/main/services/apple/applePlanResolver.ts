@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { MachineMemoryStressLevel } from "../../../shared/types/machineStats";
 import {
   APPLE_PLAN_CARD_METADATA_KEY,
   APPLE_PLAN_DEFAULT_SPEND_CAP_MIN_PER_DAY,
@@ -57,6 +58,7 @@ import { appIconCheck } from "./appleReleasePreflight";
 import { readJsonOrNull } from "../expo/expoProjectDetect";
 import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
+import { EXPO_NODE_REQUIREMENT } from "../expo/expoNodeRuntime";
 
 const execFileAsync = promisify(execFile);
 
@@ -165,6 +167,10 @@ export type ApplePlanResolverDeps = {
   }) => Promise<void> | void) | null;
   /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
   lookupAscAppRecord?: ((input: { bundleId: string; teamId: string | null }) => Promise<AscAppRecordLookup>) | null;
+  /** This machine's memory stress. A free local run is picked without a card only when it is "ok". */
+  readMemoryStress?: (() => Promise<MachineMemoryStressLevel | null>) | null;
+  /** This computer's Expo CLI sign-in; null when it can't be told. */
+  readExpoAccount?: (() => { signedIn: boolean; username: string | null } | null) | null;
   introspectDynamicConfig?: DynamicExpoConfigIntrospector;
   snapshotFreshMs?: number;
   snapshotMaxStaleMs?: number;
@@ -755,7 +761,9 @@ function previewOrTestSteps(input: {
       return [
         {
           label: isExpoGo ? "Open in Expo Go with Fast Refresh" : "Build and preview Expo dev client on this Mac",
-          argv: ["daex", "expo", "preview", ...local, ...pFlags, ...install, "--text"],
+          // `--open-drawer`, like the native launch below: the person sees the
+          // simulator without opening the tools pane themselves.
+          argv: ["daex", "expo", "preview", ...local, ...pFlags, ...install, "--open-drawer", "--text"],
         },
       ];
     }
@@ -868,6 +876,20 @@ function resolveFreeFallbackId(intent: MobilePlanIntent, options: readonly Mobil
  * for an app with its own native code, which Expo Go can't run. Shown but not
  * usable while it can't be checked or the app's Expo version doesn't fit.
  */
+
+/** This Mac is short on memory, so a simulator build there should be the person's choice. */
+function hostMemoryTight(host: MobilePlanFacts["host"]): boolean {
+  return host.memoryStress === "warn" || host.memoryStress === "critical";
+}
+
+const EXPO_PHONE_PREVIEW_STEP = "Start the phone preview and confirm it's ready";
+
+function expoGoPhoneStepLabel(signIn: boolean, username: string | null): string {
+  if (signIn) {
+    return `Expo isn't signed in on this computer, and Expo Go on a real iPhone needs it. First run \`npx expo login --browser\` in the app folder, with Node ${EXPO_NODE_REQUIREMENT} first on PATH: the person finishes in the browser and signs in to Expo Go on the iPhone with the same account. Then start the phone preview and confirm it's ready`;
+  }
+  return username ? `${EXPO_PHONE_PREVIEW_STEP}. Expo Go on the iPhone must be signed in as ${username}` : EXPO_PHONE_PREVIEW_STEP;
+}
 function expoGoPhoneOption(input: {
   facts: MobilePlanFacts;
   laneId: string | null;
@@ -896,13 +918,19 @@ function expoGoPhoneOption(input: {
         : facts.app.dependenciesInstalled === false
           ? { unavailable: "Packages missing", setup: ["Its packages aren’t installed yet.", "Ask me to install them.", "Then ask me again."] }
           : null;
+  // Expo Go on a real iPhone opens a relayed project only when this computer's
+  // Expo CLI and Expo Go share one Expo account. Not signed in here: the
+  // first step signs in (the person finishes it in the browser).
+  const account = facts.host.expoAccount;
+  const signIn = account?.signedIn === false;
+  const sameAccount = account?.username ? `Sign in to Expo Go as ${account.username}.` : "Sign in to Expo Go with your Expo account.";
   return {
     id: "expo-go-phone",
     label: preview ? "Your iPhone, with Expo Go" : "Expo Go",
     subtitle: "Scan a code with your iPhone.",
     needs: [
       "Get Expo Go from the App Store. Free.",
-      "Scan the code with your camera.",
+      signIn ? "Sign in to Expo here and in Expo Go." : sameAccount,
       "Runs from your computer while it’s on.",
       preview ? "Changes show up right away." : "It isn’t installed as its own app.",
     ],
@@ -912,8 +940,8 @@ function expoGoPhoneOption(input: {
       subtitle: "Changes show up right away.",
       needs: [
         "Get Expo Go from the App Store. Free.",
+        signIn ? `Sign in to Expo on ${facts.host.platform === "darwin" ? "your Mac" : "your computer"} and Expo Go.` : sameAccount,
         `Runs from ${hostPlace(facts.host)} while it’s on.`,
-        "It isn’t installed as its own app.",
       ],
     },
     eta: "About 1 min",
@@ -927,8 +955,10 @@ function expoGoPhoneOption(input: {
       ...(compatibility && !compatibility.compatible ? [compatibility.reason] : []),
     ],
     ...(off ?? {}),
+    // One daex step, so it runs on the computer the plan chose. Signing in is
+    // part of its label: a step of its own would not go through daex.
     steps: [{
-      label: "Start the phone preview and confirm it's ready",
+      label: expoGoPhoneStepLabel(signIn, account?.username ?? null),
       argv: ["daex", ...(metroOnly ? ["apple", "expo-tunnel-start"] : ["expo", "preview", "--phone"]), ...localFlags, "--text"],
     }],
     prefWrite: { slot: input.slot, value: "expo-go-phone", label: "Expo Go" },
@@ -1393,7 +1423,9 @@ export function resolveMobilePlan(input: {
 
       if (isSavedFreeTarget(savedPref.value, facts.fleet.peers)) {
         const freeOptions = available.filter((o) => o.cost.kind === "free" && !o.cost.requiresSpendConsent);
-        if (freeOptions.length === 1 && freeOptions[0]!.id !== "expo-go-phone") {
+        // A lone free fallback runs on its own, but not onto this Mac while
+        // it is low on memory.
+        if (freeOptions.length === 1 && freeOptions[0]!.id !== "expo-go-phone" && !(freeOptions[0]!.id === "local-mac" && hostMemoryTight(facts.host))) {
           const fallbackFree = freeOptions[0]!;
           return finalize({
             mode: "auto",
@@ -1408,7 +1440,7 @@ export function resolveMobilePlan(input: {
         // Multiple free Macs or ONLY paid Cloud options left -> NEVER auto-spend; ask cleanly!
         return finalize({
           mode: "ask",
-          why: freeOptions.length > 1
+          why: freeOptions.length > 1 || freeOptions[0]?.id === "local-mac"
             ? `${missingName} is offline — pick another Mac to use.`
             : `${missingName} is offline. Use ${BRAND.CLOUD_NAME} credits instead?`,
           options,
@@ -1421,6 +1453,17 @@ export function resolveMobilePlan(input: {
 
     // No saved preference -> obvious free zero-surprise path runs automatically; anything with a real decision or credit cost asks!
     const readyFreeMacs = available.filter((o) => o.id === "local-mac" || o.id.startsWith("peer-mac:"));
+    // This Mac is the obvious pick only while it has room: under memory
+    // pressure a simulator build makes it worse, so the person chooses.
+    if (localReady && hostMemoryTight(facts.host)) {
+      return finalize({
+        mode: "ask",
+        why: `${facts.host.machineName || "This Mac"} is low on memory. Choose where to run your app.`,
+        options,
+        rememberSlot: "sim_target",
+        supportsSpendConsent,
+      });
+    }
     if (localReady) {
       const localOpt = options[0]!;
       return finalize({
@@ -1592,7 +1635,7 @@ export function resolveMobilePlan(input: {
         ...(needsLane ?? noBuilder ?? {}),
         steps: [
           { label: "Check the build before anything is published", argv: [...upload, "--dry-run", "--text"] },
-          { label: "Only after the person approves, create the link", argv: [...upload, "--text"] },
+          { label: "Then create the link (the person's pick of this option is the approval)", argv: [...upload, "--text"] },
         ],
         prefWrite: { slot, value: "appdrop", label: "Install link" },
       });
@@ -2052,7 +2095,7 @@ function receiptAction(intent: MobilePlanIntent, option: MobilePlanOption): stri
  */
 export function buildApplePlanReceiptMetadata(plan: MobilePlan): ApplePlanCardMetadata | null {
   const option = plan.chosen ? plan.options.find((o) => o.id === plan.chosen!.optionId) ?? null : null;
-  if (!option || plan.chosen?.source !== "saved-pref") return null;
+  if (!option || (plan.chosen?.source !== "saved-pref" && plan.chosen?.source !== "auto")) return null;
   const price = option.cost.kind === "credits" ? option.cost.label : null;
   const card = buildApplePlanCardMetadata(plan);
   return {
@@ -2422,6 +2465,28 @@ function sameRoute(a: MobilePlanOption, b: MobilePlanOption): boolean {
 
 /** One open card per chat, lane, intent and app: a re-run joins it and reads its answer. */
 const openPlanAsks = new Map<string, OpenPlanAsk>();
+
+/**
+ * A free pick the person made on this chat's card, by request (same key as
+ * `openPlanAsks`). The same request again soon (the agent planning again
+ * after the step failed) runs that pick instead of asking a second time:
+ * asking again reads as "pick something else" when they only wanted it
+ * fixed. Never a paid pick, a one-change fix or an upload: Ship always asks.
+ */
+const recentPlanPicks = new Map<string, { option: MobilePlanOption; at: number }>();
+
+function rememberRecentPick(askKey: string, intent: MobilePlanIntent, option: MobilePlanOption | null | undefined, at: number): void {
+  if (!askKey || !option || intent === "ship" || option.fixes || option.id === "check-again" || option.id === "stop" || option.cost.requiresSpendConsent) return;
+  recentPlanPicks.set(askKey, { option, at });
+}
+
+/** The recent pick for `askKey`, when this run offers the same route, still ready. */
+function recentPickStillOffered(askKey: string, resolved: TargetedMobilePlan, nowMs: number): MobilePlanOption | null {
+  for (const [key, entry] of recentPlanPicks) if (nowMs - entry.at > APPLE_PLAN_ANSWER_KEEP_MS) recentPlanPicks.delete(key);
+  const stored = recentPlanPicks.get(askKey)?.option;
+  if (!stored) return null;
+  return resolved.options.find((option) => !option.unavailable && sameRoute(option, stored)) ?? null;
+}
 
 /** Each chat's newest `--ask` request, by arrival: probes finish out of order, cards don't. */
 const latestPlanAsk = new Map<string, number>();
@@ -2865,6 +2930,10 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         hasLaneSimulator: hostRaw.hasLaneSimulator === true,
         laneSimulatorUdid: hostRaw.laneSimulatorUdid ?? null,
         detail: hostRaw.detail ?? null,
+        memoryStress: deps.readMemoryStress
+          ? await deps.readMemoryStress().catch(() => null)
+          : null,
+        expoAccount: deps.readExpoAccount?.() ?? null,
       },
       surface: {
         kind: surfaceKind,
@@ -3008,9 +3077,10 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // A pick already made on this request's card is read before anything else.
     const pendingAsk = rawArgs.ask && chatSessionId ? openPlanAsks.get(askKey) : undefined;
 
-    // A remembered choice runs without a card; the chat shows a one-line
-    // receipt with Change. Only for the agent's own --ask run, never a re-check.
-    if (!pendingAsk && rawArgs.ask && resolved.mode === "auto" && resolved.chosen?.source === "saved-pref" && chatSessionId && deps.recordChoiceReceipt) {
+    // A remembered choice, or the obvious free pick, runs without a card; the
+    // chat shows a one-line receipt with Change so the person sees what ran.
+    // Only for the agent's own --ask run, never a re-check.
+    if (!pendingAsk && rawArgs.ask && resolved.mode === "auto" && (resolved.chosen?.source === "saved-pref" || resolved.chosen?.source === "auto") && chatSessionId && deps.recordChoiceReceipt) {
       const receipt = buildApplePlanReceiptMetadata(resolved);
       if (receipt) {
         const picked = receipt.options[0]!;
@@ -3029,6 +3099,11 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     if (!pendingAsk && (!rawArgs.ask || resolved.mode !== "ask" || resolved.options.length === 0)) {
       return resolved;
     }
+
+    // Picked on this chat's card minutes ago and still offered as the same route: run it again, no second card.
+    const again = !pendingAsk && !rawArgs.change && askKey && rawArgs.intent !== "ship"
+      ? recentPickStillOffered(askKey, resolved, now().getTime()) : null;
+    if (again) return { ...resolved, mode: "auto", chosen: { optionId: again.id, source: "user-card", recentPick: true } };
 
     if (!chatSessionId || !deps.requestChatInput || !interactive) {
       return resolved;
@@ -3171,6 +3246,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     if (picked && picked.publishes && !picked.fixes && rawArgs.intent === "ship" && applePlanHasBlockers(resolved)) {
       return { ...resolved, chosen: null, answerWait: { state: "closed", answerableUntil: null, message: "This app isn't ready to upload yet. Nothing ran; fix the open lines first." } };
     }
+    rememberRecentPick(askKey, rawArgs.intent, picked, now().getTime());
     return answered;
   };
 
