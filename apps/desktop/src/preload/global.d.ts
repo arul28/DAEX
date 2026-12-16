@@ -2653,7 +2653,7 @@ declare global {
           ready: (zoomFactor: number) => void;
           setSize: (size: import("../shared/popout").PopoutSize) => void;
           /** The bar's content is this tall, in the page's pixels. */
-          setBarHeight: (height: number) => void;
+          setBarHeight: (height: number, up: boolean) => void;
           close: () => void;
           dock: () => Promise<{ ok: boolean }>;
           openInMain: (open: import("../shared/quickPrompt").QuickPromptOpenInMain) => Promise<{ ok: boolean }>;

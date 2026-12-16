@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HashRouter } from "react-router-dom";
 import { APP_WILL_QUIT_EVENT } from "../../shared/appWillQuit";
-import { POPOUT_COPY, type PopoutTarget, type PopoutWindowState } from "../../shared/popout";
+import { POPOUT_BAR_SIZE, POPOUT_COPY, type PopoutTarget, type PopoutWindowState } from "../../shared/popout";
 import { POPOUT_ROUTE_HASH } from "../../shared/popoutRoute";
 import type { QuickPromptOpenInMain } from "../../shared/quickPrompt";
 import type { OpenProjectBinding, ProjectInfo } from "../../shared/types";
@@ -24,6 +24,9 @@ import { reloadSavedUserPreferences, useAppStore } from "../state/appStore";
 const OWN_PATH = POPOUT_ROUTE_HASH.slice(1);
 /** What the bar has no room for: with one of these open, the chat comes back. */
 const OPEN_LAYER_SELECTOR = "[role='menu']:not(.ade-screen-modes), [role='listbox'], [role='dialog']";
+/** What floats next to the capsule, in the bar's own window, and the space between them. */
+const BAR_FLOAT_SELECTOR = ".ade-popout-float, .ade-popout-toasts";
+const BAR_FLOAT_GAP = 8;
 const ACCOUNT_SYNC = { readsBrainCopy: true } as const;
 
 const bridge = () => window.ade.popout!.window;
@@ -37,41 +40,70 @@ function openInMain(open: QuickPromptOpenInMain): Promise<boolean> {
 }
 
 /**
- * The bar is as tall as what it shows: the header, and under it the prompt box
- * (with a question, or a call's strip) or the screen modes. Watched only while
- * the window is a bar.
+ * The bar is as tall as what it shows: the capsule (a notice over the prompt,
+ * and the prompt's lines), and a menu or a toast that floats next to it. The
+ * rest of the window is see-through. Watched only while the window is a bar.
+ *
+ * What the capsule needs to know about the chat's own prompt box, it reads here
+ * from the page, so the chat pane stays the same in every window: `data-ask`
+ * (a line takes the prompt's place: `needs` an answer, or the `status` of a
+ * chat with no prompt box), and `data-working`.
  */
-function useBarHeight(root: React.RefObject<HTMLDivElement | null>, frame: PopoutFrame): void {
+function useBarShape(root: React.RefObject<HTMLDivElement | null>, frame: PopoutFrame): void {
   const isBar = frame.size === "bar";
   const { setSize } = frame;
   useEffect(() => {
     const page = root.current;
     if (!isBar || !page) return undefined;
-    let observed: Element[] = [];
+    const heightOf = (element: Element) => (element as HTMLElement).offsetHeight;
+    let told = 0;
     const measure = () => {
-      const header = page.querySelector(".ade-popout-header");
-      const below = page.querySelector(".ade-popout-modes") ?? page.querySelector("[data-chat-composer-dock]");
-      if (header && below) bridge().setBarHeight(Math.ceil(header.getBoundingClientRect().height + below.getBoundingClientRect().height));
+      const dock = page.querySelector("[data-chat-composer-dock]");
+      const notice = page.querySelector(".ade-popout-notice");
+      const prompt = dock && !page.dataset.ask ? heightOf(dock) : 0;
+      const capsule = (notice ? heightOf(notice) : 0) + Math.max(POPOUT_BAR_SIZE.height, prompt);
+      const float = Math.max(0, ...[...page.querySelectorAll(BAR_FLOAT_SELECTOR)].map(heightOf));
+      const total = capsule + (float > 0 ? float + BAR_FLOAT_GAP : 0);
+      page.style.setProperty("--bar-height", `${capsule}px`);
+      page.toggleAttribute("data-tall", capsule > POPOUT_BAR_SIZE.height);
+      // At rest the bar may have moved, so each growth looks again which way has room.
+      if (told <= POPOUT_BAR_SIZE.height) {
+        const area = window.screen as Screen & { availTop?: number };
+        const low = window.screenY + window.outerHeight / 2 > (area.availTop ?? 0) + area.availHeight / 2;
+        page.dataset.edge = low ? "low" : "high";
+      }
+      if (total === told) return;
+      told = total;
+      bridge().setBarHeight(total, page.dataset.edge === "low");
     };
+    let observed: Element[] = [];
     const resized = new ResizeObserver(measure);
     const look = () => {
       if (document.querySelector(OPEN_LAYER_SELECTOR)) {
         setSize("chat");
         return;
       }
-      const now = [...page.querySelectorAll("[data-chat-composer-dock], .ade-popout-modes")];
-      if (now.length === observed.length && now.every((element, index) => element === observed[index])) return;
-      resized.disconnect();
-      observed = now;
-      for (const element of now) resized.observe(element);
+      const ask = !page.querySelector("[data-chat-composer-mode]") ? "status"
+        : page.querySelector("[data-chat-composer-banner]") || !page.querySelector(COMPOSER_TEXT_SELECTOR) ? "needs"
+          : null;
+      if (ask) page.dataset.ask = ask;
+      else delete page.dataset.ask;
+      page.toggleAttribute("data-working", page.querySelector("[aria-label='Stop active turn']") != null);
+      const now = [...page.querySelectorAll(`[data-chat-composer-dock], .ade-popout-notice, ${BAR_FLOAT_SELECTOR}`)];
+      if (now.length !== observed.length || now.some((element, index) => element !== observed[index])) {
+        resized.disconnect();
+        observed = now;
+        for (const element of now) resized.observe(element);
+      }
       measure();
     };
     const changed = new MutationObserver(look);
-    changed.observe(document.body, { childList: true, subtree: true });
+    changed.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label"] });
     look();
     return () => {
       changed.disconnect();
       resized.disconnect();
+      for (const name of ["data-ask", "data-working", "data-tall", "data-edge"]) page.removeAttribute(name);
     };
   }, [isBar, root, setSize]);
 }
@@ -160,7 +192,7 @@ function PopoutWindow({ initial }: { initial: PopoutWindowState }) {
     });
   }, []);
   const frame = useMemo<PopoutFrame>(() => ({ size, setSize, dock, close: () => bridge().close() }), [dock, setSize, size]);
-  useBarHeight(rootRef, frame);
+  useBarShape(rootRef, frame);
 
   useEffect(() => {
     const focusBox = () => {
@@ -191,8 +223,8 @@ function PopoutWindow({ initial }: { initial: PopoutWindowState }) {
         {target.kind === "scout" ? <BotPage botId={target.botId} settings={false} section={null} />
           : target.kind === "personal" ? <PersonalChat target={target} />
             : <ProjectChat target={target} />}
+        <div className="ade-popout-toasts"><ToastStack /></div>
       </div>
-      <ToastStack />
     </PopoutFrameContext.Provider>
   );
 }

@@ -11681,7 +11681,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
             const now = state();
             if (now) for (const listener of stateListeners) listener(now);
           },
-          setBarHeight: (height: number) => { document.documentElement.dataset.mockBarHeight = String(height); },
+          setBarHeight: (height: number, up: boolean) => {
+            document.documentElement.dataset.mockBarHeight = String(height);
+            document.documentElement.dataset.mockBarUp = String(up);
+          },
           close: () => window.close(),
           dock: async () => ({ ok: true }),
           openInMain: async () => ({ ok: true }),

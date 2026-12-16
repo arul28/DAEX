@@ -6,7 +6,7 @@ import { AnchoredMenu } from "../ui/AnchoredMenu";
 import { SCREEN_CONTROL_NAME, SCREEN_MODE_INFO, screenPhaseLine, screenTone } from "./screenControlCopy";
 import "./screenControl.css";
 
-/** The five modes. The pill shows it as a menu; the collapsed bar shows it in its own window. */
+/** The five modes: the pill's menu, and the menu of a collapsed window. */
 export function ScreenControlModes({ state, onPick }: { state: ScreenControlState | null; onPick: (mode: ScreenControlMode) => void }) {
   const shown = screenControlShownMode(state);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -61,8 +61,7 @@ export function ScreenControlModes({ state, onPick }: { state: ScreenControlStat
 
 /**
  * Screen control in a Scout's header. `open` belongs to the page, because the
- * Scout's `⋯` menu opens it too. With `inline`, the page draws the modes
- * itself (the collapsed bar, where a floating menu has no room).
+ * Scout's `⋯` menu opens it too.
  */
 export function ScreenControlPill({
   state,
@@ -70,14 +69,12 @@ export function ScreenControlPill({
   open,
   onOpenChange,
   onPick,
-  inline = false,
 }: {
   state: ScreenControlState | null;
   blockedReason: string | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onPick: (mode: ScreenControlMode) => void;
-  inline?: boolean;
 }) {
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const mode = screenControlShownMode(state);
@@ -105,25 +102,23 @@ export function ScreenControlPill({
         <span className="ade-screen-pill-label">{blocked ? "Screen" : SCREEN_MODE_INFO[mode].pill}</span>
         <CaretDown size={9} weight="bold" aria-hidden />
       </button>
-      {inline ? null : (
-        <AnchoredMenu
-          open={open && !blocked}
-          anchorRef={buttonRef}
-          onClose={() => onOpenChange(false)}
-          placement="bottom-end"
-          className="ade-liquid-glass ade-liquid-glass-menu ade-screen-menu"
-          remeasureKey={line}
-        >
-          <ScreenControlModes
-            state={state}
-            onPick={(next) => {
-              onOpenChange(false);
-              onPick(next);
-              buttonRef.current?.focus();
-            }}
-          />
-        </AnchoredMenu>
-      )}
+      <AnchoredMenu
+        open={open && !blocked}
+        anchorRef={buttonRef}
+        onClose={() => onOpenChange(false)}
+        placement="bottom-end"
+        className="ade-liquid-glass ade-liquid-glass-menu ade-screen-menu"
+        remeasureKey={line}
+      >
+        <ScreenControlModes
+          state={state}
+          onPick={(next) => {
+            onOpenChange(false);
+            onPick(next);
+            buttonRef.current?.focus();
+          }}
+        />
+      </AnchoredMenu>
     </>
   );
 }

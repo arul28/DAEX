@@ -23,9 +23,26 @@ its window already. A side chat and a shared lane's guest chat have no item.
 ## Two sizes
 
 - **Chat** (380 × 480 to start): the conversation and the prompt box.
-- **Bar** (380 × 84): the header and the prompt box on one row. It grows for a
-  second line, a question, a call's strip or the screen modes. A menu that has
-  no room opens the chat size.
+- **Bar** (380 × 54): one capsule. At the left is the Scout's face, or a handle
+  for other chats. In the middle is the prompt, with no box of its own. At the
+  right are the call, dictation, stop and send buttons, then Show the chat and
+  Close. The text grows to four lines (114) and then scrolls.
+
+The bar shows more only when the person needs it:
+
+| State | What the bar shows |
+|---|---|
+| The chat works | A dot in place of the handle, a light along the lower edge, the stop button. |
+| The chat needs an answer | An amber edge and "Needs your answer" in place of the prompt. A click shows the chat. |
+| Screen control is on | The edge and the dot on the face have the mode's colour. A click on the face opens the modes. |
+| The Scout waits for an approval on the screen | An amber line over the prompt, with Stop. |
+| The person has the screen | A crimson line over the prompt, with Resume and Stop. |
+| A call | The call's strip in place of the prompt: the level, mute, end. |
+
+The modes, the bar's own menu (right-click: Show the chat, Back to DAEX, Close)
+and a message float next to the capsule. The window grows for them, up when the
+bar is in the lower half of the display. A menu that has no room opens the chat
+size.
 
 The same React tree stays mounted in both sizes (the bar hides the conversation
 with CSS, `renderer/popout/popout.css`), so a call or a dictation continues. The
@@ -65,6 +82,14 @@ another app, that app keeps the keyboard.
 - A pop-out is not a project window. Main never picks it to show something in
   (`adeWindows()` leaves it out). Its window session is a copy of the project
   window's.
+- The window is see-through, and the page draws its shape: the chat size clips
+  the `body`, so a dialog's scrim keeps the round corners, and the bar has a
+  capsule with nothing around it. A part that fills the whole window shows
+  square corners. Only a Mac gets the system's shadow; elsewhere the system
+  draws it around the window's rectangle.
+- `useBarShape` (`PopoutWindow.tsx`) reads the prompt box from the page and
+  tells main the height. The page also says which edge stays, because it draws
+  the capsule on that edge.
 - A page around a chat pane that is not a Work chat names its chat with
   `ChatHostContext`. Without it, the pane offers nothing.
 - The bar's CSS names parts of the prompt box by their `data-` attributes and

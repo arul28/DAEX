@@ -1,25 +1,27 @@
 import { useEffect, type ReactNode } from "react";
-import { ArrowLineDownLeft, ArrowsOutSimple, Minus, X } from "@phosphor-icons/react";
+import { ArrowLineDownLeft, Minus, X } from "@phosphor-icons/react";
 import { POPOUT_COPY } from "../../../shared/popout";
+import { PopoutBar, type PopoutBarParts } from "./PopoutBar";
 import type { PopoutFrame } from "./popoutChats";
 
 /**
- * The one header of a popped-out window, in both sizes. It moves the window.
- * `children`: what this chat adds before the window's own buttons (a Scout's
- * Screen pill).
+ * The one header of a popped-out window. It moves the window. In the bar it is
+ * the capsule itself (`PopoutBar`). `children`: what this chat adds before the
+ * window's own buttons (a Scout's Screen pill); `bar`: what it adds there.
  */
-export function PopoutHeader({ frame, title, status, leading, children }: {
+export function PopoutHeader({ frame, title, status, leading, bar, children }: {
   frame: PopoutFrame;
   title: string;
   status: string | null;
   leading?: ReactNode;
+  bar?: PopoutBarParts;
   children?: ReactNode;
 }) {
   // The taskbar and the window list name it after its chat.
   useEffect(() => {
     document.title = title;
   }, [title]);
-  const bar = frame.size === "bar";
+  if (frame.size === "bar") return <PopoutBar frame={frame} title={title} status={status} {...bar} />;
   return (
     <header className="ade-popout-header" data-testid="popout-header">
       {leading}
@@ -32,12 +34,12 @@ export function PopoutHeader({ frame, title, status, leading, children }: {
         <button
           type="button"
           className="kit-icon-btn ade-popout-btn"
-          aria-label={bar ? POPOUT_COPY.expand : POPOUT_COPY.collapse}
-          title={bar ? POPOUT_COPY.expand : POPOUT_COPY.collapse}
-          onClick={() => frame.setSize(bar ? "chat" : "bar")}
+          aria-label={POPOUT_COPY.collapse}
+          title={POPOUT_COPY.collapse}
+          onClick={() => frame.setSize("bar")}
           data-testid="popout-size"
         >
-          {bar ? <ArrowsOutSimple size={13} aria-hidden /> : <Minus size={13} aria-hidden />}
+          <Minus size={13} aria-hidden />
         </button>
         <button
           type="button"

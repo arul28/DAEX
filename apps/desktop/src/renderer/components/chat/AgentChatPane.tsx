@@ -451,6 +451,7 @@ import { readWorkflowToolCallPlan, type ChatWorkflowScriptPlan } from "../../../
 import { attachedShellNestParentId } from "../../../shared/sessionSpawnNesting";
 import { deriveChatSubagentSnapshotsIncremental, deriveTurnDiffSummaries, mergeManagedScheduledWorkSnapshots, sameTurnDiffSummaries, type ChatSubagentDerivation } from "./chatExecutionSummary";
 import { chatTaskListProgress, deriveChatTaskList } from "../../../shared/chatTaskList";
+import { usePopoutFrame } from "../popout/popoutChats";
 import { useChatPopout } from "../popout/useChatPopout";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane, takeChatActionsPaneRequest } from "./chatActionsPaneRequests";
@@ -9753,7 +9754,10 @@ function AgentChatPaneContent({
   const defaultMessagePlaceholder = isWorkCliLaunchDraft
     ? `Prompt to start the ${resolveAssistantLabel(selectedModelDesc, null) === "Assistant" ? "agent" : resolveAssistantLabel(selectedModelDesc, null)} CLI…`
     : "Type to vibecode...";
-  const messagePlaceholder = presentation?.messagePlaceholder?.trim() || defaultMessagePlaceholder;
+  const popoutSize = usePopoutFrame()?.size ?? null;
+  const messagePlaceholder = presentation?.messagePlaceholder?.trim()
+    // The collapsed window has no other place for the chat's name.
+    || (popoutSize === "bar" ? `Message ${resolvedTitle}…` : defaultMessagePlaceholder);
   // After a move, say where a message will go before it is typed.
   const sendsElsewhereTo = crossMachineSendsElsewhere(selectedSession?.crossMachineHandoff)?.targetMachineName ?? null;
   const effectiveMessagePlaceholder = projectTransitionBlocksChat
@@ -25436,7 +25440,7 @@ function AgentChatPaneContent({
       title={popoutAction.isOpen ? "Bring this chat's own window forward" : "Open this chat in a small window that stays over your other apps"}
       icon={<ArrowUpRight size={12} weight="bold" className="shrink-0 text-fg/55" aria-hidden />}
       label={popoutAction.label}
-      status={null}
+      status={popoutAction.isOpen ? "Open" : "Mini window"}
     />
   ) : null;
   const goalFooterRow = selectedGoalControls && selectedSession && selectedSession.sessionId === renderedSessionId && !chatGoalIsLive(selectedChatGoal) ? (

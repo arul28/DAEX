@@ -22,16 +22,16 @@ export type PopoutTarget =
   | { kind: "scout"; botId: BotId; title: string }
   | { kind: "personal"; sessionId: string; machineId: string; machineName: string | null; title: string };
 
-/** `chat`: the conversation and the prompt box. `bar`: one strip with the prompt box alone. */
+/** `chat`: the conversation and the prompt box. `bar`: one capsule with the prompt alone. */
 export type PopoutSize = "chat" | "bar";
 
 /** The two sizes as a new window opens, in the page's own pixels (main multiplies by the zoom). */
 export const POPOUT_CHAT_SIZE = { width: 380, height: 480 } as const;
-export const POPOUT_BAR_SIZE = { width: 380, height: 84 } as const;
+export const POPOUT_BAR_SIZE = { width: 380, height: 54 } as const;
 export const POPOUT_MIN_WIDTH = 320;
 export const POPOUT_MIN_CHAT_HEIGHT = 320;
-/** The bar grows this far for its own menu or a voice call's strip. */
-export const POPOUT_BAR_MAX_HEIGHT = 360;
+/** The bar's window grows this far, for more lines of text or a menu over the capsule. */
+export const POPOUT_BAR_MAX_HEIGHT = 480;
 
 /** What the window's page reads when it starts, and hears on each change. */
 export type PopoutWindowState = { target: PopoutTarget; size: PopoutSize };

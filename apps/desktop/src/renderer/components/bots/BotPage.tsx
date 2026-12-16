@@ -34,7 +34,7 @@ import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
 import type { WorkToolShowSurface } from "../../../shared/types/workToolShow";
 import { ChatHostContext, usePopoutFrame } from "../popout/popoutChats";
 import { PopoutHeader } from "../popout/PopoutHeader";
-import { ScoutBarModes, ScoutHeaderControls, ScoutScreenPill, useScoutWindow, type ScoutWindow } from "../popout/ScoutWindowControls";
+import { ScoutHeaderControls, ScoutScreenPill, useScoutBar, useScoutWindow, type ScoutWindow } from "../popout/ScoutWindowControls";
 import "../cto/ctoPage.css";
 
 /** What a scout's Computer tab shows when a card's Take over asks for it. */
@@ -426,6 +426,9 @@ function BotPageBody({
     [bot.look, bot.name, sessionId],
   );
 
+  const popoutFace = <BotAvatar look={bot.look} size={24} state={avatarState} playKey={oneShot.key} offline={home.offline} playbackGroup="bot-header" />;
+  const scoutBar = useScoutBar(scoutWindow, bot.name, popoutFace);
+
   const stage = (() => {
     if (home.kind === "none") {
       return (
@@ -511,17 +514,15 @@ function BotPageBody({
         <div ref={pageRef} className="ade-cto-page" style={{ "--cto-accent": accent } as React.CSSProperties} data-testid="bot-page" data-bot-id={botId} data-tone={frame ? scoutWindow.tone : undefined}>
           <div className="ade-cto-main">
             {frame ? (
-              <>
-                <PopoutHeader
-                  frame={frame}
-                  title={bot.name}
-                  status={statusPhrase}
-                  leading={<BotAvatar look={bot.look} size={22} state={avatarState} playKey={oneShot.key} offline={home.offline} playbackGroup="bot-header" />}
-                >
-                  <ScoutScreenPill scout={scoutWindow} />
-                </PopoutHeader>
-                <ScoutBarModes scout={scoutWindow} />
-              </>
+              <PopoutHeader
+                frame={frame}
+                title={bot.name}
+                status={statusPhrase}
+                leading={popoutFace}
+                bar={scoutBar}
+              >
+                <ScoutScreenPill scout={scoutWindow} />
+              </PopoutHeader>
             ) : <BotHeaderPill
               bot={bot}
               home={home}

@@ -8408,7 +8408,7 @@ const adeBridge = {
       },
       ready: (zoomFactor: number): void => ipcRenderer.send(IPC.popoutReady, zoomFactor),
       setSize: (size: import("../shared/popout").PopoutSize): void => ipcRenderer.send(IPC.popoutSetSize, size),
-      setBarHeight: (height: number): void => ipcRenderer.send(IPC.popoutSetBarHeight, height),
+      setBarHeight: (height: number, up: boolean): void => ipcRenderer.send(IPC.popoutSetBarHeight, height, up),
       close: (): void => ipcRenderer.send(IPC.popoutClose),
       dock: bindInvoke<{ ok: boolean }>(IPC.popoutDock),
       openInMain: bindInvokeWithArg<import("../shared/quickPrompt").QuickPromptOpenInMain, { ok: boolean }>(IPC.popoutOpenInMain),

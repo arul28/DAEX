@@ -34,7 +34,7 @@ export function CtoGreeting({
         <CtoAvatar look={look} state="idle" size={96} motion="live" title={name} />
       </div>
       <div className="ade-cto-welcome-title">Hey, I'm {name}</div>
-      <p className="ade-cto-status-word">
+      <p className="ade-cto-status-word ade-cto-greeting-line">
         <span>Ask me anything, or give me something to do on a schedule.</span>
       </p>
       <div className="ade-cto-greeting-starters">

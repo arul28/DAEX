@@ -1,12 +1,14 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { ArrowUpRight, Monitor } from "@phosphor-icons/react";
 import type { PopoutTarget } from "../../../shared/popout";
 import type { BotId } from "../../../shared/types/bots";
+import { screenControlShownMode } from "../../../shared/types/screenControl";
 import type { BotHomeView } from "../bots/botHome";
 import { ScreenControlModes, ScreenControlPill } from "../screenControl/ScreenControlPill";
-import { SCREEN_CONTROL_NAME, screenControlBlockedReason, screenTone, type ScreenTone } from "../screenControl/screenControlCopy";
+import { SCREEN_CONTROL_NAME, SCREEN_MODE_INFO, screenControlBlockedReason, screenTone, type ScreenTone } from "../screenControl/screenControlCopy";
 import { useScreenControl, type ScreenControlHandle } from "../screenControl/useScreenControl";
-import { usePopoutAction, usePopoutFrame, type ChatHost, type ChatHostMenuItem } from "./popoutChats";
+import { PopoutBarMenu, type PopoutBarParts, type PopoutNotice } from "./PopoutBar";
+import { usePopoutAction, type ChatHost, type ChatHostMenuItem } from "./popoutChats";
 
 export type ScoutWindow = {
   /** For `ChatHostContext` around the Scout's chat pane. */
@@ -47,7 +49,6 @@ export function useScoutWindow(scout: { id: BotId; name: string } | null, home: 
 
 /** The Screen pill, in a Scout's header and in its own window's header. */
 export function ScoutScreenPill({ scout }: { scout: ScoutWindow }) {
-  const bar = usePopoutFrame()?.size === "bar";
   return (
     <ScreenControlPill
       state={scout.screen.state}
@@ -55,30 +56,58 @@ export function ScoutScreenPill({ scout }: { scout: ScoutWindow }) {
       open={scout.screenOpen}
       onOpenChange={scout.setScreenOpen}
       onPick={scout.screen.pick}
-      inline={bar}
     />
   );
 }
 
-/** The modes in the collapsed bar's own window, under its header; a floating menu has no room there. */
-export function ScoutBarModes({ scout }: { scout: ScoutWindow }) {
-  const bar = usePopoutFrame()?.size === "bar";
-  const { screen, setScreenOpen } = scout;
-  const pick = useCallback((mode: Parameters<ScreenControlHandle["pick"]>[0]) => {
-    setScreenOpen(false);
-    screen.pick(mode);
-  }, [screen, setScreenOpen]);
-  if (!bar || !scout.screenOpen || scout.blockedReason) return null;
-  return (
-    <div
-      className="ade-popout-modes"
-      onKeyDown={(event) => {
-        if (event.key === "Escape") setScreenOpen(false);
-      }}
-    >
-      <ScreenControlModes state={screen.state} onPick={pick} />
-    </div>
-  );
+/** What the collapsed window says over the prompt while the Scout's work on the screen waits for the person. */
+function screenNotice({ screen, blockedReason }: ScoutWindow): PopoutNotice | null {
+  const { state, pick } = screen;
+  if (!state || blockedReason) return null;
+  const mode = screenControlShownMode(state);
+  const stop = { label: "Stop", run: () => pick("off") };
+  if (state.problem) return { text: state.problem, actions: [{ label: "Try again", run: () => pick(mode) }] };
+  // A pick says that the person is here, so it also gives the screen back.
+  if (state.phase === "takeover") return { text: "Paused. You're in control.", actions: [{ label: "Resume", run: () => pick(mode) }, stop] };
+  if (state.phase === "review") return { text: "Needs your approval on the screen", actions: [stop] };
+  return null;
+}
+
+/** A Scout's parts of the collapsed window: its face with a dot for the screen mode, which opens the modes. */
+export function useScoutBar(scout: ScoutWindow, name: string, face: ReactNode): PopoutBarParts {
+  const { screen, blockedReason, screenOpen, setScreenOpen } = scout;
+  const close = useCallback(() => setScreenOpen(false), [setScreenOpen]);
+  if (blockedReason) return { lead: face };
+  const mode = SCREEN_MODE_INFO[screenControlShownMode(screen.state)].label;
+  return {
+    lead: (
+      <button
+        type="button"
+        className="ade-popout-face"
+        aria-haspopup="menu"
+        aria-expanded={screenOpen}
+        aria-label={`${name}. ${SCREEN_CONTROL_NAME}: ${mode}`}
+        title={`${name}\n${SCREEN_CONTROL_NAME}: ${mode}`}
+        onClick={() => setScreenOpen(!screenOpen)}
+        data-testid="screen-control-face"
+      >
+        {face}
+        <span className="ade-popout-dot" aria-hidden />
+      </button>
+    ),
+    notice: screenNotice(scout),
+    menu: screenOpen ? (
+      <PopoutBarMenu label={SCREEN_CONTROL_NAME} onClose={close}>
+        <ScreenControlModes
+          state={screen.state}
+          onPick={(next) => {
+            close();
+            screen.pick(next);
+          }}
+        />
+      </PopoutBarMenu>
+    ) : null,
+  };
 }
 
 /** What a Scout's header adds before its panel and settings buttons. `hasScout`: this header shows a Scout, not a plain chat. */

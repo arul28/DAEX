@@ -130,9 +130,9 @@ export function registerPopout(args: {
     logger.warn("ipc.untrusted_sender", { channel });
     return false;
   };
-  const popoutOn = (channel: string, listener: (webContentsId: number, input: unknown) => void): void => {
-    ipcMain.on(channel, (event, input: unknown) => {
-      if (fromPopout(event, channel)) listener(event.sender.id, input);
+  const popoutOn = (channel: string, listener: (webContentsId: number, input: unknown, more: unknown) => void): void => {
+    ipcMain.on(channel, (event, input: unknown, more: unknown) => {
+      if (fromPopout(event, channel)) listener(event.sender.id, input, more);
     });
   };
   ipcMain.handle(IPC.popoutGetState, (event): PopoutWindowState | null => controller.stateOf(event.sender.id));
@@ -140,8 +140,8 @@ export function registerPopout(args: {
   popoutOn(IPC.popoutSetSize, (id, size) => {
     if (size === "chat" || size === "bar") controller.setSize(id, size);
   });
-  popoutOn(IPC.popoutSetBarHeight, (id, height) => {
-    if (typeof height === "number") controller.setBarHeight(id, height);
+  popoutOn(IPC.popoutSetBarHeight, (id, height, up) => {
+    if (typeof height === "number") controller.setBarHeight(id, height, up === true);
   });
   popoutOn(IPC.popoutClose, (id) => controller.close(id));
   ipcMain.handle(IPC.popoutDock, (event) => ({ ok: fromPopout(event, IPC.popoutDock) && controller.dock(event.sender.id) }));

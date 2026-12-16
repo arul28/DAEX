@@ -110,9 +110,14 @@ export function firstBounds(area: Rect, zoom: number, others: number): Rect {
 }
 
 /** The bar in place of the conversation: the same left edge and width, on the edge that the window is nearer to. */
-export function collapsedBounds(chat: Rect, area: Rect, zoom: number, barHeight: number): Rect {
+export function collapsedBounds(
+  chat: Rect,
+  area: Rect,
+  zoom: number,
+  barHeight: number,
+  low = chat.y + chat.height / 2 > area.y + area.height / 2,
+): Rect {
   const height = barHeight * zoom;
-  const low = chat.y + chat.height / 2 > area.y + area.height / 2;
   return keepInside({ x: chat.x, y: low ? chat.y + chat.height - height : chat.y, width: chat.width, height }, area);
 }
 
@@ -220,15 +225,18 @@ export function createPopoutController(deps: PopoutControllerDeps) {
     deps.log("popout.sized", { size });
   }
 
-  /** The bar's content changed height: its menu opened, or a call started. */
-  function setBarHeight(webContentsId: number, height: number): void {
+  /**
+   * The bar's content changed height: more lines, or its menu opened. `up`: the
+   * lower edge stays. The page says which, because it draws to that edge.
+   */
+  function setBarHeight(webContentsId: number, height: number, up: boolean): void {
     const entry = ofWebContents(webContentsId);
     if (!entry || entry.size !== "bar" || !Number.isFinite(height)) return;
     const next = Math.round(clamp(height, POPOUT_BAR_SIZE.height, POPOUT_BAR_MAX_HEIGHT));
     if (next === entry.barHeight) return;
     entry.barHeight = next;
     const now = entry.handle.bounds();
-    place(entry, collapsedBounds(now, deps.workArea(now), entry.zoom, next));
+    place(entry, collapsedBounds(now, deps.workArea(now), entry.zoom, next, up));
   }
 
   /** Closes the window and puts its chat back in DAEX. False: no window took it, and this one stays. */

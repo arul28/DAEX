@@ -2,7 +2,6 @@ import { BrowserWindow, type BrowserWindowConstructorOptions, type WebPreference
 import { BRAND } from "../../../shared/brand";
 import type { PopoutWindowState } from "../../../shared/popout";
 import { IPC } from "../../../shared/ipc";
-import { ADE_WINDOW_BACKGROUND_COLOR } from "../../windowAppearance";
 import type { Logger } from "../logging/logger";
 import type { PopoutEvents, PopoutHandle, Rect, SizeLimits } from "./popoutWindowController";
 
@@ -16,6 +15,8 @@ const popoutWindows = new WeakSet<BrowserWindow>();
 
 /** A page that does not answer its close is gone after this. */
 const CLOSE_LIMIT_MS = 2_000;
+/** The page has drawn its new shape after this. */
+const SHAPE_DRAWN_MS = 80;
 
 export function isPopoutWindow(win: BrowserWindow): boolean {
   return popoutWindows.has(win);
@@ -29,8 +30,11 @@ export function isPopoutWindow(win: BrowserWindow): boolean {
  * - Windows and Linux: an ordinary window that stays on top, with its own
  *   taskbar button, so it can be found again.
  *
- * Without a frame, and not see-through: the system still gives it its shadow,
- * its corners and the edges that resize it.
+ * Without a frame and see-through: the page draws the round shape of each
+ * size (`popout.css`), and nothing shows outside it. On a Mac the system's
+ * shadow follows that shape (`invalidateShadow` after each change of it).
+ * Elsewhere the system's shadow and corners follow the window's rectangle, so
+ * the window has neither, and the page's hairline is its edge.
  */
 export function popoutWindowOptions(platform: NodeJS.Platform): BrowserWindowConstructorOptions {
   return {
@@ -43,7 +47,10 @@ export function popoutWindowOptions(platform: NodeJS.Platform): BrowserWindowCon
     fullscreenable: false,
     alwaysOnTop: true,
     title: BRAND.NAME,
-    backgroundColor: ADE_WINDOW_BACKGROUND_COLOR,
+    transparent: true,
+    backgroundColor: "#00000000",
+    roundedCorners: platform === "darwin",
+    hasShadow: platform === "darwin",
     ...(platform === "darwin" ? { type: "panel" } : {}),
   };
 }
@@ -107,6 +114,15 @@ export function createPopoutWindow(args: {
     if (!win.isDestroyed()) win.destroy();
   });
 
+  // The shadow is a picture of the last shape until told, and the page draws the next one a moment later.
+  const reshape = (): void => {
+    if (!mac) return;
+    setTimeout(() => {
+      if (!win.isDestroyed()) win.invalidateShadow();
+    }, SHAPE_DRAWN_MS).unref();
+  };
+  win.on("resize", reshape);
+
   const webContentsId = win.webContents.id;
   const windowId = win.id;
   return {
@@ -120,6 +136,7 @@ export function createPopoutWindow(args: {
       if (win.isMinimized()) win.restore();
       if (mac || !focus) win.showInactive();
       else win.show();
+      reshape();
       if (!focus) return;
       win.focus();
       win.webContents.focus();
