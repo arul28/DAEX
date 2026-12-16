@@ -518,7 +518,7 @@ describe("AgentChatComposer", () => {
     const view = renderControlledComposer({ turnActive: false, draft: "Wire up billing." });
 
     fireEvent.click(screen.getByRole("button", { name: "More composer controls" }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Add secret/ }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Add secret/ }));
     fireEvent.change(screen.getByTestId("add-project-secret-name"), { target: { value: "STRIPE_KEY" } });
     fireEvent.change(screen.getByTestId("project-secret-value"), { target: { value: "sk_live_not_for_chat" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
