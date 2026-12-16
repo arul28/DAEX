@@ -701,6 +701,11 @@ struct WorkModelPickerSheet: View {
       selection = .free
       return
     }
+    // A chat on a DAEX Free Model opens where its row and the day's bar are.
+    if workIsAdeFreeModel(currentModelId), scopedFreeGroups.contains(where: { $0.source == workAdeFreeModelsSource }) {
+      selection = .free
+      return
+    }
     if let activeGroupKey = catalogGroupContaining(modelId: currentModelId) {
       let label = catalog.first(where: { $0.key == activeGroupKey }).map(groupLabel) ?? activeGroupKey
       selection = .providerGroup(key: activeGroupKey, label: label)

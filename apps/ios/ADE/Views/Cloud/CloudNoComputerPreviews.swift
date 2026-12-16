@@ -129,7 +129,7 @@ enum CloudNoComputerPreviews {
     case "duo-cloud-models-ad-current":
       // A chat on a DAEX Free Model: the current-model bar shows its name
       // and tag beside the effort and Fast labels.
-      return AnyView(CloudModelsFixture(catalog: CloudNoComputerFixtureData.freeCatalog, currentModelId: "opencode/ade-free/deepseek-v4.1-flash", currentProvider: "opencode", offersFreeModels: true))
+      return AnyView(CloudModelsFixture(catalog: CloudNoComputerFixtureData.freeCatalog, currentModelId: "opencode/ade-free/deepseek-v4.1-flash-1214", currentProvider: "opencode", offersFreeModels: true))
     case "duo-cloud-lanes":
       return AnyView(CloudLanesFixture())
     case "duo-cloud-new-chat-free":
@@ -168,7 +168,7 @@ enum CloudNoComputerFixtureData {
       {"provider":"claude","label":"Claude","remoteSignIn":"url_paste","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
       {"provider":"codex","label":"Codex","remoteSignIn":"device","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"opencode","label":"OpenCode","remoteSignIn":"api_key","defaultModelId":"opencode/opencode/big-pickle","models":[
-        {"id":"opencode/ade-free/deepseek-v4.1-flash","displayName":"DeepSeek V4.1 Flash 1017","free":{"source":"ade-free","badge":"ad-supported"}},
+        {"id":"opencode/ade-free/deepseek-v4.1-flash-1214","displayName":"DeepSeek V4.1 Flash 1214","free":{"source":"ade-free","badge":"ad-supported"}},
         {"id":"opencode/ade-free/glm-5.3-flash","displayName":"GLM 5.3 Flash","free":{"source":"ade-free","badge":"ad-supported"}},
         {"id":"opencode/opencode/big-pickle","displayName":"Big Pickle","free":{"source":"opencode-zen","badge":"free"}}]}
     ]}
