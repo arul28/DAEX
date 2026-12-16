@@ -440,9 +440,11 @@ does.
   `daex usage turns --group-by trigger --days 7 --text` on each computer
   (or with `--machine <name>`) to see cache reads, writes and output by provider.
   The host checks access again when reading saved labels. Remote viewers can
-  still read ordinary usage, but only the owner's controllers can group by
-  trigger or see labels on recent turns. Rows without attribution count as
-  unknown. The first delivered message sets
+  still read ordinary usage. Only an explicit trigger report on an owner's
+  device includes labels, even on recent turns. MCP connections cannot request
+  this grouping. The host matches the same private account at the start, end
+  and read of a turn. Host override labels stay separate from account labels.
+  Other accounts' labels and rows without attribution count as unknown. The first delivered message sets
   the trigger, such as
   `pr_watch`, `child_report`, `cto_stall_nudge` or `scheduled`. Later steers do
   not shift the cost. `prompt` means no recognized automatic source, `unknown`

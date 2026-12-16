@@ -140,7 +140,7 @@ export type AgentLedgerAccount = {
   currentAccountUserId(): string | null;
   isEnabled(): boolean;
   /** Read the cached entitlement without changing account scope or writing to disk. */
-  cachedEnabled?(): boolean;
+  cachedTriggerScope?(): string | null;
   refreshAccess(force?: boolean): Promise<boolean>;
   record(input: AgentLedgerRecordInput): AgentLedgerRecordResult;
   listSession(sessionId: string): KeptLedgerEntry[];
@@ -918,7 +918,11 @@ export function createAgentLedgerAccount(deps: AgentLedgerAccountDeps): AgentLed
   return {
     currentAccountUserId,
     isEnabled,
-    cachedEnabled: () => state.enabled && !!state.account && deps.accountUserId() === state.account,
+    cachedTriggerScope: () => {
+      if (!state.enabled || !state.account || deps.accountUserId() !== state.account) return null;
+      // A local equality key keeps the DAEX account id out of the usage files.
+      return crypto.createHash("sha256").update("turn-trigger:").update(state.account).digest("hex");
+    },
     refreshAccess,
     record,
     listSession,

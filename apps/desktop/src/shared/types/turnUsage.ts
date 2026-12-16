@@ -36,6 +36,8 @@ export type AdeTurnUsageRecord = {
   turnId: string;
   /** Absent on older rows. A prompt has no recognized automatic trigger. */
   trigger?: TurnUsageTrigger;
+  /** Disk only. Omitted on legacy rows collected under the explicit host override. */
+  triggerScope?: string;
   projectRoot: string | null;
   laneId: string | null;
   surface: string | null;

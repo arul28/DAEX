@@ -3844,6 +3844,23 @@ describe("adeRpcServer", () => {
     expect(deviceDeleteInstalled).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps private trigger reports out of MCP while allowing ordinary usage reads", async () => {
+    const fixture = createRuntime();
+    const getTurnUsageSummary = vi.fn(async () => ({ available: true, turns: 1, rows: [] }));
+    Object.assign(fixture.runtime.usageTrackingService, { getTurnUsageSummary });
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "ade-cli:4243", role: "agent", remoteMcpConnectionId: "conn" },
+      { clientInfo: { name: "ade-cli" } });
+    const read = (params: Record<string, unknown>) => callTool(handler, "run_ade_action", {
+      domain: "usage", action: "getTurnUsageSummary", ...params,
+    });
+    expect((await read({ args: { groupBy: "trigger" } })).isError).toBe(true);
+    expect((await read({ argsList: [{ groupBy: "trigger" }] })).isError).toBe(true);
+    expect(getTurnUsageSummary).not.toHaveBeenCalled();
+    expect((await read({ args: { recent: 1 } })).isError).toBeUndefined();
+    expect(getTurnUsageSummary).toHaveBeenCalledTimes(1);
+  });
+
   // An agent may list lane shares, make a Watch share and stop one; the host
   // service holds it to that. Who is an agent comes from the session.
   it("stamps who calls a lane share action from the session, never from its arguments", async () => {
