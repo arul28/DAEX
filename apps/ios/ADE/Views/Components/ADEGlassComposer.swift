@@ -34,8 +34,9 @@ func workComposerBodyFont(_ traits: UITraitCollection? = nil) -> UIFont {
 /// because some (the chat thread) drive it from their own draft state.
 struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: View, Trailing: View>: View {
   let collapsed: Bool
-  /// Dictation takes over the row: the field and the controls step aside so
-  /// the live waveform (inside `trailing`) can use the width.
+  /// Dictation takes over the card: the field and the controls step aside, and
+  /// the live view (inside `trailing`) shows the draft with the new words after
+  /// it. The unfolded field stays mounted, so it keeps the keyboard.
   var isDictating = false
   /// One quiet line between the field and the controls row, expanded only.
   var hint: String? = nil
@@ -63,11 +64,18 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
         }
         if !(collapsed && isDictating) {
           field()
+            .frame(height: isDictating ? 0 : nil, alignment: .top)
+            .clipped()
+            .opacity(isDictating ? 0 : 1)
+            .allowsHitTesting(!isDictating)
+            .accessibilityHidden(isDictating)
         }
         if collapsed {
           trailing()
         }
       }
+      // A hidden field leaves no gap above the live text.
+      .padding(.bottom, !collapsed && isDictating ? -8 : 0)
 
       if !collapsed {
         if let hint {
@@ -91,9 +99,10 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
         .transition(.opacity)
       }
     }
-    .padding(.leading, collapsed ? 4 : 12)
-    .padding(.trailing, collapsed ? 8 : 12)
-    .padding(.vertical, collapsed ? 2 : 10)
+    .environment(\.dictationReplacesField, true)
+    .padding(.leading, collapsed && !isDictating ? 4 : 12)
+    .padding(.trailing, collapsed && !isDictating ? 8 : 12)
+    .padding(.vertical, collapsed && !isDictating ? 2 : 10)
     .dynamicTypeSize(...workComposerMaxDynamicType)
     .workChatGlass(in: shape)
     // The gesture covers the card's chrome, not just the field, so the swipe
@@ -102,6 +111,8 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
     .simultaneousGesture(
       DragGesture(minimumDistance: 12, coordinateSpace: .local)
         .onEnded { value in
+          // A drag then scrolls the live text.
+          guard !isDictating else { return }
           switch workComposerFoldGesture(translation: value.translation, collapsed: collapsed) {
           case .collapse: onFold(.collapse)
           case .expand: onFold(.expand)

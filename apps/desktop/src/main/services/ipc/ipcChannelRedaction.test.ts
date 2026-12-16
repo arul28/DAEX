@@ -8,6 +8,14 @@ import {
 } from "./ipcChannelRedaction";
 
 describe("ipc channel redaction", () => {
+  it("keeps live dictation audio and interim words out of IPC traces", () => {
+    const audio = new Int16Array([1123, 4234]).buffer;
+    expect(redactIpcArgsForChannel(IPC.transcriptionPreview, [audio])).toEqual(["[redacted]"]);
+    expect(redactIpcResultForChannel(IPC.transcriptionPreview, {
+      raw: "personal speech", cleaned: "Personal speech.",
+    })).toEqual({ raw: "[redacted]", cleaned: "[redacted]" });
+  });
+
   // ADE never reads, stores, or logs a provider credential. When Pi asks for an
   // API key, the user's answer to that prompt IS the credential, and it travels
   // over this channel as an ordinary string — nothing downstream can tell it

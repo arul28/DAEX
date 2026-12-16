@@ -1742,10 +1742,24 @@ export const IPC = {
   databaseCopiesReveal: "ade.databaseCopies.reveal",
   databaseCopiesDelete: "ade.databaseCopies.delete",
   transcriptionTranscribe: "ade.transcription.transcribe",
+  transcriptionPrepare: "ade.transcription.prepare",
+  transcriptionPreview: "ade.transcription.preview",
   transcriptionStatus: "ade.transcription.status",
   transcriptionRequestMicAccess: "ade.transcription.requestMicAccess",
   transcriptionDownloadModel: "ade.transcription.downloadModel",
   transcriptionModelDownloadProgress: "ade.transcription.modelDownloadProgress",
+  /** Renderer → main (invoke): acquire single-desktop dictation ownership for `id`. */
+  transcriptionCaptureClaim: "ade.transcription.capture.claim",
+  /** Owning renderer → main (send): publish minimal capture state or `null` to release. */
+  transcriptionCaptureUpdate: "ade.transcription.capture.update",
+  /** Renderer → main (invoke): read current capture snapshot on subscribe / new window. */
+  transcriptionCaptureGetState: "ade.transcription.capture.getState",
+  /** Main → all windows including owner (send): broadcast minimal capture state or `null`. */
+  transcriptionCaptureState: "ade.transcription.capture.state",
+  /** Any window → main (send): request `focus` / `finish` / `cancel` for an active capture id. */
+  transcriptionCaptureControlRequest: "ade.transcription.capture.controlRequest",
+  /** Main → owning renderer (send): forward validated `focus` / `finish` / `cancel` action. */
+  transcriptionCaptureControl: "ade.transcription.capture.control",
   perfGetConfig: "ade.perf.getConfig",
   perfRecordEvent: "ade.perf.recordEvent",
   perfFinalize: "ade.perf.finalize",

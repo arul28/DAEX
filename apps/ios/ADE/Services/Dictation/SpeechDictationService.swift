@@ -3,16 +3,72 @@ import Foundation
 import Speech
 import SwiftUI
 
+/// The words of the recording in progress. A separate object from the service
+/// so a new word redraws only the live text, never a screen that holds the
+/// dictation controller.
+@MainActor
+final class DictationLiveTranscript: ObservableObject {
+  struct Words: Equatable {
+    /// Finalized words after cleanup: exactly what Done inserts for them.
+    var settled = ""
+    /// The recognizer's current guess for the newest words. It can change.
+    var tentative = ""
+
+    var isEmpty: Bool { settled.isEmpty && tentative.isEmpty }
+  }
+
+  @Published private(set) var words = Words()
+
+  private let glossary: VoiceGlossary
+  private var finalized = ""
+  private var volatile = ""
+
+  init(glossary: VoiceGlossary = .shared) {
+    self.glossary = glossary
+  }
+
+  /// Everything heard. It keeps the newest guess when the recognizer stopped
+  /// before it finalized those words, so an error never drops them.
+  var raw: String {
+    (finalized + volatile).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  func reset() {
+    finalized = ""
+    volatile = ""
+    if !words.isEmpty { words = Words() }
+  }
+
+  /// A final result replaces the guess before it. A guess replaces the last one.
+  func apply(_ text: String, isFinal: Bool) {
+    var next = words
+    if isFinal {
+      finalized += text
+      volatile = ""
+      next.settled = DictationCleanup.clean(
+        finalized,
+        glossary: glossary.forLanguage(DictationLanguage.activeLanguageCode)
+      )
+    } else {
+      volatile = text
+    }
+    let guess = volatile.trimmingCharacters(in: .whitespacesAndNewlines)
+    // Cleanup trims the settled words, so put back the space the recognizer
+    // had between them. Languages without spaces have none to put back.
+    let spaced = volatile.first?.isWhitespace == true || finalized.last?.isWhitespace == true
+    next.tentative = guess.isEmpty ? "" : (spaced && !next.settled.isEmpty ? " " + guess : guess)
+    if next != words { words = next }
+  }
+}
+
 /// On-device dictation capture built on the iOS 26 Speech framework
 /// (`SpeechAnalyzer` + `SpeechTranscriber`), NOT the legacy
 /// `SFSpeechRecognizer` streaming API.
 ///
-/// Flow is **record-then-transcribe**: `start()` begins `AVAudioEngine`
-/// capture and streams buffers into the analyzer; `stop()` finalizes the
-/// analyzer and returns the accumulated transcript. While recording, the
-/// service publishes `isRecording`, `elapsedTime`, and a live `audioLevel`
-/// (RMS from the input tap) so the composer can drive a real-amplitude
-/// waveform and timer.
+/// `start()` opens the microphone first and the recognizer second. Audio from
+/// that gap waits in a stream, so the first words are kept. While recording,
+/// `transcript` shows the words as they are recognized. `stop()` finalizes the
+/// analyzer and returns the full transcript.
 ///
 /// Glossary `contextualTerms` are fed to the analyzer's `AnalysisContext`
 /// (`contextualStrings`) to bias recognition toward ADE/dev vocabulary.
@@ -51,54 +107,52 @@ final class SpeechDictationService: ObservableObject {
   @Published private(set) var authorizationState: AuthorizationState = .notDetermined
   /// Set while locale assets are downloading so the UI can show a spinner.
   @Published private(set) var isPreparing = false
+  /// True after `silenceReminderDelay` without a new word.
+  @Published private(set) var isSilent = false
+
+  /// False once the system stopped the microphone under a recording.
+  var isCapturing: Bool { recording?.engine?.isRunning == true }
+
+  /// The words of the recording in progress.
+  let transcript: DictationLiveTranscript
 
   // MARK: - Availability
 
   /// True whenever on-device transcription is supported on this build/OS.
   /// Gating the mic on this lets older OSes / SDKs hide the affordance entirely
   /// rather than surfacing a broken control.
-  static var isAvailable: Bool {
-    if #available(iOS 26.0, *) {
-      return true
-    }
-    return false
-  }
+  static var isAvailable: Bool { true }
 
   // MARK: - Private speech/audio state
 
-  private let glossary: VoiceGlossary
-  /// Made again for every recording (`startIOS26`): an engine keeps the input
-  /// format it first read, and once the mic's sample rate moved (AirPods, the
-  /// keyboard's own dictation, a call) installing a tap with it throws an
-  /// Objective-C exception that kills the app (ADE-IOS-3B).
-  private var audioEngine = AVAudioEngine()
+  /// A long pause to think is normal; a forgotten recording is longer.
+  private static let silenceReminderDelay: TimeInterval = 8
 
-  #if compiler(>=6.0)
-  // iOS 26 Speech analyzer pieces are only referenced under availability.
-  @available(iOS 26.0, *)
-  private final class AnalyzerBox {
+  /// A tap buffer on its way to the recognizer. The tap copies it, and only
+  /// the analyzer's input sequence reads the copy.
+  private struct CapturedAudio: @unchecked Sendable {
+    let buffer: AVAudioPCMBuffer
+  }
+
+  /// One recording's engine and recognizer. Each start makes its own, so the
+  /// end of one recording can never stop the next one.
+  @MainActor
+  private final class Recording {
+    /// Made again for every capture: an engine keeps the input format it first
+    /// read, and once the mic's sample rate moved (AirPods, the keyboard's own
+    /// dictation, a call) installing a tap with it throws an Objective-C
+    /// exception that kills the app (ADE-IOS-3B).
+    var engine: AVAudioEngine?
+    var audio: AsyncStream<CapturedAudio>.Continuation?
     var analyzer: SpeechAnalyzer?
-    var transcriber: SpeechTranscriber?
-    var inputBuilder: AsyncStream<AnalyzerInput>.Continuation?
-    var analyzerFormat: AVAudioFormat?
-    var recognizerTask: Task<Void, Never>?
-    let converter = DictationBufferConverter()
-    var finalizedTranscript = ""
+    var results: Task<Void, Never>?
   }
-  private var analyzerBoxStorage: AnyObject?
 
-  @available(iOS 26.0, *)
-  private var box: AnalyzerBox {
-    if let existing = analyzerBoxStorage as? AnalyzerBox { return existing }
-    let created = AnalyzerBox()
-    analyzerBoxStorage = created
-    return created
-  }
-  #endif
-
+  private let glossary: VoiceGlossary
+  private var recording: Recording?
   private var timerTask: Task<Void, Never>?
-  private var startDate: Date?
   private var startGeneration = 0
+  private var lastWordAt = Date()
 
   /// Exponential moving average of the raw RMS level. Smooths the per-buffer
   /// amplitude so the published `audioLevel` rises/falls without spiky jumps,
@@ -109,6 +163,7 @@ final class SpeechDictationService: ObservableObject {
 
   init(glossary: VoiceGlossary = .shared) {
     self.glossary = glossary
+    self.transcript = DictationLiveTranscript(glossary: glossary)
     self.authorizationState = Self.currentAuthorizationState()
   }
 
@@ -154,6 +209,7 @@ final class SpeechDictationService: ObservableObject {
     startGeneration += 1
     let generation = startGeneration
     isStarting = true
+    transcript.reset()
     defer {
       if startGeneration == generation {
         isStarting = false
@@ -166,100 +222,97 @@ final class SpeechDictationService: ObservableObject {
       guard granted else { throw DictationError.notAuthorized }
     }
 
-    if #available(iOS 26.0, *) {
-      do {
-        try await startIOS26(generation: generation)
-        try checkStartStillCurrent(generation)
-      } catch {
-        // Capture may have partially started (audio session active, input tap
-        // installed, analyzer running) before the throw — tear it all down so a
-        // failed start doesn't leak the audio session/engine/analyzer tasks.
-        // Mirrors cancel()'s teardown; cancelIOS26() is optional-chained and
-        // safe on a partially-configured analyzer box.
-        audioEngine.inputNode.removeTap(onBus: 0)
-        if audioEngine.isRunning {
-          audioEngine.stop()
-        }
-        deactivateAudioSession()
-        await cancelIOS26()
-        throw error
+    let recording = Recording()
+    self.recording = recording
+    do {
+      try await begin(recording, generation: generation)
+    } catch {
+      // `cancel()` already released a start it ended, and a newer start may
+      // own the audio session by now. Release only what this start still owns.
+      if self.recording === recording {
+        discard(recording)
       }
-    } else {
-      throw DictationError.transcriptionUnavailable
+      throw error
     }
-
     isRecording = true
-    startDate = Date()
-    elapsedTime = 0
-    startTimer()
   }
 
   /// Stop capture, finalize transcription, and return the full raw transcript.
   /// Safe to call when not recording (returns an empty string).
   @discardableResult
   func stop() async -> String {
-    guard isRecording else { return "" }
+    guard isRecording, let recording else { return "" }
     isRecording = false
-    stopTimer()
-    audioLevel = 0
-    smoothedLevel = 0
+    resetMeters()
+    endCapture(recording)
 
-    audioEngine.inputNode.removeTap(onBus: 0)
-    if audioEngine.isRunning {
-      audioEngine.stop()
+    do {
+      try await recording.analyzer?.finalizeAndFinishThroughEndOfInput()
+    } catch {
+      // Ends the results stream, so the wait below always returns.
+      await recording.analyzer?.cancelAndFinishNow()
     }
-
-    if #available(iOS 26.0, *) {
-      let transcript = await finishIOS26()
-      deactivateAudioSession()
-      return transcript
-    }
-    deactivateAudioSession()
-    return ""
+    // Wait for the results to drain so the last words are in the transcript.
+    await recording.results?.value
+    self.recording = nil
+    return transcript.raw
   }
 
-  /// Cancel the current recording without producing a transcript.
-  func cancel() async {
+  /// Cancel the current recording without producing a transcript. Everything
+  /// but the recognizer's own shutdown is done on return, so a new recording
+  /// can start at once.
+  func cancel() {
     guard isRecording || isStarting || isPreparing else { return }
     startGeneration += 1
+    isRecording = false
     isStarting = false
     isPreparing = false
-    isRecording = false
-    stopTimer()
     elapsedTime = 0
-    audioLevel = 0
-    smoothedLevel = 0
-
-    audioEngine.inputNode.removeTap(onBus: 0)
-    if audioEngine.isRunning {
-      audioEngine.stop()
+    resetMeters()
+    if let recording {
+      discard(recording)
     }
+    transcript.reset()
+  }
 
-    if #available(iOS 26.0, *) {
-      await cancelIOS26()
+  /// Release a recording whose words are not wanted.
+  private func discard(_ recording: Recording) {
+    self.recording = nil
+    resetMeters()
+    endCapture(recording)
+    recording.results?.cancel()
+    if let analyzer = recording.analyzer {
+      Task { await analyzer.cancelAndFinishNow() }
     }
-    deactivateAudioSession()
   }
 
   // MARK: - Timer
 
-  private func startTimer() {
+  /// Counts the recording's time and notices when no new word has come for a
+  /// while. Words are the signal, not loudness: a noisy room is never quiet.
+  private func startTimer(from start: Date) {
     timerTask?.cancel()
+    lastWordAt = start
+    elapsedTime = 0
+    isSilent = false
     timerTask = Task { [weak self] in
       while !Task.isCancelled {
         try? await Task.sleep(nanoseconds: 200_000_000)
-        guard let self, let start = await self.startDate else { continue }
-        await MainActor.run {
-          self.elapsedTime = Date().timeIntervalSince(start)
-        }
+        guard !Task.isCancelled, let self else { return }
+        let now = Date()
+        self.elapsedTime = now.timeIntervalSince(start)
+        let silent = self.isRecording && now.timeIntervalSince(self.lastWordAt) >= Self.silenceReminderDelay
+        if silent != self.isSilent { self.isSilent = silent }
       }
     }
   }
 
-  private func stopTimer() {
+  private func resetMeters() {
     timerTask?.cancel()
     timerTask = nil
-    startDate = nil
+    isSilent = false
+    audioLevel = 0
+    smoothedLevel = 0
   }
 
   // MARK: - Audio session
@@ -323,41 +376,43 @@ final class SpeechDictationService: ObservableObject {
     audioLevel = smoothedLevel
   }
 
-  // MARK: - iOS 26 SpeechAnalyzer implementation
+  // MARK: - SpeechAnalyzer implementation
 
-  @available(iOS 26.0, *)
-  private func startIOS26(generation: Int) async throws {
-    let box = self.box
-    box.finalizedTranscript = ""
+  private func begin(_ recording: Recording, generation: Int) async throws {
+    var audio = try startCapture(recording)
+    startTimer(from: Date())
 
     let locale = await DictationLanguage.resolvedLocale()
     try checkStartStillCurrent(generation)
     DictationLanguage.noteActiveLocale(locale)
-    let transcriber = SpeechTranscriber(
-      locale: locale,
-      transcriptionOptions: [],
-      reportingOptions: [.volatileResults],
-      attributeOptions: []
-    )
-    box.transcriber = transcriber
+    let transcriber = SpeechTranscriber(locale: locale, preset: .progressiveTranscription)
+
+    do {
+      if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+        try checkStartStillCurrent(generation)
+        // A download can take minutes. Close the mic for it, then listen again
+        // from the moment the language is ready.
+        endCapture(recording)
+        resetMeters()
+        elapsedTime = 0
+        isPreparing = true
+        try await request.downloadAndInstall()
+        try checkStartStillCurrent(generation)
+        isPreparing = false
+        audio = try startCapture(recording)
+        startTimer(from: Date())
+      }
+      try await reserve(locale)
+      try checkStartStillCurrent(generation)
+    } catch {
+      // A cancelled start already cleared this; a newer start may have set it.
+      try checkStartStillCurrent(generation)
+      isPreparing = false
+      throw error is DictationError ? error : DictationError.transcriptionUnavailable
+    }
 
     let analyzer = SpeechAnalyzer(modules: [transcriber])
-    box.analyzer = analyzer
-
-    // Ensure the locale assets are present, downloading on demand. Failures
-    // here surface as `transcriptionUnavailable` so the UI can degrade.
-    do {
-      isPreparing = true
-      try await ensureModel(transcriber: transcriber, locale: locale)
-      isPreparing = false
-      try checkStartStillCurrent(generation)
-    } catch is CancellationError {
-      isPreparing = false
-      throw CancellationError()
-    } catch {
-      isPreparing = false
-      throw DictationError.transcriptionUnavailable
-    }
+    recording.analyzer = analyzer
 
     // Bias recognition toward ADE/dev vocabulary. Best-effort: if the platform
     // ignores contextual strings for this module the deterministic correction
@@ -369,61 +424,70 @@ final class SpeechDictationService: ObservableObject {
       try checkStartStillCurrent(generation)
     }
 
-    guard let analyzerFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+    guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
       throw DictationError.transcriptionUnavailable
     }
     try checkStartStillCurrent(generation)
-    box.analyzerFormat = analyzerFormat
 
-    let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
-    box.inputBuilder = continuation
-
-    // Accumulate finalized transcript text off the results stream.
-    box.recognizerTask = Task { [weak self] in
+    recording.results = Task { [weak self] in
       do {
-        for try await case let result in transcriber.results {
-          guard let self else { return }
-          if result.isFinal {
-            await self.appendFinalized(String(result.text.characters))
-          }
+        for try await result in transcriber.results {
+          guard let self, self.recording === recording else { return }
+          self.lastWordAt = Date()
+          self.transcript.apply(String(result.text.characters), isFinal: result.isFinal)
         }
       } catch {
-        // Stream ended with an error — keep whatever was finalized so far.
+        // The stream ended with an error. `transcript` keeps what it heard.
       }
     }
 
-    try await analyzer.start(inputSequence: stream)
+    let converter = DictationBufferConverter()
+    let input = audio.compactMap { captured -> AnalyzerInput? in
+      (try? converter.convert(captured.buffer, to: format)).map { AnalyzerInput(buffer: $0) }
+    }
+    try await analyzer.start(inputSequence: input)
     try checkStartStillCurrent(generation)
-
-    try configureAudioSession()
-    audioEngine = AVAudioEngine()
-    try installInputTap(box: box)
-    audioEngine.prepare()
-    try audioEngine.start()
   }
 
-  @available(iOS 26.0, *)
-  private func installInputTap(box: AnalyzerBox) throws {
-    let inputNode = audioEngine.inputNode
-    let inputFormat = try Self.tapFormat(for: inputNode)
+  /// Open the microphone. The stream holds every buffer until the recognizer
+  /// reads it, so speech from before the recognizer is ready is not lost.
+  private func startCapture(_ recording: Recording) throws -> AsyncStream<CapturedAudio> {
+    try configureAudioSession()
+    let engine = AVAudioEngine()
+    let inputFormat = try Self.tapFormat(for: engine.inputNode)
+    let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream()
+    recording.engine = engine
+    recording.audio = continuation
 
     // A smaller buffer means the tap fires more often (~20-40Hz at 44.1/48kHz),
     // so `audioLevel` is republished more frequently and the steady-tick
     // waveform always has fresh amplitude to interpolate toward.
-    inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
-      guard let self else { return }
-      let level = Self.rmsLevel(of: buffer)
-
-      // Forward the buffer to the analyzer, converting to its preferred format.
-      if let analyzerFormat = box.analyzerFormat,
-         let converted = try? box.converter.convert(buffer, to: analyzerFormat) {
-        box.inputBuilder?.yield(AnalyzerInput(buffer: converted))
+    engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
+      // The engine owns `buffer` only for this call, and the copy can wait.
+      if let copy = buffer.copy() as? AVAudioPCMBuffer {
+        continuation.yield(CapturedAudio(buffer: copy))
       }
-
+      let level = Self.rmsLevel(of: buffer)
       Task { @MainActor [weak self] in
         self?.publishLevel(level)
       }
     }
+    engine.prepare()
+    try engine.start()
+    return stream
+  }
+
+  /// Close the microphone and release the audio session. The recognizer keeps
+  /// the audio it was already given.
+  private func endCapture(_ recording: Recording) {
+    if let engine = recording.engine {
+      engine.inputNode.removeTap(onBus: 0)
+      engine.stop()
+    }
+    recording.engine = nil
+    recording.audio?.finish()
+    recording.audio = nil
+    deactivateAudioSession()
   }
 
   /// The tap must run at the hardware's sample rate: AVAudioEngine checks
@@ -447,69 +511,15 @@ final class SpeechDictationService: ObservableObject {
     return matched
   }
 
-  @available(iOS 26.0, *)
-  private func finishIOS26() async -> String {
-    let box = self.box
-    box.inputBuilder?.finish()
-    box.inputBuilder = nil
-    try? await box.analyzer?.finalizeAndFinishThroughEndOfInput()
-
-    // Wait for the results task to drain so any trailing final result is
-    // captured before we read the transcript.
-    await box.recognizerTask?.value
-    box.recognizerTask = nil
-
-    let transcript = box.finalizedTranscript
-    teardownIOS26(box: box)
-    return transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-  }
-
-  @available(iOS 26.0, *)
-  private func cancelIOS26() async {
-    let box = self.box
-    box.inputBuilder?.finish()
-    box.inputBuilder = nil
-    await box.analyzer?.cancelAndFinishNow()
-    box.recognizerTask?.cancel()
-    box.recognizerTask = nil
-    teardownIOS26(box: box)
-  }
-
-  @available(iOS 26.0, *)
-  private func teardownIOS26(box: AnalyzerBox) {
-    box.analyzer = nil
-    box.transcriber = nil
-    box.analyzerFormat = nil
-    box.finalizedTranscript = ""
-  }
-
-  private func appendFinalized(_ text: String) {
-    #if compiler(>=6.0)
-    if #available(iOS 26.0, *) {
-      box.finalizedTranscript += text
-    }
-    #endif
-  }
-
   // MARK: - Locale / asset management
 
-  /// Ensure the transcriber's locale assets are installed, downloading and
-  /// reserving them if needed. Mirrors Apple's documented `AssetInventory`
-  /// flow.
-  @available(iOS 26.0, *)
-  private func ensureModel(transcriber: SpeechTranscriber, locale: Locale) async throws {
-    // Download any assets this module needs.
-    if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-      try await request.downloadAndInstall()
-    }
-
+  /// Reserve the locale if this app has not reserved it yet.
+  private func reserve(_ locale: Locale) async throws {
     let supported = await SpeechTranscriber.supportedLocales
-    let isSupported = supported.contains { $0.identifier(.bcp47) == locale.identifier(.bcp47) }
-    guard isSupported else {
+    guard supported.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) else {
       throw DictationError.transcriptionUnavailable
     }
 
-    // Reserve the locale if it isn't already reserved.
     let reserved = await AssetInventory.reservedLocales
     if !reserved.contains(where: { $0.identifier(.bcp47) == locale.identifier(.bcp47) }) {
       // An app may hold only a few reserved languages. Picking another one in

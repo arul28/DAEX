@@ -9735,6 +9735,18 @@ export function registerIpc({
     return buffer;
   };
 
+  ipcMain.on(IPC.transcriptionPrepare, (event) => {
+    if (isTrustedAdeRendererSender(event)) getCtx().transcriptionService?.prepare?.();
+  });
+
+  handle(IPC.transcriptionPreview, async (_event, pcm: ArrayBuffer): Promise<TranscriptionResult> => {
+    const service = getCtx().transcriptionService;
+    if (!service?.preview) throw new Error("Live transcription is unavailable");
+    const buffer = normalizeTranscriptionBuffer(pcm, "int16", 16_000);
+    if (buffer.byteLength > 16_000 * 2 * 30) throw new Error("Dictation preview too long");
+    return service.preview(new Int16Array(buffer));
+  });
+
   handle(
     IPC.transcriptionTranscribe,
     async (

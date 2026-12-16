@@ -1,4 +1,5 @@
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
+import type { VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
 import type {
   AgentChatFallbackChainView,
@@ -2294,6 +2295,8 @@ declare global {
           pcm: ArrayBuffer,
           options?: { sampleRate?: number; format?: "int16" | "float32" },
         ) => Promise<{ raw: string; cleaned: string }>;
+        prepare: () => void;
+        preview: (pcm: ArrayBuffer) => Promise<{ raw: string; cleaned: string }>;
         status: () => Promise<{
           installed: boolean;
           binaryInstalled: boolean;
@@ -2320,6 +2323,11 @@ declare global {
           /** What a later `NotAllowedError` would mean on this build. */
           deniedBlock?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable";
         }>;
+        claimCapture: (id: string) => Promise<boolean>;
+        updateCapture: (state: VoiceCaptureState | null) => void;
+        onCaptureState: (listener: (state: VoiceCaptureState | null) => void) => () => void;
+        controlCapture: (id: string, action: VoiceCaptureControlAction) => void;
+        onCaptureControl: (listener: (id: string, action: VoiceCaptureControlAction) => void) => () => void;
       };
       modelPicker: {
         getFavorites: (pin?: OpenProjectBinding | null) => Promise<{ favorites: string[] }>;

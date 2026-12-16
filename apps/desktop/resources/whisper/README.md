@@ -12,6 +12,14 @@ materialized at build/release time. The directory keeps its historical
   Silicon it is built with Metal and an embedded shader library; macOS
   builds are always universal: two per-arch builds merged with `lipo`.
 
+- The same `transcribe-cli` also has a DAEX **worker mode**
+  (`transcribe-cli --ade-server ...`), compiled in from
+  `native/ADETranscribeServer/ade_server.cpp`. The materialize step copies that
+  file into the throwaway transcribe.cpp clone and renames upstream's `main`,
+  so without `--ade-server` the binary is upstream transcribe-cli unchanged.
+  There is no second binary: packaging, signing, `x64ArchFiles` and the release
+  caches stay as they were.
+
 The speech model is **not** bundled. The app downloads
 `parakeet-ultra-Q4_K_M.gguf` (~464 MB, CC-BY-4.0) on demand into
 `<userData>/whisper/` from a commit-pinned Hugging Face URL and verifies its
@@ -36,6 +44,13 @@ macOS, Visual Studio Build Tools on Windows). Overrides:
   runs (with `ADE_SPEECH_MODEL_URL` / `ADE_SPEECH_MODEL_SHA256` for a mirror).
   Packaging excludes `*.gguf`, so it never ships in the app.
 
+`materialize` probes an existing binary with `--ade-server --probe` and
+rebuilds it when the worker mode is missing or was built from older worker
+source (only when it builds from source; a configured prebuilt URL is kept).
+`validate` warns when the worker mode is missing; set
+`ADE_SPEECH_WORKER_REQUIRED=1` to make that an error. The release cache key covers
+both the materialize script and `ade_server.cpp`.
+
 Builds never use `-march=native`: x86-64 targets AVX2 (x86-64-v3), and arm64
 uses ggml's portable defaults, so a binary built on CI runs on users' CPUs.
 
@@ -55,3 +70,19 @@ auto-update, the binary reaches EXISTING installs automatically. On the first
 launch after updating, ADE deletes the old `ggml-base.en.bin` (and any partial
 download), so dictation shows the speech model as not installed until the user
 downloads the new one once.
+
+## Warm worker
+
+`transcriptionService` keeps one worker running (`persistentTranscriber.ts`)
+so the model loads once for multiple recordings.
+
+- Protocol: 16-byte request header (`ADS1`, id, sample count, flags) plus
+  float32 16 kHz mono PCM on stdin; one JSON line per reply on stdout. stdin
+  EOF shuts it down, so it also exits when the app dies.
+- Every request has a deadline; a timeout or crash kills the worker and that
+  recording falls back to the one-shot CLI. Three failures in a row, or any
+  failure before the model loads, turn the worker off for a cool-down; an
+  illegal-instruction exit turns it off until restart.
+- It unloads after 5 idle minutes. Overrides: `ADE_SPEECH_WORKER=0` (off),
+  `ADE_SPEECH_WORKER_IDLE_MS`, `ADE_SPEECH_WORKER_LOAD_TIMEOUT_MS`,
+  `ADE_SPEECH_WORKER_COOLDOWN_MS`, `ADE_SPEECH_PREVIEW_TIMEOUT_MS`.

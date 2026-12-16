@@ -27,6 +27,11 @@ const maxDownloadAttempts =
     ? configuredDownloadAttempts
     : 4;
 const universalDarwinArchs = ["arm64", "x86_64"];
+// DAEX's persistent worker mode, compiled into transcribe-cli (see
+// native/ADETranscribeServer/ade_server.cpp). Bump the revision for changes
+// to the build glue. Changes in the worker source are detected automatically.
+const ADE_SERVER_REVISION = 1;
+const adeServerSourcePath = path.join(desktopRoot, "native", "ADETranscribeServer", "ade_server.cpp");
 
 // ───────────────────────────────────────────────────────────────────────────
 // Speech-to-text resources we materialize into resources/whisper/ for packaging:
@@ -349,6 +354,58 @@ const WINDOWS_UTF8_MANIFEST = `<?xml version="1.0" encoding="UTF-8" standalone="
 </assembly>
 `;
 
+async function adeServerSourceSha() {
+  const source = await fs.readFile(adeServerSourcePath);
+  return createHash("sha256").update(`r${ADE_SERVER_REVISION}\n`).update(source).digest("hex").slice(0, 16);
+}
+
+// Compile the persistent worker mode into transcribe-cli: copy ade_server.cpp
+// next to the upstream CLI sources and rename upstream's main() to
+// transcribe_cli_main, so the binary behaves exactly like upstream unless it
+// is started with `--ade-server`. Only the throwaway clone is touched.
+async function addAdeServerToTranscribeCli(srcDir) {
+  const cliDir = path.join(srcDir, "examples", "cli");
+  const cliCMake = path.join(cliDir, "CMakeLists.txt");
+  const cliMain = await fs.readFile(path.join(cliDir, "main.cpp"), "utf8");
+  if (!/^int main\(int argc, char \*\* argv\) \{$/m.test(cliMain)) {
+    throw new Error("transcribe.cpp CLI main() changed shape; update addAdeServerToTranscribeCli for this ref.");
+  }
+  const sha = await adeServerSourceSha();
+  const source = await fs.readFile(adeServerSourcePath, "utf8");
+  await fs.writeFile(
+    path.join(cliDir, "ade_server.cpp"),
+    `#define ADE_SERVER_SOURCE_SHA "${sha}"\n${source}`,
+  );
+  await fs.appendFile(
+    cliCMake,
+    [
+      "",
+      "# DAEX: persistent worker mode (apps/desktop/native/ADETranscribeServer).",
+      "target_sources(transcribe-cli PRIVATE ade_server.cpp)",
+      'set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=transcribe_cli_main")',
+      "",
+    ].join("\n"),
+  );
+  console.log(`[whisper-resources] Added DAEX worker mode (source ${sha}) to transcribe-cli`);
+}
+
+// Ask a transcribe-cli whether it has the worker mode built from the current
+// source. Resolves to "current", "stale" (older worker source) or "missing".
+async function probeAdeServer(binaryPath) {
+  try {
+    const { stdout } = await execFileAsync(binaryPath, ["--ade-server", "--probe"], {
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    const line = stdout.split(/\r?\n/).find((entry) => entry.startsWith("{"));
+    const probe = line ? JSON.parse(line) : null;
+    if (probe?.type !== "probe") return "missing";
+    return probe.source === (await adeServerSourceSha()) ? "current" : "stale";
+  } catch {
+    return "missing";
+  }
+}
+
 // Configure + build transcribe-cli for one architecture; returns the binary path.
 async function buildTranscribeCli(srcDir, buildDir, arch) {
   const configureArgs = [
@@ -427,6 +484,7 @@ async function buildBinaryFromSource(binaryPath, target) {
   try {
     console.log(`[whisper-resources] Building transcribe.cpp ${TRANSCRIBE_SRC_REF} for ${target} (static)`);
     await cloneTranscribeSource(srcDir);
+    await addAdeServerToTranscribeCli(srcDir);
 
     if (target === "darwin-universal") {
       // ggml picks SIMD flags per target arch, so each slice gets its own build
@@ -472,6 +530,31 @@ async function materializeBinary() {
   if (await pathExists(binaryPath)) {
     console.log(`[whisper-resources] Binary already present: ${binaryPath}`);
     await assertDarwinUniversalBinary(binaryPath, spec.target);
+    const worker = await probeAdeServer(binaryPath);
+    if (worker === "current") return;
+    // A binary from before the worker mode (or from older worker source) still
+    // dictates through the one-shot path, so only rebuild it when this host can.
+    if (spec.url || !(await hasTool("git")) || !(await hasTool("cmake"))) {
+      console.warn(
+        `[whisper-resources] transcribe-cli worker mode is ${worker}; keeping the existing binary ` +
+          "(dictation falls back to one process per recording).",
+      );
+      return;
+    }
+    console.log(`[whisper-resources] transcribe-cli worker mode is ${worker}; rebuilding.`);
+    // Keep the installed CLI usable if the network or compiler fails.
+    const staging = await fs.mkdtemp(path.join(whisperRoot, ".worker-"));
+    const candidate = path.join(staging, spec.fileName);
+    try {
+      await buildBinaryFromSource(candidate, spec.target);
+      await assertDarwinUniversalBinary(candidate, spec.target);
+      if (await probeAdeServer(candidate) !== "current") {
+        throw new Error("The new transcribe-cli failed its worker probe.");
+      }
+      await fs.rename(candidate, binaryPath);
+    } finally {
+      await fs.rm(staging, { recursive: true, force: true });
+    }
     return;
   }
   if (spec.url) {
@@ -494,6 +577,9 @@ async function materializeBinary() {
   }
   await buildBinaryFromSource(binaryPath, spec.target);
   await assertDarwinUniversalBinary(binaryPath, spec.target);
+  if ((await pathExists(binaryPath)) && (await probeAdeServer(binaryPath)) !== "current") {
+    throw new Error("Built transcribe-cli does not answer the DAEX worker probe (--ade-server --probe).");
+  }
 }
 
 async function removeLegacyFiles() {

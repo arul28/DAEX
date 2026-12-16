@@ -2,19 +2,20 @@ import SwiftUI
 
 /// A top-of-app capture indicator that keeps voice capture visible across every
 /// tab, mirroring the desktop's global header pill. The in-composer
-/// `RecordingPill` only exists while the originating composer is on screen; this
-/// popup restores an in-app presence so the user can always see the same timer
-/// and waveform and tap Done / Cancel without returning to the composer.
+/// `LiveDictationView` only exists while the originating composer is on screen; this
+/// popup restores an in-app presence so the user can always see the timer and a
+/// waveform and tap Done / Cancel without returning to the composer.
 ///
 /// It observes the injected app-level `DictationController` and shows itself
-/// whenever startup, recording, or finalizing is in flight. It deliberately
-/// does not hide based on whether a composer's own pill is also visible.
+/// whenever startup, recording, or finalizing is in flight and the composer
+/// that started it is not on screen. It never shows the words: they belong to
+/// that composer's chat.
 struct GlobalDictationPill: View {
   @EnvironmentObject private var controller: DictationController
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var isPresented: Bool {
-    (controller.isStarting || controller.isPreparing || controller.isRecording || controller.isFinishing) && !controller.activeTargetIsVisible
+    controller.isPresentingRecording && !controller.activeTargetIsVisible
   }
 
   var body: some View {
@@ -62,9 +63,9 @@ private struct GlobalMeteredRecordingPill: View {
       isStarting: isStarting,
       isFinishing: isFinishing,
       startupLabel: startupLabel,
+      reminder: meter.isSilent ? dictationSilenceReminder : nil,
       onCancel: onCancel,
-      onDone: onDone,
-      opaque: true
+      onDone: onDone
     )
   }
 }

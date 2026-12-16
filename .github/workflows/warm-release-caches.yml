@@ -38,6 +38,7 @@ on:
       - "apps/desktop/scripts/build-ade-media.mjs"
       - "apps/desktop/scripts/build-music-host-mac.mjs"
       - "apps/desktop/scripts/materialize-whisper-resources.mjs"
+      - "apps/desktop/native/ADETranscribeServer/ade_server.cpp"
       - "apps/desktop/scripts/native-helper-cache.mjs"
       - ".github/actions/release-cache-keys/**"
       - ".github/actions/restore-release-build/**"

@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import Foundation
 import SwiftUI
@@ -13,12 +14,11 @@ import UIKit
 /// ## Insertion target
 /// The controller does not know how to mutate a specific composer's text, so
 /// each composer registers an *insertion target* (its draft binding + the
-/// per-composer `DictationInsertionCoordinator`) while it owns the mic. On
-/// finish the controller transcribes, then routes the cleaned text to the
-/// active target; if none is registered (the composer was dismissed mid-record)
-/// it still copies to the clipboard — clipboard is always written as a recovery
-/// net, matching the previous behavior.
-///
+/// per-composer `DictationInsertionCoordinator`) while it is mounted. On finish
+/// the controller transcribes, then routes the text to the composer that
+/// started the recording, and only to that one: words spoken to one chat never
+/// enter another chat's draft. If that composer is gone, the text goes to the
+/// clipboard and a notice says so.
 @MainActor
 final class DictationController: ObservableObject {
     enum FinishOrigin {
@@ -49,8 +49,8 @@ final class DictationController: ObservableObject {
     /// screen. The global top pill hides in that state because the inline pill is
     /// already visible and owns the same controls.
     @Published private(set) var activeTargetIsVisible = false
-    /// Brief confirmation shown when global/remote Done cannot route back to the
-    /// original composer and the dictated input is preserved via clipboard.
+    /// Brief confirmation shown when Done cannot show its result in the original
+    /// composer. The dictated input is on the clipboard.
     @Published private(set) var clipboardNotice: ClipboardNotice?
 
     /// High-frequency waveform & timer publisher kept off the root
@@ -61,18 +61,31 @@ final class DictationController: ObservableObject {
     final class MeterModel: ObservableObject {
         @Published fileprivate(set) var audioLevel: Float = 0
         @Published fileprivate(set) var elapsedTime: TimeInterval = 0
+        /// No new word for a while: remind the user that the mic is still open.
+        @Published fileprivate(set) var isSilent = false
     }
 
     let meter = MeterModel()
 
-    var audioLevel: Float { meter.audioLevel }
-    var elapsedTime: TimeInterval { meter.elapsedTime }
+    /// The words of the recording in progress. Only the composer that owns the
+    /// recording shows them.
+    var transcript: DictationLiveTranscript { service.transcript }
+
     @Published private(set) var isRecording = false
-    @Published private(set) var isStarting = false
     @Published private(set) var isPreparing = false
 
+    /// True when a start takes long enough to need its own feedback. A normal
+    /// start is live before this, so no "Starting" state flashes by.
+    @Published private(set) var isStartupVisible = false
+    private static let startupFeedbackDelay: Duration = .milliseconds(450)
+
+    /// True while a recording pill belongs on screen.
+    var isPresentingRecording: Bool {
+        isStartupVisible || isPreparing || isRecording || isFinishing
+    }
+
     var recordingPillIsStarting: Bool {
-        isStarting || isPreparing
+        !isRecording && !isFinishing
     }
 
     var recordingPillStartupLabel: String {
@@ -87,13 +100,16 @@ final class DictationController: ObservableObject {
     /// performs the deterministic clean + smart-spacing insert
     /// against that composer's own draft binding and coordinator.
     private struct InsertionTarget {
-        let id: String
+        /// The composer view that registered. A chat's composer can appear again
+        /// before its old view is gone, and the old one must not remove it.
+        let owner: UUID
         let insert: (_ rawTranscript: String) -> Void
         var isVisible: Bool
     }
     private var insertionTargets: [String: InsertionTarget] = [:]
-    private var visibleTargetOrder: [String] = []
-    private var latestTargetId: String?
+    /// The newest start, so a late result of an older one changes nothing.
+    private var startAttempt = 0
+    private var startupFeedbackTask: Task<Void, Never>?
 
     private var clipboardNoticeTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -105,29 +121,48 @@ final class DictationController: ObservableObject {
         self.service = SpeechDictationService(glossary: glossary)
 
         // Republish nested service state so SwiftUI views (which observe this
-        // controller, not the inner service) actually re-render on changes.
+        // controller, not the inner service) actually re-render on changes. Both
+        // live on the main actor, so each value arrives in the order it was set:
+        // a queued copy could show the global pill after a recording ended.
         service.$audioLevel
-            .receive(on: RunLoop.main)
-            .sink { [weak self] level in
-                guard let self else { return }
-                self.meter.audioLevel = level   // drives only the recording pill waveform
-            }
+            .sink { [weak self] value in self?.meter.audioLevel = value }
             .store(in: &cancellables)
         service.$elapsedTime
-            .receive(on: RunLoop.main)
             .sink { [weak self] value in self?.meter.elapsedTime = value }
             .store(in: &cancellables)
-        service.$isRecording
-            .receive(on: RunLoop.main)
-            .sink { [weak self] value in self?.isRecording = value }
+        service.$isSilent
+            .sink { [weak self] value in self?.meter.isSilent = value }
             .store(in: &cancellables)
-        service.$isStarting
-            .receive(on: RunLoop.main)
-            .sink { [weak self] value in self?.isStarting = value }
+        service.$isRecording
+            .sink { [weak self] value in
+                guard let self else { return }
+                self.isRecording = value
+                if value { self.hideStartupFeedback() }
+            }
             .store(in: &cancellables)
         service.$isPreparing
-            .receive(on: RunLoop.main)
             .sink { [weak self] value in self?.isPreparing = value }
+            .store(in: &cancellables)
+
+        // A call, Siri or a lost headset stops the microphone. Finish then: the
+        // words so far are kept, and no pill claims that it still listens.
+        let interruptions = NotificationCenter.default
+            .publisher(for: AVAudioSession.interruptionNotification)
+            .filter {
+                $0.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                    == AVAudioSession.InterruptionType.began.rawValue
+            }
+        interruptions
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.finishRecording() }
+            .store(in: &cancellables)
+        NotificationCenter.default
+            .publisher(for: .AVAudioEngineConfigurationChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, !self.service.isCapturing else { return }
+                self.finishRecording()
+            }
             .store(in: &cancellables)
     }
 
@@ -138,13 +173,12 @@ final class DictationController: ObservableObject {
     /// which composer owns the inline recording UI.
     func registerInsertionTarget(
         id: String,
+        owner: UUID,
         insert: @escaping (_ rawTranscript: String) -> Void
     ) {
-        let wasVisible = insertionTargets[id]?.isVisible ?? true
-        insertionTargets[id] = InsertionTarget(id: id, insert: insert, isVisible: wasVisible)
-        visibleTargetOrder.removeAll { $0 == id }
-        visibleTargetOrder.append(id)
-        latestTargetId = id
+        let existing = insertionTargets[id]
+        let isVisible = existing?.owner == owner ? existing?.isVisible ?? true : true
+        insertionTargets[id] = InsertionTarget(owner: owner, insert: insert, isVisible: isVisible)
         refreshActiveTargetVisibility()
     }
 
@@ -152,26 +186,20 @@ final class DictationController: ObservableObject {
     /// disappearing chat view alive during navigation transitions; geometry
     /// tells us when the inline pill has actually moved offscreen so the global
     /// pill can appear immediately.
-    func updateInsertionTargetVisibility(id: String, isVisible: Bool) {
-        guard var target = insertionTargets[id], target.isVisible != isVisible else { return }
+    func updateInsertionTargetVisibility(id: String, owner: UUID, isVisible: Bool) {
+        guard var target = insertionTargets[id], target.owner == owner, target.isVisible != isVisible else { return }
         target.isVisible = isVisible
         insertionTargets[id] = target
         refreshActiveTargetVisibility()
     }
 
-    /// Called by a composer when it is torn down. Only clears the target if it
-    /// still owns it, so a fast composer swap doesn't drop the new registration.
-    /// The recording itself keeps going — a finish after this point falls back
-    /// to clipboard-only.
-    func unregisterInsertionTarget(id: String) {
+    /// Called by a composer when it is torn down or shows another chat. Only
+    /// clears the target if it still owns it, so a fast composer swap doesn't
+    /// drop the new registration. The recording itself keeps going — a finish
+    /// after this point falls back to clipboard-only.
+    func unregisterInsertionTarget(id: String, owner: UUID) {
+        guard insertionTargets[id]?.owner == owner else { return }
         insertionTargets.removeValue(forKey: id)
-        visibleTargetOrder.removeAll { $0 == id }
-        if latestTargetId == id {
-            latestTargetId = visibleTargetOrder.last
-        }
-        if activeTargetId == id, !service.isRecording, !service.isStarting, !service.isPreparing, !isFinishing {
-            activeTargetId = nil
-        }
         refreshActiveTargetVisibility()
     }
 
@@ -181,8 +209,11 @@ final class DictationController: ObservableObject {
     /// No-ops if a recording is already in flight (only one at a time).
     func startRecording(targetId: String) async {
         guard !service.isRecording, !service.isStarting, !service.isPreparing, !isFinishing else { return }
+        startAttempt += 1
+        let attempt = startAttempt
         activeTargetId = targetId
         refreshActiveTargetVisibility()
+        showStartupFeedbackIfSlow()
         do {
             try await service.start()
             ProductAnalytics.shared.captureFeature(
@@ -191,11 +222,11 @@ final class DictationController: ObservableObject {
                 source: .composer
             )
         } catch is CancellationError {
-            activeTargetId = nil
-            refreshActiveTargetVisibility()
+            // `cancelRecording` already cleared the recording's state.
         } catch {
-            activeTargetId = nil
-            refreshActiveTargetVisibility()
+            if startAttempt == attempt {
+                endRecordingState()
+            }
             ProductAnalytics.shared.captureFeature(
                 .voiceDictation,
                 outcome: .failed,
@@ -207,8 +238,35 @@ final class DictationController: ObservableObject {
         }
     }
 
+    private func showStartupFeedbackIfSlow() {
+        startupFeedbackTask?.cancel()
+        startupFeedbackTask = Task { [weak self] in
+            // The system's permission question is its own feedback, so wait
+            // until it is answered.
+            repeat {
+                try? await Task.sleep(for: Self.startupFeedbackDelay)
+                guard !Task.isCancelled, let self, self.service.isStarting else { return }
+            } while self?.service.authorizationState != .authorized
+            self?.isStartupVisible = true
+        }
+    }
+
+    private func hideStartupFeedback() {
+        startupFeedbackTask?.cancel()
+        startupFeedbackTask = nil
+        if isStartupVisible { isStartupVisible = false }
+    }
+
+    /// The recording is over: no composer owns the mic and no pill shows.
+    private func endRecordingState() {
+        hideStartupFeedback()
+        isFinishing = false
+        activeTargetId = nil
+        refreshActiveTargetVisibility()
+    }
+
     /// Finish the active recording: transcribe, then insert into the registered
-    /// target (or clipboard-only if none).
+    /// target (or clipboard-only if it is gone).
     func finishRecording(origin: FinishOrigin = .composer) {
         guard service.isRecording, !isFinishing else { return }
         isFinishing = true
@@ -224,36 +282,21 @@ final class DictationController: ObservableObject {
     /// Cancel the active recording without producing a transcript.
     func cancelRecording(origin: FinishOrigin = .composer) {
         guard service.isRecording || service.isStarting || service.isPreparing else { return }
+        service.cancel()
+        endRecordingState()
         ADEHaptics.warning()
-        Task { [weak self] in
-            guard let self else { return }
-            await self.service.cancel()
-            await MainActor.run {
-                self.isFinishing = false
-                self.activeTargetId = nil
-                self.refreshActiveTargetVisibility()
-                ProductAnalytics.shared.captureFeature(
-                    .voiceDictation,
-                    outcome: .cancelled,
-                    source: origin.analyticsSource
-                )
-            }
-        }
+        ProductAnalytics.shared.captureFeature(
+            .voiceDictation,
+            outcome: .cancelled,
+            source: origin.analyticsSource
+        )
     }
 
     private func completeFinish(rawTranscript raw: String, origin: FinishOrigin) {
-        isFinishing = false
-        let targetId = activeTargetId
-        let originalTarget = targetId.flatMap { insertionTargets[$0] }
-        let originalVisibleTarget = originalTarget?.isVisible == true ? originalTarget : nil
-        let latestVisibleTarget = latestVisibleInsertionTarget()
-        let target = originalVisibleTarget ?? latestVisibleTarget
-        let originalTargetVisible = originalVisibleTarget != nil
-        activeTargetId = nil
-        refreshActiveTargetVisibility()
+        let target = activeTargetId.flatMap { insertionTargets[$0] }
+        endRecordingState()
 
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !raw.isEmpty else {
             ProductAnalytics.shared.captureFeature(
                 .voiceDictation,
                 outcome: .failed,
@@ -263,18 +306,18 @@ final class DictationController: ObservableObject {
         }
 
         if let target {
-            // A composer is currently visible: insert there, whether it is the
-            // original prompt or the current prompt the user navigated to.
-            target.insert(trimmed)
+            target.insert(raw)
         } else {
-            // No live prompt binding: clean deterministically and copy so the
-            // dictated input is still recoverable.
-            let cleaned = DictationCleanup.clean(trimmed, glossary: glossary.forLanguage(DictationLanguage.activeLanguageCode))
-            UIPasteboard.general.string = cleaned.isEmpty ? trimmed : cleaned
+            // The composer that started this is gone: clean deterministically
+            // and copy so the dictated input is still recoverable.
+            let cleaned = DictationCleanup.clean(raw, glossary: glossary.forLanguage(DictationLanguage.activeLanguageCode))
+            UIPasteboard.general.string = cleaned.isEmpty ? raw : cleaned
             ADEHaptics.success()
-            if origin != .composer && !originalTargetVisible {
-                showClipboardNotice()
-            }
+        }
+        // The words went somewhere the user cannot see right now. Both paths
+        // copy them, so say where to find them.
+        if target?.isVisible != true {
+            showClipboardNotice()
         }
         ProductAnalytics.shared.captureFeature(
             .voiceDictation,
@@ -285,18 +328,6 @@ final class DictationController: ObservableObject {
 
     private func refreshActiveTargetVisibility() {
         activeTargetIsVisible = activeTargetId.flatMap { insertionTargets[$0]?.isVisible } ?? false
-    }
-
-    private func latestVisibleInsertionTarget() -> InsertionTarget? {
-        for id in visibleTargetOrder.reversed() {
-            if let target = insertionTargets[id], target.isVisible {
-                return target
-            }
-        }
-        if let latestTargetId, let target = insertionTargets[latestTargetId], target.isVisible {
-            return target
-        }
-        return nil
     }
 
     private func showClipboardNotice() {

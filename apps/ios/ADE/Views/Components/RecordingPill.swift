@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// Inline recording pill shown in place of the composer's trailing controls
-/// while dictation is active. Renders startup/finalizing feedback, a live timer,
-/// a real-amplitude waveform driven by the dictation service's `audioLevel`,
-/// and cancel (✕) / done (✓) controls. Sized to occupy the trailing cluster so
-/// swapping it in for the idle mic + send buttons does not jump the composer
-/// layout.
+/// What a recording says after a long stretch without a new word.
+let dictationSilenceReminder = "Still listening"
+
+/// The recording pill `GlobalDictationPill` shows when the composer that started
+/// a recording is not on screen: startup/finalizing feedback, a live timer, a
+/// real-amplitude waveform, and cancel (✕) / done (✓) controls.
 struct RecordingPill: View {
   /// Elapsed recording time in seconds.
   let elapsedTime: TimeInterval
@@ -16,15 +16,16 @@ struct RecordingPill: View {
   /// True while the analyzer is finalizing after the user taps done.
   let isFinishing: Bool
   let startupLabel: String
+  /// Replaces the waveform, which is flat, after a long silence.
+  let reminder: String?
   let onCancel: () -> Void
   let onDone: () -> Void
-  var opaque = false
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     HStack(spacing: 10) {
-      Text(timeString)
+      Text(dictationTimeString(elapsedTime))
         .font(.callout.monospacedDigit().weight(.semibold))
         .foregroundStyle(ADEColor.textPrimary)
         .accessibilityHidden(true)
@@ -41,50 +42,32 @@ struct RecordingPill: View {
         }
         .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
         .accessibilityLabel(startupLabel)
+      } else if let reminder {
+        Text(reminder)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(ADEColor.textSecondary)
+          .lineLimit(1)
+          .frame(maxWidth: .infinity, minHeight: 22)
       } else {
         DictationWaveform(level: audioLevel, reduceMotion: reduceMotion)
           .frame(maxWidth: .infinity)
           .accessibilityHidden(true)
       }
 
-      Button(action: onCancel) {
-        Image(systemName: "xmark")
-          .font(.system(size: 13, weight: .bold))
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(width: 28, height: 28)
-          .background(Circle().fill(ADEColor.surfaceBackground.opacity(0.9)))
-          .overlay(Circle().stroke(ADEColor.border.opacity(0.35), lineWidth: 0.8))
-      }
-      .buttonStyle(.plain)
-      .accessibilityLabel("Cancel dictation")
-
-      Button(action: onDone) {
-        ZStack {
-          if isFinishing || isStarting {
-            ProgressView()
-              .controlSize(.mini)
-              .tint(Color(red: 0.12, green: 0.12, blue: 0.14))
-          } else {
-            Image(systemName: "checkmark")
-              .font(.system(size: 14, weight: .bold))
-          }
-        }
-        .frame(width: 28, height: 28)
-        .foregroundStyle(Color(red: 0.12, green: 0.12, blue: 0.14))
-        .background(Circle().fill(Color.white.opacity(0.9)))
-      }
-      .buttonStyle(.plain)
-      .disabled(isFinishing || isStarting)
-      .accessibilityLabel(isStarting ? startupLabel : (isFinishing ? "Finishing dictation" : "Insert dictated text"))
+      DictationControls(
+        isStarting: isStarting,
+        isFinishing: isFinishing,
+        startupLabel: startupLabel,
+        onCancel: onCancel,
+        onDone: onDone
+      )
     }
     .padding(.horizontal, 12)
     .padding(.vertical, 8)
     .background(
       ZStack {
-        if opaque {
-          Capsule(style: .continuous)
-            .fill(ADEColor.surfaceBackground)
-        }
+        Capsule(style: .continuous)
+          .fill(ADEColor.surfaceBackground)
         Capsule(style: .continuous)
           .fill(ADEColor.danger.opacity(0.08))
       }
@@ -94,22 +77,71 @@ struct RecordingPill: View {
         .stroke(ADEColor.danger.opacity(0.25), lineWidth: 1)
     )
     .accessibilityElement(children: .contain)
-    .accessibilityLabel(isStarting ? startupLabel : "Recording, \(accessibilityTime)")
+    .accessibilityLabel(isStarting ? startupLabel : "Recording, \(dictationSpokenTime(elapsedTime))")
   }
+}
 
-  private var timeString: String {
-    let total = Int(elapsedTime)
-    return String(format: "%d:%02d", total / 60, total % 60)
-  }
+/// "1:05" for the timer.
+func dictationTimeString(_ elapsed: TimeInterval) -> String {
+  let total = Int(elapsed)
+  return String(format: "%d:%02d", total / 60, total % 60)
+}
 
-  private var accessibilityTime: String {
-    let total = Int(elapsedTime)
-    let minutes = total / 60
-    let seconds = total % 60
-    if minutes > 0 {
-      return "\(minutes) minute\(minutes == 1 ? "" : "s") \(seconds) second\(seconds == 1 ? "" : "s")"
+/// "1 minute 5 seconds" for VoiceOver.
+func dictationSpokenTime(_ elapsed: TimeInterval) -> String {
+  let total = Int(elapsed)
+  let minutes = total / 60
+  let seconds = total % 60
+  let secondsText = "\(seconds) second\(seconds == 1 ? "" : "s")"
+  guard minutes > 0 else { return secondsText }
+  return "\(minutes) minute\(minutes == 1 ? "" : "s") \(secondsText)"
+}
+
+/// Cancel (✕) and done (✓), shared by the composer's live view and the global pill.
+struct DictationControls: View {
+  let isStarting: Bool
+  let isFinishing: Bool
+  let startupLabel: String
+  let onCancel: () -> Void
+  let onDone: () -> Void
+
+  var body: some View {
+    HStack(spacing: 0) {
+      Button(action: onCancel) {
+        Image(systemName: "xmark")
+          .font(.system(size: 13, weight: .bold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .frame(width: 28, height: 28)
+          .background(Circle().fill(ADEColor.surfaceBackground.opacity(0.9)))
+          .overlay(Circle().stroke(ADEColor.border.opacity(0.35), lineWidth: 0.8))
+          .frame(width: 44, height: 44)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(isFinishing)
+      .accessibilityLabel("Cancel dictation")
+
+      Button(action: onDone) {
+        ZStack {
+          if isFinishing || isStarting {
+            ProgressView()
+              .controlSize(.mini)
+              .tint(ADEColor.surfaceBackground)
+          } else {
+            Image(systemName: "checkmark")
+              .font(.system(size: 14, weight: .bold))
+          }
+        }
+        .frame(width: 28, height: 28)
+        .foregroundStyle(ADEColor.surfaceBackground)
+        .background(Circle().fill(ADEColor.textPrimary))
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .disabled(isFinishing || isStarting)
+      .accessibilityLabel(isStarting ? startupLabel : (isFinishing ? "Finishing dictation" : "Insert dictated text"))
     }
-    return "\(seconds) second\(seconds == 1 ? "" : "s")"
   }
 }
 

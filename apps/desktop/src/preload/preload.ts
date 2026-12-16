@@ -168,6 +168,11 @@ import type {
 import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer, CloudPhoneStatusView, CloudPhoneView } from "../shared/cloudPhone";
 import type { CloudMacViewLink } from "../shared/adeCloud";
 import { IPC } from "../shared/ipc";
+import type {
+  VoiceCaptureControlAction,
+  VoiceCaptureControlMessage,
+  VoiceCaptureState,
+} from "../shared/voiceCapture";
 import { ORIGIN_MIGRATION_PENDING_ARGV } from "../shared/originStorageCodec";
 import type {
   CloudKeptLaneRestoreArgs,
@@ -7912,6 +7917,11 @@ const adeBridge = {
         sampleRate: options?.sampleRate,
         format: options?.format ?? "int16",
       }),
+    prepare: (): void => {
+      ipcRenderer.send(IPC.transcriptionPrepare);
+    },
+    preview: (pcm: ArrayBuffer): Promise<{ raw: string; cleaned: string }> =>
+      ipcRenderer.invoke(IPC.transcriptionPreview, pcm),
     status: bindInvoke<{
       installed: boolean;
       binaryInstalled: boolean;
@@ -7950,6 +7960,60 @@ const adeBridge = {
       block?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable" | null;
       deniedBlock?: "os-denied" | "dev-build" | "no-device" | "in-use" | "unavailable";
     }>(IPC.transcriptionRequestMicAccess),
+    claimCapture: async (id: string): Promise<boolean> =>
+      Boolean(await ipcRenderer.invoke(IPC.transcriptionCaptureClaim, id)),
+    updateCapture: (state: VoiceCaptureState | null): void => {
+      ipcRenderer.send(IPC.transcriptionCaptureUpdate, state);
+    },
+    onCaptureState: (
+      listener: (state: VoiceCaptureState | null) => void,
+    ): (() => void) => {
+      let disposed = false;
+      let receivedPush = false;
+      const ipcListener = (
+        _event: unknown,
+        state: VoiceCaptureState | null,
+      ) => {
+        if (disposed) return;
+        receivedPush = true;
+        listener(state ?? null);
+      };
+      ipcRenderer.on(IPC.transcriptionCaptureState, ipcListener);
+      void ipcRenderer
+        .invoke(IPC.transcriptionCaptureGetState)
+        .then((snapshot: VoiceCaptureState | null) => {
+          if (disposed || receivedPush) return;
+          listener(snapshot ?? null);
+        })
+        .catch(() => {
+          // Window tearing down or host unavailable; skip initial snapshot.
+        });
+      return () => {
+        disposed = true;
+        ipcRenderer.removeListener(IPC.transcriptionCaptureState, ipcListener);
+      };
+    },
+    controlCapture: (id: string, action: VoiceCaptureControlAction): void => {
+      ipcRenderer.send(IPC.transcriptionCaptureControlRequest, {
+        id,
+        action,
+      } satisfies VoiceCaptureControlMessage);
+    },
+    onCaptureControl: (
+      listener: (id: string, action: VoiceCaptureControlAction) => void,
+    ): (() => void) => {
+      const ipcListener = (
+        _event: unknown,
+        message: VoiceCaptureControlMessage | null | undefined,
+      ) => {
+        if (!message || typeof message.id !== "string") return;
+        listener(message.id, message.action);
+      };
+      ipcRenderer.on(IPC.transcriptionCaptureControl, ipcListener);
+      return () => {
+        ipcRenderer.removeListener(IPC.transcriptionCaptureControl, ipcListener);
+      };
+    },
   },
   modelPicker: {
     getFavorites: async (pin?: OpenProjectBinding | null): Promise<{ favorites: string[] }> =>

@@ -320,7 +320,9 @@ import { PaneTooltip } from "../ui/PaneTooltip";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { ViewportOverlayPortal } from "../ui/ViewportOverlayHost";
 import { VoiceDictationButton } from "./VoiceDictationButton";
-import { globalVoiceRecorder } from "../../services/globalVoiceRecorder";
+import { DictationDune } from "../ui/dictation-dune";
+import { openChatInWork } from "../../lib/workSessionRequests";
+import { globalVoiceRecorder, useDictation, type DictationTarget } from "../../services/globalVoiceRecorder";
 import { CodexVoiceBar, CodexVoiceButton, useCodexVoice } from "./CodexVoice";
 import { useProviderAuthStatus } from "../shared/ModelPicker/useProviderAuthStatus";
 import { ProviderLogo, DevinLogo } from "../shared/ProviderLogos";
@@ -331,7 +333,7 @@ import {
   providerChatAccent,
 } from "./chatSurfaceTheme";
 import { pendingInputHeaderLabel, providerDisplayLabel } from "../../../shared/pendingInputLabels";
-import { useAppStore, useRootAppStore, rootAppStoreApi } from "../../state/appStore";
+import { useAppStore, useRootAppStore } from "../../state/appStore";
 import { reasoningModelIdForLaunchTarget, resolveHarnessLaunchTarget } from "../settings/harnesses/harnessLaunchTarget";
 import { harnessBodyLabel, harnessEffortTiers, type HarnessPresetBody } from "../../../shared/harnessPresets";
 import type { ModelPickerSelection } from "../shared/ModelPicker/ModelPickerContent";
@@ -642,36 +644,6 @@ function characterBeforeRange(range: Range): string | null {
     return text ? text.charAt(text.length - 1) : null;
   }
   return null;
-}
-
-const voiceShimmerStyleId = "ade-voice-shimmer-effects";
-
-/** Inject the dictation insert-shimmer keyframes once; reduce-motion disables it. */
-function ensureVoiceShimmerStyles(): void {
-  if (typeof document === "undefined") return;
-  if (document.getElementById(voiceShimmerStyleId)) return;
-  const sheet = document.createElement("style");
-  sheet.id = voiceShimmerStyleId;
-  sheet.textContent = `
-    @keyframes ade-voice-shimmer-sweep {
-      0% { background-position: -150% 0; }
-      100% { background-position: 250% 0; }
-    }
-    .ade-voice-shimmer::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      border-radius: inherit;
-      background: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--chat-accent) 22%, transparent) 50%, transparent 70%);
-      background-size: 200% 100%;
-      animation: ade-voice-shimmer-sweep 1s ease-out 1;
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .ade-voice-shimmer::after { animation: none; background: none; }
-    }
-  `;
-  document.head.appendChild(sheet);
 }
 
 type PasteShortcutEvent = LayoutKeyEvent & {
@@ -2599,6 +2571,8 @@ function AgentChatComposerImpl({
   onCompactContext,
   compactSessionProvider,
   draft: draftProp,
+  dictationDraftKey,
+  saveDictationDraft,
   draftStore,
   richModeActiveRef,
   onRichModeChange,
@@ -2883,6 +2857,8 @@ function AgentChatComposerImpl({
    */
   compactSessionProvider?: string | null;
   draft: string;
+  dictationDraftKey?: string;
+  saveDictationDraft?: (text: string) => boolean;
   /** Optional external draft store from `LiveDraftComposer` so children like `ComposerDrafts` and `PlainComposerTextarea` can read/subscribe without re-rendering `AgentChatComposerImpl` on plain keystrokes. */
   draftStore?: Pick<ComposerDraftStore, "get" | "subscribe">;
   /** Internal ref kept in sync with `useRichComposer` by `LiveDraftComposer` so plain-typing bailout never fires while the rich editor is active. */
@@ -4010,7 +3986,6 @@ function AgentChatComposerImpl({
     preferences: codexVoicePreferences,
     onError: setVoiceError,
   });
-  const [voiceShimmer, setVoiceShimmer] = useState(false);
 
   const textareaMaxHeightPx = layoutVariant === "grid-tile" ? (composerMaxHeightPx ?? 200) : 200;
   const resizeTextarea = useCallback(() => {
@@ -6559,27 +6534,6 @@ function AgentChatComposerImpl({
     return false;
   };
 
-  // Brief shimmer over the composer (CSS honors prefers-reduced-motion). Fired
-  // both on the optimistic mic-down (recording start) and on transcript insert.
-  const voiceShimmerTimerRef = useRef<number | null>(null);
-  const triggerVoiceShimmer = useCallback(() => {
-    ensureVoiceShimmerStyles();
-    setVoiceShimmer(false);
-    // Re-arm on the next frame so a back-to-back trigger restarts the sweep.
-    requestAnimationFrame(() => {
-      setVoiceShimmer(true);
-      if (voiceShimmerTimerRef.current != null) {
-        window.clearTimeout(voiceShimmerTimerRef.current);
-      }
-      voiceShimmerTimerRef.current = window.setTimeout(() => setVoiceShimmer(false), 1000);
-    });
-  }, []);
-  useEffect(() => () => {
-    if (voiceShimmerTimerRef.current != null) {
-      window.clearTimeout(voiceShimmerTimerRef.current);
-    }
-  }, []);
-
   // Insert dictated text at the current caret without destroying existing text.
   // Handles both the plain textarea and the contenteditable rich editor.
   const insertDictatedText = useCallback((text: string) => {
@@ -6619,37 +6573,27 @@ function AgentChatComposerImpl({
         resizeTextarea();
       });
     }
-    // Brief shimmer over the insert (CSS honors prefers-reduced-motion).
-    triggerVoiceShimmer();
-  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, resizeTextarea, triggerVoiceShimmer, useRichComposer]);
+  }, [draft, draftStore, insertTextIntoRichEditor, onDraftChange, resizeTextarea, useRichComposer]);
 
-  // ── App-global dictation target registration ─────────────────────────────
-  // Register this composer as the active dictation target so the app-global
-  // recorder (which writes to the ROOT store and survives this component
-  // unmounting / navigation) inserts the cleaned transcript here. We keep the
-  // registered functions in refs so a single stable target object can be
-  // (re)registered on focus without re-running on every callback identity change.
-  const dictationTargetId = useId();
-  const insertDictatedTextRef = useRef(insertDictatedText);
-  const focusComposerInputRef = useRef(focusComposerInput);
-  insertDictatedTextRef.current = insertDictatedText;
-  focusComposerInputRef.current = focusComposerInput;
-  const registerAsDictationTarget = useCallback(() => {
-    rootAppStoreApi.getState().registerDictationTarget({
-      id: dictationTargetId,
-      insertText: (text: string) => insertDictatedTextRef.current(text),
-      focus: () => focusComposerInputRef.current(),
-    });
-  }, [dictationTargetId]);
-  useEffect(() => {
-    // Claim the target on mount (and whenever the composer becomes active), and
-    // release it on unmount ONLY if we're still the registered target — a newer
-    // composer that focused after us must not be clobbered by our teardown.
-    if (isActive) registerAsDictationTarget();
-    return () => {
-      rootAppStoreApi.getState().unregisterDictationTarget(dictationTargetId);
-    };
-  }, [dictationTargetId, isActive, registerAsDictationTarget]);
+  const dictationInstance = useId();
+  const dictationOrigin = JSON.stringify([
+    dictationDraftKey ?? dictationInstance, chatRuntimePinKey, sessionId,
+    askQuestionActive ? pendingInput?.requestId : null,
+  ]);
+  const dictationTargetId = dictationInstance + dictationOrigin;
+  const insertTranscript = useLatestCallback(insertDictatedText);
+  const focusLatestComposerInput = useLatestCallback(focusComposerInput);
+  const dictationTarget = useMemo<DictationTarget>(() => ({
+    id: dictationTargetId,
+    origin: dictationOrigin,
+    insert: insertTranscript,
+    focus: focusLatestComposerInput,
+    saveDraft: askQuestionActive ? undefined : saveDictationDraft,
+    returnToDraft: sessionId && sessionLaneId && projectChatPane
+      ? () => openChatInWork({ chatSessionId: sessionId, laneId: sessionLaneId }, chatRuntimePin)
+      : undefined,
+  }), [dictationTargetId, dictationOrigin, insertTranscript, focusLatestComposerInput, askQuestionActive, saveDictationDraft, sessionId, sessionLaneId, projectChatPane, chatRuntimePin]);
+  useLayoutEffect(() => globalVoiceRecorder.register(dictationTarget), [dictationTarget]);
 
   const insertNodeAtTextOffset = useCallback((editor: HTMLElement, node: Node, offset: number) => {
     const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
@@ -7541,8 +7485,8 @@ function AgentChatComposerImpl({
       const active = document.activeElement;
       return Boolean(active && (richEditorRef.current?.contains(active) || active === textareaRef.current));
     },
-    focus: () => focusComposerInputRef.current(),
-    insertText: (text) => insertDictatedTextRef.current(text),
+    focus: () => focusLatestComposerInput(),
+    insertText: (text) => insertTranscript(text),
   });
 
   // Clean composer: no provider-tinted glow border (that produced the bright
@@ -7700,8 +7644,8 @@ function AgentChatComposerImpl({
   }, [applyPromptHistoryEntry, draft, draftStore, serializeRichEditor, stashDraftBeforeHistory, useRichComposer]);
   const closePromptSearch = useCallback((restoreFocus = true) => {
     setPromptSearchOpen(false);
-    if (restoreFocus) focusComposerInputRef.current();
-  }, []);
+    if (restoreFocus) focusLatestComposerInput();
+  }, [focusLatestComposerInput]);
 
   /* ── Keyboard handler for composer input ── */
   /**
@@ -7923,15 +7867,19 @@ function AgentChatComposerImpl({
       }
       enterFinishedDictationRef.current = false;
     }
-    // Voice input is transcribed only when it finishes, so a send while it
+    // The preview is committed only when dictation finishes, so a send while it
     // records would go out without the words just spoken. Enter there finishes
     // the recording into this box and sends nothing, whatever the send key; a
     // second Enter sends.
-    const dictationPhase = rootAppStoreApi.getState().dictationPhase;
+    const dictation = useDictation.getState();
+    const dictationPhase = dictation.targetId === dictationTargetId ? dictation.capture?.phase : undefined;
+    if (dictationPhase === "starting") {
+      event.preventDefault();
+      return;
+    }
     if (dictationPhase === "recording" && !event.altKey && !event.repeat) {
       event.preventDefault();
       enterFinishedDictationRef.current = true;
-      registerAsDictationTarget();
       void globalVoiceRecorder.finish();
       return;
     }
@@ -7942,8 +7890,6 @@ function AgentChatComposerImpl({
     // Still transcribing: the send waits for the transcript to land.
     if (dictationPhase === "transcribing") {
       if (event.repeat) return;
-      // The transcript lands where the person pressed Enter.
-      registerAsDictationTarget();
       sendAfterDictationRef.current = { sessionId: sessionId ?? null, inserted: false };
       return;
     }
@@ -8840,7 +8786,9 @@ function AgentChatComposerImpl({
   // now shows another chat; the person sees the box and decides.
   const sendAfterDictationRef = useRef<{ sessionId: string | null; inserted: boolean } | null>(null);
   const enterFinishedDictationRef = useRef(false);
-  const dictationPhaseNow = useRootAppStore((state) => state.dictationPhase);
+  const dictationPhaseNow = useDictation((state) =>
+    state.targetId === dictationTargetId ? state.capture?.phase ?? "idle" : "idle");
+  const dictating = dictationPhaseNow !== "idle";
   const sendFromEnterLatest = useLatestCallback(sendFromEnter);
   useEffect(() => globalVoiceRecorder.onTranscriptInserted((targetId) => {
     const pending = sendAfterDictationRef.current;
@@ -9817,23 +9765,17 @@ function AgentChatComposerImpl({
             </button>
           </SmartTooltip>
         ) : voiceModelInstalled ? (
-          <VoiceDictationButton
-            onOptimisticStart={() => {
-              // This composer is the one being dictated into: claim the
-              // target and shimmer immediately, before getUserMedia.
-              registerAsDictationTarget();
-              triggerVoiceShimmer();
-            }}
-            onError={(message) => setVoiceError(message)}
-          />
+          <VoiceDictationButton target={dictationTarget} onError={setVoiceError} />
         ) : null
       ) : null}
     </>
-  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, codexVoice, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, registerAsDictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, triggerVoiceShimmer, turnActive, voiceInputEnabled, voiceModelInstalled]);
+  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, codexVoice, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceInputEnabled, voiceModelInstalled]);
+  // The recording's check mark is the only way to commit speech here.
+  // Keep Stop available for a running agent, but never send a partial draft.
   const sendControls = useMemo(() => (turnActive ? (
 
         <>
-          {draftHasText && onClearDraft ? (
+          {!dictating && draftHasText && onClearDraft ? (
             <SmartTooltip forceEnabled content={{ label: "Clear draft", description: "Clear the unsent text without interrupting the active turn." }}>
               <button
                 type="button"
@@ -9844,7 +9786,7 @@ function AgentChatComposerImpl({
               </button>
             </SmartTooltip>
           ) : null}
-          {!composerInputLocked ? withThreadComments(
+          {!dictating && !composerInputLocked ? withThreadComments(
             activeTurnSendMenuEnabled ? (
               // Claude Code parity: the caret selects delivery behavior;
               // the primary button and Enter execute that selection.
@@ -9891,7 +9833,7 @@ function AgentChatComposerImpl({
             onStop={() => onInterrupt(effectiveStopMode)}
           />
         </>
-      ) : (
+      ) : dictating ? null : (
         (() => {
           // The Send button wears its cloud variant whenever cloud mode is live for this
           // send — a fresh chat with cloud mode on. It stays the cloud variant even when the
@@ -9967,7 +9909,7 @@ function AgentChatComposerImpl({
           );
         })()
 
-  )), [sendBlocked, launchBlocked, sendBlockedReason, sendPressableWhileBlocked, activeSteerEnabled, activeTurnSendCapability, activeTurnSendMenuEnabled, backgroundJobCount, backgroundLaunchActionLabel, backgroundLaunchBusy, backgroundSendEnabled, childChatCount, cloudModeActiveForSend, cloudTargetLabel, composerInputLocked, draftHasText, draftInlineBlockedReason, draftInlineSteerHandler, effectiveActiveTurnSendMode, effectiveStopMode, onClearDraft, onInterrupt, onSendSteerInterrupt, onSendSteerNow, onSubmitInBackground, openComposerSchedule, parallelChatMode, scheduledSendContext, sendButtonTitleText, sendEnabled, sessionProvider, submitActiveTurnDraftLatest, submitComposerDraftLatest, turnActive, updateActiveTurnStopMode, withThreadComments]);
+  )), [dictating, sendBlocked, launchBlocked, sendBlockedReason, sendPressableWhileBlocked, activeSteerEnabled, activeTurnSendCapability, activeTurnSendMenuEnabled, backgroundJobCount, backgroundLaunchActionLabel, backgroundLaunchBusy, backgroundSendEnabled, childChatCount, cloudModeActiveForSend, cloudTargetLabel, composerInputLocked, draftHasText, draftInlineBlockedReason, draftInlineSteerHandler, effectiveActiveTurnSendMode, effectiveStopMode, onClearDraft, onInterrupt, onSendSteerInterrupt, onSendSteerNow, onSubmitInBackground, openComposerSchedule, parallelChatMode, scheduledSendContext, sendButtonTitleText, sendEnabled, sessionProvider, submitActiveTurnDraftLatest, submitComposerDraftLatest, turnActive, updateActiveTurnStopMode, withThreadComments]);
   const commandMenu = useMemo(() => (
     <ChatCommandMenu
       ref={commandMenuRef}
@@ -10612,14 +10554,7 @@ function AgentChatComposerImpl({
             </div>
           ) : null}
 
-          <div
-            className={cn("relative", voiceShimmer ? "ade-voice-shimmer" : "")}
-            onFocusCapture={() => {
-              // Focusing this composer makes it the dictation insertion target so
-              // a transcript lands in whichever composer the user is typing into.
-              registerAsDictationTarget();
-            }}
-          >
+          <div className="relative">
             {modelChipEdit ? (() => {
               const segmentNode = modelChipEdit.chip.querySelector<HTMLElement>(
                 `[data-model-segment='${modelChipEdit.segment}']`,
@@ -10647,8 +10582,8 @@ function AgentChatComposerImpl({
             })() : null}
             {commandMenu}
             {useRichComposer ? (
-              <div className="relative">
-                {!draft.trim().length && !iosElementContextItems.length && !appControlContextItems.length && !builtInBrowserContextItems.length ? (
+              <div className={cn("relative", dictating && !draft && "h-0 overflow-hidden")}>
+                {!dictating && !draft.trim().length && !iosElementContextItems.length && !appControlContextItems.length && !builtInBrowserContextItems.length ? (
                   !answer && offeredPromptSuggestion ? (
                     <PromptSuggestionHint text={offeredPromptSuggestion} />
                   ) : (
@@ -10833,8 +10768,8 @@ function AgentChatComposerImpl({
                 ) : null}
               </div>
             ) : (
-              <div className="relative">
-                {offeredPromptSuggestion ? (
+              <div className={cn("relative", dictating && "has-[:placeholder-shown]:h-0 has-[:placeholder-shown]:overflow-hidden")}>
+                {!dictating && offeredPromptSuggestion ? (
                   <PromptSuggestionHint text={offeredPromptSuggestion} />
                 ) : null}
                 {plainOverlayContent ? (
@@ -10925,7 +10860,7 @@ function AgentChatComposerImpl({
                   )}
                   style={{ maxHeight: textareaMaxHeightPx, ...(plainOverlayContent ? { caretColor: "var(--color-fg)" } : {}) }}
                   layoutVariant={layoutVariant}
-                  placeholder={offeredPromptSuggestion ? "" : composerInputLockMessage ?? pendingRedirectPlaceholder ?? (turnActive ? activeTurnPlaceholder : (messagePlaceholder || "Type to vibecode..."))}
+                  placeholder={dictating || offeredPromptSuggestion ? "" : composerInputLockMessage ?? pendingRedirectPlaceholder ?? (turnActive ? activeTurnPlaceholder : (messagePlaceholder || "Type to vibecode..."))}
                   onKeyDown={handleKeyDown}
                   onPaste={handlePaste}
                   onCopy={handleCopy}
@@ -10933,6 +10868,7 @@ function AgentChatComposerImpl({
                 />
               </div>
             )}
+            {dictating && <DictationDune />}
             {userShellChipRange && useRichComposer ? (
               <div
                 className="flex items-center gap-1.5 px-4 pb-1.5 font-mono text-[11px] leading-none text-cyan-200/55"
@@ -11134,7 +11070,7 @@ function AgentChatComposerImpl({
               error={pendingInputError ?? null}
               restoredDraft={pendingInputRestoredDraft ?? null}
               // Through the ref: the editor kind can change in the render that removes the card.
-              onFocusLost={() => focusComposerInputRef.current()}
+              onFocusLost={() => focusLatestComposerInput()}
               onSubmit={(answers, draftState) => {
                 // The draft WAS the answer; it must not survive into the next
                 // turn as a half-sent duplicate. Staged attachments deliberately
