@@ -1750,7 +1750,9 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
         filename: filename || "attachment",
       });
       // Shown on the computer that sends the file.
-      if (!ticket) throw new Error("Sync is off on that computer, so it can't receive files. Turn on sync there and try again.");
+      if (!ticket) {
+        throw new AdeExpectedError("Sync is off on that computer, so it can't receive files. Turn on sync there and try again.", "environment");
+      }
       return ticket;
     },
     getImageDataUrl: (args?: { path?: string }) =>
