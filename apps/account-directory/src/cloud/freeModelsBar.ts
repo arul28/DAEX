@@ -99,33 +99,36 @@ export async function parkedHolds(env: GravityEnv, limit: number): Promise<Parke
   `).bind(limit).all<ParkedHold>()).results ?? [];
 }
 
-const spendStatement = (env: GravityEnv, day: string, userId: string, micros: number, gravityMicros: number, calls: number) => env.DB.prepare(`
-  insert into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) values (?, ?, ?, ?, ?)
+/** With `holdId`, a charge is written only while that hold is there: of two settles of one call, the second adds nothing. */
+const spendStatement = (env: GravityEnv, day: string, userId: string, micros: number, gravityMicros: number, calls: number, holdId: string | null = null) => env.DB.prepare(`
+  insert into cloud_free_model_spend (day, user_id, micros, calls, gravity_micros) select ?1, ?2, ?3, ?4, ?5 where ?6 is null or exists (select 1 from cloud_free_model_holds where id = ?6)
   on conflict (day, user_id) do update set micros = micros + excluded.micros, calls = calls + excluded.calls, gravity_micros = gravity_micros + excluded.gravity_micros
   returning micros, gravity_micros
-`).bind(day, userId, micros, calls, gravityMicros);
+`).bind(day, userId, micros, calls, gravityMicros, holdId);
 
 /** Under `cloud_sponsored_days`: micros one model took off bars in a day, for the account and for every account. */
 const MODEL_KIND = "fm_cost:";
-const modelStatement = (env: GravityEnv, day: string, userId: string, alias: string, micros: number) => env.DB.prepare(`
-  insert into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, ?, ?)
+const modelStatement = (env: GravityEnv, day: string, userId: string, alias: string, micros: number, holdId: string | null = null) => env.DB.prepare(`
+  insert into cloud_sponsored_days (day, user_id, kind, count) select ?1, ?2, ?3, ?4 where ?5 is null or exists (select 1 from cloud_free_model_holds where id = ?5)
   on conflict (day, user_id, kind) do update set count = count + excluded.count
-`).bind(day, userId, `${MODEL_KIND}${alias}`, micros);
+`).bind(day, userId, `${MODEL_KIND}${alias}`, micros, holdId);
 
 type SpendRow = { micros: number; gravity_micros: number };
 
 /**
  * A call on DAEX's key ended: its hold becomes `realMicros` of spent money,
- * in one transaction. Answers what every account together spent that day.
+ * in one transaction, once: a hold already settled (two runs of the minute
+ * cron at once) or gone charges nothing. Answers what every account together
+ * spent that day, or 0 when it charged nothing.
  */
 export async function settleHold(env: GravityEnv, hold: AllowanceHold, alias: string, realMicros: number, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): Promise<number> {
   const micros = Math.max(0, Math.ceil(realMicros));
-  const [, mine, all] = await env.DB.batch<SpendRow>([
+  const [mine, all] = await env.DB.batch<SpendRow>([
+    spendStatement(env, hold.day, hold.userId, micros, 0, 1, hold.id),
+    spendStatement(env, hold.day, ALL, micros, 0, 1, hold.id),
+    modelStatement(env, hold.day, hold.userId, alias, micros, hold.id),
+    modelStatement(env, hold.day, ALL, alias, micros, hold.id),
     env.DB.prepare("delete from cloud_free_model_holds where id = ?").bind(hold.id),
-    spendStatement(env, hold.day, hold.userId, micros, 0, 1),
-    spendStatement(env, hold.day, ALL, micros, 0, 1),
-    modelStatement(env, hold.day, hold.userId, alias, micros),
-    modelStatement(env, hold.day, ALL, alias, micros),
   ]);
   noteBarSteps(env, hold.userId, hold.day, mine?.results?.[0], micros, settings, now, waitUntil);
   return all?.results?.[0]?.micros ?? 0;
@@ -159,7 +162,7 @@ export async function chargeGravityCall(env: GravityEnv, userId: string, alias: 
   noteBarSteps(env, userId, day, mine?.results?.[0], micros, settings, now, waitUntil);
 }
 
-/** The account's day after a charge crossed 50%, 80% or 100% of the bar: counted once a day each, with one analytics event. */
+/** The account's day after a charge crossed 50%, 80% or 100% of the bar: counted once a day each, with one analytics event, also when the limit changes that day. */
 function noteBarSteps(env: GravityEnv, userId: string, day: string, after: SpendRow | undefined, micros: number, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): void {
   if (!after) return;
   const limit = barLimitMicros(settings);
@@ -173,7 +176,9 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
         .bind(day, userId).first<{ kind: string }>(),
     ]);
     for (const percent of crossed) {
-      await env.DB.batch([countStatement(env, day, userId, `fm_bar:${percent}`), countStatement(env, day, ALL, `fm_bar:${percent}`)]);
+      const first = await env.DB.prepare("insert into cloud_sponsored_days (day, user_id, kind, count) values (?, ?, ?, 1) on conflict do nothing").bind(day, userId, `fm_bar:${percent}`).run();
+      if (!first.meta?.changes) continue;
+      await countStatement(env, day, ALL, `fm_bar:${percent}`).run();
       captureFreeModelsBar(env, waitUntil, userId, {
         percent, day, plan: account ? planIdOf(account) : undefined, topModel: top?.kind.slice(MODEL_KIND.length),
       }, now);

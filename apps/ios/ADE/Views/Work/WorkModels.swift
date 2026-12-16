@@ -2474,6 +2474,9 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// span, or a merged activity phase), which draws plain `Thought`. Stamped
   /// after the cards are built (`workStampReasoningDurations`).
   var thoughtSeconds: Int? = nil
+  /// `kind == "error"`: the chat's model can't go on, so the card offers the
+  /// model picker (desktop "Switch model").
+  var offersModelSwitch = false
 
   init(
     id: String,

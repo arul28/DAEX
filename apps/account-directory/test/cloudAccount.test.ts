@@ -12255,7 +12255,8 @@ describe("ADE Free Models", () => {
       await reader.cancel();
       // Held, not spent: the bar doesn't move on a guess.
       expect([spend(), holds().length, await bar()]).toEqual([[], 1, 100]);
-      for (const _ of [1, 2]) await settleStoppedCalls(harness.env, NOW + after, undefined);
+      // Two runs of the cron at once, then one more.
+      for (const runs of [2, 1]) await Promise.all(Array.from({ length: runs }, () => settleStoppedCalls(harness.env, NOW + after, undefined)));
       expect(spend()).toEqual(micros === null ? [] : [{ user_id: "*", micros, calls: 1 }, { user_id: OWNER, micros, calls: 1 }]);
       expect(holds()).toHaveLength(micros === null ? 1 : 0);
     });
@@ -12328,9 +12329,11 @@ describe("ADE Free Models", () => {
     });
 
     it("every account together past the warning amount: one email to the owner a day, and nobody stops", async () => {
+      Object.assign(harness.env, { RESEND_API_KEY: "re_test", CLOUD_ALERT_EMAIL: "owner@example.test" });
       harness.insert("cloud_free_model_spend", { day, user_id: "*", micros: 20_000_000, calls: 9 });
       for (const _ of [1, 2]) expect((await (await chat()).text()).includes('"cost":0.000123')).toBe(true);
       await vi.waitFor(() => expect(harness.rows("select alert_key from cloud_owner_alerts where kind = 'free_models_fallback_spend' and sent_at is not null")).toEqual([{ alert_key: `free_models_fallback_spend:${day}:20000000` }]));
+      expect(harness.net.calls.filter((call) => call.url.includes("resend"))).toHaveLength(1);
       // A refused key pauses it: the call waits for Gravity, and nothing is held.
       fallbackUpstream = () => new Response(JSON.stringify({ error: { code: 401, message: "No auth credentials found" } }), { status: 401, headers: { "content-type": "application/json" } });
       for (const _ of [1, 2]) expect(await code(await chat())).toBe("provider_rate_limited");
