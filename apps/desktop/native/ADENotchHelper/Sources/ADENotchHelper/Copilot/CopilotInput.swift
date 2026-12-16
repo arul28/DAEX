@@ -142,11 +142,14 @@ final class CopilotInput: @unchecked Sendable {
             hit = CopilotEyes.child(root, kAXFocusedUIElementAttribute)
         }
         var actual: pid_t = 0
-        guard let element = hit, AXUIElementGetPid(element, &actual) == .success, actual == pid,
+        guard let raw = hit else { return "target_changed" }
+        let element = CopilotEyes.control(raw)
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        guard AXUIElementGetPid(element, &actual) == .success, actual == pid,
               CopilotEyes.string(element, kAXSubroleAttribute) != kAXSecureTextFieldSubrole else { return "target_changed" }
         let role = CopilotEyes.string(element, kAXRoleAttribute)
         if role == kAXTextFieldRole || role == kAXTextAreaRole {
-            guard String(CopilotEyes.name(element).prefix(200)) == label else { return "target_changed" }
+            guard CopilotEyes.label(element) == label else { return "target_changed" }
             var writable = DarwinBoolean(false)
             let attr = kAXSelectedTextAttribute as CFString
             guard AXUIElementIsAttributeSettable(element, attr, &writable) == .success, writable.boolValue else { return unsupported }
@@ -154,9 +157,8 @@ final class CopilotInput: @unchecked Sendable {
                 return gesture(epoch) { boundField = element } ? nil : "human_hold_active"
             }
             if point != nil, boundField.map({ CFEqual($0, element) }) != true { return "target_changed" }
-            var result = AXError.failure
-            guard gesture(epoch, { result = AXUIElementSetAttributeValue(element, attr, text as CFString) }) else { return "human_hold_active" }
-            return result == .success ? nil : unsupported
+            guard gate.begin(epoch: epoch) else { return "human_hold_active" }
+            return AXUIElementSetAttributeValue(element, attr, text as CFString) == .success ? nil : unsupported
         }
         guard text == nil else { return unsupported }
         boundField = nil
@@ -166,10 +168,9 @@ final class CopilotInput: @unchecked Sendable {
                   CopilotEyes.string(node, kAXRoleAttribute) != kAXWindowRole else { break }
             var actions: CFArray?
             if AXUIElementCopyActionNames(node, &actions) == .success, (actions as? [String])?.contains(kAXPressAction) == true {
-                guard !label.isEmpty, String(CopilotEyes.name(node).prefix(200)) == label else { return "target_changed" }
-                var result = AXError.failure
-                guard gesture(epoch, { result = AXUIElementPerformAction(node, kAXPressAction as CFString) }) else { return "human_hold_active" }
-                return result == .success ? nil : unsupported
+                guard !label.isEmpty, CopilotEyes.label(node) == label else { return "target_changed" }
+                guard gate.begin(epoch: epoch) else { return "human_hold_active" }
+                return AXUIElementPerformAction(node, kAXPressAction as CFString) == .success ? nil : unsupported
             }
             candidate = CopilotEyes.child(node, kAXParentAttribute)
         }

@@ -336,6 +336,13 @@ class Gate {
     open_ = 0;
     return epoch;
   }
+  // Admit one provider call. A blocked external UI thread must never
+  // hold the stop lock. Every subsequent call needs a fresh admission.
+  bool Begin(uint64_t epoch) {
+    std::lock_guard<std::mutex> guard(lock_);
+    return epoch && open_ == epoch && !stopped_(epoch);
+  }
+
   // `body` posts one complete gesture, never half of one.
   bool Post(uint64_t epoch, const std::function<void()>& body) {
     std::lock_guard<std::mutex> guard(lock_);

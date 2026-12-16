@@ -5,11 +5,14 @@
  * rule as `cliMacDesktop.ts` applies: neither file may use the other's
  * imports as a value at module scope.
  */
+import { formatCuaChanges } from "./lib/cliCua";
 import {
   CliUsageError,
   HELP_BY_COMMAND,
   actionStep,
   batchExitCode,
+  isRecord,
+  unwrapActionEnvelope,
   readCuaGoal,
   readFlag,
   readNumberOption,
@@ -99,7 +102,14 @@ export function buildCopilotPlan(args: string[]): CliPlan {
   if (sub === "do") {
     const { noReplay: _noReplay, ...goal } = readCuaGoal(args);
     args.length = 0;
-    return plan("do", { ...goal, ...display }, { exitCodeFromResult: batchExitCode });
+    return plan("do", { ...goal, ...display }, {
+      exitCodeFromResult: batchExitCode,
+      formatText(value) {
+        const result = unwrapActionEnvelope(value);
+        const summary = formatCuaChanges(result) ?? "Screen control could not read the result.";
+        return isRecord(result) && typeof result.detail === "string" ? summary + "\n" + result.detail : summary;
+      },
+    });
   }
   throw new CliUsageError(`Unknown copilot command '${sub}'. Run daex help copilot.`);
 }

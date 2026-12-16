@@ -65,7 +65,8 @@ enum CopilotEyes {
             }
         }
         if let point, fields["owner"] == nil { fields["owner"] = owner(at: point) ?? "" }
-        guard let element else { return fields }
+        guard let hit = element else { return fields }
+        let element = control(hit)
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
         fields["pid"] = pid
@@ -78,16 +79,32 @@ enum CopilotEyes {
         }
         fields["role"] = string(element, kAXRoleAttribute) ?? ""
         fields["subrole"] = string(element, kAXSubroleAttribute) ?? ""
-        // A web button often gives its name to a child or a parent.
+        fields["label"] = label(element)
+        return fields
+    }
+
+    // A point often hits an icon or text inside a button. Use the same
+    // actionable ancestor for inspection and background dispatch.
+    static func control(_ hit: AXUIElement) -> AXUIElement {
+        var candidate: AXUIElement? = hit
+        for _ in 0..<4 {
+            guard let node = candidate, let role = string(node, kAXRoleAttribute), role != kAXWindowRole else { break }
+            if [kAXButtonRole, "AXLink", kAXMenuItemRole, kAXTextFieldRole, kAXTextAreaRole, kAXCheckBoxRole,
+                kAXRadioButtonRole, kAXPopUpButtonRole, kAXComboBoxRole].contains(role) { return node }
+            candidate = child(node, kAXParentAttribute)
+        }
+        return hit
+    }
+
+    static func label(_ element: AXUIElement) -> String {
         var node: AXUIElement? = element
-        var label = ""
-        for _ in 0..<4 where label.isEmpty {
+        for _ in 0..<4 {
             guard let current = node, string(current, kAXRoleAttribute) != kAXWindowRole else { break }
-            label = name(current)
+            let title = name(current)
+            if !title.isEmpty { return String(title.prefix(200)) }
             node = child(current, kAXParentAttribute)
         }
-        fields["label"] = String(label.prefix(200))
-        return fields
+        return ""
     }
 
     /// The app that owns the topmost window at a point. The window list needs
@@ -149,8 +166,8 @@ extension CopilotEyes {
         guard CACurrentMediaTime() < deadline, AXIsProcessTrusted() else { return [:] }
         let ids = CopilotDisplays.all()
         let selected: UInt32? = display ?? ids.first { CGDisplayIsMain($0) != 0 } ?? ids.first
-        guard let selected, ids.contains(selected) else { return [:] }
-        let screen = CGDisplayBounds(selected)
+        guard let screenID = selected, ids.contains(screenID) else { return [:] }
+        let screen = CGDisplayBounds(screenID)
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var covers: [CGRect] = []
         for entry in list {
@@ -164,12 +181,34 @@ extension CopilotEyes {
                   !protected(app) else { covers.append(rect); continue }
             let root = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(root, 0.008)
-            guard let window = child(root, kAXFocusedWindowAttribute) ?? child(root, kAXMainWindowAttribute) else { break }
+            guard let window = matchingWindow(root, rect: rect, deadline: deadline) else { break }
             let visible = screen.intersection(rect)
             let elements = walk(window, visible: visible, covers: covers, deadline: deadline)
             return ["owner": app.bundleIdentifier ?? app.localizedName ?? "", "elements": elements]
         }
         return [:]
+    }
+
+    private static func matchingWindow(_ root: AXUIElement, rect: CGRect, deadline: Double) -> AXUIElement? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(root, kAXWindowsAttribute as CFString, &raw) == .success,
+              let windows = raw as? [AXUIElement] else { return nil }
+        let keys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        for window in windows.prefix(32) {
+            if CACurrentMediaTime() >= deadline { break }
+            AXUIElementSetMessagingTimeout(window, 0.005)
+            var attrs: CFArray?
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            guard AXUIElementCopyMultipleAttributeValues(window, keys, [], &attrs) == .success,
+                  let values = attrs as? [AnyObject], values.count == 2,
+                  CFGetTypeID(values[0]) == AXValueGetTypeID(), CFGetTypeID(values[1]) == AXValueGetTypeID(),
+                  AXValueGetValue(values[0] as! AXValue, .cgPoint, &origin),
+                  AXValueGetValue(values[1] as! AXValue, .cgSize, &size) else { continue }
+            if abs(rect.minX - origin.x) <= 2, abs(rect.minY - origin.y) <= 2,
+               abs(rect.width - size.width) <= 2, abs(rect.height - size.height) <= 2 { return window }
+        }
+        return nil
     }
 
     private static func walk(_ window: AXUIElement, visible: CGRect, covers: [CGRect], deadline: Double) -> [[String: Any]] {

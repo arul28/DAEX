@@ -22,7 +22,7 @@ const RISKY_WORDS = new RegExp(
   String.raw`(?<![\p{L}\p{N}])(?:delete|erase|remove|discard|destroy|wipe|purge|reset|trash|uninstall|format|revoke|unsubscribe|deactivate|`
   + String.raw`charge|give access|enable access|send|submit|post|publish|reply|share|tweet|invite|call|forward|buy|pay|purchase|order|checkout|check out|place order|subscribe|upgrade|`
   + String.raw`transfer|donate|tip|bid|renew|book|allow|grant|authorize|authorise|approve|accept|agree|confirm|install|merge|deploy|release|`
-  + String.raw`sign out|log out|shut down|restart|quit|empty|overwrite|replace|don.t save|close account|leave)(?![\p{L}\p{N}])`
+  + String.raw`sign out|log out|shut down|restart|quit|empty|overwrite|replace|don.t save|close (?:my |the )?(?:account|workspace)|leave)(?![\p{L}\p{N}])`
   + String.raw`|\p{Sc}\s*\d|\d\s*(?:\p{Sc}|usd|eur|gbp|\/mo)`,
   "iu",
 );
@@ -45,7 +45,7 @@ const isSearch = (control: CopilotControl) => /search/i.test(control.subrole) ||
  * Null when the step may go at once, else the words that name it in the
  * countdown.
  */
-export function riskOf(step: CopilotInputArgs, control: CopilotControl, seenText: string): string | null {
+export function riskOf(step: CopilotInputArgs, control: CopilotControl, seenText: string, drive = false): string | null {
   const name = control.label || seenText;
   const about = [control.label, seenText, step.intent ?? ""].filter(Boolean).join(" \n ");
   switch (step.op) {
@@ -54,6 +54,9 @@ export function riskOf(step: CopilotInputArgs, control: CopilotControl, seenText
     case "click":
       // A text box is named by its hint ("Send a message"). To focus it is not to send.
       if (isTextBox(control) && !soundsRisky(step.intent ?? "")) return null;
+      // Unlabelled navigation is common on web views. Never infer safety
+      // from a missing label on an unknown control or a generic button.
+      if (!name && drive && /^(?:AX)?(?:ScrollBar|Tab|TabItem|Splitter|ScrollArea)$/i.test(control.role) && !soundsRisky(about)) return null;
       if (!name) return "Click here";
       return soundsRisky(about) || step.button === "right" && soundsRisky(step.intent ?? "") ? `Click “${name}”` : null;
     case "type":

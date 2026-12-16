@@ -98,6 +98,7 @@ class Com {
   Com(const Com&) = delete;
   Com& operator=(const Com&) = delete;
   T** Out() { return &p_; }
+  void Swap(Com& other) { std::swap(p_, other.p_); }
   T* Get() const { return p_; }
   T* operator->() const { return p_; }
   explicit operator bool() const { return p_ != nullptr; }
@@ -214,29 +215,45 @@ class Eyes {
            SUCCEEDED(element->get_CurrentIsPassword(&secret)) && secret;
   }
 
-  std::string Inspect(std::optional<Point> at) {
-    std::string fields = std::string("\"trusted\":") + (Ready() ? "true" : "false");
-    if (!Ready()) return fields;
-    Com<IUIAutomationElement> element;
+  // Resolve a child hit to its actionable control in both inspection
+  // and dispatch. A hosted app may have a different PID from its frame.
+  bool Control(std::optional<Point> at, Com<IUIAutomationElement>& element, DWORD& pid) {
+    if (!Ready()) return false;
+    const HWND window = at ? WindowFromPoint(POINT{at->x, at->y}) : GetForegroundWindow();
+    if (window) GetWindowThreadProcessId(window, &pid);
+    if (ProtectedApp(ExeName(pid))) return false;
     if (at) uia_->ElementFromPoint(POINT{at->x, at->y}, element.Out());
     else uia_->GetFocusedElement(element.Out());
-    const HWND window = at ? WindowFromPoint(POINT{at->x, at->y}) : GetForegroundWindow();
-    DWORD pid = 0;
-    if (window) GetWindowThreadProcessId(window, &pid);
-    fields += ",\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
-    fields += ",\"pid\":" + std::to_string(pid);
-    fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
-    if (!element) return fields;
-    BOOL enabled = TRUE;
-    if (SUCCEEDED(element->get_CurrentIsEnabled(&enabled)) && !enabled) fields += ",\"enabled\":false";
-    CONTROLTYPEID type = 0;
-    element->get_CurrentControlType(&type);
-    BOOL secret = FALSE;
-    element->get_CurrentIsPassword(&secret);
-    BSTR aria = nullptr;
-    element->get_CurrentAriaProperties(&aria);
-    const bool multiline = TakeBstr(aria).find(L"multiline=true") != std::wstring::npos;
-    fields += std::string(",\"role\":\"") + Role(type, multiline) + "\",\"subrole\":\"" + (secret ? "AXSecureTextField" : "") + "\"";
+    if (!element) return false;
+    int actual = 0;
+    if (FAILED(element->get_CurrentProcessId(&actual)) || actual <= 0) return false;
+    pid = static_cast<DWORD>(actual);
+    if (ProtectedApp(ExeName(pid))) return false;
+    Com<IUIAutomationTreeWalker> walker;
+    if (FAILED(uia_->get_ControlViewWalker(walker.Out())) || !walker) return true;
+    Com<IUIAutomationElement> ancestor;
+    for (int depth = 0; depth < 4; ++depth) {
+      auto* node = ancestor ? ancestor.Get() : element.Get();
+      CONTROLTYPEID type = 0;
+      BOOL secret = TRUE;
+      if (FAILED(node->get_CurrentIsPassword(&secret)) || secret || FAILED(node->get_CurrentControlType(&type))) break;
+      if (type == UIA_ButtonControlTypeId || type == UIA_HyperlinkControlTypeId || type == UIA_EditControlTypeId ||
+          type == UIA_SplitButtonControlTypeId || type == UIA_MenuItemControlTypeId || type == UIA_CheckBoxControlTypeId ||
+          type == UIA_ComboBoxControlTypeId || type == UIA_RadioButtonControlTypeId) {
+        if (ancestor) element.Swap(ancestor);
+        break;
+      }
+      if (type == UIA_WindowControlTypeId || type == UIA_DocumentControlTypeId) break;
+      Com<IUIAutomationElement> parent;
+      int parent_pid = 0;
+      if (FAILED(walker->GetParentElement(node, parent.Out())) || !parent ||
+          FAILED(parent->get_CurrentProcessId(&parent_pid)) || parent_pid != actual) break;
+      ancestor.Swap(parent);
+    }
+    return true;
+  }
+
+  std::string Label(Com<IUIAutomationElement>& element) {
     // The name of a field is its label, never what the person typed there.
     BSTR name = nullptr;
     element->get_CurrentName(&name);
@@ -256,7 +273,30 @@ class Eyes {
       }
     }
     if (label.size() > 200) label.resize(200);
-    return fields + ",\"label\":\"" + JsonEscape(Utf8From(label)) + "\"";
+    return Utf8From(label);
+  }
+
+  std::string Inspect(std::optional<Point> at) {
+    Com<IUIAutomationElement> element;
+    DWORD pid = 0;
+    if (!Control(at, element, pid)) {
+      if (pid && ProtectedApp(ExeName(pid))) return "\"refused\":true";
+      return "\"trusted\":false";
+    }
+    std::string fields = "\"trusted\":true,\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
+    fields += ",\"pid\":" + std::to_string(pid);
+    fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
+    BOOL enabled = TRUE;
+    if (SUCCEEDED(element->get_CurrentIsEnabled(&enabled)) && !enabled) fields += ",\"enabled\":false";
+    CONTROLTYPEID type = 0;
+    element->get_CurrentControlType(&type);
+    BOOL secret = TRUE;
+    if (FAILED(element->get_CurrentIsPassword(&secret))) return "\"refused\":true";
+    BSTR aria = nullptr;
+    element->get_CurrentAriaProperties(&aria);
+    const bool multiline = TakeBstr(aria).find(L"multiline=true") != std::wstring::npos;
+    fields += std::string(",\"role\":\"") + Role(type, multiline) + "\",\"subrole\":\"" + (secret ? "AXSecureTextField" : "") + "\"";
+    return fields + ",\"label\":\"" + JsonEscape(Label(element)) + "\"";
   }
 
  private:
@@ -278,6 +318,8 @@ class Eyes {
       case UIA_ComboBoxControlTypeId: return "AXComboBox";
       case UIA_DocumentControlTypeId: return "AXTextArea";
       case UIA_EditControlTypeId: return multiline ? "AXTextArea" : "AXTextField";
+      case UIA_ScrollBarControlTypeId: return "AXScrollBar";
+      case UIA_TabItemControlTypeId: return "AXTabItem";
       case UIA_TextControlTypeId: return "AXStaticText";
       case UIA_ImageControlTypeId: return "AXImage";
       default: return "AXGroup";

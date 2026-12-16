@@ -4,7 +4,7 @@ import { CopilotError } from "./copilotErrors";
 
 export type Point = { x: number; y: number };
 export type Rect = Point & { width: number; height: number };
-export type Located = { point: Point; size: Pick<Rect, "width" | "height"> | null; seen: string; scale: number; enabled?: boolean; label?: string };
+export type Located = { point: Point; size: Pick<Rect, "width" | "height"> | null; seen: string; scale: number; enabled?: boolean; label?: string; owner?: string };
 
 export function plain(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
@@ -24,7 +24,8 @@ export function controls(raw: unknown): CopilotElement[] {
   const rank = (item: CopilotElement) => /StaticText|Image|Group/.test(item.role) ? 1 : 0;
   const result: CopilotElement[] = [];
   for (const node of nodes.sort((a, b) => rank(a) - rank(b))) {
-    if (!result.some((other) => inside(other, node.x, node.y) && plain(other.label) === plain(node.label))) result.push(node);
+    const nested = result.some((other) => rank(other) < rank(node) && inside(other, node.x, node.y) && plain(other.label) === plain(node.label));
+    if (!nested) result.push(node);
   }
   return result;
 }
@@ -47,7 +48,8 @@ export function match(look: CopilotLook, text: string, exactOnly = false): Copil
   const wanted = plain(text);
   const exact = look.texts.filter((item) => plain(item.text) === wanted);
   const found = exactOnly || exact.length ? exact : look.texts.filter((item) => wanted && plain(item.text).includes(wanted));
-  if (found.length > 1) throw new CopilotError("copilot_invalid", `That text is on the screen ` + found.length + " times. Use a position from the look.");
+  if (exactOnly && found.length > 1) return null;
+  if (found.length > 1) throw new CopilotError("copilot_invalid", "That text is on the screen " + found.length + " times. Use a position from the look.");
   return found[0] ?? null;
 }
 

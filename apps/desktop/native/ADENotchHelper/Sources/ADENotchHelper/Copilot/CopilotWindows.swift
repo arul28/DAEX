@@ -82,16 +82,15 @@ enum CopilotWindows {
             }
             return nil
         }
-        guard let area else { return "off_screen" }
-        var size = CGSize(width: placement == "full" ? area.width : floor(area.width / 2),
-                          height: placement.contains("-") ? floor(area.height / 2) : area.height)
-        var point = CGPoint(x: placement.hasSuffix("right") ? area.maxX - size.width : area.minX,
-                            y: placement.hasPrefix("bottom") ? area.maxY - size.height : area.minY)
+        guard let work = area else { return "off_screen" }
+        var size = CGSize(width: placement == "full" ? work.width : floor(work.width / 2),
+                          height: placement.contains("-") ? floor(work.height / 2) : work.height)
+        var point = CGPoint(x: placement.hasSuffix("right") ? work.maxX - size.width : work.minX,
+                            y: placement.hasPrefix("bottom") ? work.maxY - size.height : work.minY)
         guard let pos = AXValueCreate(.cgPoint, &point), let extent = AXValueCreate(.cgSize, &size) else { return "window_failed" }
         for (key, item) in [(kAXSizeAttribute, extent), (kAXPositionAttribute, pos)] {
-            var result = AXError.failure
-            guard gate.post(epoch: epoch, { result = AXUIElementSetAttributeValue(window, key as CFString, item) }) else { return "human_hold_active" }
-            if result != .success { return "window_failed" }
+            guard gate.begin(epoch: epoch) else { return "human_hold_active" }
+            if AXUIElementSetAttributeValue(window, key as CFString, item) != .success { return "window_failed" }
         }
         return nil
     }

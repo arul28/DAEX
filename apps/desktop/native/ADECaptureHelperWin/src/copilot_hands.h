@@ -145,22 +145,16 @@ class Hands {
   HWND field_ = nullptr;
 
   std::string Background(uint64_t epoch, const Act& act) {
-    auto* uia = eyes_.Automation();
-    if (!uia || ProtectedApp(Eyes::ExeName(act.pid))) return "app_refused";
     Com<IUIAutomationElement> element;
-    if (act.has_point) uia->ElementFromPoint(POINT{act.at.x, act.at.y}, element.Out());
-    else uia->GetFocusedElement(element.Out());
-    int pid = 0;
+    DWORD pid = 0;
+    const std::optional<Point> point = act.has_point ? std::optional<Point>(act.at) : std::nullopt;
+    if (!eyes_.Control(point, element, pid) || pid != act.pid) return "target_changed";
     BOOL secret = TRUE, enabled = FALSE;
     CONTROLTYPEID type = 0;
-    if (!element || FAILED(element->get_CurrentProcessId(&pid)) || static_cast<DWORD>(pid) != act.pid ||
-        FAILED(element->get_CurrentIsPassword(&secret)) || secret || FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled ||
-        FAILED(element->get_CurrentControlType(&type))) return "target_changed";
-    BSTR raw = nullptr;
-    element->get_CurrentName(&raw);
-    if (Utf8From(TakeBstr(raw).substr(0, 200)) != act.label) return "target_changed";
+    if (FAILED(element->get_CurrentIsPassword(&secret)) || secret || FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled ||
+        FAILED(element->get_CurrentControlType(&type)) || eyes_.Label(element) != act.label) return "target_changed";
     if (type == UIA_EditControlTypeId) {
-      UIA_HWND handle = nullptr;
+      UIA_HWND handle{};
       if (FAILED(element->get_CurrentNativeWindowHandle(&handle)) || !handle) return "focus_required";
       const HWND field = reinterpret_cast<HWND>(handle);
       DWORD owner = 0;
@@ -172,19 +166,16 @@ class Hands {
       if (act.has_point && field != field_) return "target_changed";
       const std::wstring text = WideFrom(act.text);
       DWORD_PTR result = 0;
-      bool sent = false;
-      if (!gate_.Post(epoch, [&] {
-        sent = SendMessageTimeoutW(field, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()), SMTO_ABORTIFHUNG, 200, &result) != 0;
-      })) return kHeld;
+      if (!gate_.Begin(epoch)) return kHeld;
+      const bool sent = SendMessageTimeoutW(field, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()), SMTO_ABORTIFHUNG, 200, &result) != 0;
       return sent ? "" : "focus_required";
     }
     field_ = nullptr;
     if (act.action != "click" || act.label.empty()) return "focus_required";
     Com<IUIAutomationInvokePattern> invoke;
     if (FAILED(element->GetCurrentPatternAs(UIA_InvokePatternId, __uuidof(IUIAutomationInvokePattern), reinterpret_cast<void**>(invoke.Out()))) || !invoke) return "focus_required";
-    HRESULT result = E_FAIL;
-    if (!gate_.Post(epoch, [&] { result = invoke->Invoke(); })) return kHeld;
-    return SUCCEEDED(result) ? "" : "focus_required";
+    if (!gate_.Begin(epoch)) return kHeld;
+    return SUCCEEDED(invoke->Invoke()) ? "" : "focus_required";
   }
 
   bool Secret() { return !dry_run_ && eyes_.PasswordFocused(); }

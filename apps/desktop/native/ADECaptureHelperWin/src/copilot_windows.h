@@ -77,9 +77,8 @@ inline std::string WindowAction(const Act& act, Gate& gate, uint64_t epoch) {
     if (act.action != "open") return "app_missing";
     const auto path = InstalledApp(exe);
     if (path.empty()) return "app_missing";
-    if (!gate.Post(epoch, [&] {
-      ok = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
-    })) return "human_hold_active";
+    if (!gate.Begin(epoch)) return "human_hold_active";
+    ok = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
     return ok ? "" : "window_failed";
   }
   const auto same = [&] {
@@ -100,7 +99,22 @@ inline std::string WindowAction(const Act& act, Gate& gate, uint64_t epoch) {
     const int x = act.placement.find("right") != std::string::npos ? work.right - w : work.left;
     const int y = act.placement.find("bottom") == 0 ? work.bottom - h : work.top;
     if (!gate.Post(epoch, [&] { ok = same() && SetWindowPos(window, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS); })) return "human_hold_active";
-  } else if (!gate.Post(epoch, [&] { ok = same() && SetForegroundWindow(window); })) return "human_hold_active";
+  } else {
+    if (!same()) return "target_changed";
+    if (!gate.Begin(epoch)) return "human_hold_active";
+    ok = SetForegroundWindow(window) != FALSE;
+    if (!ok && GetForegroundWindow() != window) {
+      Eyes eyes;
+      auto* uia = eyes.Automation();
+      Com<IUIAutomationElement> root;
+      if (uia && SUCCEEDED(uia->ElementFromHandle(window, root.Out())) && root && same()) {
+        if (!gate.Begin(epoch)) return "human_hold_active";
+        root->SetFocus();
+      }
+      if (GetForegroundWindow() != window) return "activation_denied";
+    }
+    ok = true;
+  }
   return ok ? "" : "window_failed";
 }
 
