@@ -125,6 +125,12 @@ shared `hit:` / `effect:` lines ([README.md](./README.md#one-action-answer)).
 `switchWindow` re-attaches and resets the trace; a handle from another window is
 refused.
 
+The built-in browser and App Control both check saved handles when resolving
+a click or hover. If the label, link, role, text or frame changed, or the
+center is covered, observe again. Moving the same control is allowed.
+Coordinates and explicit selectors don't carry that saved identity. A page
+can still change between target resolution and delivery of the mouse event.
+
 Keys go through `keyEventsForAgentInput`: `keyDown` with `text` for typing keys
 (Enter types `"\r"`), `rawKeyDown` otherwise, plus modifiers. Live-frame input
 from the renderer (`click`, `typeText`, `scroll`, `dispatchKey`) is not reachable
