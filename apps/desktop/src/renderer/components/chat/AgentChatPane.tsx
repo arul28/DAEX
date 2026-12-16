@@ -289,7 +289,7 @@ import {
   type ComposerDraftStore,
 } from "./chatLiveEvents";
 import { composerTypingQuietRemainingMs } from "../../lib/composerTypingActivity";
-import { useEarlyComposerHandoff } from "./useEarlyComposerHandoff";
+import { noteFirstDraftComposer } from "./noteFirstDraftComposer";
 import { SceneReplyContext } from "./SceneFrame";
 import { ChatTerminalRevealContext } from "./ChatCodeBlockRun";
 import { UsageLimitChip } from "./UsageLimitChip";
@@ -15990,16 +15990,6 @@ function AgentChatPaneContent({
     return draftStore.subscribe(save);
   }, [companionStateKey, composerDraftStorageKeyValue, draftStore, snapshotWithDraftText]);
 
-  // After the draft is read and its saver subscribed: take what the early
-  // prompt box (the Work fallback) holds, and record this screen for it.
-  useEarlyComposerHandoff({
-    enabled: isWorkDraftComposer,
-    projectRoot,
-    dockRef: composerDockRef,
-    readDraft: draftStore.get,
-    applyDraft: updateComposerDraft,
-  });
-
   useEffect(() => {
     if (!parallelChatMode) return;
     if (parallelModelSlots.length > 0) return;
@@ -24592,6 +24582,10 @@ function AgentChatPaneContent({
 
   // Above the early return below: a hook must run on every render.
   const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
+  useEffect(() => {
+    if (isWorkDraftComposer && hasComposerSurface) noteFirstDraftComposer();
+  }, [hasComposerSurface, isWorkDraftComposer]);
+
   const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
   const homeHandoffWork = isWorkDraftComposer && selectedSessionId == null && workDraftKind === "chat";
   const homeHandoffExecutionBinding = homeHandoffWork && !adeCloudMode
@@ -24873,7 +24867,7 @@ function AgentChatPaneContent({
   // A personal pane has no lane by design; everything below handles that.
   // A draft on an ADE Cloud tab needs none either: it starts or picks an ADE
   // Cloud lane (`adeCloudLaneId`).
-  if (!laneId && !chatScope && !(forceDraftMode && adeCloudTabDraft && adeCloud.available)) {
+  if (!hasComposerSurface) {
     return (
       <ChatSurfaceShell
         mode={surfaceMode}

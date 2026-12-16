@@ -1,4 +1,3 @@
-import { showBootShell } from "./lib/bootShell";
 import { QUICK_PROMPT_ROUTE_HASH } from "../shared/quickPromptRoute";
 import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
 
@@ -26,8 +25,9 @@ void (async () => {
     await import("./popout/popoutBoot");
     return;
   }
+  // Only the main window needs a backdrop. Pop-outs keep their transparency.
+  document.getElementById("root")?.setAttribute("data-booting", "");
   if (!hasElectronPreload) await import("./browserMock");
-  else showBootShell();
   try { performance.mark("ade:boot:boot-import"); } catch { /* diagnostics only */ }
   await import("./rendererBoot");
 })();
