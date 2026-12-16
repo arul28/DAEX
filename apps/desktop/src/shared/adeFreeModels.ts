@@ -16,6 +16,8 @@
 import type { AttachmentMediaKind } from "./attachmentMedia";
 import { BRAND } from "./brand";
 import type { ChatErrorPresentation } from "./chatErrorPresentation";
+import { DEV_PLACEHOLDER_VERSION } from "./updateTrack";
+import { compareUpdateVersions } from "./updateVersions";
 
 /** The OpenCode provider id every ADE Free Model runs under: `opencode/ade-free/<alias>`. */
 export const ADE_FREE_OPENCODE_PROVIDER_ID = "ade-free";
@@ -38,25 +40,47 @@ export type AdeFreeModel = {
   maxOutputTokens: number;
   capabilities: { tools: boolean; vision: boolean; reasoning: boolean; streaming: boolean };
   /**
+   * The model's own `reasoning_effort` levels, lightest first, sent as they
+   * are (checked live on Gravity 2026-12-15; a level it doesn't know fails
+   * there). GLM always reasons, so it has no `none`.
+   */
+  reasoningTiers: readonly string[];
+  /** The level the model runs at when a call names none, so a chat that never picks one stays as it was. */
+  defaultReasoningEffort: string;
+  /**
    * The attachments besides images the model reads as file parts (OpenCode's
    * `input`). Gravity takes images and PDFs; audio fails there (a 502,
    * checked live 2026-12-10), so audio and video go as a path the agent can
    * open.
    */
   mediaInput: readonly AttachmentMediaKind[];
+  /**
+   * The last release without this model: a computer on it or an older one
+   * answers "Unknown model". Absent for the two every release with DAEX Free
+   * Models knows.
+   */
+  afterRelease?: string;
 };
 
 const adeFreeId = (alias: string): string => `opencode/${ADE_FREE_OPENCODE_PROVIDER_ID}/${alias}`;
 
+/**
+ * Every model Gravity serves, in the picker's order; a new chat nobody picked
+ * a model for starts on the first. `deepseek-v4.1-flash` (the 1017 release)
+ * keeps its first alias: saved chats name it.
+ */
 export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
   {
-    alias: "deepseek-v4.1-flash",
-    id: adeFreeId("deepseek-v4.1-flash"),
-    displayName: "DeepSeek V4.1 Flash",
+    alias: "deepseek-v4.1-flash-1214",
+    id: adeFreeId("deepseek-v4.1-flash-1214"),
+    displayName: "DeepSeek V4.1 Flash 1214",
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
     capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["none", "low", "high", "max"],
+    defaultReasoningEffort: "high",
     mediaInput: ["pdf"],
+    afterRelease: "1.2.146-beta.1",
   },
   {
     alias: "glm-5.3-flash",
@@ -65,6 +89,19 @@ export const ADE_FREE_MODELS: readonly AdeFreeModel[] = [
     contextWindow: 128_000,
     maxOutputTokens: 32_000,
     capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["low", "high", "max"],
+    defaultReasoningEffort: "max",
+    mediaInput: ["pdf"],
+  },
+  {
+    alias: "deepseek-v4.1-flash",
+    id: adeFreeId("deepseek-v4.1-flash"),
+    displayName: "DeepSeek V4.1 Flash 1017",
+    contextWindow: 128_000,
+    maxOutputTokens: 32_000,
+    capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+    reasoningTiers: ["none", "low", "high", "max"],
+    defaultReasoningEffort: "high",
     mediaInput: ["pdf"],
   },
 ];
@@ -91,6 +128,29 @@ export function adeFreeModelById(modelId: string | null | undefined): AdeFreeMod
 
 export function isAdeFreeModelId(modelId: string | null | undefined): boolean {
   return adeFreeModelById(modelId) !== null;
+}
+
+/**
+ * Whether a computer on this DAEX version runs the model, so a picker offers
+ * only what the chat's computer can start. An unknown version and a dev build
+ * read as yes.
+ */
+export function computerRunsAdeFreeModel(modelId: string, version: string | null | undefined): boolean {
+  const after = adeFreeModelById(modelId)?.afterRelease;
+  const release = version?.trim();
+  if (!after || !release || release === DEV_PLACEHOLDER_VERSION || release.startsWith("0.0.0")) return true;
+  return compareUpdateVersions(release, after) > 0;
+}
+
+/** What an app or a computer sends as `CLOUD_KNOWN_FREE_MODELS_QUERY`: every alias in its own table. */
+export const KNOWN_ADE_FREE_MODEL_ALIASES = ADE_FREE_MODELS.map((model) => model.alias).join(",");
+
+/**
+ * Whether the sender of that list can run the model. A release from before
+ * the list sends none, and knows only the models with no `afterRelease`.
+ */
+export function callerKnowsAdeFreeModel(model: AdeFreeModel, knownAliases: string | null): boolean {
+  return !model.afterRelease || (knownAliases ?? "").split(",").includes(model.alias);
 }
 
 /**

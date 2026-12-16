@@ -1178,6 +1178,7 @@ final class MachineConnection {
         return
       }
       guard let current = rosterOlderChats[projectId] else { return }
+      RosterChatLiveMetaStore.shared.ingest(page.chats)
       rosterOlderChats[projectId] = current.adding(page, isIdRequest: false)
       rosterRevision &+= 1
       onChange?()
@@ -1195,6 +1196,7 @@ final class MachineConnection {
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
           !page.chats.isEmpty
     else { return false }
+    RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     onChange?()
@@ -1237,6 +1239,7 @@ final class MachineConnection {
       rosterRevision &+= 1
       onChange?()
     }
+    RosterChatLiveMetaStore.shared.ingest(next)
     if next != rosterProjects {
       rosterProjects = next
       rosterRevision &+= 1
@@ -1260,13 +1263,26 @@ final class MachineConnection {
       var next: [RemoteRosterProject] = rosterProjects.compactMap { byId[$0.projectId] }
       let known = Set(next.map(\.projectId))
       next.append(contentsOf: projects.filter { !known.contains($0.projectId) })
+      let delivered = delta.deliveredChatRows(in: next)
+      RosterChatLiveMetaStore.shared.ingest(delivered)
       if next != rosterProjects {
+        // A streaming chat's preview or activity time alone: keep the rows
+        // without a revision or a fleet rebuild (`MachineFleet.machines`
+        // publishes on it). Those rows read the fields from
+        // `RosterChatLiveMetaStore`, fed above.
+        let liveMetaOnly = rosterChangeIsLiveMetaOnly(
+          previous: rosterProjects,
+          next: next,
+          changedProjectIds: delta.touchedProjectIds
+        )
         rosterProjects = next
-        rosterRevision &+= 1
         schedulePersistRoster()
-        onChange?()
+        if !liveMetaOnly {
+          rosterRevision &+= 1
+          onChange?()
+        }
       }
-      applyRosterFreshness(delta.deliveredChatRows(in: next))
+      applyRosterFreshness(delivered)
     }
   }
 

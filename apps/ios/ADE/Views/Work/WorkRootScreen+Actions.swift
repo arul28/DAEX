@@ -438,13 +438,22 @@ extension WorkRootListScreen {
       resetWorkProjectionForProjectChange(nil)
       return
     }
+    // A remote refresh needs a live link. Without one it would only write a
+    // "requires a live connection" failure over the cached rows; the person
+    // asking (Retry, pull to refresh) gets the links recovering instead, and
+    // the attach that follows re-hydrates the list.
+    let linkLive = syncService.canSendLiveRequests()
+    if refreshRemote, !linkLive {
+      syncService.recoverConnectionsIfStale(reason: "work_reload")
+    }
+    let remote = refreshRemote && linkLive
     do {
-      if refreshRemote {
+      if remote {
         try? await syncService.refreshWorkSessions()
         guard requestedProjectId == syncService.activeProjectId else { return }
       }
       guard var projection = try await loadPersistedWorkProjection(for: requestedProjectId) else { return }
-      if refreshRemote, projection.lanes.filter({ $0.archivedAt == nil }).isEmpty {
+      if remote, projection.lanes.filter({ $0.archivedAt == nil }).isEmpty {
         try? await syncService.refreshLaneSnapshots()
         guard requestedProjectId == syncService.activeProjectId else { return }
         guard let refreshed = try await loadPersistedWorkProjection(for: requestedProjectId) else { return }

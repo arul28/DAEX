@@ -1,6 +1,5 @@
-// Lightweight packaged CLI fast-path bundle (~25 KB vs ~19 MB `cli-impl.cjs`).
-// Loaded by `brainStubEntry.ts` for version and read-only `apple`/`expo plan`
-// invocations so Electron-as-node never parses or deserializes `cli-impl.cjs`.
+// Lightweight packaged entry for version, planning, runtime status and
+// common local device commands. Keep the full runtime off this import graph.
 import "./lib/nodeWarnings";
 import "../../desktop/src/shared/envAliasesInit";
 import { pendingCliDelegation } from "./lib/cliDelegationEntry";

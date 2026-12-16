@@ -101,6 +101,16 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
   const { streams, logger } = deps;
   const holds = new Map<string, RemoteHold>();
   const recaps = new Map<string, RecapPacing>();
+  const inputHolds = new Map<string, ReturnType<typeof setTimeout>>();
+  const inputRetryAfter = new Map<string, number>();
+  const pendingInputs = new Map<string, Promise<string>>();
+  const stopping = new Map<string, Promise<void>>();
+
+  const assertInputLive = (laneId: string): void => {
+    deps.assertLive();
+    deps.assertWorkCopyLive(laneId);
+    if (stopping.has(laneId)) throw new Error("Android stream is stopping.");
+  };
 
   /** Drops the lane's waiting rate change (the stream stopped, or the rate is already right). */
   const cancelPendingRecap = (laneId: string): void => {
@@ -217,17 +227,30 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
 
   /** Ends the lane's stream: its recording first, then every holder and the stream. */
   const stopLaneStream = async (state: S): Promise<void> => {
-    await deps.onStreamEnding(state.laneId);
-    state.streamViewer = false;
-    holds.delete(state.laneId);
-    await stopRunning(state);
+    const { laneId } = state;
+    const pendingStop = stopping.get(laneId);
+    if (pendingStop) return pendingStop;
+    // Mark the lane before yielding. A start still resolving the emulator
+    // or opening the encoder must finish cleanup before the lane goes away.
+    const stop = Promise.resolve().then(async () => {
+      await pendingInputs.get(laneId)?.catch(() => {});
+      await deps.onStreamEnding(laneId);
+      state.streamViewer = false;
+      clearTimeout(inputHolds.get(laneId));
+      inputHolds.delete(laneId);
+      inputRetryAfter.delete(laneId);
+      holds.delete(laneId);
+      await stopRunning(state);
+    }).finally(() => stopping.delete(laneId));
+    stopping.set(laneId, stop);
+    return stop;
   };
 
   /** A holder let go: stop the stream when nobody holds it, else put it at the rate the rest want. */
   const releaseHolder = async (laneId: string): Promise<void> => {
     const state = deps.peekLane(laneId);
     if (!state) return;
-    if (!fullRateHeld(laneId) && !remoteHeld(laneId)) {
+    if (!fullRateHeld(laneId) && !remoteHeld(laneId) && !inputHolds.has(laneId)) {
       holds.delete(laneId);
       await stopRunning(state);
       return;
@@ -245,14 +268,17 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
   const startLaneStream = async (
     laneId: string,
     options: { maxSize?: number; bitRate?: number; maxFps?: number } = {},
+    forInput = false,
   ) => {
     const { serial, adbPath } = await deps.requireBooted(laneId);
+    if (forInput) assertInputLive(laneId);
     const state = deps.laneState(laneId);
     if (state.streamSerial && state.streamSerial !== serial) {
       // The emulator came back on another serial: the old stream ends, its
       // holders stay for the new one.
       await deps.onStreamEnding(laneId);
       await stopRunning(state);
+      if (forInput) assertInputLive(laneId);
     }
     // A new stream starts at the rate its holders want; a running one is retuned by the caller.
     const bitRate = options.bitRate ?? wantedBitRate(laneId) ?? undefined;
@@ -260,6 +286,15 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
       adbPath, serial, serverJarPath: deps.serverJarPath, laneId, ...options, bitRate, logger,
     }).catch(asStreamFailure);
     const fresh = state.streamSerial !== serial;
+    if (forInput) {
+      try {
+        assertInputLive(laneId);
+      } catch (error) {
+        // An existing owner stops its own stream after the recording ends.
+        if (fresh) await streams.stopStream(serial);
+        throw error;
+      }
+    }
     state.streamSerial = serial;
     if (fresh) deps.emit({ type: "android.stream.state", laneId, running: true });
     return { serial, transport, state };
@@ -334,7 +369,52 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
   return {
     api,
     stopLaneStream,
+    assertInputLive,
     liveStreamSerial,
+
+    // A short input burst shares the same server as a viewer or recorder.
+    // Never start a second encoder, or retry an input already dispatched.
+    async inputSerial(laneId: string): Promise<string | null> {
+      assertInputLive(laneId);
+      const live = liveStreamSerial(laneId);
+      if (live && !inputHolds.has(laneId)) return live;
+      if (!live && Date.now() < (inputRetryAfter.get(laneId) ?? 0)) return null;
+      let serial: string;
+      try {
+        if (live) {
+          serial = live;
+        } else {
+          let pending = pendingInputs.get(laneId);
+          if (!pending) {
+            // Register the lane before boot detection so dispose joins it.
+            deps.laneState(laneId);
+            pending = startLaneStream(laneId, {}, true)
+              .then((started) => started.serial)
+              .finally(() => pendingInputs.delete(laneId));
+            pendingInputs.set(laneId, pending);
+          }
+          serial = await pending;
+          assertInputLive(laneId);
+        }
+      } catch (error) {
+        // Only a live lane can fall back to adb.
+        assertInputLive(laneId);
+        inputRetryAfter.set(laneId, Date.now() + 60_000);
+        logger?.warn("android.input_stream_unavailable", { laneId, error: getErrorMessage(error) });
+        return null;
+      }
+      clearTimeout(inputHolds.get(laneId));
+      const timer = setTimeout(() => {
+        if (inputHolds.get(laneId) !== timer) return;
+        inputHolds.delete(laneId);
+        void releaseHolder(laneId).catch((error) => {
+          logger?.warn("android.input_stream_release_failed", { laneId, error: getErrorMessage(error) });
+        });
+      }, 30_000);
+      timer.unref?.();
+      inputHolds.set(laneId, timer);
+      return serial;
+    },
 
     /**
      * Starts (or joins) the lane's stream for a recording; answers its serial.
@@ -410,6 +490,6 @@ export function createAndroidLaneStreams<S extends AndroidLaneStreamState>(deps:
      * A stream with none of them (kept up after the last one left) is not use,
      * so the idle power-off does not wait on it.
      */
-    held: (laneId: string): boolean => fullRateHeld(laneId) || remoteHeld(laneId),
+    held: (laneId: string): boolean => fullRateHeld(laneId) || remoteHeld(laneId) || inputHolds.has(laneId),
   };
 }

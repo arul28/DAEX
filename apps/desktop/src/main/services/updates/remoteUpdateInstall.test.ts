@@ -235,13 +235,13 @@ describe("remote update stopped after the answer", () => {
   it("refuses at once, never \"downloading\", when the install would refuse", async () => {
     vi.useFakeTimers();
     const updates = createUpdateService({ status: "idle" }, (set) => set({ status: "downloading", version: "1.2.91" }));
-    const preflight = vi.fn(async () => ({ ok: false as const, message: "Agents are working. Retry when they finish." }));
+    const preflight = vi.fn(async () => ({ ok: false as const, message: "Voice dictation is running on that computer. Retry when it finishes." }));
     const { installer } = reportingInstaller(updates, preflight);
 
     const answer = await installer.install({ targetVersion: "1.2.91" });
 
     expect(answer).toMatchObject({ outcome: "failed", version: "1.2.91" });
-    expect(answer.message).toContain("Agents are working");
+    expect(answer.message).toContain("Voice dictation is running");
     // The download goes on; finishing it installs nothing on its own.
     updates.set({ status: "ready", version: "1.2.91" });
     await vi.advanceTimersByTimeAsync(5_000);
@@ -249,7 +249,7 @@ describe("remote update stopped after the answer", () => {
   });
 
   it.each([
-    ["agents start before the download finishes", "Agents are working", (updates: ReturnType<typeof createUpdateService>) => {
+    ["dictation starts before the download finishes", "Voice dictation is running", (updates: ReturnType<typeof createUpdateService>) => {
       updates.set({ status: "ready", version: "1.2.91" });
     }],
     ["the download fails", "network down", (updates: ReturnType<typeof createUpdateService>) => {
@@ -262,13 +262,13 @@ describe("remote update stopped after the answer", () => {
   ] as const)("tells the asking computer why when %s", async (label, reason, stop) => {
     vi.useFakeTimers();
     const updates = createUpdateService({ status: "idle" }, (set) => set({ status: "downloading", version: "1.2.91" }));
-    const agentsStartLater = label.startsWith("agents");
+    const dictationStartsLater = label.startsWith("dictation");
     const preflight = vi.fn(async () => ({ ok: true as const }));
     const { installer, written } = reportingInstaller(updates, preflight);
 
     const sentAtMs = Date.now();
     expect((await installer.install({ targetVersion: "1.2.91" })).outcome).toBe("downloading");
-    if (agentsStartLater) preflight.mockResolvedValue({ ok: false, message: "Agents are working. Retry when they finish." } as never);
+    if (dictationStartsLater) preflight.mockResolvedValue({ ok: false, message: "Voice dictation is running on that computer. Retry when it finishes." } as never);
     stop(updates);
     await vi.advanceTimersByTimeAsync(1_500);
     await written();
@@ -284,7 +284,7 @@ describe("remote update stopped after the answer", () => {
     // A retry that takes the update over clears the old reason before it
     // answers; one refused at once answers with the reason itself.
     const retry = await installer.install({ targetVersion: "1.2.91" });
-    if (agentsStartLater) {
+    if (dictationStartsLater) {
       expect(retry.outcome).toBe("failed");
       expect(retry.message).toContain(reason);
     } else {

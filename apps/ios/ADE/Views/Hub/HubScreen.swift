@@ -282,6 +282,10 @@ struct HubScreen: View {
       handleRequestedWorkSessionNavigation()
     }
     .onAppear {
+      // Back on the Hub is a fresh look at every computer: a link that gave
+      // up, or a failed switch that left reconnect off, dials again here
+      // instead of only when Settings happens to read the account's list.
+      syncService.recoverConnectionsIfStale(reason: "hub_appear")
       if accountGitHub.consumePendingHubCloudLaunch() {
         launchFreeCloudFromHub()
       }
@@ -494,8 +498,12 @@ struct HubScreen: View {
     // change or the active project switches.
     .task(id: rebuildKey) {
       guard rebuildKey != nil else { return }
-      activeRoster = syncService.buildActiveProjectLocalRoster()
-      activeRosterProjectId = syncService.activeProjectId
+      // Read off the main actor: a full sessions + lanes read on every change.
+      let projectId = syncService.activeProjectId
+      let roster = await syncService.buildActiveProjectLocalRosterOffMain()
+      guard !Task.isCancelled, syncService.activeProjectId == projectId else { return }
+      activeRoster = roster
+      activeRosterProjectId = projectId
       rebuildHubProjectPresentations()
     }
     .task(id: hubPresentationKey) {

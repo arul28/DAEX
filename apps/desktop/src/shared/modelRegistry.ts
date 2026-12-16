@@ -3500,7 +3500,7 @@ function constructDynamicModelDescriptor(normalized: string): ModelDescriptor | 
   const openCodeDecoded = decodeOpenCodeRegistryId(normalized);
   if (openCodeDecoded) {
     // ADE Free Models: OpenCode never lists them (ADE adds their provider at
-    // launch), so their name and window come from ADE's own table.
+    // launch), so their name, window and effort levels come from ADE's own table.
     const adeFree = openCodeDecoded.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID
       ? adeFreeModelByAlias(openCodeDecoded.openCodeModelId)
       : null;
@@ -3513,6 +3513,8 @@ function constructDynamicModelDescriptor(normalized: string): ModelDescriptor | 
           contextWindow: adeFree.contextWindow,
           maxOutputTokens: adeFree.maxOutputTokens,
           capabilities: adeFree.capabilities,
+          reasoningTiers: [...adeFree.reasoningTiers],
+          defaultReasoningEffort: adeFree.defaultReasoningEffort,
         }
         : {}),
     });

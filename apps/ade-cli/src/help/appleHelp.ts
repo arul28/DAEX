@@ -260,9 +260,8 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   snapshot: `${ADE_BANNER}
   iOS Simulator: snapshot
 
-  Captures screenshot + ADEInspector/accessibility elements for the current
-  simulator screen. Use this before asking an agent to find the current screen
-  in SwiftUI code. Aliases: look, screen, elements.
+  Reads ADEInspector and accessibility elements from the simulator.
+  Add --screenshot for a scratch PNG path. Aliases: look, screen, elements.
 
     $ daex apple snapshot --text
 
@@ -1264,16 +1263,15 @@ export const IOS_SIMULATOR_SUBCOMMAND_HELP: Record<string, string> = {
   frame: `${ADE_BANNER}
   Apple device: frame
 
-  Grabs one decoded frame from the running stream. Cheaper than screenshot,
-  which round-trips simctl. Fails with APPLE_STREAM_NOT_RUNNING when no stream
-  is active; screenshot does not need one.
+  Reads the simulator framebuffer with or without a viewer. Falls back to
+  screenshot capture when the helper cannot supply a screen-aligned image.
 
     $ daex apple frame --text
     $ daex apple frame --out shot.png --text
 
   Flags:
     --out, --out-path <p>  File path; relative to the build root.
-    --lane, --lane-id <id> Lane whose stream to read.
+    --lane, --lane-id <id> Lane whose simulator to read.
 `,
   button: `${ADE_BANNER}
   Apple device: button

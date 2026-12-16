@@ -168,7 +168,7 @@ enum CloudNoComputerFixtureData {
       {"provider":"claude","label":"Claude","remoteSignIn":"url_paste","defaultModelId":"anthropic/claude-sonnet-4-5","models":[{"id":"anthropic/claude-sonnet-4-5","displayName":"Claude Sonnet 4.5"}]},
       {"provider":"codex","label":"Codex","remoteSignIn":"device","defaultModelId":"openai/gpt-5.1-codex","models":[{"id":"openai/gpt-5.1-codex","displayName":"GPT-5.1 Codex"}]},
       {"provider":"opencode","label":"OpenCode","remoteSignIn":"api_key","defaultModelId":"opencode/opencode/big-pickle","models":[
-        {"id":"opencode/ade-free/deepseek-v4.1-flash","displayName":"DeepSeek V4.1 Flash","free":{"source":"ade-free","badge":"ad-supported"}},
+        {"id":"opencode/ade-free/deepseek-v4.1-flash","displayName":"DeepSeek V4.1 Flash 1017","free":{"source":"ade-free","badge":"ad-supported"}},
         {"id":"opencode/ade-free/glm-5.3-flash","displayName":"GLM 5.3 Flash","free":{"source":"ade-free","badge":"ad-supported"}},
         {"id":"opencode/opencode/big-pickle","displayName":"Big Pickle","free":{"source":"opencode-zen","badge":"free"}}]}
     ]}
@@ -218,8 +218,8 @@ private enum CloudSignInFixture {
   @MainActor
   static func view(_ variant: String) -> AnyView? {
     let soon = Date().timeIntervalSince1970 * 1000 + 30 * 60_000 + 30_000
-    // The server's label for its first free model (`ADE_FREE_MODELS[0]`).
-    let ways = #""freeModel":{"modelId":"opencode/ade-free/deepseek-v4.1-flash","label":"DeepSeek V4.1 Flash"},"ownComputer":true"#
+    // The server's label for its first free model (`SWITCH_FREE_MODEL`).
+    let ways = #""freeModel":{"modelId":"opencode/ade-free/deepseek-v4.1-flash","label":"DeepSeek V4.1 Flash 1017"},"ownComputer":true"#
     let free = #""charge":{"free":true,"sentence":"Nothing is charged if you cancel here."}"#
     let claude = #"{"provider":"claude","label":"Claude","kind":"url_paste","jobId":"j1","url":"https://example.com/sign-in/fake","needsPastedCode":true,"expiresAt":\#(soon),\#(ways),\#(free)}"#
     switch variant {

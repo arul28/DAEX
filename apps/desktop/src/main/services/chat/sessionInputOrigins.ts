@@ -16,6 +16,16 @@ const MAX_SESSIONS = 512;
  */
 export const RECENT_INPUT_ORIGIN_MS = 10 * 60_000;
 const origins = new Map<string, { origin: SessionInputOrigin; at: number }>();
+const listeners = new Set<(sessionId: string, origin: SessionInputOrigin | null) => void>();
+
+/** Hears each message that names the desktop it came from. Returns the way to stop. */
+/** Hears each message as it arrives; `null` is a sender that nobody knows. */
+export function onSessionInputOrigin(listener: (sessionId: string, origin: SessionInputOrigin | null) => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 /**
  * Record the stamp a message carried. A message without one (the phone, the
@@ -27,12 +37,14 @@ export function noteSessionInputOrigin(sessionId: string | null | undefined, val
   if (!id) return;
   origins.delete(id);
   const origin = parseSessionInputOrigin(value);
-  if (!origin) return;
-  origins.set(id, { origin, at: Date.now() });
-  if (origins.size > MAX_SESSIONS) {
-    const oldest = origins.keys().next().value;
-    if (oldest) origins.delete(oldest);
+  if (origin) {
+    origins.set(id, { origin, at: Date.now() });
+    if (origins.size > MAX_SESSIONS) {
+      const oldest = origins.keys().next().value;
+      if (oldest) origins.delete(oldest);
+    }
   }
+  for (const listener of listeners) listener(id, origin);
 }
 
 /** The last sender; with `maxAgeMs`, only when that message is that recent. */

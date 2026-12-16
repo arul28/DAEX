@@ -1,10 +1,10 @@
 /**
- * The code of the project tabs (Lanes, Files, PRs, CTO) loads before the
- * person opens them, but not during launch.
+ * The code of the project tabs (Lanes, Files, PRs, CTO) loads on hover
+ * or focus, before the person opens them.
  *
  * `App.tsx` registers one loader for each tab path. A tab button calls
  * `preloadRoute` when the pointer moves onto it or it gets focus, so its code
- * loads before the press. `scheduleQuietRoutePreload` loads all of them
+ * loads before the press. On the web, `scheduleQuietRoutePreload` loads them
  * after the person stops using the window for a short time, so a keyboard
  * switch (Mod+2) also finds its code loaded.
  */

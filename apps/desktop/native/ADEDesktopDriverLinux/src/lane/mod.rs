@@ -52,6 +52,9 @@ pub struct Lane {
     pub apps: Mutex<Vec<App>>,
     pub x: Mutex<XConn>,
     observations: Mutex<VecDeque<(String, Vec<Element>)>>,
+    /// The last observation's frame: its pixel hash and PNG, so an unchanged
+    /// screen is copied instead of captured and encoded again.
+    last_frame: Mutex<Option<(u64, PathBuf)>>,
     pub media: Arc<Mutex<MediaState>>,
     last_activity: AtomicU64,
     pub stopping: AtomicBool,
@@ -268,7 +271,7 @@ fn spawn_a11y_bus(infra: &mut Vec<Spawned>, session_addr: &str, display: &str, x
         match A11y::bus_address(session_addr) {
             Ok(addr) => return Ok(addr),
             Err(e) if Instant::now() >= deadline => return Err(e),
-            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
         }
     }
 }
@@ -464,6 +467,7 @@ impl Lane {
                 apps: Mutex::new(Vec::new()),
                 x: Mutex::new(x),
                 observations: Mutex::new(VecDeque::new()),
+                last_frame: Mutex::new(None),
                 media: Arc::new(Mutex::new(MediaState { cursor_visible: true, ..Default::default() })),
                 last_activity: AtomicU64::new(now_ms()),
                 stopping: AtomicBool::new(false),
@@ -646,7 +650,7 @@ impl Lane {
                 // leave the app running; keep watching for its window.
                 exited = Some(status);
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(40));
         }
         if fresh.is_empty() {
             if let Some(status) = exited {
@@ -679,6 +683,7 @@ impl Lane {
             "watching": fresh.is_empty(),
             "handedOff": false,
             "message": if fresh.is_empty() { json!("The app started but has not opened a window yet. Run daex screen windows in a moment.") } else { Value::Null },
+            "chromium": launch::is_chromium(&plan.program),
             "profileDir": plan.profile_dir.map(|p| p.display().to_string()),
             "resolvedPath": plan.program.display().to_string(),
         }))

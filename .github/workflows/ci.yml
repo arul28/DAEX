@@ -825,6 +825,89 @@ jobs:
             ~/.cargo/registry/cache
           key: linux-desktop-driver-cargo-v1-${{ runner.arch }}-${{ hashFiles('apps/desktop/native/ADEDesktopDriverLinux/Cargo.lock') }}
 
+  # The macOS (Swift) and Windows (C++) helpers the desktop app ships. Only the
+  # release built them, so a source that compiles on a newer local toolchain
+  # than the runner's could merge and stop every beta. A change to a helper, its
+  # build scripts or this workflow compiles that platform's helpers here, on the
+  # images release-core.yml uses; every other run pays one Ubuntu no-op (ci-pass
+  # treats "skipped" as failure). macOS builds one architecture: the second one
+  # compiles the same source and doubles the time on a scarce runner.
+  native-helpers-gate:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.gate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Pick the platforms whose helpers changed
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mac='{"platform":"mac","os":"macos-15"}'
+          win='{"platform":"win","os":"windows-latest"}'
+          entries=()
+          # The manifest's `build:` scripts say what the builds below run. Only
+          # those lines count: dependency pins change the file every night.
+          if ! changed="$(scripts/ci/changed-files.sh)" \
+            || ! manifest="$(git diff HEAD^1 HEAD -- apps/desktop/package.json)" \
+            || grep -qE '^[+-] +"build:' <<< "$manifest"; then
+            entries=("$mac" "$win")
+          else
+            # Here-strings, not pipes: see linux-desktop-driver.
+            if grep -qE '^(apps/desktop/native/ADE(CaptureHelper|DesktopDriver|Media|MusicHostMac|NotchHelper|SimHelper)/|apps/desktop/native/ADEMusicHostWin/page|apps/desktop/scripts/(build-(ade-media|capture-helper|mac-desktop-driver|music-host-mac|notch-helper|sim-helper)|native-helper-cache)\.mjs$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+              entries+=("$mac")
+            fi
+            if grep -qE '^(apps/desktop/native/ADE[A-Za-z]*Win/|apps/desktop/scripts/(build-([a-z-]+-win|windows-desktop-driver)|msvcEnv)\.mjs$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+              entries+=("$win")
+            fi
+          fi
+          if [[ "${#entries[@]}" == "0" ]]; then
+            entries=('{"platform":"none","os":"ubuntu-latest"}')
+          fi
+          echo "matrix={\"include\":[$(IFS=,; echo "${entries[*]}")]}" | tee -a "$GITHUB_OUTPUT"
+
+  native-helpers:
+    needs: native-helpers-gate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.native-helpers-gate.outputs.matrix) }}
+    steps:
+      - name: No helper changed
+        if: matrix.platform == 'none'
+        run: echo "No macOS or Windows native helper changes in this diff; skipping their builds."
+
+      - uses: actions/checkout@v4
+        if: matrix.platform != 'none'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        if: matrix.platform != 'none'
+        with:
+          node-version: 24
+
+      - name: Build the macOS helpers
+        if: matrix.platform == 'mac'
+        env:
+          ADE_CAPTURE_HELPER_ARCHS: arm64
+          ADE_DESKTOP_DRIVER_ARCHS: arm64
+          ADE_MEDIA_ARCHS: arm64
+          ADE_MUSIC_HOST_ARCHS: arm64
+          ADE_NOTCH_HELPER_ARCHS: arm64
+          ADE_SIM_HELPER_ARCHS: arm64
+        run: npm --prefix apps/desktop run build:mac-native
+
+      - name: Build the Windows helpers
+        if: matrix.platform == 'win'
+        run: npm --prefix apps/desktop run build:win-native
+
   # Native Windows source gate for the filesystem, process, IPC, SQLite, and
   # capability contracts that Linux-hosted unit jobs cannot exercise. The
   # matrix itself is in windows-foundation.yml.
@@ -981,6 +1064,8 @@ jobs:
       - runtime-binaries-gate
       - build-runtime-binaries
       - linux-desktop-driver
+      - native-helpers-gate
+      - native-helpers
       - windows-foundation
       - test-ios
     runs-on: ubuntu-latest

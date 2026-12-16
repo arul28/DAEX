@@ -222,6 +222,8 @@ struct WorkRootSyncInputs: Equatable {
   var liveMachineKeys: Set<String> = []
   var isAttached = false
   var hostUnreachable = false
+  /// The socket is mid-connect: the header says so, the list doesn't.
+  var hostConnecting = false
   var activeProjectId: String?
   var activeProjectRootPath: String?
   var activeProjectHostIdentity: String?
@@ -301,6 +303,7 @@ struct WorkRootSyncInputs: Equatable {
     workSessionNavigationRequestId = sync.requestedWorkSessionNavigation?.id
     workLaneNavigationRequestId = sync.requestedWorkLaneNavigation?.id
     guard listVisible else { return }
+    hostConnecting = sync.connectionState == .connecting
     suppressHydrationNotices = sync.shouldSuppressDomainHydrationNotices
     workStatus = sync.status(for: .work)
     workProjectionRevision = sync.workProjectionRevision
@@ -2333,7 +2336,13 @@ struct WorkRootListScreen: View, Equatable {
     let launches = listedCloudLaunchEntries
     let listEmpty = displaySessions.isEmpty && launches.isEmpty
     let hydrationNotice = inputs.hostUnreachable || inputs.suppressHydrationNotices
-      ? nil : inputs.workStatus.inlineHydrationFailureNotice(for: .work)
+      ? nil
+      : adeVisibleHydrationNotice(
+        inputs.workStatus.inlineHydrationFailureNotice(for: .work),
+        statusError: inputs.workStatus.lastError,
+        connecting: inputs.hostConnecting,
+        hasVisibleRows: !listEmpty
+      )
     let rows = List {
         if isLoadingSkeleton && sessions.isEmpty && optimisticSessions.isEmpty {
           ForEach(0..<3, id: \.self) { _ in
@@ -2475,7 +2484,10 @@ struct WorkRootListScreen: View, Equatable {
       // takes the column's whole width.
       .contentMargins(.horizontal, duoColumn ? 0 : nil, for: .scrollContent)
       .workListTrailingColumnMargin(enabled: !duoColumn, rowInset: 16)
-      .adeAtmosphericBackground(.subtle)
+      // Flat, not the atmospheric crown: the header above and the pinned lane
+      // and group headers are opaque `pageBackground`, and a tinted canvas
+      // showed beside them as a seam (under the outer display's rail most).
+      .adeScreenBackground()
       .adeNavigationGlass()
     // The filter panel drops from under the header (search and its filter
     // chip), not over it: on the rows, whose safe area the header insets.
@@ -2681,12 +2693,16 @@ struct WorkRootListScreen: View, Equatable {
       }
       .onAppear {
         guard isTabActive else { return }
+        // Opening Work (a tab switch or a project open) checks the connection
+        // the way Settings used to by accident; it never blocks the list.
+        syncService.recoverConnectionsIfStale(reason: "work.appear")
         if inputs.workLaneNavigationRequestId != nil {
           Task { await handleRequestedWorkLaneNavigation(proxy: proxy) }
         }
       }
       .onChange(of: isTabActive) { _, active in
         guard active else { return }
+        syncService.recoverConnectionsIfStale(reason: "work.appear")
         if syncService.requestedWorkLaneNavigation != nil {
           Task { await handleRequestedWorkLaneNavigation(proxy: proxy) }
         }
@@ -2769,7 +2785,7 @@ struct WorkRootListScreen: View, Equatable {
             // fade below it eases the rows in instead of a hard cut.
             .background {
               ADEColor.pageBackground
-                .ignoresSafeArea(edges: .top)
+                .ignoresSafeArea(edges: [.top, .horizontal])
                 .allowsHitTesting(false)
             }
             .overlay(alignment: .bottom) {

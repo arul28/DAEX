@@ -607,6 +607,10 @@ Behavior worth knowing:
    at `<id>.mp4` ([Demo videos](../proof.md#demo-videos)). `--plain` files it as
    recorded.
 4. Every recording and screenshot files itself as proof when it stops.
+   An accessibility snapshot uses geometry from the helper when available.
+   `apple snapshot --screenshot` requests a scratch PNG. CLI output provides
+   the file path and omits the image bytes. Internal previews can opt in to
+   `includeDataUrl`.
    Recordings live under `<projectRoot>/.ade/artifacts/apple-recordings/<laneId>/`
    and are never auto-deleted. An agent may `record-delete` only its own
    recording not marked proof (`APPLE_RECORDING_PINNED`).

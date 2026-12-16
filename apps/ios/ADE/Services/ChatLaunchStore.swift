@@ -255,7 +255,8 @@ final class ChatLaunchStore: ObservableObject {
   func replaceProject(
     projectId: String?,
     projectRootPath: String?,
-    with snapshots: [ChatLaunchSnapshot]
+    with snapshots: [ChatLaunchSnapshot],
+    foreignEntriesBeforeRead: [String: ChatLaunchEntry]? = nil
   ) {
     let wantedId = chatLaunchNormalizedScope(projectId)
     let wantedRoot = syncNormalizedProjectRootScope(projectRootPath)
@@ -264,10 +265,12 @@ final class ChatLaunchStore: ObservableObject {
     for (launchId, entry) in entries where entry.hostAccepted && !incomingIds.contains(launchId) {
       let entryId = chatLaunchNormalizedScope(entry.projectId)
       let entryRoot = syncNormalizedProjectRootScope(entry.projectRootPath)
-      let sameProject = (entryId == nil && entryRoot == nil)
+      // An overlapping foreign read cannot remove an unscoped (active)
+      // launch or one accepted or updated after its request went out.
+      let sameProject = (foreignEntriesBeforeRead == nil && entryId == nil && entryRoot == nil)
         || (entryId != nil && entryId == wantedId)
         || (entryRoot != nil && entryRoot == wantedRoot)
-      if sameProject {
+      if sameProject, foreignEntriesBeforeRead == nil || foreignEntriesBeforeRead?[launchId] == entry {
         next.removeValue(forKey: launchId)
       }
     }

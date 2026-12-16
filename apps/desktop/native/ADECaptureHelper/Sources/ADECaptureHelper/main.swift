@@ -525,6 +525,17 @@ final class CaptureHelperApp: NSObject {
 
 // MARK: - Entry point
 
+if CommandLine.arguments.dropFirst().first == "--local-perception-v1" {
+    // Dedicated stdin worker. Never start the gesture monitor or AppKit.
+    PerceptionWorker().run()
+    exit(0)
+}
+if CommandLine.arguments.dropFirst().first == "--copilot-brake-v1" {
+    // The co-pilot's brake. Never start the gesture monitor or AppKit.
+    CopilotBrake(simulated: CommandLine.arguments.contains("--simulate")).run()
+    exit(0)
+}
+
 let outputDirectory = URL(fileURLWithPath:
     ProcessInfo.processInfo.environment["ADE_CAPTURE_OUTPUT_DIR"]
         // Only reached when the host passed no directory. The host always does,

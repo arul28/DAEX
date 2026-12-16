@@ -126,7 +126,7 @@ export type AndroidEmulatorLifecycleContext = {
    * The emulator finished its boot: the idle timers and the agent suite learn
    * it. Called only after a boot, so it may use parts the service makes later.
    */
-  onBooted: (laneId: string) => void;
+  onBooted: (laneId: string, booted: { serial: string; adbPath: string }) => void;
 };
 
 /**
@@ -602,7 +602,7 @@ export function createAndroidEmulatorLifecycle(ctx: AndroidEmulatorLifecycleCont
     // emulator for an attached AVD): use it as it is.
     if (runningFor(device.avdName)) return ctx.laneStatus(laneId, ready.sdk);
     const { launch } = await reserveAndBoot(state, laneHooks(state, device), ready, avd, options);
-    ctx.onBooted(laneId);
+    ctx.onBooted(laneId, { serial: launch.serial, adbPath: ready.adbPath });
     crashWatch.ensure(laneId, { serial: launch.serial, adbPath: ready.adbPath });
     return ctx.emitDeviceState(laneId);
   };

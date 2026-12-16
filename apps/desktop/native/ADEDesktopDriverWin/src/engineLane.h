@@ -37,6 +37,7 @@ struct Engine::Lane {
   std::string leaseHolder;
   int64_t leaseExpiresMs = 0;
   // Media.
+  StillCapture still;
   std::mutex media;
   std::unique_ptr<StreamByteServer> server;
   std::unique_ptr<H264Encoder> encoder;

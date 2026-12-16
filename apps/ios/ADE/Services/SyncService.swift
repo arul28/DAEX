@@ -392,6 +392,46 @@ func isSyncHostUnavailableError(_ error: Error) -> Bool {
 
 private let syncWriteStillRunningKey = "ADESyncWriteStillRunning"
 
+/// A request refused (or failed) only because the focused machine link is not
+/// live: the `not_connected` refusal, the "requires a live connection" copy, or
+/// any failure that happened while the link was not live. Domain hydration
+/// treats it as connection state, never as `.failed`.
+func syncIsConnectivityRefusal(_ error: Error, canSendLiveRequests: Bool) -> Bool {
+  if error is CancellationError { return false }
+  let nsError = error as NSError
+  if (nsError.userInfo["ADEErrorCode"] as? String) == "not_connected" { return true }
+  // A host-reported failure is an answer, so the link was live for it. Check
+  // before the copy fallback so upstream errors like "Can't reach GitHub..."
+  // are never mistaken for a dropped machine link.
+  if isRemoteCommandApplicationError(error) || isSyncHostUnavailableError(error) { return false }
+  if SyncHydrationMessaging.isConnectivityRefusal(nsError.localizedDescription) { return true }
+  return !canSendLiveRequests
+}
+
+/// Whether a connect attempt flagged in flight since `inFlightSince` (uptime
+/// seconds) has run past its race budget plus slack, so a foreground or a
+/// recovery may replace it instead of waiting on it.
+func syncConnectAttemptLooksStale(
+  inFlightSince: TimeInterval?,
+  now: TimeInterval,
+  budget: SyncConnectionRaceBudget
+) -> Bool {
+  guard let inFlightSince else { return true }
+  let budgetSeconds = Double(budget.overallNanoseconds) / 1_000_000_000
+  return now - inFlightSince > budgetSeconds + 15
+}
+
+/// How long the database-change flush waits: the usual 280 ms trailing
+/// debounce, but never past `maxWait` after the first change still pending.
+func syncDatabaseRevisionFlushDelay(
+  firstPendingAt: TimeInterval,
+  now: TimeInterval,
+  debounce: TimeInterval = 0.28,
+  maxWait: TimeInterval = 0.75
+) -> TimeInterval {
+  max(0, min(debounce, firstPendingAt + maxWait - now))
+}
+
 func isSyncRequestTimeoutError(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE" && nsError.code == 23
@@ -4714,7 +4754,10 @@ final class SyncService: ObservableObject {
   private var domainHydrationAttemptIds: [SyncDomain: Set<UUID>] = [:]
   private var domainHydrationBaselines: [SyncDomain: SyncDomainStatus] = [:]
   private var domainHydrationPendingCompletions: [SyncDomain: SyncDomainStatus] = [:]
-  @Published private(set) var lastSyncAt: Date?
+  /// Not published: `markSyncActivity` runs on every sync batch and chat event,
+  /// and a publish here redrew every view observing the service. Settings reads
+  /// it on its own clock (`SettingsConnectionPresentationModel`).
+  private(set) var lastSyncAt: Date?
   @Published private(set) var currentAddress: String?
   @Published private(set) var lastConnectDurationMs: Int?
   @Published private(set) var lastConnectedRouteKind: SyncConnectionRouteKind?
@@ -4823,7 +4866,8 @@ final class SyncService: ObservableObject {
   var terminalBufferRevisionPublisher: AnyPublisher<Int, Never> {
     terminalBufferRevisionSubject.eraseToAnyPublisher()
   }
-  @Published private(set) var subscribedTerminalSessionIds: Set<String> = []
+  /// Not `@Published`: no view draws it.
+  private(set) var subscribedTerminalSessionIds: Set<String> = []
   @Published private(set) var subscribedChatSessionIds: Set<String> = []
   /// Live-view consumers for pushed `macDesktop.streamRecord` /
   /// `macDesktop.streamEnded`, keyed by the subscription id the phone minted.
@@ -4840,6 +4884,11 @@ final class SyncService: ObservableObject {
   private var appControlStreamFrameHandlers: [String: (AppControlStreamFrame) -> Void] = [:]
   private var appControlStreamEndedHandlers: [String: (AppControlStreamEnded) -> Void] = [:]
   @Published private(set) var pendingOperationCount = 0
+
+  /// Writes only a change: a `@Published` write publishes even when equal.
+  private func setPendingOperationCount(_ count: Int) {
+    if pendingOperationCount != count { pendingOperationCount = count }
+  }
   /// Offline new-chat creations awaiting sync. The Work list renders one
   /// "Pending sync" row per entry.
   @Published private(set) var pendingChatCreations: [PendingChatCreation] = []
@@ -4901,7 +4950,20 @@ final class SyncService: ObservableObject {
   // All-projects chat roster (mobile hub). `rosterProjects` is the machine-wide
   // projection of every project's lanes + chats; the hub reads it overlaid on
   // `projects` (the catalog). Mutated only by the roster apply path below.
-  @Published private(set) var rosterProjects: [RemoteRosterProject] = []
+  ///
+  /// Not `@Published`: a write publishes by hand (`objectWillChange`), so a
+  /// roster update that changes only chats' live meta (streaming preview and
+  /// activity time, `rosterChangeIsLiveMetaOnly`) can store its rows without
+  /// waking every observer. Those fields reach their rows through
+  /// `RosterChatLiveMetaStore`.
+  private(set) var rosterProjects: [RemoteRosterProject] {
+    get { rosterProjectsStorage }
+    set {
+      objectWillChange.send()
+      rosterProjectsStorage = newValue
+    }
+  }
+  private var rosterProjectsStorage: [RemoteRosterProject] = []
   /// Older chats the user loaded per project id (`rosterChatPagesV1`), beyond
   /// the roster's head rows. Not persisted; a full snapshot drops them.
   @Published private(set) var rosterOlderChats: [String: RosterOlderChats] = [:]
@@ -4939,6 +5001,13 @@ final class SyncService: ObservableObject {
   /// for surfaces that already observe `SyncService` (Work list, Hub). The
   /// logic lives in `SyncService+ChatLaunch.swift`.
   let chatLaunchStore = ChatLaunchStore()
+  var foreignLaunchRefresh: (context: ChatLaunchRefreshContext, scopes: Set<ChatLaunchProjectScope>, task: Task<Void, Never>)?
+  var chatLaunchRefreshContext: ChatLaunchRefreshContext {
+    ChatLaunchRefreshContext(
+      connection: connectionGeneration, account: accountDataGeneration, selection: projectSelectionGeneration,
+      activeProject: ChatLaunchProjectScope(projectId: activeProjectId, rootPath: activeProjectRootPath)
+    )
+  }
   @Published private(set) var chatLaunchRevision = 0
   /// Side chats (`/side`, `WorkSideChat.swift`): what this phone learned live
   /// about a main chat's side chat, from `chat.startSideChat` /
@@ -5098,7 +5167,9 @@ final class SyncService: ObservableObject {
   /// gated background refresh runs. Bumped via `localStateRevision` on the
   /// view side; the entry's `loadedAt` gates whether the refresh actually
   /// re-fetches the sidecar fan-out.
-  @Published private(set) var prDetailCache: [String: PrDetailWarmEntry] = [:]
+  /// Not published: only read imperatively (seeds, freshness checks), and a
+  /// publish on every store redrew the whole app during a PR's push animation.
+  private(set) var prDetailCache: [String: PrDetailWarmEntry] = [:]
   /// Secondary index linking normalized GitHub coordinates (`gh:owner/repo#number`)
   /// and mapped PR row ids so a warm detail cached in the PRs tab hits immediately
   /// in a chat's PR pane (and vice-versa, including remote-machine chats).
@@ -5620,6 +5691,8 @@ final class SyncService: ObservableObject {
   private var pendingDatabaseTouchedTables: Set<String> = []
   private var pendingLaneDetailIds: Set<String> = []
   private var pendingDatabaseChangeAffectsAll = false
+  /// Uptime of the oldest database change the pending flush still owes.
+  private var pendingDatabaseChangeFirstAt: TimeInterval?
   private var laneSnapshotSignatures: [String: String] = [:]
   private var laneDetailSignatures: [String: String] = [:]
   private var latestRemoteDbVersion = 0
@@ -5653,6 +5726,22 @@ final class SyncService: ObservableObject {
   /// cr-sqlite site id of the project DB the connected host currently serves
   /// (lowercased), from hello_ok's serverDbSiteId. Nil for older hosts.
   private var activeRemoteDbSiteId: String?
+  /// `features.projectSwitchInPlaceV1`: a project switch keeps this socket,
+  /// and the host names its new database with `project_host_changed`.
+  private var supportsProjectSwitchInPlace = false
+  /// The project the last `project_host_changed` on this socket named. Nil
+  /// until one arrives: before it, the hello's project is served.
+  private var socketHostedProject: (id: String?, rootPath: String?)?
+  /// Times a project host handed this phone's socket to another one. Part of
+  /// a scout chat's link identity: the new host does not carry its stream.
+  private var projectHostHandoffs: UInt64 = 0
+  private var inPlaceProjectSwitch: InPlaceProjectSwitch?
+  /// Chats and terminals the host was told to stop for a switch. They are
+  /// dropped when the switch lands and resumed when it does not.
+  private var projectSwitchLeftSubscriptions: (chats: Set<String>, terminals: Set<String>)?
+  /// How long an accepted switch waits for `project_host_changed` before the
+  /// phone reconnects instead.
+  var projectHostChangeTimeoutNanoseconds: UInt64 = 8_000_000_000
   private var connectionGeneration: UInt64 = 0
   private var connectAttemptGeneration: UInt64 = 0
   /// Counts the user's own connection changes (a pick, a pairing, a
@@ -5684,6 +5773,15 @@ final class SyncService: ObservableObject {
   /// Prevents overlapping `reconnectIfPossible` runs from stacking TCP/WebSocket attempts.
   private var reconnectConnectInFlight = false
   private var reconnectConnectInFlightGeneration: UInt64?
+  /// Uptime when the in-flight reconnect began; a flag older than its budget
+  /// is a zombie (`syncConnectAttemptLooksStale`), not a dial to wait on.
+  private var reconnectConnectInFlightSince: TimeInterval?
+  /// Tracks any direct `connectUsingProfile` dial (e.g. a project switch) so
+  /// tab-activation recovery does not supersede and roll it back mid-connect.
+  private var activeConnectInFlightGeneration: UInt64?
+  private var activeConnectInFlightSince: TimeInterval?
+  /// Last account-directory read `recoverConnectionsIfStale` asked for.
+  private var lastRecoverDirectoryReadAt: TimeInterval?
   private var bonjourDiscoveredHosts: [DiscoveredSyncHost] = []
   /// When discovery first resolved a machine with fewer LAN addresses than its
   /// profile holds, by profile key. See `profileByApplyingDiscoveredRoutes`.
@@ -5725,6 +5823,7 @@ final class SyncService: ObservableObject {
   }
   private var remoteCommandDescriptorList: [SyncRemoteCommandDescriptor] = []
   private var remoteCommandDescriptorsByAction: [String: SyncRemoteCommandDescriptor] = [:]
+  private let projectCatalogReads = KeyedSingleFlight<Void>()
   /// The last hello_ok carried a non-empty project catalog, so the post-hello
   /// catalog request would only repeat it.
   private var helloCarriedProjectCatalog = false
@@ -5911,7 +6010,17 @@ final class SyncService: ObservableObject {
   /// Sessions currently eligible for glance surfaces. Rebuilt from
   /// `localStateRevision` changes and written into the App Group snapshot for
   /// the lock-screen widget and in-app Activity drawer.
-  @Published private(set) var activeSessions: [AgentSnapshot] = []
+  ///
+  /// Not `@Published`: it changes with every session row change, and no view
+  /// body draws the whole list (the tab badges read the counts below, which
+  /// publish only when they move). Readers that follow it subscribe to
+  /// `activeSessionsDidChange`.
+  private(set) var activeSessions: [AgentSnapshot] = [] {
+    didSet { activeSessionsDidChange.send() }
+  }
+  /// Fires after `activeSessions` changed, without waking `SyncService`'s
+  /// observers (the Activity drawer's rebuild follows it).
+  let activeSessionsDidChange = PassthroughSubject<Void, Never>()
 
   /// Chat sessions currently waiting on user input. Surfaced as a count chip
   /// instead of a roster row so old "awaiting" zombies don't pile up visually.
@@ -6602,6 +6711,16 @@ final class SyncService: ObservableObject {
     await reconnectIfPossible(userInitiated: true)
   }
 
+  /// A `project_switch_request` on a socket that survives the switch, from its
+  /// send until the host that serves the socket has named itself.
+  private struct InPlaceProjectSwitch {
+    let requestId: String
+    /// The host answered `ok`; the next `project_host_changed` is its outcome.
+    var accepted = false
+    var hostNamedItself = false
+    var waiter: CheckedContinuation<Bool, Never>?
+  }
+
   private struct SyncProjectSwitchRollback {
     let activeProjectId: String?
     let activeProjectRootPath: String?
@@ -6691,6 +6810,8 @@ final class SyncService: ObservableObject {
     }
     guard isCurrentProjectSelection(selectionGeneration) else { return }
     projectSwitchInFlightRootPath = nil
+    // After the rollback, so they resume under the project they belong to.
+    resumeProjectSwitchLeftSubscriptions()
     if shouldReconcileHostedProject {
       scheduleHostedProjectReconcile(trigger: .catalog)
     }
@@ -6724,6 +6845,8 @@ final class SyncService: ObservableObject {
         if workPhase == .failed || workPhase == .disconnected || waitingForData {
           startInitialHydrationTask(for: connectionGeneration)
         }
+      } else {
+        recoverConnectionsIfStale(reason: "project_reopen")
       }
       return
     }
@@ -6750,6 +6873,7 @@ final class SyncService: ObservableObject {
       if alreadyHostedOnFocused {
         // The focused host is already serving this exact project: skip
         // `project_switch_request` + socket teardown completely and hydrate in place.
+        resumeProjectSwitchLeftSubscriptions()
         startInitialHydrationTask(for: connectionGeneration)
         return
       }
@@ -6790,10 +6914,10 @@ final class SyncService: ObservableObject {
     commitProjectOpen(project, dismissHome: true)
     if connectionState == .connected {
       startInitialHydrationTask(for: connectionGeneration)
-    } else if connectionState == .disconnected, canReconnectToSavedHost, !autoReconnectPausedByUser, !reconnectConnectInFlight {
-      Task { @MainActor [weak self] in
-        await self?.reconnectIfPossible()
-      }
+    } else if canReconnectToSavedHost {
+      // Disconnected, or left in `.error` by an earlier failed attempt: the
+      // project open is the person asking for the machine again.
+      recoverConnectionsIfStale(reason: "project_open")
     }
   }
 
@@ -6848,6 +6972,7 @@ final class SyncService: ObservableObject {
     }
     if isCurrentProjectSelection(selectionGeneration) {
       projectSwitchInFlightRootPath = nil
+      resumeProjectSwitchLeftSubscriptions()
     }
     // The hub chat cover renders the chat as soon as this returns, then reads
     // the session row from the local DB. The switch flips `activeProjectId`
@@ -7375,7 +7500,7 @@ final class SyncService: ObservableObject {
       guard let self else { return }
       let switched: Bool
       do {
-        let raw = try await self.sendProjectSwitchRequest(active, rootPath: rootPath)
+        let raw = try await self.sendProjectSwitchRequest(active, rootPath: rootPath, leaving: nil)
         switched = (try? self.decode(raw, as: MobileProjectSwitchResultPayload.self))?.ok == true
       } catch {
         // No answer (the link dropped): this ask does not count, so the
@@ -7408,6 +7533,15 @@ final class SyncService: ObservableObject {
             self.activeProjectId == activeProjectIdAtStart,
             self.focusedMachineKey == machineKey
       else { return }
+      if await self.awaitProjectHostChange(),
+         self.isCurrentProjectSelection(selectionGeneration),
+         self.canSendLiveRequests(),
+         self.socketServesProject(id: active.id, rootPath: rootPath) {
+        self.finishProjectSwitchInPlace()
+        return
+      }
+      guard self.isCurrentProjectSelection(selectionGeneration),
+            self.focusedMachineKey == machineKey else { return }
       // A fresh session's hello carries this project, and the reconnect
       // (which tears the old socket down first) restores every subscription.
       await self.reconnectIfPossible(replaceSuspendedSession: true)
@@ -7428,9 +7562,7 @@ final class SyncService: ObservableObject {
     pendingProjectCatalogChunks.removeValue(forKey: chunk.catalogId)
     let payload = MobileProjectCatalogPayload(projects: projects)
     applyRemoteProjectCatalog(payload)
-    resolve(requestId: requestId, result: .success(["projects": projects.map { project in
-      (try? JSONSerialization.jsonObject(with: encoder.encode(project))) ?? [:]
-    }]))
+    resolve(requestId: requestId, result: .success(()))
   }
 
   /// hello_ok already carried the catalog unless it was too big for one
@@ -7443,19 +7575,27 @@ final class SyncService: ObservableObject {
 
   private func refreshRemoteProjectCatalog() async {
     guard supportsProjectCatalog, canSendLiveRequests() else { return }
-    let requestId = makeRequestId()
-    do {
-      let raw = try await awaitResponse(
-        requestId: requestId,
-        disconnectOnTimeout: false,
-        timeoutMessage: "Timed out waiting for the machine project list."
-      ) {
-        self.sendEnvelope(type: "project_catalog_request", requestId: requestId, payload: [:])
+    // This envelope is machine-wide. The Hub, foreground and post-hello
+    // restoration can all ask for it before the first reply arrives.
+    let generation = connectionGeneration
+    let account = accountDataGeneration
+    _ = await projectCatalogReads.run("\(generation):\(account)") {
+      guard self.connectionGeneration == generation, self.accountDataGeneration == account,
+            self.canSendLiveRequests() else { return }
+      let requestId = self.makeRequestId()
+      do {
+        // Both the single-frame and chunked receive paths apply the catalog
+        // before resolving. The waiter needs only the acknowledgement.
+        _ = try await self.awaitResponse(
+          requestId: requestId,
+          disconnectOnTimeout: false,
+          timeoutMessage: "Timed out waiting for the machine project list."
+        ) {
+          self.sendEnvelope(type: "project_catalog_request", requestId: requestId, payload: [:])
+        }
+      } catch {
+        syncConnectLog.info("project catalog refresh failed error=\(String(describing: error), privacy: .public)")
       }
-      let catalog = try decode(raw, as: MobileProjectCatalogPayload.self)
-      applyRemoteProjectCatalog(catalog)
-    } catch {
-      syncConnectLog.info("project catalog refresh failed error=\(String(describing: error), privacy: .public)")
     }
   }
 
@@ -7724,9 +7864,10 @@ final class SyncService: ObservableObject {
     beginProjectSwitchTiming()
     let switchMachineKey = focusedMachineKey
     let switchConnectionChoice = userConnectionChoiceGeneration
+    let leaving = SyncProjectSwitchDeparture(projectId: rollback.map(\.activeProjectId) ?? activeProjectId)
     let raw: Any
     do {
-      raw = try await sendProjectSwitchRequest(project, rootPath: rootPath)
+      raw = try await sendProjectSwitchRequest(project, rootPath: rootPath, leaving: leaving)
     } catch let error where isSyncConnectionRetiredError(error) {
       // The socket closed under the request. A machine whose project host was
       // still starting closes the phone's socket once that host is ready, and
@@ -7741,7 +7882,7 @@ final class SyncService: ObservableObject {
         throw error
       }
       syncConnectLog.notice("ADE_SYNC_TRACE project_switch resent_after_reconnect error=\(syncLogErrorSummary(error), privacy: .public)")
-      raw = try await sendProjectSwitchRequest(project, rootPath: rootPath)
+      raw = try await sendProjectSwitchRequest(project, rootPath: rootPath, leaving: leaving)
     }
     let result = try decode(raw, as: MobileProjectSwitchResultPayload.self)
     guard result.ok else {
@@ -7757,11 +7898,6 @@ final class SyncService: ObservableObject {
     let targetProject = result.project ?? project
     let previousActiveProjectId = rollback?.activeProjectId ?? activeProjectId
     let previousActiveProjectRootPath = rollback?.activeProjectRootPath ?? activeProjectRootPath
-    // The project being left keeps its latest cursor in the carried map.
-    persistPendingRemoteDbCursorProfile()
-    let previousProfile = loadProfile()
-    let previousToken = tokenForProfile(previousProfile)
-    let previousLatestRemoteDbVersion = latestRemoteDbVersion
     let previousRemoteProjectCatalog = rollback?.remoteProjectCatalog ?? remoteProjectCatalog
     remoteProjectCatalog.removeAll { existing in
       existing.id == targetProject.id
@@ -7771,6 +7907,27 @@ final class SyncService: ObservableObject {
     remoteProjectCatalog.append(targetProject)
     setActiveProjectId(targetProject.id, rootPath: targetProject.rootPath ?? project.rootPath)
     refreshProjectCatalog()
+
+    if projectSwitchCanStayOnSocket(result.connection) {
+      if dismissHome { projectHubPresented = false }
+      let hostNamedItself = await awaitProjectHostChange()
+      guard isCurrentProjectSelection(selectionGeneration) else { throw CancellationError() }
+      if hostNamedItself, canSendLiveRequests(),
+         socketServesProject(id: targetProject.id, rootPath: targetProject.rootPath ?? project.rootPath) {
+        finishProjectSwitchInPlace()
+        logProjectSwitchPhase("switched_in_place", completed: true)
+        return
+      }
+      // The swap failed, took too long, or the socket closed: reconnect.
+      logProjectSwitchPhase(hostNamedItself ? "in_place_other_project" : "in_place_timeout")
+    }
+    endInPlaceProjectSwitch()
+
+    // The project being left keeps its latest cursor in the carried map.
+    persistPendingRemoteDbCursorProfile()
+    let previousProfile = loadProfile()
+    let previousToken = tokenForProfile(previousProfile)
+    let previousLatestRemoteDbVersion = latestRemoteDbVersion
     latestRemoteDbVersion = 0
     resetOutboundCursorStateForActiveProject()
 
@@ -7966,15 +8123,271 @@ final class SyncService: ObservableObject {
     }
   }
 
-  private func sendProjectSwitchRequest(_ project: MobileProjectSummary, rootPath: String) async throws -> Any {
+  /// The project a switch leaves (nil from the Hub). Its chats and terminals
+  /// stop on the host before the socket moves.
+  private struct SyncProjectSwitchDeparture {
+    let projectId: String?
+  }
+
+  /// `leaving` is nil when the phone stays on its project and only asks the
+  /// host to come back to it.
+  private func sendProjectSwitchRequest(
+    _ project: MobileProjectSummary,
+    rootPath: String,
+    leaving: SyncProjectSwitchDeparture?
+  ) async throws -> Any {
     let requestId = makeRequestId()
     lastProjectSwitchRequestedAt = ProcessInfo.processInfo.systemUptime
-    return try await awaitResponse(requestId: requestId) {
-      self.sendEnvelope(type: "project_switch_request", requestId: requestId, payload: [
-        "projectId": project.id,
-        "rootPath": rootPath,
-      ])
+    var payload: [String: Any] = [
+      "projectId": project.id,
+      "rootPath": rootPath,
+    ]
+    // The whole map, as in hello: the next host starts from these cursors, and
+    // the hello's are as old as this socket.
+    persistPendingRemoteDbCursorProfile()
+    if let bySite = loadProfile()?.remoteDbVersionBySite, !bySite.isEmpty {
+      payload["dbVersionBySite"] = bySite
     }
+    if supportsProjectSwitchInPlace, canSendLiveRequests() {
+      endInPlaceProjectSwitch()
+      inPlaceProjectSwitch = InPlaceProjectSwitch(requestId: requestId)
+      if let leaving { stopProjectSubscriptions(leaving) }
+    }
+    do {
+      let raw = try await awaitResponse(requestId: requestId) {
+        self.sendEnvelope(type: "project_switch_request", requestId: requestId, payload: payload)
+      }
+      if inPlaceProjectSwitch?.requestId == requestId, inPlaceProjectSwitch?.accepted != true {
+        endInPlaceProjectSwitch()
+      }
+      return raw
+    } catch {
+      if inPlaceProjectSwitch?.requestId == requestId { endInPlaceProjectSwitch() }
+      throw error
+    }
+  }
+
+  // MARK: Project switch on the open socket
+
+  /// Whether the switch's answer leaves this phone on the socket it has: same
+  /// machine, no new credentials. The port is not compared: an address the
+  /// phone would dial next says nothing about the socket that is open.
+  private func projectSwitchCanStayOnSocket(_ connection: MobileProjectConnectionPayload?) -> Bool {
+    guard inPlaceProjectSwitch?.accepted == true, canSendLiveRequests() else { return false }
+    guard let connection else { return true }
+    guard syncNonEmpty(connection.token) == nil else { return false }
+    return connection.hostIdentity.deviceId == activeHostProfile?.hostIdentity
+      || connection.hostIdentity.deviceId == activeHostProfile?.lastHostDeviceId
+  }
+
+  private func socketServesProject(id: String?, rootPath: String?) -> Bool {
+    guard let hosted = socketHostedProject else { return false }
+    if let id = syncNormalizedCommandScopeValue(id), id == hosted.id { return true }
+    guard let root = normalizedProjectRoot(rootPath) else { return false }
+    return root == normalizedProjectRoot(hosted.rootPath)
+  }
+
+  /// Phone edits wait while the socket is between projects, and while it
+  /// serves a project this phone is not on: that host refuses them.
+  private var outboundChangesetsArePaused: Bool {
+    if inPlaceProjectSwitch != nil { return true }
+    return socketHostedProject != nil
+      && !socketServesProject(id: activeProjectId, rootPath: activeProjectRootPath)
+  }
+
+  private func stopProjectSubscriptions(_ departure: SyncProjectSwitchDeparture) {
+    let chats = subscribedChatSessionIds
+    let terminals = terminalStream.desired
+    projectSwitchLeftSubscriptions = (chats, terminals)
+    // Stamped with the project being left: the phone is already on the new one.
+    for sessionId in chats.sorted() {
+      sendEnvelope(
+        type: "chat_unsubscribe",
+        requestId: nil,
+        payload: chatSubscriptionPayload(sessionId: sessionId),
+        projectIdOverride: departure.projectId
+      )
+    }
+    for sessionId in terminals.sorted() {
+      sendEnvelope(
+        type: "terminal_unsubscribe",
+        requestId: nil,
+        payload: ["sessionId": sessionId],
+        projectIdOverride: departure.projectId
+      )
+    }
+  }
+
+  /// The switch did not land: what it stopped streams again.
+  private func resumeProjectSwitchLeftSubscriptions() {
+    guard projectSwitchLeftSubscriptions != nil else { return }
+    projectSwitchLeftSubscriptions = nil
+    restoreTerminalSubscriptions()
+    restoreChatEventSubscriptions()
+  }
+
+  /// Ends the wait, if any, as "the host did not name itself".
+  private func endInPlaceProjectSwitch() {
+    guard let ended = inPlaceProjectSwitch else { return }
+    inPlaceProjectSwitch = nil
+    ended.waiter?.resume(returning: false)
+  }
+
+  /// After an accepted switch: true once the host that now serves this socket
+  /// has named itself, false on a timeout, a closed socket or a newer switch.
+  private func awaitProjectHostChange() async -> Bool {
+    guard let current = inPlaceProjectSwitch, current.accepted else { return false }
+    if current.hostNamedItself {
+      inPlaceProjectSwitch = nil
+      return true
+    }
+    let requestId = current.requestId
+    let timeoutNanoseconds = projectHostChangeTimeoutNanoseconds
+    let timeout = Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+      guard !Task.isCancelled, let self, self.inPlaceProjectSwitch?.requestId == requestId else { return }
+      self.endInPlaceProjectSwitch()
+    }
+    defer { timeout.cancel() }
+    return await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        if Task.isCancelled || inPlaceProjectSwitch?.requestId != requestId {
+          continuation.resume(returning: false)
+          return
+        }
+        inPlaceProjectSwitch?.waiter = continuation
+      }
+    } onCancel: {
+      Task { @MainActor [weak self] in
+        guard let self, self.inPlaceProjectSwitch?.requestId == requestId else { return }
+        self.endInPlaceProjectSwitch()
+      }
+    }
+  }
+
+  /// `project_host_changed`: this socket is served by another project's host
+  /// from here on, so every later batch counts in that host's database. Runs
+  /// in the receive loop with no suspension, before the next frame is read.
+  private func applyProjectHostChange(_ payload: [String: Any], requestId: String?) {
+    guard let siteId = syncNonEmpty(payload["serverDbSiteId"] as? String) else { return }
+    let hostedId = syncNormalizedCommandScopeValue(payload["projectId"] as? String)
+    let hostedRoot = payload["rootPath"] as? String
+    socketHostedProject = (hostedId, hostedRoot)
+    if let machineKey = focusedMachineKey,
+       let row = remoteProjectCatalog.first(where: { socketServesProject(id: $0.id, rootPath: $0.rootPath) }) {
+      catalogHostedProject = (machineKey, row.id)
+    }
+    syncConnectLog.notice(
+      "ADE_SYNC_TRACE project_host_changed hosted=\(hostedId ?? "none", privacy: .public) answersSwitch=\(requestId != nil, privacy: .public)"
+    )
+
+    // The database left keeps its cursor; the new one brings its own.
+    persistPendingRemoteDbCursorProfile()
+    changesetApplyBlockedAfterFailure = nil
+    bindRemoteProjectDatabase(
+      siteId: siteId,
+      hostDbVersion: (payload["serverDbVersion"] as? NSNumber)?.intValue
+    )
+    let negotiation = SyncHelloNegotiation(helloPayload: payload)
+    if negotiation.features != nil {
+      let routing = applyProjectHostFeatures(negotiation, onOpenSocket: true)
+      if routing.digest == nil || routing.digest != commandRoutingDigestForHello() {
+        saveRemoteCommandDescriptors(routing.descriptors)
+        saveRemoteCommandDescriptorsDigest(routing.digest)
+      }
+    }
+
+    let wasHydrating = domainStatuses.values.contains { $0.phase == .syncingInitialData }
+    // With a request id the host only confirms that it did not change. Without
+    // one the previous host is gone, and it dropped every request in flight:
+    // no socket close will report that.
+    if requestId == nil {
+      projectHostHandoffs &+= 1
+      cancelAllTerminalSnapshotRecovery()
+      terminalStream.resetForNewSocket()
+      failPendingRequests(
+        with: NSError(domain: "ADE", code: 26, userInfo: [NSLocalizedDescriptionKey: "Switching project."]),
+        connectionGeneration: connectionGeneration
+      )
+      // The new project host does not carry open scout chat subscriptions:
+      // notify BotChatStreams so any visible scout chat resubscribes on the
+      // new handoff generation.
+      BotChatStreams.shared.linksChanged()
+    }
+
+    if inPlaceProjectSwitch?.accepted == true {
+      // The switch that asked decides whether this is the project it wanted.
+      if let waiter = inPlaceProjectSwitch?.waiter {
+        inPlaceProjectSwitch = nil
+        waiter.resume(returning: true)
+      } else {
+        inPlaceProjectSwitch?.hostNamedItself = true
+      }
+      return
+    }
+
+    // Nobody here asked: another device moved the machine. The phone stays on
+    // its project, and its streams go on through the new host.
+    projectSwitchLeftSubscriptions = nil
+    restoreTerminalSubscriptions()
+    restoreChatEventSubscriptions()
+    updateRosterFocusScopeIfLive()
+    if socketServesProject(id: activeProjectId, rootPath: activeProjectRootPath) {
+      resetOutboundCursorStateForActiveProject()
+      startInitialHydrationTask(for: connectionGeneration)
+    } else {
+      if wasHydrating { startInitialHydrationTask(for: connectionGeneration) }
+      scheduleHostedProjectReconcile(trigger: .hello)
+    }
+  }
+
+  /// The socket serves this phone's project now: what a hello does for a
+  /// project, without the parts that belong to the connection.
+  private func finishProjectSwitchInPlace() {
+    if let left = projectSwitchLeftSubscriptions {
+      projectSwitchLeftSubscriptions = nil
+      dropLeftProjectSubscriptions(chats: left.chats, terminals: left.terminals)
+      // The previous host ended these with its project.
+      resetMacDesktopStreamHandlers()
+      resetAppControlStreamHandlers()
+    }
+    lastError = nil
+    localStateRevision += 1
+    refreshActiveSessionsAndSnapshot()
+    scheduleWorkspaceSnapshotWrite()
+    resetOutboundCursorStateForActiveProject()
+    startInitialHydrationTask(for: connectionGeneration)
+    restoreTerminalSubscriptions()
+    restoreChatEventSubscriptions()
+    updateRosterFocusScopeIfLive()
+    chatLaunchKnownUnsupported = false
+    hydrateChatLaunchesIfSupported()
+  }
+
+  /// Drops the left project's streams, so its session ids do not bind to the
+  /// new project. A chat still on screen that names its own project (or is
+  /// personal) stays; no reconnect follows that would make it subscribe again.
+  private func dropLeftProjectSubscriptions(chats: Set<String>, terminals: Set<String>) {
+    for sessionId in chats where subscribedChatSessionIds.contains(sessionId) {
+      let namesItsScope = chatCommandScope(for: sessionId).projectId != nil
+        || isPersonalChatScope(sessionId: sessionId)
+      if namesItsScope, pendingChatUnsubscribesBySession[sessionId] == nil { continue }
+      cancelDelayedChatUnsubscribe(sessionId: sessionId)
+      subscribedChatSessionIds.remove(sessionId)
+      chatSubscriptionsNeedingRemoteActivation.remove(sessionId)
+      recentFullChatSnapshotRequestBySession.removeValue(forKey: sessionId)
+      clearChatSnapshotWatchdogState(sessionId: sessionId)
+    }
+    for sessionId in terminals where terminalStream.handlers[sessionId] == nil {
+      terminalStream.desired.remove(sessionId)
+      terminalStream.subscribed.remove(sessionId)
+      terminalStream.hydrated.remove(sessionId)
+      terminalStream.endOffsets.removeValue(forKey: sessionId)
+      terminalBuffers.removeValue(forKey: sessionId)
+      terminalBufferUpdatedAt.removeValue(forKey: sessionId)
+      terminalBufferRevisionsBySessionId.removeValue(forKey: sessionId)
+    }
+    terminalBufferRevision += 1
   }
 
   /// Waits for the automatic reconnect after a socket closed under a project
@@ -8006,6 +8419,7 @@ final class SyncService: ObservableObject {
     }
     projectSelectionTask?.cancel()
     projectSelectionTask = nil
+    endInPlaceProjectSwitch()
     projectSwitchInFlightRootPath = nil
     projectSwitchTimingStartedAt = nil
     projectSwitchTimingLastPhaseAt = nil
@@ -8473,7 +8887,7 @@ final class SyncService: ObservableObject {
         UserDefaults.standard.removeObject(forKey: lastProjectRouteWorkSessionMachineKey)
       }
     }
-    pendingOperationCount = loadPendingOperations().count
+    setPendingOperationCount(loadPendingOperations().count)
     pendingChatCreations = loadPendingChatCreations()
     resetOutboundCursorStateForActiveProject()
     latestRemoteDbVersion = activeHostProfile?.lastRemoteDbVersion ?? 0
@@ -8756,11 +9170,21 @@ final class SyncService: ObservableObject {
       pendingDatabaseTouchedTables.formUnion(touchedTables)
       pendingLaneDetailIds.formUnion(laneDetailIds)
     }
+    // Trailing debounce with a ceiling: a stream of batches closer together
+    // than the debounce used to push the flush out indefinitely, so Work,
+    // Lanes and PR counters froze for as long as a chat streamed.
+    let now = ProcessInfo.processInfo.systemUptime
+    let firstPendingAt = pendingDatabaseChangeFirstAt ?? now
+    pendingDatabaseChangeFirstAt = firstPendingAt
+    let delaySeconds = syncDatabaseRevisionFlushDelay(firstPendingAt: firstPendingAt, now: now)
     databaseRevisionDebounceTask?.cancel()
     databaseRevisionDebounceTask = Task { @MainActor [weak self] in
       guard let self else { return }
-      try? await Task.sleep(nanoseconds: 280_000_000)
+      if delaySeconds > 0 {
+        try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+      }
       guard !Task.isCancelled else { return }
+      self.pendingDatabaseChangeFirstAt = nil
       let touchedTables = self.pendingDatabaseChangeAffectsAll ? Set<String>() : self.pendingDatabaseTouchedTables
       let laneDetailIds = self.pendingDatabaseChangeAffectsAll ? Set<String>() : self.pendingLaneDetailIds
       self.pendingDatabaseTouchedTables.removeAll()
@@ -9488,6 +9912,11 @@ final class SyncService: ObservableObject {
       } else if tokenForProfile(previousProfile) != nil {
         saveProfile(previousProfile)
       }
+    }
+    // A failed switch stops only that attempt. Leaving automatic reconnect off
+    // here is how the app sat disconnected until Settings was opened.
+    if !autoReconnectPausedByUser, !canSendLiveRequests() {
+      allowAutoReconnect = true
     }
     return false
   }
@@ -10409,6 +10838,56 @@ final class SyncService: ObservableObject {
     guard connectionState != .connected, connectionState != .connecting,
           !autoReconnectPausedByUser else { return }
     Task { @MainActor [weak self] in await self?.reconnectIfPossible() }
+  }
+
+  /// The person is looking at a screen that needs the machines (the Hub, a
+  /// project, a Retry): do what opening Settings used to do by accident. The
+  /// focused link redials unless the person disconnected it or a fresh dial is
+  /// under way, every roster connection sleeping out a backoff or given up
+  /// dials again, and the account's computer list is read (debounced), which
+  /// is what teaches the phone new routes and which computers are back.
+  func recoverConnectionsIfStale(reason: String) {
+    let connectInFlight = reconnectConnectInFlight || activeConnectInFlightGeneration != nil
+    let connectInFlightLooksStale: Bool = {
+      if reconnectConnectInFlight { return reconnectConnectInFlightLooksStale }
+      guard activeConnectInFlightGeneration != nil else { return false }
+      return syncConnectAttemptLooksStale(
+        inFlightSince: activeConnectInFlightSince,
+        now: ProcessInfo.processInfo.systemUptime,
+        budget: connectAttemptBudget
+      )
+    }()
+    let focusedStale = !canSendLiveRequests()
+      && !autoReconnectPausedByUser
+      && loadProfile(migrateToken: false) != nil
+      && (!connectInFlight || connectInFlightLooksStale)
+    if focusedStale {
+      syncConnectLog.notice(
+        "ADE_SYNC_TRACE recover_stale reason=\(reason, privacy: .public) state=\(self.connectionState.rawValue, privacy: .public)"
+      )
+      // A failed attempt switched automatic reconnect off for itself only;
+      // a fresh look at the app is new information, like a foreground.
+      allowAutoReconnect = true
+      autoReconnectAwaitingLiveDiscovery = false
+      reconnectState.reset()
+      let replaceZombie = connectInFlight
+      Task { @MainActor [weak self] in
+        await self?.reconnectIfPossible(replaceSuspendedSession: replaceZombie)
+      }
+    }
+    if let machineFleet, focusedStale || machineFleet.hasWaitingConnections {
+      machineFleet.resumeGivenUpConnections()
+      machineFleet.reconcile()
+    }
+    // The directory read is what revives a computer that came back on a new
+    // route; while everything is live it is only worth it now and then, so
+    // tab switches do not turn into directory traffic.
+    let now = ProcessInfo.processInfo.systemUptime
+    if focusedStale || machineFleet?.hasWaitingConnections == true
+      || lastRecoverDirectoryReadAt.map({ now - $0 > 60 }) ?? true {
+      lastRecoverDirectoryReadAt = now
+      Task { await AccountService.shared.loadMachines(debounced: true) }
+    }
   }
 
   /// The saved profile, with a usable credential, of the account machine with
@@ -11929,8 +12408,17 @@ final class SyncService: ObservableObject {
       return
     }
 
-    guard !reconnectConnectInFlight else {
+    if reconnectConnectInFlight {
+      // A dial that is genuinely under way finishes on its own. One past its
+      // budget is a zombie (it awaits something the suspension killed), and
+      // honoring it is what left the app stuck until Settings was opened.
+      guard reconnectConnectInFlightLooksStale else {
+        refreshOpenSavedCloudChatTranscripts()
+        return
+      }
+      syncConnectLog.notice("ADE_SYNC_TRACE foreground replaces stale in-flight reconnect")
       refreshOpenSavedCloudChatTranscripts()
+      await reconnectIfPossible(replaceSuspendedSession: true)
       return
     }
     if canSendLiveRequests() {
@@ -12706,6 +13194,8 @@ final class SyncService: ObservableObject {
     WorkChatToolHoldsStore.shared.clearAll()
     // The Hub composer's kept destination names them too.
     HubComposerLiveSelection.shared.reset()
+    // Chats' streaming previews and times, by session.
+    RosterChatLiveMetaStore.shared.removeAll()
     clearCloudServerCache()
     remoteCursorProfilePersistTask?.cancel()
     remoteCursorProfilePersistTask = nil
@@ -12936,21 +13426,32 @@ final class SyncService: ObservableObject {
         }
         return
       }
+      // The rows kept from the last answer, read off the main actor: a full
+      // lanes read there waited for any changeset batch being applied.
+      let existing = await readDatabaseOffMain { database in
+        (
+          lanes: includeStatus ? [] : database.fetchLanes(includeArchived: true),
+          snapshots: includeDecorations ? [] : database.fetchLaneListSnapshots(includeArchived: true)
+        )
+      }
+      try requireCurrentHydrationProjectScope(scope)
       let lanes = includeStatus
         ? payload.lanes
-        : lanesPreservingStatus(payload.lanes)
+        : lanesPreservingStatus(payload.lanes, existing: existing.lanes)
       let decoratedSnapshots = includeDecorations
         ? payload.snapshots
-        : laneSnapshotsPreservingDecorations(payload.snapshots)
+        : laneSnapshotsPreservingDecorations(payload.snapshots, existing: existing.snapshots)
       let snapshots = includeStatus
         ? decoratedSnapshots
-        : laneSnapshotsPreservingStatus(decoratedSnapshots)
+        : laneSnapshotsPreservingStatus(decoratedSnapshots, existing: existing.lanes)
+      try await performDatabaseOffMain { database in
+        try database.replaceLaneSnapshots(
+          lanes,
+          snapshots: snapshots,
+          expectedProjectId: scope.projectId
+        )
+      }
       try requireCurrentHydrationProjectScope(scope)
-      try database.replaceLaneSnapshots(
-        lanes,
-        snapshots: snapshots,
-        expectedProjectId: scope.projectId
-      )
       if let signature = payload.signature {
         saveLaneSnapshotSignature(signature, signatureKey: signatureKey)
         if let snapshots = payload.snapshots {
@@ -13043,10 +13544,10 @@ final class SyncService: ObservableObject {
     "archived:true|status:\(includeStatus)|decorations:\(includeDecorations)"
   }
 
-  private func lanesPreservingStatus(_ lanes: [LaneSummary]) -> [LaneSummary] {
+  /// `existing`: the replica's lanes, archived ones included.
+  private func lanesPreservingStatus(_ lanes: [LaneSummary], existing: [LaneSummary]) -> [LaneSummary] {
     let existingByLaneId = Dictionary(
-      uniqueKeysWithValues: database.fetchLanes(includeArchived: true)
-        .map { ($0.id, $0) }
+      uniqueKeysWithValues: existing.map { ($0.id, $0) }
     )
     return lanes.map { lane in
       guard let existing = existingByLaneId[lane.id] else { return lane }
@@ -13056,11 +13557,11 @@ final class SyncService: ObservableObject {
     }
   }
 
-  private func laneSnapshotsPreservingStatus(_ snapshots: [LaneListSnapshot]?) -> [LaneListSnapshot]? {
+  /// `existing`: the replica's lanes, archived ones included.
+  private func laneSnapshotsPreservingStatus(_ snapshots: [LaneListSnapshot]?, existing: [LaneSummary]) -> [LaneListSnapshot]? {
     guard let snapshots else { return nil }
     let existingByLaneId = Dictionary(
-      uniqueKeysWithValues: database.fetchLanes(includeArchived: true)
-        .map { ($0.id, $0) }
+      uniqueKeysWithValues: existing.map { ($0.id, $0) }
     )
     return snapshots.map { snapshot in
       guard let existing = existingByLaneId[snapshot.lane.id] else { return snapshot }
@@ -13205,11 +13706,11 @@ final class SyncService: ObservableObject {
     return (cacheKey, args)
   }
 
-  private func laneSnapshotsPreservingDecorations(_ snapshots: [LaneListSnapshot]?) -> [LaneListSnapshot]? {
+  /// `existing`: the replica's lane list snapshots, archived ones included.
+  private func laneSnapshotsPreservingDecorations(_ snapshots: [LaneListSnapshot]?, existing: [LaneListSnapshot]) -> [LaneListSnapshot]? {
     guard let snapshots else { return nil }
     let existingByLaneId = Dictionary(
-      uniqueKeysWithValues: database.fetchLaneListSnapshots(includeArchived: true)
-        .map { ($0.lane.id, $0) }
+      uniqueKeysWithValues: existing.map { ($0.lane.id, $0) }
     )
     return snapshots.map { snapshot in
       guard let existing = existingByLaneId[snapshot.lane.id] else { return snapshot }
@@ -13361,7 +13862,8 @@ final class SyncService: ObservableObject {
         ingestSessionParentIdentityKeys(from: sessions)
         ingestSessionToolUse(from: sessions, stamp: toolUseStamp, partial: false)
       }
-      let knownLaneIds = Set(database.fetchLanes(includeArchived: true).map(\.id))
+      let knownLaneIds = Set(await readDatabaseOffMain { $0.fetchLanes(includeArchived: true) }.map(\.id))
+      try requireCurrentHydrationProjectScope(scope)
       if !syncMissingWorkSessionLaneIds(sessions: sessions, knownLaneIds: knownLaneIds).isEmpty {
         // Fetch only the cheap lane identity/status projection needed to
         // satisfy the session foreign-key boundary. Rich git/conflict/rebase
@@ -14347,6 +14849,9 @@ final class SyncService: ObservableObject {
     Task { @MainActor [weak self] in
       try? await Task.sleep(nanoseconds: 5_000_000_000)
       guard let self, self.isCurrentConnectionGeneration(generation) else { return }
+      // The link dropped meanwhile: the next attach lists every row anyway
+      // (the key stays marked, so it asks for the full list).
+      guard self.canSendLiveRequests() else { return }
       try? await self.refreshWorkSessions()
     }
   }
@@ -16446,6 +16951,13 @@ final class SyncService: ObservableObject {
   }
 
   func retry(domain: SyncDomain) async {
+    // Not live: a Retry is the person asking to get back on the machine, not
+    // a request to send into a link that cannot carry it. The attach that
+    // follows re-hydrates every domain.
+    guard canSendLiveRequests() else {
+      recoverConnectionsIfStale(reason: "retry_\(domain.rawValue)")
+      return
+    }
     lastError = nil
     do {
       switch domain {
@@ -17183,7 +17695,7 @@ final class SyncService: ObservableObject {
     guard let machineKey = focusedMachineKey, canSendLiveRequests() else { return nil }
     return BotChatLink(
       machineKey: machineKey,
-      generation: connectionGeneration,
+      generation: connectionGeneration &+ projectHostHandoffs,
       chatStreaming: supportsChatStreaming,
       chatLogV2: supportsChatLogV2
     )
@@ -22662,7 +23174,12 @@ final class SyncService: ObservableObject {
   }
 
   private func updateProfile(_ transform: (inout HostConnectionProfile) -> Void) {
-    guard var profile = activeHostProfile ?? loadProfile() else { return }
+    // Prefer the persisted profile: cursor-only saves intentionally skip
+    // republishing `activeHostProfile`, so starting from the in-memory copy
+    // would overwrite freshly saved `remoteDbVersionBySite` / `lastRemoteDbVersion`.
+    // Pass `migrateToken: false` so frequent `brain_status` / cursor saves
+    // never perform synchronous main-thread Keychain reads.
+    guard var profile = loadProfile(migrateToken: false) ?? activeHostProfile else { return }
     let previous = profile
     transform(&profile)
     guard !syncProfilesEquivalentIgnoringUpdatedAt(previous, profile) else { return }
@@ -23446,7 +23963,10 @@ final class SyncService: ObservableObject {
       throw NSError(
         domain: "ADE",
         code: 15,
-        userInfo: [NSLocalizedDescriptionKey: "This action requires a live connection to the machine."]
+        userInfo: [
+          NSLocalizedDescriptionKey: "This action requires a live connection to the machine.",
+          "ADEErrorCode": "not_connected",
+        ]
       )
     }
   }
@@ -23542,6 +24062,17 @@ final class SyncService: ObservableObject {
   private func markReconnectConnectInFlight(_ generation: UInt64) {
     reconnectConnectInFlight = true
     reconnectConnectInFlightGeneration = generation
+    reconnectConnectInFlightSince = ProcessInfo.processInfo.systemUptime
+  }
+
+  /// An in-flight reconnect that has outlived its own race budget: whatever it
+  /// awaits (a suspended socket, a hung scan) will not finish it.
+  private var reconnectConnectInFlightLooksStale: Bool {
+    reconnectConnectInFlight && syncConnectAttemptLooksStale(
+      inFlightSince: reconnectConnectInFlightSince,
+      now: ProcessInfo.processInfo.systemUptime,
+      budget: connectAttemptBudget
+    )
   }
 
   private func clearReconnectConnectInFlight(_ generation: UInt64? = nil) {
@@ -23550,6 +24081,7 @@ final class SyncService: ObservableObject {
     }
     reconnectConnectInFlight = false
     reconnectConnectInFlightGeneration = nil
+    reconnectConnectInFlightSince = nil
   }
 
   private func isCurrentConnectAttempt(_ generation: UInt64) -> Bool {
@@ -24122,12 +24654,18 @@ final class SyncService: ObservableObject {
   ) async throws -> (host: String, port: Int) {
     // Stop any roster connection to this machine BEFORE dialing it: the host
     // keeps one socket per phone per machine.
+    activeConnectInFlightGeneration = connectAttemptGeneration
+    activeConnectInFlightSince = ProcessInfo.processInfo.systemUptime
     let dialingMachineKey = profileStorageKey(profile)
     if let dialingMachineKey {
       focusedDialingMachineKeys.insert(dialingMachineKey)
       machineFleet?.focusedWillDial(machineKey: dialingMachineKey)
     }
     defer {
+      if activeConnectInFlightGeneration == connectAttemptGeneration {
+        activeConnectInFlightGeneration = nil
+        activeConnectInFlightSince = nil
+      }
       if let dialingMachineKey {
         focusedDialingMachineKeys.remove(dialingMachineKey)
         machineFleet?.focusedConnectionChanged()
@@ -25575,6 +26113,9 @@ final class SyncService: ObservableObject {
         // The command list grouped by scope and policy (about a quarter of
         // the bytes). Older hosts send the flat list.
         "commandRoutingGroupsV1",
+        // `project_host_changed`: the host names the project and database it
+        // serves when they change under an open socket. Older hosts ignore it.
+        "projectSwitchInPlaceV1",
       ],
     ]
     if let appVersion = (info["CFBundleShortVersionString"] as? String)?
@@ -26078,6 +26619,16 @@ final class SyncService: ObservableObject {
   }
   #endif
 
+  /// One frame through the same handler the receive loop uses.
+  func receiveEnvelopeForTesting(type: String, requestId: String? = nil, payload: [String: Any]) async throws {
+    try await handleIncoming(SyncPreprocessedEnvelope(type: type, requestId: requestId, payload: payload))
+  }
+
+  func switchToDesktopProjectForTesting(_ project: MobileProjectSummary, rootPath: String) async throws {
+    let selectionGeneration = beginProjectSelection()
+    try await switchToDesktopProject(project, rootPath: rootPath, selectionGeneration: selectionGeneration)
+  }
+
   func applyHelloPayloadForTesting(
     _ payload: [String: Any],
     expectedHostIdentity: String? = nil
@@ -26482,6 +27033,11 @@ final class SyncService: ObservableObject {
     connectionState = .connected
   }
 
+  /// A link mid-dial: no socket that can carry a request yet.
+  func configureConnectingTransportForTesting() {
+    connectionState = .connecting
+  }
+
   func beginRelayTransportNegotiationForTesting() {
     guard let socket else { return }
     relayTransportNegotiations[socket.taskIdentifier] = SyncRelayReadyNegotiation()
@@ -26590,6 +27146,10 @@ final class SyncService: ObservableObject {
 
   func capturedCommandArgsForTesting(requestId: String) -> [String: Any]? {
     capturedCommandPayloadsForTesting[requestId]?["args"] as? [String: Any]
+  }
+
+  func capturedProjectSwitchCursorsForTesting(requestId: String) -> [String: Int]? {
+    capturedCommandPayloadsForTesting[requestId]?["dbVersionBySite"] as? [String: Int]
   }
 
   func reconnectAttemptsAreExhaustedForTesting() -> Bool {
@@ -26841,50 +27401,18 @@ final class SyncService: ObservableObject {
     // The same brain hosts different project DBs over time, each with its own
     // db_version sequence; reusing a cursor across DBs silently skips the
     // entire backlog (host sees "caught up") or replays from zero.
-    if let serverDbSiteId = syncNonEmpty(payload["serverDbSiteId"] as? String) {
-      let normalizedSite = serverDbSiteId.lowercased()
-      if activeRemoteDbSiteId != normalizedSite {
-        activeRemoteDbSiteId = normalizedSite
-        latestRemoteDbVersion = loadProfile()?.remoteDbVersionBySite?[normalizedSite] ?? 0
-        updateProfile { profile in
-          profile.lastRemoteDbVersion = latestRemoteDbVersion
-        }
-      }
-    } else {
-      activeRemoteDbSiteId = nil
-    }
-    resetBackwardsHostHistoryIfNeeded(
+    bindRemoteProjectDatabase(
+      siteId: syncNonEmpty(payload["serverDbSiteId"] as? String),
       hostDbVersion: (payload["serverDbVersion"] as? NSNumber)?.intValue
     )
 
     let negotiation = SyncHelloNegotiation(helloPayload: payload)
     let features = negotiation.features
-    func featureEnabled(_ keys: String...) -> Bool { negotiation.featureEnabled(keys) }
-    supportsChatStreaming = featureEnabled("chatStreaming", "chat_streaming")
-    supportsChatHistoryPaging = featureEnabled("chatHistoryPaging", "chat_history_paging")
-    supportsChatLogV2 = featureEnabled("chatLogV2", "chat_log_v2")
-    supportsCrossProjectChat = featureEnabled("crossProjectChat", "cross_project_chat")
-    supportsChatHistoryPageBySequence = featureEnabled("chatHistoryPageBySequence", "chat_history_page_by_sequence")
-    supportsPersonalChats = false
-    supportsProjectCatalog = featureEnabled("projectCatalog", "project_catalog")
-    supportsProjectActions = featureEnabled("projectActions", "project_actions")
-    supportsProjectIcon = featureEnabled("projectIcon", "project_icon")
-    advertisesMacDesktopStream = featureEnabled("macDesktopStream", "mac_desktop_stream")
-    advertisesMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
-    supportsOpenCodeInboxSteer = featureEnabled("openCodeInboxSteer", "open_code_inbox_steer")
-    supportsStackLayeredBypass = featureEnabled("prsStackLayeredBypass", "prs_stack_layered_bypass")
-    supportsRosterFocus = featureEnabled("rosterFocusV1", "roster_focus_v1")
-    supportsChangesetAck = featureEnabled("changesetAck", "changeset_ack")
-    terminalStream.acknowledgementsEnabled = featureEnabled("terminalInputAck", "terminal_input_ack")
+    let (commandDescriptors, commandRoutingDigest) = applyProjectHostFeatures(negotiation, onOpenSocket: false)
     supportsChunkedEnvelopes = negotiation.chunkedMaxFrameBytes != nil
     negotiatedMaxFrameBytes = negotiation.chunkedMaxFrameBytes ?? syncDefaultMaxFrameBytes
     negotiatedCompressionCodec = negotiation.deflateThresholdBytes != nil ? .deflate : nil
     negotiatedCompressionThresholdBytes = negotiation.deflateThresholdBytes ?? syncApplicationCompressionThresholdBytes
-    terminalStream.applyInputAckFeature(
-      enabled: terminalStream.acknowledgementsEnabled,
-      config: features?["terminalInputAck"] as? [String: Any],
-      retryWindowWithoutConfig: 0
-    )
     relayAuthorizationLease = syncIsFullWebSocketRoute(connectedHost)
       ? (payload["relayAuthorization"] as? [String: Any]).flatMap(SyncRelayAuthorizationLease.init)
       : nil
@@ -26894,28 +27422,6 @@ final class SyncService: ObservableObject {
       accepted: ((features?["pipelinedHello"] as? [String: Any])?["accepted"] as? NSNumber)?.intValue,
       connectAttemptGeneration: connectAttemptGeneration
     )
-    let commandRouting = features?["commandRouting"] as? [String: Any]
-    let decodedCommandRouting = syncDecodeCommandRoutingFeature(
-      commandRouting,
-      cachedDescriptors: remoteCommandDescriptors,
-      cachedDigest: commandRoutingDigestForHello()
-    )
-    let commandRoutingDigest = decodedCommandRouting.digest
-    let commandDescriptors = decodedCommandRouting.descriptors
-    // iOS reaches this surface exclusively through runtime commands. A feature
-    // bit without the list command would open a dead Hub destination, so the
-    // actionable descriptor is the compatibility source of truth.
-    supportsPersonalChats = commandDescriptors.contains(where: { $0.action == "personalChats.list" })
-    if let compatibility = features?["mobileCompatibility"] as? [String: Any] {
-      let mode = (compatibility["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      hostCompatibilityMode = mode == "full" ? .full : .limited
-      hostCompatibilityMissingActions = compatibility["missingActions"] as? [String] ?? []
-    } else {
-      hostCompatibilityMode = .limited
-      hostCompatibilityMissingActions = commandDescriptors.map(\.action).isEmpty
-        ? ["commandRouting"]
-        : ["mobileCompatibility"]
-    }
     let catalogHostKey = activeHostStorageKey() ?? ""
     let catalogDigest = payload["projectCatalogDigest"] as? String
     if supportsProjectCatalog,
@@ -26960,6 +27466,7 @@ final class SyncService: ObservableObject {
     // `.connected` idempotently; publishing here means no path can leave the
     // app in a transient non-attached state while hydration catches up.
     connectionState = .connected
+    clearConnectivityDomainFailures()
     if let snapshot = parseSyncHostReadinessSnapshot(payload["projectHost"]) {
       applyIncomingProjectHostSnapshot(snapshot)
     }
@@ -27105,6 +27612,81 @@ final class SyncService: ObservableObject {
     if let relayAuthorizationLease {
       scheduleRelayReauthorization(lease: relayAuthorizationLease)
     }
+  }
+
+  /// Keys the inbound cursor to the project database the host serves on this
+  /// socket, and checks that the host's history did not go backwards.
+  private func bindRemoteProjectDatabase(siteId: String?, hostDbVersion: Int?) {
+    if let siteId {
+      let normalizedSite = siteId.lowercased()
+      if activeRemoteDbSiteId != normalizedSite {
+        activeRemoteDbSiteId = normalizedSite
+        latestRemoteDbVersion = loadProfile()?.remoteDbVersionBySite?[normalizedSite] ?? 0
+        updateProfile { profile in
+          profile.lastRemoteDbVersion = latestRemoteDbVersion
+        }
+      }
+    } else {
+      activeRemoteDbSiteId = nil
+    }
+    resetBackwardsHostHistoryIfNeeded(hostDbVersion: hostDbVersion)
+  }
+
+  /// The features a project host sets, read from its `hello_ok` or from the
+  /// `project_host_changed` of the host that takes this socket over.
+  private func applyProjectHostFeatures(
+    _ negotiation: SyncHelloNegotiation,
+    onOpenSocket: Bool
+  ) -> (descriptors: [SyncRemoteCommandDescriptor], digest: String?) {
+    let features = negotiation.features
+    func featureEnabled(_ keys: String...) -> Bool { negotiation.featureEnabled(keys) }
+    supportsProjectSwitchInPlace = featureEnabled("projectSwitchInPlaceV1", "project_switch_in_place_v1")
+    supportsChatStreaming = featureEnabled("chatStreaming", "chat_streaming")
+    supportsChatHistoryPaging = featureEnabled("chatHistoryPaging", "chat_history_paging")
+    supportsChatLogV2 = featureEnabled("chatLogV2", "chat_log_v2")
+    supportsCrossProjectChat = featureEnabled("crossProjectChat", "cross_project_chat")
+    supportsChatHistoryPageBySequence = featureEnabled("chatHistoryPageBySequence", "chat_history_page_by_sequence")
+    supportsPersonalChats = false
+    supportsProjectCatalog = featureEnabled("projectCatalog", "project_catalog")
+    supportsProjectActions = featureEnabled("projectActions", "project_actions")
+    supportsProjectIcon = featureEnabled("projectIcon", "project_icon")
+    advertisesMacDesktopStream = featureEnabled("macDesktopStream", "mac_desktop_stream")
+    advertisesMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
+    supportsOpenCodeInboxSteer = featureEnabled("openCodeInboxSteer", "open_code_inbox_steer")
+    supportsStackLayeredBypass = featureEnabled("prsStackLayeredBypass", "prs_stack_layered_bypass")
+    supportsRosterFocus = featureEnabled("rosterFocusV1", "roster_focus_v1")
+    supportsChangesetAck = featureEnabled("changesetAck", "changeset_ack")
+    terminalStream.acknowledgementsEnabled = featureEnabled("terminalInputAck", "terminal_input_ack")
+    terminalStream.applyInputAckFeature(
+      enabled: terminalStream.acknowledgementsEnabled,
+      config: features?["terminalInputAck"] as? [String: Any],
+      retryWindowWithoutConfig: 0
+    )
+    let commandRouting = features?["commandRouting"] as? [String: Any]
+    let decodedCommandRouting = syncDecodeCommandRoutingFeature(
+      commandRouting,
+      cachedDescriptors: remoteCommandDescriptors,
+      cachedDigest: commandRoutingDigestForHello()
+    )
+    // On an open socket "unchanged" means the list this phone already uses.
+    let commandDescriptors = onOpenSocket && commandRouting?["actionsUnchanged"] as? Bool == true
+      ? remoteCommandDescriptors
+      : decodedCommandRouting.descriptors
+    // iOS reaches this surface exclusively through runtime commands. A feature
+    // bit without the list command would open a dead Hub destination, so the
+    // actionable descriptor is the compatibility source of truth.
+    supportsPersonalChats = commandDescriptors.contains(where: { $0.action == "personalChats.list" })
+    if let compatibility = features?["mobileCompatibility"] as? [String: Any] {
+      let mode = (compatibility["mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      hostCompatibilityMode = mode == "full" ? .full : .limited
+      hostCompatibilityMissingActions = compatibility["missingActions"] as? [String] ?? []
+    } else {
+      hostCompatibilityMode = .limited
+      hostCompatibilityMissingActions = commandDescriptors.map(\.action).isEmpty
+        ? ["commandRouting"]
+        : ["mobileCompatibility"]
+    }
+    return (commandDescriptors, decodedCommandRouting.digest)
   }
 
   private func failPendingRequests(
@@ -27363,7 +27945,18 @@ final class SyncService: ObservableObject {
       )
       guard isCurrentConnectionGeneration(generation) else { return }
       applyRemoteProjectCatalogChunk(chunk, requestId: requestId)
+    case "project_host_changed":
+      if let dict = payload as? [String: Any] {
+        applyProjectHostChange(dict, requestId: syncNonEmpty(requestId))
+      }
     case "project_switch_result", "roster_chats":
+      // Noted here, not where the answer is awaited: the host's
+      // `project_host_changed` can be the very next frame.
+      if type == "project_switch_result",
+         let requestId, requestId == inPlaceProjectSwitch?.requestId,
+         (payload as? [String: Any])?["ok"] as? Bool == true {
+        inPlaceProjectSwitch?.accepted = true
+      }
       resolve(requestId: requestId, result: .success(payload))
     case "project_browse_result",
          "project_default_parent_dir",
@@ -27416,6 +28009,15 @@ final class SyncService: ObservableObject {
     case "pairing_result", "pairing_commit_result":
       resolve(requestId: requestId, result: .success(payload))
     case "changeset_batch":
+      // Versions count in one host database. A batch from another one than
+      // this socket serves would move the wrong cursor, and its ack would go
+      // to a host that did not send it: its own host sends it again.
+      let batchSite = syncNonEmpty((payload as? [String: Any])?["serverDbSiteId"] as? String)?.lowercased()
+      if let batchSite, let activeRemoteDbSiteId, batchSite != activeRemoteDbSiteId {
+        syncConnectLog.notice("ADE_SYNC_TRACE changeset_batch dropped reason=other_database")
+        return
+      }
+      let boundSite = activeRemoteDbSiteId
       var batchPayload = payload
       if let requestId = requestId?.trimmingCharacters(in: .whitespacesAndNewlines),
          !requestId.isEmpty,
@@ -27461,7 +28063,7 @@ final class SyncService: ObservableObject {
         // (insert-or-ignore makes the resend idempotent), but the cursor and
         // ack belong to the dead connection — advancing the new site's cursor
         // here would make the host skip the new project DB's backlog.
-        guard isCurrentConnectionGeneration(generation) else { return }
+        guard isCurrentConnectionGeneration(generation), activeRemoteDbSiteId == boundSite else { return }
         advanceRemoteDbCursor(appliedBatchToDbVersion: batch.toDbVersion)
         markSyncActivity()
         sendChangesetAck(
@@ -27474,7 +28076,7 @@ final class SyncService: ObservableObject {
         wakeChangesetApplyWaiters()
         scheduleSyncChangeLogPruneIfDue()
       } catch {
-        guard isCurrentConnectionGeneration(generation) else { return }
+        guard isCurrentConnectionGeneration(generation), activeRemoteDbSiteId == boundSite else { return }
         changesetApplyBlockedAfterFailure = (connectionGeneration, latestRemoteDbVersion)
         sendChangesetAck(
           batch: batch,
@@ -27611,7 +28213,9 @@ final class SyncService: ObservableObject {
          "chat_event" where BotChatStreams.shared.claims(payload, machineKey: focusedMachineKey):
       // A scout's chat: its stream owns the answer and the rows.
       if let machineKey = focusedMachineKey {
-        await BotChatStreams.shared.receive(type: type, payload: payload, machineKey: machineKey, generation: generation)
+        await BotChatStreams.shared.receive(
+          type: type, payload: payload, machineKey: machineKey, generation: generation &+ projectHostHandoffs
+        )
       }
     case "bots_event":
       BotsStore.shared.handleEvent(payload)
@@ -27914,7 +28518,14 @@ final class SyncService: ObservableObject {
       }
     )
     guard let payloadObject = try? jsonObject(from: ack) else { return }
-    sendEnvelope(type: "changeset_ack", requestId: batch.batchId, payload: payloadObject)
+    // The host that sent the batch serves another project than this phone's
+    // after another device moved it, and refuses an ack stamped with ours.
+    sendEnvelope(
+      type: "changeset_ack",
+      requestId: batch.batchId,
+      payload: payloadObject,
+      projectIdOverride: socketHostedProject?.id
+    )
   }
 
   private func handleChangesetAck(_ ack: SyncChangesetAckPayload) {
@@ -28047,7 +28658,7 @@ final class SyncService: ObservableObject {
   }
 
   private func sendLocalChanges() async {
-    guard canSendLiveRequests() else { return }
+    guard canSendLiveRequests(), !outboundChangesetsArePaused else { return }
     let now = ProcessInfo.processInfo.systemUptime
     guard now >= nextOutboundChangesetAttemptAt else { return }
     if var pending = pendingOutboundChangeset {
@@ -28075,7 +28686,8 @@ final class SyncService: ObservableObject {
       }
       return
     }
-    guard let pending = await makeNextOutboundChangeset(), canSendLiveRequests() else { return }
+    guard let pending = await makeNextOutboundChangeset(),
+          canSendLiveRequests(), !outboundChangesetsArePaused else { return }
     sendOutboundChangeset(pending)
     if supportsChangesetAck {
       pendingOutboundChangeset = pending
@@ -28250,7 +28862,8 @@ final class SyncService: ObservableObject {
     } else if action.hasPrefix("chat.") || action.hasPrefix("sessions.") || action.hasPrefix("terminal.") || action.hasPrefix("work.") {
       workProjectionRevision += 1
       Task { @MainActor [weak self] in
-        try? await self?.refreshWorkSessions()
+        guard let self, self.canSendLiveRequests() else { return }
+        try? await self.refreshWorkSessions()
       }
     } else if action.hasPrefix("files.") {
       filesProjectionRevision += 1
@@ -28350,7 +28963,7 @@ final class SyncService: ObservableObject {
       let projectId = syncNormalizedCommandScopeValue(projectIdOverride)
         ?? syncOutboundEnvelopeProjectId(type: type, activeProjectId: activeProjectId)
       capturedOutboundEnvelopesForTesting.append((type: type, requestId: requestId, projectId: projectId))
-      if type == "command", let requestId, let commandPayload = payload as? [String: Any] {
+      if type == "command" || type == "project_switch_request", let requestId, let commandPayload = payload as? [String: Any] {
         capturedCommandPayloadsForTesting[requestId] = commandPayload
       }
       if completesCapturedRefreshRequestsForTesting,
@@ -28619,6 +29232,11 @@ final class SyncService: ObservableObject {
       "caller": Thread.callStackSymbols.dropFirst(1).prefix(3).joined(separator: " | ").prefix(500).description,
     ])
     let retiringConnectionGeneration = connectionGeneration
+    // The next hello names its project, database and features itself.
+    supportsProjectSwitchInPlace = false
+    socketHostedProject = nil
+    projectSwitchLeftSubscriptions = nil
+    endInPlaceProjectSwitch()
     // The connection age gates roam upgrades; it must not outlive its socket.
     connectionEstablishedUptime = nil
     // The roster subscription is bound to the live socket; a reconnect must
@@ -29145,7 +29763,7 @@ final class SyncService: ObservableObject {
       UserDefaults.standard.set(data, forKey: pendingOperationsKey)
     }
     if pendingOperationCount != operations.count {
-      pendingOperationCount = operations.count
+      setPendingOperationCount(operations.count)
     }
   }
 
@@ -29328,7 +29946,7 @@ final class SyncService: ObservableObject {
       queued.remove(at: index)
       savePendingOperations(queued)
     } else {
-      pendingOperationCount = queued.count
+      setPendingOperationCount(queued.count)
     }
   }
 
@@ -29346,7 +29964,7 @@ final class SyncService: ObservableObject {
     guard canSendLiveRequests() else { return false }
     var queued = loadPendingOperations()
     guard !queued.isEmpty else {
-      pendingOperationCount = 0
+      setPendingOperationCount(0)
       return false
     }
 
@@ -29441,7 +30059,7 @@ final class SyncService: ObservableObject {
       }
       queued = loadPendingOperations()
     }
-    pendingOperationCount = loadPendingOperations().count
+    setPendingOperationCount(loadPendingOperations().count)
     return false
   }
 
@@ -30135,6 +30753,18 @@ final class SyncService: ObservableObject {
     }
   }
 
+  /// The link is live again: a `.failed` written because it was not (the
+  /// `not_connected` refusal, "Can't reach …") no longer describes anything.
+  /// Cleared at attach, before the project host reports ready, so no tab keeps
+  /// a "Couldn't load" over rows the next hydration is about to refresh.
+  private func clearConnectivityDomainFailures() {
+    for domain in SyncDomain.allCases {
+      guard let status = domainStatuses[domain], status.phase == .failed,
+            SyncHydrationMessaging.isConnectivityRefusal(status.lastError) else { continue }
+      setDomainStatus([domain], phase: .syncingInitialData)
+    }
+  }
+
   private func setDomainStatus(_ domains: [SyncDomain], phase: SyncDomainPhase, error: String? = nil) {
     for domain in domains {
       // An explicit connection/domain transition supersedes every in-flight
@@ -30206,6 +30836,14 @@ final class SyncService: ObservableObject {
     _ error: Error,
     _ statusAttempt: SyncDomainHydrationAttempt
   ) throws {
+    if syncIsConnectivityRefusal(error, canSendLiveRequests: canSendLiveRequests()) {
+      // Not a load failure: the link is connecting, reconnecting or down, and
+      // the connection header already says so. The domain keeps what it had
+      // (cached rows stay without a "Couldn't load" over them), and the next
+      // attach re-hydrates it.
+      restoreDomainStatusesAfterCancelledAttempt(statusAttempt)
+      throw error
+    }
     guard isSyncHostUnavailableError(error) else { return }
     applyIncomingProjectHostFailure(error)
     restoreDomainStatusesAfterCancelledAttempt(statusAttempt)
@@ -32212,6 +32850,7 @@ extension SyncService {
   func applyRosterSnapshot(_ snapshot: RemoteRosterSnapshotPayload) {
     let nextProjects = rosterHubOrdered(snapshot.projects.map { $0.excludingIdentityChats() })
     let changedProjectIds = rosterChangedProjectIds(previous: rosterProjects, next: nextProjects)
+    RosterChatLiveMetaStore.shared.ingest(nextProjects)
     rosterProjects = nextProjects
     rosterSeq = snapshot.seq
     if !rosterLiveOnConnection { rosterLiveOnConnection = true }
@@ -32244,13 +32883,21 @@ extension SyncService {
       // Most deltas re-send projects whose content did not change. Compare
       // just those (never the whole roster) and publish only a real change:
       // an unconditional write here was ~6 SyncService publishes a second.
+      let delivered = delta.deliveredChatRows(in: nextProjects)
+      RosterChatLiveMetaStore.shared.ingest(delivered)
       if rosterDeltaChangesContent(changedProjectIds, next: nextProjects) {
-        rosterProjects = nextProjects
-        rosterRevision &+= 1
-        markRosterProjectsChanged(changedProjectIds)
+        if rosterChangeIsLiveMetaOnly(previous: rosterProjects, next: nextProjects, changedProjectIds: changedProjectIds) {
+          // A streaming chat's preview or activity time alone: keep the rows
+          // without a publish or a revision. The rows that draw these read
+          // them from `RosterChatLiveMetaStore`, fed above.
+          rosterProjectsStorage = nextProjects
+        } else {
+          rosterProjects = nextProjects
+          rosterRevision &+= 1
+          markRosterProjectsChanged(changedProjectIds)
+        }
       }
       schedulePersistRoster()
-      let delivered = delta.deliveredChatRows(in: nextProjects)
       applyChatThreadRosterFreshness(delivered)
       applyRosterToolUse(delivered)
     }
@@ -32347,6 +32994,7 @@ extension SyncService {
         return
       }
       guard let current = rosterOlderChats[projectId] else { return }
+      RosterChatLiveMetaStore.shared.ingest(page.chats)
       rosterOlderChats[projectId] = current.adding(page, isIdRequest: false)
       rosterRevision &+= 1
       markRosterProjectsChanged([projectId])
@@ -32365,6 +33013,7 @@ extension SyncService {
           let page = await requestRosterChats(payload: ["projectId": projectId, "ids": wanted]),
           !page.chats.isEmpty
     else { return false }
+    RosterChatLiveMetaStore.shared.ingest(page.chats)
     rosterOlderChats[projectId] = (rosterOlderChats[projectId] ?? RosterOlderChats()).adding(page, isIdRequest: true)
     rosterRevision &+= 1
     markRosterProjectsChanged([projectId])
@@ -32551,10 +33200,33 @@ extension SyncService {
 
   /// and which only the brain can populate for NON-active projects).
   func buildActiveProjectLocalRoster() -> RemoteRosterProject? {
+    guard activeProjectId != nil else { return nil }
+    return buildActiveProjectLocalRoster(
+      lanes: database.fetchLanes(includeArchived: false),
+      sessionRows: database.fetchSessions()
+    )
+  }
+
+  /// `buildActiveProjectLocalRoster()` with its two table reads off the main
+  /// actor (the Hub rebuilds it on every lanes/sessions change). Nil when the
+  /// project changed during the read; the caller's task runs again for the
+  /// new one.
+  func buildActiveProjectLocalRosterOffMain() async -> RemoteRosterProject? {
     guard let projectId = activeProjectId else { return nil }
-    let lanes = database.fetchLanes(includeArchived: false)
+    let rows = await readDatabaseOffMain { database in
+      (lanes: database.fetchLanes(includeArchived: false), sessions: database.fetchSessions())
+    }
+    guard activeProjectId == projectId else { return nil }
+    return buildActiveProjectLocalRoster(lanes: rows.lanes, sessionRows: rows.sessions)
+  }
+
+  private func buildActiveProjectLocalRoster(
+    lanes: [LaneSummary],
+    sessionRows: [TerminalSessionSummary]
+  ) -> RemoteRosterProject? {
+    guard let projectId = activeProjectId else { return nil }
     let visibleLaneIds = Set(lanes.map(\.id))
-    let sessions = localSessions()
+    let sessions = overlayLocalSessions(sessionRows)
     // Side chats live inside their main chat, so they are hidden the same way.
     let hiddenSessionIds = identitySessionIdsForSessions(sessions).union(sideChatHiddenSessionIds())
     let scopedSessions = sessions.filter { session in
@@ -34382,6 +35054,10 @@ extension SyncService {
       let reached = await self.switchFocusKeepingPrevious(toMachineKey: machineKey, returnToHub: false)
       guard !Task.isCancelled, self.isCurrentProjectSelection(selectionGeneration), !self.shouldShowProjectHub else { return }
       guard reached else {
+        // A failed focus switch must not strand the open project with
+        // automatic reconnect off: the account-scoped view keeps showing the
+        // copies it can, and the links keep trying (unless disconnected).
+        self.recoverConnectionsIfStale(reason: "project_open_unreached")
         if resolvedAccountId == nil {
           // No account-wide project scope to fall back on: restore the prior
           // focused scope and Hub cleanly rather than stranding on a temporary view.

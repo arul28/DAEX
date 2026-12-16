@@ -10,6 +10,15 @@ private actor SyncProbeRecorder {
   }
 }
 
+/// A value set on one thread and read on another.
+private final class Locked<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: Value
+  init(_ value: Value) { self.value = value }
+  func set(_ next: Value) { lock.lock(); value = next; lock.unlock() }
+  func get() -> Value { lock.lock(); defer { lock.unlock() }; return value }
+}
+
 @MainActor
 private final class DeferredAccountPairingHello<Value> {
   private var continuation: CheckedContinuation<Value, Never>?
@@ -7237,6 +7246,50 @@ final class ADETests: XCTestCase {
     )
 
     database.close()
+  }
+
+  /// List reads take the read-only WAL connection: they answer while a
+  /// changeset batch holds the write lock, and after `resetReplica` they read
+  /// the new, empty replica, never the former account's rows.
+  func testReadsDoNotWaitForTheWriteLockAndFollowReplicaReset() throws {
+    let database = DatabaseService(baseURL: makeTemporaryDirectory())
+    XCTAssertNil(database.initializationError)
+    func project(_ id: String) -> MobileProjectSummary {
+      MobileProjectSummary(
+        id: id, displayName: id, rootPath: "/demo/\(id)", defaultBaseRef: "main",
+        lastOpenedAt: nil, laneCount: 0, isAvailable: true, isCached: true
+      )
+    }
+    try database.upsertMobileProjectCache(project("project_former"))
+
+    let writerHolds = DispatchSemaphore(value: 0)
+    let releaseWriter = DispatchSemaphore(value: 0)
+    let writerDone = expectation(description: "writer released")
+    DispatchQueue.global(qos: .userInitiated).async {
+      database.holdWriteLockForTesting {
+        writerHolds.signal()
+        releaseWriter.wait()
+      }
+      writerDone.fulfill()
+    }
+    writerHolds.wait()
+    let readDone = expectation(description: "read answered while the write lock is held")
+    let readIds = Locked<[String]>([])
+    DispatchQueue.global(qos: .userInitiated).async {
+      readIds.set(database.listMobileProjects().map(\.id))
+      readDone.fulfill()
+    }
+    wait(for: [readDone], timeout: 5)
+    releaseWriter.signal()
+    wait(for: [writerDone], timeout: 5)
+    XCTAssertEqual(readIds.get(), ["project_former"])
+
+    try database.resetReplica()
+    XCTAssertEqual(database.listMobileProjects().map(\.id), [])
+    try database.upsertMobileProjectCache(project("project_current"))
+    XCTAssertEqual(database.listMobileProjects().map(\.id), ["project_current"])
+    database.close()
+    XCTAssertEqual(database.listMobileProjects().map(\.id), [])
   }
 
   func testUpgradingClearsAPoisonedHostCursorFromAPersistedProfile() throws {

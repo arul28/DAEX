@@ -1,3 +1,4 @@
+import { publishAccountProjectsNow } from "../../../../desktop/src/shared/accountProjectRefresh";
 import {
   ACCOUNT_PROJECT_PATHS,
   accountProjectAddRequestForOrigin,
@@ -45,15 +46,6 @@ export type AccountProjectAddAnswer =
     copy: "linked" | "pending" | "not_a_copy";
   }
   | { ok: false; code: string; message: string };
-
-type PublishNow = () => Promise<void>;
-
-let publishNow: PublishNow | null = null;
-
-/** The publishing brain sets it (one heartbeat now); it clears it when it stops publishing. */
-export function provideAccountProjectPublishNow(next: PublishNow | null): void {
-  publishNow = next;
-}
 
 export async function addProjectToAccount(args: {
   record: ProjectRecord;
@@ -108,9 +100,9 @@ export async function addProjectToAccount(args: {
   let copy: "linked" | "pending" | "not_a_copy" = !isAccountProjectCopyFolder(record)
     ? "not_a_copy"
     : linked() ? "linked" : "pending";
-  if (copy === "pending" && publishNow) {
+  if (copy === "pending") {
     try {
-      await publishNow();
+      await publishAccountProjectsNow();
     } catch (error) {
       // The next regular heartbeat links it.
       args.warn("account.project_add_publish_failed", { error: error instanceof Error ? error.message : String(error) });

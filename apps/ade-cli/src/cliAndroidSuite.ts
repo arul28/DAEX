@@ -262,7 +262,7 @@ export function buildAndroidSuitePlan(
   }
   if (sub === "snapshot") {
     const fresh = readFlag(args, ["--fresh"]);
-    return androidAction("android snapshot", "getScreenSnapshot", { ...laneClaim(), ...(fresh ? { fresh: true } : {}) }, "android-snapshot");
+    return androidAction("android snapshot", "getScreenSnapshot", { ...laneClaim(), ...(readFlag(args, ["--diff"]) ? { diff: true } : {}), ...(fresh ? { fresh: true } : {}) }, "android-snapshot");
   }
   if (sub === "find-element") {
     return { ...androidAction("android find-element", "findElement", { ...laneClaim(), query: readQuery() }, "android-element"), ...elementResult };

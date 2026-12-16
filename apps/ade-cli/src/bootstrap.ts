@@ -21,6 +21,7 @@ import {
 } from "./services/projects/projectRootAccessMonitor";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
 import type { RemoteWorkChatEnded, RemoteWorkTurnRelease } from "../../desktop/src/shared/chatRemoteWork";
+import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
 import type { CrossMachineHandoffTransport } from "../../desktop/src/main/services/chat/crossMachineHandoffOrchestrator";
@@ -354,6 +355,8 @@ import {
   type WorkToolsStateService,
 } from "./services/workTools/workToolsStateService";
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
+import { createCopilotService, type CopilotGoalServices, type CopilotService } from "../../desktop/src/main/services/cua/copilot/copilotService";
+import { createCopilotTelemetry } from "../../desktop/src/main/services/cua/copilot/copilotTelemetry";
 import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
 import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
 import { devServerRegistry } from "../../desktop/src/main/services/devServers/devServerRegistry";
@@ -361,6 +364,7 @@ import { stopChatDevServer } from "../../desktop/src/main/services/devServers/de
 import { machineSecretTempFiles } from "../../desktop/src/main/services/secrets/secretTempFiles";
 import {
   getSessionInputOrigin,
+  onSessionInputOrigin,
   RECENT_INPUT_ORIGIN_MS,
 } from "../../desktop/src/main/services/chat/sessionInputOrigins";
 import { probeLocalhostPort } from "../../desktop/src/main/services/probeLocalhostPort";
@@ -401,7 +405,8 @@ import { readGitOriginUrl } from "../../desktop/src/main/services/projects/recen
 import { BRAIN_HEARTBEAT_STALE_MS, readBrainHeartbeat, servesMachineRuntimeEndpoint } from "./services/runtime/brainHeartbeat";
 import { readExistingOsBoundKeyMaterialAsync } from "./services/credentials/osBoundKeyMaterial";
 import { createBrainLogger } from "./services/runtime/brainLogger";
-import { noteAgentTurnSettled } from "./services/runtime/brainIdleMemory";
+import { noteAgentTurnSettled, readBrainClientPresence } from "./services/runtime/brainIdleMemory";
+import { attachChatToLaneScreenBrowser } from "./services/builtInBrowser/laneScreenBrowserAttach";
 import { resolveContinueAfterRestart } from "./services/runtime/continueAfterRestartStore";
 import { createPushRegistrationStore } from "./services/push/pushRegistrationStore";
 import { createPushRelayClient } from "./services/push/pushRelayClient";
@@ -725,6 +730,9 @@ export type AdeRuntime = {
   /** The attached desktop's cloud machine making (create, copy, move), or null with no desktop. */
   getCloudDesktop?: () => CloudDesktopBridge | null;
   macDesktopService?: MacDesktopService | null;
+  /** A Scout on the person's own screen. */
+  copilotService?: CopilotService | null;
+  copilotGoalServices?: ((chatSessionId: string) => CopilotGoalServices) | null;
   /**
    * The bots scope only: whose screen a chat acts on. A scout's chat, its
    * child chats and their shells answer the scout's id; any other chat
@@ -1455,6 +1463,7 @@ export async function createAdeRuntime(args: {
       }));
     setSentryUserResolver(() => productAnalyticsService.getDistinctId());
     setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "api" }));
+    connectCuaAnalytics(productAnalyticsService, "api");
     productAnalyticsForProxy = productAnalyticsService;
     const usageProductAnalyticsExporter = createUsageProductAnalyticsExporter({
       db,
@@ -2212,10 +2221,14 @@ export async function createAdeRuntime(args: {
     // agent terminals alike); this also cancels an attach still waiting on the
     // browser's prompt, and detaching a chat that never attached is a no-op.
     // The attach service is built further down; hence the holder.
-    let userBrowserAttachServiceForRelease: UserBrowserAttachService | null = null;
+    let userBrowserAttachServiceRef: UserBrowserAttachService | null = null;
+    /** Lane screen Chromium profiles the brain opened with remote debugging, to their lane. */
+    const laneScreenProfiles = new Map<string, string>();
     // Its tools in a person's hands go back too: nobody is left to hand them back for.
     let toolHoldsForRelease: ToolHolds | null = null;
+    let copilotForTurns: CopilotService | null = null;
     const releaseChatBrowser = (chatSessionId: string): void => {
+      copilotForTurns?.noteChatClosed(chatSessionId);
       chatBrowserLifecycleHolder.current?.(chatSessionId, "ended");
       // Its tool holds end quietly (nothing writes into a chat that ended), but an
       // agent's hand-off raised the chat's hand: lower it, a database write only.
@@ -2230,7 +2243,7 @@ export async function createAdeRuntime(args: {
           });
         }
       }
-      const attachService = userBrowserAttachServiceForRelease;
+      const attachService = userBrowserAttachServiceRef;
       if (!attachService) return;
       void Promise.resolve()
         .then(() => attachService.detach({ chatSessionId }))
@@ -3202,7 +3215,32 @@ export async function createAdeRuntime(args: {
           // forwarder calls this only for a chat with its own lane.
           openOnOwnScreen: scoutSeats ? null : async ({ url, laneId, chatSessionId }) => {
             if (!macDesktopService?.supportsLaneDisplaySync()) return null;
-            const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId });
+            const startedAtMs = Date.now();
+            // A DAEX Cloud Linux computer is the account's alone, so its lane
+            // Chromium may listen on a loopback DevTools port; the chat is
+            // attached to it and its next `daex browser` commands run over CDP.
+            // A shared Linux host keeps the port closed (any local user could
+            // reach it).
+            const opened = await macDesktopService.openOnLaneScreen({ laneId, url, chatSessionId, remoteDebugging: isAdeCloudComputer() });
+            if (opened?.devToolsProfileDir) {
+              const { devToolsProfileDir, ...screen } = opened;
+              laneScreenProfiles.set(path.resolve(devToolsProfileDir), laneId);
+              const attachService = userBrowserAttachServiceRef;
+              const browserAttached = attachService
+                ? await attachChatToLaneScreenBrowser({
+                  chatSessionId,
+                  laneId,
+                  profileDir: devToolsProfileDir,
+                  startedAtMs,
+                  // No new window: the page went to the lane's running
+                  // Chromium, whose port file is older than this open.
+                  freshLaunch: screen.windows.length > 0,
+                  attach: (input) => attachService.attach(input),
+                  logger,
+                })
+                : false;
+              return { ...screen, browserAttached };
+            }
             // Null: a Windows private screen that would wait for a sign-in at
             // the PC. The main desktop is the person's to give, on a card.
             return opened ?? {
@@ -3230,6 +3268,9 @@ export async function createAdeRuntime(args: {
             return { chats, lanes };
           },
           resolveOrigin: (chatSessionId) => getSessionInputOrigin(chatSessionId),
+          // A DAEX Cloud computer's brain counts the desktop windows connected
+          // to it; with none, an open skips the desktop answer windows.
+          desktopsConnected: isAdeCloudComputer() ? () => readBrainClientPresence().desktopClients > 0 : null,
           receivedFilesDir: path.join(paths.cacheDir, "browser-observations", "remote"),
         }),
         userBrowserAttachService: createUserBrowserAttachService({
@@ -3241,6 +3282,20 @@ export async function createAdeRuntime(args: {
             analytics: productAnalyticsService,
             properties: { action: "user_browser", outcome: "started" },
           }),
+          // A person who took control of a lane screen holds its Chromium too.
+          laneScreenHeldBy: (laneId) => macDesktopService?.personControlling(laneId) ?? null,
+          // A chat attaching by directory to a lane screen's Chromium gets the
+          // same takeover check: a profile the brain opened with remote
+          // debugging, or one in a lane's profile folder, which the Linux
+          // driver keeps at `…/linux-desktop/lanes/<lane>/profiles/…`, or, for
+          // a snap browser, `~/snap/<snap>/common/daex-lanes/<lane>-<hash>/…`.
+          laneScreenOfProfile: (userDataDir) => {
+            const resolved = path.resolve(userDataDir);
+            return laneScreenProfiles.get(resolved)
+              ?? /[\\/]linux-desktop[\\/]lanes[\\/]([^\\/]+)[\\/]profiles(?:[\\/]|$)/.exec(resolved)?.[1]
+              ?? /[\\/]common[\\/]daex-lanes[\\/]([^\\/]+)-[0-9a-f]{10}(?:[\\/]|$)/.exec(resolved)?.[1]
+              ?? null;
+          },
         }),
       };
     if (browserSurface) {
@@ -3255,7 +3310,7 @@ export async function createAdeRuntime(args: {
       teardown.push(() => browserSurface.userBrowserAttachService.dispose());
     }
     const userBrowserAttachService = browserSurface?.userBrowserAttachService ?? null;
-    userBrowserAttachServiceForRelease = userBrowserAttachService;
+    userBrowserAttachServiceRef = userBrowserAttachService;
     const builtInBrowserBridge: BuiltInBrowserDesktopBridgeClient | null = browserSurface
       ? withUserBrowserAttachment(
         withRemoteBrowserForwarding(
@@ -3364,6 +3419,25 @@ export async function createAdeRuntime(args: {
     teardown.push(() => machineToolHolds.leave());
     const toolHolds = machineToolHolds.holds;
     toolHoldsForRelease = toolHolds;
+    // The Live Screen Co-Pilot. It starts no process before a Scout starts it.
+    const copilotService = createCopilotService({
+      holds: toolHolds,
+      isScout: (sessionId) => agentChatServiceHolder.current?.scoutIdOfThread(sessionId) != null,
+      inputOrigin: getSessionInputOrigin,
+      onPersonMessage: onSessionInputOrigin,
+      cloud: isAdeCloudComputer(),
+      telemetry: createCopilotTelemetry(productAnalyticsService),
+    });
+    copilotForTurns = copilotService;
+    teardown.push(() => copilotService.dispose());
+    const copilotGoalServices = (chatSessionId: string): CopilotGoalServices => ({
+      jev: jevService,
+      modelFallback: async () => {
+        const chat = agentChatServiceHolder.current;
+        const lane = (await chat?.getSessionSummary(chatSessionId))?.laneId;
+        return chat && lane ? chat.reflexModelFallback(chatSessionId, lane) : null;
+      },
+    });
     if (macDesktopService) {
       // The lane's screen went away: there is nothing left of it to hand back.
       const unsubscribeScreenHolds = macDesktopService.subscribe((event) => {
@@ -4011,6 +4085,8 @@ export async function createAdeRuntime(args: {
           noteChatEventForMcp(mcpProjectId, event);
           linearAgentRuntime?.onChatEvent(event);
           pushEvent("runtime", event as unknown as Record<string, unknown>);
+          if (event.event.type === "done") copilotForTurns?.noteTurnEnded(event.sessionId);
+          else if (event.event.type === "status" && event.event.turnStatus === "started") copilotForTurns?.noteTurnStarted(event.sessionId);
           if (event.event.type === "done") cloudChatUploader?.noteTurnEnded(event.sessionId, event.event.status);
           else if (event.event.type === "status" && event.event.turnStatus === "started") cloudChatUploader?.noteTurnStarted(event.sessionId);
           else if (event.event.type === "session_meta_updated") cloudChatUploader?.noteRowChanged(event.sessionId);
@@ -6120,6 +6196,8 @@ export async function createAdeRuntime(args: {
       getScenePreviewer: () => (desktopBridgeAttached() ? desktopBridgeHolder.scenePreview : null),
       getCloudDesktop: () => (desktopBridgeAttached() ? desktopBridgeHolder.cloud : null),
       macDesktopService,
+      copilotService,
+      copilotGoalServices,
       seatOwnerOfChat: scoutSeats ? (chatSessionId: string) => scoutSeats.ownerOfChat(chatSessionId) : null,
       androidEmulatorService,
       builtInBrowserService: builtInBrowserBridge,

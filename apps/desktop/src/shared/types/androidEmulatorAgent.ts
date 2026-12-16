@@ -55,8 +55,8 @@ export type AndroidAgentErrorCode = (typeof ANDROID_AGENT_ERROR_CODES)[number];
 /** Every code the backend refuses with. */
 export type AndroidErrorCode = AndroidEmulatorErrorCode | AndroidAgentErrorCode;
 
-/** Where the UI tree comes from: `uiautomator dump` on the device, or Google's Android CLI (`android layout`). */
-export type AndroidUiTreeSource = "uiautomator" | "android-cli";
+/** The resident UiAutomation reader, Android CLI layout, or uiautomator dump. */
+export type AndroidUiTreeSource = "ui-automation" | "uiautomator" | "android-cli";
 
 /** What this machine can do now, in `status`. Read on use, like the SDK. */
 export type AndroidCapabilities = {

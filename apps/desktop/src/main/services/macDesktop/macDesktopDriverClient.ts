@@ -89,6 +89,12 @@ export const MAC_DESKTOP_DRIVER_OPS = {
   windowFocus: "window.focus",
   windowMinimize: "window.minimize",
   windowClose: "window.close",
+  /**
+   * The frame ring's 64×64 tile hashes of a lane's newest frame (Mac and
+   * Windows helpers; Linux answers `unknown_op`). `{laneId}` → see
+   * `cua/frameRing/driverSample.ts`. Sent only by `macDesktopFrameRings.ts`.
+   */
+  frameSample: "frame.sample",
 } as const;
 
 /**

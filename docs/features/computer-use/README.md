@@ -8,7 +8,9 @@ DAEX keeps two jobs apart:
    [Windows](../windows-desktop/README.md) and
    [Linux](../linux-desktop/README.md) Desktop), the Apple device tool
    (`daex apple`), the user's own Chromium browser (`daex browser attach`), and,
-   on macOS, Codex's own signed Computer Use client. `ade` still works for every
+   on macOS, Codex's own signed Computer Use client. A Scout can also draw and
+   act on the screen the person looks at, on the same computer
+   (`daex copilot`, see [copilot.md](copilot.md)). `ade` still works for every
    command.
 2. **Proof.** An agent files a screenshot, video, trace, verification or log on
    purpose. The artifact broker stores it, links it to owners (chat, lane, PR,
@@ -61,6 +63,36 @@ Capturing is not proof: only an explicit proof call files a record.
   `target:` words shared by printer and transcript.
 - `apps/ade-cli/src/services/builtInBrowser/userBrowserRouting.ts`: routes the
   runtime's page commands to the attachment.
+
+### Reflex goals
+
+`daex <surface> do "<goal>"` runs in the brain through the existing action bus.
+Choose `browser` (pin `--tab`), `app-control`, `screen` (macOS, Windows or Linux),
+`apple` or `android`. The CLI supports `--max-steps 1..32` (default 8),
+`--no-replay`, `--json` and `--text`. Exact control paths use `Settings -> Appearance`.
+Free-form goals can send control labels to Jev or the chat’s utility model, and
+vision can send a frame to Jev. Analytics receive only closed categories and numbers.
+
+The adapter in `apps/ade-cli/src/services/cuaGoal.ts` pins the observed target,
+checks the live revision and routes each input through the ordinary caller and
+hold checks. An unexpected dialog, ambiguous action or stale observation stops
+the run. Check the live result before resuming. The cache records a whole flow
+only after success and stores a validated risk score per step.
+
+### Muscle memory (`apps/desktop/src/main/services/cua/muscleMemory/`)
+
+- `cuaMuscleMemory.ts`: flows an agent finished once, kept to replay without a
+  model (`lookupFlow`, `recordFlow`, `recordHealedStep`, `recordReplayOutcome`,
+  `pruneStaleFlows`). One file per flow in `ADE_HOME/cache/cua-muscle-memory/`,
+  named by the surface and a hash of scope and goal. At most 500 flows; 30 days
+  unused or three failed runs in a row drops one.
+- `stepFingerprint.ts`: `fingerprintElement` names a target by role, label, app
+  id, row and open dialogs, never by position; `matchStep` finds it again or
+  refuses (`unexpected_modal`, `missing_target`, `ambiguous_target`,
+  `dialogs_unknown`). Only the macOS and Windows desktop lists show dialogs, so
+  a caller on any other surface passes the open ones. A `toggle` step saves the
+  wanted state, and the match says when the switch is set already.
+- Shared: `apps/desktop/src/shared/types/cuaMuscleMemory.ts`.
 
 ### Action rows in the transcript
 
@@ -120,6 +152,14 @@ same broker.
 
 ## Gotchas / fragile areas
 
+- **Muscle memory never stores typed text.** A `fill` step names the field and
+  the caller brings the value. A password, code, card or token field, or a
+  label that holds a key, refuses the whole flow. Windows and web lists do not
+  say that a field hides its text, so there only its name gives it away; a
+  caller that knows sets `sensitive` or `password`. A later label can repeat
+  what was typed (a search result), so pass the typed text as `typed`: it is
+  compared, never stored. It is a cache, not a skill: keep it out of projects
+  and prompts.
 - **Capture is not proof.** `screenshot_environment` / `record_environment`
   take `proof: false` by default and write to `.ade/cache/tmp/computer-use/`;
   `daex proof capture` / `record` set it. `daex browser record` and
@@ -134,10 +174,15 @@ same broker.
   stamps `metadata.proofSource`. In-process recorders pass `provenance` and skip
   both; a CLI capture counts as DAEX's only if `adeCaptureRegistry` still holds
   it with the same hash.
-- **Hidden browser tabs have no compositor surface.** `observe`, `screenshot`,
-  `proof` and `record` take a capture hold: the tab is parked attached just past
+- CLI observations and action follow-ups read elements by default. Request
+  `--screenshot` for pixels or `--map` for a numbered overlay on browser,
+  App Control and lane desktop observations. Handles still resolve against
+  recent observations. Browser actions that start a new main document wait
+  for DOM readiness and paint within a bounded budget.
+- **Hidden browser tabs have no compositor surface.** Image observations,
+  `screenshot`, `proof` and `record` park the tab attached just past
   every display for the capture (warmed ~120 ms if never shown), then detached.
-  With the window minimized or no window open, `observe` and action follow-ups
+  With the window minimized or no window open, optional image requests
   answer with the DOM and `screenshotUnavailable`; `screenshot` and `proof`
   (`requireScreenshot: true`) fail.
 - **Videos stream from main's loopback server**, not `protocol.handle`, which
@@ -278,8 +323,9 @@ the phone, and an agent can hand one to them (`daex ui handoff <tool>
   reaches the domain service, so Claude, Codex, Cursor and queue-only
   providers (Droid, Qwen, Kimi, Antigravity) are stopped alike.
   `toolHoldKindForAction` maps the call to a tool: a tool domain, a saved login
-  typed into the chat's tab (passwords sign-in/sign-up: browser), or App
-  Control input (screen). Reads and releases stay allowed. A browser hold stops
+  typed into the chat's tab (passwords sign-in/sign-up: browser), App Control
+  input, or a step of the [co-pilot](copilot.md) on the person's own screen
+  (both: screen). Reads and releases stay allowed. A browser hold stops
   one chat; a screen, simulator or emulator hold stops every chat in the lane.
   `machines.call` (`multiProjectRpcServer.ts`) refuses the same way.
 - **Refusal, not replay.** A queued action replayed after the hand-back would

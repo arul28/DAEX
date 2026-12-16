@@ -260,7 +260,24 @@ builds said `tui` for the CLI; `normalizeAdeUsageClientSurface` reads it as
 `ade_update_prompted`, `ade_tool_fetched`, `ade_brain_recovered`,
 `ade_renderer_recovered`, `ade_publish_failing`, `ade_relay_suppressed`,
 `ade_account_session_unreadable`, `ade_brain_action_failed`,
-`ade_resource_pressure`.
+`ade_resource_pressure`, `cua_observe`, `cua_action`, `cua_replay`,
+`cua_jev_route`, `copilot_session`, `copilot_brake`, `copilot_annotation`.
+
+**Computer use** (`cuaProductAnalytics.ts`): the brain's `ade/actions/call`
+reports each agent call that reads or drives a screen, by `cua_surface`. A layer
+that knows more calls `recordCuaReplay`, `recordCuaJevRoute`,
+`recordCuaFallback` or `recordCuaError`. One event is a half hour of calls with
+the same closed dimensions: weight its means by `call_count`. Sentry gets a
+warning tagged `cua.surface`, `cua.backend` and `cua.error_code` when half of a
+surface's calls within ten minutes time out, fail in the driver, read an empty
+tree or fall back (at least five), once per six hours. Never screen text,
+labels, URLs or app names.
+
+**Live Screen Co-Pilot** (`cua/copilot/copilotTelemetry.ts`): `copilot_session`
+once per session (mode, why it ended, steps, countdowns allowed and refused),
+`copilot_brake` per stop by the person's hand (cause, and the time from the
+event to the latch), `copilot_annotation` once per kind of drawing a session.
+Never what is on the screen, a label, a goal or an app name.
 
 Most product work is `ade_feature_used` with an allowlisted `feature`, `action`
 and coarse `outcome` (producers in `featureProductAnalytics.ts` and the other

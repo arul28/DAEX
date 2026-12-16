@@ -99,10 +99,13 @@ export function createShikiHighlightEngine(options: HighlightEngineOptions = {})
     let state = base?.state;
     const fresh = settled.slice(base?.settled.length ?? 0);
     if (fresh) {
-      const hast = highlighter.codeToHast(fresh.slice(0, -1), { lang, theme: themeName, grammarState: state });
+      // Strip exactly one Shiki line delimiter. Keep the raw prefix for
+      // matching, including CRLF, and leave any incomplete CR in the tail.
+      const linesToRender = fresh.slice(0, fresh.endsWith("\r\n") ? -2 : -1);
+      const hast = highlighter.codeToHast(linesToRender, { lang, theme: themeName, grammarState: state });
       const lines = lineElements(hast);
       if (!lines) return null;
-      state = highlighter.getLastGrammarState(hast);
+      if (lang !== "text") state = highlighter.getLastGrammarState(hast);
       const freshHtml = lines.map((line) => highlighter.hastToHtml(line)).join("\n");
       settledHtml = settledHtml ? `${settledHtml}\n${freshHtml}` : freshHtml;
     }
@@ -125,13 +128,11 @@ export function createShikiHighlightEngine(options: HighlightEngineOptions = {})
   }
 
   function renderHighlightedHtml(highlighter: ShikiHighlighter, code: string, lang: string, themeName: string): string {
-    if (lang !== "text" && !code.includes("\r")) {
-      try {
-        const html = renderIncrementally(highlighter, code, lang, themeName);
-        if (html !== null) return html;
-      } catch {
-        streamingHighlights.length = 0;
-      }
+    try {
+      const html = renderIncrementally(highlighter, code, lang, themeName);
+      if (html !== null) return html;
+    } catch {
+      streamingHighlights.length = 0;
     }
     return highlighter.codeToHtml(code, { lang, theme: themeName });
   }

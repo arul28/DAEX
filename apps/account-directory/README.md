@@ -537,22 +537,31 @@ The Worker forwards it to `https://api.typesafe.ai/v1/systemone` with
 `JEV_MODEL` (default `jev-latest`) and answers unchanged, plus
 `x-ade-jev-remaining`.
 
-- Each account gets `JEV_BONUS_DAILY_LIMIT` calls a UTC day (default 500), the
-  fleet `JEV_BONUS_DAILY_GLOBAL_LIMIT` (default 100,000), in `jev_bonus_days`
-  (migration `0015`, one capped upsert per call). Over a cap: 429
-  `jev_bonus_exhausted` with `retry-after` at the next UTC midnight.
+- Calls per account and UTC day follow the DAEX plan: Free 1,500, Plus 5,000,
+  Pro 10,000, Max 15,000 (`JEV_BONUS_DAILY_LIMIT`, then `_PLUS`, `_PRO`,
+  `_MAX`; a past-due plan counts as Free). Two fleet limits bound the bill
+  whatever one account does: `JEV_BONUS_DAILY_GLOBAL_LIMIT` (500,000 calls) and
+  `JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT` (1,000,000,000 input tokens, about $42 a
+  day at $0.042 a million). All counts are rows of `jev_bonus_days` (migration
+  `0015`, one capped upsert per call). Over a cap: 429 `jev_bonus_exhausted`
+  with `retry-after` at the next UTC midnight.
+- Images are off unless the request says `TypeSafe-Danger-Zone-Images: true`:
+  JSON `assets` with base64, or multipart. At most 4 PNG or JPEG images and
+  8 references to them, `JEV_BONUS_MAX_IMAGE_BODY_BYTES` for the body (512 KB).
+  The Worker checks each image's first bytes and never stores or logs one.
 - A call TypeSafe did not answer gives its slot back. TypeSafe's 429 passes
   through; its 402 (ADE's spend cap) becomes the same 429; a refused key
-  answers 503; a refused request (400, 422 or 451) answers 400, so the brain's
+  answers 503; a refused request (400, 413, 422 or 451) answers 400, so the brain's
   bonus breaker stays closed and the Worker opens no Sentry issue (the brain
   still logs `jev.key_call_failed` once a day). The cron sweeps rows older than a week.
-- The fleet cap holds the key to about $4 a day.
 - The key is the secret `JEV_API_KEY` (`wrangler secret put JEV_API_KEY`,
   also with `--env production`). Without it the route answers 503
   `jev_unavailable`, and the brain uses its built-in rules.
 - Logs: `jev_bonus_request` with status, reason, TypeSafe's status, token
-  counts and duration, never the question or the answer. Failures ADE must fix
-  are Sentry issues, one per reason.
+  counts, plan, mode and duration, never the question, image or answer. PostHog
+  gets `ade_jev_bonus`: each refusal once per account, reason and hour, and one
+  answered call in 100 (`sample_weight`). Failures ADE must fix are Sentry
+  issues, one per reason.
 
 ## ADE Cloud timed wakes, event wakes and pull request wakes
 
@@ -1249,13 +1258,14 @@ Missing any key, the account state leaves `freeModels` out and the routes
 answer `free_models_off`.
 
 The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
-serves `deepseek-v4.1-flash` only, and only for an account whose yes is to
+serves every DAEX Free Model, and only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
-`glm-5.3-flash` call Gravity refuses, or an older yes's, gets the
+call Gravity refuses under an older yes gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
 stretch), any refusal there sends the call on to Gravity; after Gravity
 couldn't answer the call (its capacity, a call still uncovered after the
-server's card request, unreachable, or a 5xx), only a refusal of the request
+server's card request, unreachable or no stream within 60 s, a 5xx, a limit
+of its own, DAEX's key refused, or a model it dropped), only a refusal of the request
 itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var

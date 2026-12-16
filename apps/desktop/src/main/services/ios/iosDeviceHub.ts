@@ -141,12 +141,7 @@ function sameElement(target: IosScreenElement, read: IosScreenElement[]): IosScr
   }) ?? null;
 }
 
-/*
- * The `effect` every element action answers with. None of them compare: a
- * tap that did compare would need a second accessibility snapshot after it,
- * which costs more than the tap. So a sent action says what to run instead,
- * and the others say why there was nothing to compare.
- */
+// No live frame comparison is available for older helpers and long presses.
 const APPLE_ACTION_EFFECT = notCheckedEffect(IOS_SIMULATOR_ACTION_NOT_COMPARED_REASON);
 const NOTHING_SENT_EFFECT = notCheckedEffect("nothing was sent");
 const READ_ONLY_EFFECT = notCheckedEffect("this command reads the screen; it does not act");
@@ -159,10 +154,11 @@ export type IosDeviceHubDeps = {
   openSimulatorApp: () => void;
   resolveDevice: (deviceUdid?: string | null) => Promise<IosSimulatorDevice>;
   resolveControlDeviceUdid: (deviceUdid?: string | null) => Promise<string>;
-  getScreenSnapshot: (args: { deviceUdid?: string | null; projectRoot?: string | null; laneId?: string | null }) => Promise<IosScreenSnapshot>;
+  getScreenSnapshot: (args: { deviceUdid?: string | null; projectRoot?: string | null; laneId?: string | null }, tapQuery?: IosSimulatorFindElementArgs["query"]) => Promise<IosScreenSnapshot>;
   screenshot: (args: { deviceUdid?: string | null; projectRoot?: string | null; laneId?: string | null; outPath?: string | null }) => Promise<IosSimulatorScreenshot>;
   /** `noRecord` is the semantic action's own (`tap-element --no-record`): its input starts no recording. */
   tap: (args: { deviceUdid?: string | null; x: number; y: number; noRecord?: boolean | null }) => Promise<unknown>;
+  tapWithEffect?: (args: { deviceUdid: string; x: number; y: number; noRecord?: boolean | null }) => Promise<typeof APPLE_ACTION_EFFECT>;
   /** A press held at one point (`tap-element --hold-ms`). */
   longPress: (args: { deviceUdid?: string | null; x: number; y: number; durationMs: number; noRecord?: boolean | null }) => Promise<unknown>;
   /** `secure`: the field is known (a password field or not), so the recording knows whether to show the text. */
@@ -376,13 +372,13 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
 
   const findMatch = async (
     args: IosSimulatorFindElementArgs,
-    options: { labelPrefix?: boolean } = {},
+    options: { labelPrefix?: boolean; tap?: boolean } = {},
   ): Promise<{ match: IosSimulatorElementMatch | null; reason: string | null; choice: string | null; snapshot: IosScreenSnapshot }> => {
     const snapshot = await deps.getScreenSnapshot({
       deviceUdid: args.deviceUdid ?? null,
       projectRoot: args.projectRoot ?? null,
       laneId: args.laneId ?? null,
-    });
+    }, options.tap ? args.query : undefined);
     const outcome = matchElements(snapshot.elements, args.query, options);
     if (!outcome.selected) return { match: null, reason: outcome.reason, choice: null, snapshot };
     return {
@@ -995,7 +991,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
       if (holdMs !== null && (!Number.isFinite(holdMs) || holdMs <= 0)) {
         throw new Error("holdMs must be a positive number of milliseconds.");
       }
-      const { match, reason, choice, snapshot } = await findMatch(args, { labelPrefix: true });
+      const { match, reason, choice, snapshot } = await findMatch(args, { labelPrefix: true, tap: true });
       if (!match) {
         return { ok: false, action: "tap", match: null, matchCount: 0, message: reason, waitedMs: null, effect: NOTHING_SENT_EFFECT };
       }
@@ -1013,10 +1009,13 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
           effect: NOTHING_SENT_EFFECT,
         };
       }
+      let effect = APPLE_ACTION_EFFECT;
       if (holdMs !== null) {
         await deps.longPress({ deviceUdid: args.deviceUdid ?? null, x: point.x, y: point.y, durationMs: holdMs, noRecord: args.noRecord });
       } else {
-        await deps.tap({ deviceUdid: args.deviceUdid ?? null, x: point.x, y: point.y, noRecord: args.noRecord });
+        const target = { deviceUdid: snapshot.deviceUdid, x: point.x, y: point.y, noRecord: args.noRecord };
+        if (deps.tapWithEffect) effect = await deps.tapWithEffect(target);
+        else await deps.tap(target);
       }
       recordAction(
         `${holdMs !== null ? `Long-pressed (${Math.round(holdMs)} ms)` : "Tapped"} ${describeElement(match.element)}.`,
@@ -1030,7 +1029,7 @@ export function createIosDeviceHub(deps: IosDeviceHubDeps) {
         matchCount: match.matchCount,
         message: [match.note, choice].filter(Boolean).join(" ") || null,
         waitedMs: null,
-        effect: APPLE_ACTION_EFFECT,
+        effect,
       };
     },
 

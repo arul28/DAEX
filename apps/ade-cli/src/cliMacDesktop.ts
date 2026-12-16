@@ -29,6 +29,9 @@ import {
   listActionsStep,
   proofCallerRootArgs,
   readFlag,
+  readCuaSteps,
+  readCuaGoal,
+  batchExitCode,
   readNumberOption,
   readProofOwnerBase,
   readToolClaimArgs,
@@ -212,7 +215,7 @@ function withLocalPoint(target: JsonObject, local: boolean): JsonObject {
 }
 
 function isMacDesktopHandleToken(value: string): boolean {
-  return /^obs-[A-Za-z0-9_-]+:e:\d+$/.test(value);
+  return /^cua-[a-f0-9]+-\d+-\d+$/.test(value) || /^obs-[A-Za-z0-9_-]+:e:\d+$/.test(value);
 }
 
 /**
@@ -273,8 +276,9 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   // made from inside a lane worktree to that lane (an OpenCode agent's shell
   // has no ADE_LANE_ID). Anywhere else the runtime refuses and asks for --lane.
   const claimArgs = readToolClaimArgs(args);
+  const diff = ["click", "tap", "press", "key", "type", "observe", "snapshot"].includes(sub) && readFlag(args, ["--diff"]);
   const callerRootArgs = proofCallerRootArgs();
-  const laneClaim = (): JsonObject => ({ ...claimArgs });
+  const laneClaim = (): JsonObject => ({ ...claimArgs, ...(diff ? { diff } : {}) });
   const macDesktopStep = (key: string, method: string, payload: JsonObject) =>
     actionStep(key, "mac_desktop", method, payload, callerRootArgs);
   // Read ONCE and memoized: `readNumberOption` splices the flag out of argv,
@@ -357,6 +361,10 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
     ...extra,
   });
 
+  if (sub === "do") return desktopAction("screen do", "do",
+    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), ...readCuaGoal(args) }, undefined, { exitCodeFromResult: batchExitCode });
+  if (sub === "batch") return desktopAction("screen batch", "batch",
+    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args) }, undefined, { exitCodeFromResult: batchExitCode });
   if (sub === "status")
     return desktopAction("screen status", "getStatus", { ...claimArgs }, "mac-desktop-status");
   if (sub === "show" || sub === "reveal") {
@@ -490,6 +498,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   }
   if (sub === "observe" || sub === "snapshot") {
     const observeArgs = {
+      includeScreenshot: readFlag(args, ["--screenshot"]),
       ...laneClaim(),
       ...(windowId() == null ? {} : { windowId: windowId() }),
       ...(readFlag(args, ["--map", "--element-map", "--ui-map"]) ? { map: true } : {}),

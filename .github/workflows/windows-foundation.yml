@@ -202,6 +202,15 @@ jobs:
           src/shared/artifactStreamUrl.test.ts
           src/main/services/remoteRuntime/remoteBootstrap.test.ts
 
+      # The co-pilot's brake, gate and drawings are C++ that no other runner can
+      # build. `--live` installs the real hooks, posts real input and captures
+      # the real screen, which is safe only on a machine nobody uses.
+      - name: Build the capture helper and test the co-pilot's native brake
+        if: matrix.group == 'desktop-platform'
+        run: >-
+          cd apps/desktop && node scripts/build-capture-helper-win.mjs
+          && node scripts/copilot-native-fuzz.mjs --brake resources/native/ade-capture-helper.exe --live
+
       # A command a chat on another machine runs here once goes through
       # PowerShell's -EncodedCommand; only a real PowerShell proves its words
       # and exit code arrive unchanged.

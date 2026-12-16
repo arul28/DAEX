@@ -60,6 +60,8 @@ final class EventWriter: @unchecked Sendable {
         self.handle = handle
     }
 
+    func flush() { queue.sync {} }
+
     func emit(_ event: SimHelperEvent) {
         guard let line = event.encoded() else { return }
         queue.async { [handle] in
@@ -83,6 +85,11 @@ let runtime = SimHelperRuntime(emit: { [writer] event in writer.emit(event) })
 let done = DispatchSemaphore(value: 0)
 
 Thread.detachNewThread {
+    // Chain by device. A slow encoder cannot block another simulator's
+    // input, and reset/stop never overtake a tap on their own device.
+    var tails: [String: Task<Void, Never>] = [:]
+    let slots = DispatchSemaphore(value: 64)
+    let drained = DispatchGroup()
     var pending = Data()
     let input = FileHandle.standardInput
 
@@ -100,19 +107,27 @@ Thread.detachNewThread {
             pending = pending[pending.index(after: newline)...]
             guard let line = String(data: lineData, encoding: .utf8) else { continue }
 
-            // Each line is handled to completion before the next is read. The
-            // commands are individually fast and ADE correlates by id, so
-            // ordering per device is worth more than overlapping two taps.
-            let keepGoing = DispatchSemaphore(value: 0)
-            var shouldContinue = true
-            Task {
-                shouldContinue = await runtime.handle(line: line)
-                keepGoing.signal()
-            }
-            keepGoing.wait()
-            if !shouldContinue {
-                done.signal()
+            let parsed = SimHelperCommandParser.parse(line: line)
+            if case .success(.quit) = parsed {
+                drained.wait()
+                Task {
+                    _ = await runtime.handle(parsed)
+                    done.signal()
+                }
                 return
+            }
+            let key = (try? parsed.get().udid)?.uppercased() ?? ""
+            slots.wait()
+            drained.enter()
+            let previous = tails[key]
+            tails[key] = Task {
+                defer { slots.signal(); drained.leave() }
+                await previous?.value
+                _ = await runtime.handle(parsed)
+            }
+            if tails.count > 64 {
+                drained.wait()
+                tails.removeAll()
             }
         }
 
@@ -126,6 +141,7 @@ Thread.detachNewThread {
         }
     }
 
+    drained.wait()
     // stdin closed: ADE exited or the pipe broke. Tear the devices down rather
     // than leaving capture sessions attached to CoreSimulator.
     Task {
@@ -137,4 +153,4 @@ Thread.detachNewThread {
 writer.emit(.ready(pid: ProcessInfo.processInfo.processIdentifier))
 done.wait()
 // Let the final NDJSON line reach ADE before the process goes away.
-usleep(50_000)
+writer.flush()

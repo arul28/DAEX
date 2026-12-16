@@ -1,4 +1,5 @@
-import { randomUUID } from "node:crypto";
+import { pageGuard, settlePage } from "../builtInBrowser/builtInBrowserSettle";
+import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -90,7 +91,7 @@ import { resolveProjectAdeDir } from "../../../shared/adeDirNames";
 /**
  * App Control's agent action model.
  *
- * Mirrors the built-in browser: `observe` returns a screenshot plus a bounded
+ * Mirrors the built-in browser: `observe` returns optional pixels and a bounded
  * element list carrying stable `obs-…:e:N` handles, and every action resolves
  * its target, scrolls it into view, focuses it, refuses disabled targets,
  * records a bounded per-session trace entry, and answers with a fresh
@@ -184,6 +185,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     return path.join(resolveProjectAdeDir(projectRoot), deps.observationCacheDir ?? APP_CONTROL_OBSERVATION_CACHE_DIR);
   };
 
+  const evaluatePage = (client: TClient) => async (expression: string) => {
+    const reply = await client.send<CdpRuntimeEvaluateResponse<unknown>>("Runtime.evaluate", {
+      expression, returnByValue: true, awaitPromise: true, silent: true,
+    });
+    if (reply.exceptionDetails) throw new Error("App Control page evaluation failed.");
+    return reply.result?.value;
+  };
+
   const evaluateAgentDom = async (
     client: TClient,
     payload: Record<string, unknown>,
@@ -269,7 +278,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
 
   const writeObservation = async (
     session: AppControlSession,
-    screenshot: AppControlScreenshot,
+    screenshot: AppControlScreenshot | null,
     input: AppControlObservationArgs,
     dom: AppControlDomSnapshot | null,
     elementMapScreenshot: AppControlScreenshot | null,
@@ -278,14 +287,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     const projectRoot = deps.resolveProjectRoot(session.projectRoot);
     const rootPath = observationRootFor(session);
     const keepCount = normalizeObservationKeepCount(input.keepCount);
-    const id = `obs-${Date.now()}-${randomUUID()}`;
+    const id = `obs-${Date.now()}-${randomBytes(9).toString("base64url")}`;
     const dir = observationDirectory(rootPath, session.id);
-    const filePath = path.join(dir, `${id}.png`);
+    const filePath = screenshot && path.join(dir, `${id}.png`);
     const elementMapPath = path.join(dir, `${id}.map.png`);
     const jsonPath = path.join(dir, `${id}.json`);
-    const image = decodeObservationDataUrl(screenshot.dataUrl);
+    const image = screenshot && decodeObservationDataUrl(screenshot.dataUrl);
     await fs.promises.mkdir(dir, { recursive: true });
-    await fs.promises.writeFile(filePath, image.buffer);
+    if (filePath && image) await fs.promises.writeFile(filePath, image.buffer);
     const domWithHandles = dom ? applyObservationHandles(dom, id) : null;
     let elementMap: AppControlObservationElementMap | null = null;
     if (elementMapScreenshot) {
@@ -307,13 +316,13 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       cdpTargetId: session.cdpTargetId,
       url: domWithHandles?.url ?? null,
       title: domWithHandles?.title ?? null,
-      capturedAt: screenshot.capturedAt,
-      width: screenshot.width,
-      height: screenshot.height,
-      mimeType: image.mimeType,
+      capturedAt: screenshot?.capturedAt ?? nowIso(),
+      width: screenshot?.width ?? null,
+      height: screenshot?.height ?? null,
+      mimeType: image?.mimeType ?? null,
       filePath,
-      relativePath: path.relative(projectRoot, filePath),
-      ...(input.includeDataUrl ? { dataUrl: screenshot.dataUrl } : {}),
+      relativePath: filePath && path.relative(projectRoot, filePath),
+      ...(input.includeDataUrl && screenshot ? { dataUrl: screenshot.dataUrl } : {}),
       ...(domWithHandles ? { dom: domWithHandles } : {}),
       ...(elementMap ? { elementMap } : {}),
       ...(diagnostics ? { diagnostics } : {}),
@@ -323,10 +332,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     };
     // Write once so the record (and its handles) exist before pruning counts
     // it, then rewrite with the final cleanup numbers.
-    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation, null, 2)}\n`, "utf8");
+    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     observation.cleanup = await pruneObservationDirectory(dir, keepCount);
     void pruneObservationCacheRoot(rootPath, APP_CONTROL_OBSERVATION_MAX_AGE_MS).catch(() => {});
-    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation, null, 2)}\n`, "utf8");
+    await fs.promises.writeFile(jsonPath, `${JSON.stringify(observation)}\n`, "utf8");
     return observation;
   };
 
@@ -335,29 +344,34 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     session: AppControlSession,
     input: AppControlObservationArgs,
   ): Promise<AppControlObservation> => {
-    let screenshot: AppControlScreenshot;
-    try {
-      screenshot = await capturePageScreenshotForObservation(client, session);
-    } catch (error) {
-      const cached = deps.getLastScreencastFrame();
-      if (!cached || cached.sessionId !== session.id) throw error;
-      screenshot = {
-        sessionId: session.id,
-        cdpTargetId: session.cdpTargetId,
-        capturedAt: cached.capturedAt,
-        width: cached.width,
-        height: cached.height,
-        dataUrl: `data:${cached.mimeType};base64,${cached.data}`,
-      };
+    const before = await pageGuard(input, evaluatePage(client));
+    let screenshot: AppControlScreenshot | null = null;
+    if (input.includeScreenshot !== false || input.includeElementMap || input.includeDataUrl || input.includeDom === false) {
+      try {
+        screenshot = await capturePageScreenshotForObservation(client, session);
+      } catch (error) {
+        const cached = deps.getLastScreencastFrame();
+        if (!cached || cached.sessionId !== session.id) throw error;
+        screenshot = {
+          sessionId: session.id,
+          cdpTargetId: session.cdpTargetId,
+          capturedAt: cached.capturedAt,
+          width: cached.width,
+          height: cached.height,
+          dataUrl: `data:${cached.mimeType};base64,${cached.data}`,
+        };
+      }
     }
     const dom = input.includeDom === false
       ? null
       : await readAgentDomSnapshot(client, input).catch((error) => {
+          if (!screenshot) throw new Error(`App Control DOM unavailable: ${error instanceof Error ? error.message : String(error)}`);
           deps.logger.debug?.("app_control.observe_dom_failed", {
             error: error instanceof Error ? error.message : String(error),
           });
           return null;
         });
+    if (!screenshot && !dom) throw new Error("App Control DOM unavailable: no snapshot returned.");
     const elementMapScreenshot = input.includeElementMap && dom
       ? await captureElementMapScreenshot(client, session, dom).catch((error) => {
           deps.logger.debug?.("app_control.observe_element_map_failed", {
@@ -367,7 +381,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         })
       : null;
     const diagnostics = input.includeDiagnostics === false ? null : snapshotAgentDiagnostics();
-    const visibility = await client
+    const visibility = screenshot && await client
       .send("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true })
       .then((result) => (result as { result?: { value?: unknown } } | null)?.result?.value)
       .catch(() => null);
@@ -384,6 +398,8 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     }
     if (observation.url) lastObservedUrl = observation.url;
     if (observation.title) lastObservedTitle = observation.title;
+    const guard = await pageGuard(input, evaluatePage(client), before);
+    if (guard) Object.assign(observation, { batchGuard: guard });
     deps.updateSession({ lastObservationId: observation.id });
     return observation;
   };
@@ -446,6 +462,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     resolveAgentElementLocatePayload(input, (handle) =>
       readObservationElementHandle(session, handle));
 
+  const checkDispatch = async (client: TClient, input: object) => {
+    if ("batchGuard" in input && typeof input.batchGuard === "string") await pageGuard(input, evaluatePage(client));
+  };
+
   const locateElementTarget = async (
     client: TClient,
     session: AppControlSession,
@@ -456,13 +476,15 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     if (!hasElementTarget(input)) {
       throw new Error("App Control element target requires selector, text, testId, elementIndex, or handle.");
     }
+    const locate = await elementLocatePayloadForInput(session, input);
+    if (options.focus || options.clear) await checkDispatch(client, input);
     const result = await evaluateAgentDom(client, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
       ...(options.focus ? { focus: true } : {}),
       ...(options.select ? { select: true } : {}),
       ...(options.clear ? { clear: true } : {}),
       ...(options.editableRequired ? { editableRequired: true } : {}),
-      locate: await elementLocatePayloadForInput(session, input),
+      locate,
     });
     const error = stringOrNull(result.error);
     if (error) throw new Error(error);
@@ -577,9 +599,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
     input: AppControlAgentActionArgs,
   ): Promise<AppControlObservation | null> => {
     if (input.observe === false) return null;
-    const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
-    if (waitMs > 0) await delay(waitMs);
-    return observeWithClient(client, session, input);
+    if (input.waitAfterMs == null) {
+      await settlePage(evaluatePage(client))
+        .catch((error) => deps.logger.debug?.("app_control.settle_interrupted", { error: String(error) }));
+    } else {
+      const waitMs = normalizeActionObserveDelayMs(input.waitAfterMs);
+      if (waitMs > 0) await delay(waitMs);
+    }
+    return observeWithClient(client, session, { ...input, ...("batchGuard" in input ? { batchGuard: true } : {}) });
   };
 
   /**
@@ -623,7 +650,14 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const tracker = createAgentActionEffectTracker();
       try {
         await run(client, session, tracker);
-        const observation = await agentActionResult(client, session, input);
+        // Input has already been dispatched. A failed follow-up read must
+        // never invite the caller to repeat a potentially destructive click.
+        let observationError: string | undefined;
+        const observation = await agentActionResult(client, session, input).catch((error) => {
+          observationError = error instanceof Error ? error.message : String(error);
+          deps.logger.warn("app_control.action_observation_failed", { sessionId: session.id, error: observationError });
+          return null;
+        });
         const trace = finishActionTrace(draft, "ok", { observationId: observation?.id ?? null });
         const effect = agentActionEffect(tracker, {
           action,
@@ -636,7 +670,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
           session: deps.getActiveSession(),
           trace,
           resolved: tracker.resolved,
-          effect,
+          ...(observationError ? { observationError } : {}),
+          effect: observationError
+            ? { status: "not_checked", reason: `The action ran but the observation failed: ${observationError}. Run daex app-control observe before acting again.` }
+            : effect,
         };
       } catch (error) {
         finishActionTrace(draft, "error", { error });
@@ -656,6 +693,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const button = input.button === "middle" || input.button === "right" ? input.button : "left";
       const clickCount = Math.max(1, Math.min(3, normalizePositiveInteger(input.clickCount) ?? 1));
       await deps.enablePageDomain(client);
+      await checkDispatch(client, input);
       await client.send("Input.dispatchMouseEvent", {
         type: "mousePressed",
         x: point.x,
@@ -704,7 +742,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
         seconds: typing.seconds,
       });
       await deps.enablePageDomain(client);
-      await typeDemoText(fillValue, recording ? typing : null, (piece) => client.send("Input.insertText", { text: piece }));
+      await typeDemoText(fillValue, recording ? typing : null, async (piece) => {
+        await checkDispatch(client, input);
+        return client.send("Input.insertText", { text: piece });
+      });
     });
 
   const agentClear = async (input: AppControlAgentClearArgs): Promise<AppControlAgentActionResult> =>
@@ -726,7 +767,10 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       const typing = demoTypingPlan(text);
       const recording = await noteDemoAction(client, session, "type", { seconds: typing.seconds });
       await deps.enablePageDomain(client);
-      await typeDemoText(text, recording ? typing : null, (piece) => client.send("Input.insertText", { text: piece }));
+      await typeDemoText(text, recording ? typing : null, async (piece) => {
+        await checkDispatch(client, input);
+        return client.send("Input.insertText", { text: piece });
+      });
     });
 
   const agentPress = async (input: AppControlAgentPressArgs): Promise<AppControlAgentActionResult> =>
@@ -743,6 +787,7 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
       }
       await noteDemoAction(client, session, "key", { element, label: key });
       await deps.enablePageDomain(client);
+      await checkDispatch(client, input);
       await client.send("Input.dispatchKeyEvent", events.down);
       await client.send("Input.dispatchKeyEvent", events.up);
     });

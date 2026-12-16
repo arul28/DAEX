@@ -7,8 +7,7 @@ import type {
 } from "../../../../shared/types";
 import { buildPrListRows } from "../shared/prListGrouping";
 import {
-  compareGitHubRows,
-  compareGitHubRowsByUpdated,
+  sortGitHubRows,
   githubRowBlockedTier,
   resolveGitHubRowNextStepKind,
   type GitHubTabSort,
@@ -75,17 +74,7 @@ export function useGitHubTabListModel({
   const localSource = listSource?.kind === "local" ? listSource : null;
   const localListFilters = localSource?.filters ?? null;
   const viewerLogin = localSource?.viewerLogin ?? null;
-  const matchesSearch = React.useCallback((item: GitHubPrListItem) => {
-    if (searchMatchesText) return true;
-    if (!searchQuery.trim()) return true;
-    const q = searchQuery.trim().toLowerCase();
-    return (
-      item.title.toLowerCase().includes(q)
-      || (item.author?.toLowerCase().includes(q) ?? false)
-      || (item.headBranch?.toLowerCase().includes(q) ?? false)
-      || String(item.githubPrNumber).includes(q)
-    );
-  }, [searchMatchesText, searchQuery]);
+  const query = searchQuery.trim().toLowerCase();
 
   const allItems = React.useMemo(
     () => (snapshot ? mergeGitHubListItems(snapshot) : []),
@@ -155,18 +144,19 @@ export function useGitHubTabListModel({
     }
     return tiers;
   }, [displayedItems, prsByIdMap, prsByCoordinateMap, sort]);
-  const filteredItems = React.useMemo(
-    () => listSourceItems
-      .filter((item) => matchesFilter(item, filter)
-        && matchesSearch(item)
-        && (!localListFilters || matchesListFiltersLocally(item, localListFilters, viewerLogin)))
-      // A live search keeps relevance order: the blocked sort is a browse aid,
-      // not a way to override what the query matched.
-      .sort((a, b) => blockedTierByItemId && !searchQuery.trim()
-        ? compareGitHubRows(a, b, (item) => blockedTierByItemId.get(item.id) ?? 2)
-        : compareGitHubRowsByUpdated(a, b)),
-    [blockedTierByItemId, filter, listSourceItems, localListFilters, matchesSearch, searchQuery, viewerLogin],
-  );
+  const filteredItems = React.useMemo(() => {
+    const matchesSearch = (item: GitHubPrListItem) =>
+      searchMatchesText || !query
+      || item.title.toLowerCase().includes(query)
+      || item.author?.toLowerCase().includes(query)
+      || item.headBranch?.toLowerCase().includes(query)
+      || String(item.githubPrNumber).includes(query);
+    const matches = listSourceItems.filter((item) => matchesFilter(item, filter)
+      && matchesSearch(item)
+      && (!localListFilters || matchesListFiltersLocally(item, localListFilters, viewerLogin)));
+    // A live search ignores blocked tiers and retains the historical newest-first order.
+    return sortGitHubRows(matches, query ? null : blockedTierByItemId);
+  }, [blockedTierByItemId, filter, listSourceItems, localListFilters, query, searchMatchesText, viewerLogin]);
   const hydrationItems = filteredItems.length > GITHUB_TAB_VIRTUALIZE_AT
     ? renderedHydrationItems
     : filteredItems;

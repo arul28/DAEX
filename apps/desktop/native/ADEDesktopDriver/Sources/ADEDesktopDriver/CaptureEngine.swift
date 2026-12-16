@@ -152,7 +152,30 @@ final class CaptureEngine {
         var keepAlive: DispatchSourceTimer?
         /// Whether the captured picture includes the system pointer.
         var showsCursor: Bool
+        /// Frame-ring bookkeeping since the last `frame.sample`: how many
+        /// complete frames arrived and ScreenCaptureKit's dirty rectangles for
+        /// them. An idle frame carries no image and never gets this far, so a
+        /// still screen accumulates nothing and its sample costs nothing.
+        var framesSinceSample: Int = 0
+        var dirtySinceSample: [TileRect] = []
+        /// A frame arrived without dirty rectangles: the next sample rehashes all.
+        var dirtyUnknownSinceSample: Bool = false
     }
+
+    /// One `frame.sample`: the lane's tile grid after it, how many tiles changed,
+    /// and where the pixels came from.
+    struct FrameSample {
+        var grid: FrameTileGrid
+        var changedTiles: Int
+        var source: String
+        var dirtyRects: [TileRect]?
+        /// Read nothing: another capture held the run loop. Not a quiet sample.
+        var stale = false
+    }
+
+    /// The frame ring's tile grid per lane, and whether it was hashed from the
+    /// live stream (whose dirty rectangles are relative to it). Guarded by `lock`.
+    private var frameTiles: [String: (grid: FrameTileGrid, fromStream: Bool)] = [:]
 
     struct RecordingState {
         var writer: AVAssetWriter
@@ -812,6 +835,165 @@ final class CaptureEngine {
         return configuration
     }
 
+    /// ScreenCaptureKit's dirty rectangles for one complete frame, or nil when
+    /// the frame did not say (the next sample then rehashes every tile).
+    @available(macOS 12.3, *)
+    static func frameDirtyRects(_ sampleBuffer: CMSampleBuffer) -> [TileRect]? {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
+            as? [[SCStreamFrameInfo: Any]],
+            let info = attachments.first,
+            let raw = info[.dirtyRects] as? [Any]
+        else { return nil }
+        return raw.compactMap { entry -> TileRect? in
+            guard let dictionary = entry as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dictionary as CFDictionary),
+                  !rect.isNull, !rect.isEmpty
+            else { return nil }
+            let r = rect.integral
+            return TileRect(x: Int(r.minX), y: Int(r.minY), width: Int(r.width), height: Int(r.height))
+        }
+    }
+
+    /// The frame ring's sample for a lane.
+    ///
+    /// A live stream (a viewer is watching) is the cheap path: no frame since
+    /// the last sample is an idle answer with no work at all, and a changed
+    /// frame rehashes only the tiles ScreenCaptureKit's dirty rectangles
+    /// touch. Without a stream, one still is taken and every tile hashed; the
+    /// caller spaces those samples out by their cost. A sample never nests
+    /// inside another screenshot's wait.
+    func frameSample(laneId: String, displayId: CGDirectDisplayID) throws -> FrameSample {
+        lock.lock()
+        let previous = frameTiles[laneId]
+        var grid = previous?.grid ?? FrameTileGrid()
+        var streamBuffer: CVPixelBuffer?
+        var frames = 0
+        var dirty: [TileRect] = []
+        var dirtyUnknown = true
+        if let state = streams[laneId], state.displayId == displayId, state.hadRealFrame,
+           let buffer = state.lastBuffer, CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA {
+            streamBuffer = buffer
+            frames = state.framesSinceSample
+            dirty = state.dirtySinceSample
+            dirtyUnknown = state.dirtyUnknownSinceSample
+            streams[laneId]?.framesSinceSample = 0
+            streams[laneId]?.dirtySinceSample = []
+            streams[laneId]?.dirtyUnknownSinceSample = false
+        }
+        lock.unlock()
+
+        if let buffer = streamBuffer {
+            let continuing = previous?.fromStream == true && !grid.isEmpty
+            if continuing && frames == 0 {
+                return FrameSample(grid: grid, changedTiles: 0, source: "sck_stream", dirtyRects: nil)
+            }
+            guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else {
+                throw CaptureError.failed("The live frame could not be read.")
+            }
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(buffer) else {
+                throw CaptureError.failed("The live frame has no pixels.")
+            }
+            let width = CVPixelBufferGetWidth(buffer)
+            let points = CGDisplayBounds(displayId).width
+            let hint = continuing && !dirtyUnknown
+                ? FrameDirtyRects.hint(dirty, scale: points > 0 ? Double(width) / Double(points) : 1)
+                : nil
+            let changed = grid.update(
+                base: base,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
+                width: width,
+                height: CVPixelBufferGetHeight(buffer),
+                dirty: hint
+            )
+            lock.lock()
+            frameTiles[laneId] = (grid, true)
+            lock.unlock()
+            return FrameSample(grid: grid, changedTiles: changed, source: "sck_stream", dirtyRects: hint == nil ? nil : dirty)
+        }
+
+        guard #available(macOS 12.3, *) else {
+            throw CaptureError.failed("ScreenCaptureKit needs macOS 12.3 or newer.")
+        }
+        // Another capture is pumping the run loop that dispatched this request:
+        // answer stale rather than stack a second wait behind it (and never
+        // take over, then clear, that capture's wait marker).
+        if screenshotWaitingSince != nil {
+            return FrameSample(grid: grid, changedTiles: 0, source: "sck_still", dirtyRects: nil, stale: true)
+        }
+        screenshotWaitingSince = Date()
+        defer { screenshotWaitingSince = nil }
+        let image = try captureImage(
+            displayId: displayId,
+            windowId: nil,
+            // Never longer than a nested screenshot will wait behind it: a
+            // background sample must not make an agent's screenshot fail.
+            deadline: Date().addingTimeInterval(Self.nestedScreenshotPatience)
+        )
+        let width = image.width
+        let height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { throw CaptureError.failed("The still could not be read.") }
+        let changed = pixels.withUnsafeBytes { raw in
+            grid.update(base: raw.baseAddress!, bytesPerRow: width * 4, width: width, height: height, dirty: nil)
+        }
+        lock.lock()
+        frameTiles[laneId] = (grid, false)
+        lock.unlock()
+        return FrameSample(grid: grid, changedTiles: changed, source: "sck_still", dirtyRects: nil)
+    }
+
+    /// Sample the last real BGRA frame. Retain the buffer under the lock,
+    /// then release the stream before mapping pixels. A seed screenshot
+    /// must never make a frozen display look verified.
+    func frameHash(laneId: String, displayId: CGDirectDisplayID, region: CGRect?) -> String? {
+        lock.lock()
+        let state = streams[laneId]
+        lock.unlock()
+        guard let state, state.displayId == displayId, state.hadRealFrame,
+              let buffer = state.lastBuffer,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        var crop = bounds
+        if let region {
+            let display = CGDisplayBounds(displayId)
+            guard !display.isEmpty else { return nil }
+            crop = region.offsetBy(dx: -display.minX, dy: -display.minY)
+                .applying(CGAffineTransform(scaleX: bounds.width / display.width, y: bounds.height / display.height))
+                .integral.intersection(bounds)
+        }
+        guard !crop.isEmpty else { return nil }
+        // A 64-bit sample hash includes colour as well as edges, so a
+        // uniform colour change isn't lost as it would be in a pure dHash.
+        var hash: UInt64 = 14695981039346656037
+        let pitch = CVPixelBufferGetBytesPerRow(buffer)
+        for y in stride(from: Int(crop.minY), to: Int(crop.maxY), by: max(1, Int(crop.height) / 90)) {
+            let row = base.advanced(by: pitch * y).assumingMemoryBound(to: UInt32.self)
+            for x in stride(from: Int(crop.minX), to: Int(crop.maxX), by: max(1, Int(crop.width) / 160)) {
+                hash = (hash ^ UInt64(row[x])) &* 1099511628211
+            }
+        }
+        return String(hash, radix: 16)
+    }
+
     /// Whether this lane's stream draws the system pointer, from now on.
     ///
     /// Stored even when no stream is running, and applied to the running one in
@@ -945,6 +1127,12 @@ final class CaptureEngine {
                     if let current = self.streams[laneId] {
                         if current.server === server {
                             self.streams[laneId]?.lastBuffer = buffer
+                            self.streams[laneId]?.framesSinceSample += 1
+                            if let dirty = Self.frameDirtyRects(sampleBuffer) {
+                                FrameDirtyRects.accumulate(&self.streams[laneId]!.dirtySinceSample, dirty)
+                            } else {
+                                self.streams[laneId]?.dirtyUnknownSinceSample = true
+                            }
                             // ScreenCaptureKit is delivering after all: the
                             // screenshot standing in for it is done, and is
                             // never taken again for this stream.
@@ -1271,6 +1459,7 @@ final class CaptureEngine {
     @discardableResult
     func stopStream(laneId: String) -> Bool {
         lock.lock()
+        frameTiles.removeValue(forKey: laneId)
         guard let state = streams.removeValue(forKey: laneId) else {
             // A start still waiting on ScreenCaptureKit is cancelled: it tears
             // down what it built when it resumes.

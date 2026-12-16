@@ -235,6 +235,13 @@ export function createRemoteBrowserForwarder(args: {
    * step otherwise).
    */
   openOnOwnScreen?: ((args: { url: string; laneId: string; chatSessionId: string }) => Promise<LaneScreenOpenResult | { nextStep: string } | null>) | null;
+  /**
+   * False when no desktop window is connected to this brain (a DAEX Cloud
+   * Linux box driven from the web or the phone): nobody could take a request,
+   * so an open goes straight to the lane screen instead of waiting out two
+   * desktop answer windows. Null or true keeps the normal routing.
+   */
+  desktopsConnected?: (() => boolean) | null;
 }): RemoteBrowserForwarder {
   const thisMachineName = (): string => stringOrNull(args.machineName?.()) ?? hostMachineName();
   const pending = new Map<string, PendingRequest>();
@@ -396,7 +403,9 @@ export function createRemoteBrowserForwarder(args: {
       ...(withSignIn && stringOrNull(record.profile) ? { profile: stringOrNull(record.profile)! } : {}),
       ...(withSignIn && record.isolated === true ? { isolated: true } : {}),
     };
-    const ack = await new Promise<BuiltInBrowserRemoteRequestAck | null>((resolve) => {
+    // Nobody could take it: answer at once instead of waiting out the ack window.
+    const skipped = noDesktopConnected();
+    const ack = skipped ? null : await new Promise<BuiltInBrowserRemoteRequestAck | null>((resolve) => {
       const timer = setTimeout(() => {
         pending.delete(request.requestId);
         resolve(null);
@@ -413,12 +422,16 @@ export function createRemoteBrowserForwarder(args: {
         });
       }
     });
-    args.logger.info("built_in_browser.remote_request_forwarded", {
-      requestId: request.requestId,
-      url: request.url,
-      targeted: Boolean(targetClientId),
-      acknowledged: Boolean(ack?.accepted),
-    });
+    if (skipped) {
+      args.logger.info("built_in_browser.remote_request_skipped", { reason: "no_desktop_connected" });
+    } else {
+      args.logger.info("built_in_browser.remote_request_forwarded", {
+        requestId: request.requestId,
+        url: request.url,
+        targeted: Boolean(targetClientId),
+        acknowledged: Boolean(ack?.accepted),
+      });
+    }
     return {
       status: "forwarded_to_desktop",
       requestId: request.requestId,
@@ -430,7 +443,7 @@ export function createRemoteBrowserForwarder(args: {
       // for a request that was about to succeed.
       ...(ack?.awaitingApproval === true ? { awaitingApproval: true } : {}),
       desktopLabel: ack?.desktopLabel ?? null,
-      reason: ack?.reason ?? null,
+      reason: skipped ? `No ${BRAND.NAME} Desktop is connected to this machine.` : ack?.reason ?? null,
       ...(ack?.accepted === true ? {} : { nextStep: args.noDesktopNextStep?.(request.url) ?? null }),
     };
   }
@@ -474,13 +487,25 @@ export function createRemoteBrowserForwarder(args: {
     }
   }
 
+  /** True only when the brain knows no desktop window is connected. */
+  function noDesktopConnected(): boolean {
+    try {
+      return args.desktopsConnected?.() === false;
+    } catch (error) {
+      args.logger.warn("built_in_browser.desktop_presence_unreadable", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
   /** To the desktop the user is at; if it does not answer, to any desktop. */
   async function forwardToUser(
     input: unknown,
     targetClientId: string | null,
   ): Promise<BuiltInBrowserForwardedToDesktop> {
     const forwarded = await forward(input, targetClientId);
-    if (!targetClientId || forwarded.acknowledged) return forwarded;
+    if (!targetClientId || forwarded.acknowledged || noDesktopConnected()) return forwarded;
     return await forward(input, null);
   }
 
@@ -539,7 +564,8 @@ export function createRemoteBrowserForwarder(args: {
       remoteTargetId,
       here,
       localBase: withoutRouting,
-      toUserDesktop: Boolean(remoteTargetId) && !here && !desktopSilent,
+      // No desktop window connected (DAEX Cloud): nothing there to ask.
+      toUserDesktop: Boolean(remoteTargetId) && !here && !desktopSilent && !noDesktopConnected(),
       desktopSilentUntilMs: desktopSilent ? quiet!.untilMs : null,
       targetHost: here ? HERE : targetHost,
       namedHost: here ? HERE : namedHost,
@@ -805,7 +831,9 @@ export function createRemoteBrowserForwarder(args: {
     const reason = ctx.remoteTargetId
       ? ctx.desktopSilentUntilMs
         ? `the user sends this chat's messages from ${userLabel}, but it did not answer a command, so commands without a tab id run here until ${clock(ctx.desktopSilentUntilMs)}`
-        : `the user sends this chat's messages from ${userLabel}, so its browser is the one they can see`
+        : noDesktopConnected() && !ctx.here
+          ? `the user sends this chat's messages from ${userLabel}, but no ${BRAND.NAME} Desktop is connected to this machine now, so commands run here`
+          : `the user sends this chat's messages from ${userLabel}, so its browser is the one they can see`
       : ctx.userKnown
         ? "the user sends this chat's messages from this machine"
         : ctx.chatSessionId

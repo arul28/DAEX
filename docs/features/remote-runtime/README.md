@@ -288,11 +288,20 @@ the tab back to another checkout; only a repo that lives nowhere else closes.
    with sealed `ade-adopt-v1`
    ([sync security model](../sync-and-multi-device/README.md#security-model)). A
    host-identity failure aborts at once. A connect locks only its own row; its
-   Cancel is a manual disconnect.
+   Cancel is a manual disconnect. A relay host can acknowledge
+   `pairedHelloAfterAdoptionV1` inside the sealed reply. The desktop then
+   holds the socket for up to five seconds for the same pairing and endpoint.
+   The host still requires a fresh paired hello and relay authorization before
+   granting RPC access. A host without this capability gets a separate dial.
 3. **Paired connect** dials LAN → tailnet → relay, preferring recent successes.
    After `hello_ok` it needs `features.rpcChannel`, then opens runtime JSON-RPC
    and the port-forward channel. Relay needs this client signed in to the same
    account as the host; otherwise **Sign in to DAEX**.
+   A desktop advertising `rpcProjectListV1` gets the catalog through
+   `projects.list`. The host skips the duplicate catalog in the hello, reads
+   checkout metadata asynchronously and waits up to 175 ms for icons. Up to
+   four processes resolve six roots each. A failed batch retries roots
+   individually, and slow answers can populate the cache for the next list.
 4. **SSH fallback** happens only for a paired target that came from an Advanced
    SSH route; Nearby routes are never reinterpreted as SSH.
 5. **SSH (Advanced)**: host, user, port, optional key (else ssh-agent and
@@ -510,6 +519,11 @@ host-resolved project icon (inlined on `projects.list`). Agent CLI download and
 sign-in cards run on the chat's machine.
 
 ### Switching to a tab on another machine
+
+A remote chat can reuse its transcript for five seconds when the project
+binding, connection and cached events still match. A new binding without a
+matching snapshot starts its own read immediately. Invalidation and reconnect
+both trigger reconciliation, as does expiry while the chat remains open.
 
 A warm tab on another machine or on DAEX Cloud comes to the front at once from
 its cached view, with no veil; its open runs behind it

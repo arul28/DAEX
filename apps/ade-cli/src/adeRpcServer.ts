@@ -1,6 +1,7 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
 import "../../desktop/src/shared/envAliasesInit";
+import { runCuaAction } from "./services/cuaActions";
 import {
   clampCliNativePermissionModes,
   clampGenericPermissionMode,
@@ -134,6 +135,8 @@ import { runLaneEnvironmentSetup } from "../../desktop/src/main/services/lanes/l
 import { readRuntimeFileWatchSenderId, toRuntimeFileWatchArgs } from "../../desktop/src/main/services/adeActions/actionArgs";
 import { createFileWatchLedger } from "../../desktop/src/main/services/files/fileWatchLedger";
 import { captureAppControlAnalytics } from "../../desktop/src/main/services/analytics/agentTurnProductAnalytics";
+import { trackCuaCall } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
+import { BOTS_SCOPE_PROJECT_ID } from "./services/bots/botsScopeRouting";
 import { stripHostAuthoredMessageProvenance } from "../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { markDraftArgsFromPerson } from "../../desktop/src/main/services/chat/draftService";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
@@ -250,6 +253,7 @@ import {
   parseForeignCallerSessionId,
   isDesktopClientName,
 } from "../../desktop/src/shared/runtimeClientNames";
+import { parseSessionInputOrigin } from "../../desktop/src/shared/sessionInputOrigin";
 import { isSyntheticCallerId } from "../../desktop/src/shared/syntheticCallerId";
 import { isRunningRemoteRun } from "./services/remoteMcp/remoteMcpRunner";
 import { hasDrawerOwner } from "../../desktop/src/shared/proofProvenance";
@@ -5084,6 +5088,8 @@ function scopeUserBrowserAdeActionArgs(
     ...browserArgs,
     chatSessionId: callerChatSessionId,
     laneId: undefined,
+    // Set only by the brain's own lane-screen attach, never by a caller.
+    laneScreenLaneId: undefined,
     projectRoot: undefined,
     tabCollection: undefined,
     force: false,
@@ -5612,7 +5618,7 @@ function withAppleAgentCaller(
   callerChatSessionId: string | null,
 ): Record<string, unknown> {
   // `localCaller` is set here, never taken from the caller.
-  const { localCaller: _callerSupplied, ...args } = rest;
+  const { localCaller: _callerSupplied, includeDataUrl: _previewOnly, ...args } = rest;
   return {
     ...args,
     ...(laneId ? { laneId } : {}),
@@ -7641,9 +7647,13 @@ async function runTool(args: {
         : safeObject(toolArgs.args);
     // `inputOrigin` names the desktop a person is talking from, and show
     // requests follow it. Only a user client may say where that person is.
+    // Only the DAEX app of this computer may say that the person is here.
+    const claimedOrigin = agentCaller ? null : parseSessionInputOrigin(providedObjectArgs.inputOrigin);
     const baseObjectArgs = agentCaller && "inputOrigin" in providedObjectArgs
       ? (({ inputOrigin: _notADesktop, ...agentArgs }) => agentArgs)(providedObjectArgs)
-      : providedObjectArgs;
+      : claimedOrigin?.local && !mayUseThisDesktopOnlyActions(session)
+        ? { ...providedObjectArgs, inputOrigin: { ...claimedOrigin, local: false } }
+        : providedObjectArgs;
     const rawObjectArgs = domain === "chat" && agentCaller && THREAD_COMMENT_SEND_ACTIONS.has(action)
       ? withoutIncludeThreadComments(baseObjectArgs)
       : baseObjectArgs;
@@ -8209,6 +8219,19 @@ async function runTool(args: {
         hasScalarArg,
         rawObjectArgs,
       );
+    } else if (domain === "copilot") {
+      // A Scout's own chat acts as itself, and says nothing about who or where
+      // it is: the co-pilot service asks the brain. A person's client reads the
+      // status and stops it. Nobody else has the person's screen.
+      const { chatSessionId: _chat, remoteCaller: _remote, person: _person, remoteWork, ...copilotArgs } =
+        requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, rawObjectArgs);
+      const ownChat = isUserClient ? null : asOptionalTrimmedString(session.identity.chatSessionId);
+      if (!ownChat && action !== "getStatus" && action !== "stop") {
+        scopeAccessDenied("the co-pilot belongs to a Scout's own chat on this computer", `run_ade_action:copilot.${action}`);
+      }
+      scopedObjectArgs = ownChat
+        ? { ...copilotArgs, chatSessionId: ownChat, remoteCaller: remoteWork != null || isRemoteBrainCallerClientName(session.clientName) }
+        : { person: isUserClient };
     } else if (domain === "mac_desktop" && !isUserClient) {
       // Every action on the domain, including `getStatus`: the status read is
       // what tells a caller whether the lease is free and who holds it, and it
@@ -11389,6 +11412,18 @@ export function createAdeRpcRequestHandler(args: {
     actionArgs: Record<string, unknown>,
     trustedChatSessionId: string | null = null,
   ): Promise<unknown> => {
+    if (actionName === "run_ade_action") {
+      const { callerId, ...identity } = session.identity;
+      const caller = JSON.stringify([identity, isSyntheticCallerId(callerId) ? session.clientName : callerId, trustedChatSessionId]);
+      return runCuaAction(runtime, caller, actionArgs,
+        (toolArgs) => runTool({ runtime, session, name: actionName, toolArgs, trustedChatSessionId }),
+        session.connectionSignal, {
+          projectId: runtime.projectId, scout: runtime.projectId === BOTS_SCOPE_PROJECT_ID,
+          jev: runtime.jevService ?? undefined,
+          fallback: runtime.agentChatService?.reflexModelFallback,
+          chatId: trustedChatSessionId ?? session.identity.chatSessionId,
+        });
+    }
     if (READ_ONLY_TOOLS.has(actionName)) {
       return await runTool({ runtime, session, name: actionName, toolArgs: actionArgs, trustedChatSessionId });
     }
@@ -11658,6 +11693,11 @@ export function createAdeRpcRequestHandler(args: {
       const stopTrackingCommand = trackBrainLoopWatchdogCommand(
         domain && domainAction ? `${domain}.${domainAction}` : actionName,
       );
+      // Computer-use telemetry: only what an agent drives, so a person's pane and
+      // its polls stay out. A batch is one call here.
+      const noteCuaCall = actionName === "run_ade_action" && activityCaller(session) === "agent"
+        ? trackCuaCall({ domain, action: domainAction, args: actionArgs.args, scout: runtime.projectId === BOTS_SCOPE_PROJECT_ID })
+        : null;
       try {
         const trustedChatSessionId = TRUSTED_CTO_CHAT_SESSION_BY_REQUEST.get(request) ?? null;
         // Only a read stops when its caller stops waiting (`callerScope.ts`);
@@ -11666,8 +11706,10 @@ export function createAdeRpcRequestHandler(args: {
           ? callAction(actionName, actionArgs, trustedChatSessionId)
           : runWithCaller({ signal: null }, () => callAction(actionName, actionArgs, trustedChatSessionId)));
         noteFileWatchAction(actionName, actionArgs, result);
+        noteCuaCall?.({ result });
         return result;
       } catch (error) {
+        noteCuaCall?.({ error });
         const rawMessage = error instanceof Error ? error.message : String(error);
         // undici's bare `fetch failed` keeps its reason only in the cause
         // chain, which does not cross the wire: name it in the text, so the

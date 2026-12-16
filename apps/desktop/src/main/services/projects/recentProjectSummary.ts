@@ -8,7 +8,7 @@ import type { RecentProjectSummary } from "../../../shared/types";
 import type { RecentProjectRemote } from "../state/globalState";
 import { hasTable, openReadOnlyDatabase } from "./readOnlySqlite";
 import { readOriginRemoteUrlFromGitConfig } from "./repoProjectResolver";
-import { resolveGitMetadataDirectory, resolveWorktreeParentRef } from "./worktreeParent";
+import { resolveGitMetadataDirectory, resolveGitMetadataDirectoryAsync, resolveWorktreeParentRef } from "./worktreeParent";
 import { canonicalGitOriginUrl } from "../github/githubSshAlias";
 
 type RecentProjectEntry = {
@@ -329,6 +329,10 @@ export function resolveGitConfigDirectory(gitDir: string): string {
     // Fall through to the legacy path-shape check.
   }
 
+  return fallbackGitConfigDirectory(gitDir);
+}
+
+function fallbackGitConfigDirectory(gitDir: string): string {
   const parent = path.dirname(gitDir);
   if (path.basename(parent) !== "worktrees") return gitDir;
   const commonGitDir = path.dirname(parent);
@@ -367,6 +371,25 @@ export function readGitOriginUrlWithoutGit(projectRoot: string): string | undefi
     return gitDir ? originFromConfig(readCheckoutGitConfig(gitDir)) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** The same config-only answers for a whole RPC list, off the event loop. */
+export async function readCheckoutOrigins(projectRoot: string): Promise<{ simple?: string; raw?: string | null }> {
+  try {
+    const gitDir = await resolveGitMetadataDirectoryAsync(projectRoot);
+    if (!gitDir) return {};
+    const common = await fs.promises.readFile(path.join(gitDir, "commondir"), "utf8").catch(() => "");
+    const directory = common.trim() ? path.resolve(gitDir, common.trim()) : fallbackGitConfigDirectory(gitDir);
+    const configPath = path.join(directory, "config");
+    if (!(await fs.promises.stat(configPath)).isFile()) return {};
+    const text = await fs.promises.readFile(configPath, "utf8");
+    return {
+      simple: originFromConfig({ configPath, text, selfContained: !GIT_CONFIG_INDIRECTION.test(text) }),
+      raw: parseGitOriginUrlFromConfig(text),
+    };
+  } catch {
+    return {};
   }
 }
 

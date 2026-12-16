@@ -46,6 +46,7 @@ import { registerSentryDiagnosticAttachment, registerSentryDiagnosticContext } f
 import { setSentryEventMirror, setSentryMachineIdResolver, setSentryUserResolver } from "../shared/sentry/eventFilter";
 import { loadMachineTelemetryId, machineTelemetryIdReader, peekMachineTelemetryId } from "./services/analytics/machineTelemetryId";
 import { saveWindowDraftsBeforeQuit } from "./saveWindowDraftsBeforeQuit";
+import { connectCuaAnalytics } from "./services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "./services/analytics/exceptionProductAnalytics";
 
 if (app.isPackaged && process.env.ADE_RUNTIME_PACKAGED === undefined) {
@@ -1422,13 +1423,8 @@ async function createWindow(args: {
 
   const wcId = win.webContents.id;
   let revealed = !deferRevealUntilRendererReady;
-  let revealFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let revealHardCapTimer: ReturnType<typeof setTimeout> | null = null;
   const clearRevealTimers = (): void => {
-    if (revealFallbackTimer) {
-      clearTimeout(revealFallbackTimer);
-      revealFallbackTimer = null;
-    }
     if (revealHardCapTimer) {
       clearTimeout(revealHardCapTimer);
       revealHardCapTimer = null;
@@ -1493,10 +1489,9 @@ async function createWindow(args: {
     });
     win.once("ready-to-show", () => {
       markMainBoot("firstReadyToShowMs");
-      if (revealed || revealFallbackTimer) return;
-      revealFallbackTimer = setTimeout(showWindowOnce, 1_600);
-      revealFallbackTimer.unref?.();
     });
+    // ready-to-show can be just the splash. Let the renderer signal once
+    // its input is live, retaining the hard cap for a failed startup.
     revealHardCapTimer = setTimeout(showWindowOnce, 3_000);
     revealHardCapTimer.unref?.();
     win.once("closed", () => {
@@ -3455,6 +3450,7 @@ app.whenReady().then(async () => {
     }));
   setSentryUserResolver(() => productAnalyticsService.getDistinctId());
   setSentryEventMirror(createExceptionAnalyticsMirror({ analytics: productAnalyticsService, surface: "desktop" }));
+  connectCuaAnalytics(productAnalyticsService, "desktop");
   if (bootHandle) {
     flushLayerBootTelemetry({
       events: bootHandle.drainBootEvents(),
@@ -4754,7 +4750,7 @@ app.whenReady().then(async () => {
       });
     }
     if (!shouldRepairRuntimeServiceOnFallback) {
-      if (automaticInstall || requestedRemotely || closeAfterInstall) await confirmAutomaticStop();
+      if (automaticInstall || closeAfterInstall) await confirmAutomaticStop();
       updateLogger.info("autoUpdate.prepare_quit_and_install_done", {
         serviceManaged: false,
       });
@@ -4773,7 +4769,7 @@ app.whenReady().then(async () => {
     });
     // A turn may have started during draft saves or the device announcement.
     // An aborted install must leave no stop intent on the running brain.
-    if (automaticInstall || requestedRemotely || closeAfterInstall) await confirmAutomaticStop();
+    if (automaticInstall || closeAfterInstall) await confirmAutomaticStop();
     noteBrainStopIntent("accepted_update", brainIntentTarget);
     const result = await uninstallRuntimeService();
     if (!result.ok) {
@@ -5260,7 +5256,8 @@ app.whenReady().then(async () => {
     // build has no feed of its own, so the brain updates its standalone runtime.
     supported: hasUpdateFeed,
     // Tell the peer why we cannot restart before acknowledging the request.
-    // The install transaction checks again in case a turn starts meanwhile.
+    // Running chats are no reason to refuse: the asking computer listed them
+    // before the person confirmed, and they continue after the restart.
     preflightInstall: async () => {
       // The same work `prepareAutoUpdateInstall` puts a remote install off
       // for: said here, so the asking computer hears it in the answer.
@@ -5268,9 +5265,6 @@ app.whenReady().then(async () => {
         return { ok: false, message: "Unsaved edits are open in the editor on that computer. Save or close them, then retry." };
       }
       if (hasActiveVoiceDictation()) return { ok: false, message: "Voice dictation is running on that computer. Retry when it finishes." };
-      const activity = await readUpdateActivity().catch(() => null);
-      if (!activity) return { ok: false, message: "Could not check active chats. Try again." };
-      if (updateHasRunningAgents(activity)) return { ok: false, message: "Agents are working. Retry when they finish." };
       return shouldRepairRuntimeServiceOnFallback ? checkRuntimeServiceRemovable() : { ok: true };
     },
     // "Stable / Beta" pressed on another machine runs the same guard as Settings › About.

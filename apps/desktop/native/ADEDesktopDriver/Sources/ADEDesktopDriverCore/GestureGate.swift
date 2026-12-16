@@ -198,6 +198,7 @@ public final class GestureGate: @unchecked Sendable {
              .stopStream,
              .startRecording,
              .stopRecording,
+             .frameSample,
              .watchPermissions,
              .requestPermission:
             // Read-only, or scoped to plumbing the window server does not route

@@ -546,6 +546,7 @@ final class DriverRuntime: NSObject {
         case .stopStream: return try stopStream(request)
         case .startRecording: return try startRecording(request)
         case .stopRecording: return try stopRecording(request)
+        case .frameSample: return try frameSample(request)
         }
     }
 
@@ -930,14 +931,19 @@ final class DriverRuntime: NSObject {
         }
         let limit = max(1, min(2_000, request.int("limit") ?? 200))
         let requestedWindowId = request.int("windowId").map { CGWindowID($0) }
-        var parked = windows.listWindows(laneId: laneId)
+        let laneWindows = windows.listWindows(laneId: laneId)
+        var parked = laneWindows
         if let requestedWindowId {
-            parked = parked.filter { $0.id == requestedWindowId }
-            guard !parked.isEmpty else {
+            guard let target = laneWindows.first(where: { $0.id == requestedWindowId }) else {
                 throw DriverError(
                     code: DriverErrorCode.windowNotFound,
                     message: "Window \(requestedWindowId) is not parked on lane \(laneId)."
                 )
+            }
+            // A sheet or app-modal panel blocks this window even when the
+            // caller requested only its parent. Keep the crop on the parent.
+            parked = [target] + laneWindows.filter {
+                $0.id != target.id && ($0.sheetOf == target.id || ($0.pid == target.pid && $0.layer == 8))
             }
         }
 
@@ -946,20 +952,23 @@ final class DriverRuntime: NSObject {
             ?? Self.scratchPath(laneId: laneId, suffix: "observe", extension: "png")
         var size = (width: 0, height: 0)
         var captureFailure: String?
-        do {
-            size = try capture.screenshot(
-                laneId: laneId,
-                displayId: handle.displayId,
-                windowId: requestedWindowId ?? (handle.displayId == 0 ? parked.first?.id : nil),
-                path: screenshotPath,
-                budget: CaptureEngine.observeScreenshotBudget
-            )
-        } catch {
-            // An observation without a frame is still worth returning: the
-            // element tree is the half an agent acts on, and a missing Screen
-            // Recording grant must not make the whole feature unusable.
-            captureFailure = "\(error)"
-            log("observe on lane \(laneId) captured no frame: \(error)")
+        let wantsImage = request.bool("skipScreenshot") != true || request.bool("map") == true
+        if wantsImage {
+            do {
+                size = try capture.screenshot(
+                    laneId: laneId,
+                    displayId: handle.displayId,
+                    windowId: requestedWindowId ?? (handle.displayId == 0 ? parked.first?.id : nil),
+                    path: screenshotPath,
+                    budget: CaptureEngine.observeScreenshotBudget
+                )
+            } catch {
+                // An observation without a frame is still worth returning: the
+                // element tree is the half an agent acts on, and a missing Screen
+                // Recording grant must not make the whole feature unusable.
+                captureFailure = "\(error)"
+                log("observe on lane \(laneId) captured no frame: \(error)")
+            }
         }
 
         // A modal panel blocks its app, so it is what the agent has to read
@@ -1009,11 +1018,11 @@ final class DriverRuntime: NSObject {
             "id": .string(observation.id),
             "laneId": .string(laneId),
             "capturedAt": .string(ISO8601.string(capturedAt)),
-            "screenshotPath": .string(screenshotPath),
+            "screenshotPath": wantsImage && captureFailure == nil ? .string(screenshotPath) : .null,
             "mapPath": mapPath,
             "display": .object([
-                "width": .int(size.width > 0 ? size.width : Int(handle.placement.width)),
-                "height": .int(size.height > 0 ? size.height : Int(handle.placement.height)),
+                "width": .int(size.width > 0 ? size.width : handle.placement.pixelWidth),
+                "height": .int(size.height > 0 ? size.height : handle.placement.pixelHeight),
                 "scale": .double(Double(handle.placement.scale)),
                 // Where the display sits on the global plane, in points. Every
                 // point an agent sends is global, so the picture's (0,0) is
@@ -1031,6 +1040,7 @@ final class DriverRuntime: NSObject {
             ]),
             "windows": .array(parked.map { .object($0.asJSON()) }),
             "elements": .array(observation.elements.map { .object($0.asJSON()) }),
+            "guardedPress": .bool(true),
             "elementCount": .int(observation.elementCount),
             "truncated": .bool(observation.truncated),
             "truncatedReason": observation.truncatedReason.map { JSONValue.string($0.rawValue) } ?? .null,
@@ -1038,6 +1048,10 @@ final class DriverRuntime: NSObject {
             "walkMs": .int(observation.walkMs),
             "caption": request.string("caption").map(JSONValue.string) ?? .null,
         ]
+        if let hash = capture.frameHash(laneId: laneId, displayId: handle.displayId,
+                                        region: requestedWindowId == nil ? nil : parked.first?.frame) {
+            result["frameHash"] = .string(hash)
+        }
         if let captureFailure {
             result["captureError"] = .string(captureFailure)
         }
@@ -1079,6 +1093,47 @@ final class DriverRuntime: NSObject {
     // -----------------------------------------------------------------------
     // Capture
     // -----------------------------------------------------------------------
+
+    /// One frame-ring sample. Not use: it does not `touch` the lane, so the
+    /// idle sweep still sees a screen nobody drives.
+    private func frameSample(_ request: DriverRequest) throws -> [String: JSONValue] {
+        let laneId = try request.requireString("laneId")
+        guard let handle = displays.handle(forLane: laneId), handle.displayId != 0 else {
+            throw DriverError(
+                code: DriverErrorCode.noDisplay,
+                message: "Lane \(laneId) has no display."
+            )
+        }
+        let started = Date()
+        let sample = try capture.frameSample(laneId: laneId, displayId: handle.displayId)
+        // A ring that is not warm yet (a new brain, a lane's ring rebuilt) asks
+        // for the whole grid even when nothing moved since this driver's last sample.
+        let changed = !sample.stale
+            && (sample.changedTiles > 0 || ((request.bool("full") ?? false) && !sample.grid.isEmpty))
+        var result: [String: JSONValue] = [
+            "laneId": .string(laneId),
+            "capturedAtMs": .double((Date().timeIntervalSince1970 * 1000).rounded()),
+            "width": .int(sample.grid.width),
+            "height": .int(sample.grid.height),
+            "tileSize": .int(FrameTileGrid.tileSize),
+            "cols": .int(sample.grid.cols),
+            "rows": .int(sample.grid.rows),
+            "changed": .bool(changed),
+            "changedTiles": .int(sample.changedTiles),
+            "source": .string(sample.source),
+            "costMs": .double((Date().timeIntervalSince(started) * 1000).rounded()),
+        ]
+        if sample.stale { result["stale"] = .bool(true) }
+        if changed {
+            result["tiles"] = .string(sample.grid.base64())
+            if sample.changedTiles > 0, let dirty = sample.dirtyRects {
+                result["dirtyRects"] = .array(dirty.prefix(FrameDirtyRects.limit).map { (rect: TileRect) -> JSONValue in
+                    .object(["x": .int(rect.x), "y": .int(rect.y), "width": .int(rect.width), "height": .int(rect.height)])
+                })
+            }
+        }
+        return result
+    }
 
     private func screenshot(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")

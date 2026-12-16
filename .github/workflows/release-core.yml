@@ -1277,6 +1277,7 @@ jobs:
         run: |
           set -euo pipefail
           arch=$([ "${{ matrix.target }}" = "darwin-arm64" ] && echo arm64 || echo x86_64)
+          ADE_CAPTURE_HELPER_ARCHS="$arch" node apps/desktop/scripts/build-capture-helper.mjs
           ADE_SIM_HELPER_ARCHS="$arch" node apps/desktop/scripts/build-sim-helper.mjs
           ADE_MEDIA_ARCHS="$arch" node apps/desktop/scripts/build-ade-media.mjs
           ADE_DESKTOP_DRIVER_ARCHS="$arch" node apps/desktop/scripts/build-mac-desktop-driver.mjs
@@ -1291,6 +1292,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          node apps/desktop/scripts/build-capture-helper-win.mjs
           node apps/desktop/scripts/build-windows-desktop-driver.mjs
           node apps/desktop/scripts/build-cli-launcher-win.mjs
           echo "ADE_REQUIRE_WINDOWS_DESKTOP_DRIVER=1" >> "$GITHUB_ENV"
@@ -1404,6 +1406,7 @@ jobs:
             grep -q '^\./native/ade-desktop-driver$' "$archive_listing"
           fi
           if [[ "$RUNNER_OS" == "macOS" ]]; then
+            grep -q '^\./native/ade-capture-helper$' "$archive_listing"
             grep -q '^\./native/ade-sim-helper$' "$archive_listing"
             grep -q '^\./native/ade-media$' "$archive_listing"
             grep -q '^\./native/ade-desktop-driver$' "$archive_listing"

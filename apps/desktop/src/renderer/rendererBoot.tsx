@@ -1,4 +1,4 @@
-import { commitBootShell } from "./lib/bootShell";
+import { commitBootShell, mountAfterBootInput } from "./lib/bootShell";
 /**
  * The renderer's startup, loaded by `main.tsx` once `window.ade` exists (the
  * Electron preload's, or the browser mock's in a Vite-only preview).
@@ -229,23 +229,25 @@ function BootCommitMark() {
   return null;
 }
 
-markBoot("render-called");
-// `reducedMotion="user"` makes every `motion` element in the tree honour the
-// OS setting without each site opting in: transform and layout animations are
-// skipped, opacity still animates, so the information arrives and only the trip
-// is dropped. Individual components can still read `usePrefersReducedMotion`
-// when they need to change what renders, not just how it moves.
-createRoot(document.getElementById("root")!).render(
-  <MotionConfig reducedMotion="user">
-    <RootWrapper>
-      <RendererErrorBoundary>
-        <App />
-        <LayerHealthyPing />
-      </RendererErrorBoundary>
-      <BootCommitMark />
-    </RootWrapper>
-  </MotionConfig>
-);
+mountAfterBootInput(() => {
+  markBoot("render-called");
+  // `reducedMotion="user"` makes every `motion` element in the tree honour the
+  // OS setting without each site opting in: transform and layout animations are
+  // skipped, opacity still animates, so the information arrives and only the trip
+  // is dropped. Individual components can still read `usePrefersReducedMotion`
+  // when they need to change what renders, not just how it moves.
+  createRoot(document.getElementById("root")!).render(
+    <MotionConfig reducedMotion="user">
+      <RootWrapper>
+        <RendererErrorBoundary>
+          <App />
+          <LayerHealthyPing />
+        </RendererErrorBoundary>
+        <BootCommitMark />
+      </RootWrapper>
+    </MotionConfig>
+  );
+});
 
 void initPerfRuntime();
 void hydrateCloudTranscriptDiskCache();

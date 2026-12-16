@@ -134,6 +134,15 @@ extension DriverRuntime {
                 return try backgroundCommand(laneId: laneId, command: "click", payload: payload)
             }
             let (element, record) = try resolve(payload: payload)
+            if payload["guardedPress"]?.boolValue == true {
+                guard let id = record.windowId,
+                      windows.ownership.owner(ofWindow: Int(id)) == laneId,
+                      accessibility.guardedPress(element, record: record) else {
+                    throw DriverError(code: DriverErrorCode.invalidArgument,
+                                      message: "Button, focus or window changed. Observe before continuing.")
+                }
+                return ["resolvedIndex": .int(record.index)]
+            }
             do {
                 try accessibility.click(element, record: record)
             } catch let error as DriverError where error.code == DriverErrorCode.invalidArgument {
