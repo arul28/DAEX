@@ -26,11 +26,14 @@ type SendState =
  */
 export function AppleExpoPhoneBar({
   laneId,
+  chatSessionId = null,
   pinRef,
   pinKey,
   hidden,
 }: {
   laneId: string | null;
+  /** The chat whose tools pane holds this bar: the phone card goes there. */
+  chatSessionId?: string | null;
   pinRef: MutableRefObject<OpenProjectBinding>;
   /** Changes when the lane's machine does: the running preview is re-read there. */
   pinKey: string;
@@ -65,7 +68,7 @@ export function AppleExpoPhoneBar({
           setSend({ kind: "idle" });
         }
         setRunning(Boolean(newest));
-        setProjectName(newest ? newest.projectDir.split(/[\\/]/).filter(Boolean).pop() ?? null : null);
+        setProjectName(newest ? newest.appName ?? newest.projectDir.split(/[\\/]/).filter(Boolean).pop() ?? null : null);
       } catch {
         // A machine that cannot answer has nothing to send; the pane says why elsewhere.
         if (!cancelled) setRunning(false);
@@ -86,7 +89,7 @@ export function AppleExpoPhoneBar({
     const key = previewKeyRef.current;
     let result: AppleExpoSendToPhoneResult;
     try {
-      result = await window.ade.iosSimulator.expoSendToPhone({ laneId, previewId: previewIdRef.current }, pinRef.current);
+      result = await window.ade.iosSimulator.expoSendToPhone({ laneId, previewId: previewIdRef.current, chatSessionId }, pinRef.current);
     } catch (error) {
       captureError(error, { level: "warning", handled: true, fingerprint: ["apple", "expo-send-to-phone"] });
       if (previewKeyRef.current === key) setSend({ kind: "refused", message: "Couldn't send it. Try again." });
@@ -98,13 +101,13 @@ export function AppleExpoPhoneBar({
 
   const name = projectName ?? "This app";
   const sentence = send.kind === "sent"
-    ? `Ready on your iPhone. Open ${BRAND.NAME} there and tap Open on this iPhone.`
+    ? (chatSessionId ? `Sent. On your iPhone, open this chat and tap Open on this iPhone.` : `Sent. In ${BRAND.NAME} on your iPhone, open this lane's tools.`)
     : send.kind === "refused"
       ? send.message
       : `Open ${name} in Expo Go on your iPhone.`;
   // What the button does, for the person who wonders (hover): no link to
   // copy, no expiry to think about up front.
-  const how = `Your iPhone gets an Open on this iPhone card in ${BRAND.NAME}. It opens the app in Expo Go, live from this Mac.`;
+  const how = `Posts an Open on this iPhone card in this chat. On your iPhone it opens ${name} in Expo Go, live from this computer.`;
 
   return (
     <div
@@ -139,10 +142,10 @@ export function AppleExpoPhoneBar({
  * The same bar where there is no simulator pane to hold it: a Windows or Linux
  * lane's iOS tool, where Metro still runs. Null with no machine to ask.
  */
-export function LaneExpoPhoneBar({ laneId, runtimePin }: { laneId: string | null; runtimePin: OpenProjectBinding | null }) {
+export function LaneExpoPhoneBar({ laneId, chatSessionId = null, runtimePin }: { laneId: string | null; chatSessionId?: string | null; runtimePin: OpenProjectBinding | null }) {
   const pin = useDeviceMachinePin(runtimePin);
   const pinRef = useRef<OpenProjectBinding | null>(pin);
   pinRef.current = pin;
   if (!pin || !laneId) return null;
-  return <AppleExpoPhoneBar laneId={laneId} pinRef={pinRef as MutableRefObject<OpenProjectBinding>} pinKey={pin.key} hidden={false} />;
+  return <AppleExpoPhoneBar laneId={laneId} chatSessionId={chatSessionId} pinRef={pinRef as MutableRefObject<OpenProjectBinding>} pinKey={pin.key} hidden={false} />;
 }

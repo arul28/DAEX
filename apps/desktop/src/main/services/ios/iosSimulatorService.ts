@@ -206,6 +206,7 @@ import { lookupAscAppRecord } from "../appStoreConnect/ascAppRecordLookup";
 import { ignoreCacheFolder } from "./cacheFolderIgnore";
 import type { AppStoreConnectCredentialHere } from "../appStoreConnect/ascProcess";
 import { checkExpoGoPhysicalCompatibility } from "../expo/expoGoPhysicalCompat";
+import { expoAppDisplayName } from "../expo/expoProjectDetect";
 import {
   discoverPhysicalDevices,
   runOnPhysicalDevice as runPhysicalDeviceFastPath,
@@ -498,7 +499,7 @@ function phonePreviewFacts(
   // or a known native build requirement should disable the phone link.
   const verified = compat !== null && (compat.likelyNeedsDevBuild || (!compat.offline && compat.projectSdk != null && compat.appStoreSdk != null));
   return {
-    projectName: projectDir ? path.basename(projectDir) : null,
+    projectName: projectDir ? expoAppDisplayName(projectDir) : null,
     sdkMajor: sdkMajor ?? compat?.projectSdk ?? null,
     compatibleWithAppStoreExpoGo: verified ? compat.compatible : null,
     mismatchReason: verified && !compat.compatible ? compat.reason : null,

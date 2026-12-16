@@ -11412,7 +11412,7 @@ const adeBridge = {
       callIosSimulatorActionOr(pin, "expoPreviewStatus", { args }, async () => ({ servers: [] })),
     /** "Send to my iPhone": publish the lane's running preview for the person's phone. The result never carries the link. */
     expoSendToPhone: (
-      args: { laneId: string; previewId?: string | null },
+      args: { laneId: string; previewId?: string | null; chatSessionId?: string | null },
       pin?: OpenProjectBinding | null,
     ): Promise<AppleExpoSendToPhoneResult> =>
       callIosSimulatorActionOr(pin, "expoSendToPhone", { args }, async () => {

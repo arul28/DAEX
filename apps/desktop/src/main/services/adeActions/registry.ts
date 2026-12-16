@@ -17,6 +17,7 @@ import {
 import { readSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
 import { codedError, encodeCodedErrorMessage, isErrnoLikeCode } from "../../../shared/codedError";
 import { LaneShareError } from "../../../../../ade-cli/src/services/sync/laneShareError";
+import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
 import type { LaneShareCaller } from "../../../shared/laneShareRights";
 import { stampedAdeVersion } from "../../../../../ade-cli/src/services/remoteMcp/remoteMcpAccount";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
@@ -6895,7 +6896,10 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
     void (async () => {
       const holder = await resolveChatHolding(chat, localChatHolding(runtime), runtime.logger);
       if (holder && typeof holder.chat.emitAdeCard === "function") {
-        await holder.chat.emitAdeCard({ sessionId: chat, card: buildApplePhoneLinkCard(link) });
+        // An Expo preview lives on this computer, which may not be the chat's
+        // (a chat that chose another Mac's simulator): the phone asks this one.
+        const card = buildApplePhoneLinkCard(link.kind === "expo_go" ? { ...link, machineKey: readLocalAccountMachineKey() } : link);
+        await holder.chat.emitAdeCard({ sessionId: chat, card });
       }
     })().catch((error) => runtime.logger.warn("apple.phone_link_card_failed", { error: getErrorMessage(error) }));
   };
@@ -6917,6 +6921,16 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       if (previewArgs?.physicalPreview === true && phone?.ready === true && laneId) {
         post(previewArgs.chatSessionId, { kind: "expo_go", laneId, appName: phone.projectName ?? null });
       }
+      return result;
+    },
+    // The person's "Send to my iPhone" in a chat's tools pane: the same card in
+    // that chat, so the phone shows it where they are looking, not only in the
+    // lane's tools drawer.
+    expoSendToPhone: async (...callArgs: Parameters<typeof sim.expoSendToPhone>) => {
+      const result = await sim.expoSendToPhone(...callArgs);
+      const sendArgs = callArgs[0] as { laneId?: string | null; chatSessionId?: string | null } | undefined;
+      const laneId = sendArgs?.laneId?.trim();
+      if (result.ready && laneId) post(sendArgs?.chatSessionId, { kind: "expo_go", laneId, appName: result.projectName ?? null });
       return result;
     },
     // Windows, Linux and Macs without a simulator turn `expo preview --phone`

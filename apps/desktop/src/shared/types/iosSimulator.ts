@@ -596,6 +596,8 @@ export type AppleExpoPreviewServer = {
   startedAt: string;
   /** Metro lists Expo Go among its runtimes; false means only a development build can open it. */
   supportsExpoGo?: boolean;
+  /** The app's own name (app.json, else package.json); absent from an older brain. */
+  appName?: string | null;
 };
 
 /** One running preview, as the phone and the desktop name it when asking for it (not secret). */

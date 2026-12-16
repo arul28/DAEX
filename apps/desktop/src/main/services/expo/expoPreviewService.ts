@@ -23,7 +23,7 @@ import type { Logger } from "../logging/logger";
 import { ensureExpoGoIosApp, ExpoGoCacheError, type ExpoGoIosApp } from "./expoGoCache";
 import { createExpoMetroService, expoChildEnv, ExpoMetroError, resolveExpoCliScript } from "./expoMetroService";
 import { resolveExpoNodeRuntime, type ExpoNodeRuntime } from "./expoNodeRuntime";
-import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
+import { detectExpoProject, EXPO_DYNAMIC_CONFIG_FILES, expoAppDisplayName, isGeneratedNativeDir, type ExpoProjectDetection } from "./expoProjectDetect";
 import { syncExpoProjectSkills } from "./expoProjectSkills";
 
 /**
@@ -675,7 +675,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
       const server = metro.get(key);
       const entry = metroLanes.get(key);
       if (!server || !entry) return [];
-      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt, supportsExpoGo: server.open.supportsExpoGo }];
+      return [{ laneId: entry.laneId, projectDir: server.projectDir, port: server.port, pid: server.pid, url: server.localUrl, startedAt: server.startedAt, supportsExpoGo: server.open.supportsExpoGo, appName: expoAppDisplayName(server.projectDir) }];
     });
   }
 

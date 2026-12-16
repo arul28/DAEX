@@ -11,13 +11,20 @@ const EXPO_PHONE_LINK_HOURS = 4;
  * its own card, so a later link never rewrites an older row.
  */
 export function buildApplePhoneLinkCard(
-  link: { kind: "install_link"; url: string; appName?: string | null } | { kind: "expo_go"; laneId: string; appName?: string | null },
+  link:
+    | { kind: "install_link"; url: string; appName?: string | null }
+    | { kind: "expo_go"; laneId: string; appName?: string | null; machineKey?: string | null },
   now: Date = new Date(),
 ): AdeCardPayload {
   const app = link.appName?.trim() || "Your app";
   const phoneLink: AdeCardPhoneLink = link.kind === "install_link"
     ? { kind: "install_link", url: link.url, expiresAt: null }
-    : { kind: "expo_go", laneId: link.laneId, expiresAt: new Date(now.getTime() + EXPO_PHONE_LINK_HOURS * 3_600_000).toISOString() };
+    : {
+      kind: "expo_go",
+      laneId: link.laneId,
+      expiresAt: new Date(now.getTime() + EXPO_PHONE_LINK_HOURS * 3_600_000).toISOString(),
+      ...(link.machineKey ? { machineKey: link.machineKey } : {}),
+    };
   return {
     cardId: `apple-phone-link:${link.kind}:${randomUUID()}`,
     variant: "apple_phone_link",

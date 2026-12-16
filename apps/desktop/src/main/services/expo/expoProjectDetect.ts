@@ -209,3 +209,23 @@ export async function detectExpoProject(projectDir: string): Promise<ExpoProject
   if (!result.likelyNeedsDevBuild) reasons.push("Nothing here needs native code beyond Expo Go.");
   return result;
 }
+
+/**
+ * The app's own name for a person to read: `expo.name` from app.json, else the
+ * package name, else the folder. A folder alone misleads: an app synced to
+ * another Mac lives in a DAEX folder named `files`.
+ */
+export function expoAppDisplayName(projectDir: string): string {
+  const read = (file: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(path.join(projectDir, file), "utf8"));
+      return parsed && typeof parsed === "object" ? parsed as Record<string, unknown> : null;
+    } catch {
+      return null;
+    }
+  };
+  const text = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value.trim() : null);
+  const app = read("app.json");
+  const expo = app && typeof app.expo === "object" && app.expo ? app.expo as Record<string, unknown> : null;
+  return text(expo?.name) ?? text(app?.name) ?? text(read("package.json")?.name) ?? path.basename(projectDir);
+}

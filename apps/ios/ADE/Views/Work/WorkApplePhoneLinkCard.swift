@@ -17,12 +17,15 @@ struct WorkApplePhoneLink: Hashable {
 
   let target: Target
   let expiresAt: Date?
+  /// The computer running an Expo preview when it isn't the chat's (a chat
+  /// that chose another Mac's simulator). A tap asks that computer.
+  var machineKey: String? = nil
 
   static let variant = "apple_phone_link"
 
   var isExpoGo: Bool { if case .expoGo = target { return true } else { return false } }
 
-  init?(kind: String?, url: String?, laneId: String?, expiresAt: String?) {
+  init?(kind: String?, url: String?, laneId: String?, expiresAt: String?, machineKey: String? = nil) {
     switch kind {
     case "install_link":
       guard let raw = url?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -38,11 +41,13 @@ struct WorkApplePhoneLink: Hashable {
       return nil
     }
     self.expiresAt = expiresAt.flatMap(Self.date)
+    let machine = machineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    self.machineKey = machine.isEmpty ? nil : machine
   }
 
   init?(_ raw: [String: Any]?) {
     guard let raw else { return nil }
-    self.init(kind: raw["kind"] as? String, url: raw["url"] as? String, laneId: raw["laneId"] as? String, expiresAt: raw["expiresAt"] as? String)
+    self.init(kind: raw["kind"] as? String, url: raw["url"] as? String, laneId: raw["laneId"] as? String, expiresAt: raw["expiresAt"] as? String, machineKey: raw["machineKey"] as? String)
   }
 
   private static func date(_ text: String) -> Date? {
@@ -162,11 +167,15 @@ struct WorkApplePhoneLinkCard: View {
     }
   }
 
-  /// A chat another computer serves: its lane is that computer's, never a
-  /// lane of the focused computer with the same id.
+  /// The computer running the preview when the card names it, else the chat's:
+  /// a chat another computer serves has that computer's lane, never a lane of
+  /// the focused computer with the same id.
   private func routedLaneId(_ laneId: String) -> String {
-    guard let sessionId, let machineKey = SyncService.shared?.remoteChatMachineKey(sessionId: sessionId) else { return laneId }
     if workParseRemoteLaneId(laneId) != nil { return laneId }
+    if let machineKey = link.machineKey {
+      return machineKey == SyncService.shared?.focusedMachineKey ? laneId : workRemoteLaneId(machineKey: machineKey, laneId: laneId)
+    }
+    guard let sessionId, let machineKey = SyncService.shared?.remoteChatMachineKey(sessionId: sessionId) else { return laneId }
     return workRemoteLaneId(machineKey: machineKey, laneId: laneId)
   }
 
