@@ -88,6 +88,7 @@ const SECRET_EXACT = ["apikey", "api_key", "pairingpin", "pairing_pin", "pin"] a
 /** Channels whose positional arguments are themselves raw secrets (e.g. a bare PIN string). */
 const IPC_REDACT_ALL_ARGS_CHANNELS: ReadonlySet<string> = new Set([
   IPC.syncSetPin,
+  IPC.transcriptionPreview,
 ]);
 
 export function shouldRedactIpcKey(key: string | undefined): boolean {
@@ -136,7 +137,7 @@ export function redactIpcResultForChannel(channel: string, result: unknown): unk
     const record = result as Record<string, unknown>;
     return "pin" in record ? { ...record, pin: "[redacted]" } : record;
   }
-  if (channel === IPC.transcriptionTranscribe) {
+  if (channel === IPC.transcriptionTranscribe || channel === IPC.transcriptionPreview) {
     if (!result || typeof result !== "object" || Array.isArray(result)) return "[redacted]";
     return {
       ...(result as Record<string, unknown>),

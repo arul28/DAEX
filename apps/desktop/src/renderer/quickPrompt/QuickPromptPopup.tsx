@@ -1,3 +1,4 @@
+import { globalVoiceRecorder } from "../services/globalVoiceRecorder";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HashRouter } from "react-router-dom";
 import { AppearanceRoot } from "../components/app/AppearanceRoot";
@@ -893,6 +894,7 @@ function NoProjectPlate({ onOpen }: { onOpen: () => void }) {
 
 /** The pop-up's page: the appearance every DAEX page shares, a router for the box, and the confirm dialogs. */
 export function QuickPromptPopupApp() {
+  useEffect(() => globalVoiceRecorder.connect(), []);
   return (
     <AppearanceRoot>
       <HashRouter>

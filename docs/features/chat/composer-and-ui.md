@@ -467,11 +467,18 @@ by itself.
 
 ### Voice
 
-- **Dictation:** `globalVoiceRecorder` records 16 kHz mono, transcribes locally
-  (bundled `transcribe-cli` + Parakeet model), inserts at the caret and copies.
-  Text arrives only when the recording finishes, so Enter while recording
-  finishes it into the box and sends nothing; Enter while it transcribes sends
-  once the transcript lands in that box, and not at all when no text arrives.
+- **Dictation** starts capturing 16 kHz mono audio on mic press. The composer
+  shows a live preview once audio arrives. A warm local Parakeet Ultra worker
+  decodes overlapping previews. Done transcribes the complete recording so a
+  pause or a mid-word split cannot change the final wording. A complete preview
+  followed only by digital silence can be reused. Older binaries still work on Done.
+  Enter finishes into the original draft and copies the result. A second Enter
+  during finishing sends only if the text lands in that composer. Escape or Cancel
+  leaves the draft unchanged. Recording stops automatically at five minutes.
+- While you work elsewhere, the top bar and macOS menu bar let you return,
+  finish or discard. Only status and controls travel between windows on the
+  same computer. Closing the recording window ends capture. If the original
+  chat pane is gone, the text goes to its saved draft when available.
 - **Voice conversation:** see [Voice conversations](#voice-conversations).
 
 ### Toolbar controls

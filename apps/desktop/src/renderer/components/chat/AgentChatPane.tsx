@@ -4666,6 +4666,7 @@ function readLatestComposerDraftSnapshot(
  */
 const UNSENT_TEXT_RESTORED_EVENT = "ade:chat-unsent-text-restored";
 type UnsentTextRestoredDetail = {
+  appendDictation?: boolean;
   storageKey: string;
   /** The words put back; their `[Image #k]` tokens number `attachments`. */
   text: string;
@@ -15494,6 +15495,32 @@ function AgentChatPaneContent({
       },
     }));
   }, [initialNativeControls]);
+  // Keep the key captured on mic-down even when this pane moves to another
+  // machine/chat. Merge into the newest draft without replacing attachments.
+  const saveDictationDraft = useCallback((text: string) => {
+    flushPendingComposerDraftWrite();
+    const stored = readComposerDraftSnapshot(composerDraftStorageKeyValue, initialNativeControls);
+    const remembered = draftsPerSessionRef.current.get(companionStateKey);
+    // A failed storage write can leave the latest edits and files only in memory.
+    const saved = remembered && (!stored || rememberedDraftIsNewer(remembered, stored))
+      ? normalizeStoredComposerDraft({ ...stored, ...remembered }, initialNativeControls)
+      : stored ?? normalizeStoredComposerDraft({ text: "" }, initialNativeControls);
+    if (!saved) return false;
+    const next = saved.text + (saved.text && !/\s$/.test(saved.text) ? " " : "") + text;
+    const updatedAt = new Date().toISOString();
+    const written = writeComposerDraftSnapshot(composerDraftStorageKeyValue, {
+      ...saved, text: next, restoredFor: undefined, updatedAt,
+    });
+    rememberDraftText(draftsPerSessionRef.current, companionStateKey, next, updatedAt);
+    window.dispatchEvent(new CustomEvent<UnsentTextRestoredDetail>(UNSENT_TEXT_RESTORED_EVENT, {
+      detail: {
+        storageKey: composerDraftStorageKeyValue, text, appendDictation: true,
+        attachments: [], attachmentDraftIds: [], contextAttachments: [],
+      },
+    }));
+    return written;
+  }, [companionStateKey, composerDraftStorageKeyValue, flushPendingComposerDraftWrite, initialNativeControls]);
+
   useEffect(() => {
     const onRestored = (event: Event) => {
       const detail = (event as CustomEvent<UnsentTextRestoredDetail>).detail;
@@ -15504,7 +15531,9 @@ function AgentChatPaneContent({
         text: detail.text ?? "",
         attachments: detail.attachments ?? [],
         attachmentDraftIds: detail.attachmentDraftIds ?? [],
-        combine: (current, restoredText) => (current.trim().length || !restoredText ? current : restoredText),
+        combine: (current, restoredText) => detail.appendDictation
+          ? (current.trim() ? current.trimEnd() + " " + restoredText : restoredText)
+          : (current.trim().length || !restoredText ? current : restoredText),
       });
       if (detail.contextAttachments?.length) {
         setContextAttachments((current) => mergeChatContextAttachments(current, detail.contextAttachments!));
@@ -26537,6 +26566,8 @@ function AgentChatPaneContent({
 
   const composerElement = (
       <LiveDraftComposer
+            dictationDraftKey={composerDraftStorageKeyValue}
+            saveDictationDraft={saveDictationDraft}
             draftStore={draftStore}
             scheduledSendContext={scheduledSendContext}
             caretToEndRequest={composerCaretToEndRequest}

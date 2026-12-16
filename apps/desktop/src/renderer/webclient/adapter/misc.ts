@@ -1557,11 +1557,26 @@ function createTranscriptionNamespace(): AdeNamespace<"transcription"> {
   };
   return {
     transcribe: async () => ({ raw: "", cleaned: "" }),
+    prepare: () => {},
+    preview: async () => ({ raw: "", cleaned: "" }),
     status: async () => status,
     downloadModel: async () => status,
     onModelDownloadProgress: () => () => {},
     requestMicAccess: async () => ({ status: "unknown" }),
-  } as AdeNamespace<"transcription">;
+    claimCapture: async () => false,
+    updateCapture: () => {},
+    onCaptureState: (listener) => {
+      let active = true;
+      queueMicrotask(() => {
+        if (active) listener(null);
+      });
+      return () => {
+        active = false;
+      };
+    },
+    controlCapture: () => {},
+    onCaptureControl: () => () => {},
+  };
 }
 
 function createTestStubs(): Record<string, unknown> {

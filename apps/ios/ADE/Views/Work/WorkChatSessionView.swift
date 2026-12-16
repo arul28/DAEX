@@ -4658,7 +4658,10 @@ private struct WorkChatComposerDraftInput: View {
   @StateObject private var draftState = WorkChatComposerDraftState()
   @StateObject private var suggestionController = WorkComposerSuggestionController()
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
-  @State private var isDictating = false
+  @EnvironmentObject private var dictationController: DictationController
+  private var isDictating: Bool {
+    dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
+  }
   @State private var inputAttachments: [WorkChatInputAttachment] = []
   /// Set by a tap on an image or file pill; the tray opens that preview.
   @State private var attachmentPreviewRequest: UUID?
@@ -5636,8 +5639,7 @@ private struct WorkChatComposerDraftInput: View {
       draft: $draftState.text,
       coordinator: dictationCoordinator,
       targetId: dictationTargetId,
-      showsIdleButton: false,
-      onRecordingChange: { isDictating = $0 }
+      showsIdleButton: false
     )
     .frame(maxWidth: isDictating ? .infinity : nil)
   }

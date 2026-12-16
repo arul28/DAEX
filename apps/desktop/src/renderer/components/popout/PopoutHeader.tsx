@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { ArrowLineDownLeft, Minus, X } from "@phosphor-icons/react";
 import { POPOUT_COPY } from "../../../shared/popout";
+import { GlobalVoiceCaptureIndicator } from "../voice/GlobalVoiceCaptureIndicator";
 import { PopoutBar, type PopoutBarParts } from "./PopoutBar";
 import type { PopoutFrame } from "./popoutChats";
 
@@ -30,6 +31,7 @@ export function PopoutHeader({ frame, title, status, leading, bar, children }: {
         {status ? <span className="ade-popout-status">{status}</span> : null}
       </div>
       <div className="ade-popout-actions">
+        <GlobalVoiceCaptureIndicator />
         {children}
         <button
           type="button"
