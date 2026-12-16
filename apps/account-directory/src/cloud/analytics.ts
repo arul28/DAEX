@@ -226,6 +226,10 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
  * - `github_claimed`: this account's GitHub account now holds its free plan.
  * - `card_unlock_started`: the person opened the card page (no charge) for a too-new GitHub account.
  * - `card_unlocked`: a card saved with no charge unlocked a too-new GitHub account.
+ * - `card_refused`: the card was saved, but it already unlocked another account or is blocked.
+ * - `card_unlock_incomplete`: the card page was left, or its bank check failed, with no card saved (seen by the
+ *   Stripe backstop, an hour or more later; dated when the page opened).
+ * - `card_unlock_not_succeeded`: the card page finished, but Stripe didn't save the card.
  * Free's Small with sponsored cards (`sponsoredSmall.ts`), counted only when a Small computer's rate moved:
  * - `small_lapsed`: its yes had no US look for 7 days, so its Small computers went on credits (the minute
  *   tick, or a switch or test-plan change that re-rated them).
@@ -236,6 +240,7 @@ export function captureCloudReferral(env: CloudEnv, waitUntil: CloudWaitUntil, u
 export type CloudFreePlanStep =
   | "claimed" | "restored" | "refused" | "id_unreadable" | "unclaimed_use"
   | "github_missing" | "github_too_new" | "github_used" | "github_check_failed" | "github_released" | "github_claimed" | "card_unlock_started" | "card_unlocked"
+  | "card_refused" | "card_unlock_incomplete" | "card_unlock_not_succeeded"
   | "small_lapsed" | "small_restored";
 
 /** One `ade_cloud_free_plan` per account, step and day. The computer's id is never sent. */

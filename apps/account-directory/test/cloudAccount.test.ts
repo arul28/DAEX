@@ -42,6 +42,7 @@ import { createComputer, forkComputer, handleCloudRequest, macTimedWake } from "
 import { runCloudWakes } from "../src/cloudWake";
 import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
 import { runAccountErasureRepeats } from "../src/accountErasure";
+import { retryGithubChecks } from "../src/cloud/freePlanGithub";
 import { runStripeBackstop } from "../src/cloud/stripeBackstop";
 import { handleAccountSelfDeleteRequest, type AccountSelfDeleteEnv } from "../src/accountSelfDelete";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../src/directory";
@@ -3390,6 +3391,56 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(githubClaims()).toContainEqual({ github_user_id: 506, user_id: OTHER });
   });
 
+  it("a Clerk GitHub id skips GitHub's age check only when a stored older-than-30-days account has the same or a higher id; a failed check clears from the cron", async () => {
+    withGithub();
+    harness.env.CLERK_SECRET_KEY = "sk_test_clerk";
+    const clerkIds = new Map<string, number>();
+    const inner = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (!url.startsWith(`${CLERK}/users/`)) return inner(input, init);
+      const id = decodeURIComponent(url.slice(`${CLERK}/users/`.length));
+      return Response.json({ id, external_accounts: [{ provider: "oauth_github", provider_user_id: String(clerkIds.get(id)), username: "gh", verification: { status: "verified" } }] });
+    });
+    const storeAge = (githubUserId: number, ageMs: number) =>
+      harness.exec("insert into github_account_ages (github_user_id, github_created_at, checked_at, failures) values (?, ?, ?, 0)", githubUserId, clock - ageMs, clock);
+    const rateLimited = () => new Response("{}", { status: 403, headers: { "x-ratelimit-remaining": "0" } });
+    const signUp = async (user: string, githubUserId: number) => {
+      seedAccount(harness, user);
+      clerkIds.set(user, githubUserId);
+      githubCalls = 0;
+      githubUser.push(rateLimited);
+      const state = (await stateOf(user)).freePlan?.github?.state;
+      githubUser.length = 0;
+      return [state, Number(included(user)) > 0, githubCalls];
+    };
+
+    // The newest account known to be old enough, and one a moment too young just above it.
+    storeAge(1_000, 30 * DAY);
+    storeAge(2_000, 30 * DAY - 1);
+    expect(await signUp(OWNER, 999)).toEqual(["ok", true, 0]);
+    expect(githubClaims()).toEqual([{ github_user_id: 999, user_id: OWNER }]);
+    // Nothing inferred is stored, so it can never prove the next id.
+    expect(harness.row("select count(*) as n from github_account_ages where github_user_id = 999").n).toBe(0);
+    // An id above it proves nothing: GitHub is asked, and no answer grants nothing.
+    expect(await signUp(OTHER, 1_001)).toEqual(["checking", false, 1]);
+    // One odd row (a high id with an old date) never opens the rule for an id that has a newer account below it.
+    storeAge(9_000, 400 * DAY);
+    expect(await signUp(NEWCOMER, 2_001)).toEqual(["checking", false, 1]);
+
+    // With nobody coming back, the cron settles the waiting ones once their age is provable or GitHub answers.
+    harness.exec("delete from github_account_ages where github_user_id in (2000, 9000)");
+    storeAge(1_500, 31 * DAY);
+    clock += MINUTE;
+    githubUser.push(() => Response.json({ id: 2_001, login: "gh", created_at: new Date(clock - 2 * DAY).toISOString() }));
+    const cronAt = Date.UTC(2026, 11, 2, 15, 1);
+    await retryGithubChecks(harness.env, cronAt + MINUTE, () => undefined);
+    expect(included(OTHER)).toBe(0);
+    await retryGithubChecks(harness.env, cronAt, () => undefined);
+    expect([included(OTHER), included(NEWCOMER)]).toEqual([50_000, 0]);
+    expect(harness.row("select free_github_hold from cloud_accounts where user_id = ?", NEWCOMER).free_github_hold).toBe("github_too_new");
+  });
+
   /** Stripe's signed webhook, as the billing tests send it. */
   async function stripeWebhook(event: Row): Promise<Response> {
     const body = JSON.stringify(event);
@@ -3449,6 +3500,84 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_card_1", user_id: OWNER }]);
     expect(providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).map((call) => String(call.body?.subject)).filter((subject) => /used again/.test(subject)))
       .toEqual(["DAEX Cloud: a card was used again for free credits"]);
+  });
+
+  it("a card page whose completion never came: the backstop unlocks it once, refuses a card another account used once, and the late webhook changes nothing", async () => {
+    Object.assign(harness.env, { RESEND_API_KEY: "resend-key", CLERK_SECRET_KEY: "sk_test_clerk", CLOUD_ALERT_EMAIL: "owner@example.test" });
+    withGithub();
+    const inner = globalThis.fetch;
+    const sessions: Row[] = [];
+    const intents: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith(`${CLERK}/users/`)) {
+        return Response.json({ id: url.split("/").pop(), primary_email_address_id: "e1", email_addresses: [{ id: "e1", email_address: "person@mail.test" }] });
+      }
+      const listed = /\/v1\/checkout\/sessions\?customer=([^&]+)/.exec(url);
+      if (listed) return Response.json({ data: sessions.filter((session) => session.customer === listed[1]) });
+      const intent = /\/v1\/setup_intents\/([^?]+)/.exec(url)?.[1];
+      if (intent) {
+        intents.push(intent);
+        return Response.json({ id: intent, status: "succeeded", payment_method: { id: `pm_${intent}`, card: { fingerprint: "fp_shared" } } });
+      }
+      return inner(input, init);
+    });
+    const open = async (user: string, customer: string, githubUserId: number) => {
+      seedAccount(harness, user, { stripe_customer_id: customer });
+      await connectGithub(user, githubUserId, 10);
+      expect((await stateOf(user)).freePlan?.github?.state).toBe("too_new");
+      harness.net.once.push(
+        { match: new RegExp(`GET .*/customers/${customer}/payment_methods`), reply: harness.net.reply({ data: [] }) },
+        { match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ id: `cs_${user}`, url: "https://checkout.stripe.test/setup" }) },
+      );
+      expect((await harness.send(user, "POST", "/cloud/billing/free-unlock", {})).status).toBe(200);
+      const session = {
+        id: `cs_${user}`, object: "checkout.session", mode: "setup", status: "complete", customer, setup_intent: { id: `seti_${user}`, status: "succeeded" },
+        created: Math.floor(clock / 1000), client_reference_id: user, metadata: { ade_user_id: user, ade_purpose: "free_unlock" },
+      };
+      sessions.push(session);
+      return session;
+    };
+    const unlockedAt = (user: string) => harness.row("select free_card_unlocked_at from cloud_accounts where user_id = ?", user).free_card_unlocked_at;
+    const emailsTo = (pattern: RegExp) => providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).filter((call) => pattern.test(String(call.body?.subject))).length;
+
+    const mine = await open(OWNER, "cus_1", 77);
+    // Another account's session on the same customer is never this account's.
+    sessions.unshift({ ...mine, id: "cs_foreign", setup_intent: "seti_foreign", client_reference_id: OTHER, metadata: { ade_user_id: OTHER, ade_purpose: "free_unlock" } });
+    await runStripeBackstop(harness.env, clock, () => undefined);
+    expect(unlockedAt(OWNER)).toBeNull();
+    clock += HOUR;
+    await runStripeBackstop(harness.env, clock, () => undefined);
+    const first = clock;
+    expect([unlockedAt(OWNER), included(), githubClaims(), intents]).toEqual([first, 50_000, [{ github_user_id: 77, user_id: OWNER }], [`seti_${OWNER}`]]);
+    clock += MINUTE;
+    expect((await stripeWebhook({ id: "evt_late", type: "checkout.session.completed", data: { object: mine } })).status).toBe(200);
+    expect(unlockedAt(OWNER)).toBe(first);
+
+    // The same card on a second account, again with no webhook: refused through every look, told once the email goes out.
+    const reused = await open(OTHER, "cus_2", 88);
+    const delivering = globalThis.fetch;
+    let lostEmails = 0;
+    const refusalKeys = new Set<string | null>();
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const refusal = String(init?.body).includes("didn't unlock");
+      if (refusal) refusalKeys.add(new Headers(init?.headers).get("idempotency-key"));
+      if (refusal && lostEmails === 0) {
+        lostEmails += 1;
+        return new Response("{}", { status: 503 });
+      }
+      return delivering(input, init);
+    });
+    for (let look = 0; look < 3; look += 1) {
+      clock += 3 * HOUR;
+      await runStripeBackstop(harness.env, clock, () => undefined);
+    }
+    expect((await stripeWebhook({ id: "evt_late_reuse", type: "checkout.session.completed", data: { object: reused } })).status).toBe(200);
+    expect([unlockedAt(OTHER), included(OTHER)]).toEqual([null, 0]);
+    expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_shared", user_id: OWNER }]);
+    expect([lostEmails, emailsTo(/didn't unlock/), emailsTo(/used again/)]).toEqual([1, 1, 1]);
+    // Both tries under one key, so Resend delivers one even when only its answer was lost.
+    expect([...refusalKeys]).toEqual([expect.stringMatching(/^free_unlock_refused:/)]);
   });
 
   it("the owner's block: only the owner token reaches it; it cuts off, stops and cancels the account, and puts its GitHub account and saved card on the block list until unblocked", async () => {
