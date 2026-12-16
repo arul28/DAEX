@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HashRouter } from "react-router-dom";
 import { APP_WILL_QUIT_EVENT } from "../../shared/appWillQuit";
-import { POPOUT_BAR_SIZE, POPOUT_COPY, type PopoutTarget, type PopoutWindowState } from "../../shared/popout";
+import { POPOUT_BAR_SIZE, POPOUT_COPY, popoutDockOpen, type PopoutTarget, type PopoutWindowState } from "../../shared/popout";
 import { POPOUT_ROUTE_HASH } from "../../shared/popoutRoute";
 import type { QuickPromptOpenInMain } from "../../shared/quickPrompt";
 import type { OpenProjectBinding, ProjectInfo } from "../../shared/types";
+import { WORK_TOOL_SHOW_SURFACES } from "../../shared/types/workToolShow";
 import { AppearanceRoot } from "../components/app/AppearanceRoot";
 import { ToastStack } from "../components/app/toast/ToastStack";
 import { showToast } from "../components/app/toast/toastStore";
@@ -18,6 +19,7 @@ import { personalChatsMachineTargetKey } from "../components/personalChats/perso
 import { usePersonalChatPaneScope } from "../components/personalChats/usePersonalChatPaneScope";
 import { DialogHost } from "../components/ui/dialog/confirm";
 import { useAccountSettingsSync } from "../lib/useAccountSettingsSync";
+import { useWorkToolShowHandler } from "../lib/workToolShowRequests";
 import { RouteForwarder, applyStoredZoom, applyWindowSession, nextFrame } from "../quickPrompt/windowWithoutShell";
 import { reloadSavedUserPreferences, useAppStore } from "../state/appStore";
 
@@ -126,12 +128,18 @@ function ChatFrame({ title, status, children }: { title: string; status: string 
   );
 }
 
+/** A tool that a card of the chat opens (Take over, Open) has its pane only in DAEX, next to that chat. */
+function useToolsInMain(target: Exclude<PopoutTarget, { kind: "scout" }>): void {
+  useWorkToolShowHandler(target.sessionId, WORK_TOOL_SHOW_SURFACES, async () => (await openInMain(popoutDockOpen(target)) ? "opened" : "declined"));
+}
+
 function statusOf(live: { awaitingInput: boolean; turnActive: boolean }): string | null {
   return live.awaitingInput ? "Needs you" : live.turnActive ? "Working" : null;
 }
 
 function ProjectChat({ target }: { target: Extract<PopoutTarget, { kind: "chat" }> }) {
   const live = useCtoLiveState(target.sessionId, target.pin, true);
+  useToolsInMain(target);
   const [title, onTitle] = useState(target.title);
   const host = useMemo(() => ({ target, onTitle }), [target]);
   return (
@@ -150,6 +158,7 @@ function ProjectChat({ target }: { target: Extract<PopoutTarget, { kind: "chat" 
 }
 
 function PersonalChat({ target }: { target: Extract<PopoutTarget, { kind: "personal" }> }) {
+  useToolsInMain(target);
   const { chatScope, availableModelIds } = usePersonalChatPaneScope(personalChatsMachineTargetKey(target.machineId), {
     machineId: target.machineId,
     machineName: target.machineName,

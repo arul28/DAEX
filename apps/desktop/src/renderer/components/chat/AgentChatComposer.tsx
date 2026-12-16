@@ -1669,8 +1669,8 @@ function ComposerOverflowMenu({
                   <button
                     key={item.id}
                     type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={Boolean(item.active)}
+                    role={item.active === undefined ? "menuitem" : "menuitemcheckbox"}
+                    aria-checked={item.active}
                     aria-haspopup={item.opensMenu ? "menu" : undefined}
                     aria-expanded={item.opensMenu ? Boolean(item.expanded) : undefined}
                     disabled={item.disabled}

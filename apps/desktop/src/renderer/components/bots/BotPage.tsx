@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { GearSix, SidebarSimple } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { getAppDefaultModelDescriptor, getModelById, resolveChatProviderForDescriptor } from "../../../shared/modelRegistry";
@@ -27,6 +27,7 @@ import { BotCloudLaunchStrip } from "./BotCloudLaunchStrip";
 import { BotReadFailed } from "./BotReadFailed";
 import { botPath } from "./BotsPage";
 import { noteBotPageOpen } from "../../hooks/useBotAttention";
+import { useDocumentVisible } from "../../lib/useDocumentVisible";
 import { registerBotCaptureTarget } from "./botCaptureTarget";
 import { rememberAdeCloudChatAddress } from "../../state/adeCloudChatQueue";
 import { ToolHoldPinContext } from "../terminals/toolHoldUi";
@@ -209,7 +210,9 @@ function BotPageBody({
   // The collapsed bar shows no reply, so it reads none.
   const frame = usePopoutFrame();
   const scoutWindow = useScoutWindow(bot, home);
-  const repliesHidden = frame?.size === "bar";
+  // Nor does a page behind it, in a window of DAEX that is out of the way.
+  const pageVisible = useDocumentVisible();
+  const repliesHidden = frame?.size === "bar" || !pageVisible;
   useEffect(() => {
     if (!repliesHidden) markBotRead(botId);
   }, [botId, lastReplySeq, repliesHidden]);
@@ -397,12 +400,25 @@ function BotPageBody({
   }, []);
   // A hand-off card's Take over opens the Computer tab, where the held tool's
   // pane comes up with its bar. Only for a live home: a resting one never wakes.
-  // The Scout's own window has no panel: the page in the main window answers there.
-  useWorkToolShowHandler(home.live && !frame ? liveSessionId : null, BOT_SHOW_SURFACES, () => {
+  // The Scout's own window has no panel, so a window of DAEX shows it (`RouteForwarder`).
+  const showComputer = useCallback(() => {
+    if (frame) {
+      navigate(`${botPath(botId)}?panel=computer`);
+      return;
+    }
     setPanelTab("computer");
     setPanelOpen(true);
+  }, [botId, frame, navigate, setPanelOpen]);
+  useWorkToolShowHandler(home.live ? liveSessionId : null, BOT_SHOW_SURFACES, () => {
+    showComputer();
     return "opened";
   });
+  const location = useLocation();
+  useEffect(() => {
+    if (frame || new URLSearchParams(location.search).get("panel") !== "computer") return;
+    showComputer();
+    navigate(location.pathname, { replace: true });
+  }, [frame, location.pathname, location.search, navigate, showComputer]);
   const docked = pageWidth === 0 || pageWidth >= CTO_PANEL_DOCK_MIN_WIDTH;
   // A scout with no home still gets the panel: its Computer tab is where it is given one (Move).
   const panelAvailable = !settings && !frame;
@@ -438,7 +454,7 @@ function BotPageBody({
           avatar="idle"
           status="No home yet"
           statusHint={`Choose the computer this ${BRAND.BOT_NOUN} lives on.`}
-          action={{ label: "Choose a computer", onClick: () => { setPanelTab("computer"); setPanelOpen(true); frame?.dock(); } }}
+          action={{ label: "Choose a computer", onClick: showComputer }}
         />
       );
     }

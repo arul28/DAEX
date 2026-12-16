@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { CaretDown, Monitor } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
 import { SCREEN_CONTROL_MODES, screenControlShownMode, type ScreenControlMode, type ScreenControlState } from "../../../shared/types/screenControl";
@@ -10,8 +10,14 @@ import "./screenControl.css";
 export function ScreenControlModes({ state, onPick }: { state: ScreenControlState | null; onPick: (mode: ScreenControlMode) => void }) {
   const shown = screenControlShownMode(state);
   const listRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    listRef.current?.querySelector<HTMLElement>("[aria-checked='true']")?.focus({ preventScroll: true });
+  // The list takes the keyboard, and gives it back to what opened it.
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const opener = document.activeElement;
+    list?.querySelector<HTMLElement>("[aria-checked='true']")?.focus({ preventScroll: true });
+    return () => {
+      if (list?.contains(document.activeElement) && opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
   }, []);
   const line = screenPhaseLine(state);
   return (

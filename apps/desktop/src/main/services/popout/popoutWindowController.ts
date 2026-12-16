@@ -76,6 +76,8 @@ type Entry = {
   barHeight: number;
   /** DAEX's windows go out of the way once this one is on screen, so the person never has neither. */
   tuckWhenShown: boolean;
+  /** The person asked for it, also after it began to open by itself. */
+  focusWhenShown: boolean;
 };
 
 const EDGE = 16;
@@ -171,6 +173,7 @@ export function createPopoutController(deps: PopoutControllerDeps) {
     const held = entries.get(key);
     if (held && !held.handle.isDestroyed()) {
       if (held.shown) held.handle.show({ focus: options.focus !== false });
+      else if (options.focus !== false) held.focusWhenShown = true;
       if (options.tuck) {
         if (held.shown) tuck();
         else held.tuckWhenShown = true;
@@ -182,6 +185,7 @@ export function createPopoutController(deps: PopoutControllerDeps) {
     const entry: Entry = {
       key, target, size: "chat", zoom, shown: false, chatBounds: null, barHeight: POPOUT_BAR_SIZE.height,
       tuckWhenShown: options.tuck === true,
+      focusWhenShown: options.focus !== false,
       handle: null as never,
     };
     entry.handle = deps.create(target, bounds, sizeLimits("chat", zoom, entry.barHeight), {
@@ -196,7 +200,7 @@ export function createPopoutController(deps: PopoutControllerDeps) {
           place(entry, keepInside({ x: now.x + now.width - width, y: now.y + now.height - height, width, height }, deps.workArea(now)));
         }
         entry.shown = true;
-        entry.handle.show({ focus: options.focus !== false });
+        entry.handle.show({ focus: entry.focusWhenShown });
         if (entry.tuckWhenShown) tuck();
         entry.tuckWhenShown = false;
       },

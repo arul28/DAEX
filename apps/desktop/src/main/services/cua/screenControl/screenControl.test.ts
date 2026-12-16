@@ -18,6 +18,8 @@ let off: Set<BotId>;
 let folders: string[];
 /** What the person does while the native processes start. */
 let whileStarting: (() => void) | null;
+/** What happens once the new session is there, before its start ends. */
+let whileArming: (() => void) | null;
 
 function build(): ScreenControl {
   return createScreenControl({
@@ -38,7 +40,9 @@ function build(): ScreenControl {
       return {
         folder,
         brake: (command) => {
-          if (command.type === "arm") setImmediate(() => handlers.onEvent({ type: "armed", epoch: command.epoch, idleMs: 60_000 }));
+          if (command.type !== "arm") return;
+          whileArming?.();
+          setImmediate(() => handlers.onEvent({ type: "armed", epoch: command.epoch, idleMs: 60_000 }));
         },
         stage: () => undefined,
         ask: async () => ({ ok: true }),
@@ -57,6 +61,7 @@ beforeEach(() => {
   off = new Set();
   folders = [];
   whileStarting = null;
+  whileArming = null;
   control = build();
 });
 afterEach(() => {
@@ -102,9 +107,14 @@ describe("the person's pick of screen control", () => {
   it("holds a start of the Scout's own to a pick made while it starts", async () => {
     control.service.noteTurnStarted(CHAT);
     whileStarting = () => void set("teach");
+    let acted: Promise<unknown> | null = null;
+    whileArming = () => {
+      if (session() === "drive") acted ??= control.service.input(call, { op: "press", key: "Enter" }).catch(String);
+    };
     await expect(control.service.start(call, { mode: "drive" })).rejects.toThrow("copilot_cancelled");
     expect(session()).not.toBe("drive");
     await vi.waitFor(() => expect(session()).toBe("teach"));
+    expect(await acted).toContain("set screen control to teach");
   });
 
   it("starts nothing for a turn that another computer asked for", async () => {

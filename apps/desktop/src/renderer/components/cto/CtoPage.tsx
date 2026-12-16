@@ -805,7 +805,8 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       : null),
     [ctoDisplayName, ctoPin, ctoSessionId, primaryLaneId, threadProvider],
   );
-  const scoutWindow = useScoutWindow(ctoBot, useBotHome(ctoBot, active), threadTarget);
+  // Its own window opens its chat at once, so it waits for the model pick too.
+  const scoutWindow = useScoutWindow(needsModelPick ? null : ctoBot, useBotHome(ctoBot, active), needsModelPick ? null : threadTarget);
   const ctoAttentionWaiting = useAppStore((state) => state.ctoAttention.awaitingInput);
   const awaitingInput = live.awaitingInput || ctoAttentionWaiting;
   const offline = ctoHome.status === "offline";
@@ -1111,7 +1112,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           panelOpen={panelShown}
           settingsOpen={settingsVisible}
           controlsDisabled={!homeReady}
-          controls={<ScoutHeaderControls scout={scoutWindow} hasScout={ctoBot != null} />}
+          controls={<ScoutHeaderControls scout={scoutWindow} hasScout={ctoBot != null && !needsModelPick} />}
           onTogglePanel={() => {
             if (settingsOpen) setSettingsOpen(false);
             setPanelOpen(!panelShown);

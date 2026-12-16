@@ -357,6 +357,7 @@ import {
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
 import type { CopilotGoalServices, CopilotService } from "../../desktop/src/main/services/cua/copilot/copilotService";
 import { createScreenControl, type ScreenControl } from "../../desktop/src/main/services/cua/screenControl/screenControl";
+import { createScreenControlOffFile } from "../../desktop/src/main/services/cua/screenControl/screenControlOff";
 import { createCopilotTelemetry } from "../../desktop/src/main/services/cua/copilot/copilotTelemetry";
 import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
 import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
@@ -3426,10 +3427,7 @@ export async function createAdeRuntime(args: {
     const screenControl = createScreenControl({
       holds: toolHolds,
       scoutOf: (sessionId) => agentChatServiceHolder.current?.scoutIdOfThread(sessionId) ?? null,
-      saved: {
-        isOff: (botId) => db.getJson<boolean>(`screen_control_off:${botId}`) === true,
-        setOff: (botId, off) => db.setJson(`screen_control_off:${botId}`, off ? true : null),
-      },
+      saved: createScreenControlOffFile(path.join(resolveMachineAdeLayout().adeDir, "screen-control-off.json"), logger),
       inputOrigin: getSessionInputOrigin,
       onPersonMessage: onSessionInputOrigin,
       cloud: isAdeCloudComputer(),

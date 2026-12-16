@@ -12,6 +12,9 @@ import { createPopoutController, type TuckableWindow } from "./popoutWindowContr
 /** A window over this part of its display hides what a Scout would work on. */
 const COVERS_PART = 0.5;
 
+/** The full-screen windows on their way out, to minimize after it. */
+const leavingFullScreen = new WeakMap<BrowserWindow, () => void>();
+
 /** A project window that a Scout's session can put out of the way and bring back. */
 function tuckable(win: BrowserWindow): TuckableWindow {
   const onScreen = win.isVisible() && !win.isMinimized();
@@ -24,16 +27,25 @@ function tuckable(win: BrowserWindow): TuckableWindow {
     tuck: () => {
       // A full-screen window on a Mac cannot minimize.
       if (process.platform === "darwin" && win.isFullScreen()) {
-        win.once("leave-full-screen", () => {
+        const minimize = () => {
+          leavingFullScreen.delete(win);
           if (!win.isDestroyed()) win.minimize();
-        });
+        };
+        leavingFullScreen.set(win, minimize);
+        win.once("leave-full-screen", minimize);
         win.setFullScreen(false);
         return;
       }
       win.minimize();
     },
     untuck: () => {
-      if (!win.isDestroyed() && win.isMinimized()) win.restore();
+      if (win.isDestroyed()) return;
+      const minimize = leavingFullScreen.get(win);
+      if (minimize) {
+        leavingFullScreen.delete(win);
+        win.removeListener("leave-full-screen", minimize);
+      }
+      if (win.isMinimized()) win.restore();
     },
   };
 }

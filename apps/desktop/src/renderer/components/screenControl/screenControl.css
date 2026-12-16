@@ -67,6 +67,7 @@
 }
 .ade-screen-mode > svg { flex-shrink: 0; margin-top: 1px; color: color-mix(in srgb, var(--color-fg) 52%, transparent); }
 .ade-screen-mode:hover, .ade-screen-mode:focus-visible { background: color-mix(in srgb, var(--color-fg) 7%, transparent); outline: none; }
+.ade-screen-mode:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent); outline-offset: -1px; }
 .ade-screen-mode[aria-checked="true"] { background: color-mix(in srgb, var(--color-fg) 9%, transparent); }
 .ade-screen-mode[aria-checked="true"] > svg { color: var(--color-fg); }
 .ade-screen-mode[aria-disabled="true"] { opacity: 0.45; cursor: default; }

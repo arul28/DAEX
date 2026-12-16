@@ -30,7 +30,8 @@ mode that this build's co-pilot does not have (`COPILOT_MODES`) is dimmed.
   checks it again: `bots.setScreenControl` needs the DAEX app of this computer
   (`thisDesktop`), and the action policy refuses an agent.
 - **Off** stops the session at once and refuses the Scout's own start. It stays
-  off after a restart (`screen_control_off:<botId>`).
+  off after a restart. This computer keeps it in its own file
+  (`<adeHome>/screen-control-off.json`), not in the project database, which syncs.
 - **Another mode** starts or changes the session during a turn. A quieter one
   also ends the step in progress at once, with one that waits for its
   countdown. Between turns no session can run, so the next turn starts with the

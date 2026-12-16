@@ -193,8 +193,31 @@ export function createScreenControl(deps: ScreenControlDeps) {
   const refusedOff = () => new CopilotError("copilot_cancelled",
     "The person turned screen control off. Do not start it again. If you need the screen, ask them to choose a mode in Screen control.");
 
+  /**
+   * Nothing acts louder than the pick, also in the moment between a session's
+   * start and the correction that a pick during that start waits for.
+   */
+  function heldToPick(call: CopilotCall): void {
+    const botId = call.chatSessionId ? deps.scoutOf(call.chatSessionId) : null;
+    const pick = botId ? pickOf(botId) : null;
+    const now = inner.status(call);
+    if (!pick || !now.mine || !now.mode) return;
+    if (pick === "off") throw refusedOff();
+    if (rank(now.mode) > rank(pick)) throw new CopilotError("copilot_cancelled", `The person set screen control to ${pick}. Do only what that mode allows.`);
+  }
+
   const service: CopilotService = {
     ...inner,
+
+    async input(call, args) {
+      heldToPick(call);
+      return inner.input(call, args);
+    },
+
+    async do(call, args, services) {
+      heldToPick(call);
+      return inner.do(call, args, services);
+    },
 
     async start(call: CopilotCall, input): Promise<CopilotStatus> {
       const chat = call.chatSessionId;
