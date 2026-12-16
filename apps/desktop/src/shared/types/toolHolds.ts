@@ -1,3 +1,5 @@
+import { copilotActionWaitsForHold } from "./cuaCopilot";
+
 /**
  * Take over and hand back: a person holding one of a chat's tools.
  *
@@ -195,6 +197,8 @@ const APP_CONTROL_SCREEN_INPUT = new Set([
 export function toolHoldKindForAction(domain: string, action: string): ToolHoldKind | null {
   if (domain === "passwords") return action === "signin" || action === "signup" ? "browser" : null;
   if (domain === "app_control") return APP_CONTROL_SCREEN_INPUT.has(action) ? "screen" : null;
+  // The person's own screen. Stopping and clearing the drawings always work.
+  if (domain === "copilot") return copilotActionWaitsForHold(action) ? "screen" : null;
   return toolHoldKindForDomain(domain);
 }
 

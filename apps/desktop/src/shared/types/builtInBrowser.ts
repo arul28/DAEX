@@ -1018,6 +1018,7 @@ export type BuiltInBrowserSelectPointArgs = BuiltInBrowserTabTargetArgs & {
 };
 
 export type BuiltInBrowserObservationArgs = BuiltInBrowserTabTargetArgs & {
+  includeScreenshot?: boolean;
   keepCount?: number | null;
   includeDataUrl?: boolean;
   includeDom?: boolean;

@@ -22,6 +22,7 @@ import type {
 } from "../../../shared/types/projectSecrets";
 import { readGitConfigOriginUrl, readGitOriginUrl } from "../projects/recentProjectSummary";
 import { BRAND } from "../../../shared/brand";
+import { refreshAccountProjectProofs } from "../../../shared/accountProjectRefresh";
 import { repositoryKeysOnThisComputer } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 
@@ -239,9 +240,16 @@ export function createProjectSecretService(projectRoot: string, options: Project
    * added on another computer a moment ago is there. A slow relay never holds
    * a read past `FRESH_READ_WAIT_MS`; the sync keeps going for the next read.
    */
-  const freshFor = async (keys: readonly string[]): Promise<Map<string, ProjectSecretEntry>> => {
-    const scope = { ordered: keys };
+  const freshFor = async (keys?: readonly string[]): Promise<Map<string, ProjectSecretEntry>> => {
     const service = passwords();
+    const account = service.accountUserId();
+    const initial = keys ? null : scopes();
+    const refresh = account && initial && (!initial.aliasesKnown || initial.unproven.length)
+      ? refreshAccountProjectProofs(account)?.catch(() => logger?.warn?.("project_secret.alias_refresh_failed", {}))
+      : undefined;
+    // A heartbeat is only a hint to re-read the local account and GitHub
+    // facts. Never use its response or an unproved address as a read key.
+    const scope = () => ({ ordered: keys ?? scopes().read });
     // Only the runtime that owns the project syncs: the machine's shared
     // service in another process would write the same Passwords cache.
     const shouldSync = Boolean(options.getPasswordService) && Date.now() - lastAccountCheckAt >= FRESH_READ_MAX_AGE_MS;
@@ -249,12 +257,14 @@ export function createProjectSecretService(projectRoot: string, options: Project
     // One deadline for the sync and the read (which can wait on the relay for
     // the vault key): past it, the answer is what this computer holds.
     const read = (async () => {
-      if (shouldSync) {
-        await service.sync().catch((error: unknown) => {
+      await Promise.all([
+        refresh,
+        shouldSync && service.sync().catch((error: unknown) => {
           logger?.warn?.("project_secret.fresh_sync_failed", { error: errorText(error) });
-        });
-      }
-      return await service.secretsForProject(scope);
+        }),
+      ]);
+      if (account !== service.accountUserId()) return new Map<string, ProjectSecretEntry>();
+      return await service.secretsForProject(scope());
     })();
     let timer: ReturnType<typeof setTimeout> | null = null;
     const timedOut = new Promise<null>((resolve) => {
@@ -264,12 +274,13 @@ export function createProjectSecretService(projectRoot: string, options: Project
     const settled = await Promise.race([read, timedOut]).finally(() => {
       if (timer) clearTimeout(timer);
     });
+    if (account !== passwords().accountUserId()) return new Map();
     if (settled) return settled;
     // The read keeps going for the next call; a late failure is only logged.
     read.catch((error: unknown) => logger?.warn?.("project_secret.fresh_read_failed", { error: errorText(error) }));
-    return passwords().secretsSnapshot(scope);
+    return passwords().secretsSnapshot(scope());
   };
-  const fresh = () => freshFor(scopes().read);
+  const fresh = () => freshFor();
   const snapshot = () => passwords().secretsSnapshot({ ordered: scopes().read });
 
   /** Names saved under an address this computer has not proved that `present` lacks, and where. */

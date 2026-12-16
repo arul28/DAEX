@@ -84,7 +84,9 @@ import {
 import { useOnboardingSync } from "../../onboarding/onboardingSync";
 const SpotlightHost = React.lazy(() => import("../onboarding/spotlight/SpotlightHost").then((module) => ({ default: module.SpotlightHost })));
 const FoundFeatureToastHost = React.lazy(() => import("../onboarding/tips/FoundFeatureToasts").then((module) => ({ default: module.FoundFeatureToastHost })));
-import { LaunchGate } from "../onboarding/LaunchGate";
+const PendingLaunchGate = React.lazy(() =>
+  import("../onboarding/LaunchGate").then((module) => ({ default: module.LaunchGate })),
+);
 import { UpdateRequiredGate } from "./UpdateRequiredGate";
 import { subscribeWhatsNewRequests, whatsNewRequested } from "../announcements/whatsNewEvents";
 import { serializeProjectRoute, useProjectRouteOwnership } from "./useProjectRouteOwnership";
@@ -1239,11 +1241,9 @@ function ProjectTabHost() {
 
   React.useEffect(() => {
     if (!activeSurfaceKey) return;
-    // Work is the page a project opens on, so it loads at the first idle
-    // frame. The other tabs (Lanes, Files, PRs, CTO) load when the person
-    // stops for a moment after their first input (`scheduleQuietRoutePreload`),
-    // or at once when the pointer moves onto their tab (`preloadRoute`). Their
-    // parse work then stays out of launch and the first new chat.
+    // Local chunks are available on disk. Warm a desktop tab on hover or
+    // focus instead of keeping all four routes resident in every chat window.
+    // The hosted client still warms them over the network after a quiet spell.
     const preloadWork = () => {
       void preloadTerminalsPage().catch(() => undefined);
     };
@@ -1256,7 +1256,7 @@ function ProjectTabHost() {
     let cancelQuietPreload: (() => void) | null = null;
     const schedule = () => {
       if (cancelled) return;
-      if (otherTabRoutesPreload === "waiting") {
+      if (isWebClientMode() && otherTabRoutesPreload === "waiting") {
         otherTabRoutesPreload = "scheduled";
         cancelQuietPreload = scheduleQuietRoutePreload(() => {
           otherTabRoutesPreload = "done";
@@ -2670,6 +2670,17 @@ function PostBootIdleOverlays({
   }, [onboardingMounted]);
   if (!ready) return null;
   return <>{children(replayRequested, handleOnboardingMounted)}</>;
+}
+
+// A returning desktop window already has the gate decision from main.
+// The hosted client always checks its session, even with a resolved preload.
+function LaunchGate({ children }: { children: React.ReactNode }) {
+  if (!isWebClientMode() && window.ade.app.initialLaunchGateResolved) return children;
+  return (
+    <React.Suspense fallback={RouteLoadingFallback}>
+      <PendingLaunchGate>{children}</PendingLaunchGate>
+    </React.Suspense>
+  );
 }
 
 export function App() {

@@ -2506,6 +2506,19 @@ describe("adeRpcServer", () => {
       expect.objectContaining({ includeThreadComments: true }),
     );
     expect(getSessionInputOrigin("chat-1")).toEqual(desktopStamp);
+    // "The person is at this computer" opens its screen to a Scout, so only the
+    // DAEX app of this computer may say it; a web or remote client may not.
+    for (const [clientName, local] of [["ade-desktop-remote", false], ["ade-desktop", false], ["ade-desktop-local", true]] as const) {
+      const fixture = createRuntime();
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, { callerId: `${clientName}:test`, role: "cto" }, { clientName });
+      await callTool(handler, "run_ade_action", {
+        domain: "chat",
+        action: "sendMessage",
+        args: { sessionId: "chat-1", text: "hello", inputOrigin: { clientId: "mine", local: true } },
+      });
+      expect(getSessionInputOrigin("chat-1"), clientName).toEqual({ clientId: "mine", local });
+    }
   });
 
   it("stamps who started a cross-machine move from the caller's identity, never its arguments", async () => {
@@ -3260,6 +3273,191 @@ describe("adeRpcServer", () => {
     });
   });
 
+  it("records only confirmed native toggles and never flips an already satisfied switch on replay", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "cua-toggle-"));
+    vi.stubEnv("ADE_HOME", home);
+    try {
+      const fixture = createRuntime();
+      fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+      let settings = false;
+      let value = "0";
+      let responds = false;
+      const inputs: string[] = [];
+      const observe = async () => ({
+        laneId: "lane-1", windows: [{ id: 5, bundleId: "app.test" }],
+        elements: settings ? [{ role: "AXSwitch", title: "Dark Mode", value, handle: "switch" },
+          { role: "AXSwitch", title: "Other", value: "0", handle: "other" }]
+          : [{ role: "AXButton", label: "Settings", handle: "settings" }],
+      });
+      fixture.runtime.macDesktopService = {
+        getStatus: async () => ({ supported: true }),
+        observe,
+        click: async ({ handle }: { handle: string }) => {
+          inputs.push(handle);
+          if (handle === "settings") settings = true;
+          if (handle === "switch" && responds) value = value === "0" ? "1" : "0";
+          return { ok: true, observation: await observe() };
+        },
+      } as any;
+      const run = async () => {
+        settings = false;
+        const reply = await callTool(handler, "run_ade_action", {
+          domain: "mac_desktop", action: "do", args: { goal: "Settings -> Dark Mode" },
+        });
+        return reply.structuredContent.result;
+      };
+      expect(await run()).toMatchObject({ status: "escalate", reason: "unconfirmed" });
+      responds = true;
+      expect(await run()).toMatchObject({ status: "done", tier: "local" });
+      expect(await run()).toMatchObject({ status: "done", tier: "replay" });
+      expect(inputs).toEqual(["settings", "switch", "settings", "switch", "settings"]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("skips a satisfied switch and confirms the final replay click only on the saved destination", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "cua-replay-"));
+    vi.stubEnv("ADE_HOME", home);
+    try {
+      const fixture = createRuntime();
+      fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+      let checked = false;
+      let destination = "";
+      let page = "";
+      const clicks: string[] = [];
+      const observe = async () => ({
+        laneId: "lane-1", windows: [{ id: 5, bundleId: "app.test" }],
+        elements: page ? [{ role: "AXButton", label: page, handle: "back" }] : [
+          { role: "AXSwitch", title: "Dark Mode", checked, handle: "switch" },
+          { role: "AXButton", label: "Details", handle: "details" },
+        ],
+      });
+      const reflex = vi.fn(async () => ({ ok: true, answers: {
+        choice: checked ? "e2" : "e1", confidence: 1, risky: 0, done: page ? 1 : 0,
+      } }));
+      Object.assign(fixture.runtime, { jevService: { reflex }, macDesktopService: {
+        getStatus: async () => ({ supported: true }),
+        observe,
+        click: async ({ handle }: { handle: string }) => {
+          clicks.push(handle);
+          if (handle === "switch") checked = !checked;
+          if (handle === "details") page = destination;
+          return { ok: true, observation: await observe() };
+        },
+      } });
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+      const run = async (target: string, maxSteps: number) => {
+        page = "";
+        destination = target;
+        const reply = await callTool(handler, "run_ade_action", {
+          domain: "mac_desktop", action: "do", args: { goal: "Enable dark mode and open details", maxSteps },
+        });
+        return reply.structuredContent.result;
+      };
+      expect(await run("About", 3)).toMatchObject({ status: "done", steps: 2 });
+      Object.assign(fixture.runtime, { jevService: undefined });
+      expect(await run("About", 1)).toMatchObject({ status: "done", tier: "replay", steps: 1 });
+      expect(await run("Error", 1)).toMatchObject({ status: "escalate", reason: "step_limit" });
+      expect(clicks).toEqual(["switch", "details", "details", "details"]);
+    } finally {
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a Reflex click if the live browser target changes or opens a dialog before dispatch", async () => {
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+    let reads = 0;
+    let modal = false;
+    const inputs: string[] = [];
+    fixture.runtime.builtInBrowserService = {
+      observe: async () => {
+        const changed = ++reads === 2;
+        return {
+          tabId: "tab-1", ownerLaneId: "lane-1", url: "https://example.test",
+          batchGuard: JSON.stringify([1, "https://example.test", changed && modal ? [["dialog", "", "Continue"]] : []]),
+          dom: { elements: [{ handle: "obs-1:e:0", selector: "#next", label: changed && !modal ? "Delete" : "Settings" }] },
+        };
+      },
+      click: async ({ handle }: { handle: string }) => { inputs.push(handle); return { ok: true }; },
+    };
+    for (modal of [false, true]) {
+      reads = 0;
+      const result = await callTool(handler, "run_ade_action", {
+        domain: "built_in_browser", action: "do", args: { goal: "Settings -> Appearance", noReplay: true },
+      });
+      expect(result.structuredContent.result).toMatchObject({ status: "blocked_safety", doNotReplay: true });
+      expect(inputs).toEqual([]);
+    }
+  });
+
+  it("stops a scoped browser batch before a modal can redirect input, including after an uncertain dispatch", async () => {
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation((id: string) => id === "chat-1" ? { id, laneId: "lane-1" } : null);
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "caller", role: "agent", chatSessionId: "chat-1" });
+    const call = (action: string, args: Record<string, unknown>) =>
+      callTool(handler, "run_ade_action", { domain: "built_in_browser", action, args });
+
+    let label = "Next";
+    let dialog = false;
+    let nativeAlert = false;
+    const inputs: string[] = [];
+    const observe = async () => ({
+      tabId: "tab-1",
+      ownerLaneId: "lane-1",
+      batchGuard: JSON.stringify([1, "https://example.test", dialog ? [["dialog", "offer", "Upgrade"]] : []]),
+      dom: { elements: [{ handle: "obs-1:e:0", selector: "#next", label }] },
+    });
+    fixture.runtime.builtInBrowserService = {
+      observe,
+      click: async ({ laneId }: { laneId: string }) => {
+        inputs.push(laneId);
+        if (nativeAlert) return { ok: true, batchDialogs: [["alert", "", "Check"]], observation: await observe() };
+        if (dialog) throw new Error("connection closed after submit");
+        dialog = true;
+        return { ok: true, observation: await observe() };
+      },
+    };
+    const step = { action: "click", selector: "#next" };
+    const steps = [step, step];
+    expect((await call("batch", { steps: [step, { ...step, laneId: "other" }] })).isError).toBe(true);
+    expect(inputs).toEqual([]);
+    const first = (await call("observe", { diff: true })).structuredContent.result;
+    const handle = first.added[0].handle;
+    expect((await call("observe", { diff: true, tabId: first.tabId })).structuredContent.result.unchanged).toBe(true);
+    label = "Buy";
+    expect((await call("click", { handle })).isError).toBe(true);
+    expect(inputs).toEqual([]);
+    const stopped = await call("batch", { steps, laneId: "lane-2" });
+    expect(stopped.structuredContent.result).toMatchObject({
+      outcome: "guard", stoppedAt: 2, completed: 1, dialogs: [["dialog", "offer", "Upgrade"]],
+      observation: { changed: [{ previousRef: handle, label: "Buy" }] },
+    });
+    expect(inputs).toEqual(["lane-1"]);
+    const uncertain = await call("batch", { steps });
+    expect(uncertain.structuredContent.result).toMatchObject({
+      outcome: "stopped", stoppedAt: 1, doNotReplay: true,
+    });
+    expect(inputs).toEqual(["lane-1", "lane-1"]);
+    // An auto-dismissed JS alert leaves the DOM unchanged.
+    nativeAlert = true;
+    const alerted = await call("batch", { steps, here: true });
+    expect(alerted.structuredContent.result).toMatchObject({
+      outcome: "guard", stoppedAt: 2, dialogs: [["alert", "", "Check"]],
+      observation: { added: [{ label: "Buy" }] },
+    });
+    expect(inputs).toHaveLength(3);
+  });
+
   it("scopes browser calls to the caller identity and refuses remote brains", async () => {
     const fixture = createRuntime();
     fixture.runtime.sessionService.get.mockImplementation((sessionId: string) => {
@@ -3852,6 +4050,38 @@ describe("adeRpcServer", () => {
     expect(sendBrowserTabInput).toHaveBeenCalledTimes(1);
   });
 
+  it("resolves both compact drag handles on one snapshot and refuses a stale destination before dispatch", async () => {
+    setPlatform("darwin");
+    const fixture = createRuntime();
+    fixture.runtime.sessionService.get.mockImplementation(() => ({ id: "chat-a", laneId: "lane-a" }));
+    let revision = 0;
+    let destination = "Inbox";
+    const observe = async () => {
+      revision++;
+      return { laneId: "lane-a", elements: ["File", destination].map((title, index) => ({
+        index, title, handle: `obs-${revision}:e:${index}`,
+      })) };
+    };
+    const drag = vi.fn(async () => ({ ok: true }));
+    const scroll = vi.fn(async () => ({ ok: true }));
+    fixture.runtime.macDesktopService = { getStatus: async () => ({ supported: true }), observe, drag, scroll } as any;
+    const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(handler, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+    const call = (action: string, args: Record<string, unknown>) =>
+      callTool(handler, "run_ade_action", { domain: "mac_desktop", action, args: { laneId: "lane-a", ...args } });
+    const [file, inbox] = (await call("observe", { diff: true })).structuredContent.result.added;
+    await call("scroll", { handle: file.handle, direction: "down" });
+    expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ handle: "obs-2:e:0" }));
+    const endpoints = { from: { handle: file.handle }, to: { handle: inbox.handle } };
+    await call("drag", endpoints);
+    expect(drag).toHaveBeenCalledWith(expect.objectContaining({
+      from: { handle: "obs-3:e:0" }, to: { handle: "obs-3:e:1" },
+    }));
+    destination = "Trash";
+    expect((await call("drag", endpoints)).isError).toBe(true);
+    expect(drag).toHaveBeenCalledTimes(1);
+  });
+
   it("pins mac_desktop to the caller's own chat session and lane", async () => {
     // `chatSessionId` on this domain is WHO holds the display's input lease and
     // whose turn a clip is charged to. Nothing checked it belonged to the
@@ -4045,6 +4275,39 @@ describe("adeRpcServer", () => {
     const plain = await callTool(await agent("chat-plain"), "run_ade_action", { domain: "mac_desktop", action: "observe", args: { laneId: "bots-lane" } });
     expect(plain?.isError).toBe(true);
     expect(observe).not.toHaveBeenCalled();
+  });
+
+  it("binds the co-pilot to the caller's own chat, and lets a person's client only read and stop it", async () => {
+    const fixture = createRuntime();
+    const answer = vi.fn(async (args: unknown) => args);
+    const steps = ["start", "look", "annotate", "clear", "input", "do"] as const;
+    fixture.runtime.copilotService = Object.fromEntries([...steps, "getStatus", "stop"].map((name) => [name, answer])) as any;
+    const call = (handler: Parameters<typeof callTool>[0], action: string) => callTool(handler, "run_ade_action", {
+      domain: "copilot",
+      action,
+      args: { mode: "drive", kind: "ring", x: 1, y: 1, op: "click", goal: "Open it", chatSessionId: "chat-b", remoteCaller: false, person: true },
+    });
+
+    // The agent cannot name another chat, claim to be the person, or hide a remote caller.
+    const agent = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+    await initialize(agent, { callerId: "agent-a", role: "agent", chatSessionId: "chat-a" });
+    for (const action of steps) {
+      answer.mockClear();
+      expect((await call(agent, action))?.isError, action).toBeUndefined();
+      const sent = answer.mock.calls[0]?.[0] as Record<string, unknown>;
+      expect(sent, action).toEqual({ chatSessionId: "chat-a", remote: false });
+    }
+
+    for (const [label, identity, params] of [
+      ["the person's client", { callerId: "ade-desktop-local:test", role: "cto" }, { clientName: "ade-desktop-local" }],
+      ["a process with no chat", { callerId: "ade-cli", role: "agent" }, {}],
+    ] as const) {
+      const handler = createAdeRpcRequestHandler({ runtime: fixture.runtime, serverVersion: "test" });
+      await initialize(handler, identity, params);
+      answer.mockClear();
+      for (const action of steps) expect((await call(handler, action))?.isError, `${label} ${action}`).toBe(true);
+      expect(answer, label).not.toHaveBeenCalled();
+    }
   });
 
   it("refuses CTO-only mac_desktop actions to an agent-shaped CTO caller, not to user clients", async () => {

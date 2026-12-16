@@ -53,9 +53,11 @@ import {
   createDesktopSyncDpopProof,
   normalizeSyncEndpoint,
   openSyncEnvelopeConnection,
+  parkAdoptedRelay,
   waitForSyncEnvelope,
   type OpenSyncEnvelopeConnectionOptions,
 } from "./syncRuntimeTransport";
+import { SYNC_ADOPTION_HANDOFF } from "../../../shared/types/sync";
 import { raceAdoptionRoutes } from "./raceAdoptionRoutes";
 import { MAX_ROUTE_ATTEMPTS, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
@@ -1291,6 +1293,7 @@ export class DesktopPairedMachineStore {
       const { route, connection, adoptSessionKey, adoptAead, clientSupportedAeads } = winner;
       remaining.delete(route);
       const routeStartedAt = started.get(route)!;
+      let handedOff = false;
       try {
         throwIfAborted(options.signal);
         const accountDpop = createDesktopSyncDpopProof(proofCredentials);
@@ -1339,7 +1342,7 @@ export class DesktopPairedMachineStore {
           }
         }
         const hello: SyncHelloPayload = {
-          peer,
+          peer: route.kind === "relay" && adoptSessionKey ? { ...peer, capabilities: [SYNC_ADOPTION_HANDOFF] } : peer,
           auth: adoptSessionKey
             ? {
                 kind: "account_sealed",
@@ -1459,13 +1462,17 @@ export class DesktopPairedMachineStore {
           adoptionMs: Date.now() - winner.verifiedAt,
           durationMs: Date.now() - routeStartedAt,
         });
+        if (route.kind === "relay" && adoptSessionKey && helloOk.pairedHelloAfterAdoption === true) {
+          parkAdoptedRelay(connection, saved, options.signal);
+          handedOff = true;
+        }
         return saved;
       } catch (error) {
         throwIfAborted(options.signal);
         if (error instanceof AccountPairingAuthorizationError) throw error;
         recordFailure(route, error);
       } finally {
-        connection.close(1000, "Account pairing finished.");
+        if (!handedOff) connection.close(1000, "Account pairing finished.");
       }
     }
     console.warn("[account] Account machine adoption failed on every route.", {

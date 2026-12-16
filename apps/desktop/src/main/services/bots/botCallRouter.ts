@@ -25,6 +25,7 @@ import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { parseSessionInputOrigin } from "../../../shared/sessionInputOrigin";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../shared/types/macDesktop";
 import { isBotId, type BotId, type BotLook, type BotMachineTarget, type BotQueuedSend, type BotsCallRequest } from "../../../shared/types/bots";
@@ -164,6 +165,19 @@ function olderBrainCardError(where: string, cause: unknown): AdeExpectedError {
   );
 }
 
+/**
+ * The window's stamp (`SessionInputOrigin`) on a message. Only this router
+ * knows if the Scout's home is this computer, so it says so. A Scout on
+ * another computer gets no stamp: the person is not at that screen.
+ */
+function withOrigin(req: BotsCallRequest, here: boolean): BotsCallRequest {
+  const args = req.args;
+  if (!args || typeof args !== "object" || Array.isArray(args) || !("inputOrigin" in args)) return req;
+  const { inputOrigin, ...rest } = args as Record<string, unknown>;
+  const origin = here ? parseSessionInputOrigin(inputOrigin) : null;
+  return { ...req, args: origin ? { ...rest, inputOrigin: { ...origin, local: true } } : rest };
+}
+
 export function createBotCallRouter(deps: BotCallRouterDeps) {
   const callOn = async (where: string, run: () => Promise<unknown>): Promise<unknown> => {
     try {
@@ -254,16 +268,18 @@ export function createBotCallRouter(deps: BotCallRouterDeps) {
      * `BotQueuedSend` for a send the account queue carries).
      */
     async call(rawRequest: unknown, rawTarget: unknown): Promise<unknown> {
-      const req = readBotsCallRequest(rawRequest);
+      const asked = readBotsCallRequest(rawRequest);
       const target = (rawTarget && typeof rawTarget === "object" ? rawTarget : {}) as Partial<BotMachineTarget>;
       const machineId = typeof target.machineId === "string" ? target.machineId.trim() : "";
       if (!machineId) {
         refuse(`${BRAND.NAME} doesn't know which computer this ${BRAND.BOT_NOUN} lives on, so it sent nothing. Choose its home in its settings.`);
       }
       const cloud = typeof target.cloudInstanceId === "string" && target.cloudInstanceId.trim().length > 0;
+      const here = machineId === THIS_MACHINE_ID || sameMachineKey(deps.localMachineKey(), machineId);
+      const req = withOrigin(asked, here);
       const params = req as unknown as Record<string, unknown>;
 
-      if (machineId === THIS_MACHINE_ID || sameMachineKey(deps.localMachineKey(), machineId)) {
+      if (here) {
         const callLocal = deps.callLocal;
         if (!callLocal) {
           throw new AdeExpectedError(

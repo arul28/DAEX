@@ -88,6 +88,7 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
+    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1063,6 +1064,7 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
+    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -1393,6 +1395,7 @@ Agent-focused command-line interface for DAEX.
     $ daex proof status | list | screenshot | record Manage proof and computer-use artifacts
     $ daex apple devices | apps | launch | tap     Control Apple simulators, capture, and input
     $ daex android status | create | start | tap   Drive this lane's Android emulator
+    $ daex copilot start | look | ring | click     A scout on the user's own screen, on the same computer
     $ daex app-control launch | observe | click | record
                                                     Drive this lane's Electron app, record it, file proof
     $ daex browser open | tabs | screenshot        Use DAEX's built-in browser pane
@@ -2147,6 +2150,7 @@ App Control
     $ daex app-control show --floating --text      ...or as the floating card over the chat
 
   Observe, then act (the same loop as "daex browser"):
+    $ daex app-control observe --text              Read DOM handles, add --screenshot for pixels
     $ daex app-control observe --map --text        Screenshot + numbered element map + handles
     $ daex app-control observe --no-dom --text     Screenshot only, no element list
     $ daex app-control click --handle obs-...:e:7  Click a handle from the last observation
@@ -2424,7 +2428,7 @@ DAEX browser
     $ daex browser session end <session-id>
 
   Page controls:
-    $ daex browser observe --tab <tab-id>  Save scratch screenshot + DOM observation
+    $ daex browser observe --tab <tab-id>  Read DOM elements, add --screenshot for pixels
     $ daex browser observe --tab <tab-id> --map
     $ daex browser trace --tab <tab-id> --text
     $ daex browser click --tab <tab-id> --x 120 --y 420

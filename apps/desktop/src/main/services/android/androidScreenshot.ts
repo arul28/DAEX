@@ -1,21 +1,65 @@
 import fs from "node:fs";
 import path from "node:path";
+import { PNG } from "pngjs";
 import type { AndroidScreenshot } from "../../../shared/types/androidEmulator";
 import { isPathInside } from "../shared/pathCompare";
 import { isPathEscapeError, resolvePathWithinRoot } from "../shared/utils";
+import { jpegDimensions } from "../shared/imageDimensions";
+import { recordCuaFallback } from "../analytics/cuaProductAnalytics";
 import { runAdb } from "./adb";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import { BRAND } from "../../../shared/brand";
 
 /*
- * The lane's screenshot: one `screencap -p` over adb, written as a PNG to a
- * path inside the lane's folder or to ADE's own data folder.
- *
- * Node built-ins and relative imports only, so it runs under `tsx`.
+ * Use JPEG for unnamed preview frames when supported. Keep PNG for
+ * proof and any file the caller named.
  */
 
-const SCREENSHOT_TIMEOUT_MS = 20_000;
+const SCREENSHOT_TIMEOUT_MS = 5_000;
+// A raw 1080p frame is over 8 MB. On a slow adb link, let the device
+// compress subsequent captures instead of paying for two transfers each time.
+const rawRetryAfter = new WeakMap<AbortSignal, Map<string, number>>();
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** One raw capture: RGBA pixels, row by row. */
+export type RawFrame = { width: number; height: number; rgba: Buffer };
+
+/**
+ * Parses `screencap`'s raw output: width, height, format (and, from Android
+ * 9, a colour space), then RGBA_8888 pixels. The header size is what is left
+ * after the pixels.
+ */
+export function parseRawScreencap(data: Buffer): RawFrame {
+  if (data.length < 12) throw new Error("The emulator returned no screen capture.");
+  const width = data.readUInt32LE(0);
+  const height = data.readUInt32LE(4);
+  const format = data.readUInt32LE(8);
+  const pixels = width * height * 4;
+  const header = data.length - pixels;
+  if (!width || !height || (header !== 12 && header !== 16)) {
+    throw new Error(`The emulator's screen capture has an unexpected size (${width}x${height}, ${data.length} bytes).`);
+  }
+  if (format !== 1 && format !== 2) throw new Error(`The emulator's screen capture is in pixel format ${format}, not RGBA.`);
+  return { width, height, rgba: data.subarray(header, header + pixels) };
+}
+
+// Proof and named PNGs need the physical display. scrcpy normally carries
+// a downscaled, lossy image. Move PNG compression off the emulator instead.
+async function encodeScreenshot(data: Buffer): Promise<Buffer> {
+  const { width, height, rgba } = parseRawScreencap(data);
+  if (data.readUInt32LE(8) !== 1 || (data.length - rgba.length === 16 && data.readUInt32LE(12) > 1)) {
+    throw new Error("Use device PNG encoding for this color format");
+  }
+  const png = new PNG({ width, height, filterType: 0, deflateLevel: 1, deflateStrategy: 0 });
+  png.data = rgba;
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    png.on("data", (chunk: Buffer) => chunks.push(chunk));
+    png.once("error", reject);
+    png.once("end", () => resolve(Buffer.concat(chunks)));
+    png.pack();
+  });
+}
 
 /** Width and height from a PNG's IHDR chunk (bytes 16–23), or null for anything else. */
 function readPngSize(buffer: Buffer): { width: number; height: number } | null {
@@ -84,6 +128,8 @@ export function writeAndroidFileNoFollow(target: string, data: string | Uint8Arr
 }
 
 type TakeAndroidScreenshotInput = {
+  preferJpeg?: boolean;
+  previewFrame?: () => Promise<Buffer | null>;
   laneId: string;
   /** The path the caller named, or null for a file under `dataDir`. */
   outPath: string | null;
@@ -119,22 +165,54 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
     outPath = containAndroidOutPath(input.outPath, root, input.platform);
     outRoot = root;
   }
-  const { serial, adbPath } = await input.requireBooted();
-  const result = await runAdb(adbPath, ["exec-out", "screencap", "-p"], {
-    serial,
-    timeoutMs: SCREENSHOT_TIMEOUT_MS,
-    signal: input.signal,
-  });
-  // `exec-out` has one stream for stdout and stderr, and on a device with two
-  // displays (a foldable) `screencap` writes a "Multiple displays" warning
-  // there before the PNG. The PNG starts at its signature.
-  const start = result.stdout.indexOf(PNG_SIGNATURE);
-  const png = start > 0 ? result.stdout.subarray(start) : result.stdout;
-  const size = readPngSize(png);
-  if (!size) throw new Error(`The emulator ${serial} did not return a PNG (${png.length} bytes).`);
+  // The lane stream already owns a verified running serial. Only the
+  // screencap fallback needs SDK discovery and a boot probe.
+  let device: Awaited<ReturnType<TakeAndroidScreenshotInput["requireBooted"]>> | undefined;
+  const capture = async (jpeg: boolean) => {
+    const { serial, adbPath } = device ??= await input.requireBooted();
+    const retryAt = rawRetryAfter.get(input.signal)?.get(serial) ?? 0;
+    if (!jpeg && serial.startsWith("emulator-") && Date.now() >= retryAt) {
+      try {
+        const raw = await runAdb(adbPath, ["exec-out", "screencap 2>/dev/null"], {
+          serial, timeoutMs: 500, signal: input.signal,
+        });
+        const bytes = await encodeScreenshot(raw.stdout);
+        return { bytes, size: readPngSize(bytes)!, extension: "png" };
+      } catch {
+        // A fold, wide-gamut display or older image can use device encoding.
+        input.signal.throwIfAborted();
+        const cooldowns = rawRetryAfter.get(input.signal) ?? new Map<string, number>();
+        cooldowns.set(serial, Date.now() + 30_000);
+        rawRetryAfter.set(input.signal, cooldowns);
+      }
+    }
+    const result = await runAdb(adbPath, ["exec-out", "screencap", jpeg ? "--jpeg" : "-p"], {
+      serial, timeoutMs: jpeg ? 2_500 : SCREENSHOT_TIMEOUT_MS, signal: input.signal, allowFailure: jpeg,
+    });
+    // Foldables can prepend a multiple-display warning on the same stream.
+    const start = result.stdout.indexOf(jpeg ? Buffer.from([0xff, 0xd8, 0xff]) : PNG_SIGNATURE);
+    const bytes = start > 0 ? result.stdout.subarray(start) : result.stdout;
+    const size = jpeg ? jpegDimensions(bytes) : readPngSize(bytes);
+    return size && { bytes, size, extension: jpeg ? "jpg" : "png" };
+  };
+  // Older images print usage instead of JPEG. Fall back without ever
+  // putting JPEG data in a caller's named PNG.
+  const scratch = input.preferJpeg && !outPath;
+  const live = scratch && await input.previewFrame?.().catch(() => null);
+  input.signal.throwIfAborted();
+  const dimensions = live && jpegDimensions(live);
+  const preview = live && dimensions
+    ? { bytes: live, size: dimensions, extension: "jpg" }
+    : scratch ? await capture(true).catch(() => null) : null;
+  input.signal.throwIfAborted();
+  if (scratch && !preview) recordCuaFallback({ surface: "android", backend: "screenshot", kind: "capture", reason: "cua_preview_failed" });
+  const image = preview ?? await capture(false);
+  input.signal.throwIfAborted();
+  if (!image) throw new Error("The emulator did not return a PNG.");
+  const { bytes, size } = image;
   const capturedAt = input.now();
   const target = outPath
-    ?? path.join(input.dataDir, "screenshots", `${androidLaneFolderName(input.laneId)}-${capturedAt.toISOString().replace(/[:.]/gu, "-")}.png`);
+    ?? path.join(input.dataDir, "screenshots", `${androidLaneFolderName(input.laneId)}-${capturedAt.toISOString().replace(/[:.]/gu, "-")}.${image.extension}`);
   if (outPath && outRoot) {
     // Checked again before any folder is made: the lane's folder may be gone
     // or moved, or a link swapped in, during the capture.
@@ -143,6 +221,6 @@ export async function takeAndroidScreenshot(input: TakeAndroidScreenshotInput): 
     containAndroidOutPath(outPath, outRoot, input.platform);
   }
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  writeAndroidFileNoFollow(target, png);
-  return { path: target, width: size.width, height: size.height, bytes: png.length, capturedAt: capturedAt.toISOString() };
+  writeAndroidFileNoFollow(target, bytes);
+  return { path: target, width: size.width, height: size.height, bytes: bytes.length, capturedAt: capturedAt.toISOString() };
 }

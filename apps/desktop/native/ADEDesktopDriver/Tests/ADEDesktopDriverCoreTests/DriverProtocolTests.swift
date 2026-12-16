@@ -43,7 +43,7 @@ final class DriverProtocolTests: XCTestCase {
                 "window.list", "window.park", "window.unpark",
                 "app.launch", "app.adopt", "app.quit", "present", "observe", "input",
                 "lease.set", "lease.clear",
-                "capture.screenshot",
+                "capture.screenshot", "frame.sample",
                 "stream.start", "stream.setRate", "stream.setCursorVisible", "stream.stop",
                 "record.start", "record.stop",
             ]

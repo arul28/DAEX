@@ -215,6 +215,7 @@ export type AppControlSnapshotProvider = {
 };
 
 export type AppControlSnapshotArgs = AppControlLaneArgs & {
+  includeScreenshot?: boolean;
   sessionId?: string | null;
   projectRoot?: string | null;
   x?: number | null;
@@ -388,6 +389,7 @@ export type AppControlSessionTargetArgs = AppControlLaneArgs & {
 };
 
 export type AppControlObservationArgs = AppControlSessionTargetArgs & {
+  includeScreenshot?: boolean;
   keepCount?: number | null;
   includeDataUrl?: boolean;
   includeDom?: boolean;
@@ -450,10 +452,10 @@ export type AppControlObservation = {
   url: string | null;
   title: string | null;
   capturedAt: string;
-  width: number;
-  height: number;
-  mimeType: string;
-  filePath: string;
+  width: number | null;
+  height: number | null;
+  mimeType: string | null;
+  filePath: string | null;
   relativePath: string | null;
   dataUrl?: string;
   dom?: AppControlDomSnapshot | null;
@@ -544,6 +546,8 @@ export type AppControlTraceResult = {
 
 export type AppControlAgentActionResult = {
   ok: true;
+  /** The action ran, but its follow-up read failed. */
+  observationError?: string;
   observation: AppControlObservation | null;
   session: AppControlSession | null;
   trace: AppControlActionTraceEntry | null;

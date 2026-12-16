@@ -16,6 +16,10 @@
  * `RESTART_WINDOW_MS` it stays down and `status` reports why.
  */
 
+import { spawn } from "node:child_process";
+import { terminateProcessTree } from "../shared/processExecution";
+import { jpegDimensions } from "../shared/imageDimensions";
+import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
 import type { Logger } from "../logging/logger";
 import { carryExpected, markExpected } from "../../../shared/expectedError";
 import { getErrorMessage } from "../shared/utils";
@@ -101,12 +105,121 @@ export type AndroidStreamStartArgs = {
   logger?: Logger | null;
 };
 
+// A decoder belongs to a single scrcpy session and only exists during a
+// burst of agent reads. Never backpressure the control or recording sockets.
+function previewDecoder(binary: string, logger: Logger | null, ended: () => void, display: { width: number; height: number }) {
+  // Scale in the decoder so a point on the JPEG always names a device
+  // pixel. scrcpy turns the video with the display.
+  const long = Math.max(display.width, display.height);
+  const short = Math.min(display.width, display.height);
+  const scale = `scale=w='if(gt(iw,ih),${long},${short})':h='if(gt(iw,ih),${short},${long})':flags=fast_bilinear`;
+  const child = spawn(binary, [
+    "-nostdin", "-loglevel", "error", "-protocol_whitelist", "pipe", "-threads", "1",
+    "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "1",
+    "-f", "h264", "-i", "pipe:0", "-an", "-threads", "1", "-fps_mode", "passthrough",
+    "-vf", scale, "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
+  ], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+  let latest: Buffer | null = null;
+  // One non-config packet is one H.264 access unit. ffmpeg emits one
+  // JPEG per decoded unit in passthrough mode. Discard outstanding output
+  // across input boundaries, including partially received JPEGs.
+  // Date the access unit at ingress. A slow decoder cannot turn queued
+  // video into a fresh observation just by producing output now.
+  const arrivals: number[] = [];
+  let latestAt = 0;
+  let needKeyframe = true;
+  let submitted = 0;
+  let decoded = 0;
+  let discardThrough = 0;
+  const invalidate = () => {
+    latest = null;
+    discardThrough = submitted;
+  };
+  let pending: Buffer = Buffer.alloc(0);
+  let stopped = false;
+  let idle: NodeJS.Timeout | undefined;
+  const readers = new Set<(image: Buffer | null) => void>();
+  const stop = (error?: Error) => {
+    if (stopped) return;
+    stopped = true;
+    if (error) logger?.warn("android.preview_decoder_failed", { error: error.message });
+    clearTimeout(idle);
+    child.stdin.destroy();
+    child.stdout.destroy();
+    if (child.exitCode === null && !child.killed) terminateProcessTree(child);
+    for (const resolve of readers) resolve(null);
+    ended();
+  };
+  child.on("error", stop);
+  child.stdin.on("error", stop);
+  child.stdout.on("error", stop);
+  child.once("close", () => stop());
+  const eoi = Buffer.from([0xff, 0xd9]);
+  child.stdout.on("data", (data: Buffer) => {
+    pending = Buffer.concat([pending, data]);
+    if (pending.length > 8 * 1024 * 1024) return stop(new Error("Oversized preview image"));
+    for (let end = pending.indexOf(eoi); end !== -1; end = pending.indexOf(eoi)) {
+      const image = pending.subarray(0, end + 2);
+      pending = pending.subarray(end + 2);
+      const arrived = arrivals.shift();
+      if (++decoded <= discardThrough || arrived === undefined || performance.now() - arrived >= 250) continue;
+      latestAt = arrived;
+      latest = image;
+      for (const resolve of readers) resolve(latest);
+    }
+  });
+  // AUD terminates the last access unit even when the emulator goes still.
+  const delimiter = Buffer.from([0, 0, 0, 1, 9, 0xf0]);
+  return {
+    stop,
+    invalidate,
+    push(packet: ScrcpyVideoPacket) {
+      if (stopped) return;
+      if (packet.config) {
+        invalidate();
+        needKeyframe = true;
+      } else {
+        // A decoder joining mid-GOP drops leading deltas. Counting them
+        // would date all subsequent JPEGs against the wrong packets.
+        if (needKeyframe && !packet.keyframe) return;
+        needKeyframe = false;
+        if (arrivals.length >= 60) return stop(new Error("Preview decoder stopped producing images"));
+        arrivals.push(performance.now());
+        submitted++;
+      }
+      if (child.stdin.writableLength > 2 * 1024 * 1024) return stop(new Error("Preview decoder fell behind"));
+      child.stdin.write(packet.data);
+      if (!packet.config) child.stdin.write(delimiter);
+    },
+    read(timeout: number, refresh?: () => void): Promise<Buffer | null> {
+      if (stopped) return Promise.resolve(null);
+      clearTimeout(idle);
+      idle = setTimeout(stop, 30_000);
+      idle.unref();
+      if (latest && performance.now() - latestAt < 250) return Promise.resolve(latest);
+      if (!readers.size) refresh?.();
+      return new Promise((resolve) => {
+        const done = (value: Buffer | null) => {
+          readers.delete(done);
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const timer = setTimeout(() => done(null), timeout);
+        readers.add(done);
+      });
+    },
+  };
+}
+
 type DeviceStream = {
+  preview?: ReturnType<typeof previewDecoder>;
   args: AndroidStreamStartArgs;
   session: ScrcpySession | null;
   builder: ReturnType<typeof createScrcpyRecordBuilder>;
   /** The display's size in its natural orientation, from `wm size`. */
   displaySize: { width: number; height: number } | null;
+  displayRevision: number;
+  displayRead?: Promise<void>;
   starting: Promise<AndroidStreamTransport> | null;
   restartTimer: ReturnType<typeof setTimeout> | null;
   restarts: number[];
@@ -167,6 +280,43 @@ export function createAndroidStreamHub() {
     return { url: transport.url, token: transport.token, codec: config.codec, width: config.width, height: config.height };
   };
 
+  // A fold can change both the display and the encoder. Invalidate pending
+  // reads immediately. An older wm response must never undo a newer fold.
+  const setDisplay = (device: DeviceStream, size: DeviceStream["displaySize"]) => {
+    device.preview?.stop();
+    device.displaySize = size;
+    device.displayRead = undefined;
+    return ++device.displayRevision;
+  };
+  const refreshDisplay = (device: DeviceStream) => {
+    const revision = setDisplay(device, null);
+    const { serial, adbPath } = device.args;
+    device.displayRead = runAdbText(adbPath, ["shell", "wm", "size"], { serial, timeoutMs: 10_000 })
+      .catch(() => "")
+      .then((text) => {
+        if (revision !== device.displayRevision || devices.get(serial) !== device) return;
+        device.displaySize = parseWmSize(text);
+        device.displayRead = undefined;
+      });
+    return device.displayRead;
+  };
+
+  // Frames and touches must agree on the same device-to-video transform.
+  // wm can switch screens before scrcpy. Allow encoder block rounding only.
+  const geometry = (device: DeviceStream) => {
+    const display = device.displaySize;
+    const video = device.builder.currentConfig();
+    if (!display || !video || !(display.width > 0 && display.height > 0)) return null;
+    const long = Math.max(display.width, display.height);
+    const short = Math.min(display.width, display.height);
+    const videoShort = Math.min(video.width, video.height);
+    const videoLong = Math.max(video.width, video.height);
+    if (Math.abs(videoShort - videoLong * short / long) > 16) return null;
+    return video.width > video.height
+      ? { video, width: long, height: short }
+      : { video, width: short, height: long };
+  };
+
   const openSession = async (device: DeviceStream): Promise<void> => {
     const { args } = device;
     const server = ensureStreamServer(args.logger ?? null);
@@ -186,6 +336,7 @@ export function createAndroidStreamHub() {
         onPacket: (packet) => {
           if (devices.get(args.serial) !== device) return;
           if (packet.config) device.lastConfigPacket = packet;
+          device.preview?.push(packet);
           for (const tap of device.packetTaps) {
             try {
               tap(packet);
@@ -193,6 +344,7 @@ export function createAndroidStreamHub() {
               args.logger?.warn("android.stream_tap_failed", { serial: args.serial, error: getErrorMessage(error) });
             }
           }
+          const previous = device.builder.currentConfig();
           let outputs;
           try {
             outputs = device.builder.push(packet);
@@ -202,7 +354,12 @@ export function createAndroidStreamHub() {
           }
           for (const output of outputs) {
             server.publish(args.serial, output);
-            if (output.kind === "config") device.firstConfig.resolve();
+            if (output.kind === "config") {
+              if (previous && (previous.width !== output.width || previous.height !== output.height)) {
+                void refreshDisplay(device);
+              }
+              device.firstConfig.resolve();
+            }
           }
         },
         onEnd: (end) => handleSessionEnd(device, end),
@@ -216,6 +373,7 @@ export function createAndroidStreamHub() {
   };
 
   const handleSessionEnd = (device: DeviceStream, end: ScrcpySessionEnd): void => {
+    device.preview?.stop();
     device.lastEnd = end;
     device.session = null;
     if (end.reason === "stopped" || device.stopped || devices.get(device.args.serial) !== device) return;
@@ -254,6 +412,7 @@ export function createAndroidStreamHub() {
     const device = devices.get(serial);
     if (!device) return;
     devices.delete(serial);
+    device.preview?.stop();
     device.stopped = true;
     // A start still waiting for its first picture fails now, not at its timeout.
     device.firstConfig.resolve();
@@ -324,6 +483,7 @@ export function createAndroidStreamHub() {
         session: null,
         builder: createScrcpyRecordBuilder(),
         displaySize: null,
+        displayRevision: 0,
         starting: null,
         restartTimer: null,
         restarts: [],
@@ -343,10 +503,7 @@ export function createAndroidStreamHub() {
       device.starting = (async () => {
         try {
           await server.start(args.serial);
-          // The display size scales touches from device to video pixels.
-          const sizeText = await runAdbText(args.adbPath, ["shell", "wm", "size"], { serial: args.serial, timeoutMs: 10_000 })
-            .catch(() => "");
-          device.displaySize = parseWmSize(sizeText);
+          await refreshDisplay(device);
           await openSession(device);
           let timer: ReturnType<typeof setTimeout> | null = null;
           const timedOut = new Promise<"timeout">((resolve) => {
@@ -395,6 +552,7 @@ export function createAndroidStreamHub() {
         if ((device.args.bitRate ?? ANDROID_STREAM_DEFAULTS.bitRate) === (wanted ?? ANDROID_STREAM_DEFAULTS.bitRate)) {
           return true;
         }
+        device.preview?.stop();
         device.args = { ...device.args, bitRate: wanted };
         const session = device.session;
         device.session = null;
@@ -433,6 +591,40 @@ export function createAndroidStreamHub() {
       };
     },
 
+    setLaneDisplay(laneId: string, size: DeviceStream["displaySize"]) {
+      for (const device of devices.values()) {
+        if (!device.stopped && device.args.laneId === laneId) setDisplay(device, size);
+      }
+    },
+
+    async previewFrame(serial: string, laneId: string): Promise<Buffer | null> {
+      const device = devices.get(serial);
+      if (!device?.session || device.stopped || device.args.laneId !== laneId) return null;
+      const screen = geometry(device);
+      if (!screen || screen.width * screen.height > 16_777_216) return null;
+      const checked = async (decoder: ReturnType<typeof previewDecoder>, timeout: number) => {
+        const image = await decoder.read(timeout, () => {
+          // A still screen sends no deltas. Ask once for a current keyframe.
+          void device.session?.control.send([encodeResetVideo()]).catch((error) => decoder.stop(error));
+        });
+        if (!image || device.preview !== decoder) return null;
+        const size = jpegDimensions(image);
+        return size?.width === screen.width && size.height === screen.height ? image : null;
+      };
+      if (device.preview) return checked(device.preview, 100);
+      const binary = resolveExecutableFromKnownLocations("ffmpeg");
+      if (!binary) return null;
+      const decoder = previewDecoder(binary.path, device.args.logger ?? null, () => { delete device.preview; }, screen);
+      device.preview = decoder;
+      if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
+      return checked(decoder, 600);
+    },
+
+    hasDisplaySize(serial: string): boolean {
+      const device = devices.get(serial);
+      return !!device && geometry(device) !== null;
+    },
+
     /**
      * Sends one touch event. Coordinates are device pixels in the current
      * orientation; the server wants video pixels with the video size, so they are
@@ -440,21 +632,19 @@ export function createAndroidStreamHub() {
      */
     async sendTouch(serial: string, event: AndroidTouchEvent): Promise<void> {
       const { device, session } = runningDevice(serial);
-      const video = device.builder.currentConfig();
-      if (!video) throw new AndroidStreamError("ANDROID_NOT_RUNNING", `The stream for ${serial} has no picture yet.`);
-      let scaleX = 1;
-      let scaleY = 1;
-      if (device.displaySize) {
-        // The video follows the display's rotation, so the display's long side
-        // lies along the video's long side.
-        const long = Math.max(device.displaySize.width, device.displaySize.height);
-        const short = Math.min(device.displaySize.width, device.displaySize.height);
-        const landscape = video.width > video.height;
-        scaleX = video.width / (landscape ? long : short);
-        scaleY = video.height / (landscape ? short : long);
+      if (device.displayRead) {
+        const revision = device.displayRevision;
+        await device.displayRead;
+        if (devices.get(serial) !== device || device.session !== session || revision !== device.displayRevision) {
+          throw new AndroidStreamError("ANDROID_STREAM_FAILED", "The display changed while preparing the touch.");
+        }
       }
-      const x = Math.min(video.width - 1, Math.max(0, event.x * scaleX));
-      const y = Math.min(video.height - 1, Math.max(0, event.y * scaleY));
+      const screen = geometry(device);
+      if (!screen) throw new AndroidStreamError("ANDROID_STREAM_FAILED", "Touch needs matching display and video dimensions.");
+      const { video, width, height } = screen;
+      const x = Math.min(video.width - 1, Math.max(0, event.x * video.width / width));
+      const y = Math.min(video.height - 1, Math.max(0, event.y * video.height / height));
+      device.preview?.invalidate();
       await session.control.send([
         encodeInjectTouch({
           action: event.action,
@@ -471,13 +661,15 @@ export function createAndroidStreamHub() {
 
     /** Presses and releases one hardware key. Back also wakes a dark screen. */
     async sendKey(serial: string, key: AndroidHardwareKey): Promise<void> {
-      const { session } = runningDevice(serial);
+      const { session, device } = runningDevice(serial);
+      device.preview?.invalidate();
       await session.control.send(encodeHardwareKeyPress(key));
     },
 
     /** Parity: one key code with modifiers (`encodeKeyCombo`), on the control socket. */
     async sendKeyCombo(serial: string, keycode: number, modifiers: ReadonlyArray<{ keycode: number; meta: number }>): Promise<void> {
-      const { session } = runningDevice(serial);
+      const { session, device } = runningDevice(serial);
+      device.preview?.invalidate();
       await session.control.send(encodeKeyCombo(keycode, modifiers));
     },
 
@@ -488,7 +680,8 @@ export function createAndroidStreamHub() {
      */
     async sendText(serial: string, text: string): Promise<void> {
       if (!text) return;
-      const { session } = runningDevice(serial);
+      const { session, device } = runningDevice(serial);
+      device.preview?.invalidate();
       await session.control.send(encodeInjectText(text));
     },
 

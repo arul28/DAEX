@@ -77,7 +77,7 @@ impl Lane {
 
     pub fn screenshot(&self, req: &Value) -> DResult<Value> {
         let path = req.req_str("path")?;
-        let (w, h, rgb) = self.x.lock().unwrap().capture_rgb()?;
+        let (w, h, rgb, _) = self.x.lock().unwrap().capture_rgb()?;
         let (w, h, rgb) = match req.i64_field("windowId") {
             Some(id) => {
                 let Some(win) = self.windows().into_iter().find(|x| x.id as i64 == id) else {

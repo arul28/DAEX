@@ -639,46 +639,15 @@ public actor DeviceSession {
 
     // MARK: - Screenshot
 
-    /// Write a PNG of the current framebuffer.
-    ///
-    /// No `simctl io screenshot`: that spawns a process, takes its own capture
-    /// path and can take hundreds of milliseconds. This reads the frame the
-    /// helper is already receiving.
-    ///
-    /// The transcode through JPEG is a wart, and a deliberate one. The only
-    /// consumer API the vendored `CaptureEngine` exposes for raw-ish frames is
-    /// `addMJPEGConsumer`; registering a PNG encoder would mean editing vendored
-    /// code, and paying one JPEG encode per screenshot is cheaper than a fork.
+    func frameStamp() async -> FrameCapture.FrameStamp? {
+        await engine?.frameCapture.frameStamp()
+    }
+
+    /// A headless read needs neither an HTTP server nor an H.264/JPEG round trip.
     public func screenshot(path: String) async throws -> (width: Int, height: Int) {
-        guard let engine else { throw SessionError.notCapturing }
-
-        // A foldable right after a fold: the guest can have lit the other
-        // panel before the posture watcher moved the capture to it, and the
-        // old panel then sends nothing. Follow the live panel now rather than
-        // time out on the dark one (ledger #2).
         await followLivePanel()
-
-        let jpeg = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-            Task {
-                let box = OneShot(continuation: continuation)
-                let unsubscribe = await engine.addMJPEGConsumer { _, data in
-                    await box.deliver(data)
-                }
-                await box.setUnsubscribe(unsubscribe)
-                // The capture layer re-emits at a 5 fps idle floor, so a still
-                // screen sends a frame within 200 ms. The rest of the wait is
-                // for a panel switch still settling (the capture restarts on
-                // the new panel), which used to fail at one second.
-                try? await Task.sleep(nanoseconds: Self.firstFrameWaitNanoseconds)
-                await box.timeout()
-            }
-        }
-
-        guard
-            let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else { throw SessionError.screenshotFailed("The captured frame could not be decoded.") }
-
+        let capture = engine?.frameCapture ?? FrameCapture()
+        let image = try await capture.snapshot(udid: udid, screenID: activeScreenID)
         let url = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(),
@@ -692,48 +661,6 @@ public actor DeviceSession {
             throw SessionError.screenshotFailed("The screenshot could not be written.")
         }
         return (image.width, image.height)
-    }
-
-    /// How long `screenshot` waits for its frame.
-    static let firstFrameWaitNanoseconds: UInt64 = 4_000_000_000
-
-    /// Resumes a continuation exactly once, whichever of the frame or the
-    /// timeout gets there first, and unsubscribes either way.
-    private actor OneShot {
-        private var continuation: CheckedContinuation<Data, Error>?
-        private var unsubscribe: (@Sendable () async -> Void)?
-
-        init(continuation: CheckedContinuation<Data, Error>) {
-            self.continuation = continuation
-        }
-
-        func setUnsubscribe(_ value: @escaping @Sendable () async -> Void) async {
-            // The frame can beat the assignment; if it already fired, release
-            // the subscription now rather than leaking it for the session's life.
-            if continuation == nil {
-                await value()
-                return
-            }
-            unsubscribe = value
-        }
-
-        func deliver(_ data: Data) async {
-            guard let continuation else { return }
-            self.continuation = nil
-            continuation.resume(returning: data)
-            await unsubscribe?()
-            unsubscribe = nil
-        }
-
-        func timeout() async {
-            guard let continuation else { return }
-            self.continuation = nil
-            continuation.resume(throwing: SessionError.screenshotFailed(
-                "No frame arrived within \(DeviceSession.firstFrameWaitNanoseconds / 1_000_000_000) seconds. If the device just folded or turned, its panel may still be switching; try again, or use screenshot."
-            ))
-            await unsubscribe?()
-            unsubscribe = nil
-        }
     }
 
     public enum SessionError: Error, LocalizedError {

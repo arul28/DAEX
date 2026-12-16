@@ -323,14 +323,13 @@ function Add-SeedData {
   if (-not $entry) { Fail "the stable did not list the project it added:`n$($projects.Stdout.Trim())" }
   $script:projectId = [string]$entry.projectId
 
-  $lanes = Invoke-CliOk @("lanes", "list", "--project-root", $project, "--text")
-  $laneMatch = [regex]::Match($lanes.Stdout, '\(id: ([0-9a-f-]{36})\)')
-  if (-not $laneMatch.Success) { Fail "the stable listed no lane for the project:`n$($lanes.Stdout.Trim())" }
-  $laneId = $laneMatch.Groups[1].Value
+  $lanes = Invoke-CliOk @("lanes", "list", "--project-root", $project, "--json")
+  $laneId = [string](@($lanes.Json.lanes) | Select-Object -First 1).id
+  if ([string]::IsNullOrWhiteSpace($laneId)) { Fail "the stable listed no lane for the project:`n$($lanes.Stdout.Trim())" }
 
   # The stable's own model list, so no model name is fixed here. Making a
   # chat without a prompt starts nothing and needs no sign-in.
-  $models = @((Invoke-CliOk @("chat", "models", "--provider", "claude", "--json")).Json)
+  $models = @((Invoke-CliOk @("chat", "models", "--project-root", $project, "--provider", "claude", "--json")).Json)
   $model = @($models | Where-Object { $_.isDefault -eq $true }) + $models | Select-Object -First 1
   if (-not $model -or [string]::IsNullOrWhiteSpace([string]$model.modelId)) { Fail "the stable listed no Claude model to make a chat with." }
   $chat = Invoke-CliOk @("chat", "create", "--project-root", $project, "--lane", $laneId, "--provider", "claude", "--model", [string]$model.modelId, "--json")

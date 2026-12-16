@@ -53,8 +53,8 @@ export type JevTallyDetails = {
 };
 
 export type JevTally = {
-  /** Adds one outcome to today's tally. */
-  add: (feature: JevFeature, outcome: JevOutcome, details: JevTallyDetails) => void;
+  /** Null for CUA, which shares the totals but has its own feature telemetry. */
+  add: (feature: JevFeature | null, outcome: JevOutcome, details: JevTallyDetails) => void;
   /** One local day (`YYYY-MM-DD`), or null when Jev was not wanted that day. */
   forDay: (day: string) => JevDayTally | null;
   /** The current local day's tally; null before its first call. */
@@ -196,7 +196,7 @@ export function createJevTally(store: JevTallyStore | null | undefined, logger: 
       current.outcomes[outcome] = (current.outcomes[outcome] ?? 0) + 1;
       if (details.sent) {
         current.sent += 1;
-        current.sentByFeature[feature] = (current.sentByFeature[feature] ?? 0) + 1;
+        if (feature) current.sentByFeature[feature] = (current.sentByFeature[feature] ?? 0) + 1;
         if (outcome !== "ok") current.failed += 1;
       }
       if (details.route && outcome === "ok") {
@@ -207,7 +207,7 @@ export function createJevTally(store: JevTallyStore | null | undefined, logger: 
         current.outputTokens += details.usage.outputTokens;
       }
       if (UNSENT_OUTCOMES.has(outcome) && !details.sent) {
-        current.unsentByFeature[feature] = (current.unsentByFeature[feature] ?? 0) + 1;
+        if (feature) current.unsentByFeature[feature] = (current.unsentByFeature[feature] ?? 0) + 1;
         if (details.estimatedInputTokens) current.unsentInputTokensEstimate += details.estimatedInputTokens;
       }
       if (details.keySkip) {

@@ -3075,7 +3075,7 @@ describe("createAutoUpdateService", () => {
     service.dispose();
   });
 
-  it("holds an immediate automatic restart for a running turn but lets the person restart now", async () => {
+  it.each([{}, { requestedRemotely: true }])("holds an immediate automatic restart for a running turn but lets a person restart now (%j)", async (options) => {
     const prepare = vi.fn(async () => []);
     const { service, updater } = stageReadyUpdate({
       getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns: 1 }),
@@ -3083,10 +3083,9 @@ describe("createAutoUpdateService", () => {
     });
     service.setPreferences({ automaticInstall: true, onlyWhenIdle: false });
     await expect(service.quitAndInstall(true, { automaticInstall: true })).resolves.toBe(false);
-    await expect(service.quitAndInstall(true, { requestedRemotely: true })).resolves.toBe(false);
     expect(prepare).not.toHaveBeenCalled();
     expect(service.getSnapshot().status).toBe("ready");
-    await expect(service.quitAndInstall(true)).resolves.toBe(true);
+    await expect(service.quitAndInstall(true, options)).resolves.toBe(true);
     expect(updater.quitAndInstall).toHaveBeenCalledTimes(1);
     service.dispose();
   });
@@ -3137,6 +3136,9 @@ describe("createAutoUpdateService", () => {
         dedupeKey: "auto_apply_deferred:defer_unsaved_editors",
       }),
     );
+    // Nobody at this computer agreed to lose the edits, so a remote request holds too.
+    await expect(service.quitAndInstall(true, { requestedRemotely: true })).resolves.toBe(false);
+    expect(updater.quitAndInstall).not.toHaveBeenCalled();
 
     hasUnsavedEditors = false;
     await vi.advanceTimersByTimeAsync(5_000);
@@ -4832,7 +4834,7 @@ describe("autoUpdateService fast signed layers", () => {
     return { service, updater, globalStatePath };
   }
 
-  it.each([{ automaticInstall: true }, { requestedRemotely: true }])("keeps a staged layer ready if a turn starts while drafts are saved (%j)", async (options) => {
+  it.each([{}, { requestedRemotely: true }])("holds an automatic staged layer if a turn starts while drafts are saved, but not a person's request (%j)", async (options) => {
     let turns = 0;
     const apply = vi.fn(async () => ({ ok: true }));
     const { service, globalStatePath } = makeService({
@@ -4842,12 +4844,12 @@ describe("autoUpdateService fast signed layers", () => {
     }, { getRuntimeActivitySummary: async () => ({ idle: false, activeAgentTurns: turns }) });
     service.setPreferences({ automaticInstall: true, onlyWhenIdle: false });
     await service.checkForUpdates({ userInitiated: true });
-    await expect(service.quitAndInstall(true, options)).resolves.toBe(false);
+    await expect(service.quitAndInstall(true, { automaticInstall: true })).resolves.toBe(false);
     expect(turns).toBe(1);
     expect(apply).not.toHaveBeenCalled();
     expect(readState(globalStatePath).pendingInstallUpdate).toBeFalsy();
     expect(service.getSnapshot().status).toBe("ready");
-    await expect(service.quitAndInstall(true)).resolves.toBe(true);
+    await expect(service.quitAndInstall(true, options)).resolves.toBe(true);
     expect(apply).toHaveBeenCalledTimes(1);
     service.dispose();
   });

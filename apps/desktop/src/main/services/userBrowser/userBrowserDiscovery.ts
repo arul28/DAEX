@@ -167,7 +167,7 @@ export function parseDevToolsActivePort(text: string, writtenAt: Date): DevTools
   return { port, browserPath, writtenAt };
 }
 
-function readDevToolsActivePort(userDataDir: string): DevToolsActivePort | null {
+export function readDevToolsActivePort(userDataDir: string): DevToolsActivePort | null {
   const filePath = path.join(userDataDir, "DevToolsActivePort");
   try {
     const stat = fs.statSync(filePath);

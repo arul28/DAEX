@@ -97,7 +97,8 @@ final class AccessibilityBridge: NSObject {
         displayId: UInt32 = 0,
         displayOrientation: String? = nil,
         displaySize: CGSize? = nil,
-        screenTurn: ScreenTurn? = nil
+        screenTurn: ScreenTurn? = nil,
+        query: [String: String]? = nil
     ) throws -> Description {
         try ensureLoaded()
         currentTurn = screenTurn
@@ -172,6 +173,10 @@ final class AccessibilityBridge: NSObject {
         // a window) and notes each element's window; then each window is
         // placed, with its own small elements to decide between readings,
         // and every frame is moved onto the screen.
+        // Window placement needs the entire tree. On a full screen an
+        // actionable match can skip the grid if no region hides controls. Continue
+        // serializing siblings so the normal matcher can rank duplicates.
+        let search = placement.enabled ? nil : query.map(AccessibilitySearch.init)
         guard var root = serialize(
             element: rootElement,
             token: token,
@@ -180,7 +185,8 @@ final class AccessibilityBridge: NSObject {
             remainingElements: &remainingElements,
             truncatedBy: &truncatedBy,
             depth: 0,
-            recordContext: placement.enabled
+            recordContext: placement.enabled,
+            search: search
         ) else {
             throw AccessibilityError.noFrontmostApplication
         }
@@ -206,7 +212,10 @@ final class AccessibilityBridge: NSObject {
         //    screen and ask the translator what's under each — anything
         //    that's still a real accessibility element shows up here. Same
         //    technique as idb's processRemoteContent path.
-        if screenFrame.width > 1, screenFrame.height > 1 {
+        // Hidden siblings can outrank the first walked match. Preserve
+        // discovery for partial collections, hollow bars and sparse trees.
+        let needsGrid = search?.found != true || coverage.mayHideControls(in: screenFrame)
+        if needsGrid, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
             // framebuffer for the hit-test; a foldable's panel keeps its own
@@ -256,6 +265,7 @@ final class AccessibilityBridge: NSObject {
         let json: [Any] = [root]
         return Description(
             json: try JSONSerialization.data(withJSONObject: json),
+            populated: !(root["children"] as? [[String: Any]] ?? []).isEmpty,
             truncatedBy: truncatedBy.sorted(),
             unplaced: Self.anyUnplaced(root)
         )
@@ -398,7 +408,10 @@ final class AccessibilityBridge: NSObject {
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
 
         let step: CGFloat = 32
-        var pointBudget = Self.maxProbePoints  // safety cap for misbehaving sims
+        // In populated trees skip background outside the content containers.
+        // Sparse trees still need discovery across the screen.
+        let populated = coverage.hasVisibleLeaves(in: bounds)
+        var pointBudget = Self.maxProbePoints
         var discovered: [[String: Any]] = []
 
         /// Asks what is under one grid point and records it. True when the
@@ -409,7 +422,9 @@ final class AccessibilityBridge: NSObject {
             // is the load-bearing optimization. Once a card's text
             // element is cataloged, every other grid point that falls
             // inside the same text frame avoids an XPC round-trip.
-            if coverage.contains(toFrame(point)) { return false }
+            let target = toFrame(point)
+            if coverage.contains(target) { return false }
+            if populated && !coverage.needsDiscovery(at: target) { return false }
             pointBudget -= 1
 
             guard let translation = objectAtPoint(translator, pointSel, toProbe(point), displayId, token as NSString) as? NSObject else {
@@ -547,7 +562,8 @@ final class AccessibilityBridge: NSObject {
         depth: Int,
         placement: WindowPlacement? = nil,
         seed: CGPoint? = nil,
-        recordContext: Bool = false
+        recordContext: Bool = false,
+        search: AccessibilitySearch? = nil
     ) -> [String: Any]? {
         guard remainingElements > 0 else {
             truncatedBy.insert("elements")
@@ -639,6 +655,10 @@ final class AccessibilityBridge: NSObject {
         dict["role_description"] = stringValue(element, key: "accessibilityRoleDescription") ?? ""
         dict["enabled"] = boolValue(element, key: "accessibilityEnabled") ?? true
 
+        if let search, !search.found, frame.width > 0, frame.height > 0, search.matches(dict) {
+            search.found = true
+        }
+
         // Children — NSAccessibilityElement exposes accessibilityChildren()
         // returning [Any]?. Each child's translation needs the same token.
         var childDicts: [[String: Any]] = []
@@ -664,7 +684,8 @@ final class AccessibilityBridge: NSObject {
                     truncatedBy: &truncatedBy,
                     depth: depth + 1,
                     placement: placement,
-                    recordContext: recordContext
+                    recordContext: recordContext,
+                    search: search
                 ) {
                     childDicts.append(childDict)
                 }
@@ -797,8 +818,22 @@ struct AccessibilityCoverage {
     /// ADE patch: large elements with no walked children (a tab bar, a nav
     /// bar). iOS draws them over the content and hosts their items remotely.
     private var barRects: [NSRect] = []
+    private var contentRects: [NSRect] = []
     private var hollowKeys: Set<String> = []
     private var keys: Set<String> = []
+
+    func hasVisibleLeaves(in bounds: NSRect) -> Bool {
+        leafRects.lazy.filter { !$0.isEmpty && $0.intersects(bounds) }.prefix(4).count == 4
+    }
+
+    func mayHideControls(in bounds: NSRect) -> Bool {
+        !hasVisibleLeaves(in: bounds) || !contentRects.isEmpty || !hollowKeys.isEmpty
+    }
+
+    func needsDiscovery(at point: CGPoint) -> Bool {
+        contentRects.contains { $0.contains(point) }
+            || barRects.contains { $0.contains(point) && isHollow($0) }
+    }
 
     /// Add a known-leaf rect — point-in-rect checks will skip XPC for any
     /// grid point falling inside it.
@@ -809,11 +844,11 @@ struct AccessibilityCoverage {
         }
     }
 
-    /// Add a container rect for frame-dedup only. Containers don't block
-    /// grid probes — empty-children Groups (Nav bar, Tab Bar) are how iOS
-    /// hides "remote" content, so points inside them must still be sampled.
-    mutating func insertContainer(_ rect: NSRect) {
+    /// Only the window and application are background. Keep content
+    /// containers even if an outer window already has the same frame.
+    mutating func insertContainer(_ rect: NSRect, discover: Bool = false) {
         keys.insert(Self.key(for: rect))
+        if discover && !contentRects.contains(rect) { contentRects.append(rect) }
     }
 
     func contains(_ rect: NSRect) -> Bool {

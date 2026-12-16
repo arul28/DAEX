@@ -481,6 +481,138 @@
       ]
     },
     {
+      "name": "cua_observe",
+      "platforms": [
+        "desktop",
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/analytics/cuaProductAnalytics.ts",
+      "source": "desktop_policy",
+      "purpose": "Agents' screen reads: one event per half hour and set of closed dimensions, with call_count, means and p95. cua_surface is the screen (mac_desktop, windows_desktop, linux_desktop, cloud_linux, cloud_mac, scout_screen, browser, app_control, ios_sim, cloud_iphone, android). Never screen text, URLs or app names.",
+      "properties": [
+        "cua_surface",
+        "backend",
+        "diff_mode",
+        "unchanged",
+        "cached",
+        "error_code",
+        "call_count",
+        "duration_ms",
+        "p95_ms",
+        "element_count",
+        "payload_bytes",
+        "est_tokens"
+      ]
+    },
+    {
+      "name": "cua_action",
+      "platforms": [
+        "desktop",
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/analytics/cuaProductAnalytics.ts",
+      "source": "desktop_policy",
+      "purpose": "Agents' clicks, typing, navigation and batches, rolled up as cua_observe is. effect_status is the answer's own check; execution_tier says who decided the action.",
+      "properties": [
+        "cua_surface",
+        "backend",
+        "action_kind",
+        "effect_status",
+        "execution_tier",
+        "confidence_bucket",
+        "safety_blocked",
+        "error_code",
+        "call_count",
+        "duration_ms",
+        "p95_ms",
+        "settle_ms",
+        "batch_size"
+      ]
+    },
+    {
+      "name": "cua_replay",
+      "platforms": [
+        "desktop",
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/analytics/cuaProductAnalytics.ts",
+      "source": "desktop_policy",
+      "purpose": "Saved computer-use sequences looked up: hit, miss, healed or pruned, rolled up as cua_observe is.",
+      "properties": [
+        "cua_surface",
+        "outcome",
+        "call_count",
+        "step_count",
+        "saved_ms",
+        "heal_ms"
+      ]
+    },
+    {
+      "name": "cua_jev_route",
+      "platforms": [
+        "desktop",
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/analytics/cuaProductAnalytics.ts",
+      "source": "desktop_policy",
+      "purpose": "Where computer-use questions to Jev went (OpenCode free, the DAEX bonus, a cheap model, rules) and why a free route did not take one, rolled up as cua_observe is.",
+      "properties": [
+        "cua_surface",
+        "route",
+        "mode",
+        "cap_hit_reason",
+        "call_count",
+        "latency_ms",
+        "p95_ms",
+        "input_tokens"
+      ]
+    },
+    {
+      "name": "copilot_session",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "One co-pilot session on the person's own screen: how it ended, how long it ran, its steps, and the countdowns that went on or were refused. Never screen text, labels, app names, goals or positions.",
+      "properties": [
+        "copilot_mode",
+        "copilot_end_reason",
+        "duration_ms",
+        "step_count",
+        "review_allowed_count",
+        "review_refused_count"
+      ]
+    },
+    {
+      "name": "copilot_brake",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "The person's hand stopped the co-pilot. latency_ms is the time from the operating system's input event to the closed latch, which must stay under 16 ms.",
+      "properties": [
+        "copilot_mode",
+        "brake_cause",
+        "latency_ms"
+      ]
+    },
+    {
+      "name": "copilot_annotation",
+      "platforms": [
+        "runtime"
+      ],
+      "owner": "apps/desktop/src/main/services/cua/copilot/copilotTelemetry.ts",
+      "source": "desktop_policy",
+      "purpose": "Drawings of one co-pilot session, one event per kind with call_count.",
+      "properties": [
+        "copilot_mode",
+        "annotation_kind",
+        "call_count"
+      ]
+    },
+    {
       "name": "$exception",
       "platforms": [
         "desktop",
@@ -1026,6 +1158,26 @@
         "scope",
         "upstream",
         "plan"
+      ]
+    },
+    {
+      "name": "ade_jev_bonus",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "A Jev call on DAEX's key (POST /jev/systemone), on the account's distinct id. result: answered (one call in 100, sample_weight 100) or refused (once per account, reason, mode and hour) with the closed reason: account_cap, global_cap, global_token_cap, or a Worker or TypeSafe refusal. mode: text or vision. Never the question, an image or the answer.",
+      "properties": [
+        "client",
+        "result",
+        "status",
+        "reason",
+        "plan",
+        "mode",
+        "input_tokens",
+        "latency_ms",
+        "sample_weight"
       ]
     },
     {

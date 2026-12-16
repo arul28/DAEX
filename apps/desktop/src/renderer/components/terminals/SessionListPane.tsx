@@ -23,7 +23,7 @@ import {
 } from "../../lib/terminalAttention";
 import { scheduledWakeState, sessionTurnStallMs } from "../../../shared/sessionStatusPresentation";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
-import { selectActiveProjectRoot, useAppStore, useRootAppStore } from "../../state/appStore";
+import { rootAppStoreApi, selectActiveProjectRoot, useAppStore, useRootAppStore } from "../../state/appStore";
 import { isSavedTerminalSession } from "../../state/cloudSavedTerminals";
 import { foreignLaneKey, machineBlockedReason } from "../../state/laneMachineRouting";
 import { firstRowPerMachine, reconnectingRowNote, sliceUpdatedAtMs, useCrossMachineFreshness } from "../../state/crossMachineLaneMemory";
@@ -6731,15 +6731,36 @@ function MachineReadFailureNotice({ failure, onDismiss }: {
  * on instead of showing nothing. One timer while it waits.
  */
 function useTabOpenWaitingLong(bindingKey: string | null): boolean {
-  const pending = useRootAppStore((state) => bindingKey != null && state.remoteOpenPendingKey === bindingKey);
   const [waitingLongKey, setWaitingLongKey] = useState<string | null>(null);
   useEffect(() => {
-    if (!pending || !bindingKey) return undefined;
-    const timer = window.setTimeout(() => setWaitingLongKey(bindingKey), REMOTE_PENDING_SILENCE_CHECK_MS);
+    if (!bindingKey) return;
+    // The pending flag flips twice on every warm switch. Only a visible
+    // change to the reconnecting line should render the session list.
+    let timer: number | undefined;
+    let waiting = false;
+    const check = () => {
+      const pending = rootAppStoreApi.getState().remoteOpenPendingKey === bindingKey;
+      if (pending === waiting) return;
+      waiting = pending;
+      if (pending) {
+        timer = window.setTimeout(() => {
+          timer = undefined;
+          setWaitingLongKey(bindingKey);
+        }, REMOTE_PENDING_SILENCE_CHECK_MS);
+      } else if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      } else {
+        setWaitingLongKey(null);
+      }
+    };
+    check();
+    const unsubscribe = rootAppStoreApi.subscribe(check);
     return () => {
+      unsubscribe();
       window.clearTimeout(timer);
       setWaitingLongKey(null);
     };
-  }, [bindingKey, pending]);
-  return pending && waitingLongKey === bindingKey;
+  }, [bindingKey]);
+  return bindingKey != null && waitingLongKey === bindingKey;
 }

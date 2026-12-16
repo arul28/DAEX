@@ -186,6 +186,7 @@ export type AiTaskType =
   | "narrative"
   | "terminal_summary"
   | "session_title"
+  | "cua_reflex"
   | "session_summary"
   | "handoff_summary"
   | "continuity_summary"
@@ -353,6 +354,7 @@ const DEFAULT_AI_FEATURE_FLAGS: Record<AiFeatureKey, boolean> = {
 };
 
 const SESSION_INTELLIGENCE_TASK_TYPES: ReadonlySet<AiTaskType> = new Set([
+  "cua_reflex",
   "session_title",
   "session_summary",
   "handoff_summary",
@@ -2072,8 +2074,10 @@ export function createAiIntegrationService(args: {
       throw new Error("No AI provider is available. Install and authenticate Claude Code and/or Codex CLI.");
     }
 
-    // Titles always run. Settings no longer gates them.
-    if (args.taskType !== "session_title" && !getFeatureFlag(args.feature)) {
+    // A user-initiated CUA goal shares the background utility budget.
+    // It is independent of the preference for automatic terminal summaries.
+    const reflex = args.taskType === "cua_reflex" && args.feature === "terminal_summaries" && args.backgroundUtility;
+    if (args.taskType !== "session_title" && !reflex && !getFeatureFlag(args.feature)) {
       logger.warn("ai.task.skipped_feature_disabled", {
         requestId,
         taskType: args.taskType,
@@ -2939,7 +2943,7 @@ export function createAiIntegrationService(args: {
       imagePaths?: string[];
       jsonSchema?: unknown;
       systemPrompt?: string;
-      taskType?: Extract<AiTaskType, "terminal_summary" | "session_title" | "session_summary" | "handoff_summary" | "continuity_summary" | "context_compaction">;
+      taskType?: Extract<AiTaskType, "cua_reflex" | "terminal_summary" | "session_title" | "session_summary" | "handoff_summary" | "continuity_summary" | "context_compaction">;
       providerAccount?: ProviderTaskAccount;
     }): Promise<ExecuteAiTaskResult> {
       // Every caller hands over the text to read in the prompt, so these run

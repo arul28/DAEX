@@ -144,11 +144,50 @@ struct AXWalkReader {
         self.deadline = deadline
     }
 
+    // Only a walk reader is scoped to one node. The dialog button search
+    // reuses a reader across elements and keeps using individual reads.
+    private static let attributes = [
+        kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+        kAXValueAttribute, kAXIdentifierAttribute, kAXHelpAttribute, kAXEnabledAttribute,
+        kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute,
+    ]
+    private var batch: [String: AnyObject]?
+
+    mutating func readNode(_ element: AXUIElement) {
+        guard Date() < deadline else { outOfTime = true; return }
+        var values: CFArray?
+        let result = AXUIElementCopyMultipleAttributeValues(element, Self.attributes as CFArray, [], &values)
+        if AXCallResult.classify(rawError: result.rawValue) == .timedOut {
+            timedOut = true
+            return
+        }
+        // Older providers may reject the whole operation. A successful
+        // result carries per-attribute NSNull/AXError placeholders instead.
+        guard result == .success, let values = values as? [AnyObject],
+              values.count == Self.attributes.count else { return }
+        batch = Dictionary(uniqueKeysWithValues: zip(Self.attributes, values))
+    }
+
     mutating func copy(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
         guard !timedOut, !outOfTime else { return nil }
         if Date() >= deadline {
             outOfTime = true
             return nil
+        }
+        if let batch {
+            guard let slot = batch[attribute], !(slot is NSNull) else { return nil }
+            if CFGetTypeID(slot) == AXValueGetTypeID() {
+                let value = slot as! AXValue
+                if AXValueGetType(value) == .axError {
+                    var error = AXError.success
+                    if AXValueGetValue(value, .axError, &error),
+                       AXCallResult.classify(rawError: error.rawValue) == .timedOut {
+                        timedOut = true
+                    }
+                    return nil
+                }
+            }
+            return slot
         }
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
@@ -198,9 +237,8 @@ struct AXWalkReader {
         var origin = CGPoint.zero
         var extent = CGSize.zero
         // swiftlint:disable:next force_cast
-        AXValueGetValue(position as! AXValue, .cgPoint, &origin)
-        // swiftlint:disable:next force_cast
-        AXValueGetValue(size as! AXValue, .cgSize, &extent)
+        guard AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              AXValueGetValue(size as! AXValue, .cgSize, &extent) else { return nil }
         return CGRect(origin: origin, size: extent)
     }
 
@@ -299,6 +337,7 @@ final class AccessibilityDriver {
                 let timeout = budget.readTimeout(now: Date())
                 AXUIElementSetMessagingTimeout(node.element, timeout.seconds)
                 var reader = AXWalkReader(deadline: budget.deadline)
+                reader.readNode(node.element)
                 let described = describe(
                     node.element,
                     reader: &reader,
@@ -324,9 +363,16 @@ final class AccessibilityDriver {
                     continue
                 }
                 guard let record = described else { continue }
-                total += 1
-                let ownIndex = records.count
-                if records.count < limit {
+                // Elide only inert wrappers, never their children. Keep
+                // named, focused and actionable controls even in scroll views.
+                let wrapper = ["AXGroup", "AXHostingView", "AXSplitter"].contains(record.role)
+                    && !record.focused && record.actions.isEmpty
+                    && [record.title, record.label, record.value, record.identifier, record.help]
+                        .allSatisfy { $0?.isEmpty != false }
+                var parent = node.parentIndex
+                if !wrapper { total += 1 }
+                if !wrapper && records.count < limit {
+                    parent = records.count
                     records.append(record)
                     // A handle outlives the walk: the click or type that uses
                     // it must get the ordinary timeout, not the walk's
@@ -340,7 +386,7 @@ final class AccessibilityDriver {
                     var childPid: pid_t = node.pid
                     AXUIElementGetPid(child, &childPid)
                     guard budget.admitChild(pid: childPid, windowPid: window.pid) else { continue }
-                    queue.append((child, records.count <= limit ? ownIndex : nil, node.depth + 1, childPid))
+                    queue.append((child, parent, node.depth + 1, childPid))
                 }
             }
         }
@@ -529,6 +575,45 @@ final class AccessibilityDriver {
         "AXShowAlternateUI", "AXShowDefaultUI", "AXShowMenu",
         "AXCancel", "AXDecrement", "AXIncrement", "AXScrollToVisible",
     ]
+
+    /// Recheck the cached AX object, never substitute another action or a
+    /// pointer event. An indeterminate delivery must stop the whole batch.
+    func guardedPress(_ element: AXUIElement, record: ObservedElement) -> Bool {
+        guard let focused = focusedWindow(pid: record.pid),
+              let owner = Self.elementAttribute(element, kAXWindowAttribute),
+              CFEqual(focused, owner), AXWindowBridge.windowId(of: owner) == record.windowId else { return false }
+        var reader = AXWalkReader(deadline: Date().addingTimeInterval(Double(AXTimeouts.walkRead)))
+        // Read just the window children to catch an attached sheet without
+        // enumerating every process and window on the machine again.
+        guard let observationId = newestObservationId,
+              let window = records(forObservation: observationId).first(where: {
+                  $0.role == kAXWindowRole && $0.windowId == record.windowId
+              }),
+              reader.string(owner, kAXTitleAttribute) == window.title,
+              reader.bool(owner, kAXMinimizedAttribute) == false,
+              reader.bool(owner, kAXModalAttribute) != true,
+              let children = reader.copy(owner, kAXChildrenAttribute) as? [AXUIElement] else { return false }
+        for child in children {
+            guard let role = reader.string(child, kAXRoleAttribute),
+                  role != kAXSheetRole,
+                  role != "AXHeading", role != "AXNavigationBar",
+                  reader.string(child, kAXSubroleAttribute) != kAXDialogSubrole else { return false }
+            if role == kAXToolbarRole {
+                guard reader.string(child, kAXTitleAttribute) == nil,
+                      reader.string(child, kAXDescriptionAttribute) == nil,
+                      reader.string(child, kAXIdentifierAttribute) == nil else { return false }
+            }
+        }
+        reader.readNode(element)
+        guard reader.string(element, kAXRoleAttribute) == kAXButtonRole,
+              reader.bool(element, kAXEnabledAttribute) == true,
+              reader.string(element, kAXIdentifierAttribute) == record.identifier,
+              reader.string(element, kAXTitleAttribute) == record.title,
+              reader.string(element, kAXDescriptionAttribute) == record.label,
+              reader.value(element) == record.value,
+              !reader.timedOut, !reader.outOfTime else { return false }
+        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
 
     /// A press, with a per-role fallback.
     ///

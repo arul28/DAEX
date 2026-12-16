@@ -197,8 +197,8 @@ function parseAndroidForeground(text: string): AndroidForeground {
 }
 
 /** Reads what is in front of the device: one device shell. */
-export async function readAndroidForeground(booted: BootedDevice, signal: AbortSignal): Promise<AndroidForeground> {
-  const result = await runDeviceScript(booted, FOCUS_LINES, { timeoutMs: 15_000, signal });
+export async function readAndroidForeground(booted: BootedDevice, signal: AbortSignal, timeoutMs = 15_000): Promise<AndroidForeground> {
+  const result = await runDeviceScript(booted, FOCUS_LINES, { timeoutMs, signal });
   return parseAndroidForeground(result.stdout);
 }
 

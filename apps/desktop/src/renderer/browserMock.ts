@@ -157,7 +157,7 @@ import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLa
 import type { LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
-import { BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
+import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
 import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryChange, BotStatus, BotsCallRequest } from "../shared/types/bots";
 import type {
   RemoteMcpAction,
@@ -1793,9 +1793,15 @@ function browserMockBotRows(): BotRegistryRowInput[] {
       add("home", id, { kind: "machine", deviceId: "browser-mock-device", name: THIS_MACHINE_NAME, chosenAt: at(60) });
     }
   }
-  // `?mockPins`: the account pinned a scout and a chat on this computer (`mk_studio`).
+  // `?mockPins`: the account pinned a scout and a chat on this computer (`mk_studio`), and put a scout and a chat in a group.
   if (browserMockFlag("mockPins")) {
     rows.push({ scope: BOT_SETTING_SCOPE, key: BOT_PINS_SETTING_KEY, value: { v: 1, ids: [research, "chat:mk_studio:personal-mock-trip"] }, updatedAt: at(1) });
+    rows.push({
+      scope: BOT_SETTING_SCOPE,
+      key: BOT_GROUPS_SETTING_KEY,
+      value: { v: 1, groups: [{ id: "grp_mockrelease01", name: "Release", members: [release, "chat:mk_studio:personal-mock-plan"] }] },
+      updatedAt: at(1),
+    });
   }
   return rows;
 }
@@ -11670,6 +11676,11 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           };
           if (write.part === "pins") {
             put(BOT_PINS_SETTING_KEY, write.value);
+            emit({ kind: "registry" });
+            return { ok: true as const, value: true as const };
+          }
+          if (write.part === "groups") {
+            put(BOT_GROUPS_SETTING_KEY, write.value);
             emit({ kind: "registry" });
             return { ok: true as const, value: true as const };
           }

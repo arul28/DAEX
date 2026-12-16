@@ -805,7 +805,13 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   "chat.setFallbackChain", "chat.continueUsageLimitOnAlternate", "chat.resumeUsageLimitNow", "chat.reactToMessage",
 ] as const;
 
-export type BotsCallCaller = { role: AdeActionRole | undefined | null; userClient: boolean; remoteBrain: boolean };
+export type BotsCallCaller = {
+  role: AdeActionRole | undefined | null;
+  userClient: boolean;
+  remoteBrain: boolean;
+  /** The DAEX app of this computer itself: only it can say that the person is here. */
+  thisDesktop?: boolean;
+};
 
 /**
  * The refusal for one `bots.call` method, or null when the caller may send it.
@@ -1933,6 +1939,9 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "takeoverWindows",
     "useSharedDesktop",
   ],
+  // The person's own screen, for a Scout on the same computer. The RPC server
+  // stamps the Scout's chat, and the service refuses everyone else.
+  copilot: ["getStatus", "start", "stop", "look", "annotate", "clear", "input", "do"],
   // ONE pair of lists, in `shared/types/androidEmulator.ts`, as for iOS. The
   // user-only half is allowlisted for viewing clients and CTO-only above.
   android_emulator: [...ANDROID_AGENT_ACTIONS, ...ANDROID_USER_ONLY_ACTIONS],
@@ -2134,6 +2143,9 @@ export function isAutomationAllowedAdeAction(
     // automation step passes no caller the host can trust, so it makes,
     // lists and stops none.
     && domain !== "lane_share"
+    // The co-pilot acts on the screen of a person who sits there. An
+    // automation step has no person, and could name any chat.
+    && domain !== "copilot"
     // A config save writes the whole file, owner-only keys included. The RPC
     // server checks an agent's save key by key; an automation step skips that
     // check, so it may not save the config at all.

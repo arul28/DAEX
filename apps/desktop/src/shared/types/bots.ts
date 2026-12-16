@@ -294,8 +294,28 @@ export type BotRegistryWrite = {
 export type BotPins = { v: 1; ids: string[] };
 export const BOT_PINS_MAX = 20;
 export type BotPinsWrite = { part: "pins"; value: BotPins };
-/** Everything `bots.registryWrite` takes: one part of one scout, or the account's pins. */
-export type BotRegistryChange = BotRegistryWrite | BotPinsWrite;
+
+/**
+ * `bots.groups` (scope `all`, one row per account): the person's groups of
+ * scouts and plain chats, in the order shown, the same on every machine, the
+ * web client and the phone. `members` holds the same item ids as pins
+ * (`bot_…` or `chat:<machineKey>:<sessionId>`); an item lives in at most one
+ * group. `collapsed` is the rail's folded state for the group; a missing or
+ * false value is expanded. Deleting a group removes only the group: its
+ * members become ungrouped. At most `BOT_GROUPS_MAX`; readers drop what they
+ * can't read and members that no longer exist. Not a part of one scout, so it
+ * is written as its own change.
+ */
+export type BotGroup = { id: string; name: string; collapsed?: boolean; members: string[] };
+export type BotGroups = { v: 1; groups: BotGroup[] };
+export const BOT_GROUPS_MAX = 30;
+export const BOT_GROUP_NAME_MAX_CHARS = 36;
+export const BOT_GROUP_MEMBERS_MAX = 200;
+/** The account settings relay caps one value's JSON at this many characters (`MAX_SETTING_VALUE_BYTES`). */
+export const BOT_GROUPS_ROW_MAX_CHARS = 16_000;
+export type BotGroupsWrite = { part: "groups"; value: BotGroups };
+/** Everything `bots.registryWrite` takes: one part of one scout, the account's pins or its groups. */
+export type BotRegistryChange = BotRegistryWrite | BotPinsWrite | BotGroupsWrite;
 
 /** A bot as every list shows it: its record joined with its other rows. */
 export type BotSummary = BotRecord & {
@@ -333,6 +353,11 @@ export type BotRegistryParse = {
    * Absent from an older brain's answer: none pinned.
    */
   pins?: string[];
+  /**
+   * The account's groups (`bots.groups`), in order, with scouts that are gone
+   * dropped from their members. Absent from an older brain's answer: no groups.
+   */
+  groups?: BotGroup[];
   /**
    * CTO ids that stand for another live CTO: a renamed repository has one CTO
    * (the oldest), and the id of each of its other addresses names it. A CTO

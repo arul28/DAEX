@@ -36,10 +36,7 @@ export function brainActionErrorCode(error: unknown, didTimeout: boolean): strin
   // An `ok: false` action reply's JSON-RPC code (`runtimeActionReplyError.ts`):
   // the same names the wrapped JSON-RPC path below gets.
   const rpcCode = (error as { rpcCode?: unknown } | null)?.rpcCode;
-  if (typeof rpcCode === "number") {
-    if (rpcCode === JsonRpcErrorCode.internalError) return "brain_internal_error";
-    return JSON_RPC_CODE_NAMES[rpcCode] ?? "rpc_error";
-  }
+  if (typeof rpcCode === "number") return jsonRpcCodeName(rpcCode);
   return uncodedErrorClass(error);
 }
 
@@ -62,6 +59,12 @@ const JSON_RPC_CODE_NAMES: Readonly<Record<number, string>> = {
   [JsonRpcErrorCode.policyDenied]: "rpc_policy_denied",
   [JsonRpcErrorCode.toolFailed]: "rpc_tool_failed",
 };
+
+/** The telemetry word for a JSON-RPC error number. */
+export function jsonRpcCodeName(code: number): string {
+  if (code === JsonRpcErrorCode.internalError) return "brain_internal_error";
+  return JSON_RPC_CODE_NAMES[code] ?? "rpc_error";
+}
 
 /**
  * A closed-set class for a failure that carries no code: where it failed (the

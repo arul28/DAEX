@@ -802,6 +802,7 @@ export type AppleLocalReleaseResult = {
 };
 
 export type IosSimulatorScreenshotArgs = {
+  includeDataUrl?: boolean;
   deviceUdid?: string | null;
   projectRoot?: string | null;
   laneId?: string | null;
@@ -825,7 +826,7 @@ export type IosSimulatorScreenshotArgs = {
 
 export type IosSimulatorScreenshot = {
   deviceUdid: string;
-  dataUrl: string;
+  dataUrl?: string;
   /** Absolute path of the written PNG. Agents read this instead of the data URL. */
   filePath: string;
   width: number | null;
@@ -1259,6 +1260,8 @@ export type IosScreenSnapshotProvider = {
 };
 
 export type IosScreenSnapshotArgs = {
+  includeScreenshot?: boolean;
+  includeDataUrl?: boolean;
   deviceUdid?: string | null;
   projectRoot?: string | null;
   laneId?: string | null;
@@ -1269,7 +1272,7 @@ export type IosScreenSnapshotArgs = {
 export type IosScreenSnapshot = {
   deviceUdid: string;
   capturedAt: string;
-  screenshot: IosSimulatorScreenshot;
+  screenshot: IosSimulatorScreenshot | null;
   screen: IosInspectableScreen;
   elements: IosScreenElement[];
   hitElement: IosScreenElement | null;

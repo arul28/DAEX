@@ -1,3 +1,4 @@
+import { notCheckedEffect } from "../../../shared/agentObservation";
 import { findRemoteWorkCopyForLane, isRemoteWorkLaneId, onRemoteWorkCopyReleased, registerRemoteWorkDeviceCheck } from "../remoteWork/remoteWorkCopyService";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import { externalChatContext } from "../chat/externalChats";
@@ -151,7 +152,6 @@ import {
   APPLE_ROTATE_UNMEASURABLE_CODE,
   APPLE_SCROLL_DIRECTIONS,
   APPLE_HARDWARE_BUTTONS,
-  APPLE_STREAM_NOT_RUNNING_CODE,
   APPLE_TEST_RUN_BUSY_CODE,
   IOS_SIMULATOR_LANE_NOT_RESOLVED_CODE,
   IOS_SIMULATOR_LAUNCH_IN_PROGRESS_CODE,
@@ -289,8 +289,6 @@ const MACOS_ONLY_MESSAGE = "iOS Simulator control is only available on macOS.";
 // Relative to the build root's data folder (`resolveLaneAdeDir`).
 const SCREENSHOT_CACHE_SEGMENTS = ["cache", "ios-simulator", "screenshots"] as const;
 const SCREENSHOT_KEEP_COUNT = 20;
-/** Where a `frame` grab lands when the caller named no path. */
-const FRAME_CACHE_SEGMENTS = ["cache", "ios-simulator", "frames"] as const;
 
 /**
  * Helper `orientation` values. These match `HIDInjector`'s
@@ -2001,8 +1999,8 @@ function screenPacket(snapshot: IosScreenSnapshot): Record<string, unknown> {
     screenWidth: snapshot.screen.width,
     screenHeight: snapshot.screen.height,
     screenScale: snapshot.screen.scale,
-    screenshotWidth: snapshot.screenshot.width,
-    screenshotHeight: snapshot.screenshot.height,
+    screenshotWidth: snapshot.screenshot?.width ?? null,
+    screenshotHeight: snapshot.screenshot?.height ?? null,
   };
 }
 
@@ -2220,7 +2218,7 @@ function collectAccessibilityElements(raw: unknown): IosScreenElement[] {
 
 function inferAccessibilityScale(
   elements: IosScreenElement[],
-  shot: IosSimulatorScreenshot,
+  shot: Pick<IosSimulatorScreenshot, "width" | "height">,
 ): number | null {
   const width = shot.width ?? 0;
   const height = shot.height ?? 0;
@@ -2254,7 +2252,7 @@ function inferAccessibilityScale(
  * for the Duo's inner panel, which is @3x.
  */
 function measuredScreenshotScale(
-  shot: IosSimulatorScreenshot,
+  shot: Pick<IosSimulatorScreenshot, "width" | "height">,
   pointSize: { width: number; height: number } | null,
 ): number | null {
   const width = shot.width ?? 0;
@@ -2268,7 +2266,7 @@ function measuredScreenshotScale(
 
 function scaleAccessibilityElementsToScreenshot(
   elements: IosScreenElement[],
-  shot: IosSimulatorScreenshot,
+  shot: Pick<IosSimulatorScreenshot, "width" | "height">,
   pointSize: { width: number; height: number } | null = null,
   deviceScale: number | null = null,
 ): { elements: IosScreenElement[]; screen: IosInspectableScreen | null } {
@@ -3292,7 +3290,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         },
         resolveDevice: (deviceUdid) => resolveDevice(deviceUdid, runtime),
         resolveControlDeviceUdid: (deviceUdid) => resolveControlDeviceUdid(deviceUdid, runtime),
-        getScreenSnapshot: (snapshotArgs) => getScreenSnapshot({ ...snapshotArgs, laneId: snapshotArgs.laneId ?? runtime.laneId }),
+        getScreenSnapshot: (snapshotArgs, query) => getScreenSnapshot({ ...snapshotArgs, laneId: snapshotArgs.laneId ?? runtime.laneId }, query),
+        tapWithEffect: async (tapArgs) => {
+          const result = await tap({ ...tapArgs, laneId: runtime.laneId }, true);
+          return result.effect ?? notCheckedEffect("no live simulator frame was available");
+        },
         // `proof: false`: this dep serves `captureProofBundle`, whose `screen.png`
         // is already the artifact. Filing it again would put two rows in the
         // drawer for one capture.
@@ -6101,8 +6103,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     arg: Omit<IosSimulatorScreenshotArgs, "projectRoot" | "laneId">,
     root: string,
     runtime: LaneRuntime,
+    resolvedDevice?: Pick<IosSimulatorDevice, "udid" | "name">,
+    scratchFrame = false,
   ): Promise<IosSimulatorScreenshot> => {
-    const device = await resolveDevice(arg.deviceUdid ?? runtime.activeSession?.deviceUdid, runtime);
+    const device = resolvedDevice ?? await resolveDevice(arg.deviceUdid ?? runtime.activeSession?.deviceUdid, runtime);
     const requestedOutPath = arg.outPath?.trim();
     // Agents need a file they can read; the data URL alone forces them to
     // shuttle megabytes of base64 through the transcript.
@@ -6144,8 +6148,19 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     let buffer: Buffer;
     try {
       const display = await duo.screenshotDisplayArgs(device.udid);
-      await run("xcrun", ["simctl", "io", device.udid, "screenshot", "--type=png", ...display, capturePath], { timeoutMs: SIMCTL_SCREENSHOT_TIMEOUT_MS })
-        .catch((error: unknown) => { throw simctlScreenshotFailure(error, device.name, SIMCTL_SCREENSHOT_TIMEOUT_MS); });
+      // Explicit proof and panel captures keep the simctl path.
+      const preview = !display.length && (scratchFrame || (arg.proof === false && !requestedOutPath));
+      const fromStream = preview && await helper().send({ type: "screenshot", udid: device.udid, path: capturePath })
+        .then((payload) => payload.screenAligned === true, (error: unknown) => {
+          args.logger.warn("apple.preview_stream_capture_failed", { error: getErrorMessage(error) });
+          return false;
+        });
+      if (!fromStream) {
+        // Older helpers and rotated framebuffers need interface-oriented pixels.
+        if (preview) await fs.promises.rm(capturePath, { force: true });
+        await run("xcrun", ["simctl", "io", device.udid, "screenshot", "--type=png", ...display, capturePath], { timeoutMs: SIMCTL_SCREENSHOT_TIMEOUT_MS })
+          .catch((error: unknown) => { throw simctlScreenshotFailure(error, device.name, SIMCTL_SCREENSHOT_TIMEOUT_MS); });
+      }
       buffer = await fs.promises.readFile(capturePath);
     } finally {
       await fs.promises.rm(capturePath, { force: true }).catch(() => {});
@@ -6174,7 +6189,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!requestedOutPath) void pruneScreenshotCache(cacheDirectory);
     return {
       deviceUdid: device.udid,
-      dataUrl: `data:image/png;base64,${buffer.toString("base64")}`,
+      ...(arg.includeDataUrl ? { dataUrl: `data:image/png;base64,${buffer.toString("base64")}` } : {}),
       filePath,
       width: dimensions.width,
       height: dimensions.height,
@@ -6288,6 +6303,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return { ...shot, proofArtifactId: fileScreenshotAsProof(shot, arg, runtime) };
   };
 
+  const inspectorContainers = new WeakMap<IosSimulatorSession, { device: IosSimulatorDevice; containerPath: string }>();
   const getAppContainerPath = async (
     deviceUdid: string | null | undefined,
     runtime: LaneRuntime,
@@ -6296,12 +6312,15 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     if (!session) {
       throw new Error("Launch an iOS app before reading inspector context.");
     }
+    const cached = inspectorContainers.get(session);
+    if (cached && cached.device.udid === (deviceUdid ?? session.deviceUdid) && fs.existsSync(cached.containerPath)) return cached;
     const device = await resolveDevice(deviceUdid ?? session.deviceUdid, runtime);
     const { stdout } = await run("xcrun", ["simctl", "get_app_container", device.udid, session.bundleId, "data"], { timeoutMs: 20_000 });
     const containerPath = stdout.trim();
     if (!containerPath) {
       throw new Error(`${session.appName ?? session.bundleId} data container was not found. Launch the app in the simulator first.`);
     }
+    inspectorContainers.set(session, { device, containerPath });
     return { device, containerPath };
   };
 
@@ -6371,8 +6390,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * downstream (`scaleAccessibilityElementsToScreenshot`) finds the scale, so
    * nothing here converts.
    */
-  const readAccessibilityElements = async (deviceUdid: string): Promise<{
+  const readAccessibilityElements = async (deviceUdid: string, query?: IosSimulatorFindElementArgs["query"]): Promise<{
     elements: IosScreenElement[];
+    screen: IosInspectableScreen | null;
     /** The helper's walk stopped at a cap (`truncatedBy` names which), so elements may be missing. */
     truncatedBy: string[] | null;
     /** The helper's caps (`elements`, `depth`, `probe-points`), when it reports them. */
@@ -6380,7 +6400,19 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     /** An iPadOS window could not be placed on the screen; its elements say `ADEUnplaced`. */
     unplaced: boolean;
   }> => {
-    const payload = await helper().send({ type: "ax-describe", udid: deviceUdid });
+    // Positional refs and indexed queries require the complete ranked set.
+    const criteria = query && !query.ref && query.index == null ? Object.fromEntries(
+      Object.entries({ label: query.label, identifier: query.identifier, text: query.text, type: query.role })
+        .filter((pair): pair is [string, string] => typeof pair[1] === "string" && !!pair[1].trim())
+        .map(([key, value]) => [key, value.trim()]),
+    ) : {};
+    const describe = () => helper().send({ type: "ax-describe", udid: deviceUdid });
+    const payload = Object.keys(criteria).length
+      ? await helper().send({ type: "ax-find", udid: deviceUdid, query: criteria }).catch((error: unknown) => {
+        if (error instanceof SimHelperError && error.code === "unknown-command") return describe();
+        throw error;
+      })
+      : await describe();
     const tree = payload.tree;
     if (typeof tree !== "string" || !tree.trim()) {
       throw new Error("The simulator helper returned no accessibility tree. Is an app in the foreground?");
@@ -6391,7 +6423,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const limits = payload.limits && typeof payload.limits === "object" && !Array.isArray(payload.limits)
       ? Object.fromEntries(Object.entries(payload.limits).filter((entry): entry is [string, number] => typeof entry[1] === "number"))
       : null;
-    return { elements: collectAccessibilityElements(JSON.parse(tree) as unknown), truncatedBy, limits, unplaced: payload.unplaced === true };
+    const { pointWidth, pointHeight, scale } = payload;
+    const screen = typeof pointWidth === "number" && pointWidth > 0
+      && typeof pointHeight === "number" && pointHeight > 0 && typeof scale === "number" && scale > 0
+      ? { width: pointWidth, height: pointHeight, scale } : null;
+    return { elements: collectAccessibilityElements(JSON.parse(tree) as unknown), screen, truncatedBy, limits, unplaced: payload.unplaced === true };
   };
 
   /**
@@ -6436,26 +6472,31 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     snapshotArgs: Omit<IosScreenSnapshotArgs, "projectRoot" | "laneId">,
     projectRoot: string,
     runtime: LaneRuntime,
+    tapQuery?: IosSimulatorFindElementArgs["query"],
   ): Promise<IosScreenSnapshot> => {
     const hitX = snapshotArgs.x == null ? null : normalizeCoordinate(snapshotArgs.x, "x");
     const hitY = snapshotArgs.y == null ? null : normalizeCoordinate(snapshotArgs.y, "y");
-    let shot = await captureScreenshot(
-      { deviceUdid: snapshotArgs.deviceUdid ?? runtime.activeSession?.deviceUdid },
-      projectRoot,
-      runtime,
-    );
-    const providers: IosScreenSnapshot["providers"] = [
-      {
-        source: "screenshot",
-        available: true,
-        generatedAt: shot.capturedAt,
-      },
-    ];
+    const requested = snapshotArgs.deviceUdid ?? runtime.activeSession?.deviceUdid ?? laneDevices.get(runtime.key)?.udid;
+    // The running helper already owns this device. Avoid spawning simctl
+    // again just because the device list's short polling TTL expired.
+    const live = runtime.streamStatus;
+    const streamed = live.running && live.helperPid != null && live.helperPid === helperClient?.pid()
+      && live.deviceUdid === requested ? cachedDevices.value.find((entry) => entry.udid === requested) : null;
+    const device = streamed ?? await resolveDevice(requested, runtime);
+    const deviceUdid = device.udid;
+    const providers: IosScreenSnapshot["providers"] = [];
+    const takeShot = async () => {
+      const result = await captureScreenshot({ deviceUdid, includeDataUrl: snapshotArgs.includeDataUrl, proof: false }, projectRoot, runtime, device);
+      providers[0] = { source: "screenshot", available: true, generatedAt: result.capturedAt };
+      return result;
+    };
+    let shot = snapshotArgs.includeScreenshot || snapshotArgs.includeDataUrl ? await takeShot() : null;
+    if (!shot) providers.push({ source: "screenshot", available: false });
 
     let inspectorSnapshot: IosInspectorSnapshot | null = null;
     let inspectorElements: IosScreenElement[] = [];
     try {
-      inspectorSnapshot = await readInspectorSnapshot({ deviceUdid: shot.deviceUdid, laneId: runtime.laneId });
+      inspectorSnapshot = await readInspectorSnapshot({ deviceUdid, laneId: runtime.laneId });
       inspectorElements = (inspectorSnapshot?.elements ?? []).map(inspectorElementToScreenElement);
       providers.push({
         source: "ade-inspector",
@@ -6475,10 +6516,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
     let accessibilityElements: IosScreenElement[] = [];
     let accessibilityScreen: IosInspectableScreen | null = null;
+    let accessibilityRead: Awaited<ReturnType<typeof readAccessibilityElements>> | null = null;
+    let refreshShot = false;
     try {
       // Freshly booted simulators can take a moment after app launch before
       // accessibilityd answers `ax-describe` (either throwing transiently or
-      // returning an empty tree); retry once when the helper is healthy and
+      // returning an empty tree). Retry while the helper is healthy and
       // refresh the screenshot so image and elements match the same frame.
       const helperHealthy = () => !disposed && inspectorElements.length === 0
         && helperToolInfo().present && helperClient?.refusedProtocol() == null;
@@ -6489,53 +6532,54 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         }
         return true;
       };
-      const retryAccessibilityAfterWarmup = async (reason: string): Promise<Awaited<ReturnType<typeof readAccessibilityElements>>> => {
-        args.logger.debug("apple.snapshot_ax_retry", { deviceUdid: shot.deviceUdid, reason });
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
-        if (disposed) throw new Error("iOS simulator service has been disposed.");
-        shot = await captureScreenshot(
-          { deviceUdid: shot.deviceUdid },
-          projectRoot,
-          runtime,
-        );
-        if (disposed) throw new Error("iOS simulator service has been disposed.");
-        providers[0] = {
-          source: "screenshot",
-          available: true,
-          generatedAt: shot.capturedAt,
-        };
-        return await readAccessibilityElements(shot.deviceUdid);
-      };
-      const accessibilityRead = await (async () => {
-        let retryReason: string | null = null;
+      // Short, bounded retries while accessibilityd publishes its first tree.
+      const deadline = Date.now() + 1_000;
+      let backoff = 50;
+      for (;;) {
         try {
-          const initial = await readAccessibilityElements(shot.deviceUdid);
-          if (initial.elements.length > 0 || !helperHealthy()) return initial;
-          retryReason = "empty_tree";
-        } catch (firstError) {
-          if (!canRetryAccessibilityError(firstError)) throw firstError;
-          retryReason = firstError instanceof Error ? firstError.message : String(firstError);
+          accessibilityRead = await readAccessibilityElements(deviceUdid, inspectorElements.length ? undefined : tapQuery);
+          if (accessibilityRead.elements.length || !helperHealthy() || Date.now() >= deadline) break;
+        } catch (error) {
+          accessibilityRead = null;
+          if (!canRetryAccessibilityError(error) || Date.now() >= deadline) throw error;
         }
-        return await retryAccessibilityAfterWarmup(retryReason);
-      })();
+        await new Promise((resolve) => setTimeout(resolve, Math.min(backoff, Math.max(0, deadline - Date.now()))));
+        backoff = Math.min(100, backoff + 25);
+        if (disposed) throw new Error("iOS simulator service has been disposed.");
+        refreshShot = Boolean(shot);
+      }
+    } catch (error) {
+      providers.push({
+        source: "accessibility",
+        available: false,
+        elementCount: 0,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (disposed) throw new Error("iOS simulator service has been disposed.");
+    // Capture errors must propagate. Treating them as an empty AX tree
+    // could incorrectly satisfy a wait for a visible element to disappear.
+    if (refreshShot) shot = await takeShot();
+    if (accessibilityRead) {
       const rawAccessibilityElements = accessibilityRead.elements;
-      // The live stream knows the point size of the screen on show; with no
-      // stream the device type's profile gives the scale.
-      const transport = shot.deviceUdid ? runtimeStreamingUdid(shot.deviceUdid)?.streamStatus.transport ?? null : null;
-      const pointSize = transport?.pointWidth && transport.pointHeight
-        ? { width: transport.pointWidth, height: transport.pointHeight }
-        : null;
+      // Older helpers and changing panels need a frame to establish
+      // geometry. Current rigid devices report it with the tree.
+      const geometry = accessibilityRead.screen;
+      if (!geometry && !shot) shot = await takeShot();
+      const transport = runtimeStreamingUdid(deviceUdid)?.streamStatus.transport;
+      const pointSize = geometry ?? (transport?.pointWidth && transport.pointHeight
+        ? { width: transport.pointWidth, height: transport.pointHeight } : null);
       const scaledAccessibility = scaleAccessibilityElementsToScreenshot(
         rawAccessibilityElements,
-        shot,
+        shot ?? {
+          width: geometry ? Math.round(geometry.width * geometry.scale) : null,
+          height: geometry ? Math.round(geometry.height * geometry.scale) : null,
+        },
         pointSize,
-        // Also with a stream running: held landscape, its point size can still
-        // be the portrait one, which no landscape shot agrees with, and then
-        // the device type's scale must win over the element-frame guess.
-        shot.deviceUdid ? await deviceScreenScale(shot.deviceUdid) : null,
+        geometry?.scale ?? await deviceScreenScale(deviceUdid),
       );
       accessibilityElements = scaledAccessibility.elements;
-      accessibilityScreen = scaledAccessibility.screen;
+      accessibilityScreen = scaledAccessibility.screen ?? geometry;
       providers.push({
         source: "accessibility",
         available: true,
@@ -6549,38 +6593,33 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           : {}),
         ...(accessibilityRead.unplaced ? { unplaced: true } : {}),
       });
-    } catch (error) {
-      providers.push({
-        source: "accessibility",
-        available: false,
-        elementCount: 0,
-        error: error instanceof Error ? error.message : String(error),
-      });
     }
 
     const elements = applySwiftUITabBarSource(projectRoot, mergeScreenElements(inspectorElements, accessibilityElements));
     // The app's inspector names the screen only when it described this one: a
     // snapshot it published before a turn or a fold (the iPhone Duo's inner
     // display held upright read 669x835 against a 669x951 picture) is stale.
+    const width = shot?.width ?? (accessibilityScreen && accessibilityScreen.width * accessibilityScreen.scale);
+    const height = shot?.height ?? (accessibilityScreen && accessibilityScreen.height * accessibilityScreen.scale);
     const inspectorScreen = inspectorSnapshot?.screen;
     const inspectorScreenIsCurrent = Boolean(
       inspectorScreen
       && inspectorElements.length
-      && (!shot.width || !shot.height
-        || (Math.abs(inspectorScreen.width * inspectorScreen.scale - shot.width) <= 2
-          && Math.abs(inspectorScreen.height * inspectorScreen.scale - shot.height) <= 2)),
+      && (!width || !height
+        || (Math.abs(inspectorScreen.width * inspectorScreen.scale - width) <= 2
+          && Math.abs(inspectorScreen.height * inspectorScreen.scale - height) <= 2)),
     );
     const screen = (inspectorScreenIsCurrent ? inspectorScreen : null) ?? {
-      width: accessibilityScreen?.width ?? shot.width ?? 0,
-      height: accessibilityScreen?.height ?? shot.height ?? 0,
+      width: accessibilityScreen?.width ?? width ?? 0,
+      height: accessibilityScreen?.height ?? height ?? 0,
       scale: accessibilityScreen?.scale ?? 1,
     };
     const hitElement = hitX == null || hitY == null
       ? null
       : findSmallestScreenElementAt(elements, hitX, hitY);
     return {
-      deviceUdid: shot.deviceUdid,
-      capturedAt: shot.capturedAt,
+      deviceUdid,
+      capturedAt: shot?.capturedAt ?? nowIso(),
       screenshot: shot,
       screen,
       elements,
@@ -6600,7 +6639,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * snapshot of the primary checkout while it believed it was looking at the
    * tree it named.
    */
-  const getScreenSnapshot = async (snapshotArgs: IosScreenSnapshotArgs = {}): Promise<IosScreenSnapshot> => {
+  const getScreenSnapshot = async (snapshotArgs: IosScreenSnapshotArgs = {}, tapQuery?: IosSimulatorFindElementArgs["query"]): Promise<IosScreenSnapshot> => {
     assertDarwin();
     const runtime = resolveRuntime(snapshotArgs);
     const snapshot = await captureScreenSnapshot(
@@ -6610,6 +6649,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         laneId: snapshotArgs.laneId,
       }, runtime),
       runtime,
+      tapQuery,
     );
     // Each element carries the ref `tap-element --ref` matches, so a caller
     // never has to pass the tree-position `id`, which moves with the layout.
@@ -6731,7 +6771,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     selectedAt: nowIso(),
   });
 
-  const inspectPoint = async (point: IosSimulatorInspectPointArgs): Promise<IosSimulatorInspectResult> => {
+  const inspectPoint = async (point: IosSimulatorInspectPointArgs & { agentCaller?: boolean }): Promise<IosSimulatorInspectResult> => {
     assertDarwin();
     const runtime = resolveRuntime(point);
     const x = normalizeCoordinate(point.x, "x");
@@ -6743,7 +6783,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       projectRoot: point.projectRoot ?? null,
       laneId: point.laneId ?? null,
     });
-    const screenSnapshot = await captureScreenSnapshot({ deviceUdid: point.deviceUdid, x, y }, sourceRoot, runtime);
+    const screenSnapshot = await captureScreenSnapshot({
+      deviceUdid: point.deviceUdid, x, y,
+      includeScreenshot: Boolean(point.includeScreenshot),
+      includeDataUrl: !point.agentCaller && Boolean(point.includeScreenshot),
+    }, sourceRoot, runtime);
     // Inspecting exists to show the user what was hit, so reveal the drawer
     // whichever host answered — including a miss, where the empty result is
     // itself the thing to show.
@@ -6761,7 +6805,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       };
     }
     return {
-      item: contextItemFromScreenElement(element, screenSnapshot, runtime, point.includeScreenshot ? screenSnapshot.screenshot.dataUrl : null, sourceRoot),
+      item: contextItemFromScreenElement(element, screenSnapshot, runtime, point.includeScreenshot ? screenSnapshot.screenshot?.dataUrl ?? null : null, sourceRoot),
       source: element.source,
       snapshot: screenSnapshot.inspectorSnapshot,
       screenSnapshot,
@@ -7282,49 +7326,22 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
   };
 
-  /**
-   * One decoded frame from the running stream, written as a PNG.
-   *
-   * Cheaper than `screenshot`, which round-trips `simctl` and re-encodes the
-   * whole framebuffer. It needs a running stream because that is what proves
-   * the device is producing pixels at all; `screenshot` does not.
-   */
+  // Reuse the guarded writer and the orientation-aware fallback, including
+  // when the lane has never had a human viewer.
   const frame = async (frameArgs: AppleFrameArgs = {}): Promise<AppleFrameResult> => {
     assertDarwin();
     const runtime = resolveRuntime(frameArgs);
-    if (!runtime.streamStatus.running) {
-      throw new Error(`${APPLE_STREAM_NOT_RUNNING_CODE}: no live view is running${runtime.laneId ? ` on lane ${runtime.laneId}` : ""}. Start one with stream-start, or use screenshot, which needs no stream.`);
-    }
-    const deviceUdid = runtime.streamStatus.deviceUdid
-      ?? await resolveControlDeviceUdid(frameArgs.deviceUdid, runtime);
     const root = await resolveScopedRootForSession({ laneId: frameArgs.laneId }, runtime);
-    const requestedOutPath = frameArgs.outPath?.trim();
-    const cacheDirectory = path.join(resolveLaneAdeDir(root), ...FRAME_CACHE_SEGMENTS);
-    if (!requestedOutPath) ignoreCacheFolder(resolveLaneAdeDir(root));
-    const filePath = requestedOutPath
-      ? path.resolve(root, requestedOutPath)
-      : path.join(cacheDirectory, `frame-${nowIso().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}.png`);
-    // The same containment rule as `screenshot`: `outPath` reaches here from an
-    // agent's tool call, so an absolute path or a `../..` tail would otherwise
-    // let a frame grab write anywhere the ADE process can.
-    if (!isPathInside(filePath, root)) {
-      throw new IosSimulatorOutPathOutsideRootError(filePath, root);
-    }
-    if (fs.existsSync(root)) {
-      try {
-        resolvePathWithinRoot(root, filePath, { allowMissing: true });
-      } catch (error) {
-        if (isPathEscapeError(error)) throw new IosSimulatorOutPathOutsideRootError(filePath, root);
-        throw error;
-      }
-    }
-    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-    const payload = await helper().send({ type: "screenshot", udid: deviceUdid, path: filePath });
-    return {
-      filePath: typeof payload.path === "string" ? payload.path : filePath,
-      width: typeof payload.width === "number" ? payload.width : 0,
-      height: typeof payload.height === "number" ? payload.height : 0,
-    };
+    // A frame follows the live view even when the hub has another device open.
+    const udid = frameArgs.deviceUdid?.trim()
+      || (runtime.streamStatus.running && runtime.streamStatus.deviceUdid)
+      || await resolveControlDeviceUdid(null, runtime);
+    const shot = await captureScreenshot({
+      deviceUdid: udid,
+      outPath: frameArgs.outPath,
+      proof: false,
+    }, root, runtime, { udid, name: deviceLabelForUdid(udid) }, true);
+    return { filePath: shot.filePath, width: shot.width ?? 0, height: shot.height ?? 0 };
   };
 
   /**
@@ -7358,12 +7375,24 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
    * the same unit idb's `ui tap` took — so no call site had to change its
    * coordinates when the engine did.
    */
-  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace): Promise<void> => {
-    await helperGesture(async (send) => {
+  const helperTap = async (deviceUdid: string, x: number, y: number, space: HelperPointSpace, compare = false) =>
+    helperGesture(async (send) => {
+      if (compare) {
+        try {
+          const { changed } = await send({ type: "checked-tap", udid: deviceUdid, x, y, space });
+          if (typeof changed !== "boolean") return undefined;
+          return changed
+            ? { status: "observed" as const, reason: "the screen image changed" }
+            : { status: "unconfirmed" as const, reason: "no screen change during the tap check" };
+        } catch (error) {
+          // Only an older helper that rejected the verb is safe to retry.
+          if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
+        }
+      }
       await send({ type: "touch", udid: deviceUdid, phase: "begin", x, y, space });
       await send({ type: "touch", udid: deviceUdid, phase: "end", x, y, space });
+      return undefined;
     });
-  };
 
   /** `paceMs`: the pause between keys while a recording runs, so the video shows typing. */
   const helperType = async (deviceUdid: string, text: string, paceMs?: number): Promise<void> => {
@@ -7429,7 +7458,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     readAccessibilityElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
     enqueueControl: (action, runControl, timeoutMs) => enqueueControl(action, runControl, timeoutMs),
     helperGesture: (gesture) => helperGesture(gesture),
-    helperTap: (deviceUdid, x, y, space) => helperTap(deviceUdid, x, y, space),
+    helperTap: async (deviceUdid, x, y, space) => { await helperTap(deviceUdid, x, y, space); },
     helperSwipe: (deviceUdid, input, space) => helperSwipe(deviceUdid, input, space),
     helperHold: (deviceUdid, x, y, durationMs, space) => helperHold(deviceUdid, x, y, durationMs, space),
     getScreenSnapshot: (snapshotArgs) => getScreenSnapshot(snapshotArgs),
@@ -7453,7 +7482,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     chatSessionId?: string | null;
     source?: AppleInputSource;
     noRecord?: boolean | null;
-  }): Promise<{ ok: true }> => {
+  }, compare = false) => {
     assertDarwin();
     const runtime = resolveRuntime(point);
     const deviceUdid = await resolveControlDeviceUdid(point.deviceUdid, runtime);
@@ -7462,10 +7491,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     return enqueueControl("tap", async () => {
       // Whoever taps now, a live finger still held on this lane comes up first.
       await liftLiveTouch(runtime.key, "tap", runtime.laneId);
-      await helperTap(deviceUdid, x, y, inputPointSpace(point.source));
+      const effect = await helperTap(deviceUdid, x, y, inputPointSpace(point.source), compare);
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       noteInput(runtime, { udid: deviceUdid, kind: "tap", x, y, source: point.source, noRecord: point.noRecord, chatSessionId: point.chatSessionId });
-      return { ok: true };
+      return { ok: true as const, ...(effect ? { effect } : {}) };
     });
   };
 
@@ -7977,7 +8006,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     });
   };
 
-  const selectPoint = async (point: IosSimulatorPoint): Promise<IosSimulatorSelectResult> => {
+  const selectPoint = async (point: IosSimulatorPoint & { agentCaller?: boolean }): Promise<IosSimulatorSelectResult> => {
     assertDarwin();
     const runtime = resolveRuntime(point);
     const x = normalizeCoordinate(point.x, "x");
@@ -7989,14 +8018,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       laneId: point.laneId ?? null,
     }, runtime);
     const screenSnapshot = await captureScreenSnapshot(
-      { deviceUdid: point.deviceUdid ?? runtime.activeSession?.deviceUdid, x, y },
+      { deviceUdid: point.deviceUdid ?? runtime.activeSession?.deviceUdid, x, y, includeDataUrl: !point.agentCaller },
       sourceRoot,
       runtime,
     );
     const element = screenSnapshot.hitElement;
     const item = element
-      ? contextItemFromScreenElement(element, screenSnapshot, runtime, screenSnapshot.screenshot.dataUrl, sourceRoot)
-      : coordinateFallbackItem({ x, y }, screenSnapshot.deviceUdid, runtime, screenSnapshot.screenshot.dataUrl);
+      ? contextItemFromScreenElement(element, screenSnapshot, runtime, screenSnapshot.screenshot?.dataUrl ?? null, sourceRoot)
+      : coordinateFallbackItem({ x, y }, screenSnapshot.deviceUdid, runtime, screenSnapshot.screenshot?.dataUrl ?? null);
     lastSelectedItem = item;
     noteInput(runtime, { udid: screenSnapshot.deviceUdid, kind: "select", x, y, noRecord: point.noRecord });
     // Selecting exists to show the user what they picked, so reveal the drawer
@@ -8996,6 +9025,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       };
       const guardedCall = async (actionArgs: Record<string, unknown>, rest: unknown[]): Promise<unknown> => {
         const { agentCaller: _agent, ...rawCallArgs } = actionArgs;
+        // Both device routes need the caller kind to suppress UI preview data.
+        if (action === "selectPoint" || action === "inspectPoint") rawCallArgs.agentCaller = true;
         const runtime = resolveRuntime(rawCallArgs as { laneId?: string | null; chatSessionId?: string | null; projectRoot?: string | null });
         if (!runtime.key) {
           throw new Error(`ios_simulator.${action} needs a lane: run daex from a lane worktree, or pass --lane <lane-id>.`);

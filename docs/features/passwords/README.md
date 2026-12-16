@@ -149,6 +149,14 @@ remote). A project's commands get every-project secrets, then the project's own
 over them; within each, device-only over synced. A **this computer only** secret
 (`deviceOnly`, ids `dev_…`) never syncs.
 
+After a repository rename, the first `list`, `get` or `exec` after a restart
+can ask the publishing brain to refresh missing account and GitHub proof.
+Concurrent reads share one refresh (`shared/accountProjectRefresh.ts`) within
+the existing three-second read budget. The refresh can finish in the background.
+Only addresses the signed-in account links to this project and GitHub confirms
+as the same repository can contribute secrets. An unverified earlier name
+stays excluded, including when the refresh times out.
+
 A secret for **several projects** is one copy per project, written in one step
 (`saveSecret` with `copies`, `saveSecretCopies`), so every reader finds it as
 before. The copies share a random `copyGroup`, new at each such save; any other

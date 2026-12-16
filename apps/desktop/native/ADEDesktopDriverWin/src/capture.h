@@ -2,7 +2,8 @@
 //
 // Two sources, one frame type:
 //
-// * the whole desktop of this session (Mode A, the private screen): GDI
+// * the whole desktop of this session (Mode A, the private screen): DXGI
+//   duplication or Windows.Graphics.Capture for stills, backed by GDI
 //   `BitBlt` from the screen DC: about 25 ms for 1280x800 in a child
 //   session, and the one source that keeps working when the session's host
 //   window is hidden.
@@ -15,8 +16,10 @@
 #pragma once
 
 #include "common.h"
+#include "tileGrid.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -51,8 +54,42 @@ bool captureWindow(HWND hwnd, Frame& out, std::string* error);
 // Copies `src` into `dst` at (x, y), clipped.
 void blit(const Frame& src, Frame& dst, int x, int y);
 
-// Writes a PNG through WIC. COM must be initialized on the calling thread.
-bool savePng(const Frame& frame, const std::wstring& path, std::string* error);
+// One per lane, serialized by the engine's operation lock. Media and maps
+// don't advance this ring. An unchanged request still owns its output file.
+//
+// `latest` is the frame ring's newest frame: `frame.sample` keeps it current
+// (DXGI answers "nothing drawn" with no readback), so a later observe or
+// screenshot reuses it instead of waiting on a fresh capture.
+class DesktopCapture;
+struct StillCapture {
+  StillCapture();
+  ~StillCapture();
+  Frame latest, next;
+  HWND window = nullptr;
+  std::string hash;
+  std::vector<uint8_t> png;
+  std::unique_ptr<DesktopCapture> desktop;
+  // 64x64 tile hashes of the newest whole-lane frame (target == nullptr).
+  TileGrid tiles;
+  // What `tiles` changed by on the last accepted frame, and the capture API's
+  // own dirty rectangles for `next` (DXGI dirty + move destinations) when
+  // `nextDirtyValid`: relative to the duplicated frame before it.
+  int changedTiles = 0;
+  std::vector<RECT> nextDirty;
+  bool nextDirtyValid = false;
+  void resetDesktop();
+
+  // Only for the private session's entire desktop. A valid duplication
+  // timeout can reuse latest without a GPU readback or a second hash.
+  bool screen(const RECT& area, bool cursor, bool& reused, Json& metrics, std::string& error);
+  bool save(HWND target, bool reused, const std::wstring& path, Json& metrics, std::string& error);
+  // Takes `next` as the newest frame without encoding a PNG (frame.sample).
+  // Returns whether the frame changed.
+  bool adopt(HWND target, bool reused, Json& metrics);
+
+ private:
+  bool accept(HWND target, bool reused);
+};
 
 // Draws numbered boxes over a copy of the frame, for `observe --map`.
 struct MapBox {

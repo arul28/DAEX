@@ -17,6 +17,10 @@ import {
   resolveCliPathArg,
   VERSION,
 } from "./lib/cliRequest";
+import { readMachineRuntimeInfo, runningRuntimeStatus } from "./lib/runtimeStatus";
+import { CliToolError, isActionRecord, unwrapActionEnvelope, unwrapToolResult, waitThroughBrowserApproval } from "./lib/cliActionResult";
+import { formatBrainStatus, omitIosPreview } from "./cliObservationFormat";
+import { formatLocalCuaText, localCuaCall } from "./lib/cliCua";
 import { JsonRpcClient } from "./lib/jsonRpcClient";
 import { canDefaultRoleServeRequestedRole, normalizeAdeRuntimeRole, resolveAdeDefaultRole } from "./runtimeRoles";
 import { resolveMachineAdeDir, resolveReachableMachineRuntimeSocketPath } from "./services/projects/machineLayout";
@@ -66,6 +70,9 @@ export function isFastVersionArgv(argv: readonly string[]): boolean {
  */
 export function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   if (isFastVersionArgv(argv)) return true;
+  if (argv[0] === "runtime" && argv[1] === "status") return true;
+  if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
+    && ["observe", "snapshot", "click", "tap", "tap-element", "batch", "do"].includes(argv[1] ?? "")) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 
@@ -370,13 +377,90 @@ async function readApplePlan(argv: string[]): Promise<CliFastPathResult> {
   }
 }
 
+// Only the ordinary local success case. The full CLI owns remote
+// targeting, Windows pipe diagnostics and all startup/recovery messages.
+async function readRuntimeStatus(text: boolean): Promise<CliFastPathResult> {
+  const env = process.env;
+  if (process.platform === "win32" || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS) {
+    return { handled: false };
+  }
+  const socket = env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
+  if (!path.isAbsolute(socket)) return { handled: false };
+  const role = resolveAdeDefaultRole(env.ADE_DEFAULT_ROLE, "agent");
+  const client = await JsonRpcClient.connect(socket);
+  try {
+    const response = await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy"), { timeoutMs: 3000 });
+    const status = runningRuntimeStatus(readMachineRuntimeInfo(response), socket);
+    return { handled: true, stdout: (text ? formatBrainStatus(status) : JSON.stringify(status, null, 2)) + "\n" };
+  } finally {
+    client.close();
+  }
+}
+
+async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
+  const env = process.env;
+  const lane = env.ADE_LANE_ID?.trim();
+  const chat = env.ADE_CHAT_SESSION_ID?.trim();
+  const root = env.ADE_PROJECT_ROOT?.trim();
+  if (!lane || !chat || chat.startsWith("remote:") || !root || !path.isAbsolute(root) || !env.ADE_WORKSPACE_ROOT?.trim()
+    || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS
+    || env.ADE_ACTIVITY_SESSION_ID === chat) return { handled: false };
+  const plan = localCuaCall(argv, lane, chat);
+  if (!plan || !isRegisteredProjectRoot(root)) return { handled: false };
+  const socket = env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
+  if (!path.isAbsolute(socket) || [env.ADE_RPC_URL, env.ADE_RPC_SOCKET_PATH].some(
+    (endpoint) => endpoint?.trim() && endpoint.trim() !== socket,
+  )) return { handled: false };
+  const hash = resolveFastPathExpectedBuildHash();
+  if (!hash) return { handled: false };
+  const role = resolveAdeDefaultRole(env.ADE_DEFAULT_ROLE, "agent");
+  const client = await JsonRpcClient.connect(socket);
+  try {
+    const init = readMachineRuntimeInfo(await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy")));
+    if (init.version !== VERSION || init.buildHash !== hash || !init.defaultRole
+      || !canDefaultRoleServeRequestedRole(normalizeAdeRuntimeRole(init.defaultRole), role)) return { handled: false };
+    const { projectId } = await client.request<{ projectId: string }>("projects.add", automaticProjectRegistrationParams(root));
+    if (!projectId) return { handled: false };
+    const run = async (args: unknown, timeoutMs: number) => unwrapActionEnvelope(unwrapToolResult(
+      await client.request("ade/actions/call", { projectId, name: "run_ade_action", arguments: args }, { timeoutMs }),
+    ));
+    // Never assume this chat's chosen device is local.
+    if (plan.kind) {
+      const selection = await run({ domain: "chat", action: "getDeviceSources", args: {} }, 4000);
+      if (!isActionRecord(selection) || !isActionRecord(selection.sources) || selection.sources[plan.kind]) return { handled: false };
+    }
+    // After dispatch even a closed socket may mean a delivered tap. Do
+    // not let either entrypoint fall back and issue the same action again.
+    try {
+      const result = await waitThroughBrowserApproval(() => run(plan.call, 600_000));
+      const android = plan.kind === "android";
+      const output = android && plan.call.action === "tap"
+        ? { ok: true, ...(isActionRecord(result) ? result : {}), ...plan.call.args, action: "tap" } : result;
+      const failed = (plan.call.action === "batch" || plan.call.action === "do" || (android && plan.call.action === "tapElement"))
+        && isActionRecord(result) && result.ok === false;
+      const stdout = plan.text
+        ? formatLocalCuaText(plan, output)
+        : JSON.stringify(output, plan.kind === "ios" ? omitIosPreview : undefined, 2) + "\n";
+      return { handled: true, stdout, exitCode: failed ? 1 : 0 };
+    } catch (error) {
+      const detail = error instanceof CliToolError && error.details !== undefined ? JSON.stringify(error.details, null, 2) + "\n" : "";
+      return { handled: true, stderr: "daex: " + (error instanceof Error ? error.message : String(error)) + "\n" + detail, exitCode: 1 };
+    }
+  } finally {
+    client.close();
+  }
+}
+
 export function runCliFastPath(argv: string[]): CliFastPathResult | Promise<CliFastPathResult> {
   if (isFastVersionArgv(argv)) {
     // Same token as `cli.ts:versionOutput()` (`ade X.Y.Z\n`), kept as `ade` for updaters/bootstraps.
     return { handled: true, stdout: `${BRAND.LEGACY_CLI} ${VERSION}\n` };
   }
+  if (argv[0] === "runtime" && argv[1] === "status" && (argv.length === 2 || (argv.length === 3 && (argv[2] === "--json" || argv[2] === "--text")))) {
+    return readRuntimeStatus(argv[2] === "--text");
+  }
   if (argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"))) {
     return readApplePlan(argv);
   }
-  return { handled: false };
+  return isFastPathCandidateArgv(argv) ? runLocalCua(argv) : { handled: false };
 }

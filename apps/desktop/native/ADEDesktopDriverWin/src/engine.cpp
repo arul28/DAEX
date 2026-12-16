@@ -2,6 +2,7 @@
 #include "parkedwindows.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 
 namespace ade {
@@ -38,7 +39,7 @@ const std::set<std::string>& engineOps() {
       "window.unpark",  "app.launch",      "app.quit",          "present",       "observe",
       "input",          "lease.set",       "lease.clear",       "capture.screenshot", "stream.start",
       "stream.setRate", "stream.setCursorVisible", "stream.stop", "record.start", "record.stop",
-      "window.focus",   "window.minimize", "window.close",
+      "window.focus",   "window.minimize", "window.close", "frame.sample",
   };
   return ops;
 }
@@ -271,6 +272,7 @@ Json Engine::handle(const Json& req) {
   if (op == "lease.set") return setLease(req);
   if (op == "lease.clear") return clearLease(req);
   if (op == "capture.screenshot") return screenshot(req);
+  if (op == "frame.sample") return frameSample(req);
   if (op == "stream.start") return startStream(req);
   if (op == "stream.setRate") return setStreamRate(req);
   if (op == "stream.setCursorVisible") return setStreamCursor(req);
@@ -886,25 +888,109 @@ bool Engine::captureLane(Lane& lane, Frame& frame, HWND onlyWindow, std::string*
   return any || windows.empty();
 }
 
+bool Engine::captureStill(Lane& lane, HWND window, const std::wstring& path, Json& result, std::string& error) {
+  auto& still = lane.still;
+  const auto start = nowMs();
+  bool reused = false;
+  bool ok;
+  if (mode_ == Mode::Private && !window) {
+    ok = still.screen(lane.area, lane.cursorVisible, reused, result, error);
+  } else {
+    // Invalidate the duplication baseline before switching to a window.
+    still.resetDesktop();
+    result["captureBackend"] = "printwindow";
+    ok = captureLane(lane, still.next, window, &error);
+  }
+  result["captureMs"] = nowMs() - start;
+  if (!ok) result["errorCode"] = "capture_failed";
+  else if (!still.save(window, reused, path, result, error)) result["errorCode"] = "png_failed";
+  else return true;
+  return false;
+}
+
 Json Engine::screenshot(const Json& req) {
   auto lane = requireLane(requireString(req, "laneId"));
   std::wstring path = widen(requireString(req, "path"));
   HWND only = req["windowId"].isNumber() ? hwndFromId(req["windowId"].asInt()) : nullptr;
-  Frame frame;
-  std::string err;
-  if (!captureLane(*lane, frame, only, &err)) {
-    if (mode_ == Mode::Private && isLockedConsoleCaptureError(err)) failLocked();
-    fail(code::kDisplayUnavailable, "No frame from the Windows screen: " + err);
-  }
-  if (!savePng(frame, path, &err)) fail(code::kInternalError, err);
-  touch(*lane);
   Json out = Json::object();
+  std::string err;
+  if (!captureStill(*lane, only, path, out, err)) {
+    if (out["errorCode"].str() == "png_failed") throw DriverError{code::kInternalError, err, out};
+    if (mode_ == Mode::Private && isLockedConsoleCaptureError(err)) failLocked();
+    throw DriverError{code::kDisplayUnavailable, "No frame from the Windows screen: " + err, out};
+  }
+  touch(*lane);
   out["laneId"] = lane->laneId;
   out["filePath"] = narrow(path);
-  out["width"] = frame.width;
-  out["height"] = frame.height;
+  out["width"] = lane->still.latest.width;
+  out["height"] = lane->still.latest.height;
   out["capturedAt"] = isoNow();
   return out;
+}
+
+// One frame-ring sample: the newest whole-lane frame's 64x64 tile hashes.
+//
+// On the private screen DXGI answers "nothing drawn" with a zero-wait timeout,
+// so an idle sample does no readback and no hashing; a changed frame rehashes
+// only the tiles DXGI's dirty and move rectangles touch. The shared desktop
+// composites the lane's windows (PrintWindow) and hashes every tile, and the
+// caller spaces those samples out by their cost. Sampling is not use: it does
+// not touch the lane, so the idle sweep still sees an unused screen.
+Json Engine::frameSample(const Json& req) {
+  auto lane = requireLane(requireString(req, "laneId"));
+  auto& still = lane->still;
+  const int64_t start = nowMs();
+  Json out = Json::object();
+  std::string error;
+  bool reused = false;
+  bool ok;
+  if (mode_ == Mode::Private) {
+    ok = still.screen(lane->area, lane->cursorVisible, reused, out, error);
+  } else {
+    still.resetDesktop();
+    out["captureBackend"] = "printwindow";
+    ok = captureLane(*lane, still.next, nullptr, &error);
+  }
+  if (!ok) throw DriverError{code::kDisplayUnavailable, "No frame from the Windows screen: " + error, out};
+  // DXGI's rectangles cover only this frame; after a screenshot or observe
+  // moved the grid since the last sample they would miss its changes.
+  const bool hinted = still.nextDirtyValid && still.tiles.updatesSinceReport == 0;
+  const auto dirty = still.nextDirty;
+  still.adopt(nullptr, reused, out);
+  // A ring that is not warm yet asks for the whole grid even when nothing moved.
+  const bool full = req["full"].asBool(false) && !still.tiles.empty();
+  const int pending = still.tiles.unreported;
+  const bool changed = pending > 0 || full;
+  still.tiles.markReported();
+  Json result = Json::object();
+  result["laneId"] = lane->laneId;
+  result["capturedAtMs"] = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+  result["width"] = still.latest.width;
+  result["height"] = still.latest.height;
+  result["tileSize"] = kTileSize;
+  result["cols"] = still.tiles.cols;
+  result["rows"] = still.tiles.rows;
+  result["changed"] = changed;
+  result["changedTiles"] = pending;
+  result["source"] = out["captureBackend"];
+  if (out["fallbackReason"].isString()) result["fallbackReason"] = out["fallbackReason"];
+  if (changed) {
+    result["tiles"] = still.tiles.base64();
+    if (hinted && pending > 0) {
+      Json rects = Json::array();
+      for (size_t i = 0; i < dirty.size() && i < 64; ++i) {
+        const RECT& r = dirty[i];
+        rects.push(Json::Object{{"x", static_cast<int>(r.left)}, {"y", static_cast<int>(r.top)},
+                                {"width", static_cast<int>(r.right - r.left)},
+                                {"height", static_cast<int>(r.bottom - r.top)}});
+      }
+      result["dirtyRects"] = rects;
+    }
+  }
+  result["hashMs"] = out["hashMs"];
+  result["costMs"] = nowMs() - start;
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -925,22 +1011,16 @@ Json Engine::observe(const Json& req) {
     }
   }
   std::wstring shotPath = widen(req["screenshotPath"].str());
-  if (shotPath.empty()) {
+  const bool wantsImage = !req["skipScreenshot"].asBool() || req["map"].asBool();
+  if (wantsImage && shotPath.empty()) {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     shotPath = joinPath(tmp, L"ade-observe-" + std::to_wstring(nowMs()) + L".png");
   }
-  Frame frame;
+  Json out = Json::object();
   std::string captureError;
-  bool captured = captureLane(*lane, frame, nullptr, &captureError);
-  if (captured) {
-    std::string err;
-    if (!savePng(frame, shotPath, &err)) {
-      captured = false;
-      captureError = err;
-    }
-  }
-  if (!captured) logLine("observe on lane " + laneId + " captured no frame: " + captureError);
+  const bool captured = wantsImage && captureStill(*lane, nullptr, shotPath, out, captureError);
+  const Frame& frame = lane->still.latest;
 
   UiaObservation obs = uia_.observe(windows, limit, 6000);
   uia_.remember(laneId, obs);
@@ -958,18 +1038,17 @@ Json Engine::observe(const Json& req) {
     }
     std::string err;
     if (saveElementMap(frame, boxes, path, &err)) mapPath = narrow(path);
-    else logLine("element map for lane " + laneId + " failed: " + err);
+    else out["errorCode"] = "map_failed";
   }
   touch(*lane);
-  Json out = Json::object();
   out["id"] = obs.id;
   out["laneId"] = laneId;
   out["capturedAt"] = isoNow();
-  out["screenshotPath"] = narrow(shotPath);
+  out["screenshotPath"] = captured ? Json(narrow(shotPath)) : Json();
   out["mapPath"] = mapPath;
   Json display = Json::object();
-  display["width"] = frame.width > 0 ? frame.width : lane->width;
-  display["height"] = frame.height > 0 ? frame.height : lane->height;
+  display["width"] = captured ? frame.width : lane->width;
+  display["height"] = captured ? frame.height : lane->height;
   display["scale"] = 1;
   out["display"] = display;
   Json wins = Json::array();
@@ -986,8 +1065,12 @@ Json Engine::observe(const Json& req) {
   for (auto& s : obs.stalledApps) stalled.push(s);
   out["stalledApps"] = stalled;
   out["walkMs"] = obs.walkMs;
+  out["uiaWalkMs"] = obs.walkMs;
+  if (!out.has("errorCode") && (obs.truncatedReason == "timeout" || !obs.stalledApps.empty())) {
+    out["errorCode"] = "uia_incomplete";
+  }
   out["caption"] = req["caption"].isString() ? req["caption"] : Json();
-  if (!captured) out["captureError"] = captureError;
+  if (wantsImage && !captured) out["captureError"] = captureError;
   return out;
 }
 

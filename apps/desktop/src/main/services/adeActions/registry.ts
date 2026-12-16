@@ -137,6 +137,7 @@ import {
   PushRelayRequestError,
 } from "../../../../../ade-cli/src/services/push/pushRelayClient";
 import type { ComputerUseOwnerSnapshotArgs } from "../../../shared/types/computerUseArtifacts";
+import { buildCopilotDomainService } from "../cua/copilot/copilotActionDomain";
 import { buildMacDesktopDomainService } from "../macDesktop/macDesktopActionDomain";
 import { buildAndroidDomainService } from "../android/androidActionDomain";
 import { normalizeExternalSessionDetailArgs } from "../externalSessions/externalSessionDetail";
@@ -337,6 +338,7 @@ import {
   botRegistryChangeNeedsRegistry,
   botRegistryRowsOf,
   isBotDeleteWrite,
+  isBotScoutRegistryWrite,
   planBotRegistryChange,
   readBotRegistryChange,
   readBotRegistryWrite,
@@ -2140,11 +2142,11 @@ function buildBotsDomainService(runtime: Partial<Pick<AdeRuntime, "accountSettin
         return { bots: [], deleted: [], skipped: [] };
       }
     },
-    /** One part of one scout (`{ part, botId, value }`), or the account's pins. Never a delete: that is `deleteBot`, the person's. */
+    /** One part of one scout (`{ part, botId, value }`), or the account's pins or groups. Never a delete: that is `deleteBot`, the person's. */
     registryWrite: (args?: unknown) => {
       const raw = args && typeof args === "object" && "write" in args ? (args as { write: unknown }).write : args;
       const change = readBotRegistryChange(raw);
-      if (change.part !== "pins" && isBotDeleteWrite(change)) {
+      if (isBotScoutRegistryWrite(change) && isBotDeleteWrite(change)) {
         throw new AdeExpectedError(`Only the user deletes a ${BRAND.BOT_NOUN} (bots.deleteBot).`, "user");
       }
       return write(change);
@@ -7072,6 +7074,8 @@ export function getAdeActionDomainServices(
     // One private macOS screen per lane. The domain's own readers and its
     // platform gate live beside the service in `macDesktopActionDomain.ts`.
     mac_desktop: () => toService(buildMacDesktopDomainService(runtime)),
+    // A Scout on the person's own screen.
+    copilot: () => toService(buildCopilotDomainService(runtime)),
     // One Android emulator per lane. The argument readers live beside the
     // service in `androidActionDomain.ts`; null service = no domain.
     android_emulator: () => toService(buildAndroidDomainService(runtime)),

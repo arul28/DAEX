@@ -1,8 +1,12 @@
 import * as Sentry from "@sentry/cloudflare";
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
+import { captureJevBonus, type CloudWaitUntil } from "./cloud/analytics";
+import type { CloudPlanId } from "./cloud/contract";
+import { limitsPlanIdOf, type AccountRow } from "./cloud/store";
+import { JEV_IMAGES_HEADER, readJevBonusRequest } from "./jevBonusRequest";
 import { logJevBonusRequest } from "./logging";
 import { refuseSignedOutMachine } from "./machineGrants";
-import { readBoundedBody, utcDayKey } from "./sinkUtils";
+import { dailyLimitVar, secondsUntilNextUtcDay, utcDayKey } from "./sinkUtils";
 
 /**
  * `POST /jev/systemone`: the ADE bonus for Jev (README, "Jev bonus").
@@ -12,11 +16,14 @@ import { readBoundedBody, utcDayKey } from "./sinkUtils";
  * forwards it to TypeSafe's Jev API with ADE's key, which lives only here as
  * the `JEV_API_KEY` secret, and answers with TypeSafe's response unchanged.
  *
- * Each signed-in account gets `JEV_BONUS_DAILY_LIMIT` calls a UTC day (500
- * unset), and the fleet `JEV_BONUS_DAILY_GLOBAL_LIMIT` (100,000 unset), so a
- * leaked bearer or a runaway loop has a ceiling in dollars. A call TypeSafe
- * did not answer gives its slot back. Nothing about the question or answer
- * is stored or logged: counts, status and timing only.
+ * Each signed-in account gets its plan's calls a UTC day
+ * (`DEFAULT_DAILY_LIMITS`), and the fleet two ceilings: calls
+ * (`JEV_BONUS_DAILY_GLOBAL_LIMIT`) and input tokens
+ * (`JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT`). TypeSafe bills input tokens only, and
+ * one image call can cost as much as many text calls, so the token ceiling is
+ * the one in dollars. A call TypeSafe did not answer gives its slot back.
+ * Nothing about the question, image or answer is stored or logged: counts,
+ * status and timing only. Images are opt-in per call (`jevBonusRequest.ts`).
  *
  * A Worker without the key answers 503 `jev_unavailable`; the brain then
  * falls back to its built-in rules, as it does for any failure here. Every
@@ -28,12 +35,16 @@ import { readBoundedBody, utcDayKey } from "./sinkUtils";
 export const JEV_BONUS_PATH = "/jev/systemone";
 const UPSTREAM_URL = "https://api.typesafe.ai/v1/systemone";
 const DEFAULT_MODEL = "jev-latest";
-const DEFAULT_DAILY_LIMIT = 500;
-const DEFAULT_GLOBAL_DAILY_LIMIT = 100_000;
-/** Jev's own cap is 64k tokens a request; this is well above any ADE question. */
-const MAX_BODY_BYTES = 128 * 1024;
+const DEFAULT_DAILY_LIMITS: Readonly<Record<CloudPlanId, number>> = { free: 1_500, plus: 5_000, pro: 10_000, max: 15_000 };
+const DEFAULT_GLOBAL_DAILY_LIMIT = 500_000;
+/** About $42 at TypeSafe's $0.042 per million input tokens. */
+const DEFAULT_GLOBAL_DAILY_TOKEN_LIMIT = 1_000_000_000;
 const UPSTREAM_TIMEOUT_MS = 10_000;
+/** The most one request can cost: Jev's context length. */
+const MAX_REQUEST_TOKENS = 64_000;
+/** Rows of `jev_bonus_days` that count the fleet; a Clerk user id never looks like these. */
 const GLOBAL_ROW = "__all__";
+const TOKEN_ROW = "__input_tokens__";
 const KEEP_DAYS = 7;
 
 export type JevBonusEnv = CallerTokenEnv & {
@@ -42,8 +53,17 @@ export type JevBonusEnv = CallerTokenEnv & {
   JEV_API_KEY?: string;
   /** `jev-latest` unset. */
   JEV_MODEL?: string;
+  /** Calls a UTC day on the free plan; each paid plan has its own. */
   JEV_BONUS_DAILY_LIMIT?: string;
+  JEV_BONUS_DAILY_LIMIT_PLUS?: string;
+  JEV_BONUS_DAILY_LIMIT_PRO?: string;
+  JEV_BONUS_DAILY_LIMIT_MAX?: string;
   JEV_BONUS_DAILY_GLOBAL_LIMIT?: string;
+  JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT?: string;
+  /** The largest body of a call with images, in bytes. */
+  JEV_BONUS_MAX_IMAGE_BODY_BYTES?: string;
+  POSTHOG_PROJECT_TOKEN?: string;
+  POSTHOG_HOST?: string;
 };
 
 export const JEV_BONUS_ERRORS = {
@@ -64,48 +84,50 @@ const json = (body: unknown, status: number, headers: Record<string, string> = {
     headers: { "content-type": "application/json", "cache-control": "no-store", ...headers },
   });
 
-function limit(raw: string | undefined, fallback: number): number {
-  const parsed = Number.parseInt(raw?.trim() ?? "", 10);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+function dailyLimitOf(env: JevBonusEnv, plan: CloudPlanId): number {
+  const raw = {
+    free: env.JEV_BONUS_DAILY_LIMIT,
+    plus: env.JEV_BONUS_DAILY_LIMIT_PLUS,
+    pro: env.JEV_BONUS_DAILY_LIMIT_PRO,
+    max: env.JEV_BONUS_DAILY_LIMIT_MAX,
+  }[plan];
+  return dailyLimitVar(raw, DEFAULT_DAILY_LIMITS[plan]);
 }
 
-/** Seconds until the next UTC midnight, when every count starts again. */
-function secondsToReset(nowMs: number): number {
-  const next = new Date(nowMs);
-  next.setUTCHours(24, 0, 0, 0);
-  return Math.max(1, Math.ceil((next.getTime() - nowMs) / 1000));
+/** The account's plan for limits. Reads only: an account that never used DAEX Cloud has no row and is Free. */
+async function planOf(env: JevBonusEnv, userId: string): Promise<CloudPlanId> {
+  const account = await env.DB.prepare(
+    "select plan, paid_plan, stripe_status, test_plan, test_computers, test_hours_milli from cloud_accounts where user_id = ?",
+  ).bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "test_plan" | "test_computers" | "test_hours_milli">>();
+  return account ? limitsPlanIdOf(account) : "free";
 }
 
-/** One slot from a row, or false at its cap. The `where count < ?` is the cap. */
-async function claim(env: JevBonusEnv, day: string, userId: string, cap: number): Promise<boolean> {
+async function storedCount(env: JevBonusEnv, day: string, row: string): Promise<number> {
+  const stored = await env.DB.prepare("select count from jev_bonus_days where day = ? and user_id = ?")
+    .bind(day, row).first<{ count: number }>();
+  return stored ? Number(stored.count) : 0;
+}
+
+/** Takes `amount` from a row, or false once it is at its cap. The `where count < ?` is the cap. */
+async function claim(env: JevBonusEnv, day: string, row: string, cap: number, amount = 1): Promise<boolean> {
   if (cap <= 0) return false;
   const result = await env.DB.prepare(`
     insert into jev_bonus_days (day, user_id, count)
-    values (?, ?, 1)
-    on conflict(day, user_id) do update set count = count + 1
+    values (?, ?, ?)
+    on conflict(day, user_id) do update set count = count + excluded.count
     where count < ?
-  `).bind(day, userId, cap).run();
+  `).bind(day, row, amount, cap).run();
   return (result.meta?.changes ?? 0) === 1;
 }
 
-async function refund(env: JevBonusEnv, day: string, userId: string): Promise<void> {
+/** Gives `amount` back to a row; a negative amount takes more. */
+async function refund(env: JevBonusEnv, day: string, row: string, amount = 1): Promise<void> {
   try {
     await env.DB.prepare(
-      "update jev_bonus_days set count = count - 1 where day = ? and user_id = ? and count > 0",
-    ).bind(day, userId).run();
+      "update jev_bonus_days set count = max(0, count - ?) where day = ? and user_id = ?",
+    ).bind(amount, day, row).run();
   } catch {
-    // One slot lost for the day is the safe direction.
-  }
-}
-
-/** The day's count for an account after its claim, for the remaining-calls header. */
-async function countFor(env: JevBonusEnv, day: string, userId: string): Promise<number | null> {
-  try {
-    const row = await env.DB.prepare("select count from jev_bonus_days where day = ? and user_id = ?")
-      .bind(day, userId).first<{ count: number }>();
-    return row ? Number(row.count) : null;
-  } catch {
-    return null;
+    // A slot lost for the day is the safe direction.
   }
 }
 
@@ -119,6 +141,7 @@ type JevBonusReason =
   | "bad_request"
   | "account_cap"
   | "global_cap"
+  | "global_token_cap"
   | "budget_unavailable"
   | "upstream_unreachable"
   | "upstream_body_failed"
@@ -144,6 +167,7 @@ const REPORTED_REASONS: Partial<Record<JevBonusReason, "warning" | "error">> = {
   upstream_body_failed: "warning",
   budget_unavailable: "error",
   global_cap: "warning",
+  global_token_cap: "warning",
 };
 
 function reportBonusProblem(reason: JevBonusReason | undefined, status: number, upstreamStatus: number | undefined): void {
@@ -159,7 +183,7 @@ function reportBonusProblem(reason: JevBonusReason | undefined, status: number, 
 
 /** Out of calls until the next UTC midnight, when every count starts again. */
 function exhaustedUntilMidnight(nowMs: number): Response {
-  return json({ error: JEV_BONUS_ERRORS.exhausted }, 429, { "retry-after": String(secondsToReset(nowMs)) });
+  return json({ error: JEV_BONUS_ERRORS.exhausted }, 429, { "retry-after": String(secondsUntilNextUtcDay(nowMs)) });
 }
 
 /**
@@ -180,7 +204,8 @@ function mapUpstreamFailure(status: number, headers: Headers, nowMs: number): { 
   }
   // A 451 is TypeSafe refusing this one request, not an outage: answered as
   // a refused input so the brain's bonus breaker stays closed for the next call.
-  if (status === 400 || status === 422 || status === 451) {
+  // A 413 is an image past TypeSafe's own size limits.
+  if (status === 400 || status === 413 || status === 422 || status === 451) {
     return { response: json({ error: JEV_BONUS_ERRORS.badRequest }, 400), reason: "upstream_rejected" };
   }
   if (status === 401 || status === 403) {
@@ -189,33 +214,30 @@ function mapUpstreamFailure(status: number, headers: Headers, nowMs: number): { 
   return { response: json({ error: JEV_BONUS_ERRORS.upstream }, 502), reason: "upstream_failed" };
 }
 
-function readQuestion(body: unknown): { state: string; questions: Record<string, unknown> } | null {
-  if (!body || typeof body !== "object") return null;
-  const { state, questions } = body as { state?: unknown; questions?: unknown };
-  if (typeof state !== "string" || !state.trim()) return null;
-  if (!questions || typeof questions !== "object" || Array.isArray(questions)) return null;
-  if (Object.keys(questions).length === 0) return null;
-  return { state, questions: questions as Record<string, unknown> };
-}
-
 export async function handleJevBonusRequest(
   request: Request,
   env: JevBonusEnv,
   nowMs: number = Date.now(),
+  waitUntil?: CloudWaitUntil,
 ): Promise<Response> {
   const startedAt = performance.now();
   let upstreamStatus: number | undefined;
   let usage: { inputTokens?: number; outputTokens?: number } = {};
+  let caller: string | null = null;
+  let plan: CloudPlanId | undefined;
+  let mode: "text" | "vision" | undefined;
   const finish = (response: Response, reason?: JevBonusReason): Response => {
-    logJevBonusRequest({
+    const call = {
       status: response.status,
       reason,
-      upstreamStatus,
+      plan,
+      mode,
       inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens,
-      durationMs: performance.now() - startedAt,
-    });
+      durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+    };
+    logJevBonusRequest({ ...call, upstreamStatus, outputTokens: usage.outputTokens });
     reportBonusProblem(reason, response.status, upstreamStatus);
+    if (caller) captureJevBonus(env, waitUntil, caller, call, nowMs);
     return response;
   };
 
@@ -227,45 +249,50 @@ export async function handleJevBonusRequest(
     const status = authentication.reason === "authentication unavailable" ? 503 : 401;
     return finish(json({ error: authentication.reason }, status), authentication.reason);
   }
+  caller = authentication.userId;
   const signedOut = await refuseSignedOutMachine(request, authentication.userId, env);
   if (signedOut) return finish(signedOut, "machine_signed_out");
   const key = env.JEV_API_KEY?.trim();
   if (!key) return finish(json({ error: JEV_BONUS_ERRORS.unavailable }, 503), "not_configured");
 
-  const read = await readBoundedBody(request, MAX_BODY_BYTES);
-  if (!read.ok) return finish(json({ error: JEV_BONUS_ERRORS.badRequest }, 413), "too_large");
-  const text = read.text;
-  let parsed: unknown = null;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    parsed = null;
+  const read = await readJevBonusRequest(request, env.JEV_BONUS_MAX_IMAGE_BODY_BYTES);
+  mode = read.mode;
+  if (!read.ok) {
+    return finish(json({ error: JEV_BONUS_ERRORS.badRequest }, read.reason === "too_large" ? 413 : 400), read.reason);
   }
-  const question = readQuestion(parsed);
-  if (!question) return finish(json({ error: JEV_BONUS_ERRORS.badRequest }, 400), "bad_request");
 
   const day = utcDayKey(nowMs);
   const userId = authentication.userId;
-  const dailyLimit = limit(env.JEV_BONUS_DAILY_LIMIT, DEFAULT_DAILY_LIMIT);
-  const exhausted = (reason: JevBonusReason) => finish(exhaustedUntilMidnight(nowMs), reason);
-  let accountClaimed = false;
+  const upstreamBody = JSON.stringify({ model: env.JEV_MODEL?.trim() || DEFAULT_MODEL, ...read.question });
+  // Taken before the call and settled to TypeSafe's count after it, so calls
+  // in flight together cannot pass the token ceiling. About 4 characters a token.
+  const reservedTokens = Math.min(MAX_REQUEST_TOKENS, Math.ceil(upstreamBody.length / 4));
+  const taken: Array<[row: string, amount: number]> = [];
+  const take = async (row: string, cap: number, amount = 1): Promise<boolean> => {
+    const ok = await claim(env, day, row, cap, amount);
+    if (ok) taken.push([row, amount]);
+    return ok;
+  };
+  const giveBack = async (kept?: typeof TOKEN_ROW): Promise<void> => {
+    for (const [row, amount] of taken) if (row !== kept) await refund(env, day, row, amount);
+  };
+  let dailyLimit = 0;
   try {
-    if (!(await claim(env, day, userId, dailyLimit))) return exhausted("account_cap");
-    accountClaimed = true;
-    if (!(await claim(env, day, GLOBAL_ROW, limit(env.JEV_BONUS_DAILY_GLOBAL_LIMIT, DEFAULT_GLOBAL_DAILY_LIMIT)))) {
-      await refund(env, day, userId);
-      return exhausted("global_cap");
+    plan = await planOf(env, userId);
+    dailyLimit = dailyLimitOf(env, plan);
+    const cap = !(await take(userId, dailyLimit)) ? "account_cap"
+      : !(await take(GLOBAL_ROW, dailyLimitVar(env.JEV_BONUS_DAILY_GLOBAL_LIMIT, DEFAULT_GLOBAL_DAILY_LIMIT))) ? "global_cap"
+      : !(await take(TOKEN_ROW, dailyLimitVar(env.JEV_BONUS_DAILY_GLOBAL_TOKEN_LIMIT, DEFAULT_GLOBAL_DAILY_TOKEN_LIMIT), reservedTokens)) ? "global_token_cap"
+      : null;
+    if (cap) {
+      await giveBack();
+      return finish(exhaustedUntilMidnight(nowMs), cap);
     }
   } catch {
-    // The account's slot was taken but the fleet claim failed: give it back.
-    if (accountClaimed) await refund(env, day, userId);
+    await giveBack();
     return finish(json({ error: JEV_BONUS_ERRORS.unavailable }, 503), "budget_unavailable");
   }
 
-  const giveBack = async () => {
-    await refund(env, day, userId);
-    await refund(env, day, GLOBAL_ROW);
-  };
   let upstream: Response;
   try {
     upstream = await fetch(UPSTREAM_URL, {
@@ -274,12 +301,14 @@ export async function handleJevBonusRequest(
         authorization: `Bearer ${key}`,
         "content-type": "application/json",
         accept: "application/json",
+        ...(mode === "vision" ? { [JEV_IMAGES_HEADER]: "true" } : {}),
       },
-      body: JSON.stringify({ model: env.JEV_MODEL?.trim() || DEFAULT_MODEL, ...question }),
+      body: upstreamBody,
       signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     });
-  } catch {
-    await giveBack();
+  } catch (error) {
+    // After a timeout TypeSafe has the question and may bill it, so its tokens stay taken.
+    await giveBack(error instanceof Error && error.name === "TimeoutError" ? TOKEN_ROW : undefined);
     return finish(json({ error: JEV_BONUS_ERRORS.upstream }, 502), "upstream_unreachable");
   }
   upstreamStatus = upstream.status;
@@ -288,7 +317,7 @@ export async function handleJevBonusRequest(
     // The timeout also covers the body; a stalled or broken read gives the slots back.
     body = await upstream.text();
   } catch {
-    await giveBack();
+    await giveBack(TOKEN_ROW);
     return finish(json({ error: JEV_BONUS_ERRORS.upstream }, 502), "upstream_body_failed");
   }
   if (!upstream.ok) {
@@ -305,7 +334,10 @@ export async function handleJevBonusRequest(
   } catch {
     // Passed through as-is; the brain reads a bad body as no answer.
   }
-  const used = await countFor(env, day, userId);
+  const [, used] = await Promise.all([
+    usage.inputTokens === undefined ? null : refund(env, day, TOKEN_ROW, reservedTokens - usage.inputTokens),
+    storedCount(env, day, userId).catch(() => null),
+  ]);
   return finish(new Response(body, {
     status: 200,
     headers: {
