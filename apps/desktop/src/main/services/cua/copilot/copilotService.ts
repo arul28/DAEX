@@ -73,7 +73,6 @@ type Session = {
   look: Look | null;
   looks: number;
   unreadReported: boolean;
-  lastPoint: Point | null;
   field?: { point: Point; pid: number; label: string };
   drawings: number;
   windowIds: number[];
@@ -340,7 +339,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       }
       session = {
         chat, mode: input.mode, native, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
-        lastPoint: null, drawings: 0, windowIds: [], steps: 0, arming: null, review: null, lesson: null, relax: null, tail: Promise.resolve(),
+        drawings: 0, windowIds: [], steps: 0, arming: null, review: null, lesson: null, relax: null, tail: Promise.resolve(),
         telemetry: deps.telemetry ?? null,
       };
       machine.session = session;
@@ -588,7 +587,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     session.native.stage({ type: "gate_close" });
     await arm(session, "review", generation);
     const id = `r${session.epoch}`;
-    const at = point ?? session.lastPoint ?? middleOf(session.look?.screen);
+    const at = point ?? middleOf(session.look?.screen);
     session.native.stage({ type: "border", state: "review" });
     const choice = await new Promise<string | null>((resolve) => {
       const seconds = needsAllow ? ALLOW_SECONDS : COUNTDOWN_SECONDS;
@@ -599,7 +598,8 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         resolve(value);
       } };
       session.native.stage({
-        type: "countdown", id, x: at.x - 60, y: at.y - 22, width: 120, height: 44,
+        // A shortcut has no screen target. Keep the review card and its timer.
+        type: "countdown", id, hideTarget: point === null, x: at.x - 60, y: at.y - 22, width: 120, height: 44,
         label, detail: needsAllow ? "Nobody is here, so your Scout waits for you." : "Your Scout does this next.", seconds, requireAllow: needsAllow,
       });
     });
@@ -676,7 +676,6 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const { op, text, key, button, count, modifiers, dx, dy } = input;
     const action = { op, ...(point ?? {}), text, key, button, count, modifiers, dx, dy, pid: control.pid };
     await dispatch(session, background ? { ...action, op: "background", action: op, label: control.label } : action, armed.epoch, generation, text?.length);
-    if (point) session.lastPoint = point;
     if (background && op === "click") {
       session.field = point && control.pid && /TextField|TextArea/i.test(control.role) ? { point, pid: control.pid, label: control.label } : undefined;
     }

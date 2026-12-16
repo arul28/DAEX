@@ -8234,7 +8234,7 @@ async function runTool(args: {
         requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, rawObjectArgs);
       const ownChat = isUserClient ? null : asOptionalTrimmedString(session.identity.chatSessionId);
       if (!ownChat && action !== "getStatus" && action !== "stop") {
-        scopeAccessDenied("the co-pilot belongs to a Scout's own chat on this computer", `run_ade_action:copilot.${action}`);
+        scopeAccessDenied("screen control belongs to a Scout's own chat on this computer", `run_ade_action:copilot.${action}`);
       }
       scopedObjectArgs = ownChat
         ? { ...copilotArgs, chatSessionId: ownChat, remoteCaller: remoteWork != null || isRemoteBrainCallerClientName(session.clientName) }

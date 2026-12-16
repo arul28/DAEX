@@ -40,7 +40,7 @@ public enum CopilotCommand: Equatable, Sendable {
     /// `to` nil puts the ghost cursor away.
     case cursor(to: CGPoint?, seconds: Double)
     case border(CopilotBorderState, displayId: UInt32?)
-    case countdown(id: String, rect: CGRect, label: String, detail: String?, seconds: Double, requireAllow: Bool)
+    case countdown(id: String, rect: CGRect, hideTarget: Bool, label: String, detail: String?, seconds: Double, requireAllow: Bool)
     /// Nil clears every annotation.
     case clear(id: String?)
     case gate(epoch: UInt64)
@@ -85,7 +85,7 @@ public enum CopilotCommand: Equatable, Sendable {
         case "countdown":
             guard let id, let rect = rect(d), let label else { return nil }
             return .countdown(
-                id: id, rect: rect, label: label, detail: text(d["detail"], max: 120),
+                id: id, rect: rect, hideTarget: d["hideTarget"] as? Bool ?? false, label: label, detail: text(d["detail"], max: 120),
                 seconds: min(max(number(d["seconds"]) ?? 3, 0.1), 120), requireAllow: d["requireAllow"] as? Bool ?? false
             )
         case "clear": return .clear(id: id)

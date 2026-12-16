@@ -628,17 +628,49 @@ class Stage {
     // Start toward the middle of the screen, where there is room for the words.
     const double dx = target.x < (b.left + b.right) / 2 ? 1 : -1;
     const double dy = target.y < (b.top + b.bottom) / 2 ? 1 : -1;
-    double tail_x = c.from ? c.from->x : target.x + dx * 170 * s;
-    double tail_y = c.from ? c.from->y : target.y + dy * 120 * s;
-    tail_x = std::clamp(tail_x, b.left + 24.0, std::max(b.left + 24.0, b.right - 24.0));
-    tail_y = std::clamp(tail_y, b.top + 24.0, std::max(b.top + 24.0, b.bottom - 24.0));
+    std::optional<Words> words;
+    if (!c.label.empty()) words = Words::From(c.label, 14 * s, 420 * s);
+    Box pill{};
+    double tail_x = 0, tail_y = 0, best = -1;
+    // Place an automatic tail and its label together. Keep the tip and any
+    // explicit origin fixed, even when the labels are crowded.
+    for (const auto& [sx, sy] : {std::pair{dx, dy}, {-dx, dy}, {dx, -dy}, {-dx, -dy}}) {
+      const double x = std::clamp(c.from ? c.from->x : target.x + sx * 170 * s, b.left + 24.0, std::max(b.left + 24.0, b.right - 24.0));
+      const double y = std::clamp(c.from ? c.from->y : target.y + sy * 120 * s, b.top + 24.0, std::max(b.top + 24.0, b.bottom - 24.0));
+      if (!words) {
+        tail_x = x;
+        tail_y = y;
+        break;
+      }
+      Box label = PillBox(*words, s);
+      label.x = static_cast<int>(x >= target.x ? x - 18 * s : x - label.w + 18 * s);
+      label.y = static_cast<int>(y >= target.y ? y + 6 * s : y - label.h - 6 * s);
+      label = Inside(label, b, 8);
+      const Box padded = Grow(label, static_cast<int>(12 * s));
+      double overlap = target.x >= padded.x && target.x < padded.x + padded.w &&
+                       target.y >= padded.y && target.y < padded.y + padded.h ? 1e12 : 0;
+      for (const auto& sprite : sprites_) {
+        if (sprite->kind != Sprite::Kind::Annotation || sprite->id == c.id) continue;
+        const Box other = Grow(sprite->hot, static_cast<int>(8 * s));
+        const int width = std::min(label.x + label.w, other.x + other.w) - std::max(label.x, other.x);
+        const int height = std::min(label.y + label.h, other.y + other.h) - std::max(label.y, other.y);
+        if (width > 0 && height > 0) overlap += static_cast<double>(width) * height;
+      }
+      if (best < 0 || overlap < best) {
+        tail_x = x;
+        tail_y = y;
+        pill = label;
+        best = overlap;
+      }
+      if (c.from || best == 0) break;
+    }
     const double gap = std::hypot(target.x - tail_x, target.y - tail_y);
     if (gap <= 12) {
       const int half = static_cast<int>(14 * s);
       return Ring(c.id, Box{target.x - half, target.y - half, half * 2, half * 2}, c.label, c.tone);
     }
     // A hand-drawn bow: both handles lean to the same side of the straight line.
-    const double bow = std::min(gap * 0.22, 60 * s) * (dx == dy ? 1 : -1);
+    const double bow = std::min(gap * 0.22, 60 * s) * ((tail_x >= target.x) == (tail_y >= target.y) ? 1 : -1);
     const double lean_x = -(target.y - tail_y) / gap * bow, lean_y = (target.x - tail_x) / gap * bow;
     const double x1 = tail_x + (target.x - tail_x) * 0.35 + lean_x, y1 = tail_y + (target.y - tail_y) * 0.35 + lean_y;
     const double x2 = tail_x + (target.x - tail_x) * 0.75 + lean_x, y2 = tail_y + (target.y - tail_y) * 0.75 + lean_y;
@@ -649,14 +681,7 @@ class Stage {
     Box drawn = Grow(curve, static_cast<int>(std::lround(24 * s)));
     Box hot = Grow(curve, static_cast<int>(std::lround(8 * s)));
     Point close_at{static_cast<int>(tail_x + 10 * s), static_cast<int>(tail_y - 10 * s)};
-    std::optional<Words> words;
-    Box pill;
-    if (!c.label.empty()) {
-      words = Words::From(c.label, 14 * s, 420 * s);
-      pill = PillBox(*words, s);
-      pill.x = static_cast<int>(tail_x >= target.x ? tail_x - 18 * s : tail_x - pill.w + 18 * s);
-      pill.y = static_cast<int>(tail_y >= target.y ? tail_y + 6 * s : tail_y - pill.h - 6 * s);
-      pill = Inside(pill, b, 8);
+    if (words) {
       drawn = Union(drawn, Grow(pill, 2));
       hot = Union(hot, pill);
       close_at = Point{pill.x + pill.w, pill.y};
@@ -867,7 +892,7 @@ class Stage {
     if (dry_run_) return Pace(true);
     const auto screen = ScreenAt(Point{c.rect.x + c.rect.w / 2, c.rect.y + c.rect.h / 2});
     if (!screen) return EndReview("cancel");
-    Ring(c.id, c.rect, "", Tone::Amber);
+    if (!c.hide_target) Ring(c.id, c.rect, "", Tone::Amber);
     const double s = screen->scale;
     Words title = Words::From(c.label, 15 * s, 380 * s);
     // A title never has a step number: show all of its words.

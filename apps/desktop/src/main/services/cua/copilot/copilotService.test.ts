@@ -271,6 +271,11 @@ describe("what screen control may do", () => {
     await expect(service.input(call, { op: "click", target: { text: "Next" } })).rejects.toThrow("copilot_cancelled");
     expect(native.posts).toEqual([]);
 
+    expect(native.sent.find((command) => command.type === "countdown")).toMatchObject({ hideTarget: false });
+    await expect(service.input(call, { op: "press", key: "tab", modifiers: ["cmd"] })).rejects.toThrow("copilot_cancelled");
+    expect(native.sent.filter((command) => command.type === "countdown").at(-1)).toMatchObject({ hideTarget: true });
+    expect(native.posts).toEqual([]);
+
     // Away for ten minutes: a countdown that runs out is not a yes.
     native.idleMs = 10 * 60_000;
     native.answer = "expired";

@@ -1493,7 +1493,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex copilot status --json",
     },
     start: {
-      description: "Start the co-pilot on the person's own screen. Only a Scout on the computer the person sits at.",
+      description: "Start screen control on the person's own screen. Only a Scout on the computer the person sits at.",
       input: "object { mode?: \"teach\" | \"assist\" | \"drive\" }",
       example: "daex copilot start --mode teach",
     },

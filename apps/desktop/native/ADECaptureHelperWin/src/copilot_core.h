@@ -401,6 +401,7 @@ struct StageCommand {
   std::optional<Point> from;
   double seconds = 0;
   bool require_allow = false;
+  bool hide_target = false;
   int64_t tag = 0;
   int64_t brake_pid = 0;
   uint64_t epoch = 0;
@@ -540,6 +541,7 @@ inline std::optional<StageCommand> ParseStageCommand(const std::string& line) {
     if (!has_id || !has_rect || c.label.empty()) return std::nullopt;
     c.seconds = std::clamp(f.Number("seconds").value_or(3), 0.1, 120.0);
     c.require_allow = f.Flag("requireAllow");
+    c.hide_target = f.Flag("hideTarget");
     return c;
   }
   if (c.type == "gate") return c.epoch > 0 ? std::optional<StageCommand>(c) : std::nullopt;
