@@ -81381,18 +81381,16 @@ export function createAgentChatService(args: {
    */
   async function refreshCtoForColdCache(managed: ManagedChatSession): Promise<void> {
     if (managed.ctoFreshThreadUnused || !compactFirstSupportedProvider(managed.session.provider ?? "")) return;
-    // Cheap first: a cache can't be cold before its idle window has passed
-    // since the chat's last event (a turn's end and the cache's last read
-    // are no later). Persisted, so it holds across a restart. Only then read
-    // the history for the measured size.
-    const idleMs = compactFirstIdleMs({
+    // Only a provider turn can keep the cache warm. Child reports and
+    // notices also move lastActivityAt. After a restart (or a long turn)
+    // let compactFirstOffer check the measured request or finish time.
+    const startedAt = Date.parse(lastTurnStartedAtBySession.get(managed.session.id) ?? "");
+    if (Number.isFinite(startedAt) && Date.now() - startedAt < compactFirstIdleMs({
       provider: managed.session.provider ?? "",
       model: managed.session.model,
       cache: managed.session.promptCache,
       idleMs: compactFirstIdleMsOverride,
-    });
-    const lastActivityMs = Date.parse(managed.session.lastActivityAt ?? "");
-    if (Number.isFinite(lastActivityMs) && Date.now() - lastActivityMs < idleMs) return;
+    })) return;
     try {
       const offer = compactFirstOffer({ ...(await compactFirstArgs(managed)), mode: "always" });
       // Checked again: a turn may have started while the history loaded.

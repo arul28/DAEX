@@ -318,7 +318,7 @@ import type {
   WriteTextAtomicArgs,
 } from "../../../../desktop/src/shared/types";
 import { isAdeUsageCostBreakdownBy, isAdeUsageRangePreset, isAdeUsageScope, normalizeCtoArchiveQuery, normalizeCtoRecallArgs, type AdeUsageCostBreakdownBy } from "../../../../desktop/src/shared/types";
-import { isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
+import { ADE_TURN_USAGE_GROUP_BY, isAdeTurnUsageGroupBy } from "../../../../desktop/src/shared/types/turnUsage";
 import type { UsageResetCreditKind } from "../../../../desktop/src/shared/types";
 import { SHELL_BLOCK_RUN_ENV } from "../../../../desktop/src/shared/types/sync";
 import { readBranchRunsArgs, requirePrGithubCoords } from "../../../../desktop/src/shared/types/prs";
@@ -9870,7 +9870,7 @@ export function createSyncRemoteCommandService(args: SyncRemoteCommandServiceArg
     if (!args.usageTrackingService) throw new Error("Usage stats are not available in this runtime.");
     const groupBy = asTrimmedString(payload.groupBy);
     if (groupBy && !isAdeTurnUsageGroupBy(groupBy)) {
-      throw new Error("usage.getTurnUsageSummary groupBy must be provider, provider_model, provider_account_model, or session.");
+      throw new Error(`usage.getTurnUsageSummary groupBy must be one of ${ADE_TURN_USAGE_GROUP_BY.join(", ")}.`);
     }
     const days = typeof payload.days === "number" && Number.isFinite(payload.days) ? payload.days : undefined;
     const recent = typeof payload.recent === "number" && Number.isFinite(payload.recent) ? payload.recent : undefined;

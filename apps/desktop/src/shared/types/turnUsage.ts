@@ -145,6 +145,8 @@ export type AdeQuotaSample = {
 
 /** Totals for one group of ledger rows (for example one provider and model). */
 export type AdeTurnUsageSummaryRow = {
+  /** Available when grouping by trigger. Older records count as unknown. */
+  trigger?: TurnUsageTrigger;
   provider: string;
   /** Null unless the summary groups by account. */
   accountKey: string | null;
@@ -255,7 +257,7 @@ export type AdeQuotaBurnRate = {
 };
 
 /** How `usage.getTurnUsageSummary` groups ledger rows. The CLI, the service, and the action contract read this list. */
-export const ADE_TURN_USAGE_GROUP_BY = ["provider", "provider_model", "provider_account_model", "session"] as const;
+export const ADE_TURN_USAGE_GROUP_BY = ["provider", "provider_model", "provider_account_model", "session", "trigger"] as const;
 
 export type AdeTurnUsageGroupBy = (typeof ADE_TURN_USAGE_GROUP_BY)[number];
 

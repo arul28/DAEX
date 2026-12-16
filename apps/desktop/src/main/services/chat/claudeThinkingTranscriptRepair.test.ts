@@ -156,6 +156,27 @@ describe("repairClaudeTranscriptFileAsync", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("preserves interleaved tool calls on resume while separating a later request that reused the id", async () => {
+    const file = path.join(dir, "parallel.jsonl");
+    const block = (requestId: string, index: number) => JSON.stringify({
+      ...JSON.parse(assistant("msg_shared", `a${index}`, toolUse(`tool_${index}`, "Read"))),
+      requestId,
+    });
+    const parallel = [block("first", 1), toolResult("u1", "tool_1"), block("first", 2), toolResult("u2", "tool_2")];
+    const original = parallel.join("\n") + "\n";
+    fs.writeFileSync(file, original);
+    expect((await repairClaudeTranscriptFileAsync(file)).repaired).toBe(false);
+    expect(fs.readFileSync(file, "utf8")).toBe(original);
+
+    fs.appendFileSync(file, [block("second", 3), toolResult("u3", "tool_3"), block("second", 4)].join("\n"));
+    expect((await repairClaudeTranscriptFileAsync(file)).responsesRekeyed).toBe(1);
+    const lines = fs.readFileSync(file, "utf8").split("\n");
+    expect(lines.slice(0, 4)).toEqual(parallel);
+    expect(idOf(lines[4])).not.toBe("msg_shared");
+    expect(idOf(lines[6])).toBe(idOf(lines[4]));
+    expect((await repairClaudeTranscriptFileAsync(file)).repaired).toBe(false);
+  });
+
   it("rewrites a corrupted file, keeps a backup, and no-ops on rerun", async () => {
     const file = path.join(dir, "session.jsonl");
     const corrupt = [

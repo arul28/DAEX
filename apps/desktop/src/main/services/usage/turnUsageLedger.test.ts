@@ -128,6 +128,30 @@ function newLedger(recordTriggers = false) {
 }
 
 describe("settling a turn", () => {
+  it("checks private attribution at settlement and keeps basic usage when account access changes", async () => {
+    let enabled = true;
+    const store = createTurnUsageLedgerStore({ dir, nowMs: now });
+    const ledger = createTurnUsageLedger({ store, nowMs: now, recordTriggers: () => enabled });
+    for (const turnId of ["revoked", "allowed"]) {
+      enabled = true;
+      ledger.observe("s1", {
+        type: "user_message", turnId, text: "private text",
+        metadata: { hostContinuation: { reason: "cto_stall_nudge" } },
+      });
+      enabled = turnId === "allowed";
+      ledger.settle({ session: session(), event: done({ turnId, usage: { outputTokens: 42 } }) });
+    }
+    const records = await store.readTurns();
+    expect(records.find((r) => r.turnId === "revoked")).not.toHaveProperty("trigger");
+    expect(JSON.stringify(records)).not.toContain("private text");
+    const summary = await buildTurnUsageLedgerSummary(ledger, { groupBy: "trigger" }, T0 + 1_000);
+    expect(summary.rows).toHaveLength(2);
+    expect(summary.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ trigger: "unknown", turns: 1, outputTokens: 42 }),
+      expect.objectContaining({ trigger: "cto_stall_nudge", turns: 1, outputTokens: 42 }),
+    ]));
+  });
+
   it("writes one row for a Claude turn, timed from the first event that named the turn", async () => {
     const { store, ledger } = newLedger(true);
     clock = T0 - 10_000;

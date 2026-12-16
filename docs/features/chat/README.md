@@ -2588,6 +2588,10 @@ never changed). Other providers have one identity per machine.
 - A Claude resume never quietly starts blank: a missing thread is copied from
   the account with the newest copy (`ensureClaudeThreadInSessionHome`), else
   continuity recovery.
+- Before Claude resumes, DAEX keeps parallel tool calls together when the
+  provider request and message IDs match, even if a tool result came back
+  between calls. It separates distinct requests that reused a message ID.
+  Older transcripts without request IDs use the order of assistant and user rows.
 - **Injection happens once, in `buildAgentRuntimeEnv`.**
 - A removed account falls back to the default and forgets the thread pointer.
   Removing an account deletes nothing on disk.

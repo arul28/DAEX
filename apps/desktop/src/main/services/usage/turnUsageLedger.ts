@@ -1,3 +1,4 @@
+import { installedAgentLedgerAccount } from "./agentLedgerAccount";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1017,12 +1018,14 @@ export function summarizeTurnUsage(
   const bySession = groupBy === "session";
   const groups = new Map<string, Acc>();
   for (const row of records) {
-    const model = groupBy === "provider" ? null : (row.servedModel ?? row.requestedModel ?? null);
+    const trigger = groupBy === "trigger" ? row.trigger ?? "unknown" : null;
+    const model = groupBy === "provider" || trigger != null ? null : (row.servedModel ?? row.requestedModel ?? null);
     const accountKey = groupBy === "provider_account_model" || bySession ? row.accountKey : null;
-    const key = bySession ? row.sessionId : `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
+    const key = bySession ? row.sessionId : trigger != null ? `${row.provider}|${trigger}` : `${row.provider}|${accountKey ?? ""}|${model ?? ""}`;
     let acc = groups.get(key);
     if (!acc) {
       acc = {
+        ...(trigger != null ? { trigger } : {}),
         provider: row.provider,
         accountKey,
         model,
@@ -1280,13 +1283,21 @@ export type TurnUsageLedger = {
 };
 
 export function createTurnUsageLedger(args: {
-  /** Local diagnostics only. Off unless the host explicitly opts in. */
-  recordTriggers?: boolean;
+  /** The active account can change while the machine ledger stays open. */
+  recordTriggers?: boolean | (() => boolean);
   store: TurnUsageLedgerStore;
   logger?: Pick<Logger, "warn"> | null;
   nowMs?: () => number;
 }): TurnUsageLedger {
   const now = args.nowMs ?? Date.now;
+  const recordTriggers = (): boolean => {
+    try {
+      return typeof args.recordTriggers === "function" ? args.recordTriggers() : args.recordTriggers === true;
+    } catch {
+      // An unavailable account must never cost the underlying usage record.
+      return false;
+    }
+  };
   const openTurns = new Map<string, TurnUsageObservation>();
   const settledKeys = new Set<string>();
   /** Session id to its recent turns' start times, by turn id. Both maps are least recently used first. */
@@ -1338,7 +1349,7 @@ export function createTurnUsageLedger(args: {
         const observation = observeTurnEvent(openTurns, sessionId, event, now(), sessionModel ?? null);
         const turnId = toOptionalString((event as { turnId?: unknown }).turnId);
         if (observation && turnId) rememberTurnStart(sessionId, turnId, observation.firstSeenAtMs);
-        if (args.recordTriggers && observation && !observation.trigger) {
+        if (observation && !observation.trigger && (event.type === "user_message" || event.type === "status") && recordTriggers()) {
           // Inline steers and queued messages do not start a new turn.
           if (event.type === "user_message" && (!event.deliveryState || event.deliveryState === "delivered")) {
             observation.trigger = turnUsageTrigger(event.metadata);
@@ -1362,7 +1373,7 @@ export function createTurnUsageLedger(args: {
         // A turn that sent no event before `done` started no later than now.
         rememberTurnStart(session.id, event.turnId, observation?.firstSeenAtMs ?? nowMs);
         const record = buildTurnUsageRecord({ session, event, observation, projectRoot, nowMs });
-        if (args.recordTriggers) {
+        if (recordTriggers()) {
           // The idle reader creates these IDs. An attached scheduled wake wins.
           record.trigger = observation?.trigger
             ?? (session.provider === "claude" && event.turnId.startsWith("claude-idle-") ? "claude_idle" : "unknown");
@@ -1385,7 +1396,7 @@ export function createTurnUsageLedger(args: {
       try {
         if (!toOptionalString(call.session?.id) || !toOptionalString(call.provider)) return null;
         const record = buildSideCallRecord({ ...call, account: sideCallAccount(call) }, now(), randomUUID());
-        if (args.recordTriggers) record.trigger = "helper";
+        if (recordTriggers()) record.trigger = "helper";
         args.store.appendTurn(record);
         return record;
       } catch (error) {
@@ -1432,7 +1443,11 @@ export function getSharedTurnUsageLedger(adeDir: string, logger?: Pick<Logger, "
   const ledger = createTurnUsageLedger({
     store: createTurnUsageLedgerStore({ dir, logger }),
     logger,
-    recordTriggers: process.env.DAEX_USAGE_TRIGGERS === "1",
+    // Read the existing account entitlement locally. No access refresh,
+    // upload, prompt, or background job is started by usage accounting.
+    recordTriggers: process.env.DAEX_USAGE_TRIGGERS == null
+      ? () => installedAgentLedgerAccount()?.isEnabled() === true
+      : process.env.DAEX_USAGE_TRIGGERS === "1",
   });
   sharedLedgers.set(dir, ledger);
   return ledger;

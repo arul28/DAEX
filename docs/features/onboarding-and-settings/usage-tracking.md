@@ -433,8 +433,14 @@ does.
   provider cost, plan units, compactions, and `apiEquivalentUsd` (the turn at
   list price, the one currency comparing plan and API turns). Unknown fields are
   null.
-- Trigger diagnostics are off by default. Only a host started with
-  `DAEX_USAGE_TRIGGERS=1` adds a `trigger` from the first delivered message, such as
+- The host adds a local `trigger` automatically for signed-in accounts with
+  the private ledger entitlement. It checks the cached account flag without
+  making a network request. Other accounts default to off. A host can override
+  this with `DAEX_USAGE_TRIGGERS=0` (off) or `1` (on). Use
+  `daex usage turns --group-by trigger --days 7 --text` on each computer
+  (or with `--machine <name>`) to see cache reads, writes and output by provider.
+  Rows without attribution count as unknown. The first delivered message sets
+  the trigger, such as
   `pr_watch`, `child_report`, `cto_stall_nudge` or `scheduled`. Later steers do
   not shift the cost. `prompt` means no recognized automatic source, `unknown`
   means no matching start or an unfamiliar continuation, and older rows lack
