@@ -123,15 +123,33 @@ export function chatIdForLookup(parsed: ParsedCli): string | null {
   return id && /^[A-Za-z0-9_-]{8,128}$/.test(id) ? id : null;
 }
 
+/** The brain requests `routedFromForeignChatId` makes; a seam for tests. */
+export type ForeignChatBrain = {
+  request(method: string, params: JsonObject): Promise<unknown>;
+  close(): void;
+};
+
 /**
  * A chat command given another machine's chat as this machine names it,
  * `remote:<device>:<chat>` (what `$ADE_PARENT_CHAT_SESSION_ID` holds in a
  * subagent started from another computer): the bare chat id, sent to that
- * device with `--machine`, the same as typing both. Left as it was, no chat
+ * machine with `--machine`, the same as typing both. Left as it was, no chat
  * here has that id and the report went nowhere. A `remote:<device>:terminal`
  * caller is a terminal, which takes no message: refused, naming why.
+ *
+ * `<device>` is the id the caller paired with, often a per-pairing sync id
+ * the account directory never lists. The machine it is pinned to is the
+ * account machine key this brain recorded for that exact caller id when it
+ * called here (`chats.foreignMachine`); `<device>` itself only when no such
+ * record exists (an id built from a machine key, or an older brain). An
+ * explicit `--machine` must resolve to that same pinned machine: a name never
+ * re-routes the chat, it can only agree with the pin.
  */
-export async function routedFromForeignChatId(parsed: ParsedCli): Promise<ParsedCli> {
+export async function routedFromForeignChatId(
+  parsed: ParsedCli,
+  connectBrain: () => Promise<ForeignChatBrain> = () =>
+    connectMachineRuntimeDaemon(parsed.options, parsed.options.socketPath?.trim() || null, { allowSpawn: false }),
+): Promise<ParsedCli> {
   const target = chatTargetArgument(parsed);
   if (!target) return parsed;
   // A parent may be pasted as just its chat UUID. Only the inherited
@@ -149,26 +167,38 @@ export async function routedFromForeignChatId(parsed: ParsedCli): Promise<Parsed
   }
   if (parsed.options.allMachines) throw new CliUsageError(`${raw} names its machine; drop --all-machines.`);
   const machine = parsed.options.machine?.trim();
-  if (machine && machine.toLowerCase() !== foreign.peerDeviceId.toLowerCase()) {
-    // Resolve the explicit selector with the brain's own ambiguity rules.
-    // The chat always travels by its pinned device id, never a display name.
-    const client = await connectMachineRuntimeDaemon(parsed.options, parsed.options.socketPath?.trim() || null, { allowSpawn: false });
-    try {
+  const lower = (value: unknown) => asString(value)?.trim().toLowerCase() ?? "";
+  let client: ForeignChatBrain | null = null;
+  try {
+    // No brain to ask leaves the id's own device as the pin, as before.
+    client = await connectBrain().catch(() => null);
+    const recorded = client
+      ? await client.request("chats.foreignMachine", { sessionId: raw }).catch(() => null)
+      : null;
+    const pinnedKey = isRecord(recorded) ? asString(recorded.machineKey)?.trim() || null : null;
+    const pins = new Set([lower(foreign.peerDeviceId), lower(pinnedKey)].filter(Boolean));
+    if (machine && !pins.has(machine.toLowerCase())) {
+      // Resolve the explicit selector with the brain's own ambiguity rules.
+      // Unverifiable (no brain, no answer) is refused, never trusted.
+      if (!client) {
+        throw new CliUsageError(`${raw} is on machine ${pinnedKey ?? foreign.peerDeviceId}, and ${BRAND.NAME} couldn't check that --machine ${machine} is that machine. Drop --machine.`);
+      }
       const reply = await client.request("account.call", { action: "showMachine", args: { machine } });
       const snapshot = isRecord(reply) && isRecord(reply.result) ? reply.result.machine : null;
       const ids = isRecord(snapshot) ? [snapshot.deviceId, snapshot.machineKey] : [];
-      if (!ids.some((id) => asString(id)?.toLowerCase() === foreign.peerDeviceId.toLowerCase())) {
-        throw new CliUsageError(`${raw} is on machine ${foreign.peerDeviceId}. Drop --machine ${machine}.`);
+      if (!ids.some((id) => pins.has(lower(id)))) {
+        throw new CliUsageError(`${raw} is on machine ${pinnedKey ?? foreign.peerDeviceId}. Drop --machine ${machine}.`);
       }
-    } finally {
-      client.close();
     }
+    // Only the argument that names the chat: a message text equal to the id
+    // stays the message. The chat always travels by its pinned id, never a
+    // display name.
+    const command = [...parsed.command];
+    command[target.index] = `${target.prefix}${foreign.chatSessionId}`;
+    return { command, options: { ...parsed.options, machine: pinnedKey ?? foreign.peerDeviceId } };
+  } finally {
+    client?.close();
   }
-  // Only the argument that names the chat: a message text equal to the id
-  // stays the message.
-  const command = [...parsed.command];
-  command[target.index] = `${target.prefix}${foreign.chatSessionId}`;
-  return { command, options: { ...parsed.options, machine: foreign.peerDeviceId } };
 }
 
 /**

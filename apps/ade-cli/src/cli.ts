@@ -30851,6 +30851,7 @@ async function initializeConnection(
 function isMachineRuntimeScopedMethod(method: string): boolean {
   return (
     method === "chats.locate" ||
+    method === "chats.foreignMachine" ||
     method === "machines.call" ||
     method === "machines.list" ||
     method === "ade/initialize" ||
