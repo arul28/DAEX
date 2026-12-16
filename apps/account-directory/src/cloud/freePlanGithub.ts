@@ -213,14 +213,19 @@ async function readGithubIdFacts(db: D1Database, githubUserId: number): Promise<
  * Says no, so GitHub is asked, when no stored account proves it, or when the
  * stored ages contradict the order around this id (a lower id made after the
  * cutoff): one odd row must not open the rule for every id below it.
+ *
+ * It proves the age alone. GitHub is not asked whether the account still
+ * exists: Clerk's verified sign-in stands for that, so an account deleted or
+ * hidden at GitHub since then passes. It still frees one DAEX account only.
  */
 async function githubIdProvenOldEnough(db: D1Database, githubUserId: number, now: number): Promise<boolean> {
   const cutoff = now - CLOUD_FREE_GITHUB_MIN_AGE_MS;
+  // `+` picks each read's index, so both stay short: the ids from this one up, then the accounts made since the cutoff.
   const row = await db.prepare(`
-    select exists (select 1 from github_account_ages where github_user_id >= ?1 and github_created_at <= ?2) as old_at_or_above,
-      exists (select 1 from github_account_ages where github_user_id <= ?1 and github_created_at > ?2) as new_at_or_below
-  `).bind(githubUserId, cutoff).first<{ old_at_or_above: number; new_at_or_below: number }>();
-  return row?.old_at_or_above === 1 && row.new_at_or_below === 0;
+    select case when exists (select 1 from github_account_ages where github_user_id >= ?1 and +github_created_at <= ?2)
+      then not exists (select 1 from github_account_ages where +github_user_id <= ?1 and github_created_at > ?2) else 0 end as proven
+  `).bind(githubUserId, cutoff).first<{ proven: number }>();
+  return row?.proven === 1;
 }
 
 type ClerkGithubResolution =
@@ -397,21 +402,13 @@ async function fetchPublicGithubAge(
   const runtime = await githubAppRuntime(env as unknown as GithubAppEnv);
   if (!runtime) return null;
   const read = await readPublicGithubUser(runtime.config, githubUserId);
-  if (read.ok && read.user.id === githubUserId && read.user.createdAt != null) {
+  if (read.ok && read.user.createdAt != null) {
     await recordGithubAccountCreated(env.DB, read.user, now);
     logCloud("cloud.free_plan.github_age_read", { userId, source: "clerk_public" });
     return read.user.createdAt;
   }
-  if (!read.ok && read.kind === "not_found") {
-    await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, "not_found", now, read);
-    return "not_found";
-  }
-  if (read.ok) {
-    await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, read.user.id !== githubUserId ? "other_user" : "no_created_at", now);
-  } else {
-    await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, read.kind, now, read);
-  }
-  return null;
+  await recordGithubAgeFailure(env, userId, githubUserId, previousFailures, read.ok ? "no_created_at" : read.kind, now, read.ok ? undefined : read);
+  return !read.ok && read.kind === "not_found" ? "not_found" : null;
 }
 
 const STEP_OF: Record<FreeGithubHold, CloudFreePlanStep> = {
@@ -553,11 +550,10 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
   const idFacts = await readGithubIdFacts(env.DB, clerk.github.id);
   if (idFacts.blocked_github_id != null) return handleBlockedGithub(env, account, idFacts.blocked_github_id, ctx);
   if (idFacts.holder != null && idFacts.holder !== account.user_id) return applyHold(env, account, "github_used", ctx);
-  let createdAt: number | null | "not_found" = idFacts.github_created_at;
-  const provenOld = createdAt == null && await githubIdProvenOldEnough(env.DB, clerk.github.id, ctx.now);
-  if (provenOld) logCloud("cloud.free_plan.github_age_proven", { userId: account.user_id });
-  if (createdAt == null && !provenOld) {
-    createdAt = await fetchPublicGithubAge(
+  if (idFacts.github_created_at == null && await githubIdProvenOldEnough(env.DB, clerk.github.id, ctx.now)) {
+    logCloud("cloud.free_plan.github_age_proven", { userId: account.user_id });
+  } else {
+    const createdAt = idFacts.github_created_at ?? await fetchPublicGithubAge(
       env,
       account.user_id,
       clerk.github.id,
@@ -566,8 +562,6 @@ async function settle(env: CloudEnv, account: AccountRow, ctx: Ctx): Promise<boo
       account.free_github_hold,
       ctx.now,
     );
-  }
-  if (!provenOld) {
     if (createdAt === "not_found") return applyHold(env, account, "no_github", ctx);
     if (createdAt == null) return applyHold(env, account, "github_checking", ctx);
     if (ctx.now - createdAt < CLOUD_FREE_GITHUB_MIN_AGE_MS && !cardOnFile(account)) return applyHold(env, account, "github_too_new", ctx);

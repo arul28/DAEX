@@ -303,13 +303,13 @@ export async function createCheckoutUrl(
  * When a plan's Checkout or the free plan's card page opened, so the backstop (`stripeBackstop.ts`) looks for what
  * it made for a few days in case `checkout.session.completed` never arrives; first looked at an hour later. Never fails the Checkout.
  */
-async function noteCheckoutOpened(env: CloudEnv, userId: string, now: number): Promise<void> {
+async function noteCheckoutOpened(env: CloudEnv, userId: string, now: number, page: "checkout_at" | "card_checkout_at" = "checkout_at"): Promise<void> {
   try {
     // Never for a deleted account: its deletion removed its row.
     await env.DB.prepare(`
-      insert into cloud_stripe_backstop (user_id, checkout_at, next_check_at, failures)
+      insert into cloud_stripe_backstop (user_id, ${page}, next_check_at, failures)
         select ?, ?, ?, 0 where exists (select 1 from cloud_accounts where user_id = ? and deleted_at is null)
-      on conflict (user_id) do update set checkout_at = excluded.checkout_at, next_check_at = excluded.next_check_at, failures = 0
+      on conflict (user_id) do update set ${page} = excluded.${page}, next_check_at = excluded.next_check_at, failures = 0
     `).bind(userId, now, now + STRIPE_BACKSTOP_FIRST_LOOK_MS, userId).run();
   } catch (error) {
     reportCloudFailure("cloud.stripe_backstop_note_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
@@ -414,7 +414,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
     });
     const url = textOf(session.url);
     if (!url) throw unavailable();
-    await noteCheckoutOpened(env, userId, ctx.now);
+    await noteCheckoutOpened(env, userId, ctx.now, "card_checkout_at");
     captureCloudFreePlan(env, waitUntil, userId, "card_unlock_started", null, ctx.now);
     return { url, unlocked: false };
   } catch (error) {
@@ -430,9 +430,6 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
     throw error;
   }
 }
-
-/** `unlocked`: this call did it. `refused`: the card can't unlock this account. `nothing`: no card saved, or done before. */
-export type FreeUnlockOutcome = "unlocked" | "refused" | "nothing";
 
 /** Why a SetupIntent's last try failed, as Stripe's own closed codes (`card_declined`, `setup_intent_authentication_failure`). */
 function setupErrorOf(intent: StripeObject | null): { errorCode?: string; declineCode?: string } {
@@ -465,37 +462,38 @@ export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, us
  * the backstop both call it, so it may run again for one session: the unlock
  * and the card's claim are once-only in SQL, and a refused session is kept
  * (`refusedUnlockKey`, a row that sends nothing) so the person hears it once.
+ * True when this call unlocked the account.
  */
-export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject, now: number, waitUntil: CloudWaitUntil): Promise<FreeUnlockOutcome> {
+export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject, now: number, waitUntil: CloudWaitUntil): Promise<boolean> {
   const metadata = objectOf(session.metadata);
   const userId = textOf(session.client_reference_id) ?? textOf(metadata?.ade_user_id);
-  if (!userId) return "nothing";
+  if (!userId) return false;
+  // Dated when the page opened, so a later look at the same page counts nothing more.
+  const openedAt = typeof session.created === "number" ? session.created * 1000 : now;
   if (session.status !== "complete") {
     logCloud("cloud.free_unlock_incomplete", { userId, status: textOf(session.status), ...setupErrorOf(objectOf(session.setup_intent)) });
-    // Dated when the page opened, so a later look at the same page counts nothing more.
-    const openedAt = typeof session.created === "number" ? session.created * 1000 : now;
     captureCloudFreePlan(env, waitUntil, userId, "card_unlock_incomplete", null, openedAt);
-    return "nothing";
+    return false;
   }
   const setupIntentId = idOf(session.setup_intent);
   if (!setupIntentId) {
     reportCloudFailure("cloud.free_unlock_no_setup_intent", { userId });
-    return "nothing";
+    return false;
   }
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
-  if (await env.DB.prepare("select 1 as one from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ one: number }>()) return "refused";
+  if (await env.DB.prepare("select 1 as one from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ one: number }>()) return false;
   const intent = await stripeRequest(env, "GET", `/setup_intents/${encodeURIComponent(setupIntentId)}?expand[]=payment_method`);
   if (intent.status !== "succeeded") {
     logCloud("cloud.free_unlock_not_succeeded", { userId, status: textOf(intent.status), ...setupErrorOf(intent) });
-    captureCloudFreePlan(env, waitUntil, userId, "card_unlock_not_succeeded", null, now);
-    return "nothing";
+    captureCloudFreePlan(env, waitUntil, userId, "card_unlock_not_succeeded", null, openedAt);
+    return false;
   }
   const paymentMethod = objectOf(intent.payment_method);
   const fingerprint = textOf(objectOf(paymentMethod?.card)?.fingerprint);
   if (!fingerprint) {
     // Checkout takes cards only, so this is Stripe answering something new: nothing unlocks until a person looks.
     reportCloudFailure("cloud.free_unlock_no_fingerprint", { userId });
-    return "nothing";
+    return false;
   }
   const claim = await claimCardForFreeUnlock(env, userId, fingerprint, { now, waitUntil });
   if (claim !== "claimed") {
@@ -505,14 +503,14 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     if (paymentMethodId) await detachRefusedCard(env, userId, paymentMethodId);
     const first = await env.DB.prepare("insert into cloud_owner_alerts (alert_key, kind, user_id, created_at) values (?, 'free_unlock_refused', null, ?) on conflict (alert_key) do nothing")
       .bind(refusedKey, now).run();
-    if ((first.meta.changes ?? 0) !== 1) return "refused";
+    if ((first.meta.changes ?? 0) !== 1) return false;
     captureCloudFreePlan(env, waitUntil, userId, "card_refused", null, now);
     // Told why only when the card is another account's: a blocked card is never named as blocked.
     await sendCloudEmail(env, { userId, subject: "Your card didn't unlock DAEX Cloud free credits", text: claim === "taken" ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE });
-    return "refused";
+    return false;
   }
   const account = await loadAccount(env, userId, now);
-  return await unlockFreePlanWithCard(env, account, "checkout", { now, waitUntil }) ? "unlocked" : "nothing";
+  return unlockFreePlanWithCard(env, account, "checkout", { now, waitUntil });
 }
 
 /** The portal setup stripe-setup made (card, cancel at period end, invoices), when set. */

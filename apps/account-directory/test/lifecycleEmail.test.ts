@@ -47,6 +47,8 @@ describe("lifecycle email guards", () => {
   let resendCalls: Array<{ to: string; from: string; html: string; subject: string; text: string; headers: Record<string, string> }>;
   let events: Array<{ event: string; variant: string }>;
   let clerk: Record<string, { status?: number; internal?: boolean; github?: boolean }>;
+  /** Accounts whose email Resend takes while its answer times out. */
+  let answerLost: Set<string>;
   /** Every Clerk account, oldest first, for the list call. */
   let clerkList: string[];
 
@@ -56,6 +58,7 @@ describe("lifecycle email guards", () => {
     resendCalls = [];
     events = [];
     clerk = {};
+    answerLost = new Set();
     clerkList = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
       if (String(url).startsWith("https://api.clerk.com/v1/users?")) {
@@ -84,6 +87,7 @@ describe("lifecycle email guards", () => {
           text: String(body.text),
           headers: body.headers,
         });
+        if (answerLost.has(String(body.to[0]).split("@")[0]!)) throw new DOMException("timed out", "TimeoutError");
         return new Response("{}", { status: 200 });
       }
       if (String(url).includes("/i/v0/e/")) {
@@ -412,8 +416,8 @@ describe("lifecycle email guards", () => {
     const HOUR = 60 * 60_000;
     const data = sqliteD1();
     const env = environment(data.DB);
-    const [bare, setUp, connected, claimed, linkedInClerk, paid, blocked, refused, worked, tooNew, released] = await pickIds("g", false, 11, "no_github_day1");
-    const all = [bare, setUp, connected, claimed, linkedInClerk, paid, blocked, refused, worked, tooNew, released] as string[];
+    const [bare, setUp, connected, claimed, linkedInClerk, paid, blocked, refused, worked, tooNew, released, lost] = await pickIds("g", false, 12, "no_github_day1");
+    const all = [bare, setUp, connected, claimed, linkedInClerk, paid, blocked, refused, worked, tooNew, released, lost] as string[];
     const signup = (id: string, ageMs: number) =>
       data.exec("insert into welcome_emails (user_id, signed_up_at, due_at) values (?, ?, ?)", id, tick - ageMs, tick - ageMs + DAY);
     for (const id of all) {
@@ -426,6 +430,7 @@ describe("lifecycle email guards", () => {
     data.exec("insert into github_app_grants (user_id, github_user_id, github_login, access_token_sealed, access_token_sha256, access_expires_at, origin, state, generation, created_at, updated_at) values (?, 61, 'a', 'x', 'x', 1, 'web_flow', 'active', 1, ?, ?)", connected, tick, tick);
     data.exec("insert into cloud_free_github_claims (github_user_id, user_id, claimed_at) values (62, ?, ?)", claimed, tick);
     clerk[linkedInClerk!] = { github: true };
+    answerLost.add(lost!);
     data.exec("insert into cloud_blocks (user_id, reason, created_at) values (?, 'abuse', ?)", blocked, tick);
     data.exec("update cloud_accounts set free_refused_at = ? where user_id = ?", tick, refused);
     data.exec("insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at) values (?, 'chat-1', ?, ?)", worked, tick - HOUR, tick - HOUR);
@@ -439,18 +444,19 @@ describe("lifecycle email guards", () => {
 
     await ownerCall(env, { action: "set", campaign: "no_github_day1", enabled: true });
     await runTick(tick);
-    expect(resendCalls.map((call) => call.to).sort()).toEqual([bare, setUp].sort());
+    expect(resendCalls.map((call) => call.to).sort()).toEqual([bare, setUp, lost].sort());
     expect(data.rows("select outcome from lifecycle_email_log where user_id = ?", linkedInClerk)).toEqual([{ outcome: "skipped_github_settled" }]);
     expect(resendCalls[0]!.text).toContain("https://app.ade-app.dev/?cloudPlan=free&utm_source=email&utm_medium=lifecycle&utm_campaign=no_github_day1");
     expect(resendCalls[0]!.headers["List-Unsubscribe"]).toContain("c=onboarding");
 
-    // Every day-1 campaign on, for the rest of the window: the two already emailed get nothing more.
+    // Every day-1 campaign on, for the rest of the window: the ones already emailed get no other email (a lost answer's own retry goes under its first idempotency key).
     await ownerCall(env, { action: "set", campaign: "no_computer_day1", enabled: true });
     await ownerCall(env, { action: "set", campaign: "no_chat_day1", enabled: true });
     for (const hours of [0.5, 3, 8, 15]) await runTick(tick + hours * HOUR);
-    const perAccount = new Map<string, number>();
-    for (const call of resendCalls) perAccount.set(call.to, (perAccount.get(call.to) ?? 0) + 1);
-    expect([perAccount.get(bare!), perAccount.get(setUp!), Math.max(...perAccount.values())]).toEqual([1, 1, 1]);
+    const perAccount = new Map<string, Set<string>>();
+    for (const call of resendCalls) perAccount.set(call.to, (perAccount.get(call.to) ?? new Set()).add(call.subject));
+    expect([bare, setUp, lost].map((id) => resendCalls.filter((call) => call.to === id).length > 0 && perAccount.get(id!)!.size)).toEqual([1, 1, 1]);
+    expect(Math.max(...[...perAccount.values()].map((subjects) => subjects.size))).toBe(1);
   });
 
   it("weekly_digest cron paces sends under Resend's rate limit and recovers from a transient 429", async () => {

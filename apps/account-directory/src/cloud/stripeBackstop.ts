@@ -26,7 +26,7 @@ import { hasAccountTest, logCloud, reportCloudFailure, type AccountRow, type Clo
  * Stripe retries a failed delivery for about three days; past that, nothing
  * else would ever look again.
  *
- * Three kinds of account, nothing else:
+ * Four kinds of account, nothing else:
  * - `checkout`: its plan's Checkout opened in the last three days
  *   (`checkout_at`) and it has a Stripe customer, whatever its plan now. A
  *   `checkout.session.completed` that never came (the person paid and the
@@ -43,12 +43,14 @@ import { hasAccountTest, logCloud, reportCloudFailure, type AccountRow, type Clo
  *   waiting for its payment is kept as pending. A look that fails
  *   (a duplicate whose cancel failed) keeps the Checkout watched from then,
  *   so it is looked at until one succeeds.
- *   The free plan's card page (`createFreeUnlockUrl`) is watched the same way:
- *   while the GitHub rule still holds the account with no card on file, its
- *   card Checkouts of those three days are read too, newest first, until one
- *   unlocks (`onFreeUnlockCompleted`, the webhook's own code: the card's
- *   one-account claim and its refusal hold here as well). One left with no
- *   card saved is logged with Stripe's reason.
+ * - `card`: the free plan's card page (`createFreeUnlockUrl`) opened in the
+ *   last three days (`card_checkout_at`), and the GitHub rule still holds the
+ *   account with no card on file. Its card Checkouts of those days are read,
+ *   newest first, until one unlocks (`onFreeUnlockCompleted`, the webhook's
+ *   own code: the card's one-account claim and its refusal hold here as well).
+ *   One left with no card saved is logged with Stripe's reason. These wait
+ *   behind the kinds where money was paid, and an account that is due as both
+ *   has its card page read in the same look.
  * - `period`: a paid plan with a Stripe subscription whose period ended more
  *   than an hour ago, that is set to end in the next two hours, or that is
  *   past due (every six hours: its free period ends weeks away). A renewal
@@ -130,12 +132,12 @@ const RUN_BUDGET_MS = 30_000;
 const RETRY_MS = 60 * 60_000;
 const RETRY_MAX_MS = 24 * 60 * 60_000;
 
-type Kind = "checkout" | "period" | "pending";
+type Kind = "checkout" | "period" | "pending" | "card";
 
 /** Its plan changes, in the analytics, apart from the person's own. */
 const ORIGIN = "stripe_backstop";
 
-type Candidate = { user_id: string; kind: Kind; next_check_at: number | null; failures: number; since: number; customer: string | null; subscription: string | null; period_start: number };
+type Candidate = { user_id: string; kind: Kind; next_check_at: number | null; failures: number; since: number; customer: string | null; subscription: string | null; period_start: number; card_checkout_at: number | null };
 
 /** The minute cron's share: at minute `BACKSTOP_MINUTE` of each hour, one run. Nothing on other ticks. */
 export async function runStripeBackstopCron(env: CloudEnv, scheduledTime: number, waitUntil: CloudWaitUntil): Promise<void> {
@@ -148,29 +150,38 @@ export async function runStripeBackstop(env: CloudEnv, now: number, waitUntil: C
   if (!env.STRIPE_SECRET_KEY?.trim()) return;
   const notTesting = "a.test_plan is null and a.test_computers is null and a.test_hours_milli is null";
   const checkouts = (await env.DB.prepare(`
-    select a.user_id, 'checkout' as kind, b.next_check_at, b.failures, b.checkout_at as since, a.stripe_customer_id as customer, null as subscription, a.period_start
+    select a.user_id, 'checkout' as kind, b.next_check_at, b.failures, b.checkout_at as since, a.stripe_customer_id as customer, null as subscription, a.period_start, b.card_checkout_at
       from cloud_stripe_backstop b join cloud_accounts a on a.user_id = b.user_id
      where b.checkout_at >= ? and coalesce(b.next_check_at, 0) <= ?
        and a.deleted_at is null and a.stripe_customer_id is not null and ${notTesting}
      order by b.checkout_at limit ?
   `).bind(now - CHECKOUT_WATCH_MS, now, BACKSTOP_PER_RUN).all<Candidate>()).results ?? [];
   const periods = (await env.DB.prepare(`
-    select a.user_id, 'period' as kind, b.next_check_at, coalesce(b.failures, 0) as failures, a.period_end as since, a.stripe_customer_id as customer, a.stripe_subscription_id as subscription, a.period_start
+    select a.user_id, 'period' as kind, b.next_check_at, coalesce(b.failures, 0) as failures, a.period_end as since, a.stripe_customer_id as customer, a.stripe_subscription_id as subscription, a.period_start, b.card_checkout_at
       from cloud_accounts a left join cloud_stripe_backstop b on b.user_id = a.user_id
      where a.plan = 'paid' and a.stripe_subscription_id is not null and a.deleted_at is null and ${notTesting}
        and (a.period_end <= ? or (a.cancel_at_period_end = 1 and a.period_end <= ?) or a.stripe_status = 'past_due') and coalesce(b.next_check_at, 0) <= ?
      order by a.period_end limit ?
   `).bind(now - STRIPE_BACKSTOP_FIRST_LOOK_MS, now + CANCEL_LOOK_AHEAD_MS, now, BACKSTOP_PER_RUN).all<Candidate>()).results ?? [];
   const pending = (await env.DB.prepare(`
-    select a.user_id, 'pending' as kind, b.next_check_at, coalesce(b.failures, 0) as failures, max(coalesce(b.checkout_at, 0), a.period_start) as since, a.stripe_customer_id as customer, a.stripe_subscription_id as subscription, a.period_start
+    select a.user_id, 'pending' as kind, b.next_check_at, coalesce(b.failures, 0) as failures, max(coalesce(b.checkout_at, 0), a.period_start) as since, a.stripe_customer_id as customer, a.stripe_subscription_id as subscription, a.period_start, b.card_checkout_at
       from cloud_accounts a left join cloud_stripe_backstop b on b.user_id = a.user_id
      where a.plan <> 'paid' and a.stripe_subscription_id is not null and a.deleted_at is null and ${notTesting}
        and max(coalesce(b.checkout_at, 0), a.period_start) <= ? and coalesce(b.next_check_at, 0) <= ?
      order by since limit ?
   `).bind(now - STRIPE_BACKSTOP_FIRST_LOOK_MS, now, BACKSTOP_PER_RUN).all<Candidate>()).results ?? [];
-  // Oldest first across the kinds, one look per account a run.
+  // A card on file, or a GitHub rule that let go, leaves the card page nothing to find.
+  const cards = (await env.DB.prepare(`
+    select a.user_id, 'card' as kind, b.next_check_at, b.failures, b.card_checkout_at as since, a.stripe_customer_id as customer, null as subscription, a.period_start, b.card_checkout_at
+      from cloud_stripe_backstop b join cloud_accounts a on a.user_id = b.user_id
+     where b.card_checkout_at >= ? and coalesce(b.next_check_at, 0) <= ? and a.free_card_unlocked_at is null and a.free_github_hold is not null
+       and a.deleted_at is null and a.stripe_customer_id is not null and ${notTesting}
+     order by b.card_checkout_at limit ?
+  `).bind(now - CHECKOUT_WATCH_MS, now, BACKSTOP_PER_RUN).all<Candidate>()).results ?? [];
+  // Oldest first across the kinds that were paid, then the card pages, one look per account a run.
   const seen = new Set<string>();
-  const due = [...checkouts, ...periods, ...pending].sort((a, b) => a.since - b.since).filter((row) => !seen.has(row.user_id) && seen.add(row.user_id)).slice(0, BACKSTOP_PER_RUN);
+  const paying = [...checkouts, ...periods, ...pending].sort((a, b) => a.since - b.since);
+  const due = [...paying, ...cards].filter((row) => !seen.has(row.user_id) && seen.add(row.user_id)).slice(0, BACKSTOP_PER_RUN);
   const deadline = Date.now() + RUN_BUDGET_MS;
   for (const [index, row] of due.entries()) {
     const left = deadline - Date.now();
@@ -223,16 +234,18 @@ async function inspect(env: CloudEnv, row: Candidate, now: number, waitUntil: Cl
   // period (`rollPeriodIfDue`).
   const found = await storedAccount(env, row.user_id);
   if (!found || found.deleted_at != null) return;
-  const read = row.kind === "checkout"
-    ? await stripeRequest(env, "GET", `/subscriptions?customer=${encodeURIComponent(row.customer!)}&status=all&limit=10&expand[]=data.latest_invoice`)
+  const read = row.kind === "checkout" ? await stripeRequest(env, "GET", `/subscriptions?customer=${encodeURIComponent(row.customer!)}&status=all&limit=10&expand[]=data.latest_invoice`)
+    : row.kind === "card" ? null
     : await stripeRequest(env, "GET", `/subscriptions/${encodeURIComponent(row.subscription!)}?expand[]=latest_invoice`);
-  const checkouts = row.kind === "checkout" ? await checkoutSubscriptionsOf(env, read, row.user_id) : { apply: [], unpaid: [] };
-  const cardSessions = row.kind === "checkout" && freeModelsHoldOf(found) ? await freeUnlockSessionsOf(env, row.customer!, row.user_id, now - CHECKOUT_WATCH_MS) : [];
+  const checkouts = row.kind === "checkout" ? await checkoutSubscriptionsOf(env, read!, row.user_id) : { apply: [], unpaid: [] };
+  const cardSince = now - CHECKOUT_WATCH_MS;
+  const cardSessions = row.customer && (row.card_checkout_at ?? 0) >= cardSince && freeModelsHoldOf(found)
+    ? await freeUnlockSessionsOf(env, row.customer, row.user_id, cardSince) : [];
   // The paid invoice of Stripe's current period, which fresh hours need: a renewal's, or a pending Checkout's first.
-  const facts = row.kind === "checkout" ? null : subscriptionFactsOf(env, row.subscription!, read);
+  const facts = row.kind === "checkout" || !read ? null : subscriptionFactsOf(env, row.subscription!, read);
   const paidInvoice = facts == null ? undefined
-    : row.kind === "period" ? await paidPeriodInvoiceOf(env, facts, read, isRenewalOf, facts.periodStart != null && facts.periodStart * 1000 > row.period_start)
-    : isLive(facts) ? await paidPeriodInvoiceOf(env, facts, read, paysPeriodOf, true)
+    : row.kind === "period" ? await paidPeriodInvoiceOf(env, facts, read!, isRenewalOf, facts.periodStart != null && facts.periodStart * 1000 > row.period_start)
+    : isLive(facts) ? await paidPeriodInvoiceOf(env, facts, read!, paysPeriodOf, true)
     : undefined;
   stage.now = "apply";
   const before = await storedAccount(env, row.user_id);
@@ -261,12 +274,6 @@ async function inspect(env: CloudEnv, row: Candidate, now: number, waitUntil: Cl
         }
       }
     }
-    for (const session of cardSessions) {
-      if (await onFreeUnlockCompleted(env, session, now, waitUntil) !== "unlocked") continue;
-      // A lost Stripe event, counted where the owner sees how often it happens.
-      reportCloudFailure("cloud.stripe_event_missed", { userId: row.user_id, look: row.kind, fields: "free_card_unlocked_at" });
-      break;
-    }
   } else if (row.kind === "pending") {
     // Live in Stripe with its current period paid: its plan starts, as a finished Checkout's does. Live but that
     // invoice not paid yet: nothing, until a later look. Otherwise the webhook's rules (a cancelled one leaves it).
@@ -275,7 +282,7 @@ async function inspect(env: CloudEnv, row: Candidate, now: number, waitUntil: Cl
     } else {
       await syncSubscription(env, row.subscription, now, waitUntil, undefined, ORIGIN);
     }
-  } else {
+  } else if (row.kind === "period") {
     // A cancel undone in Stripe whose event never came: undone here first, so the apply's load doesn't carry it out.
     if (before.cancel_at_period_end === 1 && !facts!.cancelAtPeriodEnd && isLive(facts!)) {
       await env.DB.prepare("update cloud_accounts set cancel_at_period_end = 0, updated_at = ? where user_id = ? and plan = 'paid' and cancel_at_period_end = 1 and period_end = ?")
@@ -284,6 +291,7 @@ async function inspect(env: CloudEnv, row: Candidate, now: number, waitUntil: Cl
     // The webhook's renewal rule reads the paid invoice it came with; here, the renewal found above.
     await syncSubscription(env, row.subscription, now, waitUntil, paidInvoice, ORIGIN);
   }
+  for (const session of cardSessions) if (await onFreeUnlockCompleted(env, session, now, waitUntil)) break;
 
   const after = await storedAccount(env, row.user_id);
   const changed = after && changesOf(before, after);
@@ -384,9 +392,9 @@ async function paidPeriodInvoiceOf(env: CloudEnv, facts: SubscriptionFacts, read
   return found;
 }
 
-/** What the run changed on the account, for its log line: the plan's own fields, never a card or an email. */
+/** What the run changed on the account, for its log line: the plan's own fields and when a card unlocked it, never a card or an email. */
 function changesOf(before: AccountRow, after: AccountRow): Record<string, [unknown, unknown]> | null {
-  const fields = ["plan", "paid_plan", "stripe_status", "stripe_subscription_id", "cancel_at_period_end", "period_start", "period_end"] as const;
+  const fields = ["plan", "paid_plan", "stripe_status", "stripe_subscription_id", "cancel_at_period_end", "period_start", "period_end", "free_card_unlocked_at"] as const;
   const changed = Object.fromEntries(fields.filter((field) => before[field] !== after[field]).map((field) => [field, [before[field], after[field]] as [unknown, unknown]]));
   return Object.keys(changed).length ? changed : null;
 }

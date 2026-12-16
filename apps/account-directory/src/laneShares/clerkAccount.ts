@@ -13,8 +13,6 @@
  * empty list that would let a check pass.
  */
 
-import { parseVerifiedClerkGithubAccount } from "../cloud/email";
-
 const CLERK_USERS_URL = "https://api.clerk.com/v1/users";
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -25,12 +23,6 @@ export type ClerkAccount = {
   verifiedEmails: string[];
   /** First and last name, else the username, else null. Raw text: clean before showing. */
   displayName: string | null;
-};
-
-/** A {@link ClerkAccount} read from Clerk just now, never from the lane-share cache, which keeps no GitHub id. */
-export type LiveClerkAccount = ClerkAccount & {
-  /** The GitHub user id Clerk verified for the account (its `oauth_github` sign-in), or null. */
-  githubUserId: number | null;
 };
 
 export const normalizeEmail = (value: string): string => value.trim().toLowerCase();
@@ -57,7 +49,7 @@ export function parseClerkUserData(data: unknown): ClerkAccount | null {
   return { verifiedEmails, displayName };
 }
 
-export async function clerkAccount(env: ClerkAccountEnv, userId: string): Promise<LiveClerkAccount | null> {
+export async function clerkAccount(env: ClerkAccountEnv, userId: string): Promise<ClerkAccount | null> {
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   if (!secretKey) return null;
   try {
@@ -68,8 +60,7 @@ export async function clerkAccount(env: ClerkAccountEnv, userId: string): Promis
     if (!response.ok) return null;
     const user = await response.json() as Record<string, unknown>;
     if (user.id !== userId) return null;
-    const account = parseClerkUserData(user);
-    return account && { ...account, githubUserId: parseVerifiedClerkGithubAccount(user.external_accounts)?.id ?? null };
+    return parseClerkUserData(user);
   } catch {
     return null;
   }

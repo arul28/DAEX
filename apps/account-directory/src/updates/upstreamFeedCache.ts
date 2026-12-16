@@ -223,11 +223,13 @@ export function createUpstreamFeedCache(deps: {
         return { kind: "resting", retryAfterS: Math.ceil((rest.untilMs - startedAt) / 1000), rateLimited: rest.rateLimited };
       }
 
+      let answer: UpstreamFetchResult | null = null;
       let unreachable: { code: string; message: string } | null = null;
-      const answer = await fetchUpstream(url).catch((error: unknown) => {
+      try {
+        answer = await fetchUpstream(url);
+      } catch (error) {
         unreachable = { code: errorName(error), message: error instanceof Error ? error.message : String(error) };
-        return null;
-      });
+      }
       if (answer && keepable(answer.status)) {
         // A read that started before a 429 does not lift that 429's rest.
         if (!activeRateLimit(url, now())) restUntil.delete(url);

@@ -219,9 +219,9 @@ const winback: LifecycleCampaign = {
 //   an active person there from an idle one, and an active person must never
 //   get this email.
 //
-// One account can match two of these at once. It never gets two: the claim is
-// also the shared cap (one tip email in 3 days), so the first one sent holds
-// the others back past their 18-hour window. `no_github_day1` runs first.
+// One account can match two of these at once. It never gets two: one that went,
+// or may have gone, rules the others out (`otherDay1Sql`). `no_github_day1`
+// runs first; an account held out of it can still get another one.
 //
 // With the welcome email: it is due a day after sign-up. These start at 18
 // hours, so when one goes first, its claim holds the welcome email back (the
@@ -304,28 +304,41 @@ const signupDaysSql = (alias: string): string => [0, 1, 2]
 const welcomedSql = (alias: string): string =>
   `exists (select 1 from welcome_emails we where we.user_id = ${alias}.user_id and we.outcome = 'sent')`;
 
+const DAY1_CAMPAIGN_IDS = ["no_github_day1", "no_computer_day1", "no_chat_day1"] as const satisfies readonly LifecycleCampaignId[];
+type Day1CampaignId = (typeof DAY1_CAMPAIGN_IDS)[number];
+
+/**
+ * SQL: another day-1 nudge went, or may have gone, to the account
+ * `alias.user_id`. A `failed` one counts: Resend can take an email and its
+ * answer still time out, and the shared cap counts only `sending` and `sent`.
+ */
+const otherDay1Sql = (alias: string, campaignId: Day1CampaignId): string => `exists (
+  select 1 from lifecycle_email_log l where l.user_id = ${alias}.user_id and l.outcome in ('sending', 'sent', 'failed')
+    and l.campaign_id in (${DAY1_CAMPAIGN_IDS.filter((id) => id !== campaignId).map((id) => `'${id}'`).join(", ")}))`;
+
 /** What the day-1 nudges re-check at send time, in one read. */
-type Day1State = { signed_up_at: number; has_setup: number; unknown_computer: number; has_own_computer: number; has_work: number; welcomed: number; missing_github: number };
+type Day1State = { signed_up_at: number; has_setup: number; unknown_computer: number; has_own_computer: number; has_work: number; welcomed: number; missing_github: number; other_day1: number };
 
 /** SQL: the account `alias.user_id` signed in on a computer of its own (not a DAEX Cloud computer's brain). */
 const ownComputerSql = (alias: string): string => `exists (select 1 from machines m where m.user_id = ${alias}.user_id
     and not exists (select 1 from cloud_computers c where c.user_id = m.user_id and lower(c.machine_key) = lower(m.machine_key)))`;
 
-async function day1State(db: D1Database, userId: string): Promise<Day1State | null> {
+async function day1State(db: D1Database, campaignId: Day1CampaignId, userId: string): Promise<Day1State | null> {
   return db.prepare(`
     select w.signed_up_at, ${anySetupSql("w")} as has_setup, ${unknownComputerSql("w")} as unknown_computer,
       ${ownComputerSql("w")} as has_own_computer, ${accountWorkSql("w")} as has_work, ${welcomedSql("w")} as welcomed,
-      ${missingGithubSql("w")} as missing_github
+      ${missingGithubSql("w")} as missing_github, ${otherDay1Sql("w", campaignId)} as other_day1
     from welcome_emails w where w.user_id = ?
   `).bind(userId).first<Day1State>();
 }
 
-/** The cron's read for a day-1 nudge: accounts 18 to 36 hours old the welcome email hasn't reached, plus `where`. */
-async function day1Candidates(db: D1Database, campaignId: LifecycleCampaignId, where: string, now: number, limit: number): Promise<LifecycleCandidate[]> {
+/** The cron's read for a day-1 nudge: accounts 18 to 36 hours old that neither the welcome email nor another day-1 nudge reached, plus `where`. */
+async function day1Candidates(db: D1Database, campaignId: Day1CampaignId, where: string, now: number, limit: number): Promise<LifecycleCandidate[]> {
   const { results } = await db.prepare(`
     select w.user_id from welcome_emails w
     where w.signed_up_at <= ? and w.signed_up_at > ?
       and not ${welcomedSql("w")}
+      and not ${otherDay1Sql("w", campaignId)}
       and ${where}
       and ${openRowSql("w", "''")}
     order by w.signed_up_at limit ?
@@ -383,9 +396,10 @@ const noGithubDay1: LifecycleCampaign = {
   candidates: (db, now, limit) =>
     day1Candidates(db, "no_github_day1", `${missingGithubSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName, githubLinked }) {
-    const state = await day1State(db, userId);
+    const state = await day1State(db, "no_github_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (state.other_day1) return { kind: "skip", reason: "other_day1" };
     if (githubLinked || !state.missing_github) return { kind: "skip", reason: "github_settled" };
     if (state.unknown_computer) return { kind: "skip", reason: "computer_unknown" };
     if (state.has_work) return { kind: "skip", reason: "has_work" };
@@ -423,9 +437,10 @@ const noComputerDay1: LifecycleCampaign = {
   retryAfterMs: DAY1_RETRY_AFTER_MS,
   candidates: (db, now, limit) => day1Candidates(db, "no_computer_day1", `not ${anySetupSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName }) {
-    const state = await day1State(db, userId);
+    const state = await day1State(db, "no_computer_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (state.other_day1) return { kind: "skip", reason: "other_day1" };
     if (state.has_setup) return { kind: "skip", reason: "has_setup" };
     if (state.has_work) return { kind: "skip", reason: "has_work" };
     return { kind: "send", content: noComputerDay1Letter(firstName, state.signed_up_at) };
@@ -475,9 +490,10 @@ const noChatDay1: LifecycleCampaign = {
   candidates: (db, now, limit) =>
     day1Candidates(db, "no_chat_day1", `${anySetupSql("w")} and not ${unknownComputerSql("w")} and not ${accountWorkSql("w")}`, now, limit),
   async prepare({ db, userId, firstName }) {
-    const state = await day1State(db, userId);
+    const state = await day1State(db, "no_chat_day1", userId);
     if (!state) return { kind: "skip", reason: "no_signup_row" };
     if (state.welcomed) return { kind: "skip", reason: "welcomed" };
+    if (state.other_day1) return { kind: "skip", reason: "other_day1" };
     if (!state.has_setup) return { kind: "skip", reason: "no_setup" };
     if (state.unknown_computer) return { kind: "skip", reason: "computer_unknown" };
     if (state.has_work) return { kind: "skip", reason: "has_work" };

@@ -143,7 +143,7 @@ export type ClerkUserFacts = {
   githubAccount: ClerkGithubAccount | null;
 };
 
-export function parseVerifiedClerkGithubAccount(externalAccounts: unknown): ClerkGithubAccount | null {
+function parseVerifiedClerkGithubAccount(externalAccounts: unknown): ClerkGithubAccount | null {
   if (!Array.isArray(externalAccounts)) return null;
   for (const raw of externalAccounts) {
     if (!raw || typeof raw !== "object") continue;
