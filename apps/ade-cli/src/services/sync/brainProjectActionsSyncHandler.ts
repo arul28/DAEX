@@ -164,6 +164,7 @@ import {
   REQUIRED_SEND_MAX_BUFFERED_BYTES,
   type SyncForeignChatTranscriptResolver,
   type SyncProjectCatalogProvider,
+  syncConnectionTransportForOrigin,
   type TerminalInputDedupeLedger,
 } from "./syncHostService";
 import { resolveDeviceDisplayName } from "./deviceRegistryService";
@@ -2559,7 +2560,10 @@ export function createBrainProjectActionsSyncHandler(
             runtimeChannelEnabled,
             // A desktop mints upload tickets over that channel, and the shared
             // listener redeems them for any project, so no host is needed.
+            // The relay carries no HTTP; the transport tells a desktop to use
+            // the base64 command there.
             attachmentUploadEnabled: runtimeChannelEnabled,
+            connectionTransport: syncConnectionTransportForOrigin(transportOrigin),
             projectHost: redactSyncHostReadinessSnapshot(
               // Hello runs for every reconnect, including the reconnect storm a
               // down host causes. Keep it off the synchronous scan.
