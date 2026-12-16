@@ -1,17 +1,75 @@
 import fs from "node:fs";
-import { expect, it, vi } from "vitest";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { buildCliPlan, parseCliArgs } from "./cli";
 import { chatIdForLookup, routedFromForeignChatId } from "./cliChatLocate";
 import { extractMachineTargeting } from "./cliMachineTargeting";
+
+let dir: string;
+let server: net.Server | null = null;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-chat-locate-"));
+  vi.stubEnv("ADE_HOME", path.join(dir, "home"));
+  vi.stubEnv("ADE_REMOTE_MCP_CONNECTION_ID", "");
+});
+
+afterEach(async () => {
+  if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+  server = null;
+  vi.unstubAllEnvs();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Windows serves a named pipe, never a socket file.
+const socketPath = () => process.platform === "win32" ? `\\\\.\\pipe\\${path.basename(dir)}` : path.join(dir, "b.sock");
+
+/** This machine's brain, answering only what routing a remote parent asks. */
+async function startBrain(answer: (method: string, params: Record<string, any>) => unknown) {
+  const calls: Array<{ method: string; params: unknown }> = [];
+  server = net.createServer((socket) => {
+    let buffer = "";
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      for (let index = buffer.indexOf("\n"); index >= 0; index = buffer.indexOf("\n")) {
+        const line = buffer.slice(0, index);
+        buffer = buffer.slice(index + 1);
+        if (!line.trim()) continue;
+        const message = JSON.parse(line) as { id?: number; method: string; params?: Record<string, unknown> };
+        if (message.id === undefined) continue;
+        let reply: Record<string, unknown>;
+        try {
+          if (message.method === "ade/initialize") {
+            reply = { result: { serverInfo: { name: "test" }, capabilities: {}, runtimeInfo: { defaultRole: "cto" } } };
+          } else {
+            calls.push({ method: message.method, params: message.params });
+            reply = { result: answer(message.method, message.params ?? {}) ?? {} };
+          }
+        } catch (error) {
+          reply = { error: { code: -32602, message: (error as Error).message } };
+        }
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, ...reply })}\n`);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server!.listen(socketPath(), resolve));
+  return calls;
+}
 
 it("routes a bare parent UUID without consuming its piped message as a selector", async () => {
   const id = "f4880297-a107-482e-b760-43658e04a03c";
   const message = "first line\nsecond line\n";
   const read = vi.spyOn(fs, "readSync");
   try {
-    vi.stubEnv("ADE_REMOTE_MCP_CONNECTION_ID", "");
     vi.stubEnv("ADE_PARENT_CHAT_SESSION_ID", "remote:device-a:" + id);
-    const parsed = extractMachineTargeting(parseCliArgs(["chat", "message", id, "--text-file", "-"]));
+    // A brain with no record of this caller (an older one refuses the method):
+    // the id's own device stays the pin.
+    await startBrain((method) => {
+      throw new Error(`Method not found: ${method}`);
+    });
+    const parsed = extractMachineTargeting(parseCliArgs(["--socket", socketPath(), "chat", "message", id, "--text-file", "-"]));
     expect(chatIdForLookup(parsed)).toBe(id);
     const routed = await routedFromForeignChatId(parsed);
     expect(routed.options.machine).toBe("device-a");
@@ -21,6 +79,51 @@ it("routes a bare parent UUID without consuming its piped message as a selector"
     });
   } finally {
     read.mockRestore();
-    vi.unstubAllEnvs();
   }
+});
+
+// A subagent started from another computer carries `remote:<pairing id>:<chat>`.
+// The pairing id is the caller's per-pairing sync id, which the account
+// directory never lists, so the chat must travel by the machine key the brain
+// recorded for that exact caller, and an explicit `--machine` may only agree.
+const PARENT_CHAT = "0b3a5c1e-9d2f-4e7a-8c6b-1f2e3d4c5b6a";
+const PARENT = `remote:pairing-1234:${PARENT_CHAT}`;
+const MACHINES = [
+  { machineKey: "machine-key-studio", deviceId: "sync-device-studio", name: "Studio" },
+  { machineKey: "machine-key-laptop", deviceId: "sync-device-laptop", name: "Laptop" },
+];
+
+async function routeParent(extra: string[], recordedKey: string | null) {
+  vi.stubEnv("ADE_PARENT_CHAT_SESSION_ID", PARENT);
+  const calls = await startBrain((method, params) => {
+    if (method === "chats.foreignMachine") return { machineKey: recordedKey };
+    if (method === "account.call") {
+      const machine = MACHINES.find((entry) => entry.name.toLowerCase() === String(params.args?.machine).toLowerCase());
+      if (!machine) throw new Error(`Account machine not found: ${params.args?.machine}`);
+      return { domain: "account", action: "showMachine", result: { state: "ok", machine } };
+    }
+    throw new Error(`unexpected ${method}`);
+  });
+  const parsed = extractMachineTargeting(parseCliArgs(["--socket", socketPath(), "chat", "message", PARENT, "--text", "done", ...extra]));
+  return { routed: await routedFromForeignChatId(parsed), calls };
+}
+
+it("routes a remote parent by the machine key recorded for that caller, not its pairing id", async () => {
+  const { routed, calls } = await routeParent([], "machine-key-studio");
+  expect(routed.options.machine).toBe("machine-key-studio");
+  expect(routed.command).toContain(PARENT_CHAT);
+  expect(routed.command).not.toContain(PARENT);
+  expect(calls).toEqual([{ method: "chats.foreignMachine", params: { sessionId: PARENT } }]);
+});
+
+it.each<[string, string[], string | null, string | RegExp]>([
+  // Still sent by the pinned key, never by the typed name.
+  ["a name that resolves to the pinned machine is accepted", ["--machine", "Studio"], "machine-key-studio", "machine-key-studio"],
+  ["a name for another machine is refused", ["--machine", "Laptop"], "machine-key-studio", /Drop --machine Laptop/],
+  // Without a record the pairing id is the pin, and no listed machine has it.
+  ["with no record, no name matches the pairing id", ["--machine", "Studio"], null, /Drop --machine Studio/],
+])("an explicit --machine on a remote parent: %s", async (_label, extra, recordedKey, expected) => {
+  const outcome = routeParent(extra, recordedKey);
+  if (typeof expected === "string") expect((await outcome).routed.options.machine).toBe(expected);
+  else await expect(outcome).rejects.toThrow(expected);
 });

@@ -30851,6 +30851,7 @@ async function initializeConnection(
 function isMachineRuntimeScopedMethod(method: string): boolean {
   return (
     method === "chats.locate" ||
+    method === "chats.foreignMachine" ||
     method === "machines.call" ||
     method === "machines.list" ||
     method === "ade/initialize" ||
@@ -32426,6 +32427,23 @@ async function resolveExpectedMachineRuntimeBuildHash(): Promise<string | null> 
   return prepareMachineRuntimeDaemonCommand(resolveAdeServeCommand()).buildHash;
 }
 
+/**
+ * `initializeMachineRuntimeDaemon` on a client this connector just opened: a
+ * failed initialize closes it, so a caller that turns the error into "no
+ * brain" never leaves the socket open.
+ */
+async function initializeOpenedMachineRuntimeDaemon(
+  client: SocketJsonRpcClient,
+  options: GlobalOptions,
+): Promise<MachineRuntimeInfo> {
+  try {
+    return await initializeMachineRuntimeDaemon(client, options);
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+}
+
 async function initializeMachineRuntimeDaemon(
   client: SocketJsonRpcClient,
   options: GlobalOptions,
@@ -32891,7 +32909,7 @@ async function connectMachineRuntimeDaemon(
       label,
       { describeLoss },
     );
-    const runtimeInfo = await initializeMachineRuntimeDaemon(
+    const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
       client,
       options,
     );
@@ -32969,7 +32987,7 @@ async function connectMachineRuntimeDaemon(
         label,
         { connectWindowMs: SPAWNED_RUNTIME_CONNECT_WINDOW_MS, describeLoss },
       );
-      const restartedInfo = await initializeMachineRuntimeDaemon(
+      const restartedInfo = await initializeOpenedMachineRuntimeDaemon(
         restarted,
         options,
       );
@@ -33026,7 +33044,7 @@ async function connectMachineRuntimeDaemon(
         label,
         { connectWindowMs: SPAWNED_RUNTIME_CONNECT_WINDOW_MS, describeLoss },
       );
-      const runtimeInfo = await initializeMachineRuntimeDaemon(
+      const runtimeInfo = await initializeOpenedMachineRuntimeDaemon(
         client,
         options,
       );
@@ -50184,7 +50202,7 @@ async function runCli(
     await applyAccountProjectSelector(chosen.options);
     return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
-  // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
+  // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its machine as `<chat> --machine <pinned machine>`.
   const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {

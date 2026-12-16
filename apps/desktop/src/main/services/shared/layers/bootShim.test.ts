@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { buildSync } from "esbuild";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { runBootShim } from "./bootShim";
@@ -378,6 +379,99 @@ describe("bootShim", () => {
     });
     expect(await modExports.dynamicImportBuiltin()).toBe(true);
     expect(await modExports.dynamicImportEvilBlocked()).toBe(true);
+  });
+
+  it("inside a layer, esmWithCjsFallback loads ESM+CJS exports subpaths with the shim's locked require, from both packaged roots, never an ancestor's package", async () => {
+    // The packaged layout: `Resources/app.asar/node_modules` plus
+    // `Resources/app.asar.unpacked/node_modules`, with the layer under the
+    // DAEX home. `import()` misses here the way it does in packaged Electron,
+    // so the shipped fallback (compiled like the tsup CJS bundle) must use
+    // the shim's locked require, not one anchored at the layer's folder.
+    const root = makeTempDir("ade-boot-packaged-");
+    const resources = path.join(root, "Resources");
+    const asarNodeModules = path.join(resources, "app.asar", "node_modules");
+    const unpackedNodeModules = path.join(resources, "app.asar.unpacked", "node_modules");
+    const home = path.join(root, "home");
+    const layersRootDir = path.join(home, ".daex", "layers");
+    const writeFile = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    };
+    const writeDualPackage = (dir: string, name: string, label: string) => {
+      writeFile(path.join(dir, name, "package.json"), JSON.stringify({
+        name,
+        type: "module",
+        exports: {
+          "./client": { import: "./dist/esm/client/index.js", require: "./dist/cjs/client/index.js" },
+          "./*": { import: "./dist/esm/*", require: "./dist/cjs/*" },
+        },
+      }));
+      writeFile(path.join(dir, name, "dist", "esm", "client", "index.js"), `export const which = "${label}:esm";\n`);
+      writeFile(path.join(dir, name, "dist", "cjs", "package.json"), JSON.stringify({ type: "commonjs" }));
+      writeFile(path.join(dir, name, "dist", "cjs", "client", "index.js"), `exports.which = "${label}:cjs";\n`);
+    };
+    writeDualPackage(unpackedNodeModules, "fake-mcp-sdk", "unpacked");
+    writeDualPackage(asarNodeModules, "fake-asar-sdk", "asar");
+    // Ancestors of the locked roots and of the layer: never loaded.
+    for (const dir of [path.join(resources, "node_modules"), path.join(home, "node_modules"), path.join(home, ".daex", "node_modules")]) {
+      writeDualPackage(dir, "planted-only-sdk", "EVIL");
+      writeDualPackage(dir, "fake-mcp-sdk", "EVIL");
+    }
+
+    const fallback = buildSync({
+      entryPoints: [path.resolve(__dirname, "..", "esmWithCjsFallback.ts")],
+      bundle: true,
+      format: "cjs",
+      platform: "node",
+      target: "node18",
+      write: false,
+      logLevel: "silent",
+    }).outputFiles[0]!.text;
+
+    const kp = generateKeyPair();
+    const keySet: LayerPublicKeySet = { active: kp.publicPem };
+    stageAndActivate({
+      layersRootDir,
+      id: "1-packagedsdk1",
+      version: "1.2.101",
+      seq: 1,
+      files: {
+        "fallback.cjs": fallback,
+        "main.cjs": `
+          const { esmWithCjsFallback } = require("./fallback.cjs");
+          const esmMiss = () => Promise.reject(Object.assign(new Error("esm miss"), { code: "ERR_MODULE_NOT_FOUND" }));
+          const viaFallback = (specifier) => esmWithCjsFallback(esmMiss, (req) => req(specifier), (mod) => mod.which);
+          const outcome = (load) => load().then((value) => value, (err) => "refused:" + err.code);
+          module.exports = async () => ({
+            unpacked: await outcome(viaFallback("fake-mcp-sdk/client/index.js")),
+            asar: await outcome(viaFallback("fake-asar-sdk/client/index.js")),
+            planted: await outcome(viaFallback("planted-only-sdk/client/index.js")),
+          });
+        `,
+      },
+      privateKey: kp.privateKey,
+      keySet,
+      runtimeEnv: RUNTIME,
+    });
+
+    const res = runBootShim({
+      layersRootDir,
+      keySet,
+      runtimeEnv: RUNTIME,
+      defaultEntryRelPath: "main.cjs",
+      allowedNodeModulesPaths: [unpackedNodeModules, asarNodeModules],
+      loadBuiltin: () => ({ loaded: "builtin" }),
+      relaunchAndExit: vi.fn(),
+      attachGlobal: false,
+      registerUncaughtGuard: false,
+    });
+
+    expect(res.relaunched).toBe(false);
+    expect(await (res.exports as () => Promise<unknown>)()).toEqual({
+      unpacked: "unpacked:cjs",
+      asar: "asar:cjs",
+      planted: "refused:MODULE_NOT_FOUND",
+    });
   });
 
   it("relaunches and exits on _compile throw (NEVER falls back to builtin in the same process)", () => {
