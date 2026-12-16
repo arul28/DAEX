@@ -100,7 +100,7 @@ export function AppleExpoPhoneBar({
     ? `Ready on your iPhone. Open ${BRAND.NAME} there and tap Open on this iPhone.`
     : send.kind === "refused"
       ? send.message
-      : `${name} is running. Send it to your iPhone for 4 hours.`;
+      : `Try ${name} on your iPhone too.`;
 
   return (
     <div

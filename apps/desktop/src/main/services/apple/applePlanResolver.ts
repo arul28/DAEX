@@ -757,7 +757,9 @@ function previewOrTestSteps(input: {
       return [
         {
           label: isExpoGo ? "Open in Expo Go with Fast Refresh" : "Build and preview Expo dev client on this Mac",
-          argv: ["daex", "expo", "preview", ...local, ...pFlags, ...install, "--text"],
+          // `--open-drawer`, like the native launch below: the person sees the
+          // simulator without opening the tools pane themselves.
+          argv: ["daex", "expo", "preview", ...local, ...pFlags, ...install, "--open-drawer", "--text"],
         },
       ];
     }
