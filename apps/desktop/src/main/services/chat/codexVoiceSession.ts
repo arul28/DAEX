@@ -27,6 +27,7 @@
 // ---------------------------------------------------------------------------
 
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import type {
   AgentChatCodexRealtimeCaption,
   AgentChatCodexRealtimeStartArgs,
@@ -36,23 +37,23 @@ import type {
   AgentChatCodexRealtimeStopArgs,
   AgentChatEvent,
   AgentChatEventMetadata,
+  AgentChatInterruptArgs,
   AgentChatProvider,
   AgentChatSendArgs,
   AgentChatSteerArgs,
 } from "../../../shared/types";
 import {
-  buildCodexVoiceStyleInstructions,
+  buildCodexVoicePrompt,
   codexPlanIncludesVoice,
   formatCodexVoiceDuration,
   normalizeCodexVoicePreferences,
-  type CodexVoicePreferences,
 } from "../../../shared/codexVoice";
 import { activeTurnDispatchModes } from "../../../shared/types/chat";
 import { providerDisplayLabel } from "../../../shared/pendingInputLabels";
 import type { Logger } from "../logging/logger";
 import { markFeatureFound } from "../onboarding/featureFound";
 import { captureFeatureUsedAnalytics, type FeatureAnalytics } from "../analytics/featureProductAnalytics";
-import { startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
+import { readVoiceCatalog, startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
 import { createVoiceNarration, type VoiceNarrator } from "./codexVoiceNarration";
 import { codexServerSupportsAccountVoiceSettings, type CodexAppServerVersion } from "./codexAppServerFeatures";
 import { BRAND } from "../../../shared/brand";
@@ -65,13 +66,21 @@ const CAPTION_LIMIT = 4;
 const ENDED_RETENTION_MS = 60_000;
 /** A hand-off starts its turn within a second or two; older requests never got one. */
 const REQUEST_CLAIM_MS = 15_000;
-/** The renderer reads state every 300 ms; this long without a read means its window is gone. */
+/** This long without a renderer state read means its window is gone. */
 const ORPHAN_AFTER_MS = 15_000;
 const ORPHAN_CHECK_MS = 5_000;
 const HISTORY_ENTRIES = 12;
 const HISTORY_ENTRY_CHARS = 1_500;
 /** The agent gets this frame so "you" and "this" read right; the thread shows only the spoken words. */
-const VOICE_REQUEST_FRAME = "[The user said this aloud in a DAEX voice conversation with this chat. Answer as you would a typed message; a voice assistant reads your reply to them, so lead with the answer.]";
+const VOICE_REQUEST_FRAME = "The user is speaking aloud in a DAEX call. Lead with the answer. Keep the spoken summary concise and leave code and long output in chat.";
+const VOICE_END_FRAME = "The DAEX call has ended. Resume normal written replies and continue any outstanding work.";
+
+// Match the whole utterance. "Hey, fix the build" and "stop the server" are tasks.
+const CHECK_IN = /^(?:(?:hi|hey|hello)(?: there)?|(?:are )?you (?:still )?there|(?:can you )?hear me|what(?:'s| is) (?:going on|happening|up)|how(?:'s| is) it going|any updates?|status(?: update)?|still working|ok(?:ay)?|cool|got it|thanks?|thank you|uh+|um+|wait(?: a sec(?:ond)?)?|hold on(?: a sec(?:ond)?)?)$/;
+const STOP = /^(?:hold on )?(?:please )?(?:stop|cancel)(?: that| it)?(?: please)?$/;
+function utterance(text: string): string {
+  return text.toLowerCase().replaceAll("’", "'").replace(/[.,!?…\s]+/g, " ").trim();
+}
 
 /** The Codex runtime surface voice needs from a native Codex chat. */
 export type CodexVoiceRuntime = {
@@ -79,6 +88,7 @@ export type CodexVoiceRuntime = {
   activeTurnId: string | null;
   awaitingTurnStart: boolean;
   accountPlanType?: string | null;
+  authMode?: string | null;
   serverVersion?: CodexAppServerVersion | null;
 };
 
@@ -86,7 +96,7 @@ export type CodexVoiceRuntime = {
 export type CodexVoiceChat = {
   session: { id: string; provider: AgentChatProvider; model: string };
   runtime: unknown;
-  laneWorktreePath: string;
+  laneWorktreePath?: string | null;
   recentConversationEntries: Array<{ role: "user" | "assistant"; text: string; displayText?: string }>;
 };
 
@@ -98,6 +108,7 @@ export type CodexVoiceSessionDeps<TChat extends CodexVoiceChat, TRuntime extends
   emitChatEvent: (chat: TChat, event: AgentChatEvent) => void;
   sendMessage: (args: AgentChatSendArgs) => Promise<unknown>;
   steer: (args: AgentChatSteerArgs) => Promise<unknown>;
+  interrupt: (args: AgentChatInterruptArgs) => Promise<unknown>;
   /** True while the chat has a turn that a new message would join or queue behind. */
   chatIsRunning: (chat: TChat) => boolean;
   /** The chat's Codex runtime when it is a native Codex chat, started if needed. */
@@ -124,6 +135,8 @@ type Transport<TRuntime> = {
 
 type VoiceSession<TRuntime> = {
   token: string;
+  voiceSessionId: string;
+  lastStopAt: number | null;
   mode: "native" | "host";
   /** Null while the session is still starting. */
   transport: Transport<TRuntime> | null;
@@ -313,10 +326,16 @@ export function createCodexVoiceSessions<
     // running turn's end must not be spoken as its answer.
     session.narration.beginTurn(running && !inline);
     try {
-      if (inline) {
-        await deps.steer({ sessionId, text: framed, displayText: text, metadata, dispatchMode: "inline" });
-      } else {
-        await deps.sendMessage({ sessionId, text: framed, displayText: text, metadata });
+      const args = { sessionId, text: framed, displayText: text, metadata };
+      const result = inline
+        ? await deps.steer({ ...args, dispatchMode: "inline", sentByUser: true })
+        : await deps.sendMessage(args);
+      if (running) {
+        const response = result as { queued?: boolean; reason?: string } | undefined;
+        if (response?.reason === "queue_full") throw new Error("The queue is full.");
+        const queued = response?.queued ?? !inline;
+        if (queued === inline) session.narration.beginTurn(queued);
+        session.narration.reply(queued ? "Queued for the next turn." : "Passed that to the agent working now.");
       }
       session.handoffs += 1;
       logger.info("agent_chat.codex_realtime_routed", {
@@ -371,6 +390,32 @@ export function createCodexVoiceSessions<
     return true;
   };
 
+  const isWorking = (chat: TChat, session: VoiceSession<TRuntime>) =>
+    Boolean(session.transport?.runtime?.activeTurnId || session.transport?.runtime?.awaitingTurnStart || deps.chatIsRunning(chat));
+
+  // The final transcript and the handoff can arrive in either order. Stop once,
+  // even when the voice model correctly handles the command without delegating.
+  const handleStop = (chat: TChat, session: VoiceSession<TRuntime>, text: string): boolean => {
+    if (!STOP.test(utterance(text))) return false;
+    const now = Date.now();
+    if (session.lastStopAt != null && now - session.lastStopAt < 3_000) return true;
+    session.lastStopAt = now;
+    if (!isWorking(chat, session)) {
+      session.narration.reply("Nothing is running right now.");
+      return true;
+    }
+    const sessionId = chat.session.id;
+    const interrupt = deps.interrupt({ sessionId, mode: "stop_only" });
+    session.narration.endTurn();
+    session.narration.reply("Stopping the agent.");
+    void interrupt.catch((error) => {
+      session.lastStopAt = null;
+      logger.warn("agent_chat.codex_voice_interrupt_failed", { sessionId, error: String(error) });
+      session.narration.reply("I couldn't stop the agent. Use Stop in chat.");
+    });
+    return true;
+  };
+
   const handleHandoff = (chat: TChat, session: VoiceSession<TRuntime>, text: string): void => {
     // Asking to hang up is not work for the agent. The voice hands it over like
     // any other request, and routing it produced a chat turn explaining that
@@ -379,6 +424,13 @@ export function createCodexVoiceSessions<
     const endRequest = session.narration.endRequestOf(text);
     if (endRequest) {
       session.narration.requestEnd(endRequest);
+      return;
+    }
+    if (handleStop(chat, session, text)) return;
+    if (CHECK_IN.test(utterance(text))) {
+      session.narration.reply(isWorking(chat, session)
+        ? session.narration.status() ?? "The agent is still working."
+        : "I'm here and ready.");
       return;
     }
     if (session.mode === "host") {
@@ -393,6 +445,7 @@ export function createCodexVoiceSessions<
     const runningTurnId = runtime?.activeTurnId ?? null;
     if (runningTurnId && chat.runtime === runtime) {
       // Codex steers the running turn with it; show it there now.
+      session.narration.reply("Passed that to the agent working now.");
       emitSpokenUserMessage(chat, session, text, runningTurnId);
       session.voiceRequests.push({ text, shownInTurnId: runningTurnId, at: Date.now() });
     } else {
@@ -417,14 +470,7 @@ export function createCodexVoiceSessions<
         ...summarizeParams(params),
       });
     }
-    if (!session) return;
-    // Before this session sends its own start, call-level events belong to an
-    // earlier call on the same thread.
-    if (!session.startSent && (
-      method === "thread/realtime/sdp"
-      || method === "thread/realtime/error"
-      || method === "thread/realtime/closed"
-    )) return;
+    if (!session?.startSent || (params.threadId && params.threadId !== session.transport?.threadId)) return;
     const item = params.item && typeof params.item === "object" ? params.item as Record<string, unknown> : null;
     switch (method) {
       case "thread/realtime/sdp": {
@@ -479,7 +525,10 @@ export function createCodexVoiceSessions<
         const text = typeof item.text === "string" ? item.text.trim() : "";
         upsertCaption(session, item.id, { role, text, final: true });
         if (text) session.transcript.push({ role, text });
-        if (role === "user" && text) session.narration.noteUserSpoke(text);
+        if (role === "user" && text) {
+          session.narration.noteUserSpoke(text);
+          handleStop(chat, session, text);
+        }
         return;
       }
       // With client-managed hand-offs Codex sends only this flat pair; native
@@ -506,7 +555,10 @@ export function createCodexVoiceSessions<
         // Same reason as the delta above: an out-loud request to hang up has to
         // be honoured whichever transcript shape this transport sends, or a
         // client-managed Codex call silently loses it.
-        if (role === "user" && text) session.narration.noteUserSpoke(text);
+        if (role === "user" && text) {
+          session.narration.noteUserSpoke(text);
+          handleStop(chat, session, text);
+        }
         if (session.mode !== "host") return;
         const id = `flat-${role}-${session.flatCaptionSeq}`;
         session.flatCaptionSeq += 1;
@@ -540,27 +592,20 @@ export function createCodexVoiceSessions<
    */
   const buildInitialItems = (
     chat: TChat,
-    preferences: CodexVoicePreferences,
+    prompt: string,
   ): Array<{ role: "user" | "developer" | "assistant"; text: string }> => {
     const summary = deps.chatSummary(chat.session.id);
     const provider = chat.session.provider;
     const context = [
-      `You are the voice of the ${providerDisplayLabel(provider, String(provider))} agent in a DAEX chat. DAEX is the user's desktop app for running coding agents in lanes (git worktrees).`,
+      prompt,
       `Chat: ${summary?.title?.trim() || "Untitled"}`,
-      `Lane: ${summary?.laneName ?? "unknown"}`,
-      `Worktree: ${chat.laneWorktreePath}`,
-      `Model doing the work: ${chat.session.model}`,
-      "The messages that follow are this chat's most recent turns. For anything about the code, files, lane, or tasks, pass the request to the agent instead of answering from memory.",
-      "Do not read file paths, IDs, code, or long output aloud unless asked; the chat shows them. Never read code aloud.",
-      "You are the narrator of this chat, not a log reader. You are told what the agent is doing while it works: say the parts worth hearing, in your own words — what it is doing, what it found, where it seems to be going.",
-      "Work in progress has not concluded. While the agent is still going, say what it looks like it is doing or leaning toward, never what it has decided. State a result flatly only when the agent's own finished message says it.",
-      "The user can cut in at any time. When they speak, stop and answer them; whatever you were about to say about the work can wait.",
-      "Everything you hand to the agent appears in the chat as the user's message, followed by the agent's work. Only say work is done when the agent's result says so.",
-      "A subagent the agent starts keeps running after the agent's turn ends. Say it is running; say it finished only when a message from DAEX reports that. Never make up a subagent's result.",
-      "Questions about you (the voice) are yours to answer, not the agent's. Your settings (personality, voice, progress updates, what you call the user, language) are in DAEX under Settings, Chat, Voice conversations. The waveform button in the prompt box starts and ends a conversation.",
-      "So is the call itself: the user's controls are yours, not the agent's. When they ask to end the call, say a short goodbye — never hand it to the agent, which has no control over it. The call then closes on its own.",
-      buildCodexVoiceStyleInstructions(preferences),
-    ].join("\n");
+      `Agent: ${providerDisplayLabel(provider, String(provider))} (${chat.session.model})`,
+      summary?.laneName && `Lane: ${summary.laneName}`,
+      chat.laneWorktreePath && chat.laneWorktreePath !== homedir() && `Worktree: ${chat.laneWorktreePath}`,
+      `[STATUS] Agent: ${deps.chatIsRunning(chat) ? "working" : "idle"}`,
+      "Subagents can outlive the current turn. Wait for their own results.",
+      "Your settings are under Settings, Chat, Voice conversations. The following messages are recent chat history.",
+    ].filter(Boolean).join("\n");
     const history = chat.recentConversationEntries
       .slice(-HISTORY_ENTRIES)
       .map((entry) => {
@@ -576,6 +621,9 @@ export function createCodexVoiceSessions<
 
   const nativeTransport = async (chat: TChat): Promise<Transport<TRuntime>> => {
     const runtime = await deps.ensureCodexRuntime(chat);
+    if (runtime.authMode && !/^chatgpt(?:AuthTokens)?$/i.test(runtime.authMode)) {
+      throw new Error("Voice needs Codex signed in with ChatGPT.");
+    }
     if (!codexPlanIncludesVoice(runtime.accountPlanType ?? null)) {
       throw new Error(`Your ChatGPT plan (${runtime.accountPlanType}) does not include Codex voice.`);
     }
@@ -608,7 +656,7 @@ export function createCodexVoiceSessions<
     const host: CodexVoiceHost = await startCodexVoiceHost({
       executable,
       env,
-      cwd: chat.laneWorktreePath,
+      cwd: chat.laneWorktreePath?.trim() || homedir(),
       logger,
       sessionId: chat.session.id,
       onNotification: ({ method, params }) => {
@@ -648,12 +696,14 @@ export function createCodexVoiceSessions<
   const start = async ({
     sessionId,
     sdp,
+    existingCall,
     preferences: rawPreferences,
   }: AgentChatCodexRealtimeStartArgs): Promise<AgentChatCodexRealtimeStartResult> => {
     // Pass the offer through byte for byte: SDP lines end in CRLF, and a trimmed
     // offer loses the last one, which OpenAI's parser rejects as "EOF".
     const offer = typeof sdp === "string" ? sdp : "";
-    if (!offer.trim()) throw new Error("Voice needs a WebRTC offer.");
+    const callId = typeof existingCall?.callId === "string" ? existingCall.callId.trim() : "";
+    if (Boolean(callId) === Boolean(offer.trim())) throw new Error("Voice needs either a WebRTC offer or a negotiated call ID.");
     const preferences = normalizeCodexVoicePreferences(rawPreferences);
     const chat = deps.ensureChat(sessionId.trim());
     const previous = sessions.get(chat.session.id);
@@ -664,6 +714,8 @@ export function createCodexVoiceSessions<
     const sessionRef: { current: VoiceSession<TRuntime> | null } = { current: null };
     const session: VoiceSession<TRuntime> = {
       token: randomUUID(),
+      voiceSessionId: randomUUID(),
+      lastStopAt: null,
       mode: chat.session.provider === "codex" ? "native" : "host",
       transport: null,
       startedAt: Date.now(),
@@ -736,7 +788,8 @@ export function createCodexVoiceSessions<
         throw stopped();
       }
       session.transport = transport;
-      const initialItems = buildInitialItems(chat, preferences);
+      const prompt = buildCodexVoicePrompt(preferences);
+      const initialItems = buildInitialItems(chat, prompt);
       logger.info("agent_chat.codex_realtime_start", {
         sessionId: chat.session.id,
         mode: session.mode,
@@ -747,26 +800,15 @@ export function createCodexVoiceSessions<
         initialItems: initialItems.length,
         initialChars: initialItems.reduce((total, item) => total + item.text.length, 0),
       });
-      // Based on the Codex TUI's voice start. WebRTC defaults to realtime v1,
-      // which OpenAI's call endpoint now rejects (it wants the v3 "quicksilver
-      // v2" protocol). Unlike the TUI, ADE keeps Codex's startup context and
-      // seeds its own.
-      //
-      // `clientManagedHandoffs` is set in both modes. It stops Codex forwarding
-      // its own responses straight into the voice; ADE decides what the voice
-      // says and when, which is the only way a Codex chat can be narrated the
-      // same way every other provider is. A Codex chat still runs each hand-off
-      // as a turn on its own thread — that is the chat, not the forwarding.
-      // Codex 0.174+ (openai/codex#63810) removed per-session `voice` from
-      // `thread/realtime/start` and reads the voice from the user's ChatGPT
-      // account preferences instead. Sync the chosen voice before starting,
-      // without letting a preference write failure block the call itself.
       const usesAccountVoiceSettings = codexServerSupportsAccountVoiceSettings(transport.serverVersion);
-      if (usesAccountVoiceSettings) {
+      const catalog = await readVoiceCatalog(transport, logger);
+      if (session.finished) throw stopped();
+      const voice = catalog.voices.includes(preferences.voice) ? preferences.voice : null;
+      if (!callId && preferences.voiceExplicit && voice && catalog.selected && catalog.selected !== voice) {
         try {
           await transport.request(
             "account/voiceSettings/write",
-            { voice: preferences.voice },
+            { voice },
             { timeoutMs: VOICE_SETTINGS_WRITE_TIMEOUT_MS },
           );
         } catch (error) {
@@ -782,7 +824,7 @@ export function createCodexVoiceSessions<
       }
       // Start the SDP answer timeout right before `thread/realtime/start` so a
       // slow `account/voiceSettings/write` does not consume the answer budget.
-      const answer = new Promise<string>((resolve, reject) => {
+      const answer = callId ? Promise.resolve("") : new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
           finish(chat, session, "Codex did not answer the voice offer in time.", true);
         }, ANSWER_TIMEOUT_MS);
@@ -792,19 +834,40 @@ export function createCodexVoiceSessions<
       // early one (a stop, an error, or a failed start request) from going unhandled.
       answer.catch(() => {});
       session.startSent = true;
-      await transport.request("thread/realtime/start", {
+      const params = {
         threadId: transport.threadId,
         outputModality: "audio",
-        includeStartupContext: true,
+        includeStartupContext: session.mode === "native",
         initialItems,
         delegationAckFiller: true,
-        backendReasoningStatus: session.mode === "native",
+        backendReasoningStatus: true,
         clientManagedHandoffs: true,
-        ...(usesAccountVoiceSettings ? {} : { voice: preferences.voice }),
+        ...(!usesAccountVoiceSettings && voice ? { voice } : {}),
         version: "v3",
-        transport: { type: "webrtc", sdp: offer },
-      });
+        transport: callId ? { type: "existingCall", callId } : { type: "webrtc", sdp: offer },
+      };
+      const modern = {
+        voiceSessionId: session.voiceSessionId,
+        flushTranscriptTailOnSessionEnd: true,
+        ...(session.mode === "native" ? {
+          realtimeStartInstructions: VOICE_REQUEST_FRAME,
+          realtimeEndInstructions: VOICE_END_FRAME,
+        } : {}),
+      };
+      try {
+        await transport.request("thread/realtime/start", { ...params, ...modern, prompt });
+      } catch (error) {
+        // Only retry a schema rejection before the call was accepted. Retrying
+        // a network failure could open a second, billable realtime session.
+        const message = String(error);
+        if (session.finished || session.realtimeSessionId || (!callId && !session.answer)
+          || !/unknown field|unexpected field|unsupported|not supported|invalid params/i.test(message)
+          || !/prompt|voiceSessionId|flushTranscriptTailOnSessionEnd|realtime(?:Start|End)Instructions/i.test(message)) throw error;
+        logger.warn("agent_chat.codex_voice_start_compat", { sessionId: chat.session.id });
+        await transport.request("thread/realtime/start", /prompt/i.test(message) ? { ...params, ...modern } : params);
+      }
       const answerSdp = await answer;
+      if (session.finished) throw stopped();
       session.live = true;
       session.lastReadAt = Date.now();
       // The narrator anchors its own silence clock at the moment the call goes

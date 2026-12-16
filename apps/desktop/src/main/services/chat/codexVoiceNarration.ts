@@ -19,6 +19,8 @@ import type { AgentChatEvent } from "../../../shared/types";
 import type { CodexVoiceUpdateLevel } from "../../../shared/codexVoice";
 import type { Logger } from "../logging/logger";
 import { cutTextAtCodePoint } from "../../../shared/codePointText";
+import { summarizeComputerUseCommand } from "../../../shared/computerUseActionSummary";
+import { computerUseActionText } from "../../../shared/computerUseActionPresentation";
 
 /**
  * Narration. Voice is metered by the minute, not by the word, so the throttle
@@ -40,7 +42,7 @@ const SPEECH_MIN_CHARS = 24;
 /** The user always wins: speech stops for this long after their last transcribed words. */
 const BARGE_IN_HOLD_MS = 1_800;
 /** How often the silent progress relay is refreshed while the agent works. */
-const STATUS_INTERVAL_MS = 8_000;
+const STATUS_INTERVAL_MS = 750;
 /** The longest answer read out in one go when nothing was streamed. */
 const SPOKEN_ANSWER_CHARS = 2_000;
 /** A fence that never closes cannot grow past this before its contents are dropped. */
@@ -136,6 +138,9 @@ export type VoiceNarrator = {
   endedByVoice: () => boolean;
   /** A result, said now or as soon as the user stops. Never dropped. */
   say: (text: string) => void;
+  /** Explicit answers to the user's last utterance need no narration pause. */
+  reply: (text: string) => void;
+  status: () => string | null;
   /** The session is finishing. Nothing here may speak afterwards. */
   clearTimers: () => void;
 };
@@ -164,15 +169,34 @@ function takeSentences(carry: string, force: boolean): { spoken: string; rest: s
   return carry.trim().length >= SPEECH_MIN_CHARS ? { spoken: carry, rest: "" } : { spoken: "", rest: carry };
 }
 
-/** A short, speakable description of what the agent is doing, or null. */
+/** Public progress only. Never relay raw command lines, tool arguments or reasoning. */
 function describeProgress(event: AgentChatEvent): string | null {
   switch (event.type) {
     case "command": {
-      const command = event.command.trim().split("\n")[0] ?? "";
-      return command ? `running a command: ${command.slice(0, 80)}` : "running a command";
+      const action = summarizeComputerUseCommand(event);
+      if (action && ["observe", "snapshot", "click", "tap", "wait"].includes(action.verb)) {
+        return computerUseActionText(action);
+      }
+      return event.status === "running" ? "Running a command" : `Command ${event.status}`;
     }
+    case "status":
+      return event.turnStatus === "started" ? "Working" : `Turn ${event.turnStatus}`;
+    case "done":
+      return `Turn ${event.status ?? "completed"}`;
+    case "error":
+      return "The agent reported an error";
+    case "activity":
+      return event.detail?.trim() || event.activity.replaceAll("_", " ");
+    case "plan":
+      return event.steps.find((step) => step.status === "in_progress")?.text ?? null;
+    case "approval_request":
+      return "Waiting for your input";
+    case "pending_input_resolved":
+      return "Input received";
     case "tool_call":
       return event.tool.trim() ? `using ${event.tool.trim()}` : "using a tool";
+    case "tool_result":
+      return `Received a result from ${event.tool.trim() || "a tool"}`;
     case "file_change":
       return "editing files";
     case "web_search":
@@ -180,12 +204,6 @@ function describeProgress(event: AgentChatEvent): string | null {
     default:
       return null;
   }
-}
-
-/** The first line of a command, short enough to say out loud. */
-function summarizeCommand(command: string): string {
-  const first = command.trim().split("\n")[0]?.trim() ?? "";
-  return first.length > 60 ? `${first.slice(0, 60)}…` : first;
 }
 
 export function createVoiceNarration(options: {
@@ -203,6 +221,29 @@ export function createVoiceNarration(options: {
   let lastUserAt = 0;
   /** When the silent progress relay was last refreshed. */
   let lastStatusAt = 0;
+  let status: string | null = null;
+  let statusTimer: NodeJS.Timeout | null = null;
+  const sendStatus = () => {
+    statusTimer = null;
+    lastStatusAt = Date.now();
+    sink.tell(`[STATUS] Agent: ${status}`);
+  };
+  const relayStatus = (event: AgentChatEvent) => {
+    const description = describeProgress(event);
+    if (!description) return;
+    const next = cutTextAtCodePoint(description.replace(/\s+/g, " ").trim(), 160);
+    if (!next || next === status) return;
+    status = next;
+    const delay = lastStatusAt + STATUS_INTERVAL_MS - Date.now();
+    if (delay <= 0 || event.type === "done" || event.type === "error" || event.type === "approval_request") {
+      if (statusTimer) clearTimeout(statusTimer);
+      sendStatus();
+    } else if (!statusTimer) {
+      // Coalesce bursts, always delivering the last step even if the agent goes quiet.
+      statusTimer = setTimeout(sendStatus, delay);
+      statusTimer.unref?.();
+    }
+  };
   /** Milestones already said for the current turn, so none is said twice. */
   const said = new Set<string>();
   /** One line held back because the user was talking; said as soon as they stop. */
@@ -459,6 +500,8 @@ export function createVoiceNarration(options: {
    * any other chat is, so voice behaves the same whichever agent is behind it.
    */
   const observeChatEvent = (event: AgentChatEvent): void => {
+    // A call can join an already-running turn, including one started by typing.
+    relayStatus(event);
     if (event.type === "subagent_started" || event.type === "subagent_result") {
       const name = event.label?.trim()
         || (event.type === "subagent_started" ? event.description?.trim() : undefined)
@@ -498,24 +541,14 @@ export function createVoiceNarration(options: {
       if (explanation && event.steps.length > 1) narrate("plan", explanation);
       return;
     }
-    const progress = describeProgress(event);
-    if (progress) {
-      const now = Date.now();
-      if (now - lastStatusAt >= STATUS_INTERVAL_MS) {
-        lastStatusAt = now;
-        sink.tell(`[STATUS] The agent is ${progress}.`);
-        // A long quiet stretch is where the realtime model starts padding. Say
-        // what is actually happening instead — but only once the voice has been
-        // silent long enough that the user is listening to nothing.
-        if (narrationEnabled() && now - lastSpokeAt >= NARRATION_IDLE_MS) {
-          narrate(`progress:${progress}`, `It's ${progress}.`);
-        }
+    if (event.type === "command" || event.type === "tool_call" || event.type === "file_change" || event.type === "web_search") {
+      if (status && Date.now() - lastSpokeAt >= NARRATION_IDLE_MS) {
+        narrate(`progress:${status}`, status);
       }
       // A long command is the one tool event worth hearing as it starts; the
       // rest are noise, which is what makes a narrator tiring.
       if (options.updates === "chatty" && event.type === "command" && event.status === "running" && LONG_COMMAND.test(event.command)) {
-        const command = summarizeCommand(event.command);
-        if (command) narrate("command", `It's running ${command} now — that one takes a bit.`);
+        narrate("command", "The agent is running a command that may take a little while.");
       }
       return;
     }
@@ -554,7 +587,12 @@ export function createVoiceNarration(options: {
     requestEnd,
     endedByVoice: () => endRequested,
     say: speakResult,
+    reply: (text) => {
+      if (!endRequested && sink.speak(text)) lastSpokeAt = Date.now();
+    },
+    status: () => status,
     clearTimers: () => {
+      if (statusTimer) clearTimeout(statusTimer);
       if (turn?.flushTimer) clearTimeout(turn.flushTimer);
       if (deferTimer) clearTimeout(deferTimer);
       if (endTimer) clearTimeout(endTimer);

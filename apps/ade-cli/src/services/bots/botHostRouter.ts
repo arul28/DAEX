@@ -764,6 +764,19 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     switch (name) {
       case "getSummary":
         return await chat.getSessionSummary(sessionId);
+      case "startCodexRealtime":
+      case "getCodexRealtimeState":
+      case "stopCodexRealtime": {
+        // The caller can supply an offer, never choose a different chat on this home.
+        if (!caller.userClient) throw new BotCallError("Voice requires the user's client.", "policy_refused", "policy");
+        if (name === "startCodexRealtime") {
+          return await chat.startCodexRealtime({ ...args, sessionId });
+        }
+        const token = requiredArg(args, "token", name);
+        return name === "getCodexRealtimeState"
+          ? chat.getCodexRealtimeState({ sessionId, token })
+          : await chat.stopCodexRealtime({ sessionId, token });
+      }
       case "read":
         return await chat.readTranscript(sessionId, limit, typeof args.since === "string" ? args.since : undefined);
       case "getTranscript":

@@ -3988,7 +3988,7 @@ function AgentChatComposerImpl({
   const codexAuth = useProviderAuthStatus({ runtimePin: chatRuntimePin }).status.openai;
   const codexVoiceOffered = Boolean(
     sessionId
-    && projectChatPane
+    && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
     && !isWebClientMode()
     && codexVoicePreferences.enabled
     && codexAuth === "ok"

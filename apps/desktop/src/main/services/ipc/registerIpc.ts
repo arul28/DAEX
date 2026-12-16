@@ -10613,14 +10613,20 @@ export function registerIpc({
     return ctx.agentChatService.setCodexGoalStatus(withoutRendererRuntimeActor(arg));
   });
 
+  handle(IPC.agentChatCodexListVoices, async () => {
+    const { listCodexVoices } = await import("../chat/codexVoiceHost");
+    return listCodexVoices(getCtx().logger);
+  });
+
   handle(IPC.agentChatCodexRealtimeStart, async (_event, arg: AgentChatCodexRealtimeStartArgs): Promise<AgentChatCodexRealtimeStartResult> => {
     const ctx = ensureAgentChatContext();
-    if (!arg || typeof arg.sessionId !== "string" || typeof arg.sdp !== "string") {
-      throw new Error("A chat session id and a WebRTC offer are required.");
+    if (!arg || typeof arg.sessionId !== "string" || (typeof arg.sdp !== "string" && typeof arg.existingCall?.callId !== "string")) {
+      throw new Error("A chat session id and a WebRTC offer or call ID are required.");
     }
     return ctx.agentChatService.startCodexRealtime({
       sessionId: arg.sessionId,
       sdp: arg.sdp,
+      existingCall: arg.existingCall,
       preferences: arg.preferences ?? null,
     });
   });

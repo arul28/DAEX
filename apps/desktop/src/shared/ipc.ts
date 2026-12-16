@@ -635,6 +635,7 @@ export const IPC = {
   /** `{ op, args }`: the local fallback of `chat.setGoal` ... `chat.clearGoal`. */
   agentChatGoalControl: "ade.agentChat.goal.control",
   agentChatCodexRealtimeStart: "ade.agentChat.codex.realtime.start",
+  agentChatCodexListVoices: "ade.agentChat.codex.listVoices",
   agentChatCodexRealtimeStop: "ade.agentChat.codex.realtime.stop",
   agentChatCodexRealtimeState: "ade.agentChat.codex.realtime.state",
   agentChatCodexResetMemory: "ade.agentChat.codex.memory.reset",

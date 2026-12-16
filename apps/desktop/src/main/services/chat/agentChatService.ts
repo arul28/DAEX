@@ -33198,6 +33198,10 @@ export function createAgentChatService(args: {
     emitChatEvent: (managed, event) => emitChatEvent(managed, event),
     sendMessage: (args) => sendMessage(args, { routeActiveToSteer: true }),
     steer: (args) => steer(args),
+    interrupt: (args) => stopRequestedOrCliInterrupt({
+      ...args,
+      expectedTurnId: activeTurnIdForManaged(ensureManagedSession(args.sessionId)) ?? undefined,
+    }),
     chatIsRunning: (managed) => canRouteActiveSendToSteer(managed),
     ensureCodexRuntime: async (managed) => (
       managed.runtime?.kind === "codex" ? managed.runtime : await ensureCodexSessionRuntime(managed)

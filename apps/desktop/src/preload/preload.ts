@@ -10875,6 +10875,7 @@ const adeBridge = {
         agentChatSummaryCache.clear();
         return goal as CodexThreadGoal | null;
       },
+      listVoices: () => ipcRenderer.invoke(IPC.agentChatCodexListVoices),
       realtimeStart: async (
         args: AgentChatCodexRealtimeStartArgs,
         pin?: OpenProjectBinding | null,

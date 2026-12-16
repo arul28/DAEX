@@ -882,8 +882,15 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
     else drain.noteActive();
   };
 
+  const refusals = boundChatRefusals(where());
   const api = {
-    ...boundChatRefusals(where()),
+    ...refusals,
+    codex: {
+      ...refusals.codex,
+      realtimeStart: (args) => call("startCodexRealtime", args),
+      realtimeState: (args) => call("getCodexRealtimeState", args),
+      realtimeStop: (args) => call("stopCodexRealtime", args),
+    },
     list: async () => (home.resting
       ? (home.restingSummary ? [home.restingSummary] : [])
       : call<AgentChatSessionSummary[]>("list").then((rows) => (Array.isArray(rows) ? rows : []))),

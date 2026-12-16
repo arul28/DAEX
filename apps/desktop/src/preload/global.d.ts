@@ -3647,6 +3647,8 @@ declare global {
             args: AgentChatCodexSetGoalStatusArgs,
             pin: OpenProjectBinding,
           ) => Promise<CodexThreadGoal | null>;
+          /** The desktop's ChatGPT voice choices. Unavailable in the web client. */
+          listVoices?: () => Promise<import("../shared/codexVoice").CodexVoiceCatalog>;
           /** Experimental: relay a WebRTC offer for Codex voice; returns the SDP answer. */
           realtimeStart: (
             args: AgentChatCodexRealtimeStartArgs,
