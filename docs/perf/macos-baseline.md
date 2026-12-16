@@ -4497,6 +4497,18 @@ receipts. The slower rate kept the stream current. The 20 Mb/s run held
 28.7 fps without a rate change. The timings measure transport with generated
 records and exclude the physical input, display and decoder.
 
+### Native desktop encoder check
+
+We fed each production encoder 90 generated 640×360 frames at 30 fps.
+After 30 frames we applied a 520 kbps target. After 60 we restored the
+2,000 kbps target. On macOS, passing `nil` for VideoToolbox's data rate
+limits failed the reset. An empty list of byte and time pairs succeeded.
+Both VideoToolbox on the Mac Studio and Media Foundation on Windows
+accepted both writes, returned 90 access units with three keyframes,
+and rejected a further write after shutdown. This checks driver responses
+and continued output. The simple frames do not establish achieved bitrate
+or image quality during desktop motion.
+
 ### Apple stream pacing (`appleStreamPacing.ts` / `appleStreamRelay.ts`)
 
 Every scenario recorded `undecodable = 0`. CPU hotpath (`browser-simulator-hotpaths.bench.mts`, 3 runs median): `appleStreamPacer30kMs = 2.77 ms` (~0.09 µs/frame), `appleStreamSplit30kMs = 24.62 ms`.

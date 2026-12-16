@@ -195,18 +195,17 @@ void H264Encoder::forceKeyframe() {
   keyframeRequested_ = true;
 }
 
-void H264Encoder::setBitrateKbps(int bitrateKbps) {
+bool H264Encoder::setBitrateKbps(int bitrateKbps) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!mft_) return;
+  if (!mft_) return false;
   const int clamped = std::max(100, std::min(24000, bitrateKbps));
   ComPtr<ICodecAPI> codec;
-  if (SUCCEEDED(mft_.As(&codec))) {
-    VARIANT v;
-    VariantInit(&v);
-    v.vt = VT_UI4;
-    v.ulVal = static_cast<ULONG>(clamped) * 1000;
-    codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-  }
+  if (FAILED(mft_.As(&codec)) || !codec) return false;
+  VARIANT v;
+  VariantInit(&v);
+  v.vt = VT_UI4;
+  v.ulVal = static_cast<ULONG>(clamped) * 1000;
+  return SUCCEEDED(codec->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v));
 }
 
 bool H264Encoder::encode(const std::vector<uint8_t>& nv12, int64_t ts,

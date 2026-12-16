@@ -277,6 +277,63 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
   };
 }
 
+export type AppleStreamBitrateCapResult =
+  | { status: "applied"; bitrateKbps?: number | null }
+  | { status: "unchanged"; bitrateKbps?: number | null }
+  | { status: "superseded"; bitrateKbps: number | null }
+  | { status: "noop" };
+
+const MIN_PROVIDER_BITRATE_KBPS = 100;
+const MAX_PROVIDER_BITRATE_KBPS = 20_000;
+
+function clampProviderBitrateKbps(value: number): number {
+  return Math.max(MIN_PROVIDER_BITRATE_KBPS, Math.min(MAX_PROVIDER_BITRATE_KBPS, Math.round(value)));
+}
+
+function normalizeReportedBitrateKbps(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return Math.round(value);
+}
+
+/**
+ * Classify a bitrate-cap reply from either a structured provider or a raw
+ * simulator stream status (`{ running, bitrateKbps }`).
+ */
+export function normalizeAppleStreamBitrateCapResult(
+  result: unknown,
+  requestedKbps: number,
+  priorStatus?: { running?: boolean; bitrateKbps?: number | null } | null,
+): AppleStreamBitrateCapResult {
+  if (result === false || result === null) return { status: "noop" };
+  const targetKbps = clampProviderBitrateKbps(requestedKbps);
+  if (result === undefined || result === true) {
+    return { status: "applied", bitrateKbps: targetKbps };
+  }
+  if (typeof result !== "object") return { status: "noop" };
+  const record = result as {
+    status?: unknown;
+    running?: unknown;
+    bitrateKbps?: unknown;
+  };
+  if (record.status === "noop") return { status: "noop" };
+  if (record.status === "superseded") {
+    return { status: "superseded", bitrateKbps: normalizeReportedBitrateKbps(record.bitrateKbps) };
+  }
+  if (record.status === "applied" || record.status === "unchanged") {
+    const reported = "bitrateKbps" in record ? normalizeReportedBitrateKbps(record.bitrateKbps) : targetKbps;
+    return { status: record.status, bitrateKbps: reported };
+  }
+  if (record.running === false || !("bitrateKbps" in record)) return { status: "noop" };
+  const reported = normalizeReportedBitrateKbps(record.bitrateKbps);
+  if (reported !== targetKbps) {
+    return { status: "superseded", bitrateKbps: reported };
+  }
+  if (priorStatus?.running && normalizeReportedBitrateKbps(priorStatus.bitrateKbps) === targetKbps) {
+    return { status: "unchanged", bitrateKbps: reported };
+  }
+  return { status: "applied", bitrateKbps: reported };
+}
+
 export type AppleStreamBitrateAdapter = {
   /** The cap the lane runs at now, or null when nothing is configured. */
   readonly kbps: number | null;
@@ -290,6 +347,8 @@ export type AppleStreamBitrateAdapter = {
   adaptToThroughput(estimatedKbps: number | null): boolean;
   /** Confirm that an applied cap request (`generation`) was accepted by the helper. */
   confirmApplied(generation: number): void;
+  /** Reconcile a superseded cap request (`generation`) with the cap reported by the service. */
+  reconcileApplied(generation: number, reportedKbps: number | null): void;
   /** Roll back an unconfirmed cap request (`generation`) that failed or was a no-op. */
   rejectApplied(generation: number): void;
   /** Called as acks arrive: a quiet link earns back a quarter at a time. */
@@ -415,6 +474,18 @@ export function createAppleStreamBitrateAdapter(deps: {
       if (inFlightRequest == null || inFlightRequest.generation !== generation) return;
       confirmedAdaptiveKbps = inFlightRequest.kbps;
       inFlightRequest = null;
+      flushQueued();
+    },
+
+    reconcileApplied(generation, reportedKbps) {
+      if (inFlightRequest == null || inFlightRequest.generation !== generation) return;
+      const ceiling = deps.ceilingKbps();
+      const normalized = normalizeReportedBitrateKbps(reportedKbps);
+      confirmedAdaptiveKbps = normalized != null && (ceiling == null || normalized !== ceiling)
+        ? normalized
+        : null;
+      inFlightRequest = null;
+      lastChangeWasRaise = false;
       flushQueued();
     },
 

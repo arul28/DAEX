@@ -205,8 +205,9 @@ Json Engine::setStreamRate(const Json& req) {
         ? static_cast<int>(std::max<int64_t>(2000, std::min<int64_t>(
               24000, static_cast<int64_t>(lane->width) * lane->height * 30 / 12500)))
         : std::max(100, std::min(24000, requested));
-    lane->encoder->setBitrateKbps(kbps);
-    out["bitrateKbps"] = requested <= 0 ? 0 : kbps;
+    if (lane->encoder->setBitrateKbps(kbps)) {
+      out["bitrateKbps"] = requested <= 0 ? 0 : kbps;
+    }
   }
   return out;
 }

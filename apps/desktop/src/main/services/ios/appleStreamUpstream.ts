@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import {
   VIDEO_RECORD_FLAG_KEYFRAME,
   VIDEO_RECORD_HEADER_BYTES,
@@ -67,4 +69,69 @@ export function splitAppleStreamRecords(
       ? EMPTY_BYTES
       : buffer.subarray(offset).slice();
   return { records, rest };
+}
+
+/** The helper's loopback body, as the owning service reports it. */
+export type AppleStreamSource = {
+  url: string;
+  token: string;
+  codec?: string | null;
+  width?: number | null;
+  height?: number | null;
+};
+
+/** An open upstream body. The default implementation is one `http.get`. */
+export type AppleStreamUpstream = {
+  onData(listener: (chunk: Uint8Array) => void): void;
+  /** Called exactly once, with an error when the body ended badly. */
+  onEnd(listener: (error?: Error) => void): void;
+  close(): void;
+};
+
+export function connectAppleStream(source: AppleStreamSource): AppleStreamUpstream {
+  const dataListeners = new Set<(chunk: Uint8Array) => void>();
+  let endListener: ((error?: Error) => void) | null = null;
+  let ended = false;
+  const finish = (error?: Error): void => {
+    if (ended) return;
+    ended = true;
+    endListener?.(error);
+  };
+  const transport = source.url.startsWith("https:") ? https : http;
+  const request = transport.get(
+    source.url,
+    // The helper's FrameStreamServer wants a lowercase `bearer` scheme; HTTP
+    // auth schemes are case-insensitive, so this is the spelling that is both
+    // correct and what the Swift side documents.
+    { headers: { authorization: `bearer ${source.token}` } },
+    (response) => {
+      if ((response.statusCode ?? 0) !== 200) {
+        response.resume();
+        finish(new Error(`The Apple device helper refused the stream with HTTP ${String(response.statusCode)}.`));
+        return;
+      }
+      response.on("data", (chunk: Buffer) => {
+        for (const listener of dataListeners) listener(new Uint8Array(chunk));
+      });
+      response.on("end", () => finish());
+      response.on("error", (error: Error) => finish(error));
+    },
+  );
+  request.on("error", (error: Error) => finish(error));
+  return {
+    onData: (listener) => {
+      dataListeners.add(listener);
+    },
+    onEnd: (listener) => {
+      endListener = listener;
+    },
+    close: () => {
+      try {
+        request.destroy();
+      } catch {
+        // Already gone; the end listener has fired or is about to.
+      }
+      finish();
+    },
+  };
 }

@@ -366,10 +366,10 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
           ? clampBitrateKbps(reply.bitrateKbps)
           : targetBitrateKbps;
       }
-      if (bitrateSatisfied) {
-        lane.rateStateUnknown = false;
-        lane.rateRetryAttempt = 0;
-      }
+      // An encoder may accept the average but reject its burst limit.
+      // Reconcile a later reset explicitly even if the old cap was null.
+      lane.rateStateUnknown = !bitrateSatisfied;
+      if (bitrateSatisfied) lane.rateRetryAttempt = 0;
       if (bitrateSatisfied || lane.confirmedFps !== prevFps || lane.confirmedBitrateKbps !== prevBitrate) {
         deps.onRateConfirmed?.(lane.laneId);
       }

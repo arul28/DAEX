@@ -9,6 +9,7 @@ import {
   type AppleStreamUpstream,
   type AppleStreamViewerSocket,
 } from "./appleStreamRelay";
+import { createAppleStreamRelayForService } from "./appleStreamRelayForService";
 import {
   APPLE_DUO_INNER_SCREEN_ID,
   type AppleDevicePosture,
@@ -770,6 +771,285 @@ describe("createAppleStreamRelay forwarding", () => {
       await flushAsync();
       expect(restoreLog.map((c) => c.kbps)).toEqual([1_500, 2_500, 1_500, 1_500]);
       h2.relay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles superseded service caps instead of confirming stale requests (including void Android replies)", async () => {
+    const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      // 1. Real simulator service shape: { running: true, bitrateKbps }.
+      //    When a concurrent startStream supersedes 260 kbps with 1,500 kbps,
+      //    capLiveStream returns { running: true, bitrateKbps: 1500 }.
+      //    Pacing must reconcile to 1,500 (not confirm 260).
+      let serviceBitrate: number | null = 2_500;
+      const requestedCaps: number[] = [];
+      const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const relay = createAppleStreamRelayForService({
+        remoteBitrateKbpsCap: () => 2_500,
+        connect: () => {
+          const next = fakeUpstream();
+          upstreams.push(next);
+          return next;
+        },
+        service: {
+          getStreamStatus: () => ({ running: true, bitrateKbps: serviceBitrate }),
+          startStream: async () => ({
+            transport: { url: "http://127.0.0.1:52341/stream", token: "helper-token" },
+          }),
+          stopStream: async () => {},
+          capLiveStream: async ({ bitrateKbps }) => {
+            requestedCaps.push(bitrateKbps);
+            if (bitrateKbps < 1_000) {
+              // Superseded by a newer startStream at 1,500 kbps.
+              serviceBitrate = 1_500;
+              return { running: true, bitrateKbps: 1_500 };
+            }
+            serviceBitrate = bitrateKbps;
+            return { running: true, bitrateKbps };
+          },
+        },
+      });
+      const t1 = relay.issue({ laneId: "lane-sup" });
+      const s1 = fakeSocket();
+      await relay.attach(s1, { ticket: t1.ticket, token: t1.token });
+      const u1 = upstreams[0]!;
+      const ack1 = (n: number) => s1.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+      u1.push(configRecord);   // seq 1
+      u1.push(keyframeRecord); // seq 2
+      vi.advanceTimersByTime(20);
+      ack1(2);
+
+      // Stall -> 1,500 applied; then drain slow burst (~400 kbps) -> requests 260,
+      // which the service supersedes with 1,500.
+      const slowBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000), false);
+      u1.push(deltaRecord); // seq 3
+      u1.push(slowBurst);   // seq 4
+      vi.advanceTimersByTime(20);
+      ack1(3);
+      vi.advanceTimersByTime(400);
+      u1.push(deltaRecord); // stalls -> applies 1,500
+      await flushAsync();
+      vi.advanceTimersByTime(200);
+      ack1(4);              // requests ~260 -> service returns superseded { running: true, bitrateKbps: 1500 }
+      await flushAsync();
+      expect(requestedCaps.length).toBe(2);
+      expect(requestedCaps[1]).toBeLessThan(400);
+
+      u1.push(keyframeRecord); // seq 5 -> resume
+      vi.advanceTimersByTime(2_100);
+      s1.sent.length = 0;
+      ack1(5);
+      const statsMsg = s1.sent
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { t: string; bitrateKbps?: number })
+        .find((entry) => entry.t === "stats");
+      expect(statsMsg?.bitrateKbps).toBe(1_500);
+      relay.dispose();
+
+      // 2. Object reply without a reported bitrateKbps is treated as noop (not confirmed).
+      const opaqueUpstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const opaqueRelay = createAppleStreamRelayForService({
+        remoteBitrateKbpsCap: () => 2_500,
+        connect: () => {
+          const next = fakeUpstream();
+          opaqueUpstreams.push(next);
+          return next;
+        },
+        service: {
+          getStreamStatus: () => ({ running: true }),
+          startStream: async () => ({
+            transport: { url: "http://127.0.0.1:52343/stream", token: "opaque-token" },
+          }),
+          stopStream: async () => {},
+          capLiveStream: async () => ({ running: true }),
+        },
+      });
+      const to = opaqueRelay.issue({ laneId: "lane-opaque" });
+      const so = fakeSocket();
+      await opaqueRelay.attach(so, { ticket: to.ticket, token: to.token });
+      const uo = opaqueUpstreams[0]!;
+      const ackO = (n: number) => so.emit("message", JSON.stringify({ t: "ack", n }), false);
+      uo.push(configRecord);
+      uo.push(keyframeRecord);
+      vi.advanceTimersByTime(20);
+      ackO(2);
+      uo.push(deltaRecord); // seq 3
+      vi.advanceTimersByTime(350);
+      uo.push(deltaRecord); // stalls -> requests 1,500 -> { running: true } without bitrateKbps = noop
+      await flushAsync();
+      ackO(3);
+      uo.push(keyframeRecord); // seq 4
+      vi.advanceTimersByTime(2_100);
+      so.sent.length = 0;
+      ackO(4);
+      const opaqueStats = so.sent
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { t: string; bitrateKbps?: number })
+        .find((entry) => entry.t === "stats");
+      expect(opaqueStats?.bitrateKbps).toBe(2_500);
+      opaqueRelay.dispose();
+
+      // 3. Android provider shape: capLiveStream returns undefined (void) on success.
+      const androidUpstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      const androidRelay = createAppleStreamRelayForService({
+        remoteBitrateKbpsCap: () => 2_500,
+        connect: () => {
+          const next = fakeUpstream();
+          androidUpstreams.push(next);
+          return next;
+        },
+        service: {
+          getStreamStatus: () => ({ running: true }),
+          startStream: async () => ({
+            transport: { url: "http://127.0.0.1:52342/stream", token: "android-token" },
+          }),
+          stopStream: async () => {},
+          capLiveStream: async () => {},
+        },
+      });
+      const ta = androidRelay.issue({ laneId: "lane-and" });
+      const sa = fakeSocket();
+      await androidRelay.attach(sa, { ticket: ta.ticket, token: ta.token });
+      const ua = androidUpstreams[0]!;
+      const ackA = (n: number) => sa.emit("message", JSON.stringify({ t: "ack", n }), false);
+      ua.push(configRecord);
+      ua.push(keyframeRecord);
+      vi.advanceTimersByTime(20);
+      ackA(2);
+      ua.push(deltaRecord); // seq 3
+      vi.advanceTimersByTime(350);
+      ua.push(deltaRecord); // stalls -> requests 1,500 -> void resolves as applied
+      await flushAsync();
+      ackA(3); // catch up
+      ua.push(keyframeRecord); // seq 4 -> resumes
+      vi.advanceTimersByTime(2_100);
+      sa.sent.length = 0;
+      ackA(4);
+      const androidStats = sa.sent
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => JSON.parse(entry) as { t: string; bitrateKbps?: number })
+        .find((entry) => entry.t === "stats");
+      expect(androidStats?.bitrateKbps).toBe(1_500);
+      androidRelay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps keyframe recovery pending across failed or timed-out probes with bounded backoff and cancels on IDR or viewer leave", async () => {
+    const flushAsync = () => new Promise<void>((resolve) => setImmediate(resolve));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+      let resolveCap!: () => void;
+      const h = harness({
+        now: () => Date.now(),
+        connect: () => {
+          const next = fakeUpstream();
+          upstreams.push(next);
+          return next;
+        },
+        bitrateCapKbps: () => 2_500,
+        applyBitrateCap: () => new Promise<void>((resolve) => { resolveCap = resolve; }),
+      });
+
+      // Viewer 1 attaches and establishes 20 ms RTT.
+      const t1 = h.relay.issue({ laneId: "lane-persist" });
+      const s1 = fakeSocket();
+      await h.relay.attach(s1, { ticket: t1.ticket, token: t1.token });
+      const u = upstreams[0]!;
+      const ack1 = (n: number) => s1.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+      u.push(configRecord);   // seq 1
+      u.push(keyframeRecord); // seq 2
+      vi.advanceTimersByTime(20);
+      ack1(2);
+
+      // Viewer 1 stalls (requesting 1,500), then Viewer 2 joins and opens probe #1.
+      const slowBurst = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000), false);
+      u.push(deltaRecord); // seq 3
+      u.push(slowBurst);   // seq 4
+      vi.advanceTimersByTime(20);
+      ack1(3);
+      vi.advanceTimersByTime(400);
+      u.push(deltaRecord); // stalls -> sends 1,500
+      resolveCap();
+      await flushAsync();
+
+      const t2 = h.relay.issue({ laneId: "lane-persist" });
+      const s2 = fakeSocket();
+      await h.relay.attach(s2, { ticket: t2.ticket, token: t2.token });
+      expect(upstreams).toHaveLength(2); // probe #1 opened by viewer 2
+      const probe1 = upstreams[1]!;
+
+      // While probe #1 is open, Viewer 1 catches up -> requests lower cap (~260).
+      vi.advanceTimersByTime(200);
+      ack1(4);
+      // Probe #1 fails without delivering an IDR; cap RPC settles normally (no IDR).
+      probe1.end(new Error("probe failed"));
+      resolveCap();
+      await flushAsync();
+      expect(upstreams).toHaveLength(2);
+
+      // Without any more frames or ACKs, recovery retries with bounded backoff:
+      // Retry #1 after 1,000 ms -> probe #2.
+      vi.advanceTimersByTime(999);
+      expect(upstreams).toHaveLength(2);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(3);
+
+      // Probe #2 times out at 3,000 ms without IDR -> Retry #2 after 2,000 ms -> probe #3.
+      vi.advanceTimersByTime(3_000);
+      expect(upstreams).toHaveLength(3);
+      vi.advanceTimersByTime(1_999);
+      expect(upstreams).toHaveLength(3);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(4);
+
+      // Probe #3 sees a byte without delivering an upstream IDR -> Retry #3 after 4,000 ms -> probe #4.
+      upstreams[3]!.push(new Uint8Array([1]));
+      vi.advanceTimersByTime(3_999);
+      expect(upstreams).toHaveLength(4);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(5);
+
+      // Probe #4 ends cleanly without IDR -> Retry #4 after 8,000 ms -> probe #5.
+      upstreams[4]!.end();
+      vi.advanceTimersByTime(7_999);
+      expect(upstreams).toHaveLength(5);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(6);
+
+      // Probe #5 fails -> capped at 30,000 ms backoff (never permanently disables recovery),
+      // and incoming deltas during the backoff window do not bypass it.
+      upstreams[5]!.end(new Error("still unhealthy"));
+      vi.advanceTimersByTime(15_000);
+      u.push(deltaRecord);
+      vi.advanceTimersByTime(14_999);
+      expect(upstreams).toHaveLength(6);
+      vi.advanceTimersByTime(1);
+      expect(upstreams).toHaveLength(7); // Retry #5 at 30,000 ms cap
+
+      // Actual upstream IDR resets backoff from 30 s back to 1 s; viewer leaving cancels pending timer.
+      upstreams[6]!.end(new Error("still unhealthy"));
+      u.push(keyframeRecord);
+      vi.advanceTimersByTime(1_000); // past 1 s probe cooldown (well under 30 s backoff)
+      const t3 = h.relay.issue({ laneId: "lane-persist" });
+      const s3 = fakeSocket();
+      await h.relay.attach(s3, { ticket: t3.ticket, token: t3.token });
+      expect(upstreams).toHaveLength(8); // fresh probe allowed after IDR reset
+      upstreams[7]!.end(new Error("probe failed")); // arms 1,000 ms retry timer
+      s3.emit("close"); // only viewer needing IDR leaves -> timer cancelled
+      vi.advanceTimersByTime(60_000);
+      expect(upstreams).toHaveLength(8);
+
+      h.relay.dispose();
     } finally {
       vi.useRealTimers();
     }
