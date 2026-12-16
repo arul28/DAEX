@@ -136,10 +136,10 @@ export function createScreenControl(deps: ScreenControlDeps) {
       const due = [...queued];
       queued.clear();
       for (const [id, session] of due) {
-        // A start says how it ended. Between two modes there is no session for
-        // a moment, and a window must not take that for a new start.
-        if (starts.has(session) && chats.has(session)) continue;
         const next = state(id, session);
+        // Between two modes there is no session for a moment, and a window must
+        // not take that for a new start. The start says how it ended.
+        if (!next.session && starts.has(session) && chats.has(session)) continue;
         if (told.get(id) !== JSON.stringify(next)) tell({ botId: id, state: next });
       }
     });
