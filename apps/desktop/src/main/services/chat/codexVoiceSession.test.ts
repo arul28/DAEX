@@ -158,6 +158,7 @@ function nativeVoiceHarness(options: {
   };
   const emitChatEvent = vi.fn();
   const analytics = { captureInternal: vi.fn() };
+  const interrupt = vi.fn().mockResolvedValue(undefined);
   const ensureCodexThread = vi.fn(async () => "thread-1");
   const logger = { info: vi.fn(), warn: vi.fn() } as unknown as Logger;
   const sessions = createCodexVoiceSessions<CodexVoiceChat, CodexVoiceRuntime>({
@@ -168,7 +169,7 @@ function nativeVoiceHarness(options: {
     emitChatEvent,
     sendMessage: async () => {},
     steer: async () => {},
-    interrupt: vi.fn().mockResolvedValue(undefined),
+    interrupt,
     chatIsRunning: () => false,
     ensureCodexRuntime: () => options.runtimeReady ?? Promise.resolve(runtime),
     ensureCodexThread,
@@ -184,6 +185,7 @@ function nativeVoiceHarness(options: {
     sendRemoteAnswer,
     emitChatEvent,
     analytics,
+    interrupt,
     ensureCodexThread,
     sessions,
   };
@@ -377,7 +379,7 @@ describe("createCodexVoiceSessions", () => {
       expect(hostProcess.requests.find((r) => r.method === "thread/realtime/start")?.params).toMatchObject({
         backendReasoningStatus: true, flushTranscriptTailOnSessionEnd: true, includeStartupContext: false,
       });
-      sessions.observeChatEvent(chat, { type: "activity", activity: "working", detail: "Looking at Safari" });
+      sessions.observeChatEvent(chat, { type: "activity", activity: "working", detail: "Looking at Safari", showDetail: true });
       expect(hostProcess.requests.at(-1)).toMatchObject({
         method: "thread/realtime/appendText", params: { role: "developer", text: expect.stringContaining("Safari") },
       });
@@ -395,7 +397,49 @@ describe("createCodexVoiceSessions", () => {
     }
   });
 
-  it("retries a rejected prompt with the same timeline and routing rules", async () => {
+  it("keeps command arguments out of both live updates and spoken replies", async () => {
+    const harness = hostedVoiceHarness({ chatIsRunning: true });
+    const { chat, sessions, hostProcess } = harness;
+    const { token } = await sessions.start({ sessionId: chat.session.id, sdp: "offer" });
+    const command = "example --private private-value";
+    try {
+      sessions.observeChatEvent(chat, { type: "activity", activity: "running_command", detail: command });
+      sessions.observeChatEvent(chat, { type: "command", command, itemId: "1", cwd: "", output: "private-value", status: "running" });
+      sessions.handleNotification(chat, "thread/realtime/itemAdded", { item: { type: "handoff_request", input_transcript: "Any update?" } });
+      const updates = hostProcess.requests.filter((r) => r.method?.startsWith("thread/realtime/append"));
+      expect(updates.map((r) => r.method)).toEqual(["thread/realtime/appendText", "thread/realtime/appendSpeech"]);
+      expect(updates[0]?.params?.text).toMatch(/command/i);
+      expect(JSON.stringify(updates)).not.toContain("private-value");
+    } finally {
+      await stopHostedVoiceHarness(harness, token);
+    }
+  });
+
+  it("interrupts an unwanted native stop turn even after the original task stopped", async () => {
+    const { chat, sessions, runtime, runtimeRequest, interrupt } = nativeVoiceHarness();
+    const sessionId = chat.session.id;
+    const { token } = await sessions.start({ sessionId, sdp: "offer" });
+    try {
+      runtime.activeTurnId = "original";
+      sessions.handleNotification(chat, "thread/realtime/transcript/done", { role: "user", text: "stop" });
+      expect(interrupt).toHaveBeenCalledOnce();
+      runtime.activeTurnId = null;
+      const accepted = (turnId: string, input: string, mode = "start") => sessions.handleNotification(chat, "thread/realtime/item/completed", {
+        item: { type: "turnInputAccepted", turnId, input, mode },
+      });
+      accepted("original", "hello?", "steer");
+      accepted("control", "Stop!");
+      accepted("real", "Stop the server");
+      expect(runtimeRequest.mock.calls.filter(([m]) => m === "turn/interrupt").map(([, p]) => p)).toEqual([
+        { threadId: "thread-1", turnId: "control" },
+      ]);
+      expect(sessions.getState({ sessionId, token }).handoffs).toBe(0);
+    } finally {
+      await sessions.stop({ sessionId, token });
+    }
+  });
+
+  it("retries a rejected prompt with just the older fields and the same routing rules", async () => {
     const { sessions, runtimeRequest } = nativeVoiceHarness({ rejectPrompt: true, failVoiceReads: true, maxRealtimeStarts: 2 });
     const { token } = await sessions.start({ sessionId: "chat-1", sdp: "offer" });
     try {
@@ -407,7 +451,9 @@ describe("createCodexVoiceSessions", () => {
         voiceSessionId: expect.any(String), voice: "cove",
       });
       expect(starts[1]).not.toHaveProperty("prompt");
-      expect(starts[1]?.voiceSessionId).toBe(starts[0]?.voiceSessionId);
+      expect(starts[1]).not.toHaveProperty("voiceSessionId");
+      expect(starts[1]).not.toHaveProperty("flushTranscriptTailOnSessionEnd");
+      expect(starts[1]).not.toHaveProperty("realtimeStartInstructions");
       expect(JSON.stringify(starts[1]?.initialItems)).toContain("handoff_request");
     } finally {
       await sessions.stop({ sessionId: "chat-1", token });
@@ -532,6 +578,7 @@ describe("createCodexVoiceSessions", () => {
       const [, result] = await Promise.all([firstStopped, secondStart]);
       token = result.token;
       expect(harness.runtimeRequest.mock.calls.filter(([method]) => method === "thread/realtime/start")).toHaveLength(1);
+      expect(harness.runtimeRequest.mock.calls.some(([method]) => method === "thread/realtime/stop")).toBe(false);
       expect(harness.analytics.captureInternal).toHaveBeenCalledTimes(1);
     } finally {
       if (token) await harness.sessions.stop({ sessionId: "chat-1", token });

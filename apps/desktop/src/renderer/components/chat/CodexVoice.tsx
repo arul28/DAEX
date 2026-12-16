@@ -49,6 +49,7 @@ type VoiceConnection = {
   token: string | null;
   media: VoiceMedia | null;
   remote?: BroadcastChannel;
+  lastMediaAt?: number;
 };
 
 type VoiceMedia = {
@@ -111,6 +112,7 @@ function cleanError(error: unknown): string {
 
 /** A single-use transfer within this desktop. Never persist it or put it in a URL. */
 export type ExistingVoiceCall = {
+  transferId: string;
   sessionId: string;
   machine: string;
   token: string;
@@ -154,11 +156,15 @@ function sampleLevels(media: VoiceMedia) {
 // RTCPeerConnection cannot move between renderers. Keep its window alive while
 // the destination owns the controls and polls the same session token. The
 // media owner closes the mic if a transfer fails or the other window dies.
+const TRANSFER_TIMEOUT_MS = 12_000;
 function retainMedia(connection: VoiceConnection, media: VoiceMedia, channel: string) {
   const port = new BroadcastChannel(channel);
   const sample = sampleLevels(media);
   let lastRead = Date.now();
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     window.clearInterval(timer);
     window.removeEventListener("pagehide", close);
     media.pc.onconnectionstatechange = null;
@@ -168,7 +174,7 @@ function retainMedia(connection: VoiceConnection, media: VoiceMedia, channel: st
     stopCall(connection);
   };
   const timer = window.setInterval(() => {
-    if (Date.now() - lastRead > 12_000) close();
+    if (Date.now() - lastRead > TRANSFER_TIMEOUT_MS) close();
     else port.postMessage(sample());
   }, LEVEL_TICK_MS);
   port.onmessage = ({ data }) => {
@@ -260,7 +266,7 @@ export function useCodexVoice({
     connection.remote?.close();
     connectionRef.current = null;
     teardown(false);
-    return { sessionId: connection.sessionId, machine, token: connection.token, startedAt, channel };
+    return { transferId: crypto.randomUUID(), sessionId: connection.sessionId, machine, token: connection.token, startedAt, channel };
   }, [machine, startedAt, teardown]);
 
   useEffect(() => {
@@ -273,14 +279,14 @@ export function useCodexVoice({
 
   const adopted = useRef<string | null>(null);
   useEffect(() => {
-    if (!existingCall || adopted.current === existingCall.token || existingCall.sessionId !== sessionId || existingCall.machine !== machine) return;
+    if (!existingCall || adopted.current === existingCall.transferId || existingCall.sessionId !== sessionId || existingCall.machine !== machine) return;
     let cancelled = false;
     // Defer adoption through Strict Mode's mount/cleanup probe.
     queueMicrotask(() => {
       if (cancelled || connectionRef.current) return;
-      adopted.current = existingCall.token;
+      adopted.current = existingCall.transferId;
       const remote = new BroadcastChannel(existingCall.channel);
-      connectionRef.current = { api, sessionId, pin: runtimePinRef.current, token: existingCall.token, media: null, remote };
+      connectionRef.current = { api, sessionId, pin: runtimePinRef.current, token: existingCall.token, media: null, remote, lastMediaAt: Date.now() };
       remote.onmessage = ({ data }) => {
         if (connectionRef.current?.remote !== remote) return;
         if (data === "ended") {
@@ -288,6 +294,7 @@ export function useCodexVoice({
           connectionRef.current = null;
           teardown(false);
         } else if (typeof data === "object" && data) {
+          connectionRef.current.lastMediaAt = Date.now();
           setMuted(data.muted);
           setMicLevel(data.micLevel);
           setSpeaking(data.speaking);
@@ -447,7 +454,14 @@ export function useCodexVoice({
     let inFlight = false;
     const poll = async () => {
       const connection = connectionRef.current;
-      if (!connection?.token || inFlight) return;
+      if (!connection?.token) return;
+      if (connection.lastMediaAt != null && Date.now() - connection.lastMediaAt > TRANSFER_TIMEOUT_MS) {
+        // The media window disappeared without a pagehide event.
+        stopCall(connection);
+        teardown(false);
+        return;
+      }
+      if (inFlight) return;
       inFlight = true;
       const token = connection.token;
       try {

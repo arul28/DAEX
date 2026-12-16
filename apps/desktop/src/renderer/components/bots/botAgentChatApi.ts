@@ -18,6 +18,7 @@ import type {
 import type { AgentChatFallbackChainView } from "../../../shared/chatFallbackChain";
 import { BRAND } from "../../../shared/brand";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
+import { machineScopePin } from "../../../shared/machineScope";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotQueuedSend, type BotChatPushPayload, type BotId, type BotMachineTarget, type BotsCallMethod } from "../../../shared/types/bots";
 import type { MachineBoundAgentChatApi } from "../chat/agentChatApi";
 import { CONSERVATIVE_ATTACHMENT_STAGING_MODE } from "../chat/chatAttachmentStaging";
@@ -883,13 +884,25 @@ export function createBotAgentChatApi(botId: BotId, home: BotChatHome): MachineB
   };
 
   const refusals = boundChatRefusals(where());
+  const voiceMachine = !home.resting && home.target?.machineId;
+  const voiceSettingsPin = !voiceMachine ? null : home.projectPin ?? machineScopePin(
+    voiceMachine === THIS_MACHINE_ID
+      ? { kind: "this", name: "This computer" }
+      : { kind: "remote", targetId: voiceMachine, name: voiceMachine },
+  );
+  const callVoice = async <T,>(method: string, args: unknown): Promise<T> => {
+    if (!voiceSettingsPin) throw new Error("Voice needs the Scout's computer to be connected.");
+    await home.opening?.();
+    return call<T>(method, args);
+  };
   const api = {
     ...refusals,
     codex: {
       ...refusals.codex,
-      realtimeStart: (args) => call("startCodexRealtime", args),
-      realtimeState: (args) => call("getCodexRealtimeState", args),
-      realtimeStop: (args) => call("stopCodexRealtime", args),
+      voiceSettingsPin,
+      realtimeStart: (args) => callVoice("startCodexRealtime", args),
+      realtimeState: (args) => callVoice("getCodexRealtimeState", args),
+      realtimeStop: (args) => callVoice("stopCodexRealtime", args),
     },
     list: async () => (home.resting
       ? (home.restingSummary ? [home.restingSummary] : [])

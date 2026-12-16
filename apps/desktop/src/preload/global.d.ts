@@ -3649,6 +3649,8 @@ declare global {
           ) => Promise<CodexThreadGoal | null>;
           /** The desktop's ChatGPT voice choices. Unavailable in the web client. */
           listVoices?: () => Promise<import("../shared/codexVoice").CodexVoiceCatalog>;
+          /** A bound Scout adapter reads Codex sign-in on its home computer. */
+          voiceSettingsPin?: OpenProjectBinding | null;
           /** Experimental: relay a WebRTC offer for Codex voice; returns the SDP answer. */
           realtimeStart: (
             args: AgentChatCodexRealtimeStartArgs,

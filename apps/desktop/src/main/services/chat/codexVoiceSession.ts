@@ -76,7 +76,7 @@ const VOICE_REQUEST_FRAME = "The user is speaking aloud in a DAEX call. Lead wit
 const VOICE_END_FRAME = "The DAEX call has ended. Resume normal written replies and continue any outstanding work.";
 
 // Match the whole utterance. "Hey, fix the build" and "stop the server" are tasks.
-const CHECK_IN = /^(?:(?:hi|hey|hello)(?: there)?|(?:are )?you (?:still )?there|(?:can you )?hear me|what(?:'s| is) (?:going on|happening|up)|how(?:'s| is) it going|any updates?|status(?: update)?|still working|ok(?:ay)?|cool|got it|thanks?|thank you|uh+|um+|wait(?: a sec(?:ond)?)?|hold on(?: a sec(?:ond)?)?)$/;
+const CHECK_IN = /^(?:(?:hey|hello|hi) )?(?:(?:hi|hey|hello)(?: there)?|(?:are )?you (?:still )?there|(?:can you )?hear me|what(?:'s| is) (?:going on|happening|up)|how(?:'s| is) it going|any updates?|status(?: update)?|still working|ok(?:ay)?|cool|got it|thanks?|thank you|uh+|um+|wait(?: a sec(?:ond)?)?|hold on(?: a sec(?:ond)?)?)$/;
 const STOP = /^(?:hold on )?(?:please )?(?:stop|cancel)(?: that| it)?(?: please)?$/;
 function utterance(text: string): string {
   return text.toLowerCase().replaceAll("’", "'").replace(/[.,!?…\s]+/g, " ").trim();
@@ -136,7 +136,7 @@ type Transport<TRuntime> = {
 type VoiceSession<TRuntime> = {
   token: string;
   voiceSessionId: string;
-  lastStopAt: number | null;
+  lastStop: { at: number; turnId: string | null } | null;
   mode: "native" | "host";
   /** Null while the session is still starting. */
   transport: Transport<TRuntime> | null;
@@ -197,22 +197,6 @@ export function createCodexVoiceSessions<
       }
     }
     return text || "Codex voice failed.";
-  };
-
-  const summarizeParams = (params: Record<string, unknown>): Record<string, unknown> => {
-    const summary: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(params)) {
-      if (key === "threadId") continue;
-      if (key === "sdp" && typeof value === "string") {
-        summary.sdpBytes = value.length;
-      } else if (key === "audio") {
-        summary.audio = "[omitted]";
-      } else {
-        const text = typeof value === "string" ? value : JSON.stringify(value);
-        summary[key] = text && text.length > 400 ? `${text.slice(0, 400)}…` : value;
-      }
-    }
-    return summary;
   };
 
   /**
@@ -398,8 +382,11 @@ export function createCodexVoiceSessions<
   const handleStop = (chat: TChat, session: VoiceSession<TRuntime>, text: string): boolean => {
     if (!STOP.test(utterance(text))) return false;
     const now = Date.now();
-    if (session.lastStopAt != null && now - session.lastStopAt < 3_000) return true;
-    session.lastStopAt = now;
+    const turnId = session.transport?.runtime?.activeTurnId ?? null;
+    const previous = session.lastStop;
+    if (previous && now - previous.at < 3_000 && (!turnId || previous.turnId === turnId)) return true;
+    const stop = { at: now, turnId };
+    session.lastStop = stop;
     if (!isWorking(chat, session)) {
       session.narration.reply("Nothing is running right now.");
       return true;
@@ -409,7 +396,8 @@ export function createCodexVoiceSessions<
     session.narration.endTurn();
     session.narration.reply("Stopping the agent.");
     void interrupt.catch((error) => {
-      session.lastStopAt = null;
+      if (session.lastStop !== stop) return;
+      session.lastStop = null;
       logger.warn("agent_chat.codex_voice_interrupt_failed", { sessionId, error: String(error) });
       session.narration.reply("I couldn't stop the agent. Use Stop in chat.");
     });
@@ -467,11 +455,12 @@ export function createCodexVoiceSessions<
         sessionId,
         method,
         active: Boolean(session),
-        ...summarizeParams(params),
+        sdpBytes: typeof params.sdp === "string" ? params.sdp.length : undefined,
       });
     }
     if (!session?.startSent || (params.threadId && params.threadId !== session.transport?.threadId)) return;
     const item = params.item && typeof params.item === "object" ? params.item as Record<string, unknown> : null;
+    if (session.realtimeSessionId && item?.realtimeSessionId && item.realtimeSessionId !== session.realtimeSessionId) return;
     switch (method) {
       case "thread/realtime/sdp": {
         const sdp = typeof params.sdp === "string" ? params.sdp : "";
@@ -520,6 +509,20 @@ export function createCodexVoiceSessions<
       }
       case "thread/realtime/item/completed": {
         if (session.mode === "host") return;
+        // Native Codex can already have accepted an accidental handoff by
+        // the time the client hears it. Cancel only the exact new control
+        // turn from the timeline, never the work a check-in steered into.
+        if (item?.type === "turnInputAccepted" && item.mode === "start"
+          && typeof item.turnId === "string" && typeof item.input === "string") {
+          const input = utterance(item.input);
+          const transport = session.transport;
+          if (transport && item.turnId !== session.lastStop?.turnId && (CHECK_IN.test(input) || STOP.test(input))) {
+            if (STOP.test(input)) session.lastStop = { turnId: item.turnId, at: Date.now() };
+            void transport.request("turn/interrupt", { threadId: transport.threadId, turnId: item.turnId })
+              .catch((error) => logger.warn("agent_chat.codex_voice_control_turn_failed", { sessionId, error: String(error) }));
+          }
+          return;
+        }
         if (item?.type !== "transcriptSegment" || typeof item.id !== "string") return;
         const role = item.role === "user" ? "user" : "assistant";
         const text = typeof item.text === "string" ? item.text.trim() : "";
@@ -715,7 +718,7 @@ export function createCodexVoiceSessions<
     const session: VoiceSession<TRuntime> = {
       token: randomUUID(),
       voiceSessionId: randomUUID(),
-      lastStopAt: null,
+      lastStop: null,
       mode: chat.session.provider === "codex" ? "native" : "host",
       transport: null,
       startedAt: Date.now(),
@@ -784,7 +787,9 @@ export function createCodexVoiceSessions<
         ? await nativeTransport(chat)
         : await hostTransport(chat, session);
       if (session.finished) {
-        transport.release(true);
+        // Only a private host needs disposal. A late thread-wide stop on
+        // a shared native runtime can hang up the replacement call.
+        transport.release(transport.kind === "host" || !sessions.has(chat.session.id));
         throw stopped();
       }
       session.transport = transport;
@@ -864,7 +869,7 @@ export function createCodexVoiceSessions<
           || !/unknown field|unexpected field|unsupported|not supported|invalid params/i.test(message)
           || !/prompt|voiceSessionId|flushTranscriptTailOnSessionEnd|realtime(?:Start|End)Instructions/i.test(message)) throw error;
         logger.warn("agent_chat.codex_voice_start_compat", { sessionId: chat.session.id });
-        await transport.request("thread/realtime/start", /prompt/i.test(message) ? { ...params, ...modern } : params);
+        await transport.request("thread/realtime/start", params);
       }
       const answerSdp = await answer;
       if (session.finished) throw stopped();

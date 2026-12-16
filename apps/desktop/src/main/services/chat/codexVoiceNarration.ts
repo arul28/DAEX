@@ -186,7 +186,11 @@ function describeProgress(event: AgentChatEvent): string | null {
     case "error":
       return "The agent reported an error";
     case "activity":
-      return event.detail?.trim() || event.activity.replaceAll("_", " ");
+      // Command, read and tool details can be raw arguments. Only explicitly
+      // public activity labels belong on the voice connection.
+      if (event.activity === "running_command") return "Running a command";
+      if (event.showDetail && event.detail?.trim()) return event.detail.trim();
+      return event.activity.replaceAll("_", " ");
     case "plan":
       return event.steps.find((step) => step.status === "in_progress")?.text ?? null;
     case "approval_request":

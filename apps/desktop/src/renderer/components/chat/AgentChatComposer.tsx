@@ -3985,9 +3985,11 @@ function AgentChatComposerImpl({
   const chatRuntimePinRef = useRef(chatRuntimePin);
   chatRuntimePinRef.current = chatRuntimePin;
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
-  const codexAuth = useProviderAuthStatus({ runtimePin: chatRuntimePin }).status.openai;
+  const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
+  const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !!voicePin && codexVoicePreferences.enabled }).status.openai;
   const codexVoiceOffered = Boolean(
     sessionId
+    && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
     && !isWebClientMode()
     && codexVoicePreferences.enabled
