@@ -2,7 +2,7 @@
  * A popped-out chat's own window. The window has no frame: the header moves it,
  * and one line at the top takes the colour of what the Scout does on the screen.
  */
-html:has(.ade-popout), body:has(.ade-popout) { overflow: hidden; background: var(--chat-canvas-bg); }
+html:has(.ade-popout), body:has(.ade-popout), #root:has(.ade-popout) { height: 100%; overflow: hidden; background: var(--chat-canvas-bg); }
 
 .ade-popout {
   position: relative;
