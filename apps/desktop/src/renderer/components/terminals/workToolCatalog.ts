@@ -93,6 +93,12 @@ export function toolDeviceKind(tool: WorkSidebarTab | null): DeviceKind | null {
  */
 export type OpenedDevice = { kind: DeviceKind; use: SessionToolUse | null };
 
+/**
+ * The tool that the pane shows. `machineKey` is the other machine its device
+ * is on, null for the chat's own, and undefined while that is not known.
+ */
+export type ShownWorkTool = { sessionId: string; tool: WorkSidebarTab; machineKey: string | null | undefined };
+
 /** The other machine that an opened device is on, or null for the chat's own. */
 export function openedDeviceMachine({ use }: OpenedDevice, machines: readonly ToolMachine[]): ToolMachine | null {
   if (!use?.machineKey) return null;

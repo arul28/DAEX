@@ -2,7 +2,7 @@ import { connect as netConnect, createServer, type Server, type Socket } from "n
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { MAC_DESKTOP_STREAM_PATH } from "../../../shared/types/macDesktop";
-import { MAC_DESKTOP_INPUT_PATH } from "./macDesktopStreamServer";
+import { MAC_DESKTOP_INPUT_PATH, MAC_DESKTOP_STREAM_OWNER_PARAM } from "./macDesktopStreamServer";
 import {
   VIDEO_RECORD_TYPE_ACCESS_UNIT,
   VIDEO_RECORD_TYPE_CONFIG,
@@ -63,6 +63,12 @@ async function startUpstream(payload: Buffer): Promise<{ port: number; close: ()
     server,
   };
 }
+
+const ownerUrl = (url: string, ownerId: string): string => {
+  const parsed = new URL(url);
+  parsed.searchParams.set(MAC_DESKTOP_STREAM_OWNER_PARAM, ownerId);
+  return parsed.toString();
+};
 
 describe("macDesktopStreamServer", () => {
   const cleanups: Array<() => void> = [];
@@ -371,7 +377,7 @@ describe("macDesktopStreamServer", () => {
 
     // Attach one remote viewer and apply its rate cap -> cap takes effect.
     const remoteAbort = new AbortController();
-    const remoteResp = await fetch(transport.url, { signal: remoteAbort.signal });
+    const remoteResp = await fetch(ownerUrl(transport.url, "viewer-a"), { signal: remoteAbort.signal });
     await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(1));
     server.setRemoteRateCap("lane-1", "viewer-a", { fps: 15, bitrateKbps: 520 });
     expect(applied.at(-1)).toEqual({ fps: 15, bitrateKbps: 520 });
@@ -427,7 +433,7 @@ describe("macDesktopStreamServer", () => {
 
     // Attach 1 remote viewer (capped) + 1 local viewer (uncapped).
     const remoteAbort = new AbortController();
-    const remoteResp = await fetch(transport.url, { signal: remoteAbort.signal });
+    const remoteResp = await fetch(ownerUrl(transport.url, "viewer-remote"), { signal: remoteAbort.signal });
     const localAbort = new AbortController();
     const localResp = await fetch(transport.url, { signal: localAbort.signal });
     await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(2));
@@ -511,7 +517,7 @@ describe("macDesktopStreamServer", () => {
     // Attach 1 remote viewer; hold the async 520k cap in flight while an uncapped
     // local viewer attaches so the server must apply the reset strictly after cap settles.
     const remoteAbort = new AbortController();
-    const remoteResp = await fetch(transport.url, { signal: remoteAbort.signal });
+    const remoteResp = await fetch(ownerUrl(transport.url, "viewer-a"), { signal: remoteAbort.signal });
     await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(1));
     holdFirstCap = true;
     server.setRemoteRateCap("lane-1", "viewer-a", { fps: 15, bitrateKbps: 520 });
@@ -562,6 +568,102 @@ describe("macDesktopStreamServer", () => {
 
     remoteAbort.abort();
     await remoteResp.body?.cancel().catch(() => {});
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(0));
+  });
+
+  it("matches remote rate caps to attached owners so departed or unattached caps never slow local viewers or suppress backoff", async () => {
+    let clockMs = 10_000;
+    const upstreamSockets: Socket[] = [];
+    const upstream = await startUpstream(driverConfigRecord("avc1.640032"));
+    upstream.server.on("connection", (socket) => { upstreamSockets.push(socket); });
+    cleanups.push(upstream.close);
+
+    let lastProbeClosed: Promise<void> = Promise.resolve();
+    const connectUpstream = vi.fn((port: number) => {
+      const sock = netConnect({ host: "127.0.0.1", port });
+      lastProbeClosed = new Promise<void>((resolve) => sock.once("close", () => resolve()));
+      return sock;
+    });
+    const applied: Array<{ fps: number; bitrateKbps?: number | null }> = [];
+    const server = createMacDesktopStreamServer({
+      logger,
+      now: () => clockMs,
+      connectUpstream,
+      setRate: ({ fps, bitrateKbps }) => {
+        applied.push({ fps, ...(bitrateKbps !== undefined ? { bitrateKbps } : {}) });
+      },
+    });
+    cleanups.push(() => server.dispose());
+    const transport = await server.start({ laneId: "lane-1", sourcePort: upstream.port, fps: 30, idleFps: 2 });
+
+    // Local viewer attaches alone; an unattached remote cap must not slow it down.
+    const localAbort = new AbortController();
+    const localResp = await fetch(transport.url, { signal: localAbort.signal });
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(1));
+    await vi.waitFor(() => expect(upstreamSockets.length).toBe(1));
+    server.setRemoteRateCap("lane-1", "viewer-unattached", { fps: 8, bitrateKbps: 250 });
+    expect(applied).toEqual([]);
+    expect(server.metrics("lane-1")?.fps).toBe(30);
+
+    // Remote viewer attaches and sets a cap while the local viewer is present.
+    const remoteAbort = new AbortController();
+    const remoteResp = await fetch(ownerUrl(transport.url, "viewer-remote"), { signal: remoteAbort.signal });
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(2));
+    await vi.waitFor(() => expect(upstreamSockets.length).toBeGreaterThanOrEqual(2));
+    server.setRemoteRateCap("lane-1", "viewer-remote", { fps: 12, bitrateKbps: 400 });
+    expect(applied).toEqual([]);
+
+    // Remote viewer's upstream socket closes BEFORE its subscription clears the cap.
+    // The remaining local viewer must stay at 30 fps (no intervening rate drop)
+    // and keyframe probe backoff must remain active for the uncapped local viewer.
+    const remoteUpstream = upstreamSockets[1]!;
+    remoteUpstream.destroy();
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(1));
+    expect(applied).toEqual([]);
+    expect(server.metrics("lane-1")?.fps).toBe(30);
+
+    const beforeFirstProbe = connectUpstream.mock.calls.length;
+    server.requestKeyframe("lane-1");
+    expect(connectUpstream).toHaveBeenCalledTimes(beforeFirstProbe + 1);
+    await lastProbeClosed;
+    clockMs += 1_000;
+    server.requestKeyframe("lane-1");
+    expect(connectUpstream).toHaveBeenCalledTimes(beforeFirstProbe + 2);
+    await lastProbeClosed;
+    // Backoff step increased to 2s because the local viewer is uncapped.
+    clockMs += 1_000;
+    server.requestKeyframe("lane-1");
+    expect(connectUpstream).toHaveBeenCalledTimes(beforeFirstProbe + 2);
+
+    // Two capped remote viewers (local leaves): when the slower one's upstream closes,
+    // the lane immediately steps up to the remaining attached viewer's cap.
+    localAbort.abort();
+    await localResp.body?.cancel().catch(() => {});
+    await remoteResp.body?.cancel().catch(() => {});
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(0));
+    server.setRemoteRateCap("lane-1", "viewer-unattached", null);
+
+    const countBeforeA = upstreamSockets.length;
+    const aAbort = new AbortController();
+    const aResp = await fetch(ownerUrl(transport.url, "viewer-a"), { signal: aAbort.signal });
+    await vi.waitFor(() => expect(upstreamSockets.length).toBe(countBeforeA + 1));
+    const bAbort = new AbortController();
+    const bResp = await fetch(ownerUrl(transport.url, "viewer-b"), { signal: bAbort.signal });
+    await vi.waitFor(() => expect(upstreamSockets.length).toBe(countBeforeA + 2));
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(2));
+    const bUpstream = upstreamSockets[countBeforeA + 1]!;
+    server.setRemoteRateCap("lane-1", "viewer-a", { fps: 15, bitrateKbps: 520 });
+    server.setRemoteRateCap("lane-1", "viewer-b", { fps: 8, bitrateKbps: 250 });
+    expect(applied.at(-1)).toEqual({ fps: 8, bitrateKbps: 250 });
+
+    bUpstream.destroy();
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(1));
+    expect(applied.at(-1)).toEqual({ fps: 15, bitrateKbps: 520 });
+
+    aAbort.abort();
+    bAbort.abort();
+    await aResp.body?.cancel().catch(() => {});
+    await bResp.body?.cancel().catch(() => {});
     await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(0));
   });
 

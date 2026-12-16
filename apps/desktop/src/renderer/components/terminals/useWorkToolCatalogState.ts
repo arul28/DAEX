@@ -38,10 +38,12 @@ export function useWorkToolCatalogState(args: {
   session: TerminalSessionSummary | null;
   /** The device the person opened from a grid tile: shown over every choice below. */
   openedDevice: OpenedDevice | null;
-  /** The person picked a machine here, so the opened device no longer applies. */
-  onOpenedDeviceReplaced?: () => void;
+  /** A machine picked here took effect, so `device` no longer applies. A refused pick keeps it. */
+  onOpenedDeviceReplaced?: (device: OpenedDevice) => void;
 }) {
   const { sessionId, chatPin, active, machines, session, openedDevice, onOpenedDeviceReplaced } = args;
+  const openedDeviceRef = useRef(openedDevice);
+  openedDeviceRef.current = openedDevice;
   const deviceSources = useChatDeviceSources(sessionId, chatPin, active);
   const chatPinKey = chatPin?.key ?? null;
   const chatPinRef = useRef(chatPin);
@@ -113,15 +115,16 @@ export function useWorkToolCatalogState(args: {
   // the tile shows. A view-only pick changes this panel alone.
   const chooseDeviceMachine = useCallback((kind: DeviceKind, machine: ToolMachine) => {
     if (!sessionId) return;
+    // The device this pick replaces. One opened while the switch is out is newer, and stays.
+    const opened = openedDeviceRef.current?.kind === kind ? openedDeviceRef.current : null;
     if (viewOnlyRef.current) {
-      onOpenedDeviceReplaced?.();
+      if (opened) onOpenedDeviceReplaced?.(opened);
       setViewPicks((current) => ({ ...current, [kind]: machine }));
       return;
     }
     const slot = pendingSlotOf(chatPinRef.current?.key ?? null, sessionId, kind);
     if (pendingRef.current.has(slot)) return;
     pendingRef.current.add(slot);
-    onOpenedDeviceReplaced?.();
     setPendingSlots((current) => ({ ...current, [slot]: machine.key }));
     const newestUse = newestDeviceUseAt(kind, activeRemoteUsesRef.current);
     setPickedHere((current) => {
@@ -136,6 +139,8 @@ export function useWorkToolCatalogState(args: {
       kind,
       machine: machine.isCloudIphone ? "cloud" : machine.isChat ? null : { key: machine.key, name: machine.name },
     }).then((kept) => {
+      // An unkept cloud iPhone still shows here (`unkeptCloudPicks`).
+      if (opened && (kept || machine.isCloudIphone)) onOpenedDeviceReplaced?.(opened);
       if (kept && kind === "ios") {
         const prefValue = machine.isCloudIphone
           ? "cloud-iphone"

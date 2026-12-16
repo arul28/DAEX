@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useRef, useSyncExternalStore, type ReactNode } from "react";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
+import { sameMachineKey } from "../../../shared/machineAddress";
 import { liveSessionToolUse, sessionToolUseKey, type SessionToolUse } from "../../../shared/sessionToolUse";
 import { primarySessionLabel } from "../../lib/sessions";
 import { useProjectPageShown } from "../../lib/projectPageShown";
@@ -8,7 +9,7 @@ import { useAppStore, type WorkSidebarTab } from "../../state/appStore";
 import { getMacDesktopFrame, subscribeMacDesktopFrame, type MacDesktopFrame } from "../chat/macDesktopFrameStore";
 import { macDesktopStatusKey, useMacDesktopStatusEntry } from "../chat/macDesktopStatusStore";
 import { sessionToolUseLabel, ToolGlyph, toolTab } from "./SessionToolUseMarks";
-import { toolDeviceKind, type OpenedDevice } from "./workToolCatalog";
+import { toolDeviceKind, type ShownWorkTool } from "./workToolCatalog";
 import { desktopToolProductName, hostDesktopTool, isDesktopWorkTool } from "./workTools";
 
 /**
@@ -35,34 +36,16 @@ export type OpenWorkGridTool = (session: TerminalSessionSummary, tool: WorkSideb
  * The tool that the pane beside the grid shows, and the session it shows it
  * for. A context, so that a change renders the strips and not the grid with
  * every chat in it. Null while the pane is closed, and in the Focus grid,
- * which has no pane. `openedDevice` names the machine while the pane shows a
- * device that a tile opened; else the pane's own choice decides the machine.
+ * which has no pane.
  */
-export const WorkGridPaneToolContext = createContext<{
-  sessionId: string;
-  tool: WorkSidebarTab;
-  openedDevice: OpenedDevice | null;
-} | null>(null);
+export const WorkGridPaneToolContext = createContext<ShownWorkTool | null>(null);
 
-type TileScreen = { use: SessionToolUse; tab: WorkSidebarTab };
-
-/**
- * The screen that the pane shows now, so its button is not drawn. When two
- * machines have the tool and the pane's machine is not known, that is none:
- * a button too many is better than a screen that cannot be opened.
- */
-function screenInPane(
-  screens: readonly TileScreen[],
-  pane: { tool: WorkSidebarTab; openedDevice: OpenedDevice | null } | null,
-): TileScreen | null {
-  if (!pane) return null;
-  const opened = pane.openedDevice;
-  if (opened) {
-    return screens.find(({ use, tab }) => toolDeviceKind(tab) === opened.kind
-      && (use.machineKey ?? null) === (opened.use?.machineKey ?? null)) ?? null;
-  }
-  const same = screens.filter(({ tab }) => tab === pane.tool);
-  return same.length === 1 ? same[0]! : null;
+/** Whether the pane shows this use's screen: the same device on the same machine, and that machine is known. */
+function isShownInPane(use: SessionToolUse, tab: WorkSidebarTab, pane: ShownWorkTool | null): boolean {
+  if (!pane || pane.machineKey === undefined) return false;
+  const kind = toolDeviceKind(tab);
+  if (kind ? toolDeviceKind(pane.tool) !== kind : pane.tool !== tab) return false;
+  return use.machineKey ? sameMachineKey(use.machineKey, pane.machineKey) : pane.machineKey === null;
 }
 
 /**
@@ -150,11 +133,8 @@ function TileScreens({
   // The picture is of the lane's own desktop, so a desktop on another machine
   // never takes it.
   const ownDesktop = screens.find(({ use }) => use.tool === "desktop" && !use.machineKey);
-  const inPane = screenInPane(screens, pane);
-  const shown = screens.filter((screen) => screen !== inPane);
-  // With no `ownDesktop`, a desktop in `screens` is on another machine.
-  const ownDesktopInPane = pane != null && isDesktopWorkTool(pane.tool)
-    && (pane.openedDevice ? !pane.openedDevice.use?.machineKey : !screens.some(({ tab }) => isDesktopWorkTool(tab)));
+  const shown = screens.filter(({ use, tab }) => !isShownInPane(use, tab, pane));
+  const ownDesktopInPane = pane != null && isDesktopWorkTool(pane.tool) && pane.machineKey === null;
   const title = primarySessionLabel(session);
   // The lane's desktop when this session does not use it now: its last picture.
   const pictureOnly = picture && desktop?.display && !ownDesktop && !ownDesktopInPane

@@ -140,9 +140,12 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
     const dt = at - busyAnchorAt;
     if (dt < THROUGHPUT_SAMPLE_MIN_MS || busyAckedBytes < THROUGHPUT_SAMPLE_MIN_BYTES) return;
     const sampleKbps = (busyAckedBytes * 8) / dt;
-    estimatedKbps = estimatedKbps == null
-      ? sampleKbps
-      : estimatedKbps * 0.6 + sampleKbps * 0.4;
+    const isFresh = estimatedKbps != null
+      && estimatedAt != null
+      && at - estimatedAt <= THROUGHPUT_ESTIMATE_MAX_AGE_MS;
+    estimatedKbps = isFresh
+      ? estimatedKbps! * 0.6 + sampleKbps * 0.4
+      : sampleKbps;
     estimatedAt = at;
     busyAnchorAt = at;
     busyAckedBytes = 0;
@@ -315,8 +318,10 @@ export function createAppleStreamBitrateAdapter(deps: {
 }): AppleStreamBitrateAdapter {
   /** Last cap confirmed by the helper below the configured ceiling; null when untouched. */
   let confirmedAdaptiveKbps: number | null = null;
-  /** In-flight cap request awaiting helper confirmation, or null when idle. */
-  let pendingRequest: { generation: number; kbps: number | null; raised: boolean } | null = null;
+  /** Single in-flight cap RPC awaiting helper settlement, or null when idle. */
+  let inFlightRequest: { generation: number; kbps: number | null; raised: boolean } | null = null;
+  /** Latest queued cap target (including restore as `kbps: null`) waiting on `inFlightRequest`. */
+  let queuedRequest: { kbps: number | null; raised: boolean } | null = null;
   let nextGeneration = 0;
   let lastStallAt: number | null = null;
   let lastChangeAt: number | null = null;
@@ -327,18 +332,37 @@ export function createAppleStreamBitrateAdapter(deps: {
   /** Most recent throughput-derived sustainable cap, if any. */
   let knownThroughputCapKbps: number | null = null;
 
-  const activeAdaptiveKbps = (): number | null =>
-    pendingRequest !== null ? pendingRequest.kbps : confirmedAdaptiveKbps;
+  const activeAdaptiveKbps = (): number | null => {
+    if (queuedRequest !== null) return queuedRequest.kbps;
+    if (inFlightRequest !== null) return inFlightRequest.kbps;
+    return confirmedAdaptiveKbps;
+  };
 
-  const set = (kbps: number | null, raised = false): void => {
+  const dispatch = (kbps: number | null, raised = false): void => {
+    if (inFlightRequest !== null) {
+      // Serialize helper cap RPCs: keep only the latest target (including restore)
+      // so an in-flight lower cap cannot be forgotten or raced by a newer request.
+      queuedRequest = { kbps, raised };
+      lastChangeAt = deps.now();
+      lastChangeWasRaise = raised;
+      return;
+    }
+    if (kbps === confirmedAdaptiveKbps) return;
     const target = kbps ?? deps.ceilingKbps();
     if (target == null) return;
     nextGeneration += 1;
     const generation = nextGeneration;
-    pendingRequest = { generation, kbps, raised };
+    inFlightRequest = { generation, kbps, raised };
     lastChangeAt = deps.now();
     lastChangeWasRaise = raised;
     deps.apply(target, generation);
+  };
+
+  const flushQueued = (): void => {
+    if (inFlightRequest !== null || queuedRequest === null) return;
+    const next = queuedRequest;
+    queuedRequest = null;
+    dispatch(next.kbps, next.raised);
   };
 
   const targetFromThroughput = (estimatedKbps: number | null | undefined): number | null => {
@@ -369,7 +393,7 @@ export function createAppleStreamBitrateAdapter(deps: {
       if (throughputTarget != null && throughputTarget >= current) return;
       const multiplicative = Math.max(APPLE_STREAM_MIN_ADAPTIVE_KBPS, Math.round(current * 0.6));
       const next = throughputTarget != null ? Math.min(multiplicative, throughputTarget) : multiplicative;
-      if (next < current) set(next, false);
+      if (next < current) dispatch(next, false);
     },
 
     adaptToThroughput(estimatedKbps) {
@@ -383,25 +407,26 @@ export function createAppleStreamBitrateAdapter(deps: {
       // sustainable throughput target (avoids unnecessary encoder rebuilds).
       if (throughputTarget >= Math.round(current * 0.85)) return false;
       lastStallAt = deps.now();
-      set(throughputTarget, false);
+      dispatch(throughputTarget, false);
       return true;
     },
 
     confirmApplied(generation) {
-      if (pendingRequest == null || pendingRequest.generation !== generation) return;
-      confirmedAdaptiveKbps = pendingRequest.kbps;
-      lastChangeWasRaise = pendingRequest.raised;
-      pendingRequest = null;
+      if (inFlightRequest == null || inFlightRequest.generation !== generation) return;
+      confirmedAdaptiveKbps = inFlightRequest.kbps;
+      inFlightRequest = null;
+      flushQueued();
     },
 
     rejectApplied(generation) {
-      if (pendingRequest == null || pendingRequest.generation !== generation) return;
-      pendingRequest = null;
+      if (inFlightRequest == null || inFlightRequest.generation !== generation) return;
+      inFlightRequest = null;
       lastChangeWasRaise = false;
+      flushQueued();
     },
 
     maybeRaise() {
-      if (pendingRequest != null || confirmedAdaptiveKbps == null) return;
+      if (inFlightRequest != null || queuedRequest != null || confirmedAdaptiveKbps == null) return;
       const at = deps.now();
       if (lastStallAt != null && at - lastStallAt < raiseQuietMs) return;
       if (lastChangeAt != null && at - lastChangeAt < BITRATE_RAISE_INTERVAL_MS) return;
@@ -414,9 +439,9 @@ export function createAppleStreamBitrateAdapter(deps: {
       if (next >= ceiling) {
         raiseQuietMs = BITRATE_RAISE_QUIET_MS;
         knownThroughputCapKbps = null;
-        set(null, true);
+        dispatch(null, true);
       } else {
-        set(next, true);
+        dispatch(next, true);
       }
     },
 
@@ -424,13 +449,14 @@ export function createAppleStreamBitrateAdapter(deps: {
       if (activeAdaptiveKbps() != null) {
         raiseQuietMs = BITRATE_RAISE_QUIET_MS;
         knownThroughputCapKbps = null;
-        set(null, false);
+        dispatch(null, false);
       }
     },
 
     forget() {
       confirmedAdaptiveKbps = null;
-      pendingRequest = null;
+      inFlightRequest = null;
+      queuedRequest = null;
       nextGeneration += 1;
       lastStallAt = null;
       lastChangeAt = null;

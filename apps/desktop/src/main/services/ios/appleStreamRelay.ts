@@ -242,7 +242,6 @@ type LaneStream = {
   keyframeRecord: AppleStreamRecord | null;
   /** Incremented whenever upstream delivers a keyframe; cancels cap recovery fallback. */
   keyframeSeq: number;
-  recoveryCapPending: { generation: number; keyframeSeqAtRequest: number } | null;
   capKeyframeFallbackTimer: ReturnType<typeof setTimeout> | null;
   buffer: Uint8Array;
   lastKeyframeRequestAt: number;
@@ -356,7 +355,6 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       configRecord: null,
       keyframeRecord: null,
       keyframeSeq: 0,
-      recoveryCapPending: null,
       capKeyframeFallbackTimer: null,
       buffer: new Uint8Array(0),
       lastKeyframeRequestAt: 0,
@@ -410,6 +408,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       return;
     }
     stream.lastKeyframeRequestAt = at;
+    clearCapKeyframeFallback(stream);
     let probe: AppleStreamUpstream;
     try {
       probe = connect(source);
@@ -442,7 +441,6 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
   };
 
   const clearCapKeyframeFallback = (stream: LaneStream): void => {
-    stream.recoveryCapPending = null;
     if (stream.capKeyframeFallbackTimer) {
       clearTimeout(stream.capKeyframeFallbackTimer);
       stream.capKeyframeFallbackTimer = null;
@@ -481,14 +479,8 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
    * up: a cap sent to a capture the relay is closing could start a new one.
    */
   const applyBitrateCap = (stream: LaneStream, kbps: number, generation: number): void => {
-    if (stream.recoveryCapPending && stream.recoveryCapPending.generation === 0) {
-      stream.recoveryCapPending.generation = generation;
-    }
     if (!deps.applyBitrateCap || !stream.upstream || disposed) {
       stream.bitrate.rejectApplied(generation);
-      if (stream.recoveryCapPending?.generation === generation) {
-        stream.recoveryCapPending = null;
-      }
       return;
     }
     const upstreamAtRequest = stream.upstream;
@@ -504,20 +496,10 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
           && (result as { running?: unknown }).running === false);
       if (explicitNoOp) {
         stream.bitrate.rejectApplied(generation);
-        if (stream.recoveryCapPending?.generation === generation) {
-          stream.recoveryCapPending = null;
-          if (anyViewerWantsKeyframe(stream)) requestKeyframe(stream);
-        }
+        if (anyViewerWantsKeyframe(stream)) requestKeyframe(stream);
         return;
       }
       stream.bitrate.confirmApplied(generation);
-      if (stream.recoveryCapPending?.generation === generation) {
-        const { keyframeSeqAtRequest } = stream.recoveryCapPending;
-        stream.recoveryCapPending = null;
-        if (stream.keyframeSeq === keyframeSeqAtRequest && anyViewerWantsKeyframe(stream)) {
-          scheduleCapKeyframeFallback(stream, upstreamAtRequest, keyframeSeqAtRequest);
-        }
-      }
     };
 
     const onFailed = (error: unknown): void => {
@@ -527,9 +509,6 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       });
       if (disposed || stream.upstream !== upstreamAtRequest) return;
       stream.bitrate.rejectApplied(generation);
-      if (stream.recoveryCapPending?.generation === generation) {
-        stream.recoveryCapPending = null;
-      }
       // A failed cap rebuild did not emit an IDR: fall back to a keyframe probe
       // if any viewer is still waiting to resume.
       if (anyViewerWantsKeyframe(stream) || anyViewerSkipping(stream)) requestKeyframe(stream);
@@ -573,16 +552,32 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     // the lane's cap is still well above it, align the cap directly: rebuilding
     // the encoder at the sustainable bitrate emits a fresh keyframe at the new
     // rate instead of sending an oversized keyframe that stalls again.
-    // Arm recovery fallback BEFORE `adaptToThroughput` so synchronous success,
-    // no-op, or thrown failure inside `applyBitrateCap` still sees it.
-    stream.recoveryCapPending = {
-      generation: 0,
-      keyframeSeqAtRequest: stream.keyframeSeq,
-    };
+    const upstreamAtRequest = stream.upstream;
+    const keyframeSeqAtRequest = stream.keyframeSeq;
     if (stream.bitrate.adaptToThroughput(viewer.pacer.estimatedKbps)) {
+      // Arm the short keyframe fallback immediately without waiting on any
+      // pending or queued cap RPC; an observed IDR or teardown cancels it.
+      if (
+        upstreamAtRequest
+        && stream.upstream === upstreamAtRequest
+        && stream.keyframeSeq === keyframeSeqAtRequest
+        && !stream.keyframeProbe
+        && !stream.capKeyframeFallbackTimer
+        && anyViewerWantsKeyframe(stream)
+      ) {
+        const remainingCooldownMs = Math.max(
+          0,
+          KEYFRAME_REQUEST_MIN_INTERVAL_MS - (now() - stream.lastKeyframeRequestAt),
+        );
+        scheduleCapKeyframeFallback(
+          stream,
+          upstreamAtRequest,
+          keyframeSeqAtRequest,
+          Math.max(CAP_KEYFRAME_FALLBACK_MS, remainingCooldownMs),
+        );
+      }
       return;
     }
-    stream.recoveryCapPending = null;
     requestKeyframe(stream);
   };
 

@@ -45,6 +45,7 @@ import type {
 } from "../../../shared/types/sync";
 import type { Logger } from "../logging/logger";
 import { createVideoRecordSplitter, VideoRecordFramingError } from "../media/videoRecords";
+import { MAC_DESKTOP_STREAM_OWNER_PARAM } from "./macDesktopStreamServer";
 import {
   createMacDesktopSyncStreamPacer,
   estimateMacDesktopRecordWireBytes,
@@ -242,6 +243,14 @@ type Subscription = {
  */
 function subscriptionKey(connectionId: string, subscriptionId: string): string {
   return `${connectionId}\u0000${subscriptionId}`;
+}
+
+function appendStreamReaderOwner(rawUrl: string, ownerId: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.set(MAC_DESKTOP_STREAM_OWNER_PARAM, ownerId);
+    return parsed.toString();
+  } catch { return rawUrl; }
 }
 
 export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
@@ -778,6 +787,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       }
       noteActivity(laneId, true);
       const acknowledgements = args.acknowledgements === true;
+      const readerUrl = appendStreamReaderOwner(started.url, key);
       const subscription: Subscription = {
         key,
         subscriptionId,
@@ -785,7 +795,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
         connectionId: args.connectionId,
         viewerLabel: args.viewerLabel?.trim() || null,
         sink,
-        url: started.url,
+        url: readerUrl,
         result,
         reader: null,
         splitter: createVideoRecordSplitter(),
@@ -828,22 +838,15 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
       };
       subscriptions.set(key, subscription);
       if (acknowledgements && sink.registerAckHandler) {
-        subscription.unregisterAckHandler = sink.registerAckHandler(
-          subscriptionId,
-          (ackId) => acknowledgeSubscription(subscription, ackId),
-        );
+        subscription.unregisterAckHandler = sink.registerAckHandler(subscriptionId, (ackId) => acknowledgeSubscription(subscription, ackId));
       }
       let reader: MacDesktopSyncStreamReader;
       try {
-        reader = openReader(started.url);
+        reader = openReader(readerUrl);
       } catch (error) {
-        endSubscription(
-          subscription,
-          "error",
-          error instanceof Error ? error.message : String(error),
-          { notify: false },
-        );
-        throw error instanceof Error ? error : new Error(String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        endSubscription(subscription, "error", message, { notify: false });
+        throw error instanceof Error ? error : new Error(message);
       }
       subscription.reader = reader;
       reader.onChunk((chunk) => handleChunk(subscription, chunk));

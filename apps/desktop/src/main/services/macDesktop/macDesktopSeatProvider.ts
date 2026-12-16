@@ -143,6 +143,11 @@ export type SeatProviderWindowsHooks = {
 export type SeatProviderConfig = {
   /** Defaults to the Mac virtual display. */
   id?: DesktopSeatProviderId;
+  /**
+   * Whether the native driver applies `bitrateKbps` on `stream.setRate`.
+   * Defaults to `false` on `linux-xvfb` (FPS-only) and `true` on macOS/Windows.
+   */
+  supportsStreamBitrate?: boolean;
   /** Extra fields merged into `display.create` (Windows seat mode + consent). */
   createArgs?: (args: {
     laneId: string;
@@ -175,8 +180,11 @@ export function createSeatProvider(
   config: SeatProviderConfig = {},
 ): DesktopSeatProvider {
   const request = createSeatRequester(client);
+  const id: DesktopSeatProviderId = config.id ?? "mac-virtual-display";
+  const supportsStreamBitrate = config.supportsStreamBitrate ?? id !== "linux-xvfb";
   const provider: DesktopSeatProvider = {
-    id: config.id ?? "mac-virtual-display",
+    id,
+    supportsStreamBitrate,
 
     health: () => request(MAC_DESKTOP_DRIVER_OPS.health, {}, { timeoutMs: HEALTH_TIMEOUT_MS }),
 
@@ -322,13 +330,28 @@ export function createSeatProvider(
     },
 
     async setStreamRate(args) {
-      await request(MAC_DESKTOP_DRIVER_OPS.setStreamRate, {
+      const requestBitrate = supportsStreamBitrate
+        && args.bitrateKbps !== undefined
+        && args.bitrateKbps !== null;
+      const reply = await request(MAC_DESKTOP_DRIVER_OPS.setStreamRate, {
         laneId: args.laneId,
         fps: args.fps,
-        ...(args.bitrateKbps !== undefined && args.bitrateKbps !== null
-          ? { bitrateKbps: args.bitrateKbps }
-          : {}),
+        ...(requestBitrate ? { bitrateKbps: args.bitrateKbps } : {}),
       });
+      const fps = typeof reply.fps === "number" && Number.isFinite(reply.fps)
+        ? Math.max(1, Math.min(60, Math.round(reply.fps)))
+        : args.fps;
+      const rawBitrate = reply.bitrateKbps;
+      const bitrateApplied = requestBitrate
+        && typeof rawBitrate === "number"
+        && Number.isFinite(rawBitrate);
+      return {
+        fps,
+        bitrateApplied,
+        ...(bitrateApplied
+          ? { bitrateKbps: rawBitrate <= 0 ? null : Math.max(100, Math.min(24_000, Math.round(rawBitrate))) }
+          : {}),
+      };
     },
 
     async stopStream(args) {

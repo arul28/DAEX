@@ -23,7 +23,7 @@ import type { PressUndo } from "../../lib/pressActivation";
 import { SessionSurface, WorkViewArea } from "./WorkViewArea";
 import { WorkGridView } from "./WorkGridView";
 import { WorkGridPaneToolContext, WorkGridTile, type OpenWorkGridTool } from "./WorkGridTile";
-import { toolDeviceKind, type OpenedDevice } from "./workToolCatalog";
+import { toolDeviceKind, type OpenedDevice, type ShownWorkTool } from "./workToolCatalog";
 import { WorkFocusGridEmpty, WorkFocusRoster } from "./WorkFocusGrid";
 import { useWorkFocusGrid } from "./useWorkFocusGrid";
 import { WorkLiveCornerCard } from "../work/WorkLiveCornerCard";
@@ -1766,7 +1766,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   } | null>(null);
   // The device that the tile named, which can be on another machine than its
   // chat (`chatMachineKey`). It goes when the pane shows another tool or chat,
-  // or when the person picks a machine in the pane.
+  // or when a machine picked in the pane takes effect.
   const [gridDevice, setGridDevice] = useState<(OpenedDevice & {
     sessionId: string;
     chatMachineKey: string | null;
@@ -1793,7 +1793,10 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     if (!gridDevice || gridToolRequest) return;
     if (!openedGridDevice || gridDevice.kind !== workSidebarDeviceKind) setGridDevice(null);
   }, [gridDevice, gridToolRequest, openedGridDevice, workSidebarDeviceKind]);
-  const clearGridDevice = useCallback(() => setGridDevice(null), []);
+  // Only the device that was replaced goes: a newer click on a tile stays.
+  const clearGridDevice = useCallback((device: OpenedDevice) => {
+    setGridDevice((current) => (current === device ? null : current));
+  }, []);
   const openGridTool = useLatestCallback<OpenWorkGridTool>((session, tool, use) => {
     const pin = focusGridMode ? resolveFocusPin(session) : resolveSessionRuntimePin(session);
     // The Focus grid has no tools pane: the chat opens in the normal view.
@@ -1809,14 +1812,9 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       fromSessionId: activeWorkSession?.id ?? null,
     });
   });
-  const visibleGridTool = work.workSidebarOpen ? workSidebarTool : null;
-  const activeWorkSessionId = activeWorkSession?.id ?? null;
-  const gridPaneTool = useMemo(
-    () => (activeWorkSessionId && visibleGridTool
-      ? { sessionId: activeWorkSessionId, tool: visibleGridTool, openedDevice: openedGridDevice }
-      : null),
-    [activeWorkSessionId, openedGridDevice, visibleGridTool],
-  );
+  // What the pane says it shows, with the machine it resolved.
+  const [shownPaneTool, setShownPaneTool] = useState<ShownWorkTool | null>(null);
+  const gridPaneTool = work.workSidebarOpen ? shownPaneTool : null;
 
   const toggleWorkSidebar = useLatestCallback(() => {
     work.setWorkSidebarOpen(!work.workSidebarOpen);
@@ -2296,6 +2294,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
                   showOwner={Boolean(activeWorkSession && findGridSetForSession(work.gridSets, activeWorkSession.id))}
                   openedDevice={openedGridDevice}
                   onOpenedDeviceReplaced={clearGridDevice}
+                  onShownToolChange={setShownPaneTool}
                 />
               </motion.div>
             ) : null}

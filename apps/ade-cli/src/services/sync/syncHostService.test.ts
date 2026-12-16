@@ -8643,7 +8643,7 @@ describe("sync host handoff over a shared listener", () => {
 
       expect(primaryHandler).not.toHaveBeenCalled();
       expect(fallbackHandler).not.toHaveBeenCalled();
-      const parkedPeers = listener.takePeers();
+      const parkedPeers = [...listener.takePeers()];
       expect(parkedPeers).toHaveLength(1);
       expect(parkedPeers[0]?.bufferedMessages).toHaveLength(1);
       expect(wsDataToText(parkedPeers[0]!.bufferedMessages![0]!.data)).toBe("hello-during-handoff");
@@ -9249,9 +9249,26 @@ describe("sync host reliability guards", () => {
     });
     const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
     const releaseConnection = vi.fn();
+    const chatPath = path.join(projectRoot, "personal.chat.jsonl");
+    fs.writeFileSync(chatPath, "", "utf8");
+    let resumeRestore!: () => void;
+    const restore = new Promise<void>((resolve) => { resumeRestore = resolve; });
+    let restoring = false;
     const makeHost = (projectId: string) => createReliabilityHost(projectRoot, {
       projectId,
       sharedListener: listener,
+      personalChatScope: {
+        call: vi.fn(),
+        streamEvents: vi.fn(),
+        transcriptPath: async () => {
+          if (projectId === "project-3") {
+            restoring = true;
+            await restore;
+          }
+          return chatPath;
+        },
+        isTurnActive: async () => false,
+      },
       messageTimeoutMs: 5_000,
       macDesktopService: {} as never,
       macDesktopSyncStream: {
@@ -9266,8 +9283,12 @@ describe("sync host reliability guards", () => {
     let otherPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
     try {
       const port = await host.waitUntilListening();
-      ownerPeer = await connectPeer(port, host.getBootstrapToken(), "ios-ack-owner");
       otherPeer = await connectPeer(port, host.getBootstrapToken(), "ios-ack-other");
+      otherPeer.ws.send(encodeSyncEnvelope({
+        type: "chat_subscribe", requestId: "hold", payload: { sessionId: "personal-chat", chatScope: "personal" },
+      }));
+      await waitForEnvelope(otherPeer.envelopes, "chat_subscribe", "hold");
+      ownerPeer = await connectPeer(port, host.getBootstrapToken(), "ios-ack-owner");
 
       // Subscribe routed to another project (via remoteCommandExecutor) registers
       // its O(1) ACK handler directly on `ownerPeer`.
@@ -9289,7 +9310,20 @@ describe("sync host reliability guards", () => {
       // and its original cleanup must keep working without a new subscribe.
       await host.dispose();
       host = makeHost("project-3");
+      await vi.waitFor(() => expect(restoring).toBe(true));
+      // A ping is ordered after the receipt on this socket. Keep the first
+      // peer's chat restore blocked until the last receipt has reached the host.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 41 },
+      }));
+      const pong = new Promise<void>((resolve) => ownerPeer!.ws.once("pong", () => resolve()));
+      ownerPeer.ws.ping();
+      await pong;
+      resumeRestore();
       expect(await host.waitUntilListening()).toBe(port);
+      await vi.waitFor(() => expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 41 }]));
+      receivedAcks.length = 0;
       await vi.waitFor(() => expect(host.getPeerStates()).toHaveLength(2));
       expect(releaseConnection).not.toHaveBeenCalled();
 
@@ -9335,6 +9369,7 @@ describe("sync host reliability guards", () => {
       await vi.waitFor(() => expect(releaseConnection).toHaveBeenCalledWith(streamConnection));
       expect(releaseConnection).toHaveBeenCalledTimes(1);
     } finally {
+      resumeRestore();
       releaseBlockedCommand();
       ownerPeer?.ws.close();
       otherPeer?.ws.close();

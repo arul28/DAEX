@@ -44,7 +44,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { Bonjour as BonjourClient, Service as BonjourService } from "bonjour-service";
-import { WebSocketServer, WebSocket } from "ws";
+import { WebSocketServer, WebSocket, type RawData } from "ws";
 
 type BonjourModule = typeof import("bonjour-service");
 let bonjourModulePromise: Promise<BonjourModule> | null = null;
@@ -402,6 +402,7 @@ import {
   type SyncPeerCursorResolution,
 } from "./syncPeerCursorResolution";
 import {
+  bufferHandoffFrames,
   detachSocketForHandoff,
   SYNC_HOST_BIND_HOST,
   SYNC_HOST_BIND_LOOPBACK_ONLY,
@@ -1048,6 +1049,8 @@ type ChatScopeRequest = Pick<
 
 type PeerState = {
   ws: WebSocket;
+  /** Still parked while chat subscriptions restore. Carry through a second host swap. */
+  pendingHandoffFrames?: SyncPeerHandoffSnapshot["bufferedMessages"];
   /**
    * This socket's identity for Mac Desktop stream subscriptions. Per socket,
    * not per device: a reconnect is a new connection and must not inherit the
@@ -4115,9 +4118,11 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     remotePort: number | null,
     transportOrigin: SyncTransportOrigin,
     desktopStreams?: SyncPeerHandoffSnapshot["desktopStreams"],
+    pending?: ReturnType<typeof bufferHandoffFrames>,
   ): PeerState {
     const peer: PeerState = {
       ws,
+      pendingHandoffFrames: pending?.messages,
       macDesktopConnectionId: desktopStreams?.connectionId ?? randomUUID(),
       macDesktopStreamAckHandlers: desktopStreams?.ackHandlers ?? new Map(),
       lifecycleGeneration: 0,
@@ -4208,7 +4213,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       }
     }, authTimeoutMs);
     peer.authTimeout.unref?.();
-    ws.on("message", (raw) => {
+    const receive = (raw: RawData) => {
       peer.framesReceived += 1;
       let envelope: ParsedSyncEnvelope;
       try {
@@ -4267,7 +4272,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         return;
       }
       scheduleEnvelope(peer, envelope);
-    });
+    };
+    if (pending) pending.receive = receive;
+    else ws.on("message", receive);
     ws.on("close", (code, reason) => {
       peer.lifecycleGeneration += 1;
       // A roster socket delivered nothing; the device's cursor row and its
@@ -4443,10 +4450,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
    */
   async function adoptHandedOffPeers(): Promise<void> {
     if (!sharedListener || disposed) return;
-    const snapshots = sharedListener.takePeers();
-    if (snapshots.length === 0) return;
     const adopted: PeerState[] = [];
-    for (const snapshot of snapshots) {
+    const snapshots = sharedListener.takePeers();
+    let claimed = false;
+    while (!disposed) {
+      const next = snapshots.next();
+      if (next.done) break;
+      claimed = true;
+      const snapshot = next.value;
       const ws = snapshot.ws;
       if (ws.readyState !== WebSocket.OPEN) {
         // takePeers() already stripped the parked listeners; leave a no-op
@@ -4464,12 +4475,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       // listeners behind — this host attaches its own message/close/error
       // handlers via registerPeer.
       detachSocketForHandoff(ws);
+      // Keep messages arriving during async chat restoration behind the
+      // frames already received while parked, including the last video ACK.
+      const pending = bufferHandoffFrames(ws, snapshot.bufferedMessages);
       const peer = registerPeer(
         ws,
         sanitizeRemoteAddress(snapshot.remoteAddress),
         snapshot.remotePort,
         snapshot.transportOrigin ?? "direct",
         snapshot.desktopStreams,
+        pending,
       );
       if (snapshot.metadata && snapshot.authKind) {
         const pairingRecord = isRecordBackedSyncAuthKind(snapshot.authKind) && snapshot.pairedDeviceId
@@ -4626,10 +4641,12 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           lastKnownServerDbVersion: peer.lastKnownServerDbVersion,
         });
       }
-      for (const buffered of snapshot.bufferedMessages ?? []) {
-        ws.emit("message", buffered.data, buffered.isBinary);
+      if (!disposed && peers.has(peer)) {
+        peer.pendingHandoffFrames = undefined;
+        pending.activate();
       }
     }
+    if (!claimed || disposed) return;
     args.onStateChanged?.();
     if (adopted.length === 0) return;
     const projectCatalog = await buildProjectCatalogPayload();
@@ -10604,7 +10621,6 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         detachSharedListener = null;
         detachSharedListenerStatus?.();
         detachSharedListenerStatus = null;
-        const snapshots: SyncPeerHandoffSnapshot[] = [];
         for (const peer of peers) {
           abortPeerOperations(peer, "Sync host changed.");
           pairedChannelService.closePeer(peer.ws, "Sync host changed.", true);
@@ -10620,7 +10636,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           // No new terminal input can enter after listener detachment. Drain
           // the dedicated synchronous-input queue before exporting receipts so
           // a write and its dedupe record move to the next host atomically.
+          const pending = bufferHandoffFrames(peer.ws, peer.pendingHandoffFrames);
           await peer.terminalInputQueue.catch(() => {});
+          peer.ws.off("message", pending.onMessage);
           if (peer.ws.readyState !== WebSocket.OPEN) {
             // Not handed off — re-attach a no-op error handler so a late
             // transport error on the dying socket cannot crash the process.
@@ -10661,8 +10679,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             return scope === "foreign-project" ? [] : [{ sessionId, scope }];
           });
           const handedOffChatSessionIds = new Set(chatSubscriptions.map(({ sessionId }) => sessionId));
-          snapshots.push({
+          // Park synchronously before the next peer's terminal drain.
+          sharedListener!.depositPeers([{
             ws: peer.ws,
+            bufferedMessages: pending.messages,
             desktopStreams: {
               connectionId: peer.macDesktopConnectionId,
               ackHandlers: peer.macDesktopStreamAckHandlers,
@@ -10710,12 +10730,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             ),
             rosterSubscribed: peer.rosterSubscribed,
             productAnalyticsEnabled: peer.productAnalyticsEnabled,
-          });
+          }]);
         }
         peers.clear();
-        if (snapshots.length > 0) {
-          sharedListener!.depositPeers(snapshots);
-        }
       } else {
         await new Promise<void>((resolve) => {
           const finish = () => resolve();

@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { createServer as createNetServer, type Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -11,6 +12,10 @@ import type {
   SyncMacDesktopStreamRecordPayload,
 } from "../../../shared/types/sync";
 import { encodeVideoRecord } from "../media/videoRecords";
+import {
+  MAC_DESKTOP_STREAM_OWNER_PARAM,
+  createMacDesktopStreamServer,
+} from "./macDesktopStreamServer";
 import {
   MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS,
   MAC_DESKTOP_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH,
@@ -885,6 +890,89 @@ describe("macDesktopSyncStream", () => {
     expect(optedIn.records.at(-1)!.ackId!).toBeGreaterThan(flushedAckId);
     stream.dispose();
     expect(ackHandlers.size).toBe(0);
+  });
+
+  it("tags loopback sync readers with their subscription owner so streamServer isolates caps from local viewers", async () => {
+    const upstreamSockets: Socket[] = [];
+    const upstreamServer = createNetServer((socket) => {
+      upstreamSockets.push(socket);
+      socket.on("error", () => {});
+      socket.write(Buffer.concat([
+        Buffer.from(encodeVideoRecord(VIDEO_RECORD_TYPE_CONFIG, Buffer.from("avc1.640032", "utf8"))),
+        frameRecord(Buffer.alloc(4_000, 1), true),
+      ]));
+    });
+    await new Promise<void>((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+    const address = upstreamServer.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+
+    const applied: Array<{ fps: number; bitrateKbps?: number | null }> = [];
+    const streamServer = createMacDesktopStreamServer({
+      logger,
+      setRate: ({ fps, bitrateKbps }) => {
+        applied.push({ fps, ...(bitrateKbps !== undefined ? { bitrateKbps } : {}) });
+      },
+    });
+    let openedUrl: string | null = null;
+    const syncStream = createMacDesktopSyncStream({
+      logger,
+      startStream: async ({ laneId }) => {
+        const transport = await streamServer.start({ laneId, sourcePort: address.port, fps: 30, idleFps: 2 });
+        return { url: transport.url, width: 2560, height: 1440, codec: "avc1.640032" };
+      },
+      releaseOwner: () => {},
+      setStreamRateCap: ({ laneId, ownerId, fps, bitrateKbps }) => {
+        streamServer.setRemoteRateCap(laneId, ownerId, fps === null && bitrateKbps === null ? null : { fps, bitrateKbps });
+      },
+      openReader: (url) => {
+        openedUrl = url;
+        return openLoopbackReader(url);
+      },
+    });
+
+    const localAbort = new AbortController();
+    let localResp: Response | null = null;
+    try {
+      const sink = createSink("conn-1");
+      await syncStream.subscribe({
+        laneId: "lane-1",
+        subscriptionId: "sub-1",
+        connectionId: "conn-1",
+        sink: sink.sink,
+      });
+      expect(openedUrl).not.toBeNull();
+      expect(new URL(openedUrl!).searchParams.get(MAC_DESKTOP_STREAM_OWNER_PARAM)).toBe("conn-1\u0000sub-1");
+      await vi.waitFor(() => expect(streamServer.clientCount("lane-1")).toBe(1));
+      await vi.waitFor(() => expect(sink.records.length).toBeGreaterThanOrEqual(2));
+
+      // Congest the remote sync viewer so it installs a rate cap on the stream server.
+      sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES + 1);
+      upstreamSockets[0]!.write(frameRecord(Buffer.alloc(2_000, 2), false));
+      await vi.waitFor(() => expect(applied.length).toBeGreaterThanOrEqual(1));
+      expect(applied.at(-1)!.fps).toBeLessThan(30);
+
+      // Local viewer attaches -> uncapped rate restores immediately.
+      const transport = streamServer.getTransport("lane-1")!;
+      localResp = await fetch(transport.url, { signal: localAbort.signal });
+      await vi.waitFor(() => expect(streamServer.clientCount("lane-1")).toBe(2));
+      expect(applied.at(-1)).toEqual({ fps: 30, bitrateKbps: 0 });
+      const callsBeforeRemoteDrop = applied.length;
+
+      // Remote viewer's upstream socket closes while the local viewer stays attached:
+      // local viewer must stay at 30 fps with zero intervening rate downgrade.
+      upstreamSockets[0]!.destroy();
+      await vi.waitFor(() => expect(streamServer.clientCount("lane-1")).toBe(1));
+      await vi.waitFor(() => expect(syncStream.subscriptionCount()).toBe(0));
+      expect(applied).toHaveLength(callsBeforeRemoteDrop);
+      expect(streamServer.metrics("lane-1")?.fps).toBe(30);
+    } finally {
+      localAbort.abort();
+      await localResp?.body?.cancel().catch(() => {});
+      syncStream.dispose();
+      streamServer.dispose();
+      for (const socket of upstreamSockets) socket.destroy();
+      await new Promise<void>((resolve) => upstreamServer.close(() => resolve()));
+    }
   });
 });
 
