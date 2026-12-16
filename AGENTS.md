@@ -9,4 +9,5 @@
 - **Tests:** Default is **no new test**. Never add UI/DOM/jsdom/SwiftUI presentation, copy/formatting, trivial helper/type, mock-echo, or sleep/timer tests (CI enforces via `check-test-hygiene.mjs`). Add a test only for silent, high-impact contracts (security/privacy, data loss/sync, billing/limits, concurrency/lifecycle races, IPC/wire/OS seams, CI gates) through the public seam; delete brittle change-detector tests rather than updating them. See `.agents/skills/test/SKILL.md`.
 - **Lane context (all harnesses):** When starting a new lane or touching an unfamiliar area, run `node scripts/lane-context.mjs [keywords]` once (or `/context`) to locate only the relevant docs and perf skill; skip for narrow single-file fixes.
 - **Dev loop:** `"Run the dev loop"` means invoke `/quality`, then `/test`, then `/ship` in order; stop only for a real blocker.
+- **PostHog queries:** Run ad-hoc HogQL queries through `node scripts/posthog/query.mjs` (never raw `fetch` without `{filters}` / test-account filters); see `docs/analytics/README.md`.
 - **Subagents:** Do work yourself first; subagents are leaves ("Do not start subagents; do all the work yourself").

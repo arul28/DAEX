@@ -1,4 +1,5 @@
 import type { PendingInputRequest } from "../../desktop/src/shared/types/chat";
+import { isUserOnlyConsentCard } from "../../desktop/src/shared/types/macDesktop";
 import { readPasswordLoginRequestCard } from "../../desktop/src/shared/passwordLoginRequest";
 import { optionsForQuestion } from "../../desktop/src/shared/pendingInputAnswers";
 import { pendingInputIsAnswerable, pendingInputItemId } from "../../desktop/src/shared/pendingInputCommand";
@@ -252,6 +253,20 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
       const heading = request.title?.trim() || request.description?.trim()
         || questions[0]?.question || "Input requested";
       const description = request.description?.trim();
+      if (isUserOnlyConsentCard(request.providerMetadata)) {
+        const descNote = description && clip(description) !== clip(heading) ? `${clip(description)} ` : "";
+        items.push({
+          ...chat,
+          kind,
+          requestId,
+          text: clip(heading),
+          detail: `${descNote}Answer in ${BRAND.NAME}.`,
+          since,
+          respond: [],
+          link,
+        });
+        continue;
+      }
       items.push({
         ...chat,
         kind,
@@ -269,14 +284,15 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
     const message = asString(row.attentionMessage);
     if (itemId) {
       // The card is there but ADE could not read it (more chats than it reads
-      // inline, or a runtime that restarted under it).
+      // inline, or a runtime that restarted under it). Avoid guessing a
+      // `chat respond` command — the unread card may be user-only or approval-only.
       items.push({
         ...chat,
         kind: "question",
         requestId: itemId,
-        text: message ? clip(message) : `Waiting on an answer. See it with: daex chat pending ${sessionId} --text`,
+        text: message ? clip(message) : "Waiting on an answer.",
         since,
-        respond: [`daex chat respond ${sessionId} --item ${itemId} --text "<answer>"`],
+        respond: [`daex chat pending ${sessionId} --text`],
         link,
       });
       continue;

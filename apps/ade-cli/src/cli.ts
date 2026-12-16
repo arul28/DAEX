@@ -12085,6 +12085,27 @@ const PR_SCALAR_ACTIONS: Record<string, string> = {
   "conflict-analysis": "getConflictAnalysis",
 };
 
+/**
+ * Reject REST comment ids (`discussion_r12345`, numeric ids, `PRRC_...`) passed
+ * to `--thread`, which expects a GitHub GraphQL review thread id (`PRRT_...`).
+ */
+function assertPrReviewThreadId(raw: string | null | undefined): string | null | undefined {
+  if (raw == null) return raw;
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  if (
+    /^#?discussion_r\d+$/i.test(trimmed)
+    || /^\d+$/.test(trimmed)
+    || /^PRRC_/i.test(trimmed)
+    || /#discussion_r\d+/i.test(trimmed)
+  ) {
+    throw new CliUsageError(
+      `--thread expects a GraphQL review thread id (PRRT_...), not "${trimmed}". Run \`daex prs comments <pr> --json\` to get the thread's PRRT_... id.`,
+    );
+  }
+  return trimmed;
+}
+
 function buildPrPlan(args: string[], explicitProjectRoot: string | null = null): CliPlan {
   const sub = firstPositional(args) ?? "list";
   if (sub === "actions")
@@ -12278,7 +12299,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "pr_reply_to_review_thread",
           withPr({
             prId: prId ?? firstPositional(args),
-            threadId: readValue(args, ["--thread", "--thread-id"]),
+            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
             body: readValue(args, ["--body"]),
           }),
         ),
@@ -12294,10 +12315,10 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "pr_resolve_review_thread",
           withPr({
             prId: requireValue(prId ?? firstPositional(args), "prId"),
-            threadId: requireValue(
+            threadId: assertPrReviewThreadId(requireValue(
               readValue(args, ["--thread", "--thread-id"]),
               "threadId",
-            ),
+            )),
           }),
         ),
       ],
@@ -12739,7 +12760,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "postReviewComment",
           collectGenericObjectArgs(args, {
             prId: id,
-            threadId: readValue(args, ["--thread", "--thread-id"]),
+            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
             body: readValue(args, ["--body"]),
           }),
         ),
@@ -12761,7 +12782,7 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
           "setReviewThreadResolved",
           collectGenericObjectArgs(args, {
             prId: id,
-            threadId: readValue(args, ["--thread", "--thread-id"]),
+            threadId: assertPrReviewThreadId(readValue(args, ["--thread", "--thread-id"])),
             resolved: !readFlag(args, ["--unresolved"]),
           }),
         ),
@@ -12901,6 +12922,11 @@ function buildPrPlan(args: string[], explicitProjectRoot: string | null = null):
     };
   }
 
+  if (sub === "merge") {
+    throw new CliUsageError(
+      "Unknown prs subcommand 'merge'. Did you mean `daex prs land`? (Use `daex prs auto-merge <pr> on` to arm auto-merge.)",
+    );
+  }
   return refuseUnknownSubcommand("prs", "pr", sub);
 }
 
@@ -18072,6 +18098,9 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
         "jpeg",
         "webp",
         "gif",
+        "bmp",
+        "svg",
+        "avif",
         "heic",
         "heif",
         "tif",
@@ -18079,7 +18108,7 @@ function buildProofPlan(args: string[], explicitProjectRoot: string | null = nul
       ].includes(ext)
     )
       return "screenshot";
-    if (["mov", "mp4", "m4v", "webm"].includes(ext)) return "video_recording";
+    if (["mov", "mp4", "m4v", "webm", "avi", "mkv", "ogv"].includes(ext)) return "video_recording";
     if (["zip", "har"].includes(ext)) return "browser_trace";
     return "browser_verification";
   };
@@ -44462,9 +44491,16 @@ function formatProofList(value: unknown): string {
  */
 function proofArtifactCitation(artifact: JsonObject): string | null {
   const id = asString(artifact.id);
+  if (!id) return null;
   // Only a picture or a video can show in an answer; a trace cannot.
+  // Match the renderer's media classification (kind or image/video MIME).
   const kind = asString(artifact.kind);
-  if (!id || (kind !== "screenshot" && kind !== "video_recording")) return null;
+  const mimeType = asString(artifact.mimeType)?.toLowerCase() ?? "";
+  const isMedia = kind === "screenshot"
+    || kind === "video_recording"
+    || mimeType.startsWith("image/")
+    || mimeType.startsWith("video/");
+  if (!isMedia) return null;
   return proofCitationMarkdown(id, asString(artifact.description) ?? asString(artifact.title));
 }
 
