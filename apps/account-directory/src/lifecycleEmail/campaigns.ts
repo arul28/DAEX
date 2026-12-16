@@ -151,7 +151,9 @@ const WINBACK_UTM = "winback_2026_12";
  * `plans.ts`): a Small Linux computer costs no credits while it shows
  * sponsored cards (`GRAVITY_COUNTRIES`: US, Canada, UK, Australia); the
  * DAEX Cloud iPhone (`CLOUD_PHONE_ACCESS` all) and the cloud Mac
- * (`mac_computers` all) run by the minute on the monthly credits. Free keeps
+ * (`mac_computers` all) run by the minute on the monthly credits, which always
+ * need a GitHub account; a card (no charge) only skips its 30-day wait
+ * (`freePlanGithub.ts`). Free keeps
  * at most 2 cloud computers (`computerLimit`). Recheck this copy when any of
  * those change.
  */
@@ -160,7 +162,7 @@ const WINBACK_OFFER = [
   "Free iPhone Simulator minutes every month on a DAEX Cloud iPhone.",
   "Cloud Macs with Xcode for Apple builds, by the minute on the same free credits.",
 ];
-const WINBACK_OFFER_NOTE = "Free plan: up to 2 cloud computers. Free Linux time with sponsored cards is in the US, Canada, the UK and Australia; elsewhere it uses your monthly credits. Monthly credits need a linked GitHub account at least 30 days old, or a card saved with no charge.";
+const WINBACK_OFFER_NOTE = "Free plan: up to 2 cloud computers. Free Linux time with sponsored cards is in the US, Canada, the UK and Australia; elsewhere it uses your monthly credits. Monthly credits need a GitHub account 30+\u00A0days\u00A0old. Newer? Add a card (not charged).";
 
 const winback: LifecycleCampaign = {
   id: "winback",
