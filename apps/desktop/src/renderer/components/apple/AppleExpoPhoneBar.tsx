@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type MutableRefObject } from "react";
+import { cn } from "../ui/cn";
 import { DeviceMobile } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { expoPreviewId, newestExpoServer, type AppleExpoSendToPhoneResult } from "../../../shared/types/iosSimulator";
@@ -100,7 +101,10 @@ export function AppleExpoPhoneBar({
     ? `Ready on your iPhone. Open ${BRAND.NAME} there and tap Open on this iPhone.`
     : send.kind === "refused"
       ? send.message
-      : `Try ${name} on your iPhone too.`;
+      : `Open ${name} in Expo Go on your iPhone.`;
+  // What the button does, for the person who wonders (hover): no link to
+  // copy, no expiry to think about up front.
+  const how = `Your iPhone gets an Open on this iPhone card in ${BRAND.NAME}. It opens the app in Expo Go, live from this Mac.`;
 
   return (
     <div
@@ -108,7 +112,7 @@ export function AppleExpoPhoneBar({
       className="flex min-w-0 flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-2 font-sans text-xs text-fg"
     >
       <DeviceMobile size={16} weight="duotone" className="shrink-0 text-accent" aria-hidden />
-      <span className="min-w-0 flex-[1_1_14rem]" role="status" aria-live="polite">
+      <span className={cn("min-w-0 flex-[1_1_14rem]", send.kind !== "refused" && "truncate whitespace-nowrap")} role="status" aria-live="polite" title={send.kind === "idle" ? how : undefined}>
         {sentence}
         {send.kind === "refused" && send.detail ? (
           <details className="mt-1 text-muted-fg">
