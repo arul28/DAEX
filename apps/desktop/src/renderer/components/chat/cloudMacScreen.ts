@@ -11,7 +11,7 @@ import {
   CLOUD_MAC_EMBED_REFRESH_MIN_MS,
   cloudMacEmbedRefreshDelay,
 } from "./cloudMacEmbed";
-import { setMacDesktopFrame } from "./macDesktopFrameStore";
+import { setMacDesktopFrame, type MacDesktopFrameOwner } from "./macDesktopFrameStore";
 
 /**
  * One live frame per DAEX Cloud Mac, wherever its screen is drawn.
@@ -94,7 +94,8 @@ export class CloudMacScreen {
   private state = IDLE;
   private readonly listeners = new Set<() => void>();
   private holders = 0;
-  private laneId: string | null = null;
+  /** Whose last frame a snapshot is: the lane on this Mac. */
+  private pictureOf: MacDesktopFrameOwner | null = null;
   private parkTimer: number | undefined;
   private askTimer: number | undefined;
   private askGen = 0;
@@ -133,8 +134,8 @@ export class CloudMacScreen {
 
   /* ── Who wants it ─────────────────────────────────────────────────────── */
 
-  hold(laneId: string | null): () => void {
-    this.laneId = laneId;
+  hold(pictureOf: MacDesktopFrameOwner | null): () => void {
+    this.pictureOf = pictureOf;
     this.holders += 1;
     window.clearTimeout(this.parkTimer);
     if (this.holders === 1) this.start();
@@ -350,7 +351,7 @@ export class CloudMacScreen {
     if (report.kind === "snapshot") {
       const { dataUrl, width, height } = report;
       // Asked for before the last viewer left: its display may be gone.
-      if (this.laneId && this.holders > 0) setMacDesktopFrame({ laneId: this.laneId, dataUrl, width, height, at: Date.now(), caption: null });
+      if (this.pictureOf && this.holders > 0) setMacDesktopFrame({ ...this.pictureOf, dataUrl, width, height, at: Date.now(), caption: null });
       return;
     }
     if (report.kind === "pip") {

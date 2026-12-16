@@ -20,10 +20,17 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
  * The frame is a data URL rather than an `ImageBitmap` because the readers put
  * it straight into an `<img>`, and an ImageBitmap handed to three consumers has
  * an ownership question none of them can answer.
+ *
+ * Every picture is filed under `laneOnMachineKey`: the lane and the machine it
+ * came from. Two machines can have a lane with the same id, and one machine's
+ * screen must never show as the other's. The producer takes the key when it
+ * opens its stream, and a reader asks with the key of the machine it shows.
  */
 
 export type MacDesktopFrame = {
   laneId: string;
+  /** `laneOnMachineKey` of the machine that the stream was opened on. */
+  key: string;
   /** A `data:image/...` URL. Whatever the producer could cheaply encode. */
   dataUrl: string;
   width: number;
@@ -34,72 +41,75 @@ export type MacDesktopFrame = {
   caption: string | null;
 };
 
+/** Whose picture a producer draws: the lane, and its `laneOnMachineKey`. */
+export type MacDesktopFrameOwner = Pick<MacDesktopFrame, "laneId" | "key">;
+
 const frames = new Map<string, MacDesktopFrame>();
 const subscribers = new Map<string, Set<() => void>>();
 
-function notify(laneId: string): void {
-  const listeners = subscribers.get(laneId);
+function notify(key: string): void {
+  const listeners = subscribers.get(key);
   if (!listeners) return;
   for (const listener of [...listeners]) listener();
 }
 
 export function setMacDesktopFrame(frame: MacDesktopFrame): void {
-  frames.set(frame.laneId, frame);
-  notify(frame.laneId);
+  frames.set(frame.key, frame);
+  notify(frame.key);
 }
 
 /** Replaces only the caption, keeping the picture and its identity. */
-export function captionMacDesktopFrame(laneId: string, caption: string | null): void {
-  const current = frames.get(laneId);
+export function captionMacDesktopFrame(key: string, caption: string | null): void {
+  const current = frames.get(key);
   if (!current || current.caption === caption) return;
-  frames.set(laneId, { ...current, caption });
-  notify(laneId);
+  frames.set(key, { ...current, caption });
+  notify(key);
 }
 
-export function getMacDesktopFrame(laneId: string | null | undefined): MacDesktopFrame | null {
-  if (!laneId) return null;
-  return frames.get(laneId) ?? null;
+export function getMacDesktopFrame(key: string | null | undefined): MacDesktopFrame | null {
+  if (!key) return null;
+  return frames.get(key) ?? null;
 }
 
-export function clearMacDesktopFrame(laneId: string): void {
-  if (!frames.delete(laneId)) return;
-  notify(laneId);
+export function clearMacDesktopFrame(key: string): void {
+  if (!frames.delete(key)) return;
+  notify(key);
 }
 
-/** Every lane's picture goes: a change of account, and between tests. */
+/** Every picture goes: a change of account, and between tests. */
 export function resetMacDesktopFrames(): void {
-  const laneIds = [...frames.keys()];
+  const keys = [...frames.keys()];
   frames.clear();
-  for (const laneId of laneIds) notify(laneId);
+  for (const key of keys) notify(key);
 }
 
 // A lane's picture may come from another machine or a cloud Mac of the account.
 registerAccountOwnedCache("macDesktopFrames", resetMacDesktopFrames);
 
-export function subscribeMacDesktopFrame(laneId: string, listener: () => void): () => void {
-  let listeners = subscribers.get(laneId);
+export function subscribeMacDesktopFrame(key: string, listener: () => void): () => void {
+  let listeners = subscribers.get(key);
   if (!listeners) {
     listeners = new Set();
-    subscribers.set(laneId, listeners);
+    subscribers.set(key, listeners);
   }
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
-    if (listeners.size === 0) subscribers.delete(laneId);
+    if (listeners.size === 0) subscribers.delete(key);
   };
 }
 
 /**
- * The lane's last frame, or null.
+ * The last frame under this `laneOnMachineKey`, or null.
  *
- * A null `laneId` subscribes to nothing at all rather than to a sentinel key,
+ * A null key subscribes to nothing at all rather than to a sentinel key,
  * so a row with no lane costs no subscription.
  */
-export function useMacDesktopFrame(laneId: string | null | undefined): MacDesktopFrame | null {
+export function useMacDesktopFrame(key: string | null | undefined): MacDesktopFrame | null {
   const subscribe = useCallback(
-    (listener: () => void) => (laneId ? subscribeMacDesktopFrame(laneId, listener) : () => undefined),
-    [laneId],
+    (listener: () => void) => (key ? subscribeMacDesktopFrame(key, listener) : () => undefined),
+    [key],
   );
-  const snapshot = useCallback(() => getMacDesktopFrame(laneId), [laneId]);
+  const snapshot = useCallback(() => getMacDesktopFrame(key), [key]);
   return useSyncExternalStore(subscribe, snapshot, snapshot);
 }

@@ -25,6 +25,9 @@ struct HubScreen: View {
   // (one list of projects, chats from all machines inside).
   @State var fleetMerge = HubFleetMerge()
   @State private var addProjectSheetPresented = false
+  @State private var machinesSheet: HubMachinesSheetTarget?
+  /// What the machines sheet leads to, opened once the sheet is gone.
+  @State private var afterMachinesSheet: (() -> Void)?
   /// The machine whose saved project order `projectOrder` holds.
   @State private var layoutConnectionKey: String?
   // User's manual project order (drag-to-reorder). Persisted per machine so the
@@ -182,7 +185,7 @@ struct HubScreen: View {
     hubIsActive && scenePhase == .active && account.identity != nil
       && !syncService.hubIsCoveredBySheet && !syncService.settingsPresented
       && !syncService.attentionDrawerPresented
-      && !composerExpanded && !selecting && !addProjectSheetPresented && !personalChatsPresented
+      && !composerExpanded && !selecting && !addProjectSheetPresented && machinesSheet == nil && !personalChatsPresented
       && locationTarget == nil && removalTarget == nil
   }
 
@@ -214,6 +217,19 @@ struct HubScreen: View {
     .sheet(isPresented: $addProjectSheetPresented) {
       RemoteProjectAddSheet().environmentObject(syncService)
     }
+    .sheet(item: $machinesSheet, onDismiss: {
+      let next = afterMachinesSheet
+      afterMachinesSheet = nil
+      next?()
+    }) { target in
+      HubMachinesSheet(
+        syncService: syncService,
+        onAddProject: target.offersAddProject
+          ? { leaveMachines { addProjectSheetPresented = true } }
+          : nil,
+        onOpenMachineSettings: { leaveMachines { syncService.presentSettings(.machines) } }
+      )
+    }
     .sheet(item: $whatsNew) { WhatsNewSheet(pages: $0.pages) }
     .task(id: whatsNewCanOpen) { await openWhatsNewIfDue() }
     .hubAccountProjectSheets(location: $locationTarget)
@@ -227,7 +243,11 @@ struct HubScreen: View {
     .hubChatCover(target: $openChatTarget)
     // Here, not on the project list: the list leaves the tree while a chat is
     // open, and every change of the open chat must cancel a waiting open.
-    .onChange(of: openChatTarget?.id) { _, _ in pendingHubChatOpen = nil }
+    .onChange(of: openChatTarget?.id) { _, next in
+      pendingHubChatOpen = nil
+      // A chat opened from outside the app shows over the Hub, not under this.
+      if next != nil { machinesSheet = nil }
+    }
     .overlay(alignment: .bottom) {
       if let toast = createdToast {
         HubCreatedToast(toast: toast, onOpen: { openCreated(toast) }, onDismiss: { dismissToast() })
@@ -295,6 +315,16 @@ struct HubScreen: View {
         launchFreeCloudFromHub()
       }
     }
+  }
+
+  private func openMachines(offersAddProject: Bool) {
+    ADEHaptics.light()
+    machinesSheet = HubMachinesSheetTarget(offersAddProject: offersAddProject)
+  }
+
+  private func leaveMachines(then next: @escaping () -> Void) {
+    afterMachinesSheet = next
+    machinesSheet = nil
   }
 
   private func launchFreeCloudFromHub() {
@@ -619,7 +649,7 @@ struct HubScreen: View {
         openHubChat(item.row.chat, lane: item.lane, project: item.project)
       },
       chatsPresented: $personalChatsPresented,
-      title: { HubLiveConnectionMenu() },
+      title: { HubLiveConnectionMenu(onOpenMachines: openMachines) },
       // The wide layout has its own opaque navigation stack per page.
       projects: { rosterList.adeAtmosphericBackground(.ambient) },
       composer: { composerBar },
@@ -631,7 +661,7 @@ struct HubScreen: View {
     HubPhoneLayout(
       composerExpanded: $composerExpanded,
       actions: hubToolbarActions,
-      title: { HubLiveConnectionMenu() },
+      title: { HubLiveConnectionMenu(onOpenMachines: openMachines) },
       filterBar: { rosterFilterBar },
       roster: { rosterList },
       composer: { composerBar }

@@ -72,6 +72,7 @@
 		DU1000000000000000000002 /* DuoShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = DU0000000000000000000002 /* DuoShell.swift */; };
 		DU1000000000000000000003 /* DuoHome.swift in Sources */ = {isa = PBXBuildFile; fileRef = DU0000000000000000000003 /* DuoHome.swift */; };
 		DU1000000000000000000004 /* DuoWorkSplit.swift in Sources */ = {isa = PBXBuildFile; fileRef = DU0000000000000000000004 /* DuoWorkSplit.swift */; };
+		E1217BBCEA93DBCEE34A3D6C /* DuoBoardScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 233F35899BE434287EB45750 /* DuoBoardScreens.swift */; };
 		DU1000000000000000000005 /* DuoToolsPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = DU0000000000000000000005 /* DuoToolsPane.swift */; };
 		DU1000000000000000000006 /* DuoSplitScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = DU0000000000000000000006 /* DuoSplitScreens.swift */; };
 		DU1000000000000000000007 /* DuoFold.swift in Sources */ = {isa = PBXBuildFile; fileRef = DU0000000000000000000007 /* DuoFold.swift */; };
@@ -103,6 +104,10 @@
 		E20000000000000000000F40 /* PrConversationDigest.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F40 /* PrConversationDigest.swift */; };
 		E20000000000000000000F32 /* WorkNewChatMachinePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F32 /* WorkNewChatMachinePicker.swift */; };
 		E20000000000000000000F31 /* SettingsMachines.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000F31 /* SettingsMachines.swift */; };
+		B08A728CC24F9B6AE365EEBA /* SettingsMachinePage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29E0219FC10940A22C3E192B /* SettingsMachinePage.swift */; };
+		907867B2A59A820DEF598288 /* SettingsMachineRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27D7C72B397D7EFFE04A7410 /* SettingsMachineRows.swift */; };
+		AAB29DA5DA7F0F1A782AAA08 /* SettingsMachineScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70D10E49D924E28553F75DE1 /* SettingsMachineScreens.swift */; };
+		2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */; };
 		E2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */; };
 		E2000000000000000000A620 /* SettingsProviderAccountSignIn.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */; };
 		E5C0000000000000000C5001 /* SettingsProviderSignIns.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */; };
@@ -327,7 +332,13 @@
 		E200000000000000000000B8 /* WorkProofCitation.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000B8 /* WorkProofCitation.swift */; };
 		E200000000000000000000B3 /* MacDesktopLiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000B3 /* MacDesktopLiveView.swift */; };
 		E2000000000000000000AC01 /* AppControlLiveView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000AC01 /* AppControlLiveView.swift */; };
+		9C239EB5FE5A4575A87B2540 /* AppControlCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */; };
+		B026A61DA89C2CF96B9C1FA6 /* AppControlInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FD39A10F75A74FED906677B /* AppControlInput.swift */; };
 		E200000000000000000000B4 /* MacDesktopViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000B4 /* MacDesktopViewer.swift */; };
+		EC789C8AF1802A695EA40BA5 /* MacDesktopInputDeck.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */; };
+		76AF6E3519B04A5E36A96BD1 /* MacDesktopTakeoverStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */; };
+		49DD1E0A2F085CF4845C6256 /* MacDesktopInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = B914B94E84F818B801D047FD /* MacDesktopInput.swift */; };
+		4FE4493FB290E333715EFEF6 /* LiveInputQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BB54138695E8C55A865F527 /* LiveInputQueue.swift */; };
 		E200000000000000000000B5 /* MacDesktopCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000B5 /* MacDesktopCard.swift */; };
 		E200000000000000000000B6 /* MacDesktopStreamMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000B6 /* MacDesktopStreamMath.swift */; };
 		E200000000000000000000BA /* H264SampleBufferFeeder.swift in Sources */ = {isa = PBXBuildFile; fileRef = D200000000000000000000BA /* H264SampleBufferFeeder.swift */; };
@@ -431,6 +442,7 @@
 		E2000000000000000000004E /* FilesSearchScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000004E /* FilesSearchScreen.swift */; };
 		E2000000000000000000004F /* RemoteRosterModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2000000000000000000004F /* RemoteRosterModels.swift */; };
 		E20000000000000000000050 /* HubScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = D20000000000000000000050 /* HubScreen.swift */; };
+		CB43DD8D055B5AE07375EB08 /* HubMachinesSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3EE6479775D148981574EFB /* HubMachinesSheet.swift */; };
 		B5A200000000000000000004 /* HubRosterRebuildThrottle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5A200000000000000000003 /* HubRosterRebuildThrottle.swift */; };
 		AC8100000000000000000001 /* ProjectHostRecoveryScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC8000000000000000000001 /* ProjectHostRecoveryScreen.swift */; };
 		A1E700000000000000000004 /* UpdateGateViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1E700000000000000000003 /* UpdateGateViews.swift */; };
@@ -777,6 +789,7 @@
 		DU0000000000000000000002 /* DuoShell.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DuoShell.swift; path = ADE/Views/Duo/DuoShell.swift; sourceTree = "<group>"; };
 		DU0000000000000000000003 /* DuoHome.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DuoHome.swift; path = ADE/Views/Duo/DuoHome.swift; sourceTree = "<group>"; };
 		DU0000000000000000000004 /* DuoWorkSplit.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DuoWorkSplit.swift; path = ADE/Views/Duo/DuoWorkSplit.swift; sourceTree = "<group>"; };
+		233F35899BE434287EB45750 /* DuoBoardScreens.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DuoBoardScreens.swift; path = ADE/Views/Duo/DuoBoardScreens.swift; sourceTree = "<group>"; };
 		DU0000000000000000000005 /* DuoToolsPane.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DuoToolsPane.swift; path = ADE/Views/Duo/DuoToolsPane.swift; sourceTree = "<group>"; };
 		DU0000000000000000000006 /* DuoSplitScreens.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DuoSplitScreens.swift; path = ADE/Views/Duo/DuoSplitScreens.swift; sourceTree = "<group>"; };
 		DU0000000000000000000007 /* DuoFold.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = DuoFold.swift; path = ADE/Views/Duo/DuoFold.swift; sourceTree = "<group>"; };
@@ -808,6 +821,10 @@
 		D20000000000000000000F40 /* PrConversationDigest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PrConversationDigest.swift; path = ADE/Views/PRs/PrConversationDigest.swift; sourceTree = "<group>"; };
 		D20000000000000000000F32 /* WorkNewChatMachinePicker.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkNewChatMachinePicker.swift; path = ADE/Views/Work/WorkNewChatMachinePicker.swift; sourceTree = "<group>"; };
 		D20000000000000000000F31 /* SettingsMachines.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachines.swift; path = ADE/Views/Settings/SettingsMachines.swift; sourceTree = "<group>"; };
+		29E0219FC10940A22C3E192B /* SettingsMachinePage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachinePage.swift; path = ADE/Views/Settings/SettingsMachinePage.swift; sourceTree = "<group>"; };
+		27D7C72B397D7EFFE04A7410 /* SettingsMachineRows.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineRows.swift; path = ADE/Views/Settings/SettingsMachineRows.swift; sourceTree = "<group>"; };
+		70D10E49D924E28553F75DE1 /* SettingsMachineScreens.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineScreens.swift; path = ADE/Views/Settings/SettingsMachineScreens.swift; sourceTree = "<group>"; };
+		B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsMachineDashboard.swift; path = ADE/Views/Settings/SettingsMachineDashboard.swift; sourceTree = "<group>"; };
 		D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountsPreviews.swift; path = ADE/Views/Settings/SettingsProviderAccountsPreviews.swift; sourceTree = "<group>"; };
 		D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderAccountSignIn.swift; path = ADE/Views/Settings/SettingsProviderAccountSignIn.swift; sourceTree = "<group>"; };
 		D5C0000000000000000C5001 /* SettingsProviderSignIns.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SettingsProviderSignIns.swift; path = ADE/Views/Settings/SettingsProviderSignIns.swift; sourceTree = "<group>"; };
@@ -949,7 +966,13 @@
 		D200000000000000000000B8 /* WorkProofCitation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkProofCitation.swift; path = ADE/Views/Work/WorkProofCitation.swift; sourceTree = "<group>"; };
 		D200000000000000000000B3 /* MacDesktopLiveView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopLiveView.swift; path = ADE/Views/Work/MacDesktopLiveView.swift; sourceTree = "<group>"; };
 		D2000000000000000000AC01 /* AppControlLiveView.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlLiveView.swift; path = ADE/Views/Work/AppControlLiveView.swift; sourceTree = "<group>"; };
+		BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlCard.swift; path = ADE/Views/Work/AppControlCard.swift; sourceTree = "<group>"; };
+		1FD39A10F75A74FED906677B /* AppControlInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = AppControlInput.swift; path = ADE/Views/Work/AppControlInput.swift; sourceTree = "<group>"; };
 		D200000000000000000000B4 /* MacDesktopViewer.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopViewer.swift; path = ADE/Views/Work/MacDesktopViewer.swift; sourceTree = "<group>"; };
+		FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInputDeck.swift; path = ADE/Views/Work/MacDesktopInputDeck.swift; sourceTree = "<group>"; };
+		858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopTakeoverStage.swift; path = ADE/Views/Work/MacDesktopTakeoverStage.swift; sourceTree = "<group>"; };
+		B914B94E84F818B801D047FD /* MacDesktopInput.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInput.swift; path = ADE/Views/Work/MacDesktopInput.swift; sourceTree = "<group>"; };
+		6BB54138695E8C55A865F527 /* LiveInputQueue.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = LiveInputQueue.swift; path = ADE/Views/Work/LiveInputQueue.swift; sourceTree = "<group>"; };
 		D200000000000000000000B5 /* MacDesktopCard.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopCard.swift; path = ADE/Views/Work/MacDesktopCard.swift; sourceTree = "<group>"; };
 		D200000000000000000000B6 /* MacDesktopStreamMath.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopStreamMath.swift; path = ADE/Views/Work/MacDesktopStreamMath.swift; sourceTree = "<group>"; };
 		D200000000000000000000BA /* H264SampleBufferFeeder.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = H264SampleBufferFeeder.swift; path = ADE/Views/Work/H264SampleBufferFeeder.swift; sourceTree = "<group>"; };
@@ -1095,6 +1118,7 @@
 		D2000000000000000000004E /* FilesSearchScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = FilesSearchScreen.swift; path = ADE/Views/Files/FilesSearchScreen.swift; sourceTree = "<group>"; };
 		D2000000000000000000004F /* RemoteRosterModels.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = RemoteRosterModels.swift; path = ADE/Models/RemoteRosterModels.swift; sourceTree = "<group>"; };
 		D20000000000000000000050 /* HubScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubScreen.swift; path = ADE/Views/Hub/HubScreen.swift; sourceTree = "<group>"; };
+		D3EE6479775D148981574EFB /* HubMachinesSheet.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubMachinesSheet.swift; path = ADE/Views/Hub/HubMachinesSheet.swift; sourceTree = "<group>"; };
 		B5A200000000000000000003 /* HubRosterRebuildThrottle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = HubRosterRebuildThrottle.swift; path = ADE/Views/Hub/HubRosterRebuildThrottle.swift; sourceTree = "<group>"; };
 		AC8000000000000000000001 /* ProjectHostRecoveryScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ProjectHostRecoveryScreen.swift; path = ADE/Views/Hub/ProjectHostRecoveryScreen.swift; sourceTree = "<group>"; };
 		A1E700000000000000000003 /* UpdateGateViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = UpdateGateViews.swift; path = ADE/Views/Hub/UpdateGateViews.swift; sourceTree = "<group>"; };
@@ -1438,6 +1462,7 @@
 				DU0000000000000000000002 /* DuoShell.swift */,
 				DU0000000000000000000003 /* DuoHome.swift */,
 				DU0000000000000000000004 /* DuoWorkSplit.swift */,
+				233F35899BE434287EB45750 /* DuoBoardScreens.swift */,
 				DU0000000000000000000005 /* DuoToolsPane.swift */,
 				DU0000000000000000000006 /* DuoSplitScreens.swift */,
 				DU0000000000000000000007 /* DuoFold.swift */,
@@ -1631,6 +1656,7 @@
 			isa = PBXGroup;
 			children = (
 				D20000000000000000000050 /* HubScreen.swift */,
+				D3EE6479775D148981574EFB /* HubMachinesSheet.swift */,
 				B5A200000000000000000003 /* HubRosterRebuildThrottle.swift */,
 				D20000000000000000000F03 /* HubMachineSections.swift */,
 				D2000000000000000000DE09 /* HubAccountPreviews.swift */,
@@ -1938,7 +1964,13 @@
 				D200000000000000000000B8 /* WorkProofCitation.swift */,
 				D200000000000000000000B3 /* MacDesktopLiveView.swift */,
 				D2000000000000000000AC01 /* AppControlLiveView.swift */,
+				BD0E118366A1BC84AD01AEDC /* AppControlCard.swift */,
+				1FD39A10F75A74FED906677B /* AppControlInput.swift */,
 				D200000000000000000000B4 /* MacDesktopViewer.swift */,
+				FA2BB3C0D0C7F820C3F115BE /* MacDesktopInputDeck.swift */,
+				858B8DD5B5E37C02EC92D64D /* MacDesktopTakeoverStage.swift */,
+				B914B94E84F818B801D047FD /* MacDesktopInput.swift */,
+				6BB54138695E8C55A865F527 /* LiveInputQueue.swift */,
 				D200000000000000000000B5 /* MacDesktopCard.swift */,
 				D200000000000000000000B6 /* MacDesktopStreamMath.swift */,
 				D200000000000000000000BA /* H264SampleBufferFeeder.swift */,
@@ -1999,6 +2031,10 @@
 				F20000000000000000000001 /* SettingsSupportTypes.swift */,
 				F20000000000000000000002 /* SettingsConnectionHeader.swift */,
 				D20000000000000000000F31 /* SettingsMachines.swift */,
+				29E0219FC10940A22C3E192B /* SettingsMachinePage.swift */,
+				27D7C72B397D7EFFE04A7410 /* SettingsMachineRows.swift */,
+				70D10E49D924E28553F75DE1 /* SettingsMachineScreens.swift */,
+				B035E7D1AF89EFD48713897B /* SettingsMachineDashboard.swift */,
 				A1D000000000000000000003 /* SettingsMachineUpdates.swift */,
 				D2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift */,
 				D2000000000000000000A620 /* SettingsProviderAccountSignIn.swift */,
@@ -2663,6 +2699,7 @@
 				DU1000000000000000000002 /* DuoShell.swift in Sources */,
 				DU1000000000000000000003 /* DuoHome.swift in Sources */,
 				DU1000000000000000000004 /* DuoWorkSplit.swift in Sources */,
+				E1217BBCEA93DBCEE34A3D6C /* DuoBoardScreens.swift in Sources */,
 				DU1000000000000000000005 /* DuoToolsPane.swift in Sources */,
 				DU1000000000000000000006 /* DuoSplitScreens.swift in Sources */,
 				DU1000000000000000000007 /* DuoFold.swift in Sources */,
@@ -2852,6 +2889,7 @@
 				CA1A00000000000000000011 /* ChatLaunchModels.swift in Sources */,
 				CA1A0000000000000000B011 /* LaneBranchName.swift in Sources */,
 				E20000000000000000000050 /* HubScreen.swift in Sources */,
+				CB43DD8D055B5AE07375EB08 /* HubMachinesSheet.swift in Sources */,
 				B5A200000000000000000004 /* HubRosterRebuildThrottle.swift in Sources */,
 				E20000000000000000000F03 /* HubMachineSections.swift in Sources */,
 				E2000000000000000000DE09 /* HubAccountPreviews.swift in Sources */,
@@ -2915,6 +2953,10 @@
 				F10000000000000000000001 /* SettingsSupportTypes.swift in Sources */,
 				F10000000000000000000002 /* SettingsConnectionHeader.swift in Sources */,
 				E20000000000000000000F31 /* SettingsMachines.swift in Sources */,
+				B08A728CC24F9B6AE365EEBA /* SettingsMachinePage.swift in Sources */,
+				907867B2A59A820DEF598288 /* SettingsMachineRows.swift in Sources */,
+				AAB29DA5DA7F0F1A782AAA08 /* SettingsMachineScreens.swift in Sources */,
+				2554B4A83C7C5C53AE3497E6 /* SettingsMachineDashboard.swift in Sources */,
 				E2000000000000000000A630 /* SettingsProviderAccountsPreviews.swift in Sources */,
 				E2000000000000000000A620 /* SettingsProviderAccountSignIn.swift in Sources */,
 				E5C0000000000000000C5001 /* SettingsProviderSignIns.swift in Sources */,
@@ -3161,7 +3203,13 @@
 				E200000000000000000000B8 /* WorkProofCitation.swift in Sources */,
 				E200000000000000000000B3 /* MacDesktopLiveView.swift in Sources */,
 				E2000000000000000000AC01 /* AppControlLiveView.swift in Sources */,
+				9C239EB5FE5A4575A87B2540 /* AppControlCard.swift in Sources */,
+				B026A61DA89C2CF96B9C1FA6 /* AppControlInput.swift in Sources */,
 				E200000000000000000000B4 /* MacDesktopViewer.swift in Sources */,
+				EC789C8AF1802A695EA40BA5 /* MacDesktopInputDeck.swift in Sources */,
+				76AF6E3519B04A5E36A96BD1 /* MacDesktopTakeoverStage.swift in Sources */,
+				49DD1E0A2F085CF4845C6256 /* MacDesktopInput.swift in Sources */,
+				4FE4493FB290E333715EFEF6 /* LiveInputQueue.swift in Sources */,
 				E200000000000000000000B5 /* MacDesktopCard.swift in Sources */,
 				E200000000000000000000B6 /* MacDesktopStreamMath.swift in Sources */,
 				E200000000000000000000BA /* H264SampleBufferFeeder.swift in Sources */,

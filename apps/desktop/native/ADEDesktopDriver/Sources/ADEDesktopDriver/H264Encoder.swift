@@ -12,12 +12,15 @@ final class H264Encoder {
     private var session: VTCompressionSession?
     private let width: Int
     private let height: Int
+    private let defaultBitrateBps: Int
+    private var dataRateLimitsApplied = false
     private var codecString: String?
     private let onAccessUnit: (Data, Bool, String?) -> Void
 
     init(width: Int, height: Int, fps: Int, onAccessUnit: @escaping (Data, Bool, String?) -> Void) throws {
         self.width = width
         self.height = height
+        self.defaultBitrateBps = Self.computeDefaultBitrateBps(width: width, height: height, fps: max(30, fps))
         self.onAccessUnit = onAccessUnit
 
         var session: VTCompressionSession?
@@ -70,13 +73,46 @@ final class H264Encoder {
         self.session = session
     }
 
-    func setRate(fps: Int) {
-        guard let session else { return }
+    private static func computeDefaultBitrateBps(width: Int, height: Int, fps: Int) -> Int {
+        let kbps = max(2_000, min(24_000, width * height * max(1, fps) / 12_500))
+        return kbps * 1_000
+    }
+
+    @discardableResult
+    func setRate(fps: Int, bitrateKbps: Int? = nil) -> Bool {
+        guard let session else { return false }
+        let clampedFps = max(1, fps)
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
-            value: NSNumber(value: max(1, fps))
+            value: NSNumber(value: clampedFps)
         )
+        guard let bitrateKbps else { return false }
+        // A reset during idle must restore the original active-frame-rate budget.
+        let reset = bitrateKbps <= 0
+        let bps = reset ? defaultBitrateBps : max(100, min(24_000, bitrateKbps)) * 1_000
+        guard VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: bps)
+        ) == noErr else { return false }
+
+        // Zero limits is an empty array of byte/time pairs. VideoToolbox
+        // rejects nil here and leaves the previous burst cap in force.
+        let burstBytes = max(16_384, Int(Double(bps) / 8.0 * 1.5))
+        let limits: [NSNumber] = reset ? [] : [NSNumber(value: burstBytes), NSNumber(value: 1.0)]
+        let status = VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: limits as CFArray
+        )
+        if status == noErr {
+            dataRateLimitsApplied = !reset
+            return true
+        }
+        // Some encoders support only the average. Never assume a previous
+        // hard cap disappeared when a later write failed.
+        return !dataRateLimitsApplied && status == kVTPropertyNotSupportedErr
     }
 
     /// Encodes one frame.

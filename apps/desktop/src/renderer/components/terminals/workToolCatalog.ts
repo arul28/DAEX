@@ -3,13 +3,14 @@ import { deviceKindRunsOnCloud, deviceKindRunsOnPlatform } from "../../../shared
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import { remoteMachineHostPlatform, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import type { SessionToolUse } from "../../../shared/sessionToolUse";
 import type { AgentChatRemoteWorkUse } from "../../../shared/types/chat";
 import { isRemoteWorkCopyUse, type RemoteWorkCopyUse, type RemoteWorkDeviceFlag } from "../../../shared/chatRemoteWork";
 import { ADE_CLOUD_TOOL_MACHINE, type ToolMachine } from "./useToolMachines";
 import type { RemoteDeviceProbe } from "./useRemoteDeviceProbes";
 import type { ToolActivityTool } from "./useChatToolActivity";
 import type { WorkSidebarTab } from "../../state/appStore";
-import { desktopToolForMachinePlatform } from "./workTools";
+import { desktopToolForMachinePlatform, isDesktopWorkTool } from "./workTools";
 
 /*
  * The tools pane's front page: one equal tile per tool this chat can open,
@@ -75,6 +76,43 @@ export const DEVICE_KIND_ORDER = Object.keys(DEVICE_KINDS) as DeviceKind[];
 export function deviceKindTool(kind: DeviceKind, machine: Pick<ToolMachine, "platform">): WorkSidebarTab {
   if (kind === "screen") return desktopToolForMachinePlatform(machine.platform);
   return kind === "app" ? "app-control" : kind;
+}
+
+/** The device kind a tool shows, or null for a tool with no machine to choose. */
+export function toolDeviceKind(tool: WorkSidebarTab | null): DeviceKind | null {
+  if (isDesktopWorkTool(tool)) return "screen";
+  if (tool === "app-control") return "app";
+  return tool === "ios" || tool === "android" ? tool : null;
+}
+
+/**
+ * One device that the person opened from a session's own list of screens. The
+ * pane shows that machine's device until the person picks another machine. It
+ * is a view only: the chat's saved choice does not change. `use` is null for
+ * the lane's own desktop with no use on record.
+ */
+export type OpenedDevice = { kind: DeviceKind; use: SessionToolUse | null };
+
+/**
+ * The tool that the pane shows. `machineKey` is the other machine its device
+ * is on, null for the chat's own, and undefined while that is not known.
+ */
+export type ShownWorkTool = { sessionId: string; tool: WorkSidebarTab; machineKey: string | null | undefined };
+
+/** The other machine that an opened device is on, or null for the chat's own. */
+export function openedDeviceMachine({ use }: OpenedDevice, machines: readonly ToolMachine[]): ToolMachine | null {
+  if (!use?.machineKey) return null;
+  const listed = machines.find((machine) => sameMachineKey(machine.key, use.machineKey));
+  if (listed) return listed.isChat ? null : listed;
+  // The directory is not read yet, or no longer lists it: the use still names it.
+  return {
+    key: use.machineKey,
+    name: use.machineName ?? "Another machine",
+    platform: remoteMachineHostPlatform(use.machinePlatform) ?? remoteMachineHostPlatform(use.desktopKind),
+    online: true,
+    isChat: false,
+    isViewer: false,
+  };
 }
 
 /** The device kind (`ade devices use <kind>@…`) a tile's tool chooses the machine for. */

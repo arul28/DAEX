@@ -1,6 +1,10 @@
+import { createServer } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { DesktopSeatProvider, MacDesktopEventPayload } from "../../../shared/types/macDesktop";
+import type { MacDesktopDriverClient } from "./macDesktopDriverClient";
+import { createSeatProvider } from "./macDesktopSeatProvider";
+import { MAC_DESKTOP_STREAM_OWNER_PARAM } from "./macDesktopStreamServer";
 import { createMacDesktopStreaming } from "./macDesktopStreaming";
 
 function makeStreaming(startStream: () => Promise<{ port: number }> = async () => ({ port: 1 })) {
@@ -293,5 +297,143 @@ describe("macDesktopStreaming release during a start", () => {
     expect(joined.transport?.token).toBe(streaming.streamServer.getTransport("lane-1")?.token);
     expect(streaming.buildStreamStatus("lane-1").viewerChatSessionIds).toEqual(["chat-2"]);
     expect(provider.startStream).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("macDesktopStreaming provider rate-capability gating", () => {
+  const disposers: Array<() => void> = [];
+  afterEach(() => {
+    while (disposers.length) disposers.pop()?.();
+  });
+
+  async function startSilentUpstream(): Promise<number> {
+    const server = createServer((socket) => { socket.on("error", () => {}); });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    disposers.push(() => server.close());
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("no port");
+    return address.port;
+  }
+
+  it("sends FPS-only stream.setRate on Linux and retries unapplied Windows bitrates until confirmed", async () => {
+    const upstreamPort = await startSilentUpstream();
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    // 1. Linux seat provider: supportsStreamBitrate === false, omits bitrateKbps on wire.
+    const linuxOps: Array<{ op: string; payload: Record<string, unknown> }> = [];
+    const linuxClient = {
+      request: vi.fn(async (op: string, payload: Record<string, unknown> = {}) => {
+        linuxOps.push({ op, payload });
+        if (op === "stream.start") return { port: upstreamPort };
+        if (op === "stream.setRate") return { fps: payload.fps };
+        return {};
+      }),
+    } as unknown as MacDesktopDriverClient;
+    const linuxProvider = createSeatProvider(linuxClient, { id: "linux-xvfb" });
+    expect(linuxProvider.supportsStreamBitrate).toBe(false);
+
+    const linuxStreaming = createMacDesktopStreaming({
+      logger: logger as never,
+      now: () => Date.now(),
+      isDarwin: true,
+      emit: () => {},
+      ensureProvider: async () => linuxProvider,
+      activeProvider: () => linuxProvider,
+      requireDisplay: () => {},
+      assertPermission: () => {},
+      touchDisplay: () => {},
+      driverUnavailable: (message) => new Error(message),
+    });
+    disposers.push(() => linuxStreaming.dispose());
+
+    const linuxStatus = await linuxStreaming.startStreamForSubscription({
+      laneId: "lane-linux",
+      subscriptionId: "conn-1\u0000sub-linux",
+      fps: 30,
+    });
+    const linuxUrl = new URL(linuxStatus.transport!.url!);
+    linuxUrl.searchParams.set(MAC_DESKTOP_STREAM_OWNER_PARAM, "conn-1\u0000sub-linux");
+    const linuxAbort = new AbortController();
+    const linuxResp = await fetch(linuxUrl.toString(), { signal: linuxAbort.signal });
+    await vi.waitFor(() => expect(linuxStreaming.streamServer.clientCount("lane-linux")).toBe(1));
+
+    linuxStreaming.streamServer.setRemoteRateCap("lane-linux", "conn-1\u0000sub-linux", { fps: 12, bitrateKbps: 400 });
+    await vi.waitFor(() => expect(linuxStreaming.buildStreamStatus("lane-linux").fps).toBe(12));
+    expect(linuxOps.filter((entry) => entry.op === "stream.setRate")).toEqual([
+      { op: "stream.setRate", payload: { laneId: "lane-linux", fps: 12 } },
+    ]);
+    // A bitrate-only change must not produce any additional Linux driver traffic.
+    linuxStreaming.streamServer.setRemoteRateCap("lane-linux", "conn-1\u0000sub-linux", { fps: 12, bitrateKbps: 250 });
+    linuxStreaming.streamServer.setRemoteRateCap("lane-linux", "conn-1\u0000sub-linux", null);
+    await vi.waitFor(() => expect(linuxStreaming.buildStreamStatus("lane-linux").fps).toBe(30));
+    expect(linuxOps.filter((entry) => entry.op === "stream.setRate")).toEqual([
+      { op: "stream.setRate", payload: { laneId: "lane-linux", fps: 12 } },
+      { op: "stream.setRate", payload: { laneId: "lane-linux", fps: 30 } },
+    ]);
+
+    linuxAbort.abort();
+    await linuxResp.body?.cancel().catch(() => {});
+
+    // 2. Windows seat provider: supportsStreamBitrate === true, does not confirm
+    // bitrate when the driver replies with FPS alone (encoder not yet initialized).
+    const winOps: Array<{ op: string; payload: Record<string, unknown> }> = [];
+    // The first write at each bitrate reaches an encoder still starting.
+    const seenBitrates = new Set<number>();
+    const winClient = {
+      request: vi.fn(async (op: string, payload: Record<string, unknown> = {}) => {
+        winOps.push({ op, payload });
+        if (op === "stream.start") return { port: upstreamPort };
+        if (op === "stream.setRate") {
+          const cap = payload.bitrateKbps;
+          if (typeof cap === "number") {
+            if (seenBitrates.has(cap)) return { fps: payload.fps, bitrateKbps: cap };
+            seenBitrates.add(cap);
+          }
+          return { fps: payload.fps };
+        }
+        return {};
+      }),
+    } as unknown as MacDesktopDriverClient;
+    const winProvider = createSeatProvider(winClient, { id: "windows-child-session" });
+    expect(winProvider.supportsStreamBitrate).toBe(true);
+
+    const winStreaming = createMacDesktopStreaming({
+      logger: logger as never,
+      now: () => Date.now(),
+      isDarwin: true,
+      emit: () => {},
+      ensureProvider: async () => winProvider,
+      activeProvider: () => winProvider,
+      requireDisplay: () => {},
+      assertPermission: () => {},
+      touchDisplay: () => {},
+      driverUnavailable: (message) => new Error(message),
+    });
+    disposers.push(() => winStreaming.dispose());
+
+    const winStatus = await winStreaming.startStreamForSubscription({
+      laneId: "lane-win",
+      subscriptionId: "conn-1\u0000sub-win",
+      fps: 30,
+    });
+    const winUrl = new URL(winStatus.transport!.url!);
+    winUrl.searchParams.set(MAC_DESKTOP_STREAM_OWNER_PARAM, "conn-1\u0000sub-win");
+    const winAbort = new AbortController();
+    const winResp = await fetch(winUrl.toString(), { signal: winAbort.signal });
+    await vi.waitFor(() => expect(winStreaming.streamServer.clientCount("lane-win")).toBe(1));
+
+    winStreaming.streamServer.setRemoteRateCap("lane-win", "conn-1\u0000sub-win", { fps: 15, bitrateKbps: 520 });
+    await vi.waitFor(() => expect(winStreaming.buildStreamStatus("lane-win").fps).toBe(15));
+    const rateWrites = () => winOps.filter(({ op }) => op === "stream.setRate").map(({ payload }) => payload);
+    const lower = { laneId: "lane-win", fps: 15, bitrateKbps: 520 };
+    await vi.waitFor(() => expect(rateWrites()).toEqual([lower, lower]), { timeout: 2_000 });
+
+    winStreaming.streamServer.setRemoteRateCap("lane-win", "conn-1\u0000sub-win", null);
+    await vi.waitFor(() => expect(winStreaming.buildStreamStatus("lane-win").fps).toBe(30));
+    const reset = { laneId: "lane-win", fps: 30, bitrateKbps: 0 };
+    await vi.waitFor(() => expect(rateWrites()).toEqual([lower, lower, reset, reset]), { timeout: 2_000 });
+
+    winAbort.abort();
+    await winResp.body?.cancel().catch(() => {});
   });
 });

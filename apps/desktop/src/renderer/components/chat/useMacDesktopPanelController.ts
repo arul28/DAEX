@@ -25,6 +25,7 @@ import {
   macDesktopContentBox,
   viewPointToDisplayPoint,
 } from "./macDesktopGeometry";
+import { laneOnMachineKey } from "../../lib/chatMachineRouting";
 import { useMacDesktopFrame } from "./macDesktopFrameStore";
 import {
   createMacDesktopLeaseHeartbeat,
@@ -177,6 +178,8 @@ export function useMacDesktopPanelController({
   // The machine on the other end of the pin, for the one failure that is about
   // it rather than about this screen: a brain with no `mac_desktop` domain.
   const machineFacts = useMacDesktopMachineFacts(runtimePin);
+  const chatScope = useChatRuntimeScopeForPin(runtimePin, laneId);
+  const laneKey = laneOnMachineKey(chatScope.binding, null, laneId);
   const {
     status,
     setStatus,
@@ -201,6 +204,7 @@ export function useMacDesktopPanelController({
     laneName,
     sessionId,
     runtimePin,
+    laneKey,
     machineName: machineFacts.machineName,
     machineVersion: machineFacts.machineVersion,
   });
@@ -432,12 +436,12 @@ export function useMacDesktopPanelController({
    * The Mac's id comes from the lane index by the chat's own pin, and the link
    * is an account call (no pin): the account server answers for the Mac.
    */
-  const chatScope = useChatRuntimeScopeForPin(runtimePin, laneId);
   const cloudLane = useAdeCloudLaneForBinding(chatScope.binding);
   const cloudMacInstanceId = cloudLane?.os === "mac" ? cloudLane.instanceId : null;
   const cloudMacScreen = useCloudMacEmbed({
     instanceId: cloudMacInstanceId,
     laneId,
+    laneKey,
     enabled: isMacMainDisplay(display) && desktopTool === "mac-desktop" && !stopping,
   });
 
@@ -446,13 +450,15 @@ export function useMacDesktopPanelController({
   // shows a Cloud Mac's screen (or its link is on its way).
   const desktopLive = useMacDesktopLiveView({
     laneId,
-    runtimePin,
+    runtimePin: chatScope.binding,
+    laneKey,
     enabled: !webClient && Boolean(display) && !cloudMacScreen.active,
     chatSessionId: sessionId,
   });
   const webLive = useMacDesktopWebLiveView({
     laneId,
     runtimePin,
+    laneKey,
     enabled: webClient && Boolean(display) && !cloudMacScreen.active,
   });
   const live = webClient ? webLive : desktopLive;
@@ -557,7 +563,7 @@ export function useMacDesktopPanelController({
     }, runtimePin);
   }, [laneId, runtimePin]);
 
-  const lastFrame = useMacDesktopFrame(laneId);
+  const lastFrame = useMacDesktopFrame(laneKey);
   /**
    * The last frame, shown under the decoder until it draws its own.
    *

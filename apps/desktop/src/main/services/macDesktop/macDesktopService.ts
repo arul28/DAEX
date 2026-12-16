@@ -404,6 +404,17 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    */
   noteStreamActivity(laneId: string): void;
   /**
+   * Adaptive rate cap from a constrained remote sync subscription. Clearing
+   * (`null`) restores full capture/encoder cadence when no other cap applies.
+   */
+  setStreamRateCap(
+    laneId: string,
+    ownerId: string,
+    cap: { fps?: number | null; bitrateKbps?: number | null } | null,
+  ): void;
+  /** Asks the lane's running encoder for an immediate IDR (used on sync recovery). */
+  requestStreamKeyframe(laneId: string): void;
+  /**
    * Linux only: the environment that puts a process's windows on the lane's
    * screen, for an app ADE starts in a terminal (App Control). `start` brings
    * the screen up first when it is not running; without it, a lane with no
@@ -2338,6 +2349,20 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       const trimmed = laneId?.trim();
       if (!trimmed || !seatSupported) return;
       streamServer.noteActivity(trimmed);
+    },
+    setStreamRateCap(
+      laneId: string,
+      ownerId: string,
+      cap: { fps?: number | null; bitrateKbps?: number | null } | null,
+    ): void {
+      const trimmed = laneId?.trim();
+      if (!trimmed || !seatSupported) return;
+      streamServer.setRemoteRateCap(trimmed, ownerId, cap);
+    },
+    requestStreamKeyframe(laneId: string): void {
+      const trimmed = laneId?.trim();
+      if (!trimmed || !seatSupported) return;
+      streamServer.requestKeyframe(trimmed);
     },
     async startStreamForSubscription(args: {
       laneId: string;

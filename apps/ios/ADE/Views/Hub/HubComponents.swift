@@ -357,25 +357,18 @@ func hubConnectionStatus(
   )
 }
 
-/// The Hub's title: the brand, then the connection, as one toolbar item whose
-/// menu lists every machine and opens connection settings.
+/// The Hub's title: the brand, then the connection, as one button that opens
+/// the Hub's machines (`HubMachinesSheet`).
 struct HubConnectionMenu: View {
   let status: HubConnectionStatus
+  /// Every machine with its state, which VoiceOver reads as the button's value.
   let machines: [DuoHomeMachine]
   let onOpenSettings: () -> Void
   @Environment(\.hubHeaderInline) private var inline
   @Environment(\.hubHeaderTier) private var tier
-  @Environment(\.hubHeaderMenuAdd) private var menuAdd
 
   var body: some View {
-    ADEMenu {
-      if let menuAdd {
-        Button(action: menuAdd) {
-          Label("Add project", systemImage: "plus")
-        }
-      }
-      HubMachinesMenuContent(machines: machines, onOpenSettings: onOpenSettings)
-    } label: {
+    Button(action: onOpenSettings) {
       if inline {
         // Beside the clock there is room for the machine's glyph, not its
         // name. The header row's tier says what else fits (the wordmark, the
@@ -392,8 +385,10 @@ struct HubConnectionMenu: View {
         }
       }
     }
+    .buttonStyle(.plain)
     .accessibilityLabel(status.accessibilityLabel)
-    .accessibilityHint("Shows your machines and connection settings.")
+    .accessibilityValue(machines.map { "\($0.name), \($0.statusWord)" }.joined(separator: ". "))
+    .accessibilityHint("Opens your machines.")
   }
 
   private var brandMark: some View {
@@ -460,30 +455,12 @@ struct HubConnectionMenu: View {
   }
 }
 
-/// The machine list the Hub's connection menu (and the Duo rail's Machines
-/// button) shows: each machine with its state, then connection settings.
-struct HubMachinesMenuContent: View {
-  let machines: [DuoHomeMachine]
-  let onOpenSettings: () -> Void
-
-  var body: some View {
-    Section("Machines") {
-      ForEach(machines) { machine in
-        Button(action: onOpenSettings) {
-          Text(machine.name)
-          Text(machine.summary)
-          Image(systemName: machineSymbol(machineKey: machine.isFocused ? nil : machine.id, name: machine.name))
-        }
-      }
-    }
-    Button(action: onOpenSettings) {
-      Label("Connection settings", systemImage: "gearshape")
-    }
-  }
-}
-
 /// `HubConnectionMenu` over the live connection and fleet.
 struct HubLiveConnectionMenu: View {
+  /// Opens the machines. True when the header has no room for its own Add
+  /// button, so the machines offer it.
+  let onOpenMachines: (_ offersAddProject: Bool) -> Void
+  @Environment(\.hubHeaderMenuAdd) private var menuAdd
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @EnvironmentObject private var machineFleet: MachineFleet
@@ -493,7 +470,7 @@ struct HubLiveConnectionMenu: View {
     HubConnectionMenu(
       status: hubConnectionStatus(syncService: syncService, machineFleet: machineFleet, account: account),
       machines: duoHomeMachines(syncService: syncService, fleet: machineFleet),
-      onOpenSettings: { syncService.settingsPresented = true }
+      onOpenSettings: { onOpenMachines(menuAdd != nil) }
     )
   }
 }
@@ -2015,17 +1992,17 @@ struct HubNoMachineState: View {
             }
             .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
 
-            Button("Connection Settings") {
-              syncService.settingsPresented = true
+            Button("Your computers") {
+              syncService.presentSettings(.machines)
             }
             .font(.subheadline.weight(.medium))
             .foregroundStyle(ADEColor.textSecondary)
             .frame(minHeight: 44)
           } else {
             Button {
-              syncService.settingsPresented = true
+              syncService.presentSettings(.machines)
             } label: {
-              Label("Connect a Computer", systemImage: "link")
+              Label("Connect a computer", systemImage: "link")
             }
             .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
           }

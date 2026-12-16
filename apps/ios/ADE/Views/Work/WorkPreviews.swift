@@ -1964,6 +1964,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case toolChips = "tool-chips"
   /// The simulator viewer, watching and controlling, over a drawn stand-in
   /// picture. See `AppleDeviceViewerPreview`.
+  case deviceComparison = "device-comparison"
   case appleViewer = "apple-viewer"
   case appleViewerControl = "apple-viewer-control"
   /// The simulator drawer's phone row: a running preview with no link yet,
@@ -2380,6 +2381,16 @@ struct ADEPreviewScreenHost: View {
       )
     case .expoPhone:
       WorkIosPhonePreviewActionsGallery()
+    case .deviceComparison:
+      Color.black
+        .onAppear {
+          let status = WorkProofPreviewData.toolChipsAppleStatus
+          LiveStage.shared.open(
+            .simulator(status), laneId: WorkProofPreviewData.laneId,
+            chatSessionId: nil, fromPane: false, onClose: nil,
+            preview: .simulator(AppleDeviceViewerPreview(status: status, mode: .watching))
+          )
+        }
     case .appleViewer, .appleViewerControl:
       AppleDeviceViewer(
         laneId: WorkProofPreviewData.laneId,

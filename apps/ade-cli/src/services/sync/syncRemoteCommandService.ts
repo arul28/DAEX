@@ -893,7 +893,7 @@ export type SyncRemoteCommandExecutionContext = {
   macDesktopStream?: MacDesktopSyncStreamSink;
   /**
    * The invoking peer's transport for `appControl.streamSubscribe`, for the
-   * same reason as `macDesktopStream`.
+   * same reason as `macDesktopStream`. `appControl.input` reads its connection.
    */
   appControlStream?: AppControlSyncStreamSink;
   /**
@@ -7420,11 +7420,13 @@ function registerMacDesktopRemoteCommands({
         throw new Error("macDesktop.streamSubscribe requires a live sync connection.");
       }
       const viewerLabel = asTrimmedString(payload.viewerLabel);
+      const acknowledgements = payload.acknowledgements === true;
       return await macDesktopSyncStream.subscribe({
         laneId: requireString(payload.laneId, "macDesktop.streamSubscribe requires laneId."),
         subscriptionId: requireString(payload.subscriptionId, "macDesktop.streamSubscribe requires subscriptionId."),
         connectionId: sink.connectionId,
         ...(viewerLabel ? { viewerLabel } : {}),
+        ...(acknowledgements ? { acknowledgements: true } : {}),
         sink,
       });
     });
@@ -7440,9 +7442,10 @@ function registerMacDesktopRemoteCommands({
 /**
  * App Control live view over the sync socket.
  *
- * All three are read-only and viewer-allowed, like the rest of the Work tools
- * mirror: the phone and the web client watch the lane's app, they do not drive
- * it. `status` answers for one lane (or project-wide without a lane);
+ * Watching is read-only and viewer-allowed, like the rest of the Work tools
+ * mirror. `input` drives the app, so it is controller-only and never queued,
+ * and the stream accepts it only for the caller's own live subscription.
+ * `status` answers for one lane (or project-wide without a lane);
  * `streamSubscribe` forwards the lane's throttled JPEG frames as
  * `appControl.streamFrame` pushes until `streamUnsubscribe` or the socket
  * closes.
@@ -7525,6 +7528,24 @@ function registerAppControlRemoteCommands({ args, register }: RemoteCommandRegis
       requireString(payload.subscriptionId, "appControl.streamUnsubscribe requires subscriptionId."),
       context.appControlStream?.connectionId ?? null,
     ));
+  register("appControl.input", {
+    viewerAllowed: false,
+    controllerAllowed: true,
+    queueable: false,
+  }, async (payload, context) => {
+    const sink = context.appControlStream;
+    if (!sink || sink.isClosed?.() || context.controller !== true) {
+      throw new Error("appControl.input requires a live connection from a paired controller.");
+    }
+    return await stream.input({
+      laneId: requireString(payload.laneId, "appControl.input requires laneId."),
+      subscriptionId: requireString(payload.subscriptionId, "appControl.input requires subscriptionId."),
+      sessionId: requireString(payload.sessionId, "appControl.input requires sessionId."),
+      frameSeq: payload.frameSeq,
+      event: payload.event,
+      connectionId: sink.connectionId,
+    });
+  });
 }
 
 /**

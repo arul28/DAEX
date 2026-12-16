@@ -195,10 +195,20 @@ Json Engine::startStream(const Json& req) {
 Json Engine::setStreamRate(const Json& req) {
   auto lane = requireLane(requireString(req, "laneId"));
   int fps = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(60, requireInt(req, "fps"))));
-  std::lock_guard<std::mutex> lock(lane->media);
-  lane->streamFps = fps;
   Json out = Json::object();
   out["fps"] = fps;
+  std::lock_guard<std::mutex> lock(lane->media);
+  lane->streamFps = fps;
+  if (req["bitrateKbps"].isNumber() && lane->encoder) {
+    const int requested = static_cast<int>(req["bitrateKbps"].asInt(0));
+    const int kbps = requested <= 0
+        ? static_cast<int>(std::max<int64_t>(2000, std::min<int64_t>(
+              24000, static_cast<int64_t>(lane->width) * lane->height * 30 / 12500)))
+        : std::max(100, std::min(24000, requested));
+    if (lane->encoder->setBitrateKbps(kbps)) {
+      out["bitrateKbps"] = requested <= 0 ? 0 : kbps;
+    }
+  }
   return out;
 }
 

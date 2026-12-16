@@ -29,7 +29,7 @@ import {
   useWorkSurfaceElementMounted,
   workSurfaceKey,
 } from "../../lib/workToolOnScreen";
-import { workRuntimeScopeKey } from "../../lib/chatMachineRouting";
+import { laneOnMachineKey, workRuntimeScopeKey } from "../../lib/chatMachineRouting";
 import {
   FloatingPlayerShell,
   useCanvasPictureInPicture,
@@ -121,6 +121,9 @@ function useMacDesktopChatScope(args: {
   const pinRef = useRef(runtimePin);
   pinRef.current = runtimePin;
   const pinKey = runtimePin?.key ?? null;
+  const bound = useAppStore((s) => s.projectBinding);
+  const boundRef = useRef(bound);
+  boundRef.current = bound;
   const copyKey = `${pinKey ?? ""}::${laneId ?? ""}`;
   const displayGone = goneCopy === copyKey;
 
@@ -199,7 +202,7 @@ function useMacDesktopChatScope(args: {
         // The picture is of a display that no longer exists; the pane clears
         // the shared frame too, but the player must not depend on the pane
         // being open to stop showing a dead screen.
-        clearMacDesktopFrame(laneId);
+        clearMacDesktopFrame(laneOnMachineKey(pinRef.current, boundRef.current, laneId));
       }
     }, pinRef.current);
     return () => {
@@ -311,6 +314,7 @@ export function MacDesktopMiniPlayer({
   runtimePinRef.current = runtimePin;
   const boundBinding = useAppStore((s) => s.projectBinding);
   const scopeKey = workRuntimeScopeKey(runtimePin, boundBinding);
+  const laneKey = laneId ? laneOnMachineKey(runtimePin, boundBinding, laneId) : null;
 
   const macScope = useMacDesktopChatScope({ enabled: supported, laneId, chatSessionId, runtimePin });
   /**
@@ -318,7 +322,7 @@ export function MacDesktopMiniPlayer({
    * holds the decoder writes it, so the picture exists even while the pane
    * owns the stream.
    */
-  const storedFrame = useMacDesktopFrame(laneId);
+  const storedFrame = useMacDesktopFrame(laneKey);
 
   /**
    * When this chat's agent last drove the lane's desktop (or asked to show it),
@@ -384,11 +388,13 @@ export function MacDesktopMiniPlayer({
   const cloudMac = useCloudMacEmbed({
     instanceId: cloudMacId,
     laneId,
+    laneKey,
     enabled: wanted && desktopTool === "mac-desktop" && macScope.mainDisplay === true && !macScope.displayGone,
   });
   const live = useMacDesktopLiveView({
     laneId,
-    runtimePin,
+    runtimePin: runtimePin ?? boundBinding,
+    laneKey,
     enabled: wanted && !cloudMac.active && (!cloudMacId || macScope.mainDisplay != null || macScope.displayUnread),
     chatSessionId,
     priority: MAC_DESKTOP_LIVE_VIEW_CARD_PRIORITY,

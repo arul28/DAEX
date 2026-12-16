@@ -169,6 +169,15 @@ export function createMacDesktopStreaming(deps: MacDesktopStreamingDeps) {
   /** True while any asker — chat or sync subscription — keeps the stream up. */
   const hasStreamOwners = (laneId: string): boolean =>
     (streamOwners.get(laneId)?.size ?? 0) > 0 || (streamSubscriptions.get(laneId)?.size ?? 0) > 0;
+  /**
+   * True when the active seat backend supports encoder `bitrateKbps` caps
+   * separately from `fps`. Linux (`linux-xvfb`) is FPS-only.
+   */
+  const providerSupportsBitrate = (provider: DesktopSeatProvider | null): boolean => {
+    if (!provider) return false;
+    if (typeof provider.supportsStreamBitrate === "boolean") return provider.supportsStreamBitrate;
+    return provider.id !== "linux-xvfb";
+  };
   const streamServer = createMacDesktopStreamServer({
     logger: deps.logger,
     now: deps.now,
@@ -178,10 +187,26 @@ export function createMacDesktopStreaming(deps: MacDesktopStreamingDeps) {
       if (!deps.postRealInput) return Promise.reject(new Error("Real input is not available on this host."));
       return deps.postRealInput(args);
     },
-    setRate: async ({ laneId, fps }) => {
+    supportsBitrateCap: () => providerSupportsBitrate(deps.activeProvider()),
+    setRate: async ({ laneId, fps, bitrateKbps }) => {
       const provider = deps.activeProvider();
-      if (!provider) return;
-      await provider.setStreamRate({ laneId, fps });
+      if (!provider) return undefined;
+      const allowBitrate = providerSupportsBitrate(provider);
+      const reply = await provider.setStreamRate({
+        laneId,
+        fps,
+        ...(allowBitrate && bitrateKbps !== undefined ? { bitrateKbps } : {}),
+      });
+      if (!allowBitrate) {
+        return {
+          fps: reply && typeof reply.fps === "number" && Number.isFinite(reply.fps) ? reply.fps : fps,
+          bitrateApplied: false,
+        };
+      }
+      return reply;
+    },
+    onRateConfirmed: (laneId) => {
+      if (!deps.activeProvider()) return;
       deps.emit({ type: "stream-status", status: buildStreamStatus(laneId, { redacted: true }) });
     },
     onZeroClients: (laneId) => {
@@ -589,6 +614,7 @@ export function createMacDesktopStreaming(deps: MacDesktopStreamingDeps) {
       await settleStarts();
       for (const [laneId, subscriptions] of [...streamSubscriptions]) {
         if (!subscriptions.delete(subscriptionId)) continue;
+        streamServer.setRemoteRateCap(laneId, subscriptionId, null);
         if (isWatched(laneId)) continue;
         await endRun(laneId, "subscription-ended").catch(() => {
           // A stream we cannot stop is one the server's own teardown will.

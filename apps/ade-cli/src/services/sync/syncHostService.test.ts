@@ -6295,6 +6295,7 @@ describe("CTO-gated Linear sync commands", () => {
           getStatus: vi.fn(async () => ({ laneId: null, activeSession: null, sessions: [] })),
           subscribe: vi.fn(async () => ({ ok: true })),
           unsubscribe: vi.fn(() => ({ ok: true })),
+          input: vi.fn(async () => ({ ok: true })),
           releaseConnection: vi.fn(),
           dispose: vi.fn(),
         },
@@ -6341,6 +6342,8 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.returnControl",
         "macDesktop.renewLease",
         "macDesktop.input",
+        // A tap or a key into the lane's app drives it.
+        "appControl.input",
         // Closing a browser tab changes the desktop: the owner's phone only.
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
@@ -6469,6 +6472,8 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.returnControl",
         "macDesktop.renewLease",
         "macDesktop.input",
+        // A tap or a key into the lane's app drives it.
+        "appControl.input",
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
         "workTools.takeOver",
@@ -8638,7 +8643,7 @@ describe("sync host handoff over a shared listener", () => {
 
       expect(primaryHandler).not.toHaveBeenCalled();
       expect(fallbackHandler).not.toHaveBeenCalled();
-      const parkedPeers = listener.takePeers();
+      const parkedPeers = [...listener.takePeers()];
       expect(parkedPeers).toHaveLength(1);
       expect(parkedPeers[0]?.bufferedMessages).toHaveLength(1);
       expect(wsDataToText(parkedPeers[0]!.bufferedMessages![0]!.data)).toBe("hello-during-handoff");
@@ -9213,6 +9218,163 @@ describe("sync host reliability guards", () => {
     } finally {
       peer?.ws.close();
       await host.dispose();
+      cleanup();
+    }
+  });
+
+  it("routes desktop acknowledgements across project handoff without blocking behind commands or leaking across peers", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const receivedAcks: Array<{ subscriptionId: string; ackId: number }> = [];
+    let releaseBlockedCommand!: () => void;
+    const blockedCommand = new Promise<void>((resolve) => {
+      releaseBlockedCommand = resolve;
+    });
+    let streamConnection: string | undefined;
+    const unregisters: Array<() => void> = [];
+    const execute = vi.fn(async (payload: { action?: string }, context?: { macDesktopStream?: { connectionId: string; registerAckHandler?: (subId: string, handler: (ackId: number) => boolean) => () => void } }) => {
+      if (payload.action === "lanes.list") {
+        await blockedCommand;
+        return [];
+      }
+      if (payload.action === "macDesktop.streamSubscribe") {
+        streamConnection = context?.macDesktopStream?.connectionId;
+        const unregister = context?.macDesktopStream?.registerAckHandler?.("sub-fast", (ackId) => {
+          receivedAcks.push({ subscriptionId: "sub-fast", ackId });
+          return true;
+        });
+        if (unregister) unregisters.push(unregister);
+        return { ok: true, width: 1280, height: 720, codec: "avc1.640032" };
+      }
+      return { ok: true };
+    });
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    const releaseConnection = vi.fn();
+    const chatPath = path.join(projectRoot, "personal.chat.jsonl");
+    fs.writeFileSync(chatPath, "", "utf8");
+    let resumeRestore!: () => void;
+    const restore = new Promise<void>((resolve) => { resumeRestore = resolve; });
+    let restoring = false;
+    const makeHost = (projectId: string) => createReliabilityHost(projectRoot, {
+      projectId,
+      sharedListener: listener,
+      personalChatScope: {
+        call: vi.fn(),
+        streamEvents: vi.fn(),
+        transcriptPath: async () => {
+          if (projectId === "project-3") {
+            restoring = true;
+            await restore;
+          }
+          return chatPath;
+        },
+        isTurnActive: async () => false,
+      },
+      messageTimeoutMs: 5_000,
+      macDesktopService: {} as never,
+      macDesktopSyncStream: {
+        subscribe: vi.fn(),
+        unsubscribe: vi.fn(() => ({ ok: true })),
+        releaseConnection,
+      } as never,
+      remoteCommandExecutor: { execute },
+    });
+    let host = makeHost("project-1");
+    let ownerPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    let otherPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    try {
+      const port = await host.waitUntilListening();
+      otherPeer = await connectPeer(port, host.getBootstrapToken(), "ios-ack-other");
+      otherPeer.ws.send(encodeSyncEnvelope({
+        type: "chat_subscribe", requestId: "hold", payload: { sessionId: "personal-chat", chatScope: "personal" },
+      }));
+      await waitForEnvelope(otherPeer.envelopes, "chat_subscribe", "hold");
+      ownerPeer = await connectPeer(port, host.getBootstrapToken(), "ios-ack-owner");
+
+      // Subscribe routed to another project (via remoteCommandExecutor) registers
+      // its O(1) ACK handler directly on `ownerPeer`.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "sub-1",
+        projectId: "project-2",
+        payload: {
+          commandId: "sub-1",
+          action: "macDesktop.streamSubscribe",
+          projectId: "project-2",
+          args: { laneId: "lane-1", subscriptionId: "sub-fast", acknowledgements: true },
+        },
+      }));
+      await waitForEnvelope(ownerPeer.envelopes, "command_result", "sub-1");
+      expect(unregisters).toHaveLength(1);
+
+      // Another project takes ownership of both live sockets. The subscription
+      // and its original cleanup must keep working without a new subscribe.
+      await host.dispose();
+      host = makeHost("project-3");
+      await vi.waitFor(() => expect(restoring).toBe(true));
+      // A ping is ordered after the receipt on this socket. Keep the first
+      // peer's chat restore blocked until the last receipt has reached the host.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 41 },
+      }));
+      const pong = new Promise<void>((resolve) => ownerPeer!.ws.once("pong", () => resolve()));
+      ownerPeer.ws.ping();
+      await pong;
+      resumeRestore();
+      expect(await host.waitUntilListening()).toBe(port);
+      await vi.waitFor(() => expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 41 }]));
+      receivedAcks.length = 0;
+      await vi.waitFor(() => expect(host.getPeerStates()).toHaveLength(2));
+      expect(releaseConnection).not.toHaveBeenCalled();
+
+      // Block ownerPeer's command queue with a slow command, then send a streamAck.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "slow-cmd",
+        projectId: "project-2",
+        payload: { commandId: "slow-cmd", action: "lanes.list", projectId: "project-2", args: {} },
+      }));
+      await waitForEnvelope(ownerPeer.envelopes, "command_ack", "slow-cmd");
+
+      // Another peer cannot spoof ACKs for ownerPeer's subscriptionId.
+      otherPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 1 },
+      }));
+      // Invalid ackIds are ignored; valid ackId from ownerPeer is delivered immediately.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 0 },
+      }));
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 42 },
+      }));
+
+      await vi.waitFor(() => {
+        expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 42 }]);
+      });
+      // Unregistering clears the slot cleanly so later ACKs are no-ops.
+      unregisters[0]!();
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 43 },
+      }));
+      releaseBlockedCommand();
+      await waitForEnvelope(ownerPeer.envelopes, "command_result", "slow-cmd");
+      expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 42 }]);
+      // ACK envelopes never invoked remoteCommandExecutor.execute.
+      expect(execute).toHaveBeenCalledTimes(2);
+      ownerPeer.ws.close();
+      await vi.waitFor(() => expect(releaseConnection).toHaveBeenCalledWith(streamConnection));
+      expect(releaseConnection).toHaveBeenCalledTimes(1);
+    } finally {
+      resumeRestore();
+      releaseBlockedCommand();
+      ownerPeer?.ws.close();
+      otherPeer?.ws.close();
+      await host.dispose();
+      await listener.close();
       cleanup();
     }
   });

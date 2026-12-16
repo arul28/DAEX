@@ -324,6 +324,7 @@ export function createMacDesktopNamespace(infra: AdapterInfra): MacDesktopWebApi
       : commands.call(
         "macDesktop.streamSubscribe",
         {
+          acknowledgements: true,
           laneId: args.laneId,
           subscriptionId: args.subscriptionId,
           ...(args.viewerLabel ? { viewerLabel: args.viewerLabel } : {}),

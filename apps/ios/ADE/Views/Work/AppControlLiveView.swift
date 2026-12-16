@@ -91,6 +91,10 @@ final class AppControlLiveSession: ObservableObject {
   @Published private(set) var frameViewportWidth: Double?
   @Published private(set) var frameViewportHeight: Double?
 
+  /// The picture on screen, as the host knows it. Nil until this subscription
+  /// shows one, so input never names a picture from before a restart.
+  private(set) var shownFrame: AppControlFrameRef?
+
   private var lastSeq = -1
   private var isStarting = false
   /// Bumped by every stop so a subscribe in flight cannot land on a session
@@ -121,6 +125,7 @@ final class AppControlLiveSession: ObservableObject {
     generation += 1
     let token = generation
     lastSeq = -1
+    shownFrame = nil
     if image == nil { phase = .connecting }
     do {
       let reply = try await service.appControlStreamSubscribe(
@@ -163,6 +168,7 @@ final class AppControlLiveSession: ObservableObject {
     phase = .idle
     image = nil
     lastSeq = -1
+    shownFrame = nil
   }
 
   func consume(_ frame: AppControlStreamFrame) {
@@ -173,6 +179,7 @@ final class AppControlLiveSession: ObservableObject {
     default: break
     }
     lastSeq = frame.seq
+    shownFrame = frame.sessionId.map { AppControlFrameRef(sessionId: $0, seq: frame.seq) }
     image = frame.image
     if frame.width > 0, frame.height > 0 {
       pictureWidth = frame.width
@@ -187,6 +194,7 @@ final class AppControlLiveSession: ObservableObject {
   func noteEnded(_ ended: AppControlStreamEnded) {
     guard ended.subscriptionId == subscriptionId else { return }
     if ended.reason == "unsubscribed" { return }
+    shownFrame = nil
     phase = .ended(reason: ended.reason, message: ended.message)
   }
 
@@ -255,8 +263,13 @@ struct AppControlLivePicture: View {
   /// The viewer's corners (rounded over a pane, none full screen). The card
   /// always rounds its slot.
   var cornerRadius: CGFloat = 0
+  /// Set while this phone controls the app: touches go to the app, and the
+  /// picture keeps the zoom it had.
+  var control: AppControlInputController?
   /// A single tap on the picture while it zooms (the viewer's menu).
   var onTap: (() -> Void)?
+
+  @State private var zoom = MacDesktopZoom.identity
 
   var body: some View {
     ZStack {
@@ -274,7 +287,12 @@ struct AppControlLivePicture: View {
     .liveStageReportsAspect(session.aspectRatio)
     // The viewer's corners go on the picture itself, so they zoom with it.
     .clipShape(RoundedRectangle(cornerRadius: inCard ? 0 : cornerRadius, style: .continuous))
-    .livePictureZoom(enabled: zoomable, onTap: onTap)
+    .overlay {
+      if let control {
+        AppControlTouchLayer(session: session, control: control, zoomScale: zoom.scale)
+      }
+    }
+    .livePictureZoom(enabled: zoomable && control == nil, zoom: $zoom, resetsWhenDisabled: false, onTap: onTap)
     .background(
       Color.black.opacity(inCard ? 0.12 : 0),
       in: RoundedRectangle(cornerRadius: inCard ? 12 : 0, style: .continuous)
@@ -290,7 +308,7 @@ struct AppControlLivePicture: View {
       }
     }
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(live ? "App, live" : "App, off")
+    .accessibilityLabel(live ? (control == nil ? "App, live" : "App, live, controlling") : "App, off")
   }
 
   @ViewBuilder
@@ -342,230 +360,18 @@ struct AppControlLiveTag: View {
   }
 }
 
-// MARK: - Card
-
-/// The App Control card in the Work tools sheet. Shaped like the macOS card:
-/// chips, the live picture (which carries its own error line), and Watch.
-struct AppControlCard: View {
-  let laneId: String
-  let appControl: WorkToolsAppControlState?
-  /// Bumped after each tools poll; a stopped stream retries on it.
-  let refreshTick: Int
-  @Binding var viewerPresented: Bool
-
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
-  @Environment(\.scenePhase) private var scenePhase
-
-  @State private var liveSession: AppControlLiveSession?
-
-  var body: some View {
-    ADEKitCard(title: "App Control", hint: subtitle) {
-      if let appControl {
-        VStack(alignment: .leading, spacing: 10) {
-          chips(appControl)
-          stage
-          watchButton
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-      } else {
-        Text("No app is attached in this lane.")
-          .font(.footnote)
-          .foregroundStyle(ADEColor.textSecondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-    }
-    .onAppear { updateLiveLifecycle() }
-    .onDisappear { stopLiveSession() }
-    .onChange(of: scenePhase) { _, _ in updateLiveLifecycle() }
-    // Every transition, from the service itself: through the menu-safe
-    // publisher a drop and reconnect under an open menu could coalesce
-    // into no change, and the stream would not restart.
-    .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in updateLiveLifecycle() }
-    .onChange(of: isLiveCapable) { _, _ in updateLiveLifecycle() }
-    .onChange(of: viewerPresented) { _, _ in updateLiveLifecycle() }
-    .onChange(of: refreshTick) { _, _ in retryEndedSessionIfNeeded() }
-    .fullScreenCover(isPresented: $viewerPresented) {
-      AppControlViewer(laneId: laneId, initialState: appControl)
-    }
-  }
-
-  /// "cdp · Live", the driver and the session's state in a word.
-  private var subtitle: String? {
-    guard let appControl else { return nil }
-    return "\(appControl.driver) · \(appControlStatusLabel(appControl.status))"
-  }
-
-  /// One "App" chip. The host's app name is often the launch command
-  /// ("npm start"), which is not a name, so the phone never shows it.
-  private func chips(_ appControl: WorkToolsAppControlState) -> some View {
-    HStack(spacing: 6) {
-      appControlChip(text: appControlTagLabel, systemImage: "macwindow")
-      Spacer(minLength: 0)
-    }
-  }
-
-  private func appControlChip(text: String, systemImage: String) -> some View {
-    Label(text, systemImage: systemImage)
-      .font(.caption)
-      .foregroundStyle(ADEColor.textSecondary)
-      .lineLimit(1)
-      .padding(.horizontal, 8)
-      .padding(.vertical, 4)
-      .background(Capsule().fill(ADEColor.textPrimary.opacity(0.08)))
-      .overlay(Capsule().stroke(ADEColor.textMuted.opacity(0.25), lineWidth: 1))
-  }
-
-  @ViewBuilder
-  private var stage: some View {
-    if !viewerPresented, let liveSession {
-      AppControlLivePicture(session: liveSession, live: appControlIsLive(appControl))
-        .onTapGesture {
-          ADEHaptics.light()
-          viewerPresented = true
-        }
-    } else {
-      placeholder
-    }
-  }
-
-  /// Same dark slot the macOS card draws when it has no picture.
-  private var placeholder: some View {
-    let canWatch = syncService.supportsAppControlStream
-    let caption = viewerPresented
-      ? "Watching full screen"
-      : canWatch ? "Tap to watch" : "Live view isn't available from this machine."
-    return Button {
-      ADEHaptics.light()
-      viewerPresented = true
-    } label: {
-      ZStack {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-          .fill(Color.black.opacity(0.35))
-        VStack(spacing: 6) {
-          Image(systemName: "macwindow")
-            .font(.title3)
-            .foregroundStyle(ADEColor.textMuted)
-          Text(caption)
-            .font(.caption2)
-            .foregroundStyle(ADEColor.textMuted)
-            .multilineTextAlignment(.center)
-        }
-        .padding(.horizontal, 12)
-        VStack {
-          HStack {
-            Spacer(minLength: 0)
-            AppControlLiveTag(live: appControlIsLive(appControl))
-          }
-          Spacer(minLength: 0)
-        }
-        .padding(8)
-      }
-      .frame(height: 140)
-      .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-      .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-    .buttonStyle(.plain)
-    .disabled(!canWatch)
-    .accessibilityLabel("Watch this lane's App Control app")
-    .accessibilityHint("Opens the app full screen")
-  }
-
-  @ViewBuilder
-  private var watchButton: some View {
-    if syncService.supportsAppControlStream {
-      Button {
-        ADEHaptics.light()
-        viewerPresented = true
-      } label: {
-        Label("Watch", systemImage: "play.fill")
-          .font(.footnote.weight(.semibold))
-          .foregroundStyle(ADEColor.textPrimary)
-          .padding(.horizontal, 14)
-          .padding(.vertical, 8)
-          .frame(minHeight: 44)
-          .background(Capsule().fill(ADEColor.textPrimary.opacity(0.1)))
-      }
-      .buttonStyle(.plain)
-      .accessibilityHint("Opens the app full screen")
-    }
-  }
-
-  // MARK: Live lifecycle
-
-  private var isLiveCapable: Bool {
-    syncService.supportsAppControlStream && appControl != nil
-  }
-
-  private func updateLiveLifecycle() {
-    let shouldRun = isLiveCapable
-      && !viewerPresented
-      && scenePhase == .active
-      && syncService.connectionState == .connected
-    if shouldRun {
-      startLiveSessionIfNeeded()
-    } else {
-      stopLiveSession()
-    }
-  }
-
-  private func startLiveSessionIfNeeded() {
-    guard liveSession == nil else { return }
-    let session = mountAppControlLiveSession(
-      laneId: laneId,
-      subscriptionId: workLiveStreamSubscriptionId(deviceId: syncService.deviceId, kind: "app-control", laneId: laneId),
-      using: syncService
-    )
-    liveSession = session
-    Task { await session.start(using: syncService) }
-  }
-
-  private func stopLiveSession() {
-    guard let session = liveSession else { return }
-    session.stop(using: syncService)
-    liveSession = nil
-  }
-
-  /// The host ended the subscription (it restarted, or its fan-out went away).
-  /// Subscribe again on the next poll while the card is still up.
-  private func retryEndedSessionIfNeeded() {
-    guard let session = liveSession else { return }
-    switch session.phase {
-    case .ended, .failed: break
-    default: return
-    }
-    guard isLiveCapable, !viewerPresented, scenePhase == .active,
-          syncService.connectionState == .connected else { return }
-    Task { await session.start(using: syncService) }
-  }
-}
-
-/// What every App Control tag on the phone says: the card chip, the lane chip
-/// and the viewer's title. Just "App"; the status goes in its own tag.
-let appControlTagLabel = "App"
-
-/// The app's session status in a word, for the chip when it is not live.
-func appControlStatusLabel(_ status: String) -> String {
-  switch status {
-  case "connected": return "Live"
-  case "starting", "running": return "Starting"
-  case "stopping": return "Stopping"
-  case "exited", "stopped": return "Off"
-  case "failed": return "Failed"
-  default: return status.isEmpty ? "Off" : status.capitalized
-  }
-}
-
 // MARK: - Viewer
 
 /// The live view of the lane's App Control app, on the live stage like the
-/// simulator (`LiveStage`). Watch only.
+/// simulator (`LiveStage`). It opens to watch; Control in the menu sends taps,
+/// scrolls and typing to the app until it is turned off or the picture stops.
 ///
 /// The picture is the whole surface: full screen on a phone (and the Duo's
 /// front screen), or the whole tools pane beside or above the chat on a large
 /// display. Nothing is drawn over it but one floating menu button; its menu
-/// holds Inspect, Turn, Placement, Reconnect and Close. The picture zooms
-/// (pinch, pan, double-tap) and a single tap opens the menu. Turn draws the
+/// holds Control, Inspect, Turn, Placement, Reconnect and Close. While
+/// watching, the picture zooms (pinch, pan, double-tap) and a single tap opens
+/// the menu. Turn draws the
 /// picture a quarter turn round, remembered per place (`LiveStageTurns`).
 struct AppControlViewer: View {
   let laneId: String
@@ -597,6 +403,11 @@ struct AppControlViewer: View {
   @State private var session: AppControlLiveSession?
   @ObservedObject private var turns = LiveStageTurns.shared
   @State private var menuOpen = false
+  /// Off each time the viewer opens, and after every stop of the stream.
+  @StateObject private var control = AppControlInputController()
+  @State private var keyboardOn = false
+  @State private var hint: String?
+  @State private var hintTask: Task<Void, Never>?
   /// The frozen inspect view, over everything, until its Close resumes the
   /// live subscription.
   @State private var inspect: LiveInspectMarkupModel?
@@ -649,11 +460,38 @@ struct AppControlViewer: View {
       presentation: presentation,
       chromeInsets: chromeInsets,
       turned: turned,
+      hint: hint,
+      symbolName: control.active ? "cursorarrow.rays" : "ellipsis",
+      alert: control.active,
       menuOpen: $menuOpen,
       onBackdropTap: { toggleMenu() },
       picture: { stageContent },
       panel: { menuPanel }
     )
+    .background {
+      if control.active {
+        MacDesktopKeyCapture(
+          wantsKeyboard: keyboardOn,
+          onText: { control.type($0) },
+          onKey: { name, modifiers in control.key(name, modifiers: modifiers) },
+          onEscape: { control.pressEscape() },
+          onFocusChange: { focused in if !focused, keyboardOn { keyboardOn = false } }
+        )
+        .frame(width: 1, height: 1)
+        .opacity(0.01)
+        .accessibilityHidden(true)
+      }
+    }
+    .onChange(of: control.active) { _, active in
+      if !active { keyboardOn = false }
+      updateIdleTimer()
+    }
+    .onChange(of: control.notice) { _, notice in
+      if let notice { flashHint(notice) }
+    }
+    .onChange(of: appControlIsLive(appControl)) { _, live in
+      if !live { control.end(notice: "Control ended. The app is no longer connected.") }
+    }
     .fullScreenCover(isPresented: Binding(
       get: { inspect != nil },
       set: { presented in if !presented, inspect != nil { exitInspect() } }
@@ -677,6 +515,7 @@ struct AppControlViewer: View {
     }
     .notesLaneWatching(laneId: laneId, tool: "app-control", using: syncService)
     .onDisappear {
+      hintTask?.cancel()
       stopSession()
       if !isPreview { UIApplication.shared.isIdleTimerDisabled = false }
     }
@@ -728,12 +567,26 @@ struct AppControlViewer: View {
         zoomable: true,
         inCard: false,
         cornerRadius: cornerRadius,
+        control: control.active ? control : nil,
         onTap: { toggleMenu() }
       )
+      .overlay { controlRing }
     } else if syncService.connectionState != .connected {
       stageMessage("Waiting for the connection to your Mac…")
     } else {
       ProgressView().tint(.white)
+    }
+  }
+
+  /// Over the pane, the same ring the lane's screen draws while this phone
+  /// holds it. Full screen the orange menu button says it.
+  @ViewBuilder
+  private var controlRing: some View {
+    if control.active, presentation.isPane {
+      RoundedRectangle(cornerRadius: cornerRadius + 3, style: .continuous)
+        .strokeBorder(ADEColor.warning, lineWidth: 3)
+        .padding(-3)
+        .allowsHitTesting(false)
     }
   }
 
@@ -751,7 +604,8 @@ struct AppControlViewer: View {
     LiveStageMenuPanel {
       LiveStageMenuHeader(
         title: appControlTagLabel,
-        detail: (appControl.map { appControlIsLive($0) ? "Watching · Live" : "Watching · Off" } ?? "Watching")
+        detail: (control.active ? "Controlling" : "Watching")
+          + (appControl.map { appControlIsLive($0) ? " · Live" : " · Off" } ?? "")
           + " · on \(syncService.laneMachineName(laneId: laneId))"
       )
 
@@ -763,6 +617,7 @@ struct AppControlViewer: View {
         isAgentActive: LiveStage.shared.session?.sourceContext?.isAgentTurnActive == true,
         onMenuDismiss: { menuOpen = false }
       )
+      controlRows
       HStack(spacing: 6) {
         if offersInspect, let session {
           AppControlInspectTile(session: session) {
@@ -795,6 +650,42 @@ struct AppControlViewer: View {
     }
   }
 
+  /// Control, or Stop control with the keys the phone's keyboard lacks.
+  @ViewBuilder
+  private var controlRows: some View {
+    if control.active {
+      LiveStageMenuRow(title: "Stop control", systemImage: "eye") {
+        menuOpen = false
+        control.end(notice: "Control is off. You're watching.")
+      }
+      .accessibilityIdentifier("AppControlViewer.StopControl")
+      HStack(spacing: 6) {
+        LiveStageMenuTile(title: "Keyboard", systemImage: "keyboard", isOn: keyboardOn) {
+          menuOpen = false
+          keyboardOn.toggle()
+        }
+        .accessibilityHint("Types into the field you tapped in the app")
+        LiveStageMenuTile(title: "Esc", systemImage: "escape") {
+          menuOpen = false
+          control.pressEscape()
+        }
+        .accessibilityLabel("Press Escape")
+      }
+      .padding(.vertical, 2)
+    } else if let session, appControlIsLive(appControl) {
+      if syncService.supportsAppControlInput {
+        AppControlControlRow(session: session) {
+          menuOpen = false
+          control.begin(session: session, using: syncService)
+        }
+      } else {
+        LiveStageWatchOnlyNotice(
+          blocker: "Update \(Brand.name) on \(syncService.laneMachineName(laneId: laneId)) to control this app from here."
+        )
+      }
+    }
+  }
+
   private var offersInspect: Bool {
     !isPreview && session != nil && syncService.supportsViewerRemoteAction("appControl.inspectPoint")
   }
@@ -814,10 +705,22 @@ struct AppControlViewer: View {
     }
   }
 
-  /// The screen stays awake while the app has the whole display.
+  /// The screen stays awake while the app has the whole display, or while this
+  /// phone controls it.
   private func updateIdleTimer() {
     guard !isPreview else { return }
-    UIApplication.shared.isIdleTimerDisabled = presentation.isFullScreen
+    UIApplication.shared.isIdleTimerDisabled = presentation.isFullScreen || control.active
+  }
+
+  private func flashHint(_ text: String) {
+    hint = text
+    hintTask?.cancel()
+    hintTask = Task { @MainActor in
+      try? await Task.sleep(for: .seconds(2.4))
+      guard !Task.isCancelled else { return }
+      hint = nil
+      control.notice = nil
+    }
   }
 
   // MARK: - Turn
@@ -874,6 +777,7 @@ struct AppControlViewer: View {
   }
 
   private func stopSession() {
+    control.end(notice: "Control ended. The picture stopped.")
     guard let current = session else { return }
     current.stop(using: syncService)
     session = nil
@@ -886,6 +790,7 @@ struct AppControlViewer: View {
       updateLifecycle()
       return
     }
+    control.end()
     Task { await session.start(using: syncService) }
   }
 
@@ -928,6 +833,24 @@ private struct AppControlInspectTile: View {
     LiveStageMenuTile(title: "Inspect", systemImage: "viewfinder", disabled: session.image == nil, action: action)
       .accessibilityHint("Freezes the picture so you can pick an element and mark it up")
       .accessibilityIdentifier("AppControlViewer.Inspect")
+  }
+}
+
+/// Control in the menu, once there is a live picture to act on.
+private struct AppControlControlRow: View {
+  @ObservedObject var session: AppControlLiveSession
+  let action: () -> Void
+
+  var body: some View {
+    LiveStageMenuRow(
+      title: "Control",
+      systemImage: "hand.point.up.left",
+      tint: ADEColor.warning,
+      disabled: session.phase != .live,
+      action: action
+    )
+    .accessibilityHint("Sends your taps, scrolls and typing to the app")
+    .accessibilityIdentifier("AppControlViewer.Control")
   }
 }
 

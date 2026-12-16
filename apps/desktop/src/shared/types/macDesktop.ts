@@ -1813,6 +1813,21 @@ export type DesktopSeatReply = Record<string, unknown> & {
 
 
 /**
+ * What `DesktopSeatProvider.setStreamRate` confirmed on the driver.
+ *
+ * `bitrateApplied` is reported separately from `fps`: an FPS-only driver
+ * (Linux) or a driver whose encoder has not initialized yet (Windows before
+ * the first frame) can accept `fps` without applying `bitrateKbps`.
+ */
+export type MacDesktopSetStreamRateResult = {
+  fps?: number;
+  /** Confirmed bitrate cap in kbps, or `null` / `0` when driver default was restored. */
+  bitrateKbps?: number | null;
+  /** True only when the driver reported applying the requested bitrate cap or reset. */
+  bitrateApplied?: boolean;
+};
+
+/**
  * What a backend has to be able to do to host a lane's screen.
  *
  * One implementation exists: the Mac virtual-display backend in
@@ -1828,6 +1843,12 @@ export type DesktopSeatReply = Record<string, unknown> & {
  */
 export type DesktopSeatProvider = {
   readonly id: DesktopSeatProviderId;
+  /**
+   * Whether this seat's native driver supports `bitrateKbps` on `setStreamRate`
+   * (separately from `fps`). False on Linux (`linux-xvfb`, FPS-only); true on
+   * macOS and Windows.
+   */
+  readonly supportsStreamBitrate?: boolean;
   health(): Promise<DesktopSeatReply>;
   create(args: {
     laneId: string;
@@ -1913,7 +1934,13 @@ export type DesktopSeatProvider = {
   clearLease(args: { laneId: string }): Promise<void>;
   /** The backend's own loopback port for this lane's encoder, plus its format. */
   startStream(args: { laneId: string; fps: number }): Promise<DesktopSeatReply>;
-  setStreamRate(args: { laneId: string; fps: number }): Promise<void>;
+  /**
+   * Adjusts capture/encoder cadence for a running stream. `bitrateKbps` is
+   * optional (`0` restores the driver default); providers without bitrate
+   * support or drivers without an active encoder apply `fps` only and report
+   * `bitrateApplied: false`.
+   */
+  setStreamRate(args: { laneId: string; fps: number; bitrateKbps?: number | null }): Promise<MacDesktopSetStreamRateResult | void>;
   /**
    * Whether the captured stream draws the system pointer.
    *

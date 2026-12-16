@@ -149,24 +149,7 @@ struct ConnectionSettingsView: View {
     .sheet(isPresented: $signInPresented) {
       AccountSignInView(onConnect: connectToAccountMachine)
     }
-    .confirmationDialog(
-      machineController.limitPrompt.map { "Connect \($0.target.name)?" } ?? "",
-      isPresented: Binding(
-        get: { machineController.limitPrompt != nil },
-        set: { if !$0 { machineController.limitPrompt = nil } }
-      ),
-      titleVisibility: .visible,
-      presenting: machineController.limitPrompt
-    ) { prompt in
-      ForEach(prompt.candidates, id: \.key) { candidate in
-        Button("Disconnect \(candidate.name)") {
-          machineController.resolveLimit(disconnecting: candidate.key, then: prompt.target)
-        }
-      }
-      Button("Cancel", role: .cancel) {}
-    } message: { _ in
-      Text("The phone keeps \(MachineFleet.liveMachineLimit) computers live at a time. Pick one to disconnect.")
-    }
+    .settingsMachineLimitDialog(machineController)
     // Ask again whether the account has ADE Cloud each time Settings opens
     // or the connection comes back: the phone may now be on a machine of
     // another account. Until the answer, the ADE Cloud row stays hidden
@@ -485,19 +468,23 @@ struct ConnectionSettingsView: View {
     )
   }
 
-  /// Machines: the connected set and the rest of the account's machines, then
-  /// the ways to add one.
+  /// Machines: the dashboard, with the ways to add a computer under the thumb.
+  /// With no computer yet, adding one is the page, so its ways are spelled out.
   private var machinesPage: some View {
-    ADESettingsPage(route: .machines) {
-      SettingsMachineSections(
-        syncService: syncService,
-        controller: machineController,
-        presentedSheet: $presentedSheet
-      )
-      SettingsPairingSection(
-        snapshot: presentationModel.pairingSnapshot,
-        presentedSheet: $presentedSheet
-      )
+    let hasMachines = !machines.isEmpty
+    return ADESettingsPage(route: .machines) {
+      if !hasMachines {
+        SettingsPairingSection(
+          snapshot: presentationModel.pairingSnapshot,
+          presentedSheet: $presentedSheet
+        )
+      }
+      SettingsMachineSections(syncService: syncService, controller: machineController)
+    }
+    .safeAreaInset(edge: .bottom) {
+      if hasMachines {
+        SettingsMachineAddBar(snapshot: presentationModel.pairingSnapshot, presentedSheet: $presentedSheet)
+      }
     }
   }
 

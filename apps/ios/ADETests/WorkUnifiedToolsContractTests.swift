@@ -189,6 +189,33 @@ final class WorkUnifiedToolsContractTests: XCTestCase {
     store.clear()
   }
 
+  @MainActor
+  func testReplacingPaneDuringFoldKeepsStreamOwnership() throws {
+    let stage = LiveStage()
+    stage.hostLayoutChanged(isWide: true)
+    stage.open(.simulator(nil), laneId: "lane", chatSessionId: "chat", fromPane: true, onClose: nil)
+    let session = try XCTUnwrap(stage.session?.id)
+    let original = UUID()
+    let bounds = CGRect(x: 0, y: 0, width: 360, height: 720)
+    stage.setAnchor(bounds, slot: original, session: session)
+    stage.anchorGone(slot: original, session: session)
+    // A gap between the two slot callbacks must not uncover the chat.
+    XCTAssertEqual(stage.anchor, bounds)
+    stage.hostLayoutChanged(isWide: false)
+    XCTAssertNil(stage.anchor)
+    stage.hostLayoutChanged(isWide: true)
+    stage.open(.simulator(nil), laneId: "lane", chatSessionId: "chat", fromPane: true, onClose: nil)
+    let replacement = UUID()
+    stage.setAnchor(bounds, slot: replacement, session: session)
+    // An outgoing pane can issue a late teardown after the new one bound.
+    stage.anchorGone(slot: original, session: session)
+    XCTAssertEqual(stage.session?.id, session)
+    XCTAssertEqual(stage.anchor, bounds)
+    stage.close()
+    XCTAssertNil(stage.session)
+    XCTAssertNil(stage.anchor)
+  }
+
   func testLiveStageEffectiveArrangementMatchesActualPresentation() {
     // Full-screen presentation must ALWAYS report .fullScreen even when the
     // remembered preference is .beside (prevents Screenshot 1 mismatch).

@@ -4516,6 +4516,14 @@ describe("browser sync connection and client", () => {
       },
     } as never);
     await flush();
+    // Older hosts send no receipt id. An opted-in host gets exactly
+    // one receipt on the issuing socket, distinct from the frame sequence.
+    expect(socket.sent.some((row) => row.type === "macDesktop.streamAck")).toBe(false);
+    const acknowledged = { ...records[0]!, seq: 1, ackId: 103 };
+    socket.serverSend({ type: "macDesktop.streamRecord", payload: acknowledged } as never);
+    await flush();
+    expect(socket.sent.filter((row) => row.type === "macDesktop.streamAck").map((row) => row.payload))
+      .toEqual([{ subscriptionId: "sub-1", ackId: 103 }]);
     socket.serverSend({
       type: "macDesktop.streamEnded",
       payload: { subscriptionId: "sub-1", reason: "stopped" },
@@ -4529,7 +4537,7 @@ describe("browser sync connection and client", () => {
       keyframe: false,
       timestampUs: 0,
       data: "eyJjb2RlYyI6ImF2YzEuNjQwMDMyIn0=",
-    }]);
+    }, acknowledged]);
     expect(ended).toEqual([{ subscriptionId: "sub-1", reason: "stopped" }]);
     client.dispose();
   });

@@ -5,6 +5,7 @@ import {
   type AppleStreamRelay,
   type AppleStreamRelayDeps,
 } from "./appleStreamRelay";
+import { normalizeAppleStreamBitrateCapResult } from "./appleStreamPacing";
 
 /*
  * The stream relay over the simulator service: which captures it may start
@@ -22,7 +23,7 @@ export type AppleRemoteViewerProbe = {
 
 /** The slice of the simulator service the relay drives. */
 export type AppleStreamOwningService = {
-  getStreamStatus(args: { laneId?: string | null }): { running: boolean };
+  getStreamStatus(args: { laneId?: string | null }): { running: boolean; bitrateKbps?: number | null };
   startStream(args: { laneId?: string | null; bitrateKbps?: number | null }): Promise<{
     transport?: {
       url?: string | null;
@@ -94,8 +95,16 @@ export function createAppleStreamRelayForService(deps: {
     publicOrigin: deps.publicOrigin,
     bitrateCapKbps: deps.remoteBitrateKbpsCap,
     // Not `startStream`: that resolves the device again and starts a capture
-    // when none is running, which a cap change must never do.
-    applyBitrateCap: capLiveStream ? (args) => capLiveStream(args) : undefined,
+    // when none is running, which a cap change must never do. Classify the
+    // service reply explicitly so superseded caps reconcile instead of
+    // confirming the stale request value.
+    applyBitrateCap: capLiveStream
+      ? async (args) => {
+          const before = deps.service.getStreamStatus({ laneId: args.laneId });
+          const result = await capLiveStream(args);
+          return normalizeAppleStreamBitrateCapResult(result, args.bitrateKbps, before);
+        }
+      : undefined,
     // Fall back to the service's own tracker, so the brain (which passes no
     // registry) still sees a desktop renderer that joined a remote-started
     // capture.

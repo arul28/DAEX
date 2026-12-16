@@ -104,6 +104,12 @@ export type SharedSyncListenerConnectionHandler = (connection: SharedSyncListene
  */
 export type SyncPeerHandoffSnapshot = {
   ws: WebSocket;
+  /** Local only. Shared fan-outs keep sending on this exact socket while
+   * the project host changes. Carry the live map so unregister still works. */
+  desktopStreams?: {
+    connectionId: string;
+    ackHandlers: Map<string, (ackId: number) => boolean>;
+  };
   remoteAddress: string | null;
   remotePort: number | null;
   transportOrigin: SyncTransportOrigin;
@@ -293,16 +299,14 @@ export type SharedSyncListener = {
   routeLaneShareGuest(handoff: LaneShareGuestHandoff): Promise<boolean>;
   /** Park live peer sockets for adoption by the next host service. */
   depositPeers(snapshots: SyncPeerHandoffSnapshot[]): void;
-  /** Claim every parked socket (deposited peers + connections that arrived handler-less). */
-  takePeers(): SyncPeerHandoffSnapshot[];
+  /** Unpark only the socket the host is ready to register, one at a time. */
+  takePeers(): IterableIterator<SyncPeerHandoffSnapshot>;
   /** Final shutdown: closes every socket (parked and connected) and the server. */
   close(): Promise<void>;
 };
 
 type ParkedEntry = {
   snapshot: SyncPeerHandoffSnapshot;
-  bufferedMessages: Array<{ data: RawData; isBinary: boolean }>;
-  bufferedBytes: number;
   onMessage: (data: RawData, isBinary: boolean) => void;
   onClose: () => void;
   onError: (error: Error) => void;
@@ -317,6 +321,52 @@ function rawDataBytes(data: RawData): number {
   }
   if (data instanceof ArrayBuffer) return data.byteLength;
   return Buffer.byteLength(String(data), "utf8");
+}
+
+/** One bounded FIFO across both host transitions and the listener's parking lot. */
+export function bufferHandoffFrames(
+  ws: WebSocket,
+  initial: SyncPeerHandoffSnapshot["bufferedMessages"] = [],
+  onOverflow?: (count: number, bytes: number, next: number) => void,
+) {
+  const messages: typeof initial = [];
+  let bytes = 0;
+  const onMessage = (data: RawData, isBinary: boolean): void => {
+    const size = rawDataBytes(data);
+    if (messages.length >= PARKED_MESSAGE_BUFFER_LIMIT || bytes + size > PARKED_MESSAGE_BUFFER_BYTES) {
+      ws.off("message", onMessage);
+      onOverflow?.(messages.length, bytes, size);
+      try {
+        ws.close(4002, "Sync host handoff buffer exceeded");
+      } catch {
+        // Already closing.
+      }
+      return;
+    }
+    messages.push({ data, isBinary });
+    bytes += size;
+  };
+  ws.on("message", onMessage);
+  for (const message of initial) {
+    if (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING) break;
+    onMessage(message.data, message.isBinary);
+  }
+  return {
+    messages,
+    onMessage,
+    receive: undefined as ((data: RawData) => void) | undefined,
+    activate() {
+      const receive = this.receive;
+      ws.off("message", onMessage);
+      if (!receive || ws.readyState !== WebSocket.OPEN) return;
+      ws.on("message", receive);
+      for (const message of messages) {
+        if (ws.readyState !== WebSocket.OPEN) break;
+        receive(message.data);
+      }
+      messages.length = 0;
+    },
+  };
 }
 
 /**
@@ -457,51 +507,22 @@ export function createSharedSyncListener(options: {
       }
       return;
     }
-    const bufferedMessages: Array<{ data: RawData; isBinary: boolean }> = [];
-    let bufferedBytes = 0;
-    for (const message of snapshot.bufferedMessages ?? []) {
-      const messageBytes = rawDataBytes(message.data);
-      if (
-        bufferedMessages.length >= PARKED_MESSAGE_BUFFER_LIMIT ||
-        bufferedBytes + messageBytes > PARKED_MESSAGE_BUFFER_BYTES
-      ) {
-        try {
-          ws.close(4002, "Sync host handoff buffer exceeded");
-        } catch {}
-        return;
-      }
-      bufferedMessages.push(message);
-      bufferedBytes += messageBytes;
-    }
-    const entry: ParkedEntry = {
-      snapshot: { ...snapshot, bufferedMessages },
-      bufferedMessages,
-      bufferedBytes,
-      onMessage: (data, isBinary) => {
-        // Buffer frames that arrive while no host owns the socket so the
-        // adopting host can replay them (e.g. a hello sent mid-handoff).
-        const messageBytes = rawDataBytes(data);
-        if (
-          bufferedMessages.length >= PARKED_MESSAGE_BUFFER_LIMIT ||
-          entry.bufferedBytes + messageBytes > PARKED_MESSAGE_BUFFER_BYTES
-        ) {
-          unpark(entry);
-          logger.warn?.("sync_listener.parked_peer_buffer_overflow", {
-            peerDeviceId: snapshot.metadata?.deviceId ?? snapshot.pairedDeviceId ?? null,
-            bufferedMessages: bufferedMessages.length,
-            bufferedBytes: entry.bufferedBytes,
-            nextMessageBytes: messageBytes,
-          });
-          try {
-            ws.close(4002, "Sync host handoff buffer exceeded");
-          } catch {
-            // ignore close failures
-          }
-          return;
-        }
-        bufferedMessages.push({ data, isBinary });
-        entry.bufferedBytes += messageBytes;
+    const { messages, onMessage } = bufferHandoffFrames(
+      ws, snapshot.bufferedMessages, (count, bufferedBytes, nextMessageBytes) => {
+        const existing = parked.get(ws);
+        if (existing) unpark(existing);
+        logger.warn?.("sync_listener.parked_peer_buffer_overflow", {
+          peerDeviceId: snapshot.metadata?.deviceId ?? snapshot.pairedDeviceId ?? null,
+          bufferedMessages: count,
+          bufferedBytes,
+          nextMessageBytes,
+        });
       },
+    );
+    if (ws.readyState !== WebSocket.OPEN && ws.readyState !== WebSocket.CONNECTING) return;
+    const entry: ParkedEntry = {
+      snapshot: { ...snapshot, bufferedMessages: messages },
+      onMessage,
       onClose: () => {
         const existing = parked.get(ws);
         if (existing) unpark(existing);
@@ -530,7 +551,6 @@ export function createSharedSyncListener(options: {
       }, parkedPeerGraceMs),
     };
     entry.expireTimer.unref?.();
-    ws.on("message", entry.onMessage);
     ws.on("close", entry.onClose);
     ws.on("error", entry.onError);
     parked.set(ws, entry);
@@ -781,13 +801,14 @@ export function createSharedSyncListener(options: {
       }
     },
 
-    takePeers(): SyncPeerHandoffSnapshot[] {
-      const snapshots: SyncPeerHandoffSnapshot[] = [];
+    *takePeers() {
+      // Adopting a chat can await transcript I/O. Later sockets must still
+      // collect frames and handle close/error until their own turn arrives.
       for (const entry of [...parked.values()]) {
+        if (parked.get(entry.snapshot.ws) !== entry) continue;
         unpark(entry);
-        snapshots.push(entry.snapshot);
+        yield entry.snapshot;
       }
-      return snapshots;
     },
 
     async close(): Promise<void> {

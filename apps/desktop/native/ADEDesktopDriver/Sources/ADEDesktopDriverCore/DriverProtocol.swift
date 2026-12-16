@@ -240,7 +240,7 @@ public struct DriverError: Codable, Equatable, Sendable, Error {
 /// | `lease.clear` | `laneId` | `{cleared}` |
 /// | `capture.screenshot` | `laneId,windowId?,path` | `MacDesktopScreenshotResult` |
 /// | `stream.start` | `laneId,fps?` | `MacDesktopStreamTransport` + `{port}` |
-/// | `stream.setRate` | `laneId,fps` | `{fps}` |
+/// | `stream.setRate` | `laneId,fps,bitrateKbps?` | `{fps,bitrateKbps?}` — `bitrateKbps` (`0` restores default) is optional |
 /// | `stream.setCursorVisible` | `laneId,visible` | `{visible}` |
 /// | `stream.stop` | `laneId` | `{stopped}` |
 /// | `record.start` | `laneId,fps?,filePath,keepIdle?,windowId?` | `{startedAt}` — with `windowId`, records that one window and needs no lane display; `laneId` is then only the key. Emits `recording-interrupted {laneId,windowId,error}` when the window's stream ends |

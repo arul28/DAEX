@@ -42,6 +42,10 @@ struct AndroidDeviceViewer: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.liveStageClose) private var stageClose
+  @Environment(\.liveCompareAction) private var compare
+  @Environment(\.liveComparing) private var comparing
+  @Environment(\.livePaneFocused) private var focusedPane
+  @Environment(\.liveSecondary) private var secondary
   @Environment(\.liveStageContext) private var stageContext
   @Environment(\.duoLayout) private var duo
   @Environment(\.liveStageHidesStatusBar) private var hidesStatusBar
@@ -149,7 +153,7 @@ struct AndroidDeviceViewer: View {
       .animation(.easeOut(duration: 0.18), value: showsSpeed)
       .animation(.easeOut(duration: 0.2), value: showsKeyboardBar)
     }
-    .ignoresSafeArea(.container, edges: presentation.isPane ? .vertical : .all)
+    .ignoresSafeArea(.container, edges: comparing ? [] : (presentation.isPane ? .vertical : .all))
     .environment(\.colorScheme, .dark)
     .statusBarHidden(hidesStatusBar || presentation.isFullScreen)
     .liveStageReportsAspect(drawnAspect)
@@ -217,6 +221,15 @@ struct AndroidDeviceViewer: View {
         guard inspect == nil else { return }
         model.setVisible(phase == .active)
       }
+      .onChange(of: focusedPane) { _, focused in
+        guard !focused else { return }
+        tracker.cancelTasks()
+        holdLocation = nil
+        hint = nil
+        menuOpen = false
+        model.endControl()
+      }
+      .onChange(of: comparing) { _, _ in updateIdleTimer() }
       .onChange(of: model.mode) { _, mode in
         updateIdleTimer()
         if mode == .watching {
@@ -249,8 +262,12 @@ struct AndroidDeviceViewer: View {
       .notesLaneWatching(laneId: laneId, tool: "android", using: syncService)
       .onDisappear {
         tracker.cancelTasks()
+        if let held = tracker.gesture, held.isLive {
+          model.touch(.end, at: held.last)
+          tracker.gesture = nil
+        }
         model.stop()
-        UIApplication.shared.isIdleTimerDisabled = false
+        if !secondary { UIApplication.shared.isIdleTimerDisabled = false }
       }
   }
 
@@ -270,7 +287,7 @@ struct AndroidDeviceViewer: View {
     #if DEBUG
     if preview != nil { return }
     #endif
-    UIApplication.shared.isIdleTimerDisabled = presentation.isFullScreen || controlling
+    if !secondary { UIApplication.shared.isIdleTimerDisabled = presentation.isFullScreen || controlling }
   }
 
   // MARK: - Stage
@@ -525,14 +542,16 @@ struct AndroidDeviceViewer: View {
     LiveStageMenuPanel {
       LiveStageMenuHeader(title: deviceName, detail: ribbon, recording: model.status?.recording?.active == true)
 
-      LiveStageSourceSwitcherRow(
-        kind: .android,
-        sessionId: chatSessionId,
-        laneId: laneId,
-        currentLabel: model.machineName,
-        isAgentActive: model.status?.owner != nil,
-        onMenuDismiss: { menuOpen = false }
-      )
+      if !comparing {
+        LiveStageSourceSwitcherRow(
+          kind: .android,
+          sessionId: chatSessionId,
+          laneId: laneId,
+          currentLabel: model.machineName,
+          isAgentActive: model.status?.owner != nil,
+          onMenuDismiss: { menuOpen = false }
+        )
+      }
 
       LiveStageHoldMenuRow(
         holdKind: "android",
@@ -622,7 +641,13 @@ struct AndroidDeviceViewer: View {
       }
       .padding(.vertical, 2)
 
-      if stageClose != nil, stageContext.choices.count > 1 {
+      if let compare, syncService.supportsAppleDeviceStream(laneId: laneId) {
+        LiveStageMenuRow(title: "Compare with iOS", systemImage: "rectangle.split.2x1") {
+          menuOpen = false
+          compare()
+        }
+      }
+      if !comparing, stageClose != nil, stageContext.choices.count > 1 {
         LiveStagePlacementMenu(context: stageContext) { menuOpen = false }
       }
       if model.health.offersReconnect {
