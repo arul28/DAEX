@@ -289,7 +289,7 @@ import {
   type ComposerDraftStore,
 } from "./chatLiveEvents";
 import { composerTypingQuietRemainingMs } from "../../lib/composerTypingActivity";
-import { useEarlyComposerHandoff } from "./useEarlyComposerHandoff";
+import { noteFirstDraftComposer } from "./noteFirstDraftComposer";
 import { SceneReplyContext } from "./SceneFrame";
 import { ChatTerminalRevealContext } from "./ChatCodeBlockRun";
 import { UsageLimitChip } from "./UsageLimitChip";
@@ -15990,15 +15990,9 @@ function AgentChatPaneContent({
     return draftStore.subscribe(save);
   }, [companionStateKey, composerDraftStorageKeyValue, draftStore, snapshotWithDraftText]);
 
-  // After the draft is read and its saver subscribed: take what the early
-  // prompt box (the Work fallback) holds, and record this screen for it.
-  useEarlyComposerHandoff({
-    enabled: isWorkDraftComposer,
-    projectRoot,
-    dockRef: composerDockRef,
-    readDraft: draftStore.get,
-    applyDraft: updateComposerDraft,
-  });
+  useEffect(() => {
+    if (isWorkDraftComposer) noteFirstDraftComposer();
+  }, [isWorkDraftComposer]);
 
   useEffect(() => {
     if (!parallelChatMode) return;
