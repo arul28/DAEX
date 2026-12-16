@@ -2,7 +2,8 @@ import React, { useEffect, useState } from "react";
 import { useAppStore } from "../../state/appStore";
 import {
   CODEX_VOICE_NAMES,
-  type CodexVoiceName,
+  DEFAULT_CODEX_VOICE_NAME,
+  type CodexVoiceCatalog,
   type CodexVoicePersonality,
   type CodexVoiceUpdateLevel,
 } from "../../../shared/codexVoice";
@@ -30,10 +31,7 @@ const UPDATE_OPTIONS: readonly SegmentedOption<CodexVoiceUpdateLevel>[] = [
   { value: "quiet", label: "Only results" },
 ];
 
-const VOICE_OPTIONS = CODEX_VOICE_NAMES.map((name) => ({
-  value: name,
-  label: name === "cove" ? "Cove (default)" : name.charAt(0).toUpperCase() + name.slice(1),
-}));
+const voiceLabel = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 /** A text field that saves on blur, so each keystroke does not write the preference. */
 function DraftTextField({
@@ -103,6 +101,23 @@ function SegRadio<T extends string>({
 export function VoiceConversationSection() {
   const preferences = useAppStore((s) => s.codexVoice);
   const update = useAppStore((s) => s.setCodexVoicePreferences);
+  const [catalog, setCatalog] = useState<CodexVoiceCatalog | null>(null);
+  useEffect(() => {
+    if (!preferences.enabled) return;
+    let stale = false;
+    void window.ade.agentChat.codex.listVoices?.().then((result) => {
+      if (!stale) setCatalog(result);
+    }).catch((error) => console.warn("[codex-voice] Using built-in voices", error));
+    return () => { stale = true; };
+  }, [preferences.enabled]);
+  const names: readonly string[] = catalog?.voices ?? CODEX_VOICE_NAMES;
+  const voiceOptions = [
+    { value: "", label: catalog?.selected ? `ChatGPT (${voiceLabel(catalog.selected)})` : "Use ChatGPT voice" },
+    ...names.map((name) => ({ value: name, label: voiceLabel(name) })),
+  ];
+  if (preferences.voiceExplicit && !names.includes(preferences.voice)) {
+    voiceOptions.push({ value: preferences.voice, label: `${voiceLabel(preferences.voice)} (unavailable)` });
+  }
 
   return (
     <ModernSection
@@ -153,13 +168,13 @@ export function VoiceConversationSection() {
         </ModernRow>
         <ModernRow
           title="Voice"
-          hint="The voice Codex speaks with. Updates your ChatGPT account voice setting."
+          hint="Follow ChatGPT or pick a voice to update your ChatGPT account on your next call."
           control={(
-            <SettingsSelect<CodexVoiceName>
+            <SettingsSelect<string>
               ariaLabel="Voice"
-              value={preferences.voice}
-              options={VOICE_OPTIONS}
-              onChange={(voice) => update({ voice })}
+              value={preferences.voiceExplicit ? preferences.voice : ""}
+              options={voiceOptions}
+              onChange={(voice) => update({ voice: voice || DEFAULT_CODEX_VOICE_NAME, voiceExplicit: !!voice })}
             />
           )}
         />
@@ -175,7 +190,7 @@ export function VoiceConversationSection() {
             />
           )}
         />
-        <ModernRow title="Name and language" hint="Empty uses your Mac account's first name and the language you speak.">
+        <ModernRow title="Name and language" hint="Leave blank to use the default name and the language you speak.">
           <div className="ade-voice-fields">
             <label className="ade-ap-field">
               <span className="kit-eyebrow">Call me</span>

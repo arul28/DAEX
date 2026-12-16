@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Microphone, MicrophoneSlash, PhoneDisconnect, Waveform } from "@phosphor-icons/react";
 import type { AgentChatCodexRealtimeCaption, OpenProjectBinding } from "../../../shared/types";
-import { formatCodexVoiceDuration, type CodexVoicePreferences } from "../../../shared/codexVoice";
+import { codexPlanIncludesVoice, formatCodexVoiceDuration, type CodexVoicePreferences } from "../../../shared/codexVoice";
+import { peekAiStatusCached } from "../../lib/aiDiscoveryCache";
 import { cn } from "../ui/cn";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { microphonePermissionGuidance } from "./microphonePermissionGuidance";
-import { withChatPin } from "./chatMachinePin";
+import { useAgentChatApi, useChatPaneScope, type AgentChatApi } from "./agentChatApi";
+import { chatApiPin, withChatPin } from "./chatMachinePin";
 import { plainErrorText } from "../../lib/plainError";
 import { useTicker } from "../../lib/ticker";
 
@@ -41,10 +43,17 @@ const SPEAKING_HOLD_MS = 450;
 type Phase = "idle" | "connecting" | "live";
 
 type VoiceConnection = {
+  api: AgentChatApi;
   sessionId: string;
   /** The chat's machine at start; stop and state reads go to the same brain. */
   pin: OpenProjectBinding | null;
   token: string | null;
+  media: VoiceMedia | null;
+  remote?: BroadcastChannel;
+  lastMediaAt?: number;
+};
+
+type VoiceMedia = {
   pc: RTCPeerConnection;
   stream: MediaStream;
   audio: HTMLAudioElement;
@@ -54,6 +63,7 @@ type VoiceConnection = {
 };
 
 export type CodexVoiceController = {
+  canStart: boolean;
   phase: Phase;
   muted: boolean;
   startedAt: number | null;
@@ -64,6 +74,8 @@ export type CodexVoiceController = {
   start: () => void;
   stop: () => void;
   toggleMute: () => void;
+  /** Pass the result in memory to CodexVoiceTransfer.Provider around the destination composer. */
+  detach: () => ExistingVoiceCall | null;
 };
 
 function logVoice(message: string, detail?: unknown): void {
@@ -100,6 +112,85 @@ function cleanError(error: unknown): string {
   return plainErrorText(error, "voice isn't available right now.");
 }
 
+/** A single-use transfer within this desktop. Never persist it or put it in a URL. */
+export type ExistingVoiceCall = {
+  transferId: string;
+  sessionId: string;
+  machine: string;
+  token: string;
+  startedAt: number;
+  channel: string;
+};
+export const CodexVoiceTransfer = React.createContext<ExistingVoiceCall | null>(null);
+const liveCalls = new Map<string, CodexVoiceController["detach"]>();
+
+/** Call before unmounting the source composer. Keep the WebRTC owner window open. */
+export function detachCodexVoiceCall(sessionId: string): ExistingVoiceCall | null {
+  return liveCalls.get(sessionId)?.() ?? null;
+}
+
+function releaseMedia(media: VoiceMedia) {
+  media.stream.getTracks().forEach((track) => track.stop());
+  media.pc.close();
+  media.audio.pause();
+  media.audio.srcObject = null;
+  void media.audioContext?.close().catch(() => {});
+}
+
+function stopCall(connection: VoiceConnection) {
+  const { api, pin, sessionId, token } = connection;
+  if (token) void withChatPin(pin, (chatPin) => api.codex.realtimeStop({ sessionId, token }, chatPin))
+    .catch((error: unknown) => logVoice("stop failed", error));
+}
+
+function sampleLevels(media: VoiceMedia) {
+  const buffer = new Float32Array(512);
+  let lastSpokeAt = -Infinity;
+  return () => {
+    const muted = !media.stream.getAudioTracks().some((track) => track.enabled);
+    const micLevel = muted ? 0 : Math.min(1, rms(media.micAnalyser, buffer) / 0.2);
+    const now = performance.now();
+    if (rms(media.speakerAnalyser, buffer) > SPEAKING_THRESHOLD) lastSpokeAt = now;
+    return { muted, micLevel, speaking: now - lastSpokeAt < SPEAKING_HOLD_MS };
+  };
+}
+
+// RTCPeerConnection cannot move between renderers. Keep its window alive while
+// the destination owns the controls and polls the same session token. The
+// media owner closes the mic if a transfer fails or the other window dies.
+const TRANSFER_TIMEOUT_MS = 12_000;
+function retainMedia(connection: VoiceConnection, media: VoiceMedia, channel: string) {
+  const port = new BroadcastChannel(channel);
+  const sample = sampleLevels(media);
+  let lastRead = Date.now();
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    window.clearInterval(timer);
+    window.removeEventListener("pagehide", close);
+    media.pc.onconnectionstatechange = null;
+    releaseMedia(media);
+    port.postMessage("ended");
+    port.close();
+    stopCall(connection);
+  };
+  const timer = window.setInterval(() => {
+    if (Date.now() - lastRead > TRANSFER_TIMEOUT_MS) close();
+    else port.postMessage(sample());
+  }, LEVEL_TICK_MS);
+  port.onmessage = ({ data }) => {
+    if (data === "stop") close();
+    if (data === "attached") lastRead = Date.now();
+    if (data === "toggle") {
+      const enabled = sample().muted;
+      media.stream.getAudioTracks().forEach((track) => { track.enabled = enabled; });
+    }
+  };
+  media.pc.onconnectionstatechange = () => { if (media.pc.connectionState === "failed") close(); };
+  window.addEventListener("pagehide", close);
+}
+
 /**
  * One voice session for one chat. Pass `null` when voice does not apply (voice
  * is off, Codex is not signed in, or a grid tile); a live session then ends.
@@ -116,6 +207,22 @@ export function useCodexVoice({
   preferences: CodexVoicePreferences;
   onError?: (message: string) => void;
 }): CodexVoiceController {
+  const api = useAgentChatApi();
+  const scope = useChatPaneScope();
+  const scout = scope?.kind === "bot";
+  const pin = chatApiPin(runtimePin, scout);
+  // Recheck the exact machine's cache during a pane switch. The composer's
+  // auth hook can still hold the previous machine's answer for one render.
+  const authPin = scout ? api.codex.voiceSettingsPin : runtimePin;
+  const status = sessionId && authPin ? peekAiStatusCached(authPin.rootPath, authPin) : null;
+  const account = status?.providerConnections?.codex;
+  const canStart = preferences.enabled && status?.availableProviders.codex === true
+    && (!account || (account.authAvailable && (!account.signInState || account.signInState === "signed-in")))
+    && codexPlanIncludesVoice(account?.accountPlan);
+  const machine = scout
+    ? JSON.stringify([scope.modelCatalogScopeKey, scope.cloudMachine?.machineKey, scope.cloudMachine?.targetId])
+    : pin?.key ?? "";
+  const existingCall = React.useContext(CodexVoiceTransfer);
   const [phase, setPhase] = useState<Phase>("idle");
   const [muted, setMuted] = useState(false);
   const [startedAt, setStartedAt] = useState<number | null>(null);
@@ -133,28 +240,18 @@ export function useCodexVoice({
   // Read at start time; a settings change applies to the next conversation.
   const preferencesRef = useRef(preferences);
   preferencesRef.current = preferences;
-  const runtimePinRef = useRef(runtimePin);
-  runtimePinRef.current = runtimePin;
+  const runtimePinRef = useRef(pin);
+  runtimePinRef.current = pin;
 
   const teardown = useCallback((notifyBrain: boolean) => {
     attemptRef.current += 1;
     const connection = connectionRef.current;
     connectionRef.current = null;
     if (connection) {
-      connection.stream.getTracks().forEach((track) => track.stop());
-      connection.pc.close();
-      connection.audio.pause();
-      connection.audio.srcObject = null;
-      void connection.audioContext?.close().catch(() => {});
-      // Without a token the start is still in flight; it stops its own brain
-      // session when it returns. A token-less stop could end a session another
-      // window just started on the same chat.
-      if (notifyBrain && connection.token) {
-        const token = connection.token;
-        void withChatPin(connection.pin, (chatPin) => window.ade.agentChat.codex
-          .realtimeStop({ sessionId: connection.sessionId, token }, chatPin))
-          .catch((error: unknown) => logVoice("stop failed", error));
-      }
+      if (connection.media) releaseMedia(connection.media);
+      connection.remote?.postMessage("stop");
+      connection.remote?.close();
+      if (notifyBrain && !connection.remote) stopCall(connection);
     }
     setPhase("idle");
     setMuted(false);
@@ -169,8 +266,56 @@ export function useCodexVoice({
   // audio must not outlive the chat it belongs to.
   // Teardown also cancels a start that has no connection yet.
   // A chat moving to another machine ends it too.
-  const runtimePinKey = runtimePin?.key ?? null;
-  useEffect(() => () => teardown(true), [sessionId, runtimePinKey, teardown]);
+  useEffect(() => () => teardown(true), [sessionId, machine, teardown]);
+
+  const detach = useCallback((): ExistingVoiceCall | null => {
+    const connection = connectionRef.current;
+    if (!connection?.token || !startedAt) return null;
+    const channel = connection.remote?.name ?? crypto.randomUUID();
+    if (connection.media) retainMedia(connection, connection.media, channel);
+    connection.remote?.close();
+    connectionRef.current = null;
+    teardown(false);
+    return { transferId: crypto.randomUUID(), sessionId: connection.sessionId, machine, token: connection.token, startedAt, channel };
+  }, [machine, startedAt, teardown]);
+
+  useEffect(() => {
+    if (!sessionId || phase !== "live") return;
+    liveCalls.set(sessionId, detach);
+    return () => {
+      if (liveCalls.get(sessionId) === detach) liveCalls.delete(sessionId);
+    };
+  }, [detach, phase, sessionId]);
+
+  const adopted = useRef<string | null>(null);
+  useEffect(() => {
+    if (!canStart || !existingCall || adopted.current === existingCall.transferId || existingCall.sessionId !== sessionId || existingCall.machine !== machine) return;
+    let cancelled = false;
+    // Defer adoption through Strict Mode's mount/cleanup probe.
+    queueMicrotask(() => {
+      if (cancelled || connectionRef.current) return;
+      adopted.current = existingCall.transferId;
+      const remote = new BroadcastChannel(existingCall.channel);
+      connectionRef.current = { api, sessionId, pin: runtimePinRef.current, token: existingCall.token, media: null, remote, lastMediaAt: Date.now() };
+      remote.onmessage = ({ data }) => {
+        if (connectionRef.current?.remote !== remote) return;
+        if (data === "ended") {
+          remote.close();
+          connectionRef.current = null;
+          teardown(false);
+        } else if (typeof data === "object" && data) {
+          connectionRef.current.lastMediaAt = Date.now();
+          setMuted(data.muted);
+          setMicLevel(data.micLevel);
+          setSpeaking(data.speaking);
+        }
+      };
+      remote.postMessage("attached");
+      setStartedAt(existingCall.startedAt);
+      setPhase("live");
+    });
+    return () => { cancelled = true; };
+  }, [api, canStart, existingCall, machine, sessionId, teardown]);
 
   // A closing window cannot run React cleanup; end the call on the way out.
   useEffect(() => {
@@ -180,7 +325,7 @@ export function useCodexVoice({
   }, [teardown]);
 
   const start = useCallback(async () => {
-    if (!sessionId || connectionRef.current) return;
+    if (!canStart || !sessionId || connectionRef.current) return;
     attemptRef.current += 1;
     const attempt = attemptRef.current;
     setPhase("connecting");
@@ -230,17 +375,8 @@ export function useCodexVoice({
     } catch (error) {
       logVoice("level meter unavailable", error);
     }
-    const connection: VoiceConnection = {
-      sessionId,
-      pin: runtimePinRef.current,
-      token: null,
-      pc,
-      stream,
-      audio,
-      audioContext,
-      micAnalyser,
-      speakerAnalyser: null,
-    };
+    const media: VoiceMedia = { pc, stream, audio, audioContext, micAnalyser, speakerAnalyser: null };
+    const connection: VoiceConnection = { api, sessionId, pin: runtimePinRef.current, token: null, media };
     connectionRef.current = connection;
     pc.ontrack = (event) => {
       const remote = event.streams[0] ?? new MediaStream([event.track]);
@@ -250,7 +386,7 @@ export function useCodexVoice({
           const analyser = audioContext.createAnalyser();
           analyser.fftSize = 512;
           audioContext.createMediaStreamSource(remote).connect(analyser);
-          connection.speakerAnalyser = analyser;
+          media.speakerAnalyser = analyser;
         } catch (error) {
           logVoice("speaker meter unavailable", error);
         }
@@ -269,14 +405,14 @@ export function useCodexVoice({
     try {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      const result = await withChatPin(connection.pin, (chatPin) => window.ade.agentChat.codex.realtimeStart({
+      const result = await withChatPin(connection.pin, (chatPin) => connection.api.codex.realtimeStart({
         sessionId,
         sdp: offer.sdp ?? "",
         preferences: preferencesRef.current,
       }, chatPin));
       if (connectionRef.current !== connection) {
         // Stopped while connecting: the brain session exists now, so end it.
-        void withChatPin(connection.pin, (chatPin) => window.ade.agentChat.codex
+        void withChatPin(connection.pin, (chatPin) => connection.api.codex
           .realtimeStop({ sessionId, token: result.token }, chatPin))
           .catch(() => {});
         return;
@@ -284,16 +420,17 @@ export function useCodexVoice({
       connection.token = result.token;
       await pc.setRemoteDescription({ type: "answer", sdp: result.sdp });
       await audioContext?.resume().catch(() => {});
+      if (connectionRef.current !== connection) return;
       logVoice(`live on thread ${result.threadId} after ${Math.round(performance.now() - startedAtMs)}ms`);
       setStartedAt(Date.now());
       setPhase("live");
     } catch (error) {
       logVoice("start failed", error);
       if (connectionRef.current !== connection) return;
-      teardown(false);
+      teardown(true);
       onErrorRef.current?.(`Voice could not start: ${cleanError(error)}`);
     }
-  }, [sessionId, teardown]);
+  }, [api, canStart, sessionId, teardown]);
 
   const stop = useCallback(() => teardown(true), [teardown]);
   const startVoice = useCallback(() => void start(), [start]);
@@ -301,30 +438,21 @@ export function useCodexVoice({
   const toggleMute = useCallback(() => {
     const connection = connectionRef.current;
     if (!connection) return;
-    setMuted((current) => {
-      const next = !current;
-      connection.stream.getAudioTracks().forEach((track) => {
-        track.enabled = !next;
-      });
-      return next;
-    });
+    if (connection.remote) return connection.remote.postMessage("toggle");
+    const tracks = connection.media?.stream.getAudioTracks() ?? [];
+    const next = tracks.some((track) => track.enabled);
+    tracks.forEach((track) => { track.enabled = !next; });
+    setMuted(next);
   }, []);
 
-  // Audio levels, sampled from the tracks themselves.
   useEffect(() => {
-    if (phase !== "live") return;
-    const buffer = new Float32Array(512);
-    let lastSpokeAt = 0;
+    const media = connectionRef.current?.media;
+    if (phase !== "live" || !media) return;
+    const sample = sampleLevels(media);
     const timer = window.setInterval(() => {
-      const connection = connectionRef.current;
-      if (!connection) return;
-      const mic = connection.stream.getAudioTracks().some((track) => track.enabled)
-        ? rms(connection.micAnalyser, buffer)
-        : 0;
-      setMicLevel(Math.min(1, mic / 0.2));
-      const now = performance.now();
-      if (rms(connection.speakerAnalyser, buffer) > SPEAKING_THRESHOLD) lastSpokeAt = now;
-      setSpeaking(now - lastSpokeAt < SPEAKING_HOLD_MS);
+      const levels = sample();
+      setMicLevel(levels.micLevel);
+      setSpeaking(levels.speaking);
     }, LEVEL_TICK_MS);
     return () => window.clearInterval(timer);
   }, [phase]);
@@ -336,15 +464,23 @@ export function useCodexVoice({
     let inFlight = false;
     const poll = async () => {
       const connection = connectionRef.current;
-      if (!connection?.token || inFlight) return;
+      if (!connection?.token) return;
+      if (connection.lastMediaAt != null && Date.now() - connection.lastMediaAt > TRANSFER_TIMEOUT_MS) {
+        // The media window disappeared without a pagehide event.
+        stopCall(connection);
+        teardown(false);
+        return;
+      }
+      if (inFlight) return;
       inFlight = true;
       const token = connection.token;
       try {
-        const state = await withChatPin(connection.pin, (chatPin) => window.ade.agentChat.codex.realtimeState({
+        const state = await withChatPin(connection.pin, (chatPin) => connection.api.codex.realtimeState({
           sessionId: connection.sessionId,
           token,
         }, chatPin));
         if (cancelled || connectionRef.current !== connection) return;
+        connection.remote?.postMessage("attached");
         if (state.status === "ended") {
           teardown(false);
           if (state.error) onErrorRef.current?.(`Voice ended: ${state.error}`);
@@ -362,15 +498,13 @@ export function useCodexVoice({
     };
     void poll();
     const activeConnection = connectionRef.current;
-    const unsubscribeEvents = activeConnection?.pin && window.ade?.agentChat?.onEvent
-      ? window.ade.agentChat.onEvent((event) => {
+    const unsubscribeEvents = activeConnection?.pin
+      ? activeConnection.api.onEvent((event) => {
           if (cancelled || event.sessionId !== activeConnection.sessionId) return;
           void poll();
         }, activeConnection.pin)
       : null;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void poll();
-    }, STATE_FALLBACK_POLL_MS);
+    const timer = window.setInterval(() => void poll(), STATE_FALLBACK_POLL_MS);
     const onVisibility = () => {
       if (document.visibilityState === "visible") void poll();
     };
@@ -386,6 +520,7 @@ export function useCodexVoice({
   // One object per change, so the voice bar and button skip the composer's
   // renders (every keystroke) while nothing about the call moved.
   return useMemo(() => ({
+    canStart,
     phase,
     muted,
     startedAt,
@@ -396,12 +531,14 @@ export function useCodexVoice({
     start: startVoice,
     stop,
     toggleMute,
-  }), [captions, micLevel, muted, phase, speaking, startVoice, startedAt, stop, toggleMute, working]);
+    detach,
+  }), [canStart, captions, detach, micLevel, muted, phase, speaking, startVoice, startedAt, stop, toggleMute, working]);
 }
 
 /** The toolbar control: starts voice, and ends it while a session is live. */
 export function CodexVoiceButton({ voice, className }: { voice: CodexVoiceController; className?: string }) {
   const active = voice.phase !== "idle";
+  if (!active && !voice.canStart) return null;
   return (
     <SmartTooltip
       forceEnabled
