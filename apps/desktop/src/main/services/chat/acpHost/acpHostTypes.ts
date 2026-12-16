@@ -616,7 +616,7 @@ export type AcpAuthProbe = {
   /**
    * False when the probe must never send `authenticate`: every method the
    * agent advertises is an interactive browser sign-in (Antigravity), so the
-   * probe only checks `session/new`.
+   * probe only opens a session.
    */
   probeMayAuthenticate?: boolean;
   /** Environment keys that also authenticate the provider. */
@@ -1179,6 +1179,13 @@ export type AcpDialectBase = {
    * it has not got (-32002) opens a new one for every dialect.
    */
   readonly loadFailureOpensNewSession?: boolean;
+
+  /**
+   * True when the agent keeps every session it opens, even an empty one after
+   * `session/close`, so a model list read or a sign-in check must reuse one
+   * saved session instead of opening its own (`acpProbeSession.ts`).
+   */
+  readonly probeReusesSession?: boolean;
 
   /** Absent when the agent takes no reasoning effort through a config option. */
   readonly reasoningEffortOption?: AcpReasoningEffortOption;

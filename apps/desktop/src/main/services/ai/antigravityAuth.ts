@@ -21,8 +21,7 @@
  * Service `SearchItems`. Each answer is cached, and none runs synchronously.
  *
  * The status is a heuristic, like every ACP disk check (`verified: false`).
- * Only a real `session/new` proves the token still works; the ACP auth probe
- * does that once the pin is on disk.
+ * Only opening a session asks agy itself; the ACP auth probe does that once the pin is on disk.
  */
 
 import { execFile } from "node:child_process";

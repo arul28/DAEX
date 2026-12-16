@@ -4,7 +4,9 @@ DAEX runs Google's Antigravity CLI, `agy`, two ways: chats run `agy acp` on the
 shared ACP host ([acp-providers-spec.md](acp-providers-spec.md)); terminals run
 the `agy` TUI. ACP lives in the CLI since 1.5.0 (the old standalone
 `agy_acp_server` is gone), so DAEX pins the CLI (tool `antigravity`, currently
-1.5.30). On Windows, 1.5.30 reported matching token counts in the turn
+1.5.32, checked signed in on Windows on 2026-12-16: edit and command approvals,
+a subagent, a steer, usage, limits and the terminal's trust dialog). On
+Windows, 1.5.30 reported matching token counts in the turn
 update and the prompt result during a personal-account chat. Earlier checks
 covered 1.5.6 and 1.5.19
 (2026-11-28, Windows x64); 1.5.27's `initialize`, `--help`, and ACP/Swarm
@@ -27,7 +29,8 @@ groups on 2026-12-11. Re-verify when the pin moves.
 | `…/acpDialects/antigravitySwarmBoard.ts` | The chat's `/swarm` (board, roster, plan) for the team board (`chat.getTeamBoard`). |
 | `apps/desktop/src/main/services/chat/teamBoard/` | The team board's shared tail reader and the Claude agent team reader. |
 | `apps/desktop/src/renderer/components/chat/teamBoard/`, `apps/ios/ADE/Views/Work/WorkTeamBoardView.swift` | The team board on desktop, web and iPhone. |
-| `apps/desktop/src/main/services/chat/acpHost/fixtures/antigravity.initialize.json` | Captured `initialize` (1.5.20). |
+| `apps/desktop/src/main/services/chat/acpHost/fixtures/antigravity.initialize.json` | Captured `initialize` (1.5.32). |
+| `…/acpHost/acpProbeSession.ts` | The one saved session that model list reads and sign-in checks reuse. |
 | `apps/desktop/src/main/services/chat/acpHost/acpScratchDirs.ts` | Per-launch temp dirs. |
 | `apps/desktop/src/main/services/externalSessions/discoverAntigravity.ts`, `externalSessions/events/antigravity.ts` | Import of past agy conversations. |
 | `apps/desktop/src/main/services/ai/antigravityAuth.ts` | Signed-in check, credential env, DAEX's own settings. |
@@ -143,12 +146,17 @@ groups on 2026-12-11. Re-verify when the pin moves.
   model with none (an Orchestrator). Claude used to take none; 1.5.27's Claude
   Opus 5.5 and Sonnet 5.5 take low, medium and high. The model list comes over
   ACP only: a chat's `session/new` reports it (and counts as a fresh list), and
-  with no chat open the shared probe opens one `session/new`, reads the `model`
+  with no chat open the shared probe opens its saved session, reads the `model`
   option and closes it with `session/close` (`acpModelDiscovery.ts`; 6 h TTL,
   failure backoff and the person's Refresh as for every ACP provider). Close
-  does not delete: agy keeps the probe's empty conversation in its own
-  history (there is no ACP delete; DAEX's import skips it, as it has no
-  prompt). The same `session/new` reports every model's full ids under
+  does not delete and there is no ACP delete, so agy keeps every session, even
+  an empty one, in its own history. The model list read, the sign-in check and
+  the check that ends a sign-in therefore share one saved session
+  (`acpProbeSession.ts`, id in `acp-probe-sessions.json`), reopened with
+  `session/resume`. Each DAEX data folder keeps its own, so a computer with
+  Stable and Beta has two. A session that takes agy down is given up for a new
+  one. DAEX's import skips them, as they have no prompt. The `session/new` or
+  `session/resume` answer also reports every model's full ids under
   `models.availableModels` (`claude-opus-5-5-high`); `antigravityModelEfforts`
   reads each model's levels from them, so a model has its effort picker
   before it is selected (Gemini 4 Carbon stops at high, an Orchestrator takes
@@ -557,8 +565,8 @@ Settings › Providers › Antigravity (also the chat sign-in card and first-run
 rail), on the machine the page shows. Actions `ai.antigravitySignInStatus`,
 `…Start`, `…Complete`, `…Cancel` are remote-reachable; preload takes `pin` via
 `callPinnedOrBoundRuntimeActionOr`; the panel passes
-`useSettingsMachineScope().pin`. Every method ends with a `session/new` that
-proves the login; a flow times out after 5 min.
+`useSettingsMachineScope().pin`. Every method ends by opening the probe session,
+which proves the login; a flow times out after 5 min.
 
 | Method | What DAEX does |
 |---|---|
