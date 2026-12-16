@@ -1,0 +1,331 @@
+/*
+ * A popped-out chat's own window. The window has no frame and is see-through:
+ * the page draws its round shape, and nothing may show outside it. The header
+ * moves the window, and the edge takes the colour of what the Scout does on the
+ * screen.
+ */
+html:has(.ade-popout), body:has(.ade-popout), #root:has(.ade-popout) { height: 100%; overflow: clip; background: transparent; }
+/* On the body, so a dialog's scrim and a menu keep to the round corners too. */
+body:has(.ade-popout[data-popout-size="chat"]) { clip-path: inset(0 round 18px); }
+
+.ade-popout {
+  position: relative;
+  height: 100%;
+  /* Not `hidden`: the caret of a line that is not in view yet would scroll it. */
+  overflow: clip;
+  color: var(--color-fg);
+}
+.ade-popout[data-popout-size="chat"] { border-radius: 18px; background: var(--chat-canvas-bg); }
+/* Over the page, so no part of the chat covers the window's edge. */
+.ade-popout[data-popout-size="chat"]::after,
+.ade-popout[data-popout-size="chat"] [data-testid="bot-page"]:not([data-tone=""])::after {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 14%, transparent);
+  border-radius: 18px;
+  pointer-events: none;
+  content: "";
+}
+.ade-popout[data-popout-size="chat"]:has([data-testid="bot-page"]:not([data-tone=""]))::after { border-color: transparent; }
+.ade-popout[data-popout-size="chat"] [data-testid="bot-page"]:not([data-tone=""])::after {
+  border-color: color-mix(in srgb, var(--screen-tone) 70%, transparent);
+  box-shadow: inset 0 0 14px -5px var(--screen-tone);
+}
+
+.ade-popout-page { display: flex; height: 100%; flex-direction: column; }
+.ade-popout-body { position: relative; min-height: 0; flex: 1; }
+.ade-popout .ade-cto-page { position: relative; height: 100%; }
+.ade-popout[data-popout-size="bar"] :is(.ade-cto-page, .ade-cto-main) { overflow: visible; background: transparent; }
+
+.ade-popout-header {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 7px;
+  height: 40px;
+  padding: 2px 9px 0 13px;
+  font-family: var(--font-sans);
+  user-select: none;
+  -webkit-app-region: drag;
+}
+.ade-popout-name { display: flex; min-width: 0; flex: 1; align-items: baseline; gap: 7px; white-space: nowrap; }
+.ade-popout-title { overflow: hidden; min-width: 0; flex-shrink: 1; font-size: 12.5px; font-weight: 550; text-overflow: ellipsis; }
+.ade-popout-status {
+  overflow: hidden;
+  min-width: 0;
+  flex-shrink: 3;
+  color: color-mix(in srgb, var(--color-fg) 52%, transparent);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+}
+.ade-popout-actions { display: flex; align-items: center; flex-shrink: 0; gap: 1px; -webkit-app-region: no-drag; }
+.ade-popout-actions .ade-screen-pill { margin-right: 3px; }
+.ade-popout-btn { width: 24px; height: 24px; background: transparent; }
+.ade-popout-btn:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent); outline-offset: -1px; }
+
+/* Under the header, so a message never covers the prompt. */
+.ade-popout-toasts {
+  position: absolute;
+  top: 46px;
+  right: 12px;
+  left: 12px;
+  z-index: 70;
+  display: flex;
+  max-height: calc(100% - 60px);
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+  --toast-room-right: 12px;
+}
+
+/*
+ * The bar: one capsule, and nothing around it. `PopoutBar` draws its surface;
+ * the chat's own prompt box lies on it without a box of its own. The window is
+ * taller than the capsule only while a menu or a toast floats next to it, on
+ * the side that has room (`data-edge`).
+ */
+.ade-popout-bar {
+  --bar-rim: color-mix(in srgb, var(--color-fg) 15%, transparent);
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  display: flex;
+  box-sizing: border-box;
+  height: var(--bar-height, 100%);
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 24px;
+  background: var(--chat-canvas-bg);
+  box-shadow: inset 0 0 0 1px var(--bar-rim), inset 0 1px 0 0 color-mix(in srgb, white 7%, transparent);
+  font-family: var(--font-sans);
+  user-select: none;
+  -webkit-app-region: drag;
+}
+.ade-popout[data-edge="high"] .ade-popout-bar { top: 0; bottom: auto; }
+.ade-popout[data-tall] .ade-popout-bar { border-radius: 20px; }
+.ade-popout [data-tone]:not([data-tone=""]) .ade-popout-bar, .ade-popout[data-ask="needs"] .ade-popout-bar {
+  --bar-rim: color-mix(in srgb, var(--screen-tone) 78%, transparent);
+  box-shadow: inset 0 0 0 1.25px var(--bar-rim), inset 0 0 16px -4px color-mix(in srgb, var(--screen-tone) 62%, transparent);
+}
+.ade-popout[data-ask="needs"] { --screen-tone: #fbbf24; }
+[data-theme="light"] .ade-popout[data-ask="needs"] { --screen-tone: #b45309; }
+
+/* The row holds the capsule's lower end: its parts stay put while the text grows up. */
+.ade-popout-bar-row { display: flex; align-items: flex-end; min-height: 0; flex: 1; }
+.ade-popout-lead { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 46px; height: 54px; }
+.ade-popout-bar-actions { display: flex; align-items: center; flex-shrink: 0; gap: 1px; height: 54px; margin-left: auto; padding-right: 11px; }
+.ade-popout-bar-actions > * { -webkit-app-region: no-drag; }
+.ade-popout-bar-actions .ade-popout-btn { color: color-mix(in srgb, var(--color-fg) 46%, transparent); }
+.ade-popout-bar-actions .ade-popout-btn:hover { color: var(--color-fg); }
+
+.ade-popout-grip { position: relative; display: inline-flex; color: color-mix(in srgb, var(--color-fg) 32%, transparent); cursor: grab; }
+/* While the chat works or waits, its dot takes the handle's place; the place still moves the window. */
+.ade-popout-live { position: absolute; inset: 0; display: none; width: 8px; height: 8px; margin: auto; border-radius: 50%; background: var(--color-accent); }
+.ade-popout[data-ask="needs"] .ade-popout-live { background: var(--screen-tone); }
+.ade-popout:is([data-working], [data-ask="needs"]) .ade-popout-grip > svg { visibility: hidden; }
+.ade-popout:is([data-working], [data-ask="needs"]) .ade-popout-live { display: block; }
+
+.ade-popout-face {
+  position: relative;
+  display: inline-flex;
+  padding: 3px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ade-popout-face:hover, .ade-popout-face[aria-expanded="true"] { background: color-mix(in srgb, var(--color-fg) 11%, transparent); }
+.ade-popout-face:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent); }
+.ade-popout-dot {
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--chat-canvas-bg);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--color-fg) 38%, var(--chat-canvas-bg));
+}
+.ade-popout [data-tone]:not([data-tone=""]) .ade-popout-bar .ade-popout-dot { background: var(--screen-tone); }
+
+/* One thin line over the prompt, only while the person must know or do something. */
+.ade-popout-notice { display: flex; align-items: center; flex-shrink: 0; gap: 4px; min-height: 28px; padding: 7px 14px 0 18px; font-size: 11.5px; line-height: 15px; }
+.ade-popout-notice-text {
+  display: -webkit-box;
+  overflow: hidden;
+  min-width: 0;
+  flex: 1;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--screen-tone);
+  font-weight: 550;
+}
+.ade-popout-notice-btn {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-fg) 9%, transparent);
+  color: var(--color-fg);
+  font: inherit;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ade-popout-notice-btn:hover { background: color-mix(in srgb, var(--color-fg) 16%, transparent); }
+.ade-popout-notice-btn:focus-visible { outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent); }
+
+/* In the prompt's place while it cannot take one. */
+.ade-popout-instead {
+  display: none;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  height: 54px;
+  padding: 0 6px 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.ade-popout[data-ask] .ade-popout-instead { display: flex; }
+.ade-popout-instead-text { overflow: hidden; min-width: 0; flex: 1; text-overflow: ellipsis; white-space: nowrap; }
+.ade-popout[data-ask="needs"] [data-when="status"], .ade-popout[data-ask="status"] [data-when="needs"] { display: none; }
+.ade-popout-instead-go { flex-shrink: 0; padding: 3px 10px; border-radius: 999px; background: color-mix(in srgb, var(--color-fg) 10%, transparent); font-size: 12px; font-weight: 550; }
+.ade-popout-instead:hover .ade-popout-instead-go { background: color-mix(in srgb, var(--color-fg) 17%, transparent); }
+.ade-popout-instead:focus-visible { outline: none; }
+.ade-popout-instead:focus-visible .ade-popout-instead-go { outline: 1px solid color-mix(in srgb, var(--color-fg) 45%, transparent); }
+
+/* A short light runs along the lower edge while the chat works. */
+.ade-popout-progress { position: absolute; right: 24px; bottom: 0; left: 24px; display: none; overflow: hidden; height: 2px; pointer-events: none; }
+.ade-popout[data-working]:not([data-ask]) .ade-popout-progress { display: block; }
+.ade-popout-progress > span {
+  display: block;
+  width: 34%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--color-accent), transparent);
+  animation: ade-popout-progress 1.7s ease-in-out infinite;
+}
+.ade-popout [data-tone]:not([data-tone=""]) .ade-popout-bar .ade-popout-progress > span { background: linear-gradient(90deg, transparent, var(--screen-tone), transparent); }
+@keyframes ade-popout-progress { from { transform: translateX(-100%); } to { transform: translateX(295%); } }
+@media (prefers-reduced-motion: reduce) {
+  .ade-popout-progress > span { width: 100%; opacity: 0.7; animation: none; }
+}
+
+/* A menu or a toast next to the capsule. */
+.ade-popout-float, .ade-popout[data-popout-size="bar"] .ade-popout-toasts {
+  position: absolute;
+  right: 0;
+  bottom: calc(var(--bar-height) + 8px);
+  left: 0;
+  z-index: 3;
+  max-height: none;
+}
+.ade-popout[data-popout-size="bar"] .ade-popout-toasts { top: auto; }
+/* The window ends at the card, so its shadow would show the window's square corners. */
+.ade-popout[data-popout-size="bar"] .ade-popout-toasts * { box-shadow: none !important; }
+.ade-popout[data-edge="high"] :is(.ade-popout-float, .ade-popout-toasts) { top: calc(var(--bar-height) + 8px); bottom: auto; }
+.ade-popout-float {
+  padding: 5px;
+  border-radius: 16px;
+  background: var(--chat-canvas-bg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 15%, transparent);
+}
+.ade-popout-float .ade-screen-mode { border-radius: 11px; }
+
+/*
+ * The chat itself stays as it is, laid out at a chat's height and out of sight,
+ * so a call or a dictation goes on and the chat comes back where it was. Only
+ * its prompt box shows.
+ */
+.ade-popout[data-popout-size="bar"] :is(.ade-popout-body, .ade-cto-stage) {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 2;
+  height: 440px;
+  visibility: hidden;
+}
+.ade-popout[data-popout-size="bar"][data-edge="high"] :is(.ade-popout-body, .ade-cto-stage) { bottom: calc(100% - var(--bar-height)); }
+.ade-popout[data-popout-size="bar"]:not([data-ask]) [data-chat-composer-dock] { visibility: visible; }
+
+/* A tooltip has no room in a window of one line, and it covers the button it names. */
+body:has(.ade-popout[data-popout-size="bar"]) > [role="tooltip"] { display: none; }
+
+/* The prompt box on one row with no box: the text, then the call, dictation,
+   stop and send buttons. Around them, the capsule moves the window. */
+.ade-popout[data-popout-size="bar"] :has(> [data-chat-composer-dock]) { padding: 0; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-dock] { padding: 0 62px 0 46px !important; pointer-events: none; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-dock] > div:has([data-chat-composer-mode]) { margin: 0; padding: 0; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  border: 0;
+  border-radius: 0;
+  background: none !important;
+  box-shadow: none !important;
+  backdrop-filter: none;
+}
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode]::before,
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode]::after,
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode] > :is([data-chat-composer-sheen], .ade-composer-effort-frame) { display: none; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode] > div { flex: 1 0 100%; border: 0; pointer-events: auto; -webkit-app-region: no-drag; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode] > div:has([data-chat-composer-text]) { flex: 1 1 90px; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode] > div:has(> .ade-chat-composer-footer) { flex: 0 0 auto; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-text] {
+  min-height: 38px;
+  /* Four lines, over the box's own limit. */
+  max-height: 98px !important;
+  margin: 8px 0;
+  padding: 9px 4px;
+  line-height: 20px;
+}
+/* The hint, which names the chat: one line, and a long name ends in an ellipsis. */
+.ade-popout[data-popout-size="bar"] textarea[data-chat-composer-text]::placeholder,
+.ade-popout[data-popout-size="bar"] .pointer-events-none.absolute:has(+ [data-chat-composer-text]) {
+  overflow: hidden;
+  color: color-mix(in srgb, var(--color-fg) 42%, transparent);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ade-popout[data-popout-size="bar"] textarea[data-chat-composer-text]:placeholder-shown { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ade-popout[data-popout-size="bar"] .pointer-events-none.absolute:has(+ [data-chat-composer-text]) { top: 17px; right: 4px; left: 4px; line-height: 20px; }
+/* Queued messages: one quiet line for the next one. The chat has the rest. */
+.ade-popout[data-popout-size="bar"] :has(> [role="list"] > [data-testid="pending-steer-item"]) { padding: 7px 0 0 4px; margin: 0; }
+.ade-popout[data-popout-size="bar"] [data-testid="pending-steer-item"] { height: 18px; padding: 0; border-radius: 0; background: none; box-shadow: none; }
+.ade-popout[data-popout-size="bar"] [data-testid="pending-steer-item"]:not(:first-child),
+.ade-popout[data-popout-size="bar"] [data-testid="pending-steer-item"] :is([data-testid="pending-steer-actions"], [data-testid="pending-steer-reorder-handle"]) { display: none; }
+/* As wide as its buttons: a size container has no width of its own. */
+.ade-popout[data-popout-size="bar"] .ade-chat-composer-footer { height: 54px; justify-content: center; padding: 0; container-type: normal; }
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode] > div:has([data-codex-voice-bar]) { flex: 1 1 0; }
+.ade-popout[data-popout-size="bar"] [data-codex-voice-bar] { --chat-accent: var(--color-fg); height: 54px; padding: 0 4px; }
+/* Its status says the same in one word. */
+.ade-popout[data-popout-size="bar"] [data-codex-voice-bar="connecting"] > .truncate { visibility: hidden; }
+/* Choices about the chat wait for the chat itself. */
+.ade-popout[data-popout-size="bar"] .ade-chat-composer-footer > div:has(> [data-onboarding-anchor="composer-controls"]) > :not(:last-child),
+.ade-popout[data-popout-size="bar"] .ade-chat-composer-footer :is(div, span, button):is([aria-label="Upload file from disk"], [data-testid="composer-overflow-menu-button"], [aria-label$="drafts"], [aria-label$="draft"]),
+.ade-popout[data-popout-size="bar"] [data-testid="chat-composer-status-strip"],
+.ade-popout[data-popout-size="bar"] :is(button[data-send-control]:disabled, [data-send-control]:has(> * [data-send-part]:disabled, > [data-send-part]:disabled), [data-testid="composer-send-mode-button"], [aria-label="More send options"], [aria-label="More stop options"]),
+/* With something to send, its room goes to the text. */
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode]:has([data-send-part]:not(:disabled, [aria-label="More send options"])) [data-codex-voice-phase="idle"],
+/* A call has the row for itself; a step in progress keeps its stop button. */
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode]:has([data-codex-voice-bar]) :is([data-codex-voice-phase], [data-send-control], [aria-label*="voice input"], [aria-label*="ictat"]),
+.ade-popout[data-popout-size="bar"] [data-chat-composer-mode]:has([data-codex-voice-bar]) > div:has([data-chat-composer-text]) {
+  /* A button's tooltip wrapper sets its own display. */
+  display: none !important;
+}

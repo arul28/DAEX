@@ -171,6 +171,10 @@ The folders `ade-cloud` and `ade-mcp` keep the old name on purpose.
   screenshot chord (both ⌘ / both Ctrl) to the CTO.
 - [Quick prompt](./features/quick-prompt/README.md): a key for the whole
   computer that opens the Work new-chat box over any app.
+- [Pop-out chat window](./features/chat/pop-out-window.md): one chat or Scout
+  in its own window over every app.
+- [Screen control](./features/computer-use/screen-control.md): how far a Scout
+  may go on the person's own screen.
 
 ### Setup and settings
 

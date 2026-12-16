@@ -158,6 +158,9 @@ import type { LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
+import { popoutKey, readPopoutTarget, type PopoutSize, type PopoutTarget, type PopoutWindowState } from "../shared/popout";
+import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
+import { SCREEN_CONTROL_MODES, readScreenControlState, type ScreenControlMode } from "../shared/types/screenControl";
 import type { BotEvent, BotId, BotLook, BotMachineTarget, BotRegistryChange, BotStatus, BotsCallRequest } from "../shared/types/bots";
 import type {
   RemoteMcpAction,
@@ -11642,6 +11645,52 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         return () => browserMockSessionListeners.delete(listener);
       },
     },
+    // A popped-out chat is another browser window here; `#/popout` alone shows the last one.
+    popout: (() => {
+      const TARGET_KEY = "ade.browserMock.popout";
+      const keys = new Set<string>();
+      const keyListeners = new Set<(open: string[]) => void>();
+      const stateListeners = new Set<(state: PopoutWindowState) => void>();
+      let size: PopoutSize = new URLSearchParams(window.location.search).get("mockPopoutSize") === "bar" ? "bar" : "chat";
+      const state = (): PopoutWindowState | null => {
+        const target = readPopoutTarget(JSON.parse(window.localStorage.getItem(TARGET_KEY) ?? "null"));
+        return target ? { target, size } : null;
+      };
+      return {
+        open: async (target: PopoutTarget) => {
+          window.localStorage.setItem(TARGET_KEY, JSON.stringify(target));
+          window.open(`${window.location.pathname}${window.location.search}${POPOUT_ROUTE_HASH}`, popoutKey(target), "popup,width=380,height=480");
+          keys.add(popoutKey(target));
+          for (const listener of keyListeners) listener([...keys]);
+          return { ok: true };
+        },
+        openKeys: async () => [...keys],
+        onOpenKeys: (listener: (open: string[]) => void) => {
+          keyListeners.add(listener);
+          return () => keyListeners.delete(listener);
+        },
+        window: {
+          state: async () => state(),
+          onState: (listener: (next: PopoutWindowState) => void) => {
+            stateListeners.add(listener);
+            return () => stateListeners.delete(listener);
+          },
+          ready: () => {},
+          setSize: (next: PopoutSize) => {
+            size = next;
+            const now = state();
+            if (now) for (const listener of stateListeners) listener(now);
+          },
+          setBarHeight: (height: number, up: boolean) => {
+            document.documentElement.dataset.mockBarHeight = String(height);
+            document.documentElement.dataset.mockBarUp = String(up);
+          },
+          close: () => window.close(),
+          dock: async () => ({ ok: true }),
+          openInMain: async () => ({ ok: true }),
+        },
+      };
+    })(),
     bots: (() => {
       let rows = browserMockBotRows();
       const listeners = new Set<(event: BotEvent) => void>();
@@ -11649,6 +11698,14 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         for (const listener of listeners) listener(event);
       };
       const ade = () => (window as any).ade;
+      const [mockMode, mockPhase] = (new URLSearchParams(window.location.search).get("mockScreen") ?? "off:").split(":");
+      let screenControl = readScreenControlState({
+        supported: true,
+        choice: mockMode,
+        session: mockMode,
+        phase: mockPhase,
+        modes: SCREEN_CONTROL_MODES.filter((mode) => mode !== "off"),
+      })!;
       return {
         list: async () => ({ ok: true as const, value: parseBotRows(rows) }),
         // `?mockNoAdopt`: a build whose brain has no "Make this a scout" yet.
@@ -11715,6 +11772,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
                 // The chat its status names, as a real home answers.
                 return { ...session, id: browserMockScoutSessionId(botId) };
               }
+            }
+            // `?mockScreen=drive:takeover`: the mode and phase that Screen control starts with.
+            case "getScreenControl": return screenControl;
+            case "setScreenControl": {
+              const mode = (args as any).mode as ScreenControlMode;
+              const session = mode === "off" ? null : mode;
+              screenControl = { ...screenControl, choice: mode, session, phase: session && (session === "teach" ? "watching" : "acting") };
+              emit({ kind: "screen", botId, state: screenControl });
+              return screenControl;
             }
             case "getState": return await ade().cto.getState({});
             case "getMemory": return await ade().cto.getMemory();

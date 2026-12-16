@@ -209,6 +209,8 @@ export function createWebBots(
       emitRegistry();
       return;
     }
+    // Screen control belongs to the computer itself: no browser shows it.
+    if (event.kind === "screen") return;
     const at = Date.parse(event.status.updatedAt);
     const last = statusSeen.get(event.botId);
     if (Number.isFinite(at) && last !== undefined && at <= last) return;

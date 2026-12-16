@@ -7180,7 +7180,9 @@ const adeBridge = {
     registryWrite: bindInvokeWithArg<BotRegistryChange, AccountSettingsResult<true>>(IPC.botsRegistryWrite),
     call: async <T = unknown>(request: BotsCallRequest, target: BotMachineTarget): Promise<T> => {
       // A message says which desktop it comes from. Main decides if the scout's home is this computer (`botCallRouter`).
-      const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout";
+      // A pick of a screen control mode says it too: the person is at this screen.
+      const message = request.method === "chat.send" || request.method === "chat.steer" || request.method === "chat.startScout"
+        || request.method === "setScreenControl";
       const stamped = message
         ? { ...request, args: { ...(request.args as Record<string, unknown>), inputOrigin: { clientId: desktopClientId, local: false } } }
         : request;
@@ -8384,6 +8386,33 @@ const adeBridge = {
       };
     },
     report: (report: import("../shared/notch").NotchDeskReport): void => ipcRenderer.send(IPC.notchReport, report),
+  },
+  // Pop-out chats (`shared/popout.ts`): windows of this computer, so no pin.
+  // The chat in one is addressed by its own target.
+  popout: {
+    open: (target: import("../shared/popout").PopoutTarget, zoomFactor: number): Promise<{ ok: boolean }> =>
+      ipcRenderer.invoke(IPC.popoutOpen, { target, zoomFactor }),
+    openKeys: bindInvoke<string[]>(IPC.popoutGetOpenKeys),
+    onOpenKeys: (cb: (keys: string[]) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, keys: string[]) => cb(keys);
+      ipcRenderer.on(IPC.popoutOpenKeys, listener);
+      return () => ipcRenderer.removeListener(IPC.popoutOpenKeys, listener);
+    },
+    // A popped-out window's own half. Main answers these only from such a window.
+    window: {
+      state: bindInvoke<import("../shared/popout").PopoutWindowState | null>(IPC.popoutGetState),
+      onState: (cb: (state: import("../shared/popout").PopoutWindowState) => void) => {
+        const listener = (_event: Electron.IpcRendererEvent, state: import("../shared/popout").PopoutWindowState) => cb(state);
+        ipcRenderer.on(IPC.popoutState, listener);
+        return () => ipcRenderer.removeListener(IPC.popoutState, listener);
+      },
+      ready: (zoomFactor: number): void => ipcRenderer.send(IPC.popoutReady, zoomFactor),
+      setSize: (size: import("../shared/popout").PopoutSize): void => ipcRenderer.send(IPC.popoutSetSize, size),
+      setBarHeight: (height: number, up: boolean): void => ipcRenderer.send(IPC.popoutSetBarHeight, height, up),
+      close: (): void => ipcRenderer.send(IPC.popoutClose),
+      dock: bindInvoke<{ ok: boolean }>(IPC.popoutDock),
+      openInMain: bindInvokeWithArg<import("../shared/quickPrompt").QuickPromptOpenInMain, { ok: boolean }>(IPC.popoutOpenInMain),
+    },
   },
   // The quick prompt (`shared/quickPrompt.ts`): this computer's key and its
   // pop-up window, so no pin. The pop-up's own machine calls are the Work

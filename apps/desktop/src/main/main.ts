@@ -6,6 +6,9 @@ import { closeAllCloudPhoneViews } from "./services/adeCloud/registerCloudPhoneV
 import { reportCloudMacViewPages } from "./services/adeCloud/cloudMacViewPage";
 import { isCloudPhoneViewWindow } from "./services/adeCloud/cloudPhoneViewHost";
 import { isQuickPromptWindow } from "./services/quickPrompt/quickPromptWindow";
+import { isPopoutWindow } from "./services/popout/popoutWindow";
+import { registerPopout } from "./services/popout/registerPopout";
+import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
 import { registerQuickPrompt, type QuickPromptProjectTarget } from "./services/quickPrompt/registerQuickPrompt";
 import { registerNotch, type NotchService } from "./services/notch/notchService";
 import { createProjectWindowOpener } from "./services/quickPrompt/projectWindowOpener";
@@ -659,13 +662,14 @@ import { currentProjectAdeDir, resolveDefaultAdeHome, resolveProjectAdeDir } fro
 
 /**
  * ADE's own windows: every BrowserWindow but the hidden offscreen ones that
- * paint a cloud iPhone, and the quick prompt pop-up. For counting and picking
- * windows ("the last window", "a window to show this in"); broadcasts may
- * still reach every window. The pop-up is left out so it can never be "another
- * window" that keeps DAEX running after the last project window closes.
+ * paint a cloud iPhone, the quick prompt pop-up and popped-out chats. For
+ * counting and picking windows ("the last window", "a window to show this
+ * in"); broadcasts may still reach every window. Those two are left out so
+ * they can never be "another window" that keeps DAEX running after the last
+ * project window closes.
  */
 function adeWindows(): BrowserWindow[] {
-  return BrowserWindow.getAllWindows().filter((win) => !isCloudPhoneViewWindow(win) && !isQuickPromptWindow(win));
+  return BrowserWindow.getAllWindows().filter((win) => !isCloudPhoneViewWindow(win) && !isQuickPromptWindow(win) && !isPopoutWindow(win));
 }
 
 /**
@@ -3270,9 +3274,9 @@ app.whenReady().then(async () => {
   const windowPendingProjectRoots = new Map<number, Map<string, number>>();
   const windowProjectBindings = new Map<number, RemoteOpenProjectBinding>();
   /**
-   * The quick prompt pop-up's window session, by its window id: a copy of the
-   * project window's it opened over, taken at each press
-   * (`registerQuickPrompt`). Kept apart from the maps above on purpose: the
+   * The window session of the quick prompt pop-up, and of each popped-out chat
+   * (`registerPopout`), by window id: a copy of the project window's it opened
+   * over, taken at each press (`registerQuickPrompt`) or at the pop-out. Kept apart from the maps above on purpose: the
    * pop-up is never a project window, so nothing that scans those (the
    * foreground project, the update workspace, a link's window, project
    * events) ever finds it. Only `getWindowSession` and `getActiveContext`
@@ -3283,6 +3287,8 @@ app.whenReady().then(async () => {
     remote: RemoteOpenProjectBinding | null;
     knownLocalRoots: string[];
   }>();
+  /** A Scout's screen control changed on this computer (`registerPopout`). */
+  let onScoutScreenControl: ReturnType<typeof registerPopout>["screenChanged"] | null = null;
   /** Tells the quick prompt its pop-up is on another project now (`registerQuickPrompt`). */
   let quickPromptPicks: Pick<ReturnType<typeof registerQuickPrompt>, "popupMayPick" | "popupProjectPicked"> | null = null;
   /**
@@ -4697,7 +4703,7 @@ app.whenReady().then(async () => {
     });
     // Flush debounced composer drafts before native updater teardown destroys windows.
     await saveWindowDraftsBeforeQuit(
-      [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+      [...adeWindows(), ...BrowserWindow.getAllWindows().filter((win) => isQuickPromptWindow(win) || isPopoutWindow(win))],
       (event, meta) => logMachineEvent("warn", event, meta),
     );
     try {
@@ -4923,7 +4929,7 @@ app.whenReady().then(async () => {
   }
   const prepareFastLayerRelaunch = async ({ resumeChats }: { resumeChats: boolean }) => {
     await saveWindowDraftsBeforeQuit(
-      [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+      [...adeWindows(), ...BrowserWindow.getAllWindows().filter((win) => isQuickPromptWindow(win) || isPopoutWindow(win))],
       (event, meta) => logMachineEvent("warn", event, meta),
     );
     try {
@@ -11253,7 +11259,7 @@ app.whenReady().then(async () => {
       enterShutdownStep("window_drafts_save");
       // The quick prompt pop-up holds a Work draft too.
       await saveWindowDraftsBeforeQuit(
-        [...adeWindows(), ...BrowserWindow.getAllWindows().filter(isQuickPromptWindow)],
+        [...adeWindows(), ...BrowserWindow.getAllWindows().filter((win) => isQuickPromptWindow(win) || isPopoutWindow(win))],
         (event, meta) => logMachineEvent("warn", event, meta),
       );
 
@@ -12718,8 +12724,13 @@ app.whenReady().then(async () => {
      * runs `fallback` instead of losing the keystroke.
      */
     // The quick prompt pop-up answers no menu command (zoom, find, close
-    // tab): it follows the main window's zoom, and Escape closes it.
+    // tab): it follows the main window's zoom, and Escape closes it. Nor does
+    // a popped-out chat, except that the close command closes it.
     const sendAppCommand: typeof appCommandSender = (payload, win, fallback) => {
+      if (win && isPopoutWindow(win)) {
+        if (payload.kind === "menu" && payload.command === "close-tab") win.close();
+        return;
+      }
       if (win && isQuickPromptWindow(win)) return;
       appCommandSender(payload, win, fallback);
     };
@@ -13394,6 +13405,37 @@ app.whenReady().then(async () => {
     activateAdeApp();
     void openAdeWindow().catch(() => undefined);
   };
+  /** The window session of a page that is no project window: a copy of `target`'s, with the local roots it had before. */
+  const bindPopupSession = (popupWindowId: number, target: QuickPromptProjectTarget): void => {
+    const remote = target.binding?.kind === "remote" ? target.binding : null;
+    const root = remote || !target.project ? null : normalizeProjectRoot(target.project.rootPath);
+    // The project window's local roots, so a pin to a lane on this computer
+    // is answered for the pop-up as it is for that window.
+    const ownerRoots = target.ownerWindowId != null
+      ? [...(windowKnownLocalProjectRoots.get(target.ownerWindowId) ?? [])]
+      : [];
+    // Roots of earlier presses stay, as a project window keeps every project
+    // it opened: a launch sent from one may still be on its way.
+    const earlierRoots = quickPromptPopupSessions.get(popupWindowId)?.knownLocalRoots ?? [];
+    for (const known of root ? [root, ...earlierRoots] : earlierRoots) {
+      if (!ownerRoots.some((owner) => pathsEqual(owner, known))) ownerRoots.push(known);
+    }
+    quickPromptPopupSessions.set(popupWindowId, { root, remote, knownLocalRoots: ownerRoots });
+  };
+  // Pop-out chats: a chat or a Scout in its own small window over every app.
+  onScoutScreenControl = registerPopout({
+    logger: getMachineMainLogger(),
+    url: () => `${getRendererUrl()}${POPOUT_ROUTE_HASH}`,
+    webPreferences: adeWindowWebPreferences,
+    icon: () => resolveWindowIcon(!app.isPackaged),
+    decorate: installEditableContextMenu,
+    projectWindows: liveProjectWindows,
+    bindSession: (windowId, projectKey) => bindPopupSession(windowId, quickPromptWindowTarget(projectWindowOpener.windowFor(projectKey))),
+    releaseSession: (windowId) => {
+      quickPromptPopupSessions.delete(windowId);
+    },
+    opener: projectWindowOpener,
+  }).screenChanged;
   const notchProjectSettingsKey = createProjectSettingsKeyReader();
   // The notch: chats that land on the person's desk peek out of it, and the
   // quick prompt drops from it (docs/plans/daex-notch.md).
@@ -13444,22 +13486,7 @@ app.whenReady().then(async () => {
     projectWindows: liveProjectWindows,
     ownerWindow: quickPromptOwnerWindow,
     windowTarget: quickPromptWindowTarget,
-    bindPopupSession: (popupWindowId, target) => {
-      const remote = target.binding?.kind === "remote" ? target.binding : null;
-      const root = remote || !target.project ? null : normalizeProjectRoot(target.project.rootPath);
-      // The project window's local roots, so a pin to a lane on this computer
-      // is answered for the pop-up as it is for that window.
-      const ownerRoots = target.ownerWindowId != null
-        ? [...(windowKnownLocalProjectRoots.get(target.ownerWindowId) ?? [])]
-        : [];
-      // Roots of earlier presses stay, as a project window keeps every project
-      // it opened: a launch sent from one may still be on its way.
-      const earlierRoots = quickPromptPopupSessions.get(popupWindowId)?.knownLocalRoots ?? [];
-      for (const known of root ? [root, ...earlierRoots] : earlierRoots) {
-        if (!ownerRoots.some((owner) => pathsEqual(owner, known))) ownerRoots.push(known);
-      }
-      quickPromptPopupSessions.set(popupWindowId, { root, remote, knownLocalRoots: ownerRoots });
-    },
+    bindPopupSession,
     releasePopupSession: (popupWindowId) => {
       quickPromptPopupSessions.delete(popupWindowId);
     },
@@ -13619,6 +13646,7 @@ app.whenReady().then(async () => {
 
   markMainBoot("registerIpcStartMs");
   ipcBridge = registerIpc({
+    onScoutScreenControl: (event) => onScoutScreenControl?.(event),
     initialLaunchGateResolved: desktopLaunchGateResolved,
     onLaunchGateResolved: () => {
       desktopLaunchGateResolved = true;

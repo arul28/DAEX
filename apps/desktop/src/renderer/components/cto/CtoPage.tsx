@@ -60,8 +60,12 @@ import { showToast } from "../app/toast/toastStore";
 import type { CtoAdoptAccountCopyResult } from "../../../shared/ctoAccountCopy";
 import { CtoGreeting } from "./CtoGreeting";
 import { CtoAccountCopyView } from "./CtoAccountCopyView";
+import { useBotHome } from "../bots/botHome";
+import { ChatHostContext } from "../popout/popoutChats";
+import { ScoutHeaderControls, useScoutWindow } from "../popout/ScoutWindowControls";
 import "./ctoPage.css";
 import { BRAND } from "../../../shared/brand";
+import type { PopoutTarget } from "../../../shared/popout";
 import { useMachineLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { useGatedReadEffect } from "../app/pageReadGate";
 
@@ -793,6 +797,16 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
   const sessionReady = Boolean(lockedSessionSummary) && Boolean(primaryLaneId);
   const ctoSessionId = lockedSessionSummary?.sessionId ?? null;
   const live = useCtoLiveState(ctoSessionId, ctoPin, active);
+  // A CTO that is not a Scout yet (an older home) pops out as the chat it is.
+  const threadProvider = lockedSessionSummary?.provider ?? null;
+  const threadTarget = useMemo<PopoutTarget | null>(
+    () => (ctoSessionId && primaryLaneId && ctoPin
+      ? { kind: "chat", sessionId: ctoSessionId, laneId: primaryLaneId, pin: ctoPin, provider: threadProvider, title: ctoDisplayName }
+      : null),
+    [ctoDisplayName, ctoPin, ctoSessionId, primaryLaneId, threadProvider],
+  );
+  // Its own window opens its chat at once, so it waits for the model pick too.
+  const scoutWindow = useScoutWindow(needsModelPick ? null : ctoBot, useBotHome(ctoBot, active), needsModelPick ? null : threadTarget);
   const ctoAttentionWaiting = useAppStore((state) => state.ctoAttention.awaitingInput);
   const awaitingInput = live.awaitingInput || ctoAttentionWaiting;
   const offline = ctoHome.status === "offline";
@@ -1032,6 +1046,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
       case "thread":
         if (!lockedSessionSummary || !primaryLaneId) return null;
         return (
+          <ChatHostContext.Provider value={scoutWindow.host}>
           <AgentChatPane
             laneId={primaryLaneId}
             // The CTO's thread lives on its home machine; send, history and the
@@ -1055,6 +1070,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
             emptyTranscript={greeting}
             aboveComposer={waitingOnYou}
           />
+          </ChatHostContext.Provider>
         );
       case "error":
         return (
@@ -1096,6 +1112,7 @@ function CtoThreadPage({ active, warm }: { active: boolean; warm: boolean }) {
           panelOpen={panelShown}
           settingsOpen={settingsVisible}
           controlsDisabled={!homeReady}
+          controls={<ScoutHeaderControls scout={scoutWindow} hasScout={ctoBot != null && !needsModelPick} />}
           onTogglePanel={() => {
             if (settingsOpen) setSettingsOpen(false);
             setPanelOpen(!panelShown);

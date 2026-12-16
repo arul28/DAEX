@@ -1,5 +1,6 @@
 import { showBootShell } from "./lib/bootShell";
 import { QUICK_PROMPT_ROUTE_HASH } from "../shared/quickPromptRoute";
+import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
 
 // Launch timing (`ade:boot:*`, see `markBoot`): the entry chunk runs.
 try { performance.mark("ade:boot:entry"); } catch { /* diagnostics only */ }
@@ -17,6 +18,12 @@ void (async () => {
   // box): it loads the box and none of the app shell.
   if (hasElectronPreload && window.location.hash.startsWith(QUICK_PROMPT_ROUTE_HASH)) {
     await import("./quickPrompt/quickPromptPopupBoot");
+    return;
+  }
+  // A popped-out chat: one chat and its window, and none of the app shell.
+  if (window.location.hash.startsWith(POPOUT_ROUTE_HASH)) {
+    if (!hasElectronPreload) await import("./browserMock");
+    await import("./popout/popoutBoot");
     return;
   }
   if (!hasElectronPreload) await import("./browserMock");
