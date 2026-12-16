@@ -753,6 +753,7 @@ export const BOTS_CALL_READ_METHODS = [
   "getState", "getMemory", "getSkill", "searchMemoryArchive", "getNeeds", "getAttention", "computerView", "previewSystemPrompt",
   // The event triggers that ring the scout's chat, with their run and skip counts.
   "listEventTriggers",
+  "getScreenControl",
   "chat.list", "chat.getSummary", "chat.read", "chat.getTranscript", "chat.getEventHistory", "chat.getEventHistoryPage",
   "chat.pendingInputs", "chat.models", "chat.modelCatalog", "chat.slashCommands",
   // The caller passes its own cursor and gets only this scout's chat events: what `chat.getEventHistory` already reads.
@@ -793,6 +794,8 @@ export const BOTS_CALL_PERSON_ONLY_METHODS = [
   // test wakes the scout past its cooldown, so no agent (a webhook-woken turn
   // included) starts either through here. The scout has its own tidy tool.
   "tidyMemory", "testEventTrigger",
+  // How far a scout may go on the person's own screen.
+  "setScreenControl",
   // A scout's cards and its chat's lifetime are the person's: no agent answers or deletes for them.
   "chat.approve", "chat.respondToInput", "chat.dismissPendingInput", "chat.archive", "chat.unarchive", "chat.delete",
   // A new scout's first message is the person's own words: no agent sends it as them.

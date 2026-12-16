@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { HashRouter, useLocation, useNavigate } from "react-router-dom";
+import { HashRouter } from "react-router-dom";
 import { AppearanceRoot } from "../components/app/AppearanceRoot";
 import { DialogHost } from "../components/ui/dialog/confirm";
 import { ToastStack } from "../components/app/toast/ToastStack";
@@ -8,18 +8,11 @@ import type { OpenProjectBinding, ProjectInfo } from "../../shared/types";
 import { QUICK_PROMPT_COPY, type QuickPromptBox, type QuickPromptOpenInMain, type QuickPromptShow } from "../../shared/quickPrompt";
 import { QUICK_PROMPT_ROUTE_HASH } from "../../shared/quickPromptRoute";
 import { laneDisplayName } from "../../shared/laneDisplayName";
-import {
-  ADE_NAVIGATE_TARGET_EVENT,
-  ADE_OPEN_DEEPLINK_EVENT,
-  type NavigateTargetDetail,
-  type OpenDeeplinkDetail,
-} from "../lib/openExternal";
 import { reloadSavedUserPreferences, rootAppStoreApi, useAppStore } from "../state/appStore";
 import { useCrossMachineLaneSync } from "../state/crossMachineLanes";
 import { useAccountSettingsSync } from "../lib/useAccountSettingsSync";
 import { rereadSavedInvitePill } from "../lib/invitePill";
 import { isDraftLaunchJobTerminal } from "../lib/draftLaunchJobs";
-import { displayZoomToLevel, getStoredZoomLevel, zoomFactorForDisplay } from "../lib/zoom";
 import { COMPOSER_TEXT_SELECTOR } from "../components/chat/launch/chatLaunchDock";
 import { isParallelLaunchRunning, subscribeParallelLaunchRunning } from "../components/chat/launch/parallelLaunchLock";
 import { cancelChatLaunch, retryChatLaunch } from "../components/chat/launch/chatLaunchActions";
@@ -36,6 +29,7 @@ import { useChatLaunchSync } from "../state/useChatLaunchSync";
 import type { AgentChatPaneComposerHandle, QuickPromptDraftHost, QuickPromptDraftLaunch, QuickPromptDraftMove, QuickPromptParallelLaunch } from "../components/chat/AgentChatPane";
 import type { WorkPtyLaunchResult } from "../components/terminals/cliLaunch";
 import { QuickPromptBar } from "./QuickPromptBar";
+import { RouteForwarder, applyStoredZoom, applyWindowSession, nextFrame } from "./windowWithoutShell";
 
 /** The route the pop-up lives on; anything else is opened in a project window. */
 const POPUP_PATH = QUICK_PROMPT_ROUTE_HASH.slice(1);
@@ -146,46 +140,6 @@ function popupBridge() {
   return window.ade?.quickPrompt?.popup ?? null;
 }
 
-/** The main window's zoom, applied here too; returns the render factor main sizes the window by. */
-function applyStoredZoom(): number {
-  const display = getStoredZoomLevel();
-  try {
-    window.ade.zoom.setLevel(displayZoomToLevel(display));
-  } catch {
-    // The default zoom stays.
-  }
-  return zoomFactorForDisplay(display);
-}
-
-/**
- * The window session main bound to this pop-up, applied to the store as a
- * project window applies its own: the remote branch mirrors AppShell's
- * `applyProjectState` for a project on another machine.
- */
-function applyWindowSession(session: { project: ProjectInfo | null; binding: OpenProjectBinding | null } | null): boolean {
-  const store = useAppStore.getState();
-  const remote = session?.binding?.kind === "remote" ? session.binding : null;
-  if (remote) {
-    store.setProjectBinding(remote);
-    store.setProject({ rootPath: remote.rootPath, displayName: remote.displayName, baseRef: "main" });
-  } else if (session?.project) {
-    store.setProject(session.project);
-    store.setProjectBinding(session.binding ?? null);
-  } else {
-    store.setProject(null);
-    store.setProjectBinding(null);
-    store.setProjectHydrated(true);
-    return false;
-  }
-  store.setShowWelcome(false);
-  store.setProjectHydrated(true);
-  return true;
-}
-
-function nextFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-}
-
 /** Resolves once the box takes typing (or after `limitMs`, so the window still shows). */
 async function composerPainted(isCurrent: () => boolean, limitMs: number): Promise<void> {
   const startedAt = performance.now();
@@ -221,40 +175,6 @@ function openInMain(open: QuickPromptOpenInMain): Promise<boolean> {
   const bridge = popupBridge();
   if (!bridge) return Promise.resolve(false);
   return bridge.openInMain(open).then((result) => (result?.ok ? true : refused()), refused);
-}
-
-/**
- * Hands every route and in-app link the box asks for (Settings from the voice
- * setup or a menu's "Settings…" row, a lane, a chip) to a project window, and
- * stays on the pop-up's own route. The box never unmounts for it, so nothing
- * typed is lost. The pop-up has no App shell, whose link handler this replaces.
- */
-function RouteForwarder({ projectKey }: { projectKey: string | null }): null {
-  const location = useLocation();
-  const navigate = useNavigate();
-  useEffect(() => {
-    if (location.pathname === POPUP_PATH) return;
-    const route = `${location.pathname}${location.search}${location.hash}`;
-    navigate(POPUP_PATH, { replace: true });
-    void openInMain({ kind: "route", route, projectKey });
-  }, [location.pathname, location.search, location.hash, navigate, projectKey]);
-  useEffect(() => {
-    const onNavigateTarget = (event: Event) => {
-      const target = (event as CustomEvent<NavigateTargetDetail>).detail?.target;
-      if (target) void openInMain({ kind: "target", target, projectKey });
-    };
-    const onOpenDeeplink = (event: Event) => {
-      const url = (event as CustomEvent<OpenDeeplinkDetail>).detail?.url;
-      if (url) void openInMain({ kind: "deeplink", url, projectKey });
-    };
-    window.addEventListener(ADE_NAVIGATE_TARGET_EVENT, onNavigateTarget);
-    window.addEventListener(ADE_OPEN_DEEPLINK_EVENT, onOpenDeeplink);
-    return () => {
-      window.removeEventListener(ADE_NAVIGATE_TARGET_EVENT, onNavigateTarget);
-      window.removeEventListener(ADE_OPEN_DEEPLINK_EVENT, onOpenDeeplink);
-    };
-  }, [projectKey]);
-  return null;
 }
 
 /** The project window merges the account; the pop-up reads the brain's copy at each show. */
@@ -563,7 +483,7 @@ function QuickPromptPopup() {
   };
   return (
     <div className="flex h-full w-full flex-col items-stretch">
-      <RouteForwarder projectKey={projectKey} />
+      <RouteForwarder ownPath={POPUP_PATH} projectKey={projectKey} open={openInMain} />
       {view.kind === "waiting" ? null : (
         <QuickPromptBar
           onMenuClosed={focusComposer}

@@ -1,0 +1,307 @@
+import { BRAND } from "../../../../shared/brand";
+import type { BotId } from "../../../../shared/types/bots";
+import type { CopilotStatus } from "../../../../shared/types/cuaCopilot";
+import {
+  SCREEN_CONTROL_MODES,
+  copilotModeOf,
+  screenControlModesOfBuild,
+  type ScreenControlActiveMode,
+  type ScreenControlEvent,
+  type ScreenControlMode,
+  type ScreenControlPhase,
+  type ScreenControlState,
+} from "../../../../shared/types/screenControl";
+import { noteSessionInputOrigin } from "../../chat/sessionInputOrigins";
+import { CopilotError } from "../copilot/copilotErrors";
+import { startCopilotNative, type CopilotNative, type StartCopilotNative } from "../copilot/copilotNative";
+import { createCopilotService, type CopilotCall, type CopilotService, type CopilotServiceDeps } from "../copilot/copilotService";
+
+/**
+ * The person's side of the co-pilot: which mode they chose for a Scout, and
+ * what its session does now.
+ *
+ * The co-pilot service keeps every rule of a session (a Scout's own chat, this
+ * computer, a turn in progress, a fresh message, the hand brake). This wraps
+ * it, and adds the pick:
+ * - `off` stops the session at once and refuses the Scout's own start.
+ * - Another mode starts or switches the session at once during a turn. Between
+ *   turns there is no session to have, so the next turn starts with it.
+ * - The pick is the most that the Scout may take. It may use a quieter mode.
+ * - No pick yet: the Scout starts by itself, as the person asks it to.
+ */
+
+/** The person's last message must be this recent for a start (the co-pilot's own rule). */
+const FRESH_MESSAGE_MS = 10 * 60_000;
+/** The border states of the stage that say what the session does. */
+const PHASE_OF_BORDER: Record<string, ScreenControlPhase> = {
+  watching: "watching", acting: "acting", review: "review", takeover: "takeover",
+};
+
+const listeners = new Set<(event: ScreenControlEvent) => void>();
+
+/** Hears the screen control of every Scout of this brain. Returns the way to stop. */
+export function onScreenControlChanged(listener: (event: ScreenControlEvent) => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export type ScreenControlDeps = Omit<CopilotServiceDeps, "isScout"> & {
+  /** The Scout whose own chat this is, or null. */
+  scoutOf(chatSessionId: string): BotId | null;
+  /** Keeps an `off` over a restart. Every other pick ends with the brain. */
+  saved?: { isOff(botId: BotId): boolean; setOff(botId: BotId, off: boolean): void };
+};
+
+export type ScreenControl = ReturnType<typeof createScreenControl>;
+
+export function createScreenControl(deps: ScreenControlDeps) {
+  const platform = deps.platform ?? process.platform;
+  const supported = !deps.cloud && (platform === "darwin" || platform === "win32");
+  const modes = supported ? screenControlModesOfBuild() : [];
+  const picks = new Map<BotId, ScreenControlMode>();
+  const problems = new Map<string, string>();
+  const turns = new Set<string>();
+  /** A start of ours in progress, by chat. */
+  const starts = new Map<string, Promise<void>>();
+  /** What each Scout's windows heard last, so nothing is said twice. */
+  const told = new Map<string, string>();
+  const queued = new Map<BotId, string>();
+  /** The Scouts' chats that had a turn or a pick here, to their Scout. */
+  const chats = new Map<string, BotId>();
+  let phase: ScreenControlPhase | null = null;
+  let disposed = false;
+
+  /** The native processes, and what their border says. The co-pilot service does not know that it is watched. */
+  const startNative: StartCopilotNative = async (handlers) => {
+    const native = await (deps.startNative ?? startCopilotNative)(handlers);
+    phase = null;
+    return {
+      folder: native.folder,
+      brake: (command) => native.brake(command),
+      stage: (command) => {
+        native.stage(command);
+        if (command.type !== "border") return;
+        phase = PHASE_OF_BORDER[String(command.state)] ?? null;
+        noteAll();
+      },
+      ask: (command, timeoutMs) => native.ask(command, timeoutMs),
+      dispose: () => {
+        native.dispose();
+        phase = null;
+        noteAll();
+      },
+    } satisfies CopilotNative;
+  };
+
+  const inner = createCopilotService({ ...deps, startNative, isScout: (chat) => deps.scoutOf(chat) != null });
+
+  const pickOf = (botId: BotId): ScreenControlMode | null => {
+    const pick = picks.get(botId);
+    if (pick) return pick;
+    if (!deps.saved?.isOff(botId)) return null;
+    picks.set(botId, "off");
+    return "off";
+  };
+
+  function state(botId: BotId, chat: string | null): ScreenControlState {
+    const session = chat ? inner.status({ chatSessionId: chat }) : null;
+    const running = session?.mine ? session.mode as ScreenControlActiveMode | null : null;
+    return {
+      supported,
+      choice: pickOf(botId),
+      session: running,
+      phase: running ? (session?.heldByPerson ? "takeover" : phase === "takeover" ? "watching" : phase ?? "watching") : null,
+      problem: problems.get(botId) ?? null,
+      modes,
+    };
+  }
+
+  // ── Telling the windows. Once per task, and only a change. ───────────────
+
+  function note(chat: string): void {
+    const botId = chats.get(chat);
+    if (!botId || disposed) return;
+    const first = queued.size === 0;
+    queued.set(botId, chat);
+    if (!first) return;
+    queueMicrotask(() => {
+      const due = [...queued];
+      queued.clear();
+      for (const [id, session] of due) {
+        const next = state(id, session);
+        const key = JSON.stringify(next);
+        if (told.get(id) === key) continue;
+        told.set(id, key);
+        for (const listener of [...listeners]) listener({ botId: id, state: next });
+      }
+    });
+  }
+
+  /** The session of this runtime changed, and it belongs to one of these. */
+  function noteAll(): void {
+    for (const chat of chats.keys()) note(chat);
+  }
+
+  // ── Starting ─────────────────────────────────────────────────────────────
+
+  /** Brings the session to the pick. `asked`: the person chose just now, so a session of the Scout's own mode changes too. */
+  function apply(botId: BotId, chat: string, asked: boolean): Promise<void> {
+    const run = (starts.get(chat) ?? Promise.resolve()).then(async () => {
+      const pick = pickOf(botId);
+      if (disposed || !pick || pick === "off") return;
+      const now = inner.status({ chatSessionId: chat });
+      if (now.mine && (now.mode === pick || !asked)) return;
+      if (!turns.has(chat)) {
+        // The drawings of the last turn are in the old mode.
+        if (now.mine) inner.stop({ chatSessionId: chat });
+        return;
+      }
+      if (!deps.inputOrigin(chat, { maxAgeMs: FRESH_MESSAGE_MS })?.local) return;
+      try {
+        await inner.start({ chatSessionId: chat }, { mode: copilotModeOf(pick) });
+        problems.delete(botId);
+        if (pickOf(botId) === "off") inner.stop({ chatSessionId: chat });
+      } catch (error) {
+        const problem = problemForPerson(error);
+        if (problem) problems.set(botId, problem);
+      }
+    }).finally(() => {
+      if (starts.get(chat) === run) starts.delete(chat);
+      note(chat);
+    });
+    starts.set(chat, run);
+    return run;
+  }
+
+  const refusedOff = () => new CopilotError("copilot_cancelled",
+    "The person turned screen control off. Do not start it again. If you need the screen, ask them to choose a mode in Screen control.");
+
+  const service: CopilotService = {
+    ...inner,
+
+    async start(call: CopilotCall, input): Promise<CopilotStatus> {
+      const chat = call.chatSessionId;
+      const botId = chat ? deps.scoutOf(chat) : null;
+      if (!chat || !botId) return inner.start(call, input);
+      const check = () => {
+        const pick = pickOf(botId);
+        if (pick === "off") throw refusedOff();
+        if (pick && rank(input.mode) > rank(pick)) {
+          throw new CopilotError("copilot_cancelled", `The person set screen control to ${pick}. Start with --mode ${pick}, or ask them to change it.`);
+        }
+      };
+      check();
+      chats.set(chat, botId);
+      // A start of ours is not another Scout.
+      await starts.get(chat);
+      check();
+      const started = await inner.start(call, input);
+      if (pickOf(botId) === "off") {
+        inner.stop(call);
+        throw refusedOff();
+      }
+      problems.delete(botId);
+      note(chat);
+      return started;
+    },
+
+    noteTurnStarted(chat: string): void {
+      inner.noteTurnStarted(chat);
+      const botId = deps.scoutOf(chat);
+      if (!botId) return;
+      turns.add(chat);
+      chats.set(chat, botId);
+      if (pickOf(botId)) void apply(botId, chat, false);
+    },
+
+    noteTurnEnded(chat: string): void {
+      turns.delete(chat);
+      inner.noteTurnEnded(chat);
+      note(chat);
+    },
+
+    noteChatClosed(chat: string): void {
+      turns.delete(chat);
+      inner.noteChatClosed(chat);
+      note(chat);
+      chats.delete(chat);
+    },
+
+    dispose(): void {
+      disposed = true;
+      stopListening?.();
+      inner.dispose();
+    },
+  };
+
+  // After the co-pilot's own listener, which gives the screen back to the Scout.
+  const stopListening = deps.onPersonMessage?.((chat, origin) => {
+    const botId = chats.get(chat);
+    if (!botId) return;
+    note(chat);
+    // The turn can start before its message says where it came from.
+    if (origin?.local && turns.has(chat) && pickOf(botId)) void apply(botId, chat, false);
+  });
+
+  return {
+    /** The co-pilot service that keeps to the person's pick. */
+    service,
+    state,
+
+    /**
+     * The person's pick, from the DAEX app of this computer. It says that the
+     * person is here, as a message does, so it also gives a screen back that
+     * their hand took.
+     */
+    async set(input: { botId: BotId; chatSessionId: string | null; mode: ScreenControlMode; inputOrigin: unknown }): Promise<ScreenControlState> {
+      const { botId, chatSessionId: chat, mode } = input;
+      if (!supported) throw new CopilotError("copilot_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
+      if (mode !== "off" && !modes.includes(mode)) throw new CopilotError("copilot_invalid", "This version cannot do that mode yet.");
+      picks.set(botId, mode);
+      problems.delete(botId);
+      deps.saved?.setOff(botId, mode === "off");
+      if (!chat) {
+        for (const listener of [...listeners]) listener({ botId, state: state(botId, null) });
+        return state(botId, null);
+      }
+      chats.set(chat, botId);
+      if (mode === "off") inner.stop({ chatSessionId: chat });
+      else {
+        noteSessionInputOrigin(chat, input.inputOrigin);
+        // The pill answers now; the session follows, and says so itself.
+        void apply(botId, chat, true);
+      }
+      note(chat);
+      return state(botId, chat);
+    },
+  };
+}
+
+/** How far a mode goes: the order of the menu. */
+function rank(mode: string): number {
+  return (SCREEN_CONTROL_MODES as readonly string[]).indexOf(mode);
+}
+
+/** The co-pilot's refusals are written for the Scout. Null: nothing the person must do. */
+function problemForPerson(error: unknown): string | null {
+  const code = error instanceof CopilotError ? error.code : "copilot_native_failed";
+  const text = error instanceof Error ? error.message : "";
+  switch (code) {
+    case "copilot_permission_needed": {
+      const pane = ["Input Monitoring", "Accessibility", "Screen & System Audio Recording"].find((name) => text.includes(name));
+      return `Turn on ${BRAND.NAME} in System Settings › Privacy & Security${pane ? ` › ${pane}` : ""}, then choose the mode again.`;
+    }
+    case "copilot_helper_missing":
+      return `Update the ${BRAND.NAME} app on this computer to use screen control.`;
+    case "copilot_unsupported_platform":
+      return "This computer is too old for screen control.";
+    case "copilot_busy":
+      return `Another ${BRAND.BOT_NOUN} uses your screen now. Turn its screen control off first.`;
+    case "copilot_native_failed":
+      return "Screen control did not start. Choose the mode again.";
+    default:
+      return null;
+  }
+}

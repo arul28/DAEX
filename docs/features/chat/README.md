@@ -2670,6 +2670,7 @@ clean turn, ≤ 120 chars). Codex falls back to `thread/sample`
 
 ## Related docs
 
+- [Pop-out chat window](pop-out-window.md)
 - [Cross-machine session handoff](../sync-and-multi-device/cross-machine-session-handoff.md)
 - [Personal chats](../personal-chats/README.md)
 - [DAEX SDK](../sdk/README.md) (`@daex-dev/sdk`, `@daex-dev/chat-ui`)

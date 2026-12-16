@@ -1,0 +1,96 @@
+import { useEffect } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import type { OpenProjectBinding, ProjectInfo } from "../../shared/types";
+import type { QuickPromptOpenInMain } from "../../shared/quickPrompt";
+import {
+  ADE_NAVIGATE_TARGET_EVENT,
+  ADE_OPEN_DEEPLINK_EVENT,
+  type NavigateTargetDetail,
+  type OpenDeeplinkDetail,
+} from "../lib/openExternal";
+import { displayZoomToLevel, getStoredZoomLevel, zoomFactorForDisplay } from "../lib/zoom";
+import { useAppStore } from "../state/appStore";
+
+/**
+ * What a DAEX window without the app shell does for itself: the quick prompt's
+ * pop-up and a popped-out chat (`renderer/popout/`).
+ */
+
+/** The main window's zoom, applied here too; returns the render factor main sizes the window by. */
+export function applyStoredZoom(): number {
+  const display = getStoredZoomLevel();
+  try {
+    window.ade.zoom.setLevel(displayZoomToLevel(display));
+  } catch {
+    // The default zoom stays.
+  }
+  return zoomFactorForDisplay(display);
+}
+
+/**
+ * The window session main bound to this window, applied to the store as a
+ * project window applies its own: the remote branch mirrors AppShell's
+ * `applyProjectState` for a project on another machine.
+ */
+export function applyWindowSession(session: { project: ProjectInfo | null; binding: OpenProjectBinding | null } | null): boolean {
+  const store = useAppStore.getState();
+  const remote = session?.binding?.kind === "remote" ? session.binding : null;
+  if (remote) {
+    store.setProjectBinding(remote);
+    store.setProject({ rootPath: remote.rootPath, displayName: remote.displayName, baseRef: "main" });
+  } else if (session?.project) {
+    store.setProject(session.project);
+    store.setProjectBinding(session.binding ?? null);
+  } else {
+    store.setProject(null);
+    store.setProjectBinding(null);
+    store.setProjectHydrated(true);
+    return false;
+  }
+  store.setShowWelcome(false);
+  store.setProjectHydrated(true);
+  return true;
+}
+
+export function nextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+/**
+ * Hands every route and in-app link the page asks for (Settings from the voice
+ * setup or a menu's "Settings…" row, a lane, a chip) to a project window, and
+ * stays on the page's own route. The box never unmounts for it, so nothing
+ * typed is lost. There is no App shell here, whose link handler this replaces.
+ * `open` must keep its identity.
+ */
+export function RouteForwarder({ ownPath, projectKey, open }: {
+  ownPath: string;
+  projectKey: string | null;
+  open: (open: QuickPromptOpenInMain) => Promise<boolean>;
+}): null {
+  const location = useLocation();
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (location.pathname === ownPath) return;
+    const route = `${location.pathname}${location.search}${location.hash}`;
+    navigate(ownPath, { replace: true });
+    void open({ kind: "route", route, projectKey });
+  }, [location.pathname, location.search, location.hash, navigate, open, ownPath, projectKey]);
+  useEffect(() => {
+    const onNavigateTarget = (event: Event) => {
+      const target = (event as CustomEvent<NavigateTargetDetail>).detail?.target;
+      if (target) void open({ kind: "target", target, projectKey });
+    };
+    const onOpenDeeplink = (event: Event) => {
+      const url = (event as CustomEvent<OpenDeeplinkDetail>).detail?.url;
+      if (url) void open({ kind: "deeplink", url, projectKey });
+    };
+    window.addEventListener(ADE_NAVIGATE_TARGET_EVENT, onNavigateTarget);
+    window.addEventListener(ADE_OPEN_DEEPLINK_EVENT, onOpenDeeplink);
+    return () => {
+      window.removeEventListener(ADE_NAVIGATE_TARGET_EVENT, onNavigateTarget);
+      window.removeEventListener(ADE_OPEN_DEEPLINK_EVENT, onOpenDeeplink);
+    };
+  }, [open, projectKey]);
+  return null;
+}

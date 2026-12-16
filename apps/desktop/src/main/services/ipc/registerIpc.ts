@@ -1068,6 +1068,7 @@ import {
 import { ACCOUNT_SETTINGS_UNAVAILABLE_MESSAGE, createAccountSettingsSyncService } from "../account/accountSettingsSync";
 import { BOT_SETTING_SCOPE, parseBotRows } from "../../../shared/botRegistry";
 import type { BotEvent, BotRegistryParse } from "../../../shared/types/bots";
+import type { ScreenControlEvent } from "../../../shared/types/screenControl";
 import {
   assertProjectCtoScout,
   botRegistryRowsOf,
@@ -1976,6 +1977,7 @@ function signedInAccountUserId(): string | null {
 
 export function registerIpc({
   getCtx,
+  onScoutScreenControl,
   getResourceUsageContexts,
   purgeClosedAccountCredentials,
   getSyncService,
@@ -2046,6 +2048,8 @@ export function registerIpc({
   injectedProjectRecoveryService?: ProjectRecoveryService | null;
   /** Moves a project to a new folder on this Mac (null where moving isn't offered). */
   projectMoveController?: ProjectMoveController | null;
+  /** The screen control of a Scout of this computer changed (`registerPopout`). */
+  onScoutScreenControl?: (event: ScreenControlEvent) => void;
   createWindow?: (args?: {
     projectRoot?: string | null;
     remoteBinding?: RemoteOpenProjectBinding;
@@ -13621,6 +13625,7 @@ export function registerIpc({
   // machine-level subscription, set up again on each new brain connection.
   let botEventStream: BotEventStream | null = null;
   const sendBotEvent = (event: BotEvent | null, live: boolean): void => {
+    if (event?.kind === "screen") onScoutScreenControl?.(event);
     for (const win of BrowserWindow.getAllWindows()) {
       try {
         if (!win.isDestroyed()) win.webContents.send(IPC.botsEvent, event, { live });

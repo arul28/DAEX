@@ -57,6 +57,7 @@ import {
   type RowMenuState,
   type ScoutItem,
 } from "./railModel";
+import { usePoppedOutKeys } from "../popout/popoutChats";
 import { buildRailMenuEntries, railMenuLabel, railMenuTestId, type RailMenuContext } from "./railMenu";
 import { sessionPreview, sessionTitle } from "./sessionHelpers";
 import { useRailActions } from "./useRailActions";
@@ -510,6 +511,7 @@ export function ProjectlessSidebar({
     }
   }, [activeItemId, anchorId, clearSelection, deleteItems, focusRow, layout.rangeOrderedIds, selectedIds.size, selectedItemIds]);
 
+  const poppedOutKeys = usePoppedOutKeys();
   const menuContext: RailMenuContext = {
     groups,
     pinnedPinSet,
@@ -519,6 +521,7 @@ export function ProjectlessSidebar({
     showArchived,
     boundMachineId,
     browserAvailable,
+    poppedOutKeys,
     onMakeScoutChat,
     onStopChats,
     onOpenInBrowserTab,

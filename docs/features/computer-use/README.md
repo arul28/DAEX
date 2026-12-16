@@ -10,8 +10,8 @@ DAEX keeps two jobs apart:
    (`daex apple`), the user's own Chromium browser (`daex browser attach`), and,
    on macOS, Codex's own signed Computer Use client. A Scout can also draw and
    act on the screen the person looks at, on the same computer
-   (`daex copilot`, see [copilot.md](copilot.md)). `ade` still works for every
-   command.
+   (`daex copilot`, see [copilot.md](copilot.md); the person sets how far in
+   [Screen control](screen-control.md)). `ade` still works for every command.
 2. **Proof.** An agent files a screenshot, video, trace, verification or log on
    purpose. The artifact broker stores it, links it to owners (chat, lane, PR,
    Linear issue, automation run) and the chat renders the set. See

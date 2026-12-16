@@ -1,0 +1,139 @@
+import { BrowserWindow, type BrowserWindowConstructorOptions, type WebPreferences } from "electron";
+import { BRAND } from "../../../shared/brand";
+import type { PopoutWindowState } from "../../../shared/popout";
+import { IPC } from "../../../shared/ipc";
+import { ADE_WINDOW_BACKGROUND_COLOR } from "../../windowAppearance";
+import type { PopoutEvents, PopoutHandle, Rect, SizeLimits } from "./popoutWindowController";
+
+/**
+ * A popped-out chat's window: a DAEX page with its own window session, as the
+ * quick prompt's pop-up is. Never a project window (`projectWindows.ts`), so
+ * main never picks it to show something in, and it does not keep DAEX running
+ * after the last project window closes.
+ */
+const popoutWindows = new WeakSet<BrowserWindow>();
+
+export function isPopoutWindow(win: BrowserWindow): boolean {
+  return popoutWindows.has(win);
+}
+
+/**
+ * Everything that differs by platform, in one place.
+ *
+ * - macOS: a panel over every Space, full-screen ones too. A click in it does
+ *   not bring DAEX's other windows forward.
+ * - Windows and Linux: an ordinary window that stays on top, with its own
+ *   taskbar button, so it can be found again.
+ *
+ * Without a frame, and not see-through: the system still gives it its shadow,
+ * its corners and the edges that resize it.
+ */
+export function popoutWindowOptions(platform: NodeJS.Platform): BrowserWindowConstructorOptions {
+  return {
+    show: false,
+    frame: false,
+    resizable: true,
+    movable: true,
+    minimizable: platform !== "darwin",
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    title: BRAND.NAME,
+    backgroundColor: ADE_WINDOW_BACKGROUND_COLOR,
+    ...(platform === "darwin" ? { type: "panel" } : {}),
+  };
+}
+
+export function createPopoutWindow(args: {
+  platform: NodeJS.Platform;
+  url: string;
+  webPreferences: WebPreferences;
+  icon?: BrowserWindowConstructorOptions["icon"];
+  bounds: Rect;
+  limits: SizeLimits;
+  events: Pick<PopoutEvents, "onGone">;
+  decorate?: (win: BrowserWindow) => void;
+  log: (event: string, fields: Record<string, unknown>) => void;
+}): PopoutHandle & { readonly window: BrowserWindow } {
+  const { platform, log } = args;
+  const mac = platform === "darwin";
+  const win = new BrowserWindow({
+    ...popoutWindowOptions(platform),
+    ...(args.icon && !mac ? { icon: args.icon } : {}),
+    ...args.bounds,
+    minWidth: args.limits.minWidth,
+    minHeight: args.limits.minHeight,
+    webPreferences: {
+      ...args.webPreferences,
+      webviewTag: false,
+      // A call and a reply go on while another app covers it.
+      backgroundThrottling: false,
+    },
+  });
+  popoutWindows.add(win);
+  win.setAlwaysOnTop(true, "floating");
+  if (mac) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  win.setMenuBarVisibility(false);
+  args.decorate?.(win);
+
+  // Its own page only: any other navigation, window or web view is refused.
+  const ownPage = args.url.split("#")[0];
+  win.webContents.on("will-navigate", (event, url) => {
+    if (url.split("#")[0] === ownPage) return;
+    event.preventDefault();
+    log("popout.navigation_refused", {});
+  });
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+
+  let gone = false;
+  const onGone = (): void => {
+    if (gone) return;
+    gone = true;
+    args.events.onGone();
+  };
+  win.webContents.on("render-process-gone", (_event, details) => {
+    log("popout.renderer_gone", { reason: details.reason });
+    onGone();
+    if (!win.isDestroyed()) win.destroy();
+  });
+  win.once("closed", onGone);
+  void win.loadURL(args.url).catch((error: unknown) => {
+    log("popout.load_failed", { error: error instanceof Error ? error.message : String(error) });
+    if (!win.isDestroyed()) win.destroy();
+  });
+
+  const webContentsId = win.webContents.id;
+  const windowId = win.id;
+  return {
+    window: win,
+    windowId,
+    webContentsId,
+    isDestroyed: () => win.isDestroyed() || win.webContents.isDestroyed(),
+    bounds: () => win.getBounds(),
+    show({ focus }) {
+      if (win.isDestroyed()) return;
+      if (win.isMinimized()) win.restore();
+      if (mac || !focus) win.showInactive();
+      else win.show();
+      if (!focus) return;
+      win.focus();
+      win.webContents.focus();
+    },
+    setBounds(bounds, limits) {
+      if (win.isDestroyed()) return;
+      // The old limits go first, or they refuse the new size.
+      win.setMinimumSize(1, 1);
+      win.setMaximumSize(10_000, 10_000);
+      win.setBounds(bounds);
+      win.setMinimumSize(limits.minWidth, limits.minHeight);
+      if (limits.maxHeight != null) win.setMaximumSize(10_000, limits.maxHeight);
+    },
+    sendState(state: PopoutWindowState) {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(IPC.popoutState, state);
+    },
+    destroy() {
+      if (!win.isDestroyed()) win.destroy();
+    },
+  };
+}

@@ -1,5 +1,6 @@
 import {
   AppWindow,
+  ArrowUpRight,
   Archive,
   ArrowCounterClockwise,
   Bell,
@@ -18,10 +19,12 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
+import { POPOUT_COPY, popoutKey, type PopoutTarget } from "../../../shared/popout";
 import { botBadges } from "../../../shared/botRegistry";
 import type { BotGroup, BotSummary } from "../../../shared/types/bots";
 import { showToast } from "../app/toast/toastStore";
 import { BotsFrontFaceIcon } from "../bots/BotsCluster";
+import { popOutChat, popoutOffered } from "../popout/popoutChats";
 import type { ContextMenuEntry } from "../ui/ContextMenu";
 import type { PersonalChatRow } from "./personalChatMachines";
 import type { ChatItem, RailItem, RailScoutsConfig, RowMenuState, ScoutItem } from "./railModel";
@@ -57,11 +60,25 @@ export type RailMenuContext = RailMenuActions & {
   showArchived: boolean;
   boundMachineId: string | null;
   browserAvailable: boolean;
+  /** The chats that have their own window now. */
+  poppedOutKeys: ReadonlySet<string>;
   onMakeScoutChat?: (session: PersonalChatRow) => void;
   onStopChats: (rowIds: string[]) => void;
   onOpenInBrowserTab?: (rowId: string) => void;
   onArchiveChats: (rowIds: string[], unarchive: boolean) => Promise<void> | void;
 };
+
+function popoutTargetOfItem(item: RailItem): PopoutTarget | null {
+  if (item.kind === "scout") return { kind: "scout", botId: item.bot.id, title: item.bot.name };
+  const { session } = item;
+  return session.archivedAt ? null : {
+    kind: "personal",
+    sessionId: session.sessionId,
+    machineId: session.machineId,
+    machineName: session.machineName,
+    title: session.title?.trim() || "Chat",
+  };
+}
 
 function buildMoveToGroupEntries(targetIds: readonly string[], ctx: RailMenuContext): ContextMenuEntry[] {
   const items = ctx.itemsForIds(targetIds);
@@ -152,6 +169,17 @@ function buildRowEntries(state: Extract<RowMenuState, { kind: "row" }>, ctx: Rai
     entries.push({ kind: "item", key: "rename", label: "Rename", icon: PencilSimple, onSelect: () => void ctx.promptRenameScout(single.bot) });
   } else if (single?.kind === "chat") {
     entries.push({ kind: "item", key: "rename", label: "Rename", icon: PencilSimple, onSelect: () => void ctx.promptRenameChat(single.session) });
+  }
+
+  const popoutTarget = !popoutOffered() || !single ? null : popoutTargetOfItem(single);
+  if (popoutTarget) {
+    entries.push({
+      kind: "item",
+      key: "pop-out",
+      label: ctx.poppedOutKeys.has(popoutKey(popoutTarget)) ? POPOUT_COPY.focus : POPOUT_COPY.popOut,
+      icon: ArrowUpRight,
+      onSelect: () => void popOutChat(popoutTarget),
+    });
   }
 
   if (targetScouts.length > 0) {

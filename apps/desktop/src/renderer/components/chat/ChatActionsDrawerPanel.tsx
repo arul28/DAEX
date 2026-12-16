@@ -245,7 +245,7 @@ export function ChatActionsDrawerPanel({
       {footer ? (
         <div
           data-testid="chat-actions-drawer-footer"
-          className="max-h-[50%] shrink-0 overflow-y-auto overscroll-contain border-t border-fg/[0.06] empty:hidden"
+          className="max-h-[60%] shrink-0 overflow-y-auto overscroll-contain border-t border-fg/[0.06] empty:hidden"
         >
           {footer}
         </div>

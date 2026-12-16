@@ -2640,6 +2640,25 @@ declare global {
        * The quick prompt: this computer's key and the box it opens. Optional,
        * like `captureGesture`: the hosted web client has no desktop process.
        */
+      /** Pop-out chats. Optional, like `quickPrompt`: the hosted web client has no desktop process. */
+      popout?: {
+        open: (target: import("../shared/popout").PopoutTarget, zoomFactor: number) => Promise<{ ok: boolean }>;
+        openKeys: () => Promise<string[]>;
+        onOpenKeys: (cb: (keys: string[]) => void) => () => void;
+        /** A popped-out window's own half. */
+        window: {
+          state: () => Promise<import("../shared/popout").PopoutWindowState | null>;
+          onState: (cb: (state: import("../shared/popout").PopoutWindowState) => void) => () => void;
+          /** The page is drawn at this zoom: main shows the window. */
+          ready: (zoomFactor: number) => void;
+          setSize: (size: import("../shared/popout").PopoutSize) => void;
+          /** The bar's content is this tall, in the page's pixels. */
+          setBarHeight: (height: number) => void;
+          close: () => void;
+          dock: () => Promise<{ ok: boolean }>;
+          openInMain: (open: import("../shared/quickPrompt").QuickPromptOpenInMain) => Promise<{ ok: boolean }>;
+        };
+      };
       quickPrompt?: {
         getStatus: () => Promise<import("../shared/quickPrompt").QuickPromptStatus>;
         setSettings: (patch: import("../shared/quickPrompt").QuickPromptSettingsPatch) => Promise<import("../shared/quickPrompt").QuickPromptStatus>;
