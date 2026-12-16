@@ -2,8 +2,8 @@
  * The messages of a DAEX Free Models call (OpenAI chat completions shape), as
  * the account server reads and changes them: which parts are attachments
  * (an image, a PDF), short text notes in their place, and the person's text.
- * Gravity reads images and PDFs; the paid fallback reads text only
- * (`freeModelsFallback.ts`), and Gravity has a size limit (`freeModels.ts`).
+ * Gravity reads images and PDFs; its paid fallback reads text only, and the
+ * models only DAEX's key runs read images (`freeModelsFallback.ts`), and Gravity has a size limit (`freeModels.ts`).
  */
 
 type Row = Record<string, unknown>;
@@ -24,6 +24,21 @@ export function textOnly(messages: unknown): boolean {
     if (message.content == null || typeof message.content === "string") return true;
     return Array.isArray(message.content) && message.content.every((part) => isRow(part) && part.type === "text");
   });
+}
+
+const isImagePart = (part: unknown): boolean => isRow(part) && part.type === "image_url";
+
+/** Whether every message is readable and its only attachments are images. */
+export function imagesOnly(messages: unknown): boolean {
+  return Array.isArray(messages) && messages.every((message) => isRow(message)
+    && (message.content == null || typeof message.content === "string"
+      || (Array.isArray(message.content) && message.content.every((part) => isRow(part) && (part.type === "text" || isImagePart(part))))));
+}
+
+/** The attachments among the messages: how many, and the bytes they take (base64 is ASCII: a character is a byte). */
+export function attachmentSize(messages: unknown): { count: number; bytes: number } {
+  const attached = (Array.isArray(messages) ? messages : []).flatMap((message) => (partsOf(message) ?? []).filter(isAttachmentPart));
+  return { count: attached.length, bytes: attached.reduce<number>((sum, part) => sum + JSON.stringify(part).length, 0) };
 }
 
 /** What an attachment part is, for the note that stands in for it. */
@@ -47,12 +62,12 @@ const attachmentNote = (part: unknown, why: string): { type: "text"; text: strin
  * Puts a note in place of each attachment part, oldest first, in place, until
  * `done` says to stop (checked after each one). True when `done` was met.
  */
-function noteAttachments(messages: unknown[], why: string, done: (replaced: { before: unknown; note: unknown }) => boolean): boolean {
+function noteAttachments(messages: unknown[], why: string, done: (replaced: { before: unknown; note: unknown }) => boolean, keep: (part: unknown) => boolean = () => false): boolean {
   for (const message of messages) {
     const parts = partsOf(message);
     if (!parts) continue;
     for (let index = 0; index < parts.length; index += 1) {
-      if (!isAttachmentPart(parts[index])) continue;
+      if (!isAttachmentPart(parts[index]) || keep(parts[index])) continue;
       const before = parts[index];
       parts[index] = attachmentNote(before, why);
       if (done({ before, note: parts[index] })) return true;
@@ -64,13 +79,19 @@ function noteAttachments(messages: unknown[], why: string, done: (replaced: { be
 /**
  * A copy of the messages with a note in place of each attachment, for the
  * text-only fallback after Gravity failed: a chat with an image anywhere in
- * it stays answerable. Null when a message isn't readable.
+ * it stays answerable. `keepImages`: the model reads images, so only the rest
+ * (PDFs, files) become notes. Null when a message isn't readable.
  */
-export function withAttachmentNotes(messages: unknown): unknown[] | null {
+export function withAttachmentNotes(messages: unknown, keepImages = false): unknown[] | null {
   if (!Array.isArray(messages) || !messages.every(isRow)) return null;
   const copy = messages.map((message) => (Array.isArray(message.content) ? { ...message, content: [...message.content] } : message));
   if (copy.some((message) => message.content != null && typeof message.content !== "string" && !Array.isArray(message.content))) return null;
-  noteAttachments(copy, "this answer comes from a text-only model, so tell the person you could not see it", () => false);
+  noteAttachments(
+    copy,
+    keepImages ? "this model can't read this kind of file here, so tell the person you could not see it" : "this answer comes from a text-only model, so tell the person you could not see it",
+    () => false,
+    keepImages ? isImagePart : undefined,
+  );
   return copy;
 }
 

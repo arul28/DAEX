@@ -290,6 +290,13 @@ final class AccountCloudStore: ObservableObject {
     return next
   }
 
+  /// The account alone, read again for what is left today of DAEX Free Models
+  /// while its bar is on screen. A read that fails keeps the last answer.
+  func refreshFreeModelsUsage(using sync: SyncService) async {
+    guard let client = await sync.cloudServerClient() else { return }
+    _ = await readAccountForPage(client)
+  }
+
   private func readAccount(_ client: CloudServerClient) async -> CloudPhoneAccount? {
     do {
       return try await client.account()

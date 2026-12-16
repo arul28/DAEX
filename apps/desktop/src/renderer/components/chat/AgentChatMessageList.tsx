@@ -5053,7 +5053,7 @@ function renderEvent(
     // ADE Free Models refused for the account (locked, or paused with no card shown): say so plainly, with the way out.
     const freeModelsRefusal = adeFreeModelsRefusalOf(errorCode, event.message, event.detail);
     const shownPresentation = freeModelsRefusal
-      ? adeFreeModelsRefusalPresentation(freeModelsRefusal, errorCopyValue, event.message)
+      ? adeFreeModelsRefusalPresentation(freeModelsRefusal, errorCopyValue, event.message, Date.parse(envelope.timestamp) || undefined)
       : basePresentation;
     // The turn's later errors ride under this one line's Details (`foldTurnFailureRows`).
     const presentation = envelope.failureNotes?.length
@@ -5104,6 +5104,8 @@ function renderEvent(
           disabled={Boolean(options?.sessionTurnActive)}
           {...(freeModelsRefusal === "locked"
             ? { action: { label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() } }
+            : freeModelsRefusal === "used_up" && options?.onChooseProviderFailureModel
+              ? { action: { label: "Switch model", onClick: options.onChooseProviderFailureModel } }
             : errorCategory === "budget"
               // A send the spend cap refused (`agentChatService` refusedBySpendCap).
               ? { action: { label: "Change spend cap", to: settingsRouteFor("agents.budget") } }

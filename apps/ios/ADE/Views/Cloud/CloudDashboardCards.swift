@@ -464,6 +464,15 @@ struct CloudHero: View {
           .foregroundStyle(CloudBrandColor.skyText)
           .fixedSize(horizontal: false, vertical: true)
       }
+      // DAEX Free Models have their own daily allowance, apart from the credits.
+      // The account store's answer is the newest: the bar reads it again while it is on screen.
+      if let usage = (accountStore.account ?? account).freeModels?.usageInCards {
+        WorkFreeModelsDayBar(
+          usage: usage, syncService: store.syncService, title: "\(Brand.name) Free Models", color: CloudBrandColor.violetLight,
+          text: CloudBrandColor.skyText, secondaryText: CloudBrandColor.skyText2
+        )
+        .padding(.top, 8)
+      }
       // Keep the zero-balance explanation and the safety of running work together.
       let held = account.freeRulesApply && (account.freePlan?.state == "refused" || cloudFreeGithubLine(account) != nil)
       ForEach(notes.filter { $0.tone == .warn }, id: \.self) { note in

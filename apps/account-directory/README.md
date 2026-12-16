@@ -1245,8 +1245,14 @@ every rule: `docs/features/ade-cloud/README.md` (DAEX Free Models).
 
 Minute budgets (`takeRequest`): `free_models` 50 per account,
 `free_models_all` 550 for every account together, `free_models_seen` 60 for
-`consent` and `seen`. A UTC day: 2,900 calls per account (`fm_request` in
-`cloud_sponsored_days`).
+`consent` and `seen`. A UTC day: one bar per account in dollars of model cost
+(`src/cloud/freeModelsBar.ts`, migration `0123`), the same on every plan and
+for every model. 100% is `free_models_fallback_account_daily_usd` (default
+$3); a call on DAEX's own key takes its real cost, a call on Gravity
+`free_models_gravity_weight_pct` (default 10) percent of what its tokens would
+have cost. Clients get `usage` (`leftPercent`, `resetsAt`), never money.
+Past 2,900 calls at Gravity (`fm_gravity` in `cloud_sponsored_days`, under
+Gravity's own 3,000) the account's calls go to DAEX's key.
 
 Configuration: the secret `GRAVITY_INFERENCE_KEY` (Gravity's `gr_inf_` key,
 `wrangler secret put GRAVITY_INFERENCE_KEY [--env production]`; also needs
@@ -1257,8 +1263,10 @@ off, `testers`, `all`), `GRAVITY_INFERENCE_COUNTRIES` (default `US,CA`) and
 Missing any key, the account state leaves `freeModels` out and the routes
 answer `free_models_off`.
 
-The paid fallback (`src/cloud/freeModelsFallback.ts`, migration `0090`)
-serves every DAEX Free Model, and only for an account whose yes is to
+DAEX's own key (`src/cloud/freeModelsFallback.ts`, migration `0090`) runs
+GPT-6.1 Terra and GPT-6.2 Sol, which Gravity doesn't host, for the accounts
+the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`).
+It is also the paid fallback of the models Gravity hosts: only for an account whose yes is to
 terms version 2 or newer (they name other model providers); a
 call Gravity refuses under an older yes gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
@@ -1271,11 +1279,11 @@ secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 `FREE_MODELS_FALLBACK` (the highest the instant `free_models_fallback`
 setting may go: unset or `off` is a hard off, then `on`, then `only`, which
-sends every call it serves there first). Its spend is bounded a
-UTC day by the instant settings `free_models_fallback_daily_usd` (every
-account, default $20) and `free_models_fallback_account_daily_usd` (one
-account, default $5), kept in `cloud_free_model_spend`. It is not part of
-the month's cost estimate; the daily report has its own line.
+sends every call it serves there first). Its spend is bounded by each
+account's bar, kept in `cloud_free_model_spend` with running calls held in
+`cloud_free_model_holds`; nothing bounds every account together. Past
+`free_models_fallback_daily_usd` (default $20) in a UTC day the owner gets one
+email. It is not part of the month's cost estimate; the daily report has its own line.
 
 ## The account lane index
 

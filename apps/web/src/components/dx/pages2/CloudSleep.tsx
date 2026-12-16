@@ -73,8 +73,8 @@ export function CloudSleep() {
             </span>
           </span>
           <span className="flex flex-wrap items-center gap-2 sm:shrink-0">
-            <span className="rounded-full bg-white/[0.09] px-3 py-1 text-[13px] font-medium text-white/85 ring-1 ring-white/[0.1]">DeepSeek V4.1 Flash · 1M</span>
-            <span className="rounded-full bg-white/[0.09] px-3 py-1 text-[13px] font-medium text-white/85 ring-1 ring-white/[0.1]">GLM 5.3 Flash · 200K</span>
+            <span className="rounded-full bg-white/[0.09] px-3 py-1 text-[13px] font-medium text-white/85 ring-1 ring-white/[0.1]">DeepSeek V4.1 Flash · 128K</span>
+            <span className="rounded-full bg-white/[0.09] px-3 py-1 text-[13px] font-medium text-white/85 ring-1 ring-white/[0.1]">GLM 5.3 Flash · 128K</span>
             <span className="inline-flex items-center gap-1.5 pl-1 text-[14.5px] font-semibold text-[color:var(--dx-lilac)] group-hover:text-white">
               Explore models <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
             </span>

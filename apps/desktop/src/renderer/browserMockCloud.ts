@@ -55,7 +55,7 @@ import {
   type CloudSponsoredChoice,
   type CloudSponsoredConsent,
 } from "../shared/adeCloud";
-import { ADE_FREE_MODELS } from "../shared/adeFreeModels";
+import { ADE_FREE_MODELS, adeFreeNextReset } from "../shared/adeFreeModels";
 import { githubRepoOf, type CloudLaneMachine, type CloudLaneWithoutComputer } from "../shared/cloudLaneLaunch";
 import {
   CLOUD_MAC_SHAPE,
@@ -925,12 +925,15 @@ export function applyBrowserMockCloud(ade: any): void {
     state = {
       ...state,
       freeModels: {
-        modelIds: ADE_FREE_MODELS.map((model) => model.id),
+        // Muse Ember 1.1 has no host on the server yet, so no account is offered it.
+        modelIds: ADE_FREE_MODELS.filter((model) => model.alias !== "muse-ember-1.1").map((model) => model.id),
         available: freeModelsParam !== "abroad",
         ...(freeModelsParam === "abroad" ? { reason: "country" as const } : {}),
         consent: granted ? "granted" : freeModelsParam === "declined" ? "declined" : null,
         format: state.sponsored?.format ?? "below_reply",
         test: true,
+        // `&mockFreeLeft=62`: what is left of the day, in percent.
+        usage: { leftPercent: Number(param("mockFreeLeft") ?? 62), resetsAt: adeFreeNextReset(now) },
         ...(freeLock ? { locked: freeLock } : {}),
         ...(freeThrottle ? { throttle: freeThrottle } : {}),
       },

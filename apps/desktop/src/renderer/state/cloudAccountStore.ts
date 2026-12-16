@@ -134,6 +134,11 @@ export function refreshCloudAccount(): void {
   void import("../components/remoteTargets/useCloudMachines").then(({ refreshCloudMachines }) => refreshCloudMachines());
 }
 
+/** Reads the account again when the last answer is older than `ageMs`: for a surface that follows a number while it is open. */
+export function refreshCloudAccountIfOlder(ageMs: number): void {
+  if (Date.now() - lastAccountAt >= ageMs) refreshCloudAccount();
+}
+
 /**
  * Fetches a fresh cloud account snapshot directly from the server, updates
  * this store, and returns it (or null if unavailable, signed out, or the

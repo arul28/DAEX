@@ -5,7 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { BRAND } from "../../../shared/brand";
 import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../shared/laneDisplayName";
-import { ADE_FREE_MODELS, computerRunsAdeFreeModel } from "../../../shared/adeFreeModels";
+import { ADE_FREE_DEFAULT_MODEL_IDS, computerRunsAdeFreeModel } from "../../../shared/adeFreeModels";
 import { harnessEffortTiers } from "../../../shared/harnessPresets";
 import {
   cloudChatFreeDefaultModelId,
@@ -238,7 +238,7 @@ function resolveHomeDefaultModel(args: {
   const nothingSignedIn = aiStatus?.freeModels?.nothingSignedIn === true;
 
   if (nothingSignedIn || (webMode && isCloudTarget && availableIds.length === 0)) {
-    const daexFreeIds = ADE_FREE_MODELS.map((model) => model.id).filter((id) => computerRunsAdeFreeModel(id, computerVersion));
+    const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion));
     const listedIds = [...new Set([...availableIds, ...daexFreeIds])];
     const cloudPick = cloudChatFreeDefaultModelId({ freeModels: freeModels ?? null, listedModelIds: listedIds });
     if (cloudPick) return cloudPick;

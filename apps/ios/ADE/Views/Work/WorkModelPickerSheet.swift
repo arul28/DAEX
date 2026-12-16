@@ -273,9 +273,15 @@ struct WorkModelPickerSheet: View {
     return syncService.focusedMachineKey.flatMap { syncService.hostAppVersionByMachineKey[$0] }
   }
 
-  /// The account's DAEX Free Models, without one the chat's computer is too old to run.
+  /// The account's DAEX Free Models, without one the chat's computer is too old
+  /// to run or one a newer model replaced.
   private var offeredAdeFree: CloudFreeModelsState? {
-    accountStore.account?.freeModels?.runnable(onVersion: freeModelsHostVersion)
+    accountStore.account?.freeModels?.listed(onVersion: freeModelsHostVersion, current: currentModelId)
+  }
+
+  /// The Free page's DAEX tab is on screen: the day's bar, and rows cheapest first.
+  private var showsAdeFreeTab: Bool {
+    !isSearching && effectiveSelection == .free && activeFreeSource == workAdeFreeModelsSource
   }
 
   /// The Free page lists the free machine's models only. Until that machine
@@ -527,7 +533,10 @@ struct WorkModelPickerSheet: View {
                   guard let state = accountStore.account?.freeModels, state.isLocked(model.id) else { return nil }
                   return state.locked?.rowLine
                 },
-                freeModelsLockDimmed: adeFreeModelsBlockedInChat
+                freeModelsLockDimmed: adeFreeModelsBlockedInChat,
+                freeModelsUsage: showsAdeFreeTab ? accountStore.account?.freeModels?.usage : nil,
+                syncService: syncService,
+                cheapestFirst: showsAdeFreeTab
               )
               .task(id: freeSetupTaskKey) { await checkFreeSetupIfNeeded() }
             }
@@ -1541,6 +1550,11 @@ struct ModelPickerContentPane: View {
   var freeModelsLockLine: (WorkModelOption) -> String? = { _ in nil }
   /// Locked rows look unavailable (a chat that reports to its parent), not only locked.
   var freeModelsLockDimmed = false
+  /// What is left today of DAEX Free Models, drawn above their rows. Nil anywhere else.
+  var freeModelsUsage: CloudFreeModelsUsage? = nil
+  let syncService: SyncService
+  /// The rows are DAEX Free Models, in that order.
+  var cheapestFirst = false
 
   private var catalogGroupKey: String? {
     if case .providerGroup(let key, _) = selection { return key }
@@ -1605,6 +1619,17 @@ struct ModelPickerContentPane: View {
   private var modelList: some View {
     let favoriteIds = Set(favorites)
     return ScrollView {
+      if cheapestFirst {
+        VStack(alignment: .leading, spacing: 10) {
+          if let freeModelsUsage { WorkFreeModelsDayBar(usage: freeModelsUsage, syncService: syncService) }
+          Text("Cheapest first")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+      }
       // Keep each row a direct lazy child, even for a full-catalog search.
       ADEDividedLazyRows(items: models, id: \.id) { model in
         ModelPickerListRow(
@@ -2053,9 +2078,13 @@ struct ModelPickerListRow: View {
       && onPiLogin != nil
   }
 
-  /// The caption under the name: a Pi model's context, or Copilot's facts.
+  private var adeFree: WorkAdeFreeModel? { workAdeFreeModel(modelId: model.id) }
+
+  /// The caption under the name: a DAEX Free Model's maker and cost, a Pi
+  /// model's context, or Copilot's facts.
   private var modelCaption: String? {
-    workPiModelContextLabel(for: model) ?? model.copilotFacts
+    if let adeFree { return "\(adeFree.maker.label) · \(adeFree.cost.label)" }
+    return workPiModelContextLabel(for: model) ?? model.copilotFacts
   }
 
   var body: some View {
@@ -2148,6 +2177,11 @@ struct ModelPickerListRow: View {
             .foregroundStyle(looksAvailable ? ADEColor.textPrimary : ADEColor.textMuted)
             .lineLimit(1)
           if newer != nil { previousVersionTag }
+          if adeFree?.isNew == true {
+            ADEKitTag(text: "New", tone: .neutral, keepsCase: true)
+              .layoutPriority(1)
+              .accessibilityHidden(true)
+          }
         }
         if let caption {
           Text(caption)
@@ -2187,6 +2221,7 @@ struct ModelPickerListRow: View {
   ) -> String {
     [
       model.displayName,
+      adeFree?.isNew == true ? "New" : nil,
       badge?.label,
       newerVersionName.map { "Previous version. \($0) is the newer version" },
       modelCaption,

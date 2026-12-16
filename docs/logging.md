@@ -598,9 +598,14 @@ account (so retries dedupe):
   424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
   the closed `code` (`free_models_*` or `provider_rate_limited`),
   `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
-  `global_minute`, `daily`, `upstream`), `upstream` (gravity or fallback) and
+  `global_minute`, `daily`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
   `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
   account, code and scope a UTC day. Never the prompt, chat, address or IP.
+- `ade_free_models_bar` when an account's daily bar of DAEX Free Models passes
+  50%, 80% and 100% used (`src/cloud/freeModelsBar.ts`), once each a UTC day:
+  `percent_used`, `plan` and `top_model` (the alias that used the most). Never
+  money. Sentry gets `cloud.free_models.settle_failed`, `.cost_missing` (a paid
+  answer with no cost) and `.fallback_refused` (OpenRouter refused DAEX's key).
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 - `ade_github_app_connect` for each step of the account's GitHub App connect
