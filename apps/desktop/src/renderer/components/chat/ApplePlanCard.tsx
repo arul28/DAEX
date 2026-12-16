@@ -106,7 +106,7 @@ function OptionTile({ option }: { option: ApplePlanCardOption }) {
 }
 
 /** A small "?" that shows what an option involves, on hover, focus or click. */
-function InfoTip({ steps, label, up = false }: { steps: string[]; label: string; up?: boolean }) {
+export function InfoTip({ steps, label, up = false }: { steps: string[]; label: string; up?: boolean }) {
   const [open, setOpen] = useState(false);
   // Closed on purpose (Escape, or a second click): hover and focus don't reopen it until a new hover or focus.
   const [dismissed, setDismissed] = useState(false);

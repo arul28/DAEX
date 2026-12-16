@@ -227,16 +227,9 @@ function ChatMarkdownAnchor({
 /** The same handoff for assistant replies and read-only previews. */
 export function ChatExternalLink({ children, href, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) {
   const appDrop = /^https:\/\/appdrop\.app\/d\/[a-z0-9_-]+\/?(?:\?[^#]*)?$/i.test(href ?? "");
-  return (
-    <>
-      <a {...props} href={href}>{appDrop ? "Open in AppDrop ↗" : children}</a>
-      {appDrop && (
-        <span className="block text-sm text-muted-fg">
-          AppDrop guides you through setup. Enable Developer Mode, pair your iPhone and allow the AppDrop VPN. With a free Apple ID, refresh every 7 days.
-        </span>
-      )}
-    </>
-  );
+  // The setup steps live on the install card's "?": a reply that repeats the
+  // link gets a short label, not a second copy of them.
+  return <a {...props} href={href}>{appDrop ? "Open in AppDrop ↗" : children}</a>;
 }
 
 /**

@@ -19,6 +19,8 @@ import { cn } from "../ui/cn";
 import { formatSubagentDurationMs } from "../../lib/format";
 import { navigateToAppTarget, openExternalUrl } from "../../lib/openExternal";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
+import { AdeQrCode } from "../ui/AdeQrCode";
+import { InfoTip } from "./ApplePlanCard";
 import { CHAT_TRANSCRIPT_GLASS_CARD_CLASS } from "./chatTranscriptChrome";
 import {
   CHAT_CARD_BODY_TEXT,
@@ -584,33 +586,53 @@ export function AdeCard({
   return <ChatCard skin={skin} tone={headTone}>{inner}</ChatCard>;
 }
 
-/** "Habit Tracker is ready to install: <link> · Copy link", the link opening in the browser. */
+/** What a first install on an iPhone takes, behind the card's "?". One line each. */
+const INSTALL_LINK_STEPS = [
+  "Open the link in Safari on the iPhone.",
+  "First time, turn on Developer Mode.",
+  "That needs one restart.",
+  "Add AppDrop’s VPN profile when asked.",
+  "Any Apple ID works.",
+  "A free one needs a refresh every 7 days.",
+];
+
+/**
+ * "Habit Tracker is ready": a QR code the iPhone camera opens straight into
+ * Safari, with Open link and Copy link. Drawn in the plan card's look; every
+ * line stays on one line.
+ */
 function InstallLinkLine({ text, url }: { text: string; url: string }) {
   const { copy, copied } = useCopyToClipboard();
-  // The lead and Copy link on one line, the link on its own: neither wraps.
-  const lead = `${(text.endsWith(url) ? text.slice(0, -url.length) : text).trim().replace(/[.:]$/, "")}.`;
+  const lead = (text.endsWith(url) ? text.slice(0, -url.length) : text).trim().replace(/[.:]$/, "");
+  const title = lead.replace(/ is ready to install$/i, " is ready");
   return (
-    <div className={cn(CHAT_TRANSCRIPT_GLASS_CARD_CLASS, CHAT_CARD_WIDTH_CLASS, "px-3.5 py-2.5")} data-testid="apple-phone-link-install">
-      <div className="flex flex-col gap-1 font-sans text-[length:calc(var(--chat-font-size)*11/14)] leading-relaxed text-fg/62">
-        <div className="flex items-center justify-between gap-3">
-          <span className="min-w-0 truncate whitespace-nowrap">{lead}</span>
-          <button
-            type="button"
-            onClick={() => void copy(url)}
-            aria-label={copied ? "Copied" : "Copy link"}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-fg/[0.06] bg-fg/[0.03] px-1.5 py-0.5 text-[length:calc(var(--chat-font-size)*9/14)] text-fg/50 transition-colors hover:border-violet-400/20 hover:bg-violet-500/[0.06] hover:text-fg/75"
-          >
-            {copied ? <Checks size={10} weight="bold" aria-hidden /> : <CopySimple size={10} aria-hidden />}
-            {copied ? "Copied" : "Copy link"}
-          </button>
+    <div className={cn("ade-apple-plan-card ade-install-card", CHAT_CARD_WIDTH_CLASS)} data-testid="apple-phone-link-install">
+      <div className="ade-install-card-qr" aria-hidden>
+        <AdeQrCode value={url} title="" size={88} />
+      </div>
+      <div className="ade-install-card-body">
+        <div className="ade-install-card-title">{title}</div>
+        <div className="ade-install-card-sub">
+          <span className="ade-install-card-sub-text">Scan with your iPhone camera to install.</span>
+          <InfoTip steps={INSTALL_LINK_STEPS} label="installing" />
         </div>
         <a
           href={url}
-          className="block max-w-full self-start truncate whitespace-nowrap text-[#c9b8ff] underline-offset-2 hover:underline [[data-theme=light]_&]:text-[#6d4aff]"
+          className="ade-install-card-url"
           onClick={(event) => { event.preventDefault(); openExternalUrl(url); }}
         >
-          {url}
+          {url.replace(/^https:\/\//i, "")}
         </a>
+        <div className="ade-install-card-actions">
+          <button type="button" className="ade-install-card-btn" data-primary="true" onClick={() => openExternalUrl(url)}>
+            <ArrowSquareOut size={12} weight="bold" aria-hidden />
+            Open link
+          </button>
+          <button type="button" className="ade-install-card-btn" onClick={() => void copy(url)} aria-label={copied ? "Copied" : "Copy link"}>
+            {copied ? <Checks size={12} weight="bold" aria-hidden /> : <CopySimple size={12} aria-hidden />}
+            {copied ? "Copied" : "Copy link"}
+          </button>
+        </div>
       </div>
     </div>
   );
