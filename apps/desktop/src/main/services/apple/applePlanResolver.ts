@@ -937,18 +937,16 @@ function expoGoPhoneOption(input: {
       ...(compatibility && !compatibility.compatible ? [compatibility.reason] : []),
     ],
     ...(off ?? {}),
-    steps: [
-      ...(signIn ? [{
-        label: "Sign in to Expo on this computer first (Expo Go on a real iPhone needs it). It opens the browser; tell the person to finish there and to sign in to Expo Go on the iPhone with the same account",
-        argv: ["npx", "expo", "login", "--browser"],
-      }] : []),
-      {
-        label: account?.username
+    // One daex step, so it runs on the computer the plan chose. Signing in is
+    // part of its label: a step of its own would not go through daex.
+    steps: [{
+      label: signIn
+        ? "Expo isn't signed in on this computer, and Expo Go on a real iPhone needs it. First run `npx expo login --browser` in the app folder: the person finishes in the browser and signs in to Expo Go on the iPhone with the same account. Then start the phone preview and confirm it's ready"
+        : account?.username
           ? `Start the phone preview and confirm it's ready. Expo Go on the iPhone must be signed in as ${account.username}`
           : "Start the phone preview and confirm it's ready",
-        argv: ["daex", ...(metroOnly ? ["apple", "expo-tunnel-start"] : ["expo", "preview", "--phone"]), ...localFlags, "--text"],
-      },
-    ],
+      argv: ["daex", ...(metroOnly ? ["apple", "expo-tunnel-start"] : ["expo", "preview", "--phone"]), ...localFlags, "--text"],
+    }],
     prefWrite: { slot: input.slot, value: "expo-go-phone", label: "Expo Go" },
   };
 }

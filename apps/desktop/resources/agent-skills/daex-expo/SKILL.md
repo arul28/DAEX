@@ -101,8 +101,8 @@ this also previews on the simulator. On Windows and Linux the CLI starts
 Metro without a simulator. `daex apple expo-tunnel-start` starts just the relay
 and Metro. Close the relay with `daex apple expo-tunnel-stop`.
 Expo Go on a real iPhone opens a relayed app only when this computer's Expo CLI
-and Expo Go are signed in to the same Expo account; the plan adds
-`npx expo login --browser` first when the CLI isn't. If the phone shows an
+and Expo Go are signed in to the same Expo account; the plan's step says
+to run `npx expo login --browser` first when the CLI isn't. If the phone shows an
 error after a pick, fix that error (sign-in, packages, a restart) and run the
 same steps again. Never plan with `--ask` again for it: that re-asks a choice
 the person already made.
