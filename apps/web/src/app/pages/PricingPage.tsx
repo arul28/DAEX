@@ -354,7 +354,7 @@ function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }
         </a>
         <p className="dx-balance mt-2.5 text-center text-[13px] leading-snug text-[color:var(--dx-ink-3)] sm:min-h-[2.8em]">
           {free
-            ? `Unlock with a GitHub account ${FREE_RULES.githubMinAgeDays}+\u00A0days old, or a card (not charged).`
+            ? `Needs a GitHub account ${FREE_RULES.githubMinAgeDays}+\u00A0days\u00A0old. Newer? Add a card (not charged).`
             : `Extra credits: ${full.extraPrice(plan) ?? ""}`}
         </p>
       </div>
@@ -458,7 +458,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     },
     {
       q: `Who gets the Free plan of ${BRAND.CLOUD_NAME}?`,
-      a: `Anyone with a GitHub account at least ${FREE_RULES.githubMinAgeDays} days old, or anyone who adds a card (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month and ${cloudComputersPhrase(FREE_PLAN.computerLimit)}.`,
+      a: `Anyone with a GitHub account. If it is under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month and ${cloudComputersPhrase(FREE_PLAN.computerLimit)}.`,
     },
     {
       q: "Where are ads and Free Models available?",

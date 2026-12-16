@@ -230,7 +230,7 @@ export function hoursOnSizesLine(hours: number, separator = " · "): string {
 }
 
 export const FREE_RULES = {
-  /** A GitHub account must be this many days old (a card with no charge skips the wait). */
+  /** A GitHub account is always needed. It must be this many days old, or a card with no charge skips the wait. */
   githubMinAgeDays: CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
 } as const;
 
