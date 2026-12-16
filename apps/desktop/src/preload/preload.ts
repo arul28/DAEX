@@ -5138,9 +5138,11 @@ function subscribeRemoteAppControlEvents(
 
 /**
  * `ade ui show` requests. Without a pin: the runtime this window is bound to,
- * local or paired. With a pin: that session's machine, which is only a second
- * stream when it is not the window's own binding — the unpinned subscription
- * already hears that one, so a pin naming it adds nothing.
+ * local or paired. With a pin: that session's machine. A pin naming the
+ * window's own binding has no second stream, so it listens on the bound one:
+ * App.tsx always passes the tab's own copy, and answering nothing there made
+ * every `ade apple show` come back `no_desktop`. The Work page skips its own
+ * listener for that pin, so nothing answers twice.
  */
 function subscribeWorkToolShowRequests(
   cb: (payload: WorkToolShowRequest) => void,
@@ -5153,7 +5155,7 @@ function subscribeWorkToolShowRequests(
     cb,
     "work tool show request",
   );
-  return removePinned ?? (() => {});
+  return removePinned ?? remoteWorkToolShowRequestFanout.subscribe(cb);
 }
 
 /** A chat's tool taken over, handed off or handed back. Same routing as show requests. */
