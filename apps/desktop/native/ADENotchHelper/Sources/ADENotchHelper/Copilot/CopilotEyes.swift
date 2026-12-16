@@ -16,7 +16,8 @@ enum CopilotEyes {
             return .failure(.code("screen_recording_required"))
         }
         let allowed = CopilotDisplays.all()
-        let wanted = displayId ?? allowed.first { CGDisplayIsMain($0) != 0 } ?? allowed.first
+        // The type is written out: the release runner's older Swift infers `UInt32??` here.
+        let wanted: UInt32? = displayId ?? allowed.first { CGDisplayIsMain($0) != 0 } ?? allowed.first
         guard let wanted, allowed.contains(wanted),
               let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
               let display = content.displays.first(where: { $0.displayID == wanted })
