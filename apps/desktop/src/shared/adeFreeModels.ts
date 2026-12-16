@@ -90,7 +90,7 @@ export type AdeFreeModel = {
 const adeFreeId = (alias: string): string => `opencode/${ADE_FREE_OPENCODE_PROVIDER_ID}/${alias}`;
 
 /** The last release without the models DAEX's own key runs, and without Muse Ember 1.1. */
-const BEFORE_OWN_KEY_MODELS = "1.2.146-beta.2";
+const BEFORE_OWN_KEY_MODELS = "1.2.146";
 
 /**
  * Every DAEX Free Model, in the picker's order: the one that uses the day's

@@ -113,7 +113,7 @@ struct WorkAdeFreeModel: Equatable {
 let workAdeFreeOpenCodeProviderId = "ade-free"
 
 /// The last release without the models DAEX's own key runs (`BEFORE_OWN_KEY_MODELS`).
-private let workBeforeOwnKeyModels = "1.2.146-beta.2"
+private let workBeforeOwnKeyModels = "1.2.146"
 
 /// In the picker's order: the one that uses the day's allowance slowest first.
 /// What a new chat starts on is `workAdeFreeDefaultAliases`, never this order.
