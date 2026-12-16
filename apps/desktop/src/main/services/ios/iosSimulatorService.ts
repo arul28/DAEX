@@ -2258,8 +2258,11 @@ function measuredScreenshotScale(
   const width = shot.width ?? 0;
   const height = shot.height ?? 0;
   if (!pointSize || pointSize.width <= 0 || pointSize.height <= 0 || width <= 0 || height <= 0) return null;
-  const across = width / pointSize.width;
-  const down = height / pointSize.height;
+  // The framebuffer can stay portrait when simctl rotates the captured PNG.
+  // Align the two axes, then verify both agree before trusting the stream.
+  const rotated = (width > height) !== (pointSize.width > pointSize.height);
+  const across = width / (rotated ? pointSize.height : pointSize.width);
+  const down = height / (rotated ? pointSize.width : pointSize.height);
   if (!Number.isFinite(across) || across <= 0 || Math.abs(across - down) / across > 0.02) return null;
   return across;
 }
@@ -6318,8 +6321,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // produce their own artifact — the proof bundle's `screen.png` and the
     // inspector hit-test still — which would otherwise file a second, duplicate
     // row for the same pixels.
-    const pointWidth = runtimeStreamingUdid(shot.deviceUdid)?.streamStatus.transport?.pointWidth;
-    const screenshotScale = pointWidth && shot.width ? shot.width / pointWidth : await deviceScreenScale(shot.deviceUdid);
+    const transport = runtimeStreamingUdid(shot.deviceUdid)?.streamStatus.transport;
+    const points = transport?.pointWidth && transport.pointHeight
+      ? { width: transport.pointWidth, height: transport.pointHeight } : null;
+    const screenshotScale = measuredScreenshotScale(shot, points) ?? await deviceScreenScale(shot.deviceUdid);
     Object.assign(shot, { screenshotScale, coordinateSpace: "device points" });
     if (arg.proof === false) return shot;
     return { ...shot, proofArtifactId: fileScreenshotAsProof(shot, arg, runtime) };
