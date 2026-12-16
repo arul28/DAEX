@@ -25,16 +25,27 @@
  *
  * When no subscription is live, a frame costs one map write: the newest frame
  * per lane is kept by reference so a new viewer sees a picture at once.
+ *
+ * `input` lets a paired controller act on the app it is watching. It is tied to
+ * the caller's own live subscription and to the view it last received, so a
+ * stale picture, another lane or a closed connection reaches nothing.
  */
 
 import type {
+  AppControlClickArgs,
+  AppControlDispatchKeyArgs,
   AppControlEventPayload,
   AppControlInspectPointArgs,
   AppControlInspectResult,
   AppControlScreencastFrame,
+  AppControlScrollArgs,
   AppControlSession,
+  AppControlTypeTextArgs,
 } from "../../../../desktop/src/shared/types/appControl";
+import { keyEventsForAgentInput } from "../../../../desktop/src/shared/agentObservation";
+import { SYNC_APP_CONTROL_INPUT_KEYS } from "../../../../desktop/src/shared/types/sync";
 import type {
+  SyncAppControlInputEvent,
   SyncAppControlSession,
   SyncAppControlStatus,
   SyncAppControlStreamEndedPayload,
@@ -58,6 +69,15 @@ export const APP_CONTROL_SYNC_STREAM_LIVE_WINDOW_MS = 5_000;
 
 export const APP_CONTROL_STREAM_SUBSCRIPTION_LIMIT_CODE = "app_control_stream_subscription_limit";
 export const APP_CONTROL_STREAM_SUBSCRIPTION_ID_TOO_LONG_CODE = "app_control_stream_subscription_id_too_long";
+
+/** Control is over: no subscription, no connected app, or another app session. */
+export const APP_CONTROL_INPUT_NOT_CONNECTED_CODE = "app_control_input_not_connected";
+/** The picture the person acted on is no longer the app's view. Watching goes on. */
+export const APP_CONTROL_INPUT_STALE_VIEW_CODE = "app_control_input_stale_view";
+export const APP_CONTROL_INPUT_INVALID_CODE = "app_control_input_invalid";
+const APP_CONTROL_INPUT_TEXT_MAX_BYTES = 4 * 1024;
+/** CSS px one scroll call may travel on an axis. */
+const APP_CONTROL_INPUT_SCROLL_MAX = 4_000;
 
 export class AppControlSyncStreamError extends Error {
   readonly code: string;
@@ -122,6 +142,11 @@ export type AppControlSyncSource = {
    * sends viewport coordinates and gets the host's own hit-test back.
    */
   inspectPoint?: (args: AppControlInspectPointArgs) => Promise<AppControlInspectResult>;
+  /** The person's input from a controller. All four or no `appControl.input`. */
+  click?: (args: AppControlClickArgs) => Promise<{ ok: true }>;
+  scroll?: (args: AppControlScrollArgs) => Promise<{ ok: true }>;
+  typeText?: (args: AppControlTypeTextArgs) => Promise<{ ok: true }>;
+  dispatchKey?: (args: AppControlDispatchKeyArgs) => Promise<{ ok: true }>;
   /**
    * Which lanes this module has viewers for. The service streams a lane's
    * screencast only while something wants its frames.
@@ -151,6 +176,24 @@ export type AppControlSyncStreamSubscribeArgs = {
   sink?: AppControlSyncStreamSink;
 };
 
+export type AppControlSyncInputArgs = {
+  laneId: string;
+  subscriptionId: string;
+  connectionId: string;
+  sessionId: string;
+  /** Off the wire, checked here. */
+  frameSeq: unknown;
+  event: unknown;
+};
+
+/** What a point on a frame means: the same numbers on another view hit another thing. */
+type FrameView = {
+  sessionId: string;
+  cdpTargetId: string | null;
+  width: number;
+  height: number;
+};
+
 type LaneFrame = {
   frame: AppControlScreencastFrame;
   receivedAtMs: number;
@@ -167,6 +210,9 @@ type Subscription = {
   result: SyncAppControlStreamSubscribeResult;
   minIntervalMs: number;
   seq: number;
+  /** The view the client last received, and the first `seq` that showed it. */
+  view: FrameView | null;
+  viewSinceSeq: number;
   lastSentAtMs: number | null;
   /** Start of the current one-second byte window, and bytes sent in it. */
   windowStartedAtMs: number;
@@ -231,6 +277,67 @@ function subscriptionKey(connectionId: string, subscriptionId: string): string {
 function clampFps(value: number | null | undefined): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return APP_CONTROL_SYNC_STREAM_DEFAULT_MAX_FPS;
   return Math.max(1, Math.min(APP_CONTROL_SYNC_STREAM_DEFAULT_MAX_FPS, Math.floor(value)));
+}
+
+function frameView(frame: AppControlScreencastFrame): FrameView {
+  return {
+    sessionId: frame.sessionId,
+    cdpTargetId: frame.cdpTargetId ?? null,
+    width: frame.viewportWidth ?? 0,
+    height: frame.viewportHeight ?? 0,
+  };
+}
+
+function sameView(a: FrameView, b: FrameView): boolean {
+  return a.sessionId === b.sessionId
+    && a.cdpTargetId === b.cdpTargetId
+    && a.width === b.width
+    && a.height === b.height;
+}
+
+function invalidInput(message: string): AppControlSyncStreamError {
+  return new AppControlSyncStreamError(APP_CONTROL_INPUT_INVALID_CODE, `appControl.input ${message}`);
+}
+
+/** The event off the wire, rebuilt from the allowed fields only. */
+function parseInputEvent(value: unknown, view: FrameView): SyncAppControlInputEvent {
+  const event = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const number = (key: string): number => {
+    const candidate = event[key];
+    if (typeof candidate !== "number" || !Number.isFinite(candidate)) throw invalidInput(`requires a numeric ${key}.`);
+    return candidate;
+  };
+  const point = (): { x: number; y: number } => {
+    const x = number("x");
+    const y = number("y");
+    if (x < 0 || y < 0 || x >= view.width || y >= view.height) throw invalidInput("point is outside the app.");
+    return { x, y };
+  };
+  switch (event.kind) {
+    case "tap":
+      return { kind: "tap", ...point() };
+    case "scroll": {
+      const deltaX = number("deltaX");
+      const deltaY = number("deltaY");
+      if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) > APP_CONTROL_INPUT_SCROLL_MAX) throw invalidInput("scroll is too long.");
+      return { kind: "scroll", ...point(), deltaX, deltaY };
+    }
+    case "text": {
+      const text = event.text;
+      if (typeof text !== "string" || !text) throw invalidInput("text requires text.");
+      if (Buffer.byteLength(text, "utf8") > APP_CONTROL_INPUT_TEXT_MAX_BYTES) throw invalidInput("text is limited to 4 KiB per call.");
+      // eslint-disable-next-line no-control-regex
+      if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(text)) throw invalidInput("text has control characters.");
+      return { kind: "text", text };
+    }
+    case "key": {
+      const key = SYNC_APP_CONTROL_INPUT_KEYS.find((allowed) => allowed === event.key);
+      if (!key) throw invalidInput("does not support that key.");
+      return { kind: "key", key };
+    }
+    default:
+      throw invalidInput("does not support that kind.");
+  }
 }
 
 export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
@@ -386,6 +493,11 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       subscription.droppedFrames += 1;
       schedule(subscription, subscription.minIntervalMs);
       return;
+    }
+    const view = frameView(frame);
+    if (!subscription.view || !sameView(subscription.view, view)) {
+      subscription.view = view;
+      subscription.viewSinceSeq = subscription.seq;
     }
     subscription.seq += 1;
     subscription.sentFrames += 1;
@@ -555,6 +667,75 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     },
 
     /**
+     * One input from a controller into the app it is watching.
+     *
+     * Every check fails closed: the calling connection must own the live
+     * subscription, the lane must be the one it watches, the app session must
+     * be the connected one, and the frame the person acted on must still show
+     * the current window at its current size.
+     */
+    async input(args: AppControlSyncInputArgs): Promise<{ ok: true }> {
+      const { click, scroll, typeText, dispatchKey } = deps.source;
+      if (!click || !scroll || !typeText || !dispatchKey) {
+        throw new Error("App Control input is not available in this runtime.");
+      }
+      const ended = (): AppControlSyncStreamError => new AppControlSyncStreamError(
+        APP_CONTROL_INPUT_NOT_CONNECTED_CODE,
+        "This viewer is no longer connected to the app.",
+      );
+      const subscription = subscriptions.get(subscriptionKey(args.connectionId, args.subscriptionId));
+      if (!subscription || subscription.laneId !== args.laneId) throw ended();
+      const laneId = subscription.laneId;
+      const session = laneSession(await readStatus(laneId), laneId);
+      // Checked after the read: the stream or the app can end while it runs.
+      // Nothing below waits before the service call, so this still holds then.
+      if (disposed || subscription.ended || subscription.sink.isClosed?.()) throw ended();
+      if (!session || session.status !== "connected" || session.id !== args.sessionId) throw ended();
+      const view = subscription.view;
+      const latest = latestFrames.get(laneId);
+      const frameSeq = args.frameSeq;
+      if (
+        !view
+        || view.sessionId !== session.id
+        || (session.cdpTargetId && view.cdpTargetId !== session.cdpTargetId)
+        || (latest && !sameView(view, frameView(latest.frame)))
+        || typeof frameSeq !== "number"
+        || !Number.isInteger(frameSeq)
+        || frameSeq < subscription.viewSinceSeq
+        || frameSeq >= subscription.seq
+      ) {
+        throw new AppControlSyncStreamError(APP_CONTROL_INPUT_STALE_VIEW_CODE, "The app changed since that picture.");
+      }
+      const event = parseInputEvent(args.event, view);
+      const target = { laneId, sessionId: session.id };
+      switch (event.kind) {
+        case "tap":
+          await click({ ...target, x: event.x, y: event.y, coordinateSpace: "viewport" });
+          break;
+        case "scroll":
+          await scroll({
+            ...target,
+            x: event.x,
+            y: event.y,
+            deltaX: event.deltaX,
+            deltaY: event.deltaY,
+            coordinateSpace: "viewport",
+          });
+          break;
+        case "text":
+          await typeText({ ...target, text: event.text });
+          break;
+        case "key": {
+          const { down, up } = keyEventsForAgentInput(event.key);
+          await dispatchKey({ ...down, ...target } as AppControlDispatchKeyArgs);
+          await dispatchKey({ ...up, ...target } as AppControlDispatchKeyArgs);
+          break;
+        }
+      }
+      return { ok: true };
+    },
+
+    /**
      * Starts forwarding the lane's frames to this sink. Idempotent per
      * `subscriptionId` on the same connection. Subscribing to a lane with no
      * session is allowed: frames start when an app attaches there.
@@ -621,6 +802,8 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         result,
         minIntervalMs: 1_000 / maxFps,
         seq: 0,
+        view: null,
+        viewSinceSeq: 0,
         lastSentAtMs: null,
         windowStartedAtMs: now(),
         windowBytes: 0,

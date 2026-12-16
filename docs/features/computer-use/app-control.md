@@ -194,7 +194,7 @@ A lane with no demand pauses after 5 s, keeps its CDP client and drops its cache
 frame, so the next capture is fresh. Frames are never retained in the event
 buffer.
 
-## Remote viewing
+## Remote viewing and control
 
 `appControlSyncStream.ts` forwards screencast frames over sync (no encoding):
 `appControl.status`, `appControl.streamSubscribe` (pushes
@@ -202,6 +202,15 @@ buffer.
 Each subscription is throttled to `maxFps` (default 10) and a byte budget,
 keeping only the newest frame. `SyncAppControlSession` nulls host-only fields
 (launch command, CDP endpoint, pid, terminal ids).
+
+The iPhone viewer sends one tap, scroll, text insertion (up to 4 KiB)
+or plain key per `appControl.input` call. The command is
+controller-only and never queued. The stream accepts it only from the connection
+that owns the live subscription, for that lane and the connected session, and
+only while the frame the person acted on (`frameSeq`) still shows the current
+window at its current size. The iPhone viewer starts in watch mode. Control is
+a choice in its menu and ends on a disconnect or when the app changes.
+An agent can still interact with the same app during control.
 
 ## Chat-owned terminal
 

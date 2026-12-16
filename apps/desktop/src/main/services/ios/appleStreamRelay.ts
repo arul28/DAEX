@@ -510,6 +510,22 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     stream.bitrate.restore();
   };
 
+  const anyViewerSkipping = (stream: LaneStream): boolean => {
+    for (const candidate of stream.viewers) {
+      if (candidate.visible && !candidate.closed && candidate.pacer.skipping) return true;
+    }
+    return false;
+  };
+
+  const recoverSkippingViewer = (stream: LaneStream, viewer: Viewer): void => {
+    // If we measured the link's true delivery rate while the stall drained and
+    // the lane's cap is still well above it, align the cap directly: rebuilding
+    // the encoder at the sustainable bitrate emits a fresh keyframe at the new
+    // rate instead of sending an oversized keyframe that stalls again.
+    if (stream.bitrate.adaptToThroughput(viewer.pacer.estimatedKbps)) return;
+    requestKeyframe(stream);
+  };
+
   const sendTo = (stream: LaneStream, viewer: Viewer, record: AppleStreamRecord): void => {
     if (viewer.closed || !viewer.visible) return;
     if (record.type === VIDEO_RECORD_TYPE_ACCESS_UNIT) {
@@ -522,16 +538,19 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       }
       const admission = viewer.pacer.admit(record.keyframe);
       if (admission.stalled) {
-        debug("apple.stream_viewer_skipping", { laneId: stream.laneId });
-        stream.bitrate.stalled();
+        debug("apple.stream_viewer_skipping", {
+          laneId: stream.laneId,
+          estimatedKbps: viewer.pacer.estimatedKbps,
+        });
+        stream.bitrate.stalled(viewer.pacer.estimatedKbps);
       }
       if (!admission.send) {
-        if (viewer.pacer.wantsKeyframe) requestKeyframe(stream);
+        if (viewer.pacer.wantsKeyframe) recoverSkippingViewer(stream, viewer);
         return;
       }
     }
     if (!sendRaw(viewer, record.bytes)) return;
-    viewer.pacer.recordSent();
+    viewer.pacer.recordSent(record.bytes.byteLength);
   };
 
   /** `{t:"ack",n}`: the viewer has received `n` records on this socket. */
@@ -540,8 +559,10 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     if (!viewer.pacer.ack(received)) return;
     // An idle simulator may send nothing for seconds, so a viewer that caught
     // up asks for its keyframe here rather than waiting on the next frame.
-    if (viewer.pacer.wantsKeyframe) requestKeyframe(stream);
-    stream.bitrate.maybeRaise();
+    if (viewer.pacer.wantsKeyframe) recoverSkippingViewer(stream, viewer);
+    // Do not raise the lane's encoder cap while another visible viewer on the
+    // same lane is still skipping behind a slower link.
+    if (!anyViewerSkipping(stream)) stream.bitrate.maybeRaise();
     const stats = viewer.pacer.takeStats(stream.bitrate.kbps);
     if (stats) sendRaw(viewer, stats);
   };

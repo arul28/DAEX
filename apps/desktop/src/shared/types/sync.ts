@@ -3027,6 +3027,33 @@ export type SyncAppControlStreamEndedPayload = {
   message?: string;
 };
 
+/** The only keys `appControl.input` presses. No modifiers, so no shortcuts. */
+export const SYNC_APP_CONTROL_INPUT_KEYS = [
+  "Enter", "Tab", "Backspace", "Escape", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown",
+] as const;
+
+/** What a controller may do to the app it watches. Points and deltas are viewport CSS px. */
+export type SyncAppControlInputEvent =
+  | { kind: "tap"; x: number; y: number }
+  | { kind: "scroll"; x: number; y: number; deltaX: number; deltaY: number }
+  | { kind: "text"; text: string }
+  | { kind: "key"; key: (typeof SYNC_APP_CONTROL_INPUT_KEYS)[number] };
+
+/**
+ * The `appControl.input` args. The host accepts it only from the connection
+ * that owns `subscriptionId`, for the lane it watches, and only while the
+ * picture named by `sessionId` and `frameSeq` is still the app's current view.
+ */
+export type SyncAppControlInputArgs = {
+  laneId: string;
+  subscriptionId: string;
+  /** `sessionId` of the frame the person acted on. */
+  sessionId: string;
+  /** `seq` of the frame the person acted on. */
+  frameSeq: number;
+  event: SyncAppControlInputEvent;
+};
+
 /** The `appControl.streamSubscribe` reply. */
 export type SyncAppControlStreamSubscribeResult = {
   ok: true;
@@ -3893,7 +3920,7 @@ export type SyncRemoteCommandAction =
   | "macDesktop.screenshot"
   | "macDesktop.startRecording"
   | "macDesktop.stopRecording"
-  // App Control live view. All three are read-only and viewer-allowed. Frames
+  // App Control live view. These three are read-only and viewer-allowed. Frames
   // and the end notice are pushed back on `appControl.streamFrame` /
   // `appControl.streamEnded` envelopes.
   | "appControl.status"
@@ -3902,6 +3929,9 @@ export type SyncRemoteCommandAction =
   // One host-side hit-test for a viewer's frozen inspect view. Read-only and
   // viewer-allowed like the rest of the App Control mirror.
   | "appControl.inspectPoint"
+  // A tap, scroll, text or plain key into the app the caller is watching.
+  // Controller-only and never queued.
+  | "appControl.input"
   // Apple device environment. `apple.status` and `apple.streamTicket` are
   // viewer-allowed (the phone is view-only); everything that drives or
   // provisions a device is controller-only, so a viewer role cannot tap.

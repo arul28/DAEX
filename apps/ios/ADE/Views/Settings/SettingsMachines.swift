@@ -1,10 +1,10 @@
 import SwiftUI
 
-// Settings > Machines, the desktop machine model: one list in two sections.
-// Connected machines (the primary one and the ones the user connected) keep a
-// live link; available machines stay listed with Connect. Each machine opens
-// its own page with its status, projects, accounts, connection help and the
-// two remove actions.
+// Settings > Machines, the desktop machine model. Connected machines (the
+// primary one and the ones the user connected) keep a live link and show as
+// cards (`SettingsMachineDashboard.swift`); the others stay listed with Connect
+// or Retry. Each machine opens its own page with its status, projects,
+// accounts, connection help and the two remove actions.
 
 // MARK: - Model
 
@@ -99,12 +99,15 @@ struct SettingsMachine: Identifiable, Equatable {
     switch link {
     case .primary(let live, let connecting):
       if live { return detail ?? "Connected" }
-      return connecting ? "Connecting…" : "Not reachable right now"
+      if connecting { return "Connecting…" }
+      return isAsleep ? "Asleep" : "Not reachable right now"
     case .connected(let state, let gaveUp):
       switch state {
       case .live: return detail ?? "Connected"
       case .connecting: return "Connecting…"
-      case .offline: return gaveUp ? "Offline" : "Can’t reach it · retrying"
+      case .offline:
+        if isAsleep { return "Asleep" }
+        return gaveUp ? "Offline" : "Can’t reach it · retrying"
       case .paused: return "Over the \(MachineFleet.liveMachineLimit)-machine limit"
       case .inactive: return "Paused in the background"
       case .needsUpdate: return "Update \(Brand.name) on this computer"
@@ -121,10 +124,11 @@ struct SettingsMachine: Identifiable, Equatable {
     if isWaking && !isLive { return false }
     if !isLive && updating != nil { return false }
     switch link {
-    case .primary(let live, let connecting): return !live && !connecting
+    case .primary(let live, let connecting): return !live && !connecting && !isAsleep
     case .connected(let state, _):
       switch state {
-      case .offline, .needsUpdate, .needsAttention: return true
+      case .offline: return !isAsleep
+      case .needsUpdate, .needsAttention: return true
       default: return false
       }
     case .available: return false
@@ -747,11 +751,17 @@ struct SettingsMachineOlderGroup<Row: View>: View {
   }
 }
 
-/// The Connected and Available sections of the Settings list.
+/// The machine dashboard: connected computers as cards, then those one tap
+/// connects, then those asleep or offline. Settings > Machines and the Hub's
+/// Machines sheet both show it.
 struct SettingsMachineSections: View {
   let syncService: SyncService
   @ObservedObject var controller: SettingsMachineController
-  @Binding var presentedSheet: SettingsPairSheetRoute?
+  /// Wiped and forgotten computers, and the way into DAEX Cloud. Off on the
+  /// Hub's sheet, which is for what the person can use now.
+  var showsManagement = true
+  @State private var screensMachine: SettingsMachine?
+  @State private var query = ""
   @ObservedObject private var account = AccountService.shared
   @ObservedObject private var hidden = HiddenMachineStore.shared
   @ObservedObject private var bots = BotsStore.shared
@@ -759,57 +769,74 @@ struct SettingsMachineSections: View {
 
   var body: some View {
     let machines = settingsMachines(syncService: syncService, account: account, fleet: fleet, hidden: hidden)
-    let sections = settingsMachineSections(machines) { machine in
-      controller.busyMachineIds.contains(machine.id) || controller.errors[machine.id] != nil
-    }
+    let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    let results = SettingsMachineSearch.matches(machines, term: term)
+    let sections = settingsMachineSections(results) { !term.isEmpty || needsAttention($0) }
+    let ready = sections.available.filter { opensNow($0) }
+    let resting = sections.available.filter { !opensNow($0) }
     VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
-      ADESettingsSection(
-        "Connected",
-        hint: "\(controller.liveCount(machines)) of \(MachineFleet.liveMachineLimit) live",
-        symbol: "desktopcomputer",
-        tint: .green,
-        trailing: {
-          HStack(spacing: 8) {
+      if machines.count > 5 || !query.isEmpty {
+        SettingsMachineSearch(query: $query)
+      }
+      if !term.isEmpty && results.isEmpty {
+        ContentUnavailableView.search(text: term)
+      }
+      if term.isEmpty || !sections.connected.isEmpty {
+        ADESettingsSection(
+          "Connected",
+          hint: !term.isEmpty || sections.connected.isEmpty ? nil : "\(controller.liveCount(machines)) of \(MachineFleet.liveMachineLimit) live",
+          trailing: {
             SettingsMachineUpdateAllButton(machines: sections.connected, origin: Self.updateOrigin)
-            addMenu
           }
-        }
-      ) {
-        ADESettingsRows {
+        ) {
           if sections.connected.isEmpty {
-            ADESettingsRow("No machine connected", hint: "Connect one below, or add one with +.")
-          }
-          ForEach(sections.connected) { machine in
-            row(machine)
+            ADESettingsRows {
+              ADESettingsRow("No computer connected", hint: machines.isEmpty ? "Add your first computer to work from this phone." : "Connect one below.")
+            }
+          } else {
+            VStack(spacing: 10) {
+              ForEach(sections.connected) { machine in
+                card(machine, prominent: machine.id == sections.connected.first?.id)
+              }
+            }
           }
         }
       }
-      if !sections.available.isEmpty || !sections.older.isEmpty {
-        ADESettingsSection("Available", symbol: "desktopcomputer", tint: .slate) {
+      if !ready.isEmpty {
+        ADESettingsSection("Ready to connect") {
           ADESettingsRows {
-            ForEach(sections.available) { machine in
-              row(machine)
-            }
+            ForEach(ready) { machine in row(machine) }
+          }
+        }
+      }
+      if !resting.isEmpty || !sections.older.isEmpty {
+        ADESettingsSection("Asleep or offline") {
+          ADESettingsRows {
+            ForEach(resting) { machine in row(machine) }
             if !sections.older.isEmpty {
               SettingsMachineOlderGroup(older: sections.older) { machine in row(machine) }
             }
           }
         }
       }
-      if !account.machineWipes.isEmpty {
-        // Signed-out computers are off the account; the server says how far each wipe got.
-        ADESettingsSection("Signed out and wiped", symbol: "lock.slash", tint: .slate) {
-          ADESettingsRows {
-            ForEach(account.machineWipes) { wipe in
-              ADESettingsRow(wipe.displayName, hint: wipe.statusLine, symbol: wipe.state == "wiped" ? "checkmark.shield" : "hourglass")
+      if showsManagement && term.isEmpty {
+        SettingsCloudMachineRow()
+        if !account.machineWipes.isEmpty {
+          // Signed-out computers are off the account; the server says how far each wipe got.
+          ADESettingsSection("Signed out and wiped", symbol: "lock.slash", tint: .slate) {
+            ADESettingsRows {
+              ForEach(account.machineWipes) { wipe in
+                ADESettingsRow(wipe.displayName, hint: wipe.statusLine, symbol: wipe.state == "wiped" ? "checkmark.shield" : "hourglass")
+              }
             }
           }
         }
+        if !account.forgottenMachines.isEmpty {
+          SettingsForgottenMachinesSection(controller: controller, forgotten: account.forgottenMachines)
+        }
+      } else if term.isEmpty && account.isSignedIn {
+        ADESettingsRows { SettingsCloudMachineRow(inSection: false) }
       }
-      if !account.forgottenMachines.isEmpty {
-        SettingsForgottenMachinesSection(controller: controller, forgotten: account.forgottenMachines)
-      }
-      SettingsCloudMachineRow()
     }
     .onAppear {
       controller.bind(syncService: syncService, fleet: fleet)
@@ -822,12 +849,39 @@ struct SettingsMachineSections: View {
       }
     }
     .machineUpdateConfirmation(origin: Self.updateOrigin)
+    .sheet(item: $screensMachine) { machine in
+      SettingsMachineScreensSheet(machine: machine, syncService: syncService)
+    }
     .onChange(of: machines.filter(\.isLive).map(\.id)) { _, liveIds in
       controller.retireErrors(liveMachineIds: liveIds)
     }
   }
 
   static let updateOrigin = "settings.machines"
+
+  private func needsAttention(_ machine: SettingsMachine) -> Bool {
+    controller.busyMachineIds.contains(machine.id) || controller.errors[machine.id] != nil
+  }
+
+  /// Online now, or already on its way: not one to list as asleep or offline.
+  private func opensNow(_ machine: SettingsMachine) -> Bool {
+    (machine.online && !machine.isAsleep) || machine.isWaking || machine.updating != nil || needsAttention(machine)
+  }
+
+  private func card(_ machine: SettingsMachine, prominent: Bool) -> some View {
+    SettingsMachineCard(
+      machine: machine,
+      prominent: prominent,
+      busy: controller.busyMachineIds.contains(machine.id),
+      error: controller.errors[machine.id],
+      updateOrigin: Self.updateOrigin,
+      onOpenScreens: settingsMachineOffersScreens(machine, syncService: syncService) ? { screensMachine = machine } : nil,
+      onDisconnect: { controller.disconnect(machine) },
+      onRetry: { controller.retry(machine) }
+    ) {
+      SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
+    }
+  }
 
   private func row(_ machine: SettingsMachine) -> some View {
     SettingsMachineListRow(
@@ -840,21 +894,6 @@ struct SettingsMachineSections: View {
     ) {
       SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
     }
-  }
-
-  private var addMenu: some View {
-    ADEMenu {
-      Button { presentedSheet = .scan } label: { Label("Scan pairing code", systemImage: "qrcode.viewfinder") }
-      Button { presentedSheet = .discover } label: { Label("Find on this network", systemImage: "wifi") }
-      Button { presentedSheet = .ssh } label: { Label("Connect over SSH", systemImage: "terminal") }
-    } label: {
-      Label("Add", systemImage: "plus")
-        .font(.subheadline.weight(.semibold))
-    }
-    .buttonStyle(.bordered)
-    .buttonBorderShape(.capsule)
-    .controlSize(.small)
-    .accessibilityLabel("Add machine")
   }
 }
 
@@ -978,7 +1017,7 @@ struct SettingsMachineRow: View {
 
   var body: some View {
     HStack(spacing: Self.iconSpacing) {
-      ADESettingsIconTile(symbol: machine.symbol, tint: machine.isLive ? .accent : .slate, size: Self.iconSize)
+      SettingsMachineScreen(symbol: machine.symbol, state: machine.screenState(busy: busy, failed: error != nil), size: Self.iconSize)
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
           Text(machine.title)
@@ -1049,7 +1088,7 @@ struct SettingsMachineRowControl: View {
       default: return false
       }
     case .available:
-      return machine.online || machine.isPaired
+      return machine.canConnect
     }
   }
 
@@ -1076,7 +1115,7 @@ struct SettingsMachineRowControl: View {
         default: ADEKitDot(tone: .neutral, size: 7)
         }
       case .available:
-        if machine.online || machine.isPaired {
+        if machine.canConnect {
           // After a failed connect the same action reads as a retry.
           if error != nil {
             Button("Retry", action: onConnect)
@@ -1099,8 +1138,8 @@ struct SettingsMachineRowControl: View {
 
   private var retryButton: some View {
     Button("Retry", action: onRetry)
-      .buttonStyle(ADEKitButtonStyle(tone: .warn))
-      .accessibilityLabel("Retry connecting to \(machine.title)")
+      .buttonStyle(ADEKitButtonStyle(tone: machine.isAsleep ? .neutral : .warn))
+      .accessibilityLabel(machine.retrySpokenLabel)
   }
 }
 
@@ -1143,7 +1182,8 @@ struct SettingsMachineStateLine: View {
         Text(error.summary)
           .font(.system(size: size, weight: .medium))
           .foregroundStyle(ADEColor.danger)
-          .lineLimit(1)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
       } else {
         if showsDot {
           ADEKitDot(tone: machine.isLive ? .ok : (machine.subtitleIsProblem ? .warn : .neutral))
@@ -1151,7 +1191,8 @@ struct SettingsMachineStateLine: View {
         Text(text ?? machine.subtitle)
           .font(.system(size: size))
           .foregroundStyle(machine.subtitleIsProblem ? ADEColor.warning : ADEColor.textSecondary)
-          .lineLimit(1)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
       }
     }
   }
@@ -1172,6 +1213,8 @@ struct SettingsMachinePage: View {
   @State private var confirmRemove = false
   @State private var confirmWipe = false
   @State private var confirmForgetOnAccount = false
+  @State private var screensMachine: SettingsMachine?
+  @State private var query = ""
 
   private var updateOrigin: String { "settings.machine:\(machineId)" }
 
@@ -1189,6 +1232,7 @@ struct SettingsMachinePage: View {
             connect: { controller.connect(machine) },
             disconnect: { controller.disconnect(machine) },
             retry: { controller.retry(machine) },
+            openScreens: settingsMachineOffersScreens(machine, syncService: syncService) ? { screensMachine = machine } : nil,
             rename: machine.account.map { accountMachine in { controller.renaming = accountMachine } },
             forget: { confirmForget = true },
             removeFromAccount: machine.account.map { settingsMachineIsCloud($0, syncService: syncService) } != false
@@ -1284,6 +1328,9 @@ struct SettingsMachinePage: View {
       }
     }
     .machineUpdateConfirmation(origin: updateOrigin)
+    .sheet(item: $screensMachine) { machine in
+      SettingsMachineScreensSheet(machine: machine, syncService: syncService)
+    }
     .sheet(item: $controller.renaming) { machine in
       SettingsMachineRenameSheet(machine: machine)
         .presentationDetents([.medium, .large])
@@ -1307,6 +1354,8 @@ struct SettingsMachinePageActions {
   var connect: () -> Void = {}
   var disconnect: () -> Void = {}
   var retry: () -> Void = {}
+  /// Opens the lane screens; set only where this phone may watch one.
+  var openScreens: (() -> Void)?
   var rename: (() -> Void)?
   /// "Unpair from this phone": only for a paired machine with no account row.
   var forget: () -> Void = {}
@@ -1360,6 +1409,7 @@ struct SettingsMachinePageContent: View {
       VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
         VStack(alignment: .leading, spacing: 14) {
           header
+          SettingsMachineActivityLine(machine: machine)
           actionBar
           // The explanation only: the action bar above holds the one way to
           // try again, so the card never offers two. A line of this card, not
@@ -1483,7 +1533,7 @@ struct SettingsMachinePageContent: View {
 
   private var header: some View {
     HStack(alignment: .center, spacing: 14) {
-      ADESettingsIconTile(symbol: machine.symbol, tint: machine.isLive ? .accent : .slate, size: 48)
+      SettingsMachineScreen(symbol: machine.symbol, state: machine.screenState(busy: busy, failed: error != nil), size: 56)
       VStack(alignment: .leading, spacing: 4) {
         HStack(spacing: 8) {
           Text(machine.title)
@@ -1532,9 +1582,13 @@ struct SettingsMachinePageContent: View {
         ProgressView().controlSize(.small)
           .frame(maxWidth: .infinity, minHeight: 46)
       } else if machine.isConnectedSet {
-        if machine.gaveUp || machine.subtitleIsProblem || error != nil {
+        if machine.offersRetry || (!machine.isLive && error != nil) {
           Button("Retry", action: actions.retry)
             .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+        } else if let openScreens = actions.openScreens {
+          Button(action: openScreens) { Label("Open a screen", systemImage: "display") }
+            .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true))
+            .accessibilityHint("Shows the lane screens on \(machine.title).")
         }
         Button("Disconnect", action: actions.disconnect)
           .buttonStyle(ADEKitButtonStyle(wide: true))

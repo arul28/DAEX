@@ -13,10 +13,20 @@
  * unsubscribes (or whose sync socket closes) drops out exactly like a closing
  * chat, and the encoder stops when the last owner leaves.
  *
- * Backpressure is per subscription and deliberately crude: once the sink
- * reports more than `MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES` queued, frame
- * records are dropped until the next keyframe. A frame is never sent whose
- * reference frame the sink already lost.
+ * Backpressure is per subscription and adaptive to the shared sync socket:
+ * - Video stops queueing deltas above `MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES`
+ *   (256 KiB ceiling — half of the sync host's 512 KiB chat-first threshold and
+ *   far below its 4 MiB peer-backpressure cliff), and adapts tighter toward
+ *   `MAC_DESKTOP_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES` when the socket drains
+ *   slowly or competes with control/chat traffic.
+ * - Once backpressured, P-frames are dropped until the socket drains below the
+ *   low-water resume threshold (`MAC_DESKTOP_SYNC_STREAM_RESUME_PENDING_BYTES`
+ *   hysteresis) and a keyframe restarts the H.264 reference chain.
+ * - Keyframes arriving while congested are NOT blindly piled onto the socket:
+ *   only the newest keyframe is held (latest-keyframe-wins) and flushed once
+ *   the queue drains while still fresh. If any delta after a deferred keyframe
+ *   was dropped before flush, the deferred IDR still updates the picture while
+ *   subsequent P-frames remain gated until the next unbroken keyframe.
  */
 
 import { request as httpRequest } from "node:http";
@@ -38,8 +48,44 @@ import type {
 import type { Logger } from "../logging/logger";
 import { createVideoRecordSplitter, VideoRecordFramingError } from "../media/videoRecords";
 
-/** Queued bytes past which a subscription skips frames until the next keyframe. */
-export const MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES = 2 * 1024 * 1024;
+/**
+ * Maximum queued bytes on the shared sync socket before a subscription enters
+ * backpressure. Kept at half of `SYNC_HOST_CHAT_ACTIVE_BACKGROUND_BACKPRESSURE_BYTES`
+ * (512 KiB) so video never crowds out control replies, heartbeats, or chat
+ * streaming, and stays far below the 4 MiB peer-backpressure cliff.
+ */
+export const MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES = 256 * 1024;
+
+/** Lower bound for the drain-rate-adapted queue budget on weak links. */
+export const MAC_DESKTOP_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES = 48 * 1024;
+
+/**
+ * Low-water mark (hysteresis): once a subscription enters backpressure, it
+ * waits until the socket queue drains below this (or 25% of the current
+ * adaptive budget, whichever is smaller) before sending a keyframe to resume.
+ */
+export const MAC_DESKTOP_SYNC_STREAM_RESUME_PENDING_BYTES = 64 * 1024;
+
+/** Target max queueing delay used to size the adaptive video buffer on slow links. */
+export const MAC_DESKTOP_SYNC_STREAM_TARGET_QUEUE_MS = 600;
+
+/**
+ * Maximum age of a deferred keyframe to flush once the socket drains. Older
+ * deferred keyframes are discarded in favor of waiting for the next fresh IDR
+ * (except on cold start before any frame has been delivered).
+ */
+export const MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS = 600;
+
+/** Poll interval while a deferred keyframe waits for the socket queue to drain. */
+const DEFERRED_KEYFRAME_POLL_MS = 50;
+/** Minimum elapsed time between pending-byte samples for drain-rate updates. */
+const DRAIN_SAMPLE_MIN_DT_MS = 20;
+/** Sustained zero-backlog spell after which the adaptive budget restores to full ceiling. */
+const DRAIN_RELAX_QUIET_MS = 2_000;
+/** Consecutive non-draining queue duration before tightening the adaptive budget. */
+const DRAIN_STALL_TIGHTEN_MS = 100;
+/** Approximate JSON envelope bytes around the base64 payload in `macDesktop.streamRecord`. */
+const STREAM_RECORD_ENVELOPE_OVERHEAD_BYTES = 192;
 
 /** The longest `subscriptionId` the fan-out accepts from a sync client. */
 export const MAC_DESKTOP_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH = 128;
@@ -128,8 +174,26 @@ export type MacDesktopSyncStreamDeps = {
    */
   noteActivity?: (laneId: string) => void;
   now?: () => number;
+  /** Test seam for deferred keyframe drain checks. Defaults to unref'd `setTimeout`. */
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+  /** Optional ceiling override (defaults to `MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES`). */
+  pendingLimitBytes?: number;
+  /** Optional hysteresis resume threshold override. */
+  resumePendingBytes?: number;
   /** Test seam. Defaults to a loopback HTTP reader. */
   openReader?: (url: string) => MacDesktopSyncStreamReader;
+};
+
+type DeferredKeyframe = {
+  payload: Buffer;
+  receivedAtMs: number;
+  /**
+   * True once any P-frame after this keyframe has been dropped. The IDR itself
+   * can still update a stale picture on the client, but subsequent deltas from
+   * this GOP cannot decode against it so `droppingFrames` must remain latched.
+   */
+  chainBroken: boolean;
 };
 
 type Subscription = {
@@ -146,9 +210,23 @@ type Subscription = {
   seq: number;
   startedAtMs: number;
   droppingFrames: boolean;
+  deliveredFrames: number;
   droppedFrames: number;
+  deferredKeyframe: DeferredKeyframe | null;
+  deferredTimer: unknown;
+  /** Socket queue observation state for drain-rate-adapted queue budgeting. */
+  lastPendingBytes: number;
+  lastPendingAtMs: number | null;
+  drainBytesPerMs: number | null;
+  zeroPendingSinceMs: number | null;
+  stalledDrainMs: number;
   ended: boolean;
 };
+
+/** Estimated wire bytes of a `macDesktop.streamRecord` envelope (base64 + JSON). */
+function estimateRecordWireBytes(payloadBytes: number): number {
+  return Math.ceil(payloadBytes / 3) * 4 + STREAM_RECORD_ENVELOPE_OVERHEAD_BYTES;
+}
 
 /**
  * A subscription id is the client's own name for its stream, so it is only
@@ -162,6 +240,19 @@ function subscriptionKey(connectionId: string, subscriptionId: string): string {
 
 export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
   const now = deps.now ?? (() => Date.now());
+  const setTimer = deps.setTimer ?? ((callback: () => void, ms: number) => {
+    const handle = setTimeout(callback, ms);
+    handle.unref?.();
+    return handle;
+  });
+  const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const pendingLimitBytes = Math.max(1, deps.pendingLimitBytes ?? MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES);
+  const minPendingLimitBytes = Math.min(pendingLimitBytes, MAC_DESKTOP_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES);
+  const resumePendingBytes = Math.min(
+    pendingLimitBytes,
+    Math.max(0, deps.resumePendingBytes ?? MAC_DESKTOP_SYNC_STREAM_RESUME_PENDING_BYTES),
+  );
+  const minDrainBytesPerMs = minPendingLimitBytes / MAC_DESKTOP_SYNC_STREAM_TARGET_QUEUE_MS;
   const openReader = deps.openReader ?? openLoopbackReader;
   const subscriptions = new Map<string, Subscription>();
   /** Subscribe calls still inside `startStream`, keyed by subscription key. */
@@ -170,6 +261,135 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
   /** laneId → `now()` of the last activity note, for the 1s throttle. */
   const lastActivityNotedAtMs = new Map<string, number>();
   let disposed = false;
+
+  /**
+   * Samples `sink.pendingBytes()` to track how quickly the shared sync socket
+   * drains. Because `pendingBytes()` includes control replies and chat traffic,
+   * any competing writes reduce apparent net drain and tighten video's budget
+   * automatically.
+   */
+  function observePending(subscription: Subscription, currentPending: number, nowMs: number): void {
+    if (subscription.lastPendingAtMs !== null) {
+      const dt = nowMs - subscription.lastPendingAtMs;
+      if (currentPending === 0) {
+        if (subscription.zeroPendingSinceMs === null) {
+          subscription.zeroPendingSinceMs = nowMs;
+        } else if (nowMs - subscription.zeroPendingSinceMs >= DRAIN_RELAX_QUIET_MS) {
+          subscription.drainBytesPerMs = null;
+        }
+        if (subscription.lastPendingBytes > 0 && dt >= 10 && subscription.drainBytesPerMs !== null) {
+          const lowerBound = subscription.lastPendingBytes / dt;
+          if (lowerBound > subscription.drainBytesPerMs) {
+            subscription.drainBytesPerMs = subscription.drainBytesPerMs * 0.5 + lowerBound * 0.5;
+          }
+        }
+        subscription.stalledDrainMs = 0;
+      } else {
+        subscription.zeroPendingSinceMs = null;
+        if (subscription.lastPendingBytes > 0 && dt >= DRAIN_SAMPLE_MIN_DT_MS) {
+          const drained = subscription.lastPendingBytes - currentPending;
+          if (drained > 0) {
+            subscription.stalledDrainMs = 0;
+            const sample = drained / dt;
+            subscription.drainBytesPerMs = subscription.drainBytesPerMs === null
+              ? sample
+              : subscription.drainBytesPerMs * 0.7 + sample * 0.3;
+          } else {
+            subscription.stalledDrainMs += dt;
+            if (subscription.stalledDrainMs >= DRAIN_STALL_TIGHTEN_MS) {
+              subscription.drainBytesPerMs = subscription.drainBytesPerMs === null
+                ? minDrainBytesPerMs
+                : Math.max(minDrainBytesPerMs, subscription.drainBytesPerMs * 0.7);
+            }
+          }
+        }
+      }
+    }
+    subscription.lastPendingBytes = currentPending;
+    subscription.lastPendingAtMs = nowMs;
+  }
+
+  function effectivePendingLimitBytes(subscription: Subscription): number {
+    if (subscription.drainBytesPerMs === null) return pendingLimitBytes;
+    const target = Math.round(subscription.drainBytesPerMs * MAC_DESKTOP_SYNC_STREAM_TARGET_QUEUE_MS);
+    return Math.max(minPendingLimitBytes, Math.min(pendingLimitBytes, target));
+  }
+
+  function effectiveResumePendingBytes(subscription: Subscription): number {
+    const limit = effectivePendingLimitBytes(subscription);
+    return Math.min(resumePendingBytes, Math.floor(limit * 0.25));
+  }
+
+  function cancelDeferredTimer(subscription: Subscription): void {
+    if (subscription.deferredTimer == null) return;
+    clearTimer(subscription.deferredTimer);
+    subscription.deferredTimer = null;
+  }
+
+  function scheduleDeferredPoll(subscription: Subscription): void {
+    if (subscription.deferredTimer != null || subscription.ended || disposed) return;
+    subscription.deferredTimer = setTimer(() => {
+      subscription.deferredTimer = null;
+      if (subscription.ended || disposed) return;
+      flushDeferredKeyframe(subscription, now());
+    }, DEFERRED_KEYFRAME_POLL_MS);
+  }
+
+  function discardDeferredKeyframe(subscription: Subscription): void {
+    if (!subscription.deferredKeyframe) return;
+    subscription.deferredKeyframe = null;
+    cancelDeferredTimer(subscription);
+    subscription.droppedFrames += 1;
+    subscription.seq += 1;
+  }
+
+  function holdDeferredKeyframe(subscription: Subscription, payload: Buffer, nowMs: number): void {
+    // Latest-keyframe-wins: replace any older deferred keyframe and count it
+    // as dropped so the sequence gap remains visible to the client's gate.
+    if (subscription.deferredKeyframe) {
+      subscription.droppedFrames += 1;
+      subscription.seq += 1;
+    }
+    subscription.droppingFrames = true;
+    // Copy out of the splitter's buffer so a deferred keyframe never pins a
+    // larger incoming chunk slab.
+    subscription.deferredKeyframe = {
+      payload: Buffer.from(payload),
+      receivedAtMs: nowMs,
+      chainBroken: false,
+    };
+    scheduleDeferredPoll(subscription);
+  }
+
+  function flushDeferredKeyframe(subscription: Subscription, nowMs: number): void {
+    const deferred = subscription.deferredKeyframe;
+    if (!deferred || subscription.ended) return;
+    // Discard stale deferred keyframes once the viewer already has a picture:
+    // sending a stale IDR right before the next fresh one only clogs a slow link.
+    if (
+      subscription.deliveredFrames > 0
+      && nowMs - deferred.receivedAtMs > MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS
+    ) {
+      discardDeferredKeyframe(subscription);
+      return;
+    }
+    const currentPending = subscription.sink.pendingBytes();
+    observePending(subscription, currentPending, nowMs);
+    if (currentPending > effectiveResumePendingBytes(subscription)) {
+      scheduleDeferredPoll(subscription);
+      return;
+    }
+    subscription.deferredKeyframe = null;
+    cancelDeferredTimer(subscription);
+    const delivered = pushRecord(subscription, "frame", true, deferred.payload);
+    if (!delivered || subscription.ended) return;
+    // Only clear `droppingFrames` if no delta following this keyframe was
+    // dropped while it waited; otherwise the IDR refreshes the picture while
+    // orphaned deltas from this GOP continue to be dropped until the next IDR.
+    if (!deferred.chainBroken) {
+      subscription.droppingFrames = false;
+    }
+  }
 
   /**
    * A live viewer is doing something: it is watching. Without this the stream
@@ -258,6 +478,8 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     // Remove before releasing: releaseOwner can stop the stream, which closes
     // our reader and would re-enter this path.
     subscriptions.delete(subscription.key);
+    cancelDeferredTimer(subscription);
+    subscription.deferredKeyframe = null;
     subscription.reader?.close();
     subscription.reader = null;
     if (options.notify) {
@@ -300,25 +522,59 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     for (const record of records) {
       if (subscription.ended) return;
       if (record.type === VIDEO_RECORD_TYPE_CONFIG) {
+        // Any deferred keyframe belongs to the prior decoder config.
+        discardDeferredKeyframe(subscription);
         // A config always goes: it is small, and it is what lets a client that
         // joined mid-stream configure a decoder at all.
         pushRecord(subscription, "config", false, record.payload);
         continue;
       }
       const keyframe = (record.flags & VIDEO_RECORD_FLAG_KEYFRAME) !== 0;
-      if (subscription.droppingFrames || subscription.sink.pendingBytes() > MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES) {
-        if (!keyframe) {
+      const nowMs = now();
+      if (subscription.deferredKeyframe) {
+        if (keyframe) {
+          // A newer keyframe supersedes any deferred one.
+          discardDeferredKeyframe(subscription);
+        } else {
+          flushDeferredKeyframe(subscription, nowMs);
+          if (subscription.ended) return;
+        }
+      }
+      const currentPending = subscription.sink.pendingBytes();
+      observePending(subscription, currentPending, nowMs);
+      const limit = effectivePendingLimitBytes(subscription);
+      const resume = effectiveResumePendingBytes(subscription);
+      const wireBytes = estimateRecordWireBytes(record.payload.byteLength);
+
+      if (!keyframe) {
+        const wouldExceed = currentPending > limit || (currentPending > 0 && currentPending + wireBytes > limit);
+        if (subscription.droppingFrames || wouldExceed) {
           subscription.droppingFrames = true;
+          if (subscription.deferredKeyframe) {
+            subscription.deferredKeyframe.chainBroken = true;
+          }
           subscription.droppedFrames += 1;
           // `seq` counts source records, sent or not: a gap tells the client
           // frames were dropped, so it can hold P-frames until the keyframe.
           subscription.seq += 1;
           continue;
         }
-        // Resuming at a keyframe is the only safe way back from dropped frames.
+        pushRecord(subscription, "frame", false, record.payload);
+        continue;
+      }
+
+      const canSendKeyframeNow = subscription.droppingFrames
+        ? currentPending <= resume
+        : currentPending <= resume || currentPending + wireBytes <= limit;
+      if (!canSendKeyframeNow) {
+        holdDeferredKeyframe(subscription, record.payload, nowMs);
+        continue;
+      }
+      // Resuming at a keyframe is the only safe way back from dropped frames.
+      const delivered = pushRecord(subscription, "frame", true, record.payload);
+      if (delivered) {
         subscription.droppingFrames = false;
       }
-      pushRecord(subscription, "frame", keyframe, record.payload);
     }
   }
 
@@ -327,7 +583,7 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     kind: "config" | "frame",
     keyframe: boolean,
     payload: Buffer,
-  ): void {
+  ): boolean {
     const record: SyncMacDesktopStreamRecordPayload = {
       subscriptionId: subscription.subscriptionId,
       seq: subscription.seq,
@@ -347,14 +603,20 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
     } catch (error) {
       // A throwing sink is a dead transport. End without notifying it.
       endSubscription(subscription, "error", error instanceof Error ? error.message : String(error), { notify: false });
-      return;
+      return false;
     }
     if (!delivered) {
       subscription.droppingFrames = true;
       subscription.droppedFrames += 1;
-      return;
+      return false;
     }
+    if (kind === "frame") {
+      subscription.deliveredFrames += 1;
+    }
+    subscription.lastPendingBytes = subscription.sink.pendingBytes();
+    subscription.lastPendingAtMs = now();
     noteActivity(subscription.laneId);
+    return true;
   }
 
   return {
@@ -430,7 +692,15 @@ export function createMacDesktopSyncStream(deps: MacDesktopSyncStreamDeps) {
         seq: 0,
         startedAtMs: now(),
         droppingFrames: false,
+        deliveredFrames: 0,
         droppedFrames: 0,
+        deferredKeyframe: null,
+        deferredTimer: null,
+        lastPendingBytes: 0,
+        lastPendingAtMs: null,
+        drainBytesPerMs: null,
+        zeroPendingSinceMs: null,
+        stalledDrainMs: 0,
         ended: false,
       };
       subscriptions.set(key, subscription);

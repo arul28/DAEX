@@ -21,8 +21,12 @@
 export const APPLE_STREAM_LAG_BUDGET_MS = 250;
 /** A skipping viewer resumes, at a keyframe, once it is back within this. */
 export const APPLE_STREAM_RESUME_LAG_MS = 60;
-/** The lowest encoder cap stalls may push a lane to. */
-export const APPLE_STREAM_MIN_ADAPTIVE_KBPS = 400;
+/**
+ * The lowest encoder cap stalls may push a lane to.
+ * Lowered to 200 kbps so weak cellular / 3G (~400 kbps) links still keep
+ * headroom for periodic 20x keyframes without falling into keyframe stall loops.
+ */
+export const APPLE_STREAM_MIN_ADAPTIVE_KBPS = 200;
 const STATS_INTERVAL_MS = 1_000;
 /** The round-trip floor is the best of the last two windows of this length. */
 const RTT_WINDOW_MS = 5_000;
@@ -30,9 +34,18 @@ const RTT_WINDOW_MS = 5_000;
 const BITRATE_LOWER_INTERVAL_MS = 2_000;
 /** How long without a stall before a lowered cap steps back up, and how often. */
 const BITRATE_RAISE_QUIET_MS = 15_000;
+const BITRATE_RAISE_MAX_QUIET_MS = 45_000;
 const BITRATE_RAISE_INTERVAL_MS = 10_000;
+/** Gentle step-up factor near an estimated link ceiling to avoid keyframe-stall oscillation. */
+const BITRATE_RAISE_GENTLE_FACTOR = 1.1;
+const BITRATE_RAISE_DEFAULT_FACTOR = 1.25;
 /** Sends remembered per viewer; a viewer this far behind is skipping anyway. */
 const MAX_INFLIGHT_RECORDS = 1_024;
+/** Minimum continuously backlogged interval and bytes before trusting a throughput sample. */
+const THROUGHPUT_SAMPLE_MIN_MS = 150;
+const THROUGHPUT_SAMPLE_MIN_BYTES = 8 * 1024;
+/** Fraction of estimated link throughput targeted so 20x keyframes stay under lag budget. */
+const THROUGHPUT_HEADROOM_FACTOR = 0.65;
 
 /** What one access unit gets. */
 export type AppleStreamAdmission = {
@@ -43,11 +56,15 @@ export type AppleStreamAdmission = {
 
 export type AppleStreamViewerPacer = {
   /** A record went out on the viewer's socket. Every record, so the count matches the viewer's. */
-  recordSent(): void;
+  recordSent(bytes?: number): void;
   /** `{t:"ack",n}`. Returns false for an ack that cannot be true, which changes nothing. */
   ack(received: number): boolean;
   /** Whether the viewer has acked at all. One that never does is forwarded everything. */
   readonly acking: boolean;
+  /** True while dropping deltas until a keyframe can land on time. */
+  readonly skipping: boolean;
+  /** Estimated bottleneck delivery rate (kbps) sampled while backlogged, or null if unmeasured. */
+  readonly estimatedKbps: number | null;
   /** Skipping, and caught up: the next keyframe would be on time, so ask for one. */
   readonly wantsKeyframe: boolean;
   /** Whether this access unit goes to the viewer now. Records sent before the first ack count. */
@@ -64,7 +81,7 @@ export type AppleStreamViewerPacer = {
 
 export function createAppleStreamViewerPacer(now: () => number): AppleStreamViewerPacer {
   /** Sent and not yet acked, oldest at `inflightHead`. */
-  let inflight: Array<{ seq: number; at: number }> = [];
+  let inflight: Array<{ seq: number; at: number; bytes: number }> = [];
   let inflightHead = 0;
   let sent = 0;
   let acked = 0;
@@ -74,6 +91,10 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
   let rttMin: number | null = null;
   let rttPrevMin: number | null = null;
   let rttWindowStartedAt = now();
+  /** Continuous backlogged delivery window for bottleneck bandwidth estimation. */
+  let busyAnchorAt: number | null = null;
+  let busyAckedBytes = 0;
+  let estimatedKbps: number | null = null;
   /** Dropping access units until a keyframe can be delivered on time. */
   let skipping = false;
   let skipped = 0;
@@ -102,10 +123,22 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
     return Math.max(0, now() - oldest.at - (rttFloor() ?? 0));
   };
 
+  const recordThroughputSample = (at: number): void => {
+    if (busyAnchorAt == null) return;
+    const dt = at - busyAnchorAt;
+    if (dt < THROUGHPUT_SAMPLE_MIN_MS || busyAckedBytes < THROUGHPUT_SAMPLE_MIN_BYTES) return;
+    const sampleKbps = (busyAckedBytes * 8) / dt;
+    estimatedKbps = estimatedKbps == null
+      ? sampleKbps
+      : estimatedKbps * 0.6 + sampleKbps * 0.4;
+    busyAnchorAt = at;
+    busyAckedBytes = 0;
+  };
+
   return {
-    recordSent() {
+    recordSent(bytes = 0) {
       sent += 1;
-      inflight.push({ seq: sent, at: now() });
+      inflight.push({ seq: sent, at: now(), bytes: bytes > 0 ? bytes : 0 });
       if (inflight.length - inflightHead > MAX_INFLIGHT_RECORDS) {
         inflightHead += 1;
         compactInflight();
@@ -118,11 +151,14 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
       if (received <= acked) return true;
       acked = received;
       const at = now();
-      let newest: { seq: number; at: number } | undefined;
+      let newest: { seq: number; at: number; bytes: number } | undefined;
+      let ackedBytesNow = 0;
       while (inflightHead < inflight.length && inflight[inflightHead]!.seq <= received) {
-        newest = inflight[inflightHead];
+        newest = inflight[inflightHead]!;
+        ackedBytesNow += newest.bytes;
         inflightHead += 1;
       }
+      const stillBacklogged = inflightHead < inflight.length;
       compactInflight();
       if (!newest) return true;
       const rtt = at - newest.at;
@@ -133,11 +169,34 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
         rttWindowStartedAt = at;
       }
       rttMin = rttMin == null ? rtt : Math.min(rttMin, rtt);
+
+      if (busyAnchorAt != null) {
+        busyAckedBytes += ackedBytesNow;
+        recordThroughputSample(at);
+        if (!stillBacklogged) {
+          busyAnchorAt = null;
+          busyAckedBytes = 0;
+        }
+      } else if (stillBacklogged) {
+        // Anchor at the first ack while more frames are already queued behind
+        // it: subsequent bytes over (at - busyAnchorAt) measure pure wire
+        // serialization time with propagation RTT cancelled out.
+        busyAnchorAt = at;
+        busyAckedBytes = 0;
+      }
       return true;
     },
 
     get acking() {
       return acking;
+    },
+
+    get skipping() {
+      return skipping;
+    },
+
+    get estimatedKbps() {
+      return estimatedKbps == null ? null : Math.round(estimatedKbps);
     },
 
     get wantsKeyframe() {
@@ -183,6 +242,9 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
     reset() {
       inflight = [];
       inflightHead = 0;
+      busyAnchorAt = null;
+      busyAckedBytes = 0;
+      estimatedKbps = null;
       skipping = false;
     },
   };
@@ -192,7 +254,13 @@ export type AppleStreamBitrateAdapter = {
   /** The cap the lane runs at now, or null when nothing is configured. */
   readonly kbps: number | null;
   /** A viewer stalled: step the cap down, at most once per `BITRATE_LOWER_INTERVAL_MS`. */
-  stalled(): void;
+  stalled(estimatedKbps?: number | null): void;
+  /**
+   * Align a recovering lane's cap directly with a freshly measured bottleneck
+   * delivery rate before asking for a resume keyframe. Returns true when a cap
+   * change was applied (which itself triggers a keyframe on the helper).
+   */
+  adaptToThroughput(estimatedKbps: number | null): boolean;
   /** Called as acks arrive: a quiet link earns back a quarter at a time. */
   maybeRaise(): void;
   /** Nobody paced is watching any more: put the configured cap back. */
@@ -219,14 +287,26 @@ export function createAppleStreamBitrateAdapter(deps: {
 }): AppleStreamBitrateAdapter {
   /** The cap pacing chose, below the configured one; null when untouched. */
   let adaptiveKbps: number | null = null;
-  let lastStallAt = 0;
-  let lastChangeAt = 0;
+  let lastStallAt: number | null = null;
+  let lastChangeAt: number | null = null;
+  /** True when the most recent cap change was an upward probe. */
+  let lastChangeWasRaise = false;
+  /** Backoff quiet period after an upward probe stalls, to curb oscillation. */
+  let raiseQuietMs = BITRATE_RAISE_QUIET_MS;
+  /** Most recent throughput-derived sustainable cap, if any. */
+  let knownThroughputCapKbps: number | null = null;
 
-  const set = (kbps: number | null): void => {
+  const set = (kbps: number | null, raised = false): void => {
     adaptiveKbps = kbps;
     lastChangeAt = deps.now();
+    lastChangeWasRaise = raised;
     const target = kbps ?? deps.ceilingKbps();
     if (target != null) deps.apply(target);
+  };
+
+  const targetFromThroughput = (estimatedKbps: number | null | undefined): number | null => {
+    if (estimatedKbps == null || !Number.isFinite(estimatedKbps) || estimatedKbps <= 0) return null;
+    return Math.max(APPLE_STREAM_MIN_ADAPTIVE_KBPS, Math.round(estimatedKbps * THROUGHPUT_HEADROOM_FACTOR));
   };
 
   return {
@@ -234,35 +314,77 @@ export function createAppleStreamBitrateAdapter(deps: {
       return adaptiveKbps ?? deps.ceilingKbps();
     },
 
-    stalled() {
+    stalled(estimatedKbps = null) {
       const at = deps.now();
       lastStallAt = at;
-      if (at - lastChangeAt < BITRATE_LOWER_INTERVAL_MS) return;
+      if (lastChangeWasRaise) {
+        raiseQuietMs = Math.min(BITRATE_RAISE_MAX_QUIET_MS, Math.round(raiseQuietMs * 1.75));
+        lastChangeWasRaise = false;
+      }
+      if (lastChangeAt != null && at - lastChangeAt < BITRATE_LOWER_INTERVAL_MS) return;
       const ceiling = deps.ceilingKbps();
       if (ceiling == null) return;
       const current = adaptiveKbps ?? ceiling;
-      const next = Math.max(APPLE_STREAM_MIN_ADAPTIVE_KBPS, Math.round(current * 0.6));
-      if (next < current) set(next);
+      const throughputTarget = targetFromThroughput(estimatedKbps);
+      if (throughputTarget != null) knownThroughputCapKbps = throughputTarget;
+      // If measured throughput already exceeds the current cap with headroom,
+      // the stall was a transient radio pause rather than insufficient bandwidth.
+      if (throughputTarget != null && throughputTarget >= current) return;
+      const multiplicative = Math.max(APPLE_STREAM_MIN_ADAPTIVE_KBPS, Math.round(current * 0.6));
+      const next = throughputTarget != null ? Math.min(multiplicative, throughputTarget) : multiplicative;
+      if (next < current) set(next, false);
+    },
+
+    adaptToThroughput(estimatedKbps) {
+      const ceiling = deps.ceilingKbps();
+      if (ceiling == null) return false;
+      const throughputTarget = targetFromThroughput(estimatedKbps);
+      if (throughputTarget == null) return false;
+      knownThroughputCapKbps = throughputTarget;
+      const current = adaptiveKbps ?? ceiling;
+      // Only jump straight down when the current cap is meaningfully above the
+      // sustainable throughput target (avoids unnecessary encoder rebuilds).
+      if (throughputTarget >= Math.round(current * 0.85)) return false;
+      lastStallAt = deps.now();
+      set(throughputTarget, false);
+      return true;
     },
 
     maybeRaise() {
       if (adaptiveKbps == null) return;
       const at = deps.now();
-      if (at - lastStallAt < BITRATE_RAISE_QUIET_MS) return;
-      if (at - lastChangeAt < BITRATE_RAISE_INTERVAL_MS) return;
+      if (lastStallAt != null && at - lastStallAt < raiseQuietMs) return;
+      if (lastChangeAt != null && at - lastChangeAt < BITRATE_RAISE_INTERVAL_MS) return;
       const ceiling = deps.ceilingKbps();
       if (ceiling == null) return;
-      const next = Math.round(adaptiveKbps * 1.25);
-      set(next >= ceiling ? null : next);
+      const nearKnownLimit = knownThroughputCapKbps != null
+        && adaptiveKbps >= Math.round(knownThroughputCapKbps * 0.85);
+      const factor = nearKnownLimit ? BITRATE_RAISE_GENTLE_FACTOR : BITRATE_RAISE_DEFAULT_FACTOR;
+      const next = Math.round(adaptiveKbps * factor);
+      if (next >= ceiling) {
+        raiseQuietMs = BITRATE_RAISE_QUIET_MS;
+        knownThroughputCapKbps = null;
+        set(null, true);
+      } else {
+        set(next, true);
+      }
     },
 
     restore() {
-      if (adaptiveKbps != null) set(null);
+      if (adaptiveKbps != null) {
+        raiseQuietMs = BITRATE_RAISE_QUIET_MS;
+        knownThroughputCapKbps = null;
+        set(null, false);
+      }
     },
 
     forget() {
       adaptiveKbps = null;
-      lastStallAt = 0;
+      lastStallAt = null;
+      lastChangeAt = null;
+      lastChangeWasRaise = false;
+      raiseQuietMs = BITRATE_RAISE_QUIET_MS;
+      knownThroughputCapKbps = null;
     },
   };
 }

@@ -658,8 +658,10 @@ cached config and keyframe, then no deltas until a fresh keyframe.
 
 A viewer that sends `{t:"ack",n}` is paced (`appleStreamPacing.ts`): past
 `APPLE_STREAM_LAG_BUDGET_MS` (250 ms) it stops getting deltas and resumes at a
-keyframe. Stalls lower the lane's encoder cap to 60% (floor 400 kb/s) through
-`capLiveStream`; calm periods raise it back. The relay sends `{t:"stats"}` about
+keyframe. The relay samples acknowledged bytes during sustained backlogs.
+It uses this rate to lower the encoder cap through `capLiveStream` on weak
+links (floor 200 kb/s), falling back to a 40% reduction without an estimate.
+The cap can recover once the viewers have caught up. The relay sends `{t:"stats"}` about
 once a second. Non-acking viewers get every record. See the "Apple stream relay"
 row in [the performance baseline](../../perf/macos-baseline.md#brain-and-services).
 
@@ -671,10 +673,18 @@ stream up to three times, then show "Video stopped." with Reconnect.
 ### The phone: watch and control
 
 The phone draws the stream on the **live stage** (`LiveStage.swift`): one view
-at the window root, laid out full screen or over the Duo's tools pane, so moving
-or folding never reconnects. Placement per posture is remembered
-(`LiveStagePlacements`); Mac Desktop and App Control share the stage and its
-quarter Turn (`liveStageQuarterTurn`).
+at the window root, laid out full screen or over the Duo's tools pane.
+A replacement pane can claim the existing stream during a fold. The stage
+retains the last valid bounds during that handoff and fills the cover display
+when the pane goes away. Choosing Full Screen keeps the viewer there until
+the person docks it or closes the session. `LiveStagePlacements` remembers
+the default for each posture.
+
+On wide layouts the menu offers **Compare with Android** when the same
+lane's machine advertises Android status and streaming. Android offers the
+reverse action. Only the focused side accepts input. A tap on the other side
+changes focus and ends control of the previous side. Done or folding to the
+cover dismisses the companion and keeps the original viewer mounted.
 
 - **Watching** is default. A tap opens the floating menu (Take control,
   keyboard, Home, hardware buttons, Turn, speed, Inspect, Placement, Reconnect,

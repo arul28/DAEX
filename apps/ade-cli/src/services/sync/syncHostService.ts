@@ -7829,12 +7829,17 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
               }
             : undefined;
         // App Control frames ride the same per-socket id. The subscribe handler
-        // pushes frames through the sink; unsubscribe reads only its connection
-        // id, so a connection can end its own streams and never another's.
+        // pushes frames through the sink; unsubscribe and input read only its
+        // connection id, so a connection can end or drive its own streams and
+        // never another's.
         const appControlStreamSink: AppControlSyncStreamSink | undefined =
           args.appControlSyncStream
           && peer.authenticated
-          && (payload.action === "appControl.streamSubscribe" || payload.action === "appControl.streamUnsubscribe")
+          && (
+            payload.action === "appControl.streamSubscribe"
+            || payload.action === "appControl.streamUnsubscribe"
+            || payload.action === "appControl.input"
+          )
             ? {
                 connectionId: peer.macDesktopConnectionId,
                 sendFrame: (frame) => send(peer, "appControl.streamFrame", frame),

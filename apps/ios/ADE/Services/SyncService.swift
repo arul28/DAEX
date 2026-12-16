@@ -22548,6 +22548,40 @@ final class SyncService: ObservableObject {
     appControlStreamFrameHandlers[subscriptionId] != nil
   }
 
+  /// Whether this host lets the phone act on the app it watches. The host
+  /// advertises the command only from the version that has it, and only to a
+  /// controller; without it the viewer stays watch only.
+  var supportsAppControlInput: Bool {
+    supportsAppControlStream && supportsViewerRemoteAction("appControl.input")
+  }
+
+  /// One tap, scroll, text or key into the app behind a live subscription.
+  /// `frame` names the picture the person acted on; the host refuses it once
+  /// the app shows something else. Never queued: input replayed after a
+  /// reconnect would land on a picture nobody is looking at.
+  func appControlInput(
+    laneId: String,
+    subscriptionId: String,
+    frame: AppControlFrameRef,
+    event: AppControlInputEvent
+  ) async throws {
+    try requireAppControlStreamAction("appControl.input")
+    _ = try await sendCommand(
+      action: "appControl.input",
+      args: [
+        "laneId": laneId,
+        "subscriptionId": subscriptionId,
+        "sessionId": frame.sessionId,
+        "frameSeq": frame.seq,
+        "event": event.payload,
+      ],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
+    )
+  }
+
   private func resetAppControlStreamHandlers() {
     appControlStreamFrameHandlers.removeAll()
     appControlStreamEndedHandlers.removeAll()

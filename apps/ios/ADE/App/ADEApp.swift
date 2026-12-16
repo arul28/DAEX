@@ -78,6 +78,7 @@ struct ADEApp: App {
       } else if let previewScreen = ADEPreviewScreen.requested {
         ADEPreviewScreenHost(screen: previewScreen)
           .liveStageHost()
+          .environment(\.duoLayout, DuoLayout(isWide: previewScreen == .deviceComparison))
           .environmentObject(syncService)
           .environmentObject(machineFleet)
           .environmentObject(dictationController)

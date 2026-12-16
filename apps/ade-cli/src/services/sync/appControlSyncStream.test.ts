@@ -6,6 +6,9 @@ import type {
   AppControlSession,
 } from "../../../../desktop/src/shared/types/appControl";
 import {
+  APP_CONTROL_INPUT_INVALID_CODE,
+  APP_CONTROL_INPUT_NOT_CONNECTED_CODE,
+  APP_CONTROL_INPUT_STALE_VIEW_CODE,
   APP_CONTROL_STREAM_SUBSCRIPTION_LIMIT_CODE,
   AppControlSyncStreamError,
   createAppControlSyncStream,
@@ -158,6 +161,89 @@ describe("createAppControlSyncStream", () => {
     await new Promise((resolve) => setImmediate(resolve));
     while (timers.length > 0) timers.shift()!();
     expect(sent).toEqual(["fresh"]);
+  });
+
+  it("accepts input only from the live subscription, for the app and view it last received", async () => {
+    let emit: (event: AppControlEventPayload) => void = () => undefined;
+    let session = { id: "app-1", laneId: "lane-1", status: "connected", cdpTargetId: "page-1" } as AppControlSession;
+    let duringStatus: () => void = () => undefined;
+    const frame = (cdpTargetId: string, viewportWidth = 800) => ({
+      sessionId: session.id, laneId: "lane-1", cdpTargetId, data: "x", mimeType: "image/jpeg",
+      width: 400, height: 300, viewportWidth, viewportHeight: 600,
+    }) as AppControlScreencastFrame;
+    const calls: unknown[] = [];
+    const record = (name: string) => async (args: unknown) => {
+      calls.push([name, args]);
+      return { ok: true as const };
+    };
+    let clock = 0;
+    let closed = false;
+    const stream = createAppControlSyncStream({
+      logger,
+      now: () => clock,
+      source: {
+        getStatus: async () => { duringStatus(); return { sessions: [session] }; },
+        subscribeEvents: (listener) => { emit = listener; return () => undefined; },
+        click: record("click"),
+        scroll: record("scroll"),
+        typeText: record("typeText"),
+        dispatchKey: record("dispatchKey"),
+      },
+    });
+    const show = (next: AppControlScreencastFrame) => {
+      clock += 1_000;
+      emit({ type: "frame", laneId: "lane-1", frame: next });
+    };
+    const subscribe = () => stream.subscribe({
+      laneId: "lane-1", subscriptionId: "viewer", connectionId: "conn-1", sink: { ...sink(), isClosed: () => closed },
+    });
+    const tap = { kind: "tap", x: 700, y: 500 };
+    const input = (over: Partial<Parameters<typeof stream.input>[0]> = {}) => stream.input({
+      laneId: "lane-1", subscriptionId: "viewer", connectionId: "conn-1", sessionId: "app-1", frameSeq: 0, event: tap, ...over,
+    });
+    const refuses = async (code: string, over?: Parameters<typeof input>[0]) => {
+      await expect(input(over)).rejects.toMatchObject({ code });
+    };
+
+    await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE);
+    await subscribe();
+    // Subscribed, but no picture received yet.
+    await refuses(APP_CONTROL_INPUT_STALE_VIEW_CODE);
+    show(frame("page-1"));
+
+    await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE, { connectionId: "conn-2" });
+    await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE, { laneId: "lane-2" });
+    await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE, { sessionId: "app-0" });
+    await refuses(APP_CONTROL_INPUT_STALE_VIEW_CODE, { frameSeq: 1 });
+    await refuses(APP_CONTROL_INPUT_INVALID_CODE, { event: { kind: "tap", x: 800, y: 10 } });
+    await refuses(APP_CONTROL_INPUT_INVALID_CODE, { event: { kind: "key", key: "Meta+q" } });
+    await refuses(APP_CONTROL_INPUT_INVALID_CODE, { event: { kind: "text", text: "a\u001b[A" } });
+    await refuses(APP_CONTROL_INPUT_INVALID_CODE, { event: { kind: "attachToTarget", targetId: "page-2" } });
+    expect(calls).toEqual([]);
+
+    // Fields the event must not carry never reach the service.
+    await input({ event: { ...tap, laneId: "lane-2", sessionId: "app-2" } });
+    expect(calls).toEqual([["click", { laneId: "lane-1", sessionId: "app-1", x: 700, y: 500, coordinateSpace: "viewport" }]]);
+    calls.length = 0;
+
+    // The window changed size: the old picture's points mean something else.
+    show(frame("page-1", 1_000));
+    await refuses(APP_CONTROL_INPUT_STALE_VIEW_CODE, { frameSeq: 0 });
+    // The app moved to another window that this viewer has not seen.
+    session = { ...session, cdpTargetId: "page-2" };
+    await refuses(APP_CONTROL_INPUT_STALE_VIEW_CODE, { frameSeq: 1 });
+    show(frame("page-2"));
+    session = { ...session, status: "stopping" };
+    await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE, { frameSeq: 2 });
+    session = { ...session, status: "connected" };
+
+    closed = true;
+    await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE, { frameSeq: 2 });
+    closed = false;
+    // The connection goes away while the host reads the app's status.
+    duringStatus = () => stream.releaseConnection("conn-1");
+    await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE, { frameSeq: 2 });
+    expect(calls).toEqual([]);
   });
 });
 

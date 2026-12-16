@@ -5940,6 +5940,11 @@ export async function createAdeRuntime(args: {
               subscribeEvents: appControlEventsFromRuntimeBuffer(eventBuffer),
               getLatestFrame: appControlService.getLatestFrame,
               setFrameDemand: appControlService.setFrameDemand,
+              inspectPoint: appControlService.inspectPoint,
+              click: appControlService.click,
+              scroll: appControlService.scroll,
+              typeText: appControlService.typeText,
+              dispatchKey: appControlService.dispatchKey,
             }
           : null,
         appleDeviceService: iosSimulatorService,

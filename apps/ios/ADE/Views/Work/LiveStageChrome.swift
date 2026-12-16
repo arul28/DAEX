@@ -215,7 +215,7 @@ struct LiveStageMenuButton<Panel: View>: View {
           .accessibilityHidden(true)
         panel()
           .frame(
-            maxWidth: max(220, min(300, container.width - insets.leading - insets.trailing - 24)),
+            maxWidth: max(0, min(300, container.width - insets.leading - insets.trailing - 24)),
             maxHeight: max(180, container.height - insets.top - insets.bottom - 24)
           )
           .onGeometryChange(for: CGSize.self) { $0.size } action: { panelSize = $0 }
@@ -427,7 +427,7 @@ struct LiveStageMenuPanel<Content: View>: View {
       }
       .scrollBounceBehavior(.basedOnSize)
     }
-    .frame(width: 280)
+    .frame(maxWidth: 280)
     .background(Color(white: 0.09).opacity(0.88), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     .overlay {

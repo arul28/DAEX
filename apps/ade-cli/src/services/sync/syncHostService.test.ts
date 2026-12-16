@@ -6295,6 +6295,7 @@ describe("CTO-gated Linear sync commands", () => {
           getStatus: vi.fn(async () => ({ laneId: null, activeSession: null, sessions: [] })),
           subscribe: vi.fn(async () => ({ ok: true })),
           unsubscribe: vi.fn(() => ({ ok: true })),
+          input: vi.fn(async () => ({ ok: true })),
           releaseConnection: vi.fn(),
           dispose: vi.fn(),
         },
@@ -6341,6 +6342,8 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.returnControl",
         "macDesktop.renewLease",
         "macDesktop.input",
+        // A tap or a key into the lane's app drives it.
+        "appControl.input",
         // Closing a browser tab changes the desktop: the owner's phone only.
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
@@ -6469,6 +6472,8 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.returnControl",
         "macDesktop.renewLease",
         "macDesktop.input",
+        // A tap or a key into the lane's app drives it.
+        "appControl.input",
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
         "workTools.takeOver",

@@ -1,8 +1,8 @@
 import SwiftUI
 
 #if DEBUG
-/// `-adePreviewScreen settings-machines`: Settings with the Connected and
-/// Available machine sections, from fixtures. `settings-machine-page` opens the
+/// `-adePreviewScreen settings-machines`: the machine dashboard (connected
+/// cards, ready, asleep or offline), from fixtures. `settings-machine-page` opens the
 /// MacBook's machine page; `settings-machine-page-failing` opens the Studio
 /// install whose last connect failed. `settings-machine-updates` puts the
 /// Studio (Stable) and the MacBook (Beta) one build behind their tracks, so
@@ -19,6 +19,7 @@ struct SettingsMachinesPreviewHost: View {
   var showsUpdates = false
   /// The fixture canary's verdict; nil holds it until Cancel.
   var canaryVerdict: MachineCanaryVerdict? = .healthy
+  @State private var query = ""
   @State private var confirmRemove = false
   @State private var removed = false
 
@@ -63,17 +64,17 @@ struct SettingsMachinesPreviewHost: View {
 
   static let machines: [SettingsMachine] = [
     SettingsMachine(
-      id: "studio", name: "Arul’s Mac Studio · ADE", symbol: "desktopcomputer", machineKey: "machine:studio",
+      id: "studio", name: "Arul’s Mac Studio · \(Brand.name)", symbol: "desktopcomputer", machineKey: "machine:studio",
       account: nil, link: .primary(live: true, connecting: false), online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "studio", detail: "Local network · plugged in",
       projects: [
         RemoteRosterProject(projectId: "ade", displayName: "ADE", booted: true, runningCount: 2, attentionCount: 0, lanes: [], chats: []),
       ],
       appVersion: "1.2.127",
-      computerName: "Arul’s Mac Studio", install: "ADE"
+      computerName: "Arul’s Mac Studio", install: Brand.name
     ),
     SettingsMachine(
-      id: "mbp", name: "MacBook Pro (97) · ADE", symbol: "laptopcomputer", machineKey: "machine:mbp",
+      id: "mbp", name: "MacBook Pro (97) · \(Brand.name)", symbol: "laptopcomputer", machineKey: "machine:mbp",
       account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "mbp", detail: "Local network · 11% battery",
       projects: [
@@ -82,13 +83,13 @@ struct SettingsMachinesPreviewHost: View {
       ],
       // This machine runs Beta; the Studio above runs Stable.
       appVersion: "1.2.128-beta.3",
-      computerName: "MacBook Pro (97)", install: "ADE"
+      computerName: "MacBook Pro (97)", install: Brand.name
     ),
     SettingsMachine(
-      id: "alpha", name: "arul · ADE Alpha", symbol: "desktopcomputer", machineKey: "machine:alpha",
+      id: "alpha", name: "arul · \(Brand.name) Alpha", symbol: "desktopcomputer", machineKey: "machine:alpha",
       account: nil, link: .connected(.offline(message: nil), gaveUp: true), online: false, isAsleep: false,
       lastSeenAt: Date().addingTimeInterval(-6 * 3600), hiddenIdentity: "alpha", detail: nil, projects: [],
-      computerName: "arul", install: "ADE Alpha"
+      computerName: "arul", install: "\(Brand.name) Alpha"
     ),
     // Three more installs on the Studio: a dev home, Beta (its last connect
     // failed), and a long-named dev install that is offline.
@@ -99,11 +100,11 @@ struct SettingsMachinesPreviewHost: View {
       computerName: "Arul’s Mac Studio", install: "~/.ade-dev-first-run"
     ),
     SettingsMachine(
-      id: failingId, name: "Arul’s Mac Studio · ADE Beta", symbol: "desktopcomputer", machineKey: nil,
+      id: failingId, name: "Arul’s Mac Studio · \(Brand.name) Beta", symbol: "desktopcomputer", machineKey: nil,
       account: nil, link: .available, online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "studio-beta", detail: "ADE relay · plugged in", projects: [],
       appVersion: "1.2.128-beta.3",
-      computerName: "Arul’s Mac Studio", install: "ADE Beta"
+      computerName: "Arul’s Mac Studio", install: "\(Brand.name) Beta"
     ),
     SettingsMachine(
       id: "studio-tabs", name: "Arul’s Mac Studio (dev tabs) · ~/.ade-dev-tabs-worktree", symbol: "desktopcomputer",
@@ -112,23 +113,23 @@ struct SettingsMachinesPreviewHost: View {
       computerName: "Arul’s Mac Studio (dev tabs)", install: "~/.ade-dev-tabs-worktree"
     ),
     SettingsMachine(
-      id: "macpoop", name: "Macpoop · ADE Alpha", symbol: "laptopcomputer", machineKey: nil,
+      id: "macpoop", name: "Macpoop · \(Brand.name) Alpha", symbol: "laptopcomputer", machineKey: nil,
       account: nil, link: .available, online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "macpoop", detail: "82% battery", projects: [],
-      computerName: "Macpoop", install: "ADE Alpha"
+      computerName: "Macpoop", install: "\(Brand.name) Alpha"
     ),
     SettingsMachine(
-      id: "windows", name: "windows · ADE", symbol: "desktopcomputer", machineKey: nil,
+      id: "windows", name: "windows · \(Brand.name)", symbol: "desktopcomputer", machineKey: nil,
       account: nil, link: .available, online: false, isAsleep: false,
       lastSeenAt: Date().addingTimeInterval(-19 * 3600), hiddenIdentity: "windows", detail: nil, projects: [],
-      computerName: "windows", install: "ADE"
+      computerName: "windows", install: Brand.name
     ),
     // Not seen for 12 days: folds under "Older · 1" in Available.
     SettingsMachine(
-      id: "old-air", name: "Old MacBook Air · ADE", symbol: "laptopcomputer", machineKey: nil,
+      id: "old-air", name: "Old MacBook Air · \(Brand.name)", symbol: "laptopcomputer", machineKey: nil,
       account: nil, link: .available, online: false, isAsleep: false,
       lastSeenAt: Date().addingTimeInterval(-12 * 24 * 3600), hiddenIdentity: "old-air", detail: nil, projects: [],
-      computerName: "Old MacBook Air", install: "ADE"
+      computerName: "Old MacBook Air", install: Brand.name
     ),
   ]
 
@@ -197,20 +198,38 @@ struct SettingsMachinesPreviewHost: View {
             }
         }
       } else {
-        let sections = settingsMachineSections(machines)
-        ADESettingsPage(title: "Settings") {
-          ADESettingsSection("Connected", hint: "2 of 8 live", trailing: {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sections = settingsMachineSections(SettingsMachineSearch.matches(machines, term: term)) { _ in !term.isEmpty }
+        ADESettingsPage(title: SettingsRoute.machines.title) {
+          SettingsMachineSearch(query: $query)
+          ADESettingsSection("Connected", hint: term.isEmpty ? "2 of 8 live" : nil, trailing: {
             if showsUpdates {
               SettingsMachineUpdateAllButton(machines: sections.connected, origin: Self.updateOrigin)
             }
           }) {
-            ADESettingsRows {
-              ForEach(sections.connected) { row($0) }
+            VStack(spacing: 10) {
+              ForEach(sections.connected) { machine in
+                SettingsMachineCard(
+                  machine: machine,
+                  prominent: machine.isPrimary,
+                  updateOrigin: showsUpdates ? Self.updateOrigin : nil,
+                  onOpenScreens: machine.isLive ? {} : nil,
+                  onDisconnect: {},
+                  onRetry: {}
+                ) {
+                  SettingsMachinePageContent(machine: machine)
+                }
+              }
             }
           }
-          ADESettingsSection("Available") {
+          ADESettingsSection("Ready to connect") {
             ADESettingsRows {
-              ForEach(sections.available) { row($0) }
+              ForEach(sections.available.filter(\.online)) { row($0) }
+            }
+          }
+          ADESettingsSection("Asleep or offline") {
+            ADESettingsRows {
+              ForEach(sections.available.filter { !$0.online }) { row($0) }
               if !sections.older.isEmpty {
                 SettingsMachineOlderGroup(older: sections.older) { row($0) }
               }
@@ -224,7 +243,7 @@ struct SettingsMachinesPreviewHost: View {
             }
           }
         }
-        .navigationTitle("Settings")
+        .navigationTitle(SettingsRoute.machines.title)
       }
   }
 }

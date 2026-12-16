@@ -283,6 +283,61 @@ describe("createAppleStreamRelay forwarding", () => {
     ]);
   });
 
+  it("converges bitrate directly to measured weak-link throughput on recovery and holds raise while another viewer skips", async () => {
+    const applyBitrateCap = vi.fn(async (_args: { laneId: string; bitrateKbps: number }) => {});
+    const { relay, upstream, advance } = harness({
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap,
+    });
+    const slowTicket = relay.issue({ laneId: "lane-a" });
+    const slowSocket = fakeSocket();
+    await relay.attach(slowSocket, { ticket: slowTicket.ticket, token: slowTicket.token });
+    const fastTicket = relay.issue({ laneId: "lane-a" });
+    const fastSocket = fakeSocket();
+    await relay.attach(fastSocket, { ticket: fastTicket.ticket, token: fastTicket.token });
+
+    const ack = (socket: ReturnType<typeof fakeSocket>, n: number) =>
+      socket.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+    // Send config + a 40 KB keyframe + a delta to establish a saturated backlog.
+    const bigKeyframe = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(40_000), true);
+    const bigDelta = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(10_000), false);
+    upstream.push(configRecord);
+    upstream.push(bigKeyframe);
+    upstream.push(bigDelta);
+
+    // Fast viewer acks everything in 20 ms.
+    advance(20);
+    ack(fastSocket, 3);
+    // Slow viewer acks config at 200 ms (anchoring the busy delivery window while
+    // the 40 KB keyframe and 10 KB delta remain queued behind it).
+    advance(180);
+    ack(slowSocket, 1);
+
+    // At 600 ms total (+400 ms), slow viewer exceeds lag budget -> first stall.
+    advance(400);
+    upstream.push(deltaRecord);
+    ack(fastSocket, 4);
+    expect(applyBitrateCap).toHaveBeenLastCalledWith({ laneId: "lane-a", bitrateKbps: 1_500 });
+
+    // Slow viewer finishes receiving the 50 KB queued burst 1,000 ms after the
+    // config ack (~400 kbps link). Recovery aligns the cap directly below 400 kbps
+    // (~260 kbps) in one step instead of stepping 1500 -> 900 -> 540 -> 400.
+    advance(600);
+    ack(slowSocket, 3);
+    const lastCall = applyBitrateCap.mock.calls.at(-1)?.[0];
+    expect(lastCall?.bitrateKbps).toBeGreaterThanOrEqual(200);
+    expect(lastCall?.bitrateKbps).toBeLessThan(400);
+
+    // While slowViewer is STILL skipping (no keyframe resumed it yet), advance past
+    // the 15 s quiet window and ack on fastViewer: the lane's cap must NOT raise.
+    const callsBeforeQuiet = applyBitrateCap.mock.calls.length;
+    advance(20_000);
+    upstream.push(deltaRecord);
+    ack(fastSocket, 5);
+    expect(applyBitrateCap).toHaveBeenCalledTimes(callsBeforeQuiet);
+  });
+
   it("starts capture once for a lane no matter how many viewers attach", async () => {
     const { relay, openSource } = harness();
     for (let index = 0; index < 3; index += 1) {

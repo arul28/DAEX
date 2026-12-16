@@ -139,7 +139,7 @@ struct HubQuickConnectSection: View {
           }
           if targets.count > visibleTargets.count {
             Button {
-              syncService.settingsPresented = true
+              syncService.presentSettings(.machines)
             } label: {
               HStack(spacing: 5) {
                 Text("See all computers")

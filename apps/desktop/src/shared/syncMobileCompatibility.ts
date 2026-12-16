@@ -409,6 +409,9 @@ export const MOBILE_SYNC_OPTIONAL_REMOTE_COMMAND_ACTIONS = [
   "appControl.streamUnsubscribe",
   // A frozen inspect view's tap: one host-side hit-test, no screenshot.
   "appControl.inspectPoint",
+  // Control from the phone: a tap, scroll, text or plain key. Controller-only.
+  // Optional: against an older host the viewer stays watch only.
+  "appControl.input",
   // Apple device environment. Optional in both directions: an older brain
   // simply omits them and the phone's Simulator card says the Mac needs an
   // update, rather than a version mismatch flipping the phone to "limited".

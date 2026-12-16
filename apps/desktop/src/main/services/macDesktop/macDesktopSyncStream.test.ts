@@ -12,12 +12,15 @@ import type {
 } from "../../../shared/types/sync";
 import { encodeVideoRecord } from "../media/videoRecords";
 import {
+  MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS,
   MAC_DESKTOP_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH,
   MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES,
+  MAC_DESKTOP_SYNC_STREAM_RESUME_PENDING_BYTES,
   createMacDesktopSyncStream,
   openLoopbackReader,
   type MacDesktopSyncStreamReader,
 } from "./macDesktopSyncStream";
+import { createH264FrameGate } from "../../../renderer/components/device/h264FrameGate";
 
 const logger = {
   debug: () => {},
@@ -103,6 +106,8 @@ function createHarness(options: {
   reader?: ReturnType<typeof createFakeReader>;
   now?: () => number;
   noteActivity?: (laneId: string) => void;
+  setTimer?: (callback: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
   startStream?: (args: { laneId: string; ownerId: string }) => Promise<{
     url: string;
     width: number | null;
@@ -125,6 +130,8 @@ function createHarness(options: {
     startStream,
     releaseOwner,
     ...(options.noteActivity ? { noteActivity: options.noteActivity } : {}),
+    ...(options.setTimer ? { setTimer: options.setTimer } : {}),
+    ...(options.clearTimer ? { clearTimer: options.clearTimer } : {}),
     subscribeEvents: (listener) => {
       eventListeners.push(listener);
       return () => {
@@ -183,8 +190,20 @@ describe("macDesktopSyncStream", () => {
     expect(sink.records[2]!.timestampUs).toBeGreaterThanOrEqual(sink.records[1]!.timestampUs);
   });
 
-  it("drops frames above the pending limit until the next keyframe arrives", async () => {
-    const harness = createHarness();
+  it("holds frames and keyframes under backpressure until the socket drains below hysteresis", async () => {
+    let clock = 1_000;
+    const timers: Array<() => void> = [];
+    const harness = createHarness({
+      now: () => clock,
+      setTimer: (cb) => {
+        timers.push(cb);
+        return cb;
+      },
+      clearTimer: (handle) => {
+        const index = timers.indexOf(handle as () => void);
+        if (index >= 0) timers.splice(index, 1);
+      },
+    });
     const sink = createSink();
     await harness.stream.subscribe({
       laneId: "lane-1",
@@ -198,25 +217,147 @@ describe("macDesktopSyncStream", () => {
     expect(sink.records.map((record) => record.kind)).toEqual(["config", "frame"]);
 
     sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES + 1);
+    clock += 33;
     harness.reader.push(frameRecord(Buffer.from([2]), false));
+    clock += 33;
     harness.reader.push(frameRecord(Buffer.from([3]), false));
     expect(sink.records).toHaveLength(2);
 
-    // The keyframe is the one record that can restart the reference chain, so
-    // it goes even while the sink is still over the limit.
+    // While the socket is still over the resume threshold, even a keyframe is
+    // held rather than piled onto an already congested shared sync socket.
+    clock += 33;
     harness.reader.push(frameRecord(Buffer.from([4]), true));
-    expect(sink.records).toHaveLength(3);
-    expect(sink.records[2]!.keyframe).toBe(true);
+    expect(sink.records).toHaveLength(2);
 
-    // The limit is re-checked per frame, not latched: once the sink drains, a
-    // P-frame is deliverable again.
+    // Still above the low-water hysteresis mark: control/chat traffic keeps
+    // priority and video stays deferred.
+    sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_RESUME_PENDING_BYTES + 1);
+    clock += 50;
+    timers.shift()?.();
+    expect(sink.records).toHaveLength(2);
+
+    // Once the socket drains below the resume threshold while the deferred
+    // keyframe is still fresh and unbroken, it flushes and P-frames resume.
     sink.setPendingBytes(0);
+    clock += 33;
     harness.reader.push(frameRecord(Buffer.from([5]), false));
     expect(sink.records).toHaveLength(4);
+    expect(sink.records[2]!.keyframe).toBe(true);
+    expect(Buffer.from(sink.records[2]!.data, "base64")).toEqual(Buffer.from([4]));
+    expect(sink.records[3]!.keyframe).toBe(false);
+    expect(Buffer.from(sink.records[3]!.data, "base64")).toEqual(Buffer.from([5]));
     expect(harness.stream.droppedFrameCount("sub-1")).toBe(2);
     // `seq` counts source records: the two dropped frames leave a gap (1 → 4)
     // so a client can hold P-frames until the keyframe that follows it.
     expect(sink.records.map((record) => record.seq)).toEqual([0, 1, 4, 5]);
+  });
+
+  it("coalesces deferred keyframes and never sends orphaned P-frames after a broken GOP", async () => {
+    let clock = 1_000;
+    const timers: Array<() => void> = [];
+    const harness = createHarness({
+      now: () => clock,
+      setTimer: (cb) => {
+        timers.push(cb);
+        return cb;
+      },
+      clearTimer: (handle) => {
+        const index = timers.indexOf(handle as () => void);
+        if (index >= 0) timers.splice(index, 1);
+      },
+    });
+    const sink = createSink();
+    await harness.stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "sub-1",
+      connectionId: "conn-1",
+      sink: sink.sink,
+    });
+
+    const gate = createH264FrameGate();
+    harness.reader.push(configRecord());
+    harness.reader.push(frameRecord(Buffer.from([1]), true));
+    expect(gate.shouldDeliver(true, sink.records[1]!.seq)).toBe(true);
+
+    // Congest the socket and push two keyframes plus a P-frame after the second.
+    sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES + 1);
+    clock += 33;
+    harness.reader.push(frameRecord(Buffer.from([2]), true));
+    clock += 33;
+    harness.reader.push(frameRecord(Buffer.from([3]), true)); // supersedes [2]
+    clock += 33;
+    harness.reader.push(frameRecord(Buffer.from([4]), false)); // breaks [3]'s GOP
+    expect(sink.records).toHaveLength(2);
+
+    // Socket drains: deferred keyframe [3] flushes as a standalone fresh IDR,
+    // but delta [5] from the broken GOP MUST still be dropped until keyframe [6].
+    sink.setPendingBytes(0);
+    clock += 33;
+    harness.reader.push(frameRecord(Buffer.from([5]), false));
+    expect(sink.records).toHaveLength(3);
+    expect(sink.records[2]!.keyframe).toBe(true);
+    expect(Buffer.from(sink.records[2]!.data, "base64")).toEqual(Buffer.from([3]));
+    expect(gate.shouldDeliver(true, sink.records[2]!.seq)).toBe(true);
+
+    // Next fresh keyframe [6] restarts an unbroken chain so [7] is delivered.
+    clock += 33;
+    harness.reader.push(frameRecord(Buffer.from([6]), true));
+    clock += 33;
+    harness.reader.push(frameRecord(Buffer.from([7]), false));
+    expect(sink.records).toHaveLength(5);
+    expect(Buffer.from(sink.records[3]!.data, "base64")).toEqual(Buffer.from([6]));
+    expect(Buffer.from(sink.records[4]!.data, "base64")).toEqual(Buffer.from([7]));
+    expect(gate.shouldDeliver(true, sink.records[3]!.seq)).toBe(true);
+    expect(gate.shouldDeliver(false, sink.records[4]!.seq)).toBe(true);
+    // Dropped: superseded keyframe [2], broken-GOP deltas [4] and [5].
+    expect(harness.stream.droppedFrameCount("sub-1")).toBe(3);
+  });
+
+  it("discards stale deferred keyframes after first frame but preserves initial keyframe on cold start", async () => {
+    let clock = 1_000;
+    const timers: Array<() => void> = [];
+    const harness = createHarness({
+      now: () => clock,
+      setTimer: (cb) => {
+        timers.push(cb);
+        return cb;
+      },
+      clearTimer: (handle) => {
+        const index = timers.indexOf(handle as () => void);
+        if (index >= 0) timers.splice(index, 1);
+      },
+    });
+    const sink = createSink();
+    await harness.stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "sub-1",
+      connectionId: "conn-1",
+      sink: sink.sink,
+    });
+
+    harness.reader.push(configRecord());
+    // Cold start under congestion: initial keyframe is held past the staleness
+    // budget and delivered as soon as the socket drains so the viewer gets a picture.
+    sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES + 1);
+    harness.reader.push(frameRecord(Buffer.from([1]), true));
+    expect(sink.records).toHaveLength(1);
+
+    clock += MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS + 500;
+    sink.setPendingBytes(0);
+    timers.shift()?.();
+    expect(sink.records).toHaveLength(2);
+    expect(Buffer.from(sink.records[1]!.data, "base64")).toEqual(Buffer.from([1]));
+
+    // Once a frame has been delivered, a deferred keyframe that ages past the
+    // freshness cap is discarded rather than sent stale right before a fresh IDR.
+    sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES + 1);
+    clock += 33;
+    harness.reader.push(frameRecord(Buffer.from([2]), true));
+    clock += MAC_DESKTOP_SYNC_STREAM_DEFERRED_KEYFRAME_MAX_AGE_MS + 1;
+    sink.setPendingBytes(0);
+    timers.shift()?.();
+    expect(sink.records).toHaveLength(2);
+    expect(harness.stream.droppedFrameCount("sub-1")).toBe(1);
   });
 
   it("releases the owner and tells the client when it unsubscribes", async () => {
