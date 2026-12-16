@@ -204,7 +204,7 @@ import {
 import { appleRuntimeScore } from "../../../shared/appleRuntimeVersions";
 import { APPLE_RELEASES_FEED_URL, createAppleRuntimeManager, type AppleRuntimeManager } from "./appleRuntimeManager";
 import { createXcodeDerivedData, type XcodeDerivedData } from "./xcodeDerivedData";
-import { readAppleDeviceMarker } from "./appleDeviceMarker";
+import { looksLikeAdeDeviceName, readAppleDeviceMarker } from "./appleDeviceMarker";
 
 import { appleAppOnDevice, appleLaneBuildDerivedDataPath, appleLaneDerivedDataPath, healMovedDerivedData } from "./laneDeviceRelease";
 import {
@@ -4827,12 +4827,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         ? `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. ${why}`
         : `Lane ${runtime?.key ?? ""} owns simulator ${laneDevice.name} (${laneDevice.udid}), which is no longer available. Run device-delete and create one again.`), "environment");
     }
-    const ranked = [...devices].sort((a, b) => {
-      if (a.state === "Booted" && b.state !== "Booted") return -1;
-      if (b.state === "Booted" && a.state !== "Booted") return 1;
+    // No device of its own (a folder outside a lane): never borrow a lane's
+    // simulator (this project's or one DAEX made for another), and an iPhone
+    // beats an already running iPad, so a phone app never opens on a tablet.
+    const owned = new Set(laneDevices.list().map((device) => device.udid));
+    const free = devices.filter((device) => !owned.has(device.udid) && !looksLikeAdeDeviceName(device.name));
+    const ranked = [...(free.length > 0 ? free : devices)].sort((a, b) => {
       const aIphone = /iphone/i.test(a.name) ? 1 : 0;
       const bIphone = /iphone/i.test(b.name) ? 1 : 0;
       if (aIphone !== bIphone) return bIphone - aIphone;
+      if (a.state === "Booted" && b.state !== "Booted") return -1;
+      if (b.state === "Booted" && a.state !== "Booted") return 1;
       const versionDelta = appleRuntimeScore(b.runtime) - appleRuntimeScore(a.runtime);
       if (versionDelta !== 0) return versionDelta;
       return a.name.localeCompare(b.name);
