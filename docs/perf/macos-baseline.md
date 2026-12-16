@@ -4490,6 +4490,13 @@ Drives real `net.createServer` → `createMacDesktopStreamServer` → `createMac
 | `live_mac_desktop_20000kbps_ack` (3 s unthrottled LAN loopback, opt-in `macDesktop.streamAck`) | **28.7** (87/87 ACKs) | **0 ms** / **0 ms** | `30 fps`, uncapped (0 changes) | 0 KiB | **0** |
 | `live_apple_relay_1000kbps` (5 s over 1 Mb/s TCP proxy, real ACKs) | **54.0** (213 records, 60 skipped) | bounded by ACK lag budget | `caps: [1500, 646]` | — (ACK-paced) | **0** |
 
+A repeat after the driver retry and keyframe recovery fixes measured 4,937 ms
+versus 111 ms median control-message delay on the same 1 Mb/s loopback.
+Second-half delivery was 27.6 fps with the legacy queue and 14.4 fps with
+receipts. The slower rate kept the stream current. The 20 Mb/s run held
+28.7 fps without a rate change. The timings measure transport with generated
+records and exclude the physical input, display and decoder.
+
 ### Apple stream pacing (`appleStreamPacing.ts` / `appleStreamRelay.ts`)
 
 Every scenario recorded `undecodable = 0`. CPU hotpath (`browser-simulator-hotpaths.bench.mts`, 3 runs median): `appleStreamPacer30kMs = 2.77 ms` (~0.09 µs/frame), `appleStreamSplit30kMs = 24.62 ms`.

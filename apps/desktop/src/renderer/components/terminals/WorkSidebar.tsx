@@ -71,6 +71,7 @@ import {
   machineRunsKind,
   onlineMacElsewhere,
   remoteDeviceStatus,
+  type OpenedDevice,
 } from "./workToolCatalog";
 import { WORK_TOOL_COMPONENTS, preloadWorkToolPanel, type WorkToolPanelProps } from "./workToolPanels";
 import { CloudToolGate, type WorkToolOpen } from "./cloudToolGate";
@@ -189,6 +190,8 @@ export function WorkSidebar({
   maximized = false,
   onMaximizedChange,
   showOwner = false,
+  openedDevice = null,
+  onOpenedDeviceReplaced,
 }: {
   active?: boolean;
   laneId: string | null;
@@ -219,6 +222,10 @@ export function WorkSidebar({
    * which.
    */
   showOwner?: boolean;
+  /** The device the person opened from a grid tile, on the machine that tile named. */
+  openedDevice?: OpenedDevice | null;
+  /** The person chose a machine in the pane, so `openedDevice` ends. */
+  onOpenedDeviceReplaced?: () => void;
 }) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [selectedMode, setSelectedMode] = useState<LaneDiffMode | null>(null);
@@ -262,6 +269,8 @@ export function WorkSidebar({
     active,
     machines: toolMachines.machines,
     session: activeSession,
+    openedDevice,
+    onOpenedDeviceReplaced,
   });
   const chosenRemote = catalogState.chosenRemote;
   // A device opens even where the chat's machine cannot run it, when another
@@ -746,7 +755,11 @@ export function WorkSidebar({
       chooseUnavailableReason={catalogState.chooseUnavailableReason}
       pendingMachineKey={openTile.kind ? catalogState.pendingMachineKeys[openTile.kind] ?? null : null}
       onChooseMachine={catalogState.chooseDeviceMachine}
-      onAskMachine={handoff.askMachine}
+      onAskMachine={(kind, machine) => {
+        // The pane follows the chat again, so it shows the switch when the agent makes it.
+        onOpenedDeviceReplaced?.();
+        handoff.askMachine(kind, machine);
+      }}
       // A screen's picture keeps its own take-control too; this one also stops the agent at the brain.
       onTakeOver={panelChatSessionId ? takeOverOpenTile : null}
       onHandBack={handoff.handBack}
@@ -770,7 +783,7 @@ export function WorkSidebar({
           pin={runtimePin}
           opened={personOpenedToolRef.current}
           // A device tool's machine: elsewhere, here, or null while this chat's choice is still being read.
-          runsElsewhere={!openTile?.kind ? false : chosenRemote[openTile.kind] ? true : catalogState.choicesKnown ? false : null}
+          runsElsewhere={!openTile?.kind ? false : chosenRemote[openTile.kind] ? true : catalogState.choicesKnown || openedDevice?.kind === openTile.kind ? false : null}
         >
           <ToolPanel {...toolProps} />
         </CloudToolGate>

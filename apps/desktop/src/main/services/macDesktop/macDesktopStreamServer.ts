@@ -104,6 +104,11 @@ export type MacDesktopStreamServerDeps = {
    * remote sync viewer — never on a timer that runs regardless.
    */
   setRate?: (args: { laneId: string; fps: number; bitrateKbps?: number | null }) => void | Promise<void>;
+  /**
+   * Fired after `setRate` is confirmed by the driver and `metrics(laneId)`
+   * reflects the updated confirmed FPS, so callers can emit accurate status.
+   */
+  onRateConfirmed?: (laneId: string) => void;
   /** Fired after the grace period once a lane has no readers left. */
   onZeroClients?: (laneId: string) => void;
   /** Test seam. Defaults to `net.connect`. */
@@ -129,6 +134,8 @@ const KEYFRAME_PROBE_MIN_INTERVAL_MS = 1_000;
 const KEYFRAME_PROBE_UNCAPPED_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
 const KEYFRAME_PROBE_BACKOFF_RESET_MS = 16_000;
 const KEYFRAME_PROBE_TIMEOUT_MS = 3_000;
+/** Backoff steps (ms) when retrying a rejected `stream.setRate` call while target remains unmet. */
+const RATE_RETRY_BACKOFF_MS = [250, 1_000, 5_000, 15_000, 60_000] as const;
 
 type LaneClient = {
   response: ServerResponse;
@@ -196,8 +203,23 @@ type LaneStream = {
   idle: boolean;
   /** Per-remote-subscriber rate caps; the tightest active cap governs the lane. */
   remoteRateCaps: Map<string, { fps: number | null; bitrateKbps: number | null }>;
-  appliedFps: number;
-  appliedBitrateKbps: number | null;
+  /** Last rate confirmed by the driver (used by status metrics and reset checks). */
+  confirmedFps: number;
+  confirmedBitrateKbps: number | null;
+  /** Latest desired target computed by `syncRate`. */
+  desiredFps: number;
+  desiredBitrateKbps: number | null;
+  /** Target currently in flight to `deps.setRate` (serialized to prevent out-of-order overwrites). */
+  inFlightRate: { fps: number; bitrateKbps: number | null; generation: number } | null;
+  /**
+   * True after a `setRate` rejection/timeout because the driver may still apply
+   * the timed-out command late; forces resending the full desired rate (with
+   * explicit `bitrateKbps: 0` when uncapped) until a subsequent call succeeds.
+   */
+  rateStateUnknown: boolean;
+  rateGeneration: number;
+  rateRetryTimer: ReturnType<typeof setTimeout> | null;
+  rateRetryAttempt: number;
   clients: Set<LaneClient>;
   bytesInWindow: number;
   windowStartedAtMs: number;
@@ -234,19 +256,116 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
   /** The bind in flight, so two first starts share one server. */
   let binding: Promise<number> | null = null;
 
-  const applyRate = (lane: LaneStream, fps: number, bitrateKbps?: number): void => {
-    void Promise.resolve(
-      deps.setRate?.({
-        laneId: lane.laneId,
-        fps,
-        ...(bitrateKbps !== undefined ? { bitrateKbps } : {}),
-      }),
-    ).catch((error) => {
+  const clearRateRetry = (lane: LaneStream): void => {
+    if (lane.rateRetryTimer) {
+      clearTimeout(lane.rateRetryTimer);
+      lane.rateRetryTimer = null;
+    }
+  };
+
+  const scheduleRateRetry = (lane: LaneStream): void => {
+    if (lane.rateRetryTimer || disposed || lanes.get(lane.laneId) !== lane) return;
+    const delayMs = RATE_RETRY_BACKOFF_MS[
+      Math.min(lane.rateRetryAttempt, RATE_RETRY_BACKOFF_MS.length - 1)
+    ]!;
+    lane.rateRetryAttempt = Math.min(lane.rateRetryAttempt + 1, RATE_RETRY_BACKOFF_MS.length - 1);
+    lane.rateRetryTimer = setTimeout(() => {
+      lane.rateRetryTimer = null;
+      if (disposed || lanes.get(lane.laneId) !== lane) return;
+      flushDesiredRate(lane);
+    }, delayMs);
+    lane.rateRetryTimer.unref?.();
+  };
+
+  const flushDesiredRate = (lane: LaneStream): void => {
+    if (disposed || lanes.get(lane.laneId) !== lane) return;
+    if (lane.inFlightRate || lane.rateRetryTimer) return;
+    const targetFps = lane.desiredFps;
+    const targetBitrateKbps = lane.desiredBitrateKbps;
+    if (
+      !lane.rateStateUnknown
+      && targetFps === lane.confirmedFps
+      && targetBitrateKbps === lane.confirmedBitrateKbps
+    ) {
+      clearRateRetry(lane);
+      lane.rateRetryAttempt = 0;
+      return;
+    }
+    if (!deps.setRate) {
+      lane.confirmedFps = targetFps;
+      lane.confirmedBitrateKbps = targetBitrateKbps;
+      lane.rateStateUnknown = false;
+      clearRateRetry(lane);
+      lane.rateRetryAttempt = 0;
+      deps.onRateConfirmed?.(lane.laneId);
+      return;
+    }
+    // Omit bitrateKbps when neither confirmed nor desired state has a cap and
+    // driver state is known; send 0 whenever lifting a confirmed cap or
+    // reconciling after a failed/timed-out setRate that may have landed late.
+    const wireBitrateKbps = targetBitrateKbps !== null
+      ? targetBitrateKbps
+      : (lane.confirmedBitrateKbps !== null || lane.rateStateUnknown)
+        ? 0
+        : undefined;
+    clearRateRetry(lane);
+    lane.rateGeneration += 1;
+    const generation = lane.rateGeneration;
+    lane.inFlightRate = { fps: targetFps, bitrateKbps: targetBitrateKbps, generation };
+
+    const onConfirmed = (): void => {
+      if (disposed || lanes.get(lane.laneId) !== lane) return;
+      if (lane.inFlightRate?.generation !== generation) return;
+      lane.inFlightRate = null;
+      lane.confirmedFps = targetFps;
+      lane.confirmedBitrateKbps = targetBitrateKbps;
+      lane.rateStateUnknown = false;
+      lane.rateRetryAttempt = 0;
+      deps.onRateConfirmed?.(lane.laneId);
+      // If a newer desired target arrived while this call was in flight,
+      // apply it immediately in strict order.
+      if (lane.desiredFps !== lane.confirmedFps || lane.desiredBitrateKbps !== lane.confirmedBitrateKbps) {
+        flushDesiredRate(lane);
+      }
+    };
+
+    const onRejected = (error: unknown): void => {
       deps.logger.debug("mac_desktop.stream_set_rate_failed", {
         laneId: lane.laneId,
         error: error instanceof Error ? error.message : String(error),
       });
-    });
+      if (disposed || lanes.get(lane.laneId) !== lane) return;
+      if (lane.inFlightRate?.generation !== generation) return;
+      lane.inFlightRate = null;
+      // A rejected/timed-out write may still have been applied late by the
+      // driver, so mark driver state unknown until a fresh setRate succeeds.
+      lane.rateStateUnknown = true;
+      // If a newer target replaced the failed one while in flight, reconcile
+      // with the full desired target right away; otherwise retry with backoff.
+      if (lane.desiredFps !== targetFps || lane.desiredBitrateKbps !== targetBitrateKbps) {
+        lane.rateRetryAttempt = 0;
+        flushDesiredRate(lane);
+      } else {
+        scheduleRateRetry(lane);
+      }
+    };
+
+    let result: unknown;
+    try {
+      result = deps.setRate({
+        laneId: lane.laneId,
+        fps: targetFps,
+        ...(wireBitrateKbps !== undefined ? { bitrateKbps: wireBitrateKbps } : {}),
+      });
+    } catch (error) {
+      onRejected(error);
+      return;
+    }
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      void (result as PromiseLike<unknown>).then(onConfirmed, onRejected);
+    } else {
+      onConfirmed();
+    }
   };
 
   const syncRate = (lane: LaneStream): void => {
@@ -270,18 +389,14 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
       }
     }
     targetFps = clampFps(targetFps, lane.idle ? lane.idleFps : lane.activeFps);
-    if (targetFps === lane.appliedFps && targetBitrateKbps === lane.appliedBitrateKbps) return;
-    const hadBitrateCap = lane.appliedBitrateKbps !== null;
-    lane.appliedFps = targetFps;
-    lane.appliedBitrateKbps = targetBitrateKbps;
-    // Omit bitrateKbps when neither old nor new state has a cap so local idle
-    // transitions stay identical to before; send 0 once when lifting a cap.
-    const wireBitrateKbps = targetBitrateKbps !== null
-      ? targetBitrateKbps
-      : hadBitrateCap
-        ? 0
-        : undefined;
-    applyRate(lane, targetFps, wireBitrateKbps);
+    const targetChanged = targetFps !== lane.desiredFps || targetBitrateKbps !== lane.desiredBitrateKbps;
+    lane.desiredFps = targetFps;
+    lane.desiredBitrateKbps = targetBitrateKbps;
+    if (targetChanged) {
+      clearRateRetry(lane);
+      lane.rateRetryAttempt = 0;
+    }
+    flushDesiredRate(lane);
   };
 
   const scheduleIdleDrop = (lane: LaneStream): void => {
@@ -546,7 +661,7 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
     laneId: lane.laneId,
     running: true,
     clients: lane.clients.size,
-    fps: lane.appliedFps,
+    fps: lane.confirmedFps,
     idleFps: lane.idleFps,
     idle: lane.idle,
     bitrateKbps: lane.bitrateKbps,
@@ -572,6 +687,8 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
     if (!lane) return false;
     lanes.delete(laneId);
     lane.remoteRateCaps.clear();
+    clearRateRetry(lane);
+    lane.inFlightRate = null;
     closeKeyframeProbe(lane);
     if (lane.graceTimer) clearTimeout(lane.graceTimer);
     if (lane.idleTimer) clearTimeout(lane.idleTimer);
@@ -615,8 +732,15 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
         idleFps: clampFps(args.idleFps, MAC_DESKTOP_IDLE_FPS),
         idle: false,
         remoteRateCaps: new Map(),
-        appliedFps: activeFps,
-        appliedBitrateKbps: null,
+        confirmedFps: activeFps,
+        confirmedBitrateKbps: null,
+        desiredFps: activeFps,
+        desiredBitrateKbps: null,
+        inFlightRate: null,
+        rateStateUnknown: false,
+        rateGeneration: 0,
+        rateRetryTimer: null,
+        rateRetryAttempt: 0,
         clients: new Set(),
         bytesInWindow: 0,
         windowStartedAtMs: now(),

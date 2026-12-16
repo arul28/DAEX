@@ -23,6 +23,7 @@ import type { PressUndo } from "../../lib/pressActivation";
 import { SessionSurface, WorkViewArea } from "./WorkViewArea";
 import { WorkGridView } from "./WorkGridView";
 import { WorkGridPaneToolContext, WorkGridTile, type OpenWorkGridTool } from "./WorkGridTile";
+import { toolDeviceKind, type OpenedDevice } from "./workToolCatalog";
 import { WorkFocusGridEmpty, WorkFocusRoster } from "./WorkFocusGrid";
 import { useWorkFocusGrid } from "./useWorkFocusGrid";
 import { WorkLiveCornerCard } from "../work/WorkLiveCornerCard";
@@ -1760,38 +1761,61 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   const [gridToolRequest, setGridToolRequest] = useState<{
     sessionId: string;
     tool: WorkSidebarTab;
-    machineKey: string | null;
+    chatMachineKey: string | null;
     fromSessionId: string | null;
   } | null>(null);
+  // The device that the tile named, which can be on another machine than its
+  // chat (`chatMachineKey`). It goes when the pane shows another tool or chat,
+  // or when the person picks a machine in the pane.
+  const [gridDevice, setGridDevice] = useState<(OpenedDevice & {
+    sessionId: string;
+    chatMachineKey: string | null;
+  }) | null>(null);
   const activeWorkMachineKey = effectiveRuntimeBinding(activeWorkSessionRuntimePin, projectBinding)?.key ?? null;
   const gridToolSessionGone = gridToolRequest != null && !work.sessionsById.has(gridToolRequest.sessionId);
   useEffect(() => {
     if (!gridToolRequest) return;
     const openId = activeWorkSession?.id ?? null;
     if (openId === gridToolRequest.sessionId) {
+      if (activeWorkMachineKey === gridToolRequest.chatMachineKey) setWorkSidebarTool(gridToolRequest.tool);
       setGridToolRequest(null);
-      if (activeWorkMachineKey === gridToolRequest.machineKey) setWorkSidebarTool(gridToolRequest.tool);
     } else if (gridToolSessionGone || openId !== gridToolRequest.fromSessionId) {
       setGridToolRequest(null);
     }
   }, [activeWorkMachineKey, activeWorkSession?.id, gridToolRequest, gridToolSessionGone, setWorkSidebarTool]);
-  const openGridTool = useLatestCallback<OpenWorkGridTool>((session, tool) => {
+  const openedGridDevice = gridDevice
+    && gridDevice.sessionId === activeWorkSession?.id
+    && gridDevice.chatMachineKey === activeWorkMachineKey
+    ? gridDevice
+    : null;
+  const workSidebarDeviceKind = toolDeviceKind(workSidebarTool);
+  useEffect(() => {
+    if (!gridDevice || gridToolRequest) return;
+    if (!openedGridDevice || gridDevice.kind !== workSidebarDeviceKind) setGridDevice(null);
+  }, [gridDevice, gridToolRequest, openedGridDevice, workSidebarDeviceKind]);
+  const clearGridDevice = useCallback(() => setGridDevice(null), []);
+  const openGridTool = useLatestCallback<OpenWorkGridTool>((session, tool, use) => {
     const pin = focusGridMode ? resolveFocusPin(session) : resolveSessionRuntimePin(session);
     // The Focus grid has no tools pane: the chat opens in the normal view.
     if (focusGridMode) openFocusChatInWork(session.id);
     else work.setActiveItemId(session.id);
+    const chatMachineKey = effectiveRuntimeBinding(pin, projectBinding)?.key ?? null;
+    const kind = toolDeviceKind(tool);
+    setGridDevice(kind ? { sessionId: session.id, chatMachineKey, kind, use } : null);
     setGridToolRequest({
       sessionId: session.id,
       tool,
-      machineKey: effectiveRuntimeBinding(pin, projectBinding)?.key ?? null,
+      chatMachineKey,
       fromSessionId: activeWorkSession?.id ?? null,
     });
   });
   const visibleGridTool = work.workSidebarOpen ? workSidebarTool : null;
   const activeWorkSessionId = activeWorkSession?.id ?? null;
   const gridPaneTool = useMemo(
-    () => (activeWorkSessionId && visibleGridTool ? { sessionId: activeWorkSessionId, tool: visibleGridTool } : null),
-    [activeWorkSessionId, visibleGridTool],
+    () => (activeWorkSessionId && visibleGridTool
+      ? { sessionId: activeWorkSessionId, tool: visibleGridTool, openedDevice: openedGridDevice }
+      : null),
+    [activeWorkSessionId, openedGridDevice, visibleGridTool],
   );
 
   const toggleWorkSidebar = useLatestCallback(() => {
@@ -2270,6 +2294,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
                   maximized={workToolsMaximized}
                   onMaximizedChange={setWorkToolsMaximized}
                   showOwner={Boolean(activeWorkSession && findGridSetForSession(work.gridSets, activeWorkSession.id))}
+                  openedDevice={openedGridDevice}
+                  onOpenedDeviceReplaced={clearGridDevice}
                 />
               </motion.div>
             ) : null}
@@ -2312,6 +2338,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       workToolsMaximized,
       workViewArea,
       gridPaneTool,
+      openedGridDevice,
+      clearGridDevice,
       activeLaneDeleteProgress,
       openAppleTool,
       openAndroidTool,

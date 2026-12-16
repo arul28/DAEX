@@ -439,7 +439,7 @@ async function runAppleStreams(
       },
       now: () => clock.nowMs,
       bitrateCapKbps: () => 2_500,
-      applyBitrateCap: async ({ bitrateKbps }) => { caps.push(bitrateKbps); encoderKbps = bitrateKbps; forceKf = true; },
+      applyBitrateCap: ({ bitrateKbps }) => { caps.push(bitrateKbps); encoderKbps = bitrateKbps; forceKf = true; },
     });
     return {
       relay,

@@ -159,6 +159,8 @@ final class AppControlInputController: ObservableObject {
     }, onFailure: { [weak self] error in
       self?.queue.cancelAll()
       self?.refused(error)
+    }, onOverflow: { [weak self] _ in
+      self?.notice = "The connection fell behind. Unsent input was dropped."
     })
   }
 

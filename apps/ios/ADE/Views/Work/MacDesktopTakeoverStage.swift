@@ -243,6 +243,17 @@ final class MacDesktopTakeoverInput: ObservableObject {
 
   // MARK: Keys
 
+  /// A call is in flight or input is waiting.
+  var isBusy: Bool { sender?.isBusy ?? false }
+
+  /// A held key's repeat. Skipped while an earlier call is in flight or
+  /// waiting, so a slow link never builds a trail of repeats that keeps
+  /// acting after the finger lifts. The first press always goes (`key`).
+  func repeatKey(_ name: String, extra: [String] = []) {
+    guard !isBusy else { return }
+    send(.key(name, modifiers: extra))
+  }
+
   /// One key with the latched modifiers, which then let go.
   func key(_ name: String, extra: [String] = []) {
     var modifiers = MacDesktopModifierKey.allCases.filter { latched.contains($0) }.map(\.rawValue)
@@ -599,6 +610,10 @@ struct MacDesktopTakeoverStage: View {
       releaseNow()
       return .handled
     }
+    // A held key's repeat waits for nothing: while earlier input is still
+    // going out it is skipped, so a slow link does not keep acting after
+    // the key comes up. The first press always goes.
+    if press.phase == .repeat, input.isBusy { return .handled }
     var modifiers: [String] = []
     if press.modifiers.contains(.command) { modifiers.append("cmd") }
     if press.modifiers.contains(.shift) { modifiers.append("shift") }

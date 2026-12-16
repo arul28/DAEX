@@ -4083,16 +4083,43 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
   }
 
+  function releaseScreenStreams(peer: PeerState): void {
+    // Every Mac Desktop viewer this socket owned is gone. The release stops
+    // the encoder when the set empties, same as a closing chat.
+    peer.macDesktopStreamAckHandlers.clear();
+    macDesktopSyncStream?.releaseConnection(peer.macDesktopConnectionId);
+    // Same for App Control viewers on this socket.
+    args.appControlSyncStream?.releaseConnection(peer.macDesktopConnectionId);
+    // Commands this socket sent to other projects subscribed on those
+    // projects' streams; release it in every booted project scope too.
+    try {
+      args.remoteCommandExecutor?.releaseStreamConnection?.(peer.macDesktopConnectionId);
+    } catch (error) {
+      args.logger.warn("sync_host.release_stream_connection_failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    // A socket that was driving a lane's display gives the input lease back
+    // now rather than at the TTL. Fire and forget: the lease's own deadline
+    // is still the guarantee, and a return that loses a race with a new
+    // controller simply does not match. The command service holds this
+    // bookkeeping because the derived holder id never leaves the brain.
+    // Optional call because an embedding may inject a service built before
+    // this method existed; the TTL still covers that host.
+    remoteCommandService.releaseMacDesktopConnection?.(peer.macDesktopConnectionId);
+  }
+
   function registerPeer(
     ws: WebSocket,
     remoteAddress: string | null,
     remotePort: number | null,
     transportOrigin: SyncTransportOrigin,
+    desktopStreams?: SyncPeerHandoffSnapshot["desktopStreams"],
   ): PeerState {
     const peer: PeerState = {
       ws,
-      macDesktopConnectionId: randomUUID(),
-      macDesktopStreamAckHandlers: new Map(),
+      macDesktopConnectionId: desktopStreams?.connectionId ?? randomUUID(),
+      macDesktopStreamAckHandlers: desktopStreams?.ackHandlers ?? new Map(),
       lifecycleGeneration: 0,
       metadata: null,
       negotiatedCompression: null,
@@ -4283,29 +4310,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       peers.delete(peer);
       // The grant refresh runs only while a guest is connected.
       laneShareGuestSocketClosed(peer);
-      // Every Mac Desktop viewer this socket owned is gone. The release stops
-      // the encoder when the set empties, same as a closing chat.
-      peer.macDesktopStreamAckHandlers.clear();
-      macDesktopSyncStream?.releaseConnection(peer.macDesktopConnectionId);
-      // Same for App Control viewers on this socket.
-      args.appControlSyncStream?.releaseConnection(peer.macDesktopConnectionId);
-      // Commands this socket sent to other projects subscribed on those
-      // projects' streams; release it in every booted project scope too.
-      try {
-        args.remoteCommandExecutor?.releaseStreamConnection?.(peer.macDesktopConnectionId);
-      } catch (error) {
-        args.logger.warn("sync_host.release_stream_connection_failed", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      // A socket that was driving a lane's display gives the input lease back
-      // now rather than at the TTL. Fire and forget: the lease's own deadline
-      // is still the guarantee, and a return that loses a race with a new
-      // controller simply does not match. The command service holds this
-      // bookkeeping because the derived holder id never leaves the brain.
-      // Optional call because an embedding may inject a service built before
-      // this method existed; the TTL still covers that host.
-      remoteCommandService.releaseMacDesktopConnection?.(peer.macDesktopConnectionId);
+      releaseScreenStreams(peer);
       if (peer.rosterSubscribed) rosterFanout.peerRemoved();
       terminalStreams.releasePeer(peer);
       pairedChannelService.closePeer(peer.ws, "Sync socket closed.", false);
@@ -4464,6 +4469,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         sanitizeRemoteAddress(snapshot.remoteAddress),
         snapshot.remotePort,
         snapshot.transportOrigin ?? "direct",
+        snapshot.desktopStreams,
       );
       if (snapshot.metadata && snapshot.authKind) {
         const pairingRecord = isRecordBackedSyncAuthKind(snapshot.authKind) && snapshot.pairedDeviceId
@@ -10608,6 +10614,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           peer.relayAuthorization = null;
           peer.envelopeChunks.reset();
           detachSocketForHandoff(peer.ws);
+          // For a parked socket the next host has no close handler yet.
+          // Adoption removes this temporary listener before registering its own.
+          peer.ws.once("close", () => releaseScreenStreams(peer));
           // No new terminal input can enter after listener detachment. Drain
           // the dedicated synchronous-input queue before exporting receipts so
           // a write and its dedupe record move to the next host atomically.
@@ -10654,6 +10663,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
           const handedOffChatSessionIds = new Set(chatSubscriptions.map(({ sessionId }) => sessionId));
           snapshots.push({
             ws: peer.ws,
+            desktopStreams: {
+              connectionId: peer.macDesktopConnectionId,
+              ackHandlers: peer.macDesktopStreamAckHandlers,
+            },
             remoteAddress: peer.remoteAddress,
             remotePort: peer.remotePort,
             transportOrigin: peer.transportOrigin,

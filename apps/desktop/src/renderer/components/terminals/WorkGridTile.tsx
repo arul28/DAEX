@@ -8,6 +8,7 @@ import { useAppStore, type WorkSidebarTab } from "../../state/appStore";
 import { getMacDesktopFrame, subscribeMacDesktopFrame, type MacDesktopFrame } from "../chat/macDesktopFrameStore";
 import { macDesktopStatusKey, useMacDesktopStatusEntry } from "../chat/macDesktopStatusStore";
 import { sessionToolUseLabel, ToolGlyph, toolTab } from "./SessionToolUseMarks";
+import { toolDeviceKind, type OpenedDevice } from "./workToolCatalog";
 import { desktopToolProductName, hostDesktopTool, isDesktopWorkTool } from "./workTools";
 
 /**
@@ -24,16 +25,45 @@ import { desktopToolProductName, hostDesktopTool, isDesktopWorkTool } from "./wo
  * tile with no screen draws no strip.
  */
 
-/** Opens `tool` for this session, beside its chat. */
-export type OpenWorkGridTool = (session: TerminalSessionSummary, tool: WorkSidebarTab) => void;
+/**
+ * Opens `tool` for this session, beside its chat, on the machine that `use`
+ * names. A null `use` is the lane's own desktop, on the chat's own machine.
+ */
+export type OpenWorkGridTool = (session: TerminalSessionSummary, tool: WorkSidebarTab, use: SessionToolUse | null) => void;
 
 /**
  * The tool that the pane beside the grid shows, and the session it shows it
  * for. A context, so that a change renders the strips and not the grid with
  * every chat in it. Null while the pane is closed, and in the Focus grid,
- * which has no pane.
+ * which has no pane. `openedDevice` names the machine while the pane shows a
+ * device that a tile opened; else the pane's own choice decides the machine.
  */
-export const WorkGridPaneToolContext = createContext<{ sessionId: string; tool: WorkSidebarTab } | null>(null);
+export const WorkGridPaneToolContext = createContext<{
+  sessionId: string;
+  tool: WorkSidebarTab;
+  openedDevice: OpenedDevice | null;
+} | null>(null);
+
+type TileScreen = { use: SessionToolUse; tab: WorkSidebarTab };
+
+/**
+ * The screen that the pane shows now, so its button is not drawn. When two
+ * machines have the tool and the pane's machine is not known, that is none:
+ * a button too many is better than a screen that cannot be opened.
+ */
+function screenInPane(
+  screens: readonly TileScreen[],
+  pane: { tool: WorkSidebarTab; openedDevice: OpenedDevice | null } | null,
+): TileScreen | null {
+  if (!pane) return null;
+  const opened = pane.openedDevice;
+  if (opened) {
+    return screens.find(({ use, tab }) => toolDeviceKind(tab) === opened.kind
+      && (use.machineKey ?? null) === (opened.use?.machineKey ?? null)) ?? null;
+  }
+  const same = screens.filter(({ tab }) => tab === pane.tool);
+  return same.length === 1 ? same[0]! : null;
+}
 
 /**
  * The stored picture changes four times a second while a desktop pane plays.
@@ -99,7 +129,7 @@ function TileScreens({
   onOpenTool: OpenWorkGridTool;
 }) {
   const paneTool = useContext(WorkGridPaneToolContext);
-  const visibleTool = paneTool?.sessionId === session.id ? paneTool.tool : null;
+  const pane = paneTool?.sessionId === session.id ? paneTool : null;
   // Two machines can have a lane with the same id, so the picture is asked for
   // by lane and machine. An unknown machine proves nothing and gets none. A
   // parked page follows no pictures.
@@ -114,15 +144,20 @@ function TileScreens({
   )?.status;
   const screens = liveSessionToolUse(session.toolUse, session).flatMap((use) => {
     const tab = toolTab(use);
-    return tab ? [{ use, tab }] : [];
+    // The pane's browser is never another machine's, so that use has no button.
+    return tab && (!use.machineKey || toolDeviceKind(tab)) ? [{ use, tab }] : [];
   });
   // The picture is of the lane's own desktop, so a desktop on another machine
   // never takes it.
   const ownDesktop = screens.find(({ use }) => use.tool === "desktop" && !use.machineKey);
-  const shown = screens.filter(({ tab }) => tab !== visibleTool);
+  const inPane = screenInPane(screens, pane);
+  const shown = screens.filter((screen) => screen !== inPane);
+  // With no `ownDesktop`, a desktop in `screens` is on another machine.
+  const ownDesktopInPane = pane != null && isDesktopWorkTool(pane.tool)
+    && (pane.openedDevice ? !pane.openedDevice.use?.machineKey : !screens.some(({ tab }) => isDesktopWorkTool(tab)));
   const title = primarySessionLabel(session);
   // The lane's desktop when this session does not use it now: its last picture.
-  const pictureOnly = picture && desktop?.display && !ownDesktop && !isDesktopWorkTool(visibleTool)
+  const pictureOnly = picture && desktop?.display && !ownDesktop && !ownDesktopInPane
     ? { picture, platform: desktop.platform, tab: hostDesktopTool({ hostPlatform: desktop.platform }) }
     : null;
   if (!shown.length && !pictureOnly) return null;
@@ -136,7 +171,7 @@ function TileScreens({
           picture={use === ownDesktop?.use ? picture : null}
           inUse
           chatTitle={title}
-          onOpen={() => onOpenTool(session, tab)}
+          onOpen={() => onOpenTool(session, tab, use)}
         />
       ))}
       {pictureOnly ? (
@@ -146,7 +181,7 @@ function TileScreens({
           picture={pictureOnly.picture}
           inUse={false}
           chatTitle={title}
-          onOpen={() => onOpenTool(session, pictureOnly.tab)}
+          onOpen={() => onOpenTool(session, pictureOnly.tab, null)}
         />
       ) : null}
     </div>

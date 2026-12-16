@@ -474,6 +474,97 @@ describe("macDesktopStreamServer", () => {
     await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(0));
   });
 
+  it("keeps rejected bitrate resets pending with retry, reconciles timed-out caps with explicit reset, serializes async setRate, and fires onRateConfirmed after state updates", async () => {
+    const upstream = await startUpstream(driverConfigRecord("avc1.640032"));
+    cleanups.push(upstream.close);
+    const calls: Array<{ fps: number; bitrateKbps?: number | null }> = [];
+    const confirmedEvents: number[] = [];
+    let rejectNextReset = false;
+    let rejectFirstCap = false;
+    let deferredFirst: { resolve: () => void; reject: (err: Error) => void } | null = null;
+    let holdFirstCap = false;
+    const server = createMacDesktopStreamServer({
+      logger,
+      setRate: ({ fps, bitrateKbps }) => {
+        calls.push({ fps, ...(bitrateKbps !== undefined ? { bitrateKbps } : {}) });
+        if (holdFirstCap && bitrateKbps === 520) {
+          holdFirstCap = false;
+          return new Promise<void>((resolve, reject) => { deferredFirst = { resolve, reject }; });
+        }
+        if (rejectFirstCap && bitrateKbps === 400) {
+          rejectFirstCap = false;
+          return new Promise<void>((resolve, reject) => { deferredFirst = { resolve, reject }; });
+        }
+        if (rejectNextReset && bitrateKbps === 0) {
+          rejectNextReset = false;
+          return Promise.reject(new Error("driver busy"));
+        }
+        return Promise.resolve();
+      },
+      onRateConfirmed: (laneId) => {
+        confirmedEvents.push(server.metrics(laneId)?.fps ?? -1);
+      },
+    });
+    cleanups.push(() => server.dispose());
+    const transport = await server.start({ laneId: "lane-1", sourcePort: upstream.port, fps: 30, idleFps: 2 });
+
+    // Attach 1 remote viewer; hold the async 520k cap in flight while an uncapped
+    // local viewer attaches so the server must apply the reset strictly after cap settles.
+    const remoteAbort = new AbortController();
+    const remoteResp = await fetch(transport.url, { signal: remoteAbort.signal });
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(1));
+    holdFirstCap = true;
+    server.setRemoteRateCap("lane-1", "viewer-a", { fps: 15, bitrateKbps: 520 });
+    expect(calls).toEqual([{ fps: 15, bitrateKbps: 520 }]);
+    // Unconfirmed async cap must not overwrite confirmed status fps yet.
+    expect(server.metrics("lane-1")?.fps).toBe(30);
+    expect(confirmedEvents).toEqual([]);
+
+    const localAbort = new AbortController();
+    const localResp = await fetch(transport.url, { signal: localAbort.signal });
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(2));
+    // Reset waits in order until the in-flight 520k call settles; then fails once.
+    expect(calls).toHaveLength(1);
+    rejectNextReset = true;
+    deferredFirst!.resolve();
+
+    // After 520k confirms (15 fps) and reset rejects, confirmed fps remains 15,
+    // and automatic retry re-sends `{ fps: 30, bitrateKbps: 0 }` and confirms 30 fps.
+    await vi.waitFor(() => expect(calls).toEqual([
+      { fps: 15, bitrateKbps: 520 },
+      { fps: 30, bitrateKbps: 0 },
+    ]));
+    expect(server.metrics("lane-1")?.fps).toBe(15);
+    expect(confirmedEvents).toEqual([15]);
+
+    await vi.waitFor(() => expect(calls).toEqual([
+      { fps: 15, bitrateKbps: 520 },
+      { fps: 30, bitrateKbps: 0 },
+      { fps: 30, bitrateKbps: 0 },
+    ]), { timeout: 2_000 });
+    expect(server.metrics("lane-1")?.fps).toBe(30);
+    expect(confirmedEvents).toEqual([15, 30]);
+
+    // Timeout/rejection on an in-flight cap after desired already reset to uncapped
+    // (30/null == confirmed 30/null): must still mark driver state unknown and
+    // reconcile with explicit `{ fps: 30, bitrateKbps: 0 }`.
+    server.setRemoteRateCap("lane-1", "viewer-a", null);
+    localAbort.abort();
+    await localResp.body?.cancel().catch(() => {});
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(1));
+    rejectFirstCap = true;
+    server.setRemoteRateCap("lane-1", "viewer-a", { fps: 12, bitrateKbps: 400 });
+    expect(calls.at(-1)).toEqual({ fps: 12, bitrateKbps: 400 });
+    server.setRemoteRateCap("lane-1", "viewer-a", null); // desired back to 30 / null while 400k in flight
+    deferredFirst!.reject(new Error("timeout"));
+    await vi.waitFor(() => expect(calls.at(-1)).toEqual({ fps: 30, bitrateKbps: 0 }));
+    await vi.waitFor(() => expect(confirmedEvents).toEqual([15, 30, 30]));
+
+    remoteAbort.abort();
+    await remoteResp.body?.cancel().catch(() => {});
+    await vi.waitFor(() => expect(server.clientCount("lane-1")).toBe(0));
+  });
+
   it("stops reporting a lane once it is stopped", async () => {
     const upstream = await startUpstream(Buffer.from([1]));
     cleanups.push(upstream.close);

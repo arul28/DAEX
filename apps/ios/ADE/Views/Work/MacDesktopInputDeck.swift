@@ -118,7 +118,7 @@ struct MacDesktopInputDeck: View {
           .frame(width: 1, height: 22)
           .padding(.horizontal, 2)
         ForEach(MacDesktopDeckKey.row) { key in
-          MacDesktopKeyButton(key: key) { input.key(key.key) }
+          MacDesktopKeyButton(key: key, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
         }
       }
       .padding(.vertical, 1)
@@ -293,6 +293,8 @@ private struct MacDesktopDotField: View {
 private struct MacDesktopKeyButton: View {
   let key: MacDesktopDeckKey
   let action: () -> Void
+  /// Each repeat while held; skips while earlier input is still going out.
+  let repeatAction: () -> Void
 
   @State private var pressed = false
   @State private var repeater: Task<Void, Never>?
@@ -323,7 +325,7 @@ private struct MacDesktopKeyButton: View {
           repeater = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(420))
             while !Task.isCancelled {
-              action()
+              repeatAction()
               try? await Task.sleep(for: .milliseconds(75))
             }
           }

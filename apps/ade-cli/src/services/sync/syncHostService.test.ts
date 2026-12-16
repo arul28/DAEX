@@ -9222,20 +9222,22 @@ describe("sync host reliability guards", () => {
     }
   });
 
-  it("routes macDesktop.streamAck in O(1) via the peer sink callback without blocking behind commands or leaking across peers", async () => {
+  it("routes desktop acknowledgements across project handoff without blocking behind commands or leaking across peers", async () => {
     const { projectRoot, cleanup } = createTempProjectRoot();
     const receivedAcks: Array<{ subscriptionId: string; ackId: number }> = [];
     let releaseBlockedCommand!: () => void;
     const blockedCommand = new Promise<void>((resolve) => {
       releaseBlockedCommand = resolve;
     });
+    let streamConnection: string | undefined;
     const unregisters: Array<() => void> = [];
-    const execute = vi.fn(async (payload: { action?: string }, context?: { macDesktopStream?: { registerAckHandler?: (subId: string, handler: (ackId: number) => boolean) => () => void } }) => {
+    const execute = vi.fn(async (payload: { action?: string }, context?: { macDesktopStream?: { connectionId: string; registerAckHandler?: (subId: string, handler: (ackId: number) => boolean) => () => void } }) => {
       if (payload.action === "lanes.list") {
         await blockedCommand;
         return [];
       }
       if (payload.action === "macDesktop.streamSubscribe") {
+        streamConnection = context?.macDesktopStream?.connectionId;
         const unregister = context?.macDesktopStream?.registerAckHandler?.("sub-fast", (ackId) => {
           receivedAcks.push({ subscriptionId: "sub-fast", ackId });
           return true;
@@ -9245,16 +9247,21 @@ describe("sync host reliability guards", () => {
       }
       return { ok: true };
     });
-    const host = createReliabilityHost(projectRoot, {
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    const releaseConnection = vi.fn();
+    const makeHost = (projectId: string) => createReliabilityHost(projectRoot, {
+      projectId,
+      sharedListener: listener,
       messageTimeoutMs: 5_000,
       macDesktopService: {} as never,
       macDesktopSyncStream: {
         subscribe: vi.fn(),
         unsubscribe: vi.fn(() => ({ ok: true })),
-        releaseConnection: vi.fn(),
+        releaseConnection,
       } as never,
       remoteCommandExecutor: { execute },
     });
+    let host = makeHost("project-1");
     let ownerPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
     let otherPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
     try {
@@ -9277,6 +9284,14 @@ describe("sync host reliability guards", () => {
       }));
       await waitForEnvelope(ownerPeer.envelopes, "command_result", "sub-1");
       expect(unregisters).toHaveLength(1);
+
+      // Another project takes ownership of both live sockets. The subscription
+      // and its original cleanup must keep working without a new subscribe.
+      await host.dispose();
+      host = makeHost("project-3");
+      expect(await host.waitUntilListening()).toBe(port);
+      await vi.waitFor(() => expect(host.getPeerStates()).toHaveLength(2));
+      expect(releaseConnection).not.toHaveBeenCalled();
 
       // Block ownerPeer's command queue with a slow command, then send a streamAck.
       ownerPeer.ws.send(encodeSyncEnvelope({
@@ -9316,11 +9331,15 @@ describe("sync host reliability guards", () => {
       expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 42 }]);
       // ACK envelopes never invoked remoteCommandExecutor.execute.
       expect(execute).toHaveBeenCalledTimes(2);
+      ownerPeer.ws.close();
+      await vi.waitFor(() => expect(releaseConnection).toHaveBeenCalledWith(streamConnection));
+      expect(releaseConnection).toHaveBeenCalledTimes(1);
     } finally {
       releaseBlockedCommand();
       ownerPeer?.ws.close();
       otherPeer?.ws.close();
       await host.dispose();
+      await listener.close();
       cleanup();
     }
   });

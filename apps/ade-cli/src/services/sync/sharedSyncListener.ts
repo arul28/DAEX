@@ -104,6 +104,12 @@ export type SharedSyncListenerConnectionHandler = (connection: SharedSyncListene
  */
 export type SyncPeerHandoffSnapshot = {
   ws: WebSocket;
+  /** Local only. Shared fan-outs keep sending on this exact socket while
+   * the project host changes. Carry the live map so unregister still works. */
+  desktopStreams?: {
+    connectionId: string;
+    ackHandlers: Map<string, (ackId: number) => boolean>;
+  };
   remoteAddress: string | null;
   remotePort: number | null;
   transportOrigin: SyncTransportOrigin;

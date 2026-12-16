@@ -6,7 +6,7 @@ import { useRemoteWorkPinResolver } from "../../lib/remoteWorkPins";
 import { setChatDeviceSource, useChatDeviceSources } from "./chatDeviceSources";
 import { cleanUpRemoteWork } from "./remoteWorkCleanup";
 import type { ToolMachine } from "./useToolMachines";
-import { currentRemoteDeviceMachines, leftoverMachines, newestDeviceUseAt } from "./workToolCatalog";
+import { currentRemoteDeviceMachines, leftoverMachines, newestDeviceUseAt, openedDeviceMachine, type OpenedDevice } from "./workToolCatalog";
 
 /** One switch slot: the chat's machine, the chat, and the device kind. */
 function pendingSlotOf(pinKey: string | null, sessionId: string | null | undefined, kind: DeviceKind | ""): string {
@@ -36,8 +36,12 @@ export function useWorkToolCatalogState(args: {
   active: boolean;
   machines: readonly ToolMachine[];
   session: TerminalSessionSummary | null;
+  /** The device the person opened from a grid tile: shown over every choice below. */
+  openedDevice: OpenedDevice | null;
+  /** The person picked a machine here, so the opened device no longer applies. */
+  onOpenedDeviceReplaced?: () => void;
 }) {
-  const { sessionId, chatPin, active, machines, session } = args;
+  const { sessionId, chatPin, active, machines, session, openedDevice, onOpenedDeviceReplaced } = args;
   const deviceSources = useChatDeviceSources(sessionId, chatPin, active);
   const chatPinKey = chatPin?.key ?? null;
   const chatPinRef = useRef(chatPin);
@@ -65,13 +69,27 @@ export function useWorkToolCatalogState(args: {
   const chosenRemote = useMemo(() => {
     const out = currentRemoteDeviceMachines(deviceSources.sources, machines, activeRemoteUses, pickedHere);
     for (const [kind, pick] of Object.entries(unkeptCloudPicks) as Array<[DeviceKind, ToolMachine]>) out[kind] = pick;
-    if (!viewOnly) return out;
-    for (const [kind, pick] of Object.entries(viewPicks) as Array<[DeviceKind, ToolMachine]>) {
-      if (pick.isChat) delete out[kind];
-      else if (deviceKindRunsOnPlatform(kind, pick.platform)) out[kind] = pick;
+    if (viewOnly) {
+      for (const [kind, pick] of Object.entries(viewPicks) as Array<[DeviceKind, ToolMachine]>) {
+        if (pick.isChat) delete out[kind];
+        else if (deviceKindRunsOnPlatform(kind, pick.platform)) out[kind] = pick;
+      }
+    }
+    if (openedDevice) {
+      const machine = openedDeviceMachine(openedDevice, machines);
+      if (machine) out[openedDevice.kind] = machine;
+      else delete out[openedDevice.kind];
     }
     return out;
-  }, [activeRemoteUses, deviceSources.sources, machines, pickedHere, unkeptCloudPicks, viewOnly, viewPicks]);
+  }, [activeRemoteUses, deviceSources.sources, machines, openedDevice, pickedHere, unkeptCloudPicks, viewOnly, viewPicks]);
+  // The bar names a kind's machine from the saved choice when `chosenRemote`
+  // has none, so an opened device on the chat's own machine sets it aside.
+  const shownSources = useMemo(() => {
+    const saved = deviceSources.sources;
+    if (!openedDevice || !saved?.[openedDevice.kind] || chosenRemote[openedDevice.kind]) return saved;
+    const { [openedDevice.kind]: _setAside, ...rest } = saved;
+    return rest;
+  }, [chosenRemote, deviceSources.sources, openedDevice]);
 
   // One switch per kind at a time, per chat and machine: a click while one is
   // out is ignored, so a slow or dropped link answers once, not once per
@@ -96,12 +114,14 @@ export function useWorkToolCatalogState(args: {
   const chooseDeviceMachine = useCallback((kind: DeviceKind, machine: ToolMachine) => {
     if (!sessionId) return;
     if (viewOnlyRef.current) {
+      onOpenedDeviceReplaced?.();
       setViewPicks((current) => ({ ...current, [kind]: machine }));
       return;
     }
     const slot = pendingSlotOf(chatPinRef.current?.key ?? null, sessionId, kind);
     if (pendingRef.current.has(slot)) return;
     pendingRef.current.add(slot);
+    onOpenedDeviceReplaced?.();
     setPendingSlots((current) => ({ ...current, [slot]: machine.key }));
     const newestUse = newestDeviceUseAt(kind, activeRemoteUsesRef.current);
     setPickedHere((current) => {
@@ -154,7 +174,7 @@ export function useWorkToolCatalogState(args: {
       pendingRef.current.delete(slot);
       setPendingSlots(({ [slot]: _done, ...rest }) => rest);
     });
-  }, [sessionId]);
+  }, [onOpenedDeviceReplaced, sessionId]);
 
   let chooseUnavailableReason: string | null = null;
   if (!sessionId) chooseUnavailableReason = "The agent in this terminal picks the computer itself (--machine).";
@@ -186,7 +206,7 @@ export function useWorkToolCatalogState(args: {
   }, [cleaningUp, leftovers, sessionId, resolveLeftoverPin]);
 
   return {
-    sources: deviceSources.sources,
+    sources: shownSources,
     /** Re-reads the choice after the agent's own `ade devices use`. */
     refreshDeviceSources: deviceSources.refresh,
     chosenRemote,

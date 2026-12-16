@@ -665,7 +665,9 @@ func macDesktopWireModifiers(_ flags: UIKeyModifierFlags) -> [String] {
 ///
 /// Pointer moves coalesce to the latest point, and back-to-back scrolls the
 /// same way and typed text merge, so a slow link sends less rather than
-/// queueing a trail behind the finger. Keys and clicks never merge or drop.
+/// queueing a trail behind the finger. Keys and clicks never merge, and are
+/// only dropped with the whole backlog once it falls too far behind
+/// (`LiveInputQueue`), which the person is told about.
 /// A refusal that says the lease is gone stops everything and tells the
 /// holder, so the deck goes away instead of typing into nothing.
 @MainActor
@@ -690,7 +692,9 @@ final class MacDesktopInputSender {
 
   func enqueue(_ event: MacDesktopControlEvent) {
     guard holder?.controlling == true else { return }
-    queue.enqueue(event, merge: Self.merge, send: { [weak self] next in
+    let replacesPrevious: Bool
+    if case .move = event { replacesPrevious = true } else { replacesPrevious = false }
+    queue.enqueue(event, replacesPrevious: replacesPrevious, merge: Self.merge, send: { [weak self] next in
       guard let self else { return }
       guard self.holder?.controlling == true else {
         self.cancelAll()
@@ -703,8 +707,14 @@ final class MacDesktopInputSender {
       guard macDesktopInputLostLease(error) else { return }
       self?.cancelAll()
       self?.holder?.leaseLost(notice: "Control ended. The screen is back with its holder.")
+    }, onOverflow: { [weak self] _ in
+      // Control stays; the person sees why their last input did not land.
+      self?.holder?.notice = "The connection fell behind. Unsent input was dropped."
     })
   }
+
+  /// A call is in flight or input is waiting. Key repeats skip while busy.
+  var isBusy: Bool { queue.isBusy }
 
   func cancelAll() { queue.cancelAll() }
 

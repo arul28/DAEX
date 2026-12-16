@@ -186,6 +186,9 @@ export function createMacDesktopStreaming(deps: MacDesktopStreamingDeps) {
         fps,
         ...(bitrateKbps !== undefined ? { bitrateKbps } : {}),
       });
+    },
+    onRateConfirmed: (laneId) => {
+      if (!deps.activeProvider()) return;
       deps.emit({ type: "stream-status", status: buildStreamStatus(laneId, { redacted: true }) });
     },
     onZeroClients: (laneId) => {
