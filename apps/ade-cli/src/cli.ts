@@ -50185,7 +50185,7 @@ async function runCli(
     await applyAccountProjectSelector(chosen.options);
     return await withShellScopeFor(chosen.options, async () => await runCloudIphoneCommand(chosen, deviceCommand));
   }
-  // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its device as `<chat> --machine <device>`.
+  // A `remote:<device>:<chat>` id (a cross-machine parent) goes to its machine as `<chat> --machine <pinned machine>`.
   const parsed = await routedFromForeignChatId(extractMachineTargeting(chosen));
   await applyAccountProjectSelector(parsed.options);
   return await withShellScopeFor(parsed.options, async () => {

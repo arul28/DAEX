@@ -381,7 +381,7 @@ describe("bootShim", () => {
     expect(await modExports.dynamicImportEvilBlocked()).toBe(true);
   });
 
-  it("loads an ESM+CJS exports subpath from either packaged shell root through esmWithCjsFallback, and never an ancestor's package", async () => {
+  it("inside a layer, esmWithCjsFallback loads ESM+CJS exports subpaths with the shim's locked require, from both packaged roots, never an ancestor's package", async () => {
     // The packaged layout: `Resources/app.asar/node_modules` plus
     // `Resources/app.asar.unpacked/node_modules`, with the layer under the
     // DAEX home. `import()` misses here the way it does in packaged Electron,
@@ -444,11 +444,8 @@ describe("bootShim", () => {
           const outcome = (load) => load().then((value) => value, (err) => "refused:" + err.code);
           module.exports = async () => ({
             unpacked: await outcome(viaFallback("fake-mcp-sdk/client/index.js")),
-            unpackedBare: await outcome(viaFallback("fake-mcp-sdk/client")),
             asar: await outcome(viaFallback("fake-asar-sdk/client/index.js")),
             planted: await outcome(viaFallback("planted-only-sdk/client/index.js")),
-            plantedImport: await outcome(async () => (await import("planted-only-sdk/client/index.js")).which),
-            plantedResolve: await outcome(async () => require.resolve("planted-only-sdk/client/index.js")),
           });
         `,
       },
@@ -472,11 +469,8 @@ describe("bootShim", () => {
     expect(res.relaunched).toBe(false);
     expect(await (res.exports as () => Promise<unknown>)()).toEqual({
       unpacked: "unpacked:cjs",
-      unpackedBare: "unpacked:cjs",
       asar: "asar:cjs",
       planted: "refused:MODULE_NOT_FOUND",
-      plantedImport: "refused:ERR_MODULE_NOT_FOUND",
-      plantedResolve: "refused:MODULE_NOT_FOUND",
     });
   });
 

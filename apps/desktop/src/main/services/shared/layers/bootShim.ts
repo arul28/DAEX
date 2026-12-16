@@ -265,8 +265,8 @@ function ensureLockedDynamicImportHook(): void {
       }
       // Also support ESM-only packages with `package.json` `"exports"` maps by
       // delegating to `nextResolve` anchored inside each locked root and
-      // verifying the resolved file stays strictly inside the locked roots
-      // (a package under `app.asar` may canonicalize to `app.asar.unpacked`).
+      // verifying the resolved file stays strictly inside the locked roots,
+      // the same containment `resolveLockedExternalModule` applies.
       for (const root of lockedPaths) {
         try {
           const anchorUrl = pathToFileURL(path.join(root, "__daex_layer_resolve__.mjs")).href;
@@ -375,9 +375,10 @@ function resolveLockedExternalModule(
   // Fall back to `createRequire().resolve` with strict root containment so
   // packages using `package.json` `"exports"` subpath maps (e.g.
   // `@modelcontextprotocol/sdk/client/*`) resolve inside locked shell roots
-  // while still refusing anything outside `allowedNodeModulesPaths`. `paths`
-  // also searches the root's ancestors (`<root>/../node_modules`, up to
-  // `~/node_modules`); the containment check refuses whatever is found there.
+  // while still refusing anything outside `allowedNodeModulesPaths` (the
+  // same roots `_findPath` is checked against above). `paths` also searches
+  // the root's ancestors (`<root>/../node_modules`, up to `~/node_modules`);
+  // the containment check refuses whatever is found there.
   for (const root of allowedNodeModulesPaths) {
     try {
       const anchor = path.join(root, "__daex_layer_resolve__.cjs");

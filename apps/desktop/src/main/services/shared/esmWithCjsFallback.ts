@@ -1,8 +1,12 @@
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
+function errorCode(error: unknown): unknown {
+  return (error as { code?: unknown } | null)?.code;
+}
+
 function isModuleNotFoundError(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
+  const code = errorCode(error);
   return code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND";
 }
 
@@ -26,7 +30,7 @@ function withCjsRequire<M>(load: (req: NodeJS.Require) => M): M {
     try {
       return load(require);
     } catch (error) {
-      if ((error as { code?: unknown } | null)?.code !== "ERR_UNKNOWN_BUILTIN_MODULE") throw error;
+      if (errorCode(error) !== "ERR_UNKNOWN_BUILTIN_MODULE") throw error;
     }
   }
   return load(createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url)));
