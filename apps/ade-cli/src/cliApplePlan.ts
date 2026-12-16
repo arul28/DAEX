@@ -342,7 +342,13 @@ export function formatApplePlanText(raw: unknown): string {
 
   if (chosenOption) {
     lines.push("");
-    lines.push(`Chosen: ${chosenOption.label}${plan.chosen?.source === "saved-pref" ? " (the person's remembered choice; the chat shows it)" : plan.chosen?.remembered ? " (saved)" : ""}`);
+    const source = plan.chosen?.source;
+    lines.push(`Chosen: ${chosenOption.label}${source === "user-card" ? " (the person picked this on the card)" : source === "saved-pref" ? " (the person's remembered choice; the chat shows it)" : source === "auto" ? " (the free, ready choice; the chat shows it with Change)" : plan.chosen?.remembered ? " (saved)" : ""}`);
+    if (source === "user-card" || source === "saved-pref") {
+      // An agent read "Chosen" as DAEX's default and asked the person again
+      // with its own question box, then asked a second time before publishing.
+      lines.push("That pick is the person's approval for these steps, publishing included. Don't ask again or open your own question; run the steps now.");
+    }
     if (chosenOption.steps.length > 0) {
       lines.push("Next steps:");
       for (const step of chosenOption.steps) {

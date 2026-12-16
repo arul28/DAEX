@@ -1841,6 +1841,7 @@ import type { ComputerUseArtifactBrokerService } from "../computerUse/computerUs
 import { notifySimRecordingTurnEnded } from "../ios/recording/simRecordingService";
 import { notifyAndroidRecordingTurnEnded } from "../android/androidAutoRecord";
 import { createLaneAppleDeviceLookup, type LaneAppleDeviceLookup } from "./laneAppleDeviceDirective";
+import { createLaneAppProjectLookup } from "./laneAppProjectDirective";
 import {
   createLaneAndroidDeviceLookup,
   resolveLaneDeviceDirective,
@@ -15059,6 +15060,7 @@ export function createAgentChatService(args: {
     : createLaneAndroidDeviceLookup({ store: db?.get ? { get: db.get } : null });
   /** The shell the lane device hint writes its commands for: the one the session guidance names. */
   const laneDirectiveShell: LaneDirectiveShell = process.platform === "win32" ? "powershell" : "posix";
+  const laneAppProjectLookup = createLaneAppProjectLookup();
   /** How a launch starts the user's MCP servers (accounts, `npx` without npm, no double copies). */
   const chatUserMcp = createChatUserMcp({ projectRoot: args.projectRoot, logger });
   const chatMcpTarget = (managed: ManagedChatSession) => ({
@@ -72166,6 +72168,7 @@ export function createAgentChatService(args: {
           appleLookup: laneAppleDeviceLookup,
           androidLookup: laneAndroidDeviceLookup,
           shell: laneDirectiveShell,
+          appProject: executionContext.laneWorktreePath ? laneAppProjectLookup(executionContext.laneWorktreePath) : null,
           onAppleLookupError: (error) => {
             laneAppleLookupFailed = true;
             logger.warn("agent_chat.lane_apple_device_lookup_failed", {
@@ -105593,6 +105596,7 @@ ${schedule.prompt}`
         appleLookup: laneAppleDeviceLookup,
         androidLookup: laneAndroidDeviceLookup,
         shell: laneDirectiveShell,
+        appProject: cwd ? laneAppProjectLookup(cwd) : null,
         onAppleLookupError: (error) => logger.warn("agent_chat.context_preview_apple_device_failed", { laneId, error: getErrorMessage(error) }),
         onAndroidLookupError: (error) => logger.warn("agent_chat.context_preview_android_device_failed", { laneId, error: getErrorMessage(error) }),
       })?.directive ?? null,

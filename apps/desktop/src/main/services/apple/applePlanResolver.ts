@@ -165,6 +165,8 @@ export type ApplePlanResolverDeps = {
   }) => Promise<void> | void) | null;
   /** Ship plans: is there an App Store Connect app for this bundle ID (read-only)? */
   lookupAscAppRecord?: ((input: { bundleId: string; teamId: string | null }) => Promise<AscAppRecordLookup>) | null;
+  /** This machine's memory stress. A free local run is picked without a card only when it is "ok". */
+  readMemoryStress?: (() => Promise<"ok" | "warn" | "critical" | null>) | null;
   introspectDynamicConfig?: DynamicExpoConfigIntrospector;
   snapshotFreshMs?: number;
   snapshotMaxStaleMs?: number;
@@ -1421,6 +1423,18 @@ export function resolveMobilePlan(input: {
 
     // No saved preference -> obvious free zero-surprise path runs automatically; anything with a real decision or credit cost asks!
     const readyFreeMacs = available.filter((o) => o.id === "local-mac" || o.id.startsWith("peer-mac:"));
+    // This Mac is the obvious pick only while it has room: under memory
+    // pressure a simulator build makes it worse, so the person chooses.
+    const localTight = facts.host.memoryStress === "warn" || facts.host.memoryStress === "critical";
+    if (localReady && localTight) {
+      return finalize({
+        mode: "ask",
+        why: `${facts.host.machineName || "This Mac"} is low on memory. Choose where to run your app.`,
+        options,
+        rememberSlot: "sim_target",
+        supportsSpendConsent,
+      });
+    }
     if (localReady) {
       const localOpt = options[0]!;
       return finalize({
@@ -1592,7 +1606,7 @@ export function resolveMobilePlan(input: {
         ...(needsLane ?? noBuilder ?? {}),
         steps: [
           { label: "Check the build before anything is published", argv: [...upload, "--dry-run", "--text"] },
-          { label: "Only after the person approves, create the link", argv: [...upload, "--text"] },
+          { label: "Then create the link (the person's pick of this option is the approval)", argv: [...upload, "--text"] },
         ],
         prefWrite: { slot, value: "appdrop", label: "Install link" },
       });
@@ -2052,7 +2066,7 @@ function receiptAction(intent: MobilePlanIntent, option: MobilePlanOption): stri
  */
 export function buildApplePlanReceiptMetadata(plan: MobilePlan): ApplePlanCardMetadata | null {
   const option = plan.chosen ? plan.options.find((o) => o.id === plan.chosen!.optionId) ?? null : null;
-  if (!option || plan.chosen?.source !== "saved-pref") return null;
+  if (!option || (plan.chosen?.source !== "saved-pref" && plan.chosen?.source !== "auto")) return null;
   const price = option.cost.kind === "credits" ? option.cost.label : null;
   const card = buildApplePlanCardMetadata(plan);
   return {
@@ -2865,6 +2879,9 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
         hasLaneSimulator: hostRaw.hasLaneSimulator === true,
         laneSimulatorUdid: hostRaw.laneSimulatorUdid ?? null,
         detail: hostRaw.detail ?? null,
+        memoryStress: deps.readMemoryStress
+          ? await deps.readMemoryStress().catch(() => null)
+          : null,
       },
       surface: {
         kind: surfaceKind,
@@ -3008,9 +3025,10 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
     // A pick already made on this request's card is read before anything else.
     const pendingAsk = rawArgs.ask && chatSessionId ? openPlanAsks.get(askKey) : undefined;
 
-    // A remembered choice runs without a card; the chat shows a one-line
-    // receipt with Change. Only for the agent's own --ask run, never a re-check.
-    if (!pendingAsk && rawArgs.ask && resolved.mode === "auto" && resolved.chosen?.source === "saved-pref" && chatSessionId && deps.recordChoiceReceipt) {
+    // A remembered choice, or the obvious free pick, runs without a card; the
+    // chat shows a one-line receipt with Change so the person sees what ran.
+    // Only for the agent's own --ask run, never a re-check.
+    if (!pendingAsk && rawArgs.ask && resolved.mode === "auto" && (resolved.chosen?.source === "saved-pref" || resolved.chosen?.source === "auto") && chatSessionId && deps.recordChoiceReceipt) {
       const receipt = buildApplePlanReceiptMetadata(resolved);
       if (receipt) {
         const picked = receipt.options[0]!;

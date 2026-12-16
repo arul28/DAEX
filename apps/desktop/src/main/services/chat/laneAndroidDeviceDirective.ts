@@ -1,4 +1,5 @@
 import { readLaneAndroidDevice, type AndroidLaneDeviceStore } from "../android/androidLaneDeviceStore";
+import { buildLaneAppProjectLine, type LaneAppProjectKind } from "./laneAppProjectDirective";
 import { resolveLaneAppleDeviceDirective, type LaneAppleDeviceLookup } from "./laneAppleDeviceDirective";
 
 /**
@@ -109,17 +110,27 @@ export function resolveLaneDeviceDirective(args: {
   shell: LaneDirectiveShell;
   onAppleLookupError?: (error: unknown) => void;
   onAndroidLookupError?: (error: unknown) => void;
+  /** The lane is an iOS or Expo app: its first line sends app work through `apple plan`. */
+  appProject?: LaneAppProjectKind | null;
 }): { directive: string; key: string; lines: string[] } | null {
   const apple = resolveLaneAppleDeviceDirective({ laneId: args.laneId, lookup: args.appleLookup, onLookupError: args.onAppleLookupError });
   const laneId = args.laneId?.trim();
   const device = laneId && args.androidLookup ? lookUp(args.androidLookup, laneId, args.onAndroidLookupError) : null;
   const android = device ? buildLaneAndroidDeviceLines(device, { besideApple: apple !== null, shell: args.shell }) : null;
-  if (!device || !android) return apple;
-  const lines = [...(apple?.lines ?? []), ...android];
-  const androidKey = `android:${device.avdName.trim()}`;
+  const appKind = laneId ? args.appProject ?? null : null;
+  const appLine = appKind ? buildLaneAppProjectLine(appKind, args.shell) : null;
+  if (!apple && !(device && android) && !appLine) return null;
+  const lines = [...(appLine ? [appLine] : []), ...(apple?.lines ?? []), ...(device && android ? android : [])];
+  // The app hint only adds to a device key, so a device-only lane keeps its
+  // key; a lane with no device yet gets `app:<kind>`, which a later bound
+  // simulator replaces (the new key re-sends the block with its udid).
+  const keys = [
+    apple ? apple.key : appKind ? `app:${appKind}` : null,
+    device && android ? `android:${device.avdName.trim()}` : null,
+  ].filter((key): key is string => key != null);
   return {
     directive: ["<ade-lane-tools>", ...lines, "</ade-lane-tools>"].join("\n"),
-    key: apple ? `${apple.key}|${androidKey}` : androidKey,
+    key: keys.join("|"),
     lines,
   };
 }

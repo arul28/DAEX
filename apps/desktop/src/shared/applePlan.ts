@@ -164,6 +164,8 @@ export type MobilePlanFacts = {
     hasLaneSimulator: boolean;
     laneSimulatorUdid: string | null;
     detail: string | null;
+    /** This machine's memory stress when planned ("ok" / "warn" / "critical"); null when unread. */
+    memoryStress?: "ok" | "warn" | "critical" | null;
   };
   surface: {
     kind: AppleRequesterSurfaceKind;

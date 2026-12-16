@@ -25,6 +25,7 @@ import { resolveProjectKeysForRoot } from "./appleLocalRelease";
 import { discoverPhysicalDevices } from "./applePhysicalDevice";
 import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import type { ChatDeviceSourcesResult, ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
+import { memoryPressureReader } from "../machineStats/memoryPressure";
 import {
   ApplePlanPreferenceWriteDeniedError,
   createApplePlanPrefsStore,
@@ -438,6 +439,8 @@ export function buildApplePlanDomainMethods(host: ApplePlanRuntimeHost) {
     tellAgent: host.agentChatService?.tellAgent ?? null,
     recordChoiceReceipt: host.agentChatService?.recordChoiceReceipt ?? null,
     lookupAscAppRecord: host.lookupAscAppRecord ?? null,
+    // A free local run is only the obvious pick while this machine has room.
+    readMemoryStress: async () => (await memoryPressureReader().get()).level,
   });
 
   const requireValidHumanWriter = (record: Record<string, unknown>) => {
