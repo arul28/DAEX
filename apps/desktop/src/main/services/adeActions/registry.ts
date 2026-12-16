@@ -1738,20 +1738,22 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
      *
      * This is the registry half of the same feature `chat.createAttachmentUpload`
      * serves on the sync command channel (mobile and other sync clients). Both
-     * mint from the host's one `AttachmentUploadRegistry` instance — a ticket is
-     * only redeemable by the request handler that shares that map, so a
-     * second registry here would issue tickets no route recognises.
+     * mint from the one `AttachmentUploadRegistry` of the machine's listener — a
+     * ticket is only redeemable by the request handler that shares that map, so
+     * a second registry here would issue tickets no route recognises. The
+     * project does not have to be the one the machine hosts.
      */
     createAttachmentUpload: (args?: { filename?: string }) => {
-      const syncHost = runtime.syncHostService;
-      if (!syncHost) {
-        throw new Error("This machine is not sharing this project, so it cannot accept attachment uploads.");
-      }
       const filename = typeof args?.filename === "string" ? args.filename.trim() : "";
-      return syncHost.issueAttachmentUploadTicket({
+      const ticket = runtime.syncService?.issueAttachmentUploadTicket({
         projectRoot: runtime.projectRoot,
         filename: filename || "attachment",
       });
+      // Shown on the computer that sends the file.
+      if (!ticket) {
+        throw new AdeExpectedError("Sync is off on that computer, so it can't receive files. Turn on sync there and try again.", "environment");
+      }
+      return ticket;
     },
     getImageDataUrl: (args?: { path?: string }) =>
       getAgentChatImageDataUrl(runtime, args ?? {}),

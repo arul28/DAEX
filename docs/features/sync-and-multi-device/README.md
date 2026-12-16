@@ -986,7 +986,10 @@ after 30 s.
 #### Chat attachments ride HTTP, not the envelope stream
 
 `hello_ok.features.attachmentUploadV1` (`{ enabled, path, maxBytes }`) is sent
-only when `chat.createAttachmentUpload` is registered. The client mints a
+when the client can mint a ticket: `chat.createAttachmentUpload` is registered,
+or the client is a paired desktop with the runtime RPC channel. The brain's one
+listener takes uploads for every project, so the project can be closed, or the
+brain can host no project at all. The client mints a
 ticket over the socket, then `POST`s raw bytes with `Authorization: Bearer
 <ticket>` to the same port over HTTP. A ticket names one project and extension,
 lives two minutes and is spent before the first body byte. A relay route, an SSH
