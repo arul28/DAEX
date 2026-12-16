@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /** An agent that keeps every session it opens, as agy does. */
 function keepingAgent() {
   const saved: string[] = [];
-  const state = { signedIn: true, hang: false, crash: false };
+  const state = { signedIn: true, hang: false, crash: false, opened: 0 };
   const request = async (method: string, params?: unknown): Promise<never> => {
     // Loaded per call: a "restart" reloads the modules, error classes included.
     const { AcpConnectionClosedError, AcpRequestTimeoutError, AcpRpcError } = await import("./acpConnection");
@@ -22,7 +22,7 @@ function keepingAgent() {
       throw new AcpRpcError(method, { code: -32603, message: `Failed to read session ${sessionId}` });
     }
     if (!state.signedIn) throw new AcpRpcError(method, { code: -32000, message: "Authentication required" });
-    saved.push(`session-401-${saved.length}`);
+    saved.push(`session-401-${state.opened++}`);
     return answer(saved.at(-1)!);
   };
   const readStartupTrace = () => ({ exitCode: state.crash ? 2 : null, exitSignal: null });
@@ -38,6 +38,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.doUnmock("../../state/durableFile");
   vi.unstubAllEnvs();
   fs.rmSync(home, { recursive: true, force: true });
 });
@@ -53,106 +54,77 @@ async function probe(agent: ReturnType<typeof keepingAgent>) {
   });
 }
 
+async function crashOnce(agent: ReturnType<typeof keepingAgent>) {
+  agent.state.crash = true;
+  await expect(probe(agent)).rejects.toThrow("exited");
+  agent.state.crash = false;
+}
+
 describe("openAcpProbeSession", () => {
-  it("leaves one saved session behind, across concurrent probes and a restart", async () => {
+  it("leaves one saved session behind, across concurrent probes, a restart, a timeout and a sign-out", async () => {
     const agent = keepingAgent();
-    const opened = await Promise.all([probe(agent), probe(agent), probe(agent)]);
+    const sessions = await Promise.all([probe(agent), probe(agent), probe(agent)]);
     vi.resetModules();
-    opened.push(await probe(agent));
-
-    expect(agent.saved).toHaveLength(1);
-    expect(new Set(opened.map((session) => session?.sessionId))).toEqual(new Set(agent.saved));
-  });
-
-  it("replaces a session the agent no longer has, once", async () => {
-    const agent = keepingAgent();
-    await probe(agent);
-    agent.saved.length = 0;
-
-    await probe(agent);
-    vi.resetModules();
-    await probe(agent);
-
-    expect(agent.saved).toHaveLength(1);
-  });
-
-  it("gives up a session that takes the agent down, for one new session", async () => {
-    const agent = keepingAgent();
-    await probe(agent);
-    agent.state.crash = true;
-    await expect(probe(agent)).rejects.toThrow("exited");
-    agent.state.crash = false;
-    vi.resetModules();
-
-    await probe(agent);
-    await probe(agent);
-
-    expect(agent.saved).toHaveLength(2);
-  });
-
-  it("keeps the replacement when a second probe crashes late on the old session", async () => {
-    const agent = keepingAgent();
-    await probe(agent);
-    const { AcpConnectionClosedError } = await import("./acpConnection");
-    let crashLate = () => {};
-    const slow = {
-      ...agent,
-      connection: {
-        request: () => new Promise<never>((_resolve, reject) => {
-          crashLate = () => reject(new AcpConnectionClosedError("antigravity exited (code 2, signal none)"));
-        }),
-        readStartupTrace: () => ({ exitCode: 2, exitSignal: null }),
-      },
-    };
-    const late = probe(slow);
-    const lateFailure = expect(late).rejects.toThrow("exited");
-    agent.state.crash = true;
-    await expect(probe(agent)).rejects.toThrow("exited");
-    agent.state.crash = false;
-    await probe(agent);
-    crashLate();
-    await lateFailure;
-    vi.resetModules();
-    await probe(agent);
-
-    expect(agent.saved).toHaveLength(2);
-  });
-
-  it("opens one replacement when the saved id cannot be updated", async () => {
-    const agent = keepingAgent();
-    const file = path.join(home, "acp-probe-sessions.json");
-    const stale = JSON.stringify({ antigravity: "gone" });
-    fs.writeFileSync(file, stale);
-    vi.doMock("../../state/durableFile", () => ({
-      writeFileAtomicAsync: () => Promise.reject(new Error("read-only")),
-    }));
-    try {
-      await probe(agent);
-      await probe(agent);
-    } finally {
-      vi.doUnmock("../../state/durableFile");
-    }
-
-    expect(fs.readFileSync(file, "utf8")).toBe(stale);
-    expect(agent.saved).toHaveLength(1);
-  });
-
-  it("reports signed out without opening or forgetting a session", async () => {
-    const agent = keepingAgent();
-    await probe(agent);
+    agent.state.hang = true;
+    await expect(probe(agent)).rejects.toMatchObject({ method: "session/resume" });
+    agent.state.hang = false;
     agent.state.signedIn = false;
     await expect(probe(agent)).rejects.toMatchObject({ method: "session/new", code: -32000 });
     agent.state.signedIn = true;
-    await probe(agent);
+    sessions.push(await probe(agent));
 
-    expect(agent.saved).toHaveLength(1);
+    expect(agent.state.opened).toBe(1);
+    expect(new Set(sessions.map((session) => session?.sessionId))).toEqual(new Set(agent.saved));
   });
 
-  it("does not open another session when the saved one times out", async () => {
+  it.each<[string, (agent: ReturnType<typeof keepingAgent>) => Promise<void>]>([
+    ["the agent no longer has", async (agent) => {
+      agent.saved.length = 0;
+    }],
+    ["takes the agent down", async (agent) => {
+      await crashOnce(agent);
+      vi.resetModules();
+    }],
+    ["takes a second probe down after it was replaced", async (agent) => {
+      const { AcpConnectionClosedError } = await import("./acpConnection");
+      let crashLate = () => {};
+      let resuming = () => {};
+      const onOldSession = new Promise<void>((resolve) => { resuming = resolve; });
+      const late = probe({
+        ...agent,
+        connection: {
+          request: () => new Promise<never>((_resolve, reject) => {
+            crashLate = () => reject(new AcpConnectionClosedError("antigravity exited (code 2, signal none)"));
+            resuming();
+          }),
+          readStartupTrace: () => ({ exitCode: 2, exitSignal: null }),
+        },
+      } as never);
+      const lateFailure = expect(late).rejects.toThrow("exited");
+      await onOldSession;
+      await crashOnce(agent);
+      await probe(agent);
+      crashLate();
+      await lateFailure;
+    }],
+    ["is gone while its saved id cannot be updated", async (agent) => {
+      agent.saved.length = 0;
+      vi.resetModules();
+      vi.doMock("../../state/durableFile", () => ({
+        writeFileAtomicAsync: () => Promise.reject(new Error("read-only")),
+      }));
+    }],
+  ])("opens one replacement for a session that %s", async (name, breakSession) => {
     const agent = keepingAgent();
     await probe(agent);
-    agent.state.hang = true;
+    await breakSession(agent);
+    const first = await probe(agent);
+    // With nothing written, only this process can know the replacement.
+    if (!name.includes("cannot be updated")) vi.resetModules();
+    const second = await probe(agent);
 
-    await expect(probe(agent)).rejects.toMatchObject({ method: "session/resume" });
+    expect(agent.state.opened).toBe(2);
+    expect(first?.sessionId).toBe("session-401-1");
+    expect(second?.sessionId).toBe("session-401-1");
   });
 });
