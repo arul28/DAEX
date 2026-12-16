@@ -463,7 +463,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       if (hits.length === 1 && complete) {
         const { x, y, width, height, enabled, label } = hits[0]!;
         const labels = nodes.filter((node) => inside(node, x, y)).map((node) => node.label);
-        return { point: { x, y }, size: { width, height }, seen: labels.join(" "), label, enabled, owner, scale: 1 };
+        return { point: { x, y }, size: { width, height }, seen: labels.join(" "), label, enabled, owner, scale: 1, tree: { nodes, displayId: display } };
       }
       // A partial walk or multiple visible windows cannot establish uniqueness.
       const look = await capture(session, display, generation, snapshot);
@@ -751,6 +751,34 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     }));
   }
 
+  // Verify a direct goal using the same evidence that located the target.
+  // Never repeat an unconfirmed click or count a provider timeout as a change.
+  async function directClick(session: Session, target: CopilotTarget, hit: Located, generation: number): Promise<ReflexResult & { detail?: string }> {
+    const snapshot = hit.tree;
+    const look = snapshot ? null : session.look;
+    const before = look ? digest(await readFile(look.screenshotPath)) : JSON.stringify(snapshot?.nodes);
+    await perform(session, { op: "click", target }, generation, hit);
+    for (const waitMs of [20, 80, 250, 600]) {
+      await delay(waitMs);
+      check(session, generation);
+      if (snapshot) {
+        const after = await tree(session, snapshot.displayId, generation);
+        if (!after.complete || !after.owner || refusedOwner(after.owner)) continue;
+        if (after.owner === hit.owner && JSON.stringify(after.nodes) === before) continue;
+      } else if (look) {
+        const after = await capture(session, look.displayId, generation);
+        // This verification frame has no OCR. Don't reuse it as a fresh look.
+        after.acted = true;
+        const bytes = await readFile(after.screenshotPath);
+        check(session, generation);
+        if (digest(bytes) === before) continue;
+      } else break;
+      return { status: "done", steps: 1, tier: "local" };
+    }
+    return { status: "escalate", reason: "unconfirmed", steps: 1, tier: "local",
+      detail: "The click was sent once. No change was detected. Check the result before repeating it." };
+  }
+
   /** Reflex picks each click from a local reading of the screen. Every click takes the same path as any other. */
   function runGoal(call: CopilotCall, args: { goal: string; maxSteps: number; displayId?: number | null }, services: CopilotGoalServices): Promise<ReflexResult & { detail?: string }> {
     const session = sessionOf(call);
@@ -779,8 +807,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         }
         if (hit && hit.enabled === false) throw new CopilotError("copilot_target_refused", "That control is disabled.");
         if (hit && !soundsRisky(hit.seen)) {
-          await perform(session, { op: "click", target }, generation, hit);
-          return { status: "done", steps: 1, tier: "local" };
+          return directClick(session, target, hit, generation);
         }
       }
       if (drawOnly) return { status: "escalate", reason: "uncertain", steps: 0, detail: "No unique label to highlight. Look again and ring the position." };

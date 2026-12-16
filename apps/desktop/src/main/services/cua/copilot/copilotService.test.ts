@@ -217,12 +217,18 @@ describe("what screen control may do", () => {
     native.elements = [button, { ...button, role: "AXStaticText", width: 90 }];
     native.control = { owner: "com.example.app", ...button };
     const goal = { goal: "click Edit profile", maxSteps: 1 };
+    const original = native.elements;
+    native.beforeReply = (command) => {
+      if (command.type === "act") native.elements = [{ ...button, label: "Save profile" }];
+    };
     const modelFallback = vi.fn(async () => null);
     await expect(service.do(call, goal, { modelFallback })).resolves.toMatchObject({ status: "done", tier: "local", steps: 1 });
     expect(modelFallback).not.toHaveBeenCalled();
     expect(native.sent.some((c) => c.type === "look" || c.type === "countdown")).toBe(false);
     expect(native.sent.find((c) => c.type === "act")).toMatchObject({ x: 924, y: 428, op: "click" });
 
+    native.elements = original;
+    native.beforeReply = () => undefined;
     await service.look(call, {});
     native.control = { ...native.control, owner: "com.example.other" };
     await expect(service.do(call, goal, {})).rejects.toThrow("copilot_target_changed");

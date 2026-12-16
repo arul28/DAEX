@@ -4,7 +4,16 @@ import { CopilotError } from "./copilotErrors";
 
 export type Point = { x: number; y: number };
 export type Rect = Point & { width: number; height: number };
-export type Located = { point: Point; size: Pick<Rect, "width" | "height"> | null; seen: string; scale: number; enabled?: boolean; label?: string; owner?: string };
+export type Located = {
+  point: Point;
+  size: Pick<Rect, "width" | "height"> | null;
+  seen: string;
+  scale: number;
+  enabled?: boolean;
+  label?: string;
+  owner?: string;
+  tree?: { nodes: CopilotElement[]; displayId: number | null };
+};
 
 export function plain(text: string): string {
   return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
