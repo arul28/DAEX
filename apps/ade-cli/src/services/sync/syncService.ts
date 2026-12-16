@@ -100,6 +100,7 @@ import { buildRelayRouteHealth, deriveListenerHealth } from "./syncRouteHealth";
 import type { PushPublisherService } from "../push/pushPublisherService";
 import { acquireSyncHostSingletonAsync, type SyncHostSingletonLease } from "./syncHostSingleton";
 import type { SharedSyncListener } from "./sharedSyncListener";
+import type { AttachmentUploadRegistry, AttachmentUploadTicket } from "./attachmentUploadService";
 import {
   PREFERRED_PORT_BIND_ATTEMPTS,
   PREFERRED_PORT_BIND_RETRY_DELAY_MS,
@@ -2565,6 +2566,21 @@ export function createSyncService(args: SyncServiceArgs) {
 
     getHostService(): SyncHostService | null {
       return hostService;
+    },
+
+    /**
+     * Mint an upload ticket for a caller on the runtime RPC channel: a paired
+     * desktop that calls `chat.createAttachmentUpload` on the ADE action
+     * registry. The shared listener takes uploads for every project on this
+     * machine, so this works while another project is the sync host. Null when
+     * sync is off here and nothing receives uploads.
+     */
+    issueAttachmentUploadTicket(
+      input: Parameters<AttachmentUploadRegistry["issue"]>[0],
+    ): AttachmentUploadTicket | null {
+      const listener = args.sharedSyncListener;
+      if (listener) return listener.getAttachmentUploadRegistry().issue(input);
+      return hostService?.issueAttachmentUploadTicket(input) ?? null;
     },
 
     /**

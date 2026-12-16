@@ -55,6 +55,8 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   new RegExp(`${REMOTE_SERVICE_PATTERN} connection failed recently`),
   new RegExp(`${REMOTE_SERVICE_PATTERN} timed out waiting for method`),
   /Account Activity is reconnecting/,
+  // The computer that receives a file has sync off; the second line is what older builds say.
+  /Sync is off on that computer/,
   /is not sharing this project/,
   // The link to a paired machine dropping or lagging; the pool reconnects on its own.
   new RegExp(String.raw`${REMOTE_SERVICE_PATTERN} connection closed\b`),
