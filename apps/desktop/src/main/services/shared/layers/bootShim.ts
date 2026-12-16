@@ -265,15 +265,14 @@ function ensureLockedDynamicImportHook(): void {
       }
       // Also support ESM-only packages with `package.json` `"exports"` maps by
       // delegating to `nextResolve` anchored inside each locked root and
-      // verifying the resolved file stays strictly inside the locked roots,
-      // the same containment `resolveLockedExternalModule` applies.
+      // verifying the resolved file stays strictly inside that root.
       for (const root of lockedPaths) {
         try {
           const anchorUrl = pathToFileURL(path.join(root, "__daex_layer_resolve__.mjs")).href;
           const candidate = nextResolve(specifier, { parentURL: anchorUrl }) as { url?: unknown } | null | undefined;
           if (candidate && typeof candidate.url === "string" && candidate.url.startsWith("file:")) {
             const candidatePath = fileURLToPath(candidate.url);
-            if (isPathInsideAllowedRoots(candidatePath, lockedPaths)) {
+            if (isPathInsideAllowedRoots(candidatePath, [root])) {
               return { url: candidate.url, shortCircuit: true };
             }
           }
@@ -375,15 +374,12 @@ function resolveLockedExternalModule(
   // Fall back to `createRequire().resolve` with strict root containment so
   // packages using `package.json` `"exports"` subpath maps (e.g.
   // `@modelcontextprotocol/sdk/client/*`) resolve inside locked shell roots
-  // while still refusing anything outside `allowedNodeModulesPaths` (the
-  // same roots `_findPath` is checked against above). `paths` also searches
-  // the root's ancestors (`<root>/../node_modules`, up to `~/node_modules`);
-  // the containment check refuses whatever is found there.
+  // while still refusing anything outside `allowedNodeModulesPaths`.
   for (const root of allowedNodeModulesPaths) {
     try {
       const anchor = path.join(root, "__daex_layer_resolve__.cjs");
       const resolved = Module.createRequire(anchor).resolve(specifier, { paths: [root] });
-      if (isPathInsideAllowedRoots(resolved, allowedNodeModulesPaths)) {
+      if (isPathInsideAllowedRoots(resolved, [root])) {
         return resolved;
       }
     } catch {
