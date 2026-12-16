@@ -731,6 +731,10 @@ protocol `v3`, WebRTC) with the user's ChatGPT sign-in, desktop only.
 
 - `clientManagedHandoffs: true`: DAEX alone decides what voice says. Spoken
   requests are `user_message` with `metadata.voiceInput`.
+- A final “no, stop” or “wait, stop” cancels the running turn even when
+  recognition includes the previous request in the same sentence. A task
+  such as “stop the server” still goes to the agent. During a hosted turn,
+  isolated fragments like “into” stay in the transcript without steering it.
 - Narration (`codexVoiceNarration.ts`) speaks sentence by sentence, drops code,
   and yields to the user (`BARGE_IN_HOLD_MS`). "End the call" closes it.
 - A finished session leaves a `system_notice` `status: "voice_session"`

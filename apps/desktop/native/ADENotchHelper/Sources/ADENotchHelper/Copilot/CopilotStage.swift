@@ -107,8 +107,8 @@ final class CopilotStage {
                 screen.canvas.cursor(to: CGPoint(x: to.x - screen.bounds.minX, y: to.y - screen.bounds.minY), seconds: seconds, tone: .emerald)
             }
         case let .border(state, displayId): setBorder(state, displayId)
-        case let .countdown(id, rect, label, detail, seconds, requireAllow):
-            countdown(id: id, rect: rect, label: label, detail: detail, seconds: seconds, requireAllow: requireAllow)
+        case let .countdown(id, rect, hideTarget, label, detail, seconds, requireAllow):
+            countdown(id: id, rect: rect, hideTarget: hideTarget, label: label, detail: detail, seconds: seconds, requireAllow: requireAllow)
         case let .clear(id):
             if id == nil || id == review?.id { endReview(nil) }
             for screen in screens.values { screen.canvas.clear(id) }
@@ -267,11 +267,11 @@ final class CopilotStage {
 
     // MARK: Countdown
 
-    private func countdown(id: String, rect: CGRect, label: String, detail: String?, seconds: Double, requireAllow: Bool) {
+    private func countdown(id: String, rect: CGRect, hideTarget: Bool, label: String, detail: String?, seconds: Double, requireAllow: Bool) {
         endReview("cancel")
         on(CGPoint(x: rect.midX, y: rect.midY)) { screen in
             let local = rect.offsetBy(dx: -screen.bounds.minX, dy: -screen.bounds.minY)
-            screen.canvas.ring(id: id, rect: local, label: nil, tone: .amber)
+            if !hideTarget { screen.canvas.ring(id: id, rect: local, label: nil, tone: .amber) }
             var panel: NotchPanel?
             let card = CopilotReviewCard(label: label, detail: detail, requireAllow: requireAllow, seconds: seconds, scale: screen.canvas.scale)
             if !dryRun {
@@ -434,8 +434,8 @@ enum CopilotSnapshot {
             case let .cursor(to?, _): canvas.cursor(to: to, seconds: 0, tone: .emerald)
             case let .say(label, _): canvas.say(label)
             case let .border(state, _): canvas.setBorder(state)
-            case let .countdown(id, rect, label, detail, seconds, requireAllow):
-                canvas.ring(id: id, rect: rect, label: nil, tone: .amber)
+            case let .countdown(id, rect, hideTarget, label, detail, seconds, requireAllow):
+                if !hideTarget { canvas.ring(id: id, rect: rect, label: nil, tone: .amber) }
                 cards.append((CopilotReviewCard(label: label, detail: detail, requireAllow: requireAllow, seconds: seconds, scale: 2), CGPoint(x: rect.midX, y: rect.maxY + 18)))
             default: continue
             }

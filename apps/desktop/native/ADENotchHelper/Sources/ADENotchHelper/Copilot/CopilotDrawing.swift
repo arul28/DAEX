@@ -161,14 +161,46 @@ final class CopilotCanvas {
         // Start toward the middle of the screen, where there is room for the words.
         let dx: CGFloat = target.x < size.width / 2 ? 1 : -1
         let dy: CGFloat = target.y < size.height / 2 ? 1 : -1
-        var tail = from ?? CGPoint(x: target.x + dx * 170, y: target.y + dy * 120)
-        tail.x = min(max(tail.x, 24), size.width - 24)
-        tail.y = min(max(tail.y, 24), size.height - 24)
+        let caption = label.map { pill($0, tone: tone) }
+        func bounded(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: min(max(point.x, 24), size.width - 24), y: min(max(point.y, 24), size.height - 24))
+        }
+        func labelFrame(_ point: CGPoint, _ bounds: CGRect) -> CGRect {
+            let x = point.x >= target.x ? point.x - 18 : point.x - bounds.width + 18
+            let y = point.y >= target.y ? point.y + 6 : point.y - bounds.height - 6
+            return CGRect(x: min(max(x, 8), max(8, size.width - bounds.width - 8)),
+                          y: min(max(y, 8), max(8, size.height - bounds.height - 8)),
+                          width: bounds.width, height: bounds.height)
+        }
+        var tail = bounded(from ?? CGPoint(x: target.x + dx * 170, y: target.y + dy * 120))
+        if let caption {
+            // Nearby targets often share a tail. Move the shaft with its label, never the tip.
+            // Preserve an explicit origin, and ignore the drawing being replaced.
+            if from == nil {
+                let obstacles = annotations.filter { $0.key != id }.map { $0.value.hotArea.insetBy(dx: -8, dy: -8) }
+                var leastOverlap = CGFloat.infinity
+                for (sx, sy) in [(dx, dy), (-dx, dy), (dx, -dy), (-dx, -dy)] {
+                    let point = bounded(CGPoint(x: target.x + sx * 170, y: target.y + sy * 120))
+                    let frame = labelFrame(point, caption.bounds)
+                    guard !frame.insetBy(dx: -12, dy: -12).contains(target) else { continue }
+                    let overlap = obstacles.reduce(CGFloat.zero) { sum, obstacle in
+                        let shared = frame.intersection(obstacle)
+                        return sum + (shared.isNull ? 0 : shared.width * shared.height)
+                    }
+                    if overlap < leastOverlap {
+                        tail = point
+                        leastOverlap = overlap
+                    }
+                    if overlap == 0 { break }
+                }
+            }
+            caption.frame = labelFrame(tail, caption.bounds)
+        }
         let gap = hypot(target.x - tail.x, target.y - tail.y)
         guard gap > 12 else { return ring(id: id, rect: CGRect(x: target.x - 14, y: target.y - 14, width: 28, height: 28), label: label, tone: tone) }
         // A hand-drawn bow: both handles lean to the same side of the straight line.
         let lean = CGPoint(x: -(target.y - tail.y) / gap, y: (target.x - tail.x) / gap)
-        let bow = min(gap * 0.22, 60) * (dx == dy ? 1 : -1)
+        let bow = min(gap * 0.22, 60) * ((tail.x >= target.x) == (tail.y >= target.y) ? 1 : -1)
         let c1 = CGPoint(x: tail.x + (target.x - tail.x) * 0.35 + lean.x * bow, y: tail.y + (target.y - tail.y) * 0.35 + lean.y * bow)
         let c2 = CGPoint(x: tail.x + (target.x - tail.x) * 0.75 + lean.x * bow, y: tail.y + (target.y - tail.y) * 0.75 + lean.y * bow)
         let angle = atan2(target.y - c2.y, target.x - c2.x)
@@ -196,14 +228,7 @@ final class CopilotCanvas {
         }
         var hot = path.boundingBoxOfPath.insetBy(dx: -8, dy: -8)
         var close = CGPoint(x: tail.x + 10, y: tail.y - 10)
-        if let label {
-            let pill = pill(label, tone: tone)
-            let x = tail.x >= target.x ? tail.x - 18 : tail.x - pill.bounds.width + 18
-            let y = tail.y >= target.y ? tail.y + 6 : tail.y - pill.bounds.height - 6
-            pill.frame.origin = CGPoint(
-                x: min(max(x, 8), max(8, size.width - pill.bounds.width - 8)),
-                y: min(max(y, 8), max(8, size.height - pill.bounds.height - 8))
-            )
+        if let pill = caption {
             layer.addSublayer(pill)
             arrive(pill)
             hot = hot.union(pill.frame)

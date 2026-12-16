@@ -70,6 +70,11 @@ message from this computer.
 The overlay takes no clicks, except the close button of a drawing and the
 countdown card. `getStatus().overlayWindowIds` lists its windows.
 
+For a labelled arrow the native helper tries four positions for its tail
+and keeps the tip fixed. An explicit starting point takes priority. Crowded
+labels can still overlap. Prefer one visible target at a time. For a keyboard
+action the review card stays visible without marking an arbitrary rectangle.
+
 ## Risky steps
 
 `copilotRisk.ts` is code, not a model. It reads the control's name from the

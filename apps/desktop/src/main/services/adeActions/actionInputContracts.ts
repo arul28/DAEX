@@ -1493,8 +1493,8 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex copilot status --json",
     },
     start: {
-      description: "Start the co-pilot on the person's own screen. Only a Scout on the computer the person sits at.",
-      input: "object { mode?: \"teach\" | \"assist\" | \"drive\" }",
+      description: "Start screen control on the person's own screen. Only a Scout on the computer the person sits at.",
+      input: "object { mode?: \"teach\" | \"background\" | \"assist\" | \"drive\" }",
       example: "daex copilot start --mode teach",
     },
     look: {
@@ -1503,13 +1503,13 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex copilot look --json",
     },
     annotate: {
-      description: "Draw on the person's screen. The drawing takes no clicks and is in no screenshot.",
-      input: "object { kind: \"ring\" | \"arrow\" | \"ripple\" | \"cursor\", x?: number, y?: number, onText?: string, label?: string, tone?: string, id?: string }",
+      description: "Draw on the person's screen or show a brief message with say and label.",
+      input: "object { kind: \"ring\" | \"arrow\" | \"ripple\" | \"cursor\" | \"say\", x?: number, y?: number, onText?: string, label?: string, tone?: string, id?: string }",
       example: "daex copilot ring --on \"Export\" --label \"Press this\"",
     },
     input: {
-      description: "One click, text, key or scroll on the person's screen. A risky step waits for a countdown.",
-      input: "object { op: \"click\" | \"type\" | \"press\" | \"scroll\", x?: number, y?: number, onText?: string, text?: string, key?: string, modifiers?: string[], intent?: string }",
+      description: "Send input or open, focus or arrange an app by name. A risky step waits for review.",
+      input: "object { op: \"click\" | \"type\" | \"press\" | \"scroll\" | \"open\" | \"focus\" | \"tile\", app?: string, placement?: string, x?: number, y?: number, onText?: string, text?: string, key?: string, modifiers?: string[], intent?: string }",
       example: "daex copilot click --on \"Next\"",
     },
     do: {

@@ -38,4 +38,6 @@ In PowerShell, use `& "$env:DAEX_CLI_PATH"` for every command. Build only when r
 
 Use `install --apk <lane-path>`, `launch --package <name>`, `relaunch`, `foreground`, `app-state`, `apps`, `open-url`, `terminate` or `uninstall`. Prefer fresh `--ref`, `--identifier`, `--label` or `--text "…"`. Points are device pixels. Use `inspect`, `tap`, `swipe`, `type`, `button back` and `key tab`. Verify each change. A sent tap proves only delivery.
 
+For gameplay, animation or timing checks, use `android record-start --plain` and verify the saved duration. The default demo can speed up small movements.
+
 Use `android frame` for scratch. Dismiss distractions only with controls that hide them. Never accept, upgrade, start a trial or delete to stage proof. Read **daex-proof-artifacts** before showing people `screenshot --caption "…"`, `record-start --label "…"` or `proof-bundle --caption "…" --package <name>`. Verify the final screen before `record-stop`. Stop only devices you started that no chat, viewer or recording still uses. See `references/guide.md` for logcat, tests, Compose previews, foldables, device sharing and errors.

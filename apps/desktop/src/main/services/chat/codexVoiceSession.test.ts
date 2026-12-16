@@ -348,7 +348,11 @@ describe("createCodexVoiceSessions", () => {
     }
   });
 
-  it.each(["stop", "cancel that!", "hold on, stop"])("interrupts once for %s across transcript and handoff", async (text) => {
+  it.each([
+    "stop", "cancel that!", "hold on, stop", "No, stop!", "Open Settings, then Reports. No, stop.",
+    "Open settings then reports, no, stop", "Open Settings, no, no, stop.", "Open Twitter, but wait, stop",
+    "Open Twitter but wait stop.", "Wait, stop!", "Open settings then reports no stop",
+  ])("interrupts once for %s across transcript and handoff", async (text) => {
     const harness = hostedVoiceHarness({ chatIsRunning: true });
     const { chat, sessions, interrupt, sendMessage, steer } = harness;
     const sessionId = chat.session.id;
@@ -409,6 +413,10 @@ describe("createCodexVoiceSessions", () => {
       sessions.handleNotification(chat, "thread/realtime/itemAdded", { item: { type: "handoff_request", input_transcript: "Any update?" } });
       expect(hostProcess.requests.at(-1)?.params?.text).toContain("Save");
       expect(JSON.stringify(hostProcess.requests)).not.toContain("private");
+      for (const input_transcript of ["Into…", "Is this"]) {
+        sessions.handleNotification(chat, "thread/realtime/itemAdded", { item: { type: "handoff_request", input_transcript } });
+      }
+      expect(steer).not.toHaveBeenCalled();
       const ack = hostProcess.waitForRequestCount(hostProcess.requests.length + 1);
       sessions.handleNotification(chat, "thread/realtime/itemAdded", { item: { type: "handoff_request", input_transcript: "Use a new tab" } });
       await ack;
@@ -452,8 +460,11 @@ describe("createCodexVoiceSessions", () => {
       accepted("original", "hello?", "steer");
       accepted("control", "Stop!");
       accepted("real", "Stop the server");
+      accepted("other", "Start the server. No, stop the server.");
+      accepted("retracted", "Start the task. No, cancel that.");
       expect(runtimeRequest.mock.calls.filter(([m]) => m === "turn/interrupt").map(([, p]) => p)).toEqual([
         { threadId: "thread-1", turnId: "control" },
+        { threadId: "thread-1", turnId: "retracted" },
       ]);
       expect(sessions.getState({ sessionId, token }).handoffs).toBe(0);
     } finally {

@@ -4552,7 +4552,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
   For the full Mac surface, run \`daex mac-desktop --help\`; the verbs match.
 `,
   "copilot": `${ADE_BANNER}
-  Live Screen Co-Pilot
+  Screen control
 
   A ${BRAND.BOT_NOUN} draws and acts on the screen the person looks at. It works only
   in a ${BRAND.BOT_NOUN}'s own chat, on the Mac or Windows computer the person sits at.
@@ -4567,6 +4567,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex copilot start --mode teach              Draw only. Every input is refused (default)
     $ daex copilot start --mode assist             Act beside the person: each step is shown first
     $ daex copilot start --mode drive              Act at full speed, with the brake armed
+    $ daex copilot start --mode background         Use supported controls without taking focus
     $ daex copilot status                          The mode, and who has the screen
     $ daex copilot stop                            End it. An acting session also ends with the turn
 
@@ -4576,12 +4577,16 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex copilot arrow 412 220 --label "Your layers are here"
     $ daex copilot ripple 412 220                  One short wave at a point
     $ daex copilot cursor 412 220                  Move the ghost pointer
+    $ daex copilot say "<short message>"
     $ daex copilot clear [<id>]                    Remove one drawing, or all
 
   A place is <x> <y> in the pixels of the newest look, or --on "<text>" for
   text that is on the screen one time. Colors: --tone cyan|emerald|amber|crimson.
 
   Act (assist and drive):
+    $ daex copilot open "<app>"                    Open an installed app by name
+    $ daex copilot focus "<app>"                   Focus a running app
+    $ daex copilot tile "<app>" left|right|full|top-left|top-right|bottom-left|bottom-right
     $ daex copilot do "open the Export menu" [--max-steps 8]
     $ daex copilot click --on "Next"               Also --right, --double, --cmd, --shift
     $ daex copilot type "Q3 report"                Into the control that has the keyboard

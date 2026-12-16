@@ -181,7 +181,8 @@ import {
   noteAgentActionBaseline,
   noteAgentActionResolved,
   type AgentActionEffectTracker,
-  resolveAgentElementLocatePayload,
+  resolveAgentElementLocator,
+  checkObservedPointerTarget,
   agentHasElementTarget as hasElementTarget,
   applyAgentObservationHandles as applyObservationHandles,
   finiteNumber,
@@ -9320,9 +9321,11 @@ function createBuiltInBrowserWindowService(args: {
     }
 
     const tracker = actionEffectTrackers.get(tab)?.tracker;
+    const { locate, observed } = await elementLocatorForInput(tab, input);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
-      locate: await elementLocatePayloadForInput(tab, input),
+      locate,
+      pointer: Boolean(observed),
       ...(tracker?.inputProbeSalt ? { inputProbeSalt: tracker.inputProbeSalt } : {}),
     });
     const record = isRecord(result) ? result : {};
@@ -9332,6 +9335,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!target) {
       throw new Error("No matching browser element was found for click.");
     }
+    checkObservedPointerTarget(observed, target, record.targetReachable);
     if (target.disabled) throw new Error("Matching browser element is disabled.");
     noteAgentActionBaseline(tracker, record);
     noteAgentActionResolved(tracker, target, input.handle);
@@ -9351,7 +9355,7 @@ function createBuiltInBrowserWindowService(args: {
       throw new Error("Browser element target requires selector, text, testId, elementIndex, or handle.");
     }
     const tracker = actionEffectTrackers.get(tab)?.tracker;
-    const locate = await elementLocatePayloadForInput(tab, input);
+    const { locate } = await elementLocatorForInput(tab, input);
     await checkDispatch(tab, input);
     const result = await evaluateBrowserDom(tab.webContents, {
       maxElements: normalizeObservationMaxElements(input.maxElements),
@@ -9436,7 +9440,7 @@ function createBuiltInBrowserWindowService(args: {
     if (hasElementTarget(input)) {
       const result = await evaluateBrowserDom(tab.webContents, {
         maxElements: normalizeObservationMaxElements(input.maxElements),
-        locate: await elementLocatePayloadForInput(tab, input),
+        locate: (await elementLocatorForInput(tab, input)).locate,
       });
       const record = isRecord(result) ? result : {};
       const target = normalizeElementSnapshot(record.target);
@@ -9451,11 +9455,11 @@ function createBuiltInBrowserWindowService(args: {
     return stringOrNull(record.readyState);
   };
 
-  const elementLocatePayloadForInput = (
+  const elementLocatorForInput = (
     tab: BrowserTabState,
     input: BuiltInBrowserElementTargetInput,
-  ): Promise<Record<string, unknown>> =>
-    resolveAgentElementLocatePayload(input, (handle) =>
+  ) =>
+    resolveAgentElementLocator(input, (handle) =>
       readObservationElementHandle(tab, handle));
 
   const readObservationElementHandle = async (

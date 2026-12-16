@@ -37,6 +37,8 @@ For a new app use `apple scaffold --template swiftui MyApp`. Use `apple launch -
 
 Confirm each effect. Use `type`, `key`, `tap`, `swipe`, `long-press`, `open-url`, `relaunch` and `terminate`. For personal steps `ui handoff apple --reason "…"`. During a hold use `ui wait`, then observe again. Never bypass a hold.
 
+For gameplay, animation or timing checks, use `apple record-start --plain` and verify the saved duration. The default demo can speed up small movements.
+
 Use `snapshot --screenshot` for image context or `frame` for scratch. Verify the correct app and final state before proof. Never capture via simctl. See **daex-proof-artifacts** for `apple screenshot`, `apple proof`, `record-start` and `record-stop --keep`. Read `references/cloud-iphone.md` before cloud use. Check `cloud status` for cost and idle limits. Run `apple stop --machine cloud` when finished or between long edits.
 
 ## Devices and distribution

@@ -78,6 +78,17 @@ const VOICE_END_FRAME = "The DAEX call has ended. Resume normal written replies 
 // Match the whole utterance. "Hey, fix the build" and "stop the server" are tasks.
 const CHECK_IN = /^(?:(?:hey|hello|hi) )?(?:(?:hi|hey|hello)(?: there)?|(?:are )?you (?:still )?there|(?:can you )?hear me|what(?:'s| is) (?:going on|happening|up)|how(?:'s| is) it going|any updates?|status(?: update)?|still working|ok(?:ay)?|cool|got it|thanks?|thank you|uh+|um+|wait(?: a sec(?:ond)?)?|hold on(?: a sec(?:ond)?)?)$/;
 const STOP = /^(?:hold on )?(?:please )?(?:stop|cancel)(?: that| it)?(?: please)?$/;
+// An isolated connector is not a new direction for a running task. Keep
+// the original caption and call history. Short commands like "back" still work.
+const INCOMPLETE_STEER = /^(?:and|and then|into|is this|is the|in the|to the|on the)$/;
+
+function isSpokenStop(text: string): boolean {
+  // Voice can finalize the request and its retraction as one segment.
+  // Require an explicit correction and a complete stop clause. "Stop the
+  // server" or a fragment from a still-changing transcript is not a stop.
+  const parts = text.split(/\b(?:no|wait)\b/i);
+  return STOP.test(utterance(parts.at(-1)!.replace(/[—–]/g, " ")));
+}
 function utterance(text: string): string {
   return text.toLowerCase().replaceAll("’", "'").replace(/[.,!?…\s]+/g, " ").trim();
 }
@@ -305,6 +316,7 @@ export function createCodexVoiceSessions<
     const metadata = voiceInputMetadata(session);
     const framed = `${VOICE_REQUEST_FRAME}\n\n${text}`;
     const running = deps.chatIsRunning(chat);
+    if (running && INCOMPLETE_STEER.test(utterance(text))) return;
     const inline = running && activeTurnDispatchModes(chat.session.provider).includes("inline");
     // A queued request is answered by the turn after the running one, so the
     // running turn's end must not be spoken as its answer.
@@ -385,7 +397,7 @@ export function createCodexVoiceSessions<
   // The final transcript and the handoff can arrive in either order. Stop once,
   // even when the voice model correctly handles the command without delegating.
   const handleStop = (chat: TChat, session: VoiceSession<TRuntime>, text: string): boolean => {
-    if (!STOP.test(utterance(text))) return false;
+    if (!isSpokenStop(text)) return false;
     const now = Date.now();
     const turnId = session.transport?.runtime?.activeTurnId ?? null;
     const previous = session.lastStop;
@@ -519,10 +531,10 @@ export function createCodexVoiceSessions<
         // turn from the timeline, never the work a check-in steered into.
         if (item?.type === "turnInputAccepted" && item.mode === "start"
           && typeof item.turnId === "string" && typeof item.input === "string") {
-          const input = utterance(item.input);
+          const stop = isSpokenStop(item.input);
           const transport = session.transport;
-          if (transport && item.turnId !== session.lastStop?.turnId && (CHECK_IN.test(input) || STOP.test(input))) {
-            if (STOP.test(input)) session.lastStop = { turnId: item.turnId, at: Date.now() };
+          if (transport && item.turnId !== session.lastStop?.turnId && (CHECK_IN.test(utterance(item.input)) || stop)) {
+            if (stop) session.lastStop = { turnId: item.turnId, at: Date.now() };
             void transport.request("turn/interrupt", { threadId: transport.threadId, turnId: item.turnId })
               .catch((error) => logger.warn("agent_chat.codex_voice_control_turn_failed", { sessionId, error: String(error) }));
           }

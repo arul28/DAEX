@@ -27,12 +27,7 @@ const DRAWINGS = new Set(["ring", "arrow", "ripple", "cursor"]);
 
 export function buildCopilotPlan(args: string[]): CliPlan {
   const sub = args.shift()?.toLowerCase() ?? "help";
-  if (sub === "help" || sub === "--help" || sub === "-h") return { kind: "help", text: HELP_BY_COMMAND.copilot!.replace("Live Screen Co-Pilot", "Screen control") + `
-    $ daex copilot start --mode background         Use supported controls without foreground input
-    $ daex copilot open "<app>" | focus "<app>"
-    $ daex copilot tile "<app>" left|right|full|top-left|top-right|bottom-left|bottom-right
-    $ daex copilot say "<short message>"
-` };
+  if (sub === "help" || sub === "--help" || sub === "-h") return { kind: "help", text: HELP_BY_COMMAND.copilot! };
   const plan = (action: string, payload: JsonObject = {}, extra: Partial<Extract<CliPlan, { kind: "execute" }>> = {}): CliPlan => {
     if (args.length) throw new CliUsageError(`Unknown for copilot ${sub}: ${args.join(" ")}. Run daex copilot help.`);
     return {

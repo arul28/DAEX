@@ -3308,6 +3308,48 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     }
   });
 
+  it("refuses a saved link that changed or became covered before the click", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-target-"));
+    const url = "https://docs.test/";
+    const link = {
+      index: 1, tagName: "a", selector: "nav > a", label: "Drafts", href: url + "drafts",
+      frame: { x: 20, y: 40, width: 240, height: 32 },
+    };
+    let reachable = true;
+    let presses = 0;
+    fakes.setSendCommand(async (method, params) => {
+      if (method === "Input.dispatchMouseEvent" && params?.type === "mousePressed") presses++;
+      if (method !== "Runtime.evaluate") return {};
+      return { result: { value: {
+        snapshot: { url, elements: [{ ...link }] }, target: { ...link }, targetReachable: reachable,
+      } } };
+    });
+    fakes.appIsReady.mockReturnValue(true);
+    fakes.appGetPath.mockReturnValue(tempDir);
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    try {
+      const opened = await service.navigate({ url, newTab: true, isolated: true });
+      const tabId = opened.targetTabId!;
+      const snapshot = await service.observe({ tabId });
+      const handle = snapshot.dom!.elements[0]!.handle!;
+      const click = () => service.click({ tabId, handle, observe: false, waitAfterMs: 0 });
+      link.href = url + "publish";
+      await expect(click()).rejects.toThrow(/changed/);
+      link.href = url + "drafts";
+      reachable = false;
+      await expect(click()).rejects.toThrow(/covered/);
+      expect(presses).toBe(0);
+      reachable = true;
+      link.frame.x += 100;
+      await click();
+      expect(presses).toBe(1);
+    } finally {
+      service.dispose();
+      fakes.appIsReady.mockReturnValue(false);
+      fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
   it("confirms redacted password text input in an isolated tab via private before/after equality without leaking the value", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-private-input-"));
     const typedValue = "example-password-one";

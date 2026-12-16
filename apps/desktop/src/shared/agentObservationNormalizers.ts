@@ -389,24 +389,43 @@ export function agentElementLocatePayload(input: AgentElementTargetInput): Recor
  *
  * The owner-specific part is the `readElement` closure. Nothing else differs.
  */
-export async function resolveAgentElementLocatePayload(
+export async function resolveAgentElementLocator(
   input: AgentElementTargetInput,
   readElement: (handle: string) => Promise<AgentElementSnapshot>,
-): Promise<Record<string, unknown>> {
+): Promise<{ locate: Record<string, unknown>; observed: AgentElementSnapshot | null }> {
   const direct = agentElementLocatePayload(input);
-  if (Object.keys(direct).length > 0) return direct;
   const handle = stringOrNull(input.handle);
-  if (!handle) return direct;
+  if (!handle || Object.keys(direct).length > 0) return { locate: direct, observed: null };
   const element = await readElement(handle);
   const text = element.label ?? element.text ?? element.value ?? element.placeholder;
   const context = {
     ...(element.framePath ? { framePath: element.framePath } : {}),
     ...(element.shadowPath ? { shadowPath: element.shadowPath } : {}),
   };
-  if (element.selector) return { ...context, selector: element.selector };
-  if (element.testId) return { ...context, testId: element.testId };
-  if (text) return { ...context, text };
-  return { ...context, elementIndex: element.index };
+  const locator = element.selector ? { selector: element.selector }
+    : element.testId ? { testId: element.testId }
+    : text ? { text }
+    : { elementIndex: element.index };
+  return { locate: { ...context, ...locator }, observed: element };
+}
+
+// A saved selector can still resolve after its row was repurposed. Keep
+// the original snapshot in the host. Never send it back into a changed page.
+export function checkObservedPointerTarget(
+  observed: AgentElementSnapshot | null,
+  current: AgentElementSnapshot,
+  reachable: unknown,
+): void {
+  if (!observed) return;
+  if (reachable !== true) {
+    throw new Error("The observed control is covered or out of view. Observe again before clicking.");
+  }
+  const keys = ["tagName", "role", "testId", "href", "label", "text"] as const;
+  if (keys.some((key) => observed[key] !== current[key])
+    || JSON.stringify(observed.framePath ?? []) !== JSON.stringify(current.framePath ?? [])
+    || JSON.stringify(observed.shadowPath ?? []) !== JSON.stringify(current.shadowPath ?? [])) {
+    throw new Error("The observed control changed. Observe again before clicking.");
+  }
 }
 
 /* ── Trace target ─────────────────────────────────────────────────────────── */
