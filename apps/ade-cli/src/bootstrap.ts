@@ -5951,6 +5951,13 @@ export async function createAdeRuntime(args: {
               scroll: appControlService.scroll,
               typeText: appControlService.typeText,
               dispatchKey: appControlService.dispatchKey,
+              pointer: appControlService.pointer,
+              windows: appControlService.windows,
+              switchWindow: appControlService.switchWindow,
+              reload: appControlService.reload,
+              resizeWindow: appControlService.resizeWindow,
+              pageSize: appControlService.pageSize,
+              diagnostics: appControlService.diagnostics,
             }
           : null,
         appleDeviceService: iosSimulatorService,

@@ -494,6 +494,7 @@
 		D30000000000000000000F71 /* ChatLogStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000000F61 /* ChatLogStoreTests.swift */; };
 		E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D30000000000000000F60003 /* WorkApprovalTextTests.swift */; };
 		E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */; };
+		7D25596AA48F69B1F566A9E2 /* MacDesktopInputHoldTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */; };
 		FB000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */; };
 		FB000000000000000000AA03 /* WorkComposerDraftAttachmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA000000000000000000AA03 /* WorkComposerDraftAttachmentTests.swift */; };
 		FB000000000000000000AB01 /* AppleDeviceStreamTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA000000000000000000AB01 /* AppleDeviceStreamTests.swift */; };
@@ -1165,6 +1166,7 @@
 		D30000000000000000000F61 /* ChatLogStoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = ChatLogStoreTests.swift; path = ADETests/ChatLogStoreTests.swift; sourceTree = "<group>"; };
 		D30000000000000000F60003 /* WorkApprovalTextTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkApprovalTextTests.swift; path = ADETests/WorkApprovalTextTests.swift; sourceTree = "<group>"; };
 		D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopStreamContractTests.swift; path = ADETests/MacDesktopStreamContractTests.swift; sourceTree = "<group>"; };
+		64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = MacDesktopInputHoldTests.swift; path = ADETests/MacDesktopInputHoldTests.swift; sourceTree = "<group>"; };
 		FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = WorkSessionCanonicalStateTests.swift; path = ADETests/WorkSessionCanonicalStateTests.swift; sourceTree = "<group>"; };
 		27A125DE2C17BA32F9291513 /* ADE.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ADE.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2856F8D2F2D630DD985B870A /* DatabaseBootstrap.sql */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; name = DatabaseBootstrap.sql; path = ADE/Resources/DatabaseBootstrap.sql; sourceTree = "<group>"; };
@@ -2392,6 +2394,7 @@
 				D30000000000000000000F63 /* WorkThreadEntityCacheTests.swift */,
 				D30000000000000000F60003 /* WorkApprovalTextTests.swift */,
 				D31000000000000000000F21 /* MacDesktopStreamContractTests.swift */,
+				64C0A9C1163026CFA9E84517 /* MacDesktopInputHoldTests.swift */,
 				FA000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift */,
 				FA000000000000000000AA03 /* WorkComposerDraftAttachmentTests.swift */,
 				FA000000000000000000AB01 /* AppleDeviceStreamTests.swift */,
@@ -3351,6 +3354,7 @@
 				D30000000000000000000F73 /* WorkThreadEntityCacheTests.swift in Sources */,
 				E30000000000000000F60003 /* WorkApprovalTextTests.swift in Sources */,
 				E10000000000000000000F21 /* MacDesktopStreamContractTests.swift in Sources */,
+				7D25596AA48F69B1F566A9E2 /* MacDesktopInputHoldTests.swift in Sources */,
 				FB000000000000000000C2C2 /* WorkSessionCanonicalStateTests.swift in Sources */,
 				FB000000000000000000AA03 /* WorkComposerDraftAttachmentTests.swift in Sources */,
 				FB000000000000000000AB01 /* AppleDeviceStreamTests.swift in Sources */,

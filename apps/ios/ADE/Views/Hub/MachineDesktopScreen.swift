@@ -171,7 +171,7 @@ struct MachineDesktopScreen: View {
             .toolbar(.hidden, for: .navigationBar)
           } else if !preview && !host.supported(service) {
             ContentUnavailableView("Desktop unavailable", systemImage: "display",
-              description: Text("Update \(Brand.name) on \(machine.title) and reconnect as a paired controller."))
+              description: Text("Update \(Brand.name) on \(machine.title) and pair this phone again."))
               .toolbar { Button(role: .close) { dismiss() } }
           } else {
             chooser(host)
@@ -508,6 +508,7 @@ private struct MachineDesktopPlayer: View {
   @State private var showControls = true
   @State private var playing = false
   @State private var controlAvailable = false
+  @State private var locked = false
   @State private var refreshTarget: Task<Void, Never>?
   @EnvironmentObject private var fleet: MachineFleet
   @State private var confirmStop = false
@@ -603,22 +604,33 @@ private struct MachineDesktopPlayer: View {
       )
       session = next
       service.registerMacDesktopStream(
-        machineKey: target.host.key, subscriptionId: next.subscriptionId,
+        machineKey: target.host.key, subscriptionId: next.subscriptionId, survivesProjectSwitch: true,
         onRecord: { [weak next] in next?.consume($0) }, onEnded: { [weak next] in next?.noteEnded($0) }
       )
       await next.start(using: service)
     }
+    .task(id: playing && active && desktop.kind == "physical") {
+      guard playing && active && desktop.kind == "physical" else { return }
+      while !Task.isCancelled {
+        do { try await Task.sleep(for: .seconds(3)) } catch { return }
+        guard let session, refreshTarget == nil else { continue }
+        refreshGeometry(session, resize: false)
+      }
+    }
     .onDisappear { detach() }
-    .confirmationDialog("Stop this private desktop?", isPresented: $confirmStop, titleVisibility: .visible) {
-      Button("Stop desktop", role: .destructive) { perform("stop") }
+    .confirmationDialog(desktop.kind == "private" ? "Stop this private desktop?" : "Stop sharing for everyone?",
+                        isPresented: $confirmStop, titleVisibility: .visible) {
+      Button(desktop.kind == "private" ? "Stop desktop" : "Stop sharing", role: .destructive) { perform("stop") }
     } message: {
-      Text("Apps on this display may close. Save your work first.")
+      Text(desktop.kind == "private" ? "Apps on this display may close. Save your work first."
+           : "This ends the current share on every device. To leave just this viewer, use Close.")
     }
   }
 
   private var controls: some View {
     HStack(spacing: 8) {
       Button(role: .close, action: close).accessibilityLabel("Close viewer")
+      if locked { Text("Mac locked").font(.callout).foregroundStyle(.white) }
       if playing && (desktop.kind == "private" || controlAvailable) {
         Button(lease.controlling ? "Stop control" : "Control") {
           if lease.controlling { release() }
@@ -626,7 +638,7 @@ private struct MachineDesktopPlayer: View {
         }
         .disabled(lease.busy || busy)
       }
-      Menu {
+      ADEMenu {
         if desktop.kind == "private" {
           Section("Open on \(name)") {
             Button("Browser", systemImage: "globe") { perform("open", targetName: "browser") }
@@ -635,7 +647,7 @@ private struct MachineDesktopPlayer: View {
           }
           Button("Stop desktop", systemImage: "stop.circle", role: .destructive) { confirmStop = true }
         } else {
-          Button("End viewing", systemImage: "display") { perform("stop") }
+          Button("Stop sharing", systemImage: "stop.circle", role: .destructive) { confirmStop = true }
         }
       } label: {
         Image(systemName: "ellipsis").frame(minWidth: 26, minHeight: 28)
@@ -646,13 +658,25 @@ private struct MachineDesktopPlayer: View {
     .buttonStyle(.glass)
   }
 
+  /// The Linux launcher accepts these aliases directly. macOS resolves
+  /// bundle identifiers and Windows uses executable names.
+  private func appTarget(_ name: String) -> String {
+    switch desktop.platform {
+    case "darwin":
+      return ["browser": "com.apple.Safari", "terminal": "com.apple.Terminal", "files": "com.apple.finder"][name] ?? name
+    case "win32":
+      return ["browser": "msedge.exe", "terminal": "cmd.exe", "files": "explorer.exe"][name] ?? name
+    default: return name
+    }
+  }
+
   private func perform(_ action: String, targetName: String? = nil) {
     guard !busy else { return }
     busy = true
     Task {
       defer { busy = false }
       do {
-        _ = try await target.call(action, targetName.map { ["target": $0] } ?? [:], using: service)
+        _ = try await target.call(action, targetName.map { ["target": appTarget($0)] } ?? [:], using: service)
         if action == "stop" { detach(); onStopped() }
       } catch { failure = error.localizedDescription }
     }
@@ -660,20 +684,26 @@ private struct MachineDesktopPlayer: View {
 
   /// Encoded pixels need not be points. Suspend input until we have the
   /// host's current local coordinate space after a display or window resize.
-  private func refreshGeometry(_ current: MacDesktopLiveSession) {
+  private func refreshGeometry(_ current: MacDesktopLiveSession, resize: Bool = true) {
     refreshTarget?.cancel()
-    controlAvailable = false
-    if lease.controlling || lease.busy { release() }
+    if resize {
+      controlAvailable = false
+      if lease.controlling || lease.busy { release() }
+    }
     refreshTarget = Task {
+      defer { if !Task.isCancelled { refreshTarget = nil } }
       do {
         let raw = try await target.call("status", using: service)
         guard !Task.isCancelled, current === session else { return }
         let info = try service.decode(raw, as: MachineDisplaySession.self)
         guard info.id == target.id, let size = info.display else { return }
-        display = size
-        controlAvailable = info.viewOnly == false && info.locked != true
+        let changed = display.width != size.width || display.height != size.height
+        locked = info.locked == true
+        controlAvailable = info.viewOnly == false && !locked
+        if (changed || !controlAvailable) && (lease.controlling || lease.busy) { release() }
+        if changed { display = size }
       } catch {
-        if !Task.isCancelled { failure = error.localizedDescription }
+        if resize, !Task.isCancelled { failure = error.localizedDescription }
       }
     }
   }
@@ -682,6 +712,8 @@ private struct MachineDesktopPlayer: View {
 
   private func detach() {
     refreshTarget?.cancel()
+    refreshTarget = nil
+    locked = false
     playing = false
     controlAvailable = false
     release()

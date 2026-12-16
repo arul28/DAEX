@@ -21,12 +21,22 @@
  *   Anything else is stopped and refused.
  * - `physical` (this computer's own screen) is another backend entirely
  *   (`machineDesktopPhysical.ts`): it needs the permission a person gave at the
- *   computer, one explicit target, and never touches the seat service.
+ *   computer, one explicit target, and never touches the seat service. Only a
+ *   caller the ingress marked `physicalScreen` (the owner's iPhone or iPad app)
+ *   sees it, lists it, or reaches a physical session.
  * - Input needs the caller's own live lease, derived from the socket and the
  *   caller's token (`machine:<connectionId>:<token>`), never from the wire.
  *   Points are session-local and must be on the session's display; the host
  *   adds the display origin. Only whitelisted argument fields reach the seat.
  * - Window listings are always scoped to the session's own seat owner.
+ * - A held press (`mouseDown`/`mouseUp`) reaches only a Mac's private seat,
+ *   whose driver lifts it when the lease moves, an atomic click or drag
+ *   starts, or nothing arrives for a while. The host lifts it too before a
+ *   stop. Anywhere else it is refused and the client sends one atomic drag.
+ *
+ * Lifecycle: a start that loses its session part way (a stop, a shutdown, the
+ * physical helper ending) stops its backend and refuses; brain shutdown first
+ * refuses new starts, then waits briefly for the ones under way.
  */
 import { randomBytes } from "node:crypto";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
@@ -38,9 +48,10 @@ import type {
   MacDesktopLeaseState,
   MacDesktopStatus,
 } from "../../../../desktop/src/shared/types/macDesktop";
-import type { SyncMacDesktopStreamSubscribeResult } from "../../../../desktop/src/shared/types/sync";
+import type { SyncMacDesktopStreamEndedPayload, SyncMacDesktopStreamSubscribeResult } from "../../../../desktop/src/shared/types/sync";
 import {
   MACHINE_DESKTOP_ERROR_CODES as CODES,
+  MACHINE_DESKTOP_HELD_INPUT_KINDS,
   MACHINE_DESKTOP_INPUT_KINDS,
   MACHINE_DESKTOP_PROTOCOL_VERSION,
   type MachineDesktopCapabilities,
@@ -56,6 +67,9 @@ import {
   type MachineDesktopWindowSummary,
 } from "../../../../desktop/src/shared/types/machineDesktop";
 
+import {
+  cleanLabel, fail, finite, holderPrefix, inputArgs, isRecord, machineDesktopHolderId, text, type MachineDesktopCaller,
+} from "./machineDesktopInput";
 import { MachineDesktopError } from "./machineDesktopError";
 import { parsePhysicalTarget, type MachineDesktopPhysical, type MachineDesktopPhysicalGeometry } from "./machineDesktopPhysical";
 
@@ -79,6 +93,7 @@ export type MachineDesktopSeat = Pick<
   | "type"
   | "press"
   | "drag"
+  | "pointerButton"
   | "releaseInput"
   | "subscribe"
   | "dispose"
@@ -99,31 +114,20 @@ export type MachineDesktopStreamFanout = {
   dispose(): void;
 };
 
-/** Who is asking, as the sync host knows it (never the wire's claim). */
-export type MachineDesktopCaller = {
-  /** The socket's host-assigned stable id. */
-  connectionId: string;
-  /** The paired device's id from its verified hello, for `startedByYou`. */
-  deviceId: string | null;
-};
-
-export { MachineDesktopError };
+export { MachineDesktopError, machineDesktopHolderId, type MachineDesktopCaller };
 
 export const MACHINE_DESKTOP_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 /** The real screen is given back sooner when nobody watches it. */
 export const MACHINE_DESKTOP_PHYSICAL_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
 export const MACHINE_DESKTOP_MAX_SESSIONS = 2;
 const IDLE_SWEEP_MS = 30 * 1000;
+/** How long brain shutdown waits for starts under way before stopping everything. */
+const START_DRAIN_MS = 10 * 1000;
 const ENDED_KEEP = 8;
-const LABEL_MAX = 64;
-const TOKEN_MAX = 128;
 const SUBSCRIPTION_ID_MAX = 128;
-const TEXT_MAX_BYTES = 4 * 1024;
 const TARGET_MAX = 2048;
-const KEY_MAX = 64;
 const SESSION_ID_RE = /^mdesk-[0-9a-f]{16}$/;
-const MODIFIERS = new Set(["cmd", "command", "ctrl", "control", "alt", "opt", "option", "shift", "win", "super", "fn"]);
-const SCROLL_DIRECTIONS = new Set(["up", "down", "left", "right"]);
+const PHYSICAL_CALLER_REFUSAL = "This computer's own screen opens only from the DAEX app on your iPhone or iPad for now.";
 
 export type MachineDesktopHostDeps = {
   platform?: NodeJS.Platform;
@@ -170,11 +174,11 @@ type SessionRecord = {
   /** Physical only. */
   target?: MachineDesktopPhysicalTarget & { name: string | null };
   locked?: boolean;
+  /** Physical only: the helper ended while the start was still under way. */
+  endedWhileStarting?: { reason: MachineDesktopEndedReason; message: string | null };
+  /** Private Mac only: a `mouseDown` by this holder has had no `mouseUp` yet. */
+  heldBy?: string | null;
 };
-
-function fail(code: string, message: string): never {
-  throw new MachineDesktopError(code, message);
-}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -183,39 +187,6 @@ function errorText(error: unknown): string {
 function errorCode(error: unknown): string | null {
   const code = error instanceof Error ? (error as { code?: unknown }).code : null;
   return typeof code === "string" && code ? code : null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function text(value: unknown): string | null {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-
-function cleanLabel(value: unknown): string | null {
-  const raw = text(value);
-  if (!raw) return null;
-  // eslint-disable-next-line no-control-regex
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  return cleaned ? cleaned.slice(0, LABEL_MAX) : null;
-}
-
-function finite(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-/** The lease holder id for a caller's token on its socket. */
-export function machineDesktopHolderId(caller: MachineDesktopCaller, token: unknown): string {
-  const connectionId = text(caller.connectionId);
-  if (!connectionId) fail(CODES.invalidArgs, "This needs a live sync connection.");
-  const value = text(token);
-  if (!value || value.length > TOKEN_MAX) fail(CODES.invalidArgs, "controllerId must be a token of at most 128 characters.");
-  return `machine:${connectionId}:${value}`;
-}
-
-function holderPrefix(connectionId: string): string {
-  return `machine:${connectionId}:`;
 }
 
 export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
@@ -239,6 +210,29 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
   let unsubscribeSeat: (() => void) | null = null;
   let sweepHandle: unknown = null;
   let disposed = false;
+  /** Set at the top of `dispose`: no new start is taken from then on. */
+  let disposing = false;
+  const pendingStarts = new Set<Promise<unknown>>();
+
+  const requireNotShuttingDown = (): void => {
+    if (disposed || disposing) fail(CODES.unsupported, "This machine's desktop host has shut down.");
+  };
+
+  /** A start may run only while its session is still the registered, starting one. */
+  const startStillCurrent = (session: SessionRecord): boolean =>
+    !disposing && !disposed && sessions.get(session.id) === session && session.state === "starting";
+
+  /** Runs a start, so shutdown can wait for it. */
+  const trackStart = async <T>(run: () => Promise<T>): Promise<T> => {
+    const work = run();
+    const settled = work.then(() => undefined, () => undefined);
+    pendingStarts.add(settled);
+    try {
+      return await work;
+    } finally {
+      pendingStarts.delete(settled);
+    }
+  };
 
   const ensureSeat = async (): Promise<MachineDesktopSeat> => {
     if (disposed) fail(CODES.unsupported, "This machine's desktop host has shut down.");
@@ -293,6 +287,8 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
   };
 
   const recordLease = (session: SessionRecord, lease: MacDesktopLeaseState | null): void => {
+    // The driver lifts a held button when the lease moves; so does this record.
+    if (session.heldBy && session.heldBy !== lease?.holderId) session.heldBy = null;
     if (!lease || !lease.holderId.startsWith("machine:")) {
       session.lease = null;
       return;
@@ -322,6 +318,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     session.endedReason = reason;
     if (error) session.error = error;
     session.lease = null;
+    session.heldBy = null;
     for (const { subscriptionId, connectionId } of session.subscriptions.values()) {
       currentStreamOf(session)?.unsubscribe(subscriptionId, connectionId);
     }
@@ -370,11 +367,24 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     if (sweepHandle == null) sweepHandle = startInterval(sweep, IDLE_SWEEP_MS);
   };
 
-  const requireSession = (sessionId: unknown, opts: { running?: boolean } = {}): SessionRecord => {
+  /** This computer's own screen: only for a caller the ingress allowed it. */
+  const requirePhysicalCaller = (caller: MachineDesktopCaller): void => {
+    if (caller.physicalScreen !== true) fail(CODES.physicalNotAllowed, PHYSICAL_CALLER_REFUSAL);
+  };
+
+  const visibleTo = (session: SessionRecord, caller: MachineDesktopCaller): boolean =>
+    session.kind !== "physical" || caller.physicalScreen === true;
+
+  const requireSession = (
+    caller: MachineDesktopCaller,
+    sessionId: unknown,
+    opts: { running?: boolean } = {},
+  ): SessionRecord => {
     const id = text(sessionId);
     if (!id || !SESSION_ID_RE.test(id)) fail(CODES.invalidArgs, "sessionId is not a machine desktop session.");
     const session = sessions.get(id);
     if (!session) fail(CODES.sessionNotFound, "That desktop has ended.");
+    if (!visibleTo(session, caller)) requirePhysicalCaller(caller);
     if (opts.running !== false && session.state !== "running") {
       fail(CODES.sessionNotFound, session.state === "starting" ? "That desktop is still starting." : "That desktop is stopping.");
     }
@@ -415,6 +425,28 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     };
   };
 
+  /**
+   * A stream that ends because its session ended says why, not "unsubscribed"
+   * or "display_destroyed": a viewer then shows "turned off at the computer" or
+   * "the window closed" (`revoked`, `target_lost`) instead of a blank stop.
+   */
+  const streamEndedFor = (session: SessionRecord, payload: SyncMacDesktopStreamEndedPayload): SyncMacDesktopStreamEndedPayload => {
+    if (session.state !== "ended" && session.state !== "stopping") return payload;
+    if (payload.reason !== "unsubscribed" && payload.reason !== "display_destroyed" && payload.reason !== "stopped") return payload;
+    const why = session.endedReason;
+    const reason = why === "revoked" || why === "target_lost"
+      ? why
+      : why === "display_lost" ? "display_destroyed" : why === "error" ? "error" : "stopped";
+    // Only an abnormal end carries the session's error (not, say, an app that failed to open earlier).
+    const message = (reason === "stopped" ? null : session.error) ?? payload.message;
+    // `revoked` and `target_lost` are Machine Desktop's own; the lane stream never sends them.
+    return {
+      subscriptionId: payload.subscriptionId,
+      reason: reason as SyncMacDesktopStreamEndedPayload["reason"],
+      ...(message ? { message } : {}),
+    };
+  };
+
   /** Opening apps and listing windows belong to a private desktop only. */
   const requirePrivate = (session: SessionRecord): void => {
     if (session.kind !== "private") fail(CODES.unsupported, "That works only on a private desktop, not on this computer's own screen.");
@@ -423,8 +455,10 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
   physical?.listen({
     ended: (id, reason, message) => {
       const session = sessions.get(id);
-      // A start or a stop in progress reports its own end.
       if (session?.state === "running") endSession(session, reason, message);
+      // The start reads this once the helper's answer is in, and refuses.
+      else if (session?.state === "starting") session.endedWhileStarting = { reason, message };
+      // A stop in progress reports its own end.
     },
     changed: (id, geometry) => {
       const session = sessions.get(id);
@@ -463,6 +497,14 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     if (session.state === "ended") return { appsLeftOpen: [] };
     session.state = "stopping";
     let appsLeftOpen: string[] = [];
+    // A button someone still holds goes up before its display does.
+    const heldBy = session.heldBy;
+    session.heldBy = null;
+    if (heldBy && session.kind === "private" && seat) {
+      await seat.releaseInput({ laneId: session.id, controllerId: heldBy, silent: true }).catch((error: unknown) => {
+        deps.logger.warn("machine_desktop.held_release_failed", { sessionId: session.id, error: errorText(error) });
+      });
+    }
     try {
       const result = await (await backendOf(session)).stop({ laneId: session.id });
       appsLeftOpen = (result.appsLeftOpen ?? []).map((app) => app.appName).filter(Boolean);
@@ -475,75 +517,17 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     return { appsLeftOpen };
   }
 
-  /** Session-local point → the seat's global point, or a refusal. */
-  const globalPoint = (session: SessionRecord, value: unknown, name: string): { x: number; y: number } => {
-    const display = session.display;
-    if (!display) fail(CODES.sessionNotFound, "That desktop has no screen right now.");
-    if (!isRecord(value)) fail(CODES.invalidArgs, `${name} needs x and y.`);
-    const x = finite(value.x);
-    const y = finite(value.y);
-    if (x === null || y === null) fail(CODES.invalidArgs, `${name} needs x and y.`);
-    if (x < 0 || y < 0 || x > display.width || y > display.height) {
-      fail(CODES.pointOutside, `That point is outside the desktop (0–${display.width} × 0–${display.height}).`);
-    }
-    return { x: display.origin.x + x, y: display.origin.y + y };
-  };
-
-  const modifiersOf = (value: unknown): string[] | undefined => {
-    if (value == null) return undefined;
-    if (!Array.isArray(value) || value.length > 6) fail(CODES.invalidArgs, "modifiers must be a short list.");
-    return value.map((entry) => {
-      const name = typeof entry === "string" ? entry.trim().toLowerCase() : "";
-      if (!MODIFIERS.has(name)) fail(CODES.invalidArgs, `Unknown modifier '${String(entry)}'.`);
-      return name;
-    });
-  };
-
-  /** Only these fields of a call ever reach the seat. */
-  const inputArgs = (session: SessionRecord, kind: MachineDesktopInputKind, raw: Record<string, unknown>): Record<string, unknown> => {
-    switch (kind) {
-      case "click": {
-        const point = globalPoint(session, raw, "click");
-        const button = raw.button === "right" ? "right" : "left";
-        const count = raw.count === 2 || raw.clickCount === 2 ? 2 : 1;
-        return { ...point, button, count, mode: "real" };
-      }
-      case "move":
-        return { ...globalPoint(session, raw, "move"), mode: "real" };
-      case "scroll": {
-        const point = globalPoint(session, raw, "scroll");
-        const direction = typeof raw.direction === "string" ? raw.direction : "";
-        if (!SCROLL_DIRECTIONS.has(direction)) fail(CODES.invalidArgs, "scroll needs direction up, down, left or right.");
-        const amount = finite(raw.amount);
-        return { ...point, direction, ...(amount !== null ? { amount: Math.max(1, Math.min(50, Math.round(amount))) } : {}), mode: "real" };
-      }
-      case "type": {
-        const value = raw.text;
-        if (typeof value !== "string" || !value.length) fail(CODES.invalidArgs, "type needs text.");
-        if (Buffer.byteLength(value, "utf8") > TEXT_MAX_BYTES) fail(CODES.invalidArgs, "type text is limited to 4 KiB per call.");
-        return { text: value, ...(raw.submit === true ? { submit: true } : {}), mode: "real" };
-      }
-      case "press": {
-        const key = text(raw.key);
-        if (!key || key.length > KEY_MAX) fail(CODES.invalidArgs, "press needs key.");
-        const modifiers = modifiersOf(raw.modifiers);
-        return { key, ...(modifiers?.length ? { modifiers } : {}), mode: "real" };
-      }
-      case "drag": {
-        const from = globalPoint(session, raw.from, "drag.from");
-        const to = globalPoint(session, raw.to, "drag.to");
-        const durationMs = finite(raw.durationMs);
-        return { from, to, ...(durationMs !== null ? { durationMs: Math.max(0, Math.min(5000, Math.round(durationMs))) } : {}), mode: "real" };
-      }
-      case "releaseInput":
-        return raw.button === "right" ? { button: "right" } : {};
-    }
-  };
+  /** Whether a session takes a held press: a Mac's private seat whose service has it. */
+  const takesHeldPress = (session: SessionRecord): boolean =>
+    session.kind === "private" && platform === "darwin" && typeof seat?.pointerButton === "function";
 
   const capabilitiesOf = async (caller: MachineDesktopCaller): Promise<MachineDesktopCapabilities> => {
     let privateCap: MachineDesktopCapabilities["private"];
+    let heldPress = false;
     try {
-      const status = await (await ensureSeat()).getStatus({ startDriver: false });
+      const service = await ensureSeat();
+      heldPress = platform === "darwin" && typeof service.pointerButton === "function";
+      const status = await service.getStatus({ startDriver: false });
       const missingGrant = platform === "darwin"
         && (status.permissions?.screenRecording === "denied" || status.permissions?.accessibility === "denied");
       const setupRequired = status.seat?.setupDone === false || missingGrant;
@@ -568,21 +552,23 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       version: MACHINE_DESKTOP_PROTOCOL_VERSION,
       platform,
       private: privateCap,
-      physical: physical
+      physical: physical && caller.physicalScreen === true
         ? await physical.capability()
         : {
             supported: false, optInRequired: true, enabled: false, control: false, expiresAt: null, targets: [],
-            reason: "This computer cannot share its own screen.",
+            reason: physical ? PHYSICAL_CALLER_REFUSAL : "This computer cannot share its own screen.",
           },
       maxSessions,
       idleTimeoutMs,
-      inputKinds: [...MACHINE_DESKTOP_INPUT_KINDS],
-      sessions: liveSessions().map((session) => view(session, caller)),
+      inputKinds: MACHINE_DESKTOP_INPUT_KINDS.filter((kind) =>
+        heldPress || !(MACHINE_DESKTOP_HELD_INPUT_KINDS as readonly string[]).includes(kind)),
+      sessions: liveSessions().filter((session) => visibleTo(session, caller)).map((session) => view(session, caller)),
     };
   };
 
   async function startPhysical(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopSession> {
-    if (disposed) fail(CODES.unsupported, "This machine's desktop host has shut down.");
+    requireNotShuttingDown();
+    requirePhysicalCaller(caller);
     const backend = physicalOf();
     const target = parsePhysicalTarget(payload.target);
     if (payload.resolution != null || payload.open != null) {
@@ -608,6 +594,15 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     ensureSweep();
     try {
       recordPhysical(session, await backend.start({ id, target, viewerLabel: cleanLabel(payload.viewerLabel) }));
+      // The helper may have ended, or the host begun to shut down, while it answered.
+      const endedEarly = session.endedWhileStarting;
+      if (endedEarly || !backend.isLive(id) || !startStillCurrent(session)) {
+        await backend.stop({ laneId: id }).catch(() => undefined);
+        const reason = endedEarly?.reason ?? (disposing || disposed ? "host_shutdown" : "error");
+        const message = endedEarly?.message ?? "Screen sharing ended while it was starting.";
+        endSession(session, reason, message);
+        throw new MachineDesktopError(CODES.sessionNotFound, message);
+      }
     } catch (error) {
       endSession(session, "error", errorText(error));
       throw error;
@@ -617,6 +612,111 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     // The type of the target only: a window's title is the person's.
     deps.logger.info("machine_desktop.session_started", { sessionId: id, platform, kind: "physical", target: target.type });
     return view(session, caller);
+  }
+
+  async function startPrivate(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopSession> {
+    requireNotShuttingDown();
+    if (liveSessions().filter((session) => session.kind === "private").length >= maxSessions) {
+      fail(CODES.sessionLimit, `This computer already has ${maxSessions} desktops open. Stop one first.`);
+    }
+    const resolution: MachineDesktopResolution | null = payload.resolution === "1080p" || payload.resolution === "1440p"
+      ? payload.resolution
+      : null;
+    const open = text(payload.open);
+    if (open && open.length > TARGET_MAX) fail(CODES.invalidArgs, "open is too long.");
+    const id = newSessionId();
+    if (!SESSION_ID_RE.test(id) || sessions.has(id)) fail(CODES.invalidArgs, "Could not make a session id.");
+    const label = cleanLabel(payload.label) ?? `${cleanLabel(deps.machineLabel?.()) ?? "This computer"} desktop`;
+    const at = now();
+    const session: SessionRecord = {
+      id,
+      kind: "private",
+      label,
+      state: "starting",
+      createdAtMs: at,
+      startedByDeviceId: caller.deviceId,
+      lastActivityMs: at,
+      display: null,
+      lease: null,
+      subscriptions: new Map(),
+    };
+    // Registered before the first await, so a second start counts it.
+    sessions.set(id, session);
+    ensureSweep();
+    const shutDownRefusal = (): never => fail(CODES.unsupported, "This machine's desktop host has shut down.");
+    let service: MachineDesktopSeat | null = null;
+    try {
+      service = await ensureSeat();
+      if (!startStillCurrent(session)) shutDownRefusal();
+      const status = await service.start({
+        laneId: id,
+        laneName: label,
+        ...(resolution ? { resolution } : {}),
+        // Windows: the private seat only, never the user's main desktop.
+        ...(platform === "win32" ? { seatMode: "private" as const, sharedDesktopConsent: false } : {}),
+      });
+      // Shutdown began, or the session was ended, while the display came up.
+      if (!startStillCurrent(session)) {
+        await service.stop({ laneId: id }).catch(() => undefined);
+        shutDownRefusal();
+      }
+      const refusal = privateDisplayRefusal(status, status.display);
+      if (refusal) {
+        await service.stop({ laneId: id }).catch(() => undefined);
+        fail(CODES.unsupported, refusal);
+      }
+      recordDisplay(session, status.display);
+      session.state = "running";
+      touch(session);
+    } catch (error) {
+      const code = errorCode(error);
+      endSession(session, disposing || disposed ? "host_shutdown" : "error", errorText(error));
+      if (error instanceof MachineDesktopError) throw error;
+      // A start that failed part way must not leave a display behind.
+      await service?.stop({ laneId: id }).catch(() => undefined);
+      if (code && /HELD/.test(code)) {
+        throw new MachineDesktopError(CODES.seatBusy, errorText(error));
+      }
+      throw error;
+    }
+    deps.logger.info("machine_desktop.session_started", { sessionId: id, platform });
+    if (open && service) {
+      try {
+        await service.open({ laneId: id, target: open });
+      } catch (error) {
+        session.error = errorText(error);
+      }
+    }
+    return view(session, caller);
+  }
+
+  // Concurrent shutdown callers wait for the same cleanup, including pending starts.
+  let disposal: Promise<void> | undefined;
+  async function disposeHost(): Promise<void> {
+    disposing = true;
+    if (pendingStarts.size) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        Promise.allSettled([...pendingStarts]),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, START_DRAIN_MS);
+          (timer as { unref?: () => void }).unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    const live = liveSessions();
+    await Promise.allSettled(live.map(async (session) => await stopSession(session, "host_shutdown")));
+    disposed = true;
+    if (sweepHandle != null) stopInterval(sweepHandle);
+    sweepHandle = null;
+    await physical?.dispose();
+    stream?.dispose();
+    stream = null;
+    unsubscribeSeat?.();
+    unsubscribeSeat = null;
+    seat?.dispose();
+    seat = null;
   }
 
   return {
@@ -638,102 +738,42 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     },
 
     /** The real displays and windows a physical session can show. Refuses while sharing is off. */
-    async targets(_caller: MachineDesktopCaller): Promise<MachineDesktopPhysicalTargets> {
+    async targets(caller: MachineDesktopCaller): Promise<MachineDesktopPhysicalTargets> {
+      requirePhysicalCaller(caller);
       return await physicalOf().targets();
     },
 
     list(caller: MachineDesktopCaller): { sessions: MachineDesktopSession[] } {
-      return { sessions: liveSessions().map((session) => view(session, caller)) };
+      return { sessions: liveSessions().filter((session) => visibleTo(session, caller)).map((session) => view(session, caller)) };
     },
 
     status(caller: MachineDesktopCaller, payload: Record<string, unknown>): MachineDesktopSession {
       const id = text(payload.sessionId);
       const recent = id ? ended.find((session) => session.id === id) : undefined;
-      if (recent) return view(recent, caller);
-      return view(requireSession(payload.sessionId, { running: false }), caller);
+      if (recent) {
+        if (!visibleTo(recent, caller)) requirePhysicalCaller(caller);
+        return view(recent, caller);
+      }
+      return view(requireSession(caller, payload.sessionId, { running: false }), caller);
     },
 
     async start(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopSession> {
       const kind = payload.kind == null ? "private" : payload.kind;
-      if (kind === "physical") return await startPhysical(caller, payload);
+      if (kind === "physical") return await trackStart(() => startPhysical(caller, payload));
       if (kind !== "private") fail(CODES.invalidArgs, "kind must be private or physical.");
-      if (disposed) fail(CODES.unsupported, "This machine's desktop host has shut down.");
-      if (liveSessions().filter((session) => session.kind === "private").length >= maxSessions) {
-        fail(CODES.sessionLimit, `This computer already has ${maxSessions} desktops open. Stop one first.`);
-      }
-      const resolution: MachineDesktopResolution | null = payload.resolution === "1080p" || payload.resolution === "1440p"
-        ? payload.resolution
-        : null;
-      const open = text(payload.open);
-      if (open && open.length > TARGET_MAX) fail(CODES.invalidArgs, "open is too long.");
-      const id = newSessionId();
-      if (!SESSION_ID_RE.test(id) || sessions.has(id)) fail(CODES.invalidArgs, "Could not make a session id.");
-      const label = cleanLabel(payload.label) ?? `${cleanLabel(deps.machineLabel?.()) ?? "This computer"} desktop`;
-      const at = now();
-      const session: SessionRecord = {
-        id,
-        kind: "private",
-        label,
-        state: "starting",
-        createdAtMs: at,
-        startedByDeviceId: caller.deviceId,
-        lastActivityMs: at,
-        display: null,
-        lease: null,
-        subscriptions: new Map(),
-      };
-      // Registered before the first await, so a second start counts it.
-      sessions.set(id, session);
-      ensureSweep();
-      let service: MachineDesktopSeat | null = null;
-      try {
-        service = await ensureSeat();
-        const status = await service.start({
-          laneId: id,
-          laneName: label,
-          ...(resolution ? { resolution } : {}),
-          // Windows: the private seat only, never the user's main desktop.
-          ...(platform === "win32" ? { seatMode: "private" as const, sharedDesktopConsent: false } : {}),
-        });
-        const refusal = privateDisplayRefusal(status, status.display);
-        if (refusal) {
-          await service.stop({ laneId: id }).catch(() => undefined);
-          fail(CODES.unsupported, refusal);
-        }
-        recordDisplay(session, status.display);
-        session.state = "running";
-        touch(session);
-      } catch (error) {
-        const code = errorCode(error);
-        endSession(session, "error", errorText(error));
-        if (error instanceof MachineDesktopError) throw error;
-        // A start that failed part way must not leave a display behind.
-        await service?.stop({ laneId: id }).catch(() => undefined);
-        if (code && /HELD/.test(code)) {
-          throw new MachineDesktopError(CODES.seatBusy, errorText(error));
-        }
-        throw error;
-      }
-      deps.logger.info("machine_desktop.session_started", { sessionId: id, platform });
-      if (open && service) {
-        try {
-          await service.open({ laneId: id, target: open });
-        } catch (error) {
-          session.error = errorText(error);
-        }
-      }
-      return view(session, caller);
+      return await trackStart(() => startPrivate(caller, payload));
     },
 
-    async stop(_caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ ok: true; sessionId: string; appsLeftOpen: string[] }> {
-      const session = requireSession(payload.sessionId, { running: false });
+    async stop(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ ok: true; sessionId: string; appsLeftOpen: string[] }> {
+      const session = requireSession(caller, payload.sessionId, { running: false });
       if (session.state === "starting") fail(CODES.sessionNotFound, "That desktop is still starting.");
       const { appsLeftOpen } = await stopSession(session, "stopped");
       return { ok: true, sessionId: session.id, appsLeftOpen };
     },
 
-    async open(_caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ ok: true }> {
-      const session = requireSession(payload.sessionId);
+
+    async open(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ ok: true }> {
+      const session = requireSession(caller, payload.sessionId);
       requirePrivate(session);
       const target = text(payload.target);
       if (!target || target.length > TARGET_MAX) fail(CODES.invalidArgs, "open needs target.");
@@ -742,8 +782,8 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       return { ok: true };
     },
 
-    async windows(_caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ windows: MachineDesktopWindowSummary[] }> {
-      const session = requireSession(payload.sessionId);
+    async windows(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ windows: MachineDesktopWindowSummary[] }> {
+      const session = requireSession(caller, payload.sessionId);
       requirePrivate(session);
       // Always the session's own owner: no owner would list the whole host screen.
       const windows = await (await ensureSeat()).listWindows({ laneId: session.id });
@@ -754,8 +794,8 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       };
     },
 
-    async closeWindow(_caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ ok: true }> {
-      const session = requireSession(payload.sessionId);
+    async closeWindow(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ ok: true }> {
+      const session = requireSession(caller, payload.sessionId);
       requirePrivate(session);
       const windowId = finite(payload.windowId);
       if (windowId === null || !Number.isInteger(windowId)) fail(CODES.invalidArgs, "closeWindow needs windowId.");
@@ -769,12 +809,12 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     },
 
     async streamSubscribe(
-      _caller: MachineDesktopCaller,
+      caller: MachineDesktopCaller,
       payload: Record<string, unknown>,
       sink: MacDesktopSyncStreamSink | undefined,
     ): Promise<SyncMacDesktopStreamSubscribeResult & { sessionId: string }> {
       if (!sink) fail(CODES.invalidArgs, "Watching needs a live sync connection.");
-      const session = requireSession(payload.sessionId);
+      const session = requireSession(caller, payload.sessionId);
       const subscriptionId = text(payload.subscriptionId);
       if (!subscriptionId || subscriptionId.length > SUBSCRIPTION_ID_MAX) {
         fail(CODES.invalidArgs, "subscriptionId must be at most 128 characters.");
@@ -788,7 +828,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
         sendEnded: (endedPayload) => {
           session.subscriptions.delete(key);
           if (!session.subscriptions.size) touch(session);
-          sink.sendEnded(endedPayload);
+          sink.sendEnded(streamEndedFor(session, endedPayload));
         },
       };
       const viewerLabel = cleanLabel(payload.viewerLabel);
@@ -823,7 +863,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     },
 
     async takeControl(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopLease | null> {
-      const session = requireSession(payload.sessionId);
+      const session = requireSession(caller, payload.sessionId);
       const holderId = machineDesktopHolderId(caller, payload.controllerId);
       const label = cleanLabel(payload.controllerLabel) ?? "Remote controller";
       let lease: MacDesktopLeaseState;
@@ -840,7 +880,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     },
 
     async renewLease(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopLease | null> {
-      const session = requireSession(payload.sessionId);
+      const session = requireSession(caller, payload.sessionId);
       const holderId = machineDesktopHolderId(caller, payload.controllerId);
       if (session.lease && session.lease.holderId !== holderId && leaseLive(session.lease)) {
         fail(CODES.leaseHeld, "Someone else is controlling this desktop.");
@@ -853,7 +893,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     },
 
     async returnControl(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopLease | null> {
-      const session = requireSession(payload.sessionId);
+      const session = requireSession(caller, payload.sessionId);
       const holderId = machineDesktopHolderId(caller, payload.controllerId);
       const lease = await (await backendOf(session)).returnControl({ laneId: session.id, controllerId: holderId });
       if (!lease && session.lease?.holderId === holderId) session.lease = null;
@@ -862,12 +902,16 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     },
 
     async input(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<unknown> {
-      const session = requireSession(payload.sessionId);
+      const session = requireSession(caller, payload.sessionId);
       const call = payload.call;
       if (!isRecord(call)) fail(CODES.invalidArgs, "input needs a call.");
       const kind = call.kind;
       if (typeof kind !== "string" || !(MACHINE_DESKTOP_INPUT_KINDS as readonly string[]).includes(kind)) {
         fail(CODES.invalidArgs, `input does not support '${String(kind)}'.`);
+      }
+      // Before the lease check, so a client learns at once to send one atomic drag.
+      if ((MACHINE_DESKTOP_HELD_INPUT_KINDS as readonly string[]).includes(kind) && !takesHeldPress(session)) {
+        fail(CODES.invalidArgs, `input does not support '${kind}'.`);
       }
       const raw = isRecord(call.args) ? call.args : {};
       const holderId = machineDesktopHolderId(caller, raw.controllerId);
@@ -890,13 +934,31 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       if (session.kind === "physical") return await physicalOf().input(kind as MachineDesktopInputKind, args);
       const service = await ensureSeat();
       switch (kind as MachineDesktopInputKind) {
-        case "click": return await service.click(args as unknown as Parameters<MachineDesktopSeat["click"]>[0]);
         case "move": return await service.move(args as unknown as Parameters<MachineDesktopSeat["move"]>[0]);
         case "scroll": return await service.scroll(args as unknown as Parameters<MachineDesktopSeat["scroll"]>[0]);
         case "type": return await service.type(args as unknown as Parameters<MachineDesktopSeat["type"]>[0]);
         case "press": return await service.press(args as unknown as Parameters<MachineDesktopSeat["press"]>[0]);
-        case "drag": return await service.drag(args as unknown as Parameters<MachineDesktopSeat["drag"]>[0]);
-        case "releaseInput": return await service.releaseInput(args as unknown as Parameters<MachineDesktopSeat["releaseInput"]>[0]);
+        // The driver lifts a held button before an atomic click or drag, and on a release.
+        case "click":
+          session.heldBy = null;
+          return await service.click(args as unknown as Parameters<MachineDesktopSeat["click"]>[0]);
+        case "drag":
+          session.heldBy = null;
+          return await service.drag(args as unknown as Parameters<MachineDesktopSeat["drag"]>[0]);
+        case "releaseInput":
+          session.heldBy = null;
+          return await service.releaseInput(args as unknown as Parameters<MachineDesktopSeat["releaseInput"]>[0]);
+        case "mouseDown":
+        case "mouseUp": {
+          const pointerButton = service.pointerButton;
+          if (!pointerButton) fail(CODES.invalidArgs, `input does not support '${kind}'.`);
+          const result = await pointerButton.call(service, args as unknown as Parameters<NonNullable<MachineDesktopSeat["pointerButton"]>>[0]);
+          // Only a session that is still this one, and still this holder's, records a hold.
+          session.heldBy = kind === "mouseDown" && sessions.get(session.id) === session && session.lease?.holderId === holderId
+            ? holderId
+            : null;
+          return result;
+        }
       }
     },
 
@@ -915,6 +977,8 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
           }
         }
         const lease = session.lease;
+        // Returning the lease below makes the driver lift what this socket held.
+        if (session.heldBy?.startsWith(holderPrefix(id))) session.heldBy = null;
         if (lease?.holderId.startsWith(holderPrefix(id))) {
           session.lease = null;
           changed = true;
@@ -927,21 +991,8 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       }
     },
 
-    /** Brain shutdown: every session ends (apps the sessions opened quit). */
-    async dispose(): Promise<void> {
-      if (disposed) return;
-      const live = liveSessions();
-      await Promise.allSettled(live.map(async (session) => await stopSession(session, "host_shutdown")));
-      disposed = true;
-      if (sweepHandle != null) stopInterval(sweepHandle);
-      sweepHandle = null;
-      await physical?.dispose();
-      stream?.dispose();
-      stream = null;
-      unsubscribeSeat?.();
-      unsubscribeSeat = null;
-      seat?.dispose();
-      seat = null;
+    dispose(): Promise<void> {
+      return (disposal ??= disposeHost());
     },
   };
 }

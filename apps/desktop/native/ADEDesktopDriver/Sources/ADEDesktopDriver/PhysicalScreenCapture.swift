@@ -5,6 +5,7 @@
 /// connect to a loopback port, and that would hand the screen to a process
 /// macOS never granted Screen Recording. Only the brain holds the other end.
 
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -53,6 +54,27 @@ final class PhysicalRecordPipe {
     }
 }
 
+/// What the picture shows.
+///
+/// A window share is the window's display, holding only the target window,
+/// its sheets and its app's menus (`PhysicalInputGate.pictureWindows`),
+/// cropped to the window's frame. Not `desktopIndependentWindow`: that shows
+/// the one window alone, so a Save sheet or a context menu a viewer can click
+/// would be missing from the picture, and on macOS 13 it carries the window's
+/// shadow, which offsets every tap.
+struct PhysicalCaptureRegion: Equatable {
+    let displayId: CGDirectDisplayID
+    /// Window share: the target and the windows shown with it. Nil: the whole display.
+    let window: (id: UInt32, shown: Set<UInt32>)?
+    /// The target's global frame (the display's bounds for a display).
+    let frame: CGRect
+
+    static func == (lhs: PhysicalCaptureRegion, rhs: PhysicalCaptureRegion) -> Bool {
+        lhs.displayId == rhs.displayId && lhs.frame == rhs.frame
+            && lhs.window?.id == rhs.window?.id && lhs.window?.shown == rhs.window?.shown
+    }
+}
+
 final class PhysicalScreenCapture {
     private static let maxSide: Double = 2560
     /// A still screen delivers no frames; the last one goes again this often.
@@ -77,6 +99,9 @@ final class PhysicalScreenCapture {
     private var generation = 0
     private var configSent = false
     private(set) var size: (width: Int, height: Int)?
+    private var region: PhysicalCaptureRegion?
+    /// The newest window set asked for, so an older filter answer never wins.
+    private var filterRequest = 0
     private var fps = 30
     private var bitrateKbps: Int?
 
@@ -93,9 +118,10 @@ final class PhysicalScreenCapture {
     }
 
     /// Starts the one target's capture. Main thread; pumps the run loop.
-    func start(target: PhysicalScreenTarget, frame: CGRect, scale: Double) throws {
+    func start(region: PhysicalCaptureRegion, scale: Double) throws {
         stop()
-        let filter = try contentFilter(for: target)
+        let filter = try contentFilter(for: region, content: try shareableContent(onScreenOnly: false))
+        let frame = region.frame
         let size = PhysicalInputGate.captureSize(
             width: frame.width, height: frame.height, scale: scale, maxSide: Self.maxSide
         )
@@ -104,6 +130,7 @@ final class PhysicalScreenCapture {
         let mine = generation
         configSent = false
         self.size = size
+        self.region = region
         let rate = (fps: fps, bitrateKbps: bitrateKbps)
         lock.unlock()
 
@@ -124,7 +151,7 @@ final class PhysicalScreenCapture {
                 if current { self.onStopped(error.localizedDescription) }
             }
         )
-        let stream = SCStream(filter: filter, configuration: configuration(size: size, fps: rate.fps), delegate: sink)
+        let stream = SCStream(filter: filter, configuration: configuration(size: size, fps: rate.fps, region: region), delegate: sink)
         try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
         lock.lock()
         self.encoder = encoder
@@ -166,6 +193,8 @@ final class PhysicalScreenCapture {
         self.encoder = nil
         lastBuffer = nil
         size = nil
+        region = nil
+        filterRequest += 1
         keepAlive?.cancel()
         keepAlive = nil
         lock.unlock()
@@ -193,16 +222,55 @@ final class PhysicalScreenCapture {
         let stream = self.stream
         let encoder = self.encoder
         let size = self.size
+        let region = self.region
         lock.unlock()
         encoder?.setRate(fps: rate, bitrateKbps: bitrateKbps ?? 0)
-        if let stream, let size {
-            stream.updateConfiguration(configuration(size: size, fps: rate)) { [weak self] error in
+        if let stream, let size, let region {
+            stream.updateConfiguration(configuration(size: size, fps: rate, region: region)) { [weak self] error in
                 if let error { self?.log("capture rate change failed: \(error.localizedDescription)") }
             }
         }
     }
 
-    private func configuration(size: (width: Int, height: Int), fps: Int) -> SCStreamConfiguration {
+    /// Follows a window share that moved on its display, or whose sheets or
+    /// menus came and went. Same display and size only: anything else is a
+    /// restart (`start`). Main thread; never pumps the run loop.
+    func update(region next: PhysicalCaptureRegion) {
+        lock.lock()
+        guard let stream, let current = region, let size,
+              current.displayId == next.displayId, current.window?.id == next.window?.id,
+              current.frame.size == next.frame.size, current != next
+        else { lock.unlock(); return }
+        region = next
+        let rate = fps
+        let mine = generation
+        let shownChanged = current.window?.shown != next.window?.shown
+        if shownChanged { filterRequest += 1 }
+        let request = filterRequest
+        lock.unlock()
+        if current.frame.origin != next.frame.origin {
+            stream.updateConfiguration(configuration(size: size, fps: rate, region: next)) { [weak self] error in
+                if let error { self?.log("capture move failed: \(error.localizedDescription)") }
+            }
+        }
+        guard shownChanged else { return }
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+            guard let self else { return }
+            guard let content else {
+                self.log("capture window list failed: \(error?.localizedDescription ?? "no content")")
+                return
+            }
+            self.lock.lock()
+            let current = self.generation == mine && self.filterRequest == request
+            self.lock.unlock()
+            guard current, let filter = try? self.contentFilter(for: next, content: content) else { return }
+            stream.updateContentFilter(filter) { [weak self] error in
+                if let error { self?.log("capture window set change failed: \(error.localizedDescription)") }
+            }
+        }
+    }
+
+    private func configuration(size: (width: Int, height: Int), fps: Int, region: PhysicalCaptureRegion) -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.width = size.width
         configuration.height = size.height
@@ -211,36 +279,41 @@ final class PhysicalScreenCapture {
         configuration.showsCursor = true
         configuration.queueDepth = 5
         configuration.capturesAudio = false
-        if #available(macOS 14.0, *) {
-            // The picture is exactly the window's frame, so a point maps 1:1.
-            configuration.ignoreShadowsSingleWindow = true
-            configuration.ignoreGlobalClipSingleWindow = true
-            configuration.scalesToFit = true
+        if region.window != nil {
+            // Exactly the window's frame, so a target-local point maps 1:1.
+            configuration.sourceRect = PhysicalInputGate.sourceRect(
+                frame: region.frame, displayBounds: CGDisplayBounds(region.displayId)
+            )
         }
         return configuration
     }
 
-    private func contentFilter(for target: PhysicalScreenTarget) throws -> SCContentFilter {
+    /// Main thread; pumps the run loop.
+    private func shareableContent(onScreenOnly: Bool) throws -> SCShareableContent {
         let box = ValueBox<Result<SCShareableContent, Error>>()
-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { content, error in
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: onScreenOnly) { content, error in
             box.set(content.map { .success($0) } ?? .failure(error ?? CaptureError.failed("No screen content.")))
         }
         RunLoopPump.wait(until: { box.value != nil }, timeout: 8)
         guard let result = box.value else { throw CaptureError.failed("ScreenCaptureKit did not answer in time.") }
-        let content = try result.get()
-        switch target {
-        case .display(let id):
-            guard !VirtualDisplayIdentity.isADEDisplay(id), let display = content.displays.first(where: { $0.displayID == id }) else {
-                throw DriverError(code: PhysicalScreenErrorCode.targetGone, message: "That display is not connected.")
-            }
+        return try result.get()
+    }
+
+    private func contentFilter(for region: PhysicalCaptureRegion, content: SCShareableContent) throws -> SCContentFilter {
+        guard !VirtualDisplayIdentity.isADEDisplay(region.displayId),
+              let display = content.displays.first(where: { $0.displayID == region.displayId })
+        else {
+            throw DriverError(code: PhysicalScreenErrorCode.targetGone, message: "That display is not connected.")
+        }
+        guard let window = region.window else {
             // The sharing notice stays in the picture, so a viewer sees what it covers.
             return SCContentFilter(display: display, excludingWindows: [])
-        case .window(let id):
-            guard let window = content.windows.first(where: { $0.windowID == id }) else {
-                throw DriverError(code: PhysicalScreenErrorCode.targetGone, message: "That window is closed.")
-            }
-            return SCContentFilter(desktopIndependentWindow: window)
         }
+        let shown = content.windows.filter { window.shown.contains($0.windowID) || $0.windowID == window.id }
+        guard shown.contains(where: { $0.windowID == window.id }) else {
+            throw DriverError(code: PhysicalScreenErrorCode.targetGone, message: "That window is closed.")
+        }
+        return SCContentFilter(display: display, including: shown)
     }
 
     private func encode(_ buffer: CVPixelBuffer, forceKeyframe: Bool, generation mine: Int) {

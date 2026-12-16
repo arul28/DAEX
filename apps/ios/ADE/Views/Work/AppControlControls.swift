@@ -44,6 +44,17 @@ struct AppControlWindowsResult: Codable, Equatable {
   var sessionId: String
   var activeTargetId: String?
   var windows: [AppControlSyncWindow]
+  /// Nil from an older host, which then gets no size menu.
+  var pageSize: AppControlPageSize?
+}
+
+/// Whether the watched window's page takes a size, and the one in effect. The
+/// host holds it, so a viewer opened later still offers "Original size".
+struct AppControlPageSize: Codable, Equatable {
+  var supported: Bool
+  var resized: Bool
+  var width: Int?
+  var height: Int?
 }
 
 /// The `appControl.resizeWindow` reply.
@@ -166,11 +177,11 @@ struct AppControlShortcut: Identifiable, Equatable {
   }
 }
 
-// MARK: - Window sizes
+// MARK: - Page sizes
 
-/// Outer window sizes for checking a layout at a phone, tablet or laptop width.
-/// The host remembers the window's own size before the first one, and
-/// "Original size" puts it back.
+/// Sizes for checking the app's layout at a phone, tablet or laptop width. The
+/// page lays out at the size; the app's window on the computer stays as it is.
+/// "Original size" puts the page back.
 struct AppControlSizePreset: Identifiable, Equatable {
   let id: String
   let title: String
@@ -185,6 +196,29 @@ struct AppControlSizePreset: Identifiable, Equatable {
     AppControlSizePreset(id: "laptop", title: "Laptop", symbol: "laptopcomputer", size: CGSize(width: 1_280, height: 800)),
     AppControlSizePreset(id: "desktop", title: "Desktop", symbol: "display", size: CGSize(width: 1_440, height: 900)),
   ]
+}
+
+/// The More menu's page sizes. Shown only where the host says the app takes one.
+struct AppControlSizeMenu: View {
+  let resized: Bool
+  /// A preset, or nil for the page's own size.
+  let pick: (AppControlSizePreset?) -> Void
+
+  var body: some View {
+    ADEMenu {
+      ForEach(AppControlSizePreset.all) { preset in
+        Button { pick(preset) } label: {
+          Label(preset.title, systemImage: preset.symbol)
+          Text(preset.detail)
+        }
+      }
+      if resized {
+        Button("Original size", systemImage: "arrow.uturn.backward") { pick(nil) }
+      }
+    } label: {
+      Label("Page size", systemImage: "arrow.up.left.and.arrow.down.right")
+    }
+  }
 }
 
 /// The computer's command key for shortcuts: ⌘ on a Mac, Control elsewhere.
@@ -242,5 +276,39 @@ struct AppControlHoldMark: View {
       .frame(width: armed ? 46 : 34, height: armed ? 46 : 34)
       .allowsHitTesting(false)
       .accessibilityHidden(true)
+  }
+}
+
+/// Editing shortcuts and device keys offered by the connected host.
+struct AppControlShortcutsMenu: View {
+  let control: AppControlInputController
+  let primaryModifier: String
+  let capabilities: AppControlControlCapabilities?
+
+  var body: some View {
+    ADEMenu {
+      Section {
+        ForEach(AppControlShortcut.editing) { shortcutRow($0) }
+      }
+      Section {
+        ForEach(AppControlShortcut.keys) { shortcutRow($0) }
+      }
+      Section {
+        ForEach(AppControlShortcut.arrows) { shortcutRow($0) }
+      }
+    } label: {
+      Label("Shortcuts", systemImage: "command")
+    }
+    .menuOrder(.fixed)
+  }
+
+  private func shortcutRow(_ shortcut: AppControlShortcut) -> some View {
+    Button {
+      control.press(shortcut, primary: primaryModifier)
+    } label: {
+      Label(shortcut.title, systemImage: shortcut.symbol)
+      Text(shortcut.keyLabel(primaryIsCommand: primaryModifier == "Meta"))
+    }
+    .disabled(!shortcut.available(with: capabilities))
   }
 }

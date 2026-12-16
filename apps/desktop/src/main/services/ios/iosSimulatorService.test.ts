@@ -20,6 +20,18 @@ import {
 import type { IosSimulatorEventPayload } from "../../../shared/types";
 import type { Logger } from "../logging/logger";
 
+// Simulate the Apple helper on any OS. Temp roots still use the host's real
+// path grammar even when a test sets process.platform to "darwin".
+vi.mock("../shared/pathCompare", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../shared/pathCompare")>();
+  const host = process.platform;
+  return {
+    ...real,
+    isPathInside: (...[file, root, platform = host]: Parameters<typeof real.isPathInside>) =>
+      real.isPathInside(file, root, platform),
+  };
+});
+
 const noopLogger: Logger = {
   debug: () => {},
   info: () => {},
@@ -718,7 +730,7 @@ describe("iosSimulatorService lane-correct build root", () => {
 
   it("refuses to fall back to the primary checkout when a named lane does not resolve", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-lane-unresolved-`);
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-lane-unresolved-"));
     writeMinimalXcodeProject(projectRoot, "Prox");
     const { run, builds } = simulatorRunMock();
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
@@ -807,7 +819,7 @@ describe("iosSimulatorService target provenance", () => {
 
   it("refuses a --bundle-id that matches nothing instead of building a different app", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-    const projectRoot = fs.mkdtempSync(`${os.tmpdir()}/ade-ios-bundle-mismatch-`);
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-bundle-mismatch-"));
     writeMinimalXcodeProject(projectRoot, "Prox");
     const { run, builds } = simulatorRunMock();
     const restoreHooks = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });

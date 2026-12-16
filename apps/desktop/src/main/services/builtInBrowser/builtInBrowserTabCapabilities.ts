@@ -1646,7 +1646,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
     const reqFps = normalizeBuiltInBrowserPreviewFps(input.fps ?? 4);
     const reqWidth = normalizeBuiltInBrowserPreviewMaxWidth(input.maxWidth ?? 1280);
     const demandKey = `${reqFps}:${reqWidth}`;
-    let entry = remoteWatches.get(tabId);
+    const entry = remoteWatches.get(tabId);
     if (entry) {
       clearTimeout(entry.timer);
       for (const [key, bucket] of entry.demands) {
@@ -1681,7 +1681,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         }
         entry.activeFps = nextFps;
         entry.activeMaxWidth = nextMaxWidth;
-      } else if (!previewStreams.hasWatchers(tabId)) {
+      } else if (!previewStreams.hasOwner(tabId, "remote")) {
         startPreviewStream({ tabId, fps: entry.activeFps, maxWidth: entry.activeMaxWidth }, "remote");
       }
     } else {
@@ -1692,13 +1692,6 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         remoteWatchedTabs.delete(tabId);
         throw error;
       }
-      entry = {
-        timer: undefined as unknown as ReturnType<typeof setTimeout>,
-        demands: new Map([[demandKey, { fps: reqFps, maxWidth: reqWidth, expiresAtMs: nowMs + REMOTE_WATCH_LEASE_MS }]]),
-        activeFps: reqFps,
-        activeMaxWidth: reqWidth,
-      };
-      remoteWatches.set(tabId, entry);
     }
     const timer = setTimeout(() => {
       remoteWatches.delete(tabId);
@@ -1707,7 +1700,16 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       remoteViewport.end(tabId);
     }, REMOTE_WATCH_LEASE_MS);
     (timer as { unref?: () => void }).unref?.();
-    entry.timer = timer;
+    if (entry) {
+      entry.timer = timer;
+    } else {
+      remoteWatches.set(tabId, {
+        timer,
+        demands: new Map([[demandKey, { fps: reqFps, maxWidth: reqWidth, expiresAtMs: nowMs + REMOTE_WATCH_LEASE_MS }]]),
+        activeFps: reqFps,
+        activeMaxWidth: reqWidth,
+      });
+    }
     const tab = tabById(tabId);
     const viewport = tab ? remoteViewport.sync(tab, input.viewport ?? null) : {};
     return { frame: latestPreviewFrames.get(tabId) ?? null, ...viewport };

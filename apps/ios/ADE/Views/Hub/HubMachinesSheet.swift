@@ -13,6 +13,7 @@ struct HubMachinesSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var pairing = false
   @State private var desktop: SettingsMachine?
+  @State private var managed: SettingsMachine?
 
   var body: some View {
     let service = syncPublishes.service
@@ -23,7 +24,12 @@ struct HubMachinesSheet: View {
         onClose: { dismiss() }, onAdd: { pairing = true }, onManage: onOpenMachineSettings,
         onSelect: { machine in
           if machine.isLive {
-            desktop = machine
+            if let key = machine.machineKey, MachineDesktopHost(key: key).supported(service) {
+              desktop = machine
+            } else {
+              // Older computers still have their connection and project actions.
+              managed = machine
+            }
           } else if machine.offersRetry {
             controller.retry(machine)
           } else if !machine.isConnectedSet && machine.canConnect {
@@ -36,6 +42,12 @@ struct HubMachinesSheet: View {
     }
     .sheet(isPresented: $pairing) {
       ConnectionSettingsView(syncService: syncService, pairingOnly: true)
+    }
+    .sheet(item: $managed) { machine in
+      NavigationStack {
+        SettingsMachinePage(syncService: syncService, controller: controller, machineId: machine.id)
+          .toolbar { ToolbarItem(placement: .cancellationAction) { Button(role: .close) { managed = nil } } }
+      }
     }
     .fullScreenCover(item: $desktop) { machine in
       MachineDesktopScreen(machine: machine, service: syncService)

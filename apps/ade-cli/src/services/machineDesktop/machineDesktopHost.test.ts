@@ -39,6 +39,8 @@ function harness(options: {
   displayOverrides?: Partial<MacDesktopDisplay>;
   statusOverrides?: Partial<MacDesktopStatus>;
   windows?: (laneId: string) => MacDesktopWindow[];
+  /** Holds every seat start until it resolves. */
+  startGate?: Promise<void>;
 } = {}) {
   const listeners = new Set<(event: MacDesktopEventPayload) => void>();
   let clock = 1_000_000;
@@ -54,11 +56,14 @@ function harness(options: {
   });
   const seat = {
     getStatus: vi.fn(async () => ({ supported: true, unsupportedReason: null, permissions: { screenRecording: "granted", accessibility: "granted" } }) as unknown as MacDesktopStatus),
-    start: vi.fn(async (args: { laneId: string }) => ({
+    start: vi.fn(async (args: { laneId: string }) => {
+      await options.startGate;
+      return {
       supported: true,
       display: display(args.laneId, options.displayOverrides),
       ...options.statusOverrides,
-    }) as unknown as MacDesktopStatus),
+      } as unknown as MacDesktopStatus;
+    }),
     stop: vi.fn(async () => ({ stopped: true, releasedWindows: 0, appsLeftOpen: [] })),
     getDisplay: vi.fn(),
     listWindows: vi.fn(async (args?: { laneId?: string | null }) => options.windows?.(args?.laneId ?? "") ?? []),
@@ -73,6 +78,7 @@ function harness(options: {
     type: vi.fn(async () => ({ ok: true })),
     press: vi.fn(async () => ({ ok: true })),
     drag: vi.fn(async () => ({ ok: true })),
+    pointerButton: vi.fn(async () => ({ ok: true })),
     releaseInput: vi.fn(async () => ({ ok: true })),
     subscribe: vi.fn((listener: (event: MacDesktopEventPayload) => void) => {
       listeners.add(listener);
@@ -200,6 +206,23 @@ describe("machine desktop seats", () => {
   });
 });
 
+describe("machine desktop lifecycle", () => {
+  it("leaves no desktop running when the brain shuts down during a start, and takes no new one", async () => {
+    let open: () => void = () => {};
+    const h = harness({ startGate: new Promise<void>((resolve) => { open = resolve; }) });
+    const starting = startedSession(h);
+    await vi.waitFor(() => expect(h.seat.start).toHaveBeenCalledTimes(1));
+    const disposed = h.host.dispose();
+    await expect(startedSession(h)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_UNSUPPORTED" });
+    open();
+    await expect(starting).rejects.toMatchObject({ code: "MACHINE_DESKTOP_UNSUPPORTED" });
+    await disposed;
+    expect(h.seat.stop).toHaveBeenCalledWith({ laneId: "mdesk-0000000000000001" });
+    expect(h.host.list({ connectionId: "conn-a", deviceId: null })).toEqual({ sessions: [] });
+    expect(h.seat.start).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("machine desktop input", () => {
   it("needs the caller's own live lease on its own socket", async () => {
     const h = harness();
@@ -246,6 +269,34 @@ describe("machine desktop input", () => {
       controllerId: "machine:conn-a:tab-1",
       silent: true,
     });
+  });
+
+  it("holds a press only on a Mac's private desktop, and lifts it before a stop", async () => {
+    const h = harness();
+    const { sessionId } = await startedSession(h);
+    await h.call("machineDesktop.takeControl", { sessionId, controllerId: "tab-1" });
+    const held = (kind: string, args: Record<string, unknown> = {}) =>
+      h.call("machineDesktop.input", { sessionId, call: { kind, args: { controllerId: "tab-1", x: 10, y: 20, ...args } } });
+    expect((await h.call("machineDesktop.capabilities")) as { inputKinds: string[] }).toMatchObject({
+      inputKinds: expect.arrayContaining(["mouseDown", "mouseUp"]),
+    });
+    await held("mouseDown", { modifiers: ["opt", "cmd"], laneId: "lane-of-a-project", local: true });
+    expect(h.seat.pointerButton).toHaveBeenCalledWith({
+      x: ORIGIN.x + 10, y: ORIGIN.y + 20, button: "left", modifiers: ["option", "cmd"], state: "down",
+      laneId: sessionId, controllerId: "machine:conn-a:tab-1", silent: true,
+    });
+    await expect(held("mouseUp", { x: 1441 })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_POINT_OUTSIDE" });
+    await h.call("machineDesktop.stop", { sessionId });
+    expect(h.seat.releaseInput).toHaveBeenCalledWith({ laneId: sessionId, controllerId: "machine:conn-a:tab-1", silent: true });
+    expect(h.seat.releaseInput.mock.invocationCallOrder[0]!).toBeLessThan(h.seat.stop.mock.invocationCallOrder[0]!);
+
+    // Elsewhere the kind is refused by name, so the phone sends one atomic drag.
+    const windows = harness({ platform: "win32", displayOverrides: { seatMode: "private" } });
+    const other = await startedSession(windows);
+    expect(((await windows.call("machineDesktop.capabilities")) as { inputKinds: string[] }).inputKinds).not.toContain("mouseDown");
+    await expect(windows.call("machineDesktop.input", { sessionId: other.sessionId, call: { kind: "mouseDown", args: { controllerId: "tab-1", x: 1, y: 1 } } }))
+      .rejects.toMatchObject({ code: "MACHINE_DESKTOP_INVALID_ARGS", message: "input does not support 'mouseDown'." });
+    expect(windows.seat.pointerButton).not.toHaveBeenCalled();
   });
 
   it("gives control back and ends streams the moment the socket closes", async () => {

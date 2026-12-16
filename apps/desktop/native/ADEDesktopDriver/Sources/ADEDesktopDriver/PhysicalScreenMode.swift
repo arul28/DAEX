@@ -113,16 +113,22 @@ final class PhysicalScreenSession: NSObject {
     private var target: PhysicalScreenTarget?
     private var targetName: String?
     private var targetPid: pid_t?
+    /// The real display the target is on (a window's, by its centre).
+    private var targetDisplay: CGDirectDisplayID?
     private var frame = CGRect.zero
     private var scale = 1.0
     private var locked = false
     private var viewer = "A paired device"
+    /// The device holding control, by the label its lease came with. Named on
+    /// the notice only while that lease is live.
+    private var controller: (holderId: String, label: String)?
     private var streaming = false
     private var restarting = false
     /// A drag, or text, is being posted: everything else waits its turn.
     private var posting = false
     private var ended = false
     private var timer: Timer?
+    private var lastWindowRefresh: TimeInterval = 0
     private var backstop: DispatchSourceTimer?
     private var activity: NSObjectProtocol?
 
@@ -222,14 +228,24 @@ final class PhysicalScreenSession: NSObject {
             guard target != nil else { throw gone() }
             try requireAccessibility()
             try requireUnlocked()
+            let holderId = try request.requireString("holderId")
             leases.set(InputLease(
                 laneId: Self.leaseKey,
-                holderId: try request.requireString("holderId"),
+                holderId: holderId,
                 expiresAtMs: try request.requireDouble("expiresAtMs")
             ))
+            if let label = request.string("label"), !label.isEmpty {
+                controller = (holderId, String(label.prefix(64)))
+            } else if controller?.holderId != holderId {
+                controller = nil
+            }
+            // The person at the Mac sees who is in control now, not at the next check.
+            try? showNotice()
             return [:]
         case "physical.lease.clear":
             leases.clear(laneId: Self.leaseKey)
+            controller = nil
+            try? showNotice()
             return [:]
         case "physical.input":
             return try post(request)
@@ -280,12 +296,25 @@ final class PhysicalScreenSession: NSObject {
         }
     }
 
+    /// The controlling device's name while its lease is live.
+    private func controllerName() -> String? {
+        guard let controller, let lease = leases.lease(forLane: Self.leaseKey),
+              lease.holderId == controller.holderId, lease.isValid(now: Date())
+        else { return nil }
+        return controller.label
+    }
+
     private func showNotice() throws {
         let consent = try requireConsent()
         let what: String
         if case .window = target { what = "one window (\(targetName ?? "app"))" } else { what = "this screen" }
-        let verb = consent.control ? "can see and control" : "can see"
-        guard notice.show("DAEX: \(viewer) \(verb) \(what)") else {
+        let message: String
+        if consent.control, let controlling = controllerName() {
+            message = "DAEX: \(controlling) is controlling \(what)"
+        } else {
+            message = "DAEX: \(viewer) \(consent.control ? "can see and control" : "can see") \(what)"
+        }
+        guard notice.show(message) else {
             throw DriverError(
                 code: PhysicalScreenErrorCode.noNotice,
                 message: "This Mac cannot show the sharing notice, so its screen is not shared."
@@ -346,13 +375,21 @@ final class PhysicalScreenSession: NSObject {
         let nowLocked = PhysicalScreenMode.sessionLocked()
         let resized = abs(current.frame.width - frame.width) >= 1 || abs(current.frame.height - frame.height) >= 1
             || current.scale != scale
+        // A window dragged to another display is captured from that one.
+        let movedDisplay = current.display != targetDisplay
+        let movedWindow = current.frame.origin != frame.origin
         let changed = resized || nowLocked != locked
         if nowLocked { leases.clear(laneId: Self.leaseKey) }
         frame = current.frame
         scale = current.scale
+        targetDisplay = current.display
         locked = nowLocked
-        if resized, streaming, !restarting {
+        if resized || movedDisplay, streaming, !restarting {
             do { try startStream() } catch { return end("capture_stopped", message: describe(error)) }
+        } else if movedWindow || ProcessInfo.processInfo.systemUptime - lastWindowRefresh >= 2 {
+            // Keep consent and lock checks frequent. Only walk accessibility
+            // on input, window movement or a slower refresh for local edits.
+            refreshPicture()
         }
         if changed, !ended, let fields = try? snapshot() {
             output.write(.event(DriverEvent(event: "physical.changed", fields: fields)))
@@ -381,6 +418,7 @@ final class PhysicalScreenSession: NSObject {
         let scale: Double
         let pid: pid_t?
         let name: String?
+        let display: CGDirectDisplayID?
     }
 
     private struct WindowRow {
@@ -438,8 +476,9 @@ final class PhysicalScreenSession: NSObject {
         let under = ids.prefix(Int(count))
         guard !under.contains(where: VirtualDisplayIdentity.isADEDisplay) else { return nil }
         let real = realDisplays()
-        if let hit = under.first(where: real.contains) { return hit }
-        return real.first { CGDisplayBounds($0).intersects(frame) }
+        // The frame is also the input coordinate space. A partial crop would
+        // show a different region than the one receiving touches.
+        return under.first { real.contains($0) && CGDisplayBounds($0).contains(frame) }
     }
 
     private func listTargets() -> [String: JSONValue] {
@@ -492,7 +531,7 @@ final class PhysicalScreenSession: NSObject {
             let name = NSScreen.screens.first {
                 ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
             }?.localizedName
-            return Located(frame: bounds, scale: Self.scale(of: id), pid: nil, name: name ?? targetName ?? "Display")
+            return Located(frame: bounds, scale: Self.scale(of: id), pid: nil, name: name ?? targetName ?? "Display", display: id)
         case .window(let id):
             guard let row = Self.windowRows(.optionIncludingWindow, id).first(where: { $0.id == id }),
                   isShareable(row), targetPid == nil || targetPid == row.pid,
@@ -503,7 +542,8 @@ final class PhysicalScreenSession: NSObject {
                 frame: row.frame,
                 scale: Self.scale(of: display),
                 pid: row.pid,
-                name: [row.app, title].compactMap { $0 }.joined(separator: " · ")
+                name: [row.app, title].compactMap { $0 }.joined(separator: " · "),
+                display: display
             )
         }
     }
@@ -525,6 +565,7 @@ final class PhysicalScreenSession: NSObject {
         target = wanted
         targetName = located.name
         targetPid = located.pid
+        targetDisplay = located.display
         frame = located.frame
         scale = located.scale
         do {
@@ -550,17 +591,54 @@ final class PhysicalScreenSession: NSObject {
             throw DriverError(code: PhysicalScreenErrorCode.busy, message: "The picture is already starting.")
         }
         try showNotice()
+        guard let region = pictureRegion(for: target) else { throw gone() }
         restarting = true
         streaming = true
         defer { restarting = false }
         do {
-            try capture.start(target: target, frame: frame, scale: scale)
+            try capture.start(region: region, scale: scale)
         } catch {
             streaming = false
             throw error
         }
         // Stopped, or revoked, while ScreenCaptureKit was starting.
         if ended || !streaming { capture.stop() }
+    }
+
+    /// What the picture shows now: the display, or the window with exactly the
+    /// windows a click may reach (`PhysicalInputGate.pictureWindows`).
+    private func pictureRegion(for target: PhysicalScreenTarget) -> PhysicalCaptureRegion? {
+        switch target {
+        case .display(let id):
+            return PhysicalCaptureRegion(displayId: id, window: nil, frame: frame)
+        case .window(let id):
+            guard let display = targetDisplay, CGDisplayBounds(display).contains(frame) else { return nil }
+            lastWindowRefresh = ProcessInfo.processInfo.systemUptime
+            let onScreen = Self.windowRows([.optionOnScreenOnly, .excludeDesktopElements]).map {
+                PhysicalInputGate.Listing(windowId: $0.id, pid: $0.pid, layer: $0.layer, alpha: $0.alpha, frame: $0.frame)
+            }
+            let shown = PhysicalInputGate.pictureWindows(
+                targetId: id, targetPid: targetPid, targetFrame: frame,
+                attached: attachedWindows(), onScreen: onScreen, ownPid: getpid()
+            )
+            return PhysicalCaptureRegion(displayId: display, window: (id, shown), frame: frame)
+        }
+    }
+
+    /// Follows a window share's move, sheets and menus without a restart.
+    private func refreshPicture() {
+        guard !ended, streaming, !restarting, let target, case .window = target,
+              let region = pictureRegion(for: target)
+        else { return }
+        capture.update(region: region)
+    }
+
+    /// A click or a drag often opens a menu or a sheet: show it soon, not at the next check.
+    private func refreshPictureSoon() {
+        guard case .window = target else { return }
+        for delay in [0.12, 0.35] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refreshPicture() }
+        }
     }
 
     // MARK: Input
@@ -580,7 +658,8 @@ final class PhysicalScreenSession: NSObject {
             throw DriverError(code: PhysicalScreenErrorCode.busy, message: "The last action is still running.")
         }
         guard let target, let located = locate(target) else { throw gone() }
-        frame = located.frame
+        // Let the capture follow a move or resize before accepting input.
+        guard located.display == targetDisplay, located.frame == frame else { throw covered() }
         posting = true
         defer { posting = false }
 
@@ -595,8 +674,10 @@ final class PhysicalScreenSession: NSObject {
             try input.click(
                 laneId: Self.leaseKey, holderId: holderId, at: point,
                 button: request.string("button") == "right" ? "right" : "left",
-                count: request.int("count") == 2 ? 2 : 1
+                // 2 selects a word, 3 a line or a paragraph.
+                count: max(1, min(3, request.int("count") ?? 1))
             )
+            refreshPictureSoon()
         case "scroll":
             let point = try globalPoint(request.fields)
             try requirePointer(at: point, raise: false)
@@ -623,6 +704,7 @@ final class PhysicalScreenSession: NSObject {
                     return bounds.contains(point) ? nil : self.covered()
                 }
             )
+            refreshPictureSoon()
         case "press":
             try requireFocus()
             try input.key(

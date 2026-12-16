@@ -105,7 +105,7 @@ struct HubHeaderRow<Title: View>: View {
       : Brand.botsTabLabel)
     .accessibilityHint("Opens your \(Brand.botsNoun) and the chats that aren't linked to a project.")
     if tier.addPlacement == .menu {
-      Menu {
+      ADEMenu {
         Button("Add project", systemImage: "plus", action: actions.onAdd)
         Button("Settings", systemImage: "gearshape", action: actions.onOpenSettings)
       } label: {

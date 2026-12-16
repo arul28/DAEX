@@ -131,6 +131,11 @@ final class DeviceLogModel: ObservableObject {
         let since = cursor
         if let page = try await poll(&misses, { try await applePage("getEventLog", ["sinceId": since, "limit": Self.keep]) }) {
           cursor = take(page) ?? cursor
+          if page.running == false {
+            started = false
+            problem = page.lastError ?? "The app log stopped on this computer."
+            break
+          }
         }
       }
     } catch {

@@ -18,18 +18,20 @@ struct MacDesktopInputDeck: View {
   var onHide: () -> Void
 
   var body: some View {
-    VStack(spacing: 8) {
+    VStack(spacing: MacDesktopDeckStyle.rowGap) {
       toolbar
+        .padding(.horizontal, MacDesktopDeckStyle.inset)
       if !compact {
         MacDesktopTrackpadPad(input: input, glow: input.glow)
           .frame(maxHeight: .infinity)
+          .padding(.horizontal, MacDesktopDeckStyle.inset)
       }
+      // The two strips scroll edge to edge, and rest on the same inset as
+      // the toolbar and trackpad above them.
       keysRow
       shortcutsRow
     }
-    .padding(.horizontal, 10)
-    .padding(.top, 8)
-    .padding(.bottom, 8)
+    .padding(.vertical, MacDesktopDeckStyle.inset - 2)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .bottom : .top)
     .background(MacDesktopDeckStyle.panel)
     .overlay(alignment: trailing ? .leading : .top) {
@@ -43,7 +45,7 @@ struct MacDesktopInputDeck: View {
     HStack(spacing: 6) {
       modePicker
       if inputMode == .trackpad, !compact {
-        MacDesktopDeckChip(systemImage: "gauge.with.dots.needle.50percent", title: speed.title) {
+        MacDesktopDeckChip(systemImage: "gauge.with.dots.needle.50percent", title: speed.title, iconOnly: trailing) {
           speed = speed.next
         }
         .accessibilityLabel("Pointer speed, \(speed.title)")
@@ -63,7 +65,7 @@ struct MacDesktopInputDeck: View {
       })
       .accessibilityLabel("Hide the trackpad and keys")
     }
-    .frame(height: 34)
+    .frame(height: MacDesktopDeckStyle.control)
   }
 
   private var modePicker: some View {
@@ -85,15 +87,16 @@ struct MacDesktopInputDeck: View {
       HStack(spacing: 5) {
         Image(systemName: systemImage)
           .font(.system(size: 12, weight: .semibold))
-        if selected || !trailing {
+        // Beside the picture the deck is narrow: icons only, named for VoiceOver.
+        if !trailing {
           Text(title)
             .font(.caption.weight(.semibold))
             .lineLimit(1)
         }
       }
       .foregroundStyle(selected ? Color.black : Color.white.opacity(0.7))
-      .padding(.horizontal, 10)
-      .frame(height: 28)
+      .padding(.horizontal, trailing ? 9 : 10)
+      .frame(height: MacDesktopDeckStyle.control - 4)
       .background(selected ? Color.white.opacity(0.92) : Color.clear, in: Capsule())
     }
     .buttonStyle(.plain)
@@ -107,7 +110,7 @@ struct MacDesktopInputDeck: View {
         ForEach(family.modifiers, id: \.self) { modifier in
           MacDesktopModifierToggle(
             label: family.label(modifier),
-            name: modifier.accessibilityName,
+            name: family.accessibilityName(modifier),
             on: input.latched.contains(modifier)
           ) {
             input.toggle(modifier)
@@ -115,14 +118,15 @@ struct MacDesktopInputDeck: View {
         }
         Rectangle()
           .fill(Color.white.opacity(0.12))
-          .frame(width: 1, height: 22)
-          .padding(.horizontal, 2)
-        ForEach(MacDesktopDeckKey.row) { key in
+          .frame(width: 1, height: 20)
+          .padding(.horizontal, 4)
+        ForEach(family.keys) { key in
           MacDesktopKeyButton(key: key, action: { input.key(key.key) }, repeatAction: { input.repeatKey(key.key) })
         }
       }
-      .padding(.vertical, 1)
+      .padding(.vertical, 2)
     }
+    .contentMargins(.horizontal, MacDesktopDeckStyle.inset, for: .scrollContent)
     .frame(height: 40)
   }
 
@@ -137,16 +141,22 @@ struct MacDesktopInputDeck: View {
         }
       }
     }
-    .frame(height: 32)
+    .contentMargins(.horizontal, MacDesktopDeckStyle.inset, for: .scrollContent)
+    .frame(height: MacDesktopDeckStyle.control)
   }
 
   private func shortcutHint(_ shortcut: MacDesktopShortcut) -> String {
-    let names = shortcut.modifiers.compactMap { MacDesktopModifierKey(rawValue: $0) }.map { family.label($0) }
+    let names = shortcut.modifiers.compactMap { MacDesktopModifierKey(rawValue: $0) }.map { family.accessibilityName($0) }
     return "Presses \((names + [shortcut.key.uppercased()]).joined(separator: " "))"
   }
 }
 
 private enum MacDesktopDeckStyle {
+  /// One height for every toolbar control and shortcut chip.
+  static let control: CGFloat = 32
+  /// The panel's edge inset, shared by every row so their edges line up.
+  static let inset: CGFloat = 12
+  static let rowGap: CGFloat = 8
   static let panel = Color(red: 0.075, green: 0.078, blue: 0.086)
   static let pad = Color(red: 0.118, green: 0.122, blue: 0.133)
   static let key = Color.white.opacity(0.085)
@@ -196,7 +206,8 @@ private struct MacDesktopTrackpadPad: View {
           },
           onMoved: { input.trackpadMoved($0, at: $1) },
           onEnded: { input.trackpadEnded($0, at: $1) },
-          onCancelled: { input.trackpadCancelled() }
+          onCancelled: { input.trackpadCancelled() },
+          onModifiers: { input.hardwareModifiers = macDesktopWireModifiers($0) }
         )
         .accessibilityLabel("Trackpad")
         .accessibilityHint("Move one finger to move the pointer. Tap to click.")
@@ -367,7 +378,7 @@ private struct MacDesktopModifierToggle: View {
     }
     .buttonStyle(.plain)
     .accessibilityLabel(name)
-    .accessibilityValue(on ? "On for the next key" : "Off")
+    .accessibilityValue(on ? "On for the next key or click" : "Off")
     .accessibilityAddTraits(on ? .isSelected : [])
   }
 }
@@ -375,6 +386,7 @@ private struct MacDesktopModifierToggle: View {
 private struct MacDesktopDeckChip: View {
   let systemImage: String
   let title: String
+  var iconOnly = false
   let action: () -> Void
 
   var body: some View {
@@ -385,13 +397,15 @@ private struct MacDesktopDeckChip: View {
       HStack(spacing: 5) {
         Image(systemName: systemImage)
           .font(.system(size: 11, weight: .semibold))
-        Text(title)
-          .font(.caption.weight(.medium))
-          .lineLimit(1)
+        if !iconOnly {
+          Text(title)
+            .font(.caption.weight(.medium))
+            .lineLimit(1)
+        }
       }
       .foregroundStyle(.white.opacity(0.78))
-      .padding(.horizontal, 10)
-      .frame(height: 30)
+      .padding(.horizontal, iconOnly ? 10 : 12)
+      .frame(height: MacDesktopDeckStyle.control)
       .background(Color.white.opacity(0.06), in: Capsule())
       .overlay(Capsule().strokeBorder(Color.white.opacity(0.07), lineWidth: 0.5))
     }
@@ -412,7 +426,7 @@ private struct MacDesktopDeckIconButton: View {
       Image(systemName: systemImage)
         .font(.system(size: 14, weight: .semibold))
         .foregroundStyle(on ? Color.black : Color.white.opacity(0.85))
-        .frame(width: 34, height: 30)
+        .frame(width: 34, height: MacDesktopDeckStyle.control)
         .background(on ? Color.white.opacity(0.92) : Color.white.opacity(0.07), in: Capsule())
     }
     .buttonStyle(.plain)

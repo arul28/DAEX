@@ -151,7 +151,7 @@ struct WorkToolsBrowserLiveCard: View {
   }
 
   private var tabPicker: some View {
-    Menu {
+    ADEMenu {
       ForEach(tabs, id: \.id) { tab in
         Button { selectTab(tab.id) } label: {
           Label(tab.title ?? tab.url ?? "Tab", systemImage: tab.id == tabId ? "checkmark" : "globe")
@@ -170,7 +170,9 @@ struct WorkToolsBrowserLiveCard: View {
 
   private var destination: String? {
     let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
-    let candidate = text.contains("://") ? text : "https://" + text
+    let local = text.range(of: #"^(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::|/|$)"#,
+                           options: [.regularExpression, .caseInsensitive]) != nil
+    let candidate = text.contains("://") ? text : (local ? "http://" : "https://") + text
     guard let url = URL(string: candidate), let scheme = url.scheme?.lowercased(),
           ["http", "https"].contains(scheme), url.host?.isEmpty == false,
           url.user == nil, url.password == nil else { return nil }

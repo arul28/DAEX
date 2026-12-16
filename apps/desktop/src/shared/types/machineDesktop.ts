@@ -8,12 +8,13 @@
  * lane-share guest can reach it. The physical screen is a separate kind: one
  * real display or one app window of a Mac, shared only after a person at that
  * Mac turned it on (`daex machines share-screen on`), with a notice on the Mac
- * for as long as it is shared. No sync command can turn it on.
+ * for as long as it is shared. No sync command can turn it on, and only the
+ * owner's paired iPhone or iPad app may see or drive it (no web client yet).
  *
  * Wire: `machineDesktop.*` sync commands (runtime scope, no project), live
  * frames as the existing `macDesktop.streamRecord` / `macDesktop.streamEnded`
  * pushes keyed by the caller's subscription id. Contract notes:
- * `.ade/cache/remote-next/host-contract.md` during development.
+ * `docs/features/sync-and-multi-device/machine-desktop.md`.
  */
 
 export const MACHINE_DESKTOP_PROTOCOL_VERSION = 1 as const;
@@ -82,9 +83,18 @@ export type MachineDesktopPhysicalCapability = {
 
 export const MACHINE_DESKTOP_INPUT_KINDS = [
   "click", "move", "scroll", "type", "press", "drag", "releaseInput",
+  // A held press (a phone's drag over many events, or a modifier click).
+  // Only a Mac's private desktop takes it; everywhere else it is refused with
+  // "input does not support '<kind>'" and the client sends one atomic `drag`
+  // or `click` instead. `capabilities.inputKinds` lists it only when this
+  // computer's private desktops take it.
+  "mouseDown", "mouseUp",
 ] as const;
 
 export type MachineDesktopInputKind = (typeof MACHINE_DESKTOP_INPUT_KINDS)[number];
+
+/** The held-press kinds, which only a Mac's private desktop takes. */
+export const MACHINE_DESKTOP_HELD_INPUT_KINDS = ["mouseDown", "mouseUp"] as const satisfies readonly MachineDesktopInputKind[];
 
 export type MachineDesktopResolution = "1080p" | "1440p";
 
@@ -127,9 +137,11 @@ export type MachineDesktopCapabilities = {
   version: typeof MACHINE_DESKTOP_PROTOCOL_VERSION;
   platform: string;
   private: { supported: boolean; reason?: string; setupRequired?: boolean };
+  /** For a caller that is not the owner's iPhone or iPad app: unsupported, with the reason. */
   physical: MachineDesktopPhysicalCapability;
   maxSessions: number;
   idleTimeoutMs: number;
+  /** What a private desktop takes. A physical session never takes `mouseDown`/`mouseUp`. */
   inputKinds: MachineDesktopInputKind[];
   sessions: MachineDesktopSession[];
 };

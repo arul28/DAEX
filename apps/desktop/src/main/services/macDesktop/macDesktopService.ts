@@ -37,6 +37,7 @@ import {
   macDesktopDisplayName,
   type MacDesktopInputResult,
   type MacDesktopMoveArgs,
+  type MacDesktopPointerButtonArgs,
   type MacDesktopAppLeftOpen,
   type MacDesktopClaimArgs,
   type MacDesktopClickArgs,

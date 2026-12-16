@@ -54,6 +54,34 @@ final class PhysicalScreenPolicyTests: XCTestCase {
         XCTAssertFalse(allows(.display(1), .init(windowId: 3, pid: 99, layer: 25)), "the sharing notice")
     }
 
+    func testAWindowSharesPictureHoldsExactlyWhatAClickCanReach() {
+        let frame = CGRect(x: 100, y: 100, width: 800, height: 600)
+        func row(_ id: UInt32, pid: Int32, layer: Int, alpha: Double = 1, at rect: CGRect = CGRect(x: 200, y: 200, width: 100, height: 100)) -> PhysicalInputGate.Listing {
+            .init(windowId: id, pid: pid, layer: layer, alpha: alpha, frame: rect)
+        }
+        let shown = PhysicalInputGate.pictureWindows(
+            targetId: 7, targetPid: 50, targetFrame: frame, attached: [8],
+            onScreen: [
+                row(7, pid: 50, layer: 0, at: frame),
+                row(8, pid: 50, layer: 0),
+                row(9, pid: 50, layer: 101),
+                row(11, pid: 50, layer: 0),
+                row(12, pid: 51, layer: 101),
+                row(13, pid: 50, layer: 101, alpha: 0),
+                row(14, pid: 50, layer: 101, at: CGRect(x: 2000, y: 0, width: 50, height: 50)),
+                row(15, pid: 99, layer: 25),
+            ],
+            ownPid: 99
+        )
+        // The window, its sheet and its app's menu over it; never another window
+        // of the app, another app, a hidden or far-off menu, or the notice.
+        XCTAssertEqual(shown, [7, 8, 9])
+        XCTAssertEqual(
+            PhysicalInputGate.sourceRect(frame: CGRect(x: -1500, y: 120, width: 800, height: 600), displayBounds: CGRect(x: -1920, y: 0, width: 1920, height: 1080)),
+            CGRect(x: 420, y: 120, width: 800, height: 600)
+        )
+    }
+
     func testKeysNeedTheFocusInsideTheTarget() {
         let frame = CGRect(x: 0, y: 0, width: 1000, height: 800)
         func allows(

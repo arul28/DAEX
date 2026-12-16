@@ -4874,6 +4874,7 @@ final class SyncService: ObservableObject {
   /// Main-actor because every consumer is a view; the receive path decodes the
   /// record's bytes off the main actor before landing here.
   private var macDesktopStreamMachineKeys: [String: String] = [:]
+  private var machineDesktopSubscriptions: Set<String> = []
   private var macDesktopStreamRecordHandlers: [String: (MacDesktopStreamRecord) -> Void] = [:]
   private var macDesktopStreamEndedHandlers: [String: (MacDesktopStreamEnded) -> Void] = [:]
   /// Serializes each subscription's record decodes so delivery stays in the
@@ -8349,7 +8350,7 @@ final class SyncService: ObservableObject {
       projectSwitchLeftSubscriptions = nil
       dropLeftProjectSubscriptions(chats: left.chats, terminals: left.terminals)
       // The previous host ended these with its project.
-      resetMacDesktopStreamHandlers()
+      resetMacDesktopStreamHandlers(projectSwitch: true)
       resetAppControlStreamHandlers()
     }
     lastError = nil
@@ -22406,9 +22407,15 @@ final class SyncService: ObservableObject {
   func registerMacDesktopStream(
     machineKey: String?,
     subscriptionId: String,
+    survivesProjectSwitch: Bool = false,
     onRecord: @escaping (MacDesktopStreamRecord) -> Void,
     onEnded: @escaping (MacDesktopStreamEnded) -> Void
   ) {
+    if survivesProjectSwitch {
+      machineDesktopSubscriptions.insert(subscriptionId)
+    } else {
+      machineDesktopSubscriptions.remove(subscriptionId)
+    }
     if let machineKey, machineKey != focusedMachineKey {
       macDesktopStreamMachineKeys[subscriptionId] = machineKey
     } else {
@@ -22419,17 +22426,19 @@ final class SyncService: ObservableObject {
   }
 
   func unregisterMacDesktopStream(subscriptionId: String) {
+    machineDesktopSubscriptions.remove(subscriptionId)
     macDesktopStreamMachineKeys.removeValue(forKey: subscriptionId)
     macDesktopStreamRecordHandlers.removeValue(forKey: subscriptionId)
     macDesktopStreamEndedHandlers.removeValue(forKey: subscriptionId)
     macDesktopStreamDecodeQueue.forget(subscriptionId: subscriptionId)
   }
 
-  private func resetMacDesktopStreamHandlers() {
+  private func resetMacDesktopStreamHandlers(projectSwitch: Bool = false) {
     // A stream on another machine rides that machine's own socket, so it
     // outlives this one. Without its key, its records would be dropped.
     for subscriptionId in macDesktopStreamRecordHandlers.keys
     where macDesktopStreamMachineKeys[subscriptionId] == nil {
+      if projectSwitch && machineDesktopSubscriptions.contains(subscriptionId) { continue }
       unregisterMacDesktopStream(subscriptionId: subscriptionId)
     }
   }
@@ -22670,8 +22679,7 @@ final class SyncService: ObservableObject {
     )
   }
 
-  /// Sets the app window's outer size, or with nil puts back the size it had
-  /// before the first resize.
+  /// Emulate the requested page size. Passing nil restores the page to the window’s size.
   func appControlResizeWindow(
     laneId: String,
     subscriptionId: String,
@@ -28354,12 +28362,14 @@ final class SyncService: ObservableObject {
       // any frame older than the one it shows.
       guard let dict = payload as? [String: Any],
             let envelope = AppControlStreamFrameEnvelope(dict) else { break }
-      guard isCurrentConnectionGeneration(generation),
-            appControlStreamFrameHandlers[envelope.subscriptionId] != nil else { break }
-      // Acknowledge delivery on this socket before base64/JPEG decoding, as on web.
+      guard isCurrentConnectionGeneration(generation) else { break }
+      // Acknowledge delivery on this socket before checking the viewer handler or
+      // decoding, so a closing viewer's in-flight frame cannot stall sibling
+      // streams sharing the connection's ACK window if unsubscribe is delayed.
       if let receipt = envelope.acknowledgement {
         sendEnvelope(type: "appControl.streamAck", requestId: nil, payload: receipt)
       }
+      guard appControlStreamFrameHandlers[envelope.subscriptionId] != nil else { break }
       Task { [weak self] in
         let frame = await Task.detached(priority: .userInitiated) {
           AppControlStreamFrame.decode(envelope)

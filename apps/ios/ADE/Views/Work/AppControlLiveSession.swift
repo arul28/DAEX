@@ -438,3 +438,85 @@ struct AppControlPreviewPicture: View {
   }
 }
 #endif
+
+/// The status and reconnect action shown over the App Control stream.
+struct AppControlStageMessage: View {
+  let isPreview: Bool
+  let supported: Bool
+  let hasApp: Bool
+  let loaded: Bool
+  let connected: Bool
+  let subscribed: Bool
+  let mirror: AppControlSessionSnapshot
+  let isLive: Bool
+  let reconnect: () -> Void
+
+  @ViewBuilder
+  var body: some View {
+    if isPreview {
+      EmptyView()
+    } else if !supported {
+      stageText("Live App Control isn't available from this computer.")
+    } else if !hasApp {
+      if loaded {
+        stageText("No app is attached in this lane.")
+      } else {
+        ProgressView().tint(.white)
+      }
+    } else if !subscribed {
+      if !connected {
+        stageText("Waiting for the connection to your computer…")
+      } else {
+        ProgressView().tint(.white)
+      }
+    } else if !mirror.hasFrame || mirror.offersReconnect {
+      VStack(spacing: 12) {
+        AppControlWaitingLine(phase: mirror.phase, live: isLive, onDark: true)
+        if mirror.offersReconnect {
+          Button {
+            ADEHaptics.light()
+            reconnect()
+          } label: {
+            Text("Reconnect")
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(.white)
+              .padding(.horizontal, 18)
+              .padding(.vertical, 9)
+              .background(Color.white.opacity(0.16), in: Capsule())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(.vertical, 14)
+      .padding(.horizontal, 10)
+      .background(.black.opacity(mirror.hasFrame ? 0.55 : 0), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+  }
+
+  private func stageText(_ text: String) -> some View {
+    Text(text)
+      .font(.footnote)
+      .foregroundStyle(.white.opacity(0.85))
+      .multilineTextAlignment(.center)
+      .padding(.horizontal, 32)
+  }
+}
+
+extension AppControlLiveSession {
+  /// One log read, on this phone's subscription and the app it shows.
+  func logReader(service: SyncService) -> @MainActor () async throws -> AppControlLogsResult {
+    return { @MainActor [weak session = self] in
+      guard let session, let appSessionId = session.shownFrame?.sessionId else {
+        throw NSError(domain: "ADE", code: 6, userInfo: [
+          NSLocalizedDescriptionKey: "The app is no longer connected.",
+          "ADEErrorCode": "app_control_input_not_connected",
+        ])
+      }
+      return try await service.appControlLogs(
+        laneId: session.laneId,
+        subscriptionId: session.subscriptionId,
+        sessionId: appSessionId
+      )
+    }
+  }
+}

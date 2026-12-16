@@ -1827,14 +1827,10 @@ export function createBrainProjectActionsSyncHandler(
         await terminalStreams.handleInput(peer, envelope, terminalTargetFor(envelope));
         break;
       }
-      case "macDesktop.streamAck": {
-        // A machine desktop viewer's receipt (opt-in pacing); unknown ids are ignored.
-        const ack = envelope.payload as { subscriptionId?: unknown; ackId?: unknown } | null;
-        const subscriptionId = typeof ack?.subscriptionId === "string" ? ack.subscriptionId : "";
-        const ackId = typeof ack?.ackId === "number" && Number.isInteger(ack.ackId) && ack.ackId > 0 ? ack.ackId : 0;
-        if (subscriptionId && ackId) peer.machineDesktopAckHandlers.get(subscriptionId)?.(ackId);
+      case "macDesktop.streamAck":
+        // Normally taken before the queue (`ws.on("message")`); kept for any path that queues it.
+        acknowledgeMachineDesktopFrame(peer, envelope.payload);
         break;
-      }
       case "appControl.streamAck":
         // Project-hosted App Control streams live on `syncHostService`; ignore late
         // in-flight receipts cleanly after a project host detaches or swaps.
@@ -1856,6 +1852,17 @@ export function createBrainProjectActionsSyncHandler(
         });
         break;
     }
+  };
+
+  /**
+   * A machine desktop viewer's frame receipt (opt-in pacing). Unknown ids are
+   * ignored: only this socket's own subscriptions registered a handler.
+   */
+  const acknowledgeMachineDesktopFrame = (peer: BrainPeerState, payload: unknown): void => {
+    const ack = payload as { subscriptionId?: unknown; ackId?: unknown } | null;
+    const subscriptionId = typeof ack?.subscriptionId === "string" ? ack.subscriptionId : "";
+    const ackId = typeof ack?.ackId === "number" && Number.isInteger(ack.ackId) && ack.ackId > 0 ? ack.ackId : 0;
+    if (subscriptionId && ackId) peer.machineDesktopAckHandlers.get(subscriptionId)?.(ackId);
   };
 
   return ({ ws, remoteAddress, remotePort, transportOrigin, upgradeHello: upgradeHelloHeader }) => {
@@ -2833,6 +2840,13 @@ export function createBrainProjectActionsSyncHandler(
       }
       if (peer.authenticated && envelope.type === "terminal_input") {
         runTerminalInput(envelope, lifecycleGeneration);
+        return;
+      }
+      // Frame receipts skip the queue too, as on the project host: behind a
+      // slow command (a start, a 5 s drag) they would arrive late, and the
+      // pacer would read a fast link as a slow one and drop frames.
+      if (peer.authenticated && envelope.type === "macDesktop.streamAck") {
+        acknowledgeMachineDesktopFrame(peer, envelope.payload);
         return;
       }
       enqueueEnvelope(envelope, lifecycleGeneration);

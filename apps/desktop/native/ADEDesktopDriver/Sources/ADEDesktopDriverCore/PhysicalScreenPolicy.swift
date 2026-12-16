@@ -144,6 +144,52 @@ public enum PhysicalInputGate {
         }
     }
 
+    /// One row of the window server's list, for choosing a window share's picture.
+    public struct Listing: Equatable, Sendable {
+        public let windowId: UInt32
+        public let pid: Int32
+        public let layer: Int
+        public let alpha: Double
+        public let frame: CGRect
+
+        public init(windowId: UInt32, pid: Int32, layer: Int, alpha: Double, frame: CGRect) {
+            self.windowId = windowId
+            self.pid = pid
+            self.layer = layer
+            self.alpha = alpha
+            self.frame = frame
+        }
+    }
+
+    /// The windows a window share's picture holds: the target, its sheets, and
+    /// its app's windows above the normal layer (menus, popovers) that overlap
+    /// it. The same rule as `allowsPointer`, so a viewer sees what a click can
+    /// reach and nothing else: never another app's window, never another
+    /// window of the same app, never this helper's own notice.
+    public static func pictureWindows(
+        targetId: UInt32,
+        targetPid: Int32?,
+        targetFrame: CGRect,
+        attached: Set<UInt32>,
+        onScreen: [Listing],
+        ownPid: Int32
+    ) -> Set<UInt32> {
+        var ids: Set<UInt32> = [targetId]
+        let byId = Dictionary(onScreen.map { ($0.windowId, $0) }, uniquingKeysWith: { first, _ in first })
+        for id in attached where byId[id]?.pid != ownPid { ids.insert(id) }
+        guard let targetPid, targetPid != ownPid else { return ids }
+        for row in onScreen where row.pid == targetPid && row.layer > 0 && row.alpha > 0 && row.frame.intersects(targetFrame) {
+            ids.insert(row.windowId)
+        }
+        return ids
+    }
+
+    /// A window's frame in its display's own coordinates, for cropping the
+    /// display's picture to exactly that window (no shadow, on every macOS).
+    public static func sourceRect(frame: CGRect, displayBounds: CGRect) -> CGRect {
+        frame.offsetBy(dx: -displayBounds.minX, dy: -displayBounds.minY)
+    }
+
     /// The encoded size: the longest side at most `maxSide` pixels, both even.
     public static func captureSize(width: Double, height: Double, scale: Double, maxSide: Double) -> (width: Int, height: Int) {
         let pixelWidth = max(2, width * scale)

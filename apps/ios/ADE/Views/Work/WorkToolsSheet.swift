@@ -774,8 +774,9 @@ struct WorkToolsSheet: View {
     }, send: { next in
       guard lane == laneId, tabId == liveTabId, tabId == liveFrameTabId,
             scenePhase == .active, browserInControl, canControlBrowser else { return }
-      guard try await syncService.sendWorkToolsBrowserTabInput(tabId: tabId, laneId: lane, event: next) else {
-        throw CancellationError()
+      let accepted = try await syncService.sendWorkToolsBrowserTabInput(tabId: tabId, laneId: lane, event: next)
+      if !accepted, tabId == liveTabId, browserInControl, !Task.isCancelled {
+        browserNotice = "The browser couldn’t perform that action."
       }
     }, onFailure: { _ in
       stopBrowserInput()

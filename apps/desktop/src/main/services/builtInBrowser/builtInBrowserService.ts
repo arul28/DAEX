@@ -6706,7 +6706,7 @@ function createBuiltInBrowserWindowService(args: {
     if (event.type === "history" || event.type === "navigate") {
       const target = { tabId: tab.id };
       if (event.type === "navigate") {
-        await navigate({ ...target, url: event.url, activate: false });
+        await navigate({ ...target, url: event.url, activate: false }, "started");
       } else if (event.direction === "reload") {
         await reload(target);
       } else if (event.direction === "back" && wc.canGoBack()) {
@@ -7389,7 +7389,7 @@ function createBuiltInBrowserWindowService(args: {
     return scopeStatusForInput(getStatus(), nextBounds);
   }
 
-  async function navigate(input: BuiltInBrowserNavigateArgs): Promise<BuiltInBrowserStatus> {
+  async function navigate(input: BuiltInBrowserNavigateArgs, waitFor: "started" | "settled" = "settled"): Promise<BuiltInBrowserStatus> {
     addSentryBreadcrumb("browser", "navigate: waiting for profile migration");
     await args.waitForProfileMigration();
     addSentryBreadcrumb("browser", "navigate: waiting for tab restore");
@@ -7487,7 +7487,14 @@ function createBuiltInBrowserWindowService(args: {
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
     tab.pendingRestoreUrl = null;
-    await loadUrlSafely(wc, targetUrl);
+    // The phone serializes input on this tab. Once Chromium starts the
+    // navigation, waiting for a slow web server would block even Back.
+    if (waitFor === "started") {
+      if (!isAllowedNavigationUrl(targetUrl)) throw new Error("Unsupported browser address.");
+      void loadUrlSafely(wc, targetUrl).catch(emitError);
+    } else {
+      await loadUrlSafely(wc, targetUrl);
+    }
     if (input.openPanel && (!createNewTab || tab.id === activeTabId)) {
       requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }

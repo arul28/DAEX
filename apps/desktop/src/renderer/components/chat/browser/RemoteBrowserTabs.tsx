@@ -307,6 +307,23 @@ const SPECIAL_KEYS: Record<string, string> = {
   PageDown: "PageDown",
 };
 
+function sameRemoteTabFrameMeta(
+  a: BuiltInBrowserRemoteTabFrame,
+  b: BuiltInBrowserRemoteTabFrame,
+): boolean {
+  return a.url === b.url
+    && a.title === b.title
+    && a.isLoading === b.isLoading
+    && (a.navigation?.back ?? null) === (b.navigation?.back ?? null)
+    && (a.navigation?.forward ?? null) === (b.navigation?.forward ?? null)
+    && (a.viewportApplied ?? null) === (b.viewportApplied ?? null)
+    && (a.viewportNote ?? null) === (b.viewportNote ?? null)
+    && (a.supportsDesktopViewport ?? null) === (b.supportsDesktopViewport ?? null)
+    && (a.pendingHttpAuth?.id ?? null) === (b.pendingHttpAuth?.id ?? null)
+    && (a.loadError?.code ?? null) === (b.loadError?.code ?? null)
+    && (a.loadError?.description ?? null) === (b.loadError?.description ?? null);
+}
+
 /**
  * The live picture of one tab on another machine, over the stage.
  *
@@ -377,8 +394,9 @@ export function RemoteBrowserTabViewer({
     let pendingResume = false;
     let misses = 0;
     let lastFrameAt = Date.now();
-    // Conditional polling token (`frame.capturedAt` of the picture currently held).
-    // Cleared whenever no frame is held so the host sends a full JPEG on recovery.
+    // Picture and conditional polling token held by this poll loop. Kept in the
+    // effect closure so React state updaters stay pure and never mutate poll state.
+    let heldFrame: BuiltInBrowserRemoteTabFrame["frame"] = null;
     let lastCapturedAt: string | null = null;
     // An older machine reads any viewport as a phone or tablet's, so the
     // stage's size goes only to one whose frame says it lays out desktop pages.
@@ -432,48 +450,39 @@ export function RemoteBrowserTabViewer({
             setGone(false);
             setLost(false);
             if (next.unchanged === true) {
-              if (ifNoneMatch && next.frameCapturedAt) lastCapturedAt = next.frameCapturedAt;
-              setSnapshot((current) => {
-                if (!current?.frame) {
-                  // Defensive: if we somehow lost our cached frame mid-flight,
-                  // drop the token so the next poll requests a full picture.
-                  lastCapturedAt = null;
-                  return next;
-                }
-                const sameMeta = current.url === next.url
-                  && current.title === next.title
-                  && current.isLoading === next.isLoading
-                  && (current.navigation?.back ?? null) === (next.navigation?.back ?? null)
-                  && (current.navigation?.forward ?? null) === (next.navigation?.forward ?? null)
-                  && (current.viewportApplied ?? null) === (next.viewportApplied ?? null)
-                  && (current.viewportNote ?? null) === (next.viewportNote ?? null)
-                  && (current.supportsDesktopViewport ?? null) === (next.supportsDesktopViewport ?? null)
-                  && (current.pendingHttpAuth?.id ?? null) === (next.pendingHttpAuth?.id ?? null)
-                  && (current.loadError?.code ?? null) === (next.loadError?.code ?? null)
-                  && (current.loadError?.description ?? null) === (next.loadError?.description ?? null);
-                return sameMeta ? current : { ...next, frame: current.frame };
-              });
+              if (!heldFrame) {
+                // Defensive: if we hold no cached picture, drop the token so
+                // the next poll requests a full frame.
+                lastCapturedAt = null;
+                setSnapshot((current) => (
+                  current && !current.frame && sameRemoteTabFrameMeta(current, next)
+                    ? current
+                    : next
+                ));
+              } else {
+                const keptFrame = heldFrame;
+                lastCapturedAt = (ifNoneMatch && next.frameCapturedAt)
+                  ? next.frameCapturedAt
+                  : (keptFrame.capturedAt || null);
+                setSnapshot((current) => (
+                  current && current.frame === keptFrame && sameRemoteTabFrameMeta(current, next)
+                    ? current
+                    : { ...next, frame: keptFrame }
+                ));
+              }
             } else {
-              lastCapturedAt = next.frame?.capturedAt || null;
+              heldFrame = next.frame ?? null;
+              lastCapturedAt = heldFrame?.capturedAt || null;
               setSnapshot((current) => (
                 current
                   && current.frame?.capturedAt === next.frame?.capturedAt
-                  && current.url === next.url
-                  && current.title === next.title
-                  && current.isLoading === next.isLoading
-                  && (current.navigation?.back ?? null) === (next.navigation?.back ?? null)
-                  && (current.navigation?.forward ?? null) === (next.navigation?.forward ?? null)
-                  && (current.viewportApplied ?? null) === (next.viewportApplied ?? null)
-                  && (current.viewportNote ?? null) === (next.viewportNote ?? null)
-                  && (current.supportsDesktopViewport ?? null) === (next.supportsDesktopViewport ?? null)
-                  && (current.pendingHttpAuth?.id ?? null) === (next.pendingHttpAuth?.id ?? null)
-                  && (current.loadError?.code ?? null) === (next.loadError?.code ?? null)
-                  && (current.loadError?.description ?? null) === (next.loadError?.description ?? null)
+                  && sameRemoteTabFrameMeta(current, next)
                   ? current
                   : next
               ));
             }
           } else {
+            heldFrame = null;
             lastCapturedAt = null;
             misses += 1;
             // Three answers in a row with no tab: it closed over there.

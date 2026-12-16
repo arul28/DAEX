@@ -588,13 +588,17 @@ export type AppControlReloadArgs = AppControlSessionTargetArgs & {
 };
 
 /**
- * The app window's outer size. `restore` puts back the size it had before the
- * first resize, and is a no-op when nothing was resized.
+ * The size the app's page lays out at. The app's real window does not change:
+ * Electron has no CDP command for it. `restore` puts the page back to its
+ * window's own size, and is a no-op when nothing was resized. The size ends by
+ * itself when App Control leaves that page (stop, another window, app quit).
  */
 export type AppControlResizeWindowArgs = AppControlSessionTargetArgs & {
   width?: number | null;
   height?: number | null;
   restore?: boolean | null;
+  /** The window the caller saw. Refused when the session has moved to another. */
+  targetId?: string | null;
 };
 
 export type AppControlResizeWindowResult = {
@@ -603,6 +607,14 @@ export type AppControlResizeWindowResult = {
   height: number | null;
   /** True while a resize is in effect that `restore` can undo. */
   resized: boolean;
+};
+
+/** Whether the attached page takes a size, and the one in effect now. */
+export type AppControlPageSize = {
+  supported: boolean;
+  resized: boolean;
+  width: number | null;
+  height: number | null;
 };
 
 /* ---------------------------------------------------------------------------

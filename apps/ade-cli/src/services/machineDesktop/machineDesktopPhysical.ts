@@ -61,6 +61,8 @@ type Live = {
   /** Stream starts and stops, one at a time. */
   streamQueue: Promise<unknown>;
   streaming: boolean;
+  /** Ending by itself: the host is being told, the shutdown follows. */
+  ending: boolean;
   ended: boolean;
 };
 
@@ -163,7 +165,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     : "Sharing a computer's own screen works only on a Mac for now.");
 
   const requireLive = (id: string): Live => {
-    if (!live || live.id !== id || live.ended) refuse(CODES.sessionNotFound, "That screen is no longer shared.");
+    if (!live || live.id !== id || live.ended || live.ending) refuse(CODES.sessionNotFound, "That screen is no longer shared.");
     return live;
   };
 
@@ -191,11 +193,17 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
   };
 
   const endedByItself = (session: Live, reason: MachineDesktopEndedReason, message: string | null): void => {
-    if (session.ended) return;
-    void shutDown(session).catch((error: unknown) => {
-      deps.logger.warn("machine_desktop.physical_close_failed", { error: error instanceof Error ? error.message : String(error) });
-    });
-    onEnded(session.id, reason, message);
+    if (session.ended || session.ending) return;
+    // The host first, so its viewers' streams end with this reason (`revoked`,
+    // `target_lost`), not as a bare "display destroyed".
+    session.ending = true;
+    try {
+      onEnded(session.id, reason, message);
+    } finally {
+      void shutDown(session).catch((error: unknown) => {
+        deps.logger.warn("machine_desktop.physical_close_failed", { error: error instanceof Error ? error.message : String(error) });
+      });
+    }
   };
 
   const checkConsent = (session: Live): void => {
@@ -240,7 +248,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
   };
 
   const stopIfUnwatched = (session: Live): Promise<void> => queued(session, async () => {
-    if (session.ended || session.owners.size > 0 || !session.streaming) return;
+    if (session.ended || session.ending || session.owners.size > 0 || !session.streaming) return;
     session.streaming = false;
     session.config = null;
     await session.driver.request("physical.stream.stop");
@@ -272,7 +280,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     },
     releaseOwner: async (ownerId) => {
       const session = live;
-      if (!session || !session.owners.delete(ownerId) || session.ended) return;
+      if (!session || !session.owners.delete(ownerId) || session.ended || session.ending) return;
       if (session.owners.size) applyRate(session);
       else await stopIfUnwatched(session);
     },
@@ -365,7 +373,12 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     // Before the request, so a second device cannot take it in between.
     session.lease = next;
     try {
-      await send(session, "physical.lease.set", { holderId, expiresAtMs: next.expiresAtMs });
+      // The label puts the controlling device's name on the notice at the Mac.
+      await send(session, "physical.lease.set", {
+        holderId,
+        expiresAtMs: next.expiresAtMs,
+        ...(next.label ? { label: next.label } : {}),
+      });
     } catch (error) {
       if (session.lease === next) session.lease = null;
       throw error;
@@ -384,6 +397,9 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
     },
 
     viewOnly: (): boolean => deps.consent()?.control !== true,
+
+    /** The session is still shared: its helper has not ended or begun to. */
+    isLive: (id: string): boolean => Boolean(live && live.id === id && !live.ended && !live.ending),
 
     async capability(): Promise<MachineDesktopPhysicalCapability> {
       const base = { optInRequired: true as const, enabled: false, control: false, expiresAt: null };
@@ -443,7 +459,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
       requireSupported();
       requireConsent();
       // One that just ended may still be leaving.
-      if (live?.ended) await shutDown(live);
+      if (live?.ended || live?.ending) await shutDown(live);
       if (live) refuse(CODES.sessionLimit, "This computer's screen is already shared. Open that session, or stop it first.");
       let driver: PhysicalDriver;
       try {
@@ -461,6 +477,7 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
         config: null,
         streamQueue: Promise.resolve(),
         streaming: false,
+        ending: false,
         ended: false,
       };
       if (live) {
@@ -492,12 +509,15 @@ export function createMachineDesktopPhysical(deps: MachineDesktopPhysicalDeps) {
           ...(args.viewerLabel ? { viewer: args.viewerLabel } : {}),
         }));
         requireConsent();
-        if (session.ended) refuse(CODES.sessionNotFound, "Screen sharing ended.");
+        if (session.ended || session.ending) refuse(CODES.sessionNotFound, "Screen sharing ended.");
       } catch (error) {
         await shutDown(session);
         throw error;
       }
-      watch = startInterval(() => checkConsent(session), CONSENT_CHECK_MS);
+      const handle = startInterval(() => checkConsent(session), CONSENT_CHECK_MS);
+      // Ended in between: no watch outlives it, and the host sees `isLive` false.
+      if (session.ended || session.ending || live !== session) stopInterval(handle);
+      else watch = handle;
       return session.geometry;
     },
 

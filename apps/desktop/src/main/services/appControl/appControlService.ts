@@ -26,6 +26,7 @@ import type {
   AppControlInspectResult,
   AppControlLaunchArgs,
   AppControlObservationArgs,
+  AppControlPageSize,
   AppControlPointerArgs,
   AppControlRecordStartArgs,
   AppControlRecordStopArgs,
@@ -701,6 +702,8 @@ export function createAppControlService(serviceArgs: CreateAppControlServiceArgs
       await (await sessionController(input, "reload")).reload(input),
     resizeWindow: async (input: AppControlResizeWindowArgs): Promise<AppControlResizeWindowResult> =>
       await (await sessionController(input, "resizeWindow")).resizeWindow(input),
+    pageSize: async (input: AppControlSessionTargetArgs = {}): Promise<AppControlPageSize> =>
+      await (await sessionController(input, "pageSize")).pageSize(),
     diagnostics: async (ref: AppControlLaneRef = {}): Promise<AppControlDiagnostics> =>
       (await sessionController(ref, "diagnostics")).diagnostics(),
     // Recording (same contract as Mac Desktop's).

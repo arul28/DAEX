@@ -264,6 +264,9 @@ struct AndroidDeviceViewer: View {
       .onChange(of: model.mode) { _, mode in
         updateIdleTimer()
         if mode == .watching {
+          tracker.resetHold()
+          holdLocation = nil
+          holdProgress = 0
           showsKeyboard = false
           keyboardFocused = false
           // Control ended under a held finger: lift it, never leave it down.

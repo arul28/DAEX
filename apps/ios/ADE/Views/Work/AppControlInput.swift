@@ -95,7 +95,7 @@ final class AppControlInputController: ObservableObject {
   private static let maxScroll = 4_000
   private static let maxMergedText = 2_000
   /// Phone paste is typed as text; the host takes 4 KiB a call.
-  static let maxPaste = 2_000
+  private static let maxPasteBytes = 4 * 1024
 
   /// What the host takes beyond the original four kinds. Nil: an older host.
   var capabilities: AppControlControlCapabilities? { session?.controlCapabilities }
@@ -194,7 +194,21 @@ final class AppControlInputController: ObservableObject {
 
   func type(_ text: String) {
     guard !text.isEmpty else { return }
-    send(.text(text))
+    // Keep the host's byte limit even for paste from a hardware keyboard.
+    var chunk = ""
+    for character in text {
+      let bytes = character.utf8.count
+      guard bytes <= Self.maxPasteBytes else {
+        notice = "A character was too large to send."
+        return
+      }
+      if chunk.utf8.count + bytes > Self.maxPasteBytes {
+        send(.text(chunk))
+        chunk = ""
+      }
+      chunk.append(character)
+    }
+    if !chunk.isEmpty { send(.text(chunk)) }
   }
 
   /// The phone's clipboard, typed into the field the app has focused.
@@ -203,13 +217,17 @@ final class AppControlInputController: ObservableObject {
       notice = "The iPhone clipboard has no text."
       return
     }
-    let clipped = String(text.prefix(Self.maxPaste))
+    var bytes = 0
+    let clipped = text.prefix { character in
+      bytes += character.utf8.count
+      return bytes <= Self.maxPasteBytes
+    }
     // Control characters other than line breaks and tabs are refused by the host.
     let cleaned = String(clipped.unicodeScalars.filter { scalar in
       scalar == "\n" || scalar == "\t" || !(scalar.value < 0x20 || scalar.value == 0x7f)
     })
     type(cleaned)
-    if text.count > Self.maxPaste { notice = "Pasted the first \(Self.maxPaste) characters." }
+    if clipped.endIndex != text.endIndex { notice = "Paste limited to the first \(clipped.count) characters." }
   }
 
   /// A key by the key capture's name, with its held modifiers. A shortcut goes
@@ -504,7 +522,7 @@ struct AppControlTouchInterpreter {
       let duration = time - startedAt
       if controlling, duration >= Self.holdDuration { return [.secondaryTap(start)] }
       guard duration <= Self.tapDuration else { return [] }
-      if let lastTap, time - lastTap.time <= Self.doubleTapGap + Self.tapDuration,
+      if let lastTap, time - lastTap.time <= Self.doubleTapGap,
          hypot(lastTap.location.x - start.x, lastTap.location.y - start.y) <= Self.doubleTapDistance {
         self.lastTap = nil
         return [.doubleTap(lastTap.location)]

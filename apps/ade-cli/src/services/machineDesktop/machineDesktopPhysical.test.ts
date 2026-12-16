@@ -57,7 +57,7 @@ function fakeDriver() {
   };
 }
 
-function harness(platform: NodeJS.Platform = "darwin") {
+function harness(platform: NodeJS.Platform = "darwin", options: { onWatchStarted?: () => void } = {}) {
   const drivers: Array<ReturnType<typeof fakeDriver>> = [];
   let checkConsent: () => void = () => {};
   const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
@@ -76,7 +76,8 @@ function harness(platform: NodeJS.Platform = "darwin") {
         return created.driver;
       },
       logger: logger as never,
-      setInterval: (callback) => { checkConsent = callback; return 1; },
+      // The consent watch starts as the helper's answer goes back to the host.
+      setInterval: (callback) => { checkConsent = callback; options.onWatchStarted?.(); return 1; },
       clearInterval: () => {},
     }),
     logger,
@@ -154,7 +155,56 @@ describe("the permission", () => {
     h.checkConsent();
     expect(h.drivers[0]!.driver.close).toHaveBeenCalled();
     expect(ended).toHaveBeenCalledTimes(1);
+    // The viewer learns why, not just that the picture stopped.
+    expect(ended).toHaveBeenCalledWith(expect.objectContaining({ subscriptionId: "s", reason: "revoked" }));
     expect(await h.call("machineDesktop.status", { sessionId })).toMatchObject({ state: "ended", endedReason: "revoked" });
+  });
+
+  it("is never shown to, or reached by, anything but the owner's iPhone or iPad app", async () => {
+    writePhysicalConsent(adeDir, { control: true, expiresAtMs: null });
+    const h = harness();
+    const browser = { peer: { pairingRecord: { peerPlatform: "macOS", peerDeviceType: "browser" } }, connectionId: "conn-b" };
+    // Even a browser that claims the iOS platform.
+    const spoof = { peer: { pairingRecord: { peerPlatform: "iOS", peerDeviceType: "browser" } }, connectionId: "conn-c" };
+    for (const context of [browser, spoof]) {
+      expect((await h.call<MachineDesktopCapabilities>("machineDesktop.capabilities", {}, context)).physical)
+        .toMatchObject({ supported: false, enabled: false });
+      await expect(h.call("machineDesktop.targets", {}, context)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+      await expect(h.call("machineDesktop.start", { kind: "physical", target: TARGET }, context))
+        .rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+    }
+    expect(h.drivers).toHaveLength(0);
+    const { sessionId } = await h.start();
+    const sink = { connectionId: "conn-b", sendRecord: () => true, sendEnded: () => {}, pendingBytes: () => 0 } as MacDesktopSyncStreamSink;
+    expect(await h.call("machineDesktop.list", {}, browser)).toEqual({ sessions: [] });
+    for (const [action, payload] of [
+      ["status", { sessionId }],
+      ["streamSubscribe", { sessionId, subscriptionId: "s" }],
+      ["takeControl", { sessionId, controllerId: "tab" }],
+      ["input", { sessionId, call: { kind: "releaseInput", args: { controllerId: "tab" } } }],
+      ["stop", { sessionId }],
+    ] as const) {
+      await expect(h.call(`machineDesktop.${action}`, payload, { ...browser, sink }))
+        .rejects.toMatchObject({ code: "MACHINE_DESKTOP_PHYSICAL_NOT_ALLOWED" });
+    }
+    expect(h.drivers[0]!.requests.filter(({ op }) => /lease|input|stream/.test(op))).toEqual([]);
+    expect(await h.call("machineDesktop.status", { sessionId })).toMatchObject({ state: "running" });
+  });
+
+  it("leaves no session behind when the helper ends while the share is starting", async () => {
+    writePhysicalConsent(adeDir, { control: false, expiresAtMs: null });
+    let endEarly = true;
+    // The helper answered `physical.open`, then ends before the host takes the answer.
+    const h = harness("darwin", {
+      onWatchStarted: () => {
+        if (endEarly) h.drivers.at(-1)!.emit({ event: "physical.ended", reason: "target_lost" });
+      },
+    });
+    await expect(h.start()).rejects.toMatchObject({ code: "MACHINE_DESKTOP_SESSION_NOT_FOUND" });
+    expect(await h.call("machineDesktop.list")).toEqual({ sessions: [] });
+    // Nothing blocks the next share.
+    endEarly = false;
+    await expect(h.start()).resolves.toMatchObject({ state: "running" });
   });
 });
 

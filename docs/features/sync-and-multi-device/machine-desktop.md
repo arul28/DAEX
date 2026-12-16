@@ -1,7 +1,8 @@
 # Machine Desktop
 
-The owner's paired phone or browser opens a desktop on a machine, with no
-project or lane. Wire: `machineDesktop.*` sync commands. Types:
+A paired iPhone or iPad can open a desktop without a project or lane. The
+host also accepts private desktop requests from paired browser controllers.
+Only the paired iOS app can list or open physical displays and windows. Wire: `machineDesktop.*` sync commands. Types:
 `apps/desktop/src/shared/types/machineDesktop.ts`. Host:
 `apps/ade-cli/src/services/machineDesktop/`.
 
@@ -13,6 +14,17 @@ project or lane. Wire: `machineDesktop.*` sync commands. Types:
 The two kinds share the caller check, the session list and the lease rules in
 `machineDesktopHost.ts`. They share no process, stream or display. Lanes, agents
 and lane-share guests reach neither.
+
+## Private desktops
+
+macOS creates a virtual display. Linux starts a headless Xvfb session.
+Windows requires a configured private desktop seat and can use only one at
+a time. A busy seat never falls back to the owner's desktop.
+
+Each input needs the current connection and controller lease. A private Mac
+desktop accepts separate mouse-down and mouse-up events for a live drag.
+Other machine desktops use a complete drag gesture on release. Losing the
+lease releases a held button.
 
 ## The computer's own screen
 
@@ -43,14 +55,16 @@ and reports what is missing. It never asks for them on behalf of a remote device
 
 - A notice with **Stop sharing** is on every real display from before the first
   frame to the end. If it cannot show, nothing is shared. Stop also turns the
-  permission off.
+  permission off. During control the notice names the device holding the lease.
 - The host reads the permission at each call and once a second. The helper reads
   it before each input and twice a second, and exits when it is gone. A second
   timer ends the helper when its main thread is stuck.
 - The helper captures only while someone watches. Frames leave on an inherited
   pipe, not on a loopback port that another program could read.
 - The session ends when the display is unplugged, the window closes, nobody
-  watches for 2 minutes, or the brain stops.
+  watches for 2 minutes, or the brain stops. Viewers can distinguish a revoked
+  permission (`revoked`), a closed target (`target_lost`) and a normal stop
+  (`stopped`).
 
 ### Input
 
@@ -66,6 +80,10 @@ Mac. The helper checks each event against the one selected target
 - The notice takes no remote input.
 
 Anything else answers `MACHINE_DESKTOP_TARGET_COVERED`, and nothing is sent.
+
+A shared window must fit on one display. Moving part of it offscreen or
+across a display boundary ends the share so that touch coordinates always
+match the visible area.
 
 DAEX's own virtual displays, and the windows on them, are never a target.
 

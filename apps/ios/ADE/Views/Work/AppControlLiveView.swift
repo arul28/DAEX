@@ -20,7 +20,7 @@ import UIKit
 /// Stop control, when the app or the picture goes away, when the pane loses
 /// focus, and on every stop of the stream.
 ///
-/// Keys, shortcuts, the app's windows, window sizes, reload and the app's log
+/// Keys, shortcuts, the app's windows, page sizes, reload and the app's log
 /// are in the bar and its More menu, each only where the host has it.
 struct AppControlViewer: View {
   let laneId: String
@@ -82,7 +82,8 @@ struct AppControlViewer: View {
   // The host's extras.
   @State private var hostPlatform: String?
   @State private var windows: [AppControlSyncWindow] = []
-  @State private var resized = false
+  /// The host's own answer, read again each time control starts.
+  @State private var pageSize: AppControlPageSize?
   @State private var working: Set<String> = []
 
   #if DEBUG
@@ -107,6 +108,7 @@ struct AppControlViewer: View {
         aspect: 16.0 / 10.0, phase: .live, hasFrame: true, capabilities: preview.capabilities
       ))
       _windows = State(initialValue: preview.windows)
+      _pageSize = State(initialValue: AppControlPageSize(supported: true, resized: false))
       _hostPlatform = State(initialValue: "darwin")
     }
   }
@@ -149,7 +151,6 @@ struct AppControlViewer: View {
   private var turnKey: String { LiveStageTurns.key("appControl", context: stageContext, layout: duo) }
   private var turned: Bool { turns.isTurned(turnKey) }
   private var primaryModifier: String { appControlPrimaryModifier(platform: hostPlatform) }
-  private var primaryIsCommand: Bool { primaryModifier == "Meta" }
 
   /// The picture's shape as drawn, turned included.
   private var drawnAspect: CGFloat {
@@ -361,8 +362,12 @@ struct AppControlViewer: View {
         )
         .frame(width: area.width, height: area.height)
       }
-      stageMessage
-        .frame(width: area.width, height: area.height)
+      AppControlStageMessage(
+        isPreview: isPreview, supported: syncService.supportsAppControlStream,
+        hasApp: appControl != nil, loaded: loaded, connected: syncService.connectionState == .connected,
+        subscribed: session != nil, mirror: mirror, isLive: isLive, reconnect: reconnect
+      )
+      .frame(width: area.width, height: area.height)
     }
     .frame(width: area.width, height: area.height)
     .clipped()
@@ -406,57 +411,6 @@ struct AppControlViewer: View {
       AppControlStageImage(session: session, live: isLive)
     }
     #endif
-  }
-
-  /// Why there is no picture, centred on the stage.
-  @ViewBuilder
-  private var stageMessage: some View {
-    if isPreview {
-      EmptyView()
-    } else if !syncService.supportsAppControlStream {
-      stageText("Live App Control isn't available from this computer.")
-    } else if appControl == nil {
-      if loaded {
-        stageText("No app is attached in this lane.")
-      } else {
-        ProgressView().tint(.white)
-      }
-    } else if session == nil {
-      if syncService.connectionState != .connected {
-        stageText("Waiting for the connection to your computer…")
-      } else {
-        ProgressView().tint(.white)
-      }
-    } else if !mirror.hasFrame || mirror.offersReconnect {
-      VStack(spacing: 12) {
-        AppControlWaitingLine(phase: mirror.phase, live: isLive, onDark: true)
-        if mirror.offersReconnect {
-          Button {
-            ADEHaptics.light()
-            reconnect()
-          } label: {
-            Text("Reconnect")
-              .font(.footnote.weight(.semibold))
-              .foregroundStyle(.white)
-              .padding(.horizontal, 18)
-              .padding(.vertical, 9)
-              .background(Color.white.opacity(0.16), in: Capsule())
-          }
-          .buttonStyle(.plain)
-        }
-      }
-      .padding(.vertical, 14)
-      .padding(.horizontal, 10)
-      .background(.black.opacity(mirror.hasFrame ? 0.55 : 0), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-  }
-
-  private func stageText(_ text: String) -> some View {
-    Text(text)
-      .font(.footnote)
-      .foregroundStyle(.white.opacity(0.85))
-      .multilineTextAlignment(.center)
-      .padding(.horizontal, 32)
   }
 
   /// The passing hint, near the bottom of the stage.
@@ -694,7 +648,7 @@ struct AppControlViewer: View {
     Section(menuTitle) {
       Text(controlling ? "Controlling from this iPhone" : "Watching")
       if controlling {
-        shortcutsMenu
+        AppControlShortcutsMenu(control: control, primaryModifier: primaryModifier, capabilities: mirror.capabilities)
         Button("Paste from iPhone", systemImage: "doc.on.clipboard") { control.pasteFromPhone() }
           .accessibilityHint("Types the iPhone's copied text into the app.")
         if supportsWindows, !windows.isEmpty {
@@ -708,20 +662,8 @@ struct AppControlViewer: View {
           .disabled(working.contains("window"))
         }
         if supportsResize {
-          ADEMenu {
-            ForEach(AppControlSizePreset.all) { preset in
-              Button { resize(to: preset) } label: {
-                Label(preset.title, systemImage: preset.symbol)
-                Text(preset.detail)
-              }
-            }
-            if resized {
-              Button("Original size", systemImage: "arrow.uturn.backward") { resize(to: nil) }
-            }
-          } label: {
-            Label("Window size", systemImage: "arrow.up.left.and.arrow.down.right")
-          }
-          .disabled(working.contains("resize"))
+          AppControlSizeMenu(resized: pageSize?.resized == true, pick: resize)
+            .disabled(working.contains("resize"))
         }
         if supportsReload {
           Button("Reload without cache", systemImage: "arrow.clockwise.circle") { reload(ignoreCache: true) }
@@ -756,35 +698,6 @@ struct AppControlViewer: View {
     }
   }
 
-  /// Editing shortcuts, then keys the phone's keyboard lacks, then arrows. The
-  /// computer's own command key: ⌘ on a Mac, Control elsewhere.
-  private var shortcutsMenu: some View {
-    ADEMenu {
-      Section {
-        ForEach(AppControlShortcut.editing) { shortcutRow($0) }
-      }
-      Section {
-        ForEach(AppControlShortcut.keys) { shortcutRow($0) }
-      }
-      Section {
-        ForEach(AppControlShortcut.arrows) { shortcutRow($0) }
-      }
-    } label: {
-      Label("Shortcuts", systemImage: "command")
-    }
-    .menuOrder(.fixed)
-  }
-
-  private func shortcutRow(_ shortcut: AppControlShortcut) -> some View {
-    Button {
-      control.press(shortcut, primary: primaryModifier)
-    } label: {
-      Label(shortcut.title, systemImage: shortcut.symbol)
-      Text(shortcut.keyLabel(primaryIsCommand: primaryIsCommand))
-    }
-    .disabled(!shortcut.available(with: mirror.capabilities))
-  }
-
   /// A menu row with the system's own check mark.
   private func choice(_ title: String, systemImage: String? = nil, on: Bool, pick: @escaping () -> Void) -> some View {
     Toggle(isOn: Binding(get: { on }, set: { _ in pick() })) {
@@ -800,7 +713,9 @@ struct AppControlViewer: View {
 
   private var supportsWindows: Bool { isPreview || syncService.supportsAppControlWindows }
   private var supportsReload: Bool { isPreview || syncService.supportsAppControlReload }
-  private var supportsResize: Bool { isPreview || syncService.supportsAppControlResize }
+  private var supportsResize: Bool {
+    (isPreview || syncService.supportsAppControlResize) && pageSize?.supported == true
+  }
   private var supportsLogs: Bool { isPreview || syncService.supportsAppControlLogs }
 
   private func showControls(_ shown: Bool) {
@@ -881,11 +796,12 @@ struct AppControlViewer: View {
     }
   }
 
-  /// A preset size, or nil for the window's own size from before.
+  /// A preset size, or nil for the page's own size.
   private func resize(to preset: AppControlSizePreset?) {
+    let done = preset.map { "Page set to \($0.detail)." } ?? "Page back to its own size."
     guard !isPreview else {
-      resized = preset != nil
-      return flashHint(preset.map { "Window set to \($0.detail)." } ?? "Window back to its own size.")
+      pageSize?.resized = preset != nil
+      return flashHint(done)
     }
     guard let target = controlTarget, !working.contains("resize") else { return }
     working.insert("resize")
@@ -898,22 +814,36 @@ struct AppControlViewer: View {
           sessionId: target.appSessionId,
           size: preset?.size
         )
-        resized = result.resized
-        flashHint(preset.map { "Window set to \($0.detail)." } ?? "Window back to its own size.")
+        guard stillControls(target) else { return }
+        pageSize = AppControlPageSize(
+          supported: true, resized: result.resized, width: result.width, height: result.height
+        )
+        flashHint(done)
       } catch {
+        guard stillControls(target) else { return }
         control.refused(error)
+        // The host dropped the size, or learned that the app takes none.
+        working.remove("resize")
+        await loadWindows()
       }
     }
   }
 
+  /// A reply is about the app it was sent for, not one attached since.
+  private func stillControls(_ target: (session: AppControlLiveSession, appSessionId: String)) -> Bool {
+    controlTarget.map { $0.session === target.session && $0.appSessionId == target.appSessionId } ?? false
+  }
+
   private func loadWindows() async {
-    guard !isPreview, syncService.supportsAppControlWindows, let session, control.active else { return }
+    guard !isPreview, syncService.supportsAppControlWindows, let target = controlTarget else { return }
     guard let result = try? await syncService.appControlWindows(
-      laneId: session.laneId,
-      subscriptionId: session.subscriptionId
+      laneId: target.session.laneId,
+      subscriptionId: target.session.subscriptionId
     ) else { return }
-    guard control.active else { return }
+    guard stillControls(target), result.sessionId == target.appSessionId else { return }
     windows = result.windows
+    // A read that a resize overtook carries the size from before it.
+    if !working.contains("resize") { pageSize = result.pageSize }
   }
 
   private func switchWindow(to window: AppControlSyncWindow) {
@@ -933,7 +863,9 @@ struct AppControlViewer: View {
           sessionId: target.appSessionId,
           targetId: window.id
         )
+        guard stillControls(target) else { return }
         windows = result.windows
+        pageSize = result.pageSize
         resetZoom()
         flashHint("Switched to \(window.title ?? "the window").")
       } catch {
@@ -948,30 +880,11 @@ struct AppControlViewer: View {
     if isPreview {
       AppControlLogSheet(read: nil, preview: .preview)
     } else {
-      AppControlLogSheet(read: logReader)
+      AppControlLogSheet(read: session?.logReader(service: syncService))
     }
     #else
-    AppControlLogSheet(read: logReader)
+    AppControlLogSheet(read: session?.logReader(service: syncService))
     #endif
-  }
-
-  /// One log read, on this phone's subscription and the app it shows.
-  private var logReader: (@MainActor () async throws -> AppControlLogsResult)? {
-    guard let session else { return nil }
-    let service = syncService
-    return { @MainActor [weak session] in
-      guard let session, let appSessionId = session.shownFrame?.sessionId else {
-        throw NSError(domain: "ADE", code: 6, userInfo: [
-          NSLocalizedDescriptionKey: "The app is no longer connected.",
-          "ADEErrorCode": "app_control_input_not_connected",
-        ])
-      }
-      return try await service.appControlLogs(
-        laneId: session.laneId,
-        subscriptionId: session.subscriptionId,
-        sessionId: appSessionId
-      )
-    }
   }
 
   // MARK: - Data
@@ -1033,6 +946,7 @@ struct AppControlViewer: View {
     session = nil
     mirror = AppControlSessionSnapshot()
     windows = []
+    pageSize = nil
   }
 
   /// Subscribes again on the same session, as the poll does after an end.

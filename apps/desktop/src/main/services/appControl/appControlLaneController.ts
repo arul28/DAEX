@@ -26,6 +26,7 @@ import type {
   AppControlInspectResult,
   AppControlLaunchArgs,
   AppControlNetworkDiagnostic,
+  AppControlPageSize,
   AppControlPointerArgs,
   AppControlReloadArgs,
   AppControlResizeWindowArgs,
@@ -53,6 +54,7 @@ import {
   stringOrNull,
 } from "./appControlObservations";
 import { createAppControlAgentActions } from "./appControlAgentActions";
+import { createAppControlPageSize } from "./appControlPageSize";
 import type {
   createAppControlRecording} from "./appControlRecording";
 import {
@@ -1352,6 +1354,16 @@ export function createAppControlLaneController(context: AppControlLaneController
   let consoleErrorCount = 0;
   let failedRequestCount = 0;
 
+  /** The page size a viewer picked. Ends with the page it was set on (`updateSession`, `stop`). */
+  const pageSizes = createAppControlPageSize({
+    currentTarget: () => (
+      activeSession?.status === "connected" && activeSession.cdpEndpoint
+        ? { sessionId: activeSession.id, targetId: activeSession.cdpTargetId, endpoint: activeSession.cdpEndpoint }
+        : null
+    ),
+    connect: (endpoint) => CdpClient.connect(endpoint, { timeoutMs: 5_000 }),
+  });
+
   const resetDiagnostics = (): void => {
     consoleDiagnostics = [];
     networkDiagnostics = [];
@@ -1427,6 +1439,8 @@ export function createAppControlLaneController(context: AppControlLaneController
     if (!activeSession) return null;
     const previousStatus = activeSession.status;
     activeSession = { ...activeSession, ...patch };
+    // Another window, or an app that quit and came back: the size was the old page's.
+    pageSizes.releaseIfMoved();
     emit({ type: "session-updated", session: activeSession });
     // The app went away (quit, crash, lost target): a recording of it stops
     // and files what it has. An explicit stop handles its own recording.
@@ -2024,6 +2038,8 @@ export function createAppControlLaneController(context: AppControlLaneController
       activeSession = { ...previousSession, status: "stopping", lastError: null };
       emit({ type: "session-updated", session: activeSession });
     }
+    // An attached app keeps running after this, at its own size.
+    await pageSizes.release();
     const terminalSessionId = previousSession?.terminalSessionId ?? null;
     if (terminalSessionId && args.ptyService) {
       args.ptyService.retireAgentShell({ sessionId: terminalSessionId, reason: "stop" });
@@ -3316,39 +3332,8 @@ export function createAppControlLaneController(context: AppControlLaneController
     return { ok: true };
   };
 
-  /** The window's bounds before its first resize, per CDP window id, for `restore`. */
-  const boundsBeforeResize = new Map<number, { left?: number; top?: number; width?: number; height?: number }>();
-
-  const resizeWindow = async (input: AppControlResizeWindowArgs): Promise<AppControlResizeWindowResult> =>
-    await withCdp(async (client) => {
-      type Bounds = { left?: number; top?: number; width?: number; height?: number; windowState?: string };
-      const info = await client.send<{ windowId?: number; bounds?: Bounds }>("Browser.getWindowForTarget");
-      const windowId = info.windowId;
-      if (typeof windowId !== "number") throw new Error("The app's window does not expose its size to App Control.");
-      const current = info.bounds ?? {};
-      // A maximized, minimized or full-screen window ignores a new size.
-      if (current.windowState && current.windowState !== "normal") {
-        await client.send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal" } });
-      }
-      if (input.restore === true) {
-        const saved = boundsBeforeResize.get(windowId);
-        if (!saved) return { ok: true, width: current.width ?? null, height: current.height ?? null, resized: false };
-        await client.send("Browser.setWindowBounds", { windowId, bounds: saved });
-        boundsBeforeResize.delete(windowId);
-        return { ok: true, width: saved.width ?? null, height: saved.height ?? null, resized: false };
-      }
-      const width = typeof input.width === "number" && Number.isFinite(input.width) ? Math.round(input.width) : null;
-      const height = typeof input.height === "number" && Number.isFinite(input.height) ? Math.round(input.height) : null;
-      if (width == null || height == null || width < 320 || height < 320 || width > 4096 || height > 4096) {
-        throw new Error("App Control resizeWindow needs a width and height from 320 to 4096.");
-      }
-      if (!boundsBeforeResize.has(windowId)) {
-        const { left, top, width: savedWidth, height: savedHeight } = current;
-        boundsBeforeResize.set(windowId, { left, top, width: savedWidth, height: savedHeight });
-      }
-      await client.send("Browser.setWindowBounds", { windowId, bounds: { width, height } });
-      return { ok: true, width, height, resized: true };
-    });
+  const resizeWindow = (input: AppControlResizeWindowArgs): Promise<AppControlResizeWindowResult> => pageSizes.resize(input);
+  const pageSize = (): Promise<AppControlPageSize> => pageSizes.state();
 
   const focusWindow = (): Promise<{ ok: true }> => setWindowState("normal");
   const minimizeWindow = (): Promise<{ ok: true }> => setWindowState("minimized");
@@ -3402,6 +3387,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     pointer,
     reload,
     resizeWindow,
+    pageSize,
     diagnostics,
     dispose: (): void => {
       disposed = true;

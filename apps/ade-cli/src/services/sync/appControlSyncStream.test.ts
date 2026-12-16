@@ -248,7 +248,7 @@ describe("createAppControlSyncStream", () => {
 
   it("lets only the subscribing viewer, on the app it saw, send shortcuts and switch, reload, resize or read logs", async () => {
     let emit: (event: AppControlEventPayload) => void = () => undefined;
-    const session = { id: "app-1", laneId: "lane-1", status: "connected", cdpTargetId: "page-1" } as AppControlSession;
+    let session = { id: "app-1", laneId: "lane-1", status: "connected", cdpTargetId: "page-1" } as AppControlSession;
     const calls: unknown[] = [];
     const record = (name: string) => async (args: unknown) => {
       calls.push([name, args]);
@@ -278,6 +278,7 @@ describe("createAppControlSyncStream", () => {
           calls.push(["resizeWindow", args]);
           return { ok: true as const, width: 390, height: 844, resized: true };
         },
+        pageSize: async () => ({ supported: true, resized: true, width: 390, height: 844 }),
         diagnostics: () => ({
           capturedAt: "now",
           pendingRequestCount: 0,
@@ -322,8 +323,17 @@ describe("createAppControlSyncStream", () => {
       .toMatchObject([{ key: "K", modifiers: 12 }, { key: "K", modifiers: 12 }]);
     calls.length = 0;
     await stream.resizeWindow({ ...own, width: 390, height: 844 });
-    expect(calls).toEqual([["resizeWindow", { laneId: "lane-1", sessionId: "app-1", width: 390, height: 844 }]]);
-    expect((await stream.windows(own)).windows).toEqual([{ id: "page-1", title: "Main", active: true }]);
+    expect(calls).toEqual([["resizeWindow", { laneId: "lane-1", sessionId: "app-1", targetId: "page-1", width: 390, height: 844 }]]);
+    // A viewer that opens later learns that there is a size to undo.
+    expect(await stream.windows(own)).toMatchObject({
+      windows: [{ id: "page-1", title: "Main", active: true }],
+      pageSize: { supported: true, resized: true },
+    });
+    // The app moved to a window this viewer has not seen: its size is not for that one.
+    session = { ...session, cdpTargetId: "page-2" };
+    await expect(stream.resizeWindow({ ...own, restore: true })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_STALE_VIEW_CODE });
+    expect(calls).toHaveLength(1);
+    session = { ...session, cdpTargetId: "page-1" };
     const logs = await stream.logs(own);
     expect(logs.console[0]?.source).toBe("app.js:3");
     expect(logs.network).toEqual([expect.objectContaining({ url: "https://api/x", statusCode: 500 })]);

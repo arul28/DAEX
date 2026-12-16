@@ -779,9 +779,16 @@ final class LiveStageTouchTracker {
   /// A touch that started off the picture: ignored until it lifts.
   var gestureIgnored = false
 
+  func resetHold() {
+    holdTask?.cancel()
+    holdTask = nil
+    holdFired = false
+    holdCancelled = false
+  }
+
   func cancelTasks() {
     hintTask?.cancel()
-    holdTask?.cancel()
+    resetHold()
   }
 }
 

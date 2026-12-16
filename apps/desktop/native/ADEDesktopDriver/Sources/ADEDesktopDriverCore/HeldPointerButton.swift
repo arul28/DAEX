@@ -40,7 +40,7 @@ public final class HeldPointerButtons: @unchecked Sendable {
     /// A hold with no event for this long is lifted by the driver. Nobody
     /// holds a drag perfectly still this long; a phone that vanished without
     /// closing its socket does.
-    public static let idleRelease: TimeInterval = 30
+    public static let idleRelease: TimeInterval = 10
 
     private var byLane: [String: HeldPointerButton] = [:]
     private let lock = NSLock()

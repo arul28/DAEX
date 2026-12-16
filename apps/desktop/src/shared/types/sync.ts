@@ -3147,6 +3147,17 @@ export type SyncAppControlWindowsResult = {
   sessionId: string;
   activeTargetId: string | null;
   windows: SyncAppControlWindow[];
+  /**
+   * Whether `appControl.resizeWindow` works on the active window, and the size
+   * in effect, so a viewer that opens later can still offer the way back.
+   * Absent from an older host: do not offer sizes.
+   */
+  pageSize?: {
+    supported: boolean;
+    resized: boolean;
+    width: number | null;
+    height: number | null;
+  };
 };
 
 /** `appControl.resizeWindow` args beyond the lane and subscription: a size, or `restore`. */

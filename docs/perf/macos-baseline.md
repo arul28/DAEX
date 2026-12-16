@@ -4477,7 +4477,7 @@ Measures concurrent streams sharing a single connection/radio link, plus static 
 | `dual_apple_compare_2000kbps` (Duo Compare: 2 paced streams sharing 2 Mb/s 40 ms link) | Stream 1: **58.3 fps**, p50 **45 ms** (p90 72 ms, cap 543k) | Stream 2: **58.3 fps**, p50 **45 ms** (p90 69 ms, cap 582k) | — | shared radio |
 | Static built-in browser preview (`browser-simulator-hotpaths.bench.mts`, 3 s @ 12 fps) | 36 captures → **1 emitted frame** (**46.9 KiB** total) | Duplicate frames suppressed when content hash is unchanged | — | — |
 
-Note: Opening `SettingsMachineScreensSheet` on iPhone checks at most 6 booted lanes sequentially (`fetchWorkToolsLaneState`), pausing immediately once a lane screen opens, so it starts zero video encoders or live streams until selected.
+The Machines picker no longer probes lanes. It reads desktop capabilities only after the person chooses a connected computer.
 
 ### Live local loopback verification (real `127.0.0.1` TCP + HTTP + WebSocket)
 

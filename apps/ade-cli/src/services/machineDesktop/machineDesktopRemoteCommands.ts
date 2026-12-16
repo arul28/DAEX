@@ -11,7 +11,11 @@
  * Who may call is the host's word from the pairing record, checked twice: the
  * descriptor policy (controller-only, never a viewer) at the ingress's policy
  * gate, then `machineDesktopCallerRefusal` here, which also refuses a
- * lane-share guest and any peer without a pairing record. Agents have no way
+ * lane-share guest and any peer without a pairing record. This computer's own
+ * screen is narrower still (`machineDesktopPhysicalAllowed`): only the owner's
+ * paired iPhone or iPad app, because no web client uses it yet and a browser
+ * paired inside a profile an agent drives would hand that agent the real
+ * screen. Agents have no way
  * in: there is no action domain, RPC method or CLI verb for it. The one related
  * CLI command (`daex machines share-screen`) only records or removes the
  * permission, and turning it on needs the person at the computer.
@@ -73,6 +77,19 @@ export function machineDesktopCallerRefusal(peer: MachineDesktopPeerFacts): stri
   return controller ? null : "Only your own paired phone or browser can open this computer's desktop.";
 }
 
+/**
+ * Whether the peer may see or drive this computer's own screen: the owner's
+ * paired iPhone or iPad app only, by its pairing record (written when it paired,
+ * never the wire's claim). A browser reports `deviceType: "browser"` and never
+ * the `iOS` platform, even on an iPhone, so no web client qualifies until one
+ * ships this feature and this check names it.
+ */
+export function machineDesktopPhysicalAllowed(peer: MachineDesktopPeerFacts): boolean {
+  if (peer.laneShareGuest || machineDesktopCallerRefusal(peer) !== null) return false;
+  const record = peer.pairingRecord;
+  return record?.peerPlatform === "iOS" && record.peerDeviceType === "phone";
+}
+
 export async function runMachineDesktopRemoteCommand(
   host: MachineDesktopHost | null | undefined,
   action: MachineDesktopSyncAction,
@@ -84,7 +101,11 @@ export async function runMachineDesktopRemoteCommand(
   if (!host) throw new MachineDesktopError(MACHINE_DESKTOP_ERROR_CODES.unsupported, "This computer cannot open a desktop.");
   const connectionId = context.connectionId?.trim();
   if (!connectionId) throw new MachineDesktopError(MACHINE_DESKTOP_ERROR_CODES.invalidArgs, "This needs a live sync connection.");
-  const caller = { connectionId, deviceId: context.deviceId?.trim() || null };
+  const caller = {
+    connectionId,
+    deviceId: context.deviceId?.trim() || null,
+    physicalScreen: machineDesktopPhysicalAllowed(context.peer),
+  };
   switch (action) {
     case "machineDesktop.capabilities": return await host.capabilities(caller);
     case "machineDesktop.setup": return await host.setup(caller, payload);

@@ -84,10 +84,12 @@ struct DeviceControlLayout: Equatable {
       return DeviceControlLayout(placement: .bottom, stage: stage, controls: .zero, field: field, insetsPicture: true)
     }
     guard showsControls else {
+      // Only the handle is confined to the controls side in immersive mode.
+      let handleArea = halves(of: usable, fold: fold)?.controls
       return DeviceControlLayout(
-        placement: .bottom,
+        placement: handleArea == nil ? .bottom : .half,
         stage: CGRect(origin: .zero, size: container),
-        controls: .zero,
+        controls: handleArea ?? .zero,
         field: field,
         insetsPicture: false
       )
