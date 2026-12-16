@@ -2,7 +2,7 @@ import type { CopilotAnnotationKind, CopilotBrakeCause, CopilotEndReason, Copilo
 import type { ProductAnalyticsCapture } from "../../../../shared/types/productAnalytics";
 
 /**
- * What the co-pilot reports: closed words and numbers. Never screen text, a
+ * What screen control reports: closed words and numbers. Never screen text, a
  * label, an app's name, a goal or a position.
  */
 export type CopilotTelemetry = {

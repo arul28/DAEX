@@ -10,7 +10,7 @@ import { standaloneNativeHelperCandidates } from "../../native/nativeHelperPaths
 import { CopilotError } from "./copilotErrors";
 
 /**
- * The co-pilot's two native processes.
+ * The screen control two native processes.
  *
  * The brake watches the hand. The stage draws and posts input, and asks the
  * brake's shared latch before every event. They stop each other without DAEX:
@@ -62,13 +62,13 @@ async function findHelper(name: string, flag: string): Promise<string> {
     const binary = await readFile(candidate).catch(() => null);
     if (binary?.includes(flag)) return candidate;
   }
-  throw new CopilotError("copilot_helper_missing", "The DAEX app on this computer does not have the co-pilot's helper. Ask the person to install or update the DAEX app.");
+  throw new CopilotError("copilot_helper_missing", "The DAEX app on this computer does not have the screen control helper. Ask the person to install or update the DAEX app.");
 }
 
 const BRAKE_PROBLEMS: Record<string, () => CopilotError> = {
   input_monitoring_required: () => new CopilotError(
     "copilot_permission_needed",
-    "macOS does not let DAEX see the person's hand yet, so nothing can stop the co-pilot. Ask them to turn on DAEX in System Settings > Privacy & Security > Input Monitoring, then start again.",
+    "macOS does not let DAEX see the person's hand yet, so nothing can stop screen control. Ask them to turn on DAEX in System Settings > Privacy & Security > Input Monitoring, then start again.",
   ),
 };
 
@@ -161,13 +161,13 @@ export const startCopilotNative: StartCopilotNative = async (handlers) => {
   if (ended || answer?.armable !== true || !brake.child.pid) {
     dispose();
     throw (typeof answer?.reason === "string" ? BRAKE_PROBLEMS[answer.reason]?.() : undefined)
-      ?? new CopilotError("copilot_native_failed", "The hand brake did not start, so the co-pilot did not start either.");
+      ?? new CopilotError("copilot_native_failed", "The hand brake did not start, so screen control did not start either.");
   }
   stage.send({ type: "start", tag, latchPath, brakePid: brake.child.pid });
   const screens = await ask({ type: "displays" });
   if (!screens.ok) {
     dispose();
-    throw new CopilotError("copilot_native_failed", "The co-pilot's drawing process did not answer.");
+    throw new CopilotError("copilot_native_failed", "The screen control drawing process did not answer.");
   }
   return { folder, brake: brake.send, stage: stage.send, ask, dispose };
 };

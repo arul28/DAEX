@@ -20,6 +20,8 @@ public enum CopilotModifier: String, Sendable, CaseIterable {
 }
 
 public enum CopilotAct: Equatable, Sendable {
+    case window(action: String, app: String, placement: String?)
+    case background(at: CGPoint?, pid: Int32, label: String, text: String?)
     case click(at: CGPoint, right: Bool, count: Int, modifiers: Set<CopilotModifier>)
     case type(String)
     case press(key: String, modifiers: Set<CopilotModifier>)
@@ -30,6 +32,8 @@ public enum CopilotAct: Equatable, Sendable {
 public enum CopilotCommand: Equatable, Sendable {
     /// `brakePid`: no input is posted once that process is gone.
     case start(tag: Int64, latchPath: String, brakePid: Int32)
+    case tree(id: String, displayId: UInt32?)
+    case say(String, displayId: UInt32?)
     case ring(id: String, rect: CGRect, label: String?, tone: CopilotTone)
     case arrow(id: String, target: CGPoint, from: CGPoint?, label: String?, tone: CopilotTone)
     case ripple(at: CGPoint, tone: CopilotTone)
@@ -64,6 +68,8 @@ public enum CopilotCommand: Equatable, Sendable {
                   let pid = integer(d["brakePid"]), pid > 1, pid <= Int64(Int32.max)
             else { return nil }
             return .start(tag: tag, latchPath: path, brakePid: Int32(pid))
+        case "tree": return id.map { .tree(id: $0, displayId: display(d)) }
+        case "say": return label.map { .say($0, displayId: display(d)) }
         case "ring":
             guard let id, let rect = rect(d) else { return nil }
             return .ring(id: id, rect: rect, label: label, tone: tone)
@@ -106,6 +112,19 @@ public enum CopilotCommand: Equatable, Sendable {
         let modifiers = Set(names.compactMap(CopilotModifier.init(rawValue:)))
         guard modifiers.count == Set(names).count else { return nil }
         switch d["op"] as? String {
+        case "window":
+            guard let app = d["app"] as? String, !app.isEmpty, app.count <= 80,
+                  app.range(of: #"^[\p{L}\p{N}][\p{L}\p{N} ._+&'()-]*$"#, options: .regularExpression) != nil,
+                  !app.contains(".."), let action = d["action"] as? String, ["open", "focus", "tile"].contains(action) else { return nil }
+            let placement = d["placement"] as? String
+            if action == "tile", !["left", "right", "full", "top-left", "top-right", "bottom-left", "bottom-right"].contains(placement ?? "") { return nil }
+            return .window(action: action, app: app, placement: placement)
+        case "background":
+            guard let pid = integer(d["pid"]), pid > 1, pid <= Int64(Int32.max), modifiers.isEmpty,
+                  let action = d["action"] as? String, let label = d["label"] as? String else { return nil }
+            if action == "click", let at = point(d) { return .background(at: at, pid: Int32(pid), label: label, text: nil) }
+            guard action == "type", let content = d["text"] as? String, !content.isEmpty, content.count <= maxTextLength else { return nil }
+            return .background(at: point(d), pid: Int32(pid), label: label, text: content)
         case "click":
             guard let at = point(d) else { return nil }
             return .click(at: at, right: d["button"] as? String == "right", count: Int(min(max(number(d["count"]) ?? 1, 1), 3)), modifiers: modifiers)

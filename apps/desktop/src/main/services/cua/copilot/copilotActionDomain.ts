@@ -3,7 +3,7 @@
  * own screen. It only reads arguments; `copilotService.ts` decides.
  */
 import {
-  COPILOT_ANNOTATION_KINDS, COPILOT_INPUT_OPS, COPILOT_MODES, COPILOT_MODIFIERS, COPILOT_TONES, type CopilotTarget,
+  COPILOT_ANNOTATION_KINDS, COPILOT_INPUT_OPS, COPILOT_MODES, COPILOT_PLACEMENTS, COPILOT_MODIFIERS, COPILOT_TONES, type CopilotTarget,
 } from "../../../../shared/types/cuaCopilot";
 import { createDomainArgReaders } from "../../adeActions/domainArgs";
 import type { CopilotCall, CopilotGoalServices, CopilotService } from "./copilotService";
@@ -42,6 +42,7 @@ export function buildCopilotDomainService(runtime: CopilotActionRuntime): Opaque
     stop: (args) => service.stop(callOf(args), { person: objectArgs(args).person === true }),
     look: (args) => service.look(callOf(args), { displayId: optionalNumber(args, "displayId") }),
     annotate: (args) => {
+      if (objectArgs(args).kind === "say") return service.say(callOf(args), requiredString(args, "label", "annotate"));
       const target = targetOf(args);
       if (!target) throw new Error("copilot.annotate requires a position (x and y) or onText.");
       return service.annotate(callOf(args), {
@@ -57,6 +58,12 @@ export function buildCopilotDomainService(runtime: CopilotActionRuntime): Opaque
     clear: (args) => service.clear(callOf(args), { id: optionalString(args, "id") }),
     input: (args) => {
       const record = objectArgs(args);
+      if (record.op === "open" || record.op === "focus" || record.op === "tile") {
+        return service.window(callOf(args), {
+          op: record.op, app: requiredString(args, "app", "input"),
+          placement: record.op === "tile" ? enumValue(record.placement, "placement", COPILOT_PLACEMENTS, "input") : undefined,
+        });
+      }
       const op = enumValue(record.op, "op", COPILOT_INPUT_OPS, "input");
       const text = typeof record.text === "string" ? record.text : undefined;
       if (op === "type" && (!text || text.length > MAX_TEXT)) throw new Error(`copilot.input: type needs 1 to ${MAX_TEXT} characters of text.`);
