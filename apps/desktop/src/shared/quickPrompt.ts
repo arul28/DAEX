@@ -13,6 +13,7 @@ import { acceleratorShapeRefusal } from "./globalAccelerator";
 import type { KeyboardPlatform } from "./keybindingEditor";
 import { sanitizeRendererProjectBinding } from "./projectBinding";
 import type { AppNavigationTarget, OpenProjectBinding } from "./types";
+import { isWorkToolShowSurface, type WorkToolShowSurface } from "./types/workToolShow";
 
 /**
  * Whether the quick prompt is on before the person chooses. Only in the
@@ -233,9 +234,14 @@ export function readQuickPromptPopupHideReason(value: unknown): QuickPromptPopup
  * the chat it started (on the machine of `pin`, the one its launch was sent
  * to; never left out), a route of the app the pop-up can't show (Settings,
  * from the voice setup), or an in-app link clicked in the box (a chip, a
- * menu's "Settings…" row), which the window opens as if clicked there.
+ * menu's "Settings…" row), which the window opens as if clicked there. `tool`:
+ * the tool of that chat the person asked for on one of its cards (Take over).
  */
-export type QuickPromptOpenInMain =
+export type QuickPromptOpenInMain = QuickPromptOpen & { tool?: QuickPromptTool };
+
+export type QuickPromptTool = { chatSessionId: string; laneId: string | null; surface: WorkToolShowSurface };
+
+type QuickPromptOpen =
   | { kind: "chat"; sessionId: string; laneId: string; pin: OpenProjectBinding; projectKey: string | null }
   | { kind: "route"; route: string; projectKey: string | null }
   | { kind: "target"; target: AppNavigationTarget; projectKey: string | null }
@@ -267,6 +273,19 @@ const QUICK_PROMPT_MAX_LINK_CHARS = 16_000;
 
 /** An open request from the pop-up, read field by field (it crosses a process); null when malformed. */
 export function readQuickPromptOpenInMain(value: unknown): QuickPromptOpenInMain | null {
+  const open = readOpen(value);
+  const tool = open && readTool((value as Record<string, unknown>).tool);
+  return open && tool ? { ...open, tool } : open;
+}
+
+function readTool(value: unknown): QuickPromptTool | null {
+  if (!value || typeof value !== "object") return null;
+  const { chatSessionId, laneId, surface } = value as Record<string, unknown>;
+  if (typeof chatSessionId !== "string" || !chatSessionId || chatSessionId.length > 200 || !isWorkToolShowSurface(surface)) return null;
+  return { chatSessionId, laneId: typeof laneId === "string" && laneId.length <= 200 ? laneId : null, surface };
+}
+
+function readOpen(value: unknown): QuickPromptOpen | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   const projectKey = typeof record.projectKey === "string" && record.projectKey ? record.projectKey : null;

@@ -130,7 +130,10 @@ function ChatFrame({ title, status, children }: { title: string; status: string 
 
 /** A tool that a card of the chat opens (Take over, Open) has its pane only in DAEX, next to that chat. */
 function useToolsInMain(target: Exclude<PopoutTarget, { kind: "scout" }>): void {
-  useWorkToolShowHandler(target.sessionId, WORK_TOOL_SHOW_SURFACES, async () => (await openInMain(popoutDockOpen(target)) ? "opened" : "declined"));
+  useWorkToolShowHandler(target.sessionId, WORK_TOOL_SHOW_SURFACES, async ({ chatSessionId, laneId, surface }) => {
+    const opened = await openInMain({ ...popoutDockOpen(target), tool: { chatSessionId, laneId, surface } });
+    return opened ? "opened" : "declined";
+  });
 }
 
 function statusOf(live: { awaitingInput: boolean; turnActive: boolean }): string | null {

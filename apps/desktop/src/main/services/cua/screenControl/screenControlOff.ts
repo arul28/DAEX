@@ -13,20 +13,19 @@ import type { ScreenControlDeps } from "./screenControl";
  * person picks a mode to go on.
  */
 export function createScreenControlOffFile(file: string, logger: Pick<Logger, "warn">): NonNullable<ScreenControlDeps["saved"]> {
-  let off: Set<BotId> | null = null;
+  let known: Set<BotId> | null = null;
   /** The Scouts turned on since the file could not be read; null when it could. */
   let on: Set<BotId> | null = null;
 
   const read = (): Set<BotId> => {
-    if (off) return off;
-    off = new Set();
+    const off = new Set<BotId>();
     try {
       const saved = JSON.parse(fs.readFileSync(file, "utf8")) as { off?: unknown };
       if (!Array.isArray(saved?.off)) throw new Error("not a list");
       for (const id of saved.off) if (isBotId(id)) off.add(id);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-        on = new Set();
+        on ??= new Set();
         logger.warn("screen_control.off_unreadable", { error: String(error) });
       }
     }
@@ -34,18 +33,20 @@ export function createScreenControlOffFile(file: string, logger: Pick<Logger, "w
   };
 
   return {
-    isOff: (botId) => read().has(botId) || (on != null && !on.has(botId)),
+    isOff: (botId) => (known ??= read()).has(botId) || (on != null && !on.has(botId)),
     setOff(botId, next) {
-      const ids = read();
+      // Each project's runtime, and the Scouts' own, has a store on this one
+      // file, so a change goes into what the file says now.
+      known = read();
       if (next) {
-        ids.add(botId);
+        known.add(botId);
         on?.delete(botId);
       } else {
-        ids.delete(botId);
+        known.delete(botId);
         on?.add(botId);
       }
       try {
-        writeTextAtomic(file, JSON.stringify({ off: [...ids] }));
+        writeTextAtomic(file, JSON.stringify({ off: [...known] }));
       } catch (error) {
         logger.warn("screen_control.off_not_saved", { error: String(error) });
       }

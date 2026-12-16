@@ -4,6 +4,7 @@ import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { navigateToAppTarget, openAdeDeeplink } from "../../lib/openExternal";
 import { openChatInWork } from "../../lib/workSessionRequests";
+import { showWorkToolSurfaceLocally } from "../../lib/workToolShowRequests";
 import { useAppStore } from "../../state/appStore";
 
 /** Puts `project` in front of this window; false when it did not open, or another tab was pressed meanwhile. */
@@ -51,6 +52,8 @@ export function QuickPromptOpenListener(): null {
         } else {
           navigate(open.route);
         }
+        // Held until that chat is in front, when it is not there yet.
+        if (open.tool) void showWorkToolSurfaceLocally(open.tool.chatSessionId, open.tool.surface, open.tool.laneId);
       })();
     });
   }, [navigate]);
