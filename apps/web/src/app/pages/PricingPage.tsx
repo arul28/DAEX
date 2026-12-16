@@ -10,6 +10,7 @@ import {
   PAID_IDLE_DAYS,
   PRICING_PLANS,
   SMALL_SIZE,
+  cloudComputersPhrase,
   formatCount,
   type PricingPlan,
 } from "../../lib/cloudPricing";
@@ -320,22 +321,22 @@ function PlanCard({ plan, view: full }: { plan: PricingPlan; view: PricingView }
         />
         <PlanStat
           icon={<Layers className="h-[17px] w-[17px]" />}
-          value={
+          value={cloudComputersPhrase(plan.computerLimit)}
+          label={
             free ? (
               full.freeSmall.now === 0 ? (
                 <span key="sm-free" className="dx-rate-pop inline-block rounded bg-[#dcfce7] px-1.5 py-0.5 font-semibold text-[#15803d]">
-                  Free
+                  Free Small Linux
                 </span>
               ) : (
                 <span key="sm-paid" className="dx-rate-pop inline-block">
-                  {full.freeSmall.now} credits/hr
+                  Small Linux · {full.freeSmall.now} credits/hr
                 </span>
               )
             ) : (
-              "Unlimited hrs"
+              "Unlimited Small Linux"
             )
           }
-          label="Small Linux"
           chipClass="bg-[#e3f2ff] text-[#1559b8] ring-1 ring-[#1668f2]/15"
         />
       </ul>
@@ -457,7 +458,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     },
     {
       q: `Who gets the Free plan of ${BRAND.CLOUD_NAME}?`,
-      a: `Anyone with a GitHub account. If it is under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month.`,
+      a: `Anyone with a GitHub account. If it is under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month and ${cloudComputersPhrase(FREE_PLAN.computerLimit)}.`,
     },
     {
       q: "Where are ads and Free Models available?",
@@ -472,10 +473,6 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     {
       q: "What happens at 0 credits?",
       a: `On Free, work that uses credits pauses until your credits reset next month — nothing is charged. On paid plans, Small Linux never uses credits, and you can turn on extra credits (${full.extraPrice(paid) ?? "at the plan's rate"}).`,
-    },
-    {
-      q: "How many cloud computers can I have?",
-      a: `${PRICING_PLANS.map((plan) => `${plan.name} ${plan.computerLimit}`).join(", ")} at a time, awake or asleep. Lanes and chats are unlimited: free up a lane's computer and the lane keeps its chats, then gets a new computer the next time you send a message there.`,
     },
     {
       q: "What happens to machines I stop using?",
