@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { runDeviceScript } from "./androidDeviceShell";
 import { isAdeCloudMac } from "../adeCloud/cloudComputerRules";
 import os from "node:os";
@@ -26,7 +27,7 @@ import {
 import { createAndroidAgentSuite } from "./androidAgentSuite";
 import { createAndroidDeviceInventory } from "./androidDeviceInventory";
 import { createAndroidDeviceSettings } from "./androidDeviceSettings";
-import { createAndroidInput } from "./androidInput";
+import { createAndroidInput, type AndroidTouchPathArgs, type AndroidTouchPathResult } from "./androidInput";
 import { wrapAndroidInput } from "./androidAutoRecord";
 import { createAndroidCrashWatch } from "./androidCrashWatch";
 import { createAndroidLaneStreams } from "./androidLaneStreams";
@@ -99,6 +100,16 @@ export { stopHandedOffAndroidEmulators } from "./androidHandedOffEmulators";
 /** The service, plus the lane streams as the brain's stream relay drives them (phone and web viewers). */
 export type AndroidEmulatorService = AndroidEmulatorServiceApi & {
   inputFrameHash(laneId: string): Promise<string | null>;
+  touchPath(args: AndroidTouchPathArgs): Promise<AndroidTouchPathResult>;
+  scrollToElement(args: {
+    laneId: string;
+    query: Parameters<AndroidEmulatorServiceApi["findElement"]>[0]["query"];
+    direction?: Parameters<AndroidEmulatorServiceApi["scroll"]>[0]["direction"] | null;
+    maxSteps?: number | null;
+    source?: "user" | "agent";
+    noRecord?: boolean;
+    chatSessionId?: string | null;
+  }): ReturnType<AndroidEmulatorServiceApi["findElement"]>;
   /** These emulators of the lane, when idle and not pinned. Not an agent action: the settled-lane release calls it. */
   powerOffEmulators(args: { laneId: string; avdNames: ReadonlySet<string> }): Promise<{ poweredOff: Array<{ avdName: string }>; errors: Array<{ avdName: string | null; message: string }> }>;
   streamRelaySource: AppleStreamOwningService;
@@ -803,12 +814,32 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     onInstalled: () => deps.captureAnalytics?.("image_installed"),
   });
 
+  const frameSeqByLane = new Map<string, number>();
+
   const service: AndroidEmulatorService = {
     async inputFrameHash(laneId) {
-      // Compare raw frames on-device. Neither a video keyframe nor its packet
-      // size identifies the pixels, and no screenshot should be filed here.
+      // Reuse the live scrcpy preview frame buffer when streaming instead of
+      // spawning 2–3 `adb screencap` processes per input check.
+      const streamSerial = liveStreamSerial(laneId);
+      if (streamSerial) {
+        const preview = await streams.previewFrame(streamSerial, laneId).catch(() => null);
+        if (preview && preview.length > 0) {
+          return createHash("sha256").update(preview).digest("hex");
+        }
+      }
+      // Fallback: compare raw frames on-device, masking out the top 6% status
+      // bar band (clock/battery/signal) so clock ticks never false-positive.
       const booted = await requireBooted(laneId);
-      const frame = await runDeviceScript(booted, "set -o pipefail; screencap 2>/dev/null | sha256sum", {
+      const frame = await runDeviceScript(booted, [
+        'set -o pipefail',
+        'f=$(mktemp /data/local/tmp/ade-fh.XXXXXX) || exit 1',
+        `trap 'rm -f "$f"' EXIT`,
+        'screencap >"$f" 2>/dev/null || exit 1',
+        'sz=$(wc -c <"$f")',
+        '[ "$sz" -gt 16 ] || exit 1',
+        'skip=$((16 + (sz - 16) * 6 / 100))',
+        'tail -c +"$((skip + 1))" "$f" | sha256sum',
+      ].join("; "), {
         signal: lifetime.signal, timeoutMs: 1_000,
       });
       const hash = frame.stdout.match(/^([0-9a-f]{64})\s/u)?.[1];
@@ -912,11 +943,26 @@ export function createAndroidEmulatorService(deps: AndroidEmulatorServiceDeps): 
     async frame(args) {
       const laneId = requireLaneId(args.laneId);
       laneStreams.assertInputLive(laneId);
-      const streamRunning = liveStreamSerial(laneId) !== null;
+      const startedAtMs = Date.now();
+      const serial = liveStreamSerial(laneId);
+      const streamRunning = serial !== null;
+      const previewMeta = streamRunning && !args.outPath?.trim()
+        ? await streams.previewFrameWithMeta(serial, laneId).catch(() => null)
+        : null;
       // A scratch frame can use JPEG. Proof and named PNGs stay lossless.
       const shot = await captureLaneScreen(laneId, args.outPath?.trim() || null, true);
       laneStreams.assertInputLive(laneId);
-      return { laneId, filePath: shot.path, width: shot.width, height: shot.height, capturedAt: shot.capturedAt, streamRunning };
+      const completedAtMs = Date.now();
+      const parsedAt = Date.parse(shot.capturedAt);
+      const capturedAtMs = previewMeta?.capturedAtMs ?? (Number.isFinite(parsedAt) ? parsedAt : completedAtMs);
+      const nextSeq = Math.max((frameSeqByLane.get(laneId) ?? 0) + 1, previewMeta?.frameSeq ?? 0);
+      frameSeqByLane.set(laneId, nextSeq);
+      const frameAgeMs = previewMeta?.frameAgeMs ?? Math.max(0, completedAtMs - capturedAtMs);
+      const dispatchMs = Math.max(0, completedAtMs - startedAtMs);
+      return Object.assign(
+        { laneId, filePath: shot.path, width: shot.width, height: shot.height, capturedAt: shot.capturedAt, streamRunning },
+        { frameSeq: nextSeq, capturedAtMs, frameAgeMs, dispatchMs, droppedMoves: 0 },
+      );
     },
 
     inspectPoint: inspect.inspectPoint,

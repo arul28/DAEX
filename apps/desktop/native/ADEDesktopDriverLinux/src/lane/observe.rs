@@ -1,10 +1,10 @@
 //! A lane's element map: the AT-SPI walk, the observation, handles and text.
 
-use super::{hex, random_bytes, Lane};
+use super::{hex, random_bytes, Lane, TILE_SIZE};
 use crate::atspi::{Element, Walk};
 use crate::draw::{write_png, Canvas, PALETTE};
 use crate::fail;
-use crate::protocol::{code, iso_now, DResult, DriverError, Req};
+use crate::protocol::{code, iso_now, now_ms, DResult, DriverError, Req};
 use crate::xconn::{FrameSource, WinInfo};
 use serde_json::{json, Value};
 use std::hash::Hasher;
@@ -205,7 +205,13 @@ impl Lane {
             "capturedAt": iso_now(),
             "screenshotPath": shot,
             "mapPath": map_path,
-            "display": {"width": self.width, "height": self.height, "scale": 1},
+            "display": {
+                "width": self.width,
+                "height": self.height,
+                "scale": 1,
+                "origin": {"x": 0, "y": 0},
+                "bounds": {"x": 0, "y": 0, "width": self.width, "height": self.height},
+            },
             "windows": windows.iter().map(|w| self.window_json(w)).collect::<Vec<_>>(),
             "elements": elements_json,
             "elementCount": element_count,
@@ -222,6 +228,71 @@ impl Lane {
                 "frame": frame_source,
             },
         }))
+    }
+
+    /// One frame-ring sample using XDamage + MIT-SHM/GetImage 64x64 FNV-1a tile
+    /// hashing (L-05). Does not `touch()` the lane so idle sweeps stay accurate.
+    pub fn frame_sample(&self, req: &Value) -> DResult<Value> {
+        let started = Instant::now();
+        let full = req.bool_field("full");
+        let mut tiles = self.frame_tiles.lock().unwrap();
+        let mut x = self.x.lock().unwrap();
+        let dirty = x.take_sample_damage();
+        let warmed = !tiles.hashes.is_empty();
+        if !dirty && warmed {
+            // XDamage round-trip (`get_input_focus` + `poll_for_event`) actively
+            // verified zero redraws on Xvfb right now, so `now_ms()` is the true
+            // verification timestamp while `frameSeq` stays at the last capture.
+            let mut result = json!({
+                "laneId": self.lane_id,
+                "capturedAtMs": now_ms(),
+                "frameSeq": tiles.frame_seq,
+                "width": tiles.width,
+                "height": tiles.height,
+                "tileSize": TILE_SIZE,
+                "cols": tiles.cols,
+                "rows": tiles.rows,
+                "changed": full,
+                "changedTiles": 0,
+                "source": "xdamage",
+                "costMs": started.elapsed().as_millis() as u64,
+            });
+            if full {
+                result["tiles"] = json!(tiles.base64());
+            }
+            return Ok(result);
+        }
+        let (w, h, bgrx, _source) = x.capture_bgrx_frame()?;
+        drop(x);
+        let captured_at_ms = now_ms();
+        let (changed_tiles, dirty_rects) = tiles.update_bgrx(w, h, &bgrx);
+        tiles.last_captured_at_ms = captured_at_ms;
+        tiles.frame_seq = tiles.frame_seq.saturating_add(1);
+        let changed = changed_tiles > 0 || (full && !tiles.hashes.is_empty());
+        let mut result = json!({
+            "laneId": self.lane_id,
+            "capturedAtMs": captured_at_ms,
+            "frameSeq": tiles.frame_seq,
+            "width": tiles.width,
+            "height": tiles.height,
+            "tileSize": TILE_SIZE,
+            "cols": tiles.cols,
+            "rows": tiles.rows,
+            "changed": changed,
+            "changedTiles": changed_tiles,
+            "source": "xdamage",
+            "costMs": started.elapsed().as_millis() as u64,
+        });
+        if changed {
+            result["tiles"] = json!(tiles.base64());
+            if changed_tiles > 0 && !dirty_rects.is_empty() {
+                result["dirtyRects"] = json!(dirty_rects
+                    .into_iter()
+                    .map(|(rx, ry, rw, rh)| json!({"x": rx, "y": ry, "width": rw, "height": rh}))
+                    .collect::<Vec<_>>());
+            }
+        }
+        Ok(result)
     }
 
     pub(crate) fn resolve_handle(&self, handle: &str) -> DResult<(usize, Element)> {

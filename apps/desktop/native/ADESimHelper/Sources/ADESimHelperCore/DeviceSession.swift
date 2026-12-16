@@ -30,6 +30,9 @@ public actor DeviceSession {
     /// read once from `simctl io enumerate` for input without a stream.
     private var panelMetrics: [UInt32: DeviceMetrics] = [:]
     private var engine: CaptureEngine?
+    /// Persistent headless IOSurface capture for fast `inputFrameHash` polling
+    /// when no live video stream is running (avoids re-wiring IO ports every 16ms).
+    private var stillCapture: FrameCapture?
     private var server: FrameStreamServer?
     private var unsubscribeAVCC: (@Sendable () async -> Void)?
     private var parameterSets: AnnexB.ParameterSets?
@@ -227,6 +230,11 @@ public actor DeviceSession {
         return true
     }
 
+    public func closeStillCapture() async {
+        await stillCapture?.stop()
+        stillCapture = nil
+    }
+
     public func stopCapture() async {
         await unsubscribeAVCC?()
         unsubscribeAVCC = nil
@@ -235,6 +243,7 @@ public actor DeviceSession {
         server = nil
         await engine?.stop()
         engine = nil
+        await closeStillCapture()
         // The next engine starts on the largest surface; forget the panel so
         // the next posture read applies it to that engine.
         activeScreenID = nil
@@ -529,6 +538,67 @@ public actor DeviceSession {
         )
     }
 
+    /// Single-IPC native paced swipe (60–120Hz stepping, crisp release velocity).
+    public func swipe(start: DevicePoint, end: DevicePoint, durationMs: Int) async throws -> (dispatchMs: Int, droppedMoves: Int, pointCount: Int) {
+        let scheduled = SwipePacer.planSwipe(start: start, end: end, durationMs: durationMs)
+        return try await runScheduledPath(scheduled, space: start.space)
+    }
+
+    /// Bounded multi-point continuous touch path with guaranteed touch-up.
+    public func touchPath(points: [TouchPathPoint], space: PointSpace, durationMs: Int?) async throws -> (dispatchMs: Int, droppedMoves: Int, pointCount: Int) {
+        let scheduled = SwipePacer.schedulePath(points, durationMs: durationMs)
+        return try await runScheduledPath(scheduled, space: space)
+    }
+
+    private func runScheduledPath(_ scheduled: [ScheduledTouchPoint], space: PointSpace) async throws -> (dispatchMs: Int, droppedMoves: Int, pointCount: Int) {
+        guard !scheduled.isEmpty else { return (0, 0, 0) }
+        await beginGesture(screenSpace: space == .screen)
+        let frameScheduled = scheduled.map { waypoint -> ScheduledTouchPoint in
+            let pt = toFrame(DevicePoint(x: waypoint.x, y: waypoint.y, space: space))
+            return ScheduledTouchPoint(x: pt.x, y: pt.y, atMs: waypoint.atMs)
+        }
+        if await foldableInput() != nil {
+            let clock = ContinuousClock()
+            let started = clock.now
+            var droppedMoves = 0
+            let first = frameScheduled[0]
+            var last = first
+            _ = try await foldableTouch(.begin, [DevicePoint(x: first.x, y: first.y)])
+            do {
+                var index = 1
+                while index < frameScheduled.count {
+                    let elapsed = started.duration(to: clock.now)
+                    let elapsedMs = Double(elapsed.components.seconds) * 1_000.0 + Double(elapsed.components.attoseconds) / 1e15
+                    let (nextIndex, dropped) = SwipePacer.advanceIndex(from: index, waypoints: frameScheduled, elapsedMs: elapsedMs)
+                    droppedMoves += dropped
+                    index = nextIndex
+                    let point = frameScheduled[index]
+                    let waitMs = Double(point.atMs) - elapsedMs
+                    if waitMs > 0.5 {
+                        try? await Task.sleep(for: .milliseconds(Int(waitMs.rounded(.up))))
+                    }
+                    _ = try await foldableTouch(.move, [DevicePoint(x: point.x, y: point.y)])
+                    last = point
+                    index += 1
+                }
+            } catch {
+                _ = try? await foldableTouch(.end, [DevicePoint(x: last.x, y: last.y)])
+                throw error
+            }
+            _ = try await foldableTouch(.end, [DevicePoint(x: last.x, y: last.y)])
+            let total = started.duration(to: clock.now)
+            let dispatchMs = max(0, Int((Double(total.components.seconds) * 1_000.0 + Double(total.components.attoseconds) / 1e15).rounded()))
+            return (dispatchMs, droppedMoves, frameScheduled.count)
+        }
+        try await ensureHID()
+        let normalized = frameScheduled.map { waypoint -> ScheduledTouchPoint in
+            let norm = metrics.normalize(DevicePoint(x: waypoint.x, y: waypoint.y))
+            return ScheduledTouchPoint(x: norm.x, y: norm.y, atMs: waypoint.atMs)
+        }
+        let result = await hid.sendTouchPath(points: normalized)
+        return (result.dispatchMs, result.droppedMoves, frameScheduled.count)
+    }
+
     public func button(_ name: String) async throws {
         try await ensureHID()
         guard let button = SimButton.resolve(name) else {
@@ -641,7 +711,15 @@ public actor DeviceSession {
 
     func inputFrameHash() async -> Int? {
         if let hash = await frameStamp()?.hash { return hash }
-        return await FrameCapture().stillHash(udid: udid, screenID: activeScreenID)
+        let capture: FrameCapture
+        if let existing = stillCapture {
+            capture = existing
+        } else {
+            let created = FrameCapture()
+            stillCapture = created
+            capture = created
+        }
+        return await capture.stillHashPersistent(udid: udid, screenID: activeScreenID)
     }
 
     func frameStamp() async -> FrameCapture.FrameStamp? {

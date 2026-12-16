@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 
 namespace ade {
@@ -529,17 +530,72 @@ bool sendClick(int x, int y, const std::string& button, int count) {
 }
 
 bool sendDrag(int fromX, int fromY, int toX, int toY, int durationMs) {
-  std::vector<INPUT> start = {mouseInput(fromX, fromY, MOUSEEVENTF_MOVE), mouseInput(fromX, fromY, MOUSEEVENTF_LEFTDOWN)};
+  return sendDragPath({POINT{fromX, fromY}, POINT{toX, toY}}, durationMs);
+}
+
+bool sendDragPath(const std::vector<POINT>& path, int durationMs) {
+  if (path.size() < 2) return false;
+  const int duration = std::max(50, std::min(10'000, durationMs));
+  std::vector<INPUT> start = {mouseInput(path.front().x, path.front().y, MOUSEEVENTF_MOVE),
+                              mouseInput(path.front().x, path.front().y, MOUSEEVENTF_LEFTDOWN)};
   if (!sendAll(start)) return false;
-  int steps = std::max(4, std::min(60, durationMs / 16));
-  for (int i = 1; i <= steps; ++i) {
-    int x = fromX + (toX - fromX) * i / steps;
-    int y = fromY + (toY - fromY) * i / steps;
-    std::vector<INPUT> move = {mouseInput(x, y, MOUSEEVENTF_MOVE)};
-    sendAll(move);
-    Sleep(std::max(1, durationMs / steps));
+
+  POINT reached = path.front();
+  bool buttonDown = true;
+  struct ReleaseGuard {
+    POINT& at;
+    bool& down;
+    ~ReleaseGuard() {
+      if (down) {
+        std::vector<INPUT> up = {mouseInput(at.x, at.y, MOUSEEVENTF_LEFTUP)};
+        sendAll(up);
+      }
+    }
+  } guard{reached, buttonDown};
+
+  const int totalSteps = std::max(static_cast<int>(path.size()) - 1, std::max(4, std::min(240, duration / 16)));
+  std::vector<double> lengths(path.size() - 1, 0.0);
+  double totalLength = 0.0;
+  for (size_t i = 0; i + 1 < path.size(); ++i) {
+    const double dx = static_cast<double>(path[i + 1].x - path[i].x);
+    const double dy = static_cast<double>(path[i + 1].y - path[i].y);
+    lengths[i] = std::hypot(dx, dy);
+    totalLength += lengths[i];
   }
-  std::vector<INPUT> end = {mouseInput(toX, toY, MOUSEEVENTF_LEFTUP)};
+
+  std::vector<POINT> steps;
+  steps.reserve(static_cast<size_t>(totalSteps));
+  const size_t segments = path.size() - 1;
+  int remaining = totalSteps;
+  for (size_t i = 0; i < segments; ++i) {
+    const int minAfter = static_cast<int>(segments - 1 - i);
+    int segSteps = 1;
+    if (i == segments - 1) {
+      segSteps = std::max(1, remaining);
+    } else {
+      const double share = totalLength > 0.0 ? (lengths[i] / totalLength) : (1.0 / static_cast<double>(segments));
+      const int ideal = static_cast<int>(std::llround(share * static_cast<double>(totalSteps)));
+      segSteps = std::max(1, std::min(remaining - minAfter, ideal));
+    }
+    remaining -= segSteps;
+    for (int s = 1; s <= segSteps; ++s) {
+      const double t = static_cast<double>(s) / static_cast<double>(segSteps);
+      const int x = static_cast<int>(std::llround(path[i].x + (path[i + 1].x - path[i].x) * t));
+      const int y = static_cast<int>(std::llround(path[i].y + (path[i + 1].y - path[i].y) * t));
+      steps.push_back(POINT{x, y});
+    }
+  }
+
+  const DWORD sleepMs = static_cast<DWORD>(std::max(1, duration / std::max(1, static_cast<int>(steps.size()))));
+  for (const POINT& pt : steps) {
+    std::vector<INPUT> move = {mouseInput(pt.x, pt.y, MOUSEEVENTF_MOVE)};
+    if (!sendAll(move)) return false;
+    reached = pt;
+    Sleep(sleepMs);
+  }
+  reached = path.back();
+  std::vector<INPUT> end = {mouseInput(reached.x, reached.y, MOUSEEVENTF_LEFTUP)};
+  buttonDown = false;
   return sendAll(end);
 }
 

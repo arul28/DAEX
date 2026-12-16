@@ -358,17 +358,43 @@ export function hasElementQuery(query: AndroidElementQuery | null | undefined): 
 
 const lower = (value: string | null | undefined) => value?.toLowerCase() ?? null;
 
+function isWordChar(ch: string): boolean {
+  return Boolean(ch) && /[\p{L}\p{N}]/u.test(ch);
+}
+
+/** True when `haystack` starts with `needle` on a whole-word boundary ("Work" matches "Work, 3", not "Workspace"). */
+function startsWithWordBoundary(haystack: string | null, needle: string): boolean {
+  if (!haystack || !needle || !haystack.startsWith(needle)) return false;
+  return !isWordChar(haystack.charAt(needle.length));
+}
+
+/** True when `needle` occurs in `haystack` bounded on both sides by start/end or non-word characters. */
+function hasWordBoundaryMatch(haystack: string | null, needle: string): boolean {
+  if (!haystack || !needle) return false;
+  let from = 0;
+  while (from <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, from);
+    if (idx < 0) return false;
+    const before = idx > 0 ? haystack.charAt(idx - 1) : "";
+    const after = idx + needle.length < haystack.length ? haystack.charAt(idx + needle.length) : "";
+    if (!isWordChar(before) && !isWordChar(after)) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
 /**
  * The elements a query matches, best first, and a note when the match was a
  * fallback (a label prefix). Each named field must match:
  * - `ref`: exact; a tree path (`0.1.2`) also works while the layout holds.
  * - `identifier`: the resource id, with or without its `package:id/` prefix.
  * - `label`: the content description, case-insensitive; with no exact match,
- *   the labels that start with it ("Work" finds "Work, 3 need you").
- * - `text`: a case-insensitive substring of the text or the content
- *   description.
+ *   a unique word-boundary prefix ("Work" finds "Work, 3 need you", never "Workspace").
+ * - `text`: exact-first, then word-boundary matches, then substring fallback
+ *   across `text` or `content-desc` so ambiguous substrings never outrank exact
+ *   or whole-word controls.
  * - `role`: the class's short name or the full class name, case-insensitive.
- * Among several matches, a clickable one comes before one that is not, then
+ * Among several matches in the same tier, a clickable one comes first, then
  * document order. `index` picks one of them (0-based).
  */
 export function matchElements(
@@ -381,28 +407,146 @@ export function matchElements(
   const text = lower(query.text?.trim() || null);
   const role = lower(query.role?.trim() || null);
 
-  const others = (element: AndroidUiElement): boolean => {
+  const nonTextMatch = (element: AndroidUiElement): boolean => {
     if (ref && element.ref !== ref && element.path !== ref) return false;
     if (identifier && element.resourceId !== identifier && element.identifier !== identifier) return false;
-    if (text && !(lower(element.text)?.includes(text) || lower(element.label)?.includes(text))) return false;
     if (role && lower(element.role) !== role && lower(element.className) !== role) return false;
     return true;
   };
 
+  const filterByText = (candidates: readonly AndroidUiElement[]): AndroidUiElement[] => {
+    if (!text) return [...candidates];
+    const exact = candidates.filter((el) => lower(el.text) === text || lower(el.label) === text);
+    if (exact.length > 0) return exact;
+    const wordBound = candidates.filter((el) => hasWordBoundaryMatch(lower(el.text), text) || hasWordBoundaryMatch(lower(el.label), text));
+    if (wordBound.length > 0) return wordBound;
+    return candidates.filter((el) => Boolean(lower(el.text)?.includes(text) || lower(el.label)?.includes(text)));
+  };
+
   let note: string | null = null;
-  let matches = elements.filter((element) => others(element) && (!label || lower(element.label) === label));
+  const base = elements.filter(nonTextMatch);
+  let labelFiltered = label ? base.filter((element) => lower(element.label) === label) : base;
+  let matches = filterByText(labelFiltered);
+
   if (label && matches.length === 0) {
-    // A label that names the start of a longer one, as Apple's matcher does.
-    matches = elements.filter((element) => others(element) && Boolean(lower(element.label)?.startsWith(label)));
-    if (matches.length > 0) note = `No label is exactly "${query.label}"; matched the label that starts with it.`;
-    else {
+    // Word-boundary label prefix: "Work" matches "Work, 3 need you", never "Workspace".
+    const prefixed = filterByText(base.filter((element) => startsWithWordBoundary(lower(element.label), label)));
+    if (prefixed.length === 1) {
+      matches = prefixed;
+      note = `No label is exactly "${query.label}"; matched the unique label starting with those words.`;
+    } else {
       // Android apps often put the words in `text`, not `content-desc`.
-      matches = elements.filter((element) => others(element) && lower(element.text) === label);
-      if (matches.length > 0) note = `No content description is "${query.label}"; matched an element whose text is. Use --text next time.`;
+      const byText = filterByText(base.filter((element) => lower(element.text) === label));
+      if (byText.length > 0) {
+        matches = byText;
+        note = `No content description is "${query.label}"; matched an element whose text is. Use --text next time.`;
+      } else if (prefixed.length > 1) {
+        matches = prefixed;
+        note = `No label is exactly "${query.label}"; matched labels starting with those words.`;
+      }
     }
   }
   const ranked = [...matches].sort((a, b) => Number(b.clickable) - Number(a.clickable));
   return { matches: ranked, note };
+}
+
+export type AndroidWebDiagnosticsState = "loaded" | "loading_stalled" | "blank" | "error";
+
+export type AndroidWebDiagnostics = {
+  state: AndroidWebDiagnosticsState;
+  url?: string | null;
+  reason?: string;
+  errorText?: string | null;
+};
+
+const ANDROID_CHROME_PACKAGES = new Set([
+  "com.android.chrome",
+  "com.chrome.beta",
+  "com.chrome.dev",
+  "com.chrome.canary",
+  "org.chromium.webview_shell",
+]);
+
+const ANDROID_WEB_ERROR_PATTERN = /ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_TIMED_OUT|ERR_INTERNET_DISCONNECTED|ERR_CERT_[A-Z_]+|ERR_SSL_[A-Z_]+|ERR_TUNNEL_CONNECTION_FAILED|ERR_TOO_MANY_REDIRECTS|ERR_ADDRESS_UNREACHABLE|DNS_PROBE_FINISHED|this site can[’']t be reached|your connection is not private|aw,\s*snap!|webpage not available|there is no internet connection/iu;
+
+const ANDROID_CHROME_CHROME_IDS = /(?:url_bar|location_bar|search_box_text|toolbar|tab_switcher_button|menu_button|home_button|back_button|forward_button|refresh_button|reload_button|stop_button)/iu;
+
+/**
+ * Inspects an Android UI tree for Chrome / WebView network/TLS errors, stalled
+ * loading (`ProgressBar` + `Stop`), or blank WebView areas. Returns null when
+ * no Chrome or WebView surface is present.
+ */
+export function detectAndroidWebDiagnostics(
+  elements: readonly AndroidUiElement[],
+  foregroundPackage?: string | null,
+): AndroidWebDiagnostics | null {
+  const webViews = elements.filter((el) => /WebView/iu.test(el.className ?? el.role ?? ""));
+  const isChrome = Boolean(foregroundPackage && ANDROID_CHROME_PACKAGES.has(foregroundPackage))
+    || elements.some((el) => Boolean(el.packageName && ANDROID_CHROME_PACKAGES.has(el.packageName)));
+  if (!isChrome && webViews.length === 0) return null;
+
+  let url: string | null = null;
+  for (const el of elements) {
+    const resId = el.resourceId ?? el.identifier ?? "";
+    if (/(?:url_bar|location_bar|search_box_text)/iu.test(resId)) {
+      const candidate = el.text?.trim() || el.label?.trim() || null;
+      if (candidate) {
+        url = candidate;
+        break;
+      }
+    }
+  }
+
+  for (const el of elements) {
+    const combined = [el.text, el.label].filter((v): v is string => typeof v === "string" && v.trim().length > 0).join(" — ");
+    if (combined && ANDROID_WEB_ERROR_PATTERN.test(combined)) {
+      return {
+        state: "error",
+        url,
+        reason: "Chrome or WebView reported a network, DNS, TLS, or page error.",
+        errorText: combined,
+      };
+    }
+  }
+
+  const hasProgress = elements.some((el) => /ProgressBar/iu.test(el.className ?? el.role ?? ""));
+  const hasStop = elements.some((el) => {
+    const label = (el.label ?? el.text ?? "").trim();
+    const resId = el.resourceId ?? el.identifier ?? "";
+    return /^stop(?:\s+loading)?$/iu.test(label) || /stop_button/iu.test(resId);
+  });
+  if (hasProgress && hasStop) {
+    return {
+      state: "loading_stalled",
+      url,
+      reason: "Page appears to be loading or stalled (ProgressBar and Stop control visible).",
+      errorText: null,
+    };
+  }
+
+  if (webViews.length > 0) {
+    const hasWebContent = elements.some((el) => {
+      if (webViews.includes(el)) return false;
+      if (el.resourceId && ANDROID_CHROME_CHROME_IDS.test(el.resourceId)) return false;
+      const hasCopy = Boolean(el.text?.trim() || el.label?.trim());
+      if (!hasCopy) return false;
+      return webViews.some((wv) => (
+        el.path.startsWith(`${wv.path}.`)
+        || (el.center.x >= wv.bounds.x && el.center.x <= wv.bounds.x + wv.bounds.width
+          && el.center.y >= wv.bounds.y && el.center.y <= wv.bounds.y + wv.bounds.height)
+      ));
+    });
+    if (!hasWebContent) {
+      return {
+        state: "blank",
+        url,
+        reason: "WebView rendered with no visible content elements.",
+        errorText: null,
+      };
+    }
+  }
+
+  return { state: "loaded", url, errorText: null };
 }
 
 /** The match `index` picks, or null; with the count and note. */

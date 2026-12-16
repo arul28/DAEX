@@ -82,6 +82,10 @@ pub struct XConn {
     /// XDamage on the root: says whether anything drew since the last frame.
     damage: Option<DamageWatch>,
     damage_tried: bool,
+    /// Separate dirty flags fed by the single `DamageWatch` so `observe` and
+    /// `frame.sample` never steal each other's damage notifications.
+    observe_dirty: bool,
+    sample_dirty: bool,
 }
 
 /// How an observation's frame was made, for its timings.
@@ -215,6 +219,8 @@ impl XConn {
             shm_tried: false,
             damage: None,
             damage_tried: false,
+            observe_dirty: true,
+            sample_dirty: true,
         };
         x.load_keymap()?;
         Ok(x)
@@ -488,22 +494,68 @@ impl XConn {
     }
 
     pub fn drag(&mut self, from: (f64, f64), to: (f64, f64), duration_ms: u64) -> DResult<()> {
-        let (fx, fy) = self.clamp(from.0, from.1);
-        let (tx, ty) = self.clamp(to.0, to.1);
+        self.drag_path(&[from, to], duration_ms)
+    }
+
+    /// Executes a continuous polyline drag (O-10): one button press at the
+    /// first waypoint, arc-length interpolated moves through every waypoint,
+    /// and a guaranteed button release even if an intermediate XTEST call fails.
+    pub fn drag_path(&mut self, points: &[(f64, f64)], duration_ms: u64) -> DResult<()> {
+        if points.len() < 2 {
+            return Err(DriverError::new(code::INVALID_ARGUMENT, "drag path requires at least 2 points."));
+        }
+        let clamped: Vec<(i16, i16)> = points.iter().map(|&(x, y)| self.clamp(x, y)).collect();
+        let (fx, fy) = clamped[0];
         self.fake(MOTION_NOTIFY, 0, fx, fy)?;
         self.fake(BUTTON_PRESS, 1, 0, 0)?;
-        self.sync()?;
-        let steps = ((duration_ms / 16).max(4)).min(240) as i32;
-        let pause = Duration::from_millis((duration_ms / steps as u64).max(1));
-        for i in 1..=steps {
-            let x = fx as i32 + (tx as i32 - fx as i32) * i / steps;
-            let y = fy as i32 + (ty as i32 - fy as i32) * i / steps;
-            self.fake(MOTION_NOTIFY, 0, x as i16, y as i16)?;
-            self.conn.flush().map_err(internal("flush"))?;
-            std::thread::sleep(pause);
-        }
-        self.fake(BUTTON_RELEASE, 1, 0, 0)?;
-        self.sync()
+        self.pressed_buttons.push(1);
+        let run = (|| -> DResult<()> {
+            self.sync()?;
+            let segs = clamped.len() - 1;
+            let total_steps = ((duration_ms / 16).max(4).min(240) as usize).max(segs);
+            let mut lengths = Vec::with_capacity(segs);
+            let mut total_len = 0.0f64;
+            for i in 0..segs {
+                let dx = clamped[i + 1].0 as f64 - clamped[i].0 as f64;
+                let dy = clamped[i + 1].1 as f64 - clamped[i].1 as f64;
+                let len = (dx * dx + dy * dy).sqrt();
+                lengths.push(len);
+                total_len += len;
+            }
+            let mut steps = Vec::with_capacity(total_steps);
+            let mut remaining = total_steps;
+            for i in 0..segs {
+                let min_after = segs - 1 - i;
+                let seg_steps = if i == segs - 1 {
+                    remaining.max(1)
+                } else {
+                    let share = if total_len > 0.0 { lengths[i] / total_len } else { 1.0 / segs as f64 };
+                    let ideal = (share * total_steps as f64).round() as usize;
+                    ideal.clamp(1, remaining.saturating_sub(min_after).max(1))
+                };
+                remaining = remaining.saturating_sub(seg_steps);
+                let (x0, y0) = (clamped[i].0 as f64, clamped[i].1 as f64);
+                let (x1, y1) = (clamped[i + 1].0 as f64, clamped[i + 1].1 as f64);
+                for s in 1..=seg_steps {
+                    let t = s as f64 / seg_steps as f64;
+                    let x = (x0 + (x1 - x0) * t).round() as i16;
+                    let y = (y0 + (y1 - y0) * t).round() as i16;
+                    steps.push((x, y));
+                }
+            }
+            let pause = Duration::from_millis((duration_ms / (steps.len().max(1) as u64)).max(1));
+            for (x, y) in steps {
+                self.fake(MOTION_NOTIFY, 0, x, y)?;
+                self.conn.flush().map_err(internal("flush"))?;
+                std::thread::sleep(pause);
+            }
+            Ok(())
+        })();
+        // Always release button 1 even if motion/flush failed mid-stroke.
+        let release_res = self.fake(BUTTON_RELEASE, 1, 0, 0).and_then(|_| self.sync());
+        self.pressed_buttons.retain(|&b| b != 1);
+        run?;
+        release_res
     }
 
     fn keycode_for(&mut self, keysym: u32) -> DResult<(u8, bool)> {
@@ -580,10 +632,9 @@ impl XConn {
     // Pixels
     // -----------------------------------------------------------------------
 
-    /// The whole display as tightly packed RGB, through shared memory when
-    /// the server allows it (one copy, no 8 MB socket stream), else banded
-    /// GetImage.
-    pub fn capture_rgb(&mut self) -> DResult<(u32, u32, Vec<u8>, FrameSource)> {
+    /// The whole display as 4-byte BGRX pixels, through MIT-SHM when available
+    /// else banded GetImage. Used directly by `frame.sample` and `capture_rgb`.
+    pub fn capture_bgrx_frame(&mut self) -> DResult<(u32, u32, Vec<u8>, FrameSource)> {
         let (w, h) = (self.width as u32, self.height as u32);
         if !self.shm_tried {
             self.shm_tried = true;
@@ -606,6 +657,14 @@ impl XConn {
         if source == FrameSource::GetImage {
             bgrx = capture_bgrx(&self.conn, self.root, self.width, self.height)?;
         }
+        Ok((w, h, bgrx, source))
+    }
+
+    /// The whole display as tightly packed RGB, through shared memory when
+    /// the server allows it (one copy, no 8 MB socket stream), else banded
+    /// GetImage.
+    pub fn capture_rgb(&mut self) -> DResult<(u32, u32, Vec<u8>, FrameSource)> {
+        let (w, h, bgrx, source) = self.capture_bgrx_frame()?;
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for px in bgrx.chunks_exact(4) {
             rgb.extend_from_slice(&[px[2], px[1], px[0]]);
@@ -613,16 +672,32 @@ impl XConn {
         Ok((w, h, rgb, source))
     }
 
-    /// True when the display may have drawn since the last call: always on
-    /// the first call, and when the server has no XDamage (see `DamageWatch`).
-    /// Nothing else reads events on this connection.
-    pub fn take_damage(&mut self) -> bool {
+    fn drain_damage(&mut self) {
         if !self.damage_tried {
             self.damage_tried = true;
             self.damage = DamageWatch::create(&self.conn, self.root).ok();
-            return true;
+            self.observe_dirty = true;
+            self.sample_dirty = true;
+            return;
         }
-        self.damage.as_ref().map(|d| d.take(&self.conn)).unwrap_or(true)
+        let dirty = self.damage.as_ref().map(|d| d.take(&self.conn)).unwrap_or(true);
+        if dirty {
+            self.observe_dirty = true;
+            self.sample_dirty = true;
+        }
+    }
+
+    /// True when the display may have drawn since the last `observe` call:
+    /// always on the first call, and when the server has no XDamage.
+    pub fn take_damage(&mut self) -> bool {
+        self.drain_damage();
+        std::mem::replace(&mut self.observe_dirty, false)
+    }
+
+    /// True when the display may have drawn since the last `frame.sample` call.
+    pub fn take_sample_damage(&mut self) -> bool {
+        self.drain_damage();
+        std::mem::replace(&mut self.sample_dirty, false)
     }
 }
 

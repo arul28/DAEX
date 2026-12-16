@@ -176,7 +176,8 @@ final class AccessibilityBridge: NSObject {
         // Window placement needs the entire tree. On a full screen an
         // actionable match can skip the grid if no region hides controls. Continue
         // serializing siblings so the normal matcher can rank duplicates.
-        let search = placement.enabled ? nil : query.map(AccessibilitySearch.init)
+        let search = query.map { AccessibilitySearch($0) }
+        let gridSkipSearch = placement.enabled ? nil : search
         guard var root = serialize(
             element: rootElement,
             token: token,
@@ -189,6 +190,11 @@ final class AccessibilityBridge: NSObject {
             search: search
         ) else {
             throw AccessibilityError.noFrontmostApplication
+        }
+        if let search, !search.extraMatches.isEmpty {
+            var children = (root["children"] as? [[String: Any]]) ?? []
+            children.append(contentsOf: search.extraMatches)
+            root["children"] = children
         }
         var screenFrame: NSRect
         if let app = rootElement as? NSAccessibilityElement {
@@ -214,7 +220,7 @@ final class AccessibilityBridge: NSObject {
         //    technique as idb's processRemoteContent path.
         // Hidden siblings can outrank the first walked match. Preserve
         // discovery for partial collections, hollow bars and sparse trees.
-        let needsGrid = search?.found != true || coverage.mayHideControls(in: screenFrame)
+        let needsGrid = gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame)
         if needsGrid, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
@@ -565,9 +571,28 @@ final class AccessibilityBridge: NSObject {
         recordContext: Bool = false,
         search: AccessibilitySearch? = nil
     ) -> [String: Any]? {
-        guard remainingElements > 0 else {
-            truncatedBy.insert("elements")
-            return nil
+        let scanOnly: Bool
+        if let search {
+            guard search.remainingScan > 0 else {
+                truncatedBy.insert("elements")
+                return nil
+            }
+            search.remainingScan -= 1
+            if remainingElements > 0 {
+                remainingElements -= 1
+                scanOnly = false
+            } else {
+                // Past the 500-element full-serialization cap during `ax-find`:
+                // continue scanning up to 3,000 nodes and serialize ONLY matches.
+                scanOnly = true
+            }
+        } else {
+            guard remainingElements > 0 else {
+                truncatedBy.insert("elements")
+                return nil
+            }
+            remainingElements -= 1
+            scanOnly = false
         }
         guard depth <= Self.maxSerializationDepth else {
             truncatedBy.insert("depth")
@@ -576,7 +601,6 @@ final class AccessibilityBridge: NSObject {
         guard visited.insert(ObjectIdentifier(element)).inserted else {
             return nil
         }
-        remainingElements -= 1
 
         // Token must be re-stamped on every element walked because the
         // framework creates fresh translation objects lazily as we touch
@@ -655,8 +679,17 @@ final class AccessibilityBridge: NSObject {
         dict["role_description"] = stringValue(element, key: "accessibilityRoleDescription") ?? ""
         dict["enabled"] = boolValue(element, key: "accessibilityEnabled") ?? true
 
-        if let search, !search.found, frame.width > 0, frame.height > 0, search.matches(dict) {
-            search.found = true
+        if let search {
+            if !search.found, frame.width > 0, frame.height > 0, search.matches(dict) {
+                search.found = true
+            }
+            if scanOnly, frame.width > 0, frame.height > 0,
+               search.extraMatches.count < AccessibilitySearch.maxExtraMatches,
+               search.matchesAnyRole(dict) {
+                var matched = dict
+                matched["children"] = []
+                search.extraMatches.append(matched)
+            }
         }
 
         // Children — NSAccessibilityElement exposes accessibilityChildren()
@@ -670,9 +703,16 @@ final class AccessibilityBridge: NSObject {
         }
         if let children {
             for child in children {
-                guard remainingElements > 0 else {
-                    truncatedBy.insert("elements")
-                    break
+                if let search {
+                    guard search.remainingScan > 0 else {
+                        truncatedBy.insert("elements")
+                        break
+                    }
+                } else {
+                    guard remainingElements > 0 else {
+                        truncatedBy.insert("elements")
+                        break
+                    }
                 }
                 guard let childObj = child as? NSObject else { continue }
                 if let childDict = serialize(
@@ -687,9 +727,15 @@ final class AccessibilityBridge: NSObject {
                     recordContext: recordContext,
                     search: search
                 ) {
-                    childDicts.append(childDict)
+                    if !scanOnly {
+                        childDicts.append(childDict)
+                    }
                 }
             }
+        }
+
+        if scanOnly {
+            return nil
         }
 
         // Record this element. Only true leaves block the grid — anything

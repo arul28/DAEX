@@ -611,6 +611,8 @@ export const ANDROID_AGENT_SUITE_ACTIONS = [
   "findElement",
   "tapElement",
   "fillElement",
+  "scrollToElement",
+  "touchPath",
   "waitForElement",
   "assertVisible",
   "readLog",

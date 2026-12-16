@@ -13,6 +13,7 @@ import {
   type MacDesktopDragArgs,
   type MacDesktopInputResult,
   type MacDesktopMoveArgs,
+  type MacDesktopPointerButtonArgs,
   type MacDesktopPressArgs,
   type MacDesktopReleaseCursorArgs,
   type MacDesktopReleaseInputArgs,
@@ -52,6 +53,8 @@ export type MacDesktopInputContext = {
 export type MacDesktopInputCall =
   | { kind: "move"; args: MacDesktopMoveArgs }
   | { kind: "click"; args: MacDesktopClickArgs }
+  | { kind: "mouseDown"; args: Omit<MacDesktopPointerButtonArgs, "state"> }
+  | { kind: "mouseUp"; args: Omit<MacDesktopPointerButtonArgs, "state"> }
   | { kind: "drag"; args: MacDesktopDragArgs }
   | { kind: "scroll"; args: MacDesktopScrollArgs }
   | { kind: "type"; args: MacDesktopTypeArgs }
@@ -63,6 +66,24 @@ export type MacDesktopInputCall =
 
 /** A press and release more than a few points apart is a drag, not a click. */
 export const MAC_DESKTOP_DRAG_SLOP_PX = 4;
+
+export function macDesktopPointerButtonCall(
+  context: MacDesktopInputContext,
+  event: { state: "down" | "up"; point: MacDesktopPoint; button: "left" | "right" },
+): Extract<MacDesktopInputCall, { kind: "mouseDown" | "mouseUp" }> {
+  return {
+    kind: event.state === "down" ? "mouseDown" : "mouseUp",
+    args: {
+      laneId: context.laneId,
+      x: event.point.x,
+      y: event.point.y,
+      button: event.button,
+      silent: true,
+      controllerId: context.controllerId,
+      chatSessionId: context.chatSessionId,
+    },
+  };
+}
 
 export function macDesktopPointerUpCall(
   context: MacDesktopInputContext,
@@ -362,6 +383,10 @@ export type UseMacDesktopRealInput = {
   /** The pointer left the pane: stop drawing the local glyph. */
   onPointerLeave: () => void;
   onPointerUp: (event: ReactPointerEvent<HTMLDivElement>) => void;
+  /** Pointer capture cancelled mid-drag: lift any held button immediately. */
+  onPointerCancel: (event?: ReactPointerEvent<HTMLDivElement>) => void;
+  /** Pane lost focus mid-drag: lift any held button immediately. */
+  onBlur: () => void;
   onWheel: (event: ReactWheelEvent<HTMLDivElement>) => void;
   onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
   /** Where to draw the local pointer glyph. See `MacDesktopTakeoverCursor`. */
@@ -422,6 +447,14 @@ export function macDesktopDriverPayload(
         at: { x: call.args.x, y: call.args.y },
         button: call.args.button ?? "left",
         count: Math.max(1, Math.min(3, Math.round(call.args.count ?? 1))),
+      };
+    case "mouseDown":
+    case "mouseUp":
+      return {
+        ...hold,
+        at: { x: call.args.x, y: call.args.y },
+        button: call.args.button ?? "left",
+        ...(call.args.modifiers?.length ? { modifiers: call.args.modifiers } : {}),
       };
     case "drag":
       return { ...hold, from: call.args.from, to: call.args.to, durationMs: call.args.durationMs ?? 300 };
@@ -502,6 +535,18 @@ function sendMacDesktopInputCall(
   if (call.kind === "releaseCursor" || call.kind === "releaseInput") {
     return Promise.resolve({ ok: true, action: call.kind, mode: "real", silent: true, resolved: null, observation: null, trace: null });
   }
+  if (call.kind === "mouseDown" || call.kind === "mouseUp") {
+    const pointerButton = (api as {
+      pointerButton?: (
+        args: MacDesktopPointerButtonArgs,
+        pin: OpenProjectBinding | null,
+      ) => Promise<MacDesktopInputResult>;
+    }).pointerButton;
+    if (pointerButton) {
+      return pointerButton({ ...call.args, state: call.kind === "mouseDown" ? "down" : "up" }, runtimePin);
+    }
+    return Promise.resolve({ ok: true, action: call.kind, mode: "real", silent: true, resolved: null, observation: null, trace: null });
+  }
   return call.kind === "move" ? api.move(call.args, runtimePin)
     : call.kind === "click" ? api.click(call.args, runtimePin)
     : call.kind === "drag" ? api.drag(call.args, runtimePin)
@@ -560,7 +605,12 @@ export function useMacDesktopRealInput(args: {
     sessionId,
     toDisplayPoint,
   } = args;
-  const dragStartRef = useRef<MacDesktopPoint | null>(null);
+  const pressStateRef = useRef<{
+    start: MacDesktopPoint;
+    last: MacDesktopPoint;
+    button: "left" | "right";
+    dragging: boolean;
+  } | null>(null);
   /**
    * The viewer's own pointer, in screen coordinates, as last seen over the
    * pane. This is where Escape puts the cursor back. It is read from the
@@ -641,26 +691,95 @@ export function useMacDesktopRealInput(args: {
       },
     });
   }
+  const releasePointerCapture = useCallback(() => {
+    const captured = captureRef.current;
+    captureRef.current = null;
+    if (!captured) return;
+    try {
+      (captured.node as Element & { releasePointerCapture?: (id: number) => void })
+        .releasePointerCapture?.(captured.pointerId);
+    } catch {
+      // Already released, or the node is gone. Either way it is not holding
+      // the page's pointer events any more, which is the point.
+    }
+  }, []);
+
+  /**
+   * Ends any active live drag and guarantees `mouseUp` is sent if `mouseDown`
+   * was dispatched, so blur, pointer cancel, disable, or unmount never strand a
+   * held mouse button (L-02).
+   */
+  const releaseActiveDrag = useCallback((at?: MacDesktopPoint | null) => {
+    const active = pressStateRef.current;
+    pressStateRef.current = null;
+    movePumpRef.current?.stop();
+    releasePointerCapture();
+    if (!active?.dragging) return;
+    const context = contextRef.current;
+    try {
+      sendRef.current(macDesktopPointerButtonCall(
+        { laneId: context.laneId, chatSessionId: context.sessionId, controllerId: context.controllerId },
+        { state: "up", point: at ?? active.last, button: active.button },
+      ));
+    } catch {
+      // Best-effort release on teardown.
+    }
+  }, [releasePointerCapture]);
+
   useEffect(() => {
     // A pending move posted after the gesture (or the takeover) ended would
     // move the lane's pointer from a view nobody is driving.
-    if (!enabled || !forwardPointerMoves) movePumpRef.current?.stop();
-  }, [enabled, forwardPointerMoves]);
-  useEffect(() => () => movePumpRef.current?.stop(), []);
+    if (!enabled) {
+      releaseActiveDrag();
+      return;
+    }
+    if (!forwardPointerMoves && !pressStateRef.current?.dragging) {
+      movePumpRef.current?.stop();
+    }
+  }, [enabled, forwardPointerMoves, releaseActiveDrag]);
+
+  useEffect(() => {
+    if (!enabled || typeof window === "undefined") return;
+    const onWindowBlur = () => releaseActiveDrag();
+    window.addEventListener("blur", onWindowBlur);
+    return () => window.removeEventListener("blur", onWindowBlur);
+  }, [enabled, releaseActiveDrag]);
+
+  useEffect(() => () => releaseActiveDrag(), [releaseActiveDrag]);
 
   const onPointerMove = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!enabledRef.current) return;
     homeRef.current = { x: event.screenX, y: event.screenY };
     const point = toDisplayPoint(event.clientX, event.clientY);
     // The local glyph is the pointer the person sees. Hover `CGEvent`s are
-    // not sent by the desktop: each one teleports the one system cursor onto
-    // the virtual display (and a 60Hz flood of warp+post stalls the capture).
-    // Clicks, drags, scrolls and keys still go through. A letterbox hit does
-    // not hide the glyph — that is what made the yellow arrow vanish.
+    // not sent by the desktop unless `forwardPointerMoves` is enabled, EXCEPT
+    // while dragging (L-02), where live `mouseDown` -> `move` -> `mouseUp`
+    // tracks the cursor in real time.
     if (point) cursorFeed.publish(point);
-    if (!point || !forwardPointerMoves) return;
+    if (!point) return;
+    const active = pressStateRef.current;
+    if (active) {
+      active.last = point;
+      if (!active.dragging) {
+        const crossed = Math.abs(point.x - active.start.x) > MAC_DESKTOP_DRAG_SLOP_PX
+          || Math.abs(point.y - active.start.y) > MAC_DESKTOP_DRAG_SLOP_PX;
+        if (!crossed) {
+          if (forwardPointerMoves) movePumpRef.current?.push(point);
+          return;
+        }
+        active.dragging = true;
+        movePumpRef.current?.stop();
+        send(macDesktopPointerButtonCall(
+          { laneId, chatSessionId: sessionId, controllerId },
+          { state: "down", point: active.start, button: active.button },
+        ));
+      }
+      movePumpRef.current?.push(point);
+      return;
+    }
+    if (!forwardPointerMoves) return;
     movePumpRef.current?.push(point);
-  }, [cursorFeed, forwardPointerMoves, toDisplayPoint]);
+  }, [controllerId, cursorFeed, forwardPointerMoves, laneId, send, sessionId, toDisplayPoint]);
 
   const onPointerLeave = useCallback(() => {
     // The system cursor may leave this element for the length of a posted
@@ -683,21 +802,58 @@ export function useMacDesktopRealInput(args: {
     } catch {
       // Capture failed; continue with the gesture.
     }
-    dragStartRef.current = toDisplayPoint(event.clientX, event.clientY);
+    const start = toDisplayPoint(event.clientX, event.clientY);
+    pressStateRef.current = start
+      ? {
+        start,
+        last: start,
+        button: event.button === 2 ? "right" : "left",
+        dragging: false,
+      }
+      : null;
   }, [toDisplayPoint]);
 
   const onPointerUp = useCallback((event: ReactPointerEvent<HTMLDivElement>) => {
     if (!enabledRef.current) return;
-    const from = dragStartRef.current;
-    dragStartRef.current = null;
+    const active = pressStateRef.current;
+    pressStateRef.current = null;
     captureRef.current = null;
     const to = toDisplayPoint(event.clientX, event.clientY);
+    if (active?.dragging) {
+      movePumpRef.current?.stop();
+      send(macDesktopPointerButtonCall(
+        { laneId, chatSessionId: sessionId, controllerId },
+        { state: "up", point: to ?? active.last, button: active.button },
+      ));
+      return;
+    }
     if (!to) return;
+    const jumpedPastSlop = Boolean(
+      active
+        && (Math.abs(active.start.x - to.x) > MAC_DESKTOP_DRAG_SLOP_PX
+          || Math.abs(active.start.y - to.y) > MAC_DESKTOP_DRAG_SLOP_PX),
+    );
+    if (jumpedPastSlop && active) {
+      const ctx = { laneId, chatSessionId: sessionId, controllerId };
+      send(macDesktopPointerButtonCall(ctx, { state: "down", point: active.start, button: active.button }));
+      send(macDesktopMoveCall(ctx, to));
+      send(macDesktopPointerButtonCall(ctx, { state: "up", point: to, button: active.button }));
+      return;
+    }
     send(macDesktopPointerUpCall(
       { laneId, chatSessionId: sessionId, controllerId },
-      { from, to, button: event.button, detail: event.detail },
+      { from: active?.start ?? null, to, button: event.button, detail: event.detail },
     ));
   }, [controllerId, laneId, send, sessionId, toDisplayPoint]);
+
+  const onPointerCancel = useCallback((event?: ReactPointerEvent<HTMLDivElement>) => {
+    const at = event ? toDisplayPoint(event.clientX, event.clientY) : null;
+    releaseActiveDrag(at);
+  }, [releaseActiveDrag, toDisplayPoint]);
+
+  const onBlur = useCallback(() => {
+    releaseActiveDrag();
+  }, [releaseActiveDrag]);
 
   const onWheel = useCallback((event: ReactWheelEvent<HTMLDivElement>) => {
     if (!enabledRef.current) return;
@@ -745,38 +901,31 @@ export function useMacDesktopRealInput(args: {
    * most likely reason somebody is pressing Escape in the first place.
    */
   const cancelInput = useCallback((): boolean => {
-    const hadPress = dragStartRef.current !== null;
-    dragStartRef.current = null;
+    const active = pressStateRef.current;
+    const hadPress = active !== null;
+    pressStateRef.current = null;
     movePumpRef.current?.stop();
-    const captured = captureRef.current;
-    captureRef.current = null;
-    if (captured) {
-      try {
-        (captured.node as Element & { releasePointerCapture?: (id: number) => void })
-          .releasePointerCapture?.(captured.pointerId);
-      } catch {
-        // Already released, or the node is gone. Either way it is not holding
-        // the page's pointer events any more, which is the point.
-      }
-    }
+    releasePointerCapture();
     const context = contextRef.current;
     try {
       sendRef.current(macDesktopReleaseInputCall(
         { laneId: context.laneId, chatSessionId: context.sessionId, controllerId: context.controllerId },
-        { button: hadPress ? "left" : null, home: reportCursorHomeRef.current ? homeRef.current : null },
+        { button: hadPress ? active.button : null, home: reportCursorHomeRef.current ? homeRef.current : null },
       ));
     } catch {
       // The local half above already happened, and that is the half the
       // person feels. A refused release costs at most one lease TTL.
     }
     return hadPress;
-  }, []);
+  }, [releasePointerCapture]);
 
   return {
     onPointerDown,
     onPointerMove,
     onPointerLeave,
     onPointerUp,
+    onPointerCancel,
+    onBlur,
     onWheel,
     onKeyDown,
     cursorFeed,

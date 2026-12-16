@@ -36,8 +36,11 @@ final class CopilotInput: @unchecked Sendable {
         queue.async { [self] in
             posted = 0
             lastPostUs = 0
-            let code = run(act, epoch: epoch)
-            done(code, ["posted": posted, "lastPostUs": lastPostUs])
+            let (code, extra) = run(act, epoch: epoch)
+            var fields = extra
+            fields["posted"] = posted
+            fields["lastPostUs"] = lastPostUs
+            done(code, fields)
         }
     }
 
@@ -51,25 +54,42 @@ final class CopilotInput: @unchecked Sendable {
         return true
     }
 
-    private func run(_ act: CopilotAct, epoch: UInt64) -> String? {
+    /// Verifies frontmost PID, window identity, and (optionally) focused editable responder before posting keyboard CGEvents.
+    private func verifyFocus(expectedPid: Int32?, expectedWindowId: UInt32?, requireEditable: Bool) -> String? {
+        guard !dryRun else { return nil }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return "focus_mismatch" }
+        guard !CopilotEyes.protected(front) else { return "app_refused" }
+        if let expectedPid, front.processIdentifier != expectedPid {
+            return "focus_mismatch"
+        }
+        if let expectedWindowId, let activeWin = CopilotEyes.frontmostWindowId(pid: front.processIdentifier), activeWin != expectedWindowId {
+            return "focus_mismatch"
+        }
+        if requireEditable && !CopilotEyes.isFocusedEditable(pid: front.processIdentifier) {
+            return "focus_not_editable"
+        }
+        return nil
+    }
+
+    private func run(_ act: CopilotAct, epoch: UInt64) -> (String?, [String: Any]) {
         switch act {
         case let .window(action, app, placement):
-            if dryRun { return gesture(epoch, {}) ? nil : "human_hold_active" }
+            if dryRun { return (gesture(epoch, {}) ? nil : "human_hold_active", [:]) }
             return CopilotWindows.run(action, name: app, placement: placement, gate: gate, epoch: epoch)
         case let .background(point, pid, label, text):
-            if dryRun { return gesture(epoch, {}) ? nil : "human_hold_active" }
-            return background(point, pid: pid, label: label, text: text, epoch: epoch)
+            if dryRun { return (gesture(epoch, {}) ? nil : "human_hold_active", [:]) }
+            return (background(point, pid: pid, label: label, text: text, epoch: epoch), [:])
         default: break
         }
         if !dryRun, !CGPreflightPostEventAccess() {
             CGRequestPostEventAccess()
-            return "accessibility_required"
+            return ("accessibility_required", [:])
         }
         let held = "human_hold_active"
         switch act {
-        case .window, .background: return "input_blocked"
+        case .window, .background: return ("input_blocked", [:])
         case let .click(point, right, count, modifiers):
-            guard CopilotDisplays.contains(point) || dryRun else { return "off_screen" }
+            guard CopilotDisplays.contains(point) || dryRun else { return ("off_screen", [:]) }
             let flags = Self.flags(modifiers)
             let ok = gesture(epoch) {
                 mouse(.mouseMoved, at: point, flags: flags)
@@ -79,17 +99,27 @@ final class CopilotInput: @unchecked Sendable {
                 }
             }
             if ok, let onClick { DispatchQueue.main.async { onClick(point) } }
-            return ok ? nil : held
-        case let .press(key, modifiers):
-            guard let code = CopilotKeys.code(key) else { return "unknown_key" }
-            if secureInput() { return "secure_field" }
-            return gesture(epoch) {
+            return (ok ? nil : held, [:])
+        case let .press(key, modifiers, expectedPid, expectedWindowId):
+            guard let code = CopilotKeys.code(key) else { return ("unknown_key", [:]) }
+            if secureInput() { return ("secure_field", [:]) }
+            if let mismatch = verifyFocus(expectedPid: expectedPid, expectedWindowId: expectedWindowId, requireEditable: false) {
+                return (mismatch, [:])
+            }
+            return (gesture(epoch) {
                 self.key(code, flags: Self.flags(modifiers))
-            } ? nil : held
-        case let .type(text):
+            } ? nil : held, [:])
+        case let .type(text, expectedPid, expectedWindowId, requireEditable):
+            if secureInput() { return ("secure_field", [:]) }
+            if let mismatch = verifyFocus(expectedPid: expectedPid, expectedWindowId: expectedWindowId, requireEditable: requireEditable) {
+                return (mismatch, [:])
+            }
             for character in text {
-                // A password field can take the focus in the middle of a text.
-                if secureInput() { return "secure_field" }
+                // A password field or another window can take focus in the middle of typing.
+                if secureInput() { return ("secure_field", [:]) }
+                if let mismatch = verifyFocus(expectedPid: expectedPid, expectedWindowId: nil, requireEditable: false) {
+                    return (mismatch, [:])
+                }
                 let ok = gesture(epoch) {
                     switch character {
                     case "\n", "\r", "\r\n": key(UInt16(kVK_Return), flags: [])
@@ -97,15 +127,15 @@ final class CopilotInput: @unchecked Sendable {
                     default: key(0, flags: [], unicode: Array(String(character).utf16))
                     }
                 }
-                guard ok else { return held }
+                guard ok else { return (held, [:]) }
                 // Some apps drop characters that arrive in one burst. Tab and Return can move
                 // the keyboard, and the next check must see where it went.
                 let moves = character == "\t" || character.isNewline
                 usleep(dryRun ? 200 : moves ? 60_000 : 4_000)
             }
-            return nil
+            return (nil, [:])
         case let .scroll(point, dx, dy):
-            guard CopilotDisplays.contains(point) || dryRun else { return "off_screen" }
+            guard CopilotDisplays.contains(point) || dryRun else { return ("off_screen", [:]) }
             var left = (x: -dx, y: -dy)
             repeat {
                 let step = (x: max(-5, min(5, left.x)), y: max(-5, min(5, left.y)))
@@ -116,11 +146,39 @@ final class CopilotInput: @unchecked Sendable {
                         wheel1: Int32(step.y), wheel2: Int32(step.x), wheel3: 0
                     ))
                 }
-                guard ok else { return held }
+                guard ok else { return (held, [:]) }
                 left = (left.x - step.x, left.y - step.y)
                 usleep(dryRun ? 200 : 12_000)
             } while left.x != 0 || left.y != 0
-            return nil
+            return (nil, [:])
+        case let .drag(points, modifiers):
+            guard points.count >= 2 else { return ("input_blocked", [:]) }
+            guard dryRun || points.allSatisfy(CopilotDisplays.contains) else { return ("off_screen", [:]) }
+            let flags = Self.flags(modifiers)
+            let start = points[0]
+            guard gesture(epoch, {
+                mouse(.mouseMoved, at: start, flags: flags)
+                mouse(.leftMouseDown, at: start, click: 1, flags: flags)
+            }) else { return (held, [:]) }
+            usleep(dryRun ? 200 : 16_000)
+            var current = start
+            for next in points.dropFirst() {
+                let dist = hypot(next.x - current.x, next.y - current.y)
+                let steps = max(1, min(24, Int(ceil(dist / 16))))
+                for step in 1...steps {
+                    let t = CGFloat(step) / CGFloat(steps)
+                    let at = CGPoint(x: current.x + (next.x - current.x) * t, y: current.y + (next.y - current.y) * t)
+                    guard gesture(epoch, {
+                        mouse(.leftMouseDragged, at: at, flags: flags)
+                    }) else { return (held, [:]) }
+                    usleep(dryRun ? 100 : 8_000)
+                }
+                current = next
+            }
+            guard gesture(epoch, {
+                mouse(.leftMouseUp, at: current, click: 1, flags: flags)
+            }) else { return (held, [:]) }
+            return (nil, [:])
         }
     }
 
@@ -148,17 +206,27 @@ final class CopilotInput: @unchecked Sendable {
         guard AXUIElementGetPid(element, &actual) == .success, actual == pid,
               CopilotEyes.string(element, kAXSubroleAttribute) != kAXSecureTextFieldSubrole else { return "target_changed" }
         let role = CopilotEyes.string(element, kAXRoleAttribute)
-        if role == kAXTextFieldRole || role == kAXTextAreaRole {
+        if role == kAXTextFieldRole || role == kAXTextAreaRole || role == kAXComboBoxRole {
             guard CopilotEyes.label(element) == label else { return "target_changed" }
-            var writable = DarwinBoolean(false)
-            let attr = kAXSelectedTextAttribute as CFString
-            guard AXUIElementIsAttributeSettable(element, attr, &writable) == .success, writable.boolValue else { return unsupported }
+            var selectedWritable = DarwinBoolean(false)
+            let selectedAttr = kAXSelectedTextAttribute as CFString
+            let canSetSelected = AXUIElementIsAttributeSettable(element, selectedAttr, &selectedWritable) == .success && selectedWritable.boolValue
+            var valueWritable = DarwinBoolean(false)
+            let valueAttr = kAXValueAttribute as CFString
+            let canSetValue = AXUIElementIsAttributeSettable(element, valueAttr, &valueWritable) == .success && valueWritable.boolValue
+            guard canSetSelected || canSetValue else { return unsupported }
             guard let text else {
                 return gesture(epoch) { boundField = element } ? nil : "human_hold_active"
             }
             if point != nil, boundField.map({ CFEqual($0, element) }) != true { return "target_changed" }
             guard gate.begin(epoch: epoch) else { return "human_hold_active" }
-            return AXUIElementSetAttributeValue(element, attr, text as CFString) == .success ? nil : unsupported
+            if canSetSelected && AXUIElementSetAttributeValue(element, selectedAttr, text as CFString) == .success {
+                return nil
+            }
+            if canSetValue && AXUIElementSetAttributeValue(element, valueAttr, text as CFString) == .success {
+                return nil
+            }
+            return unsupported
         }
         guard text == nil else { return unsupported }
         boundField = nil

@@ -376,14 +376,30 @@ export function formatActionAnswerLines(
   return [hit, effectLine, `next: ${nextReason}${nextCommand ? ` — run: ${nextCommand}` : ""}`];
 }
 
-// Omit credentials, arbitrary query strings and fragments from link hints.
+const SECRET_LINK_PARAM_RE = /(?:token|key|secret|auth|password|passwd|pwd|code|sig|signature|session|cookie|jwt)/i;
+
+// Omit credentials and secret-bearing query params/fragments while preserving
+// navigation query params and non-secret anchor/router fragments.
 function linkHint(href: unknown): string | null {
   if (typeof href !== "string") return null;
   try {
     const url = new URL(href);
     if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    const id = url.searchParams.get("id");
-    return url.host + url.pathname + (id && /^\d{1,16}$/.test(id) ? "?id=" + id : "");
+    const safeParams: string[] = [];
+    let queryLen = 0;
+    for (const [key, value] of url.searchParams.entries()) {
+      if (SECRET_LINK_PARAM_RE.test(key) || SECRET_LINK_PARAM_RE.test(value) || value.length > 64) continue;
+      const pair = `${key}=${value}`;
+      if (queryLen + pair.length > 80) break;
+      safeParams.push(pair);
+      queryLen += pair.length + 1;
+    }
+    const query = safeParams.length ? `?${safeParams.join("&")}` : "";
+    const rawHash = url.hash.startsWith("#") ? url.hash.slice(1) : "";
+    const safeHash = rawHash && !SECRET_LINK_PARAM_RE.test(rawHash) && rawHash.length <= 64
+      ? `#${rawHash}`
+      : "";
+    return `${url.host}${url.pathname}${query}${safeHash}`;
   } catch {
     return null;
   }
@@ -395,21 +411,28 @@ function webScale(observation: JsonObject | null) {
 
 /** The rows of a DOM element list, shared by the browser and App Control. */
 function domElementTable(elements: JsonObject[]): string {
+  const hasContext = elements.some((element) => Boolean(asString(element.context)));
   const rows = elements.map((element) => {
     const center = firstRecord(element, ["center"]);
     const x = typeof center?.x === "number" ? Math.round(center.x) : "";
     const y = typeof center?.y === "number" ? Math.round(center.y) : "";
-    return [
+    const base = [
       element.index,
       element.handle,
       element.role ?? element.tagName,
       element.label ?? element.text ?? element.value,
+    ];
+    if (hasContext) base.push(asString(element.context) ?? "");
+    base.push(
       x === "" || y === "" ? "" : `${x},${y}`,
       linkHint(element.href) ?? element.selector,
-    ];
+    );
+    return base;
   });
   return renderTable(
-    ["#", "handle", "role/tag", "label", "center", "href / selector"],
+    hasContext
+      ? ["#", "handle", "role/tag", "label", "context", "center", "href / selector"]
+      : ["#", "handle", "role/tag", "label", "center", "href / selector"],
     rows,
     "(no DOM elements)",
     { fullColumns: ["handle"] },

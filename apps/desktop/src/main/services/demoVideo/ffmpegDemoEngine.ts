@@ -50,6 +50,7 @@ import type {
   DemoRenderResult,
 } from "../../../shared/demoVideo/demoContract";
 import {
+  DEMO_ANALYSIS_MIN_INTERVAL_SECONDS,
   DEMO_ANALYSIS_PIXEL_DELTA,
   DEMO_ANALYSIS_THUMBNAIL_LONG_SIDE,
   DEMO_POINTER_POLYGON,
@@ -197,14 +198,20 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
       const th = landscape ? Math.max(1, Math.round((longSide * probe.height) / probe.width)) : longSide;
       const frameBytes = tw * th;
 
-      const changes: Array<Omit<DemoAnalysisFrame, "t">> = [];
-      const times: number[] = [];
+      const frames: DemoAnalysisFrame[] = [];
+      const pendingFrames: Buffer[] = [];
+      const pendingTimes: number[] = [];
       let previous: Buffer | null = null;
+      const state: {
+        lastAnalyzedTime: number | null;
+        lastSkipped: { t: number; frame: Buffer } | null;
+      } = { lastAnalyzedTime: null, lastSkipped: null };
       let pending: Buffer = Buffer.alloc(0);
-      const measure = (frame: Buffer): void => {
+      const analyzeFrame = (t: number, frame: Buffer): void => {
         if (!previous) {
-          changes.push({ changed: 1 });
+          frames.push({ t, changed: 1 });
           previous = Buffer.from(frame);
+          state.lastAnalyzedTime = t;
           return;
         }
         let count = 0;
@@ -226,9 +233,27 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
           }
         }
         frame.copy(previous);
-        changes.push(count > 0
-          ? { changed: count / frameBytes, box: [minX / tw, minY / th, (maxX - minX + 1) / tw, (maxY - minY + 1) / th] }
-          : { changed: 0 });
+        state.lastAnalyzedTime = t;
+        frames.push(count > 0
+          ? { t, changed: count / frameBytes, box: [minX / tw, minY / th, (maxX - minX + 1) / tw, (maxY - minY + 1) / th] }
+          : { t, changed: 0 });
+      };
+      // Enforce DEMO_ANALYSIS_MIN_INTERVAL_SECONDS (1/30 s) just like the Swift
+      // and Chromium engines: frames closer than the floor fold their change
+      // into the next analysed frame, keeping the newest skipped frame so the
+      // file's final picture is never lost.
+      const drainPaired = (): void => {
+        while (pendingFrames.length > 0 && pendingTimes.length > 0) {
+          const frame = pendingFrames.shift()!;
+          const t = pendingTimes.shift()!;
+          if (state.lastAnalyzedTime !== null && t <= state.lastAnalyzedTime) continue;
+          if (state.lastAnalyzedTime !== null && t - state.lastAnalyzedTime < DEMO_ANALYSIS_MIN_INTERVAL_SECONDS - 1e-9) {
+            state.lastSkipped = { t, frame };
+            continue;
+          }
+          state.lastSkipped = null;
+          analyzeFrame(t, frame);
+        }
       };
 
       await runFfmpeg({
@@ -248,22 +273,29 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
         onStdout: (chunk) => {
           pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
           while (pending.length >= frameBytes) {
-            measure(pending.subarray(0, frameBytes));
+            pendingFrames.push(Buffer.from(pending.subarray(0, frameBytes)));
             pending = pending.subarray(frameBytes);
           }
+          drainPaired();
         },
         onStderrLine: (line) => {
           if (!line.includes("showinfo")) return false;
           const match = /pts_time:\s*(-?[0-9.]+(?:e[-+]?\d+)?)/u.exec(line);
-          if (match) times.push(Number(match[1]));
+          if (match) {
+            pendingTimes.push(Math.max(0, Number(match[1])));
+            drainPaired();
+          }
           return true;
         },
       });
 
-      const frames: DemoAnalysisFrame[] = changes.map((change, index) => ({
-        t: Math.max(0, times[index] ?? (index > 0 ? (times[index - 1] ?? 0) : 0)),
-        ...change,
-      }));
+      drainPaired();
+      if (pendingFrames.length > 0 && frames.length === 0) {
+        analyzeFrame(0, pendingFrames.shift()!);
+      }
+      if (state.lastSkipped && (state.lastAnalyzedTime === null || state.lastSkipped.t > state.lastAnalyzedTime)) {
+        analyzeFrame(state.lastSkipped.t, state.lastSkipped.frame);
+      }
       const lastT = frames.length ? frames[frames.length - 1]!.t : 0;
       const durationSeconds = Math.max(lastT, probe.durationSeconds ?? lastT);
       return { version: 1, width: probe.width, height: probe.height, durationSeconds, frames } satisfies DemoAnalysis;

@@ -120,6 +120,8 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
     "-vf", scale, "-c:v", "mjpeg", "-q:v", "4", "-f", "image2pipe", "pipe:1",
   ], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
   let latest: Buffer | null = null;
+  let latestSeq = 0;
+  let latestCapturedAtMs = 0;
   // One non-config packet is one H.264 access unit. ffmpeg emits one
   // JPEG per decoded unit in passthrough mode. Discard outstanding output
   // across input boundaries, including partially received JPEGs.
@@ -138,7 +140,8 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
   let pending: Buffer = Buffer.alloc(0);
   let stopped = false;
   let idle: NodeJS.Timeout | undefined;
-  const readers = new Set<(image: Buffer | null) => void>();
+  type FramePacket = { buffer: Buffer; frameSeq: number; capturedAtMs: number; arrivedAtPerf: number };
+  const readers = new Set<(frame: FramePacket | null) => void>();
   const stop = (error?: Error) => {
     if (stopped) return;
     stopped = true;
@@ -162,10 +165,14 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
       const image = pending.subarray(0, end + 2);
       pending = pending.subarray(end + 2);
       const arrived = arrivals.shift();
-      if (++decoded <= discardThrough || arrived === undefined || performance.now() - arrived >= 250) continue;
+      const nowPerf = performance.now();
+      if (++decoded <= discardThrough || arrived === undefined || nowPerf - arrived >= 250) continue;
       latestAt = arrived;
+      latestSeq = decoded;
+      latestCapturedAtMs = Math.round(Date.now() - Math.max(0, nowPerf - arrived));
       latest = image;
-      for (const resolve of readers) resolve(latest);
+      const packet: FramePacket = { buffer: image, frameSeq: latestSeq, capturedAtMs: latestCapturedAtMs, arrivedAtPerf: latestAt };
+      for (const resolve of readers) resolve(packet);
     }
   });
   // AUD terminates the last access unit even when the emulator goes still.
@@ -191,15 +198,17 @@ function previewDecoder(binary: string, logger: Logger | null, ended: () => void
       child.stdin.write(packet.data);
       if (!packet.config) child.stdin.write(delimiter);
     },
-    read(timeout: number, refresh?: () => void): Promise<Buffer | null> {
+    read(timeout: number, refresh?: () => void): Promise<FramePacket | null> {
       if (stopped) return Promise.resolve(null);
       clearTimeout(idle);
       idle = setTimeout(stop, 30_000);
       idle.unref();
-      if (latest && performance.now() - latestAt < 250) return Promise.resolve(latest);
+      if (latest && performance.now() - latestAt < 250) {
+        return Promise.resolve({ buffer: latest, frameSeq: latestSeq, capturedAtMs: latestCapturedAtMs, arrivedAtPerf: latestAt });
+      }
       if (!readers.size) refresh?.();
       return new Promise((resolve) => {
-        const done = (value: Buffer | null) => {
+        const done = (value: FramePacket | null) => {
           readers.delete(done);
           clearTimeout(timer);
           resolve(value);
@@ -597,19 +606,30 @@ export function createAndroidStreamHub() {
       }
     },
 
-    async previewFrame(serial: string, laneId: string): Promise<Buffer | null> {
+    async previewFrameWithMeta(serial: string, laneId: string): Promise<{
+      buffer: Buffer;
+      frameSeq: number;
+      capturedAtMs: number;
+      frameAgeMs: number;
+    } | null> {
       const device = devices.get(serial);
       if (!device?.session || device.stopped || device.args.laneId !== laneId) return null;
       const screen = geometry(device);
       if (!screen || screen.width * screen.height > 16_777_216) return null;
       const checked = async (decoder: ReturnType<typeof previewDecoder>, timeout: number) => {
-        const image = await decoder.read(timeout, () => {
+        const frame = await decoder.read(timeout, () => {
           // A still screen sends no deltas. Ask once for a current keyframe.
           void device.session?.control.send([encodeResetVideo()]).catch((error) => decoder.stop(error));
         });
-        if (!image || device.preview !== decoder) return null;
-        const size = jpegDimensions(image);
-        return size?.width === screen.width && size.height === screen.height ? image : null;
+        if (!frame || device.preview !== decoder) return null;
+        const size = jpegDimensions(frame.buffer);
+        if (size?.width !== screen.width || size?.height !== screen.height) return null;
+        return {
+          buffer: frame.buffer,
+          frameSeq: frame.frameSeq,
+          capturedAtMs: frame.capturedAtMs,
+          frameAgeMs: Math.max(0, Math.round(performance.now() - frame.arrivedAtPerf)),
+        };
       };
       if (device.preview) return checked(device.preview, 100);
       const binary = resolveExecutableFromKnownLocations("ffmpeg");
@@ -618,6 +638,11 @@ export function createAndroidStreamHub() {
       device.preview = decoder;
       if (device.lastConfigPacket) decoder.push(device.lastConfigPacket);
       return checked(decoder, 600);
+    },
+
+    async previewFrame(serial: string, laneId: string): Promise<Buffer | null> {
+      const frame = await this.previewFrameWithMeta(serial, laneId);
+      return frame?.buffer ?? null;
     },
 
     hasDisplaySize(serial: string): boolean {

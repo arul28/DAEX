@@ -3,7 +3,8 @@
  * own screen. It only reads arguments; `copilotService.ts` decides.
  */
 import {
-  COPILOT_ANNOTATION_KINDS, COPILOT_INPUT_OPS, COPILOT_MODES, COPILOT_PLACEMENTS, COPILOT_MODIFIERS, COPILOT_TONES, type CopilotTarget,
+  COPILOT_ANNOTATION_KINDS, COPILOT_INPUT_OPS, COPILOT_MODES, COPILOT_PLACEMENTS, COPILOT_MODIFIERS, COPILOT_TONES,
+  type CopilotPoint, type CopilotTarget, type CopilotTargetContext,
 } from "../../../../shared/types/cuaCopilot";
 import { createDomainArgReaders } from "../../adeActions/domainArgs";
 import type { CopilotCall, CopilotGoalServices, CopilotService } from "./copilotService";
@@ -33,25 +34,84 @@ function targetOf(args: unknown): CopilotTarget | undefined {
   return { x, y };
 }
 
+function readPoint(raw: unknown): CopilotPoint {
+  if (Array.isArray(raw) && raw.length === 2 && typeof raw[0] === "number" && typeof raw[1] === "number" && Number.isFinite(raw[0]) && Number.isFinite(raw[1])) {
+    return { x: raw[0], y: raw[1] };
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.x === "number" && typeof rec.y === "number" && Number.isFinite(rec.x) && Number.isFinite(rec.y)) {
+      return { x: rec.x, y: rec.y };
+    }
+  }
+  throw new Error("copilot: expected a point as { x, y } or [x, y].");
+}
+
+function readPoints(raw: unknown): CopilotPoint[] {
+  if (!Array.isArray(raw) || raw.length < 2) throw new Error("copilot: expected an array of at least 2 points.");
+  return raw.map(readPoint);
+}
+
+function readStrokes(raw: unknown): CopilotPoint[][] {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error("copilot: strokes requires at least one polyline.");
+  return raw.map(readPoints);
+}
+
+function readTargetContext(raw: unknown): CopilotTargetContext | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const ctx: CopilotTargetContext = {};
+  if (typeof rec.app === "string" && rec.app.trim()) ctx.app = rec.app.trim();
+  if (typeof rec.owner === "string" && rec.owner.trim()) ctx.owner = rec.owner.trim();
+  if (typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0) ctx.pid = rec.pid;
+  if (typeof rec.windowId === "number" && Number.isInteger(rec.windowId) && rec.windowId > 0) ctx.windowId = rec.windowId;
+  if (typeof rec.profile === "string" && rec.profile.trim()) ctx.profile = rec.profile.trim();
+  if (typeof rec.account === "string" && rec.account.trim()) ctx.account = rec.account.trim();
+  return Object.keys(ctx).length > 0 ? ctx : null;
+}
+
 export function buildCopilotDomainService(runtime: CopilotActionRuntime): OpaqueService | null {
   const service = runtime.copilotService;
   if (!service) return null;
   return {
     getStatus: (args) => service.status(callOf(args)),
-    start: (args) => service.start(callOf(args), { mode: enumValue(objectArgs(args).mode ?? "teach", "mode", COPILOT_MODES, "start") }),
+    start: (args) => {
+      const record = objectArgs(args);
+      return service.start(callOf(args), {
+        mode: enumValue(record.mode ?? "teach", "mode", COPILOT_MODES, "start"),
+        targetContext: readTargetContext(record.targetContext),
+      });
+    },
     stop: (args) => service.stop(callOf(args), { person: objectArgs(args).person === true }),
     look: (args) => service.look(callOf(args), { displayId: optionalNumber(args, "displayId") }),
+    reviewDecision: (args) => {
+      const record = objectArgs(args);
+      const decision = enumValue(record.decision, "decision", ["allow", "cancel"] as const, "reviewDecision");
+      return service.reviewDecision(callOf(args), { decision, id: optionalString(args, "id") });
+    },
     annotate: (args) => {
-      if (objectArgs(args).kind === "say") return service.say(callOf(args), requiredString(args, "label", "annotate"));
+      const record = objectArgs(args);
+      if (record.kind === "say") return service.say(callOf(args), requiredString(args, "label", "annotate"));
+      const kind = enumValue(record.kind, "kind", COPILOT_ANNOTATION_KINDS, "annotate");
+      if (kind === "strokes") {
+        return service.annotate(callOf(args), {
+          kind,
+          strokes: readStrokes(record.strokes ?? (record.points ? [record.points] : undefined)),
+          strokeWidth: optionalNumber(args, "strokeWidth") ?? optionalNumber(args, "width") ?? undefined,
+          label: optionalString(args, "label") ?? undefined,
+          tone: enumValue(record.tone ?? "cyan", "tone", COPILOT_TONES, "annotate"),
+          id: optionalString(args, "id") ?? undefined,
+        });
+      }
       const target = targetOf(args);
       if (!target) throw new Error("copilot.annotate requires a position (x and y) or onText.");
       return service.annotate(callOf(args), {
-        kind: enumValue(objectArgs(args).kind, "kind", COPILOT_ANNOTATION_KINDS, "annotate"),
+        kind,
         target,
         width: optionalNumber(args, "width") ?? undefined,
         height: optionalNumber(args, "height") ?? undefined,
         label: optionalString(args, "label") ?? undefined,
-        tone: enumValue(objectArgs(args).tone ?? "cyan", "tone", COPILOT_TONES, "annotate"),
+        tone: enumValue(record.tone ?? "cyan", "tone", COPILOT_TONES, "annotate"),
         id: optionalString(args, "id") ?? undefined,
       });
     },
@@ -72,7 +132,8 @@ export function buildCopilotDomainService(runtime: CopilotActionRuntime): Opaque
         : undefined;
       return service.input(callOf(args), {
         op,
-        target: targetOf(args),
+        target: op === "drag" ? undefined : targetOf(args),
+        points: op === "drag" ? readPoints(record.points) : undefined,
         text: op === "type" ? text : undefined,
         key: op === "press" ? requiredString(args, "key", "input") : undefined,
         button: enumValue(record.button ?? "left", "button", ["left", "right"] as const, "input"),

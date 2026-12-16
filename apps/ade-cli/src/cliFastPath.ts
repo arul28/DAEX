@@ -72,7 +72,7 @@ export function isFastPathCandidateArgv(argv: readonly string[]): boolean {
   if (isFastVersionArgv(argv)) return true;
   if (argv[0] === "runtime" && argv[1] === "status") return true;
   if (["apple", "android", "screen", "browser", "app-control"].includes(argv[0] ?? "")
-    && ["observe", "snapshot", "click", "tap", "tap-element", "batch", "do"].includes(argv[1] ?? "")) return true;
+    && ["observe", "snapshot", "click", "tap", "tap-element", "batch", "do", "fill", "type", "press", "scroll", "wait"].includes(argv[1] ?? "")) return true;
   return argv.includes("plan") && (argv.includes("apple") || argv.includes("expo"));
 }
 
@@ -406,7 +406,8 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
     || env.ADE_REMOTE_MCP_CONNECTION_ID || env.ADE_REMOTE_MCP_SCOPE || env.ADE_CLI_HEADLESS
     || env.ADE_ACTIVITY_SESSION_ID === chat) return { handled: false };
   const plan = localCuaCall(argv, lane, chat);
-  if (!plan || !isRegisteredProjectRoot(root)) return { handled: false };
+  const registered = plan ? lookupRegisteredProject(root, resolveMachineAdeDir(env), false) : null;
+  if (!plan || !registered) return { handled: false };
   const socket = env.ADE_RUNTIME_SOCKET_PATH?.trim() || resolveReachableMachineRuntimeSocketPath();
   if (!path.isAbsolute(socket) || [env.ADE_RPC_URL, env.ADE_RPC_SOCKET_PATH].some(
     (endpoint) => endpoint?.trim() && endpoint.trim() !== socket,
@@ -419,7 +420,8 @@ async function runLocalCua(argv: string[]): Promise<CliFastPathResult> {
     const init = readMachineRuntimeInfo(await client.request("ade/initialize", buildInitializeParams({ role }, "ade-rpc-stdio-proxy")));
     if (init.version !== VERSION || init.buildHash !== hash || !init.defaultRole
       || !canDefaultRoleServeRequestedRole(normalizeAdeRuntimeRole(init.defaultRole), role)) return { handled: false };
-    const { projectId } = await client.request<{ projectId: string }>("projects.add", automaticProjectRegistrationParams(root));
+    const projectId = registered.projectId
+      || (await client.request<{ projectId: string }>("projects.add", automaticProjectRegistrationParams(root))).projectId;
     if (!projectId) return { handled: false };
     const run = async (args: unknown, timeoutMs: number) => unwrapActionEnvelope(unwrapToolResult(
       await client.request("ade/actions/call", { projectId, name: "run_ade_action", arguments: args }, { timeoutMs }),

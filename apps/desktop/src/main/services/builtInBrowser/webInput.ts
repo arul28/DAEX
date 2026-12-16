@@ -1,30 +1,83 @@
 // Evaluate in the same CDP session that will receive the text, including
 // a child target for an out-of-process iframe.
-export const editableFocus = `(() => {
+const EDITABLE_FOCUS_INNER = `
   let el = document.activeElement;
   for (let depth = 0; el && depth < 16; depth++) {
-    const child = el.shadowRoot?.activeElement || el.contentDocument?.activeElement;
-    if (!child) break;
+    let child = null;
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      child = el.shadowRoot.activeElement;
+    } else {
+      try {
+        child = el.contentDocument ? el.contentDocument.activeElement : null;
+      } catch {
+        child = null;
+      }
+    }
+    if (!child || child === el) break;
     el = child;
   }
-  if (!el || el.matches(":disabled") || el.readOnly) return false;
-  return el.isContentEditable || el.localName === "textarea" ||
-    (el.localName === "input" && ["text","search","url","email","password","tel","number"].includes(el.type));
+  const disabled = !el
+    || (typeof el.matches === "function" && el.matches(":disabled"))
+    || Boolean(el.readOnly)
+    || (typeof el.getAttribute === "function" && el.getAttribute("aria-disabled") === "true");
+  const ceAttr = el && typeof el.getAttribute === "function" ? el.getAttribute("contenteditable") : null;
+  const isCe = Boolean(el && el.isContentEditable) || (ceAttr != null && String(ceAttr).toLowerCase() !== "false");
+  const inputType = el && el.localName === "input" ? String(el.type || "text").toLowerCase() : "";
+  const editable = !disabled && (
+    isCe
+    || el.localName === "textarea"
+    || (el.localName === "input" && ["text","search","url","email","password","tel","number","date","time","datetime-local","month","week","color"].includes(inputType))
+  );
+`;
+
+export const editableFocus = `(() => {${EDITABLE_FOCUS_INNER}
+  return editable;
+})()`;
+
+export const editableFocusInfo = `(() => {${EDITABLE_FOCUS_INNER}
+  return {
+    editable,
+    tagName: el ? (el.localName || String(el.tagName || "").toLowerCase() || null) : null,
+    role: el && typeof el.getAttribute === "function" ? el.getAttribute("role") : null,
+    id: el && typeof el.id === "string" && el.id ? el.id : null,
+    name: el && typeof el.getAttribute === "function" ? el.getAttribute("name") : null,
+  };
 })()`;
 
 export function requireEditingFocus(value: unknown) {
-  if (value !== true) throw new Error("No editable field has focus. Click a text field or use fill with a target before typing.");
+  const ok = value === true
+    || (typeof value === "object" && value !== null && (value as { editable?: unknown }).editable === true);
+  if (!ok) throw new Error("No editable field has focus. Click a text field or use fill with a target before typing.");
+}
+
+export function setStructuredInputValueExpression(value: string): string {
+  return `((nextValue) => {${EDITABLE_FOCUS_INNER}
+    if (!editable || !el || el.localName !== "input") return false;
+    if (!["date","time","datetime-local","month","week","color"].includes(inputType)) return false;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    if (setter) setter.call(el, nextValue);
+    else el.value = nextValue;
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText", data: nextValue }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })(${JSON.stringify(value)})`;
 }
 
 export const viewportMetrics = "({ width: innerWidth, devicePixelRatio: window.devicePixelRatio })";
 
 export function webGeometry(metrics: unknown, pixels?: number | null) {
-  const { width, devicePixelRatio } = (metrics ?? {}) as { width?: number; devicePixelRatio?: number };
+  const { width, devicePixelRatio, zoomFactor } = (metrics ?? {}) as {
+    width?: number;
+    devicePixelRatio?: number;
+    zoomFactor?: number;
+  };
   const ratio = typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : null;
+  const zoom = typeof zoomFactor === "number" && Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : null;
   return {
     coordinateSpace: "CSS viewport pixels",
     devicePixelRatio: ratio,
     screenshotScale: pixels && typeof width === "number" && width > 0 ? pixels / width : ratio,
+    ...(zoom != null ? { zoomFactor: zoom } : {}),
   };
 }
 

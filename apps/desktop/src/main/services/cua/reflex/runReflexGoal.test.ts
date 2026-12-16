@@ -260,8 +260,9 @@ it("uses enabled iOS refs in order and stops after the Electron status confirms 
   const saved = await drive("app_control", "Save Appearance", (method) => {
     if (method === "observe") return observation();
     if (method === "getSnapshot") return { url, session, elements: [
-      { role: "textbox", value: "private-input" }, { role: "status", label: "Appearance updated" },
-      { role: null, tagName: "div", value: null, label: "Saved: Dark Mode On" },
+      { role: "textbox", value: "private-input" },
+      { role: "status", label: saves ? "Appearance updated" : "Appearance pending" },
+      { role: null, tagName: "div", value: null, label: saves ? "Saved: Dark Mode On" : "Unsaved changes" },
     ] };
     saves++;
     return { ok: true, observation: observation() };
@@ -338,8 +339,11 @@ it("keeps Electron context optional while refusing a changed target before the n
     const reply = await drive("app_control", "Open settings and view details", (method, args) => {
       if (method === "getSnapshot") {
         if (!changed) throw new Error("Renderer temporarily unavailable");
-        switched = true;
-        return { session: { id: "s", cdpTargetId: "other" }, url };
+        if (clicks.length > 0) {
+          switched = true;
+          return { session: { id: "s", cdpTargetId: "other" }, url };
+        }
+        return { session: { id: "s", cdpTargetId: "window" }, url, elements: [] };
       }
       if (method === "agentClick") {
         clicks.push(args.handle);
@@ -428,6 +432,94 @@ it("chains confirmed AX buttons with native checks and stops the chain on a shee
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+it("falls back to OCR on a truncated accessibility tree, retries stale dispatches up to 2x, settles slow step-0 pages, and reports driver cause", async () => {
+  // 1. O-04: truncated accessibility tree falls through to OCR instead of aborting at 0 steps.
+  const png = new PNG({ width: 360, height: 360 });
+  png.data.fill(255);
+  const dataUrl = "data:image/png;base64," + PNG.sync.write(png).toString("base64");
+  const ocr = vi.spyOn(localPerceptionService, "ocr").mockResolvedValue({
+    ok: true, available: true, imgW: 360, imgH: 360, ocrMs: 1,
+    boxes: [{ text: "Continue", confidence: 0.9, cx: 180, cy: 180, w: 80, h: 30 }],
+  });
+  const taps: Fields[] = [];
+  const truncatedResult = await drive("ios_simulator", "Continue", (method, args) => {
+    if (method === "getForegroundApp") return { bundleId: "com.example.app" };
+    if (method === "getScreenSnapshot") {
+      return {
+        deviceUdid: "device",
+        truncated: true,
+        viewport: { width: 180, height: 180 },
+        elements: taps.length ? [{ role: "Button", ref: "done", label: "Finished" }] : [],
+      };
+    }
+    if (method === "frame") return { dataUrl, width: 360, height: 360 };
+    taps.push({ method, ...args });
+    return { ok: true };
+  }, (state) => (taps.length ? { choice: "none", done: 1 } : state.includes('"e1":"Continue"') ? { choice: "e1", confidence: 0.95 } : { choice: "none" }));
+  expect(truncatedResult).toMatchObject({ result: { status: "done", steps: 1 } });
+  expect(taps).toHaveLength(1);
+  ocr.mockRestore();
+
+  // 2. Stale vs blocked: stale retries up to 2x and succeeds; exhausted stale escalates (not blocked_safety).
+  vi.stubGlobal("fetch", async () => answer(button));
+  let staleCount = 0;
+  const staleDriver: ReflexSurfaceDriver = {
+    observe: async () => ({ revision: "v" + staleCount, elements: [{ ref: "ok", label: "Go back" }] }),
+    act: async () => (++staleCount <= 2 ? "stale" : "done"),
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: staleDriver }))
+    .toMatchObject({ status: "done", steps: 1 });
+  expect(staleCount).toBe(3);
+
+  const alwaysStale: ReflexSurfaceDriver = {
+    observe: async () => ({ revision: "v", elements: [{ ref: "ok", label: "Go back" }] }),
+    act: async () => "stale",
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: alwaysStale }))
+    .toMatchObject({ status: "escalate", reason: "unconfirmed", steps: 0, detail: expect.stringMatching(/retries/i) });
+
+  // 3. Step-0 settle retry recovers when an initially empty page hydrates.
+  let step0Reads = 0;
+  const slowDriver: ReflexSurfaceDriver = {
+    observe: async () => (++step0Reads === 1
+      ? { revision: "loading", elements: [] }
+      : { revision: "ready", elements: [{ ref: "btn", label: "Go back" }] }),
+    act: async () => "done",
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: slowDriver }))
+    .toMatchObject({ status: "done", steps: 1 });
+  expect(step0Reads).toBe(2);
+
+  // 4. Structured cause/detail returned on driver_failed instead of swallowed error.
+  const failingDriver: ReflexSurfaceDriver = {
+    observe: async () => { throw new Error("CDP target closed unexpectedly"); },
+    act: async () => "done",
+  };
+  expect(await runReflexGoal({ ...base, jev: service(), driver: failingDriver }))
+    .toMatchObject({ status: "escalate", reason: "driver_failed", cause: "CDP target closed unexpectedly", detail: "CDP target closed unexpectedly" });
+
+  // 5. Direct single-control goal completes on replay without looping to a missing step 1.
+  let replayedClicked = false;
+  const replayDriver: ReflexSurfaceDriver = {
+    observe: async () => ({
+      revision: replayedClicked ? "r2" : "r1",
+      elements: replayedClicked ? [] : [{ ref: "ready", label: "Continue to Drafts" }],
+    }),
+    act: async () => { replayedClicked = true; return "observed"; },
+  };
+  const replayMemory: NonNullable<ReflexGoal["memory"]> = {
+    match: () => ({ status: "hit", ref: "ready", label: "Continue to Drafts", risky: 0 }),
+    recordHealedStep: async () => {},
+  };
+  expect(await runReflexGoal({
+    ...base,
+    goal: "click Continue to Drafts",
+    jev: service(),
+    driver: replayDriver,
+    memory: replayMemory,
+  })).toMatchObject({ status: "done", steps: 1, tier: "replay" });
 });
 
 it("backs off both capped routes, keeps fallback on the session provider and sends only closed telemetry", async () => {

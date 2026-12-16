@@ -543,6 +543,10 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
    * this one instead of finding nothing and answering null.
    */
   const stoppingLanes = new Map<string, Promise<SimRecording | null>>();
+  /** A recording that ended on its own (cap, turn-end, idle, disk, helper-exited) and no `stop` has collected yet. */
+  const uncollected = new Map<string, SimRecording>();
+  /** The id of the lane's newest started recording: only it may set `uncollected`, however the renders finish. */
+  const newest = new Map<string, string>();
   let disposed = false;
 
   const notify = (laneId: string, phase: AppleRecordingPhase, recording: SimRecording): void => {
@@ -756,6 +760,8 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         },
       }),
     });
+    newest.set(args.laneId, id);
+    uncollected.delete(args.laneId);
     void reply;
     notify(args.laneId, "started", record);
     return record;
@@ -834,7 +840,9 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         } catch (error) {
           warn("apple.recording.demo_failed", { laneId, error: String(error) });
           if (error instanceof DemoRecordingUnusableError) {
-            return dropUnusable({ ...entry.record, endedAt: new Date().toISOString(), stopReason: options.reason }, entry.rawPath, error);
+            const dropped = dropUnusable({ ...entry.record, endedAt: new Date().toISOString(), stopReason: options.reason }, entry.rawPath, error);
+            if (options.reason !== "requested" && newest.get(laneId) === dropped.id) uncollected.set(laneId, dropped);
+            return dropped;
           }
           filedPath = entry.rawPath;
           driveStuck = isStuckMediaProcessError(error);
@@ -870,10 +878,13 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         // which would freeze this process. The raw recording stays in place.
         warn("apple.recording.drive_stuck_not_filed", { laneId });
         // lastError keeps every later filing (Pin to proof) off that drive.
-        return { ...finished, lastError: finished.lastError ?? "The recording's drive stopped answering, so the video was not filed." };
+        const stuck = { ...finished, lastError: finished.lastError ?? "The recording's drive stopped answering, so the video was not filed." };
+        if (options.reason !== "requested" && newest.get(laneId) === stuck.id) uncollected.set(laneId, stuck);
+        return stuck;
       }
       const filed = options.fileProof === false ? finished : fileAsProof(finished);
       writeSidecar(filed);
+      if (options.reason !== "requested" && newest.get(laneId) === filed.id) uncollected.set(laneId, filed);
       return filed;
     })();
     // Told once the file is final (or discarded), so a pane that re-reads the
@@ -963,7 +974,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
     } catch (error) {
       warn("apple.recording.proof_file_failed", { id: record.id, error: String(error) });
     }
-    return { ...record, proof: true, proofArtifactId: artifactId };
+    return { ...record, proof: artifactId !== null, proofArtifactId: artifactId };
   };
 
   /**
@@ -1099,7 +1110,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           rawPath: moviePathFromHelper,
           outputPath: finalPath,
           track: null,
-          plain: false,
+          plain: record.plain === true,
           engines: demoEngines.engines(),
           logger: demoLogger,
         });
@@ -1254,8 +1265,28 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       const discard = args.discard === true && args.keep !== true;
       const entry = active.get(args.laneId);
       const inFlight = entry ? null : stoppingLanes.get(args.laneId);
-      if (inFlight) return inFlight;
+      if (inFlight) {
+        const ended = await inFlight;
+        if (ended && uncollected.get(args.laneId) === ended) uncollected.delete(args.laneId);
+        return ended;
+      }
       if (!entry) {
+        const ended = uncollected.get(args.laneId);
+        if (ended) {
+          if (ended.chatSessionId && args.chatSessionId && ended.chatSessionId !== args.chatSessionId) {
+            throw new AppleRecordingOwnedBySessionError({
+              laneId: args.laneId,
+              owner: ended.chatSessionId,
+              startedAt: ended.startedAt,
+            });
+          }
+          uncollected.delete(args.laneId);
+          if (discard) {
+            removeFiles(ended);
+            return null;
+          }
+          return ended;
+        }
         // This service has no recording on the lane. The helper can still
         // have one on the lane's device (see `reclaimHelperRecording`), so
         // ask it. A recording that no command can stop is the bug this
@@ -1329,6 +1360,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
           startedAt: record.startedAt,
         });
       }
+      if (uncollected.get(args.laneId)?.id === args.id) uncollected.delete(args.laneId);
       removeFiles(record);
     },
 
@@ -1412,18 +1444,27 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       for (const entry of active.values()) {
         if (entry.capTimer) clearTimeout(entry.capTimer);
         entry.capTimer = null;
+        entry.stopWatch();
+        demoTrackRegistry.discard(appleDemoKey(entry.record.laneId));
         // Not filed as proof: the helper died before it could finish the
-        // MP4, so the file is very likely unplayable. The sidecar still gets
-        // an end time and whatever landed on disk, so the drawer lists what
-        // happened rather than a recording that runs forever.
+        // MP4, so the file is very likely unplayable. The helper writes to
+        // `entry.rawPath` (`.raw.mp4`), so stat that before falling back to
+        // `entry.record.path`.
         let bytes: number | null = null;
+        let recordedPath = entry.record.path;
         try {
-          bytes = fs.statSync(entry.record.path).size;
+          bytes = fs.statSync(entry.rawPath).size;
+          recordedPath = entry.rawPath;
         } catch {
-          bytes = null;
+          try {
+            bytes = fs.statSync(entry.record.path).size;
+          } catch {
+            bytes = null;
+          }
         }
         const record: SimRecording = {
           ...entry.record,
+          path: recordedPath,
           endedAt: new Date().toISOString(),
           durationMs: Math.max(0, Date.now() - Date.parse(entry.record.startedAt)) || null,
           bytes,
@@ -1434,6 +1475,7 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         } catch (error) {
           warn("apple.recording.helper_exit_mark_failed", { id: entry.record.id, error: String(error) });
         }
+        if (newest.get(record.laneId) === record.id) uncollected.set(record.laneId, record);
         ended.push(record);
       }
       if (ended.length > 0) {
@@ -1451,6 +1493,8 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
       for (const entry of active.values()) {
         if (entry.capTimer) clearTimeout(entry.capTimer);
         entry.capTimer = null;
+        entry.stopWatch();
+        demoTrackRegistry.discard(appleDemoKey(entry.record.laneId));
         // The helper finishes the movie when it quits (`SimHelperRuntime.
         // shutdown`), which follows this call. Mark the sidecar ended, so that
         // the drawer does not list a recording that runs forever.
@@ -1461,6 +1505,8 @@ export function createSimRecordingService(deps: SimRecordingServiceDeps = {}): S
         }
       }
       active.clear();
+      uncollected.clear();
+      newest.clear();
     },
   };
 

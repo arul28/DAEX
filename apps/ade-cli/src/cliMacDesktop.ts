@@ -38,7 +38,6 @@ import {
   readValue,
   requireTypedText,
   requireValue,
-  standalonePositionals,
   takeArgsAfterTerminator,
   unwrapActionEnvelope,
   workToolShowPlan,
@@ -75,28 +74,50 @@ import { BRAND } from "../../desktop/src/shared/brand";
  */
 export const MAC_DESKTOP_VALUE_FLAGS: readonly string[] = [
   "--amount",
+  "--app",
+  "--app-bundle",
   "--arg",
   "--arg-json",
+  "--branch",
+  "--budget-ms",
   "--caption",
   "--chat-session",
   "--chat-session-id",
+  "--commit",
+  "--commit-sha",
+  "--cooldown-ms",
   "--count",
+  "--debounce-ms",
   "--desc",
   "--description",
+  "--direction",
+  "--duration",
   "--duration-ms",
+  "--end",
   "--for",
   "--fps",
   "--from",
+  "--from-x",
+  "--from-y",
+  "--goal",
   "--gone",
   "--handle",
+  "--hidden",
   "--input",
   "--input-json",
+  "--input-text",
+  "--interval-ms",
   "--json-input",
+  "--key",
   "--label",
   "--lane",
   "--lane-id",
   "--limit",
+  "--lines",
+  "--machine",
+  "--max-fires",
   "--max-seconds",
+  "--max-steps",
   "--name",
   "--out",
   "--out-path",
@@ -104,20 +125,37 @@ export const MAC_DESKTOP_VALUE_FLAGS: readonly string[] = [
   "--owner",
   "--owner-id",
   "--owner-kind",
+  "--path",
+  "--pattern",
+  "--pr",
+  "--pr-url",
+  "--quiet-ms",
   "--reason",
+  "--region",
+  "--require-settled-ms",
   "--resolution",
-  "--session",
-  "--session-id",
+  "--run-id",
   "--seat",
   "--seat-mode",
+  "--session",
+  "--session-id",
   "--set",
   "--set-json",
+  "--size",
+  "--start",
+  "--steps",
+  "--steps-json",
   "--target",
   "--text",
   "--timeout",
   "--timeout-ms",
   "--title",
   "--to",
+  "--to-x",
+  "--to-y",
+  "--ttl-ms",
+  "--value",
+  "--watch-id",
   "--window",
   "--window-id",
   "--window-title",
@@ -126,6 +164,76 @@ export const MAC_DESKTOP_VALUE_FLAGS: readonly string[] = [
 ];
 
 export const MAC_DESKTOP_VALUE_CARRIER_FLAGS: ValueCarrierFlags = new Set(MAC_DESKTOP_VALUE_FLAGS);
+
+const NEGATIVE_COORD_PAIR_PATTERN = /^-\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?$/;
+
+/**
+ * Collects standalone positional tokens while preserving negative `x,y`
+ * coordinate pairs (e.g. `-120,400` on displays placed left of the primary)
+ * that a generic `-`-prefixed flag filter would otherwise drop (O-07).
+ */
+function macDesktopStandalonePositionals(rest: string[], valueFlags: ValueCarrierFlags): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const token = rest[i]!;
+    if (token === "--") {
+      out.push(...rest.slice(i + 1));
+      break;
+    }
+    if (NEGATIVE_COORD_PAIR_PATTERN.test(token)) {
+      out.push(token);
+      continue;
+    }
+    if (token.startsWith("-")) {
+      if (!token.includes("=") && valueFlags.has(token)) i += 1;
+      continue;
+    }
+    out.push(token);
+  }
+  return out;
+}
+
+/** Parses `--path "x1,y1;x2,y2;..."` or a JSON array of `{x, y}` points (O-10). */
+function parseDragPathOption(raw: string, local: boolean): Array<JsonObject> {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CliUsageError("screen drag --path requires at least 2 points (e.g. \"10,20;50,60;90,20\").");
+  }
+  let parsedPoints: Array<{ x: number; y: number; local?: boolean }>;
+  if (trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new CliUsageError(`screen drag --path invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new CliUsageError("screen drag --path JSON must be an array of { x, y } objects.");
+    }
+    parsedPoints = parsed.map((entry, idx) => {
+      if (!isRecord(entry) || typeof entry.x !== "number" || !Number.isFinite(entry.x) || typeof entry.y !== "number" || !Number.isFinite(entry.y)) {
+        throw new CliUsageError(`screen drag --path[${idx}] requires numeric x and y.`);
+      }
+      return { x: entry.x, y: entry.y, ...(typeof entry.local === "boolean" ? { local: entry.local } : {}) };
+    });
+  } else {
+    parsedPoints = trimmed
+      .split(/[;|]/)
+      .map((segment) => segment.trim())
+      .filter(Boolean)
+      .map((segment, idx) => {
+        const match = segment.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+        if (!match) {
+          throw new CliUsageError(`screen drag --path point #${idx + 1} ('${segment}') must be in x,y format.`);
+        }
+        return { x: Number(match[1]), y: Number(match[2]) };
+      });
+  }
+  if (parsedPoints.length < 2 || parsedPoints.length > 128) {
+    throw new CliUsageError("screen drag --path requires between 2 and 128 points.");
+  }
+  return parsedPoints.map((pt) => withLocalPoint({ x: pt.x, y: pt.y }, pt.local ?? local));
+}
 
 /** `handle` / `x,y` / bare text, as the service's target trio. */
 function macDesktopTargetFromToken(token: string | null): JsonObject {
@@ -200,10 +308,14 @@ export function globalizeMacDesktopLocalPoints(
       : rest;
   };
   const shifted = shift(payload) as JsonObject;
+  const shiftedPath = Array.isArray(shifted.path)
+    ? shifted.path.map((entry) => shift(entry))
+    : undefined;
   return {
     ...shifted,
     ...(isRecord(shifted.from) ? { from: shift(shifted.from) } : {}),
     ...(isRecord(shifted.to) ? { to: shift(shifted.to) } : {}),
+    ...(shiftedPath ? { path: shiftedPath } : {}),
   };
 }
 
@@ -253,7 +365,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   if (socketWarning) process.stderr.write(`${socketWarning}\n`);
   const tail = takeArgsAfterTerminator(args, MAC_DESKTOP_VALUE_CARRIER_FLAGS) ?? [];
   const positionals = (rest: string[]): string[] => [
-    ...standalonePositionals(rest, MAC_DESKTOP_VALUE_CARRIER_FLAGS),
+    ...macDesktopStandalonePositionals(rest, MAC_DESKTOP_VALUE_CARRIER_FLAGS),
     ...tail,
   ];
   const sub =
@@ -527,10 +639,19 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
       ...(text ? { text } : {}),
       ...(x == null ? {} : { x, y }),
     };
+    const positionalToken = Object.keys(explicit).length ? null : (positionals(args)[0] ?? null);
+    // L-01: reject bare numeric tokens on `daex screen click <N>` so agents
+    // never mistake an element map index for a handle and silently click text "3".
+    if (positionalToken != null && /^\d+$/.test(positionalToken.trim())) {
+      const trimmed = positionalToken.trim();
+      throw new CliUsageError(
+        `screen click: bare numeric token '${trimmed}' looks like an element map index, not a handle. Pass --handle <handle> from observe, or pass --text "${trimmed}" explicitly to click text "${trimmed}".`,
+      );
+    }
     const target = withLocalPoint(
       Object.keys(explicit).length
         ? explicit
-        : macDesktopTargetFromToken(positionals(args)[0] ?? null),
+        : macDesktopTargetFromToken(positionalToken),
       localPoints(),
     );
     if (Object.keys(target).length === 0) {
@@ -608,18 +729,54 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   }
   if (sub === "drag") {
     const local = localPoints();
-    const from = withLocalPoint(macDesktopTargetFromToken(readValue(args, ["--from", "--start"])), local);
-    const to = withLocalPoint(macDesktopTargetFromToken(readValue(args, ["--to", "--end"])), local);
+    const rawPath = readValue(args, ["--path"]);
+    const durationMs = readNumberOption(args, ["--duration-ms", "--duration"]);
+    if (rawPath != null) {
+      const pathPoints = parseDragPathOption(rawPath, local);
+      const dragPayload: JsonObject = {
+        ...laneClaim(),
+        path: pathPoints,
+        ...(local ? { local: true } : {}),
+        durationMs,
+        ...realMode(),
+      };
+      const hasLocal = local || pathPoints.some((pt) => pt.local === true);
+      return hasLocal
+        ? desktopActionAfterStatus("screen drag", "drag", dragPayload, "mac-desktop-action", globalizeMacDesktopLocalPoints)
+        : desktopAction("screen drag", "drag", dragPayload, "mac-desktop-action");
+    }
+    const fromX = readNumberOption(args, ["--from-x"]);
+    const fromY = readNumberOption(args, ["--from-y"]);
+    const toX = readNumberOption(args, ["--to-x"]);
+    const toY = readNumberOption(args, ["--to-y"]);
+    if ((fromX == null) !== (fromY == null)) {
+      throw new CliUsageError("screen drag requires both --from-x and --from-y.");
+    }
+    if ((toX == null) !== (toY == null)) {
+      throw new CliUsageError("screen drag requires both --to-x and --to-y.");
+    }
+    const from = withLocalPoint(
+      fromX != null && fromY != null
+        ? { x: fromX, y: fromY }
+        : macDesktopTargetFromToken(readValue(args, ["--from", "--start"])),
+      local,
+    );
+    const to = withLocalPoint(
+      toX != null && toY != null
+        ? { x: toX, y: toY }
+        : macDesktopTargetFromToken(readValue(args, ["--to", "--end"])),
+      local,
+    );
     if (!Object.keys(from).length || !Object.keys(to).length) {
       throw new CliUsageError(
-        "screen drag requires --from <handle|x,y> and --to <handle|x,y>.",
+        "screen drag requires --from <handle|x,y> and --to <handle|x,y> (or --path \"x1,y1;x2,y2;...\").",
       );
     }
     const dragPayload: JsonObject = {
       ...laneClaim(),
       from,
       to,
-      durationMs: readNumberOption(args, ["--duration-ms", "--duration"]),
+      durationMs,
       // A drag stays inside the window it starts in by default; --real is for
       // a drop onto another app or the Dock.
       ...realMode(),
@@ -662,6 +819,56 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
       ...(windowTitle ? { windowTitle } : {}),
       timeoutMs: readNumberOption(args, ["--timeout-ms", "--timeout"]),
     }, "mac-desktop-action");
+  }
+  if (sub === "watch") {
+    const pattern = readValue(args, ["--pattern", "--text-regex", "--text", "--label"]);
+    const app = readValue(args, ["--app", "--bundle-id"]);
+    const windowTitle = readValue(args, ["--window-title"]);
+    const requireSettledMs = readNumberOption(args, ["--require-settled-ms", "--quiet-ms"]);
+    const debounceMs = readNumberOption(args, ["--debounce-ms"]);
+    const cooldownMs = readNumberOption(args, ["--cooldown-ms"]);
+    const maxFires = readNumberOption(args, ["--max-fires"]);
+    const ttlMs = readNumberOption(args, ["--ttl-ms", "--timeout-ms", "--timeout"]);
+    const regionRaw = readValue(args, ["--region"]);
+    let region: { x: number; y: number; width: number; height: number } | undefined;
+    if (regionRaw) {
+      const parts = regionRaw.split(",").map((p) => Number(p.trim()));
+      if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+        throw new CliUsageError("screen watch --region expects x,y,width,height.");
+      }
+      region = { x: parts[0]!, y: parts[1]!, width: parts[2]!, height: parts[3]! };
+    }
+    return desktopAction("screen watch", "watch", {
+      ...laneClaim(),
+      ...(pattern ? { textRegex: pattern } : {}),
+      ...(app ? { appBundleOrProcess: app } : {}),
+      ...(windowTitle ? { windowTitleRegex: windowTitle } : {}),
+      ...(region ? { region } : {}),
+      ...(requireSettledMs == null ? {} : { requireSettledMs }),
+      ...(debounceMs == null ? {} : { debounceMs }),
+      ...(cooldownMs == null ? {} : { cooldownMs }),
+      ...(maxFires == null ? {} : { maxFires }),
+      ...(ttlMs == null ? {} : { ttlMs }),
+    });
+  }
+  if (sub === "watches") {
+    return desktopAction("screen watches", "watches", laneClaim());
+  }
+  if (sub === "unwatch") {
+    const watchId = readValue(args, ["--watch-id", "--id"]) ?? positionals(args)[0] ?? null;
+    if (!watchId) throw new CliUsageError("screen unwatch requires a watch id.");
+    return desktopAction("screen unwatch", "unwatch", { ...laneClaim(), watchId });
+  }
+  if (sub === "settle") {
+    const quietMs = readNumberOption(args, ["--quiet-ms", "--require-settled-ms"]);
+    const timeoutMs = readNumberOption(args, ["--timeout-ms", "--timeout"]);
+    const ignoreOscillating = readFlag(args, ["--ignore-oscillating"]);
+    return desktopAction("screen settle", "settle", {
+      ...laneClaim(),
+      ...(quietMs == null ? {} : { quietMs }),
+      ...(timeoutMs == null ? {} : { timeoutMs }),
+      ...(ignoreOscillating ? { ignoreOscillating: true } : {}),
+    });
   }
   if (sub === "screenshot" || sub === "capture")
     return desktopAction("screen screenshot", "screenshot", {

@@ -127,6 +127,7 @@ const OPEN_ALERT_GONE_MS = 2_500;
 const OPEN_ALERT_SETTLE_MS = 600;
 const OPEN_ALERT_ATTEMPTS = 2;
 const INSTALL_STALL_MS = 5 * 60_000;
+const INSTALL_PROGRESS_LOG_MS = 15_000;
 const PREBUILD_STALL_MS = 10 * 60_000;
 const XCODEBUILD_STALL_MS = 10 * 60_000;
 /**
@@ -315,15 +316,44 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     }
   }
 
-  async function installDependencies(appDir: string, root: string, node: ExpoNodeRuntime): Promise<string> {
+  async function installDependencies(appDir: string, root: string, node: ExpoNodeRuntime): Promise<{ dir: string; logPath: string }> {
     const plan = installPlanFor(appDir, root);
-    deps.logger.info("expo.preview_install", { installDir: plan.dir, command: plan.command });
+    const logDir = path.dirname(path.join(deps.derivedDataPath(root), path.relative(root, appDir) || "app"));
+    const logPath = path.join(logDir, "expo-install.log");
+    await fs.promises.mkdir(logDir, { recursive: true }).catch(() => undefined);
+    const installStartedAt = Date.now();
+    deps.logger.info("expo.preview_install", { installDir: plan.dir, command: plan.command, logPath });
+    const progressTimer = setInterval(() => {
+      deps.logger.info("expo.preview_install_progress", {
+        installDir: plan.dir,
+        command: plan.command,
+        logPath,
+        elapsedMs: Date.now() - installStartedAt,
+      });
+    }, INSTALL_PROGRESS_LOG_MS);
+    (progressTimer as { unref?: () => void }).unref?.();
     try {
-      await deps.run(plan.command, plan.args, { cwd: plan.dir, env: expoChildEnv(node), stallTimeoutMs: INSTALL_STALL_MS });
+      await deps.run(plan.command, plan.args, {
+        cwd: plan.dir,
+        env: expoChildEnv(node),
+        stallTimeoutMs: INSTALL_STALL_MS,
+        logPath,
+      });
     } catch (error) {
-      throw new ExpoPreviewError(`${plan.command} install in ${plan.dir} failed: ${errorText(error)}`, "install_failed");
+      throw Object.assign(
+        new ExpoPreviewError(`${plan.command} install in ${plan.dir} failed: ${errorText(error)} Full log: ${logPath}`, "install_failed"),
+        { logPath },
+      );
+    } finally {
+      clearInterval(progressTimer);
     }
-    return plan.dir;
+    deps.logger.info("expo.preview_install_done", {
+      installDir: plan.dir,
+      command: plan.command,
+      logPath,
+      elapsedMs: Date.now() - installStartedAt,
+    });
+    return { dir: plan.dir, logPath };
   }
 
   async function stopKeys(keys: string[]): Promise<void> {
@@ -461,7 +491,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     return path.join(productsDir, app);
   }
 
-  async function preview(args: AppleExpoPreviewArgs = {}): Promise<AppleExpoPreviewResult> {
+  async function preview(args: AppleExpoPreviewArgs = {}): Promise<AppleExpoPreviewResult & { logPath?: string | null; installLogPath?: string | null }> {
     const startedAt = Date.now();
     const timingsMs: Record<string, number> = {};
     let since = startedAt;
@@ -483,13 +513,17 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     let node: ExpoNodeRuntime | null = null;
     const nodeRuntime = async () => (node ??= await resolveExpoNodeRuntime());
     let installedIn: string | null = null;
+    let installLogPath: string | null = null;
     let packagesChanged = false;
-    if (args.install && (args.reinstall || !resolveExpoCliScript(appDir))) {
+    const reinstall = args.reinstall === true;
+    if (reinstall || (args.install && !resolveExpoCliScript(appDir))) {
       // One install per folder at a time (two previews of one folder at once): a second one that
       // waited finds the packages in place, unless it was asked to install them again.
-      installedIn = await oneInstallAt(appDir, root, async () => (args.reinstall || !resolveExpoCliScript(appDir))
+      const installed = await oneInstallAt(appDir, root, async () => (reinstall || !resolveExpoCliScript(appDir))
         ? await installDependencies(appDir, root, await nodeRuntime())
         : null);
+      installedIn = installed?.dir ?? null;
+      installLogPath = installed?.logPath ?? null;
       // Installed here or by the preview it waited for: either way the packages may be new.
       packagesChanged = true;
       mark("install");
@@ -499,7 +533,10 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
     // The install can settle the SDK a version range left open.
     if (packagesChanged) detection = await detectExpoProject(appDir);
 
-    const reasons = [...detection.reasons];
+    const reasons = [
+      ...detection.reasons,
+      ...(installedIn && installLogPath ? [`Installed dependencies in ${installedIn} (log: ${installLogPath}).`] : []),
+    ];
     let route: AppleExpoPreviewRoute = mode === "build" || (mode === "auto" && detection.likelyNeedsDevBuild) ? "dev-build" : "expo-go";
     // Fetched beside Metro's start, and only when this run will use it.
     const expoGoPending: Promise<ExpoGoIosApp | Error> | null = route === "expo-go"
@@ -637,6 +674,7 @@ export function createExpoPreviewService(deps: ExpoPreviewDeps) {
         expoGoVersion: expoGo?.clientVersion ?? null,
         expoGoOffline: expoGo?.offline ?? false,
         dependenciesInstalledIn: installedIn,
+        ...(installLogPath ? { logPath: installLogPath, installLogPath } : {}),
         metro: {
           port: server.port,
           pid: server.pid,

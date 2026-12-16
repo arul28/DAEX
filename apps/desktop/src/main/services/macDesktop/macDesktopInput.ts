@@ -225,6 +225,8 @@ export type MacDesktopInputDeps = {
    * No id: the service's analytics emitter is the only consumer.
    */
   onAgentActed?: (() => void) | null;
+  /** Age in ms of the newest frame-ring sample for a lane, or null. */
+  frameAgeMs?: ((laneId: string) => number | null) | null;
 };
 
 export function createMacDesktopInput(deps: MacDesktopInputDeps) {
@@ -242,6 +244,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       background?: boolean;
     },
   ): Promise<MacDesktopObservation> {
+    const observeStartedMs = now();
     const laneId = args.laneId.trim();
     const display = deps.requireDisplay(laneId);
     const seat = await deps.ensureProvider();
@@ -337,15 +340,33 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ...(display.seatMode ? { seatMode: display.seatMode } : {}),
     };
     const { bounds, width, height } = observation.display;
-    const windowFrame = args.windowId != null ? windows.find((window) => window.id === args.windowId)?.frame : null;
-    const captureWidth = capture && args.windowId != null ? windowFrame?.width : bounds?.width;
+    const replyWindowBounds = asRecord(reply.windowBounds);
+    const windowFrame = args.windowId != null
+      ? (windows.find((window) => window.id === args.windowId)?.frame ?? null)
+      : (typeof replyWindowBounds.width === "number" && typeof replyWindowBounds.height === "number"
+        ? {
+          x: asNumber(replyWindowBounds.x, 0),
+          y: asNumber(replyWindowBounds.y, 0),
+          width: replyWindowBounds.width,
+          height: replyWindowBounds.height,
+        }
+        : null);
+    const captureWidth = capture && windowFrame ? windowFrame.width : bounds?.width;
+    const replyScale = typeof reply.screenshotScale === "number" && Number.isFinite(reply.screenshotScale) && reply.screenshotScale > 0
+      ? reply.screenshotScale
+      : null;
+    const observeMs = Math.max(0, now() - observeStartedMs);
+    const frameAgeMs = deps.frameAgeMs ? deps.frameAgeMs(laneId) : null;
     Object.assign(observation, {
       displayBounds: bounds,
+      ...(windowFrame ? { windowBounds: windowFrame } : {}),
       screenshotSize: { width, height },
-      screenshotScale: captureWidth && captureWidth > 0 ? width / captureWidth : display.scale,
+      screenshotScale: replyScale ?? (captureWidth && captureWidth > 0 ? width / captureWidth : display.scale),
       coordinateSpace: windowFrame && capture
         ? `window-local image, add (${windowFrame.x},${windowFrame.y}) for global input`
         : deps.platform === "darwin" ? "global points" : "desktop pixels",
+      observeMs,
+      frameAgeMs,
     });
     if (observation.screenshotPath) observations.writeObservationSidecar({
       imagePath: observation.screenshotPath,
@@ -706,6 +727,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     let background: BackgroundDelivery | null = null;
     let attemptTimeoutMs = args.timeoutMs;
     let failure: Error | null = null;
+    let dispatchMs = 0;
     try {
       // A silent takeover posts `CGEvent`s at virtual-display coordinates,
       // which teleports the one system cursor off ADE. The helper restores
@@ -752,6 +774,8 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       failure = args.timeoutError && isDriverRequestTimeout(error)
         ? args.timeoutError(attemptTimeoutMs)
         : deps.toServiceError(error);
+    } finally {
+      dispatchMs = Math.max(0, now() - startedMs);
     }
     deps.noteStreamActivity(laneId);
     ownership.touchDisplay(laneId);
@@ -810,7 +834,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     // have narrated the user's own keystroke back at them.
     if (args.silent || args.skipObservation) {
       if (background) reportBackgroundDelivery(deps.logger, args.action, background, "not_observed");
-      return { ok: true, action: args.action, mode: deliveredMode, silent: true, resolved: null, observation: null, trace: null };
+      return { ok: true, action: args.action, mode: deliveredMode, silent: true, resolved: null, observation: null, trace: null, dispatchMs };
     }
     const observation = await observeInternal({
       laneId,
@@ -857,6 +881,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       observation,
       effect: next ? { ...compared, next } : compared,
       ...(pressedButton ? { pressedButton } : {}),
+      dispatchMs,
+      observeMs: observation.observeMs,
+      frameAgeMs: observation.frameAgeMs ?? (deps.frameAgeMs ? deps.frameAgeMs(laneId) : null),
       trace: {
         id: `${observation.id}:${args.action}`,
         sessionId: args.chatSessionId?.trim() || null,
@@ -1154,14 +1181,53 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
 
     async drag(args: MacDesktopDragArgs): Promise<MacDesktopInputResult> {
       const laneId = args.laneId.trim();
+      const mode = resolveMode(laneId, args.mode, true);
+      const durationMs = Math.max(0, Math.min(10_000, Math.round(args.durationMs ?? 500)));
+      const timeoutMs = Math.max(20_000, durationMs + 10_000);
+      if (Array.isArray(args.path) && args.path.length > 0) {
+        if (args.path.length < 2 || args.path.length > 128) {
+          throw deps.serviceError("MAC_DESKTOP_INVALID_ARGUMENT", "drag path requires between 2 and 128 points.");
+        }
+        const resolvedPath = args.path.map((pt, index) => {
+          if (!pt || typeof pt.x !== "number" || !Number.isFinite(pt.x) || typeof pt.y !== "number" || !Number.isFinite(pt.y)) {
+            throw deps.serviceError("MAC_DESKTOP_INVALID_ARGUMENT", `drag path point #${index} requires numeric x and y.`);
+          }
+          const isLocal = pt.local != null ? pt.local === true : args.local === true;
+          return globalPoint(laneId, pt.x, pt.y, isLocal);
+        });
+        const first = resolvedPath[0]!;
+        const last = resolvedPath[resolvedPath.length - 1]!;
+        return await runAction({
+          laneId,
+          action: "drag",
+          command: "drag",
+          mode,
+          payload: {
+            from: first,
+            to: last,
+            path: resolvedPath,
+            durationMs,
+          },
+          timeoutMs,
+          resolved: null,
+          chatSessionId: args.chatSessionId ?? null,
+          controllerId: args.controllerId ?? null,
+          holderId: args.holderId ?? null,
+          silent: isSilent(args, mode),
+          caption: "drag",
+          demo: { kind: "drag", label: null, to: last, seconds: durationMs / 1000 },
+          target: { from: first, to: last, path: resolvedPath },
+        });
+      }
+      if (!args.from || !args.to) {
+        throw deps.serviceError("MAC_DESKTOP_INVALID_ARGUMENT", "drag requires either path (2..128 points) or both from and to.");
+      }
       const from = resolveTarget(laneId, args.from);
       const to = resolveTarget(laneId, args.to);
       // A drag has no accessibility action anywhere in AppKit, so it is a
       // pointer sequence: background on a Mac (it stays inside the window it
       // starts in), real when asked for — a drop onto another app or the Dock
       // needs the window server — and real on a Windows seat.
-      const mode = resolveMode(laneId, args.mode, true);
-      const durationMs = Math.max(0, Math.min(10_000, Math.round(args.durationMs ?? 500)));
       return await runAction({
         laneId,
         action: "drag",
@@ -1172,6 +1238,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
           to: to.payload,
           durationMs,
         },
+        timeoutMs,
         resolved: from.element,
         chatSessionId: args.chatSessionId ?? null,
         controllerId: args.controllerId ?? null,
@@ -1388,14 +1455,30 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ownership.touchDisplay(laneId);
       const width = asNumber(reply.width, display.width);
       const height = asNumber(reply.height, display.height);
-      const windowWidth = asNumber(reply.windowWidth, 0);
-      const windowCapture = args.windowId != null || windowWidth > 0;
+      const replyWindowBounds = asRecord(reply.windowBounds);
+      const cachedWindowBounds = args.windowId != null
+        ? (observations.latest(laneId)?.windows.find((w) => w.id === args.windowId)?.frame ?? null)
+        : null;
+      const windowBounds = typeof replyWindowBounds.width === "number" && typeof replyWindowBounds.height === "number"
+        ? {
+          x: asNumber(replyWindowBounds.x, 0),
+          y: asNumber(replyWindowBounds.y, 0),
+          width: replyWindowBounds.width,
+          height: replyWindowBounds.height,
+        }
+        : cachedWindowBounds;
+      const windowWidth = asNumber(reply.windowWidth, windowBounds?.width ?? 0);
+      const windowCapture = args.windowId != null || windowWidth > 0 || windowBounds != null;
       const geometry = {
         displayBounds: { ...display.origin, width: display.width, height: display.height },
+        ...(windowBounds ? { windowBounds } : {}),
         screenshotSize: { width, height },
         screenshotScale: windowWidth > 0 ? width / windowWidth : windowCapture ? 1 : width / display.width,
-        coordinateSpace: windowCapture ? "window-local image, add window origin for global input"
-          : deps.platform === "darwin" ? "global points" : "desktop pixels",
+        coordinateSpace: windowBounds
+          ? `window-local image, add (${windowBounds.x},${windowBounds.y}) for global input`
+          : windowCapture
+            ? "window-local image, add window origin for global input"
+            : deps.platform === "darwin" ? "global points" : "desktop pixels",
       };
       return {
         ...geometry,

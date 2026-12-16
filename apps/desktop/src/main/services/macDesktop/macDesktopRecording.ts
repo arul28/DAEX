@@ -175,6 +175,7 @@ function recordingProofDescription(
     lead,
     demoProofSentence(demo),
     recordingStopSentence(status.stopReason, status.maxDurationMs),
+    (status.stopReason as string | null | undefined) === "interrupted" ? "Stopped because the recorder was interrupted." : null,
   ].filter(Boolean).join(" ");
 }
 
@@ -248,6 +249,10 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
   const capTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** laneId → the stop in flight. Serialises a stop against the cap firing. */
   const stopping = new Map<string, Promise<MacDesktopRecordingStatus>>();
+  /** A recording that ended on its own (cap, idle, disk, interrupted) and no `stop` has collected yet. */
+  const uncollected = new Map<string, MacDesktopRecordingStatus>();
+  /** Monotonic counter per lane so only the newest recording may populate `uncollected`. */
+  const generation = new Map<string, number>();
   /** Told once the helper has closed a lane's recording file (`saveBeforeClose`). */
   const fileClosed = new Map<string, () => void>();
   /** laneId → where the running recording's raw file goes and what it becomes. */
@@ -316,7 +321,19 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     fileProof = true,
   ): Promise<MacDesktopRecordingStatus> => {
     const inFlight = stopping.get(laneId);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      return inFlight.then((ended) => {
+        if (reason === "requested" && uncollected.get(laneId) === ended) uncollected.delete(laneId);
+        return ended;
+      });
+    }
+    if (!recordings.get(laneId)?.running && reason === "requested") {
+      const ended = uncollected.get(laneId);
+      if (ended) {
+        uncollected.delete(laneId);
+        return Promise.resolve(ended);
+      }
+    }
     const run = finishUserRecording(laneId, stopperChatSessionId, reason, fileProof);
     stopping.set(laneId, run);
     const forget = (): void => {
@@ -338,6 +355,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       // stop's path is a finished movie and needs no warning attached.
       throw deps.recordingNotRunning(laneId, existing?.lastError ? existing.filePath : null);
     }
+    const myGen = generation.get(laneId) ?? 0;
     clearCap(laneId);
     let reply: DesktopSeatReply;
     try {
@@ -361,6 +379,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
         stopReason: reason,
       };
       recordings.set(laneId, failed);
+      if (reason !== "requested" && (generation.get(laneId) ?? 0) === myGen) uncollected.set(laneId, failed);
       // Cleared before the event: a listener that asks to stop again on
       // "stopped" must hear "not running", not get this finished stop back.
       stopping.delete(laneId);
@@ -439,7 +458,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
     // The pane always sends one; an agent has to write its own. The one
     // exception is the cap: a chat's recording that ran out files itself, as
     // the Apple device's does, under "Mac Desktop recording · {lane} · 0:23".
-    const capFiled = !existing.caption && isLimitStop(reason) && Boolean(existing.chatSessionId);
+    const capFiled = !existing.caption && (isLimitStop(reason) || (reason as string) === "interrupted") && Boolean(existing.chatSessionId);
     const caption = existing.caption
       ?? (capFiled
         ? `${macDesktopPaneCaption("recording", await Promise.resolve(deps.resolveLaneName?.(laneId)).catch(() => null), productName)} · ${captionDuration(finished)}`
@@ -488,6 +507,7 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       bytes: await readCaptureBytes(filePath),
     };
     recordings.set(laneId, status);
+    if (reason !== "requested" && (generation.get(laneId) ?? 0) === myGen) uncollected.set(laneId, status);
     stopping.delete(laneId);
     deps.emit({ type: "recording-changed", status });
     return status;
@@ -498,11 +518,12 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
    * OOM kill, a codec error). Run the ordinary stop so the helper drops its
    * dead recorder (the next start would otherwise be refused as "already
    * recording") and the failure lands in the status through the stop's own
-   * error path, instead of a running recording whose frames are dropped.
+   * error path, preserving `"interrupted"` as the true `stopReason` rather
+   * than overwriting it with `"requested"`.
    */
   const reportInterruption = (laneId: string, message: string): void => {
     deps.logger.warn("mac_desktop.recording.interrupted", { laneId, message });
-    void stopUserRecording(laneId, null, "requested").catch((error: unknown) => {
+    void stopUserRecording(laneId, null, "interrupted" as MacDesktopRecordingStopReason).catch((error: unknown) => {
       deps.logger.warn("mac_desktop.recording.interrupted_stop_failed", {
         laneId,
         error: error instanceof Error ? error.message : String(error),
@@ -616,6 +637,8 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
         plain,
       };
       recordings.set(laneId, status);
+      generation.set(laneId, (generation.get(laneId) ?? 0) + 1);
+      uncollected.delete(laneId);
       starting.delete(laneId);
       armCap(laneId, maxDurationMs);
       deps.emit({ type: "recording-changed", status });
@@ -658,6 +681,8 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       demoTrackRegistry.discard(macDesktopDemoKey(laneId));
       recordings.delete(laneId);
       recordingPaths.delete(laneId);
+      uncollected.delete(laneId);
+      generation.delete(laneId);
       starting.delete(laneId);
       pendingInterrupts.delete(laneId);
     },
@@ -670,6 +695,8 @@ export function createMacDesktopRecording(deps: MacDesktopRecordingDeps) {
       }
       recordings.clear();
       recordingPaths.clear();
+      uncollected.clear();
+      generation.clear();
       starting.clear();
       pendingInterrupts.clear();
     },

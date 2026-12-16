@@ -1151,7 +1151,7 @@ export function resolveMobilePlan(input: {
         : "This app has no iOS test target yet.";
       const nextSteps = expo
         ? (js.length ? ["Run the project's test script (`npm test`)."]
-          : ["Add Jest with `npx expo install jest-expo jest -- --save-dev`, add `\"test\": \"jest\"` to package.json, then run `npm test`."])
+          : ["Add Jest with `npx expo install jest-expo jest react-test-renderer -- --save-dev`, add `\"test\": \"jest\"` to package.json, then run `npm test`."])
         : [
             ...(js.length ? [`Run the project's ${js.join(" and ")} script (\`npm test\`) for its JavaScript tests.`] : []),
             onMac

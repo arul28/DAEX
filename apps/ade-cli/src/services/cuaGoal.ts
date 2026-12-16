@@ -30,8 +30,10 @@ type GoalCall = {
   send(method: string, args: Fields): Promise<Fields>;
   read(capture?: boolean, fresh?: boolean): Promise<Fields>;
   canGuardPress(observation: Fields, node: Fields): boolean;
-  describe(observation: Fields): { revision: string; treeRevision: string; elements: Fields[]; guard: { dialogs: unknown[] } };
+  describe(observation: Fields): { revision: string; treeRevision: string; elements: Fields[]; guard: { dialogs: unknown[]; windows?: unknown }; incompleteTree?: boolean };
 };
+
+const STALE_DISPATCH_ERROR_RE = /Batch page changed before dispatch|The observed control changed|The observed document reloaded|The observed page URL changed|row or container context changed|expired or was pruned|Stale or ambiguous element ref|No matching .* element was found/i;
 
 const text = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "";
 const roleOf = (node: Fields) => text(node.role, node.elementType, node.tagName);
@@ -140,11 +142,36 @@ export async function runCuaGoal(call: GoalCall) {
   let current: ReplayScreen = { nodes: [], dialogs: [] };
   let view: ReflexObservation;
   let observed: Fields;
-  let snapshot: ReturnType<GoalCall["describe"]>;
-  let pendingSnapshot: typeof snapshot | undefined;
-  let acted = false;
+  type DescribedObservation = ReturnType<GoalCall["describe"]> & { incompleteTree?: boolean };
+  let snapshot: DescribedObservation;
+  let pendingSnapshot: DescribedObservation | undefined;
   let frame: ReflexFrame | null = null;
   let viewport: ReflexRect | undefined;
+  const observationIsIncomplete = (observation: Fields): boolean => Boolean(
+    observation.truncated
+    || (Array.isArray(observation.stalledApps) && observation.stalledApps.length > 0)
+    || (Array.isArray(observation.providers) && observation.providers.some((p) => asRecord(p)?.truncated === true)),
+  );
+  const describeObservation = (observation: Fields): DescribedObservation => {
+    const incomplete = observationIsIncomplete(observation);
+    try {
+      const described = describe(observation);
+      return incomplete || described.incompleteTree ? { ...described, incompleteTree: true } : described;
+    } catch (error) {
+      if (!incomplete && !(error instanceof Error && /Incomplete accessibility tree/i.test(error.message))) {
+        throw error;
+      }
+      const sanitized: Fields = {
+        ...observation,
+        truncated: false,
+        stalledApps: undefined,
+        ...(Array.isArray(observation.providers)
+          ? { providers: observation.providers.map((p) => (asRecord(p) ? { ...asRecord(p), truncated: false } : p)) }
+          : {}),
+      };
+      return { ...describe(sanitized), incompleteTree: true };
+    }
+  };
   const context = (visible: string) => JSON.stringify({
     visible,
     switches: view.elements.filter((el) => el.checked != null && el.label).slice(0, 12)
@@ -164,14 +191,19 @@ export async function runCuaGoal(call: GoalCall) {
         node.hidden === true || node.visible === false || (/^tab$/i.test(role) && node.selected === true) ||
         (toggle && checked == null) || !text(mobile ? node.ref : node.handle) };
   };
-  const valid = (observation: Fields, live = describe(observation), ref = false) =>
+  const valid = (observation: Fields, live = describeObservation(observation), ref = false) =>
     !live.guard.dialogs.length && sameTarget(observation) && observation.url === observed.url &&
     (ref ? isDeepStrictEqual(live.guard, snapshot.guard) : live.treeRevision === snapshot.treeRevision);
+  // Frame capture only needs the same target/URL/dialog/guard scope; benign
+  // dynamic ticks (clocks, spinners) must not block OCR/vision fallback.
+  const frameValid = (observation: Fields, live = describeObservation(observation)) =>
+    !live.guard.dialogs.length && sameTarget(observation) && observation.url === observed.url
+    && isDeepStrictEqual(live.guard, snapshot.guard);
   const captureFrame = async (revision: string) => {
     signal?.throwIfAborted();
-    if (input.windowId != null || revision !== view.revision || !viewport) return null;
+    if (revision !== view.revision || !viewport) return null;
     const captured = mobile ? await send("frame", {}) : await read(true);
-    if ((!mobile && !valid(captured)) || captured.screenshotWarning || captured.captureError ||
+    if ((!mobile && !frameValid(captured)) || captured.screenshotWarning || captured.captureError ||
         (captured.deviceUdid != null && captured.deviceUdid !== observed.deviceUdid) ||
         (captured.laneId != null && captured.laneId !== lane)) return null;
     const path = text(captured.screenshotPath, captured.filePath);
@@ -199,7 +231,7 @@ export async function runCuaGoal(call: GoalCall) {
     async readContext() {
       // Agent observations on Electron contain only controls and a text
       // digest. Ask the same session for visible non-interactive labels.
-      if (domain !== "app_control" || !acted || !observed.sessionId || !observed.cdpTargetId) return view.context!;
+      if (domain !== "app_control" || !observed.sessionId || !observed.cdpTargetId) return view.context!;
       signal?.throwIfAborted();
       // This is supplemental context. Never mix labels from another target
       // into the decision. The mandatory pre-click read still authorizes it.
@@ -223,19 +255,26 @@ export async function runCuaGoal(call: GoalCall) {
       observed = observation;
       pending = undefined;
       frame = null;
-      snapshot = pendingSnapshot ?? describe(observation);
+      snapshot = pendingSnapshot ?? describeObservation(observation);
       pendingSnapshot = undefined;
-      const { elements, revision, guard } = snapshot;
+      const { elements, revision, guard, incompleteTree } = snapshot;
       const dialogs = guard.dialogs.map((d) => Array.isArray(d) ? text(web ? d[2] : d[1]) : text(d));
       current = { nodes: elements, dialogs };
       const screen = asRecord(observation.screen) ?? observation;
       const dom = asRecord(observation.dom);
-      viewport = rectangle({ x: 0, y: 0, ...asRecord(dom?.viewport) }) ?? rectangle(asRecord(observation.display)?.bounds)
+      const targetWindow = input.windowId != null && Array.isArray(observation.windows)
+        ? observation.windows.find((w) => asRecord(w)?.id === input.windowId)
+        : null;
+      viewport = rectangle({ x: 0, y: 0, ...asRecord(dom?.viewport) })
+        ?? rectangle(asRecord(targetWindow)?.bounds)
+        ?? rectangle(asRecord(observation.display)?.bounds)
         ?? rectangle({ x: 0, y: 0, ...asRecord(observation.viewport) })
-        ?? rectangle(screen.bounds) ?? rectangle({ x: 0, y: 0, width: screen.width, height: screen.height });
+        ?? rectangle(screen.bounds)
+        ?? rectangle({ x: 0, y: 0, width: screen.width, height: screen.height });
       view = {
         revision,
         blocked: dialogs.length > 0 || !sameTarget(observation),
+        ...(incompleteTree ? { incompleteTree: true } : {}),
         elements: elements.map(control),
       };
       view.context = context(visibleText(elements, dom));
@@ -249,8 +288,18 @@ export async function runCuaGoal(call: GoalCall) {
       const guardedPress = consecutiveReplay && button && view.elements[index]?.checked == null &&
         call.canGuardPress(observed, button);
       const before = guardedPress ? observed : await read();
-      const fresh = guardedPress ? snapshot : describe(before);
-      if (revision !== snapshot.revision || !valid(before, fresh, "ref" in action)) return "blocked";
+      const fresh = guardedPress ? snapshot : describeObservation(before);
+      if (revision !== snapshot.revision || !valid(before, fresh, "ref" in action)) {
+        if (fresh.guard.dialogs.length || !sameTarget(before) || before.url !== observed.url) {
+          return "blocked";
+        }
+        if ("ref" in action && isDeepStrictEqual(fresh.guard.windows, snapshot.guard.windows)) {
+          pending = before;
+          pendingSnapshot = fresh;
+          return "stale";
+        }
+        return "blocked";
+      }
       let args: Fields;
       let method = mobile ? "tapElement" : web && domain === "app_control" ? "agentClick" : "click";
       let toggle: boolean | undefined;
@@ -295,13 +344,28 @@ export async function runCuaGoal(call: GoalCall) {
         if (domain === "app_control") args.coordinateSpace = "viewport";
       }
       signal?.throwIfAborted();
-      const result = await send(method, { ...args, ...(web ? { batchGuard: before.batchGuard, waitAfterMs: 0,
-        includeScreenshot: false, includeDiagnostics: false } : {}) });
+      let result: Fields;
+      try {
+        result = await send(method, { ...args, ...(web ? { batchGuard: before.batchGuard, waitAfterMs: 0,
+          includeScreenshot: false, includeDiagnostics: false } : {}) });
+      } catch (error) {
+        if (!signal?.aborted && error instanceof Error && STALE_DISPATCH_ERROR_RE.test(error.message)) {
+          const latest = await read().catch(() => null);
+          if (!latest) throw error;
+          const latestSnap = describeObservation(latest);
+          if (latestSnap.guard.dialogs.length || !sameTarget(latest) || latest.url !== observed.url) {
+            return "blocked";
+          }
+          pending = latest;
+          pendingSnapshot = latestSnap;
+          return "stale";
+        }
+        throw error;
+      }
       if ((guardedPress && result.silent !== true) || result.focus === "none" || result.ok === false || result.success === false || asRecord(result.effect)?.status === "waiting_for_approval"
         || (Array.isArray(result.batchDialogs) && result.batchDialogs.length)) return "blocked";
       pending = (!mobile && asRecord(result.observation)) || await read();
-      acted = true;
-      const after = describe(pending);
+      const after = describeObservation(pending);
       pendingSnapshot = after;
       if (after.guard.dialogs.length || !sameTarget(pending)) return "blocked";
       if ("point" in action && snapshot.treeRevision === after.treeRevision) {

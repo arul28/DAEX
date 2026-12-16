@@ -195,6 +195,21 @@ final class GestureGateTests: XCTestCase {
         gate.end()
         XCTAssertFalse(gate.isActive)
     }
+
+    func testCancelLaneDropsOnlyThatLanesDeferredRequestsAndClearsItsActiveGesture() throws {
+        let gate = try gate(activeOn: "lane-a")
+        let reqA = DriverRequest(id: "r-a", op: "input", fields: ["laneId": .string("lane-a")])
+        let reqB = DriverRequest(id: "r-b", op: "input", fields: ["laneId": .string("lane-b")])
+        gate.enqueue(reqA)
+        gate.enqueue(reqB)
+
+        let cancelled = gate.cancelLane("lane-a")
+        XCTAssertEqual(cancelled, [reqA])
+        XCTAssertFalse(gate.isActive)
+        XCTAssertEqual(gate.deferredCount, 1)
+        XCTAssertEqual(gate.dequeue(), .run(reqB))
+        XCTAssertNil(gate.dequeue())
+    }
 }
 
 /// A clock the expiry test can move without sleeping.

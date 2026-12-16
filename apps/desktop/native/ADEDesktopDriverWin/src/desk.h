@@ -74,6 +74,7 @@ bool isExtendedKey(WORD vk);
 bool sendMove(int x, int y);
 bool sendClick(int x, int y, const std::string& button, int count);
 bool sendDrag(int fromX, int fromY, int toX, int toY, int durationMs);
+bool sendDragPath(const std::vector<POINT>& path, int durationMs);
 bool sendScroll(int x, int y, const std::string& direction, int amount);
 bool sendKeys(const std::string& key, const std::vector<std::string>& modifiers);
 // Real text, one character per SendInput with a pause after each. Refuses

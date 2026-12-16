@@ -99,6 +99,15 @@ final class CopilotStage {
                 let local = { (p: CGPoint) in CGPoint(x: p.x - screen.bounds.minX, y: p.y - screen.bounds.minY) }
                 screen.canvas.arrow(id: id, target: local(target), from: from.map(local), label: label, tone: tone)
             }
+        case let .strokes(id, strokes, width, label, tone):
+            if let anchor = strokes.first?.first {
+                on(anchor) { screen in
+                    let localStrokes = strokes.map { stroke in
+                        stroke.map { CGPoint(x: $0.x - screen.bounds.minX, y: $0.y - screen.bounds.minY) }
+                    }
+                    screen.canvas.strokes(id: id, strokes: localStrokes, width: width, label: label, tone: tone)
+                }
+            }
         case let .ripple(at, tone): ripple(at, tone)
         case let .cursor(to, seconds):
             guard let to else { return screens.values.forEach { $0.canvas.hideCursor() } }
@@ -342,26 +351,26 @@ final class CopilotStage {
         for screen in screens.values where screen.bounds.contains(at) {
             let local = CGPoint(x: at.x - screen.bounds.minX, y: at.y - screen.bounds.minY)
             for (id, item) in screen.canvas.annotations where id != review?.id && item.hotArea.insetBy(dx: -14, dy: -14).contains(local) {
-                if closer?.id != id { showCloser(id, CGPoint(x: item.closeAt.x + screen.bounds.minX, y: item.closeAt.y + screen.bounds.minY)) }
+                if closer?.id != id { showCloser(id, CGPoint(x: item.closeAt.x + screen.bounds.minX, y: item.closeAt.y + screen.bounds.minY), scale: screen.canvas.scale) }
                 return
             }
         }
         hideCloser()
     }
 
-    private func showCloser(_ id: String, _ at: CGPoint) {
+    private func showCloser(_ id: String, _ at: CGPoint, scale: CGFloat) {
         hideCloser()
         let side: CGFloat = 24
         let button = CALayer()
         button.frame = CGRect(x: 0, y: 0, width: side, height: side)
-        let disc = CopilotInk.shape(CGPath(ellipseIn: CGRect(x: 2, y: 2, width: 20, height: 20), transform: nil), stroke: CGColor(gray: 1, alpha: 0.35), width: 1, fill: CopilotInk.panel)
+        let disc = CopilotInk.shape(CGPath(ellipseIn: CGRect(x: 2, y: 2, width: 20, height: 20), transform: nil), stroke: CGColor(gray: 1, alpha: 0.35), width: 1, fill: CopilotInk.panel, scale: scale)
         let cross = CGMutablePath()
         cross.move(to: CGPoint(x: 9, y: 9))
         cross.addLine(to: CGPoint(x: 15, y: 15))
         cross.move(to: CGPoint(x: 15, y: 9))
         cross.addLine(to: CGPoint(x: 9, y: 15))
         button.addSublayer(disc)
-        button.addSublayer(CopilotInk.shape(cross, stroke: CopilotInk.white, width: 1.8))
+        button.addSublayer(CopilotInk.shape(cross, stroke: CopilotInk.white, width: 1.8, scale: scale))
         let panel = overlayPanel(Self.cocoa(CGRect(x: at.x - side / 2, y: at.y - side / 2, width: side, height: side)), clickThrough: false)
         let view = CopilotLayerView(button)
         view.tag64 = tag
@@ -430,6 +439,7 @@ enum CopilotSnapshot {
             switch CopilotCommand.parse(line: line) {
             case let .ring(id, rect, label, tone): canvas.ring(id: id, rect: rect, label: label, tone: tone)
             case let .arrow(id, target, from, label, tone): canvas.arrow(id: id, target: target, from: from, label: label, tone: tone)
+            case let .strokes(id, strokes, width, label, tone): canvas.strokes(id: id, strokes: strokes, width: width, label: label, tone: tone)
             case let .ripple(at, tone): canvas.ripple(at: at, tone: tone)
             case let .cursor(to?, _): canvas.cursor(to: to, seconds: 0, tone: .emerald)
             case let .say(label, _): canvas.say(label)

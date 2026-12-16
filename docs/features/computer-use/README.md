@@ -301,8 +301,9 @@ JSON carries `resolved` and `effect` (`ComputerUseActionEffect` in
 `shared/types/agentObservation.ts`). Per surface: browser and App Control
 compare the locate-time DOM snapshot with the post-action observation (`wait`
 and `--no-observe` answer `not checked`); lane screens compare with the lane's
-newest observation; the Apple device is always `not checked` (a second
-accessibility snapshot costs more than the tap).
+newest observation; Apple simulator and Android emulator acting verbs compare
+status-bar-masked frame hashes across a bounded settle window (reporting
+`observed`, `unconfirmed`, or `not checked` with the reason).
 `compareAgentEffectFingerprints` (`shared/agentObservation.ts`) checks URL,
 title, windows, scroll, elements, count, focus and a frame hash; element hashes
 ignore reordering, sub-4-point jitter, whitespace and busy indicators, and only

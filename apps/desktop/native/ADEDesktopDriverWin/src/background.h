@@ -18,6 +18,7 @@
 #include "common.h"
 
 #include <string>
+#include <vector>
 
 namespace ade {
 
@@ -44,6 +45,7 @@ HWND focusedTarget(HWND top);
 // text, the focused control).
 void postClick(HWND hwnd, int screenX, int screenY, const std::string& button, int count);
 void postDrag(HWND hwnd, POINT from, POINT to, int durationMs);
+void postDragPath(HWND hwnd, const std::vector<POINT>& path, int durationMs);
 void postScroll(HWND hwnd, int screenX, int screenY, const std::string& direction, int amount);
 // One key press (WM_KEYDOWN, then WM_KEYUP) with no modifiers. Throws
 // invalid_argument for an unknown key name and WINDOWS_DESKTOP_BACKGROUND_UNAVAILABLE

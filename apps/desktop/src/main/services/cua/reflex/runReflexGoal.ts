@@ -22,6 +22,8 @@ type Choice = Pick<Candidate, "action" | "label">;
 type HistoryEntry = { step: number; label: string; kind: ReflexAction["kind"] };
 const MIN_OCR_LEGIBILITY = 0.3;
 const MAX_CHOICES = 180;
+const STEP0_SETTLE_DELAY_MS = 350;
+const MAX_STALE_RETRIES = 2;
 const reportedMemoryFailures = new Set<"read" | "write">();
 
 function reportMemoryFailure(operation: "read" | "write") {
@@ -163,19 +165,36 @@ async function vision(
   return null;
 }
 
-// An explicit path names each click. Only exact, unique labels qualify.
-// Unlike free-form goals it needs no model inference, but it still passes
-// through the destructive-action check and the same live dispatch guard.
+// An explicit path (`A -> B`) or a direct single-control command (`click Save`)
+// names each click. Only exact, unique labels qualify. Unlike free-form goals it
+// needs no model inference, but it still passes through the destructive-action
+// check and the same live dispatch guard.
+const DIRECT_CLICK_GOAL_RE = /^(?:please\s+)?(?:click|tap|press|select|open)\s+["'“”]?(.+?)["'“”]?[.!]?$/iu;
+
 function explicitPath(step: ReflexStep): Decision | null | undefined {
   const path = step.goal.split(/\s*(?:->|→)\s*/u);
-  if (path.length < 2) return undefined;
-  const name = path[step.step];
-  if (!name) return null;
-  const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
-  const el = matches[0];
-  if (!el || matches.length !== 1 || !el.label.trim()) return null;
-  return check(step.goal, { tier: "local", done: 0, risky: 0,
-    candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
+  if (path.length >= 2) {
+    const name = path[step.step];
+    if (!name) return null;
+    const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(name));
+    const el = matches[0];
+    if (!el || matches.length !== 1 || !el.label.trim()) return null;
+    return check(step.goal, { tier: "local", done: 0, risky: 0,
+      candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
+  }
+  if (step.step === 0) {
+    const direct = DIRECT_CLICK_GOAL_RE.exec(step.goal.trim());
+    const target = direct?.[1]?.trim();
+    if (target) {
+      const matches = step.observation.elements.filter((el) => !el.disabled && normalize(el.label) === normalize(target));
+      const el = matches[0];
+      if (el && matches.length === 1 && el.label.trim()) {
+        return check(step.goal, { tier: "local", done: 0, risky: 0,
+          candidate: { label: el.label, confidence: 1, action: { kind: "click", ref: el.ref } } });
+      }
+    }
+  }
+  return undefined;
 }
 
 async function decide(args: ReflexGoal, step: ReflexStep, history: HistoryEntry[]): Promise<Decision | null> {
@@ -193,7 +212,11 @@ async function decide(args: ReflexGoal, step: ReflexStep, history: HistoryEntry[
   const tree = await choose(args, state, "jev_text", buttons, history.length > 0);
   if (tree || !driver.captureFrame) return tree;
 
-  recordCuaFallback({ surface, kind: "tree", reason: buttons.length ? "low_confidence" : "empty_tree" });
+  recordCuaFallback({
+    surface,
+    kind: "tree",
+    reason: step.observation.incompleteTree ? "incomplete_tree" : buttons.length ? "low_confidence" : "empty_tree",
+  });
   const frame = await driver.captureFrame(revision);
   if (!frame || !Number.isSafeInteger(frame.width) || !Number.isSafeInteger(frame.height)
     || frame.width <= 0 || frame.height <= 0) return null;
@@ -240,11 +263,15 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
   const path = goal.split(/\s*(?:->|→)\s*/u);
   if (path.some((part) => !part.trim())) return { status: "escalate", reason: "invalid_input", steps };
   let tier: CuaExecutionTier | undefined;
+  let retriedStep0 = false;
+  let staleRetries = 0;
   try {
     while (steps < maxSteps) {
-      const observation = await driver.observe();
-      if (!observation.revision.trim()) return { status: "escalate", reason: "invalid_input", steps };
-      const step = { goal, surface, scopeKey, step: position, observation };
+      let observation = await driver.observe();
+      if (!observation.revision.trim()) {
+        return { status: "escalate", reason: "invalid_input", steps, detail: "Driver returned an empty observation revision." };
+      }
+      let step = { goal, surface, scopeKey, step: position, observation };
       const started = performance.now();
       let replay: ReturnType<ReflexMuscleMemoryAdapter["match"]> | undefined;
       try {
@@ -257,8 +284,8 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         recordCuaAction({ surface, tier, kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
         return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier };
       }
-      if (replay?.status === "done") return { status: "done", steps, tier: "replay" };
-      if (replay?.status === "skip") {
+      if (!observation.incompleteTree && replay?.status === "done") return { status: "done", steps, tier: "replay" };
+      if (!observation.incompleteTree && replay?.status === "skip") {
         if (++position >= 32) return { status: "escalate", reason: "step_limit", steps, tier: "replay" };
         continue;
       }
@@ -275,7 +302,37 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
       }
       const heal = replay && replay.status !== "miss" && !decision;
       decision ??= await decide(args, step, history);
-      if (!decision) return { status: "escalate", reason: "uncertain", steps };
+      if (!decision && steps === 0 && !retriedStep0) {
+        retriedStep0 = true;
+        await new Promise((resolve) => setTimeout(resolve, STEP0_SETTLE_DELAY_MS));
+        const settled = await driver.observe();
+        if (!settled.revision.trim()) {
+          return { status: "escalate", reason: "invalid_input", steps, detail: "Driver returned an empty observation revision after settle." };
+        }
+        if (settled.blocked) {
+          recordCuaAction({ surface, tier: "local", kind: "click", safetyBlocked: true, durationMs: performance.now() - started });
+          return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: "", steps, tier: "local" };
+        }
+        if (
+          settled.revision !== observation.revision
+          || settled.elements.length !== observation.elements.length
+          || settled.context !== observation.context
+        ) {
+          observation = settled;
+          step = { goal, surface, scopeKey, step: position, observation: settled };
+          decision = await decide(args, step, history);
+        }
+      }
+      if (!decision) {
+        return {
+          status: "escalate",
+          reason: "uncertain",
+          steps,
+          detail: observation.elements.length === 0
+            ? "No actionable controls were observed."
+            : "Could not match the goal to a confident control.",
+        };
+      }
       const consecutiveReplay = tier === "replay" && decision.tier === "replay";
       tier = decision.tier;
       const { candidate, blocked, risky, done } = decision;
@@ -285,25 +342,44 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
         return { status: "blocked_safety", reason: blocked, candidateLabel: candidate?.label ?? "", steps, tier };
       }
       if (done >= MIN_CONFIDENCE) return { status: "done", steps, tier };
-      if (!candidate) return { status: "escalate", reason: "uncertain", steps };
+      if (!candidate) {
+        return { status: "escalate", reason: "uncertain", steps, detail: "Decision returned no candidate action." };
+      }
       if ("ref" in candidate.action) {
         const { ref } = candidate.action;
         if (observation.elements.filter((item) => item.ref === ref).length !== 1) {
-          return { status: "escalate", reason: "uncertain", steps, tier };
+          return { status: "escalate", reason: "uncertain", steps, tier, detail: "Target ref was not unique in the observation." };
         }
       }
       const effect = consecutiveReplay
         ? await driver.act(candidate.action, observation.revision, true)
         : await driver.act(candidate.action, observation.revision);
+      if (effect === "stale") {
+        recordCuaAction({ ...fact, durationMs: performance.now() - started, safetyBlocked: false, effect: "unconfirmed" });
+        if (staleRetries < MAX_STALE_RETRIES) {
+          staleRetries += 1;
+          continue;
+        }
+        return {
+          status: "escalate",
+          reason: "unconfirmed",
+          steps,
+          tier,
+          detail: `Target changed before dispatch after ${MAX_STALE_RETRIES} re-observe retries.`,
+        };
+      }
       const observed = effect === "done" || effect === "observed";
       recordCuaAction({
         ...fact, durationMs: performance.now() - started, safetyBlocked: effect === "blocked",
         effect: effect === "blocked" ? "waiting_for_approval" : observed ? "observed" : "unconfirmed",
       });
       if (effect === "blocked") return { status: "blocked_safety", reason: "driver_blocked", candidateLabel: candidate.label, steps, tier };
+      staleRetries = 0;
       steps++;
       position++;
-      if (!observed) return { status: "escalate", reason: "unconfirmed", steps, tier };
+      if (!observed) {
+        return { status: "escalate", reason: "unconfirmed", steps, tier, detail: "The dispatched action produced no observable screen change." };
+      }
       history.push({ step: step.step, label: redactSecrets(candidate.label).slice(0, 120), kind: candidate.action.kind });
       if (history.length > 10) history.shift();
       if (memory) {
@@ -314,12 +390,30 @@ export async function runReflexGoal(args: ReflexGoal): Promise<ReflexResult> {
           reportMemoryFailure("write");
         }
       }
+      const directSingleTarget = path.length === 1 ? DIRECT_CLICK_GOAL_RE.exec(goal.trim())?.[1]?.trim() : undefined;
+      const directSingleDone = Boolean(
+        directSingleTarget
+        && (tier === "local" || tier === "replay")
+        && position === 1
+        && normalize(candidate.label) === normalize(directSingleTarget),
+      );
       if (effect === "done" || (tier === "replay" && replay?.status === "hit" && replay.finalToggle)
-          || (path.length > 1 && position === path.length)) return { status: "done", steps, tier };
+          || (path.length > 1 && position === path.length)
+          || directSingleDone) {
+        return { status: "done", steps, tier };
+      }
     }
-    return { status: "escalate", reason: "step_limit", steps, tier };
-  } catch {
+    return { status: "escalate", reason: "step_limit", steps, tier, detail: `Reached step limit (${maxSteps}).` };
+  } catch (error) {
     recordCuaError({ surface, errorCode: "cua_driver_failed" });
-    return { status: "escalate", reason: "driver_failed", steps, tier };
+    const raw = error instanceof Error ? error.message : String(error ?? "");
+    const cause = redactSecrets(raw).replace(/\s+/g, " ").trim().slice(0, 240) || undefined;
+    return {
+      status: "escalate",
+      reason: "driver_failed",
+      steps,
+      tier,
+      ...(cause ? { detail: cause, cause } : {}),
+    };
   }
 }

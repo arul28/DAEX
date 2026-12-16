@@ -37,7 +37,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const VERSION: &str = concat!("linux-", env!("CARGO_PKG_VERSION"));
@@ -123,7 +123,7 @@ impl Driver {
         })
     }
 
-    fn create(&self, req: &Value) -> DResult<Value> {
+    fn create(self: &Arc<Self>, req: &Value) -> DResult<Value> {
         let lane_id = req.req_str("laneId")?;
         if let Some(existing) = self.lanes.lock().unwrap().get(&lane_id).cloned() {
             existing.touch();
@@ -135,7 +135,7 @@ impl Driver {
         let lane = Arc::new(Lane::create(&self.ade_home, &lane_id, &name, width, height, self.out.clone())?);
         let display = lane.display_json();
         self.lanes.lock().unwrap().insert(lane_id.clone(), lane.clone());
-        spawn_watcher(lane.clone(), self.out.clone());
+        spawn_watcher(Arc::downgrade(self), lane.clone(), self.out.clone());
         let mut fields = serde_json::Map::new();
         fields.insert("laneId".into(), json!(lane_id));
         fields.insert("display".into(), display.clone());
@@ -181,7 +181,7 @@ impl Driver {
     }
 
     /// One request, answered. Runs on the lane's worker (or its own thread).
-    fn handle(&self, req: &Value) -> DResult<Value> {
+    fn handle(self: &Arc<Self>, req: &Value) -> DResult<Value> {
         let op = req.str_field("op").unwrap_or_default();
         if self.shutting_down.load(Ordering::SeqCst) && op != "ping" {
             return Err(DriverError::new(code::LANE_STOPPING, "The Linux desktop driver is shutting down."));
@@ -241,6 +241,7 @@ impl Driver {
                 Ok(json!({"quit": lane.quit_apps(req.str_field("app").as_deref())}))
             }
             "observe" => self.lane(&req.req_str("laneId")?)?.observe(req),
+            "frame.sample" => self.lane(&req.req_str("laneId")?)?.frame_sample(req),
             "input" => self.lane(&req.req_str("laneId")?)?.input(req),
             "capture.screenshot" => self.lane(&req.req_str("laneId")?)?.screenshot(req),
             "lease.set" => self.lane(&req.req_str("laneId")?)?.set_lease(req),
@@ -270,13 +271,26 @@ impl Driver {
     }
 }
 
-/// Emits `windows-changed` when a lane's window list changes.
-fn spawn_watcher(lane: Arc<Lane>, out: Arc<Output>) {
+/// Emits `windows-changed` when a lane's window list changes, and detects
+/// unexpected Xvfb exit (`try_wait`) so dead displays emit `display-destroyed`
+/// cleanly instead of stranding a phantom display (O-09).
+fn spawn_watcher(driver: Weak<Driver>, lane: Arc<Lane>, out: Arc<Output>) {
     std::thread::spawn(move || {
         let mut last = String::new();
         while !lane.stopping.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(700));
             if lane.stopping.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Some(status) = lane.xvfb_exited() {
+                if !lane.stopping.load(Ordering::SeqCst) {
+                    log(&format!("lane {}: Xvfb exited unexpectedly ({status}); destroying lane display", lane.lane_id));
+                    if let Some(drv) = driver.upgrade() {
+                        let gate = drv.lane_gate(&lane.lane_id);
+                        let _held = gate.as_ref().map(|g| g.lock().unwrap());
+                        drv.destroy(&lane.lane_id, "terminated");
+                    }
+                }
                 break;
             }
             let (sig, windows) = lane.windows_signature();

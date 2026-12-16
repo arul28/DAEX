@@ -154,6 +154,12 @@ export async function showWorkToolSurfaceLocally(
 }
 
 /**
+ * Minimum post-retarget budget (exceeds the 5 s paired desktop poll interval)
+ * so a retargeted show request reaches a secondary desktop cleanly.
+ */
+export const WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS = 6_000;
+
+/**
  * Wait for the surface under `key` to be on screen: "shown" when it is, else
  * "opened" (the handler opened it but the user may not see it).
  */
@@ -214,20 +220,25 @@ export function useWorkToolShowRequestListener(
   enabled: boolean,
   pin: OpenProjectBinding | null = null,
 ): void {
+  const pinRef = useRef(pin);
+  pinRef.current = pin;
+  const pinKey = pin?.key ?? null;
   useEffect(() => {
     // The requests come from one machine's runtime; none known means none.
-    if (!enabled || !pin) return undefined;
-    const api = window.ade.workTools;
+    const currentPin = pinRef.current;
+    if (!enabled || !currentPin || !pinKey) return undefined;
+    const api = window.ade?.workTools;
+    if (!api) return undefined;
     return api.onShowRequest((request) => {
       void answerWorkToolShowRequest(request).then((answer) => {
         if (!answer || request.auto) return;
         return api.acknowledgeShow(
           { requestId: request.requestId, ...answer, desktopLabel: THIS_MACHINE_NAME },
-          pin,
+          pinRef.current ?? currentPin,
         );
       }).catch(() => {});
-    }, pin);
-  }, [enabled, pin]);
+    }, currentPin);
+  }, [enabled, pinKey]);
 }
 
 /** Test seam: freeze the hold clock. */

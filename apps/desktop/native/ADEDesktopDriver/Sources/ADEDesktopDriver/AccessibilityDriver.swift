@@ -720,11 +720,98 @@ final class AccessibilityDriver {
         )
     }
 
-    /// Presses a window's own close button. The way ⌘W reaches a lane window:
+    /// Presses a window's own close button. The way ⌘W reaches a single-tab lane window:
     /// a key posted to an app that is not active never runs its menu shortcut.
     func closeWindow(_ window: AXUIElement) -> Bool {
         guard let button = Self.elementAttribute(window, kAXCloseButtonAttribute) else { return false }
         return Self.perform(button, kAXPressAction)
+    }
+
+    /// True when `window` contains an `AXTabGroup` with more than one tab
+    /// (`AXTabs` attribute or `AXRadioButton`/`AXTab` children). Used so ⌘W on
+    /// a multi-tab browser/app window never clicks the window's red close button.
+    func hasMultipleTabs(in window: AXUIElement) -> Bool {
+        findMultiTabGroup(in: window) != nil
+    }
+
+    /// Closes only the active tab of a multi-tab window by pressing the
+    /// selected tab's own close button, when exposed through Accessibility.
+    func closeActiveTab(in window: AXUIElement) -> Bool {
+        guard let (_, tabs) = findMultiTabGroup(in: window) else { return false }
+        let selected = tabs.first { tab in
+            AXUIElementSetMessagingTimeout(tab, AXTimeouts.walkRead)
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(tab, kAXValueAttribute as CFString, &value) == .success,
+               let num = value as? NSNumber, num.boolValue {
+                return true
+            }
+            var sel: CFTypeRef?
+            if AXUIElementCopyAttributeValue(tab, kAXSelectedAttribute as CFString, &sel) == .success,
+               let num = sel as? NSNumber, num.boolValue {
+                return true
+            }
+            return false
+        }
+        guard let activeTab = selected else { return false }
+        var queue: [(AXUIElement, Int)] = [(activeTab, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 40 {
+            let (node, depth) = queue.removeFirst()
+            visited += 1
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            if depth > 0, WindowControl.stringAttribute(node, kAXRoleAttribute) == kAXButtonRole {
+                let subrole = WindowControl.stringAttribute(node, kAXSubroleAttribute) ?? ""
+                let title = (WindowControl.stringAttribute(node, kAXTitleAttribute) ?? "").lowercased()
+                let desc = (WindowControl.stringAttribute(node, kAXDescriptionAttribute) ?? "").lowercased()
+                let ident = (WindowControl.stringAttribute(node, kAXIdentifierAttribute) ?? "").lowercased()
+                if subrole == kAXCloseButtonSubrole
+                    || title.contains("close")
+                    || desc.contains("close")
+                    || ident.contains("close") {
+                    return Self.perform(node, kAXPressAction)
+                }
+            }
+            guard depth < 2 else { continue }
+            for child in Self.children(of: node) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return false
+    }
+
+    /// Shallow BFS for the first `AXTabGroup` in `window` with more than one tab.
+    private func findMultiTabGroup(in window: AXUIElement) -> (AXUIElement, [AXUIElement])? {
+        var reader = AXWalkReader(deadline: Date().addingTimeInterval(AXTimeouts.dialogButtonSearch))
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        while !queue.isEmpty, visited < 300, !reader.timedOut, !reader.outOfTime {
+            let (node, depth) = queue.removeFirst()
+            visited += 1
+            AXUIElementSetMessagingTimeout(node, AXTimeouts.walkRead)
+            let role = reader.string(node, kAXRoleAttribute)
+            if role == kAXTabGroupRole {
+                var tabs: [AXUIElement] = []
+                if let attrTabs = reader.copy(node, kAXTabsAttribute) as? [AXUIElement], !attrTabs.isEmpty {
+                    tabs = attrTabs
+                } else {
+                    for child in reader.children(node) {
+                        AXUIElementSetMessagingTimeout(child, AXTimeouts.walkRead)
+                        let childRole = reader.string(child, kAXRoleAttribute)
+                        if childRole == kAXRadioButtonRole || childRole == "AXTab" {
+                            tabs.append(child)
+                        }
+                    }
+                }
+                if tabs.count > 1 {
+                    return (node, tabs)
+                }
+            }
+            guard depth < 6 else { continue }
+            for child in reader.children(node) {
+                queue.append((child, depth + 1))
+            }
+        }
+        return nil
     }
 
     /// An attribute whose value is another element (a window's close button,

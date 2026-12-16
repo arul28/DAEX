@@ -309,6 +309,30 @@ class Host {
     }
     if (!Engine::serves(op)) fail(code::kUnknownOp, "Unknown Windows screen operation.");
     const auto lane = req["laneId"].str();
+    // O-09: if the child pipe dropped asynchronously, reap the dead private
+    // holder state before routing so subsequent requests never hang or see a
+    // phantom holder.
+    if (childDisconnected_ && !holder_.empty()) {
+      const std::string lostHolder = holder_;
+      const int discReason = lastDisconnectReason_.load();
+      const int extReason = lastExtendedDisconnectReason_.load();
+      reapDisconnectedPrivate();
+      refreshStatus();
+      if (op == "display.destroy" && lane == lostHolder) {
+        return Json::Object{{"destroyed", true}, {"releasedWindows", 0}, {"quitApps", Json::array()},
+                            {"appsLeftOpen", Json::array()}, {"disconnectReason", discReason},
+                            {"extendedDisconnectReason", extReason}};
+      }
+      if (!lane.empty() && lane == lostHolder && op != "display.create") {
+        throw DriverError{
+            code::kNoDisplay,
+            "The private Windows screen disconnected (RDP reason " + std::to_string(discReason) + "/" +
+                std::to_string(extReason) + "). Start it again.",
+            Json::Object{{"laneId", lostHolder}, {"disconnectReason", discReason},
+                         {"extendedDisconnectReason", extReason}},
+        };
+      }
+    }
     if (op == "display.create") {
       requireString(req, "laneId");
       const auto mode = req["seatMode"].str("private");
@@ -324,6 +348,7 @@ class Host {
         throw DriverError{code::kHeld, "Another lane holds the private Windows screen. Ask the user to take over or use the main desktop.",
                           Json::Object{{"holderLaneId", holder_}}};
       }
+      if (holder_.empty() && childId_) stopPrivate();
       if (holder_.empty()) startPrivate(req);
       // The child cannot know the ADE home (its launch args are fixed); give it
       // a stable per-lane directory for lane-private browser profiles.
@@ -755,8 +780,11 @@ class Host {
 
   void startChildReader() {
     childDisconnected_ = false;
+    lastDisconnectReason_ = 0;
+    lastExtendedDisconnectReason_ = 0;
     childReadRun_ = true;
-    childReader_ = std::thread([this] {
+    const std::string readerLane = holder_;
+    childReader_ = std::thread([this, readerLane] {
       try {
       while (childReadRun_ && !stopping_) {
         std::string line; bool disconnected = false;
@@ -774,9 +802,72 @@ class Host {
       }
       } catch (const DriverError& e) { logLine(e.message); }
       catch (const std::exception& e) { logLine(e.what()); }
+      const bool unplanned = childReadRun_.load() && !stopping_.load();
+      const int discReason = rdp_.disconnectReason();
+      const int extReason = rdp_.extendedDisconnectReason();
+      lastDisconnectReason_ = discReason;
+      lastExtendedDisconnectReason_ = extReason;
       childDisconnected_ = true;
+      privateActive_ = false;
+      recording_ = false;
       childReplyReady_.notify_all();
+      if (unplanned && !readerLane.empty()) {
+        // Never acquire requestMutex_ here (stopPrivate joins childReader_
+        // while holding it). Update cached status under statusMutex_ and emit
+        // display-destroyed so the Node client cancels pending lane requests
+        // immediately instead of timing out after 20s (O-09).
+        {
+          std::lock_guard<std::mutex> lock(statusMutex_);
+          if (cachedStatus_["holderLaneId"].str() == readerLane) {
+            cachedStatus_["holderLaneId"] = Json();
+            cachedStatus_["heldByLaneName"] = Json();
+            cachedStatus_["state"] = "unavailable";
+            cachedStatus_["disconnectReason"] = discReason;
+            cachedStatus_["extendedDisconnectReason"] = extReason;
+          }
+          Json remaining = Json::array();
+          for (const auto& id : cachedLanes_.items()) {
+            if (id.str() != readerLane) remaining.push(id);
+          }
+          cachedLanes_ = std::move(remaining);
+        }
+        logLine("private screen child pipe dropped for lane=" + readerLane +
+                " rdpDisconnectReason=" + std::to_string(discReason) +
+                " extended=" + std::to_string(extReason));
+        output_.write(eventLine("display-destroyed", Json::Object{
+            {"laneId", readerLane},
+            {"reason", "terminated"},
+            {"disconnectReason", discReason},
+            {"extendedDisconnectReason", extReason},
+        }));
+      }
     });
+  }
+
+  void reapDisconnectedPrivate() {
+    logLine("reap: cleaning up disconnected private holder=" + holder_);
+    childReadRun_ = false;
+    if (childReader_.joinable()) childReader_.join();
+    childOutput_.reset();
+    childBuffer_.clear();
+    if (toChild_ != INVALID_HANDLE_VALUE) { CloseHandle(toChild_); toChild_ = INVALID_HANDLE_VALUE; }
+    if (fromChild_ != INVALID_HANDLE_VALUE) { CloseHandle(fromChild_); fromChild_ = INVALID_HANDLE_VALUE; }
+    uiWithin([this] { rdp_.end(); ShowWindow(window_, SW_HIDE); }, 2'000, "reap: control teardown", false);
+    holder_.clear();
+    holderName_.clear();
+    activeUntil_ = 0;
+    privateActive_ = false;
+    recording_ = false;
+    childDisconnected_ = false;
+    if (childId_) {
+      cleanupSession_ = childId_;
+      if (signOutSession(childId_, nowMs() + 3'000)) {
+        owned_.forget();
+        signInStarted_ = false;
+        childId_ = 0;
+        cleanupSession_ = 0;
+      }
+    }
   }
 
   Json childRequest(const Json& req, int64_t timeout = 130'000) {
@@ -785,11 +876,24 @@ class Host {
     std::unique_lock<std::mutex> lock(childReplyMutex_);
     childReplies_[id] = std::nullopt;
     struct Pending { std::map<std::string, std::optional<Json>>& replies; std::string id; ~Pending() { replies.erase(id); } } pending{childReplies_, id};
-    if (childDisconnected_ || !childOutput_ || !childOutput_->write(req)) fail(code::kDriverUnavailable, "The private screen disconnected.");
+    auto failDisconnected = [&](const std::string& prefix) {
+      const int discReason = lastDisconnectReason_.load() ? lastDisconnectReason_.load() : rdp_.disconnectReason();
+      const int extReason = lastExtendedDisconnectReason_.load() ? lastExtendedDisconnectReason_.load() : rdp_.extendedDisconnectReason();
+      std::string message = prefix;
+      if (discReason != 0 || extReason != 0) {
+        message += " (RDP disconnect reason " + std::to_string(discReason) + "/" + std::to_string(extReason) + ")";
+      }
+      throw DriverError{
+          code::kDriverUnavailable,
+          message,
+          Json::Object{{"disconnectReason", discReason}, {"extendedDisconnectReason", extReason}},
+      };
+    };
+    if (childDisconnected_ || !childOutput_ || !childOutput_->write(req)) failDisconnected("The private screen disconnected.");
     bool answered = childReplyReady_.wait_for(lock, std::chrono::milliseconds(timeout), [&] {
       return stopping_ || childDisconnected_ || childReplies_[id].has_value();
     });
-    if (!answered || !childReplies_[id]) fail(code::kDriverUnavailable, "The private screen disconnected or did not answer.");
+    if (!answered || !childReplies_[id]) failDisconnected("The private screen disconnected or did not answer.");
     const Json reply = *childReplies_[id];
     if (!reply["ok"].asBool()) throw DriverError{reply["error"]["code"].str(code::kInternalError), reply["error"]["message"].str(), reply["error"]};
     return reply["result"];
@@ -883,6 +987,7 @@ class Host {
   std::string childBuffer_;
   std::thread childReader_;
   std::atomic<bool> childReadRun_{false}, childDisconnected_{false};
+  std::atomic<int> lastDisconnectReason_{0}, lastExtendedDisconnectReason_{0};
   std::mutex childReplyMutex_;
   std::condition_variable childReplyReady_;
   std::map<std::string, std::optional<Json>> childReplies_;

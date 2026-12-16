@@ -33,6 +33,73 @@ final class CopilotStageTests: XCTestCase {
         XCTAssertEqual(line, #"{"type":"windows","windowIds":[41,977]}"# + "\n")
     }
 
+    func testCopilotWindowsAmbiguityAndDevBundleIds() {
+        let candidates = [
+            CopilotAppCandidate(name: "Google Chrome", bundleId: "com.google.Chrome", pid: 101, aliases: ["Chrome"]),
+            CopilotAppCandidate(name: "Google Chrome", bundleId: "com.google.Chrome.canary", pid: 102, aliases: ["Chrome"]),
+            CopilotAppCandidate(name: "Visual Studio Code", bundleId: "com.microsoft.VSCode", pid: 103, aliases: ["Code"]),
+        ]
+        XCTAssertEqual(
+            CopilotWindowMatcher.match(wanted: "Chrome", candidates: candidates),
+            .ambiguous([candidates[0], candidates[1]]),
+            "multiple running/installed matches must return structured ambiguity instead of app_missing"
+        )
+        XCTAssertEqual(
+            CopilotWindowMatcher.match(wanted: "com.microsoft.VSCode", candidates: candidates),
+            .unique(candidates[2])
+        )
+        XCTAssertEqual(
+            CopilotWindowMatcher.match(wanted: "Code.app", candidates: candidates),
+            .unique(candidates[2])
+        )
+        XCTAssertEqual(CopilotWindowMatcher.match(wanted: "MissingApp", candidates: candidates), .missing)
+        XCTAssertTrue(CopilotWindowMatcher.isDaex("dev.ade.desktop"))
+        XCTAssertTrue(CopilotWindowMatcher.isDaex("dev.daex.desktop"))
+        XCTAssertTrue(CopilotWindowMatcher.isForbidden("dev.daex.notch"))
+        XCTAssertFalse(CopilotWindowMatcher.isDaex("com.apple.Safari"))
+    }
+
+    func testCopilotDrawingRingBoundsClamping() {
+        let canvas = CGSize(width: 1440, height: 900)
+        // Edge-adjacent rect: expanded ring + halo margin must stay strictly inside canvas bounds.
+        let edge = CopilotGeometry.clampRingRect(CGRect(x: 2, y: 2, width: 40, height: 24), inset: 7, margin: 10, canvasSize: canvas)
+        XCTAssertTrue(edge.visible)
+        XCTAssertTrue(edge.clipped)
+        XCTAssertEqual(edge.state, "clipped")
+        XCTAssertGreaterThanOrEqual(edge.rect.minX, 10)
+        XCTAssertGreaterThanOrEqual(edge.rect.minY, 10)
+        XCTAssertLessThanOrEqual(edge.rect.maxX, canvas.width - 10)
+        XCTAssertLessThanOrEqual(edge.rect.maxY, canvas.height - 10)
+
+        // Interior rect: unclipped.
+        let inner = CopilotGeometry.clampRingRect(CGRect(x: 300, y: 200, width: 100, height: 40), inset: 7, margin: 10, canvasSize: canvas)
+        XCTAssertTrue(inner.visible)
+        XCTAssertFalse(inner.clipped)
+        XCTAssertEqual(inner.state, "visible")
+        XCTAssertEqual(inner.rect, CGRect(x: 293, y: 193, width: 114, height: 54))
+
+        // Completely off-screen rect.
+        let off = CopilotGeometry.clampRingRect(CGRect(x: 2000, y: 2000, width: 40, height: 20), inset: 7, margin: 10, canvasSize: canvas)
+        XCTAssertFalse(off.visible)
+        XCTAssertTrue(off.clipped)
+        XCTAssertEqual(off.state, "off_screen")
+    }
+
+    func testWireParsesStrokesDragAndTypingFocusGuards() {
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"strokes","id":"s1","strokes":[[[10,20],[30,40]]],"width":4,"tone":"emerald"}"#),
+            .strokes(id: "s1", strokes: [[CGPoint(x: 10, y: 20), CGPoint(x: 30, y: 40)]], width: 4, label: nil, tone: .emerald)
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"d1","epoch":2,"op":"drag","points":[[10,20],[50,60],[90,80]]}"#),
+            .act(id: "d1", epoch: 2, .drag(points: [CGPoint(x: 10, y: 20), CGPoint(x: 50, y: 60), CGPoint(x: 90, y: 80)], modifiers: []))
+        )
+        XCTAssertEqual(
+            CopilotCommand.parse(line: #"{"type":"act","id":"t1","epoch":3,"op":"type","text":"hi","pid":4242,"windowId":77,"requireEditable":true}"#),
+            .act(id: "t1", epoch: 3, .type("hi", expectedPid: 4242, expectedWindowId: 77, requireEditable: true))
+        )
+    }
+
     /// 200 rounds: one thread posts as fast as it can, another stops the epoch
     /// at a random moment. Nothing may post after the stop returns.
     func testFuzzNothingPostsAfterAPersonTakesOver() throws {

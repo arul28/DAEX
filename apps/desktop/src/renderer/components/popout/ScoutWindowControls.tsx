@@ -1,8 +1,9 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, Monitor } from "@phosphor-icons/react";
 import type { PopoutTarget } from "../../../shared/popout";
-import type { BotId } from "../../../shared/types/bots";
+import type { BotId, BotsCallMethod } from "../../../shared/types/bots";
 import { screenControlShownMode } from "../../../shared/types/screenControl";
+import { showToast } from "../app/toast/toastStore";
 import type { BotHomeView } from "../bots/botHome";
 import { ScreenControlModes, ScreenControlPill } from "../screenControl/ScreenControlPill";
 import { SCREEN_CONTROL_NAME, SCREEN_MODE_INFO, screenControlBlockedReason, screenTone, type ScreenTone } from "../screenControl/screenControlCopy";
@@ -14,6 +15,8 @@ export type ScoutWindow = {
   /** For `ChatHostContext` around the Scout's chat pane. */
   host: ChatHost;
   screen: ScreenControlHandle;
+  /** Explicit Allow or Cancel for a pending screen control review. */
+  reviewDecision?: (decision: "allow" | "cancel") => void;
   /** Null when this Scout can use this screen; else why not. */
   blockedReason: string | null;
   tone: ScreenTone;
@@ -32,6 +35,21 @@ export function useScoutWindow(scout: { id: BotId; name: string } | null, home: 
   const screen = useScreenControl(botId, home);
   const [screenOpen, setScreenOpen] = useState(false);
   const blockedReason = screenControlBlockedReason(home, screen.state);
+  const machineTarget = home.kind === "this" && home.live ? home.target : null;
+  const machineTargetRef = useRef(machineTarget);
+  machineTargetRef.current = machineTarget;
+  const reviewDecision = useCallback((decision: "allow" | "cancel") => {
+    const to = machineTargetRef.current;
+    if (!to || !botId) return;
+    void window.ade.bots.call({ botId, method: "reviewScreenControl" as BotsCallMethod, args: { decision } }, to)
+      .catch((error: unknown) => {
+        showToast({
+          tone: "error",
+          title: decision === "allow" ? "Could not allow step" : "Could not cancel step",
+          message: error instanceof Error ? error.message : undefined,
+        });
+      });
+  }, [botId]);
   const target = useMemo<PopoutTarget | null>(() => (botId ? { kind: "scout", botId, title: name } : fallback), [botId, fallback, name]);
   const menuItems = useMemo<readonly ChatHostMenuItem[]>(() => (botId ? [{
     id: "screen-control",
@@ -44,7 +62,7 @@ export function useScoutWindow(scout: { id: BotId; name: string } | null, home: 
     onSelect: () => setScreenOpen(true),
   }] : []), [blockedReason, botId]);
   const host = useMemo<ChatHost>(() => ({ target, menuItems }), [menuItems, target]);
-  return { host, screen, blockedReason, tone: blockedReason ? "" : screenTone(screen.state), screenOpen, setScreenOpen };
+  return { host, screen, reviewDecision, blockedReason, tone: blockedReason ? "" : screenTone(screen.state), screenOpen, setScreenOpen };
 }
 
 /** The Screen pill, in a Scout's header and in its own window's header. */
@@ -60,16 +78,28 @@ export function ScoutScreenPill({ scout }: { scout: ScoutWindow }) {
   );
 }
 
-/** What the collapsed window says over the prompt while the Scout's work on the screen waits for the person. */
-function screenNotice({ screen, blockedReason }: ScoutWindow): PopoutNotice | null {
+/** What the popout window (both expanded and collapsed) says while the Scout's work on the screen waits for the person. */
+function screenNotice({ screen, reviewDecision, blockedReason }: ScoutWindow): PopoutNotice | null {
   const { state, pick } = screen;
   if (!state || blockedReason) return null;
   const mode = screenControlShownMode(state);
   const stop = { label: "Stop", run: () => pick("off") };
   if (state.problem) return { text: state.problem, actions: [{ label: "Try again", run: () => pick(mode) }] };
   // A pick says that the person is here, so it also gives the screen back.
-  if (state.phase === "takeover") return { text: "Paused. You're in control.", actions: [{ label: "Resume", run: () => pick(mode) }, stop] };
-  if (state.phase === "review") return { text: "Needs your approval on the screen", actions: [stop] };
+  if (state.phase === "takeover" || state.heldByPerson) {
+    const resumeMode = mode === "off" ? "assist" : mode;
+    return { text: "Paused. You're in control.", actions: [{ label: "Resume", run: () => pick(resumeMode) }, stop] };
+  }
+  if (state.phase === "review") {
+    const text = state.reviewLabel ? `Approve: ${state.reviewLabel}` : "Needs your approval on the screen";
+    const actions = reviewDecision
+      ? [
+          { label: "Allow", run: () => reviewDecision("allow") },
+          { label: "Cancel", run: () => reviewDecision("cancel") },
+        ]
+      : [stop];
+    return { text, actions };
+  }
   return null;
 }
 
