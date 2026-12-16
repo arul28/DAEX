@@ -118,12 +118,21 @@ export function resolveLaneDeviceDirective(args: {
   const appKind = laneId ? args.appProject ?? null : null;
   const appLine = appKind ? buildLaneAppProjectLine(appKind, args.shell) : null;
   if (!apple && !(device && android) && !appLine) return null;
-  const lines = [...(appLine ? [appLine] : []), ...(apple?.lines ?? []), ...(device && android ? android : [])];
-  // The app hint only adds to a device key, so a device-only lane keeps its
-  // key; a lane with no device yet gets `app:<kind>`, which a later bound
-  // simulator replaces (the new key re-sends the block with its udid).
+  const hasDevice = apple !== null || Boolean(device && android);
+  const lines = [
+    ...(appLine ? [appLine] : []),
+    // An app-only block replaces one that named a device, so it says plainly
+    // that none is bound now; the old device lines are conversation history.
+    ...(appLine && !hasDevice ? ["This lane has no simulator or emulator bound right now; `apple plan` picks or makes one."] : []),
+    ...(apple?.lines ?? []),
+    ...(device && android ? android : []),
+  ];
+  // A device-only lane keeps its key. The app kind joins the key, so an app
+  // detected after the device hint (or a device bound after the app hint)
+  // re-sends the block.
   const keys = [
-    apple ? apple.key : appKind ? `app:${appKind}` : null,
+    apple ? apple.key : null,
+    appKind ? `app:${appKind}` : null,
     device && android ? `android:${device.avdName.trim()}` : null,
   ].filter((key): key is string => key != null);
   return {

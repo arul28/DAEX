@@ -1416,6 +1416,9 @@ async function bundleInfoPlists(bundle: string, depth = 0): Promise<string[]> {
   return found;
 }
 
+/** Largest unzipped app the build-number restamp will write to disk. */
+const RESTAMP_MAX_EXPANDED_BYTES = 8 * 1024 ** 3;
+
 /**
  * A copy of an unsigned `.ipa` with `CFBundleVersion` set to `buildNumber` in
  * every bundle (AppDrop re-signs on the phone, so nothing is broken). macOS's
@@ -1433,6 +1436,13 @@ async function restampIpaBuildNumber(ipaPath: string, buildNumber: string): Prom
     await fs.promises.chmod(dir, 0o700).catch(() => undefined);
     const stage = path.join(dir, "stage");
     await fs.promises.mkdir(stage);
+    // The archive's own total (unzip checks each entry against it while it
+    // extracts), capped so a small, highly compressed file can't fill the disk.
+    const listing = await new Promise<string>((resolve, reject) => {
+      execFile("/usr/bin/unzip", ["-Zt", ipaPath], { timeout: 60_000, windowsHide: true }, (error, stdout) => (error ? reject(error) : resolve(String(stdout))));
+    });
+    const expanded = Number(/([\d]+) bytes uncompressed/.exec(listing)?.[1] ?? NaN);
+    if (!Number.isFinite(expanded) || expanded > RESTAMP_MAX_EXPANDED_BYTES) throw new Error("archive too large to restamp");
     await run("/usr/bin/unzip", ["-q", ipaPath, "-d", stage]);
     const payload = path.join(stage, "Payload");
     const apps = (await fs.promises.readdir(payload)).filter((name) => name.endsWith(".app"));

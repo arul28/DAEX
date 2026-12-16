@@ -67,7 +67,8 @@ export function AppleExpoPhoneBar({
           previewKeyRef.current = key;
           setSend({ kind: "idle" });
         }
-        setRunning(Boolean(newest));
+        // An app only a development build can open has nothing for Expo Go to show.
+        setRunning(Boolean(newest) && newest?.supportsExpoGo !== false);
         setProjectName(newest ? newest.appName ?? newest.projectDir.split(/[\\/]/).filter(Boolean).pop() ?? null : null);
       } catch {
         // A machine that cannot answer has nothing to send; the pane says why elsewhere.

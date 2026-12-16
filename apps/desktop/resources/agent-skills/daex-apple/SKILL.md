@@ -41,6 +41,6 @@ Use `snapshot --screenshot` for image context or `frame` for scratch. Verify the
 
 ## Devices and distribution
 
-Read `references/guide.md` before device setup, remote builds, sharing or shipping. Selection alone never authorizes upload. `apple devices --physical` and `apple run --on my-iphone` require the chosen trusted phone. `expo preview --phone` creates a temporary relay. Use the mobile card and keep the link out of chat.
+Read `references/guide.md` before device setup, remote builds, sharing or shipping. Choosing a device or team alone never authorizes upload; a pick on the plan card does (see above). `apple devices --physical` and `apple run --on my-iphone` require the chosen trusted phone. `expo preview --phone` creates a temporary relay. Use the mobile card and keep the link out of chat.
 
-Explain `apple share --dry-run` and warnings before upload. Anyone with the link can install. Cloud builds send the source. A sleeping Cloud Mac bills once awake. Check its rate first. Use `apple share crashes` and preview `apple share revoke` with `--dry-run`. For TestFlight read **daex-asc**, confirm build and upload, then use `apple release` or `apple release --machine cloud` with the default vault team. Wait for every ship requirement.
+Explain `apple share --dry-run` and warnings before upload. Anyone with the link can install. Cloud builds send the source. A sleeping Cloud Mac bills once awake. Check its rate first. Use `apple share crashes` and preview `apple share revoke` with `--dry-run`. For TestFlight read **daex-asc**. Without a plan-card pick, confirm build and upload first. Then use `apple release` or `apple release --machine cloud` with the default vault team. Wait for every ship requirement.

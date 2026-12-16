@@ -72217,10 +72217,10 @@ export function createAgentChatService(args: {
         // leaves the delivered content fully explained by the reads that did
         // answer, so the hint is revoked.
         const deliveredLaneDeviceKey = managed.deliveredDirectiveKeys.laneDevices ?? null;
-        const deliveredHadApple = deliveredLaneDeviceKey != null
-          && !deliveredLaneDeviceKey.startsWith("android:");
-        const deliveredHadAndroid = deliveredLaneDeviceKey != null
-          && (deliveredLaneDeviceKey.startsWith("android:") || deliveredLaneDeviceKey.includes("|android:"));
+        // Key parts: the Apple device's own key, `app:<kind>`, `android:<avd>`.
+        const deliveredParts = deliveredLaneDeviceKey?.split("|") ?? [];
+        const deliveredHadApple = deliveredParts.some((part) => !part.startsWith("android:") && !part.startsWith("app:"));
+        const deliveredHadAndroid = deliveredParts.some((part) => part.startsWith("android:"));
         if (
           deliveredLaneDeviceKey != null
           && !(deliveredHadApple && laneAppleLookupFailed)

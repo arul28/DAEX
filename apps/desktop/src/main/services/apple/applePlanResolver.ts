@@ -58,6 +58,7 @@ import { appIconCheck } from "./appleReleasePreflight";
 import { readJsonOrNull } from "../expo/expoProjectDetect";
 import { APPLE_WORKSPACE_ESCAPE_MESSAGE, applePlanWorkspace, appleWorkspacePath, isNetworkPath, resolveAppleNamedFolder } from "./appleWorkspace";
 import type { ApplePlanPrefsStore } from "./applePlanPrefs";
+import { EXPO_NODE_REQUIREMENT } from "../expo/expoNodeRuntime";
 
 const execFileAsync = promisify(execFile);
 
@@ -876,11 +877,16 @@ function resolveFreeFallbackId(intent: MobilePlanIntent, options: readonly Mobil
  * usable while it can't be checked or the app's Expo version doesn't fit.
  */
 
+/** This Mac is short on memory, so a simulator build there should be the person's choice. */
+function hostMemoryTight(host: MobilePlanFacts["host"]): boolean {
+  return host.memoryStress === "warn" || host.memoryStress === "critical";
+}
+
 const EXPO_PHONE_PREVIEW_STEP = "Start the phone preview and confirm it's ready";
 
 function expoGoPhoneStepLabel(signIn: boolean, username: string | null): string {
   if (signIn) {
-    return "Expo isn't signed in on this computer, and Expo Go on a real iPhone needs it. First run `npx expo login --browser` in the app folder: the person finishes in the browser and signs in to Expo Go on the iPhone with the same account. Then start the phone preview and confirm it's ready";
+    return `Expo isn't signed in on this computer, and Expo Go on a real iPhone needs it. First run \`npx expo login --browser\` in the app folder, with Node ${EXPO_NODE_REQUIREMENT} first on PATH: the person finishes in the browser and signs in to Expo Go on the iPhone with the same account. Then start the phone preview and confirm it's ready`;
   }
   return username ? `${EXPO_PHONE_PREVIEW_STEP}. Expo Go on the iPhone must be signed in as ${username}` : EXPO_PHONE_PREVIEW_STEP;
 }
@@ -1417,7 +1423,9 @@ export function resolveMobilePlan(input: {
 
       if (isSavedFreeTarget(savedPref.value, facts.fleet.peers)) {
         const freeOptions = available.filter((o) => o.cost.kind === "free" && !o.cost.requiresSpendConsent);
-        if (freeOptions.length === 1 && freeOptions[0]!.id !== "expo-go-phone") {
+        // A lone free fallback runs on its own, but not onto this Mac while
+        // it is low on memory.
+        if (freeOptions.length === 1 && freeOptions[0]!.id !== "expo-go-phone" && !(freeOptions[0]!.id === "local-mac" && hostMemoryTight(facts.host))) {
           const fallbackFree = freeOptions[0]!;
           return finalize({
             mode: "auto",
@@ -1432,7 +1440,7 @@ export function resolveMobilePlan(input: {
         // Multiple free Macs or ONLY paid Cloud options left -> NEVER auto-spend; ask cleanly!
         return finalize({
           mode: "ask",
-          why: freeOptions.length > 1
+          why: freeOptions.length > 1 || freeOptions[0]?.id === "local-mac"
             ? `${missingName} is offline — pick another Mac to use.`
             : `${missingName} is offline. Use ${BRAND.CLOUD_NAME} credits instead?`,
           options,
@@ -1447,8 +1455,7 @@ export function resolveMobilePlan(input: {
     const readyFreeMacs = available.filter((o) => o.id === "local-mac" || o.id.startsWith("peer-mac:"));
     // This Mac is the obvious pick only while it has room: under memory
     // pressure a simulator build makes it worse, so the person chooses.
-    const localTight = facts.host.memoryStress === "warn" || facts.host.memoryStress === "critical";
-    if (localReady && localTight) {
+    if (localReady && hostMemoryTight(facts.host)) {
       return finalize({
         mode: "ask",
         why: `${facts.host.machineName || "This Mac"} is low on memory. Choose where to run your app.`,

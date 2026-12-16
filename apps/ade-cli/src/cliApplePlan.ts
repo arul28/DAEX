@@ -370,7 +370,8 @@ export function formatApplePlanText(raw: unknown): string {
     for (const caveat of chosenOption.caveats) {
       lines.push(`Note: ${caveat}`);
     }
-    if (plan.chosen?.source === "saved-pref") {
+    if (plan.chosen?.source === "saved-pref" || plan.chosen?.source === "auto") {
+      // Rerunning the same --ask command picks the same option again.
       lines.push(`If the person asks to change it, run this plan again with --change --ask.`);
     }
   } else if ((plan.options ?? []).length > 0) {
