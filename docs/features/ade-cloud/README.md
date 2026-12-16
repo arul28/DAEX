@@ -1459,7 +1459,8 @@ the only caller of `inference.trygravity.ai`.
   `free_models_fallback_account_daily_usd` (default $3) of model cost. A call on
   DAEX's own key takes its real cost; a call on Gravity takes
   `free_models_gravity_weight_pct` (default 10) percent of what its tokens would
-  have cost at `GRAVITY_PRICES`. At 0% every model stops until midnight UTC (a
+  have cost at `GRAVITY_PRICES` (an answer stopped before its usage, by its
+  request's size). At 0% every model stops until midnight UTC (a
   403, "You've used today's DAEX Free Models"), and the chat offers another
   model. The account state carries `usage` (`leftPercent`, `resetsAt`); money
   never leaves the server. Shown on the picker's Free page and as a second bar

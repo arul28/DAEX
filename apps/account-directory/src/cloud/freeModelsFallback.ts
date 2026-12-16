@@ -6,8 +6,8 @@ import { ALL, type GravityEnv } from "./gravity";
 import { utcDay } from "./plans";
 import { heldUnder, isCloudSettingValue, readCloudSettings, type CloudSettingValue, type CloudSettings } from "./settings";
 import { logCloud, readTimeSetting, reportCloudFailure, writeSetting } from "./store";
-import { fallbackStream, readRefusal, relayHeaders, relayPlain, tokenCount, type UpstreamRefusal } from "./freeModelsStream";
-import { attachmentSize, imagesOnly, textOnly, withAttachmentNotes } from "./freeModelsContent";
+import { fallbackAnswerReader, readRefusal, relayHeaders, relayPlain, tokenCount, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
+import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttachmentNotes } from "./freeModelsContent";
 
 /**
  * DAEX Free Models on DAEX's own key: OpenRouter's OpenAI-compatible API
@@ -74,9 +74,7 @@ const FALLBACK_BASE = "https://openrouter.ai/api/v1";
 const FALLBACK_MAX_REQUEST_BYTES = 1024 * 1024;
 /** The same for a model that reads images here: a chat sends its earlier screenshots again with each call. */
 const OWN_KEY_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
-/** For a call's estimate: bytes of text a token takes at least (English and code take about four), tokens one image takes, and the tokens of a usual answer. */
-const BYTES_PER_TOKEN = 3;
-const IMAGE_TOKENS = 1_600;
+/** For a call's estimate: the tokens of a usual answer. */
 const USUAL_ANSWER_TOKENS = 8_000;
 /**
  * A chat the fallback served stays on it this long from the start of its
@@ -266,8 +264,7 @@ function fallbackRequest(
   const json = JSON.stringify(out);
   const bytes = new TextEncoder().encode(json).byteLength;
   if (bytes > (how.images ? OWN_KEY_MAX_REQUEST_BYTES : FALLBACK_MAX_REQUEST_BYTES)) return null;
-  const attached = attachmentSize(messages);
-  return { json, inputTokens: Math.ceil((bytes - attached.bytes) / BYTES_PER_TOKEN) + attached.count * IMAGE_TOKENS, stream, maxTokens };
+  return { json, inputTokens: estimatedInputTokens(bytes, messages), stream, maxTokens };
 }
 
 /** The fallback's chat completions endpoint and headers. */
@@ -467,7 +464,7 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     if (usage) await call.recordTokens(usage);
   })());
   const { headers, streams } = relayHeaders(answer);
-  if (streams) return { kind: "answer", response: new Response(fallbackStream(answer.body!, ended), { status: answer.status, headers }) };
+  if (streams) return { kind: "answer", response: new Response(watchedStream(answer.body!, fallbackAnswerReader(), (read) => ended(read.usage, read.textBytes)), { status: answer.status, headers }) };
   let text: string;
   try {
     text = await answer.text();

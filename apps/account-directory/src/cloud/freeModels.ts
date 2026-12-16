@@ -50,8 +50,8 @@ import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, type FreeModel
 import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
 import { barEmpty, chargeGravityCall, readFreeModelsBar, usageOfBar } from "./freeModelsBar";
 import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, servedOnOwnKey, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
-import { fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
-import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageWatcher, type UpstreamRefusal } from "./freeModelsStream";
+import { estimatedInputTokens, fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
+import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageReader, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
 import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
@@ -206,6 +206,8 @@ const SLOWED_MESSAGE = "DAEX Free Models are slowed because no ad was asked for 
 const ACCOUNT_MINUTE_MESSAGE = "DAEX Free Models are at this account's limit for the minute.";
 /** The account's daily bar is used up. Apps show the reset in the person's own time beside it. */
 const DAY_USED_MESSAGE = "You've used today's DAEX Free Models. They come back at midnight UTC.";
+/** The account's day at Gravity is used, and its calls there may not run on DAEX's key. Its bar may have room for the other models. */
+const GRAVITY_DAY_USED_MESSAGE = "You've reached today's limit for DeepSeek and GLM in DAEX Free Models. It resets at midnight UTC.";
 /** Every account's minute together (`free_models_all`). */
 const BUSY_MESSAGE = "DAEX Free Models are busy.";
 
@@ -575,7 +577,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     if (ownKeyFull) return noRoom();
     return (await fallbackLimitsForCall())
       ? refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" })
-      : refuse("free_models_limit", DAY_USED_MESSAGE, undefined, { scope: "gravity_daily" });
+      : refuse("free_models_limit", GRAVITY_DAY_USED_MESSAGE, undefined, { scope: "gravity_daily" });
   }
   await countCall();
 
@@ -642,12 +644,20 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     return upstreamRefusal(refused, model, refuse, note, "gravity");
   }
 
+  const charge = (usage: Record<string, unknown>) =>
+    keep(chargeGravityCall(env, userId, model.alias, usage, settings, Date.now(), (work) => { void keep(work); }));
   const record = (usage: Record<string, unknown>, answeredModel: unknown) => Promise.all([
     keep(recordUsage(env, userId, chatId, typeof answeredModel === "string" ? answeredModel.slice(0, 120) : gravityModel, usage, Date.now())),
-    keep(chargeGravityCall(env, userId, model.alias, usage, settings, Date.now(), (work) => { void keep(work); })),
+    charge(usage),
   ]);
   const { headers, streams } = relayHeaders(upstream);
-  if (streams) return new Response(upstream.body!.pipeThrough(usageWatcher(record)), { status: upstream.status, headers });
+  if (streams) {
+    // An answer stopped before its usage still takes its request off the bar, by the request's size.
+    const watched = watchedStream(upstream.body!, usageReader(), (found) => (found
+      ? record(found.usage, found.model)
+      : charge({ prompt_tokens: estimatedInputTokens(JSON.stringify(outgoing).length, outgoing.messages) })));
+    return new Response(watched, { status: upstream.status, headers });
+  }
   const relayed = relayPlain(await upstream.text(), upstream.status, headers);
   if (relayed.usage) await record(relayed.usage, relayed.model);
   return relayed.response;

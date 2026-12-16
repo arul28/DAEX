@@ -36,9 +36,19 @@ export function imagesOnly(messages: unknown): boolean {
 }
 
 /** The attachments among the messages: how many, and the bytes they take (base64 is ASCII: a character is a byte). */
-export function attachmentSize(messages: unknown): { count: number; bytes: number } {
+function attachmentSize(messages: unknown): { count: number; bytes: number } {
   const attached = (Array.isArray(messages) ? messages : []).flatMap((message) => (partsOf(message) ?? []).filter(isAttachmentPart));
   return { count: attached.length, bytes: attached.reduce<number>((sum, part) => sum + JSON.stringify(part).length, 0) };
+}
+
+/** For a call whose tokens nobody counted: bytes of text a token takes at least (English and code take about four), and the tokens one image takes. */
+export const BYTES_PER_TOKEN = 3;
+const IMAGE_TOKENS = 1_600;
+
+/** The tokens a request of `bytes`, with these messages in it, takes at most. */
+export function estimatedInputTokens(bytes: number, messages: unknown): number {
+  const attached = attachmentSize(messages);
+  return Math.ceil((bytes - attached.bytes) / BYTES_PER_TOKEN) + attached.count * IMAGE_TOKENS;
 }
 
 /** What an attachment part is, for the note that stands in for it. */

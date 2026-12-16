@@ -12284,6 +12284,13 @@ describe("ADE Free Models", () => {
         { user_id: "*", micros: 0, gravity_micros: 75_300 }, { user_id: OWNER, micros: 0, gravity_micros: 75_300 },
       ]);
       expect(await bar()).toBe(93);
+      // Stopped before its usage: its request still counts, 30,000 characters as 10,000 tokens at $0.15 and a tenth of that.
+      upstream = () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n')) }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      const reader = (await chat({ messages: [{ role: "user", content: "x".repeat(30_000) }] })).body!.getReader();
+      await reader.read();
+      await reader.cancel();
+      const charged = Number(harness.row("select gravity_micros from cloud_free_model_spend where user_id = ?", OWNER).gravity_micros) - 75_300;
+      expect([charged >= 150, charged < 200]).toEqual([true, true]);
     });
 
     it("at 0% every model stops on both upstreams until midnight UTC", async () => {
