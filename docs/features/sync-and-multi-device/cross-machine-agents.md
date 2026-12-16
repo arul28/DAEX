@@ -275,7 +275,12 @@ actions and anything machine-wide. The account pairing is the trust boundary.
 - **Identity.** Each request carries a `remoteCaller` claim; the target binds it
   to the authenticated paired device as `remote:<device>:<chat>`
   (`foreignCallerSessionId`). A local process claiming `ade-agent-remote` without
-  a paired peer is refused.
+  a paired peer is refused. `<device>` is the caller's pairing id, which the
+  account directory does not list. So `daex chat message
+  $ADE_PARENT_CHAT_SESSION_ID` in a child here asks the brain for the machine
+  key the caller stamped when it called (`chats.foreignMachine`, local callers
+  only) and sends the chat there (`routedFromForeignChatId`). An explicit
+  `--machine` must name that same machine or the command is refused.
 - **Children and wakes.** A remote caller may parent a child only to itself. The
   brain's `externalChats` registry remembers the parent's machine and level.
   Completions go through `crossScopeChats.ts` and a durable outbox, over
