@@ -1100,7 +1100,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
 
     async press(args: MacDesktopPressArgs): Promise<MacDesktopInputResult> {
       const laneId = args.laneId.trim();
-      if (deps.platform !== "win32" && (args.modifiers ?? []).includes("win")) {
+      if (deps.platform !== "win32" && deps.platform !== "linux" && (args.modifiers ?? []).includes("win")) {
         throw new Error("A Mac has no Windows key. Use --cmd, --ctrl, --alt or --shift.");
       }
       // On the Windows main desktop a key is posted in the background first,

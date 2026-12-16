@@ -1,0 +1,192 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// The viewer's "…" menu.
+struct MachineDesktopActionsMenu: View {
+  let name: String
+  let isPrivate: Bool
+  let sending: Bool
+  /// Nil hides the action: no control, or the computer takes no file.
+  let onSendFile: (() -> Void)?
+  let onOpen: (String) -> Void
+  let onStop: () -> Void
+
+  var body: some View {
+    ADEMenu {
+      if isPrivate {
+        Section("Open on \(name)") {
+          Button("Browser", systemImage: "globe") { onOpen("browser") }
+          Button("Terminal", systemImage: "terminal") { onOpen("terminal") }
+          Button("Files", systemImage: "folder") { onOpen("files") }
+        }
+        if let onSendFile {
+          Button("Send a file", systemImage: "square.and.arrow.up", action: onSendFile)
+            .disabled(sending)
+        }
+        Button("Stop desktop", systemImage: "stop.circle", role: .destructive, action: onStop)
+      } else {
+        Button("Stop sharing", systemImage: "stop.circle", role: .destructive, action: onStop)
+      }
+    } label: {
+      Image(systemName: "ellipsis").frame(minWidth: 26, minHeight: 28)
+    }
+    .accessibilityLabel("Desktop actions")
+  }
+}
+
+extension View {
+  /// The picker and the question before a send. `route` is read again at each
+  /// step, because control can end while either one is open.
+  func machineDesktopFileSend(_ send: MachineDesktopFileSend, computer: String,
+                              route: @escaping () -> MachineDesktopFileRoute?) -> some View {
+    modifier(MachineDesktopFileSendFlow(send: send, computer: computer, route: route))
+  }
+}
+
+private struct MachineDesktopFileSendFlow: ViewModifier {
+  @ObservedObject var send: MachineDesktopFileSend
+  let computer: String
+  let route: () -> MachineDesktopFileRoute?
+
+  func body(content: Content) -> some View {
+    content
+      .fileImporter(isPresented: $send.picking, allowedContentTypes: [.data], allowsMultipleSelection: false) {
+        send.choose($0, route: route())
+      }
+      .alert(
+        send.candidate.map { "Send “\($0.name)” to \(computer)?" } ?? "",
+        isPresented: Binding { send.candidate != nil } set: { if !$0 { send.candidate = nil } },
+        presenting: send.candidate
+      ) { file in
+        Button("Send file") { send.confirm(file, route: route()) }
+        Button("Cancel", role: .cancel) {}
+      } message: { file in
+        Text(detail(file))
+      }
+  }
+
+  private func detail(_ file: MachineDesktopPickedFile) -> String {
+    let place = "Saves in \(route()?.limits.folder ?? "\(Brand.name) Inbox") on the computer."
+    guard let size = file.size else { return place }
+    return "\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)). \(place)"
+  }
+}
+
+/// How the send goes, in the viewer's message place.
+struct MachineDesktopFileStatus: View {
+  let status: MachineDesktopFileSend.Status
+  let onCancel: () -> Void
+  let onDismiss: () -> Void
+
+  var body: some View {
+    Group {
+      switch status {
+      case .sending(let name, let fraction):
+        HStack(spacing: 12) {
+          VStack(alignment: .leading, spacing: 6) {
+            line("Sending \(name)")
+            ProgressView(value: fraction).accessibilityLabel("Sending \(name)")
+          }
+          Button("Cancel", action: onCancel).fontWeight(.medium)
+        }
+      case .saving(let name):
+        HStack(spacing: 12) {
+          line("Saving \(name)")
+          ProgressView()
+        }
+      case .saved(let name, let path):
+        Button(action: onDismiss) {
+          VStack(alignment: .leading, spacing: 3) {
+            line("Saved \(name)")
+            Text(path).font(.footnote).foregroundStyle(.secondary).lineLimit(3).truncationMode(.middle)
+          }
+        }
+        .accessibilityHint("Dismisses this message")
+      case .failed(let message):
+        Button(action: onDismiss) { Text(message) }
+          .accessibilityHint("Dismisses this message")
+      }
+    }
+    .font(.callout)
+    .multilineTextAlignment(.leading)
+    .padding(12)
+    .background(.regularMaterial, in: .rect(cornerRadius: 14))
+    .frame(maxWidth: 420)
+  }
+
+  private func line(_ text: String) -> some View {
+    Text(text).lineLimit(1).truncationMode(.middle)
+  }
+}
+
+#if DEBUG
+/// The real menu, question and messages over a drawn desktop, for proof:
+///
+///     -adePreviewScreen duo-desktop-send            tap "…", then "Send a file"
+///     -adePreviewScreen duo-desktop-send-confirm    the question, already open
+///     -adePreviewScreen duo-desktop-send-progress
+///     -adePreviewScreen duo-desktop-send-saved
+///     -adePreviewScreen duo-desktop-send-failed
+///
+/// It has no route and a sample file, so it opens no picker and sends nothing.
+enum MachineDesktopFileSendPreviews {
+  @MainActor
+  static func view(named name: String) -> AnyView? {
+    let file = "Meeting notes.pdf"
+    switch name {
+    case "duo-desktop-send": return host()
+    case "duo-desktop-send-confirm": return host(asks: true)
+    case "duo-desktop-send-progress": return host(.sending(name: file, fraction: 0.45))
+    case "duo-desktop-send-saved":
+      return host(.saved(name: "Meeting notes (1).pdf", path: "/Users/sam/DAEX Inbox/Meeting notes (1).pdf"))
+    case "duo-desktop-send-failed": return host(.failed("Control ended, so “\(file)” was not sent."))
+    default: return nil
+    }
+  }
+
+  @MainActor
+  private static func host(_ status: MachineDesktopFileSend.Status? = nil, asks: Bool = false) -> AnyView {
+    // The address is never opened.
+    let sample = MachineDesktopPickedFile(url: URL(fileURLWithPath: "/dev/null"), name: "Meeting notes.pdf", size: 1_240_000)
+    return AnyView(MachineDesktopFileSendPreviewHost(
+      send: MachineDesktopFileSend(sample: sample, status: status), asks: asks
+    ))
+  }
+}
+
+private struct MachineDesktopFileSendPreviewHost: View {
+  @StateObject private var send: MachineDesktopFileSend
+  let asks: Bool
+
+  init(send: @autoclosure @escaping () -> MachineDesktopFileSend, asks: Bool) {
+    _send = StateObject(wrappedValue: send())
+    self.asks = asks
+  }
+
+  var body: some View {
+    ZStack(alignment: .topTrailing) {
+      Color.black.ignoresSafeArea()
+      MacDesktopPreviewPicture(heading: "Private desktop")
+        .aspectRatio(16 / 10, contentMode: .fit)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      HStack(spacing: 8) {
+        Button("Stop control") {}
+        MachineDesktopActionsMenu(
+          name: "MacBook", isPrivate: true, sending: send.isSending, onSendFile: { send.pick() },
+          onOpen: { _ in }, onStop: {}
+        )
+      }
+      .buttonStyle(.glass)
+      .padding(10)
+      if let status = send.status {
+        MachineDesktopFileStatus(status: status, onCancel: {}, onDismiss: { send.dismissStatus() })
+          .frame(maxWidth: .infinity, alignment: .center)
+          .padding(.top, 68)
+      }
+    }
+    .preferredColorScheme(.dark)
+    .machineDesktopFileSend(send, computer: "MacBook", route: { nil })
+    .onAppear { if asks { send.pick() } }
+  }
+}
+#endif

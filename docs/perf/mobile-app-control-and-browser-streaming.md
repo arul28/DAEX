@@ -143,3 +143,31 @@ Note: `primaryWireKbps2ndHalf` in deterministic runs includes competing 500 ms c
 3. **Browser `watchTabForRemote` `maxWidth` & `fps` lease downgrade (Resolved):** Per-owner subscription tracking in `builtInBrowserPreviewStream.ts` and rolling 6 s demand buckets in `builtInBrowserTabCapabilities.ts` now upgrade `maxWidth` immediately and downgrade both `maxWidth` and `fps` automatically. Note that `BUILT_IN_BROWSER_PREVIEW_MAX_WIDTH_LIMIT` remains `1_280` (so requests like `1_440` clamp to `1_280`).
 4. **Fairness vs. single-lane p50 on slow 10 Hz grids:** Enforcing strict round-robin turn-taking and a `120 ms` target queue eliminated 31x lane starvation (`0.03 -> 1.00`) and cut peak socket queue by `58-75%`, at the cost of `+59-70 ms` median latency on synthetic 10 Hz 4-lane grids because every lane's waiting frame ages ~50 ms between 10 Hz captures while waiting its fair turn (on realistic 60 Hz CDP capture, frame age is ~8 ms).
 5. **No dynamic JPEG quality/resolution scaling on App Control:** `APP_CONTROL_SCREENCAST_PARAMS` (`appControlLaneController.ts`) is fixed at `quality: 78`, `1600x1000` (78-160+ KiB/frame). On 3G (`400 kbps`), a single 78 KiB frame takes `1.6 s` on the wire regardless of host pacing; adaptive CDP screencast quality/maxWidth when all viewers are constrained is a separate upstream coordination item.
+
+## Windows private desktop encoder
+
+On December 16, 2026, a Windows MSVC harness drove the production Media
+Foundation encoder with 1280×720 frames at nominal 30 fps. Each run supplied
+180 frames at the default 2,211 kbps, 180 under a cap and 180 after removing
+it. Frame rates below use the input timestamps. They measure encoder admission
+on synthetic scrolling and noisy scenes, excluding network and display time.
+
+| Cap (kbps) | Scene | Encoded size | Mean kbps under cap | Mean fps under cap | Last 3 s fps |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 450 | Scrolling | 640×360 | 341 | 17.3 | 30.0 |
+| 450 | Noisy | 640×360 | 452 | 6.7 | 12.0 |
+| 800 | Scrolling | 640×360 | 674 | 20.8 | 24.3 |
+| 800 | Noisy | 640×360 | 672 | 21.8 | 30.0 |
+| 1,200 | Scrolling | 1280×720 | 967 | 17.0 | 30.0 |
+| 1,200 | Noisy | 1280×720 | 1,217 | 11.2 | 9.3 |
+
+The driver admits fewer frames when encoded bytes exceed the budget. Below
+half the default bitrate it also halves each encoded dimension on desktops
+at least 960×600. It returns to full size at two thirds or on reset. Input
+coordinates and the recording retain the original dimensions. The trade-off
+is softer text and lower frame rates while a link is constrained, particularly
+on high-motion scenes. Forced keyframes can briefly exceed the target.
+
+All six saved Annex B streams decoded with FFmpeg in error-stop mode. Frame
+dimensions from ffprobe confirmed the expected size changes and restoration.
+All six uncapped recovery phases admitted 30 fps.

@@ -21,10 +21,55 @@ macOS creates a virtual display. Linux starts a headless Xvfb session.
 Windows requires a configured private desktop seat and can use only one at
 a time. A busy seat never falls back to the owner's desktop.
 
+The iPhone offers **Fit** by default when the host advertises
+`capabilities.private.fitSupported`. The viewer measures the space for the
+picture beside the controls. It sends `resolution: "fit"` and a `fit` object
+with even integer dimensions, 960–1920 wide and 600–1440 high. These are
+virtual display points on macOS and pixels on Windows and Linux. The viewer
+uses the returned display dimensions for input. Turning or folding the phone
+changes the viewer layout and keeps the session and its apps at their original size.
+
+Older hosts use 1080p or 1440p. If Fit becomes unavailable at launch,
+choose a preset from the resolution menu and try again. Windows offers Fit only after
+the user sets up unattended private desktop access at the PC. On Linux the
+phone asks before installing missing packages. If setup needs local input,
+the user can copy the suggested command and run it at the computer.
+
 Each input needs the current connection and controller lease. A private Mac
 desktop accepts separate mouse-down and mouse-up events for a live drag.
 Other machine desktops use a complete drag gesture on release. Losing the
 lease releases a held button.
+
+### Send text or a file
+
+**Send text** in the trackpad shortcut row opens an editor. Paste or enter up
+to 4,000 UTF-8 bytes, check the focused field on the computer, then tap **Send**.
+On Windows, longer text can take several seconds to type.
+
+To send a file, take control, open **Desktop actions**, tap **Send a file**,
+choose the file in Files and confirm the computer and filename. The confirmation
+shows the size when Files provides it. If the last reply goes missing, check the
+computer's inbox before trying again.
+
+
+The owner's paired iPhone or iPad app can send one file at a time, up to 8 MiB,
+to a private desktop it controls. `capabilities.private.sendFile` advertises it.
+Browsers, lane-share guests and physical sessions are refused.
+
+- The file goes to `DAEX Inbox` in the home folder of the user who runs the
+  brain. The phone sends a name, never a path. The last reply has the full path.
+- The folder is not in Downloads: macOS holds `open()` there until a person at
+  the Mac answers a privacy prompt.
+- The phone sends 64 KiB chunks in order (`fileBegin`, `fileChunk`,
+  `fileCancel`), one at a time, so input and video keep moving. The host checks
+  the lease on each chunk and again just before the file appears.
+- The bytes stay in memory until the last chunk. A closed socket, lost control or
+  a stopped desktop drops them and leaves nothing on disk.
+- A save never replaces a file and never follows a link. A taken name gets
+  ` (1)`. DAEX never opens the file.
+- The file gets the system's downloaded mark (macOS quarantine, Windows
+  `Zone.Identifier`) before it appears. If the mark fails, nothing is saved.
+  Linux has no such mark.
 
 ## The computer's own screen
 
@@ -95,6 +140,7 @@ Mac helper from before this mode is refused at its first reply.
 ## Tests
 
 - `machineDesktopHost.test.ts`: callers, private seats, leases.
+- `machineDesktopFileSend.test.ts`: who can send a file, where it goes, interruption.
 - `machineDesktopPhysical.test.ts`: permission, revoke, input limits, streams.
 - `PhysicalScreenPolicyTests.swift`: the helper's own gates.
 

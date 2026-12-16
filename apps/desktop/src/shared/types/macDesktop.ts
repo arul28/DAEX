@@ -703,7 +703,7 @@ export type MacDesktopTypeArgs = MacDesktopControllerArgs & MacDesktopSilentArgs
 
 /**
  * Modifier names on the wire. On a Windows host `cmd` is sent as Ctrl and
- * `option` as Alt (the driver maps them), and `win` is the Windows key; a Mac
+ * `option` as Alt (the driver maps them), and `win` is the Windows key. Linux maps `win` to Super. A Mac
  * host refuses `win`.
  */
 export type MacDesktopModifier = "cmd" | "shift" | "option" | "control" | "win";
@@ -1651,6 +1651,8 @@ export type LinuxDesktopSetupResult = {
   /** True when only the user can finish it (sudo needs a password, no root). */
   needsUser: boolean;
   message: string;
+  /** A report (`allowPrompt: false`) only: whether no browser is installed. Absent from an older host. */
+  browserMissing?: boolean;
 };
 
 /** Which Windows seat a lane asked for. */

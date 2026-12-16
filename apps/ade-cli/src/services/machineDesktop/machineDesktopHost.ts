@@ -29,10 +29,16 @@
  *   Points are session-local and must be on the session's display; the host
  *   adds the display origin. Only whitelisted argument fields reach the seat.
  * - Window listings are always scoped to the session's own seat owner.
+ * - A fitted size (`resolution: "fit"`, `machineDesktopFit.ts`) goes through the
+ *   seat's sized start with the same private-seat rules, unattended; it never
+ *   resizes a running display.
  * - A held press (`mouseDown`/`mouseUp`) reaches only a Mac's private seat,
  *   whose driver lifts it when the lease moves, an atomic click or drag
  *   starts, or nothing arrives for a while. The host lifts it too before a
  *   stop. Anywhere else it is refused and the client sends one atomic drag.
+ * - A sent file (`machineDesktopFileSend.ts`) comes only from the owner's iPhone
+ *   or iPad app while it controls a private session, and goes only to the
+ *   computer's one inbox folder. Nothing here opens it.
  *
  * Lifecycle: a start that loses its session part way (a stop, a shutdown, the
  * physical helper ending) stops its backend and refuses; brain shutdown first
@@ -42,13 +48,8 @@ import { randomBytes } from "node:crypto";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { MacDesktopRuntimeService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
 import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
-import type {
-  MacDesktopDisplay,
-  MacDesktopEventPayload,
-  MacDesktopLeaseState,
-  MacDesktopStatus,
-} from "../../../../desktop/src/shared/types/macDesktop";
-import type { SyncMacDesktopStreamEndedPayload, SyncMacDesktopStreamSubscribeResult } from "../../../../desktop/src/shared/types/sync";
+import type { MacDesktopEventPayload, MacDesktopLeaseState } from "../../../../desktop/src/shared/types/macDesktop";
+import type { SyncMacDesktopStreamSubscribeResult } from "../../../../desktop/src/shared/types/sync";
 import {
   MACHINE_DESKTOP_ERROR_CODES as CODES,
   MACHINE_DESKTOP_HELD_INPUT_KINDS,
@@ -56,47 +57,34 @@ import {
   MACHINE_DESKTOP_PROTOCOL_VERSION,
   type MachineDesktopCapabilities,
   type MachineDesktopEndedReason,
+  type MachineDesktopFileBegin,
+  type MachineDesktopFileProgress,
   type MachineDesktopInputKind,
-  type MachineDesktopKind,
   type MachineDesktopLease,
-  type MachineDesktopPhysicalTarget,
   type MachineDesktopPhysicalTargets,
-  type MachineDesktopResolution,
   type MachineDesktopSession,
-  type MachineDesktopSessionState,
   type MachineDesktopWindowSummary,
 } from "../../../../desktop/src/shared/types/machineDesktop";
-
 import {
   cleanLabel, fail, finite, holderPrefix, inputArgs, isRecord, machineDesktopHolderId, text, type MachineDesktopCaller,
 } from "./machineDesktopInput";
 import { MachineDesktopError } from "./machineDesktopError";
+import { createMachineDesktopFileSend, type MachineDesktopFileOwner } from "./machineDesktopFileSend";
+import type { MachineDesktopInbox } from "./machineDesktopInbox";
+import {
+  MACHINE_DESKTOP_FIT_REFUSAL, WINDOWS_SIGN_IN_FIRST_CODE, machineDesktopFitPlatform, parseMachineDesktopStartSize,
+} from "./machineDesktopFit";
 import { parsePhysicalTarget, type MachineDesktopPhysical, type MachineDesktopPhysicalGeometry } from "./machineDesktopPhysical";
+import { privateDisplayRefusal, readMachineDesktopPrivateCapability } from "./machineDesktopSeatStatus";
+import { leaseLiveAt, leaseView, sessionDisplay, sessionView, streamEndedFor, type SessionLease, type SessionRecord } from "./machineDesktopSession";
 
 /** What the host needs from a desktop seat service (the lane screens' service, machine-scoped). */
 export type MachineDesktopSeat = Pick<
   MacDesktopRuntimeService,
-  | "getStatus"
-  | "setupLinuxDesktop"
-  | "start"
-  | "stop"
-  | "getDisplay"
-  | "listWindows"
-  | "open"
-  | "closeWindow"
-  | "takeControl"
-  | "returnControl"
-  | "renewLease"
-  | "click"
-  | "move"
-  | "scroll"
-  | "type"
-  | "press"
-  | "drag"
-  | "pointerButton"
-  | "releaseInput"
-  | "subscribe"
-  | "dispose"
+  | "getStatus" | "setupLinuxDesktop" | "start" | "startWithInitialSize" | "stop" | "getDisplay"
+  | "listWindows" | "open" | "closeWindow" | "takeControl" | "returnControl" | "renewLease"
+  | "click" | "move" | "scroll" | "type" | "press" | "drag" | "pointerButton" | "releaseInput"
+  | "subscribe" | "dispose"
 >;
 
 /** The live-view fan-out over one seat (`createMacDesktopSyncStreamFor`). */
@@ -136,6 +124,8 @@ export type MachineDesktopHostDeps = {
   createStream: (seat: MachineDesktopSeat) => MachineDesktopStreamFanout;
   /** This computer's own screen. Absent: it is never shared. */
   physical?: MachineDesktopPhysical | null;
+  /** Where a file from the owner's phone goes. Absent: none is taken. */
+  inbox?: MachineDesktopInbox | null;
   /** This machine's name, for the default session label. */
   machineLabel?: () => string | null;
   logger: Pick<Logger, "info" | "warn">;
@@ -153,31 +143,6 @@ type SessionBackend = {
   takeControl(args: { laneId: string; controllerId: string; controllerLabel: string; ownPointer?: boolean }): Promise<MacDesktopLeaseState>;
   renewLease(args: { laneId: string; holderId: string }): Promise<MacDesktopLeaseState | null>;
   returnControl(args: { laneId: string; controllerId: string }): Promise<MacDesktopLeaseState | null>;
-};
-
-type SessionLease = { holderId: string; label: string | null; expiresAtMs: number };
-
-type SessionRecord = {
-  id: string;
-  kind: MachineDesktopKind;
-  label: string;
-  state: MachineDesktopSessionState;
-  createdAtMs: number;
-  startedByDeviceId: string | null;
-  lastActivityMs: number;
-  display: { width: number; height: number; scale: number | null; origin: { x: number; y: number } } | null;
-  lease: SessionLease | null;
-  /** key `${connectionId}\n${subscriptionId}` */
-  subscriptions: Map<string, { connectionId: string; subscriptionId: string }>;
-  endedReason?: MachineDesktopEndedReason;
-  error?: string | null;
-  /** Physical only. */
-  target?: MachineDesktopPhysicalTarget & { name: string | null };
-  locked?: boolean;
-  /** Physical only: the helper ended while the start was still under way. */
-  endedWhileStarting?: { reason: MachineDesktopEndedReason; message: string | null };
-  /** Private Mac only: a `mouseDown` by this holder has had no `mouseUp` yet. */
-  heldBy?: string | null;
 };
 
 function errorText(error: unknown): string {
@@ -202,6 +167,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
   });
   const stopInterval = deps.clearInterval ?? ((handle: unknown) => clearInterval(handle as ReturnType<typeof setInterval>));
 
+  const fileSend = deps.inbox ? createMachineDesktopFileSend({ inbox: deps.inbox, now, logger: deps.logger }) : null;
   const sessions = new Map<string, SessionRecord>();
   const ended: SessionRecord[] = [];
   let seat: MachineDesktopSeat | null = null;
@@ -280,13 +246,14 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     [...sessions.values()].filter((session) => session.state !== "ended");
 
   const leaseLive = (lease: SessionLease | null): lease is SessionLease =>
-    Boolean(lease && lease.expiresAtMs > now());
+    leaseLiveAt(lease, now());
 
   const touch = (session: SessionRecord): void => {
     session.lastActivityMs = now();
   };
 
   const recordLease = (session: SessionRecord, lease: MacDesktopLeaseState | null): void => {
+    fileSend?.controlChanged(session.id, lease?.holderId ?? null);
     // The driver lifts a held button when the lease moves; so does this record.
     if (session.heldBy && session.heldBy !== lease?.holderId) session.heldBy = null;
     if (!lease || !lease.holderId.startsWith("machine:")) {
@@ -301,17 +268,6 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     };
   };
 
-  const recordDisplay = (session: SessionRecord, display: MacDesktopDisplay | null): void => {
-    session.display = display
-      ? {
-          width: display.width,
-          height: display.height,
-          scale: finite(display.scale),
-          origin: { x: display.origin?.x ?? 0, y: display.origin?.y ?? 0 },
-        }
-      : null;
-  };
-
   const endSession = (session: SessionRecord, reason: MachineDesktopEndedReason, error?: string | null): void => {
     if (session.state === "ended") return;
     session.state = "ended";
@@ -319,6 +275,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     if (error) session.error = error;
     session.lease = null;
     session.heldBy = null;
+    fileSend?.controlChanged(session.id, null);
     for (const { subscriptionId, connectionId } of session.subscriptions.values()) {
       currentStreamOf(session)?.unsubscribe(subscriptionId, connectionId);
     }
@@ -347,12 +304,13 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     }
     if (event.type === "display-created") {
       const session = sessions.get(event.display.laneId);
-      if (session && session.state === "running") recordDisplay(session, event.display);
+      if (session && session.state === "running") session.display = sessionDisplay(event.display);
     }
   };
 
   const sweep = (): void => {
     const at = now();
+    fileSend?.sweep();
     for (const session of liveSessions()) {
       if (session.state !== "running") continue;
       if (session.subscriptions.size > 0 || leaseLive(session.lease)) continue;
@@ -391,61 +349,41 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     return session;
   };
 
-  const view = (session: SessionRecord, caller: MachineDesktopCaller): MachineDesktopSession => {
-    const live = leaseLive(session.lease) ? session.lease : null;
-    const idle = session.state === "running" && session.subscriptions.size === 0 && !live;
-    return {
-      sessionId: session.id,
-      kind: session.kind,
-      label: session.label,
-      platform,
-      state: session.state,
-      display: session.display
-        ? { width: session.display.width, height: session.display.height, scale: session.display.scale }
-        : null,
-      createdAt: new Date(session.createdAtMs).toISOString(),
-      startedByYou: Boolean(caller.deviceId && session.startedByDeviceId === caller.deviceId),
-      controller: {
-        held: Boolean(live),
-        byYou: Boolean(live && live.holderId.startsWith(holderPrefix(caller.connectionId))),
-        label: live?.label ?? null,
-        expiresAt: live ? new Date(live.expiresAtMs).toISOString() : null,
-      },
-      viewers: session.subscriptions.size,
-      idleExpiresAt: idle ? new Date(session.lastActivityMs + idleTimeoutOf(session)).toISOString() : null,
-      ...(session.endedReason ? { endedReason: session.endedReason } : {}),
-      ...(session.error ? { error: session.error } : {}),
-      ...(session.kind === "physical"
-        ? {
-            target: session.target,
-            viewOnly: physical?.viewOnly() !== false,
-            locked: session.locked === true,
-          }
-        : {}),
-    };
+  /** Whether this holder controls the session now. */
+  const controls = (session: SessionRecord, holderId: string): boolean =>
+    sessions.get(session.id) === session && session.state === "running"
+    && leaseLive(session.lease) && session.lease.holderId === holderId;
+
+  const requireControl = (session: SessionRecord, holderId: string): void => {
+    if (controls(session, holderId)) return;
+    if (leaseLive(session.lease) && session.lease.holderId !== holderId) {
+      fail(CODES.leaseHeld, "Someone else is controlling this desktop.");
+    }
+    fail(CODES.leaseRequired, "Take control of this desktop first.");
   };
 
-  /**
-   * A stream that ends because its session ended says why, not "unsubscribed"
-   * or "display_destroyed": a viewer then shows "turned off at the computer" or
-   * "the window closed" (`revoked`, `target_lost`) instead of a blank stop.
-   */
-  const streamEndedFor = (session: SessionRecord, payload: SyncMacDesktopStreamEndedPayload): SyncMacDesktopStreamEndedPayload => {
-    if (session.state !== "ended" && session.state !== "stopping") return payload;
-    if (payload.reason !== "unsubscribed" && payload.reason !== "display_destroyed" && payload.reason !== "stopped") return payload;
-    const why = session.endedReason;
-    const reason = why === "revoked" || why === "target_lost"
-      ? why
-      : why === "display_lost" ? "display_destroyed" : why === "error" ? "error" : "stopped";
-    // Only an abnormal end carries the session's error (not, say, an app that failed to open earlier).
-    const message = (reason === "stopped" ? null : session.error) ?? payload.message;
-    // `revoked` and `target_lost` are Machine Desktop's own; the lane stream never sends them.
-    return {
-      subscriptionId: payload.subscriptionId,
-      reason: reason as SyncMacDesktopStreamEndedPayload["reason"],
-      ...(message ? { message } : {}),
-    };
+  /** Every file call: the owner's iOS app, on a private desktop it controls now. */
+  const fileCall = (caller: MachineDesktopCaller, payload: Record<string, unknown>) => {
+    if (caller.sendFile !== true) {
+      fail(CODES.fileUnsupported, "Files can be sent only from the DAEX app on your iPhone or iPad.");
+    }
+    const files = fileSend ?? fail(CODES.fileUnsupported, "This computer does not take files.");
+    const session = requireSession(caller, payload.sessionId);
+    if (session.kind !== "private") fail(CODES.fileUnsupported, "Files can be sent only to a private desktop.");
+    const holderId = machineDesktopHolderId(caller, payload.controllerId);
+    requireControl(session, holderId);
+    touch(session);
+    const owner: MachineDesktopFileOwner = { sessionId: session.id, holderId, stillAllowed: () => controls(session, holderId) };
+    return { files, owner };
   };
+
+  const view = (session: SessionRecord, caller: MachineDesktopCaller): MachineDesktopSession =>
+    sessionView(session, caller, {
+      platform,
+      now: now(),
+      idleTimeoutMs: idleTimeoutOf(session),
+      physicalViewOnly: () => physical?.viewOnly() !== false,
+    });
 
   /** Opening apps and listing windows belong to a private desktop only. */
   const requirePrivate = (session: SessionRecord): void => {
@@ -474,24 +412,6 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     if (geometry.locked) session.lease = null;
     if (session.target) session.target = { ...session.target, name: geometry.name };
   }
-
-  const leaseView = (lease: MacDesktopLeaseState | null, holderId: string): MachineDesktopLease | null =>
-    lease
-      ? { holderIsYou: lease.holderId === holderId, label: lease.holderLabel ?? null, expiresAt: lease.expiresAt ?? null }
-      : null;
-
-  /**
-   * The display must be the session's own: a Mac virtual display (not the
-   * primary display, not an offscreen region of the real screen) or the
-   * Windows private seat. Anything else is not a private desktop.
-   */
-  const privateDisplayRefusal = (status: MacDesktopStatus, display: MacDesktopDisplay | null): string | null => {
-    if (!display) return "The desktop did not come up.";
-    if (status.cloudMac) return "This Mac's screen is its own display, so it has no private desktop.";
-    if (platform === "darwin" && display.mode !== "virtual") return "This Mac could not make a private display.";
-    if (platform === "win32" && display.seatMode !== "private") return "This PC could not open its private desktop.";
-    return null;
-  };
 
   async function stopSession(session: SessionRecord, reason: MachineDesktopEndedReason): Promise<{ appsLeftOpen: string[] }> {
     if (session.state === "ended") return { appsLeftOpen: [] };
@@ -527,24 +447,9 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     try {
       const service = await ensureSeat();
       heldPress = platform === "darwin" && typeof service.pointerButton === "function";
-      const status = await service.getStatus({ startDriver: false });
-      const missingGrant = platform === "darwin"
-        && (status.permissions?.screenRecording === "denied" || status.permissions?.accessibility === "denied");
-      const setupRequired = status.seat?.setupDone === false || missingGrant;
-      const reason = !status.supported
-        ? status.unsupportedReason ?? "This computer has no private desktop."
-        : status.seat?.privateAvailable === false
-          ? status.seat.privateUnavailable ?? status.seat.nextStep ?? undefined
-          : missingGrant
-            ? "Allow Screen Recording and Accessibility for DAEX on this Mac first."
-            : status.seat?.setupDone === false
-              ? status.seat.nextStep ?? undefined
-              : undefined;
-      privateCap = {
-        supported: status.supported,
-        ...(reason ? { reason } : {}),
-        ...(setupRequired ? { setupRequired: true } : {}),
-      };
+      privateCap = await readMachineDesktopPrivateCapability(service, platform, {
+        sendFile: Boolean(fileSend && caller.sendFile === true),
+      });
     } catch (error) {
       privateCap = { supported: false, reason: errorText(error) };
     }
@@ -571,7 +476,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     requirePhysicalCaller(caller);
     const backend = physicalOf();
     const target = parsePhysicalTarget(payload.target);
-    if (payload.resolution != null || payload.open != null) {
+    if (payload.resolution != null || payload.fit != null || payload.open != null) {
       fail(CODES.invalidArgs, "resolution and open are for a private desktop. This computer's own screen keeps its size and apps.");
     }
     const id = newSessionId();
@@ -619,9 +524,8 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     if (liveSessions().filter((session) => session.kind === "private").length >= maxSessions) {
       fail(CODES.sessionLimit, `This computer already has ${maxSessions} desktops open. Stop one first.`);
     }
-    const resolution: MachineDesktopResolution | null = payload.resolution === "1080p" || payload.resolution === "1440p"
-      ? payload.resolution
-      : null;
+    const size = parseMachineDesktopStartSize(payload);
+    if (size.kind === "fit" && !machineDesktopFitPlatform(platform)) fail(CODES.fitUnsupported, MACHINE_DESKTOP_FIT_REFUSAL);
     const open = text(payload.open);
     if (open && open.length > TARGET_MAX) fail(CODES.invalidArgs, "open is too long.");
     const id = newSessionId();
@@ -648,24 +552,29 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
     try {
       service = await ensureSeat();
       if (!startStillCurrent(session)) shutDownRefusal();
-      const status = await service.start({
+      const seatArgs = {
         laneId: id,
         laneName: label,
-        ...(resolution ? { resolution } : {}),
         // Windows: the private seat only, never the user's main desktop.
         ...(platform === "win32" ? { seatMode: "private" as const, sharedDesktopConsent: false } : {}),
-      });
+      };
+      const startSized = service.startWithInitialSize;
+      if (size.kind === "fit" && !startSized) fail(CODES.fitUnsupported, MACHINE_DESKTOP_FIT_REFUSAL);
+      // A fitted start is unattended: nobody at the computer can answer a sign-in there.
+      const status = size.kind === "fit" && startSized
+        ? await startSized.call(service, seatArgs, size.size, { unattended: true })
+        : await service.start({ ...seatArgs, ...(size.kind === "preset" ? { resolution: size.resolution } : {}) });
       // Shutdown began, or the session was ended, while the display came up.
       if (!startStillCurrent(session)) {
         await service.stop({ laneId: id }).catch(() => undefined);
         shutDownRefusal();
       }
-      const refusal = privateDisplayRefusal(status, status.display);
+      const refusal = privateDisplayRefusal(platform, status, status.display);
       if (refusal) {
         await service.stop({ laneId: id }).catch(() => undefined);
         fail(CODES.unsupported, refusal);
       }
-      recordDisplay(session, status.display);
+      session.display = sessionDisplay(status.display);
       session.state = "running";
       touch(session);
     } catch (error) {
@@ -674,8 +583,10 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       if (error instanceof MachineDesktopError) throw error;
       // A start that failed part way must not leave a display behind.
       await service?.stop({ laneId: id }).catch(() => undefined);
-      if (code && /HELD/.test(code)) {
-        throw new MachineDesktopError(CODES.seatBusy, errorText(error));
+      if (code && /HELD/.test(code)) throw new MachineDesktopError(CODES.seatBusy, errorText(error));
+      if (code === WINDOWS_SIGN_IN_FIRST_CODE) {
+        // The seat's sentence (no saved password, or setup not done), without its code prefix.
+        throw new MachineDesktopError(CODES.setupRequired, errorText(error).replace(/^[A-Z_]+:\s*/, ""));
       }
       throw error;
     }
@@ -770,7 +681,6 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       const { appsLeftOpen } = await stopSession(session, "stopped");
       return { ok: true, sessionId: session.id, appsLeftOpen };
     },
-
 
     async open(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<{ ok: true }> {
       const session = requireSession(caller, payload.sessionId);
@@ -920,9 +830,8 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       if (kind === "releaseInput") {
         // The panic release: the last holder may always lift what it pressed.
         if (lease && !mine && leaseLive(lease)) fail(CODES.leaseHeld, "Someone else is controlling this desktop.");
-      } else if (!mine || !leaseLive(lease)) {
-        if (lease && !mine && leaseLive(lease)) fail(CODES.leaseHeld, "Someone else is controlling this desktop.");
-        fail(CODES.leaseRequired, "Take control of this desktop first.");
+      } else {
+        requireControl(session, holderId);
       }
       const args = {
         ...inputArgs(session, kind as MachineDesktopInputKind, raw),
@@ -962,6 +871,22 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
       }
     },
 
+    /** Starts a file from the phone; a new one replaces this controller's unfinished one. */
+    async fileBegin(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopFileBegin> {
+      const { files, owner } = fileCall(caller, payload);
+      return await files.begin(owner, payload);
+    },
+
+    async fileChunk(caller: MachineDesktopCaller, payload: Record<string, unknown>): Promise<MachineDesktopFileProgress> {
+      const { files, owner } = fileCall(caller, payload);
+      return await files.chunk(owner, payload);
+    },
+
+    fileCancel(caller: MachineDesktopCaller, payload: Record<string, unknown>): { ok: true } {
+      const { files, owner } = fileCall(caller, payload);
+      return files.cancel(owner, payload);
+    },
+
     /** A sync socket closed: its streams end and its leases go back now, not at the TTL. */
     releaseConnection(connectionId: string): void {
       const id = text(connectionId);
@@ -981,6 +906,7 @@ export function createMachineDesktopHost(deps: MachineDesktopHostDeps) {
         if (session.heldBy?.startsWith(holderPrefix(id))) session.heldBy = null;
         if (lease?.holderId.startsWith(holderPrefix(id))) {
           session.lease = null;
+          fileSend?.controlChanged(session.id, null);
           changed = true;
           const backend: SessionBackend | null = session.kind === "physical" ? physical : seat;
           void backend?.returnControl({ laneId: session.id, controllerId: lease.holderId }).catch((error: unknown) => {

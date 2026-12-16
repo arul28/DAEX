@@ -64,6 +64,11 @@ function harness(options: {
       ...options.statusOverrides,
       } as unknown as MacDesktopStatus;
     }),
+    startWithInitialSize: vi.fn(async (args: { laneId: string }, size: { width: number; height: number }) => ({
+      supported: true,
+      display: display(args.laneId, { ...size, ...options.displayOverrides }),
+      ...options.statusOverrides,
+    }) as unknown as MacDesktopStatus),
     stop: vi.fn(async () => ({ stopped: true, releasedWindows: 0, appsLeftOpen: [] })),
     getDisplay: vi.fn(),
     listWindows: vi.fn(async (args?: { laneId?: string | null }) => options.windows?.(args?.laneId ?? "") ?? []),
@@ -178,6 +183,60 @@ describe("machine desktop seats", () => {
     await expect(startedSession(h)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_UNSUPPORTED" });
     expect(h.seat.start).toHaveBeenCalledWith(expect.objectContaining({ seatMode: "private", sharedDesktopConsent: false }));
     expect(h.seat.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts a fitted size through the seat's sized start: unattended, on Windows' private seat only", async () => {
+    const h = harness({ platform: "win32", displayOverrides: { seatMode: "private", scale: 1 } });
+    const fit = { width: 1180, height: 820 };
+    for (const payload of [
+      { resolution: "fit", fit: { width: 1181, height: 820 } },
+      { resolution: "fit", fit: { width: 958, height: 820 } },
+      { resolution: "fit", fit: { width: 1180, height: 1442 } },
+      { resolution: "fit", fit: { width: "1180", height: 820 } },
+      { resolution: "fit" },
+      { resolution: "1080p", fit },
+    ]) {
+      await expect(h.call("machineDesktop.start", payload)).rejects.toMatchObject({ code: "MACHINE_DESKTOP_INVALID_ARGS" });
+    }
+    expect(h.seat.startWithInitialSize).not.toHaveBeenCalled();
+    const session = (await h.call("machineDesktop.start", { resolution: "fit", fit: { width: 960, height: 1440 } })) as { sessionId: string };
+    expect(h.seat.startWithInitialSize).toHaveBeenCalledWith(
+      { laneId: session.sessionId, laneName: expect.any(String), seatMode: "private", sharedDesktopConsent: false },
+      { width: 960, height: 1440 },
+      { unattended: true },
+    );
+    expect(session).toMatchObject({ display: { width: 960, height: 1440 } });
+    expect(h.seat.start).not.toHaveBeenCalled();
+    // No saved password: refused with the code a client branches on, and nothing left running.
+    h.seat.startWithInitialSize.mockRejectedValueOnce(Object.assign(
+      new Error("WINDOWS_DESKTOP_SETUP_REQUIRED: This PC's private screen needs a sign-in at the PC first."),
+      { code: "WINDOWS_DESKTOP_SETUP_REQUIRED" },
+    ));
+    await expect(h.call("machineDesktop.start", { resolution: "fit", fit }))
+      .rejects.toMatchObject({ code: "MACHINE_DESKTOP_SETUP_REQUIRED", message: "This PC's private screen needs a sign-in at the PC first." });
+    expect(h.seat.stop).toHaveBeenCalledTimes(1);
+    // A seat with no sized start is refused before any display is made.
+    const older = harness();
+    delete (older.seat as Partial<typeof older.seat>).startWithInitialSize;
+    await expect(older.call("machineDesktop.start", { resolution: "fit", fit })).rejects.toMatchObject({ code: "MACHINE_DESKTOP_FIT_UNSUPPORTED" });
+    expect(older.seat.start).not.toHaveBeenCalled();
+  });
+
+  it("reads a cold Linux or Windows seat once with its helper up, never starting a display", async () => {
+    const base = { supported: true, unsupportedReason: null, permissions: {} };
+    const cases = [
+      { platform: "linux" as const, warm: { linuxDesktop: { missing: ["xvfb"] }, seat: { setupDone: false, nextStep: "install" } }, expected: { setupRequired: true } },
+      { platform: "win32" as const, warm: { windowsDesktop: { passwordSaved: true } }, expected: { fitSupported: true } },
+    ];
+    for (const { platform, warm, expected } of cases) {
+      const h = harness({ platform });
+      h.seat.getStatus.mockImplementation((async (args?: { startDriver?: boolean }) =>
+        (args?.startDriver === false ? base : { ...base, ...warm })) as unknown as typeof h.seat.getStatus);
+      expect(((await h.call("machineDesktop.capabilities")) as { private: object }).private).toMatchObject(expected);
+      expect(h.seat.getStatus.mock.calls).toEqual([[{ startDriver: false }], []]);
+      expect(h.seat.start).not.toHaveBeenCalled();
+      expect(h.seat.startWithInitialSize).not.toHaveBeenCalled();
+    }
   });
 
   it("lists and closes only the session's own windows", async () => {

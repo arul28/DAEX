@@ -25,6 +25,8 @@ export type MachineDesktopCaller = {
    * owner's iPhone or iPad app, `machineDesktopPhysicalAllowed`). Absent: never.
    */
   physicalScreen?: boolean;
+  /** The ingress found this peer may send a file here (the owner's iPhone or iPad app). Absent: never. */
+  sendFile?: boolean;
 };
 
 type InputSession = {

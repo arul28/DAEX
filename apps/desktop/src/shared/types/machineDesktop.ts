@@ -37,6 +37,9 @@ export const MACHINE_DESKTOP_SYNC_ACTIONS = [
   "machineDesktop.returnControl",
   "machineDesktop.renewLease",
   "machineDesktop.input",
+  "machineDesktop.fileBegin",
+  "machineDesktop.fileChunk",
+  "machineDesktop.fileCancel",
 ] as const;
 
 export type MachineDesktopSyncAction = (typeof MACHINE_DESKTOP_SYNC_ACTIONS)[number];
@@ -98,6 +101,39 @@ export const MACHINE_DESKTOP_HELD_INPUT_KINDS = ["mouseDown", "mouseUp"] as cons
 
 export type MachineDesktopResolution = "1080p" | "1440p";
 
+/**
+ * `start {resolution: "fit", fit}`: a private desktop made at the viewer's own
+ * size, in points (CSS points; a Mac's virtual display points, a Windows or
+ * Linux desktop's pixels). Even whole numbers inside
+ * {@link MACHINE_DESKTOP_FIT_LIMITS}, landscape or portrait. The size is fixed
+ * when the desktop starts: turning the device never resizes a running one.
+ * Send it only when `capabilities.private.fitSupported` is true.
+ */
+export type MachineDesktopFitSize = { width: number; height: number };
+
+export const MACHINE_DESKTOP_FIT_LIMITS = {
+  minWidth: 960,
+  minHeight: 600,
+  maxWidth: 1920,
+  maxHeight: 1440,
+} as const;
+
+/** The folder in the computer user's home that a sent file goes to. */
+export const MACHINE_DESKTOP_INBOX_FOLDER = "DAEX Inbox";
+export const MACHINE_DESKTOP_FILE_MAX_BYTES = 8 * 1024 * 1024;
+/** Small enough that input and frames pass between two chunks on a phone's uplink. */
+export const MACHINE_DESKTOP_FILE_CHUNK_BYTES = 64 * 1024;
+
+/** `machineDesktop.fileBegin {sessionId, controllerId, name, size}`. */
+export type MachineDesktopFileBegin = { transferId: string; chunkBytes: number };
+
+/**
+ * `machineDesktop.fileChunk {sessionId, controllerId, transferId, offset, data}`:
+ * base64, in order, each `chunkBytes` long but the last. The last chunk saves the
+ * file and answers with the name and full path it got.
+ */
+export type MachineDesktopFileProgress = { received: number; saved?: { name: string; path: string } };
+
 export type MachineDesktopControllerState = {
   held: boolean;
   /** The lease is held by the asking socket's own token. */
@@ -136,7 +172,15 @@ export type MachineDesktopSession = {
 export type MachineDesktopCapabilities = {
   version: typeof MACHINE_DESKTOP_PROTOCOL_VERSION;
   platform: string;
-  private: { supported: boolean; reason?: string; setupRequired?: boolean };
+  private: {
+    supported: boolean;
+    reason?: string;
+    setupRequired?: boolean;
+    /** `start` takes `resolution: "fit"` here; absent: send a preset. */
+    fitSupported?: true;
+    /** The asking phone may send one file at a time to this computer while it has control. */
+    sendFile?: { maxBytes: number; chunkBytes: number; folder: string };
+  };
   /** For a caller that is not the owner's iPhone or iPad app: unsupported, with the reason. */
   physical: MachineDesktopPhysicalCapability;
   maxSessions: number;
@@ -174,6 +218,15 @@ export const MACHINE_DESKTOP_ERROR_CODES = {
   leaseHeld: "MACHINE_DESKTOP_LEASE_HELD",
   pointOutside: "MACHINE_DESKTOP_POINT_OUTSIDE",
   invalidArgs: "MACHINE_DESKTOP_INVALID_ARGS",
+  /** `resolution: "fit"` on a computer that cannot size a desktop that way: start again with a preset. */
+  fitUnsupported: "MACHINE_DESKTOP_FIT_UNSUPPORTED",
+  fileUnsupported: "MACHINE_DESKTOP_FILE_UNSUPPORTED",
+  fileTooLarge: "MACHINE_DESKTOP_FILE_TOO_LARGE",
+  fileBusy: "MACHINE_DESKTOP_FILE_BUSY",
+  /** The transfer ended or went out of order: begin again. */
+  fileLost: "MACHINE_DESKTOP_FILE_LOST",
+  /** The folder, a permission or the disk; the message says which. */
+  fileNotSaved: "MACHINE_DESKTOP_FILE_NOT_SAVED",
   notController: "forbidden_command",
 } as const;
 

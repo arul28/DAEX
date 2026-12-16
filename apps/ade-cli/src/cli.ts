@@ -4515,7 +4515,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
 
-  Modifier keys: --ctrl, --alt, --shift, and --win (Windows key, Windows only).
+  Modifier keys: --ctrl, --alt, --shift, and --win (Windows key on Windows, Super on Linux).
   On Windows --cmd is sent as Ctrl and --opt as Alt; on a Mac --cmd is ⌘.
 
   Real input (hover/move, --real, or a cross-app drag): a Windows private seat,

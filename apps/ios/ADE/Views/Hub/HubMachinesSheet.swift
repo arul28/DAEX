@@ -211,9 +211,9 @@ struct HubMachinePickerPreview: View {
   }
 
   static let fleet: [SettingsMachine] = [
-    ("MacBook", "darwin"), ("Mac Studio", "darwin"), ("windows", "win32"), ("Managed’s Virtual Machine", "darwin")
+    ("MacBook", "darwin"), ("Mac Studio", "darwin"), ("windows", "win32"), ("Linux server", "linux"), ("Managed’s Virtual Machine", "darwin")
   ].enumerated().map { index, item in
-    let online = index < 3
+    let online = index < 4
     return SettingsMachine(
       id: item.0, name: item.0, symbol: index == 0 ? "laptopcomputer" : "desktopcomputer",
       machineKey: "machine:\(index)", account: nil,

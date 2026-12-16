@@ -17,6 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { MacDesktopRuntimeService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
+import { createMachineDesktopInbox } from "./machineDesktopInbox";
 import { createMachineDesktopHost, type MachineDesktopHost } from "./machineDesktopHost";
 import { createMachineDesktopPhysical } from "./machineDesktopPhysical";
 import { readPhysicalConsent } from "./machineDesktopPhysicalConsent";
@@ -110,6 +111,7 @@ export function createMachineDesktopHostForMachine(args: {
       if (!service || !streamFor) throw new Error("The machine desktop seat is not ready.");
       return streamFor(service, args.logger);
     },
+    inbox: createMachineDesktopInbox({ adeDir: args.adeDir }),
     physical: createMachineDesktopPhysical({
       platform: process.platform,
       available: () => physicalDriverBinary() !== null,

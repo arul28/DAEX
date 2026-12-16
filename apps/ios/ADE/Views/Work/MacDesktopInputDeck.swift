@@ -16,6 +16,7 @@ struct MacDesktopInputDeck: View {
   var compact: Bool
   var trailing: Bool
   var onHide: () -> Void
+  @State private var composing = false
 
   var body: some View {
     VStack(spacing: MacDesktopDeckStyle.rowGap) {
@@ -30,6 +31,13 @@ struct MacDesktopInputDeck: View {
       // the toolbar and trackpad above them.
       keysRow
       shortcutsRow
+    }
+    .sheet(isPresented: $composing) {
+      DesktopTextSheet { text in
+        input.latched = []
+        input.send(.type(text))
+      }
+      .presentationDetents([.medium, .large])
     }
     .padding(.vertical, MacDesktopDeckStyle.inset - 2)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .bottom : .top)
@@ -138,6 +146,13 @@ struct MacDesktopInputDeck: View {
             input.shortcut(shortcut)
           }
           .accessibilityHint(shortcutHint(shortcut))
+          if shortcut.key == "v" && shortcut.modifiers == ["cmd"] {
+            MacDesktopDeckChip(systemImage: "text.bubble", title: "Send text") {
+              keyboardOn = false
+              composing = true
+            }
+            .accessibilityHint("Review text from this device before typing it on the computer")
+          }
         }
       }
     }
@@ -262,12 +277,20 @@ private struct MacDesktopTrackpadPad: View {
   }
 
   private func clickButton(title: String, systemImage: String, held: Bool) -> some View {
-    HStack(spacing: 6) {
-      Image(systemName: systemImage)
-        .font(.system(size: 13, weight: .medium))
-      Text(title)
-        .font(.caption.weight(.medium))
-        .lineLimit(1)
+    GeometryReader { bounds in
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 5) {
+          if bounds.size.width >= 105 {
+            Image(systemName: systemImage)
+              .font(.system(size: 13, weight: .medium))
+          }
+          Text(title).font(.caption.weight(.medium))
+        }
+        .fixedSize()
+        Image(systemName: systemImage)
+          .font(.system(size: 16, weight: .medium))
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     .foregroundStyle(held ? ADEColor.warning : Color.white.opacity(0.62))
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -431,4 +454,55 @@ private struct MacDesktopDeckIconButton: View {
     }
     .buttonStyle(.plain)
   }
+}
+
+/// Keep the computer's Paste shortcut independent of this device's clipboard.
+/// Only an explicit Send types the draft. A handback removes the deck and sheet.
+private struct DesktopTextSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  @State private var draft = ""
+  let onSend: (String) -> Void
+
+  var body: some View {
+    NavigationStack {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("Text goes to the active field on the computer.")
+          .font(.callout).foregroundStyle(.secondary)
+        TextEditor(text: $draft)
+          .autocorrectionDisabled()
+          .textInputAutocapitalization(.never)
+          .scrollContentBackground(.hidden)
+          .padding(6)
+          .background(.quaternary, in: .rect(cornerRadius: 12))
+          .accessibilityLabel("Text to send")
+        HStack {
+          PasteButton(payloadType: String.self) { strings in
+            draft = strings.joined(separator: "\n")
+          }
+          Spacer()
+          if tooLong {
+            Text("Shorten to 4,000 bytes").foregroundStyle(.red)
+          } else if draft.contains(where: \.isNewline) {
+            Text("Line breaks can run commands.").foregroundStyle(.secondary)
+          }
+        }
+        .font(.footnote)
+      }
+      .padding()
+      .navigationTitle("Send text")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Send") {
+            onSend(draft)
+            dismiss()
+          }
+          .disabled(draft.isEmpty || tooLong)
+        }
+      }
+    }
+  }
+
+  private var tooLong: Bool { draft.utf8.count > 4_000 }
 }

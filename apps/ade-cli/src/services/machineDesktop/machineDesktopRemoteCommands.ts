@@ -101,10 +101,12 @@ export async function runMachineDesktopRemoteCommand(
   if (!host) throw new MachineDesktopError(MACHINE_DESKTOP_ERROR_CODES.unsupported, "This computer cannot open a desktop.");
   const connectionId = context.connectionId?.trim();
   if (!connectionId) throw new MachineDesktopError(MACHINE_DESKTOP_ERROR_CODES.invalidArgs, "This needs a live sync connection.");
+  const ownerIosApp = machineDesktopPhysicalAllowed(context.peer);
   const caller = {
     connectionId,
     deviceId: context.deviceId?.trim() || null,
-    physicalScreen: machineDesktopPhysicalAllowed(context.peer),
+    physicalScreen: ownerIosApp,
+    sendFile: ownerIosApp,
   };
   switch (action) {
     case "machineDesktop.capabilities": return await host.capabilities(caller);
@@ -127,5 +129,8 @@ export async function runMachineDesktopRemoteCommand(
     case "machineDesktop.renewLease": return await host.renewLease(caller, payload);
     case "machineDesktop.returnControl": return await host.returnControl(caller, payload);
     case "machineDesktop.input": return await host.input(caller, payload);
+    case "machineDesktop.fileBegin": return await host.fileBegin(caller, payload);
+    case "machineDesktop.fileChunk": return await host.fileChunk(caller, payload);
+    case "machineDesktop.fileCancel": return host.fileCancel(caller, payload);
   }
 }

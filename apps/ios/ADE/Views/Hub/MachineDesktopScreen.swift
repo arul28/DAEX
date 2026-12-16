@@ -21,7 +21,13 @@ struct MachineDesktopHost: Hashable {
   @MainActor
   func call(_ operation: String, _ args: [String: Any] = [:], using service: SyncService) async throws -> Any {
     let action = "machineDesktop.\(operation)"
-    let timeout: UInt64 = operation == "start" ? 150_000_000_000 : 20_000_000_000
+    // An install runs apt-get update, the packages, then a browser on the
+    // computer, each allowed 10 minutes there: wait for all three.
+    let installs = operation == "setup" && args["allowPrompt"] as? Bool == true
+    // The Windows helper types one character at a time and waits up to 120 s.
+    // Keep the input queue waiting for that call before sending the next key.
+    let typing = operation == "input" && (args["call"] as? [String: Any])?["kind"] as? String == "type"
+    let timeout: UInt64 = installs ? 1_860_000_000_000 : (operation == "start" || typing) ? 150_000_000_000 : 20_000_000_000
     guard connected(service) else { throw DesktopFailure("Reconnect to this computer to continue.") }
     if key != service.focusedMachineKey {
       guard let connection = service.machineFleet?.connection(for: key), connection.isLive else {
@@ -37,6 +43,23 @@ struct MachineDesktopHost: Hashable {
       queueWhenOffline: false
     )
   }
+
+  /// Linux only. `install: false` reports what is missing and changes
+  /// nothing. `install: true` needs the person's yes first.
+  @MainActor
+  fileprivate func setUp(install: Bool, using service: SyncService) async throws -> MachineDesktopSetup {
+    let raw = try await call("setup", ["allowPrompt": install], using: service)
+    return try service.decode(raw, as: MachineDesktopSetup.self)
+  }
+}
+
+private struct MachineDesktopSetup: Decodable {
+  let installed: Bool
+  /// The computer cannot finish alone (sudo wants a password, for example).
+  let needsUser: Bool?
+  let command, message: String?
+  /// A report only. Absent from an older computer.
+  let browserMissing: Bool?
 }
 
 private struct DesktopFailure: LocalizedError {
@@ -112,13 +135,85 @@ private struct MachineDisplayOptions: Decodable {
   struct Availability: Decodable {
     let supported: Bool
     let reason: String?
-    let enabled, control, setupRequired: Bool?
+    let enabled, control, setupRequired, fitSupported: Bool?
     let targets: [String]?
+    /// This computer takes a file from this phone.
+    var sendFile: MachineDesktopFileLimits? = nil
   }
+  let platform: String?
   let sessions: [MachineDisplaySession]
   let maxSessions: Int
   let idleTimeoutMs: Int
   let `private`, physical: Availability
+
+  /// What "New private desktop" can do now.
+  enum PrivateState: Equatable {
+    case ready
+    /// Linux can install what is missing, after the person agrees.
+    case needsSetup
+    /// Only a person at the computer can clear it.
+    case blocked(String)
+  }
+
+  var privateState: PrivateState {
+    let reason = `private`.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard `private`.supported else {
+      return .blocked(reason.isEmpty ? "Private desktops are unavailable on this computer." : reason)
+    }
+    if `private`.setupRequired == true {
+      // The Linux reason is written for an agent, so the row uses its own words.
+      if platform == "linux" { return .needsSetup }
+      return .blocked(reason.isEmpty ? "Finish setup at this computer first." : reason)
+    }
+    return reason.isEmpty ? .ready : .blocked(reason)
+  }
+}
+
+/// The space a desktop gets on this device, and the desktop size that reads
+/// best in it while the trackpad is up.
+private struct MachineDesktopRoom: Equatable {
+  /// The safe area, which is what the takeover stage lays out in.
+  var size: CGSize = .zero
+  /// The active fold, in the same space.
+  var fold: CGRect?
+
+  /// One point on this device shows this much of a desktop point at best:
+  /// 13-point text then reads at about 10.
+  private static let comfortableScale: CGFloat = 0.75
+
+  /// Even whole points, 960...1920 by 600...1440. The size is fixed when the
+  /// desktop starts, so the shape stays between 16:10 and 4:3: a taller
+  /// desktop fills an upright phone but shrinks to a strip after a turn or a
+  /// fold. Within that range the most readable shape wins, then the roomiest.
+  var fit: (width: Int, height: Int) {
+    var best = (readable: -1, area: CGFloat(0), size: CGSize(width: 960, height: 600))
+    for height in stride(from: CGFloat(600), through: 720, by: 8) {
+      let scale = pictureScale(CGSize(width: 960, height: height))
+      let grow = min(max(scale / Self.comfortableScale, 1), 2)
+      let size = CGSize(width: 960 * grow, height: height * grow)
+      let readable = Int(min(scale, Self.comfortableScale) * 100)
+      let area = size.width * size.height
+      if (readable, area) > (best.readable, best.area) { best = (readable, area, size) }
+    }
+    return (Self.even(best.size.width, in: 960...1920), Self.even(best.size.height, in: 600...1440))
+  }
+
+  /// How large the stage draws a desktop of this size beside the full deck.
+  /// While folded, the smaller of folded and flat.
+  private func pictureScale(_ desktop: CGSize) -> CGFloat {
+    let folds: [CGRect?] = fold == nil ? [nil] : [nil, fold]
+    return folds.map { fold in
+      let picture = MacDesktopDeckLayout.make(
+        container: size, aspect: desktop.width / desktop.height, showsDeck: true,
+        wantsTrackpad: true, keyboardUp: false, fold: fold
+      ).picture
+      return min(picture.width / desktop.width, picture.height / desktop.height)
+    }.min() ?? 0
+  }
+
+  private static func even(_ value: CGFloat, in range: ClosedRange<Int>) -> Int {
+    min(max(Int(value / 2) * 2, range.lowerBound), range.upperBound)
+  }
 }
 
 private struct MachineDisplayTargets: Decodable {
@@ -150,13 +245,31 @@ struct MachineDesktopScreen: View {
   @State private var selected: MachineDisplaySession?
   @State private var failure: String?
   @State private var loading = false
-  @State private var size = "1080p"
+  /// The person's own pick; nil uses the computer's default choice.
+  @State private var size: String?
+  @State private var room = MachineDesktopRoom()
+  /// The command a person runs at the computer when setup cannot finish alone.
+  @State private var setupCommand: String?
+  @State private var confirmSetup = false
+  @State private var setup: Task<Void, Never>?
   /// The row that shows the spinner while its desktop starts.
   @State private var starting: String?
   @State private var choosingWindow = false
   @Environment(\.dynamicTypeSize) private var typeSize
+  @Environment(\.duoLayout) private var duo
 
   var body: some View {
+    GeometryReader { proxy in
+      let frame = proxy.frame(in: .global)
+      screen.onChange(of: MachineDesktopRoom(
+        size: proxy.size, fold: duo.fold.frame?.offsetBy(dx: -frame.minX, dy: -frame.minY)
+      ), initial: true) { _, next in room = next }
+    }
+    // An install goes on at the computer, but nothing opens for a closed page.
+    .onDisappear { setup?.cancel() }
+  }
+
+  private var screen: some View {
     NavigationStack {
       Group {
         if let key = machine.machineKey {
@@ -164,7 +277,7 @@ struct MachineDesktopScreen: View {
           if let selected, let display = selected.display {
             MachineDesktopPlayer(
               target: .init(host: host, id: selected.id), name: machine.title,
-              desktop: selected, display: display, service: service,
+              desktop: selected, display: display, fileLimits: options?.private.sendFile, service: service,
               onStopped: { self.selected = nil; options = nil }, close: { dismiss() }
             )
             .id(selected.id)
@@ -203,9 +316,14 @@ struct MachineDesktopScreen: View {
         if let failure {
           VStack(alignment: .leading, spacing: 10) {
             Text(failure).foregroundStyle(ADEColor.textPrimary).textSelection(.enabled)
-            Button("Try again") { Task { await load(host) } }
-              .fontWeight(.medium)
-              .disabled(loading)
+            HStack(spacing: 20) {
+              Button("Try again") { Task { await load(host) } }
+                .disabled(loading)
+              if let setupCommand {
+                Button("Copy command") { UIPasteboard.general.string = setupCommand }
+              }
+            }
+            .fontWeight(.medium)
           }
           .padding(.vertical, 16)
         }
@@ -307,31 +425,58 @@ struct MachineDesktopScreen: View {
 
   @ViewBuilder
   private func privateDesktop(_ options: MachineDisplayOptions, _ host: MachineDesktopHost) -> some View {
-    if options.private.supported {
-      let layout = typeSize.isAccessibilitySize
-        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 8))
-      layout {
-        Button {
+    let state = options.privateState
+    let layout = typeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0)) : AnyLayout(HStackLayout(spacing: 8))
+    layout {
+      Button {
+        if state == .needsSetup { confirmSetup = true } else {
           Task { await start(host, kind: "private", row: "private") }
-        } label: {
-          MachineChoiceLabel(
-            machine: machine, symbol: "rectangle.badge.plus", title: "New private desktop",
-            detail: "Stops after \(max(1, options.idleTimeoutMs / 60_000)) min without a viewer",
-            busy: starting == "private", chevron: false
-          )
         }
-        Picker("Resolution", selection: $size) {
-          ForEach(["1080p", "1440p"], id: \.self) { Text($0) }
+      } label: {
+        MachineChoiceLabel(
+          machine: machine, symbol: "rectangle.badge.plus",
+          title: state == .needsSetup ? "Set up private desktop" : "New private desktop",
+          detail: privateDetail(state, options), busy: starting == "private" || starting == "setup",
+          busyDetail: starting == "setup" ? "Installing, this can take a few minutes" : "Connecting…",
+          chevron: false
+        )
+      }
+      .confirmationDialog("Set up a desktop on \(machine.title)?", isPresented: $confirmSetup,
+                          titleVisibility: .visible) {
+        Button("Set up") { setup = Task { await setUp(host) } }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text("\(Brand.name) will install missing desktop packages and a browser, then open the desktop.")
+      }
+      if state == .ready || state == .needsSetup {
+        Picker("Resolution", selection: Binding { resolution(options) } set: { size = $0 }) {
+          ForEach(resolutions(options), id: \.self) { Text($0 == "fit" ? "Fit" : $0) }
         }
         .pickerStyle(.menu)
         .labelsHidden()
         .fixedSize()
         .frame(minHeight: 44)
       }
-      .disabled(loading)
-    } else {
-      note(options.private.reason ?? "Private desktops are unavailable on this computer.")
     }
+    .disabled(loading || (state != .ready && state != .needsSetup))
+  }
+
+  private func privateDetail(_ state: MachineDisplayOptions.PrivateState, _ options: MachineDisplayOptions) -> String {
+    switch state {
+    case .ready: "Stops after \(max(1, options.idleTimeoutMs / 60_000)) min away"
+    case .needsSetup: "Requires Linux packages"
+    case .blocked(let reason): reason
+    }
+  }
+
+  private func resolutions(_ options: MachineDisplayOptions) -> [String] {
+    (options.private.fitSupported == true ? ["fit"] : []) + ["1080p", "1440p"]
+  }
+
+  private func resolution(_ options: MachineDisplayOptions) -> String {
+    let choices = resolutions(options)
+    return size.flatMap { choices.contains($0) ? $0 : nil } ?? choices[0]
   }
 
   private func windowList(_ host: MachineDesktopHost) -> some View {
@@ -372,14 +517,20 @@ struct MachineDesktopScreen: View {
   private func load(_ host: MachineDesktopHost) async {
     guard !loading else { return }
     failure = nil
+    setupCommand = nil
     loading = true
     defer { loading = false }
     do {
       #if DEBUG
       if preview {
-        options = .init(sessions: [], maxSessions: 1, idleTimeoutMs: 900_000,
-                        private: .init(supported: true, reason: nil, enabled: nil, control: nil, setupRequired: nil, targets: nil),
-                        physical: .init(supported: true, reason: nil, enabled: true, control: true, setupRequired: false, targets: ["display", "window"]))
+        // A Linux fixture opens on the setup row.
+        let platform = machine.platformHint ?? "darwin"
+        options = .init(platform: platform, sessions: [], maxSessions: 1, idleTimeoutMs: 900_000,
+                        private: .init(supported: true, reason: nil, enabled: nil, control: nil,
+                                       setupRequired: platform == "linux", fitSupported: true, targets: nil),
+                        physical: .init(supported: platform == "darwin", reason: nil, enabled: true, control: true,
+                                        setupRequired: false, fitSupported: nil, targets: ["display", "window"]))
+        guard platform == "darwin" else { return }
         targets = .init(displays: [.init(id: 1, width: 1728, height: 1117, name: "Built-in Display", primary: true)],
                         windows: [.init(id: 2, appName: "Safari", title: "Dashboard")])
         return
@@ -404,6 +555,38 @@ struct MachineDesktopScreen: View {
     }
   }
 
+  /// Runs after the person agreed in the dialog, then opens the desktop.
+  private func setUp(_ host: MachineDesktopHost) async {
+    #if DEBUG
+    if preview { return await start(host, kind: "private", row: "private") }
+    #endif
+    guard !loading else { return }
+    loading = true
+    starting = "setup"
+    failure = nil
+    setupCommand = nil
+    do {
+      defer { loading = false; starting = nil }
+      let result = try await host.setUp(install: true, using: service)
+      guard result.installed else {
+        failure = result.message ?? "Setup didn’t finish on \(machine.title)."
+        if result.needsUser == true { setupCommand = result.command }
+        return
+      }
+    } catch {
+      failure = error.localizedDescription
+      return
+    }
+    guard !Task.isCancelled else { return }
+    await load(host)
+    guard !Task.isCancelled, failure == nil else { return }
+    guard options?.privateState == .ready else {
+      failure = "Setup finished, but this computer still can’t open a private desktop."
+      return
+    }
+    await start(host, kind: "private", row: "private")
+  }
+
   private func start(_ host: MachineDesktopHost, kind: String, source: String? = nil, id: Int? = nil,
                      row: String) async {
     #if DEBUG
@@ -417,10 +600,19 @@ struct MachineDesktopScreen: View {
     loading = true
     starting = row
     failure = nil
+    setupCommand = nil
     defer { loading = false; starting = nil }
     do {
       var args: [String: Any] = ["kind": kind]
-      if kind == "private" { args["resolution"] = size }
+      if kind == "private", let options {
+        let choice = resolution(options)
+        args["resolution"] = choice
+        if choice == "fit" {
+          // Measured once, here. A fold or a turn later never resizes it.
+          let fit = room.fit
+          args["fit"] = ["width": fit.width, "height": fit.height]
+        }
+      }
       if let source, let id {
         args["target"] = ["type": source, "id": id] as [String: Any]
         args["viewerLabel"] = MacDesktopLiveSession.defaultViewerLabel()
@@ -445,6 +637,7 @@ private struct MachineChoiceLabel: View {
   let title: String
   var detail: String?
   var busy = false
+  var busyDetail = "Connecting…"
   var chevron = true
   @Environment(\.colorScheme) private var scheme
   @Environment(\.colorSchemeContrast) private var contrast
@@ -467,7 +660,7 @@ private struct MachineChoiceLabel: View {
       .frame(width: size, height: size)
       VStack(alignment: .leading, spacing: 3) {
         Text(title).font(.body.weight(.medium)).foregroundStyle(ADEColor.textPrimary)
-        if let detail = busy ? "Connecting…" : detail {
+        if let detail = busy ? busyDetail : detail {
           Text(detail).font(.subheadline).foregroundStyle(ADEColor.textSecondary)
         }
       }
@@ -497,10 +690,12 @@ private struct MachineDesktopPlayer: View {
   let name: String
   let desktop: MachineDisplaySession
   @State private var display: MachineDisplaySession.Display
+  let fileLimits: MachineDesktopFileLimits?
   let service: SyncService
   let onStopped: () -> Void
   let close: () -> Void
   @StateObject private var lease: MacDesktopControlHolder
+  @StateObject private var fileSend = MachineDesktopFileSend()
   @Environment(\.scenePhase) private var phase
   @AppStorage(MacDesktopInputMode.storageKey) private var inputMode = MacDesktopInputMode.trackpad
   @ObservedObject private var publishes = SyncMenuSafePublisher.shared
@@ -512,16 +707,22 @@ private struct MachineDesktopPlayer: View {
   @State private var refreshTarget: Task<Void, Never>?
   @EnvironmentObject private var fleet: MachineFleet
   @State private var confirmStop = false
+  @State private var offerBrowser = false
+  @State private var installing = false
+  @State private var install: Task<Void, Never>?
+  /// What a person runs at the computer when the install cannot finish alone.
+  @State private var manual: (message: String, command: String)?
   @State private var failure: String?
   @State private var busy = false
 
   init(target: MachineDesktopTarget, name: String, desktop: MachineDisplaySession,
-       display: MachineDisplaySession.Display, service: SyncService, onStopped: @escaping () -> Void,
-       close: @escaping () -> Void) {
+       display: MachineDisplaySession.Display, fileLimits: MachineDesktopFileLimits?, service: SyncService,
+       onStopped: @escaping () -> Void, close: @escaping () -> Void) {
     self.target = target
     self.name = name
     self.desktop = desktop
     _display = State(initialValue: display)
+    self.fileLimits = fileLimits
     self.service = service
     self.onStopped = onStopped
     self.close = close
@@ -581,7 +782,12 @@ private struct MachineDesktopPlayer: View {
         if showControls || lease.controlling || session == nil {
           controls.padding(10)
         }
-        if let message = failure ?? lease.errorText ?? lease.notice {
+        if let status = fileSend.status {
+          MachineDesktopFileStatus(status: status, onCancel: { fileSend.cancel() },
+                                   onDismiss: { fileSend.dismissStatus() })
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 68)
+        } else if let message = failure ?? lease.errorText ?? lease.notice {
           Button {
             failure = nil
             lease.errorText = nil
@@ -591,6 +797,11 @@ private struct MachineDesktopPlayer: View {
           }
           .frame(maxWidth: .infinity, alignment: .center)
           .padding(.top, 68)
+        } else if installing {
+          Text("Installing a browser, this can take a few minutes").font(.callout).padding(12)
+            .background(.regularMaterial, in: .rect(cornerRadius: 14))
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 68)
         }
       }
     }
@@ -617,7 +828,21 @@ private struct MachineDesktopPlayer: View {
         refreshGeometry(session, resize: false)
       }
     }
-    .onDisappear { detach() }
+    .onDisappear {
+      install?.cancel()
+      detach()
+    }
+    .onChange(of: failure) { _, error in
+      if error != nil { fileSend.dismissStatus() }
+    }
+    .onChange(of: lease.controlling) { _, controlling in
+      // One message says that control ended.
+      if !controlling {
+        if fileSend.controlEnded() { lease.notice = nil }
+        else { fileSend.dismissStatus() }
+      }
+    }
+    .machineDesktopFileSend(fileSend, computer: name, route: { fileRoute })
     .confirmationDialog(desktop.kind == "private" ? "Stop this private desktop?" : "Stop sharing for everyone?",
                         isPresented: $confirmStop, titleVisibility: .visible) {
       Button(desktop.kind == "private" ? "Stop desktop" : "Stop sharing", role: .destructive) { perform("stop") }
@@ -625,6 +850,16 @@ private struct MachineDesktopPlayer: View {
       Text(desktop.kind == "private" ? "Apps on this display may close. Save your work first."
            : "This ends the current share on every device. To leave just this viewer, use Close.")
     }
+    .confirmationDialog("Install a browser on \(name)?", isPresented: $offerBrowser, titleVisibility: .visible) {
+      Button("Install browser") { installBrowser() }
+    } message: {
+      Text("\(name) has no browser. \(Brand.name) installs one, and any other package a desktop needs, then opens it here.")
+    }
+    .alert("Finish at \(name)", isPresented: Binding { manual != nil } set: { if !$0 { manual = nil } },
+           presenting: manual) { manual in
+      Button("Copy command") { UIPasteboard.general.string = manual.command }
+      Button("OK", role: .cancel) {}
+    } message: { Text($0.message) }
   }
 
   private var controls: some View {
@@ -638,24 +873,26 @@ private struct MachineDesktopPlayer: View {
         }
         .disabled(lease.busy || busy)
       }
-      ADEMenu {
-        if desktop.kind == "private" {
-          Section("Open on \(name)") {
-            Button("Browser", systemImage: "globe") { perform("open", targetName: "browser") }
-            Button("Terminal", systemImage: "terminal") { perform("open", targetName: "terminal") }
-            Button("Files", systemImage: "folder") { perform("open", targetName: "files") }
-          }
-          Button("Stop desktop", systemImage: "stop.circle", role: .destructive) { confirmStop = true }
-        } else {
-          Button("Stop sharing", systemImage: "stop.circle", role: .destructive) { confirmStop = true }
-        }
-      } label: {
-        Image(systemName: "ellipsis").frame(minWidth: 26, minHeight: 28)
-      }
+      MachineDesktopActionsMenu(
+        name: name, isPrivate: desktop.kind == "private", sending: fileSend.isSending,
+        onSendFile: fileRoute == nil ? nil : { if fileRoute != nil { fileSend.pick() } },
+        onOpen: { perform("open", targetName: $0) }, onStop: { confirmStop = true }
+      )
       .disabled(busy)
-      .accessibilityLabel("Desktop actions")
     }
     .buttonStyle(.glass)
+  }
+
+  /// Where a file may go now: a private desktop this phone controls, on a
+  /// computer that takes files. Control that ended and came back is a new route.
+  private var fileRoute: MachineDesktopFileRoute? {
+    guard let fileLimits, desktop.kind == "private", active, playing, lease.controlling else { return nil }
+    let takenAt = lease.takenAt
+    return .init(
+      limits: fileLimits, controllerId: lease.token,
+      call: { [target, service] in try await target.call($0, $1, using: service) },
+      stillAllowed: { [lease] in lease.controlling && lease.takenAt == takenAt }
+    )
   }
 
   /// The Linux launcher accepts these aliases directly. macOS resolves
@@ -678,7 +915,41 @@ private struct MachineDesktopPlayer: View {
       do {
         _ = try await target.call(action, targetName.map { ["target": appTarget($0)] } ?? [:], using: service)
         if action == "stop" { detach(); onStopped() }
-      } catch { failure = error.localizedDescription }
+      } catch {
+        let message = error.localizedDescription
+        // A Linux server often has no browser. Ask the computer, which only
+        // reports here, and offer the install it would run.
+        if targetName == "browser", desktop.platform == "linux",
+           let report = try? await target.host.setUp(install: false, using: service),
+           report.browserMissing == true, report.command != nil {
+          offerBrowser = true
+        } else {
+          failure = message
+        }
+      }
+    }
+  }
+
+  /// Runs after the person agreed in the dialog, then opens the browser.
+  private func installBrowser() {
+    guard !busy else { return }
+    busy = true
+    installing = true
+    failure = nil
+    install = Task {
+      defer { busy = false; installing = false }
+      do {
+        let result = try await target.host.setUp(install: true, using: service)
+        guard result.installed else {
+          let message = result.message ?? "The browser install didn’t finish on \(name)."
+          if result.needsUser == true, let command = result.command { manual = (message, command) } else { failure = message }
+          return
+        }
+        guard !Task.isCancelled else { return }
+        _ = try await target.call("open", ["target": appTarget("browser")], using: service)
+      } catch {
+        if !Task.isCancelled { failure = error.localizedDescription }
+      }
     }
   }
 
@@ -716,6 +987,7 @@ private struct MachineDesktopPlayer: View {
     locked = false
     playing = false
     controlAvailable = false
+    fileSend.controlEnded()
     release()
     session?.stop(using: service)
     session = nil
