@@ -225,7 +225,7 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     const timeoutMs = bridgeCallTimeoutMs(method, requestParams);
     try {
       return await raceWithTimeout(
-        c.request(`built_in_browser.${method}`, requestParams),
+        c.request(`built_in_browser.${method}`, requestParams, { timeoutMs }),
         timeoutMs,
         `Desktop browser bridge call ${method} timed out after ${timeoutMs}ms.`,
       );
@@ -275,24 +275,23 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
  * demo video is made). Each gets its requested window (capped at the service's
  * own ceiling) plus transport slack.
  */
+function readFiniteTimeoutMs(params: unknown): number | null {
+  if (!params || typeof params !== "object" || Array.isArray(params)) return null;
+  const requested = (params as { timeoutMs?: unknown }).timeoutMs;
+  return typeof requested === "number" && Number.isFinite(requested) ? Math.floor(requested) : null;
+}
+
 export function bridgeCallTimeoutMs(method: string, params: unknown): number {
   if (method === "stopRecording") return DEMO_RECORDING_STOP_TIMEOUT_MS + REQUEST_TIMEOUT_MS;
   if (method === "wait") {
-    const requested = params && typeof params === "object" && !Array.isArray(params)
-      ? (params as { timeoutMs?: unknown }).timeoutMs
-      : null;
-    if (typeof requested !== "number" || !Number.isFinite(requested)) return REQUEST_TIMEOUT_MS;
-    const window = Math.min(MAX_BROWSER_WAIT_TIMEOUT_MS, Math.max(0, Math.floor(requested)));
-    return Math.max(REQUEST_TIMEOUT_MS, window + REQUEST_TIMEOUT_MS);
+    const requested = readFiniteTimeoutMs(params);
+    if (requested === null) return REQUEST_TIMEOUT_MS;
+    const window = Math.min(MAX_BROWSER_WAIT_TIMEOUT_MS, Math.max(0, requested));
+    return window + REQUEST_TIMEOUT_MS;
   }
   if (method !== "waitForHandoff") return REQUEST_TIMEOUT_MS;
-  const requested = params && typeof params === "object" && !Array.isArray(params)
-    ? (params as { timeoutMs?: unknown }).timeoutMs
-    : null;
-  const window = typeof requested === "number" && Number.isFinite(requested)
-    ? Math.floor(requested)
-    : MAX_HANDOFF_WAIT_MS;
-  return Math.min(MAX_HANDOFF_WAIT_MS, Math.max(REQUEST_TIMEOUT_MS, window)) + REQUEST_TIMEOUT_MS;
+  const requested = readFiniteTimeoutMs(params) ?? MAX_HANDOFF_WAIT_MS;
+  return Math.min(MAX_HANDOFF_WAIT_MS, Math.max(REQUEST_TIMEOUT_MS, requested)) + REQUEST_TIMEOUT_MS;
 }
 
 /**

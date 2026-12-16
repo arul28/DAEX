@@ -284,14 +284,15 @@ function chatInboxFromValues(values: JsonObject): { items: ChatInboxItem[] } {
     const message = asString(row.attentionMessage);
     if (itemId) {
       // The card is there but ADE could not read it (more chats than it reads
-      // inline, or a runtime that restarted under it).
+      // inline, or a runtime that restarted under it). Avoid guessing a
+      // `chat respond` command — the unread card may be user-only or approval-only.
       items.push({
         ...chat,
         kind: "question",
         requestId: itemId,
-        text: message ? clip(message) : `Waiting on an answer. See it with: daex chat pending ${sessionId} --text`,
+        text: message ? clip(message) : "Waiting on an answer.",
         since,
-        respond: [`daex chat respond ${sessionId} --item ${itemId} --text "<answer>"`],
+        respond: [`daex chat pending ${sessionId} --text`],
         link,
       });
       continue;

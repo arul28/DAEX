@@ -44496,7 +44496,7 @@ function proofArtifactCitation(artifact: JsonObject): string | null {
   const kind = asString(artifact.kind);
   const mimeType = asString(artifact.mimeType)?.toLowerCase() ?? "";
   const uri = asString(artifact.uri) ?? asString(artifact.filePath) ?? asString(artifact.path) ?? "";
-  const ext = path.extname(uri).replace(/^\./, "").toLowerCase();
+  const ext = path.extname(uri.split(/[?#]/, 1)[0] ?? "").replace(/^\./, "").toLowerCase();
   const isMedia = kind === "screenshot"
     || kind === "video_recording"
     || mimeType.startsWith("image/")

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { pathToFileURL } from "node:url";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const API_KEY_ENV = "POSTHOG_PERSONAL_API_KEY";
 const FALLBACK_API_KEY_ENV = "ADE_POSTHOG_FULL_ACCESS_ACCOUNT_TOKEN";
@@ -49,6 +50,14 @@ function fail(message) {
   throw new Error(message);
 }
 
+function parseTimeoutMs(raw) {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || Math.floor(parsed) < 1) {
+    fail("--timeout-ms must be a positive number.");
+  }
+  return Math.min(MAX_REQUEST_TIMEOUT_MS, Math.floor(parsed));
+}
+
 export function parseArgs(argv) {
   const options = {
     query: null,
@@ -91,17 +100,12 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg === "--timeout-ms") {
-      const next = argv[i + 1];
-      const parsed = Number(next);
-      if (!Number.isFinite(parsed) || parsed <= 0) fail("--timeout-ms must be a positive number.");
-      options.timeoutMs = Math.min(MAX_REQUEST_TIMEOUT_MS, Math.floor(parsed));
+      options.timeoutMs = parseTimeoutMs(argv[i + 1]);
       i += 1;
       continue;
     }
     if (arg.startsWith("--timeout-ms=")) {
-      const parsed = Number(arg.slice("--timeout-ms=".length));
-      if (!Number.isFinite(parsed) || parsed <= 0) fail("--timeout-ms must be a positive number.");
-      options.timeoutMs = Math.min(MAX_REQUEST_TIMEOUT_MS, Math.floor(parsed));
+      options.timeoutMs = parseTimeoutMs(arg.slice("--timeout-ms=".length));
       continue;
     }
     if (arg.startsWith("-")) {
@@ -195,12 +199,14 @@ export async function runHogqlQuery({
   fetchImpl = fetch,
 }) {
   const body = buildHogqlQueryBody(sql, { includeInternal });
-  const basePath = host.pathname === "/" ? "" : host.pathname;
+  const basePath = host.pathname.replace(/\/+$/, "");
   const url = new URL(`${basePath}/api/projects/${encodeURIComponent(projectId)}/query/`, host.origin);
   const controller = new AbortController();
-  const clampedTimeout = Math.max(1, Math.min(MAX_REQUEST_TIMEOUT_MS, Math.floor(timeoutMs)));
+  const normalizedTimeout = Number.isFinite(timeoutMs) ? Math.floor(timeoutMs) : DEFAULT_REQUEST_TIMEOUT_MS;
+  const clampedTimeout = Math.max(1, Math.min(MAX_REQUEST_TIMEOUT_MS, normalizedTimeout));
   const timer = setTimeout(() => controller.abort(), clampedTimeout);
   let response;
+  let text;
   try {
     response = await fetchImpl(url, {
       method: "POST",
@@ -212,6 +218,7 @@ export async function runHogqlQuery({
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+    text = await response.text();
   } catch (error) {
     if (controller.signal.aborted) {
       fail(`PostHog query timed out after ${clampedTimeout}ms.`);
@@ -220,7 +227,6 @@ export async function runHogqlQuery({
   } finally {
     clearTimeout(timer);
   }
-  const text = await response.text();
   if (!response.ok) {
     fail(`PostHog API ${response.status}: ${redact(text.slice(0, 500), [apiKey])}`);
   }
@@ -244,11 +250,18 @@ export function formatResultTable(payload) {
   const rows = results.map((row) =>
     Array.isArray(row) ? row.map(formatCell) : [formatCell(row)],
   );
-  const colCount = Math.max(columns.length, ...rows.map((row) => row.length));
+  let colCount = columns.length;
+  for (const row of rows) {
+    if (row.length > colCount) colCount = row.length;
+  }
   const headers = Array.from({ length: colCount }, (_, index) => columns[index] ?? `col_${index + 1}`);
-  const widths = headers.map((header, index) =>
-    Math.max(header.length, ...rows.map((row) => (row[index] ?? "").length)),
-  );
+  const widths = headers.map((header) => header.length);
+  for (const row of rows) {
+    for (let index = 0; index < colCount; index += 1) {
+      const len = (row[index] ?? "").length;
+      if (len > widths[index]) widths[index] = len;
+    }
+  }
   const pad = (cells) => cells.map((cell, index) => (cell ?? "").padEnd(widths[index])).join("  ").trimEnd();
   const lines = [
     pad(headers),
@@ -283,7 +296,24 @@ async function main(argv = process.argv.slice(2)) {
   process.stdout.write(formatResultTable(result));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isDirectCliRun() {
+  if (!process.argv[1]) return false;
+  const canonical = (target) => {
+    const resolved = path.resolve(target);
+    try {
+      return fs.realpathSync(resolved);
+    } catch {
+      return resolved;
+    }
+  };
+  const selfPath = canonical(fileURLToPath(import.meta.url));
+  const invokedPath = canonical(process.argv[1]);
+  return process.platform === "win32"
+    ? selfPath.toLowerCase() === invokedPath.toLowerCase()
+    : selfPath === invokedPath;
+}
+
+if (isDirectCliRun()) {
   main().catch((error) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

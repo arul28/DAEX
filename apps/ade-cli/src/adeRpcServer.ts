@@ -3973,7 +3973,8 @@ function closestLanesForRef(
 async function resolveLaneRefForTool(runtime: AdeRuntime, ref: string): Promise<string> {
   const trimmed = ref.trim();
   if (LANE_ID_SHAPE.test(trimmed)) return trimmed;
-  const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => []);
+  const lanes = await runtime.laneService.list({ includeArchived: false, includeStatus: false }).catch(() => null);
+  if (lanes === null) return trimmed;
   if (lanes.some((lane) => lane.id === trimmed)) return trimmed;
   const needle = trimmed.toLowerCase();
   const named = lanes.filter((lane) => asOptionalTrimmedString(lane.name)?.toLowerCase() === needle);
