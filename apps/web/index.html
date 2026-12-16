@@ -96,6 +96,20 @@
                 target.searchParams.set("daex_gr", kept.v);
               }
             } catch (e) {}
+            // An ad's promo code this browser kept here (`src/lib/promoCode.ts`). It gives credits, so it is not analytics.
+            try {
+              var promo = JSON.parse(localStorage.getItem("daex.promoCode.v1") || "null");
+              if (
+                promo &&
+                typeof promo.code === "string" &&
+                /^[A-Z0-9]{4,24}$/.test(promo.code) &&
+                typeof promo.at === "number" &&
+                Date.now() - promo.at < 30 * 24 * 60 * 60 * 1000 &&
+                !target.searchParams.has("invite")
+              ) {
+                target.searchParams.set("invite", promo.code);
+              }
+            } catch (e) {}
             // No referrer: the sign-in page has no use for this one.
             var noReferrer = document.createElement("meta");
             noReferrer.name = "referrer";
