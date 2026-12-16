@@ -60,6 +60,12 @@ public final class CopilotGate: @unchecked Sendable {
         }
     }
 
+    /// Admit one synchronous call to another app. Its reply must not hold
+    /// the stop lock. Every subsequent call needs a new admission.
+    public func begin(epoch: UInt64) -> Bool {
+        lock.withLock { openEpoch == epoch && !stopped(epoch) }
+    }
+
     /// Runs `body` only while `epoch` is open and nobody stopped it. `body`
     /// posts one complete gesture (press and release), never half of one.
     public func post(epoch: UInt64, _ body: () -> Void) -> Bool {

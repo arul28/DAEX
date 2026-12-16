@@ -146,6 +146,19 @@ export const IPC = {
   quickPromptPopupPicking: "ade.quickPrompt.popup.picking",
   quickPromptPopupOpenInMain: "ade.quickPrompt.popup.openInMain",
   quickPromptPopupScreenshot: "ade.quickPrompt.popup.screenshot",
+  // Pop-out chats (`shared/popout.ts`). A project window opens one, and hears which are open:
+  popoutOpen: "ade.popout.open",
+  popoutGetOpenKeys: "ade.popout.getOpenKeys",
+  popoutOpenKeys: "ade.popout.openKeys",
+  // A popped-out window only, about itself:
+  popoutGetState: "ade.popout.getState",
+  popoutState: "ade.popout.state",
+  popoutReady: "ade.popout.ready",
+  popoutSetSize: "ade.popout.setSize",
+  popoutSetBarHeight: "ade.popout.setBarHeight",
+  popoutClose: "ade.popout.close",
+  popoutDock: "ade.popout.dock",
+  popoutOpenInMain: "ade.popout.openInMain",
   // The notch (`shared/notch.ts`): Settings, and a project window's report of
   // the chats that just entered Focus's top area.
   notchGetStatus: "ade.notch.getStatus",
@@ -635,6 +648,7 @@ export const IPC = {
   /** `{ op, args }`: the local fallback of `chat.setGoal` ... `chat.clearGoal`. */
   agentChatGoalControl: "ade.agentChat.goal.control",
   agentChatCodexRealtimeStart: "ade.agentChat.codex.realtime.start",
+  agentChatCodexListVoices: "ade.agentChat.codex.listVoices",
   agentChatCodexRealtimeStop: "ade.agentChat.codex.realtime.stop",
   agentChatCodexRealtimeState: "ade.agentChat.codex.realtime.state",
   agentChatCodexResetMemory: "ade.agentChat.codex.memory.reset",

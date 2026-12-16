@@ -43,6 +43,7 @@ import { MachineActionsMenu, type MachineAction } from "../../remoteTargets/Mach
 import { confirmDialog } from "../../ui/dialog";
 import { Banner, type NoticeAction } from "../../ui/notice";
 import { cloudFreeGithubHeroLine } from "./CloudFreeGithubNotice";
+import { FreeModelsDayBar, freeModelsUsageInCards } from "../../usage/FreeModelsDayBar";
 import { usageLeftLevel } from "../../usage/usageDesign";
 import { CloudAgentLimitsCard } from "../CloudAgentLimitsCard";
 import { isWebClientMode } from "../../../lib/webClientMode";
@@ -517,6 +518,7 @@ function CloudHero({
   const extra = account.extraHours;
   const extraCents = cloudExtraHourCentsOf(cloudPlanIdOf(account), catalog) ?? catalog.extraHourCents;
   const keepsGoing = extra.available && extra.enabled;
+  const freeModelsUsage = freeModelsUsageInCards(account.freeModels);
   // Small never uses credits (unless the catalog rates it), so only the bigger sizes pause.
   // Free credits held (GitHub rules, or another account used them here) don't come back at the reset, and nothing runs.
   const pauseLine = noGithub
@@ -587,6 +589,7 @@ function CloudHero({
               ) : null}
             </li>
           </ul>
+          {freeModelsUsage ? <FreeModelsDayBar usage={freeModelsUsage} title={`${BRAND.NAME} Free Models`} /> : null}
         </div>
       </div>
       <CloudAdsBand account={account} />

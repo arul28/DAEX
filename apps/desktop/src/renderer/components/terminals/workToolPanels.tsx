@@ -286,7 +286,7 @@ function CloudAndroidMoveOffer({ pin, name }: { pin: OpenProjectBinding | null; 
 }
 
 /** The machines other than the chat's that can run `kind`, offline ones too, one press each. */
-function PickMachine({ kind, deviceChoice, runtimePin, laneId }: WorkToolPanelProps & { kind: DeviceKind }) {
+function PickMachine({ kind, deviceChoice, runtimePin, laneId, panelSessionId }: WorkToolPanelProps & { kind: DeviceKind }) {
   const { choose } = deviceChoice;
   const able = deviceChoice.machines.filter((machine) => !machine.isChat && machineRunsKind(kind, machine));
   const onAdeCloud = chatCloudKind(deviceChoice.machines);
@@ -304,7 +304,7 @@ function PickMachine({ kind, deviceChoice, runtimePin, laneId }: WorkToolPanelPr
       notice={kind === "android" && onAdeCloud === "linux"
         ? <CloudAndroidMoveOffer pin={runtimePin} name={chat?.name ?? null} />
         // A lane with no simulator here can still run its Expo app's preview.
-        : kind === "ios" ? <LaneExpoPhoneBar laneId={laneId} runtimePin={runtimePin} /> : null}
+        : kind === "ios" ? <LaneExpoPhoneBar laneId={laneId} chatSessionId={panelSessionId} runtimePin={runtimePin} /> : null}
     />
   );
 }

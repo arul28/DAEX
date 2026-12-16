@@ -1,14 +1,15 @@
 /**
- * The Live Screen Co-Pilot: a Scout draws and acts on the screen the person
+ * Screen control: a Scout draws and acts on the screen the person
  * looks at, on the same computer, and the person's hand stops it at once.
  */
 
 /**
  * `teach`: the Scout only draws; every input is refused.
  * `assist`: the person works too, so each action is shown before it happens.
- * `drive`: the Scout works at full speed. The brake is armed in both.
+ * `drive`: the Scout works at full speed. The brake stays armed.
+ * `background`: only control-specific actions, without foreground input.
  */
-export const COPILOT_MODES = ["teach", "assist", "drive"] as const;
+export const COPILOT_MODES = ["teach", "assist", "drive", "background"] as const;
 export type CopilotMode = (typeof COPILOT_MODES)[number];
 
 /** cyan: watching or teaching. emerald: acting. amber: a risky step. crimson: the person took over. */
@@ -24,7 +25,7 @@ export type CopilotInputOp = (typeof COPILOT_INPUT_OPS)[number];
 export const COPILOT_MODIFIERS = ["cmd", "shift", "option", "control"] as const;
 export type CopilotModifier = (typeof COPILOT_MODIFIERS)[number];
 
-/** What the person did to stop the co-pilot. `latch`: the drawing process read the stop first. */
+/** What the person did to stop screen control. `latch`: the drawing process read the stop first. */
 export const COPILOT_BRAKE_CAUSES = [
   "mouse_move", "click", "scroll", "key", "double_escape", "brake_lost", "latch",
 ] as const;
@@ -60,6 +61,9 @@ export const COPILOT_ERROR_CODES = [
 ] as const;
 export type CopilotErrorCode = (typeof COPILOT_ERROR_CODES)[number];
 
+export const COPILOT_PLACEMENTS = ["left", "right", "full", "top-left", "top-right", "bottom-left", "bottom-right"] as const;
+export type CopilotWindowArgs = { op: "open" | "focus" | "tile"; app: string; placement?: typeof COPILOT_PLACEMENTS[number] };
+
 /** A point in the pixels of the newest look, or text that is in it exactly once. */
 export type CopilotTarget = { x: number; y: number } | { text: string };
 
@@ -92,12 +96,16 @@ export type CopilotInputArgs = {
 
 export type CopilotScreenText = { text: string; x: number; y: number; width: number; height: number };
 
+export type CopilotElement = Omit<CopilotScreenText, "text"> & { label: string; role: string; enabled: boolean };
+
 export type CopilotLook = {
   screenshotPath: string;
   width: number;
   height: number;
   displayId: number;
   /** Read on this computer. Positions are centers, in the screenshot's pixels. */
+  elements: CopilotElement[];
+  /** Distinct visible labels, with Accessibility bounds preferred over overlapping OCR. */
   texts: CopilotScreenText[];
   /** False when the local text reader failed, so no texts does not mean an empty screen. */
   textsRead: boolean;
@@ -117,7 +125,7 @@ export type CopilotStatus = {
   mode: CopilotMode | null;
   /** This chat holds the session. */
   mine: boolean;
-  /** The person's hand stopped the co-pilot and they still have the screen. */
+  /** The person's hand stopped screen control and they still have the screen. */
   heldByPerson: boolean;
   /** DAEX's own overlay windows, which every capture leaves out. */
   overlayWindowIds: number[];

@@ -1,5 +1,5 @@
-import { showBootShell } from "./lib/bootShell";
 import { QUICK_PROMPT_ROUTE_HASH } from "../shared/quickPromptRoute";
+import { POPOUT_ROUTE_HASH } from "../shared/popoutRoute";
 
 // Launch timing (`ade:boot:*`, see `markBoot`): the entry chunk runs.
 try { performance.mark("ade:boot:entry"); } catch { /* diagnostics only */ }
@@ -19,8 +19,15 @@ void (async () => {
     await import("./quickPrompt/quickPromptPopupBoot");
     return;
   }
+  // A popped-out chat: one chat and its window, and none of the app shell.
+  if (window.location.hash.startsWith(POPOUT_ROUTE_HASH)) {
+    if (!hasElectronPreload) await import("./browserMock");
+    await import("./popout/popoutBoot");
+    return;
+  }
+  // Only the main window needs a backdrop. Pop-outs keep their transparency.
+  document.getElementById("root")?.setAttribute("data-booting", "");
   if (!hasElectronPreload) await import("./browserMock");
-  else showBootShell();
   try { performance.mark("ade:boot:boot-import"); } catch { /* diagnostics only */ }
   await import("./rendererBoot");
 })();

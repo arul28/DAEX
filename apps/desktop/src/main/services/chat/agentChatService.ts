@@ -1841,6 +1841,7 @@ import type { ComputerUseArtifactBrokerService } from "../computerUse/computerUs
 import { notifySimRecordingTurnEnded } from "../ios/recording/simRecordingService";
 import { notifyAndroidRecordingTurnEnded } from "../android/androidAutoRecord";
 import { createLaneAppleDeviceLookup, type LaneAppleDeviceLookup } from "./laneAppleDeviceDirective";
+import { createLaneAppProjectLookup } from "./laneAppProjectDirective";
 import {
   createLaneAndroidDeviceLookup,
   resolveLaneDeviceDirective,
@@ -15059,6 +15060,7 @@ export function createAgentChatService(args: {
     : createLaneAndroidDeviceLookup({ store: db?.get ? { get: db.get } : null });
   /** The shell the lane device hint writes its commands for: the one the session guidance names. */
   const laneDirectiveShell: LaneDirectiveShell = process.platform === "win32" ? "powershell" : "posix";
+  const laneAppProjectLookup = createLaneAppProjectLookup();
   /** How a launch starts the user's MCP servers (accounts, `npx` without npm, no double copies). */
   const chatUserMcp = createChatUserMcp({ projectRoot: args.projectRoot, logger });
   const chatMcpTarget = (managed: ManagedChatSession) => ({
@@ -33200,6 +33202,10 @@ export function createAgentChatService(args: {
     emitChatEvent: (managed, event) => emitChatEvent(managed, event),
     sendMessage: (args) => sendMessage(args, { routeActiveToSteer: true }),
     steer: (args) => steer(args),
+    interrupt: (args) => stopRequestedOrCliInterrupt({
+      ...args,
+      expectedTurnId: activeTurnIdForManaged(ensureManagedSession(args.sessionId)) ?? undefined,
+    }),
     chatIsRunning: (managed) => canRouteActiveSendToSteer(managed),
     ensureCodexRuntime: async (managed) => (
       managed.runtime?.kind === "codex" ? managed.runtime : await ensureCodexSessionRuntime(managed)
@@ -72168,6 +72174,7 @@ export function createAgentChatService(args: {
           appleLookup: laneAppleDeviceLookup,
           androidLookup: laneAndroidDeviceLookup,
           shell: laneDirectiveShell,
+          appProject: executionContext.laneWorktreePath ? laneAppProjectLookup(executionContext.laneWorktreePath) : null,
           onAppleLookupError: (error) => {
             laneAppleLookupFailed = true;
             logger.warn("agent_chat.lane_apple_device_lookup_failed", {
@@ -72216,10 +72223,10 @@ export function createAgentChatService(args: {
         // leaves the delivered content fully explained by the reads that did
         // answer, so the hint is revoked.
         const deliveredLaneDeviceKey = managed.deliveredDirectiveKeys.laneDevices ?? null;
-        const deliveredHadApple = deliveredLaneDeviceKey != null
-          && !deliveredLaneDeviceKey.startsWith("android:");
-        const deliveredHadAndroid = deliveredLaneDeviceKey != null
-          && (deliveredLaneDeviceKey.startsWith("android:") || deliveredLaneDeviceKey.includes("|android:"));
+        // Key parts: the Apple device's own key, `app:<kind>`, `android:<avd>`.
+        const deliveredParts = deliveredLaneDeviceKey?.split("|") ?? [];
+        const deliveredHadApple = deliveredParts.some((part) => !part.startsWith("android:") && !part.startsWith("app:"));
+        const deliveredHadAndroid = deliveredParts.some((part) => part.startsWith("android:"));
         if (
           deliveredLaneDeviceKey != null
           && !(deliveredHadApple && laneAppleLookupFailed)
@@ -105593,6 +105600,7 @@ ${schedule.prompt}`
         appleLookup: laneAppleDeviceLookup,
         androidLookup: laneAndroidDeviceLookup,
         shell: laneDirectiveShell,
+        appProject: cwd ? laneAppProjectLookup(cwd) : null,
         onAppleLookupError: (error) => logger.warn("agent_chat.context_preview_apple_device_failed", { laneId, error: getErrorMessage(error) }),
         onAndroidLookupError: (error) => logger.warn("agent_chat.context_preview_android_device_failed", { laneId, error: getErrorMessage(error) }),
       })?.directive ?? null,

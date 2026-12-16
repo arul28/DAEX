@@ -639,6 +639,11 @@ public actor DeviceSession {
 
     // MARK: - Screenshot
 
+    func inputFrameHash() async -> Int? {
+        if let hash = await frameStamp()?.hash { return hash }
+        return await FrameCapture().stillHash(udid: udid, screenID: activeScreenID)
+    }
+
     func frameStamp() async -> FrameCapture.FrameStamp? {
         await engine?.frameCapture.frameStamp()
     }

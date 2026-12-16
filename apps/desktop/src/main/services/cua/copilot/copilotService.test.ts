@@ -17,6 +17,7 @@ class FakeNative implements CopilotNative {
   readonly sent: CopilotNativeEvent[] = [];
   readonly posts: string[] = [];
   control: Record<string, unknown> = { owner: "com.example.app", role: "AXButton", label: "Next" };
+  elements: Record<string, unknown>[] = [];
   idleMs = 60_000;
   /** How the person answers a countdown. Unset: nobody does. */
   answer: string | null = "expired";
@@ -59,6 +60,7 @@ class FakeNative implements CopilotNative {
     this.sent.push(command);
     this.beforeReply(command);
     await new Promise((resolve) => setImmediate(resolve));
+    if (command.type === "tree") return { ok: true, complete: true, owner: "com.example.app", elements: this.elements };
     if (command.type === "look") {
       writeFileSync(String(command.path), `frame ${this.posts.length}`);
       return { ok: true, displayId: 1, imageWidth: 1_000, imageHeight: 500, x: 0, y: 0, width: 2_000, height: 1_000 };
@@ -195,7 +197,7 @@ describe("who may use the person's own screen", () => {
   });
 });
 
-describe("what the co-pilot may do", () => {
+describe("what screen control may do", () => {
   const call = { chatSessionId: SCOUT };
 
   it("posts nothing while it teaches, and never opens the gate", async () => {
@@ -207,6 +209,59 @@ describe("what the co-pilot may do", () => {
     expect(() => service.do(call, { goal: "press Next", maxSteps: 1 }, {})).toThrow("copilot_teach_no_input");
     expect(native.sent.filter((command) => command.type === "gate" || command.type === "act")).toEqual([]);
     expect(native.sent.find((command) => command.type === "ring")).toMatchObject({ label: "Press this" });
+  });
+
+  it("binds a direct or Reflex click to the accessible control and preserves review on risky paths", async () => {
+    await service.start(call, { mode: "drive" });
+    const button = { role: "AXButton", enabled: true, label: "Edit profile", x: 924, y: 428, width: 164, height: 44 };
+    native.elements = [button, { ...button, role: "AXStaticText", width: 90 }];
+    native.control = { owner: "com.example.app", ...button };
+    const goal = { goal: "click Edit profile", maxSteps: 1 };
+    const original = native.elements;
+    native.beforeReply = (command) => {
+      if (command.type === "act") native.elements = [{ ...button, label: "Save profile" }];
+    };
+    const modelFallback = vi.fn(async () => null);
+    await expect(service.do(call, goal, { modelFallback })).resolves.toMatchObject({ status: "done", tier: "local", steps: 1 });
+    expect(modelFallback).not.toHaveBeenCalled();
+    expect(native.sent.some((c) => c.type === "look" || c.type === "countdown")).toBe(false);
+    expect(native.sent.find((c) => c.type === "act")).toMatchObject({ x: 924, y: 428, op: "click" });
+
+    native.elements = original;
+    native.beforeReply = () => undefined;
+    await service.look(call, {});
+    native.control = { ...native.control, owner: "com.example.other" };
+    await expect(service.do(call, goal, {})).rejects.toThrow("copilot_target_changed");
+    native.elements = [{ ...button, label: "Send" }];
+    native.control = { ...button, label: "Send", owner: "com.example.app" };
+    native.answer = "cancel";
+    await expect(service.do(call, { goal: "Send -> Next", maxSteps: 2 }, {})).rejects.toThrow("copilot_cancelled");
+    expect(native.sent.find((c) => c.type === "countdown")).toBeTruthy();
+    expect(native.posts).toHaveLength(1);
+  });
+
+  it("keeps app commands and background field bindings inside the existing authorization and takeover gates", async () => {
+    await service.start(call, { mode: "teach" });
+    await expect(service.window(call, { op: "open", app: "Grokbot" })).rejects.toThrow("copilot_teach_no_input");
+    await service.start(call, { mode: "drive" });
+    for (const app of ["DAEX Beta", "1Password", "Bitwarden", "KeePassXC", "com.ade.desktop"]) {
+      await expect(service.window(call, { op: "focus", app })).rejects.toThrow("copilot_target_refused");
+    }
+    await expect(service.window(call, { op: "open", app: "/tmp/file" })).rejects.toThrow("copilot_invalid");
+    native.control = { owner: "com.ade.desktop" };
+    await expect(service.do(call, { goal: "open Grokbot", maxSteps: 1 }, {})).resolves.toMatchObject({ steps: 1, tier: "local" });
+    expect(native.sent.find((c) => c.type === "act")).toMatchObject({ op: "window", action: "open", app: "Grokbot" });
+
+    await service.start(call, { mode: "background" });
+    native.control = { owner: "com.example.app", role: "AXTextField", label: "Search", pid: 42 };
+    await service.input(call, { op: "click", target: { text: "Next" } });
+    native.control.pid = 43;
+    await expect(service.input(call, { op: "type", text: "private" })).rejects.toThrow("copilot_target_changed");
+    await expect(service.input(call, { op: "press", key: "return" })).rejects.toThrow("copilot_target_refused");
+    expect(native.sent.filter((c) => c.type === "act").map((c) => c.op)).toEqual(["window", "background"]);
+    native.touch("click");
+    await expect(service.input(call, { op: "click", target: { text: "Next" } })).rejects.toThrow("human_hold_active");
+    expect(native.posts).toHaveLength(2);
   });
 
   it("drops a risky click when the person cancels, and waits for Allow when nobody is there", async () => {

@@ -52,12 +52,22 @@ final class CopilotInput: @unchecked Sendable {
     }
 
     private func run(_ act: CopilotAct, epoch: UInt64) -> String? {
+        switch act {
+        case let .window(action, app, placement):
+            if dryRun { return gesture(epoch, {}) ? nil : "human_hold_active" }
+            return CopilotWindows.run(action, name: app, placement: placement, gate: gate, epoch: epoch)
+        case let .background(point, pid, label, text):
+            if dryRun { return gesture(epoch, {}) ? nil : "human_hold_active" }
+            return background(point, pid: pid, label: label, text: text, epoch: epoch)
+        default: break
+        }
         if !dryRun, !CGPreflightPostEventAccess() {
             CGRequestPostEventAccess()
             return "accessibility_required"
         }
         let held = "human_hold_active"
         switch act {
+        case .window, .background: return "input_blocked"
         case let .click(point, right, count, modifiers):
             guard CopilotDisplays.contains(point) || dryRun else { return "off_screen" }
             let flags = Self.flags(modifiers)
@@ -112,6 +122,59 @@ final class CopilotInput: @unchecked Sendable {
             } while left.x != 0 || left.y != 0
             return nil
         }
+    }
+
+    // The field binding lives in this process. A point alone cannot
+    // authorize typing into a different control after the window moves.
+    private var boundField: AXUIElement?
+
+    private func background(_ point: CGPoint?, pid: pid_t, label: String, text: String?, epoch: UInt64) -> String? {
+        let unsupported = "focus_required"
+        guard AXIsProcessTrusted(), !secureInput(), let app = NSRunningApplication(processIdentifier: pid),
+              !CopilotEyes.protected(app) else { return unsupported }
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.1)
+        var hit: AXUIElement?
+        if let point {
+            guard CopilotDisplays.contains(point) else { return "off_screen" }
+            AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit)
+        } else {
+            hit = CopilotEyes.child(root, kAXFocusedUIElementAttribute)
+        }
+        var actual: pid_t = 0
+        guard let raw = hit else { return "target_changed" }
+        let element = CopilotEyes.control(raw)
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        guard AXUIElementGetPid(element, &actual) == .success, actual == pid,
+              CopilotEyes.string(element, kAXSubroleAttribute) != kAXSecureTextFieldSubrole else { return "target_changed" }
+        let role = CopilotEyes.string(element, kAXRoleAttribute)
+        if role == kAXTextFieldRole || role == kAXTextAreaRole {
+            guard CopilotEyes.label(element) == label else { return "target_changed" }
+            var writable = DarwinBoolean(false)
+            let attr = kAXSelectedTextAttribute as CFString
+            guard AXUIElementIsAttributeSettable(element, attr, &writable) == .success, writable.boolValue else { return unsupported }
+            guard let text else {
+                return gesture(epoch) { boundField = element } ? nil : "human_hold_active"
+            }
+            if point != nil, boundField.map({ CFEqual($0, element) }) != true { return "target_changed" }
+            guard gate.begin(epoch: epoch) else { return "human_hold_active" }
+            return AXUIElementSetAttributeValue(element, attr, text as CFString) == .success ? nil : unsupported
+        }
+        guard text == nil else { return unsupported }
+        boundField = nil
+        var candidate: AXUIElement? = element
+        for _ in 0..<4 {
+            guard let node = candidate, AXUIElementGetPid(node, &actual) == .success, actual == pid,
+                  CopilotEyes.string(node, kAXRoleAttribute) != kAXWindowRole else { break }
+            var actions: CFArray?
+            if AXUIElementCopyActionNames(node, &actions) == .success, (actions as? [String])?.contains(kAXPressAction) == true {
+                guard !label.isEmpty, CopilotEyes.label(node) == label else { return "target_changed" }
+                guard gate.begin(epoch: epoch) else { return "human_hold_active" }
+                return AXUIElementPerformAction(node, kAXPressAction as CFString) == .success ? nil : unsupported
+            }
+            candidate = CopilotEyes.child(node, kAXParentAttribute)
+        }
+        return unsupported
     }
 
     /// A password field is focused: macOS hides the keyboard from the brake

@@ -137,6 +137,10 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
     );
   };
 
+  const geometry = (tree: ParsedUiTree) => ({
+    screenshotScale: 1, coordinateSpace: "device pixels", truncated: false, totalCount: tree.elements.length,
+  });
+
   const snapshot = async (laneId: string, options: { fresh: boolean }): Promise<AndroidUiSnapshot> => {
     const generation = generations.get(laneId) ?? Symbol();
     generations.set(laneId, generation);
@@ -153,7 +157,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       return {
         laneId, source: "ui-automation", capturedAt: now().toISOString(),
         durationMs: Date.now() - startedAt, cached: false,
-        foregroundPackage: live.elements[0]?.packageName ?? null, ...live,
+        foregroundPackage: live.elements[0]?.packageName ?? null, ...geometry(live), ...live,
       };
     }
     const foreground = await readAndroidForeground(booted, signal, 4_000);
@@ -203,6 +207,7 @@ export function createAndroidUiSnapshots(deps: AndroidUiSnapshotDeps) {
       width: tree.width,
       height: tree.height,
       foregroundPackage: foreground.foregroundPackage,
+      ...geometry(tree),
       elements: tree.elements,
     };
     assertAvailable(laneId);

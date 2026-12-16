@@ -6414,6 +6414,8 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const host = args.bots?.() ?? null;
     if (!host?.subscribe) return;
     stopBotsEvents = host.subscribe((event) => {
+      // This computer's own screen: no other device shows it.
+      if (event.kind === "screen") return;
       for (const peer of peers) {
         if (!peer.authenticated || peer.laneShareGuest || peer.ws.readyState !== WebSocket.OPEN) continue;
         send(peer.ws, BOTS_EVENT_ENVELOPE, event);

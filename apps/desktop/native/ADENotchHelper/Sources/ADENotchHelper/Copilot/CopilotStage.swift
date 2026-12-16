@@ -64,6 +64,7 @@ final class CopilotStage {
         }
     }
 
+    private let treeQueue = DispatchQueue(label: "com.ade.copilot.tree", qos: .userInitiated)
     private let dryRun: Bool
     private let send: (CopilotStageEvent) -> Void
     private var screens: [CGDirectDisplayID: Screen] = [:]
@@ -121,6 +122,14 @@ final class CopilotStage {
             input.perform(act, epoch: epoch) { code, fields in
                 send(code.map { .failed(id: id, code: $0, fields: fields) } ?? .result(id: id, fields: fields))
             }
+        case let .tree(id, displayId):
+            let send = send
+            let deadline = CACurrentMediaTime() + 0.050
+            treeQueue.async { send(.result(id: id, fields: CopilotEyes.tree(displayId, deadline: deadline))) }
+        case let .say(label, displayId):
+            let allowed = CopilotDisplays.all()
+            let target = displayId.flatMap { allowed.contains($0) ? $0 : nil } ?? allowed.first { CGDisplayIsMain($0) != 0 }
+            if let target { screen(target)?.canvas.say(label) }
         case let .inspect(id, at):
             let send = send
             DispatchQueue.global(qos: .userInteractive).async { send(.result(id: id, fields: CopilotEyes.inspect(at))) }
@@ -423,6 +432,7 @@ enum CopilotSnapshot {
             case let .arrow(id, target, from, label, tone): canvas.arrow(id: id, target: target, from: from, label: label, tone: tone)
             case let .ripple(at, tone): canvas.ripple(at: at, tone: tone)
             case let .cursor(to?, _): canvas.cursor(to: to, seconds: 0, tone: .emerald)
+            case let .say(label, _): canvas.say(label)
             case let .border(state, _): canvas.setBorder(state)
             case let .countdown(id, rect, label, detail, seconds, requireAllow):
                 canvas.ring(id: id, rect: rect, label: nil, tone: .amber)

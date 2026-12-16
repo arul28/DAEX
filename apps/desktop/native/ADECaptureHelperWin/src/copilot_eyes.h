@@ -14,6 +14,9 @@
 #include <atomic>
 #include <cmath>
 #include <cwchar>
+#include <cwctype>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -95,6 +98,7 @@ class Com {
   Com(const Com&) = delete;
   Com& operator=(const Com&) = delete;
   T** Out() { return &p_; }
+  void Swap(Com& other) { std::swap(p_, other.p_); }
   T* Get() const { return p_; }
   T* operator->() const { return p_; }
   explicit operator bool() const { return p_ != nullptr; }
@@ -110,8 +114,109 @@ inline std::wstring TakeBstr(BSTR text) {
   return out;
 }
 
+inline bool ProtectedApp(std::wstring name) {
+  std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+  if (name.empty()) return true;
+  for (const auto prefix : {L"ade", L"daex"}) {
+    if (name.find(prefix) == 0 && (name.size() == wcslen(prefix) || wcschr(L". -_", name[wcslen(prefix)]))) return true;
+  }
+  for (const auto word : {L"password", L"agilebits", L"bitwarden", L"keepass", L"dashlane", L"lastpass", L"protonpass",
+                          L"proton pass", L"proton-pass", L"roboform", L"enpass", L"keeper", L"nordpass", L"credential",
+                          L"strongbox", L"safeincloud", L"consent.exe", L"lockapp.exe", L"logonui.exe", L"smartscreen.exe",
+                          L"securityhealthsystray.exe"}) {
+    if (name.find(word) != std::wstring::npos) return true;
+  }
+  return false;
+}
+
 class Eyes {
  public:
+  // Walk one control view on its own MTA worker. Cache properties per
+  // child, never ValuePattern or document contents. The client also caps
+  // the RPC wait if a provider blocks inside a single COM call.
+  std::string Tree(std::optional<int64_t> display, uint64_t deadline) {
+    if (NowUs() >= deadline || !Ready()) return "";
+    std::optional<Screen> screen;
+    for (const Screen& s : Screens()) if (display ? *display == s.id : s.main) screen = s;
+    if (!screen) return "";
+    HWND window = GetTopWindow(nullptr);
+    std::wstring owner;
+    bool complete = true;
+    for (int i = 0; window && i < 128 && NowUs() < deadline; ++i, window = GetWindow(window, GW_HWNDNEXT)) {
+      RECT box{}, clipped{};
+      if (!IsWindowVisible(window) || IsIconic(window) || !GetWindowRect(window, &box) ||
+          !IntersectRect(&clipped, &screen->bounds, &box) || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) continue;
+      DWORD pid = 0;
+      GetWindowThreadProcessId(window, &pid);
+      if (pid == GetCurrentProcessId()) continue;
+      const auto name = ExeName(pid);
+      if (ProtectedApp(name)) { complete = false; continue; }
+      owner = name;
+      // A maximized window covers the work area. In a shared layout
+      // check the rest of the display with OCR before accepting one hit.
+      MONITORINFO monitor{};
+      monitor.cbSize = sizeof(monitor);
+      RECT covered{};
+      complete = complete && GetMonitorInfoW(screen->monitor, &monitor) &&
+                 IntersectRect(&covered, &monitor.rcWork, &clipped) && EqualRect(&covered, &monitor.rcWork);
+      break;
+    }
+    Com<IUIAutomationElement> root;
+    Com<IUIAutomationTreeWalker> walker;
+    Com<IUIAutomationCacheRequest> cache;
+    if (owner.empty() || FAILED(uia_->ElementFromHandle(window, root.Out())) || !root ||
+        FAILED(uia_->get_ControlViewWalker(walker.Out())) || !walker ||
+        FAILED(uia_->CreateCacheRequest(cache.Out())) || !cache) return "";
+    for (const auto property : {UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId,
+                                UIA_IsPasswordPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId}) {
+      if (FAILED(cache->AddProperty(property))) return "";
+    }
+    std::string list;
+    int visited = 0, count = 0;
+    std::function<void(IUIAutomationElement*, int)> walk = [&](IUIAutomationElement* parent, int depth) {
+      if (depth > 22 || visited >= 600 || count >= 200 || NowUs() >= deadline) { complete = false; return; }
+      auto node = std::make_unique<Com<IUIAutomationElement>>();
+      if (FAILED(walker->GetFirstChildElementBuildCache(parent, cache.Get(), node->Out()))) { complete = false; return; }
+      while (node->Get() && ++visited <= 600 && NowUs() < deadline && count < 200) {
+        auto* item = node->Get();
+        BOOL secret = TRUE, hidden = TRUE, enabled = FALSE;
+        RECT r{};
+        CONTROLTYPEID type = 0;
+        if (SUCCEEDED(item->get_CachedIsPassword(&secret)) && !secret) {
+          if (SUCCEEDED(item->get_CachedIsOffscreen(&hidden)) && !hidden &&
+              SUCCEEDED(item->get_CachedBoundingRectangle(&r)) && r.right > r.left && r.bottom > r.top &&
+              SUCCEEDED(item->get_CachedControlType(&type)) && type != UIA_PaneControlTypeId &&
+              type != UIA_GroupControlTypeId && type != UIA_DocumentControlTypeId && SUCCEEDED(item->get_CachedIsEnabled(&enabled))) {
+            const POINT center{static_cast<LONG>((int64_t{r.left} + r.right) / 2), static_cast<LONG>((int64_t{r.top} + r.bottom) / 2)};
+            if (PtInRect(&screen->bounds, center) && GetAncestor(WindowFromPoint(center), GA_ROOT) == window) {
+              BSTR raw = nullptr;
+              item->get_CachedName(&raw);
+              const auto name = TakeBstr(raw).substr(0, 200);
+              if (!name.empty()) {
+                if (count++) list += ",";
+                list += "{\"label\":\"" + JsonEscape(Utf8From(name)) + "\",\"role\":\"" + Role(type, false) +
+                        "\",\"x\":" + std::to_string(center.x) + ",\"y\":" + std::to_string(center.y) +
+                        ",\"width\":" + std::to_string(r.right - r.left) + ",\"height\":" + std::to_string(r.bottom - r.top) +
+                        ",\"enabled\":" + (enabled ? "true}" : "false}");
+              }
+            }
+          }
+          walk(item, depth + 1);
+        }
+        if (NowUs() >= deadline || count >= 200 || visited >= 600) break;
+        auto next = std::make_unique<Com<IUIAutomationElement>>();
+        if (FAILED(walker->GetNextSiblingElementBuildCache(item, cache.Get(), next->Out()))) { complete = false; break; }
+        node = std::move(next);
+      }
+    };
+    walk(root.Get(), 1);
+    complete = complete && visited < 600 && count < 200 && NowUs() < deadline;
+    return "\"owner\":\"" + JsonEscape(Utf8From(owner)) + "\",\"complete\":" +
+           (complete ? "true" : "false") + ",\"elements\":[" + list + "]";
+  }
+
+  IUIAutomation* Automation() { return Ready() ? uia_.Get() : nullptr; }
+
   // True when the keyboard is in a password field.
   bool PasswordFocused() {
     Com<IUIAutomationElement> element;
@@ -120,26 +225,45 @@ class Eyes {
            SUCCEEDED(element->get_CurrentIsPassword(&secret)) && secret;
   }
 
-  std::string Inspect(std::optional<Point> at) {
-    std::string fields = std::string("\"trusted\":") + (Ready() ? "true" : "false");
-    if (!Ready()) return fields;
-    Com<IUIAutomationElement> element;
+  // Resolve a child hit to its actionable control in both inspection
+  // and dispatch. A hosted app may have a different PID from its frame.
+  bool Control(std::optional<Point> at, Com<IUIAutomationElement>& element, DWORD& pid) {
+    if (!Ready()) return false;
+    const HWND window = at ? WindowFromPoint(POINT{at->x, at->y}) : GetForegroundWindow();
+    if (window) GetWindowThreadProcessId(window, &pid);
+    if (ProtectedApp(ExeName(pid))) return false;
     if (at) uia_->ElementFromPoint(POINT{at->x, at->y}, element.Out());
     else uia_->GetFocusedElement(element.Out());
-    const HWND window = at ? WindowFromPoint(POINT{at->x, at->y}) : GetForegroundWindow();
-    DWORD pid = 0;
-    if (window) GetWindowThreadProcessId(window, &pid);
-    fields += ",\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
-    fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
-    if (!element) return fields;
-    CONTROLTYPEID type = 0;
-    element->get_CurrentControlType(&type);
-    BOOL secret = FALSE;
-    element->get_CurrentIsPassword(&secret);
-    BSTR aria = nullptr;
-    element->get_CurrentAriaProperties(&aria);
-    const bool multiline = TakeBstr(aria).find(L"multiline=true") != std::wstring::npos;
-    fields += std::string(",\"role\":\"") + Role(type, multiline) + "\",\"subrole\":\"" + (secret ? "AXSecureTextField" : "") + "\"";
+    if (!element) return false;
+    int actual = 0;
+    if (FAILED(element->get_CurrentProcessId(&actual)) || actual <= 0) return false;
+    pid = static_cast<DWORD>(actual);
+    if (ProtectedApp(ExeName(pid))) return false;
+    Com<IUIAutomationTreeWalker> walker;
+    if (FAILED(uia_->get_ControlViewWalker(walker.Out())) || !walker) return true;
+    Com<IUIAutomationElement> ancestor;
+    for (int depth = 0; depth < 4; ++depth) {
+      auto* node = ancestor ? ancestor.Get() : element.Get();
+      CONTROLTYPEID type = 0;
+      BOOL secret = TRUE;
+      if (FAILED(node->get_CurrentIsPassword(&secret)) || secret || FAILED(node->get_CurrentControlType(&type))) break;
+      if (type == UIA_ButtonControlTypeId || type == UIA_HyperlinkControlTypeId || type == UIA_EditControlTypeId ||
+          type == UIA_SplitButtonControlTypeId || type == UIA_MenuItemControlTypeId || type == UIA_CheckBoxControlTypeId ||
+          type == UIA_ComboBoxControlTypeId || type == UIA_RadioButtonControlTypeId) {
+        if (ancestor) element.Swap(ancestor);
+        break;
+      }
+      if (type == UIA_WindowControlTypeId || type == UIA_DocumentControlTypeId) break;
+      Com<IUIAutomationElement> parent;
+      int parent_pid = 0;
+      if (FAILED(walker->GetParentElement(node, parent.Out())) || !parent ||
+          FAILED(parent->get_CurrentProcessId(&parent_pid)) || parent_pid != actual) break;
+      ancestor.Swap(parent);
+    }
+    return true;
+  }
+
+  std::string Label(Com<IUIAutomationElement>& element) {
     // The name of a field is its label, never what the person typed there.
     BSTR name = nullptr;
     element->get_CurrentName(&name);
@@ -159,7 +283,30 @@ class Eyes {
       }
     }
     if (label.size() > 200) label.resize(200);
-    return fields + ",\"label\":\"" + JsonEscape(Utf8From(label)) + "\"";
+    return Utf8From(label);
+  }
+
+  std::string Inspect(std::optional<Point> at) {
+    Com<IUIAutomationElement> element;
+    DWORD pid = 0;
+    if (!Control(at, element, pid)) {
+      if (pid && ProtectedApp(ExeName(pid))) return "\"refused\":true";
+      return "\"trusted\":false";
+    }
+    std::string fields = "\"trusted\":true,\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
+    fields += ",\"pid\":" + std::to_string(pid);
+    fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
+    BOOL enabled = TRUE;
+    if (SUCCEEDED(element->get_CurrentIsEnabled(&enabled)) && !enabled) fields += ",\"enabled\":false";
+    CONTROLTYPEID type = 0;
+    element->get_CurrentControlType(&type);
+    BOOL secret = TRUE;
+    if (FAILED(element->get_CurrentIsPassword(&secret))) return "\"refused\":true";
+    BSTR aria = nullptr;
+    element->get_CurrentAriaProperties(&aria);
+    const bool multiline = TakeBstr(aria).find(L"multiline=true") != std::wstring::npos;
+    fields += std::string(",\"role\":\"") + Role(type, multiline) + "\",\"subrole\":\"" + (secret ? "AXSecureTextField" : "") + "\"";
+    return fields + ",\"label\":\"" + JsonEscape(Label(element)) + "\"";
   }
 
  private:
@@ -181,11 +328,14 @@ class Eyes {
       case UIA_ComboBoxControlTypeId: return "AXComboBox";
       case UIA_DocumentControlTypeId: return "AXTextArea";
       case UIA_EditControlTypeId: return multiline ? "AXTextArea" : "AXTextField";
+      case UIA_ScrollBarControlTypeId: return "AXScrollBar";
+      case UIA_TabItemControlTypeId: return "AXTabItem";
       case UIA_TextControlTypeId: return "AXStaticText";
       case UIA_ImageControlTypeId: return "AXImage";
       default: return "AXGroup";
     }
   }
+ public:
   static std::wstring ExeName(DWORD pid) {
     if (pid == 0) return std::wstring();
     const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -200,6 +350,7 @@ class Eyes {
     return slash == std::wstring::npos ? full : full.substr(slash + 1);
   }
 
+ private:
   bool tried_ = false;
   Com<IUIAutomation> uia_;
 };

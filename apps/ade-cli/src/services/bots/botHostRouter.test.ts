@@ -270,6 +270,21 @@ describe("a new scout's first message", () => {
     expect(getSessionInputOrigin("chat-1")).toBeNull();
   });
 
+  it("lets only the person's DAEX app on this computer change a scout's screen control", async () => {
+    const { chat } = scoutChat();
+    const { router, hostScout } = setup([{ id: SCOUT, home: machineHome(HERE) }], chat);
+    const set = vi.fn(async () => ({ choice: "drive" }));
+    hostScout.mockResolvedValue({ runtime: { agentChatService: chat, screenControl: { set } }, set: {} } as never);
+    const change = { botId: SCOUT, method: "setScreenControl" as const, args: { mode: "drive" } };
+    const here = { ...person, thisDesktop: true };
+    for (const caller of [person, agent, { ...agent, thisDesktop: true }]) {
+      await expect(router.call(change, caller)).rejects.toMatchObject({ code: "policy_refused" });
+    }
+    await expect(router.call({ ...change, args: { mode: "everything" } }, here)).rejects.toMatchObject({ code: "invalid_params" });
+    expect(set).not.toHaveBeenCalled();
+    await expect(router.call(change, here)).resolves.toEqual({ choice: "drive" });
+  });
+
   it("gives a scout-made scout its job as its maker's ask through the port (the createBot tool)", async () => {
     const made = scoutChat();
     const { router } = setup([{ id: SCOUT, home: machineHome(HERE), createdBy: { kind: "bot", botId: MAKER } }, { id: MAKER, home: machineHome(HERE) }], made.chat);

@@ -1,9 +1,9 @@
 import { BRAND } from "../../../shared/brand";
-import { ADE_FREE_MODELS_REFUSAL_CODE } from "../../../shared/adeFreeModels";
+import { ADE_FREE_MODELS_REFUSAL_CODE, adeFreeNextReset, adeFreeResetTime } from "../../../shared/adeFreeModels";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 
 /**
- * The two ADE Free Models refusals a chat can't fix by retrying alone
+ * The ADE Free Models refusals a chat can't fix by retrying alone
  * (`CloudFreeModelsErrorCode`): the account server's OpenAI-shaped error
  * reaches the transcript through OpenCode as its message (and, where OpenCode
  * keeps it, its code), so both are read. Any machine, any chat: the words are
@@ -11,25 +11,37 @@ import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentatio
  * - `locked`: the GitHub rule holds them; a card (no charge) unlocks them.
  * - `no_cards`: a long stretch of work with no ad asked for; a message sent
  *   with the chat on screen asks for one and lets them run again.
+ * - `used_up`: the account's day of these models is used; every one stops until
+ *   midnight UTC, so the way on is another model.
  * - `other`: any other `free_models_*` refusal (turned off, a country, the
  *   busy limit…): the server's own sentence is the line.
  */
-export type AdeFreeModelsRefusal = "locked" | "no_cards" | "other";
+export type AdeFreeModelsRefusal = "locked" | "no_cards" | "used_up" | "other";
 
 const LOCKED = [/free_models_locked/, /to unlock (?:ADE|DAEX) Free Models/i];
 const NO_CARDS = [/free_models_no_cards/, /(?:ADE|DAEX) Free Models are paid for by the (?:sponsored cards|ads)/i];
+/** The server's sentence for the day (`DAY_USED_MESSAGE`); the minute's limits carry the same code. */
+const USED_UP = /used today's (?:ADE|DAEX) Free Models/i;
 
 export function adeFreeModelsRefusalOf(...texts: Array<string | null | undefined>): AdeFreeModelsRefusal | null {
   const text = texts.filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
   if (!text || !/free.?models/i.test(text)) return null;
   if (LOCKED.some((pattern) => pattern.test(text))) return "locked";
   if (NO_CARDS.some((pattern) => pattern.test(text))) return "no_cards";
+  if (USED_UP.test(text)) return "used_up";
   if (ADE_FREE_MODELS_REFUSAL_CODE.test(text)) return "other";
   return null;
 }
 
-/** The transcript's line for each refusal; the server's own words stay under Details. */
-export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, technicalDetail: string, serverMessage = ""): ChatErrorPresentation {
+/** The transcript's line for each refusal; the server's own words stay under Details. `at`: when the turn failed. */
+export function adeFreeModelsRefusalPresentation(refusal: AdeFreeModelsRefusal, technicalDetail: string, serverMessage = "", at = Date.now()): ChatErrorPresentation {
+  if (refusal === "used_up") {
+    return {
+      title: `You've used today's ${BRAND.NAME} Free Models. They reset at ${adeFreeResetTime(adeFreeNextReset(at))}.`,
+      body: "Switch to another model to keep going in this chat.",
+      technicalDetail,
+    };
+  }
   // The line is the server's own sentence (it names the way out); the transcript shows only the title.
   if (refusal === "other") {
     return {

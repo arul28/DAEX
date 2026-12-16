@@ -1,11 +1,10 @@
 /**
  * Lightweight, shell-safe tracker for live keystrokes in any chat composer
- * (early or real) plus a helper to schedule non-critical post-paint decoration
+ * plus a helper to schedule non-critical post-paint decoration
  * and hydration work without colliding with cold-boot focus frames or active
  * typing.
  *
- * Kept dependency-free (no React) so both the boot shell (`earlyComposer`,
- * `App`) and lazy Work/Chat surfaces (`WorkToolPickerBackdrop`,
+ * Kept dependency-free (no React) so both the app shell and lazy Work/Chat surfaces (`WorkToolPickerBackdrop`,
  * `ActivityModule`, `AgentChatComposer`, `AgentChatPane`) can read it without
  * pulling chat code into the shell bundle.
  */

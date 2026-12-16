@@ -1,5 +1,3 @@
-import { releaseBootShell } from "./bootShell";
-
 /**
  * Signals Electron main that this window's initial interactive surface has
  * committed and painted, so a window created with `show: false` reveals only
@@ -9,7 +7,6 @@ import { releaseBootShell } from "./bootShell";
  * Idempotent per page load.
  */
 let notified = false;
-let mounted = false;
 let pendingTimer: number | null = null;
 let fallbackTimer: number | null = null;
 
@@ -28,16 +25,12 @@ function sendNow(): void {
 }
 
 export function notifyDesktopWindowReady(): void {
-  // Only a mounted surface can retire a draft. A slow Work import can
-  // outlast the reveal timeout and still claim the original input.
-  if (mounted || pendingTimer != null || typeof window === "undefined") return;
+  if (notified || pendingTimer != null || typeof window === "undefined") return;
   // Do not gate on `requestAnimationFrame`: on macOS Chromium pauses rAF on a
   // `show: false` BrowserWindow until `win.show()` runs. A macrotask after
   // React's commit lets layout/paint flush without stalling on hidden rAF.
   pendingTimer = window.setTimeout(() => {
     pendingTimer = null;
-    mounted = true;
-    releaseBootShell();
     sendNow();
   }, 0);
 }

@@ -250,6 +250,11 @@ export function refreshCloudMachines(): void {
   unsubscribedRefreshPromise = run;
 }
 
+/** Whether a read of the list is out now, whoever started it. */
+export function cloudMachinesReading(): boolean {
+  return unsubscribedRefreshPromise !== null || (listeners.size > 0 && snapshot.loading);
+}
+
 /**
  * Whether the last list read shows the computer with this account machine key
  * on, or done trying (a Mac whose start failed or whose drive is lost, a

@@ -630,6 +630,10 @@ func providerIcon(_ provider: String) -> String {
   }
 }
 
+/// OpenAI's own mark for a model it made. `openai` alone folds to Codex
+/// (`providerFamilyKey`), whose mark means the agent, not the maker.
+let workOpenAIMakerLogoKey = "maker-openai"
+
 /// Returns the bundled branded-logo asset name for a provider family when one
 /// exists, so the session row and chat header can render the real Claude /
 /// Codex / Cursor / OpenCode mark instead of a generic SF Symbol. Matches the
@@ -639,6 +643,13 @@ func providerIcon(_ provider: String) -> String {
 func providerAssetName(_ provider: String?) -> String? {
   guard let provider, !provider.isEmpty else { return nil }
   switch providerFamilyKey(provider) {
+  case workOpenAIMakerLogoKey:
+    return "ProviderOpenAI"
+  case "zai":
+    return "ProviderZai"
+  case "meta":
+    // Muse is Meta's agent and wears Meta's mark.
+    return "ProviderMuse"
   case "claude":
     return "ProviderClaude"
   case "anthropic":
@@ -770,6 +781,9 @@ func workUpstreamBrandInModelId(_ raw: String) -> String? {
 func workModelRowLogoProvider(for model: WorkModelOption, catalogGroupKey: String?) -> String {
   let modelId = model.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
   let group = catalogGroupKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+
+  // A DAEX Free Model wears its maker's mark on every page.
+  if let free = workAdeFreeModel(modelId: model.id) { return free.maker.logoKey }
 
   if group == "cursor" || modelId.contains("cursor/") || modelId.contains("composer") {
     if modelId == "auto" || modelId.contains("composer") {

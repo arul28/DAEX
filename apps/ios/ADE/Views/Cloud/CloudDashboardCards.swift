@@ -485,6 +485,15 @@ struct CloudHero: View {
         }
         .padding(.top, 2)
       }
+      // DAEX Free Models have their own daily allowance, apart from the credits.
+      // The account store's answer is the newest: the bar reads it again while it is on screen.
+      if let usage = (accountStore.account ?? account).freeModels?.usageInCards {
+        WorkFreeModelsDayBar(
+          usage: usage, syncService: store.syncService, title: "\(Brand.name) Free Models", color: CloudBrandColor.violetLight,
+          text: CloudBrandColor.skyText, secondaryText: CloudBrandColor.skyText2
+        )
+        .padding(.top, 8)
+      }
     }
   }
 

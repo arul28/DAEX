@@ -643,6 +643,10 @@
   animation: ade-cto-wake-in 420ms cubic-bezier(0.3, 0.7, 0.4, 1) both;
 }
 
+/* A sentence, not a status: in a narrow window it takes a second line. */
+.ade-cto-greeting-line { padding: 0 20px; }
+.ade-cto-greeting-line > span { white-space: normal; text-wrap: balance; }
+
 .ade-cto-greeting-starters {
   max-width: 440px;
   margin-top: 18px;

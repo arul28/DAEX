@@ -252,6 +252,10 @@ export function formatAppleShareText(value: unknown): string {
     lines.push("", "First-time iPhone install steps:");
     steps.forEach((step, idx) => lines.push(`  ${idx + 1}. ${step}`));
   }
+  if (shareUrl && rec.chatCardPosted === true) {
+    // The brain posted the install card (QR code, link, setup steps) in the chat.
+    lines.push("", "The chat shows this link as a card with a QR code and the setup steps. Reply in one short line; don't repeat the link or the steps.");
+  }
   return lines.join("\n");
 }
 

@@ -2163,6 +2163,15 @@ struct WorkChatSessionView: View {
     }
   }
 
+  /// Opens the chat's model picker, or nil where its model can't change.
+  var openModelPicker: (() -> Void)? {
+    !chatSummaryContext.isAvailable
+      || chatSummaryContext.sideChatModelFixed
+      || (isPersonalChat && (!personalModelCatalogAvailable || !personalSessionUpdatesAvailable))
+      ? nil
+      : { modelPickerPresented = true }
+  }
+
   var olderHistoryHeaderRowVisible: Bool {
     hiddenTimelineCount > 0 || canRequestOlderTranscriptHistory
   }
@@ -3242,13 +3251,7 @@ struct WorkChatSessionView: View {
                 await interruptOrTakeBackCloudHeld(mode)
               }
             },
-            onOpenModelPicker: !chatSummaryContext.isAvailable
-              || chatSummaryContext.sideChatModelFixed
-              || (isPersonalChat && (
-                !personalModelCatalogAvailable || !personalSessionUpdatesAvailable
-              ))
-              ? nil
-              : { modelPickerPresented = true },
+            onOpenModelPicker: openModelPicker,
             onSelectRuntimeMode: !chatSummaryContext.isAvailable
               || chatSummaryContext.isSideChat
               || (isPersonalChat && !personalSessionUpdatesAvailable)

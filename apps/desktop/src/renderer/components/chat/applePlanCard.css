@@ -581,7 +581,8 @@
 .ade-apple-plan-fix-btn:focus-visible,
 .ade-apple-plan-tip-btn:focus-visible,
 .ade-apple-plan-setup-link:focus-visible,
-.ade-apple-plan-text-btn:focus-visible {
+.ade-apple-plan-text-btn:focus-visible,
+.ade-install-card-btn:focus-visible {
   outline: 2px solid var(--ap-violet, var(--color-accent));
   outline-offset: 2px;
 }
@@ -664,3 +665,69 @@
   .ade-apple-plan-card * { transition: none !important; }
 }
 
+
+/*
+ * "Habit Tracker is ready": the install-link card, in the plan card's look.
+ * A QR code on the left (the iPhone camera opens it in Safari), the title,
+ * one line under it with "?", the link, then Open link and Copy link. Every
+ * line stays one line; the QR shrinks first in a narrow chat.
+ */
+.ade-apple-plan-card.ade-install-card {
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  border-radius: 18px;
+  overflow-wrap: normal;
+}
+.ade-install-card-qr {
+  flex: none;
+  display: inline-flex;
+  padding: 6px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid color-mix(in srgb, var(--ap-violet) 35%, transparent);
+}
+.ade-install-card-qr svg { display: block; width: 88px; height: 88px; }
+.ade-install-card-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.ade-install-card-title,
+.ade-install-card-sub-text,
+.ade-install-card-url {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+}
+.ade-install-card-title { font-size: 15px; font-weight: 600; color: var(--ap-ink); letter-spacing: -0.01em; }
+.ade-install-card-sub { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; color: var(--ap-ink-2); }
+.ade-install-card-url {
+  align-self: flex-start;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--ap-lilac);
+  text-decoration: none;
+}
+.ade-install-card-url:hover { text-decoration: underline; text-underline-offset: 2px; }
+.ade-install-card-actions { display: flex; gap: 8px; margin-top: 6px; }
+.ade-install-card-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--ap-hair-2);
+  background: var(--ap-group);
+  color: var(--ap-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.ade-install-card-btn:hover { border-color: color-mix(in srgb, var(--ap-violet) 45%, transparent); }
+.ade-install-card-btn[data-primary="true"] { background: var(--ap-violet); border-color: var(--ap-violet); color: #ffffff; }
+.ade-install-card-btn[data-primary="true"]:hover { filter: brightness(1.08); }
+@container (max-width: 360px) {
+  .ade-install-card-qr svg { width: 64px; height: 64px; }
+}

@@ -23,6 +23,7 @@
 import { getErrorMessage } from "../shared/utils";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { isBotId, type BotEvent } from "../../../shared/types/bots";
+import { readScreenControlState } from "../../../shared/types/screenControl";
 
 export const BOTS_SUBSCRIBE_EVENTS_METHOD = "bots.subscribeEvents";
 export const BOTS_UNSUBSCRIBE_EVENTS_METHOD = "bots.unsubscribeEvents";
@@ -57,6 +58,10 @@ export type BotEventStream = {
 /** A brain payload as a `BotEvent`, or null for anything else. */
 export function readBotEventPayload(payload: Record<string, unknown>): BotEvent | null {
   if (payload.kind === "registry") return { kind: "registry" };
+  if (payload.kind === "screen" && isBotId(payload.botId)) {
+    const state = readScreenControlState(payload.state);
+    return state ? { kind: "screen", botId: payload.botId, state, ...(payload.turnedOn === true ? { turnedOn: true } : {}) } : null;
+  }
   if (payload.kind !== "status" || !isBotId(payload.botId)) return null;
   const status = payload.status;
   if (!status || typeof status !== "object" || Array.isArray(status)) return null;

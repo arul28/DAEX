@@ -102,6 +102,7 @@ final class CopilotCanvas {
     private var ghost: CALayer?
     private var ghostAt: CGPoint?
     private var transients = 0
+    private weak var reply: CALayer?
     /// The canvas became empty, or stopped being empty.
     var onEmptyChange: (() -> Void)?
 
@@ -242,6 +243,19 @@ final class CopilotCanvas {
             layer.addSublayer(badge)
         }
         return layer
+    }
+
+    func say(_ label: String) {
+        reply?.removeFromSuperlayer()
+        let layer = pill(label, tone: .cyan)
+        layer.position = CGPoint(x: size.width / 2, y: max(24, size.height - 96))
+        layer.borderColor = CopilotInk.white.copy(alpha: 0.2)
+        root.addSublayer(layer)
+        reply = layer
+        transients += 1
+        arrive(layer)
+        fade(layer, seconds: 0.2, transient: true, delay: 3.8)
+        onEmptyChange?()
     }
 
     func clear(_ id: String?) {

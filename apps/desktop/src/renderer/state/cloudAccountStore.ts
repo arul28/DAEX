@@ -135,6 +135,18 @@ export function refreshCloudAccount(): void {
 }
 
 /**
+ * Reads the account again when the last answer is older than `ageMs`: for a
+ * surface that follows a number while it is open. Never while a read is out:
+ * a new one drops it, so on a slow connection none would ever land.
+ */
+export function refreshCloudAccountIfOlder(ageMs: number): void {
+  if (Date.now() - lastAccountAt < ageMs) return;
+  void import("../components/remoteTargets/useCloudMachines").then(({ cloudMachinesReading, refreshCloudMachines }) => {
+    if (!cloudMachinesReading()) refreshCloudMachines();
+  });
+}
+
+/**
  * Fetches a fresh cloud account snapshot directly from the server, updates
  * this store, and returns it (or null if unavailable, signed out, or the
  * account changed mid-request). Rejects when the read itself fails, for the
@@ -225,7 +237,8 @@ export async function setCloudFreeModelsConsent(consent: CloudSponsoredConsent, 
   // Another account signed in meanwhile: this answer was the old account's.
   if (current === generation) {
     if (account) publish({ ...account, freeModels: next });
-    else refreshCloudAccount();
+    // Also drops a read that started before this answer, which would put the old one back.
+    refreshCloudAccount();
   }
   return next;
 }

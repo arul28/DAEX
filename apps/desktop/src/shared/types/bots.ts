@@ -15,6 +15,7 @@
  */
 
 import type { CtoPersonality } from "./cto";
+import type { ScreenControlState } from "./screenControl";
 
 /* ── Ids ── */
 
@@ -425,6 +426,9 @@ export type BotsCallMethod =
   | "flushAccountCopy"
   | "ask"
   | "computerView"
+  /** Screen control (`screenControl.ts`): the state, and the person's pick from this computer's DAEX app. */
+  | "getScreenControl"
+  | "setScreenControl"
   | `chat.${string}`;
 
 export type BotsCallRequest = { botId: BotId; method: BotsCallMethod; args?: unknown };
@@ -511,8 +515,10 @@ export type BotAskResult =
 
 /**
  * Events on `IPC.botsEvent`: the registry changed (read it again with
- * `bots.list`), or one bot's status changed on its home.
+ * `bots.list`), one bot's status changed on its home, or the screen control of
+ * a bot of this computer changed (never sent to another device).
  */
 export type BotEvent =
   | { kind: "registry" }
-  | { kind: "status"; botId: BotId; status: BotStatus };
+  | { kind: "status"; botId: BotId; status: BotStatus }
+  | { kind: "screen"; botId: BotId; state: ScreenControlState; turnedOn?: true };

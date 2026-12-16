@@ -49,6 +49,7 @@ import {
   ADE_FREE_OPENCODE_PROVIDER_ID,
   computerRunsAdeFreeModel,
   isAdeFreeModelId,
+  listedAdeFreeModelIds,
 } from "../../../../shared/adeFreeModels";
 import { showToast } from "../../app/toast/toastStore";
 import type { AdeFreeRowLock } from "./ModelPickerContent";
@@ -345,7 +346,7 @@ export const ModelPicker = memo(function ModelPicker({
   const pickComputerVersion = useRemoteTargetVersion(adeFreeOffered && open ? pickTargetId : null);
   // Turned off in Settings (`declined`): no rows; the Settings card turns them back on.
   const adeFreeIdsKey = adeFreeOffered && adeFreeState?.available && adeFreeState.consent !== "declined"
-    ? adeFreeState.modelIds.filter((id) => isAdeFreeModelId(id) && computerRunsAdeFreeModel(id, pickComputerVersion)).join("\n")
+    ? listedAdeFreeModelIds(adeFreeState.modelIds, pickComputerVersion, value).join("\n")
     : "";
   const adeFreeModelIds = useMemo(() => (adeFreeIdsKey ? adeFreeIdsKey.split("\n") : []), [adeFreeIdsKey]);
   const adeFreeConsentRef = useRef(adeFreeState?.consent ?? null);
@@ -831,6 +832,7 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(runtimePin ? { runtimePin } : {})}
                 {...(adeFreeModelIds.length > 0 ? { adeFreeModelIds } : {})}
                 {...(adeFreeLock ? { adeFreeLock } : {})}
+                {...(adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked && adeFreeState?.usage ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(openCodeAssumed ? { openCodeAssumed } : {})}
               />
             ) : null}
@@ -1026,7 +1028,7 @@ const ModelPickerTrigger = memo(
               cliCommand={model.cliCommand}
               modelId={model.id}
               providerModelId={model.providerModelId}
-              // A DAEX Free Model wears the DAEX mark; other OpenCode routes keep OpenCode's.
+              // A DAEX Free Model wears its maker's mark; other OpenCode routes keep OpenCode's.
               {...(model.openCodeProviderId === ADE_FREE_OPENCODE_PROVIDER_ID ? { openCodeProviderId: model.openCodeProviderId } : {})}
               size={compact ? 11 : 13}
               className="shrink-0"

@@ -132,6 +132,8 @@ final class AccountCloudStore: ObservableObject {
   private var providerSaves = 0
   private var savedProvider: String?
   private var savedProviderPending = false
+  /// And for the DAEX Free Models answer (`noteFreeModels`), kept on `account` itself.
+  private var freeModelsSaves = 0
 
   /// Which account the store holds now: a write that started under another one doesn't land.
   var generation: Int { accountGeneration }
@@ -184,10 +186,11 @@ final class AccountCloudStore: ObservableObject {
   struct SaveToken: Sendable {
     let sponsoredSaves: Int
     let providerSaves: Int
+    let freeModelsSaves: Int
   }
 
   func captureSaveToken() -> SaveToken {
-    SaveToken(sponsoredSaves: sponsoredSaves, providerSaves: providerSaves)
+    SaveToken(sponsoredSaves: sponsoredSaves, providerSaves: providerSaves, freeModelsSaves: freeModelsSaves)
   }
 
   /// Applies the account state already returned by `GET /cloud/bootstrap` so
@@ -199,11 +202,7 @@ final class AccountCloudStore: ObservableObject {
   ) {
     guard AccountService.shared.isPairingCommitAuthorized(owner) else { return }
     var next = incoming
-    keepSavedAnswers(
-      &next,
-      sponsoredSavesAtStart: savesAtStart.sponsoredSaves,
-      providerSavesAtStart: savesAtStart.providerSaves
-    )
+    keepSavedAnswers(&next, since: savesAtStart)
     if next != account { account = next }
     bootstrappedAccountAt = Date()
   }
@@ -214,8 +213,7 @@ final class AccountCloudStore: ObservableObject {
   /// A read that fails keeps the last answer.
   func refresh(client: CloudServerClient, owner: AccountPairingAuthorization, force: Bool = true) async {
     let generation = accountGeneration
-    let saves = sponsoredSaves
-    let pickSaves = providerSaves
+    let saves = captureSaveToken()
     let reuseBootstrappedAccount: Bool
     if force {
       bootstrappedAccountAt = nil
@@ -238,7 +236,7 @@ final class AccountCloudStore: ObservableObject {
     guard generation == accountGeneration, AccountService.shared.isPairingCommitAuthorized(owner) else { return }
     if let nextAccess, nextAccess != access { access = nextAccess }
     if var nextAccount {
-      keepSavedAnswers(&nextAccount, sponsoredSavesAtStart: saves, providerSavesAtStart: pickSaves)
+      keepSavedAnswers(&nextAccount, since: saves)
       if nextAccount != account { account = nextAccount }
     }
     applyLanesRead(nextLanes, seq: lanesSeq)
@@ -247,15 +245,16 @@ final class AccountCloudStore: ObservableObject {
   /// An account read that started before a consent or provider save keeps
   /// the saved answer (or what a newer read already put in) instead of the
   /// old one it carries; one that started after every save is the truth.
-  private func keepSavedAnswers(_ next: inout CloudPhoneAccount, sponsoredSavesAtStart: Int, providerSavesAtStart: Int) {
-    if sponsoredSavesAtStart != sponsoredSaves {
+  private func keepSavedAnswers(_ next: inout CloudPhoneAccount, since start: SaveToken) {
+    if start.freeModelsSaves != freeModelsSaves, let account { next.freeModels = account.freeModels }
+    if start.sponsoredSaves != sponsoredSaves {
       next.sponsored = savedSponsoredPending ? savedSponsored : account?.sponsored
       // Pricing v3: the answer moved the prices too; a read begun before it keeps the newer ones.
       next.pricing = account?.pricing
     } else {
       savedSponsoredPending = false
     }
-    if providerSavesAtStart != providerSaves {
+    if start.providerSaves != providerSaves {
       let kept = savedProviderPending ? savedProvider : account?.phone?.providerChoice
       if let phone = next.phone, phone.providerChoice != nil, phone.providerChoice != kept {
         next.phone = CloudPhoneAccount.Phone(access: phone.access, creditsUsedMilli: phone.creditsUsedMilli, providerChoice: kept ?? phone.providerChoice)
@@ -281,13 +280,19 @@ final class AccountCloudStore: ObservableObject {
   /// saved while it was out keeps its answer, as `refresh` does.
   func readAccountForPage(_ client: CloudServerClient) async -> CloudPhoneAccount? {
     let generation = accountGeneration
-    let saves = sponsoredSaves
-    let pickSaves = providerSaves
+    let saves = captureSaveToken()
     guard var next = await readAccount(client) else { return nil }
     guard generation == accountGeneration else { return next }
-    keepSavedAnswers(&next, sponsoredSavesAtStart: saves, providerSavesAtStart: pickSaves)
+    keepSavedAnswers(&next, since: saves)
     if next != account { account = next }
     return next
+  }
+
+  /// The account alone, read again for what is left today of DAEX Free Models
+  /// while its bar is on screen. A read that fails keeps the last answer.
+  func refreshFreeModelsUsage(using sync: SyncService) async {
+    guard let client = await sync.cloudServerClient() else { return }
+    _ = await readAccountForPage(client)
   }
 
   private func readAccount(_ client: CloudServerClient) async -> CloudPhoneAccount? {
@@ -992,6 +997,7 @@ final class AccountCloudStore: ObservableObject {
   /// once. Nil (the switch no longer reaches the account) hides them.
   func noteFreeModels(_ state: CloudFreeModelsState?, generation: Int) {
     guard generation == accountGeneration else { return }
+    freeModelsSaves &+= 1
     guard var next = account, next.freeModels != state else { return }
     next.freeModels = state
     account = next
@@ -1021,11 +1027,10 @@ final class AccountCloudStore: ObservableObject {
       current.phone = CloudPhoneAccount.Phone(access: phone.access, creditsUsedMilli: phone.creditsUsedMilli, providerChoice: provider)
       account = current
     }
-    let saves = sponsoredSaves
-    let pickSaves = providerSaves
+    let saves = captureSaveToken()
     guard var next = await readAccount(client), generation == accountGeneration else { return nil }
     // A consent or another pick saved while this read was out keeps its answer, as `refresh` does.
-    keepSavedAnswers(&next, sponsoredSavesAtStart: saves, providerSavesAtStart: pickSaves)
+    keepSavedAnswers(&next, since: saves)
     if next != account { account = next }
     return nil
   }

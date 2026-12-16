@@ -355,7 +355,9 @@ import {
   type WorkToolsStateService,
 } from "./services/workTools/workToolsStateService";
 import { createWorkToolShowRequests } from "./services/workTools/workToolShowRequests";
-import { createCopilotService, type CopilotGoalServices, type CopilotService } from "../../desktop/src/main/services/cua/copilot/copilotService";
+import type { CopilotGoalServices, CopilotService } from "../../desktop/src/main/services/cua/copilot/copilotService";
+import { createScreenControl, type ScreenControl } from "../../desktop/src/main/services/cua/screenControl/screenControl";
+import { createScreenControlOffFile } from "../../desktop/src/main/services/cua/screenControl/screenControlOff";
 import { createCopilotTelemetry } from "../../desktop/src/main/services/cua/copilot/copilotTelemetry";
 import { joinMachineToolHolds, type ToolHolds } from "./services/workTools/toolHolds";
 import { supportsActiveTurnDispatchMode, type AgentChatProvider } from "../../desktop/src/shared/types/chat";
@@ -732,6 +734,8 @@ export type AdeRuntime = {
   macDesktopService?: MacDesktopService | null;
   /** A Scout on the person's own screen. */
   copilotService?: CopilotService | null;
+  /** The person's side of it: the mode they chose for a Scout. */
+  screenControl?: ScreenControl | null;
   copilotGoalServices?: ((chatSessionId: string) => CopilotGoalServices) | null;
   /**
    * The bots scope only: whose screen a chat acts on. A scout's chat, its
@@ -3420,14 +3424,16 @@ export async function createAdeRuntime(args: {
     const toolHolds = machineToolHolds.holds;
     toolHoldsForRelease = toolHolds;
     // The Live Screen Co-Pilot. It starts no process before a Scout starts it.
-    const copilotService = createCopilotService({
+    const screenControl = createScreenControl({
       holds: toolHolds,
-      isScout: (sessionId) => agentChatServiceHolder.current?.scoutIdOfThread(sessionId) != null,
+      scoutOf: (sessionId) => agentChatServiceHolder.current?.scoutIdOfThread(sessionId) ?? null,
+      saved: createScreenControlOffFile(path.join(resolveMachineAdeLayout().adeDir, "screen-control-off.json"), logger),
       inputOrigin: getSessionInputOrigin,
       onPersonMessage: onSessionInputOrigin,
       cloud: isAdeCloudComputer(),
       telemetry: createCopilotTelemetry(productAnalyticsService),
     });
+    const copilotService = screenControl.service;
     copilotForTurns = copilotService;
     teardown.push(() => copilotService.dispose());
     const copilotGoalServices = (chatSessionId: string): CopilotGoalServices => ({
@@ -6197,6 +6203,7 @@ export async function createAdeRuntime(args: {
       getCloudDesktop: () => (desktopBridgeAttached() ? desktopBridgeHolder.cloud : null),
       macDesktopService,
       copilotService,
+      screenControl,
       copilotGoalServices,
       seatOwnerOfChat: scoutSeats ? (chatSessionId: string) => scoutSeats.ownerOfChat(chatSessionId) : null,
       androidEmulatorService,

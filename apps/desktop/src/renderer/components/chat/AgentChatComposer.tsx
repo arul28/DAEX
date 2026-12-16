@@ -391,6 +391,7 @@ import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
 /** The Devin modes a parallel slot's OpenCode word carries without loss. */
 const DEVIN_PARALLEL_SLOT_MODES: ReadonlySet<AgentChatDevinPermissionMode> = new Set(["plan", "accept-edits", "bypass"]);
 import { BRAND } from "../../../shared/brand";
+import type { ChatHostMenuItem } from "../popout/popoutChats";
 
 export type ComposerDraftEditIntent = {
   previousText: string;
@@ -1516,6 +1517,8 @@ export type ComposerOverflowItem = {
   opensMenu?: boolean;
   expanded?: boolean;
   restoreFocus?: boolean;
+  /** Why the row is dimmed, as its tooltip. */
+  title?: string;
   onSelect: () => void;
 };
 
@@ -1666,11 +1669,12 @@ function ComposerOverflowMenu({
                   <button
                     key={item.id}
                     type="button"
-                    role="menuitemcheckbox"
-                    aria-checked={Boolean(item.active)}
+                    role={item.active === undefined ? "menuitem" : "menuitemcheckbox"}
+                    aria-checked={item.active}
                     aria-haspopup={item.opensMenu ? "menu" : undefined}
                     aria-expanded={item.opensMenu ? Boolean(item.expanded) : undefined}
                     disabled={item.disabled}
+                    title={item.title}
                     onClick={() => {
                       setOpen(false);
                       item.onSelect();
@@ -2754,6 +2758,7 @@ function AgentChatComposerImpl({
   onToggleDevinCloudPanel,
   devinCloudHandoffAvailable = false,
   onHandoffToDevinCloud,
+  hostMenuItems,
   fixedModelLabel = null,
   modelAccessory = null,
   showAppControlToggle = false,
@@ -3226,6 +3231,8 @@ function AgentChatComposerImpl({
   onToggleDevinCloudPanel?: () => void;
   devinCloudHandoffAvailable?: boolean;
   onHandoffToDevinCloud?: () => void;
+  /** Last rows of the `⋯` menu, from around the composer: pop out, a Scout's Screen control. Keep it stable. */
+  hostMenuItems?: readonly ChatHostMenuItem[];
   /**
    * The chat's model is fixed by where it runs (a Devin Cloud session keeps the
    * version it started with), so show it as a label instead of the picker.
@@ -3985,10 +3992,12 @@ function AgentChatComposerImpl({
   const chatRuntimePinRef = useRef(chatRuntimePin);
   chatRuntimePinRef.current = chatRuntimePin;
   const chatRuntimePinKey = chatRuntimePin?.key ?? null;
-  const codexAuth = useProviderAuthStatus({ runtimePin: chatRuntimePin }).status.openai;
+  const voicePin = projectChatPane ? chatRuntimePin : chatPaneScope?.agentChat.codex.voiceSettingsPin;
+  const codexAuth = useProviderAuthStatus({ runtimePin: voicePin, loadStatus: !!voicePin && codexVoicePreferences.enabled }).status.openai;
   const codexVoiceOffered = Boolean(
     sessionId
-    && projectChatPane
+    && voicePin
+    && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
     && !isWebClientMode()
     && codexVoicePreferences.enabled
     && codexAuth === "ok"
@@ -9771,6 +9780,7 @@ function AgentChatComposerImpl({
                 onSelect: onToggleAppControl,
               }]
             : []),
+          ...(hostMenuItems ?? []),
         ]}
       />
 
@@ -9819,7 +9829,7 @@ function AgentChatComposerImpl({
         ) : null
       ) : null}
     </>
-  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, codexVoice, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, registerAsDictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, triggerVoiceShimmer, turnActive, voiceInputEnabled, voiceModelInstalled]);
+  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, codexVoice, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, registerAsDictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, triggerVoiceShimmer, turnActive, voiceInputEnabled, voiceModelInstalled]);
   const sendControls = useMemo(() => (turnActive ? (
 
         <>

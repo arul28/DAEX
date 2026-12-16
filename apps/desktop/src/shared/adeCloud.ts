@@ -112,6 +112,7 @@ export type {
   CloudFreeModelsSeenRequest,
   CloudFreeModelsState,
   CloudFreeModelsThrottle,
+  CloudFreeModelsUsage,
 } from "../../../account-directory/src/cloud/contract";
 export { CLOUD_SPONSORED_MESSAGE_MAX_CHARS, CLOUD_SPONSORED_NEED_MAX_CHARS, isGravityUrl } from "../../../account-directory/src/cloud/contract";
 /**

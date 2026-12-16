@@ -16,14 +16,16 @@ import { withDaexEnvAliases } from "../../../shared/envAliases";
 import { CODEX_APP_SERVER_STARTUP_ARGS } from "../../../shared/pinnedToolSpawnEnv";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
+import { homedir } from "node:os";
+import { resolveCodexExecutable } from "../ai/codexExecutable";
 import { resolveCliSpawnInvocation } from "../shared/processExecution";
 import { terminateChildProcessTree } from "../shared/utils";
 import type { Logger } from "../logging/logger";
-import { codexPlanIncludesVoice } from "../../../shared/codexVoice";
+import { CODEX_VOICE_NAMES, codexPlanIncludesVoice, isCodexVoiceName, type CodexVoiceCatalog } from "../../../shared/codexVoice";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { codexAuthModeFromAccountRead } from "./providerUsageAccount";
 import { codexDisableConfiguredMcpArgs } from "../mcp/codexMcpOff";
-import { parseCodexServerVersion, type CodexAppServerVersion } from "./codexAppServerFeatures";
+import { codexServerSupportsAccountVoiceSettings, parseCodexServerVersion, type CodexAppServerVersion } from "./codexAppServerFeatures";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 /** The relay thread's model: the cheapest model on every voice-capable plan. */
@@ -47,7 +49,7 @@ export type CodexVoiceHost = {
 
 type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout };
 
-export async function startCodexVoiceHost(args: {
+type VoiceHostOptions = {
   executable: string;
   env: NodeJS.ProcessEnv;
   cwd: string;
@@ -55,7 +57,9 @@ export async function startCodexVoiceHost(args: {
   sessionId: string;
   onNotification: (notification: CodexVoiceHostNotification) => void;
   onExit: (reason: string) => void;
-}): Promise<CodexVoiceHost> {
+};
+
+async function connectVoiceServer(args: VoiceHostOptions) {
   const { logger, sessionId } = args;
   // `executable` is ADE's pinned Codex (resolveCodexExecutable); it never checks for its own update.
   const appServerArgs = [...CODEX_APP_SERVER_STARTUP_ARGS, ...codexDisableConfiguredMcpArgs(args.env, args.cwd), "app-server"];
@@ -185,9 +189,21 @@ export async function startCodexVoiceHost(args: {
     if (!codexPlanIncludesVoice(account.planType)) {
       throw new AdeExpectedError(`Your ChatGPT plan (${account.planType}) does not include Codex voice.`, "user");
     }
+    return { serverVersion, request, close, planType: account.planType };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+export async function startCodexVoiceHost(args: VoiceHostOptions): Promise<CodexVoiceHost> {
+  const cwd = args.cwd || homedir();
+  const { logger, sessionId } = args;
+  const { serverVersion, request, close, planType } = await connectVoiceServer({ ...args, cwd });
+  try {
     const started = await request<{ thread?: { id?: unknown } }>("thread/start", {
       model: RELAY_MODEL,
-      cwd: args.cwd,
+      cwd,
       approvalPolicy: "never",
       sandbox: "read-only",
       ephemeral: true,
@@ -196,10 +212,53 @@ export async function startCodexVoiceHost(args: {
     });
     const threadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
     if (!threadId) throw new Error("Codex did not start a voice thread.");
-    logger.info("agent_chat.codex_voice_host_ready", { sessionId, threadId, planType: account.planType });
+    logger.info("agent_chat.codex_voice_host_ready", { sessionId, threadId, planType });
     return { threadId, serverVersion, request, close };
   } catch (error) {
     close();
     throw error;
+  }
+}
+
+type VoiceSettingsServer = {
+  serverVersion: CodexAppServerVersion | null;
+  request: (method: string, params: unknown, options: { timeoutMs: number }) => Promise<unknown>;
+};
+
+/** List and preference reads are independent. A missing preference never authorizes a write. */
+export async function readVoiceCatalog(server: VoiceSettingsServer, logger: Logger): Promise<CodexVoiceCatalog> {
+  const read = async (method: string) => {
+    try {
+      return await server.request(method, {}, { timeoutMs: 3_000 });
+    } catch (error) {
+      logger.warn("agent_chat.codex_voice_catalog_failed", { method, error: String(error) });
+      return null;
+    }
+  };
+  const [list, settings] = await Promise.all([
+    read("thread/realtime/listVoices"),
+    codexServerSupportsAccountVoiceSettings(server.serverVersion) ? read("account/voiceSettings/read") : null,
+  ]);
+  const v3 = (list as { voices?: { v3?: unknown } } | null)?.voices?.v3;
+  const selected = (settings as { selected?: unknown } | null)?.selected;
+  const voices = Array.isArray(v3) ? [...new Set(v3.filter(isCodexVoiceName))] : [];
+  return {
+    voices: voices.length ? voices : [...CODEX_VOICE_NAMES],
+    selected: isCodexVoiceName(selected) ? selected : null,
+  };
+}
+
+/** Settings can open without a chat or project. Never create a thread to populate the picker. */
+export async function listCodexVoices(logger: Logger): Promise<CodexVoiceCatalog> {
+  const executable = resolveCodexExecutable().path;
+  if (!executable) return { voices: [...CODEX_VOICE_NAMES], selected: null };
+  const server = await connectVoiceServer({
+    executable, env: process.env, cwd: homedir(), logger, sessionId: "voice-settings",
+    onNotification: () => {}, onExit: () => {},
+  });
+  try {
+    return await readVoiceCatalog(server, logger);
+  } finally {
+    server.close();
   }
 }

@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { captureProblem } from "../../../../shared/sentry/capture";
 import type { SessionInputOrigin } from "../../../../shared/sessionInputOrigin";
 import type { ReflexResult, ReflexSurfaceDriver } from "../../../../shared/types/cuaReflex";
-import type { LocalOcrResult } from "../../../../shared/types/cuaPerception";
+import type { LocalOcrResult, OcrBox } from "../../../../shared/types/cuaPerception";
 import {
   COPILOT_BRAKE_CAUSES,
   type CopilotAnnotateArgs,
@@ -15,7 +15,7 @@ import {
   type CopilotInputResult,
   type CopilotLook,
   type CopilotMode,
-  type CopilotScreenText,
+  type CopilotWindowArgs,
   type CopilotStatus,
   type CopilotTarget,
 } from "../../../../shared/types/cuaCopilot";
@@ -26,7 +26,8 @@ import { localPerceptionService } from "../perception";
 import { authorizeLocalScoutCopilot } from "./authorizeLocalScoutCopilot";
 import { CopilotError, personTookOver } from "./copilotErrors";
 import { startCopilotNative, type CopilotNative, type CopilotNativeEvent, type StartCopilotNative } from "./copilotNative";
-import { refusedOwner, riskOf, type CopilotControl } from "./copilotRisk";
+import { controls, inside, match, mergeLabels, plain, project, reflexElements, type Located, type Point, type Rect } from "./copilotTargets";
+import { refusedOwner, riskOf, soundsRisky, type CopilotControl } from "./copilotRisk";
 import type { CopilotTelemetry } from "./copilotTelemetry";
 
 /** The person's last message must be this recent for a session to start. */
@@ -54,9 +55,7 @@ const ASSIST_RELAX_MS = 2_500;
 /** Drawings of a lesson stay this long after the turn, so the person can follow them. */
 const LESSON_AFTER_TURN_MS = 10 * 60_000;
 
-type Point = { x: number; y: number };
-type Rect = Point & { width: number; height: number };
-type Look = CopilotLook & { screen: Rect; at: number; /** The screen changed under it. */ acted: boolean };
+type Look = CopilotLook & { owner?: string; boxes: OcrBox[]; screen: Rect; at: number; /** The screen changed under it. */ acted: boolean };
 type Armed = { epoch: number; idleMs: number; at: number };
 
 type Session = {
@@ -75,6 +74,7 @@ type Session = {
   looks: number;
   unreadReported: boolean;
   lastPoint: Point | null;
+  field?: { point: Point; pid: number; label: string };
   drawings: number;
   windowIds: number[];
   steps: number;
@@ -167,7 +167,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function authorizeStep(call: CopilotCall, starting: boolean): string {
     const chat = authorize(call, starting);
     if (heldByPerson(chat)) throw personTookOver();
-    if (!machine.turns.has(chat)) throw new CopilotError("copilot_not_started", "The co-pilot works only during the Scout's turn.");
+    if (!machine.turns.has(chat)) throw new CopilotError("copilot_not_started", "Screen control works only during the Scout's turn.");
     return chat;
   }
 
@@ -176,7 +176,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function sessionOf(call: CopilotCall): Session {
     const chat = authorizeStep(call, false);
     const session = machine.session;
-    if (session?.chat !== chat) throw new CopilotError("copilot_not_started", "Start it first: `daex copilot start --mode teach|assist|drive`.");
+    if (session?.chat !== chat) throw new CopilotError("copilot_not_started", "Start it first: `daex copilot start --mode teach|assist|drive|background`.");
     return session;
   }
 
@@ -184,8 +184,9 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function check(session: Session, generation: number): void {
     if (session.generation === generation && machine.session === session) return;
     if (heldByPerson(session.chat)) throw personTookOver();
+    if (machine.session === session && session.mode === "teach") throw nativeProblem("target_changed");
     authorize({ chatSessionId: session.chat }, false);
-    throw new CopilotError("copilot_not_started", "The co-pilot session ended.");
+    throw new CopilotError("copilot_not_started", "Screen control session ended.");
   }
 
   /** One step at a time. A takeover also ends the steps that still wait here. */
@@ -207,6 +208,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     session.armed = null;
     session.stopped = session.epoch;
     session.look = null;
+    session.field = undefined;
     session.native.stage({ type: "gate_close" });
     session.arming?.settle(null);
     session.review?.settle(null);
@@ -241,6 +243,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       case "decision":
         if (session.review?.id === event.id) session.review?.settle(String(event.choice));
         return;
+      case "lesson_motion":
+        if (session.mode === "teach" && session.epoch === event.epoch) {
+          session.generation += 1;
+          session.look = null;
+          session.native.stage({ type: "clear" });
+        }
+        return;
       case "windows":
         if (Array.isArray(event.windowIds)) session.windowIds = event.windowIds.filter((id): id is number => Number.isSafeInteger(id));
     }
@@ -272,7 +281,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         throw new CopilotError("copilot_person_active", "The person is using the mouse or the keyboard, so nothing was done. Wait for them, or ask them to let go.");
       }
       end(session, "native_lost");
-      throw new CopilotError("copilot_native_failed", "The hand brake did not answer, so the co-pilot stopped.");
+      throw new CopilotError("copilot_native_failed", "The hand brake did not answer, so screen control stopped.");
     }
     const armed = { epoch, idleMs: typeof event.idleMs === "number" ? event.idleMs : 0, at: Date.now() };
     if (policy === "acting") session.armed = armed;
@@ -296,11 +305,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const chat = authorizeStep(call, true);
     const current = machine.session;
     if (current && current.chat !== chat || machine.starting) {
-      throw new CopilotError("copilot_busy", "Another Scout uses the co-pilot on this computer now.");
+      throw new CopilotError("copilot_busy", "Another Scout uses screen control on this computer now.");
     }
     if (current) {
       return inTurn(current, async (generation) => {
         current.mode = input.mode;
+        current.field = undefined;
+        current.native.stage({ type: "gate_close" });
         await arm(current, "teach", generation);
         current.native.stage({ type: "border", state: "watching" });
         keepLesson(current, false);
@@ -324,8 +335,8 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       if (lost || starting.over) {
         native.dispose();
         throw starting.over
-          ? new CopilotError("copilot_not_started", "The turn ended while the co-pilot started.")
-          : new CopilotError("copilot_native_failed", "The co-pilot's helper ended while it started.");
+          ? new CopilotError("copilot_not_started", "The turn ended while screen control started.")
+          : new CopilotError("copilot_native_failed", "The screen control helper ended while it started.");
       }
       session = {
         chat, mode: input.mode, native, startedAt: Date.now(), generation: 0, epoch: 0, armed: null, stopped: 0, look: null, looks: 0, unreadReported: false,
@@ -361,7 +372,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   const NATIVE_PROBLEMS: Record<string, () => CopilotError> = {
     screen_recording_required: () => new CopilotError("copilot_permission_needed", "macOS does not let DAEX see the screen. Ask the person to turn on DAEX in System Settings > Privacy & Security > Screen & System Audio Recording, then start again."),
     accessibility_required: () => new CopilotError("copilot_permission_needed", "macOS does not let DAEX click or type. Ask the person to turn on DAEX in System Settings > Privacy & Security > Accessibility, then try again."),
-    windows_update_required: () => new CopilotError("copilot_unsupported_platform", "The co-pilot needs Windows 10 version 2004 or later, because older versions show its drawings in screenshots."),
+    windows_update_required: () => new CopilotError("copilot_unsupported_platform", "Screen control needs Windows 10 version 2004 or later, because older versions show its drawings in screenshots."),
+    app_refused: () => new CopilotError("copilot_target_refused", "DAEX, password managers and security prompts are reserved for the person."),
+    app_missing: () => new CopilotError("copilot_invalid", "No matching application or window. Use the exact installed app name."),
+    focus_required: () => new CopilotError("copilot_target_refused", "This control requires foreground input. Ask the person before switching to assist or drive. Check the screen before trying again."),
+    target_changed: () => new CopilotError("copilot_target_changed", "The target changed. Look again before acting."),
+    activation_denied: () => new CopilotError("copilot_target_refused", "Windows did not allow activation. Ask the person to bring the app forward."),
+    window_failed: () => new CopilotError("copilot_native_failed", "The window operation did not finish. The app may have launched or the window may have partly moved. Look again before continuing."),
     secure_field: () => new CopilotError("copilot_target_refused", "This is a password field. Only the person uses it: ask them."),
     input_blocked: () => new CopilotError("copilot_target_refused", "Windows did not accept the input. The app probably runs as administrator: ask the person to do this step."),
     off_screen: () => new CopilotError("copilot_invalid", "That point is not on a screen."),
@@ -370,7 +387,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   };
 
   function nativeProblem(code: string | undefined): CopilotError {
-    return NATIVE_PROBLEMS[code ?? ""]?.() ?? new CopilotError("copilot_native_failed", `The co-pilot's helper could not do it (${code ?? "unknown"}).`);
+    return NATIVE_PROBLEMS[code ?? ""]?.() ?? new CopilotError("copilot_native_failed", `The screen control helper could not do it (${code ?? "unknown"}).`);
   }
 
   /** The Scout hears it from `textsRead`; DAEX hears it once a session. Never the picture or a text. */
@@ -382,42 +399,81 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     });
   }
 
-  async function takeLook(session: Session, displayId: number | null, generation: number): Promise<Look> {
+  // Independent queue and deadline: a hung AX/UIA provider must never
+  // delay capture, inspection or a takeover.
+  async function tree(session: Session, displayId: number | null, generation: number) {
+    const reply = await session.native.ask({ type: "tree", displayId }, 58);
+    check(session, generation);
+    const owner = String(reply.owner ?? "");
+    return { owner, complete: reply.complete === true, nodes: reply.ok && !refusedOwner(owner) ? controls(reply.elements) : [] };
+  }
+
+  async function capture(session: Session, displayId: number | null, generation: number, snapshot?: Awaited<ReturnType<typeof tree>>): Promise<Look> {
     const file = path.join(session.native.folder, `look-${(session.looks += 1)}.png`);
-    const reply = await session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(displayId != null ? { displayId } : {}) }, 15_000);
+    const [{ nodes, owner }, reply] = await Promise.all([
+      snapshot ?? tree(session, displayId, generation),
+      session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(displayId != null ? { displayId } : {}) }, 15_000),
+    ]);
     check(session, generation);
     if (!reply.ok) throw nativeProblem(reply.code);
     // Keep the one before it: the Scout may still compare them.
     void rm(path.join(session.native.folder, `look-${session.looks - 2}.png`), { force: true }).catch(() => undefined);
-    const read = await ocr(file).catch(() => null);
-    if (!read?.ok) reportUnreadTexts(session, read?.reason ?? "failed");
-    check(session, generation);
+    const width = Number(reply.imageWidth), height = Number(reply.imageHeight);
+    const screen = { x: Number(reply.x), y: Number(reply.y), width: Number(reply.width), height: Number(reply.height) };
+    const elements = project(nodes, screen, width, height);
     const look: Look = {
-      screenshotPath: file,
-      width: Number(reply.imageWidth),
-      height: Number(reply.imageHeight),
-      displayId: Number(reply.displayId),
-      texts: read?.ok
-        ? read.boxes.slice(0, MAX_TEXTS).map((box) => ({ text: box.text, x: Math.round(box.cx), y: Math.round(box.cy), width: Math.round(box.w), height: Math.round(box.h) }))
-        : [],
-      textsRead: read?.ok === true,
-      screen: { x: Number(reply.x), y: Number(reply.y), width: Number(reply.width), height: Number(reply.height) },
-      at: Date.now(),
-      acted: false,
+      screenshotPath: file, width, height, screen, elements, owner, displayId: Number(reply.displayId),
+      texts: [], boxes: [], textsRead: false, at: Date.now(), acted: false,
     };
     session.look = look;
     return look;
   }
 
-  /** A text target is found in a picture of now, so a Scout can say "click Save" without a look of its own. */
-  async function freshen(session: Session, target: CopilotTarget | undefined, generation: number): Promise<void> {
-    const seen = session.look;
-    if (!target || !("text" in target) || seen && !seen.acted && Date.now() - seen.at < TEXT_LOOK_MAX_AGE_MS) return;
-    await takeLook(session, seen?.displayId ?? null, generation);
+  async function readLabels(session: Session, look: Look): Promise<void> {
+    const read = await ocr(look.screenshotPath).catch(() => null);
+    if (session.look !== look) return;
+    if (read?.ok && read.imgW === look.width && read.imgH === look.height) {
+      look.textsRead = true;
+      look.boxes = read.boxes;
+    } else {
+      reportUnreadTexts(session, read?.ok ? "invalid_image" : read?.reason ?? "failed");
+    }
+    const texts = look.boxes.slice(0, MAX_TEXTS).map(({ text, cx, cy, w, h }) => ({ text, x: cx, y: cy, width: w, height: h }));
+    look.texts = mergeLabels(look.elements, texts);
   }
 
-  /** A target in the newest look, as a point of the screen, with the text DAEX read there. */
-  function locate(session: Session, target: CopilotTarget): { point: Point; size: { width: number; height: number } | null; seen: string; scale: number } {
+  async function takeLook(session: Session, displayId: number | null, generation: number): Promise<Look> {
+    const look = await capture(session, displayId, generation);
+    await readLabels(session, look);
+    check(session, generation);
+    return look;
+  }
+
+  // An exact AX hit needs no PNG, disk read, OCR or model. Never turn
+  // a synthetic tree-only result into the Scout's latest screenshot.
+  async function resolve(session: Session, target: CopilotTarget, generation: number, exactOnly = false, displayId?: number | null): Promise<Located | null> {
+    const seen = session.look;
+    if ("text" in target && (!seen || seen.acted || Date.now() - seen.at >= TEXT_LOOK_MAX_AGE_MS || displayId != null && displayId !== seen.displayId)) {
+      const display = displayId ?? seen?.displayId ?? null;
+      const snapshot = await tree(session, display, generation);
+      const { nodes, owner, complete } = snapshot;
+      const hits = nodes.filter((node) => plain(node.label) === plain(target.text));
+      if (hits.length > 1 && exactOnly) return null;
+      if (hits.length > 1) throw new CopilotError("copilot_invalid", "Several controls have that name. Choose a position from a fresh look.");
+      if (hits.length === 1 && complete) {
+        const { x, y, width, height, enabled, label } = hits[0]!;
+        const labels = nodes.filter((node) => inside(node, x, y)).map((node) => node.label);
+        return { point: { x, y }, size: { width, height }, seen: labels.join(" "), label, enabled, owner, scale: 1, tree: { nodes, displayId: display } };
+      }
+      // A partial walk or multiple visible windows cannot establish uniqueness.
+      const look = await capture(session, display, generation, snapshot);
+      await readLabels(session, look);
+      check(session, generation);
+    }
+    return locate(session, target, exactOnly);
+  }
+
+  function locate(session: Session, target: CopilotTarget, exactOnly: boolean): Located | null {
     const look = session.look;
     if (!look || Date.now() - look.at > LOOK_MAX_AGE_MS) {
       throw new CopilotError("copilot_look_first", "Run `daex copilot look` first. Positions are pixels of the newest screenshot, and it is good for one minute.");
@@ -425,16 +481,17 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const scale = look.screen.width / look.width;
     const onScreen = (x: number, y: number) => ({ x: look.screen.x + x * scale, y: look.screen.y + y * look.screen.height / look.height });
     if ("text" in target) {
-      const wanted = plain(target.text);
-      const exact = look.texts.filter((item) => plain(item.text) === wanted);
-      const found = exact.length ? exact : look.texts.filter((item) => wanted && plain(item.text).includes(wanted));
-      if (found.length !== 1) {
-        throw new CopilotError("copilot_invalid", found.length
-          ? `That text is on the screen ${found.length} times. Use a position from the look.`
-          : look.textsRead ? "That text is not in the newest look. Look again, or use a position." : "The texts on the screen could not be read now. Use a position from the look.");
+      const item = match(look, target.text, exactOnly);
+      if (!item) {
+        if (exactOnly) return null;
+        throw new CopilotError("copilot_invalid", look.textsRead ? "That text is not in the newest look. Look again, or use a position." : "The texts on the screen could not be read now. Use a position from the look.");
       }
-      const item = found[0]!;
-      return { point: onScreen(item.x, item.y), size: { width: item.width * scale, height: item.height * scale }, seen: item.text, scale };
+      const { x, y } = item;
+      const under = look.elements.filter((el) => inside(el, x, y));
+      const enabled = !under.some((el) => !el.enabled);
+      const owner = under.some((el) => plain(el.label) === plain(item.text)) ? look.owner : undefined;
+      const seen = look.texts.filter((other) => inside(other, x, y)).map((other) => other.text).join(" ");
+      return { point: onScreen(x, y), size: { width: item.width * scale, height: item.height * look.screen.height / look.height }, seen, label: item.text, owner, enabled, scale };
     }
     const { x, y } = target;
     if (!(x >= 0 && y >= 0 && x < look.width && y < look.height)) {
@@ -448,7 +505,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   function look(call: CopilotCall, input: { displayId?: number | null }): Promise<CopilotLook> {
     const session = sessionOf(call);
     return inTurn(session, async (generation) => {
-      const { screen: _screen, at: _at, acted: _acted, ...seen } = await takeLook(session, input.displayId ?? null, generation);
+      const { owner: _owner, boxes: _boxes, screen: _screen, at: _at, acted: _acted, ...seen } = await takeLook(session, input.displayId ?? null, generation);
       return seen;
     });
   }
@@ -459,8 +516,12 @@ export function createCopilotService(deps: CopilotServiceDeps) {
   }
 
   async function draw(session: Session, input: CopilotAnnotateArgs, generation: number): Promise<{ id: string | null }> {
-    await freshen(session, input.target, generation);
-    const { point, size, scale } = locate(session, input.target);
+    const located = await resolve(session, input.target, generation);
+    check(session, generation);
+    return paint(session, input, located!);
+  }
+
+  function paint(session: Session, input: CopilotAnnotateArgs, { point, size, scale }: Located): { id: string | null } {
     const tone = input.tone ?? "cyan";
     const label = input.label?.trim() || undefined;
     // A drawn ring stays, so it has an id. A ripple and the pointer do not.
@@ -485,6 +546,15 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     return { id };
   }
 
+  function say(call: CopilotCall, label: string) {
+    const session = sessionOf(call);
+    if (!label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label)) throw new CopilotError("copilot_invalid", "Use one line of up to 120 characters.");
+    return inTurn(session, async () => {
+      session.native.stage({ type: "say", label, displayId: session.look?.displayId });
+      return { submitted: true };
+    });
+  }
+
   function clear(call: CopilotCall, input: { id?: string | null }): { cleared: true } {
     authorize(call, false);
     const session = machine.session;
@@ -501,10 +571,12 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const reply = await session.native.ask({ type: "inspect", ...(point ?? {}) });
     check(session, generation);
     if (!reply.ok) throw nativeProblem(reply.code);
+    if (reply.refused) throw nativeProblem("app_refused");
     const text = (key: string) => (typeof reply[key] === "string" ? reply[key] : "");
     const control: CopilotControl = {
       owner: text("owner"), role: text("role"), subrole: text("subrole"), label: text("label"), defaultButton: text("defaultButton"),
-      secureInput: reply.secureInput === true,
+      secureInput: reply.secureInput === true, pid: Number(reply.pid) || undefined,
+      enabled: reply.enabled !== false,
     };
     const refusal = refusedOwner(control.owner);
     if (refusal) throw new CopilotError("copilot_target_refused", refusal);
@@ -542,7 +614,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     throw new CopilotError("copilot_cancelled", "The person did not allow this step, so nothing was done. Do not try it again: ask them what they want.");
   }
 
-  async function perform(session: Session, input: CopilotInputArgs, generation: number): Promise<boolean> {
+  async function perform(session: Session, input: CopilotInputArgs, generation: number, resolved?: Located): Promise<boolean> {
     check(session, generation);
     if (session.relax) clearTimeout(session.relax);
     if (session.mode === "teach") {
@@ -553,22 +625,41 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     if ((input.op === "type" || input.op === "press") && input.target) {
       throw new CopilotError("copilot_invalid", `A ${input.op} goes to the control that has the keyboard. Click that control first, then send the ${input.op} without a position.`);
     }
-    await freshen(session, input.target, generation);
-    const target = input.target ? locate(session, input.target) : null;
-    const point = target?.point ?? null;
+    const background = session.mode === "background";
+    const field = background && input.op === "type" ? session.field : undefined;
+    if (background && (input.op === "press" || input.op === "scroll" || input.button === "right" || (input.count ?? 1) !== 1 || input.modifiers?.length)) {
+      throw nativeProblem("focus_required");
+    }
+    const target = resolved ?? (input.target ? await resolve(session, input.target, generation) : null);
+    check(session, generation);
+    const point = target?.point ?? field?.point ?? null;
     const control = await inspect(session, point, generation);
+    if (control.enabled === false || target?.enabled === false) throw new CopilotError("copilot_target_refused", "That control is disabled.");
+    if (field && (field.pid !== control.pid || field.label !== control.label)) throw nativeProblem("target_changed");
+    if (background && !control.pid) throw nativeProblem("focus_required");
     if (/secure/i.test(control.subrole) || control.secureInput && (input.op === "type" || input.op === "press")) throw nativeProblem("secure_field");
 
-    const risk = riskOf(input, control, target?.seen ?? "");
+    const risk = riskOf(input, control, target?.seen ?? "", session.mode === "drive");
+    // A model or a tree lookup must not silently retarget a different button.
+    if (target?.owner && (target.owner !== control.owner || !control.label || plain(target.label ?? "") !== plain(control.label))) {
+      throw nativeProblem("target_changed");
+    }
+    const armingAt = Date.now();
     let armed = await arm(session, "acting", generation);
+    const unchanged = async () => {
+      const now = await inspect(session, point, generation);
+      if (!now.enabled || now.secureInput !== control.secureInput || now.subrole !== control.subrole || now.pid !== control.pid
+          || now.owner !== control.owner || now.role !== control.role || now.label !== control.label || now.defaultButton !== control.defaultButton) {
+        throw nativeProblem("target_changed");
+      }
+    };
     if (risk) {
       const idleMs = armed.idleMs + Date.now() - armed.at;
       await review(session, risk, point, idleMs > AWAY_MS, generation);
       armed = await arm(session, "acting", generation);
-      const now = await inspect(session, point, generation);
-      if (now.owner !== control.owner || now.role !== control.role || now.label !== control.label || now.defaultButton !== control.defaultButton) {
-        throw new CopilotError("copilot_target_changed", "The screen changed during the countdown, so nothing was done. Look again.");
-      }
+      await unchanged();
+    } else if (Date.now() - armingAt > 60) {
+      await unchanged();
     }
     session.native.stage({ type: "border", state: "acting", ...(session.look ? { displayId: session.look.displayId } : {}) });
     if (point && session.mode === "assist" && armed.idleMs + Date.now() - armed.at < WATCHING_IDLE_MS) {
@@ -580,12 +671,24 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       });
       await delay(PREVIEW_MS);
       check(session, generation);
+      try { await unchanged(); } finally { session.native.stage({ type: "clear", id: "next" }); }
     }
     const { op, text, key, button, count, modifiers, dx, dy } = input;
-    session.native.stage({ type: "gate", epoch: armed.epoch });
-    const reply = await session.native.ask({ type: "act", epoch: armed.epoch, op, ...(point ?? {}), text, key, button, count, modifiers, dx, dy }, ACT_TIMEOUT_MS + (text?.length ?? 0) * ACT_TIMEOUT_PER_CHARACTER_MS);
-    session.native.stage({ type: "clear", id: "next" });
+    const action = { op, ...(point ?? {}), text, key, button, count, modifiers, dx, dy, pid: control.pid };
+    await dispatch(session, background ? { ...action, op: "background", action: op, label: control.label } : action, armed.epoch, generation, text?.length);
+    if (point) session.lastPoint = point;
+    if (background && op === "click") {
+      session.field = point && control.pid && /TextField|TextArea/i.test(control.role) ? { point, pid: control.pid, label: control.label } : undefined;
+    }
+    return risk != null;
+  }
+
+  async function dispatch(session: Session, command: Record<string, unknown>, epoch: number, generation: number, length = 0) {
+    check(session, generation);
+    session.native.stage({ type: "gate", epoch });
+    const reply = await session.native.ask({ ...command, type: "act", epoch }, command.op === "background" ? 5_000 : ACT_TIMEOUT_MS + length * ACT_TIMEOUT_PER_CHARACTER_MS);
     if (session.look) session.look.acted = true;
+    if (session.mode === "assist" && session.generation === generation && machine.session === session) relaxLater(session, epoch, generation);
     // The stage can read the stop before the brake's own line arrives.
     if (reply.code === "human_hold_active" && session.generation === generation && machine.session === session) onHumanTakeover(session, "latch", null);
     check(session, generation);
@@ -593,13 +696,36 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       // The helper may still type. This epoch's gate never opens again, so a second try cannot mix with it.
       session.native.stage({ type: "gate_close" });
       session.armed = null;
+      if (command.op === "background" || command.op === "window") end(session, "native_lost");
       throw new CopilotError("copilot_native_failed", "The step took too long, so DAEX stopped it. A part of it may be done: look before you try again.");
     }
-    if (!reply.ok) throw nativeProblem(reply.code);
+    if (!reply.ok) {
+      if (reply.code === "app_missing" && command.op === "window") return false;
+      throw nativeProblem(reply.code);
+    }
     session.steps += 1;
-    if (point) session.lastPoint = point;
-    if (session.mode === "assist") relaxLater(session, armed.epoch, generation);
-    return risk != null;
+    return true;
+  }
+
+  async function windowStep(session: Session, { op, app, placement }: CopilotWindowArgs, generation: number) {
+    if (session.mode === "teach") throw new CopilotError("copilot_teach_no_input", "Teaching only draws.");
+    if (session.mode === "background") throw nativeProblem("focus_required");
+    if (session.relax) clearTimeout(session.relax);
+    const name = app.trim().normalize("NFKC");
+    if (!/^[\p{L}\p{N}][\p{L}\p{N} ._+&'()-]{0,79}$/u.test(name) || name.includes("..")) {
+      throw new CopilotError("copilot_invalid", "Use an installed application name without a path or arguments.");
+    }
+    const refusal = refusedOwner(name);
+    if (refusal) throw new CopilotError("copilot_target_refused", refusal);
+    const armed = await arm(session, "acting", generation);
+    if (session.mode === "assist") {
+      session.native.stage({ type: "say", label: [op, name, placement].filter(Boolean).join(" "), displayId: session.look?.displayId });
+      await delay(PREVIEW_MS);
+      check(session, generation);
+    }
+    const found = await dispatch(session, { op: "window", action: op, app: name, placement }, armed.epoch, generation);
+    if (!found) return null;
+    return { submitted: true, op, app: name, placement, next: "Check the window with a fresh look. The OS may still be applying the request." };
   }
 
   /** Assist: between steps the person may use the mouse again. The gate is shut first, and the next step arms it anew. */
@@ -625,19 +751,80 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     }));
   }
 
+  // Verify a direct goal using the same evidence that located the target.
+  // Never repeat an unconfirmed click or count a provider timeout as a change.
+  async function directClick(session: Session, target: CopilotTarget, hit: Located, generation: number): Promise<ReflexResult & { detail?: string }> {
+    const snapshot = hit.tree;
+    const look = snapshot ? null : session.look;
+    const before = look ? digest(await readFile(look.screenshotPath)) : JSON.stringify(snapshot?.nodes);
+    await perform(session, { op: "click", target }, generation, hit);
+    for (const waitMs of [20, 80, 250, 600]) {
+      await delay(waitMs);
+      check(session, generation);
+      if (snapshot) {
+        const after = await tree(session, snapshot.displayId, generation);
+        if (!after.complete || !after.owner || refusedOwner(after.owner)) continue;
+        if (after.owner === hit.owner && JSON.stringify(after.nodes) === before) continue;
+      } else if (look) {
+        const after = await capture(session, look.displayId, generation);
+        // This verification frame has no OCR. Don't reuse it as a fresh look.
+        after.acted = true;
+        const bytes = await readFile(after.screenshotPath);
+        check(session, generation);
+        if (digest(bytes) === before) continue;
+      } else break;
+      return { status: "done", steps: 1, tier: "local" };
+    }
+    return { status: "escalate", reason: "unconfirmed", steps: 1, tier: "local",
+      detail: "The click was sent once. No change was detected. Check the result before repeating it." };
+  }
+
   /** Reflex picks each click from a local reading of the screen. Every click takes the same path as any other. */
-  function runGoal(call: CopilotCall, args: { goal: string; maxSteps: number; displayId?: number | null }, services: CopilotGoalServices): Promise<ReflexResult> {
+  function runGoal(call: CopilotCall, args: { goal: string; maxSteps: number; displayId?: number | null }, services: CopilotGoalServices): Promise<ReflexResult & { detail?: string }> {
     const session = sessionOf(call);
-    if (session.mode === "teach") throw new CopilotError("copilot_teach_no_input", "Teaching only draws. Start again with `--mode assist` or `--mode drive` to act.");
-    return inTurn(session, async (generation) => {
-      let frame = { look: null as Look | null, bytes: Buffer.alloc(0) };
+    const goal = args.goal.trim();
+    const direct = /^(?:please )?(click|tap|highlight|ring)\s+(.+)$/i.exec(goal);
+    const drawOnly = direct && /^(highlight|ring)$/i.test(direct[1]!);
+    if (!drawOnly && session.mode === "teach") throw new CopilotError("copilot_teach_no_input", "Teaching only draws. Start again with `--mode assist` or `--mode drive` to act.");
+    return inTurn<ReflexResult & { detail?: string }>(session, async (generation) => {
+      const app = /^(?:please )?(open|switch to|focus)\s+(.+)$/i.exec(goal);
+      const unquote = (name: string) => name.replace(/^["“](.+)["”]$/, "$1");
+      if (app && !/\b(?:the|menu|tab|and|then|in|from)\b|->|→/i.test(app[2]!)) {
+        const opened = await windowStep(session, { op: plain(app[1]!) === "open" ? "open" : "focus", app: unquote(app[2]!) }, generation);
+        // Only a definite miss may name an in-app control. Never retry an
+        // attempted launch, refusal, takeover or an inconclusive activation.
+        if (opened) return { status: "done", steps: 1, tier: "local" };
+      }
+      let initial: Look | null = null;
+      if (direct && !/->|→/.test(goal)) {
+        const target = { text: unquote(direct[2]!) };
+        const hit = await resolve(session, target, generation, true, args.displayId);
+        check(session, generation);
+        if (!hit && session.look && !session.look.acted && Date.now() - session.look.at < TEXT_LOOK_MAX_AGE_MS) initial = session.look;
+        if (hit && drawOnly) {
+          paint(session, { kind: "ring", target }, hit);
+          return { status: "done", steps: 1, tier: "local" };
+        }
+        if (hit && hit.enabled === false) throw new CopilotError("copilot_target_refused", "That control is disabled.");
+        if (hit && !soundsRisky(hit.seen)) {
+          return directClick(session, target, hit, generation);
+        }
+      }
+      if (drawOnly) return { status: "escalate", reason: "uncertain", steps: 0, detail: "No unique label to highlight. Look again and ring the position." };
+      let frame = { look: null as Look | null, bytes: Buffer.alloc(0), labels: Promise.resolve() };
       /** The frame that proved the last click is also the next step's picture. */
       let current = false;
       let refusal: unknown;
       const see = async () => {
         try {
-          const seen = await takeLook(session, args.displayId ?? frame.look?.displayId ?? null, generation);
-          return { look: seen, bytes: await readFile(seen.screenshotPath) };
+          const seen = initial ?? await capture(session, args.displayId ?? frame.look?.displayId ?? null, generation);
+          // Jev can choose from the tree while OCR runs. The risk check
+          // still waits for every overlapping label before dispatch.
+          const labels = initial ? Promise.resolve() : readLabels(session, seen);
+          initial = null;
+          const bytes = await readFile(seen.screenshotPath);
+          check(session, generation);
+          return { look: seen, bytes, labels };
         } catch (error) {
           refusal = error;
           throw error;
@@ -648,22 +835,27 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         async observe() {
           if (!current) frame = await see();
           current = false;
-          return { revision: revision(), elements: [] };
+          return { revision: revision(), elements: reflexElements(frame.look!.elements) };
         },
         async captureFrame(wanted) {
           return frame.look && wanted === revision() ? { bytes: frame.bytes, width: frame.look.width, height: frame.look.height } : null;
         },
         async act(action, wanted) {
-          if (!("point" in action) || wanted !== revision()) return "blocked";
+          await frame.labels;
+          if (!frame.look || wanted !== revision() || frame.look !== session.look || frame.look.acted) return "blocked";
+          const el = "ref" in action ? frame.look.elements[Number(action.ref)] : undefined;
+          if ("ref" in action && !el?.enabled) return "blocked";
+          const target = "point" in action ? action.point : { x: el!.x, y: el!.y };
           const before = digest(frame.bytes);
           try {
-            await perform(session, { op: "click", target: action.point }, generation);
+            const hit = locate(session, target, false)!;
+            await perform(session, { op: "click", target }, generation, { ...hit, label: el?.label, owner: el ? frame.look.owner : undefined });
           } catch (error) {
             refusal = error;
             return "blocked";
           }
           // "Observed" means only that the picture changed. Reflex reads the new one before it goes on.
-          for (const waitMs of [250, 500, 900]) {
+          for (const waitMs of [60, 250, 600, 800]) {
             await delay(waitMs);
             check(session, generation);
             frame = await see();
@@ -676,11 +868,34 @@ export function createCopilotService(deps: CopilotServiceDeps) {
         },
       };
       const result = await runReflexGoal({
-        surface: "own_screen", scopeKey: "own_screen", goal: args.goal, maxSteps: args.maxSteps, driver, perception: reflexPerception, ...services,
+        surface: "own_screen", scopeKey: "own_screen", goal: args.goal, maxSteps: args.maxSteps, driver, ...services,
+        perception: {
+          ...reflexPerception,
+          async ocr({ width, height }) {
+            await frame.labels;
+            return (frame.look?.boxes ?? []).map(({ text, confidence, cx, cy, w, h }) => ({
+              text, confidence: confidence ?? 0, cx, cy,
+              bounds: { x: (cx - w / 2) / width, y: (cy - h / 2) / height, width: w / width, height: h / height },
+            }));
+          },
+        },
       });
+      await frame.labels;
       check(session, generation);
       if (refusal) throw refusal;
-      return result;
+      if (result.status === "blocked_safety") return { ...result, detail: "Screen control blocked this step for safety. Check the requested control with the person." };
+      if (result.status !== "escalate") return result;
+      const detail = {
+        invalid_input: "Check the goal, path and step limit.",
+        step_limit: "Reached the step limit. Look at the current screen before continuing.",
+        driver_failed: "Could not read or act on the screen. Check screen permissions and look again.",
+        unconfirmed: "The screen did not change after the click. Check the result before repeating it.",
+        uncertain: "No confident next step from " + (frame.look?.elements.length ?? 0) + " controls and "
+          + (frame.look?.textsRead ? frame.look.boxes.length + " OCR labels" : "unavailable OCR")
+          + (!services.jev && !services.modelFallback ? ". No decision model is available" : "")
+          + ". Look again and specify a unique label, or use focus to bring the app forward.",
+      };
+      return { ...result, detail: detail[result.reason] };
     });
   }
 
@@ -700,6 +915,15 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     start,
     look,
     annotate,
+    say,
+    window(call: CopilotCall, args: CopilotWindowArgs) {
+      const session = sessionOf(call);
+      return inTurn(session, async (generation) => {
+        const result = await windowStep(session, args, generation);
+        if (!result) throw nativeProblem("app_missing");
+        return result;
+      });
+    },
     clear,
     input,
     do: runGoal,
@@ -737,14 +961,6 @@ export function createCopilotService(deps: CopilotServiceDeps) {
       for (const session of [...own]) end(session, "stopped");
     },
   };
-}
-
-function plain(text: string): string {
-  return text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
-}
-
-function inside(item: CopilotScreenText, x: number, y: number): boolean {
-  return Math.abs(x - item.x) <= item.width / 2 + 2 && Math.abs(y - item.y) <= item.height / 2 + 2;
 }
 
 function middleOf(screen: Rect | undefined): Point {

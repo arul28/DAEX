@@ -58,6 +58,7 @@ public enum CopilotBrakeCommand: Equatable {
 public enum CopilotBrakeEvent {
     /// `armable` is false when macOS will not show this process the keyboard.
     case ready(armable: Bool, reason: String?)
+    case lessonMotion(epoch: UInt64)
     case armed(epoch: UInt64, idleMs: Double)
     case armFailed(epoch: UInt64, reason: String)
     /// `atUs` is when the latch was already written, on the clock the stage
@@ -67,6 +68,7 @@ public enum CopilotBrakeEvent {
     public var line: String {
         var payload: [String: Any]
         switch self {
+        case let .lessonMotion(epoch): payload = ["type": "lesson_motion", "epoch": epoch]
         case let .ready(armable, reason):
             payload = ["type": "brake_ready", "armable": armable]
             if let reason { payload["reason"] = reason }

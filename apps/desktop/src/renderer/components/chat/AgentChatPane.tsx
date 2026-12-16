@@ -41,7 +41,7 @@ import {
   type RenderCache,
 } from "../../lib/stableIdentity";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowBendUpLeft, ArrowBendUpRight, ArrowLeft, CircleNotch, ClockCountdown, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
+import { ArrowBendUpLeft, ArrowBendUpRight, ArrowLeft, ArrowUpRight, CircleNotch, ClockCountdown, CloudArrowUp, Desktop, DeviceMobile, DownloadSimple, GitDiff, GitFork, Hourglass, Lightning, Plus, Terminal, Trash, TreeStructure, Warning, X } from "@phosphor-icons/react";
 import { proofDrawerFocus, type ProofDrawerFocus } from "../../../shared/proofDrawerModel";
 import { providerSupportsPerTaskStop } from "../../../shared/chatStopModes";
 import {
@@ -289,7 +289,7 @@ import {
   type ComposerDraftStore,
 } from "./chatLiveEvents";
 import { composerTypingQuietRemainingMs } from "../../lib/composerTypingActivity";
-import { useEarlyComposerHandoff } from "./useEarlyComposerHandoff";
+import { noteFirstDraftComposer } from "./noteFirstDraftComposer";
 import { SceneReplyContext } from "./SceneFrame";
 import { ChatTerminalRevealContext } from "./ChatCodeBlockRun";
 import { UsageLimitChip } from "./UsageLimitChip";
@@ -451,6 +451,8 @@ import { readWorkflowToolCallPlan, type ChatWorkflowScriptPlan } from "../../../
 import { attachedShellNestParentId } from "../../../shared/sessionSpawnNesting";
 import { deriveChatSubagentSnapshotsIncremental, deriveTurnDiffSummaries, mergeManagedScheduledWorkSnapshots, sameTurnDiffSummaries, type ChatSubagentDerivation } from "./chatExecutionSummary";
 import { chatTaskListProgress, deriveChatTaskList } from "../../../shared/chatTaskList";
+import { usePopoutFrame } from "../popout/popoutChats";
+import { useChatPopout } from "../popout/useChatPopout";
 import { navigateToSpawnedChat } from "./spawnNavigation";
 import { requestChatActionsPane, takeChatActionsPaneRequest } from "./chatActionsPaneRequests";
 import { SessionToolUseMarks } from "../terminals/SessionToolUseMarks";
@@ -516,7 +518,7 @@ import {
   parseCodexShellSlashCommand,
   parseCodexUserShellDraft,
 } from "../../../shared/codexComposerCommands";
-import { ChatActionsDrawerPanel } from "./ChatActionsDrawerPanel";
+import { ChatActionsDrawerPanel, ChatActionsFooterRow } from "./ChatActionsDrawerPanel";
 import { ChatAccountNote } from "./ChatAccountNote";
 import { AdeFreeModelsComposerNote } from "./AdeFreeModelsComposerNote";
 const ChatHandoffDialogs = lazy(() =>
@@ -4752,6 +4754,12 @@ function composerDraftContent(snapshot: ComposerDraftStorageSnapshot, defaults: 
       ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
       : value
   ));
+}
+
+/** `draft` with the model and controls of `from`: what is left to compare is what the person wrote and attached. */
+function withLaunchChoicesOf(draft: ComposerDraftStorageSnapshot, from: ComposerDraftStorageSnapshot): ComposerDraftStorageSnapshot {
+  const { modelId, reasoningEffort, fastMode, fastTier, cursorCloudServiceTier, executionMode, controls, keepsMachineDefaults } = from;
+  return { ...draft, modelId, reasoningEffort, fastMode, fastTier, cursorCloudServiceTier, executionMode, controls, keepsMachineDefaults };
 }
 
 /** Whether the saved draft at `storageKey` was edited after `snapshot`. */
@@ -9746,7 +9754,10 @@ function AgentChatPaneContent({
   const defaultMessagePlaceholder = isWorkCliLaunchDraft
     ? `Prompt to start the ${resolveAssistantLabel(selectedModelDesc, null) === "Assistant" ? "agent" : resolveAssistantLabel(selectedModelDesc, null)} CLI…`
     : "Type to vibecode...";
-  const messagePlaceholder = presentation?.messagePlaceholder?.trim() || defaultMessagePlaceholder;
+  const popoutSize = usePopoutFrame()?.size ?? null;
+  const messagePlaceholder = presentation?.messagePlaceholder?.trim()
+    // The collapsed window has no other place for the chat's name.
+    || (popoutSize === "bar" ? `Message ${resolvedTitle}…` : defaultMessagePlaceholder);
   // After a move, say where a message will go before it is typed.
   const sendsElsewhereTo = crossMachineSendsElsewhere(selectedSession?.crossMachineHandoff)?.targetMachineName ?? null;
   const effectiveMessagePlaceholder = projectTransitionBlocksChat
@@ -15512,8 +15523,8 @@ function AgentChatPaneContent({
     sendsInDoubt.clear();
   }, [flushPendingComposerDraftWrite, putUnsentSendInSavedDraft]);
 
-  // Another window on this project (a second project window, or the quick
-  // prompt pop-up, which shows this same box) saved this draft: a send there
+  // Another window on this project (a second project window, the quick prompt
+  // pop-up, or this chat's own window) saved this draft: a send there
   // cleared it, or an edit there changed it. Read it again, so this box never
   // shows, and sends a second time, what that window already sent, and its
   // next save never puts older words back over newer ones. A window's own
@@ -15526,7 +15537,6 @@ function AgentChatPaneContent({
   // empty, not as the words this box kept in memory.
   const composerDraftExternalReloadRef = useRef<{ dropsText: boolean } | null>(null);
   useEffect(() => {
-    if (!isWorkDraftComposer) return undefined;
     const keys = new Set(composerDraftStorageKeyValues);
     const onStorage = (event: StorageEvent) => {
       if (!event.key || !keys.has(event.key)) return;
@@ -15546,6 +15556,9 @@ function AgentChatPaneContent({
       // Every saved field counts (context, target, model, controls), so a
       // change there is read too and never written back over by this box.
       const current = latestComposerDraftSnapshotRef.current?.snapshot ?? null;
+      // A chat's model and controls are the chat's own, and a read-back leaves
+      // them: a difference there alone would make two windows read for ever.
+      if (current && !isWorkDraftComposer) incoming = withLaunchChoicesOf(incoming, current);
       const incomingContent = composerDraftContent(incoming, initialNativeControls);
       if (current && incomingContent != null && incomingContent === composerDraftContent(current, initialNativeControls)) return;
       composerDraftExternalReloadRef.current = { dropsText: false };
@@ -15976,16 +15989,6 @@ function AgentChatPaneContent({
     save();
     return draftStore.subscribe(save);
   }, [companionStateKey, composerDraftStorageKeyValue, draftStore, snapshotWithDraftText]);
-
-  // After the draft is read and its saver subscribed: take what the early
-  // prompt box (the Work fallback) holds, and record this screen for it.
-  useEarlyComposerHandoff({
-    enabled: isWorkDraftComposer,
-    projectRoot,
-    dockRef: composerDockRef,
-    readDraft: draftStore.get,
-    applyDraft: updateComposerDraft,
-  });
 
   useEffect(() => {
     if (!parallelChatMode) return;
@@ -23891,6 +23894,11 @@ function AgentChatPaneContent({
     && Boolean(renderedSessionId && renderedSession && renderedChatRuntimePin)
     && Boolean(renderedSession && !fallbackChainUnsupportedReason(renderedSession))
     && typeof agentChatApiRef.current?.getFallbackChain === "function";
+  const { popoutAction, hostMenuItems } = useChatPopout({
+    session: isBoundScopePane ? null : selectedSession,
+    pin: chatRuntimePin ?? projectBinding,
+    shownTitle: selectedSession?.title ?? null,
+  });
   const [fallbackEditor, setFallbackEditor] = useState<{
     sessionId: string;
     pin: OpenProjectBinding;
@@ -24574,6 +24582,10 @@ function AgentChatPaneContent({
 
   // Above the early return below: a hook must run on every render.
   const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
+  useEffect(() => {
+    if (isWorkDraftComposer && hasComposerSurface) noteFirstDraftComposer();
+  }, [hasComposerSurface, isWorkDraftComposer]);
+
   const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
   const homeHandoffWork = isWorkDraftComposer && selectedSessionId == null && workDraftKind === "chat";
   const homeHandoffExecutionBinding = homeHandoffWork && !adeCloudMode
@@ -24855,7 +24867,7 @@ function AgentChatPaneContent({
   // A personal pane has no lane by design; everything below handles that.
   // A draft on an ADE Cloud tab needs none either: it starts or picks an ADE
   // Cloud lane (`adeCloudLaneId`).
-  if (!laneId && !chatScope && !(forceDraftMode && adeCloudTabDraft && adeCloud.available)) {
+  if (!hasComposerSurface) {
     return (
       <ChatSurfaceShell
         mode={surfaceMode}
@@ -25415,6 +25427,16 @@ function AgentChatPaneContent({
         onOpen={openSideChatFromActions}
       />
     ) : null;
+  const popoutRow = popoutAction && selectedSession && selectedSession.sessionId === renderedSessionId ? (
+    <ChatActionsFooterRow
+      onClick={popoutAction.run}
+      testId="popout-drawer-row"
+      title={popoutAction.isOpen ? "Bring this chat's own window forward" : "Open this chat in a small window that stays over your other apps"}
+      icon={<ArrowUpRight size={12} weight="bold" className="shrink-0 text-fg/55" aria-hidden />}
+      label={popoutAction.label}
+      status={popoutAction.isOpen ? "Open" : "Mini window"}
+    />
+  ) : null;
   const goalFooterRow = selectedGoalControls && selectedSession && selectedSession.sessionId === renderedSessionId && !chatGoalIsLive(selectedChatGoal) ? (
     <GoalFooterRow
       key={selectedSession.sessionId}
@@ -25426,7 +25448,7 @@ function AgentChatPaneContent({
   ) : null;
   const chatActionsPanelContent = (
     <ChatActionsDrawerPanel
-      footer={goalFooterRow || sideChatRow || fallbackChainRow || chatAccountNote ? <>{goalFooterRow}{sideChatRow}{fallbackChainRow}{chatAccountNote}</> : null}
+      footer={goalFooterRow || sideChatRow || fallbackChainRow || popoutRow || chatAccountNote ? <>{goalFooterRow}{sideChatRow}{fallbackChainRow}{popoutRow}{chatAccountNote}</> : null}
       sections={[
         reportingToContent && { key: "parent", content: reportingToContent },
         { key: "agents", content: agentsTabContent },
@@ -26924,6 +26946,7 @@ function AgentChatPaneContent({
               && devinRuntime !== "cloud"
             }
             onHandoffToDevinCloud={handleHandoffToDevinCloud}
+            hostMenuItems={hostMenuItems}
             onSubmitToCloud={async (promptText) => {
               void copyPromptForLaunch(promptText);
               const sent = await (devinCloudSessionActive

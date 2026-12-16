@@ -12,7 +12,7 @@
  * iOS mirrors these rules in `WorkFreeModels.swift`; keep the two together.
  */
 import { BRAND } from "./brand";
-import { ADE_FREE_MODELS, ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias } from "./adeFreeModels";
+import { ADE_FREE_DEFAULT_MODEL_IDS, ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias } from "./adeFreeModels";
 import { modelOnlyRunsInOpenCode } from "./harnessRoutes";
 import { getFreeModelDefaultIds } from "./modelRegistry";
 import type { CloudSignInStatus } from "./cloudSignIns";
@@ -203,7 +203,7 @@ export type CloudFreeModelsFacts = {
  * `listedModelIds`: the models DAEX Cloud lists for this account
  * (`GET /cloud/models`), so the picker shows what the chat runs.
  *
- * The first DAEX Free Model when the account state has `freeModels` and
+ * The first of `ADE_FREE_DEFAULT_MODEL_IDS` listed when the account state has `freeModels` and
  * they run for this person now (available, not locked, not paused) and the
  * person has not said no to their ads (a yes, or no answer yet: the first
  * message of such a chat asks for it, in the composer's send); otherwise,
@@ -218,8 +218,8 @@ export function cloudChatFreeDefaultModelId(input: {
   const listed = new Set(input.listedModelIds);
   const free = input.freeModels;
   if (free?.available && !free.locked && free.throttle !== "paused" && free.consent !== "declined") {
-    const daex = ADE_FREE_MODELS.find((model) => listed.has(model.id));
-    if (daex) return daex.id;
+    const daex = ADE_FREE_DEFAULT_MODEL_IDS.find((id) => listed.has(id));
+    if (daex) return daex;
   }
   return zenFreeDefaultModelId(input.listedModelIds);
 }

@@ -379,10 +379,9 @@ export async function countUnder(env: GravityEnv, day: string, userId: string, k
   return (result.meta?.changes ?? 0) === 1;
 }
 
-/** Gives back one of `countUnder`'s counts: the thing it counted never happened. */
-export async function giveBackCount(env: GravityEnv, day: string, userId: string, kind: string): Promise<void> {
-  await env.DB.prepare("update cloud_sponsored_days set count = count - 1 where day = ? and user_id = ? and kind = ? and count > 0")
-    .bind(day, userId, kind).run();
+/** One of `countUnder`'s counts, read only. */
+export async function countOf(env: GravityEnv, day: string, userId: string, kind: string): Promise<number> {
+  return (await env.DB.prepare("select count from cloud_sponsored_days where day = ? and user_id = ? and kind = ?").bind(day, userId, kind).first<{ count: number }>())?.count ?? 0;
 }
 
 /** Each request kind's daily count and its limit for one account. */

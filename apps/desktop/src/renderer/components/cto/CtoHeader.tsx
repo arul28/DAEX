@@ -13,6 +13,7 @@ export function CtoHeader({
   controlsDisabled,
   onTogglePanel,
   onOpenSettings,
+  controls,
   children,
 }: {
   name: string;
@@ -22,6 +23,8 @@ export function CtoHeader({
   controlsDisabled: boolean;
   onTogglePanel: () => void;
   onOpenSettings: () => void;
+  /** Before the panel button: the Screen pill and the pop-out button. */
+  controls?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -31,6 +34,7 @@ export function CtoHeader({
       </span>
       {children}
       <div className="ade-cto-header-actions">
+        {controls}
         <button
           type="button"
           className="kit-icon-btn ade-cto-header-btn"

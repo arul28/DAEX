@@ -174,7 +174,13 @@ export type AdeCardPayload = {
  */
 export type AdeCardPhoneLink =
   | { kind: "install_link"; url: string; expiresAt?: string | null }
-  | { kind: "expo_go"; laneId: string; expiresAt?: string | null };
+  | {
+    kind: "expo_go";
+    laneId: string;
+    expiresAt?: string | null;
+    /** The sync device id of the computer running the preview: the phone asks it (`machine:<id>`), not the chat's computer. */
+    machineDeviceId?: string | null;
+  };
 
 /** A `tool_handoff` card's hold (`./types/toolHolds.ts`), flat so every client decodes it without that module. */
 export type AdeCardToolHold = {

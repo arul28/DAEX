@@ -336,6 +336,13 @@ class Gate {
     open_ = 0;
     return epoch;
   }
+  // Admit one provider call. A blocked external UI thread must never
+  // hold the stop lock. Every subsequent call needs a fresh admission.
+  bool Begin(uint64_t epoch) {
+    std::lock_guard<std::mutex> guard(lock_);
+    return epoch && open_ == epoch && !stopped_(epoch);
+  }
+
   // `body` posts one complete gesture, never half of one.
   bool Post(uint64_t epoch, const std::function<void()>& body) {
     std::lock_guard<std::mutex> guard(lock_);
@@ -365,7 +372,13 @@ inline size_t CodePoints(const std::string& utf8) {
 }
 
 struct Act {
-  enum class Kind { Click, Type, Press, Scroll } kind = Kind::Click;
+  enum class Kind { Click, Type, Press, Scroll, Window, Background } kind = Kind::Click;
+  std::string action;
+  std::string app;
+  std::string placement;
+  std::string label;
+  uint32_t pid = 0;
+  bool has_point = false;
   Point at;
   bool right = false;
   int count = 1;
@@ -412,6 +425,31 @@ inline std::optional<Act> ActOf(const Fields& f) {
   }
   const std::string op = f.Text("op");
   const auto at = PointOf(f);
+  const auto pid = f.Integer("pid").value_or(0);
+  if (pid > 0 && pid <= std::numeric_limits<uint32_t>::max()) act.pid = static_cast<uint32_t>(pid);
+  if (op == "window") {
+    act.kind = Act::Kind::Window;
+    act.app = f.Text("app");
+    act.action = f.Text("action");
+    act.placement = f.Text("placement");
+    static const std::set<std::string> placements{"left", "right", "full", "top-left", "top-right", "bottom-left", "bottom-right"};
+    if (act.app.empty() || CodePoints(act.app) > 80 || act.app.find_first_of("\\/:\"*?<>|") != std::string::npos ||
+        act.app.find("..") != std::string::npos || act.app.find('\0') != std::string::npos ||
+        (act.action != "open" && act.action != "focus" && !(act.action == "tile" && placements.count(act.placement)))) return std::nullopt;
+    return act;
+  }
+  if (op == "background") {
+    act.kind = Act::Kind::Background;
+    act.action = f.Text("action");
+    act.text = f.Text("text");
+    act.label = f.Text("label");
+    act.has_point = at.has_value();
+    if (at) act.at = *at;
+    if (!act.pid || !act.modifiers.empty()) return std::nullopt;
+    if (act.action == "click" && at && act.text.empty()) return act;
+    if (act.action == "type" && !act.text.empty() && act.text.find('\0') == std::string::npos && CodePoints(act.text) <= kMaxText) return act;
+    return std::nullopt;
+  }
   if (op == "click") {
     if (!at) return std::nullopt;
     act.at = *at;
@@ -516,7 +554,8 @@ inline std::optional<StageCommand> ParseStageCommand(const std::string& line) {
     c.max_side = static_cast<int>(std::clamp(f.Number("maxSide").value_or(1568), 320.0, 8192.0));
     return c;
   }
-  if (c.type == "inspect" || c.type == "displays") return has_id ? std::optional<StageCommand>(c) : std::nullopt;
+  if (c.type == "say" && !c.label.empty()) return c;
+  if (c.type == "tree" || c.type == "inspect" || c.type == "displays") return has_id ? std::optional<StageCommand>(c) : std::nullopt;
   if (c.type == "clear" || c.type == "gate_close" || c.type == "quit") return c;
   return std::nullopt;
 }

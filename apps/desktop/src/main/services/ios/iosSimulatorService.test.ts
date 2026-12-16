@@ -1042,6 +1042,47 @@ describe("iosSimulatorService screenshots and platform guards", () => {
     }
   });
 
+  it("delivers a point-space Photos swipe through the last move and compares frames around each input", async () => {
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ios-gesture-"));
+    const { run } = simulatorRunMock();
+    const reset = __testSetIosSimulatorProcessHooks({ run, commandExists: () => true });
+    let frame = 1;
+    let failMove = false;
+    const helper = fakeSimHelper({ onSend(command) {
+      if (command.type === "ax-focused") return { supported: true, element: null };
+      if (command.type === "input-frame") return { hash: String(frame) };
+      if (command.phase === "move" && failMove) throw new Error("lost move");
+      if (command.phase === "end") frame++;
+      return {};
+    } });
+    const restore = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot, logger: noopLogger, resolveLaneWorktreePath: () => projectRoot });
+    try {
+      const device = { laneId: "lane-a", deviceUdid: "device-1" };
+      const swipe = { ...device, startX: 330, startY: 430, endX: 70, endY: 430 };
+      await expect(service.swipe(swipe)).resolves.toMatchObject({ effect: { changed: true } });
+      const touches = helper.sent.filter((command) => command.type === "touch");
+      expect(touches[0]).toMatchObject({ phase: "begin", x: 330, y: 430, space: "screen" });
+      expect(touches.slice(1, -1).length).toBeGreaterThanOrEqual(10);
+      expect(touches.at(-2)).toMatchObject({ phase: "move", x: 70, y: 430 });
+      expect(touches.at(-1)).toMatchObject({ phase: "end", x: 70, y: 430 });
+      await expect(service.tap({ ...device, x: 20, y: 50 })).resolves.toMatchObject({ effect: { changed: true } });
+      await expect(service.pressKey({ ...device, key: "return" })).resolves.toMatchObject({ effect: { changed: false } });
+      await expect(service.typeText({ ...device, text: "misdirected" })).rejects.toThrow(/focus/);
+      expect(helper.sent.some((event) => event.type === "type")).toBe(false);
+      failMove = true;
+      await expect(service.swipe(swipe)).rejects.toThrow(/lost move/);
+      expect(helper.sent.at(-1)).toMatchObject({ phase: "end" });
+    } finally {
+      service.dispose();
+      restore();
+      reset();
+      platform.mockRestore();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
   it("does not let one wedged control wedge every tap behind it", async () => {
     // The shape of the round-2 failure: the control queue is serial, and the
     // helper's own request timeout (30s) is LONGER than the desktop's action

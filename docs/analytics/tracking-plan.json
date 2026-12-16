@@ -1150,7 +1150,7 @@
       ],
       "owner": "apps/account-directory/src/cloud/analytics.ts",
       "source": "server",
-      "purpose": "A DAEX Free Models call the account server refused with a 403, 424 or 429 (apps/account-directory/src/cloud/freeModels.ts), on the account's distinct id, so the desktop's coarse ade_error rate_limit can be split by cause. code: free_models_off, free_models_consent, free_models_country, free_models_not_watched, free_models_limit, free_models_unavailable, free_models_locked, free_models_no_cards or provider_rate_limited. scope: gate, paused, slowed, account_minute, global_minute, daily or upstream (with upstream: gravity or fallback). plan when the account row was read. Closed values only, never a prompt, chat, address or IP. At most 6 per account, code and scope a UTC day.",
+      "purpose": "A DAEX Free Models call the account server refused with a 403, 424 or 429 (apps/account-directory/src/cloud/freeModels.ts), on the account's distinct id, so the desktop's coarse ade_error rate_limit can be split by cause. code: free_models_off, free_models_consent, free_models_country, free_models_not_watched, free_models_limit, free_models_unavailable, free_models_locked, free_models_no_cards or provider_rate_limited. scope: gate, paused, slowed, account_minute, global_minute, daily (the account's bar), gravity_daily or upstream (with upstream: gravity or fallback). plan when the account row was read. Closed values only, never a prompt, chat, address or IP. At most 6 per account, code and scope a UTC day.",
       "properties": [
         "client",
         "code",
@@ -1158,6 +1158,21 @@
         "scope",
         "upstream",
         "plan"
+      ]
+    },
+    {
+      "name": "ade_free_models_bar",
+      "platforms": [
+        "server"
+      ],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "An account's daily bar of DAEX Free Models passed 50, 80 or 100 percent used (apps/account-directory/src/cloud/freeModelsBar.ts), on the account's distinct id, once per step a UTC day: how many people run out, on which plan and with which model. top_model is a DAEX Free Model's alias. Closed values only, never money, a prompt, chat, address or IP.",
+      "properties": [
+        "client",
+        "percent_used",
+        "plan",
+        "top_model"
       ]
     },
     {

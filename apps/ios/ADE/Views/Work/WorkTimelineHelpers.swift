@@ -5529,6 +5529,24 @@ func eventCard(
         technicalDetail: detail ?? message,
         nextAction: nil
       )
+    case .error(let message, let detail, _, _, _, _) where workAdeFreeDayIsUsed(message):
+      // Every DAEX Free Model stops until midnight UTC: say when, in the person's own time.
+      let reset = workAdeFreeNextReset(after: workParsedDate(envelope.timestamp) ?? Date())
+      var card = WorkEventCardModel(
+        id: envelope.id,
+        kind: "error",
+        title: "You've used today's \(Brand.name) Free Models",
+        icon: "hourglass",
+        tint: .warning,
+        timestamp: envelope.timestamp,
+        body: "They reset at \(workAdeFreeResetTime(reset)).",
+        bullets: [],
+        metadata: [],
+        technicalDetail: detail,
+        nextAction: "Switch to another model to keep going in this chat."
+      )
+      card.offersModelSwitch = true
+      return card
     case .error(let message, let detail, let category, _, let title, let nextAction):
       // Title, next action and the technical fold are already resolved on the
       // event — the host's presentation when it sent one, the per-category

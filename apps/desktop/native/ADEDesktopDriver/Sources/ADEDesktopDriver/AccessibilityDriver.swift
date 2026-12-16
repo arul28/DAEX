@@ -696,6 +696,12 @@ final class AccessibilityDriver {
                 return
             }
         }
+        // Posting is process-wide. If focus did not move to the requested
+        // field, select-all and text would land in a different responder.
+        guard let focused = Self.elementAttribute(Self.shortReadApp(record.pid), kAXFocusedUIElementAttribute),
+              CFEqual(focused, element), hasEditingFocus(pid: record.pid) else {
+            throw DriverError(code: DriverErrorCode.noWindow, message: "The requested text field did not take keyboard focus. Click it before typing.")
+        }
         if clear {
             // Select-all then type over it: the only "clear" a value-less
             // element understands.
@@ -778,6 +784,27 @@ final class AccessibilityDriver {
     private static func focusedRole(pid: pid_t) -> String? {
         elementAttribute(shortReadApp(pid), kAXFocusedUIElementAttribute)
             .flatMap { WindowControl.stringAttribute($0, kAXRoleAttribute) }
+    }
+
+    /// A plain web page or window is not evidence that a shortcut has a
+    /// handler. Lists, canvases and focused controls also receive these keys.
+    func hasKeyResponder(pid: pid_t, key: String) -> Bool {
+        if hasEditingFocus(pid: pid) { return true }
+        guard let role = Self.focusedRole(pid: pid) else { return false }
+        if ["AXList", "AXTable", "AXOutline", "AXRow", "AXCell", "AXBrowser",
+            "AXGrid", "AXCanvas", "AXImage", "AXLayoutArea", "AXGroup"].contains(role) { return true }
+        return ["enter", "return"].contains(key)
+            && ["AXButton", "AXLink", "AXMenuItem", "AXCheckBox", "AXRadioButton", "AXPopUpButton"].contains(role)
+    }
+
+    // A window can be key while its page has no first responder for editing.
+    func hasEditingFocus(pid: pid_t) -> Bool {
+        guard let field = Self.elementAttribute(Self.shortReadApp(pid), kAXFocusedUIElementAttribute) else { return false }
+        AXUIElementSetMessagingTimeout(field, AXTimeouts.walkRead)
+        let role = WindowControl.stringAttribute(field, kAXRoleAttribute) ?? ""
+        if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"].contains(role) { return true }
+        var writable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(field, kAXSelectedTextAttribute as CFString, &writable) == .success && writable.boolValue
     }
 
     /// The dialog's button for Escape (cancel) or Return (default): its own

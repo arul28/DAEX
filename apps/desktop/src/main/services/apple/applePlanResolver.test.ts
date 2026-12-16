@@ -1370,7 +1370,7 @@ describe("applePlanPrefs synced CRR table, precedence, agent write block, and --
       const lanePreview = await laneResolver.plan({ intent: "preview", laneId: "lane-wt" });
       expect(lanePreview.facts.app.stack).toBe("native-expo");
       // No node_modules yet (a fresh app): the step installs first instead of failing deps_missing.
-      expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--install", "--text"]);
+      expect(lanePreview.options[0]?.steps[0]?.argv).toEqual(["daex", "expo", "preview", "--lane", "lane-wt", "--install", "--open-drawer", "--text"]);
 
       const laneShip = await laneResolver.plan({ intent: "ship", laneId: "lane-wt" });
       expect(laneShip.options[0]?.steps[0]?.argv).toEqual([
