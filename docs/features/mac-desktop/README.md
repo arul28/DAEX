@@ -428,19 +428,34 @@ refused (`MAC_DESKTOP_STREAM_SUBSCRIPTION_ID_TOO_LONG`,
 the lane stays at full rate. Clients gate decoders on `seq` gaps and only call it
 "playing" after the first drawn frame.
 
+The iPhone and web lane viewers request `acknowledgements: true`. For each
+record carrying an `ackId`, they return `macDesktop.streamAck` on the same
+connection with the subscription id and that number. This measures delivery
+to the viewer before decoding. It lets the host see congestion hidden by a
+relay or kernel buffer. Older viewers and scout screens still use socket
+backpressure. A slow remote viewer can drop its own frames without capping
+a local viewer. Linux adjusts capture rate but cannot change the running
+FFmpeg encoder's bitrate.
+
+In the desktop Work grid, a screen shortcut uses the last picture already
+captured by a viewer on that machine and lane. The grid does not open
+streams or poll for pictures. The Duo board offers a shortcut for an active
+tool if the connected machine supports it.
+
 ### From an iPhone
 
 Tap the connection in the Hub or open Settings → Machines. Choose **Open a
 screen** on a connected computer, select a screen type where available and
 pick a lane. Machines can search by computer, installation or project. The
-screen picker checks the first six lanes from running projects for desktop
-status. Opening the list starts no stream. The desktop remains scoped to the
+screen picker reads active displays once per running project, for up to
+six projects. It requests cached status without starting a driver or stream. The desktop remains scoped to the
 selected lane, including on Windows and Linux.
 
 The full-screen viewer starts in watch mode. Take over acquires the same
 input lease used by the desktop. Trackpad mode keeps the picture above
 or beside the controls. Tap to click, use two fingers to scroll or tap with
-two fingers for a secondary click. Touch mode maps directly to the picture.
+two fingers for a secondary click. **Double** sends an atomic double-click.
+Touch mode maps directly to the picture.
 Both modes keep zoom during takeover and support a keyboard and shortcuts.
 A drag is sent when released. Returning control or losing the lease discards
 pending local input.

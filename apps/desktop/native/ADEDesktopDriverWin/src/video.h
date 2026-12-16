@@ -51,6 +51,7 @@ class H264Encoder {
   bool encode(const std::vector<uint8_t>& nv12, int64_t timestamp100ns,
               const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit, std::string* error);
   void forceKeyframe();
+  void setBitrateKbps(int bitrateKbps);
   int width() const { return width_; }
   int height() const { return height_; }
 

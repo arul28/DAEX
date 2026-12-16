@@ -210,7 +210,8 @@ that owns the live subscription, for that lane and the connected session, and
 only while the frame the person acted on (`frameSeq`) still shows the current
 window at its current size. The iPhone viewer starts in watch mode. Control is
 a choice in its menu and ends on a disconnect or when the app changes.
-An agent can still interact with the same app during control.
+An agent can still interact with the same app during control. The hosted web
+viewer remains watch-only for App Control.
 
 ## Chat-owned terminal
 

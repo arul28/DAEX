@@ -119,13 +119,13 @@ struct MacDesktopScrollAccumulator {
       pending.height -= CGFloat(lines) * Self.pointsPerLine
       pending.width = 0
       // Fingers up (negative) shows what is further down.
-      return (lines < 0 ? "down" : "up", min(abs(lines), 50))
+      return (lines < 0 ? "down" : "up", abs(lines))
     case .horizontal:
       let lines = Int(pending.width / Self.pointsPerLine)
       guard lines != 0 else { return nil }
       pending.width -= CGFloat(lines) * Self.pointsPerLine
       pending.height = 0
-      return (lines < 0 ? "right" : "left", min(abs(lines), 50))
+      return (lines < 0 ? "right" : "left", abs(lines))
     case nil:
       return nil
     }
@@ -146,6 +146,7 @@ enum MacDesktopTrackpadIntent: Equatable {
   /// Tap, then touch again and move: a press that follows the pointer.
   case dragBegan
   case dragEnded
+  case dragCancelled
 }
 
 /// One touch as the surface saw it.
@@ -156,7 +157,7 @@ struct MacDesktopTouchSample: Equatable {
 
 /// The trackpad's gesture rules, with time handed in so they are pure.
 ///
-/// One finger moves the pointer; a tap clicks; two quick taps double-click;
+/// One finger moves the pointer; a tap clicks; each tap sends just one click;
 /// tap then touch and move drags; a two-finger tap right-clicks; two fingers
 /// moving scroll. A finger joining or leaving re-bases the travel so the
 /// pointer never jumps.
@@ -270,11 +271,9 @@ struct MacDesktopTrackpadInterpreter {
         lastTap = nil
         return [.click(button: "right", count: 1)]
       }
-      if secondTouch {
-        lastTap = nil
-        return [.click(button: "left", count: 2)]
-      }
-      lastTap = (time, startLocation)
+      // The first tap already reached the host. A count of two here
+      // would inject two more clicks. The deck also offers an atomic pair.
+      lastTap = secondTouch ? nil : (time, startLocation)
       return [.click(button: "left", count: 1)]
     case .pointer:
       lastTap = nil
@@ -295,7 +294,7 @@ struct MacDesktopTrackpadInterpreter {
     kind = .undecided
     secondTouch = false
     lastTap = nil
-    return wasDragging ? [.dragEnded] : []
+    return wasDragging ? [.dragCancelled] : []
   }
 
   private static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
@@ -674,9 +673,7 @@ final class MacDesktopInputSender {
   private let laneId: String
   private let controllerId: String
   private weak var holder: MacDesktopControlHolder?
-  private var queue: [MacDesktopControlEvent] = []
-  private var draining = false
-  private var generation = 0
+  private let queue = LiveInputQueue<MacDesktopControlEvent>()
   private let send: @MainActor (String, [String: Any]) async throws -> Void
 
   init(
@@ -691,58 +688,32 @@ final class MacDesktopInputSender {
     self.send = send
   }
 
-  var pending: Int { queue.count }
-
   func enqueue(_ event: MacDesktopControlEvent) {
     guard holder?.controlling == true else { return }
-    if let last = queue.last, let merged = Self.merge(last, event) {
-      queue[queue.count - 1] = merged
-    } else {
-      queue.append(event)
-    }
-    guard !draining else { return }
-    draining = true
-    let token = generation
-    Task { await drain(token: token) }
-  }
-
-  /// Drops everything not yet sent (control ended).
-  func cancelAll() {
-    generation += 1
-    queue.removeAll()
-    draining = false
-  }
-
-  private func drain(token: Int) async {
-    while token == generation, !queue.isEmpty {
-      guard holder?.controlling == true else {
-        cancelAll()
+    queue.enqueue(event, merge: Self.merge, send: { [weak self] next in
+      guard let self else { return }
+      guard self.holder?.controlling == true else {
+        self.cancelAll()
         return
       }
-      let event = queue.removeFirst()
-      let call = MacDesktopControlWire.call(laneId: laneId, controllerId: controllerId, event: event)
-      do {
-        try await send(laneId, call)
-      } catch {
-        guard token == generation else { return }
-        if macDesktopInputLostLease(error) {
-          queue.removeAll()
-          holder?.leaseLost(notice: "Control ended. The screen is back with its holder.")
-          break
-        }
-        // One refused event (a point that just left the display, a key the
-        // driver does not know) is not a reason to stop the rest.
-      }
-    }
-    if token == generation { draining = false }
+      let call = MacDesktopControlWire.call(laneId: self.laneId, controllerId: self.controllerId, event: next)
+      try await self.send(self.laneId, call)
+    }, onFailure: { [weak self] error in
+      // A single refused point or unsupported key leaves the lease intact.
+      guard macDesktopInputLostLease(error) else { return }
+      self?.cancelAll()
+      self?.holder?.leaseLost(notice: "Control ended. The screen is back with its holder.")
+    })
   }
+
+  func cancelAll() { queue.cancelAll() }
 
   private static func merge(_ last: MacDesktopControlEvent, _ next: MacDesktopControlEvent) -> MacDesktopControlEvent? {
     switch (last, next) {
     case (.move, .move(let point)):
       return .move(point)
-    case (.scroll(_, let a, let amountA), .scroll(let point, let b, let amountB)) where a == b:
-      return .scroll(point, direction: b, amount: min(amountA + amountB, 50))
+    case (.scroll(_, let a, let amountA), .scroll(let point, let b, let amountB)) where a == b && amountA + amountB <= 50:
+      return .scroll(point, direction: b, amount: amountA + amountB)
     case (.type(let a), .type(let b)) where a.utf8.count + b.utf8.count < 2_000:
       return .type(a + b)
     default:
@@ -853,7 +824,15 @@ final class MacDesktopKeyCaptureView: UIView, UIKeyInput {
   var onEscape: (() -> Void)?
   var onFocusChange: ((Bool) -> Void)?
   var wantsKeyboard = false {
-    didSet { syncFirstResponder() }
+    didSet {
+      if wantsKeyboard {
+        // Let SwiftUI release hardware focus before UIKit claims it. Doing
+        // both in one update immediately dismisses the software keyboard.
+        DispatchQueue.main.async { [weak self] in self?.syncFirstResponder() }
+      } else {
+        syncFirstResponder()
+      }
+    }
   }
 
   var autocorrectionType: UITextAutocorrectionType = .no
@@ -939,7 +918,6 @@ struct MacDesktopKeyCapture: UIViewRepresentable {
 
   func makeUIView(context: Context) -> MacDesktopKeyCaptureView {
     let view = MacDesktopKeyCaptureView()
-    view.isUserInteractionEnabled = false
     update(view)
     return view
   }

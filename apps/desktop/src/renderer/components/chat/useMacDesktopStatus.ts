@@ -273,6 +273,8 @@ export function useMacDesktopStatus(args: {
   laneName?: string | null;
   sessionId: string | null;
   runtimePin: OpenProjectBinding | null;
+  /** `laneOnMachineKey` of the lane on the pin's machine: its pictures are filed under it. */
+  laneKey: string;
   /** The machine the pin names, for the "update ADE there" sentence. */
   machineName?: string | null;
   /** That machine's ADE version, when known. */
@@ -286,6 +288,8 @@ export function useMacDesktopStatus(args: {
 
   const storeKey = macDesktopStatusKey(laneId, runtimePin);
   const copyKey = macDesktopCopyKey(runtimePin);
+  const laneKeyRef = useRef(args.laneKey);
+  laneKeyRef.current = args.laneKey;
   // A reopened pane starts from the lane's last status, and the first read
   // corrects it. Who controls the screen and what is recorded are left out:
   // an old answer must not show either.
@@ -619,7 +623,7 @@ export function useMacDesktopStatus(args: {
       setTracked((current) => reduceMacDesktopNotParked(current, event, laneId, Date.now()));
       if (event.type === "display-created" && event.display.laneId === laneId) setAppsLeftOpen([]);
       if (event.type === "display-destroyed" && event.laneId === laneId) {
-        clearMacDesktopFrame(laneId);
+        clearMacDesktopFrame(laneKeyRef.current);
         // A stop from anywhere, an agent's or another window's included. An
         // event with no list (an idle stop, an older host) keeps what the
         // pane's own stop said.
@@ -628,7 +632,7 @@ export function useMacDesktopStatus(args: {
       }
       const next = macDesktopCursorFromEvent(event, laneId, Date.now());
       if (event.type === "observation" && event.laneId === laneId) {
-        captionMacDesktopFrame(laneId, event.observation.caption);
+        captionMacDesktopFrame(laneKeyRef.current, event.observation.caption);
       }
       if (next) setCursor(next);
     }, runtimePin);

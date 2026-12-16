@@ -49,6 +49,8 @@ struct LiveStageScreenFrame<Picture: View, Panel: View>: View {
       ZStack(alignment: .topLeading) {
         // A tap around the picture opens the menu too.
         LiveStageBackdrop(presentation: presentation)
+          // Keep the hinge and translucent keyboard on the same background.
+          .ignoresSafeArea(.keyboard)
           .contentShape(Rectangle())
           .onTapGesture(perform: onBackdropTap)
         placedPicture(size: proxy.size)

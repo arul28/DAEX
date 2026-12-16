@@ -338,6 +338,67 @@ describe("createAppleStreamRelay forwarding", () => {
     expect(applyBitrateCap).toHaveBeenCalledTimes(callsBeforeQuiet);
   });
 
+  it("recovers via keyframe probe when applyBitrateCap is absent and expires stale throughput estimates", async () => {
+    // 1. Without `applyBitrateCap`, recovery MUST still open a keyframe probe
+    //    even if `bitrateCapKbps` is configured (no stranded skipping viewer).
+    const upstreams: Array<ReturnType<typeof fakeUpstream>> = [];
+    const { relay, advance } = harness({
+      connect: () => {
+        const next = fakeUpstream();
+        upstreams.push(next);
+        return next;
+      },
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap: undefined,
+    });
+    const ticket = relay.issue({ laneId: "lane-a" });
+    const socket = fakeSocket();
+    await relay.attach(socket, { ticket: ticket.ticket, token: ticket.token });
+    const upstream = upstreams[0]!;
+    const ack = (n: number) => socket.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+    const bigKeyframe = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(40_000), true);
+    const bigDelta = record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(10_000), false);
+    upstream.push(configRecord);
+    upstream.push(bigKeyframe);
+    upstream.push(bigDelta);
+    advance(200);
+    ack(1);
+    advance(400);
+    upstream.push(deltaRecord); // stalls
+    advance(600);
+    ack(3); // drains backlog with ~400 kbps measured throughput
+    expect(upstreams.length).toBeGreaterThanOrEqual(2);
+
+    // 2. With `applyBitrateCap` wired, a throughput sample older than 10 s must
+    //    expire rather than dragging down a later transient stall on recovery.
+    const applyBitrateCap = vi.fn(async () => {});
+    const second = harness({
+      bitrateCapKbps: () => 2_500,
+      applyBitrateCap,
+    });
+    const t2 = second.relay.issue({ laneId: "lane-b" });
+    const s2 = fakeSocket();
+    await second.relay.attach(s2, { ticket: t2.ticket, token: t2.token });
+    const ack2 = (n: number) => s2.emit("message", JSON.stringify({ t: "ack", n }), false);
+
+    second.upstream.push(configRecord);
+    second.upstream.push(bigKeyframe);
+    second.upstream.push(bigDelta);
+    second.advance(50);
+    ack2(1);
+    second.advance(1_000);
+    ack2(3); // records ~400 kbps estimate at t=1050
+
+    // Advance 12 s (past 10 s expiry) on a healthy link, then hit a brief stall:
+    // cap should step down only by the default 0.6x factor (1,500), NOT slam to ~260 kbps.
+    second.advance(12_000);
+    second.upstream.push(deltaRecord);
+    second.advance(400);
+    second.upstream.push(deltaRecord);
+    expect(applyBitrateCap).toHaveBeenLastCalledWith({ laneId: "lane-b", bitrateKbps: 1_500 });
+  });
+
   it("starts capture once for a lane no matter how many viewers attach", async () => {
     const { relay, openSource } = harness();
     for (let index = 0; index < 3; index += 1) {

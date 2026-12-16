@@ -416,7 +416,10 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       keyframeProbe: null,
       bitrate: createAppleStreamBitrateAdapter({
         now,
-        ceilingKbps: () => deps.bitrateCapKbps?.() ?? null,
+        // Without `applyBitrateCap` the relay cannot rebuild the encoder, so
+        // report no ceiling — otherwise `adaptToThroughput` would claim a
+        // rebuild happened and skip `requestKeyframe`, stranding the viewer.
+        ceilingKbps: () => (deps.applyBitrateCap ? (deps.bitrateCapKbps?.() ?? null) : null),
         apply: (kbps) => applyBitrateCap(created, kbps),
       }),
     };
@@ -495,6 +498,9 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
         laneId: stream.laneId,
         error: error instanceof Error ? error.message : String(error),
       });
+      // A failed cap rebuild did not emit an IDR: fall back to a keyframe probe
+      // if any viewer is still waiting to resume.
+      if (anyViewerSkipping(stream)) requestKeyframe(stream);
     });
   };
 

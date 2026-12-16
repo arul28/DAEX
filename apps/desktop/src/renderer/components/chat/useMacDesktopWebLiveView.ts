@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { isWebCodecsAvailable, type H264StreamStatus } from "../device/h264StreamPlayer";
+import type { MacDesktopFrameOwner } from "./macDesktopFrameStore";
 import { macDesktopWebApi } from "./macDesktopWebStream";
 import { useMacDesktopStreamSubscription } from "./useMacDesktopStreamSubscription";
 import {
@@ -38,10 +39,12 @@ export const WEB_FIRST_FRAME_TIMEOUT_MS = 10_000;
 export function useMacDesktopWebLiveView(args: {
   laneId: string | null;
   runtimePin: OpenProjectBinding | null;
+  /** `laneOnMachineKey` of the lane on the pin's machine: its pictures are filed under it. */
+  laneKey: string | null;
   /** The pane is on screen and the display exists. Nothing subscribes otherwise. */
   enabled: boolean;
 }): MacDesktopLiveView {
-  const { laneId, runtimePin } = args;
+  const { laneId, laneKey, runtimePin } = args;
   const pinRef = useRef(runtimePin);
   pinRef.current = runtimePin;
   const api = macDesktopWebApi();
@@ -67,6 +70,16 @@ export function useMacDesktopWebLiveView(args: {
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const [gaveUp, setGaveUp] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  // The lane and machine this subscription was opened for, not those of a later
+  // render. The canvas is theirs only once the subscription draws.
+  const sourceOf = useMemo<MacDesktopFrameOwner | null>(
+    () => (source && laneId && laneKey ? { laneId, key: laneKey } : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [source],
+  );
+  const sourceOfRef = useRef(sourceOf);
+  sourceOfRef.current = sourceOf;
+  const [pictureOf, setPictureOf] = useState<MacDesktopFrameOwner | null>(null);
 
   const wanted = enabled && pageVisible && connected;
   const wantedRef = useRef(wanted);
@@ -135,6 +148,7 @@ export function useMacDesktopWebLiveView(args: {
       recoverTriesRef.current = 0;
       clearRecover();
       setGaveUp(false);
+      setPictureOf(sourceOfRef.current);
     } else if ((next === "stopped" || next === "error") && wantedRef.current) {
       scheduleRecover();
     }
@@ -160,7 +174,7 @@ export function useMacDesktopWebLiveView(args: {
     setNonce((value) => value + 1);
   }, [clearRecover]);
 
-  useMacDesktopFrameSnapshots({ laneId, status, dimensions, canvasRef });
+  useMacDesktopFrameSnapshots({ pictureOf, status, dimensions, canvasRef });
 
   return {
     url: null,

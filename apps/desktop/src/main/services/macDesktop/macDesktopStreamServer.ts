@@ -89,14 +89,21 @@ export type MacDesktopStreamLaneMetrics = {
   lastBytesAtMs: number | null;
 };
 
+export type MacDesktopStreamRateCap = {
+  fps?: number | null;
+  /** Encoder bitrate cap in kbps (`0` or `null` restores driver default). */
+  bitrateKbps?: number | null;
+};
+
 export type MacDesktopStreamServerDeps = {
   logger: Logger;
   now?: () => number;
   /**
-   * Asks the helper to change the encoder's rate. Called when a lane goes idle
-   * and again on the next action — never on a timer that runs regardless.
+   * Asks the helper to change the encoder's rate (and optional bitrate cap).
+   * Called when a lane goes idle, returns to active, or adapts to a constrained
+   * remote sync viewer — never on a timer that runs regardless.
    */
-  setRate?: (args: { laneId: string; fps: number }) => void | Promise<void>;
+  setRate?: (args: { laneId: string; fps: number; bitrateKbps?: number | null }) => void | Promise<void>;
   /** Fired after the grace period once a lane has no readers left. */
   onZeroClients?: (laneId: string) => void;
   /** Test seam. Defaults to `net.connect`. */
@@ -117,6 +124,11 @@ export type MacDesktopStreamServerDeps = {
 export const MAC_DESKTOP_INPUT_PATH = "/mac-desktop/input";
 const MAX_INPUT_BODY_BYTES = 16 * 1024;
 const INPUT_COMMANDS = new Set<string>(MAC_DESKTOP_REAL_INPUT_COMMANDS);
+const KEYFRAME_PROBE_MIN_INTERVAL_MS = 1_000;
+/** Exponential backoff for repeated keyframe probes when uncapped viewers exist (avoids 1 Hz Linux ffmpeg restarts). */
+const KEYFRAME_PROBE_UNCAPPED_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000] as const;
+const KEYFRAME_PROBE_BACKOFF_RESET_MS = 16_000;
+const KEYFRAME_PROBE_TIMEOUT_MS = 3_000;
 
 type LaneClient = {
   response: ServerResponse;
@@ -182,6 +194,10 @@ type LaneStream = {
   activeFps: number;
   idleFps: number;
   idle: boolean;
+  /** Per-remote-subscriber rate caps; the tightest active cap governs the lane. */
+  remoteRateCaps: Map<string, { fps: number | null; bitrateKbps: number | null }>;
+  appliedFps: number;
+  appliedBitrateKbps: number | null;
   clients: Set<LaneClient>;
   bytesInWindow: number;
   windowStartedAtMs: number;
@@ -191,12 +207,20 @@ type LaneStream = {
   lastBytesAtMs: number | null;
   graceTimer: ReturnType<typeof setTimeout> | null;
   idleTimer: ReturnType<typeof setTimeout> | null;
+  lastKeyframeProbeAtMs: number;
+  keyframeProbeBackoffStep: number;
+  keyframeProbe: { socket: Socket; timer: ReturnType<typeof setTimeout> } | null;
 };
 
 /** The one FPS clamp: 1..60, rounded, with a fallback for a missing number. */
 export const clampFps = (value: number | null | undefined, fallback: number): number => {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.max(1, Math.min(60, Math.round(value)));
+};
+
+const clampBitrateKbps = (value: number | null | undefined): number | null => {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null;
+  return Math.max(100, Math.min(24_000, Math.round(value)));
 };
 
 export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
@@ -210,13 +234,54 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
   /** The bind in flight, so two first starts share one server. */
   let binding: Promise<number> | null = null;
 
-  const applyRate = (lane: LaneStream, fps: number): void => {
-    void Promise.resolve(deps.setRate?.({ laneId: lane.laneId, fps })).catch((error) => {
+  const applyRate = (lane: LaneStream, fps: number, bitrateKbps?: number): void => {
+    void Promise.resolve(
+      deps.setRate?.({
+        laneId: lane.laneId,
+        fps,
+        ...(bitrateKbps !== undefined ? { bitrateKbps } : {}),
+      }),
+    ).catch((error) => {
       deps.logger.debug("mac_desktop.stream_set_rate_failed", {
         laneId: lane.laneId,
         error: error instanceof Error ? error.message : String(error),
       });
     });
+  };
+
+  const syncRate = (lane: LaneStream): void => {
+    let targetFps = lane.idle ? lane.idleFps : lane.activeFps;
+    let targetBitrateKbps: number | null = null;
+    // Apply remote rate caps only when every connected reader is accounted for
+    // by a cap; an uncapped local desktop pane (or fast uncapped viewer) keeps
+    // the shared encoder at full rate while constrained remote viewers drop
+    // frames and recover on requested keyframes.
+    const allClientsCapped = lane.remoteRateCaps.size > 0
+      && lane.clients.size > 0
+      && lane.clients.size <= lane.remoteRateCaps.size;
+    if (allClientsCapped) {
+      for (const cap of lane.remoteRateCaps.values()) {
+        if (cap.fps !== null) targetFps = Math.min(targetFps, cap.fps);
+        if (cap.bitrateKbps !== null) {
+          targetBitrateKbps = targetBitrateKbps === null
+            ? cap.bitrateKbps
+            : Math.min(targetBitrateKbps, cap.bitrateKbps);
+        }
+      }
+    }
+    targetFps = clampFps(targetFps, lane.idle ? lane.idleFps : lane.activeFps);
+    if (targetFps === lane.appliedFps && targetBitrateKbps === lane.appliedBitrateKbps) return;
+    const hadBitrateCap = lane.appliedBitrateKbps !== null;
+    lane.appliedFps = targetFps;
+    lane.appliedBitrateKbps = targetBitrateKbps;
+    // Omit bitrateKbps when neither old nor new state has a cap so local idle
+    // transitions stay identical to before; send 0 once when lifting a cap.
+    const wireBitrateKbps = targetBitrateKbps !== null
+      ? targetBitrateKbps
+      : hadBitrateCap
+        ? 0
+        : undefined;
+    applyRate(lane, targetFps, wireBitrateKbps);
   };
 
   const scheduleIdleDrop = (lane: LaneStream): void => {
@@ -225,7 +290,7 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
       lane.idleTimer = null;
       if (lane.idle) return;
       lane.idle = true;
-      applyRate(lane, lane.idleFps);
+      syncRate(lane);
     }, MAC_DESKTOP_IDLE_STREAM_AFTER_MS);
     lane.idleTimer.unref?.();
   };
@@ -241,6 +306,7 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
     });
     client.upstream.destroy();
     client.response.destroy();
+    syncRate(lane);
     scheduleZeroClientStop(lane);
   };
 
@@ -381,6 +447,7 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
 
     const client: LaneClient = { response, upstream, backlogBytes: 0 };
     lane.clients.add(client);
+    syncRate(lane);
     deps.logger.info("mac_desktop.stream_client_attached", {
       laneId: lane.laneId,
       clients: lane.clients.size,
@@ -479,7 +546,7 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
     laneId: lane.laneId,
     running: true,
     clients: lane.clients.size,
-    fps: lane.idle ? lane.idleFps : lane.activeFps,
+    fps: lane.appliedFps,
     idleFps: lane.idleFps,
     idle: lane.idle,
     bitrateKbps: lane.bitrateKbps,
@@ -492,10 +559,20 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
     lastBytesAtMs: lane.lastBytesAtMs,
   });
 
+  const closeKeyframeProbe = (lane: LaneStream): void => {
+    const probe = lane.keyframeProbe;
+    if (!probe) return;
+    lane.keyframeProbe = null;
+    clearTimeout(probe.timer);
+    probe.socket.destroy();
+  };
+
   const stopLane = (laneId: string, reason: string): boolean => {
     const lane = lanes.get(laneId);
     if (!lane) return false;
     lanes.delete(laneId);
+    lane.remoteRateCaps.clear();
+    closeKeyframeProbe(lane);
     if (lane.graceTimer) clearTimeout(lane.graceTimer);
     if (lane.idleTimer) clearTimeout(lane.idleTimer);
     for (const client of [...lane.clients]) {
@@ -526,6 +603,7 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
       if (disposed) throw new Error("The lane screen video server has been disposed.");
       const existing = lanes.get(args.laneId);
       if (existing) return transportFor(existing);
+      const activeFps = clampFps(args.fps, MAC_DESKTOP_ACTIVE_FPS);
       const lane: LaneStream = {
         laneId: args.laneId,
         token: randomBytes(32).toString("hex"),
@@ -533,9 +611,12 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
         codec: args.codec ?? null,
         width: args.width ?? null,
         height: args.height ?? null,
-        activeFps: clampFps(args.fps, MAC_DESKTOP_ACTIVE_FPS),
+        activeFps,
         idleFps: clampFps(args.idleFps, MAC_DESKTOP_IDLE_FPS),
         idle: false,
+        remoteRateCaps: new Map(),
+        appliedFps: activeFps,
+        appliedBitrateKbps: null,
         clients: new Set(),
         bytesInWindow: 0,
         windowStartedAtMs: now(),
@@ -545,6 +626,9 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
         lastBytesAtMs: null,
         graceTimer: null,
         idleTimer: null,
+        lastKeyframeProbeAtMs: -Infinity,
+        keyframeProbeBackoffStep: 0,
+        keyframeProbe: null,
       };
       lanes.set(args.laneId, lane);
       scheduleIdleDrop(lane);
@@ -576,9 +660,74 @@ export function createMacDesktopStreamServer(deps: MacDesktopStreamServerDeps) {
       if (!lane) return;
       if (lane.idle) {
         lane.idle = false;
-        applyRate(lane, lane.activeFps);
+        syncRate(lane);
       }
       scheduleIdleDrop(lane);
+    },
+
+    /**
+     * Records or clears one remote subscriber's adaptive rate cap. The lane
+     * runs at the minimum fps / bitrate requested across active caps and
+     * restores its normal rate as soon as the last cap clears.
+     */
+    setRemoteRateCap(laneId: string, ownerId: string, cap: MacDesktopStreamRateCap | null): void {
+      const lane = lanes.get(laneId);
+      if (!lane) return;
+      const fps = cap?.fps != null ? clampFps(cap.fps, lane.activeFps) : null;
+      const bitrateKbps = cap?.bitrateKbps != null ? clampBitrateKbps(cap.bitrateKbps) : null;
+      if (fps === null && bitrateKbps === null) {
+        lane.remoteRateCaps.delete(ownerId);
+      } else {
+        lane.remoteRateCaps.set(ownerId, { fps, bitrateKbps });
+      }
+      syncRate(lane);
+    },
+
+    /**
+     * Triggers an immediate keyframe on the lane's driver encoder by briefly
+     * connecting an upstream TCP probe (without touching `lane.clients`).
+     * Works identically on macOS, Windows, and Linux drivers so a recovering
+     * sync viewer never waits out a 30-frame or 600-frame GOP.
+     */
+    requestKeyframe(laneId: string): void {
+      const lane = lanes.get(laneId);
+      if (!lane || lane.keyframeProbe || disposed) return;
+      const at = now();
+      const hasUncappedViewers = lane.clients.size > lane.remoteRateCaps.size;
+      const elapsedMs = at - lane.lastKeyframeProbeAtMs;
+      const withinBackoffWindow = elapsedMs < KEYFRAME_PROBE_BACKOFF_RESET_MS;
+      if (!hasUncappedViewers || !withinBackoffWindow) {
+        lane.keyframeProbeBackoffStep = 0;
+      }
+      const minIntervalMs = hasUncappedViewers
+        ? KEYFRAME_PROBE_UNCAPPED_BACKOFF_MS[
+            Math.min(lane.keyframeProbeBackoffStep, KEYFRAME_PROBE_UNCAPPED_BACKOFF_MS.length - 1)
+          ]!
+        : KEYFRAME_PROBE_MIN_INTERVAL_MS;
+      if (elapsedMs < minIntervalMs) return;
+      lane.lastKeyframeProbeAtMs = at;
+      if (hasUncappedViewers && withinBackoffWindow) {
+        lane.keyframeProbeBackoffStep = Math.min(
+          lane.keyframeProbeBackoffStep + 1,
+          KEYFRAME_PROBE_UNCAPPED_BACKOFF_MS.length - 1,
+        );
+      }
+      let probeSocket: Socket;
+      try {
+        probeSocket = connectUpstream(lane.sourcePort);
+      } catch {
+        return;
+      }
+      const finish = (): void => {
+        if (lane.keyframeProbe?.socket !== probeSocket) return;
+        closeKeyframeProbe(lane);
+      };
+      const timer = setTimeout(finish, KEYFRAME_PROBE_TIMEOUT_MS);
+      timer.unref?.();
+      lane.keyframeProbe = { socket: probeSocket, timer };
+      probeSocket.once("data", finish);
+      probeSocket.on("error", finish);
+      probeSocket.once("close", finish);
     },
 
     isStreaming(laneId: string): boolean {

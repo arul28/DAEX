@@ -64,9 +64,11 @@ export function useCloudMacEmbed(args: {
   instanceId: string | null;
   /** The Mac's lane: its last frame is filed under it (`macDesktopFrameStore`). */
   laneId: string | null;
+  /** `laneOnMachineKey` of the lane on this Mac, from the binding `instanceId` came from. */
+  laneKey: string | null;
   enabled: boolean;
 }): CloudMacEmbed {
-  const { laneId } = args;
+  const { laneId, laneKey } = args;
   const instanceId = args.enabled ? args.instanceId : null;
   const screen = useMemo(() => (instanceId ? cloudMacScreen(instanceId) : null), [instanceId]);
   const state = useSyncExternalStore(screen?.subscribe ?? noSubscription, screen?.getState ?? noState);
@@ -75,13 +77,13 @@ export function useCloudMacEmbed(args: {
 
   useEffect(() => {
     if (!screen) return undefined;
-    const release = screen.hold(laneId);
+    const release = screen.hold(laneId && laneKey ? { laneId, key: laneKey } : null);
     return () => {
       if (tookOver.current) screen.setControl(false);
       tookOver.current = false;
       release();
     };
-  }, [laneId, screen]);
+  }, [laneId, laneKey, screen]);
 
   const takeOver = useCallback(() => {
     tookOver.current = true;

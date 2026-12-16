@@ -20,6 +20,8 @@ struct SettingsMachinesPreviewHost: View {
   /// The fixture canary's verdict; nil holds it until Cancel.
   var canaryVerdict: MachineCanaryVerdict? = .healthy
   @State private var query = ""
+  @State private var screensMachine: SettingsMachine?
+  @EnvironmentObject private var syncService: SyncService
   @State private var confirmRemove = false
   @State private var removed = false
 
@@ -62,34 +64,38 @@ struct SettingsMachinesPreviewHost: View {
     syncRelayHostDidNotAnswerMessage(machineName: "Arul’s Mac Studio")
   )
 
+  private static let screenLanes = ["Checkout", "Mobile navigation", "Workspace search"].map {
+    RemoteRosterLane(id: "sample-\($0)", name: $0)
+  }
+
   static let machines: [SettingsMachine] = [
     SettingsMachine(
       id: "studio", name: "Arul’s Mac Studio · \(Brand.name)", symbol: "desktopcomputer", machineKey: "machine:studio",
       account: nil, link: .primary(live: true, connecting: false), online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "studio", detail: "Local network · plugged in",
       projects: [
-        RemoteRosterProject(projectId: "ade", displayName: "ADE", booted: true, runningCount: 2, attentionCount: 0, lanes: [], chats: []),
+        RemoteRosterProject(projectId: "ade", displayName: Brand.name, booted: true, runningCount: 2, attentionCount: 0, lanes: screenLanes, chats: []),
       ],
       appVersion: "1.2.127",
-      computerName: "Arul’s Mac Studio", install: Brand.name
+      computerName: "Arul’s Mac Studio", install: Brand.name, platformHint: "darwin"
     ),
     SettingsMachine(
       id: "mbp", name: "MacBook Pro (97) · \(Brand.name)", symbol: "laptopcomputer", machineKey: "machine:mbp",
       account: nil, link: .connected(.live, gaveUp: false), online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "mbp", detail: "Local network · 11% battery",
       projects: [
-        RemoteRosterProject(projectId: "ade", displayName: "ADE", booted: true, runningCount: 1, attentionCount: 0, lanes: [], chats: []),
+        RemoteRosterProject(projectId: "ade", displayName: Brand.name, booted: true, runningCount: 1, attentionCount: 0, lanes: screenLanes, chats: []),
         RemoteRosterProject(projectId: "versic", displayName: "Versic", booted: true, runningCount: 0, attentionCount: 0, lanes: [], chats: []),
       ],
       // This machine runs Beta; the Studio above runs Stable.
       appVersion: "1.2.128-beta.3",
-      computerName: "MacBook Pro (97)", install: Brand.name
+      computerName: "MacBook Pro (97)", install: Brand.name, platformHint: "darwin"
     ),
     SettingsMachine(
       id: "alpha", name: "arul · \(Brand.name) Alpha", symbol: "desktopcomputer", machineKey: "machine:alpha",
       account: nil, link: .connected(.offline(message: nil), gaveUp: true), online: false, isAsleep: false,
       lastSeenAt: Date().addingTimeInterval(-6 * 3600), hiddenIdentity: "alpha", detail: nil, projects: [],
-      computerName: "arul", install: "\(Brand.name) Alpha"
+      computerName: "arul", install: "\(Brand.name) Alpha", platformHint: "linux"
     ),
     // Three more installs on the Studio: a dev home, Beta (its last connect
     // failed), and a long-named dev install that is offline.
@@ -97,20 +103,20 @@ struct SettingsMachinesPreviewHost: View {
       id: "studio-dev", name: "Arul’s Mac Studio · ~/.ade-dev-first-run", symbol: "desktopcomputer",
       machineKey: "machine:studio-dev", account: nil, link: .available, online: true, isAsleep: false,
       lastSeenAt: nil, hiddenIdentity: "studio-dev", detail: "Local network · plugged in", projects: [],
-      computerName: "Arul’s Mac Studio", install: "~/.ade-dev-first-run"
+      computerName: "Arul’s Mac Studio", install: "~/.ade-dev-first-run", platformHint: "darwin"
     ),
     SettingsMachine(
       id: failingId, name: "Arul’s Mac Studio · \(Brand.name) Beta", symbol: "desktopcomputer", machineKey: nil,
       account: nil, link: .available, online: true, isAsleep: false, lastSeenAt: nil,
       hiddenIdentity: "studio-beta", detail: "ADE relay · plugged in", projects: [],
       appVersion: "1.2.128-beta.3",
-      computerName: "Arul’s Mac Studio", install: "\(Brand.name) Beta"
+      computerName: "Arul’s Mac Studio", install: "\(Brand.name) Beta", platformHint: "darwin"
     ),
     SettingsMachine(
       id: "studio-tabs", name: "Arul’s Mac Studio (dev tabs) · ~/.ade-dev-tabs-worktree", symbol: "desktopcomputer",
       machineKey: nil, account: nil, link: .available, online: false, isAsleep: false,
       lastSeenAt: Date().addingTimeInterval(-28 * 60), hiddenIdentity: "studio-tabs", detail: nil, projects: [],
-      computerName: "Arul’s Mac Studio (dev tabs)", install: "~/.ade-dev-tabs-worktree"
+      computerName: "Arul’s Mac Studio (dev tabs)", install: "~/.ade-dev-tabs-worktree", platformHint: "darwin"
     ),
     SettingsMachine(
       id: "macpoop", name: "Macpoop · \(Brand.name) Alpha", symbol: "laptopcomputer", machineKey: nil,
@@ -119,10 +125,10 @@ struct SettingsMachinesPreviewHost: View {
       computerName: "Macpoop", install: "\(Brand.name) Alpha"
     ),
     SettingsMachine(
-      id: "windows", name: "windows · \(Brand.name)", symbol: "desktopcomputer", machineKey: nil,
-      account: nil, link: .available, online: false, isAsleep: false,
+      id: "windows", name: "Studio PC · \(Brand.name)", symbol: "desktopcomputer", machineKey: nil,
+      account: nil, link: .available, online: false, isAsleep: true,
       lastSeenAt: Date().addingTimeInterval(-19 * 3600), hiddenIdentity: "windows", detail: nil, projects: [],
-      computerName: "windows", install: Brand.name
+      computerName: "Studio PC", install: Brand.name, platformHint: "win32"
     ),
     // Not seen for 12 days: folds under "Older · 1" in Available.
     SettingsMachine(
@@ -144,6 +150,9 @@ struct SettingsMachinesPreviewHost: View {
   var body: some View {
     NavigationStack {
       content
+    }
+    .sheet(item: $screensMachine) { machine in
+      SettingsMachineScreensSheet(previewMachine: machine, syncService: syncService)
     }
     .machineUpdateConfirmation(origin: Self.updateOrigin)
     .onAppear {
@@ -177,6 +186,8 @@ struct SettingsMachinesPreviewHost: View {
             machine: machine,
             updateOrigin: showsUpdates ? Self.updateOrigin : nil,
             actions: SettingsMachinePageActions(
+              openScreens: machine.isLive ? {} : nil,
+              screensSummary: machine.isLive ? settingsMachineScreensSummary(["Desktop", "iOS"]) : nil,
               rename: {},
               removeFromAccount: { confirmRemove = true },
               forgetOnAccount: {}
@@ -198,43 +209,25 @@ struct SettingsMachinesPreviewHost: View {
             }
         }
       } else {
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sections = settingsMachineSections(SettingsMachineSearch.matches(machines, term: term)) { _ in !term.isEmpty }
         ADESettingsPage(title: SettingsRoute.machines.title) {
-          SettingsMachineSearch(query: $query)
-          ADESettingsSection("Connected", hint: term.isEmpty ? "2 of 8 live" : nil, trailing: {
-            if showsUpdates {
-              SettingsMachineUpdateAllButton(machines: sections.connected, origin: Self.updateOrigin)
-            }
-          }) {
-            VStack(spacing: 10) {
-              ForEach(sections.connected) { machine in
-                SettingsMachineCard(
-                  machine: machine,
-                  prominent: machine.isPrimary,
-                  updateOrigin: showsUpdates ? Self.updateOrigin : nil,
-                  onOpenScreens: machine.isLive ? {} : nil,
-                  onDisconnect: {},
-                  onRetry: {}
-                ) {
-                  SettingsMachinePageContent(machine: machine)
-                }
+          SettingsMachineGroups(
+            machines: machines, query: $query, updateOrigin: showsUpdates ? Self.updateOrigin : nil,
+            needsAttention: { $0.id == Self.failingId },
+            card: { machine, prominent in
+              SettingsMachineCard(
+                machine: machine,
+                prominent: prominent,
+                updateOrigin: showsUpdates ? Self.updateOrigin : nil,
+                onOpenScreens: machine.isLive ? { screensMachine = machine } : nil,
+                screensSummary: machine.isPrimary ? settingsMachineScreensSummary(["Desktop", "iOS", "Android"]) : nil,
+                onDisconnect: {},
+                onRetry: {}
+              ) {
+                SettingsMachinePageContent(machine: machine)
               }
-            }
-          }
-          ADESettingsSection("Ready to connect") {
-            ADESettingsRows {
-              ForEach(sections.available.filter(\.online)) { row($0) }
-            }
-          }
-          ADESettingsSection("Asleep or offline") {
-            ADESettingsRows {
-              ForEach(sections.available.filter { !$0.online }) { row($0) }
-              if !sections.older.isEmpty {
-                SettingsMachineOlderGroup(older: sections.older) { row($0) }
-              }
-            }
-          }
+            },
+            row: row
+          )
           ADESettingsSection("App") {
             ADESettingsRows {
               ADESettingsRow("Appearance", symbol: "circle.lefthalf.filled")
@@ -246,6 +239,30 @@ struct SettingsMachinesPreviewHost: View {
         .navigationTitle(SettingsRoute.machines.title)
       }
   }
+}
+
+/// The machine dashboard in Xcode's canvas: light, dark, and at an
+/// accessibility text size. The same fixture fleet as `settings-machines`:
+/// a Mac Studio (live, the lead card), a MacBook (live, Beta), a Linux box
+/// that dropped, three more Studio installs (one failed to connect), a
+/// MacBook online nearby, a Windows PC asleep, and one folded under Older.
+#Preview("Machines · light") {
+  SettingsMachinesPreviewHost()
+    .environment(\.colorScheme, .light)
+}
+
+#Preview("Machines · dark") {
+  SettingsMachinesPreviewHost()
+    .preferredColorScheme(.dark)
+}
+
+#Preview("Machines · large text") {
+  SettingsMachinesPreviewHost()
+    .environment(\.dynamicTypeSize, .accessibility2)
+}
+
+#Preview("Machine page") {
+  SettingsMachinesPreviewHost(showsPage: true)
 }
 
 /// `-adePreviewScreen work-load-notice`: the Work list's "Couldn't load your

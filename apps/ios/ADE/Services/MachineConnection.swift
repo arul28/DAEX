@@ -695,9 +695,13 @@ final class MachineConnection {
     case "chat_event":
       await handleChatEvent(payload, generation: frameGeneration)
     case "macDesktop.streamRecord":
-      await syncService?.receiveRemoteMacDesktopRecord(payload, machineKey: machineKey) { [weak self] in
-        self?.generation == frameGeneration && self?.isLive == true
-      }
+      await syncService?.receiveRemoteMacDesktopRecord(
+        payload, machineKey: machineKey,
+        acknowledge: { [weak self] receipt in
+          _ = self?.send(type: "macDesktop.streamAck", requestId: nil, payload: receipt)
+        },
+        isCurrent: { [weak self] in self?.generation == frameGeneration && self?.isLive == true }
+      )
     case "macDesktop.streamEnded":
       syncService?.receiveRemoteMacDesktopEnded(payload, machineKey: machineKey)
     case "provider_logins_changed":

@@ -7420,11 +7420,13 @@ function registerMacDesktopRemoteCommands({
         throw new Error("macDesktop.streamSubscribe requires a live sync connection.");
       }
       const viewerLabel = asTrimmedString(payload.viewerLabel);
+      const acknowledgements = payload.acknowledgements === true;
       return await macDesktopSyncStream.subscribe({
         laneId: requireString(payload.laneId, "macDesktop.streamSubscribe requires laneId."),
         subscriptionId: requireString(payload.subscriptionId, "macDesktop.streamSubscribe requires subscriptionId."),
         connectionId: sink.connectionId,
         ...(viewerLabel ? { viewerLabel } : {}),
+        ...(acknowledgements ? { acknowledgements: true } : {}),
         sink,
       });
     });

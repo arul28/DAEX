@@ -1203,8 +1203,13 @@ final class DriverRuntime: NSObject {
     private func setStreamRate(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
         let fps = max(1, min(60, try request.requireInt("fps")))
-        try capture.setStreamRate(laneId: laneId, fps: fps)
-        return ["fps": .int(fps)]
+        let bitrateKbps = request.int("bitrateKbps")
+        try capture.setStreamRate(laneId: laneId, fps: fps, bitrateKbps: bitrateKbps)
+        var result: [String: JSONValue] = ["fps": .int(fps)]
+        if let bitrateKbps {
+            result["bitrateKbps"] = .int(bitrateKbps <= 0 ? 0 : max(100, min(24_000, bitrateKbps)))
+        }
+        return result
     }
 
     /// Whether the lane's live stream draws the system pointer.

@@ -178,10 +178,14 @@ export function createMacDesktopStreaming(deps: MacDesktopStreamingDeps) {
       if (!deps.postRealInput) return Promise.reject(new Error("Real input is not available on this host."));
       return deps.postRealInput(args);
     },
-    setRate: async ({ laneId, fps }) => {
+    setRate: async ({ laneId, fps, bitrateKbps }) => {
       const provider = deps.activeProvider();
       if (!provider) return;
-      await provider.setStreamRate({ laneId, fps });
+      await provider.setStreamRate({
+        laneId,
+        fps,
+        ...(bitrateKbps !== undefined ? { bitrateKbps } : {}),
+      });
       deps.emit({ type: "stream-status", status: buildStreamStatus(laneId, { redacted: true }) });
     },
     onZeroClients: (laneId) => {
@@ -589,6 +593,7 @@ export function createMacDesktopStreaming(deps: MacDesktopStreamingDeps) {
       await settleStarts();
       for (const [laneId, subscriptions] of [...streamSubscriptions]) {
         if (!subscriptions.delete(subscriptionId)) continue;
+        streamServer.setRemoteRateCap(laneId, subscriptionId, null);
         if (isWatched(laneId)) continue;
         await endRun(laneId, "subscription-ended").catch(() => {
           // A stream we cannot stop is one the server's own teardown will.

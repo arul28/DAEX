@@ -12,12 +12,14 @@ final class H264Encoder {
     private var session: VTCompressionSession?
     private let width: Int
     private let height: Int
+    private let defaultBitrateBps: Int
     private var codecString: String?
     private let onAccessUnit: (Data, Bool, String?) -> Void
 
     init(width: Int, height: Int, fps: Int, onAccessUnit: @escaping (Data, Bool, String?) -> Void) throws {
         self.width = width
         self.height = height
+        self.defaultBitrateBps = Self.computeDefaultBitrateBps(width: width, height: height, fps: max(30, fps))
         self.onAccessUnit = onAccessUnit
 
         var session: VTCompressionSession?
@@ -70,13 +72,52 @@ final class H264Encoder {
         self.session = session
     }
 
-    func setRate(fps: Int) {
+    private static func computeDefaultBitrateBps(width: Int, height: Int, fps: Int) -> Int {
+        let kbps = max(2_000, min(24_000, width * height * max(1, fps) / 12_500))
+        return kbps * 1_000
+    }
+
+    func setRate(fps: Int, bitrateKbps: Int? = nil) {
         guard let session else { return }
+        let clampedFps = max(1, fps)
         VTSessionSetProperty(
             session,
             key: kVTCompressionPropertyKey_ExpectedFrameRate,
-            value: NSNumber(value: max(1, fps))
+            value: NSNumber(value: clampedFps)
         )
+        if let bitrateKbps {
+            if bitrateKbps <= 0 {
+                // Restore the encoder's initial active-rate bitrate rather than
+                // computing from the current fps, so lifting a cap while idle
+                // does not trap the stream at low quality when activity resumes.
+                VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_AverageBitRate,
+                    value: NSNumber(value: defaultBitrateBps)
+                )
+                VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_DataRateLimits,
+                    value: nil
+                )
+            } else {
+                let bps = max(100, min(24_000, bitrateKbps)) * 1_000
+                VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_AverageBitRate,
+                    value: NSNumber(value: bps)
+                )
+                // Bound 1-second bursts to 1.5x the target average bitrate so
+                // keyframes stay within weak-link queue budgets.
+                let burstBytesPerSec = max(16_384, Int(Double(bps) / 8.0 * 1.5))
+                let limits: CFArray = [NSNumber(value: burstBytesPerSec), NSNumber(value: 1.0)] as CFArray
+                VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_DataRateLimits,
+                    value: limits
+                )
+            }
+        }
     }
 
     /// Encodes one frame.

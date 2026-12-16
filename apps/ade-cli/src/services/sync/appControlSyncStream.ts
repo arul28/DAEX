@@ -53,12 +53,25 @@ import type {
   SyncAppControlStreamSubscribeResult,
 } from "../../../../desktop/src/shared/types/sync";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
+import {
+  createSyncSocketDrainEstimator,
+  type SyncSocketDrainEstimator,
+} from "../../../../desktop/src/main/services/media/syncSocketDrainEstimator";
 
 export const APP_CONTROL_SYNC_STREAM_DEFAULT_MAX_FPS = 10;
 /** Base64 characters one subscription may receive per rolling second. */
 export const APP_CONTROL_SYNC_STREAM_MAX_BYTES_PER_SECOND = 1_500_000;
-/** Socket queue depth past which a subscription waits instead of sending. */
-export const APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES = 1024 * 1024;
+/**
+ * Socket queue depth past which a subscription waits instead of sending.
+ * Kept at 256 KiB (half of `SYNC_HOST_CHAT_ACTIVE_BACKGROUND_BACKPRESSURE_BYTES`)
+ * so JPEG previews never push the shared sync socket over the 512 KiB chat-first
+ * deferral wall or starve control traffic.
+ */
+export const APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES = 256 * 1024;
+/** Lower bound for drain-rate-adapted queue budgeting on slow links. */
+export const APP_CONTROL_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES = 32 * 1024;
+/** Target max queueing delay (ms) for JPEG previews on a constrained sync socket. */
+const APP_CONTROL_SYNC_STREAM_TARGET_QUEUE_MS = 250;
 export const APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH = 128;
 /** One viewer, plus one reconnect that has not released the first yet. */
 export const APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION_LANE = 2;
@@ -219,6 +232,7 @@ type Subscription = {
   windowBytes: number;
   pending: AppControlScreencastFrame | null;
   timer: unknown;
+  drain: SyncSocketDrainEstimator;
   sentFrames: number;
   droppedFrames: number;
   ended: boolean;
@@ -346,6 +360,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   const maxBytesPerSecond = Math.max(1, deps.maxBytesPerSecond ?? APP_CONTROL_SYNC_STREAM_MAX_BYTES_PER_SECOND);
   const pendingLimitBytes = Math.max(0, deps.pendingLimitBytes ?? APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES);
+  const minPendingLimitBytes = Math.min(pendingLimitBytes, APP_CONTROL_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES);
 
   const subscriptions = new Map<string, Subscription>();
   const reportFrameDemand = (): void => {
@@ -457,7 +472,10 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       schedule(subscription, subscription.windowStartedAtMs + 1_000 - nowMs);
       return;
     }
-    if (subscription.sink.pendingBytes() > pendingLimitBytes) {
+    const currentPending = subscription.sink.pendingBytes();
+    subscription.drain.observe(currentPending, nowMs);
+    const effectiveLimit = subscription.drain.effectivePendingLimitBytes();
+    if (currentPending > effectiveLimit || (currentPending > 0 && currentPending + bytes > effectiveLimit)) {
       // The socket is behind. Keep only this frame and look again later.
       subscription.droppedFrames += 1;
       schedule(subscription, subscription.minIntervalMs);
@@ -503,6 +521,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     subscription.sentFrames += 1;
     subscription.lastSentAtMs = nowMs;
     subscription.windowBytes += bytes;
+    subscription.drain.notePostSend(subscription.sink.pendingBytes(), nowMs);
     // Only clear the slot if no newer frame replaced it during the send.
     if (subscription.pending === frame) subscription.pending = null;
   }
@@ -809,6 +828,11 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         windowBytes: 0,
         pending: null,
         timer: null,
+        drain: createSyncSocketDrainEstimator({
+          pendingLimitBytes,
+          minPendingLimitBytes,
+          targetQueueMs: APP_CONTROL_SYNC_STREAM_TARGET_QUEUE_MS,
+        }),
         sentFrames: 0,
         droppedFrames: 0,
         ended: false,

@@ -11453,6 +11453,9 @@ struct WorkToolsObservationPreview: Codable, Equatable {
 /// this type does not name. The stream token is deliberately absent — the host
 /// redacts it on this method and only `startStream` ever carries it.
 struct MacDesktopStatus: Codable, Equatable {
+  /// All displays the project owns, including displays with no current viewer.
+  struct Lane: Codable, Equatable { var laneId: String }
+  var lanes: [Lane]? = nil
   var windowsDesktop: WindowsDesktopHostState? = nil
   var linuxDesktop: LinuxDesktopHostFacts? = nil
   var supported: Bool
@@ -11506,6 +11509,12 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
   }
 
   var subscriptionId: String
+  /// Only a host pacing its own stream issues a receipt number.
+  let ackId: Int?
+  var acknowledgement: [String: Any]? {
+    guard let ackId else { return nil }
+    return ["subscriptionId": subscriptionId, "ackId": ackId]
+  }
   var seq: Int
   var kind: Kind
   var keyframe: Bool
@@ -11519,6 +11528,7 @@ struct MacDesktopStreamRecordEnvelope: Equatable {
       let encoded = payload["data"] as? String
     else { return nil }
     self.subscriptionId = subscriptionId
+    self.ackId = payload["ackId"] as? Int
     self.seq = (payload["seq"] as? NSNumber)?.intValue ?? 0
     self.kind = kind
     self.keyframe = (payload["keyframe"] as? Bool) ?? false

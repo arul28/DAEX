@@ -1618,9 +1618,18 @@ export class AdeSyncClient {
       case "chat_event":
         this.handleChatEvent(envelope.payload as SyncChatEventPayload);
         break;
-      case "macDesktop.streamRecord":
-        this.emit("macDesktopStreamRecord", envelope.payload as SyncMacDesktopStreamRecordPayload);
+      case "macDesktop.streamRecord": {
+        const record = envelope.payload as SyncMacDesktopStreamRecordPayload;
+        if (typeof record.ackId === "number" && Number.isSafeInteger(record.ackId) && record.ackId > 0 && this.connection.isConnected()) {
+          this.connection.send({
+            type: "macDesktop.streamAck",
+            projectId: envelope.projectId,
+            payload: { subscriptionId: record.subscriptionId, ackId: record.ackId },
+          });
+        }
+        this.emit("macDesktopStreamRecord", record);
         break;
+      }
       case "macDesktop.streamEnded":
         this.emit("macDesktopStreamEnded", envelope.payload as SyncMacDesktopStreamEndedPayload);
         break;

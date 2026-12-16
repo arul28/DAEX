@@ -9222,6 +9222,109 @@ describe("sync host reliability guards", () => {
     }
   });
 
+  it("routes macDesktop.streamAck in O(1) via the peer sink callback without blocking behind commands or leaking across peers", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const receivedAcks: Array<{ subscriptionId: string; ackId: number }> = [];
+    let releaseBlockedCommand!: () => void;
+    const blockedCommand = new Promise<void>((resolve) => {
+      releaseBlockedCommand = resolve;
+    });
+    const unregisters: Array<() => void> = [];
+    const execute = vi.fn(async (payload: { action?: string }, context?: { macDesktopStream?: { registerAckHandler?: (subId: string, handler: (ackId: number) => boolean) => () => void } }) => {
+      if (payload.action === "lanes.list") {
+        await blockedCommand;
+        return [];
+      }
+      if (payload.action === "macDesktop.streamSubscribe") {
+        const unregister = context?.macDesktopStream?.registerAckHandler?.("sub-fast", (ackId) => {
+          receivedAcks.push({ subscriptionId: "sub-fast", ackId });
+          return true;
+        });
+        if (unregister) unregisters.push(unregister);
+        return { ok: true, width: 1280, height: 720, codec: "avc1.640032" };
+      }
+      return { ok: true };
+    });
+    const host = createReliabilityHost(projectRoot, {
+      messageTimeoutMs: 5_000,
+      macDesktopService: {} as never,
+      macDesktopSyncStream: {
+        subscribe: vi.fn(),
+        unsubscribe: vi.fn(() => ({ ok: true })),
+        releaseConnection: vi.fn(),
+      } as never,
+      remoteCommandExecutor: { execute },
+    });
+    let ownerPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    let otherPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    try {
+      const port = await host.waitUntilListening();
+      ownerPeer = await connectPeer(port, host.getBootstrapToken(), "ios-ack-owner");
+      otherPeer = await connectPeer(port, host.getBootstrapToken(), "ios-ack-other");
+
+      // Subscribe routed to another project (via remoteCommandExecutor) registers
+      // its O(1) ACK handler directly on `ownerPeer`.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "sub-1",
+        projectId: "project-2",
+        payload: {
+          commandId: "sub-1",
+          action: "macDesktop.streamSubscribe",
+          projectId: "project-2",
+          args: { laneId: "lane-1", subscriptionId: "sub-fast", acknowledgements: true },
+        },
+      }));
+      await waitForEnvelope(ownerPeer.envelopes, "command_result", "sub-1");
+      expect(unregisters).toHaveLength(1);
+
+      // Block ownerPeer's command queue with a slow command, then send a streamAck.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "slow-cmd",
+        projectId: "project-2",
+        payload: { commandId: "slow-cmd", action: "lanes.list", projectId: "project-2", args: {} },
+      }));
+      await waitForEnvelope(ownerPeer.envelopes, "command_ack", "slow-cmd");
+
+      // Another peer cannot spoof ACKs for ownerPeer's subscriptionId.
+      otherPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 1 },
+      }));
+      // Invalid ackIds are ignored; valid ackId from ownerPeer is delivered immediately.
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 0 },
+      }));
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 42 },
+      }));
+
+      await vi.waitFor(() => {
+        expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 42 }]);
+      });
+      // Unregistering clears the slot cleanly so later ACKs are no-ops.
+      unregisters[0]!();
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "macDesktop.streamAck",
+        payload: { subscriptionId: "sub-fast", ackId: 43 },
+      }));
+      releaseBlockedCommand();
+      await waitForEnvelope(ownerPeer.envelopes, "command_result", "slow-cmd");
+      expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 42 }]);
+      // ACK envelopes never invoked remoteCommandExecutor.execute.
+      expect(execute).toHaveBeenCalledTimes(2);
+    } finally {
+      releaseBlockedCommand();
+      ownerPeer?.ws.close();
+      otherPeer?.ws.close();
+      await host.dispose();
+      cleanup();
+    }
+  });
+
   it("keeps external workspaces and artifact/watch actions unavailable on mobile file requests", async () => {
     const readFile = vi.fn();
     const externalFileService = {

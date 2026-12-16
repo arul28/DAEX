@@ -44,6 +44,12 @@ const MAX_INFLIGHT_RECORDS = 1_024;
 /** Minimum continuously backlogged interval and bytes before trusting a throughput sample. */
 const THROUGHPUT_SAMPLE_MIN_MS = 150;
 const THROUGHPUT_SAMPLE_MIN_BYTES = 8 * 1024;
+/**
+ * Maximum age of a measured throughput sample before it is treated as stale.
+ * Prevents an old weak-cellular estimate from dragging down a link that has
+ * since recovered to fast Wi-Fi and hits a brief transient radio pause.
+ */
+const THROUGHPUT_ESTIMATE_MAX_AGE_MS = 10_000;
 /** Fraction of estimated link throughput targeted so 20x keyframes stay under lag budget. */
 const THROUGHPUT_HEADROOM_FACTOR = 0.65;
 
@@ -95,6 +101,7 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
   let busyAnchorAt: number | null = null;
   let busyAckedBytes = 0;
   let estimatedKbps: number | null = null;
+  let estimatedAt: number | null = null;
   /** Dropping access units until a keyframe can be delivered on time. */
   let skipping = false;
   let skipped = 0;
@@ -131,6 +138,7 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
     estimatedKbps = estimatedKbps == null
       ? sampleKbps
       : estimatedKbps * 0.6 + sampleKbps * 0.4;
+    estimatedAt = at;
     busyAnchorAt = at;
     busyAckedBytes = 0;
   };
@@ -196,7 +204,9 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
     },
 
     get estimatedKbps() {
-      return estimatedKbps == null ? null : Math.round(estimatedKbps);
+      if (estimatedKbps == null || estimatedAt == null) return null;
+      if (now() - estimatedAt > THROUGHPUT_ESTIMATE_MAX_AGE_MS) return null;
+      return Math.round(estimatedKbps);
     },
 
     get wantsKeyframe() {
@@ -245,6 +255,7 @@ export function createAppleStreamViewerPacer(now: () => number): AppleStreamView
       busyAnchorAt = null;
       busyAckedBytes = 0;
       estimatedKbps = null;
+      estimatedAt = null;
       skipping = false;
     },
   };

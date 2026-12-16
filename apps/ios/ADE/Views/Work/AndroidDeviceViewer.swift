@@ -153,7 +153,7 @@ struct AndroidDeviceViewer: View {
       .animation(.easeOut(duration: 0.18), value: showsSpeed)
       .animation(.easeOut(duration: 0.2), value: showsKeyboardBar)
     }
-    .ignoresSafeArea(.container, edges: presentation.isPane ? .vertical : .all)
+    .ignoresSafeArea(.container, edges: comparing ? [] : (presentation.isPane ? .vertical : .all))
     .environment(\.colorScheme, .dark)
     .statusBarHidden(hidesStatusBar || presentation.isFullScreen)
     .liveStageReportsAspect(drawnAspect)

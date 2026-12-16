@@ -22227,13 +22227,13 @@ final class SyncService: ObservableObject {
   /// The lane's redacted Mac Desktop status, over the same view-only read the
   /// desktop calls. Never carries the stream token: only `startStream` does,
   /// and the phone does not call it.
-  func macDesktopGetStatus(laneId: String) async throws -> MacDesktopStatus {
+  func macDesktopGetStatus(laneId: String, startDriver: Bool = true) async throws -> MacDesktopStatus {
     try requireMacDesktopStreamAction("macDesktop.getStatus", laneId: laneId)
     let trimmed = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     return try decode(
       try await sendCommand(
         action: "macDesktop.getStatus",
-        args: ["laneId": trimmed],
+        args: ["laneId": trimmed, "startDriver": startDriver],
         disconnectOnTimeout: false,
         timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds
       ),
@@ -22338,7 +22338,7 @@ final class SyncService: ObservableObject {
         userInfo: [NSLocalizedDescriptionKey: "The live view had no lane to watch."]
       )
     }
-    var args: [String: Any] = ["laneId": trimmedLane, "subscriptionId": trimmedSubscription]
+    var args: [String: Any] = ["laneId": trimmedLane, "subscriptionId": trimmedSubscription, "acknowledgements": true]
     if let viewerLabel, !viewerLabel.isEmpty {
       args["viewerLabel"] = viewerLabel
     }
@@ -22439,9 +22439,13 @@ final class SyncService: ObservableObject {
   }
 
   /// Records on a roster socket belong only to subscriptions on that machine.
-  func receiveRemoteMacDesktopRecord(_ payload: Any, machineKey: String, isCurrent: () -> Bool) async {
+  func receiveRemoteMacDesktopRecord(
+    _ payload: Any, machineKey: String, acknowledge: ([String: Any]) -> Void, isCurrent: () -> Bool
+  ) async {
     guard let dict = payload as? [String: Any], let envelope = MacDesktopStreamRecordEnvelope(dict),
           macDesktopStreamMachineKeys[envelope.subscriptionId] == machineKey else { return }
+    guard isCurrent() else { return }
+    if let receipt = envelope.acknowledgement { acknowledge(receipt) }
     let task = macDesktopStreamDecodeQueue.decode(subscriptionId: envelope.subscriptionId) {
       Data(base64Encoded: envelope.base64Data).map { MacDesktopStreamRecord(envelope: envelope, data: $0) }
     }
@@ -28194,6 +28198,11 @@ final class SyncService: ObservableObject {
       // socket which has already been replaced.
       guard let dict = payload as? [String: Any],
             let envelope = MacDesktopStreamRecordEnvelope(dict) else { break }
+      guard isCurrentConnectionGeneration(generation), macDesktopStreamMachineKeys[envelope.subscriptionId] == nil else { break }
+      // Acknowledge delivery on this socket before the base64 and video decoders, as on web.
+      if let receipt = envelope.acknowledgement {
+        sendEnvelope(type: "macDesktop.streamAck", requestId: nil, payload: receipt)
+      }
       let decodeTask = macDesktopStreamDecodeQueue.decode(subscriptionId: envelope.subscriptionId) {
         Data(base64Encoded: envelope.base64Data).map {
           MacDesktopStreamRecord(envelope: envelope, data: $0)

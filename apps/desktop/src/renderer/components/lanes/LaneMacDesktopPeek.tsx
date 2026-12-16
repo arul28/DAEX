@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+import { laneOnMachineKey } from "../../lib/chatMachineRouting";
+import { useAppStore } from "../../state/appStore";
 import { useMacDesktopFrame } from "../chat/macDesktopFrameStore";
 import { ViewportOverlayHost } from "../ui/ViewportOverlayHost";
 import { fixedFrameOf, fixedRect } from "../../lib/webZoom";
@@ -30,7 +32,9 @@ export function LaneMacDesktopPeek({ laneId }: { laneId: string }) {
   // A parked Lanes page follows no frames (each one would re-render it) and
   // shows no peek; it reads the latest frame again when it is shown.
   const pageShown = useProjectPageShown();
-  const frame = useMacDesktopFrame(pageShown ? laneId : null);
+  // Only this tab's own lanes draw a peek, so the machine is the tab's.
+  const bound = useAppStore((state) => state.projectBinding);
+  const frame = useMacDesktopFrame(pageShown ? laneOnMachineKey(null, bound, laneId) : null);
   const anchorRef = useRef<HTMLSpanElement | null>(null);
   const [at, setAt] = useState<{ left: number; top: number } | null>(null);
 

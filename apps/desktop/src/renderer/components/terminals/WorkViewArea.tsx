@@ -30,6 +30,7 @@ import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind, type Work
 import { findGridSetForSession } from "../../lib/workGrid";
 import type { DropEdge } from "../ui/paneTreeOps";
 import { WorkGridView, SingleSessionGridDropZone } from "./WorkGridView";
+import type { OpenWorkGridTool } from "./WorkGridTile";
 import { fgTint } from "../lanes/laneDesignTokens";
 
 const EMPTY_GRID_SETS: WorkGridSet[] = [];
@@ -79,7 +80,7 @@ import {
 } from "./cliInputBoxState";
 import { useWorkSidebarTool } from "./useWorkSidebarTool";
 import { isChatToolType, isGenericSessionTitle, primarySessionLabel, providerFromChatToolType, stripTerminalLabelControls, formatToolTypeLabel } from "../../lib/sessions";
-import { sameMapContents, useStableIdentity } from "../../lib/stableIdentity";
+import { sameMapContents, useLatestCallback, useStableIdentity } from "../../lib/stableIdentity";
 import { cn } from "../ui/cn";
 import {
   launchProfileForTerminalSession,
@@ -1338,6 +1339,7 @@ export function WorkViewArea({
   onAddSessionToGrid,
   onCreateGridFromSingle,
   onRemoveSessionFromGrid,
+  onOpenGridTool,
   resolveSessionRuntimePin,
 }: {
   pageActive?: boolean;
@@ -1397,6 +1399,8 @@ export function WorkViewArea({
   onCreateGridFromSingle?: (draggedSessionId: string, targetSessionId: string, edge: DropEdge) => void;
   /** A grid tile was dragged out of the grid — pop it back to single view. */
   onRemoveSessionFromGrid?: (sessionId: string) => void;
+  /** Opens the screen of a grid tile's session in the tools pane. */
+  onOpenGridTool?: OpenWorkGridTool;
   /**
    * Per-session runtime routing: the binding a session's PTY calls must target,
    * or `null` when it lives on the machine the project tab is already bound to.
@@ -1476,7 +1480,9 @@ export function WorkViewArea({
   // the whole set (Cursor-style resizable tiles); otherwise the single session.
   const activeGridSet = activeSession ? findGridSetForSession(gridSets, activeSession.id) : null;
 
-  const renderGridSession = (session: TerminalSessionSummary) => (
+  // Stable, so that another active tile does not rebuild the grid's pane map.
+  // The grid calls it again on each render, so a tile still gets new values.
+  const renderGridSession = useLatestCallback((session: TerminalSessionSummary) => (
     <SessionSurface
       session={session}
       sessionTitleById={sessionTitleById}
@@ -1515,7 +1521,7 @@ export function WorkViewArea({
       onOpenTerminalPane={onOpenTerminalPane}
       terminalPaneOpen={terminalPaneOpen}
     />
-  );
+  ));
 
   // Coarse work-area mode — switching sessions stays "single" (no remount), while
   // grid↔single transitions cross-fade smoothly and single↔empty swaps quickly.
@@ -1714,11 +1720,12 @@ export function WorkViewArea({
               gridSet={activeGridSet}
               sessions={sessions}
               lanes={lanes}
-              activeItemId={activeItemId}
               renderSession={renderGridSession}
               onFocusSession={onSelectItem}
               onAddSessionToGrid={(dragged, target, edge) => onAddSessionToGrid?.(dragged, target, edge)}
               onRemoveFromGrid={(sessionId) => onRemoveSessionFromGrid?.(sessionId)}
+              onOpenTool={onOpenGridTool}
+              resolveRuntimePin={resolveSessionRuntimePin}
               className="ade-work-grid-tiling h-full min-h-0"
             />
           </WorkAreaModeLayer>

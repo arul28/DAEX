@@ -322,7 +322,13 @@ export function createSeatProvider(
     },
 
     async setStreamRate(args) {
-      await request(MAC_DESKTOP_DRIVER_OPS.setStreamRate, { laneId: args.laneId, fps: args.fps });
+      await request(MAC_DESKTOP_DRIVER_OPS.setStreamRate, {
+        laneId: args.laneId,
+        fps: args.fps,
+        ...(args.bitrateKbps !== undefined && args.bitrateKbps !== null
+          ? { bitrateKbps: args.bitrateKbps }
+          : {}),
+      });
     },
 
     async stopStream(args) {

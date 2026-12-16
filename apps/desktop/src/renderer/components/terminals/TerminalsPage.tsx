@@ -22,6 +22,7 @@ import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGr
 import type { PressUndo } from "../../lib/pressActivation";
 import { SessionSurface, WorkViewArea } from "./WorkViewArea";
 import { WorkGridView } from "./WorkGridView";
+import { WorkGridPaneToolContext, WorkGridTile, type OpenWorkGridTool } from "./WorkGridTile";
 import { WorkFocusGridEmpty, WorkFocusRoster } from "./WorkFocusGrid";
 import { useWorkFocusGrid } from "./useWorkFocusGrid";
 import { WorkLiveCornerCard } from "../work/WorkLiveCornerCard";
@@ -117,6 +118,7 @@ import {
   useAppStore,
   useRootAppStore,
   type WorkDraftKind,
+  type WorkSidebarTab,
 } from "../../state/appStore";
 import {
   LANE_LIST_LIFECYCLE_REFRESH_DEBOUNCE_MS,
@@ -1751,6 +1753,47 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     };
   }, [workContentActive, setWorkSidebarTool]);
 
+  // A grid tile's screen opens in the tools pane, which follows the open
+  // chat. So the chat is selected first, and the tool opens once the pane's
+  // lane is that chat's, on the same machine. The request drops when another
+  // chat opens, or when its chat is gone.
+  const [gridToolRequest, setGridToolRequest] = useState<{
+    sessionId: string;
+    tool: WorkSidebarTab;
+    machineKey: string | null;
+    fromSessionId: string | null;
+  } | null>(null);
+  const activeWorkMachineKey = effectiveRuntimeBinding(activeWorkSessionRuntimePin, projectBinding)?.key ?? null;
+  const gridToolSessionGone = gridToolRequest != null && !work.sessionsById.has(gridToolRequest.sessionId);
+  useEffect(() => {
+    if (!gridToolRequest) return;
+    const openId = activeWorkSession?.id ?? null;
+    if (openId === gridToolRequest.sessionId) {
+      setGridToolRequest(null);
+      if (activeWorkMachineKey === gridToolRequest.machineKey) setWorkSidebarTool(gridToolRequest.tool);
+    } else if (gridToolSessionGone || openId !== gridToolRequest.fromSessionId) {
+      setGridToolRequest(null);
+    }
+  }, [activeWorkMachineKey, activeWorkSession?.id, gridToolRequest, gridToolSessionGone, setWorkSidebarTool]);
+  const openGridTool = useLatestCallback<OpenWorkGridTool>((session, tool) => {
+    const pin = focusGridMode ? resolveFocusPin(session) : resolveSessionRuntimePin(session);
+    // The Focus grid has no tools pane: the chat opens in the normal view.
+    if (focusGridMode) openFocusChatInWork(session.id);
+    else work.setActiveItemId(session.id);
+    setGridToolRequest({
+      sessionId: session.id,
+      tool,
+      machineKey: effectiveRuntimeBinding(pin, projectBinding)?.key ?? null,
+      fromSessionId: activeWorkSession?.id ?? null,
+    });
+  });
+  const visibleGridTool = work.workSidebarOpen ? workSidebarTool : null;
+  const activeWorkSessionId = activeWorkSession?.id ?? null;
+  const gridPaneTool = useMemo(
+    () => (activeWorkSessionId && visibleGridTool ? { sessionId: activeWorkSessionId, tool: visibleGridTool } : null),
+    [activeWorkSessionId, visibleGridTool],
+  );
+
   const toggleWorkSidebar = useLatestCallback(() => {
     work.setWorkSidebarOpen(!work.workSidebarOpen);
   });
@@ -2076,6 +2119,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onAddSessionToGrid={handleAddSessionToGrid}
         onCreateGridFromSingle={handleCreateGridFromSingle}
         onRemoveSessionFromGrid={handleRemoveSessionFromGrid}
+        onOpenGridTool={openGridTool}
       />
     ),
     [
@@ -2103,6 +2147,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       work.openExistingImportedSession,
       work.closingPtyIds,
       work.workSidebarOpen,
+      openGridTool,
       terminalPaneOpen,
       toggleWorkSidebar,
       toggleTerminalPane,
@@ -2141,7 +2186,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             )}
             style={{ flexGrow: 100 - work.workSidebarWidthPct }}
           >
-            {workViewArea}
+            <WorkGridPaneToolContext.Provider value={gridPaneTool}>{workViewArea}</WorkGridPaneToolContext.Provider>
             {/*
               One card per Work page, floating over the chat column. It shows the
               screen tool you are NOT looking at, so its notion of "active" is the
@@ -2266,6 +2311,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       workSidebarVisible,
       workToolsMaximized,
       workViewArea,
+      gridPaneTool,
       activeLaneDeleteProgress,
       openAppleTool,
       openAndroidTool,
@@ -2291,13 +2337,16 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     work.openSessionTab(sessionId);
     work.setWorkFocusGrid(false);
   });
+  const resolveFocusPin = useLatestCallback(
+    (session: TerminalSessionSummary) => focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session),
+  );
   const renderFocusSurface = useLatestCallback((session: TerminalSessionSummary) => (
     <SessionSurface
       session={session}
       lanes={sortedLanes}
       isActive={session.id === focus.activeId}
       shouldAutofocus={session.id === focus.focusedId}
-      runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
+      runtimePin={resolveFocusPin(session)}
       pageActive={active}
       terminalVisible
       onContextMenu={handleContextMenu}
@@ -2320,15 +2369,22 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             playing={active}
           />
         ) : focus.members.length === 1 ? (
-          renderFocusSurface(focus.members[0]!)
+          <WorkGridTile
+            session={focus.members[0]!}
+            runtimePin={resolveFocusPin(focus.members[0]!)}
+            onOpenTool={openGridTool}
+          >
+            {renderFocusSurface(focus.members[0]!)}
+          </WorkGridTile>
         ) : (
           <WorkGridView
             gridSet={focus.gridSet}
             sessions={focus.members}
             lanes={sortedLanes}
-            activeItemId={focus.activeId}
             renderSession={renderFocusSurface}
             onFocusSession={focus.setFocusedId}
+            onOpenTool={openGridTool}
+            resolveRuntimePin={resolveFocusPin}
             columns={focus.columns}
             // Membership follows what waits for the user, not drags.
             onAddSessionToGrid={() => {}}

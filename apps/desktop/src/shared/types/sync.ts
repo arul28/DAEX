@@ -2883,11 +2883,29 @@ export type SyncMacDesktopStreamRecordPayload = {
   subscriptionId: string;
   /** Host-assigned, per-subscription, monotonically increasing. */
   seq: number;
+  /**
+   * Present only when the client opted in with `acknowledgements: true` on
+   * `macDesktop.streamSubscribe`. Monotonically increasing positive integer
+   * per peer (unique across resubscribes), included on both `config` and
+   * `frame` records. Client echoes it back via `macDesktop.streamAck`
+   * on receipt of the envelope, before base64 or video decoding.
+   */
+  ackId?: number;
   kind: "config" | "frame";
   keyframe: boolean;
   /** Microseconds since the subscription attached; monotonic per subscription. */
   timestampUs: number;
   data: string;
+};
+
+/**
+ * Client→host acknowledgement for a `macDesktop.streamRecord` that carried
+ * `ackId`. Validated against the peer connection, subscription, and issued
+ * sequence on the host for end-to-end pacing across TCP/relay buffers.
+ */
+export type SyncMacDesktopStreamAckPayload = {
+  subscriptionId: string;
+  ackId: number;
 };
 
 export type SyncMacDesktopStreamEndedPayload = {
@@ -4131,6 +4149,10 @@ export type SyncMacDesktopStreamEndedEnvelope = SyncEnvelopeWithPayload<
   "macDesktop.streamEnded",
   SyncMacDesktopStreamEndedPayload
 >;
+export type SyncMacDesktopStreamAckEnvelope = SyncEnvelopeWithPayload<
+  "macDesktop.streamAck",
+  SyncMacDesktopStreamAckPayload
+>;
 /** Host→client push for an App Control frame subscription. */
 export type SyncAppControlStreamFrameEnvelope = SyncEnvelopeWithPayload<
   "appControl.streamFrame",
@@ -4266,6 +4288,7 @@ export type SyncEnvelope =
   | SyncChatEventEnvelope
   | SyncMacDesktopStreamRecordEnvelope
   | SyncMacDesktopStreamEndedEnvelope
+  | SyncMacDesktopStreamAckEnvelope
   | SyncAppControlStreamFrameEnvelope
   | SyncAppControlStreamEndedEnvelope
   | SyncChatHistoryEnvelope

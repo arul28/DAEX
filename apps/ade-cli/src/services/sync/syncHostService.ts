@@ -1054,6 +1054,8 @@ type PeerState = {
    * previous socket's viewers.
    */
   macDesktopConnectionId: string;
+  /** O(1) per-peer routing for opt-in `macDesktop.streamAck` frames across all projects. */
+  macDesktopStreamAckHandlers: Map<string, (ackId: number) => boolean>;
   lifecycleGeneration: number;
   metadata: SyncPeerMetadata | null;
   negotiatedCompression: SyncApplicationCompressionCodec | null;
@@ -4090,6 +4092,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     const peer: PeerState = {
       ws,
       macDesktopConnectionId: randomUUID(),
+      macDesktopStreamAckHandlers: new Map(),
       lifecycleGeneration: 0,
       metadata: null,
       negotiatedCompression: null,
@@ -4282,6 +4285,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       laneShareGuestSocketClosed(peer);
       // Every Mac Desktop viewer this socket owned is gone. The release stops
       // the encoder when the set empties, same as a closing chat.
+      peer.macDesktopStreamAckHandlers.clear();
       macDesktopSyncStream?.releaseConnection(peer.macDesktopConnectionId);
       // Same for App Control viewers on this socket.
       args.appControlSyncStream?.releaseConnection(peer.macDesktopConnectionId);
@@ -7826,6 +7830,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
                   send(peer, "macDesktop.streamEnded", ended);
                 },
                 pendingBytes: () => peer.ws.bufferedAmount,
+                registerAckHandler: (subscriptionId, handler) => {
+                  peer.macDesktopStreamAckHandlers.set(subscriptionId, handler);
+                  return () => {
+                    if (peer.macDesktopStreamAckHandlers.get(subscriptionId) === handler) {
+                      peer.macDesktopStreamAckHandlers.delete(subscriptionId);
+                    }
+                  };
+                },
               }
             : undefined;
         // App Control frames ride the same per-socket id. The subscribe handler
@@ -8080,11 +8092,24 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     }
   }
 
+  function handleMacDesktopStreamAck(peer: PeerState, payload: unknown): void {
+    const ackPayload = payload as { subscriptionId?: unknown; ackId?: unknown } | null;
+    const subscriptionId = typeof ackPayload?.subscriptionId === "string" ? ackPayload.subscriptionId.trim() : "";
+    const ackId = typeof ackPayload?.ackId === "number" ? ackPayload.ackId : Number.NaN;
+    if (!subscriptionId || !Number.isSafeInteger(ackId) || ackId <= 0) return;
+    peer.macDesktopStreamAckHandlers.get(subscriptionId)?.(ackId);
+  }
+
   function handleImmediateControlEnvelope(peer: PeerState, envelope: ParsedSyncEnvelope): boolean {
     if (!peer.authenticated) return false;
     // Lane sharing: the unqueued guest gate (`laneShareGuestGates.ts`).
     const guestGate = admitLaneShareGuestImmediateEnvelope(peer, envelope);
     if (guestGate !== null) return guestGate;
+    if (envelope.type === "macDesktop.streamAck") {
+      markPeerMessageSeen(peer);
+      handleMacDesktopStreamAck(peer, envelope.payload);
+      return true;
+    }
     if (envelope.type === "changeset_ack") {
       // An ack only moves this peer's changeset cursor, so it does not wait in
       // the request queue: there it waited behind any slow command before it
@@ -10093,6 +10118,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       case "roster_chats_request": {
         if (!rosterFanout.enabled) break;
         send(peer.ws, "roster_chats", await rosterFanout.chatPage(envelope.payload), envelope.requestId);
+        break;
+      }
+      case "macDesktop.streamAck": {
+        handleMacDesktopStreamAck(peer, envelope.payload);
         break;
       }
       case "command":

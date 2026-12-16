@@ -245,5 +245,75 @@ describe("createAppControlSyncStream", () => {
     await refuses(APP_CONTROL_INPUT_NOT_CONNECTED_CODE, { frameSeq: 2 });
     expect(calls).toEqual([]);
   });
+
+  it("adapts preview backpressure budget to slow socket drain so previews stay bounded and latest-frame-wins", async () => {
+    let clock = 1_000;
+    let emit: (event: AppControlEventPayload) => void = () => undefined;
+    const timers: Array<() => void> = [];
+    let pendingBytes = 0;
+    const sent: string[] = [];
+    const stream = createAppControlSyncStream({
+      logger,
+      now: () => clock,
+      setTimer: (callback) => { timers.push(callback); return callback; },
+      clearTimer: (handle) => {
+        const idx = timers.indexOf(handle as () => void);
+        if (idx >= 0) timers.splice(idx, 1);
+      },
+      source: {
+        getStatus: async () => ({ activeSession: null }),
+        subscribeEvents: (listener) => { emit = listener; return () => undefined; },
+      },
+    });
+    const makeFrame = (tag: string) => ({
+      sessionId: "app-1",
+      laneId: "lane-1",
+      mimeType: "image/jpeg",
+      data: tag + "x".repeat(24_000),
+      width: 800,
+      height: 600,
+      scale: 1,
+      capturedAt: String(clock),
+    }) as AppControlScreencastFrame;
+
+    await stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "preview-1",
+      connectionId: "conn-1",
+      sink: {
+        connectionId: "conn-1",
+        sendFrame: (payload) => {
+          sent.push(payload.data.slice(0, 2));
+          pendingBytes += 24_000;
+          return true;
+        },
+        sendEnded: () => undefined,
+        pendingBytes: () => pendingBytes,
+      },
+    });
+
+    // Send first frame on empty socket; simulate 1 Mbps drain (125 B/ms):
+    // after 100 ms, 12.5 KB drained -> 11.5 KB remains, so drain rate is measured
+    // and adapted limit tightens to 32 KiB.
+    emit({ type: "frame", laneId: "lane-1", frame: makeFrame("f1") });
+    expect(sent).toEqual(["f1"]);
+    clock += 100;
+    pendingBytes = 11_500;
+    emit({ type: "frame", laneId: "lane-1", frame: makeFrame("f2") });
+    // 11.5 KB + 24 KB > 32 KiB adapted limit -> f2 is deferred rather than bloating the socket.
+    expect(sent).toEqual(["f1"]);
+
+    // Newer frame f3 replaces f2 in the single pending slot while still congested.
+    clock += 100;
+    pendingBytes = 15_000;
+    emit({ type: "frame", laneId: "lane-1", frame: makeFrame("f3") });
+    expect(sent).toEqual(["f1"]);
+
+    // Once the socket drains, only the latest frame f3 is delivered.
+    clock += 100;
+    pendingBytes = 0;
+    timers.shift()?.();
+    expect(sent).toEqual(["f1", "f3"]);
+  });
 });
 

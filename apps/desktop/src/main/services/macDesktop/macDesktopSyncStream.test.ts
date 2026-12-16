@@ -106,6 +106,13 @@ function createHarness(options: {
   reader?: ReturnType<typeof createFakeReader>;
   now?: () => number;
   noteActivity?: (laneId: string) => void;
+  setStreamRateCap?: (args: {
+    laneId: string;
+    ownerId: string;
+    fps: number | null;
+    bitrateKbps: number | null;
+  }) => void;
+  requestKeyframe?: (laneId: string) => void;
   setTimer?: (callback: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
   startStream?: (args: { laneId: string; ownerId: string }) => Promise<{
@@ -130,6 +137,8 @@ function createHarness(options: {
     startStream,
     releaseOwner,
     ...(options.noteActivity ? { noteActivity: options.noteActivity } : {}),
+    ...(options.setStreamRateCap ? { setStreamRateCap: options.setStreamRateCap } : {}),
+    ...(options.requestKeyframe ? { requestKeyframe: options.requestKeyframe } : {}),
     ...(options.setTimer ? { setTimer: options.setTimer } : {}),
     ...(options.clearTimer ? { clearTimer: options.clearTimer } : {}),
     subscribeEvents: (listener) => {
@@ -358,6 +367,127 @@ describe("macDesktopSyncStream", () => {
     timers.shift()?.();
     expect(sink.records).toHaveLength(2);
     expect(harness.stream.droppedFrameCount("sub-1")).toBe(1);
+  });
+
+  it("adapts upstream capture/encoder rate on congestion, preserves keyframe-draining GOPs, and restores on unsubscribe", async () => {
+    let clock = 1_000;
+    const rateCaps: Array<{ laneId: string; ownerId: string; fps: number | null; bitrateKbps: number | null }> = [];
+    const harness = createHarness({
+      now: () => clock,
+      setStreamRateCap: (cap) => {
+        rateCaps.push(cap);
+      },
+    });
+    const sink = createSink();
+    await harness.stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "sub-1",
+      connectionId: "conn-1",
+      sink: sink.sink,
+    });
+
+    harness.reader.push(configRecord());
+    // Send a 90 KB keyframe (~120 KB wire) on an empty socket, simulating a
+    // 1 Mbps (125 B/ms) link where the keyframe drains over ~960 ms.
+    const bigKeyframe = Buffer.alloc(90_000, 1);
+    const delta = Buffer.alloc(7_000, 2);
+    harness.reader.push(frameRecord(bigKeyframe, true));
+    sink.setPendingBytes(120_000);
+
+    // 200 ms later, 25 KB drained (125 B/ms = 1,000 kbps). Even though 95 KB
+    // still exceeds the 75 KB steady-state budget, it is the keyframe itself
+    // finishing drain, so the following P-frame is admitted instead of killing
+    // the entire GOP.
+    clock += 200;
+    sink.setPendingBytes(95_000);
+    harness.reader.push(frameRecord(delta, false));
+    expect(sink.records).toHaveLength(3);
+    expect(sink.records[2]!.keyframe).toBe(false);
+
+    // Sustained congestion past the hard 256 KiB ceiling drops the P-frame and
+    // requests a lower adaptive fps + bitrate cap from the upstream encoder.
+    clock += 100;
+    sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES + 1);
+    harness.reader.push(frameRecord(delta, false));
+    expect(rateCaps.length).toBeGreaterThanOrEqual(1);
+    const activeCap = rateCaps.at(-1)!;
+    expect(activeCap.laneId).toBe("lane-1");
+    expect(activeCap.fps).not.toBeNull();
+    expect(activeCap.fps!).toBeLessThan(30);
+    expect(activeCap.bitrateKbps).not.toBeNull();
+    expect(activeCap.bitrateKbps!).toBeGreaterThanOrEqual(200);
+
+    // Unsubscribing clears the cap so local viewers return to full quality.
+    harness.stream.unsubscribe("sub-1", "conn-1");
+    expect(rateCaps.at(-1)).toEqual({
+      laneId: "lane-1",
+      ownerId: "conn-1\u0000sub-1",
+      fps: null,
+      bitrateKbps: null,
+    });
+  });
+
+  it("requests a keyframe on drain instead of freezing for a 600-frame GOP or still screen", async () => {
+    let clock = 1_000;
+    const timers: Array<() => void> = [];
+    const requestedKeyframes: string[] = [];
+    const harness = createHarness({
+      now: () => clock,
+      requestKeyframe: (laneId) => {
+        requestedKeyframes.push(laneId);
+      },
+      setTimer: (cb) => {
+        timers.push(cb);
+        return cb;
+      },
+      clearTimer: (handle) => {
+        const index = timers.indexOf(handle as () => void);
+        if (index >= 0) timers.splice(index, 1);
+      },
+    });
+    const sink = createSink();
+    await harness.stream.subscribe({
+      laneId: "lane-linux",
+      subscriptionId: "sub-linux",
+      connectionId: "conn-1",
+      sink: sink.sink,
+    });
+
+    const gate = createH264FrameGate();
+    harness.reader.push(configRecord());
+    harness.reader.push(frameRecord(Buffer.from([1]), true));
+    expect(gate.shouldDeliver(true, sink.records[1]!.seq)).toBe(true);
+
+    // Drop a delta under backpressure on an encoder with a 600-frame GOP
+    // (no natural keyframe arrives for 200 s at 3 fps, or 10 min on a still screen).
+    sink.setPendingBytes(MAC_DESKTOP_SYNC_STREAM_PENDING_LIMIT_BYTES + 1);
+    clock += 333;
+    harness.reader.push(frameRecord(Buffer.from([2]), false));
+    expect(requestedKeyframes).toEqual([]);
+
+    // Screen goes completely still (no further frames pushed) while the socket
+    // drains below resume: the recovery timer must request a fresh IDR.
+    sink.setPendingBytes(0);
+    clock += 50;
+    timers.shift()?.();
+    expect(requestedKeyframes).toEqual(["lane-linux"]);
+
+    // Rate-limited to at most once per second while waiting for the IDR.
+    clock += 50;
+    timers.shift()?.();
+    expect(requestedKeyframes).toHaveLength(1);
+
+    // Driver responds to the probe with a forced keyframe; stream resumes cleanly.
+    clock += 50;
+    harness.reader.push(frameRecord(Buffer.from([3]), true));
+    clock += 333;
+    harness.reader.push(frameRecord(Buffer.from([4]), false));
+    expect(sink.records.slice(2).map((r) => [r.keyframe, Buffer.from(r.data, "base64")[0]])).toEqual([
+      [true, 3],
+      [false, 4],
+    ]);
+    expect(gate.shouldDeliver(true, sink.records[2]!.seq)).toBe(true);
+    expect(gate.shouldDeliver(false, sink.records[3]!.seq)).toBe(true);
   });
 
   it("releases the owner and tells the client when it unsubscribes", async () => {
@@ -629,6 +759,132 @@ describe("macDesktopSyncStream", () => {
       sink: sink.sink,
     })).resolves.toEqual(first);
     expect(harness.startStream).toHaveBeenCalledTimes(2);
+  });
+
+  it("supports opt-in end-to-end ACK pacing, validates ackIds per peer/subscription, paces zero-buffered relays, and cleans up sink ack handlers", async () => {
+    let clockMs = 1_000;
+    const rateCaps: Array<{ ownerId: string; fps: number | null; bitrateKbps: number | null }> = [];
+    const readers: Array<ReturnType<typeof createFakeReader>> = [];
+    const stream = createMacDesktopSyncStream({
+      logger,
+      startStream: async () => ({
+        url: "http://127.0.0.1:9/mac-desktop/stream?lane=lane-1&token=t",
+        width: 2560,
+        height: 1440,
+        codec: "avc1.640032",
+      }),
+      releaseOwner: () => {},
+      now: () => clockMs,
+      setStreamRateCap: ({ ownerId, fps, bitrateKbps }) => {
+        rateCaps.push({ ownerId, fps, bitrateKbps });
+      },
+      requestKeyframe: () => {},
+      openReader: () => {
+        const next = createFakeReader();
+        readers.push(next);
+        return next.reader;
+      },
+    });
+
+    // Legacy non-opting subscriber never receives ackId and rejects ACKs.
+    const legacy = createSink("conn-legacy");
+    await stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "sub-legacy",
+      connectionId: "conn-legacy",
+      sink: legacy.sink,
+    });
+    readers[0]!.push(configRecord());
+    readers[0]!.push(frameRecord(Buffer.alloc(1_024, 1), true));
+    expect(legacy.records.every((record) => record.ackId === undefined)).toBe(true);
+    expect(stream.acknowledge({ connectionId: "conn-legacy", subscriptionId: "sub-legacy", ackId: 1 })).toBe(false);
+
+    // Opt-in subscriber registers an O(1) peer ack handler and tags both config & frames.
+    const ackHandlers = new Map<string, (ackId: number) => boolean>();
+    const optedIn = createSink("conn-ack");
+    const optedSink = {
+      ...optedIn.sink,
+      registerAckHandler: (subscriptionId: string, handler: (ackId: number) => boolean) => {
+        ackHandlers.set(subscriptionId, handler);
+        return () => {
+          if (ackHandlers.get(subscriptionId) === handler) ackHandlers.delete(subscriptionId);
+        };
+      },
+    };
+    await stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "sub-ack",
+      connectionId: "conn-ack",
+      acknowledgements: true,
+      sink: optedSink,
+    });
+    expect(ackHandlers.has("sub-ack")).toBe(true);
+
+    // Sibling subscription on the same connection gets distinct monotonic ackIds.
+    const sibling = createSink("conn-ack");
+    await stream.subscribe({
+      laneId: "lane-2",
+      subscriptionId: "sub-sib",
+      connectionId: "conn-ack",
+      acknowledgements: true,
+      sink: sibling.sink,
+    });
+
+    // Config and first keyframe carry strictly increasing positive ackIds.
+    readers[1]!.push(configRecord());
+    const configAckId = optedIn.records[0]!.ackId!;
+    expect(Number.isSafeInteger(configAckId) && configAckId > 0).toBe(true);
+    // Establish baseline RTT (10 ms) via O(1) peer ack handler.
+    clockMs += 10;
+    expect(ackHandlers.get("sub-ack")!(configAckId)).toBe(true);
+    // Replay of already-acked id and wrong peer/subscription/future ids are rejected.
+    expect(ackHandlers.get("sub-ack")!(configAckId)).toBe(false);
+    expect(stream.acknowledge({ connectionId: "conn-wrong", subscriptionId: "sub-ack", ackId: configAckId + 1 })).toBe(false);
+    expect(stream.acknowledge({ connectionId: "conn-ack", subscriptionId: "sub-ack", ackId: 999_999 })).toBe(false);
+
+    // Sibling's ackId must not be accepted by sub-ack.
+    readers[2]!.push(configRecord());
+    const sibAckId = sibling.records[0]!.ackId!;
+    expect(sibAckId).toBeGreaterThan(configAckId);
+    expect(ackHandlers.get("sub-ack")!(sibAckId)).toBe(false);
+
+    // With sink.pendingBytes() permanently 0 (relay/kernel-buffered socket),
+    // unacked lag > 350 ms still triggers backpressure and encoder adaptation.
+    readers[1]!.push(frameRecord(Buffer.alloc(60_000, 2), true));
+    const kfAckId = optedIn.records[1]!.ackId!;
+    expect(kfAckId).toBeGreaterThan(sibAckId);
+    clockMs += 400; // lag = 400 - 10 = 390 ms > 350 ms budget
+    readers[1]!.push(frameRecord(Buffer.alloc(4_000, 3), false));
+    expect(stream.droppedFrameCount("sub-ack")).toBe(1);
+    expect(rateCaps.some((cap) => cap.fps !== null && cap.bitrateKbps !== null)).toBe(true);
+
+    // A deferred keyframe held while unacked flushes immediately once the prior
+    // keyframe is ACKed (still with pendingBytes === 0).
+    readers[1]!.push(frameRecord(Buffer.alloc(20_000, 4), true));
+    const beforeFlush = optedIn.records.length;
+    clockMs += 100;
+    expect(ackHandlers.get("sub-ack")!(kfAckId)).toBe(true);
+    expect(optedIn.records.length).toBe(beforeFlush + 1);
+    expect(optedIn.records.at(-1)?.keyframe).toBe(true);
+    const flushedAckId = optedIn.records.at(-1)!.ackId!;
+    expect(flushedAckId).toBeGreaterThan(kfAckId);
+
+    // Unsubscribe cleans up the peer ack handler; resubscribing with the same id
+    // never reuses prior ackIds.
+    stream.unsubscribe("sub-ack", "conn-ack");
+    expect(ackHandlers.has("sub-ack")).toBe(false);
+
+    await stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "sub-ack",
+      connectionId: "conn-ack",
+      acknowledgements: true,
+      sink: optedSink,
+    });
+    readers[3]!.push(configRecord());
+    expect(optedIn.records.at(-1)!.ackId!).toBeGreaterThan(flushedAckId);
+    stream.dispose();
+    expect(ackHandlers.size).toBe(0);
   });
 });
 

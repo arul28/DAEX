@@ -199,6 +199,20 @@ describe("macDesktop sync wire contract", () => {
       viewerLabel: fixture.viewerLabel,
       sink,
     });
+
+    // Opt-in acknowledgements flag is forwarded only when strictly `true`.
+    await service.execute(makePayload("macDesktop.streamSubscribe", {
+      laneId: fixture.laneId,
+      subscriptionId: `${fixture.subscriptionId}-ack`,
+      acknowledgements: true,
+    }), { macDesktopStream: sink });
+    expect(subscribe).toHaveBeenLastCalledWith({
+      laneId: fixture.laneId,
+      subscriptionId: `${fixture.subscriptionId}-ack`,
+      connectionId: "conn-1",
+      acknowledgements: true,
+      sink,
+    });
   });
 
   it("refuses streamSubscribe without a live sync connection", async () => {

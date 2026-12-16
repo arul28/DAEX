@@ -24,6 +24,17 @@ private enum MachineScreenKind: String, CaseIterable {
   case simulator = "iOS"
   case android = "Android"
 
+  /// The glyph beside a lane row and in the picker: the computer's desktop,
+  /// an iPhone, or Android's own mark.
+  @ViewBuilder
+  var glyph: some View {
+    switch self {
+    case .desktop: Image(systemName: "display")
+    case .simulator: Image(systemName: "iphone")
+    case .android: Image("AndroidLogo").renderingMode(.template).resizable().scaledToFit()
+    }
+  }
+
   @MainActor
   func available(on service: SyncService, laneId: String) -> Bool {
     switch self {
@@ -51,6 +62,21 @@ func settingsMachineOffersScreens(_ machine: SettingsMachine, syncService: SyncS
   !machineScreenKinds(machine, using: syncService).isEmpty
 }
 
+/// The screens a machine can open, for the line under Open a screen
+/// ("Desktop, iOS or Android"). Nil when it has none.
+@MainActor
+func settingsMachineScreensSummary(_ machine: SettingsMachine, syncService: SyncService) -> String? {
+  settingsMachineScreensSummary(machineScreenKinds(machine, using: syncService).map(\.rawValue))
+}
+
+func settingsMachineScreensSummary(_ names: [String]) -> String? {
+  switch names.count {
+  case 0: return nil
+  case 1: return "\(names[0]) screen"
+  default: return names.dropLast().joined(separator: ", ") + " or " + names[names.count - 1]
+  }
+}
+
 /// The machine's lanes: those that need the person or work now first, then the
 /// most recently active.
 func settingsMachineLaneScreens(_ machine: SettingsMachine) -> [SettingsMachineLaneScreen] {
@@ -67,7 +93,7 @@ func settingsMachineLaneScreens(_ machine: SettingsMachine) -> [SettingsMachineL
     return project.lanes.map { lane in
       SettingsMachineLaneScreen(
         id: workRemoteLaneId(machineKey: key, laneId: lane.id),
-        name: lane.name,
+        name: lane.displayName,
         project: project,
         working: working[lane.id] ?? 0,
         needsYou: needsYou[lane.id] ?? 0,
@@ -90,15 +116,15 @@ struct SettingsMachineScreensSheet: View {
   /// Read once when the sheet opens, so a row never moves under a thumb.
   @State private var lanes: [SettingsMachineLaneScreen]
   @State private var search = ""
-  @State private var desktops: [String: WorkToolsMacDesktopState] = [:]
+  @State private var activeDesktopIDs: Set<String> = []
   private let kinds: [MachineScreenKind]
   @State private var kind: MachineScreenKind
   @State private var screen: LiveStage.Session?
   @State private var unavailable = false
   @Environment(\.dismiss) private var dismiss
 
-  /// How many of the top lanes are asked whether their screen is on.
-  private static let checkedLaneCount = 6
+  /// Limit status reads even on computers with many active projects.
+  private static let checkedProjectCount = 6
 
   init(machine: SettingsMachine, syncService: SyncService) {
     self.syncService = syncService
@@ -107,6 +133,21 @@ struct SettingsMachineScreensSheet: View {
     _kind = State(initialValue: kinds.first ?? .desktop)
     _lanes = State(initialValue: settingsMachineLaneScreens(machine))
   }
+
+  #if DEBUG
+  private var preview = false
+
+  init(previewMachine machine: SettingsMachine, syncService: SyncService) {
+    self.syncService = syncService
+    machineName = machine.title
+    kinds = MachineScreenKind.allCases
+    _kind = State(initialValue: .desktop)
+    let sample = settingsMachineLaneScreens(machine)
+    _lanes = State(initialValue: sample)
+    _activeDesktopIDs = State(initialValue: Set(sample.prefix(1).map(\.id)))
+    preview = true
+  }
+  #endif
 
   private var shown: [SettingsMachineLaneScreen] {
     let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -127,19 +168,30 @@ struct SettingsMachineScreensSheet: View {
           .listRowBackground(Color.clear)
           .listRowInsets(EdgeInsets())
         }
-        Section {
-          ForEach(shown) { lane in
-            Button { open(lane) } label: { row(lane) }
-              .adeSettingsListRow()
-              .accessibilityHint("Opens this lane's screen.")
+        if !shown.isEmpty {
+          Section {
+            ForEach(shown) { lane in
+              Button { open(lane) } label: { row(lane) }
+                .adeSettingsListRow()
+                .accessibilityHint("Opens this lane's \(kind.rawValue) screen.")
+            }
+          } footer: {
+            Text("Choose a lane to watch. Open the viewer menu to take control when available.")
           }
-        } footer: {
-          Text("Choose a lane to watch its \(kind.rawValue) screen. Take control from the viewer menu when available.")
         }
       }
       .adeSettingsList()
       .overlay {
-        if shown.isEmpty { ContentUnavailableView.search(text: search).allowsHitTesting(false) }
+        if lanes.isEmpty {
+          ContentUnavailableView(
+            "No lanes yet",
+            systemImage: "rectangle.stack",
+            description: Text("Open a project on \(machineName) to watch its screens here.")
+          )
+          .allowsHitTesting(false)
+        } else if shown.isEmpty {
+          ContentUnavailableView.search(text: search).allowsHitTesting(false)
+        }
       }
       .searchable(text: $search, prompt: "Find a lane")
       .navigationTitle("Screens on \(machineName)")
@@ -151,8 +203,8 @@ struct SettingsMachineScreensSheet: View {
         }
       }
     }
-    .task(id: kind) {
-      if kind == .desktop { await checkTopLanes() }
+    .task(id: kind == .desktop && screen == nil) {
+      if kind == .desktop, screen == nil { await checkRunningProjects() }
     }
     .fullScreenCover(item: $screen) { MachineLiveScreen(session: $0) }
     .alert("Screen unavailable", isPresented: $unavailable) {
@@ -162,11 +214,21 @@ struct SettingsMachineScreensSheet: View {
     }
   }
 
+  /// A lane: the screen's glyph (lit in the accent when that screen is on
+  /// now), its name, and its project with what needs the person first.
   private func row(_ lane: SettingsMachineLaneScreen) -> some View {
-    HStack(spacing: 12) {
+    let on = kind == .desktop && activeDesktopIDs.contains(lane.id)
+    return HStack(spacing: 12) {
+      kind.glyph
+        .font(.system(size: 15, weight: .semibold))
+        .frame(width: 18, height: 18)
+        .foregroundStyle(on ? ADEColor.accentText : ADEColor.textSecondary)
+        .frame(width: 34, height: 34)
+        .background(on ? ADEColor.accent.opacity(0.13) : ADEKit.track, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
         Text(lane.name)
-          .font(.body)
+          .font(.subheadline.weight(.semibold))
           .foregroundStyle(ADEColor.textPrimary)
           .lineLimit(2)
         Text(detail(lane))
@@ -175,13 +237,13 @@ struct SettingsMachineScreensSheet: View {
           .lineLimit(2)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      if kind == .desktop, desktops[lane.id]?.display != nil {
+      if on {
         ADESettingsStatus(text: "On", tone: .ok)
           .accessibilityLabel("Screen is on")
       }
       ADESettingsChevron()
     }
-    .frame(minHeight: 44)
+    .frame(minHeight: 50)
     .contentShape(Rectangle())
   }
 
@@ -193,18 +255,25 @@ struct SettingsMachineScreensSheet: View {
   }
 
   private func open(_ lane: SettingsMachineLaneScreen) {
+    let seed: LiveStage.Seed
+    switch kind {
+    case .desktop: seed = .macDesktop(nil)
+    case .simulator: seed = .simulator(nil)
+    case .android: seed = .android(nil)
+    }
+    #if DEBUG
+    if preview {
+      screen = LiveStage.Session(seed: seed, laneId: lane.id, chatSessionId: nil, fromPane: false,
+                                 preview: WorkSessionDestinationView.liveStagePreview(seed.kind))
+      return
+    }
+    #endif
     guard kind.available(on: syncService, laneId: lane.id) else {
       unavailable = true
       return
     }
     ADEHaptics.light()
     nameProject(of: lane)
-    let seed: LiveStage.Seed
-    switch kind {
-    case .desktop: seed = .macDesktop(desktops[lane.id])
-    case .simulator: seed = .simulator(nil)
-    case .android: seed = .android(nil)
-    }
     screen = LiveStage.Session(seed: seed, laneId: lane.id, chatSessionId: nil, fromPane: false)
   }
 
@@ -217,16 +286,26 @@ struct SettingsMachineScreensSheet: View {
     )
   }
 
-  /// One read for each of the top lanes, one after the other. Only projects
-  /// the computer already runs are asked, so opening this list starts nothing.
-  private func checkTopLanes() async {
-    for lane in lanes.filter(\.project.booted).prefix(Self.checkedLaneCount) {
-      guard !Task.isCancelled, screen == nil else { return }
-      guard desktops[lane.id] == nil else { continue }
+  /// One status read covers every display in the project. It cannot launch
+  /// the driver. Only opening a row subscribes to video or reads other tools.
+  private func checkRunningProjects() async {
+    #if DEBUG
+    if preview { return }
+    #endif
+    var checked: Set<String> = []
+    var active: Set<String> = []
+    for lane in lanes where lane.project.booted {
+      guard !Task.isCancelled, screen == nil, checked.count < Self.checkedProjectCount else { break }
+      guard checked.insert(lane.project.projectId).inserted,
+            let remote = workParseRemoteLaneId(lane.id) else { continue }
       nameProject(of: lane)
-      if let desktop = try? await syncService.fetchWorkToolsLaneState(laneId: lane.id).macDesktop {
-        desktops[lane.id] = desktop
+      guard let status = try? await syncService.macDesktopGetStatus(laneId: lane.id, startDriver: false)
+      else { continue }
+      for display in status.lanes ?? [] {
+        active.insert(workRemoteLaneId(machineKey: remote.machineKey, laneId: display.laneId))
       }
+      if status.display != nil { active.insert(lane.id) }
     }
+    if !Task.isCancelled { activeDesktopIDs = active }
   }
 }

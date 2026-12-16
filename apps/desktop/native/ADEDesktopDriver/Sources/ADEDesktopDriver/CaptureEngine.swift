@@ -1094,7 +1094,7 @@ final class CaptureEngine {
                 }
                 if isCurrent { self.streams[laneId]?.lastEncodedAt = Date() }
                 self.lock.unlock()
-                server.broadcast(StreamRecord.accessUnitRecord(payload: payload, keyframe: keyframe))
+                server.broadcast(StreamRecord.accessUnitRecord(payload: payload, keyframe: keyframe), keyframe: keyframe)
             }
         } catch {
             // The listener is already open, and a failed start must not leave
@@ -1424,7 +1424,7 @@ final class CaptureEngine {
         lock.unlock()
     }
 
-    func setStreamRate(laneId: String, fps: Int) throws {
+    func setStreamRate(laneId: String, fps: Int, bitrateKbps: Int? = nil) throws {
         lock.lock()
         guard var state = streams[laneId] else {
             lock.unlock()
@@ -1433,7 +1433,7 @@ final class CaptureEngine {
         state.fps = fps
         streams[laneId] = state
         lock.unlock()
-        state.encoder.setRate(fps: fps)
+        state.encoder.setRate(fps: fps, bitrateKbps: bitrateKbps)
         guard #available(macOS 12.3, *) else { return }
         state.stream.updateConfiguration(
             Self.streamConfiguration(

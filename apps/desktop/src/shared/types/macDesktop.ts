@@ -1913,7 +1913,12 @@ export type DesktopSeatProvider = {
   clearLease(args: { laneId: string }): Promise<void>;
   /** The backend's own loopback port for this lane's encoder, plus its format. */
   startStream(args: { laneId: string; fps: number }): Promise<DesktopSeatReply>;
-  setStreamRate(args: { laneId: string; fps: number }): Promise<void>;
+  /**
+   * Adjusts capture/encoder cadence for a running stream. `bitrateKbps` is
+   * optional (`0` restores the driver default); older drivers ignore it and
+   * still apply `fps`.
+   */
+  setStreamRate(args: { laneId: string; fps: number; bitrateKbps?: number | null }): Promise<void>;
   /**
    * Whether the captured stream draws the system pointer.
    *

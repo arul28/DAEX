@@ -161,7 +161,7 @@ struct AppleDeviceViewer: View {
     }
     // Over the pane it runs top to bottom but never sideways under the edge
     // bar; full screen it runs edge to edge.
-    .ignoresSafeArea(.container, edges: presentation.isPane ? .vertical : .all)
+    .ignoresSafeArea(.container, edges: comparing ? [] : (presentation.isPane ? .vertical : .all))
     .environment(\.colorScheme, .dark)
     .animation(.easeOut(duration: 0.18), value: inspect != nil)
     // The whole display belongs to the device: no clock, no home bar while
