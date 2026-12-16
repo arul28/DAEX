@@ -58,7 +58,7 @@ async function storeSession(provider: string, sessionId: string): Promise<void> 
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
     await writeFileAtomicAsync(file, JSON.stringify({ ...(await readStored()), [provider]: sessionId }));
   } catch (error) {
-    getMachineMainLogger()?.warn("ai.acp_probe_session.save_failed", {
+    getMachineMainLogger().warn("ai.acp_probe_session.save_failed", {
       provider,
       error: (error instanceof Error ? error.message : String(error)).slice(0, 300),
     });
@@ -136,7 +136,7 @@ export async function openAcpProbeSession(args: {
       );
       if (typeof created?.sessionId === "string" && created.sessionId) {
         await storeSession(provider, created.sessionId);
-        getMachineMainLogger()?.info("ai.acp_probe_session.opened", { provider, replaced: refused !== null });
+        getMachineMainLogger().info("ai.acp_probe_session.opened", { provider, replaced: refused !== null });
       }
       return created;
     })();
