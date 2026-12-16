@@ -535,8 +535,10 @@ class Stage {
   }
 
   void Say(const StageCommand& c) {
-    for (const Screen& screen : Screens()) {
-      if (c.display ? *c.display != screen.id : !screen.main) continue;
+    const auto screens = Screens();
+    const bool selected = c.display && std::any_of(screens.begin(), screens.end(), [&](const Screen& s) { return *c.display == s.id; });
+    for (const Screen& screen : screens) {
+      if (selected ? *c.display != screen.id : !screen.main) continue;
       const double scale = screen.scale;
       const Words words = Words::From(c.label, 14 * scale, 420 * scale);
       const Box box = PillBox(words, scale);

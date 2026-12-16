@@ -30,7 +30,7 @@ daex copilot type "Q3 report"
 daex copilot press return --intent "start the search"
 ```
 
-When DAEX covers the app, use `open` for an installed app or `focus` for a running one. Use exact app names. Paths, arguments and URLs are unsupported. `do "open Grokbot"` and `do "switch to Safari"` work too. Tile a running window with `left`, `right`, `full`, `top-left`, `top-right`, `bottom-left` or `bottom-right`. Check the result with a new look.
+When DAEX covers the app, use `open` for an installed app or `focus` for a running one. Use exact app names. On Windows, use the executable name when the display name is unavailable. Paths, arguments and URLs are unsupported. `do "open Grokbot"` and `do "switch to Safari"` work too. Tile a running window with `left`, `right`, `full`, `top-left`, `top-right`, `bottom-left` or `bottom-right`. Window commands report submission. The OS may finish launching or moving the window after the command returns or control changes hands. Check the result with a new look.
 
 Background supports single clicks on visible controls and typing into supported editable fields. Click a field first to target it without taking focus. If foreground input is required, check the result and ask before changing modes. Never silently retry a refused step.
 

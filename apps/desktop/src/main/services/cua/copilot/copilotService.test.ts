@@ -60,7 +60,7 @@ class FakeNative implements CopilotNative {
     this.sent.push(command);
     this.beforeReply(command);
     await new Promise((resolve) => setImmediate(resolve));
-    if (command.type === "tree") return { ok: true, owner: "com.example.app", elements: this.elements };
+    if (command.type === "tree") return { ok: true, complete: true, owner: "com.example.app", elements: this.elements };
     if (command.type === "look") {
       writeFileSync(String(command.path), `frame ${this.posts.length}`);
       return { ok: true, displayId: 1, imageWidth: 1_000, imageHeight: 500, x: 0, y: 0, width: 2_000, height: 1_000 };

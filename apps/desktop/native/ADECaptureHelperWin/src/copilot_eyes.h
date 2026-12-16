@@ -141,6 +141,7 @@ class Eyes {
     if (!screen) return "";
     HWND window = GetTopWindow(nullptr);
     std::wstring owner;
+    bool complete = true;
     for (int i = 0; window && i < 128 && NowUs() < deadline; ++i, window = GetWindow(window, GW_HWNDNEXT)) {
       RECT box{}, clipped{};
       if (!IsWindowVisible(window) || IsIconic(window) || !GetWindowRect(window, &box) ||
@@ -149,8 +150,15 @@ class Eyes {
       GetWindowThreadProcessId(window, &pid);
       if (pid == GetCurrentProcessId()) continue;
       const auto name = ExeName(pid);
-      if (ProtectedApp(name)) continue;
+      if (ProtectedApp(name)) { complete = false; continue; }
       owner = name;
+      // A maximized window covers the work area. In a shared layout
+      // check the rest of the display with OCR before accepting one hit.
+      MONITORINFO monitor{};
+      monitor.cbSize = sizeof(monitor);
+      RECT covered{};
+      complete = complete && GetMonitorInfoW(screen->monitor, &monitor) &&
+                 IntersectRect(&covered, &monitor.rcWork, &clipped) && EqualRect(&covered, &monitor.rcWork);
       break;
     }
     Com<IUIAutomationElement> root;
@@ -166,9 +174,9 @@ class Eyes {
     std::string list;
     int visited = 0, count = 0;
     std::function<void(IUIAutomationElement*, int)> walk = [&](IUIAutomationElement* parent, int depth) {
-      if (depth > 22 || visited >= 600 || count >= 200 || NowUs() >= deadline) return;
+      if (depth > 22 || visited >= 600 || count >= 200 || NowUs() >= deadline) { complete = false; return; }
       auto node = std::make_unique<Com<IUIAutomationElement>>();
-      if (FAILED(walker->GetFirstChildElementBuildCache(parent, cache.Get(), node->Out()))) return;
+      if (FAILED(walker->GetFirstChildElementBuildCache(parent, cache.Get(), node->Out()))) { complete = false; return; }
       while (node->Get() && ++visited <= 600 && NowUs() < deadline && count < 200) {
         auto* item = node->Get();
         BOOL secret = TRUE, hidden = TRUE, enabled = FALSE;
@@ -197,12 +205,14 @@ class Eyes {
         }
         if (NowUs() >= deadline || count >= 200 || visited >= 600) break;
         auto next = std::make_unique<Com<IUIAutomationElement>>();
-        if (FAILED(walker->GetNextSiblingElementBuildCache(item, cache.Get(), next->Out()))) break;
+        if (FAILED(walker->GetNextSiblingElementBuildCache(item, cache.Get(), next->Out()))) { complete = false; break; }
         node = std::move(next);
       }
     };
     walk(root.Get(), 1);
-    return "\"owner\":\"" + JsonEscape(Utf8From(owner)) + "\",\"elements\":[" + list + "]";
+    complete = complete && visited < 600 && count < 200 && NowUs() < deadline;
+    return "\"owner\":\"" + JsonEscape(Utf8From(owner)) + "\",\"complete\":" +
+           (complete ? "true" : "false") + ",\"elements\":[" + list + "]";
   }
 
   IUIAutomation* Automation() { return Ready() ? uia_.Get() : nullptr; }

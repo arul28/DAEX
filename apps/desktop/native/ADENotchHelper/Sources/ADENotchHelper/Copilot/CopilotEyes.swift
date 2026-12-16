@@ -52,20 +52,20 @@ enum CopilotEyes {
         var fields: [String: Any] = ["trusted": AXIsProcessTrusted(), "secureInput": IsSecureEventInputEnabled()]
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.3)
-        var element: AXUIElement?
+        var candidate: AXUIElement?
         if let point {
-            AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &element)
+            AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &candidate)
         } else if let app = NSWorkspace.shared.frontmostApplication {
             fields["owner"] = app.bundleIdentifier ?? app.localizedName ?? ""
             let root = AXUIElementCreateApplication(app.processIdentifier)
             AXUIElementSetMessagingTimeout(root, 0.3)
-            element = child(root, kAXFocusedUIElementAttribute)
+            candidate = child(root, kAXFocusedUIElementAttribute)
             if let window = child(root, kAXFocusedWindowAttribute), let button = child(window, kAXDefaultButtonAttribute) {
                 fields["defaultButton"] = name(button)
             }
         }
         if let point, fields["owner"] == nil { fields["owner"] = owner(at: point) ?? "" }
-        guard let hit = element else { return fields }
+        guard let hit = candidate else { return fields }
         let element = control(hit)
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
@@ -170,23 +170,30 @@ extension CopilotEyes {
         let screen = CGDisplayBounds(screenID)
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         var covers: [CGRect] = []
+        var selectedWindow: (app: NSRunningApplication, rect: CGRect)?
+        var complete = true
         for entry in list {
-            guard CACurrentMediaTime() < deadline else { break }
+            guard CACurrentMediaTime() < deadline else { return [:] }
             guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
                   entry[kCGWindowLayer as String] as? Int == 0,
                   let raw = entry[kCGWindowBounds as String] as? [String: Any],
                   let rect = CGRect(dictionaryRepresentation: raw as CFDictionary), rect.intersects(screen),
                   rect.width > 1, rect.height > 1 else { continue }
+            if let selectedWindow {
+                if !selectedWindow.rect.contains(rect.intersection(screen)) { complete = false; break }
+                continue
+            }
             guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
                   !protected(app) else { covers.append(rect); continue }
-            let root = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(root, 0.008)
-            guard let window = matchingWindow(root, rect: rect, deadline: deadline) else { break }
-            let visible = screen.intersection(rect)
-            let elements = walk(window, visible: visible, covers: covers, deadline: deadline)
-            return ["owner": app.bundleIdentifier ?? app.localizedName ?? "", "elements": elements]
+            selectedWindow = (app, rect)
         }
-        return [:]
+        guard let chosen = selectedWindow else { return [:] }
+        let root = AXUIElementCreateApplication(chosen.app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.008)
+        guard let window = matchingWindow(root, rect: chosen.rect, deadline: deadline) else { return [:] }
+        let elements = walk(window, visible: screen.intersection(chosen.rect), covers: covers, deadline: deadline, complete: &complete)
+        return ["owner": chosen.app.bundleIdentifier ?? chosen.app.localizedName ?? "", "elements": elements,
+                "complete": complete && covers.isEmpty]
     }
 
     private static func matchingWindow(_ root: AXUIElement, rect: CGRect, deadline: Double) -> AXUIElement? {
@@ -211,7 +218,7 @@ extension CopilotEyes {
         return nil
     }
 
-    private static func walk(_ window: AXUIElement, visible: CGRect, covers: [CGRect], deadline: Double) -> [[String: Any]] {
+    private static func walk(_ window: AXUIElement, visible: CGRect, covers: [CGRect], deadline: Double, complete: inout Bool) -> [[String: Any]] {
         let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                     kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute] as CFArray
         var out: [[String: Any]] = []
@@ -224,9 +231,12 @@ extension CopilotEyes {
             var raw: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(node, keys, [], &raw) == .success,
                   let values = raw as? [AnyObject], values.count == 8,
-                  let role = values[0] as? String, values[1] as? String != kAXSecureTextFieldSubrole else { continue }
-            if depth < 22, queue.count < 600, let children = values[7] as? [AXUIElement] {
-                queue.append(contentsOf: children.prefix(600 - queue.count).map { ($0, depth + 1) })
+                  let role = values[0] as? String else { complete = false; continue }
+            if values[1] as? String == kAXSecureTextFieldSubrole { continue }
+            if let children = values[7] as? [AXUIElement], !children.isEmpty {
+                let remaining = depth < 22 ? 600 - queue.count : 0
+                if children.count > remaining { complete = false }
+                queue.append(contentsOf: children.prefix(remaining).map { ($0, depth + 1) })
             }
             guard depth > 0, role != kAXGroupRole, role != "AXWebArea", role != kAXScrollAreaRole,
                   CFGetTypeID(values[4]) == AXValueGetTypeID(), CFGetTypeID(values[5]) == AXValueGetTypeID() else { continue }
@@ -252,6 +262,7 @@ extension CopilotEyes {
             out.append(["label": String(label.prefix(200)), "role": role, "x": center.x, "y": center.y,
                         "width": size.width, "height": size.height, "enabled": values[6] as? Bool ?? true])
         }
+        if index < queue.count || CACurrentMediaTime() >= deadline { complete = false }
         return out
     }
 }

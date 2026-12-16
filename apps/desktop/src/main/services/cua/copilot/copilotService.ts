@@ -378,7 +378,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     focus_required: () => new CopilotError("copilot_target_refused", "This control requires foreground input. Ask the person before switching to assist or drive. Check the screen before trying again."),
     target_changed: () => new CopilotError("copilot_target_changed", "The target changed. Look again before acting."),
     activation_denied: () => new CopilotError("copilot_target_refused", "Windows did not allow activation. Ask the person to bring the app forward."),
-    window_failed: () => new CopilotError("copilot_native_failed", "The app could not open, activate or move its window. Check its current state."),
+    window_failed: () => new CopilotError("copilot_native_failed", "The window operation did not finish. The app may have launched or the window may have partly moved. Look again before continuing."),
     secure_field: () => new CopilotError("copilot_target_refused", "This is a password field. Only the person uses it: ask them."),
     input_blocked: () => new CopilotError("copilot_target_refused", "Windows did not accept the input. The app probably runs as administrator: ask the person to do this step."),
     off_screen: () => new CopilotError("copilot_invalid", "That point is not on a screen."),
@@ -405,13 +405,13 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const reply = await session.native.ask({ type: "tree", displayId }, 58);
     check(session, generation);
     const owner = String(reply.owner ?? "");
-    return { owner, nodes: reply.ok && !refusedOwner(owner) ? controls(reply.elements) : [] };
+    return { owner, complete: reply.complete === true, nodes: reply.ok && !refusedOwner(owner) ? controls(reply.elements) : [] };
   }
 
-  async function capture(session: Session, displayId: number | null, generation: number): Promise<Look> {
+  async function capture(session: Session, displayId: number | null, generation: number, snapshot?: Awaited<ReturnType<typeof tree>>): Promise<Look> {
     const file = path.join(session.native.folder, `look-${(session.looks += 1)}.png`);
     const [{ nodes, owner }, reply] = await Promise.all([
-      tree(session, displayId, generation),
+      snapshot ?? tree(session, displayId, generation),
       session.native.ask({ type: "look", maxSide: LOOK_MAX_SIDE, path: file, ...(displayId != null ? { displayId } : {}) }, 15_000),
     ]);
     check(session, generation);
@@ -455,16 +455,20 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const seen = session.look;
     if ("text" in target && (!seen || seen.acted || Date.now() - seen.at >= TEXT_LOOK_MAX_AGE_MS || displayId != null && displayId !== seen.displayId)) {
       const display = displayId ?? seen?.displayId ?? null;
-      const { nodes, owner } = await tree(session, display, generation);
+      const snapshot = await tree(session, display, generation);
+      const { nodes, owner, complete } = snapshot;
       const hits = nodes.filter((node) => plain(node.label) === plain(target.text));
       if (hits.length > 1 && exactOnly) return null;
       if (hits.length > 1) throw new CopilotError("copilot_invalid", "Several controls have that name. Choose a position from a fresh look.");
-      if (hits.length === 1) {
+      if (hits.length === 1 && complete) {
         const { x, y, width, height, enabled, label } = hits[0]!;
         const labels = nodes.filter((node) => inside(node, x, y)).map((node) => node.label);
         return { point: { x, y }, size: { width, height }, seen: labels.join(" "), label, enabled, owner, scale: 1 };
       }
-      await takeLook(session, display, generation);
+      // A partial walk or multiple visible windows cannot establish uniqueness.
+      const look = await capture(session, display, generation, snapshot);
+      await readLabels(session, look);
+      check(session, generation);
     }
     return locate(session, target, exactOnly);
   }
@@ -547,7 +551,7 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     if (!label.trim() || label.length > 120 || /[\p{Cc}\p{Cf}]/u.test(label)) throw new CopilotError("copilot_invalid", "Use one line of up to 120 characters.");
     return inTurn(session, async () => {
       session.native.stage({ type: "say", label, displayId: session.look?.displayId });
-      return { shown: true };
+      return { submitted: true };
     });
   }
 
@@ -714,9 +718,14 @@ export function createCopilotService(deps: CopilotServiceDeps) {
     const refusal = refusedOwner(name);
     if (refusal) throw new CopilotError("copilot_target_refused", refusal);
     const armed = await arm(session, "acting", generation);
+    if (session.mode === "assist") {
+      session.native.stage({ type: "say", label: [op, name, placement].filter(Boolean).join(" "), displayId: session.look?.displayId });
+      await delay(PREVIEW_MS);
+      check(session, generation);
+    }
     const found = await dispatch(session, { op: "window", action: op, app: name, placement }, armed.epoch, generation);
     if (!found) return null;
-    return { done: true, op, app: name, placement };
+    return { submitted: true, op, app: name, placement, next: "Check the window with a fresh look. The OS may still be applying the request." };
   }
 
   /** Assist: between steps the person may use the mouse again. The gate is shut first, and the next step arms it anew. */

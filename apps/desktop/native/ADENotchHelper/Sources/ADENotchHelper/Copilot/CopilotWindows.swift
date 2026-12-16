@@ -48,19 +48,23 @@ enum CopilotWindows {
             let finished = DispatchSemaphore(value: 0)
             let result = LaunchResult()
             let config = NSWorkspace.OpenConfiguration()
-            config.activates = true
+            config.activates = false
             guard gate.post(epoch: epoch, {
                 workspace.openApplication(at: url, configuration: config) { app, error in
-                    result.ok = app != nil && error == nil
+                    if error == nil { result.app = app }
                     finished.signal()
                 }
             }) else { return "human_hold_active" }
-            return finished.wait(timeout: .now() + 10) == .success && result.ok ? nil : "window_failed"
+            guard finished.wait(timeout: .now() + 10) == .success, let launched = result.app,
+                  !CopilotEyes.protected(launched) else { return "window_failed" }
+            var activated = false
+            guard gate.post(epoch: epoch, { activated = launched.activate(options: []) }) else { return "human_hold_active" }
+            return activated ? nil : "window_failed"
         }
         return "app_missing"
     }
 
-    private final class LaunchResult: @unchecked Sendable { var ok = false }
+    private final class LaunchResult: @unchecked Sendable { var app: NSRunningApplication? }
 
     private static func tile(_ app: NSRunningApplication, _ placement: String, _ gate: CopilotGate, _ epoch: UInt64) -> String? {
         guard AXIsProcessTrusted() else { return "accessibility_required" }

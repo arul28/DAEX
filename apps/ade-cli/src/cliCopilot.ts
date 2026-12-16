@@ -34,12 +34,18 @@ export function buildCopilotPlan(args: string[]): CliPlan {
     $ daex copilot say "<short message>"
 ` };
   const plan = (action: string, payload: JsonObject = {}, extra: Partial<Extract<CliPlan, { kind: "execute" }>> = {}): CliPlan => {
-    if (args.length) throw new CliUsageError(`Unknown for copilot ${sub}: ${args.join(" ")}. Run daex help copilot.`);
+    if (args.length) throw new CliUsageError(`Unknown for copilot ${sub}: ${args.join(" ")}. Run daex copilot help.`);
     return {
       kind: "execute", label: `copilot ${sub}`, needsLiveRuntime: "Screen control",
       steps: [actionStep("result", "copilot", action, payload)], ...extra,
     };
   };
+  if (sub === "say") return plan("annotate", { kind: "say", label: requireTypedText(args.shift() ?? null, "A short message") });
+  if (sub === "open" || sub === "focus" || sub === "tile") {
+    const app = requireTypedText(args.shift() ?? null, "An application name");
+    const placement = sub === "tile" ? requireTypedText(args.shift() ?? null, "A window placement") : null;
+    return plan("input", { op: sub, app, ...(placement ? { placement } : {}) });
+  }
   const onText = readValue(args, ["--on"]);
   const displayId = readNumberOption(args, ["--display"]);
   const display = displayId == null ? {} : { displayId };
@@ -65,12 +71,6 @@ export function buildCopilotPlan(args: string[]): CliPlan {
   if (sub === "clear") {
     const id = args.shift();
     return plan("clear", id ? { id } : {});
-  }
-  if (sub === "say") return plan("annotate", { kind: "say", label: requireTypedText(args.shift() ?? null, "A short message") });
-  if (sub === "open" || sub === "focus" || sub === "tile") {
-    const app = requireTypedText(args.shift() ?? null, "An application name");
-    const placement = sub === "tile" ? requireTypedText(args.shift() ?? null, "A window placement") : null;
-    return plan("input", { op: sub, app, ...(placement ? { placement } : {}) });
   }
   if (DRAWINGS.has(sub)) {
     const payload: JsonObject = { kind: sub };
@@ -111,5 +111,5 @@ export function buildCopilotPlan(args: string[]): CliPlan {
       },
     });
   }
-  throw new CliUsageError(`Unknown copilot command '${sub}'. Run daex help copilot.`);
+  throw new CliUsageError(`Unknown copilot command '${sub}'. Run daex copilot help.`);
 }

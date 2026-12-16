@@ -28,6 +28,10 @@ inline std::wstring InstalledApp(const std::wstring& exe) {
     wchar_t base[4096]{};
     const DWORD length = GetEnvironmentVariableW(var, base, 4096);
     if (length && length < 4096) {
+      if (_wcsicmp(exe.c_str(), L"Code.exe") == 0) {
+        paths.push_back(std::wstring(base) + L"\\Microsoft VS Code\\Code.exe");
+        paths.push_back(std::wstring(base) + L"\\Programs\\Microsoft VS Code\\Code.exe");
+      }
       const std::wstring folder = exe.substr(0, exe.size() - 4);
       paths.push_back(std::wstring(base) + L"\\" + folder + L"\\" + exe);
       paths.push_back(std::wstring(base) + L"\\Programs\\" + folder + L"\\" + exe);
@@ -56,6 +60,7 @@ inline std::wstring InstalledApp(const std::wstring& exe) {
 inline std::string WindowAction(const Act& act, Gate& gate, uint64_t epoch) {
   auto exe = WideFrom(act.app);
   if (ProtectedApp(exe)) return "app_refused";
+  if (_wcsicmp(exe.c_str(), L"Visual Studio Code") == 0) exe = L"Code";
   if (_wcsicmp(exe.c_str(), L"Google Chrome") == 0) exe = L"chrome";
   if (_wcsicmp(exe.c_str(), L"Microsoft Edge") == 0) exe = L"msedge";
   if (exe.size() < 4 || _wcsicmp(exe.c_str() + exe.size() - 4, L".exe")) exe += L".exe";

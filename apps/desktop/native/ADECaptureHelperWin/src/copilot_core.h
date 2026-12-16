@@ -447,7 +447,7 @@ inline std::optional<Act> ActOf(const Fields& f) {
     if (at) act.at = *at;
     if (!act.pid || !act.modifiers.empty()) return std::nullopt;
     if (act.action == "click" && at && act.text.empty()) return act;
-    if (act.action == "type" && !act.text.empty() && CodePoints(act.text) <= kMaxText) return act;
+    if (act.action == "type" && !act.text.empty() && act.text.find('\0') == std::string::npos && CodePoints(act.text) <= kMaxText) return act;
     return std::nullopt;
   }
   if (op == "click") {
