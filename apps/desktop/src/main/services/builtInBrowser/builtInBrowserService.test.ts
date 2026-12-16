@@ -1,3 +1,4 @@
+import { editableFocus } from "./webInput";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -3287,11 +3288,32 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     }
   });
 
+  it("follows an agent opening a tab in a visible idle pane and respects input on that page", async () => {
+    const service = createBuiltInBrowserService({ onEvent: collector.onEvent });
+    const win = fakeBrowserWindow();
+    win.setFocused(true);
+    service.attachToWindow(win as unknown as Parameters<typeof service.attachToWindow>[0]);
+    try {
+      await service.createTab({ url: "https://start.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      const agent = { laneId: "lane-1", chatSessionId: "chat-1", activate: false };
+      const first = await service.navigate({ ...agent, newTab: true, url: "https://first.test" });
+      expect(service.getStatus().activeTabId).toBe(first.targetTabId);
+      fakes.webContentsViewInstances.at(-1)!.webContents.emit("before-mouse-event", {}, { type: "mouseDown" });
+      const second = await service.createTab({ ...agent, url: "https://second.test" });
+      expect(second.targetTabId).not.toBe(first.targetTabId);
+      expect(service.getStatus().activeTabId).toBe(first.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
   it("confirms redacted password text input in an isolated tab via private before/after equality without leaking the value", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-browser-private-input-"));
     const typedValue = "example-password-one";
     let fieldValue = "";
     let acceptTyping = true;
+    let editing = false;
     const seenSalts: string[] = [];
 
     const makeSnapshot = () => ({
@@ -3321,6 +3343,9 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     });
 
     fakes.setSendCommand(async (method, params) => {
+      if (method === "Runtime.evaluate" && params?.expression === editableFocus) {
+        return { result: { value: editing } };
+      }
       if (method === "Input.insertText" && acceptTyping && typeof params?.text === "string") {
         fieldValue += params.text;
         return {};
@@ -3375,6 +3400,12 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
       });
       const tabId = opened.targetTabId!;
 
+      await expect(service.typeText({
+        tabId, laneId: "lane-1", chatSessionId: "chat-1", text: "misdirected", waitAfterMs: 0,
+      })).rejects.toThrow(/focus/);
+      expect(fieldValue).toBe("");
+      seenSalts.length = 0;
+      editing = true;
       const typed = await service.typeText({
         tabId,
         laneId: "lane-1",

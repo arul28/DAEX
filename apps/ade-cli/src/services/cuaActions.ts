@@ -10,19 +10,23 @@ const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(valu
   record(item) ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, item[key]])) : item)).digest("base64url").slice(0, 16);
 
 const methods: Record<string, Record<string, string>> = {
-  built_in_browser: { click: "click", fill: "fill", type: "typeText", key: "dispatchKey", clear: "clear" },
-  app_control: { click: "agentClick", fill: "agentFill", type: "agentType", key: "agentPress", clear: "agentClear" },
-  mac_desktop: { click: "click", type: "type", key: "press", press: "press" },
-  ios_simulator: { tap: "tap", "tap-element": "tapElement", type: "typeText", key: "pressKey" },
-  android_emulator: { tap: "tap", "tap-element": "tapElement", type: "sendText", key: "pressKey" },
+  built_in_browser: { drag: "drag", click: "click", fill: "fill", type: "typeText", key: "dispatchKey", clear: "clear" },
+  app_control: { drag: "agentClick", click: "agentClick", fill: "agentFill", type: "agentType", key: "agentPress", clear: "agentClear" },
+  mac_desktop: { drag: "drag", click: "click", type: "type", key: "press", press: "press" },
+  ios_simulator: { drag: "drag", tap: "tap", "tap-element": "tapElement", type: "typeText", key: "pressKey" },
+  android_emulator: { drag: "swipe", tap: "tap", "tap-element": "tapElement", type: "sendText", key: "pressKey" },
 };
 
-type Step = { action: string; args: Fields };
+type Step = { action: string; args: Fields; segments?: Fields[] };
 
 // Validate the entire plan before input. Only the outer call chooses a
 // surface, device and caller. Steps cannot carry routing or policy options.
 function parseSteps(domain: string, steps: unknown): Step[] {
-  if (!Array.isArray(steps) || !steps.length || steps.length > 32) throw new Error("Batch needs 1–32 steps.");
+  if (!Array.isArray(steps) || !steps.length || steps.length > 64 ||
+      (steps.length > 32 && !steps.every((step) => record(step) && step.action === "drag"))) {
+    throw new Error("Batch needs 1–32 steps or up to 64 drags.");
+  }
+  let segmentCount = 0;
   return steps.map((step, index) => {
     const invalid = () => new Error(`Invalid ${domain} batch step ${index + 1}.`);
     if (!record(step) || typeof step.action !== "string" || !Object.hasOwn(methods[domain]!, step.action)) throw invalid();
@@ -32,6 +36,29 @@ function parseSteps(domain: string, steps: unknown): Step[] {
     const string = (key: string) => typeof args[key] === "string" && args[key].length > 0;
     const point = () => Number.isFinite(args.x) && Number.isFinite(args.y);
     const make = (payload: Fields) => ({ action: methods[domain]![action]!, args: payload });
+    if (action === "drag") {
+      const points = only("points") ? args.points : only("fromX", "fromY", "toX", "toY")
+        ? [[args.fromX, args.fromY], [args.toX, args.toY]] : null;
+      if (!Array.isArray(points) || points.length < 2 || points.length > 128 ||
+          !points.every((pair) => Array.isArray(pair) && pair.length === 2 && pair.every(Number.isFinite))) throw invalid();
+      segmentCount += points.length - 1;
+      if (segmentCount > 256) throw new Error("A batch can draw at most 256 segments.");
+      const path = points.map(([x, y]) => ({ x: Number(x), y: Number(y) }));
+      const from = path[0]!;
+      const to = path.at(-1)!;
+      if (domain === "built_in_browser" || domain === "app_control") {
+        return make({ ...from, toX: to.x, toY: to.y, dragPath: path, coordinateSpace: "viewport" });
+      }
+      // Native endpoints expose straight strokes. Keep the path one logical
+      // step and check the foreground between segments.
+      const segments = path.slice(1).map((end, at) => {
+        const start = path[at]!;
+        if (domain === "mac_desktop") return { from: start, to: end, durationMs: 80 };
+        if (domain === "ios_simulator") return { startX: start.x, startY: start.y, endX: end.x, endY: end.y, durationMs: 80 };
+        return { fromX: start.x, fromY: start.y, toX: end.x, toY: end.y, durationMs: 80 };
+      });
+      return { ...make(segments[0]!), segments };
+    }
     if (action === "type" && only("text") && string("text")) return make(args);
     if ((action === "key" || action === "press") && only("key") && string("key")) return make(args);
     if ((action === "click" || action === "tap") && only("x", "y") && point()) return make(args);
@@ -96,7 +123,12 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
     dom.textKey, dom.scroll, dom.focusKey, dom.viewport, Array.from(entries, ([id, entry]) => [id, entry.digest])]);
   const unchanged = previous?.frameHash === frameHash && !changed.length;
   const baseline = { entries, surface, document, frameHash, generation: known?.frameHash === frameHash && known.document === document ? known.generation : next };
-  const diff = { generation: baseline.generation, frameHash, unchanged, added, changed, removed,
+  const diff = {
+    ...(observation.screenshotScale != null ? {
+      screenshotScale: observation.screenshotScale, coordinateSpace: observation.coordinateSpace,
+      displayBounds: observation.displayBounds, screenshotSize: observation.screenshotSize,
+    } : {}),
+    generation: baseline.generation, frameHash, unchanged, added, changed, removed,
     ...(observation.cached === true ? { cached: true, capturedAt: observation.capturedAt } : {}) };
   return { baseline, diff, targets };
 }
@@ -179,7 +211,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
   const mobile = domain === "ios_simulator" || domain === "android_emulator";
   const observe = mobile ? "getScreenSnapshot" : "observe";
   // Single actions can consume compact refs even when they are deliberately
-  // excluded from the batch allowlist (scroll, drag, hover, wait, ...).
+  // excluded from the batch allowlist (scroll, hover, wait, ...).
   const tracked = action === observe || Object.values(methods[domain]!).includes(action);
   const isAlias = (value: unknown) => typeof value === "string" && value.startsWith("cua-");
   const hasAlias = isAlias(input.handle) || isAlias(input.toHandle)
@@ -217,7 +249,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
       return { noForegroundApp: true };
     }
     // Android's coordinate and keyboard methods return void on success.
-    if (domain === "android_emulator" && ["tap", "sendText", "pressKey"].includes(method)
+    if (domain === "android_emulator" && ["tap", "sendText", "pressKey", "swipe"].includes(method)
         && record(result) && result.action === method && result.result == null) return { ok: true };
     if (!record(result) || !record(result.result)) throw new Error(`No result from ${domain}.${method}.`);
     return result.result;
@@ -343,7 +375,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     remember(observation, current.baseline);
     const diff = screen(observation, previous, current.baseline).diff;
     return { domain, action, result: {
-      ok: outcome === "completed", outcome, completed, ...detail,
+      ok: outcome === "completed", outcome, completed, completedCount: completed, ...detail,
       ...(presses ? { values: elements(observation).filter((el) => el.role === "AXStaticText" && el.value)
         .map((el) => el.value).slice(-3) } : {}),
       observation: { ...targetScope(domain, observation), ...diff },
@@ -353,6 +385,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
   const presses = domain === "mac_desktop" && !expected.dialogs.length ? pressTargets(plan, observation, current) : null;
   for (const step of plan) {
     const started = performance.now();
+    const stepNumber = completed + 1;
     try {
       if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1 });
       const args: Fields = presses ? { handle: presses[completed], guardedPress: true } : resolve(step.args, current);
@@ -361,33 +394,46 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         if (!focused?.handle) throw new Error("No focused field in the requested window.");
         args.target = { handle: focused.handle, windowId: input.windowId };
       }
-      const result = await send(step.action, { ...base, ...args,
-        ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false } : {}) });
-      if (record(result.effect) && result.effect.status === "waiting_for_approval") {
-        return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
-          approval: result.approval ?? result.navigationApproval, status: result.status });
-      }
-      if (result.ok === false || result.success === false || result.focus === "none") {
-        return finish("refused", { stoppedAt: completed + 1, effect: result.effect, reason: result.reason ?? result.message });
-      }
-      completed++;
-      if (signal?.aborted) return finish("disconnected", { stoppedAt: completed, doNotReplay: true });
-      if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
-      if (presses && completed < plan.length) {
-        timings.push(Math.round(performance.now() - started));
-        continue;
-      }
-      const after = !mobile && record(result.observation) ? result.observation : await read();
-      current = screen(after, current.baseline);
-      observation = after;
-      timings.push(Math.round(performance.now() - started));
-      const check = performance.now();
-      const actual = guard(observation, web);
-      const nativeDialogs = web && Array.isArray(result.batchDialogs) ? result.batchDialogs : [];
-      const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
-      const guardMs = performance.now() - check;
-      if (changed && completed < plan.length) {
-        return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
+      const segments = step.segments ?? [args];
+      for (const [index, segment] of segments.entries()) {
+        if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1, doNotReplay: true });
+        if (domain === "mac_desktop") {
+          for (const endpoint of step.segments ? [segment.from, segment.to] : [segment]) {
+            if (!record(endpoint)) continue;
+            if (windowScoped && step.segments) endpoint.windowId = input.windowId;
+            if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
+          }
+        }
+        const result = await send(step.action, { ...base, ...segment,
+          ...(web ? { batchGuard: observation.batchGuard, includeScreenshot: false, includeDiagnostics: false,
+            ...(segment.dragPath ? { waitAfterMs: 0 } : {}) } : {}) });
+        if (record(result.effect) && result.effect.status === "waiting_for_approval") {
+          return finish("waiting_for_approval", { stoppedAt: completed + 1, doNotReplay: true, effect: result.effect,
+            approval: result.approval ?? result.navigationApproval, status: result.status });
+        }
+        if (result.ok === false || result.success === false || result.focus === "none") {
+          return finish("refused", { stoppedAt: completed + 1, effect: result.effect, reason: result.reason ?? result.message });
+        }
+        const last = index === segments.length - 1;
+        if (last) completed++;
+        if (signal?.aborted) return finish("disconnected", { stoppedAt: last ? completed : completed + 1, doNotReplay: true });
+        if (presses && result.silent !== true) throw new Error("Driver did not confirm guarded press.");
+        if (presses && completed < plan.length) {
+          timings.push(Math.round(performance.now() - started));
+          continue;
+        }
+        const after = !mobile && record(result.observation) ? result.observation : await read();
+        current = screen(after, current.baseline);
+        observation = after;
+        if (last) timings.push(Math.round(performance.now() - started));
+        const check = performance.now();
+        const actual = guard(observation, web);
+        const nativeDialogs = web && Array.isArray(result.batchDialogs) ? result.batchDialogs : [];
+        const changed = nativeDialogs.length > 0 || JSON.stringify(actual) !== JSON.stringify(expected);
+        const guardMs = performance.now() - check;
+        if (changed && completed < plan.length) {
+          return finish("guard", { stoppedAt: completed + 1, doNotReplay: true, dialogs: [...newDialogs(actual.dialogs), ...nativeDialogs], guardMs });
+        }
       }
     } catch (error) {
       if (presses && !signal?.aborted) {
@@ -396,7 +442,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
           current = screen(observation, current.baseline);
         } catch {
           cache.delete(keyFor(observation));
-          return { domain, action, result: { ok: false, outcome: "stopped", completed, doNotReplay: true,
+          return { domain, action, result: { ok: false, outcome: "stopped", completed, completedCount: completed, stoppedAt: stepNumber, doNotReplay: true,
             reason: "Could not confirm the screen after dispatch." } };
         }
         return finish("guard", { stoppedAt: completed + 1, reason: String(error), doNotReplay: true });
@@ -414,7 +460,7 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
       }
       // Even a broken observation can follow a successful submit. Never
       // escape to a transport/approval retry after dispatching a step.
-      return finish("stopped", { stoppedAt: timings.length + 1, reason: String(error), doNotReplay: true });
+      return finish("stopped", { stoppedAt: stepNumber, reason: String(error), doNotReplay: true });
     }
   }
   return finish("completed");

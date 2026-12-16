@@ -1,3 +1,4 @@
+import { viewportMetrics, webGeometry } from "../builtInBrowser/webInput";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
@@ -2502,7 +2503,13 @@ export function createAppControlLaneController(context: AppControlLaneController
   };
 
   const screenshot = async (options: { png?: boolean } = {}): Promise<AppControlScreenshot> =>
-    withCdp((client, session) => captureScreenshotWithClient(client, session, options));
+    withCdp(async (client, session) => {
+      const shot = await captureScreenshotWithClient(client, session, options);
+      const metrics = await client.send<CdpRuntimeEvaluateResponse<unknown>>("Runtime.evaluate", {
+        expression: viewportMetrics, returnByValue: true,
+      }).catch(() => null);
+      return { ...shot, ...webGeometry(metrics?.result?.value, shot.width) };
+    });
 
   /** The lane's newest frame, when it is of the app and window attached now. */
   const currentFrame = (): AppControlScreencastFrame | null => {

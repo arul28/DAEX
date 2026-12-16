@@ -590,6 +590,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   let lastWindowsDesktopStatus: WindowsDesktopStatus | null = null;
   let windowsLongOperationInFlight = 0;
 
+  const lastClose = new Map<string, MacDesktopDisplayDestroyedReason>();
   /**
    * The persistent record of what happened to each lane's display.
    *
@@ -600,6 +601,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   const logEvent = (payload: MacDesktopEventPayload): void => {
     switch (payload.type) {
       case "display-created":
+        lastClose.delete(payload.display.laneId);
         deps.logger.info("mac_desktop.display_created", {
           laneId: payload.display.laneId,
           displayId: payload.display.displayId,
@@ -609,6 +611,8 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
         });
         return;
       case "display-destroyed":
+        lastClose.set(payload.laneId, payload.reason);
+        if (lastClose.size > 512) lastClose.delete(lastClose.keys().next().value!);
         streamAudience.delete(payload.laneId);
         deps.logger[payload.reason === "driver_lost" ? "warn" : "info"]("mac_desktop.display_destroyed", {
           laneId: payload.laneId,
@@ -727,9 +731,14 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   const requireDisplay = (laneId: string): MacDesktopDisplay => {
     const display = ownership.getDisplay(laneId);
     if (!display) {
+      const reason = lastClose.get(laneId);
+      const explanation = reason === "idle" ? " It closed after an idle timeout."
+        : reason === "driver_lost" ? " The driver or window server ended it."
+        : reason === "lane_removed" ? " Its lane was removed."
+        : reason ? " It was explicitly stopped." : "";
       throw new MacDesktopError(
         "MAC_DESKTOP_NO_DISPLAY",
-        `Lane ${laneId} has no ${productName} screen. Start one first.`,
+        `Lane ${laneId} has no ${productName} screen.${explanation} Run ${BRAND.CLI} screen start --text.`,
       );
     }
     return display;
@@ -1238,6 +1247,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       permissions: driverLifecycle.permissions,
       displayMode: seatSupported ? driverLifecycle.displayMode : "unavailable",
       display,
+      ...(!display && laneId && lastClose.has(laneId) ? { lastCloseReason: lastClose.get(laneId) } : {}),
       windows,
       lease: laneId ? leases.get(laneId) : null,
       stream: streamStatus && streamStatus.running
