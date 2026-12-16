@@ -228,7 +228,7 @@ export async function runHogqlQuery({
     clearTimeout(timer);
   }
   if (!response.ok) {
-    fail(`PostHog API ${response.status}: ${redact(text.slice(0, 500), [apiKey])}`);
+    fail(`PostHog API ${response.status}: ${redact(text, [apiKey]).slice(0, 500)}`);
   }
   try {
     return text ? JSON.parse(text) : {};

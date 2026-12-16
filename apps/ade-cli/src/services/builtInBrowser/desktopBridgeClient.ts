@@ -223,9 +223,14 @@ export function createBuiltInBrowserDesktopBridgeClient(args: {
     const c = await ensureClient();
     const requestParams = withRuntimeScope(params);
     const timeoutMs = bridgeCallTimeoutMs(method, requestParams);
+    // Keep the inner JsonRpcClient timer strictly past the poll-aware outer
+    // `raceWithTimeout` deadline (and at least its 120s default) so a queued
+    // reply after an event-loop stall always wins while long waits (>120s)
+    // still receive a larger RPC transport budget.
+    const rpcTimeoutMs = Math.max(120_000, timeoutMs + 5_000);
     try {
       return await raceWithTimeout(
-        c.request(`built_in_browser.${method}`, requestParams, { timeoutMs }),
+        c.request(`built_in_browser.${method}`, requestParams, { timeoutMs: rpcTimeoutMs }),
         timeoutMs,
         `Desktop browser bridge call ${method} timed out after ${timeoutMs}ms.`,
       );

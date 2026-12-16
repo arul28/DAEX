@@ -44493,15 +44493,13 @@ function proofArtifactCitation(artifact: JsonObject): string | null {
   const id = asString(artifact.id);
   if (!id) return null;
   // Only a picture or a video can show in an answer; a trace cannot.
+  // Match the renderer's media classification (kind or image/video MIME).
   const kind = asString(artifact.kind);
   const mimeType = asString(artifact.mimeType)?.toLowerCase() ?? "";
-  const uri = asString(artifact.uri) ?? asString(artifact.filePath) ?? asString(artifact.path) ?? "";
-  const ext = path.extname(uri.split(/[?#]/, 1)[0] ?? "").replace(/^\./, "").toLowerCase();
   const isMedia = kind === "screenshot"
     || kind === "video_recording"
     || mimeType.startsWith("image/")
-    || mimeType.startsWith("video/")
-    || ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "heic", "heif", "tif", "tiff", "mov", "mp4", "m4v", "webm", "avi", "mkv", "ogv"].includes(ext);
+    || mimeType.startsWith("video/");
   if (!isMedia) return null;
   return proofCitationMarkdown(id, asString(artifact.description) ?? asString(artifact.title));
 }
