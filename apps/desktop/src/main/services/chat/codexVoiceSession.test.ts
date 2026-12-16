@@ -368,6 +368,28 @@ describe("createCodexVoiceSessions", () => {
     }
   });
 
+  it("stops consecutive hosted turns even when both stops arrive inside the duplicate window", async () => {
+    const harness = hostedVoiceHarness({ chatIsRunning: true });
+    const { chat, sessions, interrupt } = harness;
+    const { token } = await sessions.start({ sessionId: chat.session.id, sdp: "offer" });
+    const transcript = () => sessions.handleNotification(chat, "thread/realtime/transcript/done", { role: "user", text: "stop" });
+    const handoff = () => sessions.handleNotification(chat, "thread/realtime/itemAdded", {
+      item: { type: "handoff_request", input_transcript: "Stop!" },
+    });
+    try {
+      transcript();
+      handoff();
+      expect(interrupt).toHaveBeenCalledOnce();
+      sessions.observeChatEvent(chat, { type: "status", turnStatus: "interrupted", turnId: "first" });
+      sessions.observeChatEvent(chat, { type: "status", turnStatus: "started", turnId: "second" });
+      handoff();
+      transcript();
+      expect(interrupt).toHaveBeenCalledTimes(2);
+    } finally {
+      await stopHostedVoiceHarness(harness, token);
+    }
+  });
+
   it("hosts a projectless Claude Scout and relays a pre-existing turn without narrating tools", async () => {
     const harness = hostedVoiceHarness({ chatIsRunning: true });
     const { chat, sessions, hostProcess, steer } = harness;

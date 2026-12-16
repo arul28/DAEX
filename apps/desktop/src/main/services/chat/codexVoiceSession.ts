@@ -344,6 +344,11 @@ export function createCodexVoiceSessions<
     // spoken line, but a result would still be held back and then said, late,
     // the moment the call starts.
     if (!session?.live) return;
+    // Hosted transports have no native activeTurnId. The chat's start
+    // event marks new work even for providers that don't assign a turn ID.
+    if (session.mode === "host" && event.type === "status" && event.turnStatus === "started") {
+      session.lastStop = null;
+    }
     session.narration.observeChatEvent(event);
   };
 
