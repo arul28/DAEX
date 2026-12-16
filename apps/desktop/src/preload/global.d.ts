@@ -6277,6 +6277,7 @@ declare global {
             tabId: string;
             maxWidth?: number | null;
             viewport?: BuiltInBrowserRemoteViewport | null;
+            ifNoneMatchCapturedAt?: string | null;
           },
           pin?: OpenProjectBinding | null,
         ) => Promise<BuiltInBrowserRemoteTabFrame | null>;

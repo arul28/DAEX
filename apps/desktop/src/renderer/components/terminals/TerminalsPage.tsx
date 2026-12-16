@@ -22,8 +22,6 @@ import { collectWorkGroups, type SessionWorkGroup } from "../../../shared/workGr
 import type { PressUndo } from "../../lib/pressActivation";
 import { SessionSurface, WorkViewArea } from "./WorkViewArea";
 import { WorkGridView } from "./WorkGridView";
-import { WorkGridPaneToolContext, WorkGridTile, type OpenWorkGridTool } from "./WorkGridTile";
-import { toolDeviceKind, type OpenedDevice, type ShownWorkTool } from "./workToolCatalog";
 import { WorkFocusGridEmpty, WorkFocusRoster } from "./WorkFocusGrid";
 import { useWorkFocusGrid } from "./useWorkFocusGrid";
 import { WorkLiveCornerCard } from "../work/WorkLiveCornerCard";
@@ -119,7 +117,6 @@ import {
   useAppStore,
   useRootAppStore,
   type WorkDraftKind,
-  type WorkSidebarTab,
 } from "../../state/appStore";
 import {
   LANE_LIST_LIFECYCLE_REFRESH_DEBOUNCE_MS,
@@ -1754,68 +1751,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     };
   }, [workContentActive, setWorkSidebarTool]);
 
-  // A grid tile's screen opens in the tools pane, which follows the open
-  // chat. So the chat is selected first, and the tool opens once the pane's
-  // lane is that chat's, on the same machine. The request drops when another
-  // chat opens, or when its chat is gone.
-  const [gridToolRequest, setGridToolRequest] = useState<{
-    sessionId: string;
-    tool: WorkSidebarTab;
-    chatMachineKey: string | null;
-    fromSessionId: string | null;
-  } | null>(null);
-  // The device that the tile named, which can be on another machine than its
-  // chat (`chatMachineKey`). It goes when the pane shows another tool or chat,
-  // or when a machine picked in the pane takes effect.
-  const [gridDevice, setGridDevice] = useState<(OpenedDevice & {
-    sessionId: string;
-    chatMachineKey: string | null;
-  }) | null>(null);
-  const activeWorkMachineKey = effectiveRuntimeBinding(activeWorkSessionRuntimePin, projectBinding)?.key ?? null;
-  const gridToolSessionGone = gridToolRequest != null && !work.sessionsById.has(gridToolRequest.sessionId);
-  useEffect(() => {
-    if (!gridToolRequest) return;
-    const openId = activeWorkSession?.id ?? null;
-    if (openId === gridToolRequest.sessionId) {
-      if (activeWorkMachineKey === gridToolRequest.chatMachineKey) setWorkSidebarTool(gridToolRequest.tool);
-      setGridToolRequest(null);
-    } else if (gridToolSessionGone || openId !== gridToolRequest.fromSessionId) {
-      setGridToolRequest(null);
-    }
-  }, [activeWorkMachineKey, activeWorkSession?.id, gridToolRequest, gridToolSessionGone, setWorkSidebarTool]);
-  const openedGridDevice = gridDevice
-    && gridDevice.sessionId === activeWorkSession?.id
-    && gridDevice.chatMachineKey === activeWorkMachineKey
-    ? gridDevice
-    : null;
-  const workSidebarDeviceKind = toolDeviceKind(workSidebarTool);
-  useEffect(() => {
-    if (!gridDevice || gridToolRequest) return;
-    if (!openedGridDevice || gridDevice.kind !== workSidebarDeviceKind) setGridDevice(null);
-  }, [gridDevice, gridToolRequest, openedGridDevice, workSidebarDeviceKind]);
-  // Only the device that was replaced goes: a newer click on a tile stays.
-  const clearGridDevice = useCallback((device: OpenedDevice) => {
-    setGridDevice((current) => (current === device ? null : current));
-  }, []);
-  const openGridTool = useLatestCallback<OpenWorkGridTool>((session, tool, use) => {
-    const pin = focusGridMode ? resolveFocusPin(session) : resolveSessionRuntimePin(session);
-    // The Focus grid has no tools pane: the chat opens in the normal view.
-    if (focusGridMode) openFocusChatInWork(session.id);
-    else work.setActiveItemId(session.id);
-    const chatMachineKey = effectiveRuntimeBinding(pin, projectBinding)?.key ?? null;
-    const kind = toolDeviceKind(tool);
-    setGridDevice(kind ? { sessionId: session.id, chatMachineKey, kind, use } : null);
-    setGridToolRequest({
-      sessionId: session.id,
-      tool,
-      chatMachineKey,
-      fromSessionId: activeWorkSession?.id ?? null,
-    });
-  });
-  // What the pane says it shows, with the machine it resolved.
-  const [shownPaneTool, setShownPaneTool] = useState<ShownWorkTool | null>(null);
-  const gridPaneTool = work.workSidebarOpen ? shownPaneTool : null;
-
   const toggleWorkSidebar = useLatestCallback(() => {
     work.setWorkSidebarOpen(!work.workSidebarOpen);
   });
@@ -2141,7 +2076,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
         onAddSessionToGrid={handleAddSessionToGrid}
         onCreateGridFromSingle={handleCreateGridFromSingle}
         onRemoveSessionFromGrid={handleRemoveSessionFromGrid}
-        onOpenGridTool={openGridTool}
       />
     ),
     [
@@ -2169,7 +2103,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       work.openExistingImportedSession,
       work.closingPtyIds,
       work.workSidebarOpen,
-      openGridTool,
       terminalPaneOpen,
       toggleWorkSidebar,
       toggleTerminalPane,
@@ -2208,7 +2141,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             )}
             style={{ flexGrow: 100 - work.workSidebarWidthPct }}
           >
-            <WorkGridPaneToolContext.Provider value={gridPaneTool}>{workViewArea}</WorkGridPaneToolContext.Provider>
+            {workViewArea}
             {/*
               One card per Work page, floating over the chat column. It shows the
               screen tool you are NOT looking at, so its notion of "active" is the
@@ -2292,9 +2225,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
                   maximized={workToolsMaximized}
                   onMaximizedChange={setWorkToolsMaximized}
                   showOwner={Boolean(activeWorkSession && findGridSetForSession(work.gridSets, activeWorkSession.id))}
-                  openedDevice={openedGridDevice}
-                  onOpenedDeviceReplaced={clearGridDevice}
-                  onShownToolChange={setShownPaneTool}
                 />
               </motion.div>
             ) : null}
@@ -2336,9 +2266,6 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
       workSidebarVisible,
       workToolsMaximized,
       workViewArea,
-      gridPaneTool,
-      openedGridDevice,
-      clearGridDevice,
       activeLaneDeleteProgress,
       openAppleTool,
       openAndroidTool,
@@ -2364,16 +2291,13 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     work.openSessionTab(sessionId);
     work.setWorkFocusGrid(false);
   });
-  const resolveFocusPin = useLatestCallback(
-    (session: TerminalSessionSummary) => focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session),
-  );
   const renderFocusSurface = useLatestCallback((session: TerminalSessionSummary) => (
     <SessionSurface
       session={session}
       lanes={sortedLanes}
       isActive={session.id === focus.activeId}
       shouldAutofocus={session.id === focus.focusedId}
-      runtimePin={resolveFocusPin(session)}
+      runtimePin={focus.bindingById.get(session.id) ?? resolveSessionRuntimePin(session)}
       pageActive={active}
       terminalVisible
       onContextMenu={handleContextMenu}
@@ -2396,22 +2320,15 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             playing={active}
           />
         ) : focus.members.length === 1 ? (
-          <WorkGridTile
-            session={focus.members[0]!}
-            runtimePin={resolveFocusPin(focus.members[0]!)}
-            onOpenTool={openGridTool}
-          >
-            {renderFocusSurface(focus.members[0]!)}
-          </WorkGridTile>
+          renderFocusSurface(focus.members[0]!)
         ) : (
           <WorkGridView
             gridSet={focus.gridSet}
             sessions={focus.members}
             lanes={sortedLanes}
+            activeItemId={focus.activeId}
             renderSession={renderFocusSurface}
             onFocusSession={focus.setFocusedId}
-            onOpenTool={openGridTool}
-            resolveRuntimePin={resolveFocusPin}
             columns={focus.columns}
             // Membership follows what waits for the user, not drags.
             onAddSessionToGrid={() => {}}

@@ -260,11 +260,16 @@ export type BuiltInBrowserDesktopBridgeClient = {
   listTabsForAgent: (input: Record<string, unknown>) => Promise<BridgeReturn<"getStatus"> | null>;
   releaseLaneTabs: (input: { laneId: string }) => Promise<{ released: number }>;
   chatBrowserLifecycle: (input: { chatSessionId: string; state: BuiltInBrowserChatLifecycleState }) => Promise<{ tabs: number }>;
-  /** `viewport`: lay the page out at the viewer's size while it watches (an older desktop ignores it). */
+  /**
+   * `viewport`: lay the page out at the viewer's size while it watches (an older desktop ignores it).
+   * `ifNoneMatchCapturedAt`: optional conditional-poll token; when it matches the newest frame,
+   * the desktop omits `frame` and replies with `unchanged: true` plus fresh tab metadata.
+   */
   captureTabFrameForRuntime: (input: {
     tabId: string;
     maxWidth: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    ifNoneMatchCapturedAt?: string | null;
   }) => Promise<BuiltInBrowserRemoteTabFrame | null>;
   sendTabInputForRuntime: (input: { tabId: string; event: BuiltInBrowserRemoteInputEvent }) => Promise<{ ok: boolean }>;
   acknowledgeRemoteRequest: (

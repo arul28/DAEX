@@ -1034,12 +1034,6 @@ struct LiveStageKeyboardBar: View {
     .padding(.horizontal, 14)
     .frame(maxWidth: 560)
     .frame(maxWidth: .infinity)
-    .toolbar {
-      ToolbarItemGroup(placement: .keyboard) {
-        Spacer()
-        Button("Done") { hide() }
-      }
-    }
   }
 
   private func hide() {

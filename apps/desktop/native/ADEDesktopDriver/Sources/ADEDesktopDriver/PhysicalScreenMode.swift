@@ -1,0 +1,764 @@
+/// `ade-desktop-driver --physical-screen`: one shared real display or window.
+///
+/// A separate mode of the same signed binary, so macOS applies the grants the
+/// person already gave DAEX and nothing new is packaged. It is a process of its
+/// own, with its own short list of ops: the lane driver does not know them, and
+/// this mode does not know the lanes'. No lane, agent or lane-share path starts
+/// it; only `machineDesktopPhysicalDriver.ts` does.
+///
+/// Rules, checked here as well as in the brain:
+/// - Nothing is listed or captured without the consent record of a person at
+///   this Mac. It is read again twice a second and before every input, and the
+///   process exits when it is gone or lapsed.
+/// - The sharing notice is on screen before the first frame and until the end.
+/// - One target for the life of the process. Input that would reach anything
+///   else is refused (`PhysicalInputGate`).
+/// - macOS grants are only read, never requested. A locked Mac takes no input.
+/// - Frames leave on the inherited pipe (fd 3) only.
+///
+/// `--physical-consent` is the other entry: it asks the person at this Mac for
+/// Touch ID or their password and answers one JSON line.
+
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import LocalAuthentication
+import ADEDesktopDriverCore
+
+enum PhysicalScreenMode {
+    static let protocolVersion = 1
+
+    /// Takes over the process when one of its flags is present.
+    static func runIfRequested(_ arguments: [String]) {
+        if arguments.contains("--physical-consent") {
+            askForConsent(control: arguments.contains("--control"))
+        }
+        guard arguments.contains("--physical-screen") else { return }
+        guard let flag = arguments.firstIndex(of: "--consent-file"), arguments.indices.contains(flag + 1) else {
+            FileHandle.standardError.write(Data("--physical-screen needs --consent-file <path>\n".utf8))
+            exit(64)
+        }
+        let session = PhysicalScreenSession(consentPath: arguments[flag + 1])
+        withExtendedLifetime(session) { session.run() }
+        exit(0)
+    }
+
+    /// Proof that the owner of this Mac is at it: the system's own Touch ID or
+    /// password sheet. A remote shell, an agent or a synthetic click cannot
+    /// answer it, and a Mac with no one signed in at its screen refuses.
+    private static func askForConsent(control: Bool) -> Never {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        let context = LAContext()
+        let done = ValueBox<(Bool, String?)>()
+        var unavailable: NSError?
+        if sessionLocked() {
+            done.set((false, "This Mac is locked."))
+        } else if context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &unavailable) {
+            let reason = control
+                ? "let your paired DAEX devices see and control this Mac's screen"
+                : "let your paired DAEX devices see this Mac's screen"
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, error in
+                done.set((ok, ok ? nil : error?.localizedDescription ?? "It was not confirmed."))
+            }
+        } else {
+            done.set((false, unavailable?.localizedDescription ?? "This Mac cannot confirm its owner."))
+        }
+        RunLoopPump.wait(until: { done.value != nil }, timeout: 120)
+        let (ok, message) = done.value ?? (false, "No one confirmed it in time.")
+        if !ok { context.invalidate() }
+        let answer: [String: JSONValue] = [
+            "physicalConsent": .int(protocolVersion),
+            "ok": .bool(ok),
+            "control": .bool(control),
+            "message": message.map { .string($0) } ?? .null,
+        ]
+        if let data = try? JSONEncoder().encode(JSONValue.object(answer)) {
+            FileHandle.standardOutput.write(data + Data([0x0A]))
+        }
+        exit(ok ? 0 : 1)
+    }
+
+    /// Locked, or another user is on the screen. No session at all counts too.
+    static func sessionLocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return true }
+        if (session["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true { return true }
+        return (session["kCGSSessionOnConsoleKey"] as? NSNumber)?.boolValue != true
+    }
+}
+
+final class PhysicalScreenSession: NSObject {
+    /// The key `RealInput` and the lease store file this session under.
+    private static let leaseKey = "physical-screen"
+    private static let checkInterval: TimeInterval = 0.5
+    /// How long a click on a covered window waits for it to come forward.
+    private static let raiseWait: TimeInterval = 0.6
+
+    private let consentPath: String
+    private let output = OutputWriter()
+    private let leases = InputLeaseStore()
+    private lazy var input = RealInput(leases: leases, log: log)
+    private lazy var notice = PhysicalScreenNotice { [weak self] in self?.stopPressed() }
+    private lazy var pipe = PhysicalRecordPipe(fileDescriptor: 3) { [weak self] in
+        DispatchQueue.main.async { self?.end("pipe_closed") }
+    }
+    private lazy var capture = PhysicalScreenCapture(
+        pipe: pipe,
+        log: log,
+        onStopped: { [weak self] message in
+            DispatchQueue.main.async { self?.end("capture_stopped", message: message) }
+        }
+    )
+
+    private var target: PhysicalScreenTarget?
+    private var targetName: String?
+    private var targetPid: pid_t?
+    private var frame = CGRect.zero
+    private var scale = 1.0
+    private var locked = false
+    private var viewer = "A paired device"
+    private var streaming = false
+    private var restarting = false
+    /// A drag, or text, is being posted: everything else waits its turn.
+    private var posting = false
+    private var ended = false
+    private var timer: Timer?
+    private var backstop: DispatchSourceTimer?
+    private var activity: NSObjectProtocol?
+
+    init(consentPath: String) {
+        self.consentPath = consentPath
+    }
+
+    func run() {
+        signal(SIGPIPE, SIG_IGN)
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), AXTimeouts.global)
+        readRequests()
+        application.run()
+    }
+
+    private func log(_ line: String) {
+        FileHandle.standardError.write(Data("[physical-screen] \(line)\n".utf8))
+    }
+
+    // MARK: Requests
+
+    private func readRequests() {
+        let thread = Thread { [weak self] in
+            while let line = readLine(strippingNewline: true) {
+                guard !line.isEmpty else { continue }
+                self?.performOnMain(#selector(PhysicalScreenSession.accept(_:)), line as NSString)
+            }
+            self?.performOnMain(#selector(PhysicalScreenSession.inputClosed), nil)
+            // The brain is gone. Nothing may keep sharing for it.
+            Thread.sleep(forTimeInterval: 2)
+            exit(0)
+        }
+        thread.name = "ade-desktop-driver.physical-stdin"
+        thread.start()
+    }
+
+    private func performOnMain(_ selector: Selector, _ argument: NSObject?) {
+        perform(selector, on: .main, with: argument, waitUntilDone: false, modes: [RunLoop.Mode.common.rawValue])
+    }
+
+    @objc private func inputClosed() { end("brain_closed") }
+
+    @objc private func accept(_ line: NSString) {
+        let text = line as String
+        guard case .request(let request) = try? DriverInputDecoder.decode(line: text) else {
+            if let id = DriverInputDecoder.requestId(inLine: text) {
+                output.write(.reply(.failure(id: id, code: DriverErrorCode.protocolError, message: "Malformed request.")))
+            }
+            return
+        }
+        do {
+            output.write(.reply(.success(id: request.id, result: try handle(request))))
+        } catch let error as DriverError {
+            output.write(.reply(.failure(id: request.id, error: error)))
+        } catch {
+            output.write(.reply(.failure(id: request.id, code: DriverErrorCode.internalError, message: error.localizedDescription)))
+        }
+    }
+
+    private func handle(_ request: DriverRequest) throws -> [String: JSONValue] {
+        switch request.op {
+        case "physical.hello":
+            return [
+                "protocol": .int(PhysicalScreenMode.protocolVersion),
+                "permissions": .object(Permissions.snapshot()),
+                "locked": .bool(PhysicalScreenMode.sessionLocked()),
+            ]
+        case "physical.targets":
+            try requireConsent()
+            try requireScreenRecording()
+            return listTargets()
+        case "physical.open":
+            return try open(request)
+        case "physical.status":
+            return try snapshot()
+        case "physical.notice":
+            if let name = request.string("viewer"), !name.isEmpty { viewer = String(name.prefix(64)) }
+            try showNotice()
+            return [:]
+        case "physical.stream.start":
+            try startStream()
+            return try snapshot()
+        case "physical.stream.stop":
+            streaming = false
+            capture.stop()
+            return [:]
+        case "physical.stream.keyframe":
+            capture.requestKeyframe()
+            return [:]
+        case "physical.stream.rate":
+            capture.setRate(fps: request.int("fps") ?? 30, bitrateKbps: request.int("bitrateKbps"))
+            return [:]
+        case "physical.lease.set":
+            let consent = try requireConsent()
+            guard consent.control else { throw notAllowed("This Mac only allows viewing.") }
+            guard target != nil else { throw gone() }
+            try requireAccessibility()
+            try requireUnlocked()
+            leases.set(InputLease(
+                laneId: Self.leaseKey,
+                holderId: try request.requireString("holderId"),
+                expiresAtMs: try request.requireDouble("expiresAtMs")
+            ))
+            return [:]
+        case "physical.lease.clear":
+            leases.clear(laneId: Self.leaseKey)
+            return [:]
+        case "physical.input":
+            return try post(request)
+        default:
+            throw DriverError(code: DriverErrorCode.unknownOp, message: "Unknown operation \(request.op).")
+        }
+    }
+
+    // MARK: Consent and state
+
+    private func notAllowed(_ message: String) -> DriverError {
+        DriverError(code: PhysicalScreenErrorCode.notAllowed, message: message)
+    }
+
+    private func gone() -> DriverError {
+        DriverError(code: PhysicalScreenErrorCode.targetGone, message: "That display or window is gone.")
+    }
+
+    @discardableResult
+    private func requireConsent() throws -> PhysicalScreenConsent {
+        guard !ended, let consent = PhysicalScreenConsent.read(path: consentPath) else {
+            throw notAllowed("Sharing this Mac's screen is off.")
+        }
+        return consent
+    }
+
+    private func requireScreenRecording() throws {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw DriverError(
+                code: PhysicalScreenErrorCode.permission,
+                message: "Allow Screen Recording for DAEX in System Settings on this Mac."
+            )
+        }
+    }
+
+    private func requireAccessibility() throws {
+        guard AXIsProcessTrustedWithOptions(nil) else {
+            throw DriverError(
+                code: PhysicalScreenErrorCode.permission,
+                message: "Allow Accessibility for DAEX in System Settings on this Mac."
+            )
+        }
+    }
+
+    private func requireUnlocked() throws {
+        guard !PhysicalScreenMode.sessionLocked() else {
+            throw DriverError(code: PhysicalScreenErrorCode.locked, message: "This Mac is locked. Unlock it at the Mac first.")
+        }
+    }
+
+    private func showNotice() throws {
+        let consent = try requireConsent()
+        let what: String
+        if case .window = target { what = "one window (\(targetName ?? "app"))" } else { what = "this screen" }
+        let verb = consent.control ? "can see and control" : "can see"
+        guard notice.show("DAEX: \(viewer) \(verb) \(what)") else {
+            throw DriverError(
+                code: PhysicalScreenErrorCode.noNotice,
+                message: "This Mac cannot show the sharing notice, so its screen is not shared."
+            )
+        }
+    }
+
+    /// The person at the Mac ended it: that also turns the permission off, or
+    /// the same device could start again at once.
+    private func stopPressed() {
+        try? FileManager.default.removeItem(atPath: consentPath)
+        end("stopped_at_mac")
+    }
+
+    private func end(_ reason: String, message: String? = nil) {
+        guard !ended else { return }
+        ended = true
+        leases.clear(laneId: Self.leaseKey)
+        capture.stop()
+        notice.close()
+        var fields: [String: JSONValue] = ["reason": .string(reason)]
+        if let message { fields["message"] = .string(message) }
+        output.write(.event(DriverEvent(event: "physical.ended", fields: fields)))
+        finishWhenIdle()
+    }
+
+    /// A drag in flight lifts its button first: its next step sees the lease
+    /// gone and releases.
+    private func finishWhenIdle() {
+        guard posting else { exit(0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.finishWhenIdle() }
+    }
+
+    private func startChecks() {
+        let timer = Timer(timeInterval: Self.checkInterval, repeats: true) { [weak self] _ in self?.check() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        // For a main thread stuck in a system call: a revoke still ends the process.
+        let backstop = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+        var misses = 0
+        let path = consentPath
+        backstop.schedule(deadline: .now() + 1, repeating: 1)
+        backstop.setEventHandler {
+            misses = PhysicalScreenConsent.read(path: path) == nil ? misses + 1 : 0
+            if misses >= 3 { _exit(0) }
+        }
+        backstop.resume()
+        self.backstop = backstop
+    }
+
+    private func check() {
+        guard !ended, let target else { return }
+        guard PhysicalScreenConsent.read(path: consentPath) != nil else { return end("revoked") }
+        guard let current = locate(target) else { return end("target_lost") }
+        // A display arriving or leaving moves the notice with it.
+        if (try? showNotice()) == nil { return end("notice_lost") }
+
+        let nowLocked = PhysicalScreenMode.sessionLocked()
+        let resized = abs(current.frame.width - frame.width) >= 1 || abs(current.frame.height - frame.height) >= 1
+            || current.scale != scale
+        let changed = resized || nowLocked != locked
+        if nowLocked { leases.clear(laneId: Self.leaseKey) }
+        frame = current.frame
+        scale = current.scale
+        locked = nowLocked
+        if resized, streaming, !restarting {
+            do { try startStream() } catch { return end("capture_stopped", message: describe(error)) }
+        }
+        if changed, !ended, let fields = try? snapshot() {
+            output.write(.event(DriverEvent(event: "physical.changed", fields: fields)))
+        }
+    }
+
+    private func describe(_ error: Error) -> String {
+        (error as? DriverError)?.message ?? error.localizedDescription
+    }
+
+    private func snapshot() throws -> [String: JSONValue] {
+        guard target != nil else { throw gone() }
+        return [
+            "width": .double(frame.width.rounded()),
+            "height": .double(frame.height.rounded()),
+            "scale": .double(scale),
+            "name": targetName.map { .string($0) } ?? .null,
+            "locked": .bool(locked),
+        ]
+    }
+
+    // MARK: Targets
+
+    private struct Located {
+        let frame: CGRect
+        let scale: Double
+        let pid: pid_t?
+        let name: String?
+    }
+
+    private struct WindowRow {
+        let id: UInt32
+        let pid: pid_t
+        let layer: Int
+        let alpha: Double
+        let frame: CGRect
+        let app: String?
+        let title: String?
+    }
+
+    private static func realDisplays() -> [CGDirectDisplayID] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).filter { id in
+            !VirtualDisplayIdentity.isADEDisplay(id)
+                // The copies in a mirror set show the same picture.
+                && CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay
+        }
+    }
+
+    private static func scale(of id: CGDirectDisplayID) -> Double {
+        guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else { return 1 }
+        return Double(mode.pixelWidth) / Double(mode.width)
+    }
+
+    private static func windowRows(_ options: CGWindowListOption, _ id: CGWindowID = kCGNullWindowID) -> [WindowRow] {
+        guard let list = CGWindowListCopyWindowInfo(options, id) as? [[String: Any]] else { return [] }
+        return list.compactMap { info in
+            guard let number = info[kCGWindowNumber as String] as? NSNumber,
+                  let pid = info[kCGWindowOwnerPID as String] as? NSNumber,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds)
+            else { return nil }
+            return WindowRow(
+                id: number.uint32Value,
+                pid: pid.int32Value,
+                layer: (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0,
+                alpha: (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1,
+                frame: frame,
+                app: info[kCGWindowOwnerName as String] as? String,
+                title: info[kCGWindowName as String] as? String
+            )
+        }
+    }
+
+    /// The real display a window is on. Nil on a lane's display, or on none.
+    private static func realDisplay(for frame: CGRect) -> CGDirectDisplayID? {
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        var ids = [CGDirectDisplayID](repeating: 0, count: 8)
+        var count: UInt32 = 0
+        CGGetDisplaysWithPoint(center, UInt32(ids.count), &ids, &count)
+        let under = ids.prefix(Int(count))
+        guard !under.contains(where: VirtualDisplayIdentity.isADEDisplay) else { return nil }
+        let real = realDisplays()
+        if let hit = under.first(where: real.contains) { return hit }
+        return real.first { CGDisplayBounds($0).intersects(frame) }
+    }
+
+    private func listTargets() -> [String: JSONValue] {
+        let names = Dictionary(
+            NSScreen.screens.compactMap { screen -> (UInt32, String)? in
+                (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                    .map { ($0.uint32Value, screen.localizedName) }
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let displays = Self.realDisplays().enumerated().map { index, id -> JSONValue in
+            let bounds = CGDisplayBounds(id)
+            return .object([
+                "id": .int(Int(id)),
+                "name": .string(names[id] ?? "Display \(index + 1)"),
+                "width": .double(bounds.width),
+                "height": .double(bounds.height),
+                "scale": .double(Self.scale(of: id)),
+                "primary": .bool(CGDisplayIsMain(id) != 0),
+            ])
+        }
+        let windows = Self.windowRows([.optionOnScreenOnly, .excludeDesktopElements])
+            .filter(isShareable)
+            .prefix(200)
+            .compactMap { row -> JSONValue? in
+                guard let display = Self.realDisplay(for: row.frame) else { return nil }
+                return .object([
+                    "id": .int(Int(row.id)),
+                    "appName": row.app.map { .string($0) } ?? .null,
+                    "title": row.title.flatMap { $0.isEmpty ? nil : .string($0) } ?? .null,
+                    "width": .double(row.frame.width),
+                    "height": .double(row.frame.height),
+                    "displayId": .int(Int(display)),
+                ])
+            }
+        return ["displays": .array(displays), "windows": .array(Array(windows))]
+    }
+
+    /// An ordinary app window of a size a person would pick.
+    private func isShareable(_ row: WindowRow) -> Bool {
+        row.layer == 0 && row.alpha > 0 && row.pid != getpid() && row.frame.width >= 100 && row.frame.height >= 60
+    }
+
+    private func locate(_ target: PhysicalScreenTarget) -> Located? {
+        switch target {
+        case .display(let id):
+            guard Self.realDisplays().contains(id) else { return nil }
+            let bounds = CGDisplayBounds(id)
+            guard bounds.width >= 1, bounds.height >= 1 else { return nil }
+            let name = NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+            }?.localizedName
+            return Located(frame: bounds, scale: Self.scale(of: id), pid: nil, name: name ?? targetName ?? "Display")
+        case .window(let id):
+            guard let row = Self.windowRows(.optionIncludingWindow, id).first(where: { $0.id == id }),
+                  isShareable(row), targetPid == nil || targetPid == row.pid,
+                  let display = Self.realDisplay(for: row.frame)
+            else { return nil }
+            let title = row.title.flatMap { $0.isEmpty ? nil : $0 }
+            return Located(
+                frame: row.frame,
+                scale: Self.scale(of: display),
+                pid: row.pid,
+                name: [row.app, title].compactMap { $0 }.joined(separator: " · ")
+            )
+        }
+    }
+
+    // MARK: Open and stream
+
+    private func open(_ request: DriverRequest) throws -> [String: JSONValue] {
+        try requireConsent()
+        try requireScreenRecording()
+        try requireUnlocked()
+        guard target == nil else {
+            throw DriverError(code: PhysicalScreenErrorCode.busy, message: "This helper already shares something.")
+        }
+        guard let wanted = PhysicalScreenTarget.parse(request.object("target")) else {
+            throw DriverError(code: DriverErrorCode.invalidArgument, message: "target needs a type and an id.")
+        }
+        guard let located = locate(wanted) else { throw gone() }
+        if let name = request.string("viewer"), !name.isEmpty { viewer = String(name.prefix(64)) }
+        target = wanted
+        targetName = located.name
+        targetPid = located.pid
+        frame = located.frame
+        scale = located.scale
+        do {
+            try showNotice()
+        } catch {
+            target = nil
+            throw error
+        }
+        // A person is watching from elsewhere, so the display stays awake. This
+        // does not unlock anything.
+        activity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleDisplaySleepDisabled, .idleSystemSleepDisabled, .userInitiated],
+            reason: "Sharing this screen with a paired device"
+        )
+        startChecks()
+        return try snapshot()
+    }
+
+    private func startStream() throws {
+        try requireConsent()
+        guard let target else { throw gone() }
+        guard !restarting else {
+            throw DriverError(code: PhysicalScreenErrorCode.busy, message: "The picture is already starting.")
+        }
+        try showNotice()
+        restarting = true
+        streaming = true
+        defer { restarting = false }
+        do {
+            try capture.start(target: target, frame: frame, scale: scale)
+        } catch {
+            streaming = false
+            throw error
+        }
+        // Stopped, or revoked, while ScreenCaptureKit was starting.
+        if ended || !streaming { capture.stop() }
+    }
+
+    // MARK: Input
+
+    private func post(_ request: DriverRequest) throws -> [String: JSONValue] {
+        let holderId = request.string("holderId")
+        let kind = try request.requireString("kind")
+        if kind == "releaseInput" {
+            try input.releaseInput(laneId: Self.leaseKey, holderId: holderId, button: request.string("button"), home: nil)
+            return [:]
+        }
+        guard try requireConsent().control else { throw notAllowed("This Mac only allows viewing.") }
+        try requireAccessibility()
+        try requireUnlocked()
+        try input.authorize(laneId: Self.leaseKey, holderId: holderId)
+        guard !posting else {
+            throw DriverError(code: PhysicalScreenErrorCode.busy, message: "The last action is still running.")
+        }
+        guard let target, let located = locate(target) else { throw gone() }
+        frame = located.frame
+        posting = true
+        defer { posting = false }
+
+        switch kind {
+        case "move":
+            let point = try globalPoint(request.fields)
+            try requirePointer(at: point, raise: false)
+            try input.move(laneId: Self.leaseKey, holderId: holderId, to: point)
+        case "click":
+            let point = try globalPoint(request.fields)
+            try requirePointer(at: point, raise: true)
+            try input.click(
+                laneId: Self.leaseKey, holderId: holderId, at: point,
+                button: request.string("button") == "right" ? "right" : "left",
+                count: request.int("count") == 2 ? 2 : 1
+            )
+        case "scroll":
+            let point = try globalPoint(request.fields)
+            try requirePointer(at: point, raise: false)
+            try input.scroll(
+                laneId: Self.leaseKey, holderId: holderId, at: point,
+                direction: try request.requireString("direction"), amount: request.int("amount") ?? 3
+            )
+        case "drag":
+            let from = try globalPoint(request.object("from") ?? [:])
+            let to = try globalPoint(request.object("to") ?? [:])
+            try requirePointer(at: from, raise: true)
+            // The drop must reach the target too, not a window in front of it.
+            try requirePointer(at: to, raise: false)
+            let bounds = frame
+            try input.drag(
+                laneId: Self.leaseKey, holderId: holderId, from: from, to: to,
+                durationMs: max(0, min(5000, request.int("durationMs") ?? 250)),
+                // The consent again at every step, and the bounds the drag began with.
+                verify: { [weak self] point in
+                    guard let self, !self.ended else { return DriverError(code: PhysicalScreenErrorCode.notAllowed, message: "Sharing ended.") }
+                    if PhysicalScreenConsent.read(path: self.consentPath)?.control != true {
+                        return self.notAllowed("Control of this Mac was turned off.")
+                    }
+                    return bounds.contains(point) ? nil : self.covered()
+                }
+            )
+        case "press":
+            try requireFocus()
+            try input.key(
+                laneId: Self.leaseKey, holderId: holderId,
+                key: try request.requireString("key"), modifiers: request.stringArray("modifiers") ?? [],
+                targetPid: keyPid()
+            )
+        case "type":
+            let text = Array(try request.requireString("text"))
+            // In short runs, so a focus that moves away stops the rest.
+            for start in stride(from: 0, to: text.count, by: 32) {
+                if start > 0 { RunLoopPump.wait(until: { false }, timeout: 0.01) }
+                guard !ended, try requireConsent().control else { throw notAllowed("Control of this Mac was turned off.") }
+                try requireFocus()
+                try input.text(
+                    laneId: Self.leaseKey, holderId: holderId,
+                    text: String(text[start..<min(start + 32, text.count)]), targetPid: keyPid()
+                )
+            }
+            if request.bool("submit") == true {
+                try requireFocus()
+                try input.key(laneId: Self.leaseKey, holderId: holderId, key: "return", modifiers: [], targetPid: keyPid())
+            }
+        default:
+            throw DriverError(code: DriverErrorCode.invalidArgument, message: "Unknown input \(kind).")
+        }
+        return [:]
+    }
+
+    private func covered() -> DriverError {
+        DriverError(
+            code: PhysicalScreenErrorCode.covered,
+            message: "Something else is in front there, or the keyboard is in another place. Nothing was sent."
+        )
+    }
+
+    private func globalPoint(_ fields: [String: JSONValue]) throws -> CGPoint {
+        guard let x = fields["x"]?.doubleValue, let y = fields["y"]?.doubleValue,
+              let point = PhysicalInputGate.globalPoint(x: x, y: y, in: frame)
+        else {
+            throw DriverError(code: PhysicalScreenErrorCode.outside, message: "That point is outside the shared screen.")
+        }
+        return point
+    }
+
+    /// Keys for one window go to its app only, past no global shortcut.
+    private func keyPid() -> pid_t? {
+        if case .window = target { return targetPid }
+        return nil
+    }
+
+    private func requirePointer(at point: CGPoint, raise: Bool) throws {
+        if pointerAllowed(at: point) { return }
+        if raise, case .window(let id) = target, let pid = targetPid, raiseWindow(id, pid: pid) {
+            RunLoopPump.wait(until: { self.ended || self.pointerAllowed(at: point) }, timeout: Self.raiseWait)
+            // The wait served other requests: everything is checked again.
+            if !ended, try requireConsent().control, pointerAllowed(at: point) { return }
+        }
+        throw covered()
+    }
+
+    private func pointerAllowed(at point: CGPoint) -> Bool {
+        guard let target else { return false }
+        return PhysicalInputGate.allowsPointer(
+            target: target, hit: hit(at: point), targetPid: targetPid, attached: attachedWindows(), ownPid: getpid()
+        )
+    }
+
+    /// The window server's answer to "what would a click here hit".
+    private func hit(at point: CGPoint) -> PhysicalInputGate.Hit? {
+        let primary = CGDisplayBounds(CGMainDisplayID())
+        let number = NSWindow.windowNumber(
+            at: NSPoint(x: point.x, y: primary.height - point.y),
+            belowWindowWithWindowNumber: 0
+        )
+        guard number > 0, let id = UInt32(exactly: number),
+              let row = Self.windowRows(.optionIncludingWindow, id).first(where: { $0.id == id })
+        else { return nil }
+        return .init(windowId: id, pid: row.pid, layer: row.layer)
+    }
+
+    private func axWindow(_ id: CGWindowID, pid: pid_t) -> AXUIElement? {
+        elements(AXUIElementCreateApplication(pid), kAXWindowsAttribute).first { AXWindowBridge.windowId(of: $0) == id }
+    }
+
+    private func elements(_ element: AXUIElement, _ attribute: String) -> [AXUIElement] {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return [] }
+        return value as? [AXUIElement] ?? []
+    }
+
+    /// The target window's sheets.
+    private func attachedWindows() -> Set<UInt32> {
+        guard case .window(let id) = target, let pid = targetPid, let window = axWindow(id, pid: pid) else { return [] }
+        return Set(elements(window, kAXChildrenAttribute).compactMap { child in
+            var role: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &role) == .success,
+                  role as? String == kAXSheetRole
+            else { return nil }
+            return AXWindowBridge.windowId(of: child)
+        })
+    }
+
+    private func raiseWindow(_ id: CGWindowID, pid: pid_t) -> Bool {
+        guard let window = axWindow(id, pid: pid), let app = NSRunningApplication(processIdentifier: pid) else { return false }
+        app.activate()
+        return AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success
+    }
+
+    private func requireFocus() throws {
+        guard let target else { throw gone() }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        var focusedId: CGWindowID?
+        var focusedFrame: CGRect?
+        if let frontmost {
+            var value: CFTypeRef?
+            let app = AXUIElementCreateApplication(frontmost)
+            if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+               let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+                focusedId = AXWindowBridge.windowId(of: value as! AXUIElement)
+                focusedFrame = focusedId.flatMap { id in
+                    Self.windowRows(.optionIncludingWindow, id).first { $0.id == id }?.frame
+                }
+            }
+        }
+        guard PhysicalInputGate.allowsKeys(
+            target: target, frontmostPid: frontmost, focusedWindowId: focusedId, focusedFrame: focusedFrame,
+            targetPid: targetPid, attached: attachedWindows(), targetFrame: frame,
+            // A lane's display counts: a key must not reach it.
+            displayCount: onlineDisplayCount()
+        ) else { throw covered() }
+    }
+
+    private func onlineDisplayCount() -> Int {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success else { return 2 }
+        return Int(count)
+    }
+}

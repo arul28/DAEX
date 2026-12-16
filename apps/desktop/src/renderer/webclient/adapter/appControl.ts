@@ -263,7 +263,7 @@ export function createAppControlNamespace(infra: AdapterInfra): AppControlWebApi
     try {
       const result = await commands.call(
         "appControl.streamSubscribe",
-        { laneId, subscriptionId: id, viewerLabel: "Web viewer" },
+        { laneId, subscriptionId: id, viewerLabel: "Web viewer", acknowledgements: true },
         mutation,
       );
       registered = Boolean(result);
@@ -359,7 +359,7 @@ export function createAppControlNamespace(infra: AdapterInfra): AppControlWebApi
     const current = subscriptions.get(frame.laneId);
     // Frames can land before the subscribe's own answer: the id is ours either way.
     if (!current || frame.subscriptionId !== current.id) return;
-    const { subscriptionId: _subscriptionId, seq: _seq, laneId, ...screencastFrame } = frame;
+    const { subscriptionId: _subscriptionId, seq: _seq, ackId: _ackId, laneId, ...screencastFrame } = frame;
     const next = { ...screencastFrame, laneId } as AppControlScreencastFrame;
     keepLatestFrame(laneId, next);
     emit({ type: "frame", laneId, frame: next } as AppControlEventPayload);
@@ -448,6 +448,7 @@ export function createAppControlNamespace(infra: AdapterInfra): AppControlWebApi
       commands.call(
         "appControl.streamSubscribe",
         {
+          acknowledgements: true,
           laneId: args.laneId,
           subscriptionId: args.subscriptionId,
           ...(args.viewerLabel ? { viewerLabel: args.viewerLabel } : {}),

@@ -1,0 +1,83 @@
+# Machine Desktop
+
+The owner's paired phone or browser opens a desktop on a machine, with no
+project or lane. Wire: `machineDesktop.*` sync commands. Types:
+`apps/desktop/src/shared/types/machineDesktop.ts`. Host:
+`apps/ade-cli/src/services/machineDesktop/`.
+
+| Kind | What it shows | Backend |
+|---|---|---|
+| `private` | A new desktop that only this session uses | A machine-scoped copy of the lane-screen seat (`machineDesktopSeat.ts`) |
+| `physical` | One real display, or one app window, of a Mac | Its own helper process (`machineDesktopPhysical.ts`) |
+
+The two kinds share the caller check, the session list and the lease rules in
+`machineDesktopHost.ts`. They share no process, stream or display. Lanes, agents
+and lane-share guests reach neither.
+
+## The computer's own screen
+
+### Permission
+
+A person at the Mac turns it on:
+
+```bash
+daex machines share-screen on                # view only, until turned off
+daex machines share-screen on --control      # view and control
+daex machines share-screen on --for 8h       # ends by itself
+daex machines share-screen                   # status
+daex machines share-screen off               # off, and ends a live session
+```
+
+- `on` shows the system's Touch ID or password sheet (`ade-desktop-driver
+  --physical-consent`). It refuses in an agent's chat and with `--machine`.
+- The permission is `<ADE home>/machine-desktop/physical-screen.json`, owner
+  only. A record that is incomplete, damaged or expired counts as off.
+- No sync command, RPC action or agent API writes it.
+- It does not defend against other software that already runs as the same user.
+  Such software can write the file.
+
+macOS grants (Screen Recording, Accessibility) are separate. The host reads them
+and reports what is missing. It never asks for them on behalf of a remote device.
+
+### While it is shared
+
+- A notice with **Stop sharing** is on every real display from before the first
+  frame to the end. If it cannot show, nothing is shared. Stop also turns the
+  permission off.
+- The host reads the permission at each call and once a second. The helper reads
+  it before each input and twice a second, and exits when it is gone. A second
+  timer ends the helper when its main thread is stuck.
+- The helper captures only while someone watches. Frames leave on an inherited
+  pipe, not on a loopback port that another program could read.
+- The session ends when the display is unplugged, the window closes, nobody
+  watches for 2 minutes, or the brain stops.
+
+### Input
+
+Input needs the permission for control, the caller's own lease, and an unlocked
+Mac. The helper checks each event against the one selected target
+(`PhysicalScreenPolicy.swift`):
+
+- A point is local to the target, and must be on it.
+- For a window, a click must hit that window, its sheet or its app's menu. A
+  click on a covered window brings it forward first. Keys go to its app only, and
+  only while that window has the keyboard focus.
+- For a display, keys go only while the focused window is on that display.
+- The notice takes no remote input.
+
+Anything else answers `MACHINE_DESKTOP_TARGET_COVERED`, and nothing is sent.
+
+DAEX's own virtual displays, and the windows on them, are never a target.
+
+### Platforms
+
+macOS only. Windows and Linux answer `MACHINE_DESKTOP_PHYSICAL_UNSUPPORTED`. A
+Mac helper from before this mode is refused at its first reply.
+
+## Tests
+
+- `machineDesktopHost.test.ts`: callers, private seats, leases.
+- `machineDesktopPhysical.test.ts`: permission, revoke, input limits, streams.
+- `PhysicalScreenPolicyTests.swift`: the helper's own gates.
+
+No test lists or captures a real screen. Check a real share by hand on a Mac.

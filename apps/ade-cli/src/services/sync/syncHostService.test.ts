@@ -6344,6 +6344,11 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.input",
         // A tap or a key into the lane's app drives it.
         "appControl.input",
+        // Switching its window, reloading or resizing it, and reading its logs.
+        "appControl.switchWindow",
+        "appControl.reload",
+        "appControl.resizeWindow",
+        "appControl.logs",
         // Closing a browser tab changes the desktop: the owner's phone only.
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
@@ -6474,6 +6479,11 @@ describe("CTO-gated Linear sync commands", () => {
         "macDesktop.input",
         // A tap or a key into the lane's app drives it.
         "appControl.input",
+        // Switching its window, reloading or resizing it, and reading its logs.
+        "appControl.switchWindow",
+        "appControl.reload",
+        "appControl.resizeWindow",
+        "appControl.logs",
         "workTools.closeBrowserTab",
         // Take over / hand back pause and resume an agent: the owner's, never a viewer's.
         "workTools.takeOver",
@@ -9364,6 +9374,163 @@ describe("sync host reliability guards", () => {
       await waitForEnvelope(ownerPeer.envelopes, "command_result", "slow-cmd");
       expect(receivedAcks).toEqual([{ subscriptionId: "sub-fast", ackId: 42 }]);
       // ACK envelopes never invoked remoteCommandExecutor.execute.
+      expect(execute).toHaveBeenCalledTimes(2);
+      ownerPeer.ws.close();
+      await vi.waitFor(() => expect(releaseConnection).toHaveBeenCalledWith(streamConnection));
+      expect(releaseConnection).toHaveBeenCalledTimes(1);
+    } finally {
+      resumeRestore();
+      releaseBlockedCommand();
+      ownerPeer?.ws.close();
+      otherPeer?.ws.close();
+      await host.dispose();
+      await listener.close();
+      cleanup();
+    }
+  });
+
+  it("routes appControl.streamAck across project handoff without blocking behind commands or leaking across peers", async () => {
+    const { projectRoot, cleanup } = createTempProjectRoot();
+    const receivedAcks: Array<{ subscriptionId: string; ackId: number }> = [];
+    let releaseBlockedCommand!: () => void;
+    const blockedCommand = new Promise<void>((resolve) => {
+      releaseBlockedCommand = resolve;
+    });
+    let streamConnection: string | undefined;
+    const unregisters: Array<() => void> = [];
+    const execute = vi.fn(async (payload: { action?: string }, context?: { appControlStream?: { connectionId: string; registerAckHandler?: (subId: string, handler: (ackId: number) => boolean) => () => void } }) => {
+      if (payload.action === "lanes.list") {
+        await blockedCommand;
+        return [];
+      }
+      if (payload.action === "appControl.streamSubscribe") {
+        streamConnection = context?.appControlStream?.connectionId;
+        const unregister = context?.appControlStream?.registerAckHandler?.("app-sub-fast", (ackId) => {
+          receivedAcks.push({ subscriptionId: "app-sub-fast", ackId });
+          return true;
+        });
+        if (unregister) unregisters.push(unregister);
+        return { ok: true, laneId: "lane-1", maxFps: 10, session: null, width: 1280, height: 800 };
+      }
+      return { ok: true };
+    });
+    const listener = createSharedSyncListener({ bindHost: "127.0.0.1" });
+    const releaseConnection = vi.fn();
+    const chatPath = path.join(projectRoot, "personal.chat.jsonl");
+    fs.writeFileSync(chatPath, "", "utf8");
+    let resumeRestore!: () => void;
+    const restore = new Promise<void>((resolve) => { resumeRestore = resolve; });
+    let restoring = false;
+    const makeHost = (projectId: string) => createReliabilityHost(projectRoot, {
+      projectId,
+      sharedListener: listener,
+      personalChatScope: {
+        call: vi.fn(),
+        streamEvents: vi.fn(),
+        transcriptPath: async () => {
+          if (projectId === "project-3") {
+            restoring = true;
+            await restore;
+          }
+          return chatPath;
+        },
+        isTurnActive: async () => false,
+      },
+      messageTimeoutMs: 5_000,
+      appControlSyncStream: {
+        getStatus: vi.fn(),
+        inspectPoint: vi.fn(),
+        input: vi.fn(),
+        windows: vi.fn(),
+        switchWindow: vi.fn(),
+        reload: vi.fn(),
+        resizeWindow: vi.fn(),
+        logs: vi.fn(),
+        subscribe: vi.fn(),
+        unsubscribe: vi.fn(() => ({ ok: true as const })),
+        acknowledge: vi.fn(() => false),
+        releaseConnection,
+        subscriptionCount: vi.fn(() => 0),
+        dispose: vi.fn(),
+      },
+      remoteCommandExecutor: { execute },
+    });
+    let host = makeHost("project-1");
+    let ownerPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    let otherPeer: Awaited<ReturnType<typeof connectPeer>> | null = null;
+    try {
+      const port = await host.waitUntilListening();
+      otherPeer = await connectPeer(port, host.getBootstrapToken(), "ios-app-ack-other");
+      otherPeer.ws.send(encodeSyncEnvelope({
+        type: "chat_subscribe", requestId: "hold-app", payload: { sessionId: "personal-chat", chatScope: "personal" },
+      }));
+      await waitForEnvelope(otherPeer.envelopes, "chat_subscribe", "hold-app");
+      ownerPeer = await connectPeer(port, host.getBootstrapToken(), "ios-app-ack-owner");
+
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "app-sub-1",
+        projectId: "project-2",
+        payload: {
+          commandId: "app-sub-1",
+          action: "appControl.streamSubscribe",
+          projectId: "project-2",
+          args: { laneId: "lane-1", subscriptionId: "app-sub-fast", acknowledgements: true },
+        },
+      }));
+      await waitForEnvelope(ownerPeer.envelopes, "command_result", "app-sub-1");
+      expect(unregisters).toHaveLength(1);
+
+      await host.dispose();
+      host = makeHost("project-3");
+      await vi.waitFor(() => expect(restoring).toBe(true));
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "appControl.streamAck",
+        payload: { subscriptionId: "app-sub-fast", ackId: 11 },
+      }));
+      const pong = new Promise<void>((resolve) => ownerPeer!.ws.once("pong", () => resolve()));
+      ownerPeer.ws.ping();
+      await pong;
+      resumeRestore();
+      expect(await host.waitUntilListening()).toBe(port);
+      await vi.waitFor(() => expect(receivedAcks).toEqual([{ subscriptionId: "app-sub-fast", ackId: 11 }]));
+      receivedAcks.length = 0;
+      await vi.waitFor(() => expect(host.getPeerStates()).toHaveLength(2));
+      expect(releaseConnection).not.toHaveBeenCalled();
+
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "command",
+        requestId: "slow-app-cmd",
+        projectId: "project-2",
+        payload: { commandId: "slow-app-cmd", action: "lanes.list", projectId: "project-2", args: {} },
+      }));
+      await waitForEnvelope(ownerPeer.envelopes, "command_ack", "slow-app-cmd");
+
+      // Another peer cannot spoof ACKs; invalid ackIds are ignored; valid ack arrives unblocked.
+      otherPeer.ws.send(encodeSyncEnvelope({
+        type: "appControl.streamAck",
+        payload: { subscriptionId: "app-sub-fast", ackId: 1 },
+      }));
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "appControl.streamAck",
+        payload: { subscriptionId: "app-sub-fast", ackId: 0 },
+      }));
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "appControl.streamAck",
+        payload: { subscriptionId: "app-sub-fast", ackId: 12 },
+      }));
+
+      await vi.waitFor(() => {
+        expect(receivedAcks).toEqual([{ subscriptionId: "app-sub-fast", ackId: 12 }]);
+      });
+      unregisters[0]!();
+      ownerPeer.ws.send(encodeSyncEnvelope({
+        type: "appControl.streamAck",
+        payload: { subscriptionId: "app-sub-fast", ackId: 13 },
+      }));
+      releaseBlockedCommand();
+      await waitForEnvelope(ownerPeer.envelopes, "command_result", "slow-app-cmd");
+      expect(receivedAcks).toEqual([{ subscriptionId: "app-sub-fast", ackId: 12 }]);
       expect(execute).toHaveBeenCalledTimes(2);
       ownerPeer.ws.close();
       await vi.waitFor(() => expect(releaseConnection).toHaveBeenCalledWith(streamConnection));

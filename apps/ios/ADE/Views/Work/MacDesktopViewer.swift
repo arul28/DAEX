@@ -957,7 +957,7 @@ private struct MacDesktopViewerReconnectRow: View {
 }
 
 /// The status card over the picture: connecting, stopped, or failed.
-private struct MacDesktopViewerStatusOverlay: View {
+struct MacDesktopViewerStatusOverlay: View {
   @ObservedObject var session: MacDesktopLiveSession
   let hostError: String?
   let onReconnect: () -> Void

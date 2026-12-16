@@ -510,6 +510,36 @@ describe("iosSimulatorService shutdown contract", () => {
 
 describe("iosSimulatorService Simulator.app launch visibility", () => {
 
+  it("releases both contacts on the original device before replacing a live pinch", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    const helper = fakeSimHelper();
+    const restoreHelper = __testSetIosSimulatorHelperFactory(() => helper.client);
+    const service = createIosSimulatorService({ projectRoot: os.tmpdir(), logger: noopLogger });
+    try {
+      const first = { laneId: "pinch", deviceUdid: "device-1", x: 20, y: 40 };
+      await service.touch({ ...first, phase: "begin" });
+      await service.touch({ ...first, phase: "move", second: { x: 50, y: 52 } });
+      await service.touch({ ...first, phase: "move", second: { x: 85, y: 70 } });
+      const next = { ...first, deviceUdid: "device-2" };
+      await service.touch({ ...next, phase: "begin" });
+      await service.touch({ ...next, phase: "end" });
+      const contacts = helper.sent.filter(entry => entry.type === "touch" || entry.type === "multi-touch");
+      expect(contacts.map(entry => [entry.type, entry.phase, entry.udid])).toEqual([
+        ["touch", "begin", "device-1"],
+        ["multi-touch", "move", "device-1"],
+        ["multi-touch", "move", "device-1"],
+        ["multi-touch", "end", "device-1"],
+        ["touch", "begin", "device-2"],
+        ["touch", "end", "device-2"],
+      ]);
+      expect(contacts[3]).toMatchObject({ x1: 20, y1: 40, x2: 85, y2: 70, space: "frame" });
+    } finally {
+      service.dispose();
+      restoreHelper();
+      platformSpy.mockRestore();
+    }
+  });
+
   it("hands the stream address out on start and redacts it from every status read", async () => {
     // `getStreamStatus` is on the action allowlist with no ownership guard, so
     // `ade actions run ios_simulator.getStreamStatus --json` prints whatever it

@@ -567,8 +567,14 @@ struct MacDesktopTakeoverStage: View {
     input.display = geometry
     input.speedMultiplier = speed.multiplier
     input.zoomScale = zoom.scale
+    let machineDesktop = lease.machineDesktop
     input.configure(laneId: laneId, holder: lease) { lane, call in
-      try await SyncMenuSafePublisher.shared.service.macDesktopInput(laneId: lane, call: call)
+      let service = SyncMenuSafePublisher.shared.service
+      if let machineDesktop {
+        try await machineDesktop.input(call, using: service)
+      } else {
+        try await service.macDesktopInput(laneId: lane, call: call)
+      }
     }
     input.onPointerMoved = { [weak input] point in
       guard let input, let display = input.display else { return }

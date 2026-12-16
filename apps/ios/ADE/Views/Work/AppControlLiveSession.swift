@@ -1,0 +1,440 @@
+import Combine
+import CryptoKit
+import SwiftUI
+import UIKit
+
+/// The computer refuses a stream subscription id over 128 characters
+/// (`appControl.streamSubscribe`, `macDesktop.streamSubscribe`).
+let workLiveStreamSubscriptionIdMaxLength = 128
+
+/// This phone's id for one live stream (App Control, Mac Desktop) of one lane.
+/// The readable `ios-<device>-<kind>-<lane>` when it fits; a lane id that
+/// makes it too long (a lane on another machine) gets a fixed-length hash of
+/// it instead. Either way it is the same for a subscribe and its unsubscribe,
+/// and differs per device, kind and lane.
+func workLiveStreamSubscriptionId(deviceId: String, kind: String, laneId: String) -> String {
+  let readable = "ios-\(deviceId)-\(kind)-\(laneId)"
+  guard readable.count > workLiveStreamSubscriptionIdMaxLength else { return readable }
+  let digest = SHA256.hash(data: Data(readable.utf8)).map { String(format: "%02x", $0) }.joined()
+  return "ios-\(kind)-\(digest)"
+}
+
+// MARK: - Frames
+
+/// One decoded App Control frame. The host sends JPEG screencast frames, each
+/// a whole picture, so there is no decoder state: the newest frame wins.
+struct AppControlStreamFrame {
+  var subscriptionId: String
+  var seq: Int
+  var sessionId: String?
+  var width: Int
+  var height: Int
+  var image: UIImage
+  /// What turns a point on this frame into a CSS viewport point for the host's
+  /// hit-test. Present from a host that sends the frame's own geometry.
+  var scaleX: Double?
+  var viewportWidth: Double?
+  var viewportHeight: Double?
+
+  /// Ceiling on one frame's bytes. The host caps the screencast at 1600×1000
+  /// JPEG, which lands far under this; the cap bounds a malformed payload.
+  static let maxBytes = 8 * 1024 * 1024
+
+  /// Base64 to a display-ready image. Runs off the main actor.
+  static func decode(_ envelope: AppControlStreamFrameEnvelope) -> AppControlStreamFrame? {
+    guard envelope.base64Data.utf8.count <= maxBytes * 4 / 3 + 4,
+          let data = Data(base64Encoded: envelope.base64Data),
+          let image = UIImage(data: data)
+    else { return nil }
+    return AppControlStreamFrame(
+      subscriptionId: envelope.subscriptionId,
+      seq: envelope.seq,
+      sessionId: envelope.sessionId,
+      width: envelope.width > 0 ? envelope.width : Int(image.size.width * image.scale),
+      height: envelope.height > 0 ? envelope.height : Int(image.size.height * image.scale),
+      image: image.preparingForDisplay() ?? image,
+      scaleX: envelope.scaleX,
+      viewportWidth: envelope.viewportWidth,
+      viewportHeight: envelope.viewportHeight
+    )
+  }
+}
+
+// MARK: - Session
+
+/// One lane's App Control subscription. Frames arrive through
+/// `SyncService.registerAppControlStream`; when to start and stop is the
+/// view's decision (on screen, foreground, connected, app attached).
+@MainActor
+final class AppControlLiveSession: ObservableObject {
+  enum Phase: Equatable {
+    case idle
+    case connecting
+    /// Subscribed, no frame yet. The app may simply not have repainted.
+    case waitingForFrame
+    case live
+    case ended(reason: String, message: String?)
+    case failed(String)
+  }
+
+  let laneId: String
+  let subscriptionId: String
+  let viewerLabel: String?
+
+  @Published private(set) var phase: Phase = .idle
+  @Published private(set) var image: UIImage?
+  @Published private(set) var pictureWidth: Int?
+  @Published private(set) var pictureHeight: Int?
+  /// The last frame's own geometry, kept with the picture so a frozen inspect
+  /// view can turn a tap back into a CSS viewport point. Nil from older hosts.
+  @Published private(set) var frameScaleX: Double?
+  @Published private(set) var frameViewportWidth: Double?
+  @Published private(set) var frameViewportHeight: Double?
+  /// What this host's input takes beyond tap, scroll, text and plain keys,
+  /// from the subscribe reply. Nil from an older host, which then gets only
+  /// those.
+  @Published private(set) var controlCapabilities: AppControlControlCapabilities?
+
+  /// The picture on screen, as the host knows it. Nil until this subscription
+  /// shows one, so input never names a picture from before a restart.
+  private(set) var shownFrame: AppControlFrameRef?
+
+  private var lastSeq = -1
+  private var isStarting = false
+  /// Bumped by every stop so a subscribe in flight cannot land on a session
+  /// that was torn down while it waited.
+  private var generation = 0
+
+  init(laneId: String, subscriptionId: String, viewerLabel: String?) {
+    self.laneId = laneId
+    self.subscriptionId = subscriptionId
+    self.viewerLabel = viewerLabel
+  }
+
+  /// The picture's shape. A desktop app window is usually wider than tall, so
+  /// 16:10 stands in until the first frame says otherwise.
+  var aspectRatio: CGFloat {
+    guard let width = pictureWidth, let height = pictureHeight, width > 0, height > 0 else {
+      return 16.0 / 10.0
+    }
+    return CGFloat(width) / CGFloat(height)
+  }
+
+  var hasFrame: Bool { image != nil }
+
+  func start(using service: SyncService) async {
+    guard !isStarting else { return }
+    isStarting = true
+    defer { isStarting = false }
+    generation += 1
+    let token = generation
+    lastSeq = -1
+    shownFrame = nil
+    if image == nil { phase = .connecting }
+    do {
+      let reply = try await service.appControlStreamSubscribe(
+        laneId: laneId,
+        subscriptionId: subscriptionId,
+        viewerLabel: viewerLabel
+      )
+      guard token == generation else {
+        // Stopped while the subscribe was in flight. The unsubscribe sent then
+        // reached the host before this subscription existed there, so it
+        // would stream to nobody. Release it, unless a newer view already
+        // registered the same id and now shares it.
+        if !service.isAppControlStreamRegistered(subscriptionId: subscriptionId),
+           service.connectionState == .connected {
+          let id = subscriptionId
+          Task { try? await service.appControlStreamUnsubscribe(subscriptionId: id) }
+        }
+        return
+      }
+      if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+        pictureWidth = width
+        pictureHeight = height
+      }
+      controlCapabilities = reply.control
+      if phase != .live { phase = .waitingForFrame }
+    } catch {
+      guard token == generation else { return }
+      phase = .failed(Self.message(for: error))
+    }
+  }
+
+  /// Safe to call twice and before a start completed.
+  func stop(using service: SyncService) {
+    generation += 1
+    isStarting = false
+    service.unregisterAppControlStream(subscriptionId: subscriptionId)
+    if service.connectionState == .connected, service.supportsAppControlStream {
+      let id = subscriptionId
+      Task { try? await service.appControlStreamUnsubscribe(subscriptionId: id) }
+    }
+    phase = .idle
+    image = nil
+    lastSeq = -1
+    shownFrame = nil
+  }
+
+  func consume(_ frame: AppControlStreamFrame) {
+    // Decodes finish out of order; an older frame never replaces a newer one.
+    guard frame.subscriptionId == subscriptionId, frame.seq > lastSeq else { return }
+    switch phase {
+    case .idle, .failed, .ended: return
+    default: break
+    }
+    lastSeq = frame.seq
+    shownFrame = frame.sessionId.map { AppControlFrameRef(sessionId: $0, seq: frame.seq) }
+    image = frame.image
+    if frame.width > 0, frame.height > 0 {
+      pictureWidth = frame.width
+      pictureHeight = frame.height
+    }
+    if let scaleX = frame.scaleX, scaleX > 0 { frameScaleX = scaleX }
+    if let width = frame.viewportWidth, width > 0 { frameViewportWidth = width }
+    if let height = frame.viewportHeight, height > 0 { frameViewportHeight = height }
+    phase = .live
+  }
+
+  func noteEnded(_ ended: AppControlStreamEnded) {
+    guard ended.subscriptionId == subscriptionId else { return }
+    if ended.reason == "unsubscribed" { return }
+    shownFrame = nil
+    phase = .ended(reason: ended.reason, message: ended.message)
+  }
+
+  private static func message(for error: Error) -> String {
+    let nsError = error as NSError
+    if (nsError.userInfo["ADEErrorCode"] as? String) == "unsupported_action" {
+      return "Live App Control isn't available from this machine."
+    }
+    return macDesktopVisibleMessage(nsError.localizedDescription, code: nsError.userInfo["ADEErrorCode"] as? String)
+      ?? "Couldn't reach App Control on your Mac. Try again."
+  }
+}
+
+/// A session registered for frames and end notices. The caller's id keeps the
+/// card and the full-screen viewer from unsubscribing each other.
+@MainActor
+func mountAppControlLiveSession(
+  laneId: String,
+  subscriptionId: String,
+  using syncService: SyncService
+) -> AppControlLiveSession {
+  let session = AppControlLiveSession(
+    laneId: laneId,
+    subscriptionId: subscriptionId,
+    viewerLabel: MacDesktopLiveSession.defaultViewerLabel()
+  )
+  syncService.registerAppControlStream(
+    subscriptionId: session.subscriptionId,
+    onFrame: { [weak session] frame in session?.consume(frame) },
+    onEnded: { [weak session] ended in session?.noteEnded(ended) }
+  )
+  return session
+}
+
+/// Frames flow only while the app is attached over CDP.
+func appControlIsLive(_ appControl: WorkToolsAppControlState?) -> Bool {
+  appControl?.status == "connected"
+}
+
+
+// MARK: - Card picture
+
+/// The card's live picture: the newest frame, aspect fit, in a rounded slot
+/// with its Live tag. The full viewer draws its own picture on the stage.
+struct AppControlLivePicture: View {
+  @ObservedObject var session: AppControlLiveSession
+  /// The app is attached; drives the Live/Off tag.
+  var live: Bool
+
+  var body: some View {
+    ZStack {
+      if let image = session.image {
+        Image(uiImage: image)
+          .resizable()
+          .scaledToFit()
+          .opacity(live ? 1 : 0.55)
+      } else {
+        AppControlWaitingLine(phase: session.phase, live: live, onDark: false)
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .aspectRatio(session.aspectRatio, contentMode: .fit)
+    .background(Color.black.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(alignment: .topTrailing) {
+      AppControlLiveTag(live: live && session.phase != .idle)
+        .padding(8)
+        .allowsHitTesting(false)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(live ? "App, live" : "App, off")
+  }
+}
+
+/// What the picture's slot says while it has no frame.
+struct AppControlWaitingLine: View {
+  let phase: AppControlLiveSession.Phase
+  let live: Bool
+  let onDark: Bool
+
+  var body: some View {
+    VStack(spacing: 6) {
+      switch phase {
+      case .connecting:
+        ProgressView().tint(onDark ? .white : nil)
+        Text("Connecting to the computer…")
+      case .waitingForFrame:
+        if live {
+          ProgressView().tint(onDark ? .white : nil)
+          Text("Waiting for the app to draw…")
+        } else {
+          Image(systemName: "macwindow").foregroundStyle(ADEColor.textMuted)
+          Text("The app isn't attached.")
+        }
+      case .ended:
+        Image(systemName: "pause.circle").foregroundStyle(ADEColor.textMuted)
+        Text("The stream stopped.")
+      case .failed(let message):
+        Image(systemName: "exclamationmark.triangle").foregroundStyle(ADEColor.warning)
+        Text(message)
+      case .idle, .live:
+        Color.clear
+      }
+    }
+    .font(.caption)
+    .foregroundStyle(onDark ? .white.opacity(0.85) : ADEColor.textSecondary)
+    .multilineTextAlignment(.center)
+    .padding(8)
+  }
+}
+
+/// "Live" or "Off", white on dark like the macOS stage tag.
+struct AppControlLiveTag: View {
+  let live: Bool
+
+  var body: some View {
+    Label(live ? "Live" : "Off", systemImage: live ? "dot.radiowaves.left.and.right" : "pause.circle")
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(.white)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 4)
+      .background(.black.opacity(0.55), in: Capsule())
+  }
+}
+
+// MARK: - Session mirror
+
+/// The parts of a session the viewer lays out and decides by. They change a
+/// few times a session, unlike the picture.
+struct AppControlSessionSnapshot: Equatable {
+  var aspect: CGFloat = 16.0 / 10.0
+  var phase: AppControlLiveSession.Phase = .idle
+  var hasFrame = false
+  var capabilities: AppControlControlCapabilities?
+
+  var offersReconnect: Bool {
+    switch phase {
+    case .ended, .failed: return true
+    default: return false
+    }
+  }
+}
+
+/// Watches the session and hands the viewer a snapshot when it changes, so a
+/// new frame redraws only the picture.
+struct AppControlSessionMirror: View {
+  @ObservedObject var session: AppControlLiveSession
+  let report: (AppControlSessionSnapshot) -> Void
+
+  private var snapshot: AppControlSessionSnapshot {
+    AppControlSessionSnapshot(
+      aspect: session.aspectRatio,
+      phase: session.phase,
+      hasFrame: session.hasFrame,
+      capabilities: session.controlCapabilities
+    )
+  }
+
+  var body: some View {
+    Color.clear
+      .frame(width: 0, height: 0)
+      .onChange(of: snapshot, initial: true) { _, next in report(next) }
+      .accessibilityHidden(true)
+  }
+}
+
+/// The newest frame, filling its frame. Observes the session itself, so only
+/// it redraws per frame.
+struct AppControlStageImage: View {
+  @ObservedObject var session: AppControlLiveSession
+  let live: Bool
+
+  var body: some View {
+    if let image = session.image {
+      Image(uiImage: image)
+        .resizable()
+        .opacity(live ? 1 : 0.55)
+        .adeReplayMasked()
+    } else {
+      Color.black.opacity(0.2)
+    }
+  }
+}
+
+#if DEBUG
+/// What the fixture screen seeds the viewer with.
+struct AppControlViewerPreview {
+  var appControl = WorkToolsAppControlState(appName: "Ghost", status: "connected", driver: "cdp")
+  /// Draws the controlling bar and menus (`-adePreviewScreen app-control-viewer-control`).
+  var controlling = false
+  /// Nil draws an older host: plain keys only, no right-click or drag.
+  var capabilities: AppControlControlCapabilities? = .preview
+  var windows: [AppControlSyncWindow] = [
+    AppControlSyncWindow(id: "page-1", title: "Ghost", active: true),
+    AppControlSyncWindow(id: "page-2", title: "Settings", active: false),
+  ]
+}
+
+/// A drawn stand-in for an app window's picture.
+struct AppControlPreviewPicture: View {
+  var body: some View {
+    GeometryReader { proxy in
+      let unit = proxy.size.width / 1000
+      HStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 16 * unit) {
+          ForEach(0..<6, id: \.self) { row in
+            RoundedRectangle(cornerRadius: 6 * unit)
+              .fill(Color.white.opacity(row == 1 ? 0.3 : 0.12))
+              .frame(height: 26 * unit)
+          }
+          Spacer()
+        }
+        .padding(24 * unit)
+        .frame(width: 240 * unit)
+        .background(Color(red: 0.12, green: 0.13, blue: 0.17))
+        VStack(alignment: .leading, spacing: 18 * unit) {
+          Text("Dashboard")
+            .font(.system(size: 40 * unit, weight: .bold))
+            .foregroundStyle(.black)
+          HStack(spacing: 18 * unit) {
+            ForEach(0..<3, id: \.self) { _ in
+              RoundedRectangle(cornerRadius: 12 * unit)
+                .fill(Color(red: 0.36, green: 0.42, blue: 0.95).opacity(0.18))
+                .frame(height: 140 * unit)
+            }
+          }
+          RoundedRectangle(cornerRadius: 12 * unit)
+            .fill(Color.gray.opacity(0.14))
+          Spacer(minLength: 0)
+        }
+        .padding(32 * unit)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color(white: 0.97))
+      }
+    }
+  }
+}
+#endif

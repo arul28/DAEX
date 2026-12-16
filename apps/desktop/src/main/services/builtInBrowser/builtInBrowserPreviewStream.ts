@@ -79,22 +79,27 @@ export type BuiltInBrowserPreviewStreamDeps = {
   clearLoopTimer?: (handle: TimerHandle) => void;
 };
 
+type OwnerSubscription = {
+  fps: number;
+  maxWidth: number;
+};
+
 type StreamState = {
   tabId: string;
   subscribers: number;
   /**
-   * Subscriber counts split by owner — the renderer's `webContents` id.
+   * Active subscriptions split by owner — the renderer's `webContents` id,
+   * `"remote"`, or `""` for unattributed callers.
    *
-   * A bare count cannot answer "whose subscription is this", so a renderer
-   * crash had to force-drop the whole loop, taking a healthy renderer's live
-   * card down with it (frozen frame forever, and its eventual `stop` arriving
-   * unpaired). Keyed release makes a crash release only what that renderer
-   * held. Sums to `subscribers`.
+   * Keyed release makes a renderer crash release only what that renderer held,
+   * and keeping each subscription's `(fps, maxWidth)` lets the loop step back
+   * down immediately when a faster or wider watcher leaves instead of
+   * monotonically latching the lifetime maximum. Sums to `subscribers`.
    */
-  owners: Map<string, number>;
-  /** Fastest rate any subscriber asked for; a slow watcher never throttles a fast one. */
+  owners: Map<string, OwnerSubscription[]>;
+  /** Fastest rate any active subscriber asked for; a slow watcher never throttles a fast one. */
   fps: number;
-  /** Widest frame any subscriber asked for, for the same reason. */
+  /** Widest frame any active subscriber asked for, for the same reason. */
   maxWidth: number;
   timer: TimerHandle | null;
   capturing: boolean;
@@ -106,6 +111,8 @@ type StreamState = {
   skipped: number;
   /** Last emitted frame dataUrl; suppresses redundant IPC/base64 broadcasts on static pages. */
   lastEmittedDataUrl: string | null;
+  /** Monotonic timestamp (ms) of the last emitted frame so distinct frames never collide on `capturedAt`. */
+  lastEmittedAtMs: number | null;
 };
 
 export type BuiltInBrowserPreviewStreams = {
@@ -136,6 +143,16 @@ export type BuiltInBrowserPreviewStreams = {
    * service has to act on (unpark the view).
    */
   stopOwner: (owner: string) => { tabId: string; subscribers: number; ended: boolean }[];
+  /**
+   * Updates `(fps, maxWidth)` held by `owner` on an active stream without
+   * changing subscriber count or tearing down/reparking the view. Returns
+   * `null` when the tab has no active stream or `owner` has no subscription.
+   */
+  updateOwner: (
+    tabId: string,
+    owner: string,
+    options: { fps?: number | null; maxWidth?: number | null },
+  ) => BuiltInBrowserPreviewStreamResult | null;
   /** Whether anybody is watching this tab right now. */
   hasWatchers: (tabId: string) => boolean;
   /** Whether any owner other than `owner` is watching this tab right now. */
@@ -161,9 +178,15 @@ export function createBuiltInBrowserPreviewStreams(
   const ownerKey = (owner: string | null | undefined): string =>
     typeof owner === "string" && owner.length > 0 ? owner : UNATTRIBUTED_OWNER;
 
-  const claimOwner = (state: StreamState, owner: string | null | undefined): void => {
+  const claimOwner = (
+    state: StreamState,
+    owner: string | null | undefined,
+    subscription: OwnerSubscription,
+  ): void => {
     const key = ownerKey(owner);
-    state.owners.set(key, (state.owners.get(key) ?? 0) + 1);
+    const list = state.owners.get(key);
+    if (list) list.push(subscription);
+    else state.owners.set(key, [subscription]);
   };
 
   /**
@@ -175,16 +198,16 @@ export function createBuiltInBrowserPreviewStreams(
    */
   const releaseOwner = (state: StreamState, owner: string | null | undefined): void => {
     const key = ownerKey(owner);
-    const held = state.owners.get(key) ?? 0;
-    if (held > 0) {
-      if (held === 1) state.owners.delete(key);
-      else state.owners.set(key, held - 1);
+    const held = state.owners.get(key);
+    if (held && held.length > 0) {
+      held.pop();
+      if (held.length === 0) state.owners.delete(key);
       return;
     }
-    for (const [other, count] of state.owners) {
-      if (count <= 0) continue;
-      if (count === 1) state.owners.delete(other);
-      else state.owners.set(other, count - 1);
+    for (const [other, list] of state.owners) {
+      if (list.length === 0) continue;
+      list.pop();
+      if (list.length === 0) state.owners.delete(other);
       return;
     }
   };
@@ -235,12 +258,17 @@ export function createBuiltInBrowserPreviewStreams(
         // `lastEmittedDataUrl` so it receives an immediate frame on next tick.
         if (frame.dataUrl === state.lastEmittedDataUrl) return;
         state.lastEmittedDataUrl = frame.dataUrl;
+        const nowMs = now();
+        const emittedAtMs = state.lastEmittedAtMs !== null && nowMs <= state.lastEmittedAtMs
+          ? state.lastEmittedAtMs + 1
+          : nowMs;
+        state.lastEmittedAtMs = emittedAtMs;
         deps.emit({
           tabId: state.tabId,
           dataUrl: frame.dataUrl,
           width: frame.width,
           height: frame.height,
-          capturedAt: new Date(now()).toISOString(),
+          capturedAt: new Date(emittedAtMs).toISOString(),
         });
       })
       .catch((error) => {
@@ -256,6 +284,34 @@ export function createBuiltInBrowserPreviewStreams(
     clearTimer(state);
     const intervalMs = Math.max(1, Math.round(1000 / state.fps));
     state.timer = setLoopTimer(() => tick(state), intervalMs);
+  };
+
+  /**
+   * Recomputes effective `(fps, maxWidth)` from all remaining active
+   * subscriptions. Re-arms the timer whenever `fps` changes (up or down), and
+   * clears the dedup marker when `maxWidth` widens so a newly joined wider
+   * viewer gets a higher-resolution capture even on a static page.
+   */
+  const recomputeCaps = (state: StreamState): void => {
+    let nextFps = 0;
+    let nextWidth = 0;
+    for (const list of state.owners.values()) {
+      for (const entry of list) {
+        if (entry.fps > nextFps) nextFps = entry.fps;
+        if (entry.maxWidth > nextWidth) nextWidth = entry.maxWidth;
+      }
+    }
+    if (nextFps <= 0 || nextWidth <= 0) return;
+    const prevFps = state.fps;
+    const prevWidth = state.maxWidth;
+    state.fps = nextFps;
+    state.maxWidth = nextWidth;
+    if (nextWidth > prevWidth) {
+      state.lastEmittedDataUrl = null;
+    }
+    if (nextFps !== prevFps) {
+      arm(state);
+    }
   };
 
   const result = (state: StreamState): BuiltInBrowserPreviewStreamResult => ({
@@ -280,21 +336,16 @@ export function createBuiltInBrowserPreviewStreams(
       const existing = streams.get(tabId);
       if (existing) {
         existing.subscribers += 1;
-        claimOwner(existing, options.owner);
+        claimOwner(existing, options.owner, { fps, maxWidth });
         // Reset dedup cache so the newly joined subscriber receives an immediate frame.
         existing.lastEmittedDataUrl = null;
-        const nextFps = Math.max(existing.fps, fps);
-        const nextWidth = Math.max(existing.maxWidth, maxWidth);
-        const rearm = nextFps !== existing.fps;
-        existing.fps = nextFps;
-        existing.maxWidth = nextWidth;
-        if (rearm) arm(existing);
+        recomputeCaps(existing);
         return result(existing);
       }
       const state: StreamState = {
         tabId,
         subscribers: 1,
-        owners: new Map([[ownerKey(options.owner), 1]]),
+        owners: new Map([[ownerKey(options.owner), [{ fps, maxWidth }]]]),
         fps,
         maxWidth,
         timer: null,
@@ -304,6 +355,7 @@ export function createBuiltInBrowserPreviewStreams(
         outstandingCaptures: 0,
         skipped: 0,
         lastEmittedDataUrl: null,
+        lastEmittedAtMs: null,
       };
       streams.set(tabId, state);
       arm(state);
@@ -328,6 +380,7 @@ export function createBuiltInBrowserPreviewStreams(
         stopTab(tabId);
         return { ...snapshot, hadStream: true };
       }
+      recomputeCaps(state);
       return { ...result(state), hadStream: true };
     },
 
@@ -337,15 +390,32 @@ export function createBuiltInBrowserPreviewStreams(
       const key = ownerKey(owner);
       const released: { tabId: string; subscribers: number; ended: boolean }[] = [];
       for (const state of [...streams.values()]) {
-        const held = state.owners.get(key) ?? 0;
+        const held = state.owners.get(key)?.length ?? 0;
         if (held <= 0) continue;
         state.owners.delete(key);
         state.subscribers = Math.max(0, state.subscribers - held);
         const ended = state.subscribers === 0;
         if (ended) stopTab(state.tabId);
+        else recomputeCaps(state);
         released.push({ tabId: state.tabId, subscribers: state.subscribers, ended });
       }
       return released;
+    },
+
+    updateOwner(tabId, owner, options) {
+      const state = streams.get(tabId);
+      if (!state || disposed) return null;
+      const key = ownerKey(owner);
+      const held = state.owners.get(key);
+      if (!held || held.length === 0) return null;
+      const fps = normalizeBuiltInBrowserPreviewFps(options.fps);
+      const maxWidth = normalizeBuiltInBrowserPreviewMaxWidth(options.maxWidth);
+      for (const entry of held) {
+        entry.fps = fps;
+        entry.maxWidth = maxWidth;
+      }
+      recomputeCaps(state);
+      return result(state);
     },
 
     hasWatchers(tabId) {
@@ -356,7 +426,7 @@ export function createBuiltInBrowserPreviewStreams(
     hasOtherOwner(tabId, owner) {
       const state = streams.get(tabId);
       if (!state || state.subscribers <= 0) return false;
-      const excluded = state.owners.get(ownerKey(owner)) ?? 0;
+      const excluded = state.owners.get(ownerKey(owner))?.length ?? 0;
       return state.subscribers > excluded;
     },
 

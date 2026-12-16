@@ -5884,6 +5884,7 @@ final class SyncService: ObservableObject {
   /// `hello.features.macDesktopStream`: the host can push the lane's Mac
   /// Desktop video over this socket. Absent or false keeps the still image.
   private var advertisesMacDesktopStream = false
+  private(set) var supportsMachineDesktop = false
   /// `hello.features.macDesktopControl`: this host accepts a takeover from a
   /// paired controller. Absent keeps the sheet on the picture alone.
   private var advertisesMacDesktopControl = false
@@ -22070,11 +22071,18 @@ final class SyncService: ObservableObject {
   /// `viewport` (the picture's size in points) asks the desktop to lay the page
   /// out at that size while the phone watches; nil asks for the desktop's own
   /// size. An older desktop ignores it and sends the normal frame.
+  ///
+  /// `ifNoneMatchCapturedAt` is the `frame.capturedAt` token of the decoded
+  /// image currently displayed for `tabId`. When it matches the host's newest
+  /// frame, a supporting host omits `frame`, sets `unchanged = true` and
+  /// `frameCapturedAt`, renews the watch lease, and still returns fresh tab
+  /// metadata. Older hosts ignore it and return a full frame.
   func readWorkToolsBrowserTabFrame(
     tabId: String,
     laneId: String,
     maxWidth: Int? = nil,
-    viewport: WorkToolsBrowserViewport? = nil
+    viewport: WorkToolsBrowserViewport? = nil,
+    ifNoneMatchCapturedAt: String? = nil
   ) async throws -> WorkToolsBrowserTabFrame? {
     let lane = laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     let tab = tabId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -22085,6 +22093,10 @@ final class SyncService: ObservableObject {
     var args: [String: Any] = ["tabId": tab, "laneId": lane]
     if let maxWidth, maxWidth > 0 { args["maxWidth"] = maxWidth }
     if let viewport { args["viewport"] = viewport.payload }
+    if let token = ifNoneMatchCapturedAt?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !token.isEmpty {
+      args["ifNoneMatchCapturedAt"] = token
+    }
     let result = try await sendCommand(
       action: "workTools.readBrowserTabFrame",
       args: args,
@@ -22122,7 +22134,8 @@ final class SyncService: ObservableObject {
       args: ["tabId": tab, "laneId": lane, "event": event.payload],
       disconnectOnTimeout: false,
       timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
-      attemptedLiveFailurePolicy: .preserveForManualRetry
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
     )
     return (result as? [String: Any])?["ok"] as? Bool ?? false
   }
@@ -22503,7 +22516,7 @@ final class SyncService: ObservableObject {
         userInfo: [NSLocalizedDescriptionKey: "The live view had no lane to watch."]
       )
     }
-    var args: [String: Any] = ["laneId": trimmedLane, "subscriptionId": trimmedSubscription]
+    var args: [String: Any] = ["laneId": trimmedLane, "subscriptionId": trimmedSubscription, "acknowledgements": true]
     if let viewerLabel, !viewerLabel.isEmpty { args["viewerLabel"] = viewerLabel }
     if let maxFps, maxFps > 0 { args["maxFps"] = maxFps }
     return try decode(
@@ -22583,6 +22596,122 @@ final class SyncService: ObservableObject {
       timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
       attemptedLiveFailurePolicy: .preserveForManualRetry,
       queueWhenOffline: false
+    )
+  }
+
+  /// Whether this host lists the watched app's windows and switches between
+  /// them for a controller. Older hosts register neither.
+  var supportsAppControlWindows: Bool {
+    supportsAppControlInput
+      && supportsViewerRemoteAction("appControl.windows")
+      && supportsViewerRemoteAction("appControl.switchWindow")
+  }
+
+  var supportsAppControlReload: Bool {
+    supportsAppControlInput && supportsViewerRemoteAction("appControl.reload")
+  }
+
+  var supportsAppControlResize: Bool {
+    supportsAppControlInput && supportsViewerRemoteAction("appControl.resizeWindow")
+  }
+
+  var supportsAppControlLogs: Bool {
+    supportsAppControlStream && supportsViewerRemoteAction("appControl.logs")
+  }
+
+  /// The watched app's windows. Needs this phone's live subscription on the lane.
+  func appControlWindows(laneId: String, subscriptionId: String) async throws -> AppControlWindowsResult {
+    try requireAppControlStreamAction("appControl.windows")
+    return try decode(
+      try await sendCommand(
+        action: "appControl.windows",
+        args: ["laneId": laneId, "subscriptionId": subscriptionId],
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
+        queueWhenOffline: false
+      ),
+      as: AppControlWindowsResult.self
+    )
+  }
+
+  /// Moves the app session to another of its windows. The next frame shows it,
+  /// so input aimed at the old window is refused as stale.
+  func appControlSwitchWindow(
+    laneId: String,
+    subscriptionId: String,
+    sessionId: String,
+    targetId: String
+  ) async throws -> AppControlWindowsResult {
+    try requireAppControlStreamAction("appControl.switchWindow")
+    return try decode(
+      try await sendCommand(
+        action: "appControl.switchWindow",
+        args: ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId, "targetId": targetId],
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
+        attemptedLiveFailurePolicy: .preserveForManualRetry,
+        queueWhenOffline: false
+      ),
+      as: AppControlWindowsResult.self
+    )
+  }
+
+  /// Reloads the app's page. Never queued: a reload replayed later would land
+  /// on an app nobody is looking at.
+  func appControlReload(laneId: String, subscriptionId: String, sessionId: String, ignoreCache: Bool) async throws {
+    try requireAppControlStreamAction("appControl.reload")
+    _ = try await sendCommand(
+      action: "appControl.reload",
+      args: ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId, "ignoreCache": ignoreCache],
+      disconnectOnTimeout: false,
+      timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
+      attemptedLiveFailurePolicy: .preserveForManualRetry,
+      queueWhenOffline: false
+    )
+  }
+
+  /// Sets the app window's outer size, or with nil puts back the size it had
+  /// before the first resize.
+  func appControlResizeWindow(
+    laneId: String,
+    subscriptionId: String,
+    sessionId: String,
+    size: CGSize?
+  ) async throws -> AppControlResizeWindowResult {
+    try requireAppControlStreamAction("appControl.resizeWindow")
+    var args: [String: Any] = ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId]
+    if let size {
+      args["width"] = Int(size.width.rounded())
+      args["height"] = Int(size.height.rounded())
+    } else {
+      args["restore"] = true
+    }
+    return try decode(
+      try await sendCommand(
+        action: "appControl.resizeWindow",
+        args: args,
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
+        attemptedLiveFailurePolicy: .preserveForManualRetry,
+        queueWhenOffline: false
+      ),
+      as: AppControlResizeWindowResult.self
+    )
+  }
+
+  /// The app's recent console lines and failed requests. URL queries never
+  /// leave the host.
+  func appControlLogs(laneId: String, subscriptionId: String, sessionId: String) async throws -> AppControlLogsResult {
+    try requireAppControlStreamAction("appControl.logs")
+    return try decode(
+      try await sendCommand(
+        action: "appControl.logs",
+        args: ["laneId": laneId, "subscriptionId": subscriptionId, "sessionId": sessionId],
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: Self.workToolsRequestTimeoutNanoseconds,
+        queueWhenOffline: false
+      ),
+      as: AppControlLogsResult.self
     )
   }
 
@@ -27689,6 +27818,7 @@ final class SyncService: ObservableObject {
     supportsProjectActions = featureEnabled("projectActions", "project_actions")
     supportsProjectIcon = featureEnabled("projectIcon", "project_icon")
     advertisesMacDesktopStream = featureEnabled("macDesktopStream", "mac_desktop_stream")
+    supportsMachineDesktop = (negotiation.features?["machineDesktop"] as? [String: Any])?["version"] as? Int == 1
     advertisesMacDesktopControl = featureEnabled("macDesktopControl", "mac_desktop_control")
     supportsOpenCodeInboxSteer = featureEnabled("openCodeInboxSteer", "open_code_inbox_steer")
     supportsStackLayeredBypass = featureEnabled("prsStackLayeredBypass", "prs_stack_layered_bypass")
@@ -28223,8 +28353,13 @@ final class SyncService: ObservableObject {
       // the socket. Frames can then land out of order; the live session drops
       // any frame older than the one it shows.
       guard let dict = payload as? [String: Any],
-            let envelope = AppControlStreamFrameEnvelope(dict),
+            let envelope = AppControlStreamFrameEnvelope(dict) else { break }
+      guard isCurrentConnectionGeneration(generation),
             appControlStreamFrameHandlers[envelope.subscriptionId] != nil else { break }
+      // Acknowledge delivery on this socket before base64/JPEG decoding, as on web.
+      if let receipt = envelope.acknowledgement {
+        sendEnvelope(type: "appControl.streamAck", requestId: nil, payload: receipt)
+      }
       Task { [weak self] in
         let frame = await Task.detached(priority: .userInitiated) {
           AppControlStreamFrame.decode(envelope)

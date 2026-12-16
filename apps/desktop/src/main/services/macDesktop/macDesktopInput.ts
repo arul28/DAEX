@@ -42,6 +42,7 @@ import {
   type MacDesktopInputMode,
   type MacDesktopInputResult,
   type MacDesktopMoveArgs,
+  type MacDesktopPointerButtonArgs,
   type MacDesktopObservation,
   type MacDesktopObserveArgs,
   type MacDesktopRealInputCommand,
@@ -920,7 +921,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     laneId: string;
     controllerId: string;
     chatSessionId?: string | null;
-    command: MacDesktopRealInputCommand;
+    // `mouseDown`/`mouseUp` reach the driver only through `pointerButton`,
+    // never through the loopback fast path's command list.
+    command: MacDesktopRealInputCommand | "mouseDown" | "mouseUp";
     payload: Record<string, unknown>;
   }): Promise<void> => {
     const laneId = args.laneId.trim();
@@ -1212,6 +1215,55 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         caption: "move",
         target: point,
       });
+    },
+
+    /**
+     * A held press. See {@link MacDesktopPointerButtonArgs}.
+     *
+     * Not `runAction`, for `releaseInput`'s reason: a person's drag sends a
+     * down and an up around sixty moves, and none of them is a thing to
+     * observe or file. The lease and display checks are `postRealInput`'s.
+     * Only seats whose driver tracks a held button take it: the Windows
+     * drivers do not, so a held button there could outlive the person.
+     */
+    async pointerButton(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult> {
+      const laneId = args.laneId.trim();
+      const display = deps.requireDisplay(laneId);
+      const seat = seatOf(laneId, display);
+      const modifiers = (args.modifiers ?? []).filter((modifier) => modifier !== "win");
+      if (seat !== "mac" && seat !== "linux") {
+        throw deps.serviceError(MAC_DESKTOP_UNSUPPORTED_PLATFORM_CODE, "This screen cannot hold a mouse button. Send one drag instead.");
+      }
+      if (seat === "linux" && modifiers.length && args.state === "down") {
+        throw deps.serviceError(MAC_DESKTOP_UNSUPPORTED_PLATFORM_CODE, "This screen cannot hold keys with a mouse button.");
+      }
+      const { x: left, y: top } = display.origin ?? { x: 0, y: 0 };
+      // The caller's point is checked against the display first (an edge is
+      // inclusive there); the last pixel row and column are where it lands.
+      const x = args.local === true ? left + args.x : args.x;
+      const y = args.local === true ? top + args.y : args.y;
+      const at = globalPoint(laneId, Math.min(x, left + display.width - 1), Math.min(y, top + display.height - 1));
+      const command = args.state === "up" ? "mouseUp" : "mouseDown";
+      await postRealInput({
+        laneId,
+        command,
+        payload: {
+          at,
+          button: args.button === "right" ? "right" : "left",
+          ...(modifiers.length && seat === "mac" ? { modifiers } : {}),
+        },
+        controllerId: (args.controllerId ?? "").trim(),
+        chatSessionId: args.chatSessionId ?? null,
+      });
+      return {
+        ok: true,
+        action: command,
+        mode: "real",
+        silent: true,
+        resolved: null,
+        observation: null,
+        trace: null,
+      };
     },
 
     /**

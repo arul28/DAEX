@@ -145,9 +145,15 @@ describe("RemoteBrowserTabViewer — page size", () => {
       // The first read cannot know whether that machine lays out desktop pages yet.
       await waitFor(() => expect(readBrowserTabFrame).toHaveBeenCalled());
       expect(readBrowserTabFrame.mock.calls[0]![0]).toEqual({ tabId: "tab-1", maxWidth: 1_440 });
-      // Quantized to 16 px steps, the device scale as the screen reports it.
+      // Quantized to 16 px steps, the device scale as the screen reports it,
+      // carrying the conditional token from the first frame.
       await waitFor(() => expect(readBrowserTabFrame).toHaveBeenCalledWith(
-        { tabId: "tab-1", maxWidth: 1_440, viewport: { width: 1_200, height: 752, deviceScaleFactor: window.devicePixelRatio || 1, mobile: false } },
+        {
+          tabId: "tab-1",
+          maxWidth: 1_440,
+          viewport: { width: 1_200, height: 752, deviceScaleFactor: window.devicePixelRatio || 1, mobile: false },
+          ifNoneMatchCapturedAt: "t1",
+        },
         PIN,
       ));
       rect.mockReturnValue({

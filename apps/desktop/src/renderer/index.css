@@ -1706,61 +1706,6 @@ body.ade-project-sidebar-resizing {
   pointer-events: none;
 }
 
-/* The screens of a grid tile's session, under its surface: one row for each
-   simulator, desktop, app or browser. Same rule colour as the roster. */
-.ade-work-grid-screens {
-  display: flex;
-  flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-  border-top: 1px solid var(--shell-sidebar-separator, var(--work-pane-border));
-}
-
-.ade-work-grid-screen {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex: 1 0 200px;
-  min-width: 0;
-  height: 48px;
-  padding: 0 12px 0 8px;
-  border: none;
-  background: transparent;
-  cursor: pointer;
-}
-
-.ade-work-grid-screen + .ade-work-grid-screen {
-  border-left: 1px solid var(--shell-sidebar-separator, var(--work-pane-border));
-}
-
-.ade-work-grid-screen:hover {
-  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
-}
-
-.ade-work-grid-screen:focus-visible {
-  outline: none;
-  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--color-fg) 35%, transparent);
-}
-
-/* The whole screen, never a crop: a person looks for a window they know. */
-.ade-work-grid-screen-picture {
-  width: 58px;
-  height: 36px;
-  flex-shrink: 0;
-  object-fit: contain;
-  border-radius: 4px;
-  background: var(--color-surface-recessed);
-}
-
-.ade-work-grid-screen-glyph {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  flex-shrink: 0;
-  color: var(--color-fg);
-}
-
 /* One short slide in the direction of travel when the page changes. It runs
    once and stops; nothing loops. */
 @keyframes ade-focus-page-next {

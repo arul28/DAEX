@@ -140,7 +140,16 @@ import {
   parseHelloPayload,
   parsePairingRequestPayload,
 } from "./syncHelloProtocol";
-import { evaluateRemoteCommandPolicy, isInteractiveControllerPeer } from "./syncRemoteCommandService";
+import { commandErrorResult, evaluateRemoteCommandPolicy, isInteractiveControllerPeer } from "./syncRemoteCommandService";
+import { isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
+import type { MacDesktopSyncStreamSink } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
+import {
+  isMachineDesktopStreamAction,
+  machineDesktopCallerRefusal,
+  machineDesktopRemoteCommandDescriptors,
+  runMachineDesktopRemoteCommand,
+} from "../machineDesktop/machineDesktopRemoteCommands";
+import { getProcessMachineDesktopHost } from "../machineDesktop/machineDesktopProcessHost";
 import {
   isMachineStatsRemoteCommandAction,
   machineStatsRemoteCommandDescriptors,
@@ -307,6 +316,8 @@ type BrainPeerState = SyncRosterPeerState & {
   ws: WebSocket;
   /** This socket's id for the scouts' screen streams it holds (`bots.screenSubscribe`); never off the wire. */
   screenConnectionId: string;
+  /** Opt-in `macDesktop.streamAck` routing for this socket's machine desktop streams, by subscription id. */
+  machineDesktopAckHandlers: Map<string, (ackId: number) => boolean>;
   lifecycleGeneration: number;
   authenticated: boolean;
   /** Its `hello_ok` went out, so a close now is a reconnect and not a failed connect. */
@@ -1535,6 +1546,73 @@ export function createBrainProjectActionsSyncHandler(
           ));
           break;
         }
+        // A private desktop on this machine (`machineDesktop.*`), for the
+        // owner's own paired controller devices, with or without a project host.
+        if (isMachineDesktopSyncAction(action)) {
+          const pairedPeer = { pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null };
+          const rejection = evaluateRemoteCommandPolicy({
+            action,
+            descriptor: machineDesktopRemoteCommandDescriptors().find((entry) => entry.action === action) ?? null,
+            peer: pairedPeer,
+            requestedProjectId: null,
+            hostProjectId: null,
+          });
+          if (rejection) {
+            args.logger.warn("sync_brain.machine_desktop_refused", {
+              action,
+              code: rejection.code,
+              peerDeviceId: peer.metadata?.deviceId ?? null,
+              peerDeviceType: peer.pairingRecord?.peerDeviceType ?? null,
+            });
+            rejectCommand(rejection.code, rejection.message);
+            break;
+          }
+          args.onRemoteUse?.({ action, args: commandArgs });
+          const sink: MacDesktopSyncStreamSink | undefined = isMachineDesktopStreamAction(action)
+            ? {
+                connectionId: peer.screenConnectionId,
+                sendRecord: (record) => send(peer.ws, "macDesktop.streamRecord", record),
+                sendEnded: (ended) => {
+                  send(peer.ws, "macDesktop.streamEnded", ended);
+                },
+                pendingBytes: () => peer.ws.bufferedAmount,
+                registerAckHandler: (subscriptionId, handler) => {
+                  peer.machineDesktopAckHandlers.set(subscriptionId, handler);
+                  return () => {
+                    if (peer.machineDesktopAckHandlers.get(subscriptionId) === handler) {
+                      peer.machineDesktopAckHandlers.delete(subscriptionId);
+                    }
+                  };
+                },
+              }
+            : undefined;
+          acceptCommand();
+          try {
+            const result = await runMachineDesktopRemoteCommand(
+              getProcessMachineDesktopHost(),
+              action,
+              (commandArgs ?? {}) as Record<string, unknown>,
+              {
+                peer: pairedPeer,
+                connectionId: peer.screenConnectionId,
+                deviceId: peer.metadata?.deviceId ?? null,
+                ...(sink ? { sink } : {}),
+              },
+            );
+            if (!isCurrent()) return;
+            send(peer.ws, "command_result", { commandId, ok: true, result }, envelope.requestId);
+          } catch (error) {
+            args.logger.warn("sync_brain.machine_desktop_failed", {
+              action,
+              commandId,
+              code: error instanceof Error ? (error as { code?: unknown }).code ?? null : null,
+            });
+            if (!isCurrent()) return;
+            // The code is the contract (`MACHINE_DESKTOP_*`), so it survives.
+            send(peer.ws, "command_result", commandErrorResult(commandId, error), envelope.requestId);
+          }
+          break;
+        }
         // This machine's "Update & restart", from a paired phone or browser:
         // the same run the desktop's runtime RPC starts. Machine-wide, so it
         // works with or without a project host.
@@ -1749,6 +1827,18 @@ export function createBrainProjectActionsSyncHandler(
         await terminalStreams.handleInput(peer, envelope, terminalTargetFor(envelope));
         break;
       }
+      case "macDesktop.streamAck": {
+        // A machine desktop viewer's receipt (opt-in pacing); unknown ids are ignored.
+        const ack = envelope.payload as { subscriptionId?: unknown; ackId?: unknown } | null;
+        const subscriptionId = typeof ack?.subscriptionId === "string" ? ack.subscriptionId : "";
+        const ackId = typeof ack?.ackId === "number" && Number.isInteger(ack.ackId) && ack.ackId > 0 ? ack.ackId : 0;
+        if (subscriptionId && ackId) peer.machineDesktopAckHandlers.get(subscriptionId)?.(ackId);
+        break;
+      }
+      case "appControl.streamAck":
+        // Project-hosted App Control streams live on `syncHostService`; ignore late
+        // in-flight receipts cleanly after a project host detaches or swaps.
+        break;
       case "changeset_batch":
       case "changeset_ack":
         // No project DB here: nothing to apply and nothing ever sent to ack.
@@ -1772,6 +1862,7 @@ export function createBrainProjectActionsSyncHandler(
     const peer: BrainPeerState = {
       ws,
       screenConnectionId: randomBytes(16).toString("hex"),
+      machineDesktopAckHandlers: new Map(),
       lifecycleGeneration: 0,
       authenticated: false,
       helloAnswered: false,
@@ -2509,6 +2600,10 @@ export function createBrainProjectActionsSyncHandler(
               requestedProjectId: null,
               hostProjectId: null,
             }));
+          // The machine's own desktop, only to the owner's own controller devices.
+          const machineDesktopEnabled = Boolean(getProcessMachineDesktopHost())
+            && machineDesktopCallerRefusal({ pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null }) === null;
+          const machineDesktopDescriptors = machineDesktopEnabled ? machineDesktopRemoteCommandDescriptors() : [];
           const negotiatedCompression = negotiateSyncApplicationCompression(hello.compression);
           const chunkedEnvelopes = hello.peer.capabilities?.includes(SYNC_CHUNKED_ENVELOPES_CAPABILITY) === true;
           const binaryEnvelopes = hello.peer.capabilities?.includes(SYNC_BINARY_ENVELOPES_CAPABILITY) === true;
@@ -2533,13 +2628,16 @@ export function createBrainProjectActionsSyncHandler(
               ...(syncHostRecoveryAuthorized ? [SYNC_HOST_RECOVER_ACTION] : []),
               ...machineUpdateDescriptors.map((entry) => entry.action),
               ...machineStatsDescriptors.map((entry) => entry.action),
+              ...machineDesktopDescriptors.map((entry) => entry.action),
             ],
             remoteCommandDescriptors: [
               ...personalDescriptors,
               ...routedDescriptors,
               ...machineUpdateDescriptors,
               ...machineStatsDescriptors,
+              ...machineDesktopDescriptors,
             ],
+            machineDesktopEnabled,
             localCommandDescriptors: [],
             compressionThresholdBytes: DEFAULT_SYNC_COMPRESSION_THRESHOLD_BYTES,
             cloudRelayWssUrl: accountAuthService.getStatus().signedIn
@@ -2764,6 +2862,12 @@ export function createBrainProjectActionsSyncHandler(
         args.bots?.()?.releaseScreenConnection?.(peer.screenConnectionId);
       } catch (error) {
         args.logger.warn("sync_brain.bot_screen_release_failed", { error: error instanceof Error ? error.message : String(error) });
+      }
+      peer.machineDesktopAckHandlers.clear();
+      try {
+        getProcessMachineDesktopHost()?.releaseConnection(peer.screenConnectionId);
+      } catch (error) {
+        args.logger.warn("sync_brain.machine_desktop_release_failed", { error: error instanceof Error ? error.message : String(error) });
       }
       peer.authKind = null;
       peer.metadata = null;

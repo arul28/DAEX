@@ -6,7 +6,7 @@ import { useRemoteWorkPinResolver } from "../../lib/remoteWorkPins";
 import { setChatDeviceSource, useChatDeviceSources } from "./chatDeviceSources";
 import { cleanUpRemoteWork } from "./remoteWorkCleanup";
 import type { ToolMachine } from "./useToolMachines";
-import { currentRemoteDeviceMachines, leftoverMachines, newestDeviceUseAt, openedDeviceMachine, type OpenedDevice } from "./workToolCatalog";
+import { currentRemoteDeviceMachines, leftoverMachines, newestDeviceUseAt } from "./workToolCatalog";
 
 /** One switch slot: the chat's machine, the chat, and the device kind. */
 function pendingSlotOf(pinKey: string | null, sessionId: string | null | undefined, kind: DeviceKind | ""): string {
@@ -36,14 +36,8 @@ export function useWorkToolCatalogState(args: {
   active: boolean;
   machines: readonly ToolMachine[];
   session: TerminalSessionSummary | null;
-  /** The device the person opened from a grid tile: shown over every choice below. */
-  openedDevice: OpenedDevice | null;
-  /** A machine picked here took effect, so `device` no longer applies. A refused pick keeps it. */
-  onOpenedDeviceReplaced?: (device: OpenedDevice) => void;
 }) {
-  const { sessionId, chatPin, active, machines, session, openedDevice, onOpenedDeviceReplaced } = args;
-  const openedDeviceRef = useRef(openedDevice);
-  openedDeviceRef.current = openedDevice;
+  const { sessionId, chatPin, active, machines, session } = args;
   const deviceSources = useChatDeviceSources(sessionId, chatPin, active);
   const chatPinKey = chatPin?.key ?? null;
   const chatPinRef = useRef(chatPin);
@@ -71,27 +65,13 @@ export function useWorkToolCatalogState(args: {
   const chosenRemote = useMemo(() => {
     const out = currentRemoteDeviceMachines(deviceSources.sources, machines, activeRemoteUses, pickedHere);
     for (const [kind, pick] of Object.entries(unkeptCloudPicks) as Array<[DeviceKind, ToolMachine]>) out[kind] = pick;
-    if (viewOnly) {
-      for (const [kind, pick] of Object.entries(viewPicks) as Array<[DeviceKind, ToolMachine]>) {
-        if (pick.isChat) delete out[kind];
-        else if (deviceKindRunsOnPlatform(kind, pick.platform)) out[kind] = pick;
-      }
-    }
-    if (openedDevice) {
-      const machine = openedDeviceMachine(openedDevice, machines);
-      if (machine) out[openedDevice.kind] = machine;
-      else delete out[openedDevice.kind];
+    if (!viewOnly) return out;
+    for (const [kind, pick] of Object.entries(viewPicks) as Array<[DeviceKind, ToolMachine]>) {
+      if (pick.isChat) delete out[kind];
+      else if (deviceKindRunsOnPlatform(kind, pick.platform)) out[kind] = pick;
     }
     return out;
-  }, [activeRemoteUses, deviceSources.sources, machines, openedDevice, pickedHere, unkeptCloudPicks, viewOnly, viewPicks]);
-  // The bar names a kind's machine from the saved choice when `chosenRemote`
-  // has none, so an opened device on the chat's own machine sets it aside.
-  const shownSources = useMemo(() => {
-    const saved = deviceSources.sources;
-    if (!openedDevice || !saved?.[openedDevice.kind] || chosenRemote[openedDevice.kind]) return saved;
-    const { [openedDevice.kind]: _setAside, ...rest } = saved;
-    return rest;
-  }, [chosenRemote, deviceSources.sources, openedDevice]);
+  }, [activeRemoteUses, deviceSources.sources, machines, pickedHere, unkeptCloudPicks, viewOnly, viewPicks]);
 
   // One switch per kind at a time, per chat and machine: a click while one is
   // out is ignored, so a slow or dropped link answers once, not once per
@@ -115,10 +95,7 @@ export function useWorkToolCatalogState(args: {
   // the tile shows. A view-only pick changes this panel alone.
   const chooseDeviceMachine = useCallback((kind: DeviceKind, machine: ToolMachine) => {
     if (!sessionId) return;
-    // The device this pick replaces. One opened while the switch is out is newer, and stays.
-    const opened = openedDeviceRef.current?.kind === kind ? openedDeviceRef.current : null;
     if (viewOnlyRef.current) {
-      if (opened) onOpenedDeviceReplaced?.(opened);
       setViewPicks((current) => ({ ...current, [kind]: machine }));
       return;
     }
@@ -139,8 +116,6 @@ export function useWorkToolCatalogState(args: {
       kind,
       machine: machine.isCloudIphone ? "cloud" : machine.isChat ? null : { key: machine.key, name: machine.name },
     }).then((kept) => {
-      // An unkept cloud iPhone still shows here (`unkeptCloudPicks`).
-      if (opened && (kept || machine.isCloudIphone)) onOpenedDeviceReplaced?.(opened);
       if (kept && kind === "ios") {
         const prefValue = machine.isCloudIphone
           ? "cloud-iphone"
@@ -179,7 +154,7 @@ export function useWorkToolCatalogState(args: {
       pendingRef.current.delete(slot);
       setPendingSlots(({ [slot]: _done, ...rest }) => rest);
     });
-  }, [onOpenedDeviceReplaced, sessionId]);
+  }, [sessionId]);
 
   let chooseUnavailableReason: string | null = null;
   if (!sessionId) chooseUnavailableReason = "The agent in this terminal picks the computer itself (--machine).";
@@ -211,7 +186,7 @@ export function useWorkToolCatalogState(args: {
   }, [cleaningUp, leftovers, sessionId, resolveLeftoverPin]);
 
   return {
-    sources: shownSources,
+    sources: deviceSources.sources,
     /** Re-reads the choice after the agent's own `ade devices use`. */
     refreshDeviceSources: deviceSources.refresh,
     chosenRemote,

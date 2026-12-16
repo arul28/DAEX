@@ -269,6 +269,7 @@ ade machines rename <machine-key> "Build Mac"   # account-wide name; --clear fal
 ade machines remove <machine-key> --confirm REMOVE   # revoke a machine and clear the Activity it published
 ade machines reconnect             # re-pair THIS machine after it was removed, and lift the push gate
 ade machines connect <machine-key|device-id|name>   # pair and save the account machine on this install
+ade machines share-screen on|off|status   # this Mac's own screen for your paired phone or browser (--control, --for 8h)
 ```
 
 `ade machines connect` pairs the machine when needed, saves it so ADE desktop and the web client can open it, and prints the result. It opens no terminal UI.

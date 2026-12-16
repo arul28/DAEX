@@ -2037,6 +2037,11 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
       return await input.move(args);
     },
 
+    async pointerButton(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult> {
+      assertSupported();
+      return await input.pointerButton(args);
+    },
+
     async wait(args: MacDesktopWaitArgs): Promise<MacDesktopWaitResult> {
       assertSupported();
       return await input.wait(args);

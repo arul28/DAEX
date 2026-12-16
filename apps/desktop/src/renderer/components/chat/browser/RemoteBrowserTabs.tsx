@@ -377,6 +377,9 @@ export function RemoteBrowserTabViewer({
     let pendingResume = false;
     let misses = 0;
     let lastFrameAt = Date.now();
+    // Conditional polling token (`frame.capturedAt` of the picture currently held).
+    // Cleared whenever no frame is held so the host sends a full JPEG on recovery.
+    let lastCapturedAt: string | null = null;
     // An older machine reads any viewport as a phone or tablet's, so the
     // stage's size goes only to one whose frame says it lays out desktop pages.
     let hostSupportsDesktopViewport = false;
@@ -411,7 +414,16 @@ export function RemoteBrowserTabViewer({
           const stage = hostSupportsDesktopViewport ? stageSizeRef.current : null;
           // Read now, not cached: moving the window to another display changes it.
           const viewport = stage ? { ...stage, deviceScaleFactor: window.devicePixelRatio || 1, mobile: false } : null;
-          const next = await read({ tabId, maxWidth: 1_440, ...(viewport ? { viewport } : {}) }, pinRef.current);
+          const ifNoneMatch = lastCapturedAt;
+          const next = await read(
+            {
+              tabId,
+              maxWidth: 1_440,
+              ...(viewport ? { viewport } : {}),
+              ...(ifNoneMatch ? { ifNoneMatchCapturedAt: ifNoneMatch } : {}),
+            },
+            pinRef.current,
+          );
           if (cancelled) return;
           if (next) {
             hostSupportsDesktopViewport = next.supportsDesktopViewport === true;
@@ -419,22 +431,50 @@ export function RemoteBrowserTabViewer({
             lastFrameAt = Date.now();
             setGone(false);
             setLost(false);
-            setSnapshot((current) => (
-              current
-                && current.frame?.capturedAt === next.frame?.capturedAt
-                && current.url === next.url
-                && current.title === next.title
-                && current.isLoading === next.isLoading
-                && (current.viewportApplied ?? null) === (next.viewportApplied ?? null)
-                && (current.viewportNote ?? null) === (next.viewportNote ?? null)
-                && (current.supportsDesktopViewport ?? null) === (next.supportsDesktopViewport ?? null)
-                && (current.pendingHttpAuth?.id ?? null) === (next.pendingHttpAuth?.id ?? null)
-                && (current.loadError?.code ?? null) === (next.loadError?.code ?? null)
-                && (current.loadError?.description ?? null) === (next.loadError?.description ?? null)
-                ? current
-                : next
-            ));
+            if (next.unchanged === true) {
+              if (ifNoneMatch && next.frameCapturedAt) lastCapturedAt = next.frameCapturedAt;
+              setSnapshot((current) => {
+                if (!current?.frame) {
+                  // Defensive: if we somehow lost our cached frame mid-flight,
+                  // drop the token so the next poll requests a full picture.
+                  lastCapturedAt = null;
+                  return next;
+                }
+                const sameMeta = current.url === next.url
+                  && current.title === next.title
+                  && current.isLoading === next.isLoading
+                  && (current.navigation?.back ?? null) === (next.navigation?.back ?? null)
+                  && (current.navigation?.forward ?? null) === (next.navigation?.forward ?? null)
+                  && (current.viewportApplied ?? null) === (next.viewportApplied ?? null)
+                  && (current.viewportNote ?? null) === (next.viewportNote ?? null)
+                  && (current.supportsDesktopViewport ?? null) === (next.supportsDesktopViewport ?? null)
+                  && (current.pendingHttpAuth?.id ?? null) === (next.pendingHttpAuth?.id ?? null)
+                  && (current.loadError?.code ?? null) === (next.loadError?.code ?? null)
+                  && (current.loadError?.description ?? null) === (next.loadError?.description ?? null);
+                return sameMeta ? current : { ...next, frame: current.frame };
+              });
+            } else {
+              lastCapturedAt = next.frame?.capturedAt || null;
+              setSnapshot((current) => (
+                current
+                  && current.frame?.capturedAt === next.frame?.capturedAt
+                  && current.url === next.url
+                  && current.title === next.title
+                  && current.isLoading === next.isLoading
+                  && (current.navigation?.back ?? null) === (next.navigation?.back ?? null)
+                  && (current.navigation?.forward ?? null) === (next.navigation?.forward ?? null)
+                  && (current.viewportApplied ?? null) === (next.viewportApplied ?? null)
+                  && (current.viewportNote ?? null) === (next.viewportNote ?? null)
+                  && (current.supportsDesktopViewport ?? null) === (next.supportsDesktopViewport ?? null)
+                  && (current.pendingHttpAuth?.id ?? null) === (next.pendingHttpAuth?.id ?? null)
+                  && (current.loadError?.code ?? null) === (next.loadError?.code ?? null)
+                  && (current.loadError?.description ?? null) === (next.loadError?.description ?? null)
+                  ? current
+                  : next
+              ));
+            }
           } else {
+            lastCapturedAt = null;
             misses += 1;
             // Three answers in a row with no tab: it closed over there.
             if (misses >= 3) setGone(true);

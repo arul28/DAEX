@@ -33,24 +33,43 @@
 
 import type {
   AppControlClickArgs,
+  AppControlDiagnostics,
   AppControlDispatchKeyArgs,
   AppControlEventPayload,
   AppControlInspectPointArgs,
   AppControlInspectResult,
+  AppControlPointerArgs,
+  AppControlReloadArgs,
+  AppControlResizeWindowArgs,
+  AppControlResizeWindowResult,
   AppControlScreencastFrame,
   AppControlScrollArgs,
   AppControlSession,
+  AppControlSessionTargetArgs,
+  AppControlSwitchWindowArgs,
   AppControlTypeTextArgs,
+  AppControlWindowsResult,
 } from "../../../../desktop/src/shared/types/appControl";
 import { keyEventsForAgentInput } from "../../../../desktop/src/shared/agentObservation";
-import { SYNC_APP_CONTROL_INPUT_KEYS } from "../../../../desktop/src/shared/types/sync";
+import {
+  SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS,
+  SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS,
+  SYNC_APP_CONTROL_INPUT_KEYS,
+  SYNC_APP_CONTROL_INPUT_MODIFIERS,
+  SYNC_APP_CONTROL_INPUT_MORE_KEYS,
+} from "../../../../desktop/src/shared/types/sync";
 import type {
+  SyncAppControlControlCapabilities,
   SyncAppControlInputEvent,
+  SyncAppControlInputModifier,
+  SyncAppControlLogsResult,
+  SyncAppControlResizeWindowResult,
   SyncAppControlSession,
   SyncAppControlStatus,
   SyncAppControlStreamEndedPayload,
   SyncAppControlStreamFramePayload,
   SyncAppControlStreamSubscribeResult,
+  SyncAppControlWindowsResult,
 } from "../../../../desktop/src/shared/types/sync";
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import {
@@ -71,7 +90,26 @@ export const APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES = 256 * 1024;
 /** Lower bound for drain-rate-adapted queue budgeting on slow links. */
 export const APP_CONTROL_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES = 32 * 1024;
 /** Target max queueing delay (ms) for JPEG previews on a constrained sync socket. */
-const APP_CONTROL_SYNC_STREAM_TARGET_QUEUE_MS = 250;
+const APP_CONTROL_SYNC_STREAM_TARGET_QUEUE_MS = 120;
+/** Approximate JSON envelope bytes around `frame.data` in `appControl.streamFrame`. */
+const APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES = 380;
+/** Hard cap on unacknowledged frames across one connection when `appControl.streamAck` is active. */
+const APP_CONTROL_SYNC_STREAM_MAX_ACK_INFLIGHT_FRAMES = 2;
+/** Minimum elapsed window and bytes before updating end-to-end ACK throughput EWMA. */
+const APP_CONTROL_SYNC_STREAM_ACK_THROUGHPUT_MIN_MS = 10;
+const APP_CONTROL_SYNC_STREAM_ACK_THROUGHPUT_MIN_BYTES = 8 * 1024;
+const APP_CONTROL_SYNC_STREAM_ACK_THROUGHPUT_MAX_AGE_MS = 10_000;
+/**
+ * Minimum spacing between non-zero `drain.observe()` samples and minimum
+ * backpressure retry delay. Must stay at or above `DRAIN_SAMPLE_MIN_DT_MS`
+ * (20 ms) in `syncSocketDrainEstimator.ts` so 60-120 Hz CDP frame bursts never
+ * reset `lastPendingAtMs` before a drain sample can be measured.
+ */
+const APP_CONTROL_SYNC_STREAM_MIN_BACKPRESSURE_RETRY_MS = 25;
+/** Maximum backpressure retry delay so a recovering link is detected promptly. */
+const APP_CONTROL_SYNC_STREAM_MAX_BACKPRESSURE_RETRY_MS = 250;
+/** Cold-start retry delay when a non-empty socket has no drain measurement yet. */
+const APP_CONTROL_SYNC_STREAM_COLD_BACKPRESSURE_RETRY_MS = 40;
 export const APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTION_ID_LENGTH = 128;
 /** One viewer, plus one reconnect that has not released the first yet. */
 export const APP_CONTROL_SYNC_STREAM_MAX_SUBSCRIPTIONS_PER_CONNECTION_LANE = 2;
@@ -91,6 +129,27 @@ export const APP_CONTROL_INPUT_INVALID_CODE = "app_control_input_invalid";
 const APP_CONTROL_INPUT_TEXT_MAX_BYTES = 4 * 1024;
 /** CSS px one scroll call may travel on an axis. */
 const APP_CONTROL_INPUT_SCROLL_MAX = 4_000;
+/** Entries one `logs` read returns, newest last, and the longest message kept. */
+const APP_CONTROL_LOGS_MAX_CONSOLE = 100;
+const APP_CONTROL_LOGS_MAX_NETWORK = 40;
+const APP_CONTROL_LOGS_MAX_MESSAGE = 2_000;
+const APP_CONTROL_LOGS_MAX_URL = 300;
+
+/**
+ * Actions whose handler reads the calling connection (`context.appControlStream`).
+ * The sync host builds that sink only for these, so a connection can act on its
+ * own subscriptions and never on another's.
+ */
+export const APP_CONTROL_SYNC_CONNECTION_ACTIONS: ReadonlySet<string> = new Set([
+  "appControl.streamSubscribe",
+  "appControl.streamUnsubscribe",
+  "appControl.input",
+  "appControl.windows",
+  "appControl.switchWindow",
+  "appControl.reload",
+  "appControl.resizeWindow",
+  "appControl.logs",
+]);
 
 export class AppControlSyncStreamError extends Error {
   readonly code: string;
@@ -115,6 +174,14 @@ export type AppControlSyncStreamSink = {
    * itself before every send.
    */
   isClosed?(): boolean;
+  /**
+   * Optional peer-level fast O(1) registration for opt-in `appControl.streamAck`
+   * receipts. Returns an unregister callback invoked when the subscription ends.
+   */
+  registerAckHandler?: (
+    subscriptionId: string,
+    handler: (ackId: number) => boolean,
+  ) => () => void;
 };
 
 /**
@@ -160,6 +227,14 @@ export type AppControlSyncSource = {
   scroll?: (args: AppControlScrollArgs) => Promise<{ ok: true }>;
   typeText?: (args: AppControlTypeTextArgs) => Promise<{ ok: true }>;
   dispatchKey?: (args: AppControlDispatchKeyArgs) => Promise<{ ok: true }>;
+  /** Double and right clicks, and drags. Without it `control.kinds` leaves them out. */
+  pointer?: (args: AppControlPointerArgs) => Promise<{ ok: true }>;
+  /** A controller's window list and switch, reload, window size and log read. */
+  windows?: (args: AppControlSessionTargetArgs) => Promise<AppControlWindowsResult>;
+  switchWindow?: (args: AppControlSwitchWindowArgs) => Promise<AppControlWindowsResult>;
+  reload?: (args: AppControlReloadArgs) => Promise<{ ok: true }>;
+  resizeWindow?: (args: AppControlResizeWindowArgs) => Promise<AppControlResizeWindowResult>;
+  diagnostics?: (args: AppControlSessionTargetArgs) => Promise<AppControlDiagnostics> | AppControlDiagnostics;
   /**
    * Which lanes this module has viewers for. The service streams a lane's
    * screencast only while something wants its frames.
@@ -186,17 +261,33 @@ export type AppControlSyncStreamSubscribeArgs = {
   connectionId: string;
   viewerLabel?: string | null;
   maxFps?: number | null;
+  /** Opt in to per-frame `ackId` tagging and end-to-end `appControl.streamAck` pacing. */
+  acknowledgements?: boolean;
   sink?: AppControlSyncStreamSink;
 };
 
-export type AppControlSyncInputArgs = {
+/** Which caller, on which of its subscriptions, acting on which app session. */
+export type AppControlSyncControlArgs = {
   laneId: string;
   subscriptionId: string;
   connectionId: string;
+  /** The app session the person saw. Required for anything that changes the app. */
+  sessionId?: string | null;
+};
+
+export type AppControlSyncInputArgs = AppControlSyncControlArgs & {
   sessionId: string;
   /** Off the wire, checked here. */
   frameSeq: unknown;
   event: unknown;
+};
+
+export type AppControlSyncResizeArgs = AppControlSyncControlArgs & {
+  sessionId: string;
+  /** Off the wire, checked here. */
+  width?: unknown;
+  height?: unknown;
+  restore?: unknown;
 };
 
 /** What a point on a frame means: the same numbers on another view hit another thing. */
@@ -210,6 +301,22 @@ type FrameView = {
 type LaneFrame = {
   frame: AppControlScreencastFrame;
   receivedAtMs: number;
+};
+
+type ConnectionState = {
+  /** Shared socket drain estimator for every subscription riding this connection. */
+  drain: SyncSocketDrainEstimator;
+  subscriptions: Set<Subscription>;
+  /** Last timestamp passed to `drain.observe()` / `drain.notePostSend()`. */
+  lastDrainSampleAtMs: number | null;
+  /** Shared end-to-end ACK window across ACK-enabled subscriptions on this socket. */
+  ackInflightFrames: number;
+  ackInflightWireBytes: number;
+  ackBusyAnchorAtMs: number | null;
+  ackBusyAnchorIsSend: boolean;
+  ackBusyAckedBytes: number;
+  ackThroughputBytesPerMs: number | null;
+  ackThroughputAtMs: number | null;
 };
 
 type Subscription = {
@@ -232,7 +339,12 @@ type Subscription = {
   windowBytes: number;
   pending: AppControlScreencastFrame | null;
   timer: unknown;
-  drain: SyncSocketDrainEstimator;
+  connection: ConnectionState;
+  acknowledgements: boolean;
+  unregisterAckHandler: (() => void) | null;
+  inflightAcks: Array<{ ackId: number; sentAtMs: number; wireBytes: number }>;
+  lastIssuedAckId: number;
+  lastAckedId: number;
   sentFrames: number;
   droppedFrames: number;
   ended: boolean;
@@ -313,23 +425,61 @@ function invalidInput(message: string): AppControlSyncStreamError {
   return new AppControlSyncStreamError(APP_CONTROL_INPUT_INVALID_CODE, `appControl.input ${message}`);
 }
 
+const NAMED_INPUT_KEYS: readonly string[] = [...SYNC_APP_CONTROL_INPUT_KEYS, ...SYNC_APP_CONTROL_INPUT_MORE_KEYS];
+
+/** What this host's input takes beyond the original four kinds, for the subscribe reply. */
+function controlCapabilities(source: AppControlSyncSource): SyncAppControlControlCapabilities {
+  return {
+    kinds: source.pointer
+      ? ["tap", "doubleTap", "secondaryTap", "drag", "scroll", "text", "key"]
+      : ["tap", "scroll", "text", "key"],
+    keys: [...NAMED_INPUT_KEYS],
+    modifiers: [...SYNC_APP_CONTROL_INPUT_MODIFIERS],
+    chordCharacters: SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS,
+    maxDragPoints: SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS,
+  };
+}
+
 /** The event off the wire, rebuilt from the allowed fields only. */
-function parseInputEvent(value: unknown, view: FrameView): SyncAppControlInputEvent {
+function parseInputEvent(value: unknown, view: FrameView, options: { pointer: boolean }): SyncAppControlInputEvent {
   const event = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const number = (key: string): number => {
-    const candidate = event[key];
+  const numberIn = (record: Record<string, unknown>, key: string): number => {
+    const candidate = record[key];
     if (typeof candidate !== "number" || !Number.isFinite(candidate)) throw invalidInput(`requires a numeric ${key}.`);
     return candidate;
   };
-  const point = (): { x: number; y: number } => {
-    const x = number("x");
-    const y = number("y");
+  const number = (key: string): number => numberIn(event, key);
+  const pointIn = (record: Record<string, unknown>): { x: number; y: number } => {
+    const x = numberIn(record, "x");
+    const y = numberIn(record, "y");
     if (x < 0 || y < 0 || x >= view.width || y >= view.height) throw invalidInput("point is outside the app.");
     return { x, y };
+  };
+  const point = (): { x: number; y: number } => pointIn(event);
+  const requirePointer = (): void => {
+    if (!options.pointer) throw invalidInput("does not support that kind.");
   };
   switch (event.kind) {
     case "tap":
       return { kind: "tap", ...point() };
+    case "doubleTap":
+      requirePointer();
+      return { kind: "doubleTap", ...point() };
+    case "secondaryTap":
+      requirePointer();
+      return { kind: "secondaryTap", ...point() };
+    case "drag": {
+      requirePointer();
+      const raw = event.points;
+      if (!Array.isArray(raw) || raw.length < 2 || raw.length > SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS) {
+        throw invalidInput(`drag needs 2 to ${SYNC_APP_CONTROL_INPUT_DRAG_MAX_POINTS} points.`);
+      }
+      const points = raw.map((entry) => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw invalidInput("drag point is not a point.");
+        return pointIn(entry as Record<string, unknown>);
+      });
+      return { kind: "drag", points };
+    }
     case "scroll": {
       const deltaX = number("deltaX");
       const deltaY = number("deltaY");
@@ -345,29 +495,264 @@ function parseInputEvent(value: unknown, view: FrameView): SyncAppControlInputEv
       return { kind: "text", text };
     }
     case "key": {
-      const key = SYNC_APP_CONTROL_INPUT_KEYS.find((allowed) => allowed === event.key);
+      const rawModifiers = event.modifiers ?? [];
+      if (!Array.isArray(rawModifiers) || rawModifiers.length > SYNC_APP_CONTROL_INPUT_MODIFIERS.length) {
+        throw invalidInput("modifiers must be a short list.");
+      }
+      const modifiers: SyncAppControlInputModifier[] = [];
+      for (const raw of rawModifiers) {
+        const modifier = SYNC_APP_CONTROL_INPUT_MODIFIERS.find((allowed) => allowed === raw);
+        if (!modifier) throw invalidInput("does not support that modifier.");
+        if (!modifiers.includes(modifier)) modifiers.push(modifier);
+      }
+      const named = NAMED_INPUT_KEYS.find((allowed) => allowed === event.key);
+      // A character only as a shortcut: plain characters are typed as text.
+      const shortcut = modifiers.some((modifier) => modifier !== "Shift");
+      const character = shortcut
+        && typeof event.key === "string"
+        && [...event.key].length === 1
+        && SYNC_APP_CONTROL_INPUT_CHORD_CHARACTERS.includes(event.key.toLowerCase())
+        ? event.key.toLowerCase()
+        : null;
+      const key = named ?? character;
       if (!key) throw invalidInput("does not support that key.");
-      return { kind: "key", key };
+      return modifiers.length ? { kind: "key", key, modifiers } : { kind: "key", key };
     }
     default:
       throw invalidInput("does not support that kind.");
   }
 }
 
+/** `Meta+Shift+k` for the shared key-event builder, modifiers in a fixed order. */
+function keyCombo(event: Extract<SyncAppControlInputEvent, { kind: "key" }>): string {
+  const key = event.key === "Space" ? "space" : event.key;
+  const modifiers = SYNC_APP_CONTROL_INPUT_MODIFIERS.filter((modifier) => event.modifiers?.includes(modifier));
+  return [...modifiers, key].join("+");
+}
+
+/**
+ * On a Mac host, edit shortcuts work through the app's Edit menu, which a CDP
+ * key event does not reach. Chromium runs the editing command when it rides
+ * with the keyDown, the way a real ⌘C does.
+ */
+const MAC_EDIT_COMMANDS: Readonly<Record<string, string>> = {
+  "Meta+a": "selectAll",
+  "Meta+c": "copy",
+  "Meta+x": "cut",
+  "Meta+v": "paste",
+  "Meta+z": "undo",
+  "Meta+Shift+z": "redo",
+};
+
+/** A script location as a short `file.js:12`, never a whole URL with its query. */
+function shortSource(sourceId: string | null, line: number | null): string | null {
+  if (!sourceId) return null;
+  const withoutQuery = sourceId.split(/[?#]/)[0] ?? sourceId;
+  const name = withoutQuery.split("/").filter(Boolean).at(-1) ?? withoutQuery;
+  const clipped = name.slice(0, 120);
+  return line != null ? `${clipped}:${line}` : clipped;
+}
+
+function clip(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+/** A request URL without its query or fragment, which can carry tokens. */
+function safeUrl(url: string): string {
+  return clip(url.split(/[?#]/)[0] ?? url, APP_CONTROL_LOGS_MAX_URL);
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   const now = deps.now ?? (() => Date.now());
-  const setTimer = deps.setTimer ?? ((callback: () => void, ms: number) => setTimeout(callback, ms));
+  const setTimer = deps.setTimer ?? ((callback: () => void, ms: number) => {
+    const handle = setTimeout(callback, ms);
+    handle.unref?.();
+    return handle;
+  });
   const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
   const maxBytesPerSecond = Math.max(1, deps.maxBytesPerSecond ?? APP_CONTROL_SYNC_STREAM_MAX_BYTES_PER_SECOND);
   const pendingLimitBytes = Math.max(0, deps.pendingLimitBytes ?? APP_CONTROL_SYNC_STREAM_PENDING_LIMIT_BYTES);
   const minPendingLimitBytes = Math.min(pendingLimitBytes, APP_CONTROL_SYNC_STREAM_MIN_PENDING_LIMIT_BYTES);
 
   const subscriptions = new Map<string, Subscription>();
+  const subscriptionsByLane = new Map<string, Set<Subscription>>();
+  const connections = new Map<string, ConnectionState>();
+  let nextAckId = 1;
+  let lastDemandedLanesKey: string | null = null;
   const reportFrameDemand = (): void => {
-    const laneIds = new Set<string>();
-    for (const subscription of subscriptions.values()) laneIds.add(subscription.laneId);
-    deps.source.setFrameDemand?.(APP_CONTROL_SYNC_STREAM_DEMAND_SOURCE, [...laneIds]);
+    const laneIds = [...subscriptionsByLane.keys()].sort();
+    const key = laneIds.join("\u0000");
+    if (key === lastDemandedLanesKey) return;
+    lastDemandedLanesKey = key;
+    deps.source.setFrameDemand?.(APP_CONTROL_SYNC_STREAM_DEMAND_SOURCE, laneIds);
   };
+
+  function getOrCreateConnection(connectionId: string): ConnectionState {
+    let conn = connections.get(connectionId);
+    if (!conn) {
+      conn = {
+        drain: createSyncSocketDrainEstimator({
+          pendingLimitBytes,
+          minPendingLimitBytes,
+          targetQueueMs: APP_CONTROL_SYNC_STREAM_TARGET_QUEUE_MS,
+        }),
+        subscriptions: new Set(),
+        lastDrainSampleAtMs: null,
+        ackInflightFrames: 0,
+        ackInflightWireBytes: 0,
+        ackBusyAnchorAtMs: null,
+        ackBusyAnchorIsSend: false,
+        ackBusyAckedBytes: 0,
+        ackThroughputBytesPerMs: null,
+        ackThroughputAtMs: null,
+      };
+      connections.set(connectionId, conn);
+    }
+    return conn;
+  }
+
+  function measuredAckThroughputBytesPerMs(conn: ConnectionState, nowMs: number): number | null {
+    if (
+      conn.ackThroughputBytesPerMs !== null
+      && conn.ackThroughputAtMs !== null
+      && nowMs - conn.ackThroughputAtMs <= APP_CONTROL_SYNC_STREAM_ACK_THROUGHPUT_MAX_AGE_MS
+    ) {
+      return conn.ackThroughputBytesPerMs;
+    }
+    return null;
+  }
+
+  function canAdmitAckFrame(conn: ConnectionState, wireBytes: number, nowMs: number): boolean {
+    if (conn.ackInflightFrames === 0) return true;
+    if (conn.ackInflightFrames >= APP_CONTROL_SYNC_STREAM_MAX_ACK_INFLIGHT_FRAMES) return false;
+    const rate = measuredAckThroughputBytesPerMs(conn, nowMs);
+    // Cold start stays at 1 unacked frame until the first ACK measures real delivery speed,
+    // preventing multi-frame startup bursts into kernel SO_SNDBUF or relay hops.
+    if (rate === null || rate <= 0) return false;
+    const estimatedWaitMs = conn.ackInflightWireBytes / rate;
+    if (estimatedWaitMs > APP_CONTROL_SYNC_STREAM_TARGET_QUEUE_MS) return false;
+    return conn.ackInflightWireBytes + wireBytes <= pendingLimitBytes;
+  }
+
+  function recordAckedSend(subscription: Subscription, ackId: number, wireBytes: number, nowMs: number): void {
+    const conn = subscription.connection;
+    const wasIdle = conn.ackInflightFrames === 0;
+    subscription.lastIssuedAckId = ackId;
+    subscription.inflightAcks.push({ ackId, sentAtMs: nowMs, wireBytes });
+    conn.ackInflightFrames += 1;
+    conn.ackInflightWireBytes += wireBytes;
+    if (wasIdle) {
+      conn.ackBusyAnchorAtMs = nowMs;
+      conn.ackBusyAnchorIsSend = true;
+      conn.ackBusyAckedBytes = 0;
+    }
+  }
+
+  function releaseSubscriptionInflightAcks(subscription: Subscription): boolean {
+    const inflight = subscription.inflightAcks;
+    if (inflight.length === 0) return false;
+    const conn = subscription.connection;
+    let releasedBytes = 0;
+    for (const entry of inflight) releasedBytes += entry.wireBytes;
+    const releasedCount = inflight.length;
+    inflight.length = 0;
+    conn.ackInflightFrames = Math.max(0, conn.ackInflightFrames - releasedCount);
+    conn.ackInflightWireBytes = Math.max(0, conn.ackInflightWireBytes - releasedBytes);
+    if (conn.ackInflightFrames === 0) {
+      conn.ackBusyAnchorAtMs = null;
+      conn.ackBusyAnchorIsSend = false;
+      conn.ackBusyAckedBytes = 0;
+    }
+    return true;
+  }
+
+  function observeConnectionDrain(conn: ConnectionState, currentPending: number, nowMs: number): void {
+    // Always observe `0` so idle/drained recovery runs promptly. For non-zero
+    // queues, enforce >= 25 ms spacing so high-rate multi-lane or 60-120 Hz
+    // callbacks never overwrite `lastPendingAtMs` below the estimator's 20 ms
+    // sample floor.
+    if (
+      currentPending === 0
+      || conn.lastDrainSampleAtMs === null
+      || nowMs - conn.lastDrainSampleAtMs >= APP_CONTROL_SYNC_STREAM_MIN_BACKPRESSURE_RETRY_MS
+    ) {
+      conn.drain.observe(currentPending, nowMs);
+      conn.lastDrainSampleAtMs = nowMs;
+    }
+  }
+
+  function effectiveConnectionPendingLimit(conn: ConnectionState, currentPending: number): number {
+    // Before a link's drain rate has been measured, refuse to stack additional
+    // JPEG frames onto an already non-empty socket (`currentPending > 0`): wait
+    // one sample to measure real drain instead of piling 256 KiB on top of a
+    // saturated cellular link or full TCP SO_SNDBUF.
+    if (currentPending > 0 && conn.drain.drainBytesPerMs === null) {
+      return minPendingLimitBytes;
+    }
+    return conn.drain.effectivePendingLimitBytes();
+  }
+
+  function backpressureRetryDelayMs(
+    subscription: Subscription,
+    currentPending: number,
+    effectiveLimit: number,
+    frameBytes: number,
+  ): number {
+    const ceiling = subscription.connection.drain.isStalled
+      ? APP_CONTROL_SYNC_STREAM_MAX_BACKPRESSURE_RETRY_MS
+      : Math.max(
+          APP_CONTROL_SYNC_STREAM_MIN_BACKPRESSURE_RETRY_MS,
+          Math.min(subscription.minIntervalMs, APP_CONTROL_SYNC_STREAM_MAX_BACKPRESSURE_RETRY_MS),
+        );
+    const drainRate = subscription.connection.drain.drainBytesPerMs;
+    if (drainRate === null || drainRate <= 0) {
+      return Math.min(ceiling, Math.max(APP_CONTROL_SYNC_STREAM_MIN_BACKPRESSURE_RETRY_MS, APP_CONTROL_SYNC_STREAM_COLD_BACKPRESSURE_RETRY_MS));
+    }
+    const targetPending = Math.max(0, effectiveLimit - frameBytes);
+    const bytesToDrain = Math.max(0, currentPending - targetPending);
+    const estimatedMs = Math.ceil(bytesToDrain / drainRate);
+    return Math.max(APP_CONTROL_SYNC_STREAM_MIN_BACKPRESSURE_RETRY_MS, Math.min(ceiling, estimatedMs));
+  }
+
+  function isReadyForByteAndRateBudget(subscription: Subscription, nowMs: number): boolean {
+    if (!subscription.pending || subscription.ended) return false;
+    if (subscription.lastSentAtMs != null && subscription.lastSentAtMs + subscription.minIntervalMs > nowMs) {
+      return false;
+    }
+    const windowBytes = nowMs - subscription.windowStartedAtMs >= 1_000 ? 0 : subscription.windowBytes;
+    const bytes = subscription.pending.data.length;
+    if (windowBytes > 0 && windowBytes + bytes > maxBytesPerSecond) return false;
+    if (subscription.acknowledgements) {
+      const wireBytes = bytes + APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES;
+      if (!canAdmitAckFrame(subscription.connection, wireBytes, nowMs)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * When multiple subscriptions share one sync socket (e.g., 4-lane grid or
+   * reconnect overlap), pick the ready subscriber that has waited longest since
+   * its last frame so fast-arriving lanes cannot phase-lock and starve siblings.
+   */
+  function pickFairestReadySubscriber(candidate: Subscription, nowMs: number): Subscription {
+    const conn = candidate.connection;
+    if (conn.subscriptions.size <= 1) return candidate;
+    let winner = candidate;
+    let winnerLastSent = candidate.lastSentAtMs ?? -Infinity;
+    for (const sibling of conn.subscriptions) {
+      if (sibling === candidate || !isReadyForByteAndRateBudget(sibling, nowMs)) continue;
+      const siblingLastSent = sibling.lastSentAtMs ?? -Infinity;
+      if (siblingLastSent < winnerLastSent) {
+        winner = sibling;
+        winnerLastSent = siblingLastSent;
+      }
+    }
+    return winner;
+  }
   /**
    * Subscribe calls still awaiting the status read. An unsubscribe or a
    * socket close that lands meanwhile marks the entry cancelled, so the call
@@ -418,10 +803,17 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         const laneId = frameLaneId(frameEvent);
         if (!laneId) return;
         latestFrames.set(laneId, { frame: frameEvent.frame, receivedAtMs: now() });
-        for (const subscription of subscriptions.values()) {
-          if (subscription.laneId !== laneId) continue;
+        const laneSubs = subscriptionsByLane.get(laneId);
+        if (!laneSubs || laneSubs.size === 0) return;
+        for (const subscription of [...laneSubs]) {
+          if (subscription.ended) continue;
+          if (subscription.pending !== null) subscription.droppedFrames += 1;
           subscription.pending = frameEvent.frame;
-          flush(subscription);
+          // If a rate, byte-budget, or backpressure retry timer is already
+          // armed, simply replace the single pending slot (latest-frame-wins)
+          // instead of spinning `pendingBytes()` and `drain.observe()` at
+          // 60-120 Hz.
+          if (subscription.timer === null) flush(subscription);
         }
         return;
       }
@@ -444,47 +836,167 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     }, Math.max(1, Math.ceil(delayMs)));
   }
 
+  function flushReadySubscribersForConnection(conn: ConnectionState): void {
+    if (disposed || conn.subscriptions.size === 0) return;
+    const nowMs = now();
+    let fallback: Subscription | null = null;
+    for (const sub of conn.subscriptions) {
+      if (sub.ended || !sub.pending) continue;
+      if (isReadyForByteAndRateBudget(sub, nowMs)) {
+        cancelTimer(sub);
+        flush(sub);
+        return;
+      }
+      if (!fallback && sub.timer === null) fallback = sub;
+    }
+    if (fallback) flush(fallback);
+  }
+
+  function acknowledgeSubscription(subscription: Subscription, ackId: number): boolean {
+    if (subscription.ended || disposed || !subscription.acknowledgements) return false;
+    if (
+      !Number.isSafeInteger(ackId)
+      || ackId <= 0
+      || ackId > subscription.lastIssuedAckId
+      || ackId <= subscription.lastAckedId
+    ) {
+      return false;
+    }
+    const inflight = subscription.inflightAcks;
+    let matchedIndex = -1;
+    for (let i = 0; i < inflight.length; i += 1) {
+      const id = inflight[i]!.ackId;
+      if (id === ackId) {
+        matchedIndex = i;
+        break;
+      }
+      if (id > ackId) break;
+    }
+    if (matchedIndex < 0) return false;
+
+    const nowMs = now();
+    const conn = subscription.connection;
+    let ackedBytesNow = 0;
+    for (let i = 0; i <= matchedIndex; i += 1) {
+      ackedBytesNow += inflight[i]!.wireBytes;
+    }
+    inflight.splice(0, matchedIndex + 1);
+    subscription.lastAckedId = ackId;
+    conn.ackInflightFrames = Math.max(0, conn.ackInflightFrames - (matchedIndex + 1));
+    conn.ackInflightWireBytes = Math.max(0, conn.ackInflightWireBytes - ackedBytesNow);
+    const stillBacklogged = conn.ackInflightFrames > 0;
+
+    if (conn.ackBusyAnchorAtMs !== null) {
+      conn.ackBusyAckedBytes += ackedBytesNow;
+      const rawDt = nowMs - conn.ackBusyAnchorAtMs;
+      if (
+        rawDt >= APP_CONTROL_SYNC_STREAM_ACK_THROUGHPUT_MIN_MS
+        && conn.ackBusyAckedBytes >= APP_CONTROL_SYNC_STREAM_ACK_THROUGHPUT_MIN_BYTES
+      ) {
+        const sample = conn.ackBusyAckedBytes / rawDt;
+        conn.ackThroughputBytesPerMs = conn.ackThroughputBytesPerMs === null
+          ? sample
+          : conn.ackThroughputBytesPerMs * 0.6 + sample * 0.4;
+        conn.ackThroughputAtMs = nowMs;
+        conn.ackBusyAnchorAtMs = stillBacklogged ? nowMs : null;
+        conn.ackBusyAnchorIsSend = false;
+        conn.ackBusyAckedBytes = 0;
+      } else if (!stillBacklogged) {
+        if (conn.ackBusyAckedBytes >= APP_CONTROL_SYNC_STREAM_ACK_THROUGHPUT_MIN_BYTES) {
+          const sample = conn.ackBusyAckedBytes / Math.max(1, rawDt);
+          conn.ackThroughputBytesPerMs = conn.ackThroughputBytesPerMs === null
+            ? sample
+            : conn.ackThroughputBytesPerMs * 0.6 + sample * 0.4;
+          conn.ackThroughputAtMs = nowMs;
+        }
+        conn.ackBusyAnchorAtMs = null;
+        conn.ackBusyAnchorIsSend = false;
+        conn.ackBusyAckedBytes = 0;
+      }
+    } else if (stillBacklogged) {
+      conn.ackBusyAnchorAtMs = nowMs;
+      conn.ackBusyAnchorIsSend = false;
+      conn.ackBusyAckedBytes = 0;
+    }
+
+    observeConnectionDrain(conn, subscription.sink.pendingBytes(), nowMs);
+    flushReadySubscribersForConnection(conn);
+    return true;
+  }
+
   /** Sends the pending frame now if the throttle allows it, else waits. */
-  function flush(subscription: Subscription): void {
-    if (subscription.ended || disposed) return;
-    const frame = subscription.pending;
-    if (!frame) return;
-    if (subscription.sink.isClosed?.()) {
-      endSubscription(subscription, "connection_closed", undefined, { notify: false });
+  function flush(initialSubscription: Subscription): void {
+    if (initialSubscription.ended || disposed) return;
+    if (!initialSubscription.pending) return;
+    if (initialSubscription.sink.isClosed?.()) {
+      endSubscription(initialSubscription, "connection_closed", undefined, { notify: false });
       return;
     }
     const nowMs = now();
-    if (subscription.lastSentAtMs != null) {
-      const waitMs = subscription.lastSentAtMs + subscription.minIntervalMs - nowMs;
+    if (initialSubscription.lastSentAtMs != null) {
+      const waitMs = initialSubscription.lastSentAtMs + initialSubscription.minIntervalMs - nowMs;
       if (waitMs > 0) {
-        schedule(subscription, waitMs);
+        schedule(initialSubscription, waitMs);
         return;
       }
     }
-    if (nowMs - subscription.windowStartedAtMs >= 1_000) {
-      subscription.windowStartedAtMs = nowMs;
-      subscription.windowBytes = 0;
+    if (nowMs - initialSubscription.windowStartedAtMs >= 1_000) {
+      initialSubscription.windowStartedAtMs = nowMs;
+      initialSubscription.windowBytes = 0;
     }
-    const bytes = frame.data.length;
+    const initialBytes = initialSubscription.pending.data.length;
     // One frame larger than the whole budget still goes out on a fresh window;
     // otherwise a big screen would never be shown at all.
-    if (subscription.windowBytes > 0 && subscription.windowBytes + bytes > maxBytesPerSecond) {
-      schedule(subscription, subscription.windowStartedAtMs + 1_000 - nowMs);
+    if (initialSubscription.windowBytes > 0 && initialSubscription.windowBytes + initialBytes > maxBytesPerSecond) {
+      schedule(initialSubscription, initialSubscription.windowStartedAtMs + 1_000 - nowMs);
+      return;
+    }
+
+    // Fair turn-taking across subscriptions sharing one connection.
+    const subscription = pickFairestReadySubscriber(initialSubscription, nowMs);
+    if (subscription !== initialSubscription) {
+      if (subscription.sink.isClosed?.()) {
+        endSubscription(subscription, "connection_closed", undefined, { notify: false });
+        flush(initialSubscription);
+        return;
+      }
+      cancelTimer(subscription);
+      if (nowMs - subscription.windowStartedAtMs >= 1_000) {
+        subscription.windowStartedAtMs = nowMs;
+        subscription.windowBytes = 0;
+      }
+    }
+
+    const frame = subscription.pending;
+    if (!frame) return;
+    const bytes = frame.data.length;
+    const wireBytes = bytes + APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES;
+    const conn = subscription.connection;
+    if (subscription.acknowledgements && !canAdmitAckFrame(conn, wireBytes, nowMs)) {
+      // Waiting on an in-flight `appControl.streamAck`; the receipt handler
+      // wakes `flushReadySubscribersForConnection` directly without spinning
+      // `pendingBytes()` or timers.
       return;
     }
     const currentPending = subscription.sink.pendingBytes();
-    subscription.drain.observe(currentPending, nowMs);
-    const effectiveLimit = subscription.drain.effectivePendingLimitBytes();
+    observeConnectionDrain(conn, currentPending, nowMs);
+    const effectiveLimit = effectiveConnectionPendingLimit(conn, currentPending);
     if (currentPending > effectiveLimit || (currentPending > 0 && currentPending + bytes > effectiveLimit)) {
-      // The socket is behind. Keep only this frame and look again later.
-      subscription.droppedFrames += 1;
-      schedule(subscription, subscription.minIntervalMs);
+      // The socket is behind. Keep only this frame and look again once it
+      // has had time to drain.
+      const retryMs = backpressureRetryDelayMs(subscription, currentPending, effectiveLimit, bytes);
+      schedule(subscription, retryMs);
+      if (subscription !== initialSubscription && !initialSubscription.ended && initialSubscription.pending) {
+        schedule(initialSubscription, retryMs);
+      }
       return;
     }
+    const ackId = subscription.acknowledgements ? nextAckId++ : undefined;
     const payload: SyncAppControlStreamFramePayload = {
       subscriptionId: subscription.subscriptionId,
       laneId: subscription.laneId,
       seq: subscription.seq,
+      ...(ackId !== undefined ? { ackId } : {}),
       sessionId: frame.sessionId,
       cdpTargetId: frame.cdpTargetId ?? null,
       mimeType: frame.mimeType,
@@ -510,7 +1022,13 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     if (!delivered) {
       subscription.droppedFrames += 1;
       schedule(subscription, subscription.minIntervalMs);
+      if (subscription !== initialSubscription && !initialSubscription.ended && initialSubscription.pending) {
+        schedule(initialSubscription, initialSubscription.minIntervalMs);
+      }
       return;
+    }
+    if (ackId !== undefined) {
+      recordAckedSend(subscription, ackId, wireBytes, nowMs);
     }
     const view = frameView(frame);
     if (!subscription.view || !sameView(subscription.view, view)) {
@@ -521,9 +1039,25 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     subscription.sentFrames += 1;
     subscription.lastSentAtMs = nowMs;
     subscription.windowBytes += bytes;
-    subscription.drain.notePostSend(subscription.sink.pendingBytes(), nowMs);
+    const postPending = subscription.sink.pendingBytes();
+    conn.drain.notePostSend(postPending, nowMs);
+    conn.lastDrainSampleAtMs = nowMs;
     // Only clear the slot if no newer frame replaced it during the send.
     if (subscription.pending === frame) subscription.pending = null;
+    // If another subscriber yielded its turn to `subscription`, arm its retry
+    // timer based on the post-send queue so it picks up right after this frame
+    // (or on the next tick when the socket still has headroom).
+    if (subscription !== initialSubscription && !initialSubscription.ended && initialSubscription.pending) {
+      const nextBytes = initialSubscription.pending.data.length;
+      const nextWireBytes = nextBytes + APP_CONTROL_SYNC_STREAM_FRAME_ENVELOPE_OVERHEAD_BYTES;
+      if (!initialSubscription.acknowledgements || canAdmitAckFrame(conn, nextWireBytes, nowMs)) {
+        const nextLimit = effectiveConnectionPendingLimit(conn, postPending);
+        const retryMs = postPending === 0 || postPending + nextBytes <= nextLimit
+          ? 1
+          : backpressureRetryDelayMs(initialSubscription, postPending, nextLimit, nextBytes);
+        schedule(initialSubscription, retryMs);
+      }
+    }
   }
 
   function endSubscription(
@@ -535,6 +1069,26 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
     if (subscription.ended) return;
     subscription.ended = true;
     subscriptions.delete(subscription.key);
+    const laneSubs = subscriptionsByLane.get(subscription.laneId);
+    if (laneSubs) {
+      laneSubs.delete(subscription);
+      if (laneSubs.size === 0) subscriptionsByLane.delete(subscription.laneId);
+    }
+    if (subscription.unregisterAckHandler) {
+      try {
+        subscription.unregisterAckHandler();
+      } catch {
+        // Best-effort cleanup; peer close clears the peer's map anyway.
+      }
+      subscription.unregisterAckHandler = null;
+    }
+    const releasedInflightAcks = releaseSubscriptionInflightAcks(subscription);
+    subscription.connection.subscriptions.delete(subscription);
+    if (subscription.connection.subscriptions.size === 0) {
+      connections.delete(subscription.connectionId);
+    } else if (releasedInflightAcks) {
+      flushReadySubscribersForConnection(subscription.connection);
+    }
     reportFrameDemand();
     cancelTimer(subscription);
     subscription.pending = null;
@@ -627,11 +1181,39 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   }
 
   function laneViewerCount(laneId: string): number {
-    let count = 0;
-    for (const subscription of subscriptions.values()) {
-      if (subscription.laneId === laneId) count += 1;
-    }
-    return count;
+    return subscriptionsByLane.get(laneId)?.size ?? 0;
+  }
+
+  function notConnected(): AppControlSyncStreamError {
+    return new AppControlSyncStreamError(
+      APP_CONTROL_INPUT_NOT_CONNECTED_CODE,
+      "This viewer is no longer connected to the app.",
+    );
+  }
+
+  /**
+   * The caller's own live subscription on the lane, and the lane's connected
+   * app session. With a `sessionId`, that session must be the one the person
+   * saw. Fails closed: another connection's id, another lane, a closed socket,
+   * an app that is not connected or a different app all reach nothing.
+   */
+  async function controlTarget(args: AppControlSyncControlArgs): Promise<{ subscription: Subscription; session: AppControlSession }> {
+    const subscription = subscriptions.get(subscriptionKey(args.connectionId, args.subscriptionId));
+    if (!subscription || subscription.laneId !== args.laneId) throw notConnected();
+    const session = laneSession(await readStatus(subscription.laneId), subscription.laneId);
+    // Checked after the read: the stream or the app can end while it runs.
+    if (disposed || subscription.ended || subscription.sink.isClosed?.()) throw notConnected();
+    if (!session || session.status !== "connected") throw notConnected();
+    const sessionId = cleanId(args.sessionId);
+    if (sessionId && session.id !== sessionId) throw notConnected();
+    return { subscription, session };
+  }
+
+  /** Re-checked after another await, before an action that changes the app. */
+  async function assertStillControlling(subscription: Subscription, sessionId: string): Promise<void> {
+    const session = laneSession(await readStatus(subscription.laneId), subscription.laneId);
+    if (disposed || subscription.ended || subscription.sink.isClosed?.()) throw notConnected();
+    if (!session || session.status !== "connected" || session.id !== sessionId) throw notConnected();
   }
 
   return {
@@ -694,22 +1276,12 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
      * the current window at its current size.
      */
     async input(args: AppControlSyncInputArgs): Promise<{ ok: true }> {
-      const { click, scroll, typeText, dispatchKey } = deps.source;
+      const { click, scroll, typeText, dispatchKey, pointer } = deps.source;
       if (!click || !scroll || !typeText || !dispatchKey) {
         throw new Error("App Control input is not available in this runtime.");
       }
-      const ended = (): AppControlSyncStreamError => new AppControlSyncStreamError(
-        APP_CONTROL_INPUT_NOT_CONNECTED_CODE,
-        "This viewer is no longer connected to the app.",
-      );
-      const subscription = subscriptions.get(subscriptionKey(args.connectionId, args.subscriptionId));
-      if (!subscription || subscription.laneId !== args.laneId) throw ended();
+      const { subscription, session } = await controlTarget(args);
       const laneId = subscription.laneId;
-      const session = laneSession(await readStatus(laneId), laneId);
-      // Checked after the read: the stream or the app can end while it runs.
-      // Nothing below waits before the service call, so this still holds then.
-      if (disposed || subscription.ended || subscription.sink.isClosed?.()) throw ended();
-      if (!session || session.status !== "connected" || session.id !== args.sessionId) throw ended();
       const view = subscription.view;
       const latest = latestFrames.get(laneId);
       const frameSeq = args.frameSeq;
@@ -725,11 +1297,20 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       ) {
         throw new AppControlSyncStreamError(APP_CONTROL_INPUT_STALE_VIEW_CODE, "The app changed since that picture.");
       }
-      const event = parseInputEvent(args.event, view);
+      const event = parseInputEvent(args.event, view, { pointer: Boolean(pointer) });
       const target = { laneId, sessionId: session.id };
       switch (event.kind) {
         case "tap":
           await click({ ...target, x: event.x, y: event.y, coordinateSpace: "viewport" });
+          break;
+        case "doubleTap":
+          await pointer!({ ...target, kind: "click", x: event.x, y: event.y, clickCount: 2 });
+          break;
+        case "secondaryTap":
+          await pointer!({ ...target, kind: "click", x: event.x, y: event.y, button: "right" });
+          break;
+        case "drag":
+          await pointer!({ ...target, kind: "drag", path: event.points });
           break;
         case "scroll":
           await scroll({
@@ -745,13 +1326,122 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
           await typeText({ ...target, text: event.text });
           break;
         case "key": {
-          const { down, up } = keyEventsForAgentInput(event.key);
-          await dispatchKey({ ...down, ...target } as AppControlDispatchKeyArgs);
+          const combo = keyCombo(event);
+          const { down, up } = keyEventsForAgentInput(combo);
+          const command = process.platform === "darwin" ? MAC_EDIT_COMMANDS[combo] : undefined;
+          await dispatchKey({ ...down, ...(command ? { commands: [command] } : {}), ...target } as AppControlDispatchKeyArgs);
           await dispatchKey({ ...up, ...target } as AppControlDispatchKeyArgs);
           break;
         }
       }
       return { ok: true };
+    },
+
+    /**
+     * The watched app's windows. A read, but only for a caller with a live
+     * subscription on the lane: the list names what the app has open.
+     */
+    async windows(args: AppControlSyncControlArgs): Promise<SyncAppControlWindowsResult> {
+      const read = deps.source.windows;
+      if (!read) throw new Error("App Control windows are not available in this runtime.");
+      const { subscription, session } = await controlTarget({ ...args, sessionId: null });
+      const result = await read({ laneId: subscription.laneId, sessionId: session.id });
+      return {
+        sessionId: session.id,
+        activeTargetId: result.activeTargetId ?? null,
+        windows: result.windows
+          .filter((window) => window.type === "page")
+          .map((window) => ({
+            id: window.id,
+            title: window.title ? clip(window.title, 200) : null,
+            active: window.id === result.activeTargetId,
+          })),
+      };
+    },
+
+    /**
+     * Moves the session to another of the app's windows. The next frame shows
+     * the new window, so input aimed at the old one is refused as stale.
+     */
+    async switchWindow(args: AppControlSyncControlArgs & { sessionId: string; targetId: string }): Promise<SyncAppControlWindowsResult> {
+      const read = deps.source.windows;
+      const change = deps.source.switchWindow;
+      if (!read || !change) throw new Error("App Control window switching is not available in this runtime.");
+      const { subscription, session } = await controlTarget(args);
+      const target = { laneId: subscription.laneId, sessionId: session.id };
+      const known = await read(target);
+      const window = known.windows.find((candidate) => candidate.id === args.targetId && candidate.type === "page");
+      if (!window) throw invalidInput("names a window the app does not have.");
+      await assertStillControlling(subscription, session.id);
+      const result = await change({ ...target, targetId: window.id });
+      return {
+        sessionId: session.id,
+        activeTargetId: result.activeTargetId ?? null,
+        windows: result.windows
+          .filter((candidate) => candidate.type === "page")
+          .map((candidate) => ({
+            id: candidate.id,
+            title: candidate.title ? clip(candidate.title, 200) : null,
+            active: candidate.id === result.activeTargetId,
+          })),
+      };
+    },
+
+    async reload(args: AppControlSyncControlArgs & { sessionId: string; ignoreCache?: unknown }): Promise<{ ok: true }> {
+      const run = deps.source.reload;
+      if (!run) throw new Error("App Control reload is not available in this runtime.");
+      const { subscription, session } = await controlTarget(args);
+      return await run({ laneId: subscription.laneId, sessionId: session.id, ignoreCache: args.ignoreCache === true });
+    },
+
+    /** The app window's size, from a preset the person picked, or back to its own. */
+    async resizeWindow(args: AppControlSyncResizeArgs): Promise<SyncAppControlResizeWindowResult> {
+      const run = deps.source.resizeWindow;
+      if (!run) throw new Error("App Control window sizes are not available in this runtime.");
+      const restore = args.restore === true;
+      const width = finiteNumber(args.width);
+      const height = finiteNumber(args.height);
+      if (!restore && (width == null || height == null)) throw invalidInput("resize needs a width and a height, or restore.");
+      const { subscription, session } = await controlTarget(args);
+      const result = await run({
+        laneId: subscription.laneId,
+        sessionId: session.id,
+        ...(restore ? { restore: true } : { width, height }),
+      });
+      return { ok: true, width: result.width, height: result.height, resized: result.resized };
+    },
+
+    /**
+     * The app's recent console messages and failed requests. Request URLs lose
+     * their query, script locations are a file name and line, and messages are
+     * clipped, so a log read is small and carries no URL tokens.
+     */
+    async logs(args: AppControlSyncControlArgs): Promise<SyncAppControlLogsResult> {
+      const read = deps.source.diagnostics;
+      if (!read) throw new Error("App Control logs are not available in this runtime.");
+      const { subscription, session } = await controlTarget({ ...args, sessionId: null });
+      const diagnostics = await read({ laneId: subscription.laneId, sessionId: session.id });
+      return {
+        capturedAt: diagnostics.capturedAt,
+        pendingRequestCount: diagnostics.pendingRequestCount,
+        console: diagnostics.console.slice(-APP_CONTROL_LOGS_MAX_CONSOLE).map((entry) => ({
+          level: entry.level,
+          message: clip(entry.message, APP_CONTROL_LOGS_MAX_MESSAGE),
+          source: shortSource(entry.sourceId, entry.line),
+          timestamp: entry.timestamp,
+        })),
+        network: diagnostics.network
+          .filter((entry) => entry.error || (entry.statusCode != null && entry.statusCode >= 400))
+          .slice(-APP_CONTROL_LOGS_MAX_NETWORK)
+          .map((entry) => ({
+            url: safeUrl(entry.url),
+            method: entry.method,
+            statusCode: entry.statusCode,
+            error: entry.error ? clip(entry.error, 300) : null,
+            durationMs: entry.durationMs,
+            endedAt: entry.endedAt,
+          })),
+      };
     },
 
     /**
@@ -800,6 +1490,10 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         session: toSyncAppControlSession(session),
         width: latest?.frame.width ?? null,
         height: latest?.frame.height ?? null,
+        // Only where input can be sent at all; the phone reads it per subscription.
+        ...(deps.source.click && deps.source.scroll && deps.source.typeText && deps.source.dispatchKey
+          ? { control: controlCapabilities(deps.source) }
+          : {}),
       };
       // A second subscribe with the same id can land while the status read was
       // in flight. The first one wins; this one hands back its result.
@@ -811,6 +1505,8 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       // subscription nothing will ever release.
       if (pendingEntry.cancelled || sink.isClosed?.()) return result;
       assertUnderSubscriptionLimits(args.connectionId, laneId, { includePending: false });
+      const connection = getOrCreateConnection(args.connectionId);
+      const acknowledgements = args.acknowledgements === true;
       const subscription: Subscription = {
         key,
         subscriptionId,
@@ -828,16 +1524,30 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         windowBytes: 0,
         pending: null,
         timer: null,
-        drain: createSyncSocketDrainEstimator({
-          pendingLimitBytes,
-          minPendingLimitBytes,
-          targetQueueMs: APP_CONTROL_SYNC_STREAM_TARGET_QUEUE_MS,
-        }),
+        connection,
+        acknowledgements,
+        unregisterAckHandler: null,
+        inflightAcks: [],
+        lastIssuedAckId: 0,
+        lastAckedId: 0,
         sentFrames: 0,
         droppedFrames: 0,
         ended: false,
       };
       subscriptions.set(key, subscription);
+      if (acknowledgements && sink.registerAckHandler) {
+        subscription.unregisterAckHandler = sink.registerAckHandler(
+          subscriptionId,
+          (ackId) => acknowledgeSubscription(subscription, ackId),
+        );
+      }
+      let laneSubs = subscriptionsByLane.get(laneId);
+      if (!laneSubs) {
+        laneSubs = new Set();
+        subscriptionsByLane.set(laneId, laneSubs);
+      }
+      laneSubs.add(subscription);
+      connection.subscriptions.add(subscription);
       reportFrameDemand();
       deps.logger.debug("app_control.sync_stream_subscribed", {
         subscriptionId,
@@ -905,6 +1615,15 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         if (subscription.connectionId !== connectionId) continue;
         endSubscription(subscription, "connection_closed", undefined, { notify: false });
       }
+    },
+
+    /** Direct ACK entry point (tests and non-sink callers); fast path uses `sink.registerAckHandler`. */
+    acknowledge(subscriptionId: string, connectionId: string, ackId: number): boolean {
+      const id = cleanId(subscriptionId);
+      if (!id || !connectionId) return false;
+      const subscription = subscriptions.get(subscriptionKey(connectionId, id));
+      if (!subscription) return false;
+      return acknowledgeSubscription(subscription, ackId);
     },
 
     /** Test seam: live subscriptions. */

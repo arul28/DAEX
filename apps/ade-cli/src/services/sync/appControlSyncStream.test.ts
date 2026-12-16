@@ -246,6 +246,89 @@ describe("createAppControlSyncStream", () => {
     expect(calls).toEqual([]);
   });
 
+  it("lets only the subscribing viewer, on the app it saw, send shortcuts and switch, reload, resize or read logs", async () => {
+    let emit: (event: AppControlEventPayload) => void = () => undefined;
+    const session = { id: "app-1", laneId: "lane-1", status: "connected", cdpTargetId: "page-1" } as AppControlSession;
+    const calls: unknown[] = [];
+    const record = (name: string) => async (args: unknown) => {
+      calls.push([name, args]);
+      return { ok: true as const };
+    };
+    const windows = [
+      { id: "page-1", title: "Main", url: "app://main?token=t", type: "page", active: true },
+      { id: "worker-1", title: "Worker", url: null, type: "service_worker", active: false },
+    ];
+    const stream = createAppControlSyncStream({
+      logger,
+      source: {
+        getStatus: async () => ({ sessions: [session] }),
+        subscribeEvents: (listener) => { emit = listener; return () => undefined; },
+        click: record("click"),
+        scroll: record("scroll"),
+        typeText: record("typeText"),
+        dispatchKey: record("dispatchKey"),
+        pointer: record("pointer"),
+        reload: record("reload"),
+        windows: async () => ({ sessionId: "app-1", activeTargetId: "page-1", windows }),
+        switchWindow: async (args) => {
+          calls.push(["switchWindow", args]);
+          return { sessionId: "app-1", activeTargetId: "page-1", windows };
+        },
+        resizeWindow: async (args) => {
+          calls.push(["resizeWindow", args]);
+          return { ok: true as const, width: 390, height: 844, resized: true };
+        },
+        diagnostics: () => ({
+          capturedAt: "now",
+          pendingRequestCount: 0,
+          console: [{ level: "error" as const, message: "boom", sourceId: "https://h/app.js?k=secret", line: 3, column: 1, timestamp: "t" }],
+          network: [
+            { url: "https://api/x?token=secret", method: "GET", resourceType: null, statusCode: 500, error: null, startedAt: null, endedAt: "t", durationMs: 4 },
+            { url: "https://api/ok", method: "GET", resourceType: null, statusCode: 200, error: null, startedAt: null, endedAt: "t", durationMs: 4 },
+          ],
+        }),
+      },
+    });
+    const subscribed = await stream.subscribe({ laneId: "lane-1", subscriptionId: "viewer", connectionId: "conn-1", sink: sink() });
+    expect(subscribed.control?.kinds).toContain("drag");
+    emit({
+      type: "frame",
+      laneId: "lane-1",
+      frame: { sessionId: "app-1", laneId: "lane-1", cdpTargetId: "page-1", data: "x", mimeType: "image/jpeg", width: 400, height: 300, viewportWidth: 800, viewportHeight: 600 } as AppControlScreencastFrame,
+    });
+    const own = { laneId: "lane-1", subscriptionId: "viewer", connectionId: "conn-1", sessionId: "app-1" };
+    const other = { ...own, connectionId: "conn-2" };
+    const stale = { ...own, sessionId: "app-0" };
+
+    for (const args of [other, stale]) {
+      await expect(stream.reload(args)).rejects.toMatchObject({ code: APP_CONTROL_INPUT_NOT_CONNECTED_CODE });
+      await expect(stream.resizeWindow({ ...args, width: 390, height: 844 })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_NOT_CONNECTED_CODE });
+      await expect(stream.switchWindow({ ...args, targetId: "page-1" })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_NOT_CONNECTED_CODE });
+    }
+    await expect(stream.logs(other)).rejects.toMatchObject({ code: APP_CONTROL_INPUT_NOT_CONNECTED_CODE });
+    await expect(stream.windows(other)).rejects.toMatchObject({ code: APP_CONTROL_INPUT_NOT_CONNECTED_CODE });
+    // Only the app's own page windows can be switched to.
+    await expect(stream.switchWindow({ ...own, targetId: "worker-1" })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_INVALID_CODE });
+    // A plain character is text, never a key; a shortcut needs a real modifier.
+    const key = (event: unknown) => stream.input({ ...own, frameSeq: 0, event });
+    await expect(key({ kind: "key", key: "q" })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_INVALID_CODE });
+    await expect(key({ kind: "key", key: "q", modifiers: ["Shift"] })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_INVALID_CODE });
+    await expect(key({ kind: "key", key: "q", modifiers: ["Hyper"] })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_INVALID_CODE });
+    await expect(key({ kind: "drag", points: [{ x: 1, y: 1 }, { x: 900, y: 1 }] })).rejects.toMatchObject({ code: APP_CONTROL_INPUT_INVALID_CODE });
+    expect(calls).toEqual([]);
+
+    await key({ kind: "key", key: "K", modifiers: ["Meta", "Shift"] });
+    expect(calls.map((call) => (call as [string, { key?: string; modifiers?: number }])[1]))
+      .toMatchObject([{ key: "K", modifiers: 12 }, { key: "K", modifiers: 12 }]);
+    calls.length = 0;
+    await stream.resizeWindow({ ...own, width: 390, height: 844 });
+    expect(calls).toEqual([["resizeWindow", { laneId: "lane-1", sessionId: "app-1", width: 390, height: 844 }]]);
+    expect((await stream.windows(own)).windows).toEqual([{ id: "page-1", title: "Main", active: true }]);
+    const logs = await stream.logs(own);
+    expect(logs.console[0]?.source).toBe("app.js:3");
+    expect(logs.network).toEqual([expect.objectContaining({ url: "https://api/x", statusCode: 500 })]);
+  });
+
   it("adapts preview backpressure budget to slow socket drain so previews stay bounded and latest-frame-wins", async () => {
     let clock = 1_000;
     let emit: (event: AppControlEventPayload) => void = () => undefined;
@@ -314,6 +397,315 @@ describe("createAppControlSyncStream", () => {
     pendingBytes = 0;
     timers.shift()?.();
     expect(sent).toEqual(["f1", "f3"]);
+  });
+
+  it("shares drain state and round-robins congested turns across lanes on one connection without starving siblings", async () => {
+    let clock = 0;
+    let emit: (event: AppControlEventPayload) => void = () => undefined;
+    const queue: Array<{ at: number; fn: () => void; cancelled: boolean }> = [];
+    let pendingBytes = 0;
+    let lastUpdateAt = 0;
+    const drainBytesPerMs = 250; // 2 Mbps
+    const currentPending = () => {
+      const elapsed = Math.max(0, clock - lastUpdateAt);
+      pendingBytes = Math.max(0, pendingBytes - elapsed * drainBytesPerMs);
+      lastUpdateAt = clock;
+      return pendingBytes;
+    };
+
+    const deliveredByLane = new Map<string, number>();
+    const stream = createAppControlSyncStream({
+      logger,
+      now: () => clock,
+      setTimer: (callback, ms) => {
+        const entry = { at: clock + ms, fn: callback, cancelled: false };
+        queue.push(entry);
+        queue.sort((a, b) => a.at - b.at);
+        return entry;
+      },
+      clearTimer: (handle) => {
+        (handle as { cancelled: boolean }).cancelled = true;
+      },
+      source: {
+        getStatus: async () => ({ activeSession: null }),
+        subscribeEvents: (listener) => { emit = listener; return () => undefined; },
+      },
+    });
+
+    const sharedSink: AppControlSyncStreamSink = {
+      connectionId: "conn-grid",
+      sendFrame: (payload) => {
+        currentPending();
+        pendingBytes += payload.data.length;
+        deliveredByLane.set(payload.laneId, (deliveredByLane.get(payload.laneId) ?? 0) + 1);
+        return true;
+      },
+      sendEnded: () => undefined,
+      pendingBytes: () => currentPending(),
+    };
+
+    const lanes = ["lane-1", "lane-2", "lane-3", "lane-4"];
+    for (const laneId of lanes) {
+      await stream.subscribe({
+        laneId,
+        subscriptionId: `sub-${laneId}`,
+        connectionId: "conn-grid",
+        maxFps: 4,
+        sink: sharedSink,
+      });
+    }
+
+    const frameData = "x".repeat(40_000);
+    for (let t = 0; t <= 4_000; t += 16) {
+      while (queue.length > 0 && queue[0]!.at <= t) {
+        const next = queue.shift()!;
+        if (next.cancelled) continue;
+        clock = next.at;
+        next.fn();
+      }
+      clock = t;
+      for (const laneId of lanes) {
+        emit({
+          type: "frame",
+          laneId,
+          frame: {
+            sessionId: `app-${laneId}`,
+            laneId,
+            mimeType: "image/jpeg",
+            data: frameData,
+            width: 800,
+            height: 600,
+            scale: 1,
+            capturedAt: String(t),
+          } as AppControlScreencastFrame,
+        });
+      }
+    }
+
+    const counts = lanes.map((laneId) => deliveredByLane.get(laneId) ?? 0);
+    const min = Math.min(...counts);
+    const max = Math.max(...counts);
+    expect(min).toBeGreaterThanOrEqual(4);
+    expect(min / max).toBeGreaterThanOrEqual(0.75);
+    stream.dispose();
+  });
+
+  it("isolates a fast viewer from a stalled viewer on the same lane and avoids 60 Hz pendingBytes spin", async () => {
+    let clock = 0;
+    let emit: (event: AppControlEventPayload) => void = () => undefined;
+    const queue: Array<{ at: number; fn: () => void; cancelled: boolean }> = [];
+    const demandUpdates: string[][] = [];
+    const stream = createAppControlSyncStream({
+      logger,
+      now: () => clock,
+      setTimer: (callback, ms) => {
+        const entry = { at: clock + ms, fn: callback, cancelled: false };
+        queue.push(entry);
+        queue.sort((a, b) => a.at - b.at);
+        return entry;
+      },
+      clearTimer: (handle) => {
+        (handle as { cancelled: boolean }).cancelled = true;
+      },
+      source: {
+        getStatus: async () => ({ activeSession: null }),
+        subscribeEvents: (listener) => { emit = listener; return () => undefined; },
+        setFrameDemand: (_sourceId, laneIds) => demandUpdates.push([...laneIds]),
+      },
+    });
+
+    let fastDelivered = 0;
+    let stalledDelivered = 0;
+    let stalledPendingReads = 0;
+    await stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "fast",
+      connectionId: "conn-fast",
+      maxFps: 10,
+      sink: {
+        connectionId: "conn-fast",
+        sendFrame: () => { fastDelivered += 1; return true; },
+        sendEnded: () => undefined,
+        pendingBytes: () => 0,
+      },
+    });
+    await stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "stalled",
+      connectionId: "conn-stalled",
+      maxFps: 10,
+      sink: {
+        connectionId: "conn-stalled",
+        sendFrame: () => { stalledDelivered += 1; return true; },
+        sendEnded: () => undefined,
+        pendingBytes: () => { stalledPendingReads += 1; return 512 * 1024; },
+      },
+    });
+    // Joining a second viewer on the same lane does not emit a redundant demand sweep.
+    expect(demandUpdates).toEqual([["lane-1"]]);
+
+    const frameData = "y".repeat(80_000);
+    for (let t = 0; t < 2_000; t += 16) {
+      while (queue.length > 0 && queue[0]!.at <= t) {
+        const next = queue.shift()!;
+        if (next.cancelled) continue;
+        clock = next.at;
+        next.fn();
+      }
+      clock = t;
+      emit({
+        type: "frame",
+        laneId: "lane-1",
+        frame: {
+          sessionId: "app-1",
+          laneId: "lane-1",
+          mimeType: "image/jpeg",
+          data: frameData,
+          width: 800,
+          height: 600,
+          scale: 1,
+          capturedAt: String(t),
+        } as AppControlScreencastFrame,
+      });
+    }
+
+    expect(fastDelivered).toBeGreaterThanOrEqual(18);
+    expect(stalledDelivered).toBe(0);
+    // 125 frames arrived at ~60 Hz over 2 s; stalled consumer must back off instead of reading pendingBytes on every frame.
+    expect(stalledPendingReads).toBeLessThan(20);
+
+    stream.releaseConnection("conn-fast");
+    stream.releaseConnection("conn-stalled");
+    expect(demandUpdates.at(-1)).toEqual([]);
+    expect(stream.subscriptionCount()).toBe(0);
+  });
+
+  it("paces opt-in appControl.streamAck frames across zero-pending relays, validates ackIds, and releases sibling turns on unsubscribe", async () => {
+    let clock = 1_000;
+    let emit: (event: AppControlEventPayload) => void = () => undefined;
+    const ackHandlers = new Map<string, (ackId: number) => boolean>();
+    const sent: Array<{ sub: string; tag: string; ackId?: number }> = [];
+    let pendingReads = 0;
+
+    const stream = createAppControlSyncStream({
+      logger,
+      now: () => clock,
+      setTimer: () => 1,
+      clearTimer: () => undefined,
+      source: {
+        getStatus: async () => ({ activeSession: null }),
+        subscribeEvents: (listener) => { emit = listener; return () => undefined; },
+      },
+    });
+
+    const makeSink = (connectionId: string): AppControlSyncStreamSink => ({
+      connectionId,
+      sendFrame: (payload) => {
+        sent.push({ sub: payload.subscriptionId, tag: payload.data.slice(0, 2), ackId: payload.ackId });
+        return true;
+      },
+      sendEnded: () => undefined,
+      // Models a relay hop or kernel SO_SNDBUF where ws.bufferedAmount stays 0.
+      pendingBytes: () => {
+        pendingReads += 1;
+        return 0;
+      },
+      registerAckHandler: (subscriptionId, handler) => {
+        ackHandlers.set(subscriptionId, handler);
+        return () => {
+          if (ackHandlers.get(subscriptionId) === handler) ackHandlers.delete(subscriptionId);
+        };
+      },
+    });
+
+    const frame = (laneId: string, tag: string, bytes = 80_000) => ({
+      sessionId: `app-${laneId}`,
+      laneId,
+      mimeType: "image/jpeg",
+      data: tag + "z".repeat(Math.max(0, bytes - tag.length)),
+      width: 1280,
+      height: 800,
+      scale: 1,
+      capturedAt: String(clock),
+    }) as AppControlScreencastFrame;
+
+    // 1) Legacy subscriber without acknowledgements: never tagged, never registers ACK handler.
+    await stream.subscribe({
+      laneId: "lane-legacy",
+      subscriptionId: "sub-legacy",
+      connectionId: "conn-legacy",
+      sink: makeSink("conn-legacy"),
+    });
+    expect(ackHandlers.has("sub-legacy")).toBe(false);
+    emit({ type: "frame", laneId: "lane-legacy", frame: frame("lane-legacy", "L1") });
+    expect(sent.at(-1)).toEqual({ sub: "sub-legacy", tag: "L1", ackId: undefined });
+    stream.unsubscribe("sub-legacy", "conn-legacy");
+    sent.length = 0;
+
+    // 2) Opt-in subscriber on a relay (pendingBytes === 0): holds at 1 unacked frame
+    //    during cold start and slow links, dropping stale frames until ACKed.
+    await stream.subscribe({
+      laneId: "lane-1",
+      subscriptionId: "sub-1",
+      connectionId: "conn-ack",
+      maxFps: 10,
+      acknowledgements: true,
+      sink: makeSink("conn-ack"),
+    });
+    await stream.subscribe({
+      laneId: "lane-2",
+      subscriptionId: "sub-2",
+      connectionId: "conn-ack",
+      maxFps: 10,
+      acknowledgements: true,
+      sink: makeSink("conn-ack"),
+    });
+    expect(ackHandlers.has("sub-1")).toBe(true);
+    expect(ackHandlers.has("sub-2")).toBe(true);
+
+    emit({ type: "frame", laneId: "lane-1", frame: frame("lane-1", "A1") });
+    expect(sent).toHaveLength(1);
+    const ack1 = sent[0]!.ackId!;
+    expect(ack1).toBeGreaterThan(0);
+
+    // While A1 is unacked, sibling lane-2 and newer lane-1 frames wait without
+    // piling into the zero-bufferedAmount relay or spinning pendingBytes().
+    const readsBeforeBurst = pendingReads;
+    clock += 100;
+    emit({ type: "frame", laneId: "lane-2", frame: frame("lane-2", "B1") });
+    clock += 100;
+    emit({ type: "frame", laneId: "lane-1", frame: frame("lane-1", "A2") });
+    clock += 100;
+    emit({ type: "frame", laneId: "lane-2", frame: frame("lane-2", "B2") });
+    expect(sent).toHaveLength(1);
+    expect(pendingReads).toBe(readsBeforeBurst);
+
+    // Invalid, sibling, and out-of-range ackIds are rejected.
+    expect(ackHandlers.get("sub-1")!(0)).toBe(false);
+    expect(ackHandlers.get("sub-1")!(ack1 + 1)).toBe(false);
+    expect(ackHandlers.get("sub-2")!(ack1)).toBe(false);
+    expect(sent).toHaveLength(1);
+
+    // Valid ACK for A1 after 640 ms (~1 Mbps link) immediately wakes the fairest
+    // ready sibling (sub-2) with its newest frame B2, and duplicate ACK is ignored.
+    clock += 340;
+    expect(ackHandlers.get("sub-1")!(ack1)).toBe(true);
+    expect(ackHandlers.get("sub-1")!(ack1)).toBe(false);
+    expect(sent.map((s) => `${s.sub}:${s.tag}`)).toEqual(["sub-1:A1", "sub-2:B2"]);
+    const ack2 = sent[1]!.ackId!;
+    expect(ack2).toBeGreaterThan(ack1);
+
+    // Unsubscribing sub-2 while B2 is still unacked unregisters its handler AND
+    // releases its inflight slot on the shared connection so sub-1 wakes with A2.
+    clock += 50;
+    stream.unsubscribe("sub-2", "conn-ack");
+    expect(ackHandlers.has("sub-2")).toBe(false);
+    expect(sent.map((s) => `${s.sub}:${s.tag}`)).toEqual(["sub-1:A1", "sub-2:B2", "sub-1:A2"]);
+
+    // Releasing the connection clears remaining ACK handler registrations cleanly.
+    stream.releaseConnection("conn-ack");
+    expect(ackHandlers.size).toBe(0);
+    stream.dispose();
   });
 });
 

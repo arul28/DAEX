@@ -37,6 +37,7 @@ final class MacDesktopLiveSession: ObservableObject {
   }
 
   let botScreen: BotScreen?
+  let machineDesktop: MachineDesktopTarget?
   /// The computer whose screen this is, for the waiting lines ("the Mac", "the PC").
   let hostName: String
 
@@ -65,12 +66,13 @@ final class MacDesktopLiveSession: ObservableObject {
   /// The host sends a keyframe every two seconds once its encoder runs.
   private static let firstFrameTimeout: TimeInterval = 10
 
-  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil) {
+  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil, machineDesktop: MachineDesktopTarget? = nil) {
     self.laneId = laneId
     self.subscriptionId = subscriptionId
     self.viewerLabel = viewerLabel
     self.hostName = hostName
     self.botScreen = botScreen
+    self.machineDesktop = machineDesktop
     if let botScreen, botScreen.width > 0, botScreen.height > 0 {
       pictureWidth = botScreen.width
       pictureHeight = botScreen.height
@@ -110,7 +112,9 @@ final class MacDesktopLiveSession: ObservableObject {
     if firstFrameMissed {
       // The host answers a repeated id with the live subscription, so that one ends first.
       firstFrameMissed = false
-      if let botScreen {
+      if let machineDesktop {
+        await machineDesktop.unsubscribe(subscriptionId, using: service)
+      } else if let botScreen {
         await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: subscriptionId)
       } else {
         try? await service.macDesktopStreamUnsubscribe(laneId: laneId, subscriptionId: subscriptionId)
@@ -118,6 +122,24 @@ final class MacDesktopLiveSession: ObservableObject {
       guard token == generation else { return }
       // A late frame of the old subscription may have said live.
       phase = .connecting
+    }
+    if let machineDesktop {
+      do {
+        let reply = try await machineDesktop.subscribe(subscriptionId, using: service)
+        guard token == generation else {
+          await machineDesktop.unsubscribe(subscriptionId, using: service)
+          return
+        }
+        if let width = reply.width, let height = reply.height, width > 0, height > 0 {
+          pictureWidth = width
+          pictureHeight = height
+        }
+        subscribed()
+      } catch {
+        guard token == generation else { return }
+        retryOrFail(error.localizedDescription)
+      }
+      return
     }
     if let botScreen {
       // The home refuses a scout with no screen open: watching never starts one.
@@ -216,7 +238,10 @@ final class MacDesktopLiveSession: ObservableObject {
     firstFrameTask?.cancel()
     retryPolicy.reset()
     service.unregisterMacDesktopStream(subscriptionId: subscriptionId)
-    if let botScreen {
+    if let machineDesktop {
+      let id = subscriptionId
+      Task { await machineDesktop.unsubscribe(id, using: service) }
+    } else if let botScreen {
       let id = subscriptionId
       Task { await service.botScreenUnsubscribe(machineKey: botScreen.machineKey, subscriptionId: id) }
     } else if service.isLaneMachineConnected(laneId: laneId), service.supportsMacDesktopStream(laneId: laneId) {
@@ -260,7 +285,7 @@ final class MacDesktopLiveSession: ObservableObject {
       // The socket is gone; the sheet's reconnect path re-subscribes. Keep the
       // last frame on screen rather than flashing the placeholder.
       phase = .connecting
-    case "stopped", "display_destroyed":
+    case "stopped", "display_destroyed", "target_lost", "revoked":
       phase = .ended(reason: ended.reason, message: ended.message)
     default:
       retryOrFail(ended.message ?? "The desktop stream stopped.")
@@ -458,8 +483,12 @@ enum MacDesktopControlEvent: Equatable {
   case scroll(MacDesktopPoint, direction: String, amount: Int)
   /// Text typed at the focus.
   case type(String)
-  /// One key, with modifiers on the wire (`cmd`, `shift`, `option`, `control`).
+  /// One key, with modifiers on the wire (`cmd`, `shift`, `option`, `control`, `win`).
   case key(String, modifiers: [String])
+  /// A button held down at a point, with keys held during it, until
+  /// `buttonUp`. Hosts without it refuse the kind (`MacDesktopPressRelay`).
+  case buttonDown(MacDesktopPoint, button: String, modifiers: [String])
+  case buttonUp(MacDesktopPoint, button: String)
 }
 
 enum MacDesktopControlGesture {
@@ -520,6 +549,17 @@ enum MacDesktopControlWire {
       kind = "press"
       args["key"] = key
       args["modifiers"] = modifiers
+    case .buttonDown(let point, let button, let modifiers):
+      kind = "mouseDown"
+      args["x"] = point.x
+      args["y"] = point.y
+      args["button"] = button == "right" ? "right" : "left"
+      if !modifiers.isEmpty { args["modifiers"] = modifiers }
+    case .buttonUp(let point, let button):
+      kind = "mouseUp"
+      args["x"] = point.x
+      args["y"] = point.y
+      args["button"] = button == "right" ? "right" : "left"
     }
     return ["kind": kind, "args": args]
   }
@@ -564,6 +604,12 @@ final class MacDesktopPointerPump {
 /// so it goes to the machine that owns it.
 @MainActor
 final class MacDesktopControlHolder: ObservableObject {
+  let machineDesktop: MachineDesktopTarget?
+
+  init(machineDesktop: MachineDesktopTarget? = nil) {
+    self.machineDesktop = machineDesktop
+  }
+
   /// This phone's controller id for the lease, stable for the picture's life.
   let token = UUID().uuidString
   @Published private(set) var holderId: String?
@@ -589,6 +635,16 @@ final class MacDesktopControlHolder: ObservableObject {
     notice = nil
     defer { busy = false }
     do {
+      if let machineDesktop {
+        try await machineDesktop.take(token, using: service)
+        guard generation == request, !Task.isCancelled else {
+          await machineDesktop.release(token, using: service)
+          return
+        }
+        holderId = token
+        takenAt = Date()
+        return
+      }
       let lease = try await service.macDesktopTakeControl(
         laneId: laneId,
         controllerId: token,
@@ -609,12 +665,17 @@ final class MacDesktopControlHolder: ObservableObject {
   func heartbeat(laneId: String, using service: SyncService) async {
     guard holderId != nil else { return }
     while !Task.isCancelled {
-      try? await Task.sleep(for: .seconds(20))
+      try? await Task.sleep(for: .seconds(machineDesktop == nil ? 20 : 10))
       if Task.isCancelled || holderId == nil { return }
       let request = generation
-      let lease = try? await service.macDesktopRenewLease(laneId: laneId, controllerId: token)
+      let renewed: Bool
+      if let machineDesktop {
+        renewed = (try? await machineDesktop.renew(token, using: service)) == true
+      } else {
+        renewed = (try? await service.macDesktopRenewLease(laneId: laneId, controllerId: token)) != nil
+      }
       guard !Task.isCancelled, request == generation else { return }
-      if lease == nil {
+      if !renewed {
         holderId = nil
         notice = "Control ended."
         return
@@ -652,6 +713,10 @@ final class MacDesktopControlHolder: ObservableObject {
     holderId = nil
     pressOutstanding = false
     dragStart = nil
+    if let machineDesktop {
+      Task { await machineDesktop.release(id, using: service) }
+      return
+    }
     Task {
       let call = MacDesktopControlWire.call(
         laneId: laneId,

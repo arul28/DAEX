@@ -368,11 +368,15 @@ import {
 import type { WorkToolsStateService } from "../workTools/workToolsStateService";
 import type { createMacDesktopService } from "../../../../desktop/src/main/services/macDesktop/macDesktopService";
 import { isBotScreenStreamAction } from "./botRemoteCommands";
+import { MACHINE_DESKTOP_PROTOCOL_VERSION, isMachineDesktopSyncAction } from "../../../../desktop/src/shared/types/machineDesktop";
+import { isMachineDesktopStreamAction, machineDesktopCallerRefusal } from "../machineDesktop/machineDesktopRemoteCommands";
+import { getProcessMachineDesktopHost } from "../machineDesktop/machineDesktopProcessHost";
 import {
   createMacDesktopSyncStreamFor,
   type MacDesktopSyncStream,
   type MacDesktopSyncStreamSink,
 } from "../../../../desktop/src/main/services/macDesktop/macDesktopSyncStream";
+import { APP_CONTROL_SYNC_CONNECTION_ACTIONS } from "./appControlSyncStream";
 import type { AppControlSyncStream, AppControlSyncStreamSink } from "./appControlSyncStream";
 import type { AppleDeviceRemoteService, AppleStreamTicketIssuer } from "./appleRemoteCommands";
 import type { AndroidDeviceRemoteService } from "./androidRemoteCommands";
@@ -1059,6 +1063,8 @@ type PeerState = {
   macDesktopConnectionId: string;
   /** O(1) per-peer routing for opt-in `macDesktop.streamAck` frames across all projects. */
   macDesktopStreamAckHandlers: Map<string, (ackId: number) => boolean>;
+  /** O(1) per-peer routing for opt-in `appControl.streamAck` frames across all projects. */
+  appControlStreamAckHandlers: Map<string, (ackId: number) => boolean>;
   lifecycleGeneration: number;
   metadata: SyncPeerMetadata | null;
   negotiatedCompression: SyncApplicationCompressionCodec | null;
@@ -1960,6 +1966,12 @@ export function buildSyncHostHelloOkPayload(args: {
    */
   macDesktopControlEnabled?: boolean;
   /**
+   * Advertise `features.machineDesktop`: this brain serves a private desktop
+   * on the machine (`machineDesktop.*`) and the peer is one that may use it
+   * (the owner's paired phone or browser). Never set for any other peer.
+   */
+  machineDesktopEnabled?: boolean;
+  /**
    * Whether this peer is authorized to use the paired runtime RPC channel and
    * loopback port-forwarding (paired AND a desktop runtime-host). Defaults to
    * false so non-desktop paired devices (phones/browsers) never see the
@@ -2097,6 +2109,11 @@ export function buildSyncHostHelloOkPayload(args: {
       ...(args.macDesktopControlEnabled
         ? {
             macDesktopControl: true as const,
+          }
+        : {}),
+      ...(args.machineDesktopEnabled
+        ? {
+            machineDesktop: { version: MACHINE_DESKTOP_PROTOCOL_VERSION },
           }
         : {}),
       ...(isInvalidationOnlyBrowserPeer(args.peer)
@@ -4092,6 +4109,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     peer.macDesktopStreamAckHandlers.clear();
     macDesktopSyncStream?.releaseConnection(peer.macDesktopConnectionId);
     // Same for App Control viewers on this socket.
+    peer.appControlStreamAckHandlers.clear();
     args.appControlSyncStream?.releaseConnection(peer.macDesktopConnectionId);
     // Commands this socket sent to other projects subscribed on those
     // projects' streams; release it in every booted project scope too.
@@ -4125,6 +4143,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       pendingHandoffFrames: pending?.messages,
       macDesktopConnectionId: desktopStreams?.connectionId ?? randomUUID(),
       macDesktopStreamAckHandlers: desktopStreams?.ackHandlers ?? new Map(),
+      appControlStreamAckHandlers: desktopStreams?.appControlAckHandlers ?? new Map(),
       lifecycleGeneration: 0,
       metadata: null,
       negotiatedCompression: null,
@@ -4395,6 +4414,9 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
       attachmentUploadEnabled,
       macDesktopStreamEnabled,
       macDesktopControlEnabled,
+      // The brain's machine desktop, for the owner's own controller devices only.
+      machineDesktopEnabled: Boolean(getProcessMachineDesktopHost())
+        && machineDesktopCallerRefusal({ pairingRecord: peer.pairingRecord ?? null, laneShareGuest: Boolean(peer.laneShareGuest) }) === null,
       ...input,
     });
   }
@@ -7838,12 +7860,17 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         // and pushes, from the bots scope's fan-out, with or without this
         // project's own seat.
         const botScreenStream = isBotScreenStreamAction(payload.action);
+        // The machine's own desktop (`machineDesktop.*`) rides the same
+        // per-socket id and sink, from the brain's host, with or without this
+        // project's seat.
+        const machineDesktopAction = isMachineDesktopSyncAction(payload.action);
+        const machineDesktopStream = isMachineDesktopStreamAction(payload.action);
         const macDesktopConnectionId =
-          peer.authenticated && (payload.action.startsWith("macDesktop.") || botScreenStream)
+          peer.authenticated && (payload.action.startsWith("macDesktop.") || botScreenStream || machineDesktopAction)
             ? peer.macDesktopConnectionId
             : undefined;
         const macDesktopStreamSink: MacDesktopSyncStreamSink | undefined =
-          (macDesktopSyncStream || botScreenStream) && macDesktopConnectionId
+          (macDesktopSyncStream || botScreenStream || machineDesktopStream) && macDesktopConnectionId
             ? {
                 connectionId: macDesktopConnectionId,
                 // Hand the transport's own answer back: `send` refuses once the
@@ -7872,11 +7899,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         const appControlStreamSink: AppControlSyncStreamSink | undefined =
           args.appControlSyncStream
           && peer.authenticated
-          && (
-            payload.action === "appControl.streamSubscribe"
-            || payload.action === "appControl.streamUnsubscribe"
-            || payload.action === "appControl.input"
-          )
+          && APP_CONTROL_SYNC_CONNECTION_ACTIONS.has(payload.action)
             ? {
                 connectionId: peer.macDesktopConnectionId,
                 sendFrame: (frame) => send(peer, "appControl.streamFrame", frame),
@@ -7885,6 +7908,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
                 },
                 pendingBytes: () => peer.ws.bufferedAmount,
                 isClosed: () => peer.ws.readyState !== WebSocket.OPEN,
+                registerAckHandler: (subscriptionId, handler) => {
+                  peer.appControlStreamAckHandlers.set(subscriptionId, handler);
+                  return () => {
+                    if (peer.appControlStreamAckHandlers.get(subscriptionId) === handler) {
+                      peer.appControlStreamAckHandlers.delete(subscriptionId);
+                    }
+                  };
+                },
               }
             : undefined;
         let created: unknown;
@@ -7904,6 +7935,16 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
                 ...(payload.action.startsWith("machine.") ? { requester: peer.pairingRecord } : {}),
                 // The pairing decides, as the policy gate above did; never the wire.
                 ...(isInteractiveControllerPeer(peer) ? { controller: true } : {}),
+                // The machine desktop checks the pairing again and names the device.
+                ...(machineDesktopAction && peer.authenticated
+                  ? {
+                      machineDesktopPeer: {
+                        pairingRecord: peer.pairingRecord ?? null,
+                        laneShareGuest: Boolean(peer.laneShareGuest),
+                        deviceId: peer.metadata?.deviceId ?? null,
+                      },
+                    }
+                  : {}),
               });
           if (payload.action === "files.writeTextAtomic") args.onRemoteFileWrite?.();
         } finally {
@@ -8125,6 +8166,14 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     peer.macDesktopStreamAckHandlers.get(subscriptionId)?.(ackId);
   }
 
+  function handleAppControlStreamAck(peer: PeerState, payload: unknown): void {
+    const ackPayload = payload as { subscriptionId?: unknown; ackId?: unknown } | null;
+    const subscriptionId = typeof ackPayload?.subscriptionId === "string" ? ackPayload.subscriptionId.trim() : "";
+    const ackId = typeof ackPayload?.ackId === "number" ? ackPayload.ackId : Number.NaN;
+    if (!subscriptionId || !Number.isSafeInteger(ackId) || ackId <= 0) return;
+    peer.appControlStreamAckHandlers.get(subscriptionId)?.(ackId);
+  }
+
   function handleImmediateControlEnvelope(peer: PeerState, envelope: ParsedSyncEnvelope): boolean {
     if (!peer.authenticated) return false;
     // Lane sharing: the unqueued guest gate (`laneShareGuestGates.ts`).
@@ -8133,6 +8182,11 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
     if (envelope.type === "macDesktop.streamAck") {
       markPeerMessageSeen(peer);
       handleMacDesktopStreamAck(peer, envelope.payload);
+      return true;
+    }
+    if (envelope.type === "appControl.streamAck") {
+      markPeerMessageSeen(peer);
+      handleAppControlStreamAck(peer, envelope.payload);
       return true;
     }
     if (envelope.type === "changeset_ack") {
@@ -10149,6 +10203,10 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
         handleMacDesktopStreamAck(peer, envelope.payload);
         break;
       }
+      case "appControl.streamAck": {
+        handleAppControlStreamAck(peer, envelope.payload);
+        break;
+      }
       case "command":
         await handleCommand(peer, envelope.requestId, {
           ...(envelope.payload as SyncCommandPayload),
@@ -10688,6 +10746,7 @@ export function createSyncHostService(args: SyncHostServiceArgs) {
             desktopStreams: {
               connectionId: peer.macDesktopConnectionId,
               ackHandlers: peer.macDesktopStreamAckHandlers,
+              appControlAckHandlers: peer.appControlStreamAckHandlers,
             },
             remoteAddress: peer.remoteAddress,
             remotePort: peer.remotePort,

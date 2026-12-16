@@ -1650,7 +1650,6 @@ struct WorkRootListScreen: View, Equatable {
       laneColor: { session in
         laneById[session.laneId].map { LaneColorPalette.displayColor(forHex: $0.color) }
       },
-      remoteWork: { chatSummaries[$0.id]?.remoteWork },
       card: { session in
         sessionListRow(session, compact: false, showsLaneIdentity: true, transitionNamespace: nil, boardCard: true)
       }

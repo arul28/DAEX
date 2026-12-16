@@ -61,7 +61,8 @@ type SendEnvelope = (
 // Routed project commands this ingress cannot serve: live streams need a
 // per-socket sink only a project host wires, and analytics consent is a
 // project-host peer setting.
-const UNROUTABLE_PROJECT_COMMAND_PREFIXES = ["macDesktop.", "appControl.", "analytics."];
+// The machine's own desktop (`machineDesktop.*`) is the brain's, never a project's.
+const UNROUTABLE_PROJECT_COMMAND_PREFIXES = ["macDesktop.", "machineDesktop.", "appControl.", "analytics."];
 const BRAIN_COMMAND_RESULT_CACHE_TTL_MS = 30 * 60 * 1000;
 const BRAIN_COMMAND_RESULT_CACHE_MAX_ENTRIES = 256;
 
