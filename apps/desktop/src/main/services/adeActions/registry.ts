@@ -17,7 +17,6 @@ import {
 import { readSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
 import { codedError, encodeCodedErrorMessage, isErrnoLikeCode } from "../../../shared/codedError";
 import { LaneShareError } from "../../../../../ade-cli/src/services/sync/laneShareError";
-import { readLocalAccountMachineKey } from "../../../../../ade-cli/src/services/account/accountMachineSignOut";
 import type { LaneShareCaller } from "../../../shared/laneShareRights";
 import { stampedAdeVersion } from "../../../../../ade-cli/src/services/remoteMcp/remoteMcpAccount";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
@@ -6887,6 +6886,15 @@ function buildIosSimulatorDomainService(
  * id is the caller's own, stamped by the RPC server. A card that can't be
  * posted never fails the share or the preview.
  */
+/** This computer's account machine key, or null when it can't be read (the card then names no machine). */
+function localMachineKeyOrNull(): string | null {
+  try {
+    return getOrCreateLocalAccountMachineIdentity().machineKey;
+  } catch {
+    return null;
+  }
+}
+
 function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
   const sim = runtime.iosSimulatorService;
   if (!sim) return {};
@@ -6898,7 +6906,7 @@ function applePhoneLinkPosting(runtime: AdeRuntime): Record<string, unknown> {
       if (holder && typeof holder.chat.emitAdeCard === "function") {
         // An Expo preview lives on this computer, which may not be the chat's
         // (a chat that chose another Mac's simulator): the phone asks this one.
-        const card = buildApplePhoneLinkCard(link.kind === "expo_go" ? { ...link, machineKey: readLocalAccountMachineKey() } : link);
+        const card = buildApplePhoneLinkCard(link.kind === "expo_go" ? { ...link, machineKey: localMachineKeyOrNull() } : link);
         await holder.chat.emitAdeCard({ sessionId: chat, card });
       }
     })().catch((error) => runtime.logger.warn("apple.phone_link_card_failed", { error: getErrorMessage(error) }));
