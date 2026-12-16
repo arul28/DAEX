@@ -54,8 +54,6 @@ export function registerPopout(args: {
   bindSession: (windowId: number, projectKey: string | null) => void;
   releaseSession: (windowId: number) => void;
   opener: ProjectWindowOpener;
-  /** With no project window open (a Mac keeps running with none): opens one, then runs `then`. */
-  openProjectWindow: (then: () => void) => void;
 }): { screenChanged: (event: ScreenControlEvent) => void } {
   const { logger } = args;
   const log = (event: string, fields: Record<string, unknown>): void => logger.info(event, fields);
@@ -73,12 +71,7 @@ export function registerPopout(args: {
   const openInProjectWindow = (target: PopoutTarget): boolean => {
     const open = popoutDockOpen(target);
     const projectOf = (key: string) => (target.kind === "chat" && target.pin.key === key ? target.pin : null);
-    if (args.opener.open(open, projectOf)) return true;
-    if (args.projectWindows().length > 0) return false;
-    args.openProjectWindow(() => {
-      args.opener.open(open, projectOf);
-    });
-    return true;
+    return args.opener.open(open, projectOf);
   };
 
   const controller = createPopoutController({

@@ -521,4 +521,4 @@ export type BotAskResult =
 export type BotEvent =
   | { kind: "registry" }
   | { kind: "status"; botId: BotId; status: BotStatus }
-  | { kind: "screen"; botId: BotId; state: ScreenControlState };
+  | { kind: "screen"; botId: BotId; state: ScreenControlState; turnedOn?: true };

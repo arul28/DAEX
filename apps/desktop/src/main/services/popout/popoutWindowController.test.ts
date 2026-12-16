@@ -42,7 +42,7 @@ beforeEach(() => {
           win.bounds = next;
         },
         sendState: () => undefined,
-        destroy: () => {
+        close: () => {
           win.gone = true;
           events.onGone();
         },
@@ -118,9 +118,10 @@ describe("popped-out chat windows", () => {
 
 describe("a Scout that takes the person's screen", () => {
   it("pops out, and moves DAEX out of the way only after its window shows", () => {
-    controller.screenChanged({ botId: SCOUT, state: screen("off") });
-    expect(windows).toHaveLength(0);
+    // A brain that kept the pick over a restart of DAEX: the person turned nothing on now.
     controller.screenChanged({ botId: SCOUT, state: screen("drive") });
+    expect(windows).toHaveLength(0);
+    controller.screenChanged({ botId: SCOUT, state: screen("drive"), turnedOn: true });
     expect(windows[0]!.target).toMatchObject({ kind: "scout", botId: SCOUT });
     expect(main[0]!.onScreen).toBe(true);
     windows[0]!.events.onReady(1);
@@ -135,7 +136,7 @@ describe("a Scout that takes the person's screen", () => {
 
   it("brings back on dock the windows that it moved, and no window that the person minimized", () => {
     main.push({ id: 2, onScreen: false, covers: false });
-    controller.screenChanged({ botId: SCOUT, state: screen("assist") });
+    controller.screenChanged({ botId: SCOUT, state: screen("assist"), turnedOn: true });
     windows[0]!.events.onReady(1);
     expect(controller.dock(windows[0]!.id)).toBe(true);
     expect(main.map((win) => win.onScreen)).toEqual([true, false]);

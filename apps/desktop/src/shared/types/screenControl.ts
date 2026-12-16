@@ -35,7 +35,8 @@ export type ScreenControlState = {
   modes: ScreenControlActiveMode[];
 };
 
-export type ScreenControlEvent = { botId: BotId; state: ScreenControlState };
+/** `turnedOn`: the person just chose a mode for a Scout whose screen control was off. */
+export type ScreenControlEvent = { botId: BotId; state: ScreenControlState; turnedOn?: true };
 
 export function isScreenControlMode(value: unknown): value is ScreenControlMode {
   return (SCREEN_CONTROL_MODES as readonly unknown[]).includes(value);

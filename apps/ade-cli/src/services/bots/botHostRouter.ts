@@ -350,7 +350,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   };
 
   // What a Scout here does on this computer's screen. Only this computer's windows need it.
-  const stopScreenControl = onScreenControlChanged(({ botId, state }) => emit({ kind: "screen", botId, state }));
+  const stopScreenControl = onScreenControlChanged((event) => emit({ kind: "screen", ...event }));
 
   /* ── Resolve ── */
 

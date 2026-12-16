@@ -72,6 +72,8 @@ export type ChatHostMenuItem = { id: string; label: string; icon: React.ReactNod
 export type ChatHost = {
   target: PopoutTarget | null;
   menuItems?: readonly ChatHostMenuItem[];
+  /** Hears the chat's title, now and when it changes. */
+  onTitle?: (title: string) => void;
 };
 
 export const ChatHostContext = createContext<ChatHost | null>(null);

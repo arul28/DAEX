@@ -9,7 +9,7 @@ import {
   type PopoutTarget,
   type PopoutWindowState,
 } from "../../../shared/popout";
-import { screenControlIsOn, type ScreenControlEvent } from "../../../shared/types/screenControl";
+import type { ScreenControlEvent } from "../../../shared/types/screenControl";
 
 /**
  * The popped-out chats, without Electron: which windows are open, where each
@@ -29,7 +29,7 @@ export type PopoutHandle = {
   show(options: { focus: boolean }): void;
   setBounds(bounds: Rect, limits: SizeLimits): void;
   sendState(state: PopoutWindowState): void;
-  destroy(): void;
+  close(): void;
 };
 
 export type PopoutEvents = {
@@ -134,8 +134,8 @@ export type PopoutController = ReturnType<typeof createPopoutController>;
 
 export function createPopoutController(deps: PopoutControllerDeps) {
   const entries = new Map<string, Entry>();
-  /** Each Scout's screen control as main heard it last. */
-  const screens = new Map<string, { on: boolean; session: boolean }>();
+  /** The Scouts with a session on the screen, as main heard it last. */
+  const inSession = new Set<string>();
   /** DAEX's windows that went out of the way for a Scout. Docking brings them back. */
   let tucked = new Set<number>();
 
@@ -243,7 +243,7 @@ export function createPopoutController(deps: PopoutControllerDeps) {
       return false;
     }
     tucked = new Set();
-    entry.handle.destroy();
+    entry.handle.close();
     forget(entry);
     deps.log("popout.docked", { kind: entry.target.kind });
     return true;
@@ -252,7 +252,7 @@ export function createPopoutController(deps: PopoutControllerDeps) {
   function close(webContentsId: number): void {
     const entry = ofWebContents(webContentsId);
     if (!entry) return;
-    entry.handle.destroy();
+    entry.handle.close();
     forget(entry);
   }
 
@@ -262,11 +262,10 @@ export function createPopoutController(deps: PopoutControllerDeps) {
    * on, and when a session starts while a DAEX window covers the screen.
    */
   function screenChanged(event: ScreenControlEvent): void {
-    const before = screens.get(event.botId) ?? { on: false, session: false };
-    const now = { on: screenControlIsOn(event.state), session: event.state.session != null };
-    screens.set(event.botId, now);
-    const turnedOn = now.on && !before.on;
-    const started = now.session && !before.session;
+    const turnedOn = event.turnedOn === true;
+    const started = event.state.session != null && !inSession.has(event.botId);
+    if (event.state.session) inSession.add(event.botId);
+    else inSession.delete(event.botId);
     if (!turnedOn && !started) return;
     if (!turnedOn && !deps.projectWindows().some((win) => win.onScreen && win.covers)) return;
     // Picked in DAEX: the person goes on in the new window. Else they are in another app, and keep its keyboard.
@@ -287,7 +286,7 @@ export function createPopoutController(deps: PopoutControllerDeps) {
     },
     owns: (webContentsId: number): boolean => ofWebContents(webContentsId) != null,
     dispose: (): void => {
-      for (const entry of [...entries.values()]) entry.handle.destroy();
+      for (const entry of [...entries.values()]) entry.handle.close();
       entries.clear();
     },
   };

@@ -60,7 +60,7 @@ export function readBotEventPayload(payload: Record<string, unknown>): BotEvent 
   if (payload.kind === "registry") return { kind: "registry" };
   if (payload.kind === "screen" && isBotId(payload.botId)) {
     const state = readScreenControlState(payload.state);
-    return state ? { kind: "screen", botId: payload.botId, state } : null;
+    return state ? { kind: "screen", botId: payload.botId, state, ...(payload.turnedOn === true ? { turnedOn: true } : {}) } : null;
   }
   if (payload.kind !== "status" || !isBotId(payload.botId)) return null;
   const status = payload.status;

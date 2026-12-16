@@ -4,6 +4,7 @@ import type { CopilotStatus } from "../../../../shared/types/cuaCopilot";
 import {
   SCREEN_CONTROL_MODES,
   copilotModeOf,
+  screenControlIsOn,
   screenControlModesOfBuild,
   type ScreenControlActiveMode,
   type ScreenControlEvent,
@@ -120,6 +121,11 @@ export function createScreenControl(deps: ScreenControlDeps) {
 
   // ── Telling the windows. Once per task, and only a change. ───────────────
 
+  function tell(event: ScreenControlEvent): void {
+    told.set(event.botId, JSON.stringify(event.state));
+    for (const listener of [...listeners]) listener(event);
+  }
+
   function note(chat: string): void {
     const botId = chats.get(chat);
     if (!botId || disposed) return;
@@ -131,10 +137,7 @@ export function createScreenControl(deps: ScreenControlDeps) {
       queued.clear();
       for (const [id, session] of due) {
         const next = state(id, session);
-        const key = JSON.stringify(next);
-        if (told.get(id) === key) continue;
-        told.set(id, key);
-        for (const listener of [...listeners]) listener({ botId: id, state: next });
+        if (told.get(id) !== JSON.stringify(next)) tell({ botId: id, state: next });
       }
     });
   }
@@ -166,6 +169,9 @@ export function createScreenControl(deps: ScreenControlDeps) {
       } catch (error) {
         const problem = problemForPerson(error);
         if (problem) problems.set(botId, problem);
+        // A switch that failed leaves the old session: never louder than the pick.
+        const left = inner.status({ chatSessionId: chat });
+        if (left.mine && left.mode && rank(left.mode) > rank(pickOf(botId) ?? pick)) inner.stop({ chatSessionId: chat });
       }
     }).finally(() => {
       if (starts.get(chat) === run) starts.delete(chat);
@@ -259,13 +265,12 @@ export function createScreenControl(deps: ScreenControlDeps) {
       const { botId, chatSessionId: chat, mode } = input;
       if (!supported) throw new CopilotError("copilot_unsupported_platform", `Screen control needs ${BRAND.NAME} on a Mac or on Windows.`);
       if (mode !== "off" && !modes.includes(mode)) throw new CopilotError("copilot_invalid", "This version cannot do that mode yet.");
+      const turnedOn = mode !== "off" && !screenControlIsOn(state(botId, chat));
       picks.set(botId, mode);
       problems.delete(botId);
       deps.saved?.setOff(botId, mode === "off");
-      if (!chat) {
-        for (const listener of [...listeners]) listener({ botId, state: state(botId, null) });
-        return state(botId, null);
-      }
+      tell({ botId, state: state(botId, chat), ...(turnedOn ? { turnedOn } : {}) });
+      if (!chat) return state(botId, null);
       chats.set(chat, botId);
       if (mode === "off") inner.stop({ chatSessionId: chat });
       else {

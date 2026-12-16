@@ -23887,15 +23887,16 @@ function AgentChatPaneContent({
   // machine. A personal or shared-lane pane's adapter has no chain calls, and
   // a side chat carries no chain (the host's own rule). A chat that reports
   // back carries its own. The CTO carries one; its settings page edits it too.
-  const { popoutAction, hostMenuItems } = useChatPopout({
-    session: isBoundScopePane ? null : selectedSession,
-    pin: chatRuntimePin ?? projectBinding,
-  });
   const fallbackChainAvailable = !isBoundScopePane
     && !subagentView
     && Boolean(renderedSessionId && renderedSession && renderedChatRuntimePin)
     && Boolean(renderedSession && !fallbackChainUnsupportedReason(renderedSession))
     && typeof agentChatApiRef.current?.getFallbackChain === "function";
+  const { popoutAction, hostMenuItems } = useChatPopout({
+    session: isBoundScopePane ? null : selectedSession,
+    pin: chatRuntimePin ?? projectBinding,
+    shownTitle: selectedSession?.title ?? null,
+  });
   const [fallbackEditor, setFallbackEditor] = useState<{
     sessionId: string;
     pin: OpenProjectBinding;

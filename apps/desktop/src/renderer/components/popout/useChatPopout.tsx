@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { ArrowLineDownLeft, ArrowUpRight } from "@phosphor-icons/react";
 import { POPOUT_COPY, type PopoutTarget } from "../../../shared/popout";
 import type { AgentChatSessionSummary, OpenProjectBinding } from "../../../shared/types";
@@ -10,12 +10,19 @@ import { useChatHost, usePopoutAction, usePopoutFrame, type ChatHostMenuItem, ty
  * project's chat. The page around any other chat (a Scout, a personal chat)
  * names it with `ChatHostContext`.
  */
-export function useChatPopout({ session, pin }: {
+export function useChatPopout({ session, pin, shownTitle }: {
   session: AgentChatSessionSummary | null;
+  /** The title of the chat on screen, whoever owns it. */
+  shownTitle: string | null;
   pin: OpenProjectBinding | null;
 }): { popoutAction: PopoutAction | null; hostMenuItems: readonly ChatHostMenuItem[] } {
   const host = useChatHost();
   const frame = usePopoutFrame();
+  const onTitle = host?.onTitle;
+  useEffect(() => {
+    const named = shownTitle?.trim();
+    if (named) onTitle?.(named);
+  }, [onTitle, shownTitle]);
   // A side chat lives beside its main chat, and opens only there.
   const own = session && !session.sideChatParentSessionId ? session : null;
   const sessionId = own?.sessionId ?? null;

@@ -13435,12 +13435,6 @@ app.whenReady().then(async () => {
       quickPromptPopupSessions.delete(windowId);
     },
     opener: projectWindowOpener,
-    openProjectWindow: (then) => {
-      activateAdeApp();
-      void openAdeWindow().then(then).catch((error: unknown) => {
-        logMachineEvent("warn", "popout.open_window_failed", { error: error instanceof Error ? error.message : String(error) });
-      });
-    },
   }).screenChanged;
   const notchProjectSettingsKey = createProjectSettingsKeyReader();
   // The notch: chats that land on the person's desk peek out of it, and the

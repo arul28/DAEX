@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HashRouter } from "react-router-dom";
+import { APP_WILL_QUIT_EVENT } from "../../shared/appWillQuit";
 import { POPOUT_COPY, type PopoutTarget, type PopoutWindowState } from "../../shared/popout";
 import { POPOUT_ROUTE_HASH } from "../../shared/popoutRoute";
 import type { QuickPromptOpenInMain } from "../../shared/quickPrompt";
@@ -99,9 +100,10 @@ function statusOf(live: { awaitingInput: boolean; turnActive: boolean }): string
 
 function ProjectChat({ target }: { target: Extract<PopoutTarget, { kind: "chat" }> }) {
   const live = useCtoLiveState(target.sessionId, target.pin, true);
-  const host = useMemo(() => ({ target }), [target]);
+  const [title, onTitle] = useState(target.title);
+  const host = useMemo(() => ({ target, onTitle }), [target]);
   return (
-    <ChatFrame title={target.title} status={statusOf(live)}>
+    <ChatFrame title={title} status={statusOf(live)}>
       <ChatHostContext.Provider value={host}>
         <AgentChatPane
           laneId={target.laneId}
@@ -120,9 +122,10 @@ function PersonalChat({ target }: { target: Extract<PopoutTarget, { kind: "perso
     machineId: target.machineId,
     machineName: target.machineName,
   });
-  const host = useMemo(() => ({ target }), [target]);
+  const [title, onTitle] = useState(target.title);
+  const host = useMemo(() => ({ target, onTitle }), [target]);
   return (
-    <ChatFrame title={target.title} status={null}>
+    <ChatFrame title={title} status={null}>
       <ChatHostContext.Provider value={host}>
         <AgentChatPane
           laneId={null}
@@ -150,6 +153,8 @@ function PopoutWindow({ initial }: { initial: PopoutWindowState }) {
     bridge().setSize(next);
   }, []);
   const dock = useCallback(() => {
+    // DAEX shows this chat before this window is gone, so the draft is saved now.
+    window.dispatchEvent(new Event(APP_WILL_QUIT_EVENT));
     void bridge().dock().then((result) => {
       if (!result.ok) showToast({ tone: "error", title: POPOUT_COPY.dockFailed });
     });

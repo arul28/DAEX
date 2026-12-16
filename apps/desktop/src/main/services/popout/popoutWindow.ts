@@ -11,6 +11,9 @@ import type { PopoutEvents, PopoutHandle, Rect, SizeLimits } from "./popoutWindo
  * main never picks it to show something in, and it does not keep DAEX running
  * after the last project window closes.
  */
+/** A page that does not answer its close is gone after this. */
+const CLOSE_LIMIT_MS = 2_000;
+
 const popoutWindows = new WeakSet<BrowserWindow>();
 
 export function isPopoutWindow(win: BrowserWindow): boolean {
@@ -132,8 +135,13 @@ export function createPopoutWindow(args: {
     sendState(state: PopoutWindowState) {
       if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(IPC.popoutState, state);
     },
-    destroy() {
-      if (!win.isDestroyed()) win.destroy();
+    close() {
+      if (win.isDestroyed()) return;
+      // A close, not a destroy: the page saves its draft and ends its call on the way out.
+      win.close();
+      setTimeout(() => {
+        if (!win.isDestroyed()) win.destroy();
+      }, CLOSE_LIMIT_MS).unref();
     },
   };
 }
