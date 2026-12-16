@@ -2133,11 +2133,27 @@ export type BuiltInBrowserStopPreviewStreamArgs = BuiltInBrowserProjectScopeArgs
  * capture lands (the first poll starts the capture loop).
  */
 export type BuiltInBrowserRemoteTabFrame = {
+  /** Presence advertises remote navigation on this exact tab. */
+  navigation?: { back: boolean; forward: boolean };
   tabId: string;
   url: string | null;
   title: string | null;
   isLoading: boolean;
   frame: { dataUrl: string; width: number; height: number; capturedAt: string } | null;
+  /**
+   * True only when the caller passed `ifNoneMatchCapturedAt` matching the
+   * host's newest frame for this tab: `frame` is `null` (JPEG omitted to save
+   * bandwidth), the watch lease is still renewed, and every metadata field on
+   * this response (`url`, `title`, `isLoading`, `navigation`, viewport status,
+   * `pendingHttpAuth`, `loadError`) is freshly computed. Absent on a full
+   * frame response or from an older host.
+   */
+  unchanged?: boolean;
+  /**
+   * Echoes the matched `capturedAt` token when `unchanged` is true.
+   * Absent otherwise.
+   */
+  frameCapturedAt?: string | null;
   /**
    * Only when the read asked for a `viewport`: whether the page is laid out at
    * it now. Absent from a desktop that predates phone-size watching.
@@ -2191,6 +2207,8 @@ export type BuiltInBrowserRemoteViewport = {
  * (0–1) of the frame the viewer saw, so its picture size never matters.
  */
 export type BuiltInBrowserRemoteInputEvent =
+  | { type: "history"; direction: "back" | "forward" | "reload" }
+  | { type: "navigate"; url: string }
   | { type: "click"; x: number; y: number }
   | { type: "scroll"; x: number; y: number; deltaY: number }
   | { type: "key"; key: string }
@@ -2225,4 +2243,18 @@ export function normalizeBuiltInBrowserPreviewMaxWidth(value: number | null | un
     ? Math.round(value)
     : BUILT_IN_BROWSER_PREVIEW_DEFAULT_MAX_WIDTH;
   return Math.max(80, Math.min(BUILT_IN_BROWSER_PREVIEW_MAX_WIDTH_LIMIT, width));
+}
+
+export const BUILT_IN_BROWSER_REMOTE_IF_NONE_MATCH_MAX_CHARS = 128;
+
+/**
+ * Normalizes the optional conditional-poll token sent to
+ * `workTools.readBrowserTabFrame`. Rejects blank or oversized values so an
+ * untrusted caller cannot ship arbitrary blobs over the desktop bridge.
+ */
+export function normalizeBuiltInBrowserIfNoneMatchCapturedAt(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > BUILT_IN_BROWSER_REMOTE_IF_NONE_MATCH_MAX_CHARS) return null;
+  return trimmed;
 }

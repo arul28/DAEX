@@ -20,8 +20,6 @@ struct SettingsMachinesPreviewHost: View {
   /// The fixture canary's verdict; nil holds it until Cancel.
   var canaryVerdict: MachineCanaryVerdict? = .healthy
   @State private var query = ""
-  @State private var screensMachine: SettingsMachine?
-  @EnvironmentObject private var syncService: SyncService
   @State private var confirmRemove = false
   @State private var removed = false
 
@@ -151,9 +149,6 @@ struct SettingsMachinesPreviewHost: View {
     NavigationStack {
       content
     }
-    .sheet(item: $screensMachine) { machine in
-      SettingsMachineScreensSheet(previewMachine: machine, syncService: syncService)
-    }
     .machineUpdateConfirmation(origin: Self.updateOrigin)
     .onAppear {
       if showsUpdates {
@@ -186,8 +181,6 @@ struct SettingsMachinesPreviewHost: View {
             machine: machine,
             updateOrigin: showsUpdates ? Self.updateOrigin : nil,
             actions: SettingsMachinePageActions(
-              openScreens: machine.isLive ? {} : nil,
-              screensSummary: machine.isLive ? settingsMachineScreensSummary(["Desktop", "iOS"]) : nil,
               rename: {},
               removeFromAccount: { confirmRemove = true },
               forgetOnAccount: {}
@@ -213,19 +206,6 @@ struct SettingsMachinesPreviewHost: View {
           SettingsMachineGroups(
             machines: machines, query: $query, updateOrigin: showsUpdates ? Self.updateOrigin : nil,
             needsAttention: { $0.id == Self.failingId },
-            card: { machine, prominent in
-              SettingsMachineCard(
-                machine: machine,
-                prominent: prominent,
-                updateOrigin: showsUpdates ? Self.updateOrigin : nil,
-                onOpenScreens: machine.isLive ? { screensMachine = machine } : nil,
-                screensSummary: machine.isPrimary ? settingsMachineScreensSummary(["Desktop", "iOS", "Android"]) : nil,
-                onDisconnect: {},
-                onRetry: {}
-              ) {
-                SettingsMachinePageContent(machine: machine)
-              }
-            },
             row: row
           )
           ADESettingsSection("App") {
@@ -243,7 +223,7 @@ struct SettingsMachinesPreviewHost: View {
 
 /// The machine dashboard in Xcode's canvas: light, dark, and at an
 /// accessibility text size. The same fixture fleet as `settings-machines`:
-/// a Mac Studio (live, the lead card), a MacBook (live, Beta), a Linux box
+/// a Mac Studio (live), a MacBook (live, Beta), a Linux box
 /// that dropped, three more Studio installs (one failed to connect), a
 /// MacBook online nearby, a Windows PC asleep, and one folded under Older.
 #Preview("Machines · light") {

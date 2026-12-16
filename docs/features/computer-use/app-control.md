@@ -209,13 +209,20 @@ Each subscription is throttled to `maxFps` (default 10) and a byte budget,
 keeping only the newest frame. `SyncAppControlSession` nulls host-only fields
 (launch command, CDP endpoint, pid, terminal ids).
 
-The iPhone viewer sends one tap, scroll, text insertion (up to 4 KiB)
-or plain key per `appControl.input` call. The command is
-controller-only and never queued. The stream accepts it only from the connection
-that owns the live subscription, for that lane and the connected session, and
-only while the frame the person acted on (`frameSeq`) still shows the current
-window at its current size. The iPhone viewer starts in watch mode. Control is
-a choice in its menu and ends on a disconnect or when the app changes.
+The iPhone opens in watch mode. Take control enables taps, scrolling, text
+(up to 4 KiB per request) and keys. The subscription also advertises support
+for double-click, secondary click, drag, modified keys, window switching,
+reload, page size and the app log. Older hosts can offer only the basic actions.
+These commands require a controller and never queue offline. The connection,
+subscription, lane, app session, window and frame dimensions must still match.
+Control ends on disconnect or an app change.
+
+Page size emulates a viewport inside the app. The host window keeps its size
+and position. Original size removes the override. The current size belongs
+to the page and survives closing the viewer. Switching app windows or ending
+the app session clears it. On supported connections, `appControl.streamAck`
+limits how many outstanding frames the host sends while the link is slow.
+
 An agent can still interact with the same app during control. The hosted web
 viewer remains watch-only for App Control.
 

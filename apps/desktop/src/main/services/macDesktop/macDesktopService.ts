@@ -37,6 +37,7 @@ import {
   macDesktopDisplayName,
   type MacDesktopInputResult,
   type MacDesktopMoveArgs,
+  type MacDesktopPointerButtonArgs,
   type MacDesktopAppLeftOpen,
   type MacDesktopClaimArgs,
   type MacDesktopClickArgs,
@@ -441,6 +442,20 @@ export type MacDesktopRuntimeService = MacDesktopServiceApi & {
    * null; the caller says how to ask for the main desktop instead.
    */
   openOnLaneScreen(args: { laneId: string; url: string; chatSessionId: string | null; remoteDebugging?: boolean }): Promise<LaneScreenOpenResult | null>;
+  /**
+   * Machine Desktop only (`machineDesktopHost.ts`): `start` at one exact first
+   * size instead of a preset, through the same path a restart's restore takes.
+   * The size is not saved as the resolution preference, and a display that is
+   * already running keeps its size (nothing is torn down to resize it).
+   * `unattended`: nobody is at the computer, so a Windows private start that
+   * would wait for a sign-in there refuses with `WINDOWS_DESKTOP_SETUP_REQUIRED`.
+   * Host-local and in-process: no action, IPC or RPC surface reaches it.
+   */
+  startWithInitialSize?(
+    args: MacDesktopStartArgs,
+    size: { width: number; height: number },
+    opts?: { unattended?: boolean },
+  ): Promise<MacDesktopStatus>;
   readonly resolutionSettingKey: string;
   setResolution(preset: MacDesktopResolutionPreset): void;
   getResolution(): MacDesktopResolutionPreset;
@@ -1811,6 +1826,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           command: null,
           needsUser: false,
           message: "Everything a Linux lane screen needs is installed.",
+          browserMissing: false,
         };
       }
       if (!args.allowPrompt) {
@@ -1824,6 +1840,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
             command: null,
             needsUser: true,
             message: LINUX_DESKTOP_ENCODER_MESSAGE,
+            browserMissing: false,
           };
         }
         const command = linuxDesktopInstallCommand(installable, browserMissing);
@@ -1833,6 +1850,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           alreadyInstalled: false,
           command,
           needsUser: false,
+          browserMissing,
           message: `Missing: ${names.join(", ")}. Run ${BRAND.CLI} screen setup --allow-prompt to install, or on this machine: ${command}${encoderProblem ? ` ${LINUX_DESKTOP_ENCODER_MESSAGE}` : ""}`,
         };
       }
@@ -2035,6 +2053,11 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
     async move(args: MacDesktopMoveArgs): Promise<MacDesktopInputResult> {
       assertSupported();
       return await input.move(args);
+    },
+
+    async pointerButton(args: MacDesktopPointerButtonArgs): Promise<MacDesktopInputResult> {
+      assertSupported();
+      return await input.pointerButton(args);
     },
 
     async wait(args: MacDesktopWaitArgs): Promise<MacDesktopWaitResult> {
@@ -2444,6 +2467,32 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
           ? { devToolsProfileDir: opened.profileDir }
           : {}),
       };
+    },
+    /** See {@link MacDesktopRuntimeService.startWithInitialSize}. */
+    async startWithInitialSize(
+      args: MacDesktopStartArgs,
+      size: { width: number; height: number },
+      opts: { unattended?: boolean } = {},
+    ): Promise<MacDesktopStatus> {
+      assertSupported();
+      const { width, height } = size;
+      // Every seat's create takes this range (Windows' helper clamps to it).
+      if (!Number.isInteger(width) || !Number.isInteger(height) || width < 640 || height < 480 || width > 3840 || height > 2160) {
+        throw new MacDesktopError("MAC_DESKTOP_INVALID_SIZE", "A first size must be whole points from 640x480 to 3840x2160.");
+      }
+      const laneId = args.laneId.trim();
+      // The same join as `start`: a second caller gets the display being made.
+      const tail = lifecycleTails.get(laneId);
+      if (tail?.kind === "start") return await (tail.done as Promise<MacDesktopStatus>);
+      try {
+        // No preset, so nothing is saved as the preference and a live display is kept.
+        return await runLifecycle(laneId, "start", () => startInternal({ ...args, resolution: null }, { width, height }, opts));
+      } catch (error) {
+        if (error instanceof MacDesktopError && error.code === UNATTENDED_SIGN_IN_CODE) {
+          throw new MacDesktopError(WINDOWS_DESKTOP_SETUP_REQUIRED_CODE, "This PC's private screen needs a sign-in at the PC first.");
+        }
+        throw error;
+      }
     },
     noteLaneScreenUse(laneId: string): void {
       const trimmed = laneId?.trim();

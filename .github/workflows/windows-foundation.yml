@@ -90,6 +90,7 @@ jobs:
           src/serviceManager/processAncestry.test.ts
           src/services/runtime/brainCleanIdleExit.test.ts
           src/services/builtInBrowser/desktopBridgeClient.test.ts
+          src/services/machineDesktop/machineDesktopFileSend.test.ts
           src/services/projects/machineLayout.test.ts
           src/services/projects/projectIconResolver.test.ts
           src/services/projects/projectRegistry.test.ts

@@ -71,7 +71,7 @@ final class AndroidDeviceViewerModel: ObservableObject {
   }
   /// The last angle sent.
   private var lastFoldAngle: Double?
-  private lazy var liveTouch = AppleLiveTouchSender { [weak self] phase, point in
+  private lazy var liveTouch = AppleLiveTouchSender { [weak self] phase, point, _ in
     await self?.sendTouchNow(phase, at: point)
   }
 
@@ -301,6 +301,23 @@ final class AndroidDeviceViewerModel: ObservableObject {
       return "Control turns on once the picture is live."
     }
     return nil
+  }
+
+  /// Why an action on the emulator (build, rotate, appearance) is refused, or
+  /// nil. These need no live picture, only the right to drive the emulator.
+  var actionBlocker: String? {
+    #if DEBUG
+    if isPreview { return nil }
+    #endif
+    guard syncService?.supportsAndroidDeviceControl(laneId: laneId) ?? false else {
+      return "This phone can watch this emulator, but not drive it."
+    }
+    return foreignOwnerName(status?.owner).map { "\($0) is driving this emulator. Control comes back when it lets go." }
+  }
+
+  /// The person used a control: the idle clock starts again.
+  func noteControlActivity() {
+    lastControlActivity = Date()
   }
 
   func beginControl() {

@@ -170,6 +170,8 @@ import { flagValueVerbRepair, withFlagValueVerbsMoved } from "./cliFlagValueVerb
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
+import { createMachineDesktopHostForMachine } from "./services/machineDesktop/machineDesktopSeat";
+import { setProcessMachineDesktopHost } from "./services/machineDesktop/machineDesktopProcessHost";
 import path from "node:path";
 import { CURSOR_HOOK_RUNNER_COMMAND, runCursorHookScript } from "../../desktop/src/main/services/chat/cursorSdkHooks";
 import {
@@ -206,6 +208,7 @@ import {
   type DoctorRow,
 } from "./commands/doctor";
 import { formatProxyStatus } from "./commands/proxy";
+import type { ShareScreenAction } from "./commands/shareScreen";
 
 import {
   formatTriageText,
@@ -1652,6 +1655,7 @@ export type CliPlan =
   | { kind: "sdk-worker"; worker: SdkWorkerName }
   | { kind: "project-icon-worker"; rootPath: string; additionalRoots?: string[]; recordMode?: Exclude<RemoteProjectIconRecordMode, "off"> }
   | { kind: "init"; targetPath: string | null }
+  | { kind: "share-screen"; action: ShareScreenAction; control: boolean; durationMs: number | null }
   | { kind: "cursor-cloud"; rest: string[] }
   | { kind: "deeplink"; rest: string[] }
   | { kind: "skill"; rest: string[] }
@@ -2465,6 +2469,14 @@ export const HELP_BY_COMMAND: Record<string, string> = lazyRecord(() => ({
     $ daex machines unforget <machine-key>        List a forgotten machine again
     $ daex machines reconnect
     $ daex machines connect <machine-key|device-id|unambiguous-name>
+    $ daex machines share-screen                  Is this computer's own screen shared with your devices?
+    $ daex machines share-screen on               Let your paired phone or browser see it (--control to
+                                                  also use it, --for 8h to end by itself)
+    $ daex machines share-screen off              Turn it off and cut off anyone watching
+
+  \`share-screen on\` works on a Mac, for the person at it: it asks for Touch ID
+  or the password, and agents cannot run it. A notice with a Stop button stays
+  on the screen while a device is connected.
 
   Machine keys and device ids are stable selectors. An exact display name is
   accepted only when it identifies one machine; ambiguous names fail with the
@@ -4503,7 +4515,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
 
-  Modifier keys: --ctrl, --alt, --shift, and --win (Windows key, Windows only).
+  Modifier keys: --ctrl, --alt, --shift, and --win (Windows key on Windows, Super on Linux).
   On Windows --cmd is sent as Ctrl and --opt as Alt; on a Mac --cmd is ⌘.
 
   Real input (hover/move, --real, or a cross-app drag): a Windows private seat,
@@ -31160,7 +31172,24 @@ function buildMachinesPlan(args: string[]): CliPlan {
       machine: machine.trim(),
     };
   }
-  throw new CliUsageError("machines supports list, show, rename, remove, forget, unforget, reconnect, or connect.");
+  if (sub === "share-screen") {
+    // This computer only: the permission is a file here, and turning it on
+    // asks the person at it. No brain, and no machine selector.
+    if (readValue(args, ["--machine", "--target"]) != null) {
+      throw new CliUsageError("machines share-screen is for this computer only. Run it at the computer whose screen you want to share.");
+    }
+    const control = readFlag(args, ["--control"]);
+    const duration = readValue(args, ["--for"]);
+    const action = firstStandalonePositional(args) ?? "status";
+    if ((action !== "status" && action !== "on" && action !== "off") || firstStandalonePositional(args)) {
+      throw new CliUsageError("machines share-screen supports status, on [--control] [--for <8h>], or off.");
+    }
+    if (action !== "on" && (control || duration != null)) {
+      throw new CliUsageError("--control and --for go with machines share-screen on.");
+    }
+    return { kind: "share-screen", action, control, durationMs: duration == null ? null : parseSnoozeDurationMs(duration) };
+  }
+  throw new CliUsageError("machines supports list, show, rename, remove, forget, unforget, reconnect, connect, or share-screen.");
 }
 
 /**
@@ -36637,6 +36666,15 @@ async function runServe(
       logger: headlessProjectLogger,
     });
   };
+  // A private desktop on this machine for the owner's own paired phone or
+  // browser (`machineDesktop.*`), with no project; both sync ingresses read it.
+  // Nothing starts (no helper, no display) until a device opens one.
+  const machineDesktopHost = createMachineDesktopHostForMachine({
+    adeDir: layout.adeDir,
+    logger: headlessProjectLogger,
+    machineLabel: () => os.hostname().replace(/\.local$/i, "") || null,
+  });
+  setProcessMachineDesktopHost(machineDesktopHost);
   sharedSyncListener?.setFallbackConnectionHandler(
     createBrainProjectActionsSyncHandler({
       logger: headlessProjectLogger,
@@ -39012,6 +39050,9 @@ async function runServe(
     scouts?.router.dispose();
     await scouts?.botsScope.dispose().catch(() => undefined);
     scouts?.registry.dispose();
+    // Machine desktops end with the brain (their apps quit; no hand-off).
+    setProcessMachineDesktopHost(null);
+    await machineDesktopHost.dispose().catch(() => undefined);
     // The dev stores' folder holds a copy of the vault: it goes with the brain.
     if (devAccountStoresDir) fs.rmSync(devAccountStoresDir, { recursive: true, force: true });
     try {
@@ -50899,6 +50940,17 @@ async function runParsedCli(
       return {
         output: formatOutput(warned === result.project ? result : { ...result, project: warned }, parsed.options, undefined),
         exitCode: 0,
+      };
+    }
+    if (plan.kind === "share-screen") {
+      const { runShareScreen } = await import("./commands/shareScreen");
+      const result = await runShareScreen(plan, {
+        adeDir: resolveMachineAdeLayout().adeDir,
+        fromChat: Boolean(process.env.ADE_CHAT_SESSION_ID?.trim() || process.env.DAEX_CHAT_SESSION_ID?.trim()),
+      });
+      return {
+        output: parsed.options.text ? `${result.message}\n` : formatOutput(result, parsed.options, undefined),
+        exitCode: result.ok ? 0 : 1,
       };
     }
     if (plan.kind === "account-login") {

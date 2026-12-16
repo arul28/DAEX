@@ -77,6 +77,7 @@ struct ADEApp: App {
           .onOpenURL { DeepLinkRouter.shared.handle($0) }
       } else if let previewScreen = ADEPreviewScreen.requested {
         ADEPreviewScreenHost(screen: previewScreen)
+          .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("-adePreviewDark") ? .dark : nil)
           .liveStageHost()
           .duoLayoutRoot()
           .environmentObject(syncService)

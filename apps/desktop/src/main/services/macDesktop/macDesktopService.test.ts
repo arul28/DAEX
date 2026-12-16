@@ -1019,6 +1019,44 @@ describe("macDesktopService real input and the lease", () => {
     service.dispose();
   });
 
+  it("holds a takeover's button only under its lease, on the lane's last pixel at the edge", async () => {
+    const driver = createFakeDriver();
+    const { service } = makeService({ driver });
+    const status = await service.start({ laneId: "lane-1" });
+    const display = status.display!;
+    const inputs = () => driver.calls.filter((call) => call.op === MAC_DESKTOP_DRIVER_OPS.input);
+
+    await expect(service.pointerButton!({
+      laneId: "lane-1", state: "down", x: display.origin!.x + 10, y: display.origin!.y + 10, controllerId: "ade-window:abc",
+    })).rejects.toThrow();
+    expect(inputs()).toHaveLength(0);
+
+    await service.takeControl({ laneId: "lane-1", controllerId: "ade-window:abc" });
+    await service.pointerButton!({
+      laneId: "lane-1",
+      state: "down",
+      x: display.origin!.x + display.width,
+      y: display.origin!.y + display.height,
+      modifiers: ["cmd"],
+      controllerId: "ade-window:abc",
+    });
+    await service.pointerButton!({ laneId: "lane-1", state: "up", x: display.origin!.x + 5, y: display.origin!.y + 5, controllerId: "ade-window:abc" });
+    expect(inputs().map((call) => call.payload)).toEqual([
+      expect.objectContaining({
+        command: "mouseDown",
+        mode: "real",
+        lease: { holderId: "ade-window:abc" },
+        payload: expect.objectContaining({
+          at: { x: display.origin!.x + display.width - 1, y: display.origin!.y + display.height - 1 },
+          button: "left",
+          modifiers: ["cmd"],
+        }),
+      }),
+      expect.objectContaining({ command: "mouseUp", payload: expect.objectContaining({ at: { x: display.origin!.x + 5, y: display.origin!.y + 5 } }) }),
+    ]);
+    service.dispose();
+  });
+
   it("ignores `silent` from a caller that is not a human takeover", async () => {
     const driver = createFakeDriver();
     const { service, events } = makeService({ driver });

@@ -308,7 +308,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
       // in one family and a boolean in another swallows the next positional.
       ...(readFlag(args, ["--alt", "--opt"]) ? ["option"] : []),
       ...(readFlag(args, ["--control", "--ctrl"]) ? ["control"] : []),
-      // The Windows key. A Mac host refuses it; on Windows `--cmd` is Ctrl.
+      // The Windows key or Linux Super. A Mac host refuses it.
       ...(readFlag(args, ["--win", "--windows-key", "--super"]) ? ["win"] : []),
     ];
     return pressed.length ? { modifiers: pressed } : {};

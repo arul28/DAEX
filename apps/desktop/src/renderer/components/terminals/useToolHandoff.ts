@@ -107,26 +107,25 @@ export function useToolHandoff(args: {
     }
   }, []);
 
-  /** Resolves whether the agent got the request. */
-  const askMachine = useCallback(async (kind: DeviceKind, machine: ToolMachine): Promise<boolean> => {
-    if (!sessionId) return false;
+  const askMachine = useCallback((kind: DeviceKind, machine: ToolMachine) => {
+    if (!sessionId) return;
     const noun = DEVICE_KINDS[kind].noun;
     const id = `${kind}@${machine.isCloudIphone ? "cloud" : machine.isChat ? "here" : machine.name}`;
     const inline = canTellRef.current && turnRunningRef.current;
-    const result = await noteToAgent(
+    void noteToAgent(
       sessionId,
       pinRef.current,
       `Please switch the ${noun} to ${machine.name} (ade devices use "${id}").`,
       inline ? "inline" : undefined,
-    );
-    if (!result) return false;
-    showToast({
-      id: "work-tools-agent-note",
-      tone: result.queued ? "info" : "success",
-      title: result.queued ? "Queued for the agent's next turn" : "Sent to the agent",
-      message: `Asked it to switch the ${noun} to ${machine.name}.`,
+    ).then((result) => {
+      if (!result) return;
+      showToast({
+        id: "work-tools-agent-note",
+        tone: result.queued ? "info" : "success",
+        title: result.queued ? "Queued for the agent's next turn" : "Sent to the agent",
+        message: `Asked it to switch the ${noun} to ${machine.name}.`,
+      });
     });
-    return true;
   }, [noteToAgent, sessionId]);
 
   /**

@@ -97,6 +97,9 @@ struct WorkToolsSheet: View {
   @State private var liveFrameInfo: WorkToolsBrowserTabFrame?
   /// "Take control" is on: taps, drags and typing go to the tab.
   @State private var browserInControl = false
+  @State private var browserExpanded = false
+  @State private var browserInput = LiveInputQueue<WorkToolsBrowserTabInputEvent>()
+  @State private var browserNotice: String?
   /// The HTTP sign-in this phone answered or cancelled: its sheet stays closed
   /// until the next frame says the page moved on (or asks again, with a new id).
   @State private var answeredHttpAuthId: String?
@@ -223,7 +226,11 @@ struct WorkToolsSheet: View {
     // Live frames only while the browser sheet is on screen and the app is in
     // front: leaving either changes the key, which cancels the poll.
     .task(id: livePollKey) { await pollLiveFrames() }
-    .onChange(of: liveTabId) { _, _ in browserInControl = false }
+    .onChange(of: livePollKey) { _, _ in stopBrowserInput() }
+    .onChange(of: browserInControl) { _, active in
+      if active { browserNotice = nil } else { browserInput.cancelAll() }
+    }
+    .onDisappear { stopBrowserInput() }
     .onDisappear { sendPendingTabClosesNow(laneId: laneId) }
     .onChange(of: laneId) { previousLaneId, _ in
       // Closes waiting on the old lane go out for that lane; its hidden rows
@@ -330,7 +337,14 @@ struct WorkToolsSheet: View {
 
   private var stateContent: some View {
     Group {
-      if !loaded {
+      if tool == .browser, browserExpanded, let liveFrame,
+         let tabId = liveTabId, liveFrameTabId == tabId {
+        browserViewer(liveFrame, tabId: tabId)
+          .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            contentWidth = size.width
+            visibleHeight = size.height
+          }
+      } else if !loaded {
         loadingState
       } else if state == nil {
         noDesktopState
@@ -341,6 +355,32 @@ struct WorkToolsSheet: View {
     .adeScreenBackground()
   }
 
+  private func browserViewer(_ liveFrame: UIImage, tabId: String) -> some View {
+    VStack(spacing: 6) {
+      WorkToolsBrowserLiveCard(
+        image: liveFrame,
+        title: liveFrameInfo?.title ?? visibleTabs.first { $0.id == tabId }?.title,
+        url: liveFrameInfo?.url ?? visibleTabs.first { $0.id == tabId }?.url,
+        isLoading: liveFrameInfo?.isLoading == true,
+        canControl: canControlBrowser,
+        inControl: $browserInControl,
+        send: { event in sendBrowserInput(event, tabId: tabId) },
+        phoneSize: desktopIgnoresPhoneSize ? nil : $browserPhoneSize,
+        sizeNote: browserPhoneSize ? liveFrameInfo?.viewportNote : nil,
+        loadError: liveFrameInfo?.loadError?.description,
+        navigation: liveFrameInfo?.navigation,
+        expanded: $browserExpanded,
+        tabs: visibleTabs,
+        tabId: tabId,
+        selectTab: watchTab
+      )
+      .id(tabId)
+      if let browserNotice {
+        Text(browserNotice).font(.caption).foregroundStyle(ADEColor.warning)
+      }
+    }
+  }
+
   private var content: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 14) {
@@ -349,18 +389,7 @@ struct WorkToolsSheet: View {
           // Live webpage leads immediately above the fold so users see the site
           // right away instead of scrolling past tab & dev-server metadata first.
           if let liveFrame, liveFrameTabId == liveTabId, let tabId = liveTabId {
-            WorkToolsBrowserLiveCard(
-              image: liveFrame,
-              title: liveFrameInfo?.title ?? visibleTabs.first { $0.id == tabId }?.title,
-              url: liveFrameInfo?.url ?? visibleTabs.first { $0.id == tabId }?.url,
-              isLoading: liveFrameInfo?.isLoading == true,
-              canControl: canControlBrowser,
-              inControl: $browserInControl,
-              send: { event in sendBrowserInput(event, tabId: tabId) },
-              phoneSize: desktopIgnoresPhoneSize ? nil : $browserPhoneSize,
-              sizeNote: browserPhoneSize ? liveFrameInfo?.viewportNote : nil,
-              loadError: liveFrameInfo?.loadError?.description
-            )
+            browserViewer(liveFrame, tabId: tabId)
           } else {
             lastFrameCard
           }
@@ -500,7 +529,7 @@ struct WorkToolsSheet: View {
 
   @ViewBuilder
   private var browserCard: some View {
-    ADEKitCard(title: "Browser", hint: browserSubtitle) {
+    ADEKitCard(title: liveFrame == nil ? "Browser" : "Tabs", hint: browserSubtitle) {
       // Leads the card, above the handoff bar and the tabs: "an agent is on this
       // right now" changes how everything under it reads. One line, no count —
       // which chat it is is the desktop's business, and the phone cannot open
@@ -602,6 +631,9 @@ struct WorkToolsSheet: View {
     let tabs = visibleTabs
     guard !tabs.isEmpty else { return nil }
     if let watchedTabId, tabs.contains(where: { $0.id == watchedTabId }) { return watchedTabId }
+    #if DEBUG
+    if previewLiveBrowser { return tabs.first(where: \.active)?.id ?? tabs.first?.id }
+    #endif
     if let agentTab = (state?.agentBrowserPresence ?? []).compactMap(\.tabId)
       .first(where: { id in tabs.contains { $0.id == id } }) {
       return agentTab
@@ -644,6 +676,7 @@ struct WorkToolsSheet: View {
     if previewLiveBrowser {
       liveFrame = previewFrame
       liveFrameTabId = previewFrame == nil ? nil : tabId
+      liveFrameInfo = WorkToolsBrowserTabFrame(navigation: .init(back: true, forward: false), tabId: tabId)
       if let previewLiveLoadError {
         liveFrameInfo = WorkToolsBrowserTabFrame(
           tabId: tabId,
@@ -657,6 +690,9 @@ struct WorkToolsSheet: View {
     let syncService = syncService
     // The desktop starts capturing on the first read, so the first poll or two
     // answer with no frame; the grace period counts from here.
+    // Local to this tab and foreground watch. Never reuse another tab's
+    // validator or acknowledge a frame we could not decode.
+    var displayedAt: String?
     var lastFrameAt = Date()
     while !Task.isCancelled {
       let started = ContinuousClock.now
@@ -668,7 +704,8 @@ struct WorkToolsSheet: View {
           tabId: tabId,
           laneId: laneId,
           maxWidth: Self.liveFrameMaxWidth,
-          viewport: askedViewport
+          viewport: askedViewport,
+          ifNoneMatchCapturedAt: liveFrameTabId == tabId && liveFrame != nil ? displayedAt : nil
         )
         guard !Task.isCancelled else { return }
         var image: UIImage?
@@ -676,8 +713,14 @@ struct WorkToolsSheet: View {
           image = await Task.detached(priority: .userInitiated) { workToolsDecodeLiveFrame(dataUrl) }.value
           guard !Task.isCancelled else { return }
         }
-        if let image {
-          liveFrame = image
+        if let answer, answer.tabId != tabId { dropLiveFrame(); return }
+        let unchanged = answer?.unchanged == true && displayedAt != nil &&
+          answer?.frameCapturedAt == displayedAt && liveFrameTabId == tabId && liveFrame != nil
+        if unchanged || image != nil {
+          if let image {
+            liveFrame = image
+            displayedAt = answer?.frame?.capturedAt
+          }
           liveFrameTabId = tabId
           liveFrameInfo = answer
           lastFrameAt = Date()
@@ -685,6 +728,7 @@ struct WorkToolsSheet: View {
           // Judged by what this read asked: the switch may have moved since.
           if askedViewport != nil, answer?.viewportApplied == nil { desktopIgnoresPhoneSize = true }
         } else {
+          displayedAt = nil
           if let answer { liveFrameInfo = answer }
           if Date().timeIntervalSince(lastFrameAt) > Self.liveFrameStaleAfter { dropLiveFrame() }
         }
@@ -709,17 +753,38 @@ struct WorkToolsSheet: View {
     browserInControl = false
   }
 
-  /// Sends one tap, scroll or keystroke. Fire and forget: the next frame shows
-  /// whether it landed, and a failure here has nothing useful to say.
+  private func stopBrowserInput() {
+    browserInput.cancelAll()
+    browserInControl = false
+    browserNotice = nil
+  }
+
   private func sendBrowserInput(_ event: WorkToolsBrowserTabInputEvent, tabId: String) {
     #if DEBUG
     if previewLiveBrowser { return }
     #endif
-    let laneId = laneId
-    let syncService = syncService
-    Task { @MainActor in
-      _ = try? await syncService.sendWorkToolsBrowserTabInput(tabId: tabId, laneId: laneId, event: event)
-    }
+    guard liveTabId == tabId, liveFrameTabId == tabId, browserInControl, canControlBrowser else { return }
+    let lane = laneId
+    browserInput.enqueue(event, merge: { previous, next in
+      guard case let .scroll(x, y, dy) = previous,
+            case let .scroll(nx, ny, delta) = next,
+            abs(x - nx) < 0.05, abs(y - ny) < 0.05,
+            dy.sign == delta.sign, abs(dy + delta) <= 2_000 else { return nil }
+      return .scroll(x: nx, y: ny, deltaY: dy + delta)
+    }, send: { next in
+      guard lane == laneId, tabId == liveTabId, tabId == liveFrameTabId,
+            scenePhase == .active, browserInControl, canControlBrowser else { return }
+      let accepted = try await syncService.sendWorkToolsBrowserTabInput(tabId: tabId, laneId: lane, event: next)
+      if !accepted, tabId == liveTabId, browserInControl, !Task.isCancelled {
+        browserNotice = "The browser couldn’t perform that action."
+      }
+    }, onFailure: { _ in
+      stopBrowserInput()
+      browserNotice = "Control stopped. Check the tab and take over again."
+    }, onOverflow: { _ in
+      stopBrowserInput()
+      browserNotice = "The connection fell behind. Unsent input was dropped."
+    })
   }
 
   // MARK: - Closing a tab

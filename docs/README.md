@@ -70,6 +70,7 @@ The folders `ade-cloud` and `ade-mcp` keep the old name on purpose.
   [CRDT model](./features/sync-and-multi-device/crdt-model.md) ·
   [Remote commands](./features/sync-and-multi-device/remote-commands.md) ·
   [Devices and machines](./features/sync-and-multi-device/devices-and-machines.md) ·
+  [Machine Desktop](./features/sync-and-multi-device/machine-desktop.md) ·
   [Cross-machine agents](./features/sync-and-multi-device/cross-machine-agents.md) ·
   [Session handoff](./features/sync-and-multi-device/cross-machine-session-handoff.md) ·
   [Activity and push notifications](./features/sync-and-multi-device/push-notifications.md) ·

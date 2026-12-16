@@ -4539,6 +4539,41 @@ describe("browser sync connection and client", () => {
       data: "eyJjb2RlYyI6ImF2YzEuNjQwMDMyIn0=",
     }, acknowledged]);
     expect(ended).toEqual([{ subscriptionId: "sub-1", reason: "stopped" }]);
+
+    // App Control frames follow the same opt-in acknowledgement contract:
+    // frames without ackId emit no ACK; frames with a positive ackId echo one.
+    const appFrames: unknown[] = [];
+    const appEnded: unknown[] = [];
+    client.onAppControlStreamFrame((payload) => appFrames.push(payload));
+    client.onAppControlStreamEnded((payload) => appEnded.push(payload));
+    const legacyAppFrame = {
+      subscriptionId: "app-sub-1",
+      laneId: "lane-1",
+      seq: 0,
+      sessionId: "app-1",
+      cdpTargetId: "page-1",
+      mimeType: "image/jpeg",
+      data: "AAAA",
+      width: 1280,
+      height: 800,
+      scale: 1,
+      capturedAt: "2026-12-16T00:00:00.000Z",
+    };
+    socket.serverSend({ type: "appControl.streamFrame", payload: legacyAppFrame } as never);
+    await flush();
+    expect(socket.sent.some((row) => row.type === "appControl.streamAck")).toBe(false);
+    const ackedAppFrame = { ...legacyAppFrame, seq: 1, ackId: 207 };
+    socket.serverSend({ type: "appControl.streamFrame", payload: ackedAppFrame } as never);
+    await flush();
+    expect(socket.sent.filter((row) => row.type === "appControl.streamAck").map((row) => row.payload))
+      .toEqual([{ subscriptionId: "app-sub-1", ackId: 207 }]);
+    socket.serverSend({
+      type: "appControl.streamEnded",
+      payload: { subscriptionId: "app-sub-1", reason: "stopped" },
+    } as never);
+    await flush();
+    expect(appFrames).toEqual([legacyAppFrame, ackedAppFrame]);
+    expect(appEnded).toEqual([{ subscriptionId: "app-sub-1", reason: "stopped" }]);
     client.dispose();
   });
 

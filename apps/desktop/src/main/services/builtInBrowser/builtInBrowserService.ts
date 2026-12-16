@@ -138,6 +138,7 @@ import type {
 import {
   BUILT_IN_BROWSER_NO_PROJECT_WINDOW_MESSAGE,
   BUILT_IN_BROWSER_RECORDING_VIEWPORT,
+  normalizeBuiltInBrowserIfNoneMatchCapturedAt,
   BUILT_IN_BROWSER_PARKED_PREVIEW_MARGIN,
   BUILT_IN_BROWSER_PARKED_PREVIEW_MIN_HEIGHT,
   BUILT_IN_BROWSER_PARKED_PREVIEW_MIN_WIDTH,
@@ -933,6 +934,21 @@ function normalizeRemoteInputEvent(value: unknown): BuiltInBrowserRemoteInputEve
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   const type = record.type;
+  if (type === "history") {
+    const direction = record.direction;
+    return direction === "back" || direction === "forward" || direction === "reload" ? { type, direction } : null;
+  }
+  if (type === "navigate" && typeof record.url === "string" && record.url.length <= 4096) {
+    try {
+      const url = new URL(record.url);
+      if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) {
+        return { type, url: url.toString() };
+      }
+    } catch {
+      // Only complete web addresses can be opened by a paired controller.
+    }
+    return null;
+  }
   if (type === "click" || type === "scroll") {
     const x = Number(record.x);
     const y = Number(record.y);
@@ -2351,7 +2367,12 @@ export function createBuiltInBrowserService(args: {
      * for the brain's `work_tools.readBrowserTabFrame`, never an agent
      * command; the tab is found in whichever collection holds it.
      */
-    captureTabFrameForRuntime(input: { tabId?: string | null; maxWidth?: number | null; viewport?: unknown }): BuiltInBrowserRemoteTabFrame | null {
+    captureTabFrameForRuntime(input: {
+      tabId?: string | null;
+      maxWidth?: number | null;
+      viewport?: unknown;
+      ifNoneMatchCapturedAt?: unknown;
+    }): BuiltInBrowserRemoteTabFrame | null {
       const tabId = typeof input.tabId === "string" ? input.tabId.trim() : "";
       if (!tabId) return null;
       const service = allWindowServices().find((entry) => entry.hasLiveTab(tabId));
@@ -2360,6 +2381,7 @@ export function createBuiltInBrowserService(args: {
           tabId,
           maxWidth: input.maxWidth ?? null,
           viewport: normalizeBuiltInBrowserRemoteViewport(input.viewport),
+          ifNoneMatchCapturedAt: normalizeBuiltInBrowserIfNoneMatchCapturedAt(input.ifNoneMatchCapturedAt),
         })
         : null;
     },
@@ -6607,6 +6629,7 @@ function createBuiltInBrowserWindowService(args: {
     tabId: string;
     maxWidth?: number | null;
     viewport?: BuiltInBrowserRemoteViewport | null;
+    ifNoneMatchCapturedAt?: string | null;
   }): BuiltInBrowserRemoteTabFrame | null {
     const tab = tabs.find((entry) => entry.id === input.tabId && !entry.webContents.isDestroyed());
     if (!tab) return null;
@@ -6615,13 +6638,17 @@ function createBuiltInBrowserWindowService(args: {
       maxWidth: input.maxWidth ?? null,
       viewport: input.viewport ?? null,
     });
+    const ifNoneMatch = normalizeBuiltInBrowserIfNoneMatchCapturedAt(input.ifNoneMatchCapturedAt);
+    const unchanged = Boolean(ifNoneMatch && frame && frame.capturedAt === ifNoneMatch);
     const status = tabStatus(tab);
     return {
       tabId: tab.id,
+      navigation: { back: status.canGoBack, forward: status.canGoForward },
       url: status.url,
       title: status.title,
       isLoading: status.isLoading,
-      frame,
+      frame: unchanged ? null : frame,
+      ...(unchanged ? { unchanged: true, frameCapturedAt: frame!.capturedAt } : {}),
       ...viewport,
       pendingHttpAuth: status.pendingHttpAuth ?? null,
       // The reason only; the URL is already in the frame.
@@ -6674,6 +6701,23 @@ function createBuiltInBrowserWindowService(args: {
     // The tab may have closed while earlier input ran.
     if (tab.webContents.isDestroyed() || !tabs.includes(tab)) return { ok: false };
     const wc = tab.webContents;
+    // Use the same navigation, lease and handoff rules as the desktop. The
+    // phone cannot pick a new active tab or send arbitrary navigation options.
+    if (event.type === "history" || event.type === "navigate") {
+      const target = { tabId: tab.id };
+      if (event.type === "navigate") {
+        await navigate({ ...target, url: event.url, activate: false }, "started");
+      } else if (event.direction === "reload") {
+        await reload(target);
+      } else if (event.direction === "back" && wc.canGoBack()) {
+        await goBack(target);
+      } else if (event.direction === "forward" && wc.canGoForward()) {
+        await goForward(target);
+      } else {
+        return { ok: false };
+      }
+      return { ok: true };
+    }
     // The frame is the page as drawn, so a fraction of it is a fraction of the
     // page's viewport. Under a device preset or the recording viewport
     // Chromium draws the page smaller (the override's `scale`) and reads input
@@ -7345,7 +7389,7 @@ function createBuiltInBrowserWindowService(args: {
     return scopeStatusForInput(getStatus(), nextBounds);
   }
 
-  async function navigate(input: BuiltInBrowserNavigateArgs): Promise<BuiltInBrowserStatus> {
+  async function navigate(input: BuiltInBrowserNavigateArgs, waitFor: "started" | "settled" = "settled"): Promise<BuiltInBrowserStatus> {
     addSentryBreadcrumb("browser", "navigate: waiting for profile migration");
     await args.waitForProfileMigration();
     addSentryBreadcrumb("browser", "navigate: waiting for tab restore");
@@ -7443,7 +7487,14 @@ function createBuiltInBrowserWindowService(args: {
     void noteDemoAction(tab, input, "navigate", { label: demoUrlHost(targetUrl) });
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
     tab.pendingRestoreUrl = null;
-    await loadUrlSafely(wc, targetUrl);
+    // The phone serializes input on this tab. Once Chromium starts the
+    // navigation, waiting for a slow web server would block even Back.
+    if (waitFor === "started") {
+      if (!isAllowedNavigationUrl(targetUrl)) throw new Error("Unsupported browser address.");
+      void loadUrlSafely(wc, targetUrl).catch(emitError);
+    } else {
+      await loadUrlSafely(wc, targetUrl);
+    }
     if (input.openPanel && (!createNewTab || tab.id === activeTabId)) {
       requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }

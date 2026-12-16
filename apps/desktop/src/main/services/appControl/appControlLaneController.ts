@@ -1,4 +1,4 @@
-import { viewportMetrics, webGeometry } from "../builtInBrowser/webInput";
+import { drawPath, viewportMetrics, webGeometry } from "../builtInBrowser/webInput";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { AdeExpectedError, carryExpected } from "../../../shared/expectedError";
@@ -14,6 +14,7 @@ import type {
   AppControlConnectArgs,
   AppControlConsoleDiagnostic,
   AppControlContextItem,
+  AppControlDiagnostics,
   AppControlCoordinateSpace,
   AppControlDriver,
   AppControlDriverCapability,
@@ -25,6 +26,11 @@ import type {
   AppControlInspectResult,
   AppControlLaunchArgs,
   AppControlNetworkDiagnostic,
+  AppControlPageSize,
+  AppControlPointerArgs,
+  AppControlReloadArgs,
+  AppControlResizeWindowArgs,
+  AppControlResizeWindowResult,
   AppControlScreencastFrame,
   AppControlScreenshot,
   AppControlSelectResult,
@@ -48,6 +54,7 @@ import {
   stringOrNull,
 } from "./appControlObservations";
 import { createAppControlAgentActions } from "./appControlAgentActions";
+import { createAppControlPageSize } from "./appControlPageSize";
 import type {
   createAppControlRecording} from "./appControlRecording";
 import {
@@ -1347,6 +1354,16 @@ export function createAppControlLaneController(context: AppControlLaneController
   let consoleErrorCount = 0;
   let failedRequestCount = 0;
 
+  /** The page size a viewer picked. Ends with the page it was set on (`updateSession`, `stop`). */
+  const pageSizes = createAppControlPageSize({
+    currentTarget: () => (
+      activeSession?.status === "connected" && activeSession.cdpEndpoint
+        ? { sessionId: activeSession.id, targetId: activeSession.cdpTargetId, endpoint: activeSession.cdpEndpoint }
+        : null
+    ),
+    connect: (endpoint) => CdpClient.connect(endpoint, { timeoutMs: 5_000 }),
+  });
+
   const resetDiagnostics = (): void => {
     consoleDiagnostics = [];
     networkDiagnostics = [];
@@ -1422,6 +1439,8 @@ export function createAppControlLaneController(context: AppControlLaneController
     if (!activeSession) return null;
     const previousStatus = activeSession.status;
     activeSession = { ...activeSession, ...patch };
+    // Another window, or an app that quit and came back: the size was the old page's.
+    pageSizes.releaseIfMoved();
     emit({ type: "session-updated", session: activeSession });
     // The app went away (quit, crash, lost target): a recording of it stops
     // and files what it has. An explicit stop handles its own recording.
@@ -2019,6 +2038,8 @@ export function createAppControlLaneController(context: AppControlLaneController
       activeSession = { ...previousSession, status: "stopping", lastError: null };
       emit({ type: "session-updated", session: activeSession });
     }
+    // An attached app keeps running after this, at its own size.
+    await pageSizes.release();
     const terminalSessionId = previousSession?.terminalSessionId ?? null;
     if (terminalSessionId && args.ptyService) {
       args.ptyService.retireAgentShell({ sessionId: terminalSessionId, reason: "stop" });
@@ -3086,6 +3107,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     location?: number | null;
     windowsVirtualKeyCode?: number | null;
     nativeVirtualKeyCode?: number | null;
+    commands?: string[] | null;
   };
   const dispatchKey = async (keyArgs: KeyEventArgs): Promise<{ ok: true }> => {
     const payload: Record<string, unknown> = { type: keyArgs.type };
@@ -3099,6 +3121,9 @@ export function createAppControlLaneController(context: AppControlLaneController
     if (typeof keyArgs.location === "number") payload.location = keyArgs.location;
     if (typeof keyArgs.windowsVirtualKeyCode === "number") payload.windowsVirtualKeyCode = keyArgs.windowsVirtualKeyCode;
     if (typeof keyArgs.nativeVirtualKeyCode === "number") payload.nativeVirtualKeyCode = keyArgs.nativeVirtualKeyCode;
+    // macOS edit shortcuts (⌘C, ⌘V…) run through the app's Edit menu, which a
+    // CDP key event never reaches; the editing command rides with the key.
+    if (Array.isArray(keyArgs.commands) && keyArgs.commands.length) payload.commands = keyArgs.commands;
     await withCdp(async (client) => {
       await enablePageDomain(client);
       await client.send("Input.dispatchKeyEvent", payload);
@@ -3209,6 +3234,14 @@ export function createAppControlLaneController(context: AppControlLaneController
   // renderer's live-frame input.
   // =====================================================================
 
+  /** The console and network buffers, as `observe` reports them. Costs no CDP call. */
+  const diagnostics = (): AppControlDiagnostics => ({
+    capturedAt: nowIso(),
+    pendingRequestCount: pendingNetworkRequests.size,
+    console: [...consoleDiagnostics],
+    network: [...networkDiagnostics],
+  });
+
   const agentActions = createAppControlAgentActions({
     logger: args.logger,
     resolveProjectRoot: (sessionProjectRoot) => normalizeProjectRoot(sessionProjectRoot, args.projectRoot),
@@ -3217,12 +3250,7 @@ export function createAppControlLaneController(context: AppControlLaneController
     withCdp,
     enablePageDomain,
     normalizeViewportPoint,
-    snapshotDiagnostics: () => ({
-      capturedAt: nowIso(),
-      pendingRequestCount: pendingNetworkRequests.size,
-      console: [...consoleDiagnostics],
-      network: [...networkDiagnostics],
-    }),
+    snapshotDiagnostics: () => diagnostics(),
     isNetworkIdle: (idleMs) => (
       pendingNetworkRequests.size === 0 && Date.now() - lastNetworkActivityAtMs >= idleMs
     ),
@@ -3269,6 +3297,43 @@ export function createAppControlLaneController(context: AppControlLaneController
       windows: await listTargets(),
     };
   };
+
+  /**
+   * A remote viewer's click (any button, single or double) or drag. Viewport
+   * CSS px, already checked against the frame the person acted on. Not an
+   * agent action: no trace entry, no observation, no demo-track note.
+   */
+  const pointer = async (input: AppControlPointerArgs): Promise<{ ok: true }> => {
+    await withCdp(async (client) => {
+      await enablePageDomain(client);
+      if (input.kind === "drag") {
+        const path = input.path.map((point) => ({ x: Math.max(0, round(point.x)), y: Math.max(0, round(point.y)) }));
+        if (path.length < 2) throw new Error("App Control drag needs at least two points.");
+        await drawPath(path, (event) => client.send("Input.dispatchMouseEvent", event));
+        return;
+      }
+      const x = Math.max(0, round(input.x));
+      const y = Math.max(0, round(input.y));
+      const button = input.button === "right" ? "right" : "left";
+      // One press and release. A double click is a click, then this with a
+      // count of 2, as a real mouse sends it; Chromium fires dblclick on it.
+      const clickCount = input.clickCount === 2 ? 2 : 1;
+      await client.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button, clickCount });
+      await client.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button, clickCount });
+    });
+    return { ok: true };
+  };
+
+  const reload = async (input: AppControlReloadArgs = {}): Promise<{ ok: true }> => {
+    await withCdp(async (client) => {
+      await enablePageDomain(client);
+      await client.send("Page.reload", { ignoreCache: input.ignoreCache === true });
+    });
+    return { ok: true };
+  };
+
+  const resizeWindow = (input: AppControlResizeWindowArgs): Promise<AppControlResizeWindowResult> => pageSizes.resize(input);
+  const pageSize = (): Promise<AppControlPageSize> => pageSizes.state();
 
   const focusWindow = (): Promise<{ ok: true }> => setWindowState("normal");
   const minimizeWindow = (): Promise<{ ok: true }> => setWindowState("minimized");
@@ -3319,6 +3384,11 @@ export function createAppControlLaneController(context: AppControlLaneController
     getTrace,
     windows,
     switchWindow,
+    pointer,
+    reload,
+    resizeWindow,
+    pageSize,
+    diagnostics,
     dispose: (): void => {
       disposed = true;
       unsubscribePtyExit?.();
