@@ -6536,10 +6536,17 @@ function AgentChatComposerImpl({
 
   // Insert dictated text at the current caret without destroying existing text.
   // Handles both the plain textarea and the contenteditable rich editor.
-  const insertDictatedText = useCallback((text: string) => {
+  const insertDictatedText = useCallback((text: string, inline: boolean) => {
     const insertion = text.trim();
     if (!insertion) return;
     setVoiceError(null);
+    // An offscreen editor cannot safely restore a DOM selection. Update its
+    // live draft without moving focus out of the chat the user switched to.
+    if (!inline) {
+      const current = draftStore ? draftStore.get() : draft;
+      onDraftChange(current + spaceDictatedText(current, insertion, ""));
+      return;
+    }
     if (useRichComposer) {
       // Rich editor: insert at the saved selection range (or end), then sync draft.
       const editor = richEditorRef.current;
@@ -6587,8 +6594,19 @@ function AgentChatComposerImpl({
     id: dictationTargetId,
     origin: dictationOrigin,
     insert: insertTranscript,
+    onError: setVoiceError,
     focus: focusLatestComposerInput,
-    saveDraft: askQuestionActive ? undefined : saveDictationDraft,
+    saveDraft: askQuestionActive ? undefined : (text) => {
+      // A question can take over this editor while the normal prompt is recording.
+      if (sessionId) {
+        const prompt = draftsSetAsideForQuestion.get(sessionId);
+        if (prompt !== undefined) {
+          draftsSetAsideForQuestion.set(sessionId, prompt + spaceDictatedText(prompt, text, ""));
+          return true;
+        }
+      }
+      return saveDictationDraft?.(text) ?? false;
+    },
     returnToDraft: sessionId && sessionLaneId && projectChatPane
       ? () => openChatInWork({ chatSessionId: sessionId, laneId: sessionLaneId }, chatRuntimePin)
       : undefined,
@@ -7486,7 +7504,7 @@ function AgentChatComposerImpl({
       return Boolean(active && (richEditorRef.current?.contains(active) || active === textareaRef.current));
     },
     focus: () => focusLatestComposerInput(),
-    insertText: (text) => insertTranscript(text),
+    insertText: (text) => insertTranscript(text, true),
   });
 
   // Clean composer: no provider-tinted glow border (that produced the bright
@@ -7836,6 +7854,12 @@ function AgentChatComposerImpl({
     if (event.key === "Escape") {
       event.preventDefault();
       if (attachmentPickerOpen) { setAttachmentPickerOpen(false); return; }
+      if (useDictation.getState().targetId === dictationTargetId) {
+        event.stopPropagation();
+        globalVoiceRecorder.control("cancel");
+        return;
+      }
+      if (event.repeat) return;
       // While a card waits under an open composer, Escape clears a typed
       // redirect first; only an empty composer cancels the card.
       const currentDraftLen = draftStore ? draftStore.get().length : draft.length;
@@ -7877,8 +7901,9 @@ function AgentChatComposerImpl({
       event.preventDefault();
       return;
     }
-    if (dictationPhase === "recording" && !event.altKey && !event.repeat) {
+    if (dictationPhase === "recording") {
       event.preventDefault();
+      if (event.repeat || event.altKey) return;
       enterFinishedDictationRef.current = true;
       void globalVoiceRecorder.finish();
       return;
@@ -7948,7 +7973,7 @@ function AgentChatComposerImpl({
   const stableOnAddAttachment = useLatestCallback(onAddAttachment);
   const questionOwnerId = sessionId ?? null;
   const questionOwnerSeenRef = useRef<string | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!questionOwnerId) return;
     // The first pass for a chat that just came into this composer: the pane
     // may still be showing the previous chat's draft, so nothing is captured
@@ -9765,7 +9790,7 @@ function AgentChatComposerImpl({
             </button>
           </SmartTooltip>
         ) : voiceModelInstalled ? (
-          <VoiceDictationButton target={dictationTarget} onError={setVoiceError} />
+          <VoiceDictationButton target={dictationTarget} />
         ) : null
       ) : null}
     </>
@@ -10768,7 +10793,7 @@ function AgentChatComposerImpl({
                 ) : null}
               </div>
             ) : (
-              <div className={cn("relative", dictating && "has-[:placeholder-shown]:h-0 has-[:placeholder-shown]:overflow-hidden")}>
+              <div className={cn("relative", dictating && !draft && "h-0 overflow-hidden")}>
                 {!dictating && offeredPromptSuggestion ? (
                   <PromptSuggestionHint text={offeredPromptSuggestion} />
                 ) : null}
@@ -11322,7 +11347,8 @@ const ComposerModelHintBridge = React.memo(function ComposerModelHintBridge({
 const AGENT_CHAT_COMPOSER_MEMO_OPTIONS = {
   // The at-mention file search refetches when this handler changes (the search
   // source moved), so its identity has to stay visible to the component.
-  keepIdentityFor: ["onSearchAttachments"],
+  // A recording must retain the save callback for the draft where it began.
+  keepIdentityFor: ["onSearchAttachments", "saveDictationDraft"],
 };
 
 const NOOP_DRAFT_SUBSCRIBE = () => () => {};

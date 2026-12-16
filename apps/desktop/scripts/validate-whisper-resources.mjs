@@ -138,7 +138,8 @@ async function main() {
   // A transcribe.cpp CLI binary for the host platform must be present + executable.
   const binary = await firstExistingBinary();
   if (!binary) {
-    if (process.platform === "win32" && process.env.ADE_WINDOWS_TEST_BUILD === "1") {
+    if (process.platform === "win32" && process.env.ADE_WINDOWS_TEST_BUILD === "1" &&
+        process.env.ADE_SPEECH_WORKER_REQUIRED !== "1") {
       console.warn(
         "[whisper-resources] Local Windows test build: transcribe-cli is not bundled; voice transcription will be unavailable.",
       );

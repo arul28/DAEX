@@ -552,6 +552,11 @@ async function materializeBinary() {
         throw new Error("The new transcribe-cli failed its worker probe.");
       }
       await fs.rename(candidate, binaryPath);
+    } catch (error) {
+      if (process.env.ADE_SPEECH_WORKER_REQUIRED === "1") throw error;
+      console.warn(
+        "[whisper-resources] Worker rebuild failed. Keeping the installed transcribe-cli for one-shot dictation.",
+      );
     } finally {
       await fs.rm(staging, { recursive: true, force: true });
     }

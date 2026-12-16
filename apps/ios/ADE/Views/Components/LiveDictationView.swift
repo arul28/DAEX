@@ -39,7 +39,7 @@ struct LiveDictationView: View {
       .frame(height: Self.rowHeight)
     }
     .background(alignment: .bottom) {
-      DictationDune(field: dune, meter: meter, crestHeight: Self.rowHeight)
+      DictationDune(field: dune, meter: meter, crestHeight: Self.rowHeight, active: !isStarting && !isFinishing)
         .frame(height: Self.rowHeight + Self.grainRise)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -174,6 +174,7 @@ private struct DictationDune: View {
   let field: DictationDuneField
   let meter: DictationController.MeterModel
   let crestHeight: CGFloat
+  let active: Bool
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -181,9 +182,10 @@ private struct DictationDune: View {
     if reduceMotion {
       StillDune(field: field, meter: meter, crestHeight: crestHeight)
     } else {
-      TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+      TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !active)) { timeline in
         let now = timeline.date.timeIntervalSinceReferenceDate
         Canvas { context, size in
+          guard !meter.isSilent, active else { return }
           field.advance(to: now, level: CGFloat(meter.audioLevel), size: size, crestHeight: crestHeight)
           field.draw(in: &context, size: size, crestHeight: crestHeight)
         }
@@ -201,6 +203,7 @@ private struct StillDune: View {
     // Four steps, so the brightness answers the voice without a flicker.
     let step = (CGFloat(meter.audioLevel) * 3).rounded() / 3
     Canvas { context, size in
+      guard !meter.isSilent else { return }
       field.drawStill(in: &context, size: size, crestHeight: crestHeight)
     }
     .opacity(0.45 + 0.55 * step)

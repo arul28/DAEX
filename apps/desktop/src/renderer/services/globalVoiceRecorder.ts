@@ -1,5 +1,7 @@
 import { create } from "zustand";
 import type { VoiceCaptureState } from "../../shared/voiceCapture";
+import { microphonePermissionGuidance } from "../components/chat/microphonePermissionGuidance";
+import { BRAND } from "../../shared/brand";
 import { showToast } from "../components/app/toast/toastStore";
 import { DictationStream } from "./dictationStream";
 import workletUrl from "./dictationCapture.worklet.js?url&no-inline";
@@ -21,7 +23,26 @@ const TRANSCRIPTION_ERROR_PREFIXES: ReadonlyArray<readonly [string, GlobalVoiceR
   ["empty_audio:", "no_audio"],
 ];
 
-type ErrorListener = (error: GlobalVoiceRecorderError) => void;
+function messageForError(error: GlobalVoiceRecorderError): string {
+  switch (error) {
+    case "already_recording":
+      return "Dictation is active in another window.";
+    case "mic_denied":
+      return microphonePermissionGuidance();
+    case "mic_unavailable":
+      return "Could not start the microphone.";
+    case "no_audio":
+      return "Didn't catch anything there, try again please.";
+    case "model_not_installed":
+      return "Voice model not installed.";
+    case "engine_unsupported":
+      return "Voice dictation needs a CPU with AVX2 (Intel 2013 / AMD 2015 or newer).";
+    case "transcribe_failed":
+    default:
+      return "Transcription failed. Try again.";
+  }
+}
+
 type InsertedListener = (targetId: string) => void;
 
 /**
@@ -61,8 +82,9 @@ export function downsampleToInt16(input: Float32Array, sourceRate: number): Int1
 export type DictationTarget = {
   id: string;
   origin: string;
-  insert: (text: string) => void;
+  insert: (text: string, inline: boolean) => void;
   focus: () => void;
+  onError: (message: string) => void;
   returnToDraft?: () => void;
   saveDraft?: (text: string) => boolean;
 };
@@ -95,9 +117,10 @@ type Session = {
 
 class GlobalVoiceRecorder {
   private session: Session | null = null;
+  private remote: VoiceCaptureState | null = null;
   private readonly targets = new Map<string, DictationTarget>();
   private readonly insertedListeners = new Set<InsertedListener>();
-  private readonly errorListeners = new Set<ErrorListener>();
+  private lastEndedId: string | null = null;
   level = 0;
 
   register(target: DictationTarget) {
@@ -119,16 +142,15 @@ class GlobalVoiceRecorder {
     return () => { this.insertedListeners.delete(listener); };
   }
 
-  onError(listener: ErrorListener) {
-    this.errorListeners.add(listener);
-    return () => { this.errorListeners.delete(listener); };
-  }
-
-  // The header stays mounted across project changes. Other windows get just
+  // Connect once per window, including pop-outs without a top bar. Others get
   // the timer and controls; PCM and partial text stay in the owning window.
   connect() {
     const api = window.ade?.transcription;
     const offState = api?.onCaptureState?.((capture) => {
+      // A different window can win while our own claim is in flight.
+      // Retain its last broadcast even if it is already recording by then.
+      if (capture && capture.id === this.lastEndedId) return;
+      this.remote = capture && capture.id !== this.session?.state.id ? capture : null;
       if (!this.session) useDictation.setState({ ...idle, capture });
     });
     const offControl = api?.onCaptureControl?.((id, action) => {
@@ -162,28 +184,34 @@ class GlobalVoiceRecorder {
 
   private teardown(session: Session) {
     clearInterval(session.timer);
+    session.timer = undefined;
     session.media?.getTracks().forEach((track) => track.stop());
+    session.media = undefined;
     session.processor?.disconnect();
     session.processor = undefined;
     if (session.context && session.context.state !== "closed") void session.context.close().catch(() => {});
     session.context = undefined;
     session.flush?.();
+    session.flush = undefined;
     session.stream.stop();
     this.level = 0;
   }
 
   private reset(session: Session, error?: GlobalVoiceRecorderError) {
     if (this.session !== session) return;
+    this.lastEndedId = session.state.id;
     this.session = null;
     this.teardown(session);
-    useDictation.setState(idle);
+    useDictation.setState({ ...idle, capture: this.remote });
     const api = window.ade;
     if (session.claimed) api.transcription.updateCapture(null);
     api.app?.reportVoiceDictationActive?.(false);
-    if (error && !this.errorListeners.size) {
-      showToast({ title: error === "no_audio" ? "No speech detected" : "Couldn’t complete dictation", tone: "error" });
+    if (error) {
+      const target = this.targets.get(session.target.id);
+      const message = messageForError(error);
+      if (target) target.onError(message);
+      else showToast({ title: message, tone: "error" });
     }
-    if (error) for (const notify of this.errorListeners) notify(error);
   }
 
   async start(target: DictationTarget) {
@@ -303,16 +331,21 @@ class GlobalVoiceRecorder {
       // Never let navigation retarget spoken text. A closed composer saves to
       // its original draft key. Keep the existing clipboard recovery path.
       const copied = navigator.clipboard?.writeText(text).then(() => true, () => false);
-      if (target && useDictation.getState().inline) {
-        target.insert(text);
-        target.focus();
-        for (const notify of this.insertedListeners) notify(target.id);
+      if (target) {
+        const inline = useDictation.getState().inline;
+        target.insert(text, inline);
+        if (inline) {
+          target.focus();
+          for (const notify of this.insertedListeners) notify(target.id);
+        } else {
+          showToast({ title: "Dictation added to the original draft", tone: "info" });
+        }
       } else if (session.target.saveDraft?.(text)) {
         showToast({ title: "Dictation saved to the original draft", tone: "info" });
       } else if (await copied) {
         showToast({ title: "Dictation copied to clipboard", tone: "info" });
       } else {
-        showToast({ title: "Couldn’t save dictation. Copy your text here.", message: text, durationMs: 0 });
+        showToast({ title: "Couldn’t save dictation. Copy your text here.", message: text, tone: "error", replayMask: { message: true }, durationMs: 0 });
       }
       this.reset(session);
     } catch (error) {

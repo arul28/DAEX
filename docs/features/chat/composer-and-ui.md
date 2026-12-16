@@ -469,10 +469,11 @@ by itself.
 
 - **Dictation** starts capturing 16 kHz mono audio on mic press. The composer
   shows a live preview once audio arrives. A warm local Parakeet Ultra worker
-  decodes overlapping phrases. If a join is uncertain, Done checks the full
-  recording. Older binaries can still transcribe on Done.
+  decodes overlapping previews. Done transcribes the complete recording so a
+  pause or a mid-word split cannot change the final wording. A complete preview
+  followed only by digital silence can be reused. Older binaries still work on Done.
   Enter finishes into the original draft and copies the result. A second Enter
-  during finishing sends only if the text lands in that composer. Cancel
+  during finishing sends only if the text lands in that composer. Escape or Cancel
   leaves the draft unchanged. Recording stops automatically at five minutes.
 - While you work elsewhere, the top bar and macOS menu bar let you return,
   finish or discard. Only status and controls travel between windows on the

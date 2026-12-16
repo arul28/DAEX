@@ -1,3 +1,4 @@
+import { MAX_DICTATION_PREVIEW_SAMPLES, type DictationPreview } from "../../../shared/voiceCapture";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -12,6 +13,7 @@ import {
 } from "./dictationCleanup";
 import {
   createPersistentTranscriber,
+  isUnsupportedCpuExit,
   PERSISTENT_MAX_SAMPLES,
   PersistentTranscriberError,
   type PersistentWorkerConfig,
@@ -77,9 +79,7 @@ export type TranscriptionErrorCode =
   | "model_not_installed"
   | "engine_unsupported"
   | "empty_audio"
-  | "transcribe_failed"
-  /** `preview` only: no loaded, idle worker right now. Finish with `transcribe`. */
-  | "preview_unavailable";
+  | "transcribe_failed";
 
 /** Typed error so the renderer can branch on `code` (surfaced via IPC message prefix). */
 export class TranscriptionError extends Error {
@@ -108,11 +108,10 @@ export type TranscriptionService = {
    */
   downloadModel: (onProgress?: (p: ModelInstallProgress) => void) => Promise<void>;
   /**
-   * Transcribe partial 16 kHz audio on the warm worker. Rejects at once with
-   * `preview_unavailable` when the worker is not loaded, is busy, or a final
-   * transcription is running; the caller then relies on `transcribe`.
+   * Return immediately if the worker cannot accept a preview. Normal startup
+   * and contention are not IPC errors.
    */
-  preview?: (pcm: Int16Array | Float32Array) => Promise<TranscriptionResult>;
+  preview?: (pcm: Int16Array | Float32Array) => Promise<DictationPreview>;
   /** Start loading the warm worker in the background and keep it loaded. */
   prepare?: () => void;
   dispose: () => void;
@@ -137,7 +136,6 @@ const DEFAULT_PREVIEW_TIMEOUT_MS = 20_000;
 // A worker request gets this much time plus the audio's own length (capped by
 // the process timeout), so a wedged worker falls back to the CLI quickly.
 const WORKER_REQUEST_BASE_TIMEOUT_MS = 30_000;
-const MAX_PREVIEW_SAMPLES = TARGET_SAMPLE_RATE * 60;
 
 function readPositiveIntEnv(name: string, fallback: number): number {
   const configured = Number.parseInt(process.env[name] ?? "", 10);
@@ -176,17 +174,6 @@ function isFile(filePath: string): boolean {
   } catch {
     return false;
   }
-}
-
-// Windows NTSTATUS for an illegal instruction, as an unsigned 32-bit exit code.
-const STATUS_ILLEGAL_INSTRUCTION = 0xc000001d;
-
-/**
- * The binary targets AVX2 on x86-64, so an older CPU dies on its first vector
- * instruction: SIGILL on macOS/Linux, STATUS_ILLEGAL_INSTRUCTION on Windows.
- */
-function isUnsupportedCpuExit(exitCode: number | null, signal: NodeJS.Signals | null): boolean {
-  return signal === "SIGILL" || (exitCode != null && exitCode >>> 0 === STATUS_ILLEGAL_INSTRUCTION);
 }
 
 function resolveTranscribeProcessTimeoutMs(): number {
@@ -640,35 +627,25 @@ export function createTranscriptionService({
     return run;
   };
 
-  const previewUnavailable = (reason: string) =>
-    Promise.reject(new TranscriptionError("preview_unavailable", reason));
-
-  const preview = (pcm: Int16Array | Float32Array): Promise<TranscriptionResult> => {
-    if (disposed) return previewUnavailable("Transcription service has been disposed.");
-    if (!pcm || pcm.length === 0) {
-      return Promise.reject(new TranscriptionError("empty_audio", "No audio was captured."));
-    }
-    if (pcm.length > MAX_PREVIEW_SAMPLES) return previewUnavailable("Preview audio is too long.");
-    if (activeTranscribes > 0) return previewUnavailable("A transcription is running.");
+  const preview = async (pcm: Int16Array | Float32Array): Promise<DictationPreview> => {
+    if (!pcm?.length) throw new TranscriptionError("empty_audio", "No audio was captured.");
+    if (disposed || !worker.isAvailable() || pcm.length > MAX_DICTATION_PREVIEW_SAMPLES) return { retry: false };
+    if (activeTranscribes > 0) return { retry: true };
     const status = getStatus();
     const config = workerConfig(status);
-    if (!status.installed || !config) return previewUnavailable("Live transcription is unavailable.");
+    if (!status.installed || !config) return { retry: false };
     const startedAt = Date.now();
     const timeoutMs = readPositiveIntEnv("ADE_SPEECH_PREVIEW_TIMEOUT_MS", DEFAULT_PREVIEW_TIMEOUT_MS);
-    // tryRun refuses at once when the worker is not loaded or is busy.
-    return worker.tryRun(config, toFloat32(pcm), timeoutMs).then(
-      (raw) => finishTranscript(raw, startedAt, "preview"),
-      (error: unknown) => {
-        if (error instanceof PersistentTranscriberError && error.kind === "unavailable" && worker.isAvailable()) {
-          // Start loading for the next preview; this one is refused right away.
-          worker.ensureReady(config).catch(() => {});
-        }
-        throw new TranscriptionError(
-          "preview_unavailable",
-          error instanceof Error ? error.message : String(error),
-        );
-      },
-    );
+    try {
+      const raw = await worker.tryRun(config, toFloat32(pcm), timeoutMs);
+      return finishTranscript(raw, startedAt, "preview");
+    } catch (error) {
+      if (!(error instanceof PersistentTranscriberError)) throw error;
+      if (error.kind === "unavailable" && worker.isAvailable()) {
+        void worker.ensureReady(config).catch(() => {});
+      }
+      return { retry: worker.isAvailable() };
+    }
   };
 
   const prepare = (): void => {

@@ -15499,10 +15499,14 @@ function AgentChatPaneContent({
   // machine/chat. Merge into the newest draft without replacing attachments.
   const saveDictationDraft = useCallback((text: string) => {
     flushPendingComposerDraftWrite();
-    const saved = readComposerDraftSnapshot(composerDraftStorageKeyValue, initialNativeControls)
-      ?? normalizeStoredComposerDraft({ text: "" }, initialNativeControls);
+    const stored = readComposerDraftSnapshot(composerDraftStorageKeyValue, initialNativeControls);
+    const remembered = draftsPerSessionRef.current.get(companionStateKey);
+    // A failed storage write can leave the latest edits and files only in memory.
+    const saved = remembered && (!stored || rememberedDraftIsNewer(remembered, stored))
+      ? normalizeStoredComposerDraft({ ...stored, ...remembered }, initialNativeControls)
+      : stored ?? normalizeStoredComposerDraft({ text: "" }, initialNativeControls);
     if (!saved) return false;
-    const next = saved.text.trim() ? saved.text.trimEnd() + " " + text : text;
+    const next = saved.text + (saved.text && !/\s$/.test(saved.text) ? " " : "") + text;
     const updatedAt = new Date().toISOString();
     const written = writeComposerDraftSnapshot(composerDraftStorageKeyValue, {
       ...saved, text: next, restoredFor: undefined, updatedAt,

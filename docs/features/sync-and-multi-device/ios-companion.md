@@ -663,6 +663,8 @@ launches (connect, foreground, every 3 s on the Hub). See
   starts. Progressive transcription shows tentative words in a lighter color.
   Done inserts once in the original composer. If that composer is gone, the
   phone copies the result and shows a notice. Cancel leaves the draft alone.
+  An interrupted recording keeps the words already recognized. If the microphone
+  stops during startup, the app cancels that start and asks you to try again.
 - **Drafts and scheduled sends** (`WorkDraftScheduleSheet`) need the
   `chat.*Draft` actions; attaching a draft claims it first.
 - **Chips** (`WorkComposerTypedTriggers.swift`, `WorkThreadEntityRules.swift`)

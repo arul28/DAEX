@@ -44,7 +44,7 @@ describe("dictation audio ownership", () => {
     expect(previews).toEqual([]);
   });
 
-  it("falls back to the original audio when a continuous phrase cannot be joined safely", async () => {
+  it("keeps both sides of a mid-word preview boundary in the final audio", async () => {
     const published = deferred();
     const stream = new DictationStream(async () => result("Start with the first branch"), () => published.resolve());
     stream.append(new Int16Array(13 * second).fill(123), true);
@@ -52,11 +52,27 @@ describe("dictation audio ownership", () => {
     stream.append(new Int16Array(second).fill(456), true);
     const final = await stream.finish(async (buffer) => {
       const samples = new Int16Array(buffer);
-      if (samples.length < 14 * second) return result("different words");
+      expect(samples.length).toBe(14 * second);
       expect(samples[0]).toBe(123);
       expect(samples.at(-1)).toBe(456);
       return result("Start with the first branch and finish here");
     });
     expect(final.cleaned).toBe("Start with the first branch and finish here");
+  });
+
+  it("does not treat a quiet word after a settled preview as digital silence", async () => {
+    const published = deferred();
+    const stream = new DictationStream(async () => result("Open"), () => published.resolve());
+    stream.append(new Int16Array(second / 4).fill(101), true);
+    stream.append(new Int16Array(second), false);
+    await published.promise;
+    stream.append(new Int16Array([0, 1, 2, 1]), false);
+    const final = await stream.finish(async (buffer) => {
+      const samples = new Int16Array(buffer);
+      expect(samples[0]).toBe(101);
+      expect(samples.at(-1)).toBe(1);
+      return result("Open it");
+    });
+    expect(final.cleaned).toBe("Open it");
   });
 });

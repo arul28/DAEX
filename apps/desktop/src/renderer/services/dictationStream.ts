@@ -1,3 +1,5 @@
+import { MAX_DICTATION_PREVIEW_SAMPLES, type DictationPreview } from "../../shared/voiceCapture";
+
 // Parakeet Ultra is an offline recognizer. Re-decode only the unfinished
 // phrase, never enqueue audio faster than the engine can consume it.
 const RATE = 16_000;
@@ -39,14 +41,14 @@ export class DictationStream {
   private lastPreview = 0;
   private prefix = "";
   private overlap = false;
-  private fullPassNeeded = false;
+  private previewDisabled = false;
   private stopped = false;
   private pending = false;
   private failures = 0;
   private lastDecodedSpeech = -1;
-  private settled: { end: number; text: string } | null = null;
+  private settled: { end: number; result: Result } | null = null;
 
-  constructor(private decode: Decode, private publish: (text: string) => void) {}
+  constructor(private decode: (pcm: ArrayBuffer) => Promise<DictationPreview>, private publish: (text: string) => void) {}
 
   append(pcm: Int16Array, speech: boolean) {
     if (this.stopped) return false;
@@ -64,7 +66,7 @@ export class DictationStream {
   }
 
   private preview() {
-    if (this.stopped || this.pending) return;
+    if (this.stopped || this.pending || this.previewDisabled) return;
     // The warm worker may still be loading, or prioritising a final pass.
     // Retry only the most recent window, with bounded backoff.
     const end = this.length;
@@ -74,8 +76,7 @@ export class DictationStream {
     // Never discard quiet samples based on an amplitude threshold. It is
     // only a hint to avoid re-decoding the same pause.
     if (this.lastSpeech <= this.start || (pause && this.lastDecodedSpeech === this.lastSpeech)) return;
-    if (segmentLength > RATE * 30) {
-      this.fullPassNeeded = true;
+    if (segmentLength > MAX_DICTATION_PREVIEW_SAMPLES) {
       this.start = end - RATE * 10;
       this.overlap = Boolean(this.prefix);
     }
@@ -84,19 +85,22 @@ export class DictationStream {
     this.pending = true;
     const lastSpeech = this.lastSpeech;
     const audio = this.samples.slice(this.start, end).buffer;
-    void Promise.resolve().then(() => this.decode(audio)).then(({ cleaned }) => {
+    void Promise.resolve().then(() => this.decode(audio)).then((result) => {
+      if ("retry" in result) {
+        this.previewDisabled = !result.retry;
+        this.failures++;
+        return;
+      }
+      const { cleaned } = result;
       this.failures = 0;
       if (pause) this.lastDecodedSpeech = lastSpeech;
       if (this.stopped || !cleaned) return;
       const joined = this.overlap ? joinOverlap(this.prefix, cleaned) : [this.prefix, cleaned].filter(Boolean).join(" ");
       if (joined) {
         this.publish(joined);
-        if (pause) this.settled = { end, text: joined };
+        if (pause && this.start === 0) this.settled = { end, result };
       }
       if (commit) {
-        // Ambiguous joins can still show the latest words. Never use them
-        // as the final transcript: retain the PCM for a single complete pass.
-        if (!joined) this.fullPassNeeded = true;
         this.prefix = joined ?? cleaned;
         this.overlap = !pause;
         this.start = end - (pause ? 0 : OVERLAP);
@@ -113,21 +117,13 @@ export class DictationStream {
 
   async finish(decode: Decode): Promise<Result> {
     this.stop();
-    const all = () => decode(this.samples.slice(0, this.length).buffer);
-    // If the last recognition included the end of speech and only digital
-    // silence followed it, Done needs no additional inference. Any audible
-    // tail, even below the meter threshold, still gets a final pass.
-    if (!this.fullPassNeeded && this.settled && this.lastSpeech <= this.settled.end
+    // Only a single decode of the whole utterance can be reused. A join
+    // can split a word or apply sentence cleanup in the middle of a phrase.
+    // Digital silence is the only tail we can discard without guessing.
+    if (this.settled && this.lastSpeech <= this.settled.end
         && !this.samples.subarray(this.settled.end, this.length).some((v) => v !== 0)) {
-      return { raw: this.settled.text, cleaned: this.settled.text };
+      return this.settled.result;
     }
-    if (this.fullPassNeeded || !this.prefix) return all();
-    if (this.length === this.start && !this.overlap) return { raw: this.prefix, cleaned: this.prefix };
-    const tail = await decode(this.samples.slice(this.start, this.length).buffer);
-    if (!tail.cleaned) {
-      return this.overlap ? all() : { raw: this.prefix, cleaned: this.prefix };
-    }
-    const text = this.overlap ? joinOverlap(this.prefix, tail.cleaned) : this.prefix + " " + tail.cleaned;
-    return text ? { raw: text, cleaned: text } : all();
+    return decode(this.samples.slice(0, this.length).buffer);
   }
 }

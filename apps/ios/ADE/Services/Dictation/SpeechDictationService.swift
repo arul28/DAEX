@@ -111,7 +111,11 @@ final class SpeechDictationService: ObservableObject {
   @Published private(set) var isSilent = false
 
   /// False once the system stopped the microphone under a recording.
+  var hasOpenCapture: Bool { recording?.engine != nil }
   var isCapturing: Bool { recording?.engine?.isRunning == true }
+
+  /// The results stream closed while the mic was still open.
+  var onRecognitionEnded: (() -> Void)?
 
   /// The words of the recording in progress.
   let transcript: DictationLiveTranscript
@@ -121,7 +125,7 @@ final class SpeechDictationService: ObservableObject {
   /// True whenever on-device transcription is supported on this build/OS.
   /// Gating the mic on this lets older OSes / SDKs hide the affordance entirely
   /// rather than surfacing a broken control.
-  static var isAvailable: Bool { true }
+  static var isAvailable: Bool { SpeechTranscriber.isAvailable }
 
   // MARK: - Private speech/audio state
 
@@ -146,6 +150,7 @@ final class SpeechDictationService: ObservableObject {
     var audio: AsyncStream<CapturedAudio>.Continuation?
     var analyzer: SpeechAnalyzer?
     var results: Task<Void, Never>?
+    var resultsEnded = false
   }
 
   private let glossary: VoiceGlossary
@@ -216,6 +221,7 @@ final class SpeechDictationService: ObservableObject {
       }
     }
 
+    authorizationState = Self.currentAuthorizationState()
     if authorizationState != .authorized {
       let granted = await requestAuthorization()
       try checkStartStillCurrent(generation)
@@ -226,6 +232,9 @@ final class SpeechDictationService: ObservableObject {
     self.recording = recording
     do {
       try await begin(recording, generation: generation)
+      // A route change can stop the engine while the analyzer is starting.
+      guard isCapturing else { throw DictationError.audioSessionFailed }
+      guard !recording.resultsEnded else { throw DictationError.transcriptionUnavailable }
     } catch {
       // `cancel()` already released a start it ended, and a newer start may
       // own the audio session by now. Release only what this start still owns.
@@ -247,7 +256,11 @@ final class SpeechDictationService: ObservableObject {
     endCapture(recording)
 
     do {
-      try await recording.analyzer?.finalizeAndFinishThroughEndOfInput()
+      if recording.resultsEnded {
+        await recording.analyzer?.cancelAndFinishNow()
+      } else {
+        try await recording.analyzer?.finalizeAndFinishThroughEndOfInput()
+      }
     } catch {
       // Ends the results stream, so the wait below always returns.
       await recording.analyzer?.cancelAndFinishNow()
@@ -437,13 +450,17 @@ final class SpeechDictationService: ObservableObject {
           self.transcript.apply(String(result.text.characters), isFinal: result.isFinal)
         }
       } catch {
-        // The stream ended with an error. `transcript` keeps what it heard.
+        // Keep the partial text. An unexpected end and an error both need
+        // the same teardown, but normal Done and Cancel already own it.
       }
+      guard let self, self.recording === recording else { return }
+      recording.resultsEnded = true
+      if self.isRecording { self.onRecognitionEnded?() }
     }
 
     let converter = DictationBufferConverter()
-    let input = audio.compactMap { captured -> AnalyzerInput? in
-      (try? converter.convert(captured.buffer, to: format)).map { AnalyzerInput(buffer: $0) }
+    let input = audio.map { captured in
+      AnalyzerInput(buffer: try converter.convert(captured.buffer, to: format))
     }
     try await analyzer.start(inputSequence: input)
     try checkStartStillCurrent(generation)
@@ -454,8 +471,18 @@ final class SpeechDictationService: ObservableObject {
   private func startCapture(_ recording: Recording) throws -> AsyncStream<CapturedAudio> {
     try configureAudioSession()
     let engine = AVAudioEngine()
-    let inputFormat = try Self.tapFormat(for: engine.inputNode)
-    let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream()
+    let inputFormat: AVAudioFormat
+    do {
+      inputFormat = try Self.tapFormat(for: engine.inputNode)
+    } catch {
+      deactivateAudioSession()
+      throw error
+    }
+    // Bound the backlog if the speech service stops consuming audio. End
+    // the stream on overflow so the recognizer can drain the accepted audio.
+    let (stream, continuation) = AsyncStream<CapturedAudio>.makeStream(
+      bufferingPolicy: .bufferingOldest(1536)
+    )
     recording.engine = engine
     recording.audio = continuation
 
@@ -464,12 +491,15 @@ final class SpeechDictationService: ObservableObject {
     // waveform always has fresh amplitude to interpolate toward.
     engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
       // The engine owns `buffer` only for this call, and the copy can wait.
-      if let copy = buffer.copy() as? AVAudioPCMBuffer {
-        continuation.yield(CapturedAudio(buffer: copy))
+      guard let copy = buffer.copy() as? AVAudioPCMBuffer,
+            case .enqueued = continuation.yield(CapturedAudio(buffer: copy)) else {
+        continuation.finish()
+        return
       }
       let level = Self.rmsLevel(of: buffer)
-      Task { @MainActor [weak self] in
-        self?.publishLevel(level)
+      Task { @MainActor [weak self, weak recording] in
+        guard let self, let recording, self.recording === recording else { return }
+        self.publishLevel(level)
       }
     }
     engine.prepare()
@@ -480,6 +510,7 @@ final class SpeechDictationService: ObservableObject {
   /// Close the microphone and release the audio session. The recognizer keeps
   /// the audio it was already given.
   private func endCapture(_ recording: Recording) {
+    guard recording.engine != nil || recording.audio != nil else { return }
     if let engine = recording.engine {
       engine.inputNode.removeTap(onBus: 0)
       engine.stop()

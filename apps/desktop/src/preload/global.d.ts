@@ -1,5 +1,5 @@
 import type { CtoAccountCopyStatus, CtoAdoptAccountCopyArgs, CtoAdoptAccountCopyResult } from "../shared/ctoAccountCopy";
-import type { VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
+import type { DictationPreview, VoiceCaptureControlAction, VoiceCaptureState } from "../shared/voiceCapture";
 import type { CtoHomeMachineRecord } from "../shared/ctoHomeMachine";
 import type {
   AgentChatFallbackChainView,
@@ -2296,7 +2296,7 @@ declare global {
           options?: { sampleRate?: number; format?: "int16" | "float32" },
         ) => Promise<{ raw: string; cleaned: string }>;
         prepare: () => void;
-        preview: (pcm: ArrayBuffer) => Promise<{ raw: string; cleaned: string }>;
+        preview: (pcm: ArrayBuffer) => Promise<DictationPreview>;
         status: () => Promise<{
           installed: boolean;
           binaryInstalled: boolean;

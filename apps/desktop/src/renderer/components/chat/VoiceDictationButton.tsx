@@ -6,38 +6,13 @@ import { openSettingsLink, settingsLinkTarget } from "../ui/MenuSettingsFooter";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import {
   globalVoiceRecorder, useDictation, type DictationTarget,
-  type GlobalVoiceRecorderError,
 } from "../../services/globalVoiceRecorder";
 import { RecordingPill } from "../voice/RecordingPill";
-import { microphonePermissionGuidance } from "./microphonePermissionGuidance";
 import { BRAND } from "../../../shared/brand";
 
 const DICTATION_SETTINGS_ENTRY_ID = "agents.dictation";
 
-function messageForError(error: GlobalVoiceRecorderError): string {
-  switch (error) {
-    case "already_recording":
-      return "Dictation is active in another window.";
-    case "mic_denied":
-      return microphonePermissionGuidance();
-    case "mic_unavailable":
-      return "Could not start the microphone.";
-    case "no_audio":
-      return "Didn't catch anything there, try again please.";
-    case "model_not_installed":
-      return "Voice model not installed.";
-    case "engine_unsupported":
-      return "Voice dictation needs a CPU with AVX2 (Intel 2013 / AMD 2015 or newer).";
-    case "transcribe_failed":
-    default:
-      return "Transcription failed. Try again.";
-  }
-}
-
-export function VoiceDictationButton({ target, onError }: {
-  target: DictationTarget;
-  onError: (message: string) => void;
-}) {
+export function VoiceDictationButton({ target }: { target: DictationTarget }) {
   const busy = useDictation((s) => Boolean(s.capture));
   const owner = useDictation((s) => s.targetId === target.id);
   const [menu, setMenu] = useState<ContextMenuState>(null);
@@ -54,14 +29,14 @@ export function VoiceDictationButton({ target, onError }: {
       if (useDictation.getState().targetId === target.id) useDictation.setState({ inline: false });
     };
   }, [owner, target.id]);
-  useEffect(() => {
-    if (!owner) return;
-    return globalVoiceRecorder.onError((error) => onError(messageForError(error)));
-  }, [owner, onError]);
+  const warmup = React.useRef<number | undefined>(undefined);
+  const cancelWarmup = () => window.clearTimeout(warmup.current);
+  useEffect(() => cancelWarmup, [busy]);
 
   if (owner) return <div className="inline-flex" ref={pill}><RecordingPill /></div>;
   const prepare = () => {
-    if (!busy) window.ade.transcription.prepare?.();
+    cancelWarmup();
+    if (!busy) warmup.current = window.setTimeout(() => window.ade.transcription.prepare?.(), 250);
   };
   const start = () => {
     if (busy) globalVoiceRecorder.control("focus");
@@ -82,7 +57,7 @@ export function VoiceDictationButton({ target, onError }: {
         <button
           type="button"
           onPointerEnter={prepare}
-          onFocus={prepare}
+          onPointerLeave={cancelWarmup}
           onPointerDown={(event) => {
             // Start opening the device on press. Keyboard activation still
             // uses click. Right-click must only open settings.

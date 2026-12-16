@@ -115,7 +115,7 @@ export function DictationDune() {
   return (
     <div className="relative mx-4 pt-2.5 pb-11 text-start font-sans text-[length:calc(var(--chat-font-size)*13/14)] leading-[1.6] text-fg/90">
       <div className="max-h-[6.4em] min-h-[1.6em] overflow-y-auto break-words" dir="auto"
-        aria-label="Dictation preview" role="status" aria-atomic="false">
+        data-ph-mask="" aria-label="Dictation preview" role="status" aria-atomic="false">
         {text.slice(0, split)}
         <span ref={tail} className="text-fg/60">{text.slice(split) || (phase === "starting" ? "Opening microphone…" : phase === "recording" ? "Listening…" : "Finishing…")}</span>
       </div>

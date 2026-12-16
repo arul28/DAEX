@@ -26,9 +26,10 @@ final class DictationController: ObservableObject {
         case globalPill
     }
 
-    struct ClipboardNotice: Identifiable, Equatable {
+    struct DictationNotice: Identifiable, Equatable {
         let id = UUID()
         let message: String
+        let symbol: String
     }
 
     /// The one capture service. Composers observe this for `isRecording`,
@@ -49,9 +50,8 @@ final class DictationController: ObservableObject {
     /// screen. The global top pill hides in that state because the inline pill is
     /// already visible and owns the same controls.
     @Published private(set) var activeTargetIsVisible = false
-    /// Brief confirmation shown when Done cannot show its result in the original
-    /// composer. The dictated input is on the clipboard.
-    @Published private(set) var clipboardNotice: ClipboardNotice?
+    /// Feedback for failed starts, interruptions and clipboard recovery.
+    @Published private(set) var notice: DictationNotice?
 
     /// High-frequency waveform & timer publisher kept off the root
     /// `DictationController` so 30–60Hz audio level updates only re-render the
@@ -111,7 +111,7 @@ final class DictationController: ObservableObject {
     private var startAttempt = 0
     private var startupFeedbackTask: Task<Void, Never>?
 
-    private var clipboardNoticeTask: Task<Void, Never>?
+    private var noticeTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
     // MARK: - Init
@@ -144,6 +144,12 @@ final class DictationController: ObservableObject {
             .sink { [weak self] value in self?.isPreparing = value }
             .store(in: &cancellables)
 
+        service.onRecognitionEnded = { [weak self] in
+            guard let self, !self.isFinishing else { return }
+            self.showDictationNotice("Speech recognition stopped")
+            self.finishRecording()
+        }
+
         // A call, Siri or a lost headset stops the microphone. Finish then: the
         // words so far are kept, and no pill claims that it still listens.
         let interruptions = NotificationCenter.default
@@ -154,16 +160,27 @@ final class DictationController: ObservableObject {
             }
         interruptions
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in self?.finishRecording() }
+            .sink { [weak self] _ in self?.handleInterruption() }
             .store(in: &cancellables)
         NotificationCenter.default
             .publisher(for: .AVAudioEngineConfigurationChange)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self, !self.service.isCapturing else { return }
-                self.finishRecording()
+                self.handleInterruption()
             }
             .store(in: &cancellables)
+    }
+
+    private func handleInterruption() {
+        if service.isRecording {
+            finishRecording()
+        } else if service.isStarting && service.hasOpenCapture {
+            // Startup already owns the microphone, but not a running analyzer.
+            // Don't cancel permission prompts or an offline asset download.
+            cancelRecording()
+            showDictationNotice("Dictation interrupted. Try again.")
+        }
     }
 
     // MARK: - Target registration
@@ -221,11 +238,14 @@ final class DictationController: ObservableObject {
                 outcome: .started,
                 source: .composer
             )
-        } catch is CancellationError {
-            // `cancelRecording` already cleared the recording's state.
         } catch {
-            if startAttempt == attempt {
-                endRecordingState()
+            // Ignore a previous start whose permission or download outlived Cancel.
+            guard startAttempt == attempt, activeTargetId == targetId else { return }
+            endRecordingState()
+            switch error as? SpeechDictationService.DictationError {
+            case .notAuthorized: showDictationNotice("Allow microphone and speech access in Settings")
+            case .transcriptionUnavailable: showDictationNotice("Speech recognition unavailable")
+            default: showDictationNotice("Couldn’t start dictation. Try again.")
             }
             ProductAnalytics.shared.captureFeature(
                 .voiceDictation,
@@ -282,6 +302,7 @@ final class DictationController: ObservableObject {
     /// Cancel the active recording without producing a transcript.
     func cancelRecording(origin: FinishOrigin = .composer) {
         guard service.isRecording || service.isStarting || service.isPreparing else { return }
+        startAttempt += 1
         service.cancel()
         endRecordingState()
         ADEHaptics.warning()
@@ -317,7 +338,7 @@ final class DictationController: ObservableObject {
         // The words went somewhere the user cannot see right now. Both paths
         // copy them, so say where to find them.
         if target?.isVisible != true {
-            showClipboardNotice()
+            showDictationNotice("Input copied to clipboard", symbol: "doc.on.clipboard")
         }
         ProductAnalytics.shared.captureFeature(
             .voiceDictation,
@@ -330,15 +351,15 @@ final class DictationController: ObservableObject {
         activeTargetIsVisible = activeTargetId.flatMap { insertionTargets[$0]?.isVisible } ?? false
     }
 
-    private func showClipboardNotice() {
-        let notice = ClipboardNotice(message: "Input copied to clipboard")
-        clipboardNotice = notice
-        clipboardNoticeTask?.cancel()
-        clipboardNoticeTask = Task { [weak self] in
+    private func showDictationNotice(_ message: String, symbol: String = "mic.slash") {
+        let notice = DictationNotice(message: message, symbol: symbol)
+        self.notice = notice
+        noticeTask?.cancel()
+        noticeTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_400_000_000)
             await MainActor.run {
-                if self?.clipboardNotice == notice {
-                    self?.clipboardNotice = nil
+                if self?.notice == notice {
+                    self?.notice = nil
                 }
             }
         }

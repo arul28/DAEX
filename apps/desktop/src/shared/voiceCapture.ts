@@ -1,3 +1,8 @@
+/** Busy or loading is transient. A missing worker falls back to Done only. */
+export type DictationPreview = { raw: string; cleaned: string } | { retry: boolean };
+
+export const MAX_DICTATION_PREVIEW_SAMPLES = 16_000 * 30;
+
 export type VoiceCapturePhase = "starting" | "recording" | "transcribing";
 
 export type VoiceCaptureControlAction = "focus" | "finish" | "cancel";

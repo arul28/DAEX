@@ -40,23 +40,18 @@ struct DictationMicButton: View {
   /// This view's own registration, distinct from another view of the same chat.
   @State private var registrationOwner = UUID()
 
-  /// Surfaced to the host so it can collapse its other trailing controls while
-  /// recording. Driven by the controller's recording state for this target.
-  var onRecordingChange: ((Bool) -> Void)?
   private let showsIdleButton: Bool
 
   init(
     draft: Binding<String>,
     coordinator: DictationInsertionCoordinator,
     targetId: String = UUID().uuidString,
-    showsIdleButton: Bool = true,
-    onRecordingChange: ((Bool) -> Void)? = nil
+    showsIdleButton: Bool = true
   ) {
     self._draft = draft
     self._coordinator = ObservedObject(wrappedValue: coordinator)
     self.targetId = targetId
     self.showsIdleButton = showsIdleButton
-    self.onRecordingChange = onRecordingChange
   }
 
   /// Whether the mic should be shown at all. Gated purely on on-device
@@ -82,26 +77,15 @@ struct DictationMicButton: View {
     // most recently-focused composer always wins.
     .onAppear {
       registerTarget()
-      publishRecordingState()
     }
     .onDisappear {
       controller.unregisterInsertionTarget(id: targetId, owner: registrationOwner)
-      onRecordingChange?(false)
     }
     // A composer view is reused when the user opens another chat. From then on
     // its draft is the new chat's, so the old chat's words must not enter it.
     .onChange(of: targetId) { previous, _ in
       controller.unregisterInsertionTarget(id: previous, owner: registrationOwner)
       registerTarget()
-      publishRecordingState()
-    }
-    // Observed at the top level so the transition back to idle is seen even
-    // though the idle mic sub-view is removed while the pill is shown. The
-    // host collapses its other controls whenever the dictation UI is active —
-    // starting, preparing, recording, or finalizing after Done — so the pill
-    // never briefly coexists with the normal cluster.
-    .onChange(of: isDictationUIActive) { _, _ in
-      publishRecordingState()
     }
     .onChange(of: coordinator.startRequestCount) { _, count in
       guard count > 0 else { return }
@@ -114,10 +98,6 @@ struct DictationMicButton: View {
   /// (a slow start, recording, or finalizing AND this composer owns the mic).
   private var isDictationUIActive: Bool {
     isActiveTarget && controller.isPresentingRecording
-  }
-
-  private func publishRecordingState() {
-    onRecordingChange?(isDictationUIActive)
   }
 
   private var visibilityReporter: some View {

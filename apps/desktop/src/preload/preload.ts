@@ -169,6 +169,7 @@ import type { CloudPhoneProviderChoice, CloudPhoneProviderChoiceAnswer, CloudPho
 import type { CloudMacViewLink } from "../shared/adeCloud";
 import { IPC } from "../shared/ipc";
 import type {
+  DictationPreview,
   VoiceCaptureControlAction,
   VoiceCaptureControlMessage,
   VoiceCaptureState,
@@ -7920,7 +7921,7 @@ const adeBridge = {
     prepare: (): void => {
       ipcRenderer.send(IPC.transcriptionPrepare);
     },
-    preview: (pcm: ArrayBuffer): Promise<{ raw: string; cleaned: string }> =>
+    preview: (pcm: ArrayBuffer): Promise<DictationPreview> =>
       ipcRenderer.invoke(IPC.transcriptionPreview, pcm),
     status: bindInvoke<{
       installed: boolean;

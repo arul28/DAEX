@@ -1,3 +1,4 @@
+import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
 import { checkPerson } from "../passwords/personCheck";
 import { showMacPasswordAutofillMenu } from "../passwords/macPasswordAutofill";
 import { readSavedUpdateTrack } from "../../../../../ade-cli/src/services/runtime/updateTrackStore";
@@ -9739,11 +9740,11 @@ export function registerIpc({
     if (isTrustedAdeRendererSender(event)) getCtx().transcriptionService?.prepare?.();
   });
 
-  handle(IPC.transcriptionPreview, async (_event, pcm: ArrayBuffer): Promise<TranscriptionResult> => {
+  handle(IPC.transcriptionPreview, async (_event, pcm: ArrayBuffer) => {
     const service = getCtx().transcriptionService;
-    if (!service?.preview) throw new Error("Live transcription is unavailable");
+    if (!service?.preview) return { retry: false };
     const buffer = normalizeTranscriptionBuffer(pcm, "int16", 16_000);
-    if (buffer.byteLength > 16_000 * 2 * 30) throw new Error("Dictation preview too long");
+    if (buffer.byteLength > MAX_DICTATION_PREVIEW_SAMPLES * Int16Array.BYTES_PER_ELEMENT) throw new Error("Dictation preview too long");
     return service.preview(new Int16Array(buffer));
   });
 

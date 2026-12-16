@@ -58,18 +58,16 @@ struct ADEGlassComposerCard<Accessory: View, Field: View, Menu: View, Controls: 
       // One row in both states so the field keeps its identity (and its
       // `UITextView`) across the fold; the menu and send controls join it only
       // while folded.
-      HStack(alignment: .center, spacing: 6) {
+      HStack(alignment: .center, spacing: isDictating ? 0 : 6) {
         if collapsed, !isDictating {
           menu()
         }
-        if !(collapsed && isDictating) {
-          field()
-            .frame(height: isDictating ? 0 : nil, alignment: .top)
-            .clipped()
-            .opacity(isDictating ? 0 : 1)
-            .allowsHitTesting(!isDictating)
-            .accessibilityHidden(isDictating)
-        }
+        // Keep the UITextView mounted and eligible for first responder.
+        // Hiding or disabling it dismisses the keyboard and folds the card.
+        field()
+          .frame(width: collapsed && isDictating ? 0 : nil, height: isDictating ? 0 : nil, alignment: .top)
+          .clipped()
+          .accessibilityHidden(isDictating)
         if collapsed {
           trailing()
         }
@@ -149,7 +147,10 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
 
   @State private var collapsed = true
   @State private var measuredHeight: CGFloat = 24
-  @State private var isDictating = false
+  @EnvironmentObject private var dictationController: DictationController
+  private var isDictating: Bool {
+    dictationController.activeTargetId == dictationTargetId && dictationController.isPresentingRecording
+  }
   @StateObject private var dictationCoordinator = DictationInsertionCoordinator()
 
   private var foldedHeight: CGFloat {
@@ -204,8 +205,7 @@ struct ADEPlainGlassComposer<Menu: View, Controls: View>: View {
           draft: $text,
           coordinator: dictationCoordinator,
           targetId: dictationTargetId,
-          showsIdleButton: false,
-          onRecordingChange: { isDictating = $0 }
+          showsIdleButton: false
         )
         .frame(maxWidth: isDictating ? .infinity : nil)
 

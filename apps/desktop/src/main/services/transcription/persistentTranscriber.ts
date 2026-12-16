@@ -73,9 +73,21 @@ type Worker = {
   child: ChildProcessByStdio<Writable, Readable, Readable>;
   state: "loading" | "ready" | "dead";
   ready: Promise<void>;
+  cancelLoad: (reason: string) => void;
   pending: PendingRequest | null;
   stderrTail: string;
 };
+
+// Windows NTSTATUS for an illegal instruction, as an unsigned 32-bit exit code.
+const STATUS_ILLEGAL_INSTRUCTION = 0xc000001d;
+
+/**
+ * The binary targets AVX2 on x86-64, so an older CPU dies on its first vector
+ * instruction: SIGILL on macOS/Linux, STATUS_ILLEGAL_INSTRUCTION on Windows.
+ */
+export function isUnsupportedCpuExit(exitCode: number | null, signal: NodeJS.Signals | null): boolean {
+  return signal === "SIGILL" || (exitCode != null && exitCode >>> 0 === STATUS_ILLEGAL_INSTRUCTION);
+}
 
 function configKey(config: PersistentWorkerConfig): string {
   let modelStamp = "";
@@ -152,6 +164,11 @@ export function createPersistentTranscriber({
 
   const stopWorker = (target: Worker, reason: string) => {
     if (target.state === "dead") return;
+    if (target.state === "loading") {
+      // Disposal and model replacement can arrive before the first reply.
+      // The close handler ignores dead workers, so release waiters here.
+      target.cancelLoad(reason);
+    }
     target.state = "dead";
     if (worker === target) worker = null;
     clearIdleTimer();
@@ -167,7 +184,9 @@ export function createPersistentTranscriber({
     } catch {
       // already closed
     }
-    const killTimer = setTimeout(() => {
+    // This native helper has no child processes. A timed-out inference can
+    // hold the GPU and model until killed, competing with its own fallback.
+    const kill = () => {
       if (target.child.exitCode == null && target.child.signalCode == null) {
         try {
           target.child.kill("SIGKILL");
@@ -175,8 +194,9 @@ export function createPersistentTranscriber({
           // best-effort
         }
       }
-    }, STOP_GRACE_MS);
-    killTimer.unref?.();
+    };
+    if (reason === "request timeout" || reason === "load timeout") kill();
+    else setTimeout(kill, STOP_GRACE_MS).unref?.();
   };
 
   const scheduleIdleUnload = () => {
@@ -210,6 +230,10 @@ export function createPersistentTranscriber({
         markReady = resolve;
         failReady = reject;
       }),
+      cancelLoad(reason) {
+        clearTimeout(loadTimer);
+        failReady(new PersistentTranscriberError("unavailable", `speech worker stopped: ${reason}`));
+      },
       pending: null,
       stderrTail: "",
     };
@@ -238,7 +262,6 @@ export function createPersistentTranscriber({
         clearTimeout(loadTimer);
         if (message.protocol !== PROTOCOL_VERSION) {
           recordFailure(`protocol_${String(message.protocol)}`, { forever: true });
-          failReady(new PersistentTranscriberError("unavailable", "speech worker protocol mismatch"));
           stopWorker(target, "protocol mismatch");
           return;
         }
@@ -284,7 +307,6 @@ export function createPersistentTranscriber({
       if (target.state === "dead") return;
       const wasLoading = target.state === "loading";
       recordFailure(`spawn_error: ${error.message}`, { beforeReady: wasLoading });
-      if (wasLoading) failReady(new PersistentTranscriberError("unavailable", error.message));
       stopWorker(target, error.message);
     });
     // "close", not "exit": stdout is drained first, so a final reply is not lost.
@@ -304,12 +326,11 @@ export function createPersistentTranscriber({
         crashedMidRequest,
         stderr: target.stderrTail.slice(-500),
       });
-      if (signal === "SIGILL" || (exitCode != null && exitCode >>> 0 === 0xc000001d)) {
+      if (isUnsupportedCpuExit(exitCode, signal)) {
         recordFailure("unsupported_cpu", { forever: true });
       } else if (wasLoading || crashedMidRequest || exitCode !== 0) {
         recordFailure(reason, { beforeReady: wasLoading });
       }
-      if (wasLoading) failReady(new PersistentTranscriberError("unavailable", `speech worker ${reason}: ${target.stderrTail.slice(-300).trim()}`));
       stopWorker(target, reason);
     });
 
@@ -396,9 +417,6 @@ export function createPersistentTranscriber({
       return Promise.reject(new PersistentTranscriberError("unavailable", "speech worker unavailable"));
     }
     const current = worker;
-    if (current && current.state === "ready" && current.pending && current.key === configKey(config)) {
-      return Promise.reject(new PersistentTranscriberError("busy", "speech worker is busy"));
-    }
     if (!current || current.state !== "ready" || current.key !== configKey(config)) {
       return Promise.reject(new PersistentTranscriberError("unavailable", "speech worker is not loaded"));
     }

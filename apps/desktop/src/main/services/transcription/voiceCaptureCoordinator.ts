@@ -275,6 +275,7 @@ function defaultResolveIcon(variant: VoiceCaptureTrayIconVariant): NativeImage {
 // A status item exists only for the life of the capture. Only the title
 // ticks. Menus bind to a specific capture id so a stale click is harmless.
 function createMacVoiceCaptureMenuBar(
+  logger: Logger,
   onControl: (id: string, action: VoiceCaptureControlAction) => void,
 ): VoiceCaptureMenuBarController {
   let tray: Tray | null = null;
@@ -316,7 +317,8 @@ function createMacVoiceCaptureMenuBar(
         timer = setInterval(refreshTitle, 1_000);
         timer.unref();
       }
-    } catch {
+    } catch (error) {
+      logger.warn("voice_capture.menu_bar_failed", { message: String(error) });
       // A missing status item must never block the in-app controls.
       dispose();
     }
@@ -420,7 +422,7 @@ export function registerVoiceCaptureIpc(args: {
 
   const coordinator = createVoiceCaptureCoordinator({
     broadcastState,
-    createMenuBar: process.platform === "darwin" ? createMacVoiceCaptureMenuBar : undefined,
+    createMenuBar: process.platform === "darwin" ? (onControl) => createMacVoiceCaptureMenuBar(args.logger, onControl) : undefined,
     logger: args.logger,
   });
 

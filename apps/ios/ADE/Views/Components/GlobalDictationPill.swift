@@ -35,16 +35,16 @@ struct GlobalDictationPill: View {
         .transition(.identity)
       }
 
-      if let notice = controller.clipboardNotice {
-        DictationClipboardNoticePill(message: notice.message)
+      if let notice = controller.notice {
+        DictationNoticePill(message: notice.message, symbol: notice.symbol)
           .transition(.move(edge: .top).combined(with: .opacity))
       }
     }
     .frame(maxWidth: .infinity)
     .padding(.horizontal, 16)
-    .padding(.bottom, (isPresented || controller.clipboardNotice != nil) ? 8 : 0)
+    .padding(.bottom, (isPresented || controller.notice != nil) ? 8 : 0)
     .animation(reduceMotion ? nil : .linear(duration: 0.05), value: isPresented)
-    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.clipboardNotice)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: controller.notice)
   }
 }
 
@@ -70,12 +70,13 @@ private struct GlobalMeteredRecordingPill: View {
   }
 }
 
-private struct DictationClipboardNoticePill: View {
+private struct DictationNoticePill: View {
   let message: String
+  let symbol: String
 
   var body: some View {
     HStack(spacing: 6) {
-      Image(systemName: "doc.on.clipboard")
+      Image(systemName: symbol)
         .font(.system(size: 11, weight: .semibold))
       Text(message)
         .font(.caption.weight(.semibold))
