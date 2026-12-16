@@ -277,6 +277,7 @@ class Stage {
 
   void Handle(const StageCommand& c) {
     if (c.type == "start") Start(c);
+    else if (c.type == "say") Say(c);
     else if (c.type == "ring") Ring(c.id, c.rect, c.label, c.tone);
     else if (c.type == "arrow") Arrow(c);
     else if (c.type == "ripple") Ripple(*c.at, c.tone);
@@ -301,6 +302,10 @@ class Stage {
       if (!hands_) EmitFailed(c.id, "not_started");
       else hand_worker_.Run([this, c] { hands_->Perform(c.id, c.epoch, c.act); });
     } else if (c.type == "inspect") eye_worker_.Run([this, c] { EmitOk(c.id, eyes_.Inspect(c.at)); });
+    else if (c.type == "tree") {
+      const uint64_t deadline = NowUs() + 50000;
+      tree_worker_.Run([this, c, deadline] { EmitOk(c.id, tree_eyes_.Tree(c.display, deadline)); });
+    }
     else if (c.type == "look") eye_worker_.Run([c] { Look(c); });
     else if (c.type == "displays") Displays(c.id);
     else if (c.type == "quit") PostQuitMessage(0);
@@ -527,6 +532,24 @@ class Stage {
   }
   static Box PillBox(const Words& words, double s) {
     return Box{0, 0, static_cast<int>(std::ceil((words.step.empty() ? 28 : 48) * s + words.width)), static_cast<int>(std::ceil(34 * s))};
+  }
+
+  void Say(const StageCommand& c) {
+    for (const Screen& screen : Screens()) {
+      if (c.display ? *c.display != screen.id : !screen.main) continue;
+      const double scale = screen.scale;
+      const Words words = Words::From(c.label, 14 * scale, 420 * scale);
+      const Box box = PillBox(words, scale);
+      Remove([](const Sprite& item) { return item.kind == Sprite::Kind::Effect && item.id == "reply"; });
+      Sprite sprite;
+      sprite.id = "reply";
+      sprite.frame = Box{static_cast<int>((screen.bounds.left + screen.bounds.right - box.w) / 2),
+                         static_cast<int>(screen.bounds.bottom - 96 * scale) - box.h / 2, box.w, box.h};
+      sprite.lifetime = 4;
+      sprite.paint = [words, box, scale](Gdiplus::Graphics& g, double) { Pill(g, words, box, Tone::Cyan, scale); };
+      Add(std::move(sprite));
+      return;
+    }
   }
 
   void Annotate(const std::string& id, Box drawn, Box hot, Point close_at, double intro, double loop, std::function<void(Gdiplus::Graphics&, double)> paint) {
@@ -982,6 +1005,8 @@ class Stage {
   Eyes eyes_;
   Worker hand_worker_;
   Worker eye_worker_;
+  Eyes tree_eyes_;
+  Worker tree_worker_;
 
   std::mutex watch_lock_;
   std::condition_variable watch_changed_;

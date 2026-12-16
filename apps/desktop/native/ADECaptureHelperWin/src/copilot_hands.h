@@ -17,6 +17,7 @@
 #include "copilot_brake.h"
 #include "copilot_core.h"
 #include "copilot_eyes.h"
+#include "copilot_windows.h"
 #include "helper_io.h"
 
 namespace copilot {
@@ -46,6 +47,10 @@ class Hands {
 
   std::string Run(uint64_t epoch, const Act& act) {
     switch (act.kind) {
+      case Act::Kind::Window:
+      case Act::Kind::Background:
+        if (dry_run_) return gate_.Post(epoch, [] {}) ? "" : kHeld;
+        return act.kind == Act::Kind::Window ? WindowAction(act, gate_, epoch) : Background(epoch, act);
       case Act::Kind::Click: {
         if (!dry_run_ && !OnScreen(act.at)) return "off_screen";
         // SendInput counts physical buttons; the person may have swapped them.
@@ -135,6 +140,51 @@ class Hands {
     posted_ += 1;
     last_post_us_ = asked;
     return true;
+  }
+
+  HWND field_ = nullptr;
+
+  std::string Background(uint64_t epoch, const Act& act) {
+    auto* uia = eyes_.Automation();
+    if (!uia || ProtectedApp(Eyes::ExeName(act.pid))) return "app_refused";
+    Com<IUIAutomationElement> element;
+    if (act.has_point) uia->ElementFromPoint(POINT{act.at.x, act.at.y}, element.Out());
+    else uia->GetFocusedElement(element.Out());
+    int pid = 0;
+    BOOL secret = TRUE, enabled = FALSE;
+    CONTROLTYPEID type = 0;
+    if (!element || FAILED(element->get_CurrentProcessId(&pid)) || static_cast<DWORD>(pid) != act.pid ||
+        FAILED(element->get_CurrentIsPassword(&secret)) || secret || FAILED(element->get_CurrentIsEnabled(&enabled)) || !enabled ||
+        FAILED(element->get_CurrentControlType(&type))) return "target_changed";
+    BSTR raw = nullptr;
+    element->get_CurrentName(&raw);
+    if (Utf8From(TakeBstr(raw).substr(0, 200)) != act.label) return "target_changed";
+    if (type == UIA_EditControlTypeId) {
+      UIA_HWND handle = nullptr;
+      if (FAILED(element->get_CurrentNativeWindowHandle(&handle)) || !handle) return "focus_required";
+      const HWND field = reinterpret_cast<HWND>(handle);
+      DWORD owner = 0;
+      GetWindowThreadProcessId(field, &owner);
+      wchar_t name[64]{};
+      GetClassNameW(field, name, 64);
+      if (owner != act.pid || _wcsicmp(name, L"Edit") || (GetWindowLongPtrW(field, GWL_STYLE) & (ES_PASSWORD | ES_READONLY))) return "focus_required";
+      if (act.action == "click") return gate_.Post(epoch, [&] { field_ = field; }) ? "" : kHeld;
+      if (act.has_point && field != field_) return "target_changed";
+      const std::wstring text = WideFrom(act.text);
+      DWORD_PTR result = 0;
+      bool sent = false;
+      if (!gate_.Post(epoch, [&] {
+        sent = SendMessageTimeoutW(field, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(text.c_str()), SMTO_ABORTIFHUNG, 200, &result) != 0;
+      })) return kHeld;
+      return sent ? "" : "focus_required";
+    }
+    field_ = nullptr;
+    if (act.action != "click" || act.label.empty()) return "focus_required";
+    Com<IUIAutomationInvokePattern> invoke;
+    if (FAILED(element->GetCurrentPatternAs(UIA_InvokePatternId, __uuidof(IUIAutomationInvokePattern), reinterpret_cast<void**>(invoke.Out()))) || !invoke) return "focus_required";
+    HRESULT result = E_FAIL;
+    if (!gate_.Post(epoch, [&] { result = invoke->Invoke(); })) return kHeld;
+    return SUCCEEDED(result) ? "" : "focus_required";
   }
 
   bool Secret() { return !dry_run_ && eyes_.PasswordFocused(); }

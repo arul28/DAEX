@@ -19,6 +19,7 @@ final class CopilotBrake {
     private var detector: CopilotBrakeDetector
     private var latch: CopilotLatchWriter?
     private var tag: Int64 = 0
+    private var lastMotion = -Double.infinity
 
     private var tap: CFMachPort?
     /// Bumped by every arm and disarm, so an older wait gives up.
@@ -147,10 +148,14 @@ final class CopilotBrake {
 
     private func consume(_ input: CopilotPhysicalInput, synthetic: Bool, eventTime: UInt64) {
         lock.lock()
-        let cause = detector.consume(input, synthetic: synthetic, at: Self.now())
+        let now = Self.now()
+        let motion = !synthetic && detector.policy == .teach && (input == .click || input == .scroll) && now - lastMotion >= 0.08
+        if motion { lastMotion = now }
+        let cause = detector.consume(input, synthetic: synthetic, at: now)
         let epoch = detector.epoch
         if cause != nil { latch?.trip(epoch: epoch) }
         lock.unlock()
+        if motion { emit(.lessonMotion(epoch: epoch)) }
         guard let cause else { return }
         let seen = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         let elapsed = seen >= eventTime ? (seen - eventTime) / 1_000 : nil

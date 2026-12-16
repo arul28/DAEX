@@ -24,11 +24,16 @@ const DRAWINGS = new Set(["ring", "arrow", "ripple", "cursor"]);
 
 export function buildCopilotPlan(args: string[]): CliPlan {
   const sub = args.shift()?.toLowerCase() ?? "help";
-  if (sub === "help" || sub === "--help" || sub === "-h") return { kind: "help", text: HELP_BY_COMMAND.copilot! };
+  if (sub === "help" || sub === "--help" || sub === "-h") return { kind: "help", text: HELP_BY_COMMAND.copilot!.replace("Live Screen Co-Pilot", "Screen control") + `
+    $ daex copilot start --mode background         Use supported controls without foreground input
+    $ daex copilot open "<app>" | focus "<app>"
+    $ daex copilot tile "<app>" left|right|full|top-left|top-right|bottom-left|bottom-right
+    $ daex copilot say "<short message>"
+` };
   const plan = (action: string, payload: JsonObject = {}, extra: Partial<Extract<CliPlan, { kind: "execute" }>> = {}): CliPlan => {
     if (args.length) throw new CliUsageError(`Unknown for copilot ${sub}: ${args.join(" ")}. Run daex help copilot.`);
     return {
-      kind: "execute", label: `copilot ${sub}`, needsLiveRuntime: "The Live Screen Co-Pilot",
+      kind: "execute", label: `copilot ${sub}`, needsLiveRuntime: "Screen control",
       steps: [actionStep("result", "copilot", action, payload)], ...extra,
     };
   };
@@ -57,6 +62,12 @@ export function buildCopilotPlan(args: string[]): CliPlan {
   if (sub === "clear") {
     const id = args.shift();
     return plan("clear", id ? { id } : {});
+  }
+  if (sub === "say") return plan("annotate", { kind: "say", label: requireTypedText(args.shift() ?? null, "A short message") });
+  if (sub === "open" || sub === "focus" || sub === "tile") {
+    const app = requireTypedText(args.shift() ?? null, "An application name");
+    const placement = sub === "tile" ? requireTypedText(args.shift() ?? null, "A window placement") : null;
+    return plan("input", { op: sub, app, ...(placement ? { placement } : {}) });
   }
   if (DRAWINGS.has(sub)) {
     const payload: JsonObject = { kind: sub };

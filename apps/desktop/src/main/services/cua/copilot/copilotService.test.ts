@@ -195,7 +195,7 @@ describe("who may use the person's own screen", () => {
   });
 });
 
-describe("what the co-pilot may do", () => {
+describe("what screen control may do", () => {
   const call = { chatSessionId: SCOUT };
 
   it("posts nothing while it teaches, and never opens the gate", async () => {

@@ -23,10 +23,10 @@ export function authorizeLocalScoutCopilot(caller: CopilotCaller): void {
     throw new CopilotError("copilot_scout_only", "Only a Scout chat can use the person's own screen. Use `daex screen` for a private screen of this lane.");
   }
   if (caller.cloud) {
-    throw new CopilotError("copilot_cloud_refused", "This brain runs on a DAEX Cloud computer. The co-pilot works only on the computer the person sits at.");
+    throw new CopilotError("copilot_cloud_refused", "This brain runs on a DAEX Cloud computer. Screen control works only on the computer the person sits at.");
   }
   if (caller.platform !== "darwin" && caller.platform !== "win32") {
-    throw new CopilotError("copilot_unsupported_platform", "The co-pilot needs macOS or Windows.");
+    throw new CopilotError("copilot_unsupported_platform", "Screen control needs macOS or Windows.");
   }
   if (!caller.callerMachineId || caller.callerMachineId !== caller.hostMachineId) {
     throw new CopilotError(

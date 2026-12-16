@@ -275,8 +275,12 @@ class Brake {
     {
       std::lock_guard<std::mutex> guard(lock_);
       const char* cause = detector_.Consume(input, synthetic, Seconds());
-      if (!cause) return;
-      Stop(cause, seen_us);
+      if (cause) Stop(cause, seen_us);
+      else if (!synthetic && detector_.policy == Policy::Teach && seen_us - last_motion_ >= 80000 &&
+               (input.kind == PhysicalInput::Kind::Click || input.kind == PhysicalInput::Kind::Scroll)) {
+        last_motion_ = seen_us;
+        out_.push_back("{\"type\":\"lesson_motion\",\"epoch\":" + std::to_string(detector_.epoch) + "}\n");
+      } else return;
     }
     changed_.notify_all();
   }
@@ -370,6 +374,7 @@ class Brake {
 
   std::mutex lock_;
   std::condition_variable changed_;
+  uint64_t last_motion_ = 0;
   BrakeDetector detector_;
   std::unique_ptr<Latch> latch_;
   std::optional<Pending> pending_;

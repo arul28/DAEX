@@ -14,6 +14,9 @@
 #include <atomic>
 #include <cmath>
 #include <cwchar>
+#include <cwctype>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -110,8 +113,99 @@ inline std::wstring TakeBstr(BSTR text) {
   return out;
 }
 
+inline bool ProtectedApp(std::wstring name) {
+  std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+  if (name.empty()) return true;
+  for (const auto prefix : {L"ade", L"daex"}) {
+    if (name.find(prefix) == 0 && (name.size() == wcslen(prefix) || wcschr(L". -_", name[wcslen(prefix)]))) return true;
+  }
+  for (const auto word : {L"password", L"agilebits", L"bitwarden", L"keepass", L"dashlane", L"lastpass", L"protonpass",
+                          L"proton pass", L"proton-pass", L"roboform", L"enpass", L"keeper", L"nordpass", L"credential",
+                          L"strongbox", L"safeincloud", L"consent.exe", L"lockapp.exe", L"logonui.exe", L"smartscreen.exe",
+                          L"securityhealthsystray.exe"}) {
+    if (name.find(word) != std::wstring::npos) return true;
+  }
+  return false;
+}
+
 class Eyes {
  public:
+  // Walk one control view on its own MTA worker. Cache properties per
+  // child, never ValuePattern or document contents. The client also caps
+  // the RPC wait if a provider blocks inside a single COM call.
+  std::string Tree(std::optional<int64_t> display, uint64_t deadline) {
+    if (NowUs() >= deadline || !Ready()) return "";
+    std::optional<Screen> screen;
+    for (const Screen& s : Screens()) if (display ? *display == s.id : s.main) screen = s;
+    if (!screen) return "";
+    HWND window = GetTopWindow(nullptr);
+    std::wstring owner;
+    for (int i = 0; window && i < 128 && NowUs() < deadline; ++i, window = GetWindow(window, GW_HWNDNEXT)) {
+      RECT box{}, clipped{};
+      if (!IsWindowVisible(window) || IsIconic(window) || !GetWindowRect(window, &box) ||
+          !IntersectRect(&clipped, &screen->bounds, &box) || (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) continue;
+      DWORD pid = 0;
+      GetWindowThreadProcessId(window, &pid);
+      if (pid == GetCurrentProcessId()) continue;
+      const auto name = ExeName(pid);
+      if (ProtectedApp(name)) continue;
+      owner = name;
+      break;
+    }
+    Com<IUIAutomationElement> root;
+    Com<IUIAutomationTreeWalker> walker;
+    Com<IUIAutomationCacheRequest> cache;
+    if (owner.empty() || FAILED(uia_->ElementFromHandle(window, root.Out())) || !root ||
+        FAILED(uia_->get_ControlViewWalker(walker.Out())) || !walker ||
+        FAILED(uia_->CreateCacheRequest(cache.Out())) || !cache) return "";
+    for (const auto property : {UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_BoundingRectanglePropertyId,
+                                UIA_IsPasswordPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId}) {
+      if (FAILED(cache->AddProperty(property))) return "";
+    }
+    std::string list;
+    int visited = 0, count = 0;
+    std::function<void(IUIAutomationElement*, int)> walk = [&](IUIAutomationElement* parent, int depth) {
+      if (depth > 22 || visited >= 600 || count >= 200 || NowUs() >= deadline) return;
+      auto node = std::make_unique<Com<IUIAutomationElement>>();
+      if (FAILED(walker->GetFirstChildElementBuildCache(parent, cache.Get(), node->Out()))) return;
+      while (node->Get() && ++visited <= 600 && NowUs() < deadline && count < 200) {
+        auto* item = node->Get();
+        BOOL secret = TRUE, hidden = TRUE, enabled = FALSE;
+        RECT r{};
+        CONTROLTYPEID type = 0;
+        if (SUCCEEDED(item->get_CachedIsPassword(&secret)) && !secret) {
+          if (SUCCEEDED(item->get_CachedIsOffscreen(&hidden)) && !hidden &&
+              SUCCEEDED(item->get_CachedBoundingRectangle(&r)) && r.right > r.left && r.bottom > r.top &&
+              SUCCEEDED(item->get_CachedControlType(&type)) && type != UIA_PaneControlTypeId &&
+              type != UIA_GroupControlTypeId && type != UIA_DocumentControlTypeId && SUCCEEDED(item->get_CachedIsEnabled(&enabled))) {
+            const POINT center{static_cast<LONG>((int64_t{r.left} + r.right) / 2), static_cast<LONG>((int64_t{r.top} + r.bottom) / 2)};
+            if (PtInRect(&screen->bounds, center) && GetAncestor(WindowFromPoint(center), GA_ROOT) == window) {
+              BSTR raw = nullptr;
+              item->get_CachedName(&raw);
+              const auto name = TakeBstr(raw).substr(0, 200);
+              if (!name.empty()) {
+                if (count++) list += ",";
+                list += "{\"label\":\"" + JsonEscape(Utf8From(name)) + "\",\"role\":\"" + Role(type, false) +
+                        "\",\"x\":" + std::to_string(center.x) + ",\"y\":" + std::to_string(center.y) +
+                        ",\"width\":" + std::to_string(r.right - r.left) + ",\"height\":" + std::to_string(r.bottom - r.top) +
+                        ",\"enabled\":" + (enabled ? "true}" : "false}");
+              }
+            }
+          }
+          walk(item, depth + 1);
+        }
+        if (NowUs() >= deadline || count >= 200 || visited >= 600) break;
+        auto next = std::make_unique<Com<IUIAutomationElement>>();
+        if (FAILED(walker->GetNextSiblingElementBuildCache(item, cache.Get(), next->Out()))) break;
+        node = std::move(next);
+      }
+    };
+    walk(root.Get(), 1);
+    return "\"owner\":\"" + JsonEscape(Utf8From(owner)) + "\",\"elements\":[" + list + "]";
+  }
+
+  IUIAutomation* Automation() { return Ready() ? uia_.Get() : nullptr; }
+
   // True when the keyboard is in a password field.
   bool PasswordFocused() {
     Com<IUIAutomationElement> element;
@@ -130,8 +224,11 @@ class Eyes {
     DWORD pid = 0;
     if (window) GetWindowThreadProcessId(window, &pid);
     fields += ",\"owner\":\"" + JsonEscape(Utf8From(ExeName(pid))) + "\"";
+    fields += ",\"pid\":" + std::to_string(pid);
     fields += std::string(",\"secureInput\":") + (!at && PasswordFocused() ? "true" : "false");
     if (!element) return fields;
+    BOOL enabled = TRUE;
+    if (SUCCEEDED(element->get_CurrentIsEnabled(&enabled)) && !enabled) fields += ",\"enabled\":false";
     CONTROLTYPEID type = 0;
     element->get_CurrentControlType(&type);
     BOOL secret = FALSE;
@@ -186,6 +283,7 @@ class Eyes {
       default: return "AXGroup";
     }
   }
+ public:
   static std::wstring ExeName(DWORD pid) {
     if (pid == 0) return std::wstring();
     const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -200,6 +298,7 @@ class Eyes {
     return slash == std::wstring::npos ? full : full.substr(slash + 1);
   }
 
+ private:
   bool tried_ = false;
   Com<IUIAutomation> uia_;
 };

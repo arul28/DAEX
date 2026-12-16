@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import ImageIO
+import QuartzCore
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
@@ -67,6 +68,11 @@ enum CopilotEyes {
         guard let element else { return fields }
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
+        fields["pid"] = pid
+        var enabled: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled) == .success {
+            fields["enabled"] = enabled as? Bool ?? true
+        }
         if point != nil, let app = NSRunningApplication(processIdentifier: pid), pid != getpid() {
             fields["owner"] = app.bundleIdentifier ?? app.localizedName ?? ""
         }
@@ -100,7 +106,7 @@ enum CopilotEyes {
         return nil
     }
 
-    private static func name(_ element: AXUIElement) -> String {
+    static func name(_ element: AXUIElement) -> String {
         let secure = string(element, kAXSubroleAttribute) == kAXSecureTextFieldSubrole
         let role = string(element, kAXRoleAttribute)
         for attribute in [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute] {
@@ -117,14 +123,14 @@ enum CopilotEyes {
         return ""
     }
 
-    private static func string(_ element: AXUIElement, _ attribute: String) -> String? {
+    static func string(_ element: AXUIElement, _ attribute: String) -> String? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success, let text = value as? String else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func child(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    static func child(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
@@ -134,4 +140,79 @@ enum CopilotEyes {
 
 enum CopilotEyesError: Error {
     case code(String)
+}
+
+extension CopilotEyes {
+    /// Frontmost ordinary app on this display. Exclude covered centers,
+    /// including controls underneath DAEX and dialogs from the same app.
+    static func tree(_ display: UInt32?, deadline: Double) -> [String: Any] {
+        guard CACurrentMediaTime() < deadline, AXIsProcessTrusted() else { return [:] }
+        let ids = CopilotDisplays.all()
+        let selected: UInt32? = display ?? ids.first { CGDisplayIsMain($0) != 0 } ?? ids.first
+        guard let selected, ids.contains(selected) else { return [:] }
+        let screen = CGDisplayBounds(selected)
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var covers: [CGRect] = []
+        for entry in list {
+            guard CACurrentMediaTime() < deadline else { break }
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
+                  entry[kCGWindowLayer as String] as? Int == 0,
+                  let raw = entry[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: raw as CFDictionary), rect.intersects(screen),
+                  rect.width > 1, rect.height > 1 else { continue }
+            guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
+                  !protected(app) else { covers.append(rect); continue }
+            let root = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(root, 0.008)
+            guard let window = child(root, kAXFocusedWindowAttribute) ?? child(root, kAXMainWindowAttribute) else { break }
+            let visible = screen.intersection(rect)
+            let elements = walk(window, visible: visible, covers: covers, deadline: deadline)
+            return ["owner": app.bundleIdentifier ?? app.localizedName ?? "", "elements": elements]
+        }
+        return [:]
+    }
+
+    private static func walk(_ window: AXUIElement, visible: CGRect, covers: [CGRect], deadline: Double) -> [[String: Any]] {
+        let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                    kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute] as CFArray
+        var out: [[String: Any]] = []
+        var queue = [(window, 0)]
+        var index = 0
+        while index < queue.count && out.count < 200 && CACurrentMediaTime() < deadline {
+            let (node, depth) = queue[index]
+            index += 1
+            AXUIElementSetMessagingTimeout(node, 0.005)
+            var raw: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(node, keys, [], &raw) == .success,
+                  let values = raw as? [AnyObject], values.count == 8,
+                  let role = values[0] as? String, values[1] as? String != kAXSecureTextFieldSubrole else { continue }
+            if depth < 22, queue.count < 600, let children = values[7] as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(600 - queue.count).map { ($0, depth + 1) })
+            }
+            guard depth > 0, role != kAXGroupRole, role != "AXWebArea", role != kAXScrollAreaRole,
+                  CFGetTypeID(values[4]) == AXValueGetTypeID(), CFGetTypeID(values[5]) == AXValueGetTypeID() else { continue }
+            var origin = CGPoint.zero
+            var size = CGSize.zero
+            guard AXValueGetValue(values[4] as! AXValue, .cgPoint, &origin),
+                  AXValueGetValue(values[5] as! AXValue, .cgSize, &size), size.width > 0, size.height > 0 else { continue }
+            let center = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
+            guard visible.contains(center), !covers.contains(where: { $0.contains(center) }) else { continue }
+            var label = [values[2], values[3]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? ""
+            // Never fetch values from editable fields.
+            if label.isEmpty && role == kAXStaticTextRole { label = string(node, kAXValueAttribute) ?? "" }
+            if label.isEmpty && (role == kAXButtonRole || role == "AXLink"), let children = values[7] as? [AXUIElement] {
+                for child in children.prefix(3) where CACurrentMediaTime() < deadline {
+                    AXUIElementSetMessagingTimeout(child, 0.003)
+                    if string(child, kAXRoleAttribute) == kAXStaticTextRole, let title = string(child, kAXValueAttribute) {
+                        label = title
+                        break
+                    }
+                }
+            }
+            guard !label.isEmpty else { continue }
+            out.append(["label": String(label.prefix(200)), "role": role, "x": center.x, "y": center.y,
+                        "width": size.width, "height": size.height, "enabled": values[6] as? Bool ?? true])
+        }
+        return out
+    }
 }

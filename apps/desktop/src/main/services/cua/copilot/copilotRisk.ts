@@ -8,6 +8,8 @@ import type { CopilotInputArgs } from "../../../../shared/types/cuaCopilot";
 /** What the operating system says about the control a step goes to. */
 export type CopilotControl = {
   owner: string;
+  pid?: number;
+  enabled?: boolean;
   role: string;
   subrole: string;
   label: string;
@@ -18,10 +20,10 @@ export type CopilotControl = {
 
 const RISKY_WORDS = new RegExp(
   String.raw`(?<![\p{L}\p{N}])(?:delete|erase|remove|discard|destroy|wipe|purge|reset|trash|uninstall|format|revoke|unsubscribe|deactivate|`
-  + String.raw`send|submit|post|publish|reply|share|tweet|invite|call|forward|buy|pay|purchase|order|checkout|check out|place order|subscribe|upgrade|`
+  + String.raw`charge|give access|enable access|send|submit|post|publish|reply|share|tweet|invite|call|forward|buy|pay|purchase|order|checkout|check out|place order|subscribe|upgrade|`
   + String.raw`transfer|donate|tip|bid|renew|book|allow|grant|authorize|authorise|approve|accept|agree|confirm|install|merge|deploy|release|`
   + String.raw`sign out|log out|shut down|restart|quit|empty|overwrite|replace|don.t save|close account|leave)(?![\p{L}\p{N}])`
-  + String.raw`|\p{Sc}\s*\d|\d\s*(?:\p{Sc}|usd|eur|gbp)`,
+  + String.raw`|\p{Sc}\s*\d|\d\s*(?:\p{Sc}|usd|eur|gbp|\/mo)`,
   "iu",
 );
 
@@ -87,10 +89,14 @@ const SYSTEM_PROMPTS = new Set([
  * Scout cannot answer its own approval cards or write as the person.
  */
 export function refusedOwner(owner: string): string | null {
-  const id = owner.trim().toLowerCase();
+  const id = owner.normalize("NFKC").trim().toLowerCase();
+  if (!id) return "DAEX could not identify the app. Look again before acting.";
+  if (/password|agilebits|bitwarden|keepass|dashlane|lastpass|proton[ .-]?pass|roboform|enpass|keeper|nordpass|keychain|credential|strongbox|safeincloud/.test(id)) {
+    return "Only the person can use a password manager.";
+  }
   // Also its helpers: the notch shows approval buttons, and has a name but no bundle id.
-  if (/^com\.ade\./.test(id) || /^(?:ade|daex)(?:[ -].*)?(?:\.exe)?$/.test(id)) {
-    return "This is DAEX's own window. The co-pilot cannot act in it.";
+  if (/^(?:com|dev)\.(?:ade|daex)\./.test(id) || /^(?:ade|daex)(?:[ ._-].*)?(?:\.exe)?$/.test(id)) {
+    return "This is DAEX's own window. Screen control cannot act in it.";
   }
   if (SYSTEM_PROMPTS.has(id)) return "This is a security question of the system. Only the person can answer it: ask them.";
   return null;
