@@ -108,12 +108,15 @@ export async function openAcpProbeSession(args: {
   // The saved session belongs to no project, whichever one asked first.
   const cwd = path.join(os.tmpdir(), "ade-acp-model-probe");
   await fs.promises.mkdir(cwd, { recursive: true });
-  let refused: string | null = null;
+  const refused = new Set<string>();
   for (;;) {
     const running = opening.get(provider);
     if (running) await waitForOpening(running, left());
-    const sessionId = (await readStored())[provider] ?? remembered.get(provider) ?? null;
-    if (sessionId && sessionId !== refused) {
+    // This process's own session first: a file that can be read but not written
+    // keeps naming a dead one, which would open a new session on every probe.
+    const sessionId = [remembered.get(provider), (await readStored())[provider]]
+      .find((id) => id !== undefined && !refused.has(id));
+    if (sessionId) {
       try {
         const resumed = await connection.request<ProbeSessionResult>(
           ACP_METHOD.sessionResume,
@@ -123,7 +126,7 @@ export async function openAcpProbeSession(args: {
         return { ...resumed, sessionId };
       } catch (error) {
         if (!(error instanceof AcpRpcError)) throw error;
-        refused = sessionId;
+        refused.add(sessionId);
         continue;
       }
     }
@@ -136,7 +139,7 @@ export async function openAcpProbeSession(args: {
       );
       if (typeof created?.sessionId === "string" && created.sessionId) {
         await storeSession(provider, created.sessionId);
-        getMachineMainLogger().info("ai.acp_probe_session.opened", { provider, replaced: refused !== null });
+        getMachineMainLogger().info("ai.acp_probe_session.opened", { provider, replaced: refused.size > 0 });
       }
       return created;
     })();

@@ -73,6 +73,25 @@ describe("openAcpProbeSession", () => {
     expect(agent.saved).toHaveLength(1);
   });
 
+  it("opens one replacement when the saved id cannot be updated", async () => {
+    const agent = keepingAgent();
+    const file = path.join(home, "acp-probe-sessions.json");
+    const stale = JSON.stringify({ antigravity: "gone" });
+    fs.writeFileSync(file, stale);
+    vi.doMock("../../state/durableFile", () => ({
+      writeFileAtomicAsync: () => Promise.reject(new Error("read-only")),
+    }));
+    try {
+      await probe(agent);
+      await probe(agent);
+    } finally {
+      vi.doUnmock("../../state/durableFile");
+    }
+
+    expect(fs.readFileSync(file, "utf8")).toBe(stale);
+    expect(agent.saved).toHaveLength(1);
+  });
+
   it("reports signed out without opening or forgetting a session", async () => {
     const agent = keepingAgent();
     await probe(agent);
