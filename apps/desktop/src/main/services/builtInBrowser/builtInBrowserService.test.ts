@@ -1,3 +1,4 @@
+import { editableFocus } from "./webInput";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -3342,7 +3343,7 @@ describe("createBuiltInBrowserService — runaway tab flood isolation & backpres
     });
 
     fakes.setSendCommand(async (method, params) => {
-      if (method === "Runtime.evaluate" && String(params?.expression).includes("el.localName === \"textarea\"")) {
+      if (method === "Runtime.evaluate" && params?.expression === editableFocus) {
         return { result: { value: editing } };
       }
       if (method === "Input.insertText" && acceptTyping && typeof params?.text === "string") {

@@ -133,16 +133,21 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
         return;
       }
       const steps = Math.ceil(durationMs / SWIPE_STEP_MS);
-      await touch(serial, [{ action: "down", x: fromX, y: fromY }]);
+      let point = { x: fromX, y: fromY };
+      await touch(serial, [{ action: "down", ...point }]);
+      const started = performance.now();
       try {
         for (let step = 1; step <= steps; step += 1) {
-          await sleep(durationMs / steps);
           const t = step / steps;
-          await touch(serial, [{ action: "move", x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t }]);
+          const remaining = started + durationMs * t - performance.now();
+          if (remaining > 0) await sleep(remaining);
+          const next = { x: fromX + (toX - fromX) * t, y: fromY + (toY - fromY) * t };
+          await touch(serial, [{ action: "move", ...next }]);
+          point = next;
         }
       } finally {
         // Always lift the finger, or the device keeps a pointer down.
-        await touch(serial, [{ action: "up", x: toX, y: toY }]);
+        await touch(serial, [{ action: "up", ...point }]);
       }
     },
 

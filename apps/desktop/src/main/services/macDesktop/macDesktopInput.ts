@@ -368,13 +368,6 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     return observation;
   }
 
-  /**
-   * Turns a target into a driver payload.
-   *
-   * `handle` resolves locally, because only this process knows which
-   * observation a handle belongs to and a stale one must be refused before the
-   * driver is asked to click anything.
-   */
   const globalPoint = (laneId: string, x: number, y: number, local = false) => {
     const display = deps.requireDisplay(laneId);
     const { x: left, y: top } = display.origin ?? { x: 0, y: 0 };
@@ -388,6 +381,13 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     return global;
   };
 
+  /**
+   * Turns a target into a driver payload.
+   *
+   * `handle` resolves locally, because only this process knows which
+   * observation a handle belongs to and a stale one must be refused before the
+   * driver is asked to click anything.
+   */
   const resolveTarget = (laneId: string, target: MacDesktopTarget): {
     payload: Record<string, unknown>;
     element: MacDesktopElement | null;
@@ -1336,11 +1336,13 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ownership.touchDisplay(laneId);
       const width = asNumber(reply.width, display.width);
       const height = asNumber(reply.height, display.height);
+      const windowWidth = asNumber(reply.windowWidth, 0);
+      const windowCapture = args.windowId != null || windowWidth > 0;
       const geometry = {
         displayBounds: { ...display.origin, width: display.width, height: display.height },
         screenshotSize: { width, height },
-        screenshotScale: args.windowId != null ? display.scale : width / display.width,
-        coordinateSpace: args.windowId != null ? "window-local image, add window origin for global input"
+        screenshotScale: windowWidth > 0 ? width / windowWidth : windowCapture ? 1 : width / display.width,
+        coordinateSpace: windowCapture ? "window-local image, add window origin for global input"
           : deps.platform === "darwin" ? "global points" : "desktop pixels",
       };
       return {

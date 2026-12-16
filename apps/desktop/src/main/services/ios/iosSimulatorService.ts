@@ -4877,15 +4877,27 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     };
   };
 
-  const webKitWarnings = new WeakMap<object, string | null>();
+  const webKitWarnings = new WeakMap<object, { udid: string; warning: string | null; pending: boolean }>();
+  const webKitWarning = (elements: IosScreenElement[]) => elements.some((element) =>
+    /a problem repeatedly occurred|reloaded because a problem occurred/i.test([element.label, element.value].join(" ")))
+    ? "Safari reported a WebKit page failure. Reload the page or reopen the URL." : null;
   const getStatus = async (statusArgs: IosSimulatorStatusArgs = {}): Promise<IosSimulatorStatus> => {
-    const status = await readStatus(statusArgs);
-    const warning = webKitWarnings.get(resolveRuntime(statusArgs));
-    return warning ? Object.assign({}, status, { lastSnapshotWarning: warning }) : status;
+    const runtime = resolveRuntime(statusArgs);
+    const status = await readStatus(runtime);
+    const report = webKitWarnings.get(runtime);
+    if (!report || report.udid !== status.activeDevice?.udid) return status;
+    // Check once after a web navigation. Regular status polling must not
+    // start the helper or walk the accessibility tree on every refresh.
+    if (report.pending) {
+      report.pending = false;
+      const tree = await readAccessibilityElements(report.udid).catch(() => null);
+      if (tree) report.warning = webKitWarning(tree.elements);
+    }
+    return report.warning && report === webKitWarnings.get(runtime)
+      ? Object.assign({}, status, { lastSnapshotWarning: report.warning }) : status;
   };
 
-  const readStatus = async (statusArgs: IosSimulatorStatusArgs): Promise<IosSimulatorStatus> => {
-    const runtime = resolveRuntime(statusArgs);
+  const readStatus = async (runtime: ReturnType<typeof resolveRuntime>): Promise<IosSimulatorStatus> => {
     const nowMs = Date.now();
     if (runtime.cachedStatus.inflight) return runtime.cachedStatus.inflight;
     if (nowMs - runtime.cachedStatus.computedAt < STATUS_THROTTLE_MS && runtime.cachedStatus.computedAt !== 0) {
@@ -6306,7 +6318,9 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // produce their own artifact — the proof bundle's `screen.png` and the
     // inspector hit-test still — which would otherwise file a second, duplicate
     // row for the same pixels.
-    Object.assign(shot, { screenshotScale: await deviceScreenScale(shot.deviceUdid), coordinateSpace: "device points" });
+    const pointWidth = runtimeStreamingUdid(shot.deviceUdid)?.streamStatus.transport?.pointWidth;
+    const screenshotScale = pointWidth && shot.width ? shot.width / pointWidth : await deviceScreenScale(shot.deviceUdid);
+    Object.assign(shot, { screenshotScale, coordinateSpace: "device points" });
     if (arg.proof === false) return shot;
     return { ...shot, proofArtifactId: fileScreenshotAsProof(shot, arg, runtime) };
   };
@@ -6662,15 +6676,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // Each element carries the ref `tap-element --ref` matches, so a caller
     // never has to pass the tree-position `id`, which moves with the layout.
     const truncated = snapshot.providers.some((provider) => provider.truncated);
-    const webKitError = snapshot.elements.some((element) =>
-      /a problem repeatedly occurred|reloaded because a problem occurred/i.test(element.label ?? ""))
-      ? "Safari reported a WebKit page failure. Reload the page or reopen the URL." : null;
+    const webKitError = webKitWarning(snapshot.elements);
     const diagnostics = {
       truncated, shownCount: snapshot.elements.length,
       totalCount: truncated ? null : snapshot.elements.length,
       screenshotScale: snapshot.screen.scale, coordinateSpace: "device points", webKitError,
     };
-    if (!tapQuery) webKitWarnings.set(runtime, webKitError);
+    if (!tapQuery) webKitWarnings.set(runtime, { udid: snapshot.deviceUdid, warning: webKitError, pending: false });
     return { ...diagnostics, ...snapshot, elements: snapshot.elements.map((element) => ({ ...element, ref: buildElementRef(element) })) };
   };
 
@@ -7417,8 +7429,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
           const { changed } = await send({ type: "checked-tap", udid: deviceUdid, x, y, space });
           if (typeof changed !== "boolean") return undefined;
           return changed
-            ? { status: "observed" as const, reason: "the screen image changed" }
-            : { status: "unconfirmed" as const, reason: "no screen change during the tap check" };
+            ? { status: "observed" as const, changed, reason: "the screen image changed" }
+            : { status: "unconfirmed" as const, changed, reason: "no screen change during the tap check" };
         } catch (error) {
           // Only an older helper that rejected the verb is safe to retry.
           if (!(error instanceof SimHelperError && error.code === "unknown-command")) throw error;
@@ -7800,11 +7812,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   /**
    * Text through the helper's keyboard, to whatever has focus.
    *
-   * For an agent (not a person typing in a viewer, where every key is a
-   * call) it first asks which element has keyboard focus. Nothing focused is
-   * said (`focus: "none"`, with a message), because the text then most
-   * likely went nowhere and `ok` alone read as success. Where the runtime
-   * cannot tell, nothing is claimed (`focus` is left out).
+   * Check focus before agent input when the helper supports it. Viewer
+   * keystrokes and fill-element already have a target.
    */
   const typeText = async (
     input: { deviceUdid?: string | null; text: string; laneId?: string | null; chatSessionId?: string | null; source?: AppleInputSource; noRecord?: boolean | null },
@@ -9874,6 +9883,8 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       // `open-url` is an injected input under the auto-record contract: it is
       // how an agent drives a deeplink, and the video has to show it.
       const udid = await resolveControlDeviceUdid(toolArgs.deviceUdid, runtime).catch(() => null);
+      webKitWarnings.delete(runtime);
+      if (udid && /^https?:/i.test(toolArgs.url)) webKitWarnings.set(runtime, { udid, warning: null, pending: true });
       if (udid) noteInput(runtime, { udid, kind: "open-url", text: toolArgs.url, source: toolArgs.source, noRecord: toolArgs.noRecord, chatSessionId: toolArgs.chatSessionId });
       return result;
     },

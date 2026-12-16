@@ -397,9 +397,11 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
       const segments = step.segments ?? [args];
       for (const [index, segment] of segments.entries()) {
         if (signal?.aborted) return finish("disconnected", { stoppedAt: completed + 1, doNotReplay: true });
-        if (windowScoped && step.segments) {
-          for (const endpoint of [segment.from, segment.to]) {
-            if (record(endpoint)) endpoint.windowId = input.windowId;
+        if (domain === "mac_desktop") {
+          for (const endpoint of step.segments ? [segment.from, segment.to] : [segment]) {
+            if (!record(endpoint)) continue;
+            if (windowScoped && step.segments) endpoint.windowId = input.windowId;
+            if (input.local === true && endpoint.x != null && endpoint.y != null) endpoint.local = true;
           }
         }
         const result = await send(step.action, { ...base, ...segment,

@@ -2991,6 +2991,7 @@ function createBuiltInBrowserWindowService(args: {
   let lastBrowserInput = -Infinity;
   const followNewTab = (input: BuiltInBrowserCreateTabArgs) => {
     if (!activeTabId) return true;
+    if ("background" in input && input.background === true) return false;
     if (visible && (input.chatSessionId || input.laneId)) {
       return !inspecting && Date.now() - lastBrowserInput > 5_000;
     }
@@ -4829,11 +4830,10 @@ function createBuiltInBrowserWindowService(args: {
     const noteHumanInput = () => {
       const tab = tabForWebContents(wc);
       if (!tab || tab.id !== activeTabId || !visible) return;
-      lastBrowserInput = Date.now();
-      if (tab.keptByPerson || tab.openedBy !== "chat") return;
       if (tab.agentActionsInFlight > 0) return;
       if (tab.lastAgentInputAtMs != null && Date.now() - tab.lastAgentInputAtMs < AGENT_INPUT_QUIET_MS) return;
-      if (tab.id !== activeTabId || !visible || !win || win.isDestroyed() || !win.isFocused()) return;
+      lastBrowserInput = Date.now();
+      if (tab.keptByPerson || tab.openedBy !== "chat" || !win || win.isDestroyed() || !win.isFocused()) return;
       keepTabForPerson(tab, "input");
     };
     wc.on("before-input-event", (_event, input) => {
@@ -7443,7 +7443,7 @@ function createBuiltInBrowserWindowService(args: {
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
     tab.pendingRestoreUrl = null;
     await loadUrlSafely(wc, targetUrl);
-    if (input.openPanel) {
+    if (input.openPanel && (!createNewTab || tab.id === activeTabId)) {
       requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
@@ -7487,7 +7487,7 @@ function createBuiltInBrowserWindowService(args: {
     if (normalizedUrl) {
       await loadUrlSafely(tab.webContents, normalizedUrl);
     }
-    if (input.openPanel) {
+    if (input.openPanel && tab.id === activeTabId) {
       requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
@@ -8113,7 +8113,7 @@ function createBuiltInBrowserWindowService(args: {
           if (options.input) await checkDispatch(tab, options.input);
           return sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId);
         });
-      return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type) : type(undefined);
+      return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type, true) : type(undefined);
     });
   }
 
@@ -9544,10 +9544,11 @@ function createBuiltInBrowserWindowService(args: {
     }
     const effectEntry = actionEffectTrackers.get(tab);
     const tracker = effectEntry?.tracker ?? createAgentActionEffectTracker();
+    const status = scopeStatusForInput(getStatus(), input);
     return {
       ok: true,
       observation,
-      status: { ...scopeStatusForInput(getStatus(), input), tabs: getStatus().tabs.filter((entry) => entry.id === tab.id) },
+      status: { ...status, tabs: status.tabs.filter((entry) => entry.id === tab.id) },
       trace: null,
       session: sessionEntry ? sessionSnapshot(sessionEntry) : null,
       resolved: tracker.resolved,
@@ -9614,7 +9615,11 @@ function createBuiltInBrowserWindowService(args: {
     const pageHint = narrowPageHint(tab, screenshot?.width ?? null);
     const metrics = screenshot ?? await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
     const observation: BuiltInBrowserObservation = {
-      ...webGeometry({ devicePixelRatio: isRecord(metrics) ? metrics.devicePixelRatio : null, width: dom?.viewport.width }, screenshot?.width),
+      ...webGeometry({
+        devicePixelRatio: isRecord(metrics) ? metrics.devicePixelRatio : null,
+        width: dom?.viewport.width,
+      }, screenshot?.width),
+      ...(screenshot && "screenshotScale" in screenshot && screenshot.screenshotScale ? { screenshotScale: screenshot.screenshotScale } : {}),
       id,
       tabId: tab.id,
       sessionId,

@@ -590,6 +590,7 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
   let lastWindowsDesktopStatus: WindowsDesktopStatus | null = null;
   let windowsLongOperationInFlight = 0;
 
+  const lastClose = new Map<string, MacDesktopDisplayDestroyedReason>();
   /**
    * The persistent record of what happened to each lane's display.
    *
@@ -597,7 +598,6 @@ export function createMacDesktopService(serviceDeps: MacDesktopServiceDeps): Mac
    * disagree with what the pane was told. Ids, app names, sizes and reasons
    * only: no file path, no token, no window title.
    */
-  const lastClose = new Map<string, MacDesktopDisplayDestroyedReason>();
   const logEvent = (payload: MacDesktopEventPayload): void => {
     switch (payload.type) {
       case "display-created":

@@ -192,7 +192,12 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
     const before = input.source !== "user" ? await probe() : null;
     const result = await dispatch(input);
     if (!before) return result;
-    const after = await probe();
+    let after = await probe();
+    // ADB acknowledges injection before the new frame is necessarily visible.
+    if (after === before) {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      after = await probe();
+    }
     if (!after) return result;
     const changed = before !== after;
     return { ok: true, ...(result && typeof result === "object" ? result : {}), effect: { changed, status: changed ? "observed" : "unconfirmed",

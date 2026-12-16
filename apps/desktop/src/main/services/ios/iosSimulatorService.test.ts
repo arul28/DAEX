@@ -1050,6 +1050,7 @@ describe("iosSimulatorService screenshots and platform guards", () => {
     let frame = 1;
     let failMove = false;
     const helper = fakeSimHelper({ onSend(command) {
+      if (command.type === "ax-focused") return { supported: true, element: null };
       if (command.type === "input-frame") return { hash: String(frame) };
       if (command.phase === "move" && failMove) throw new Error("lost move");
       if (command.phase === "end") frame++;
@@ -1068,6 +1069,8 @@ describe("iosSimulatorService screenshots and platform guards", () => {
       expect(touches.at(-1)).toMatchObject({ phase: "end", x: 70, y: 430 });
       await expect(service.tap({ ...device, x: 20, y: 50 })).resolves.toMatchObject({ effect: { changed: true } });
       await expect(service.pressKey({ ...device, key: "return" })).resolves.toMatchObject({ effect: { changed: false } });
+      await expect(service.typeText({ ...device, text: "misdirected" })).rejects.toThrow(/focus/);
+      expect(helper.sent.some((event) => event.type === "type")).toBe(false);
       failMove = true;
       await expect(service.swipe(swipe)).rejects.toThrow(/lost move/);
       expect(helper.sent.at(-1)).toMatchObject({ phase: "end" });

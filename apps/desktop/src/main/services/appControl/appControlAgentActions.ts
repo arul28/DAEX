@@ -686,10 +686,11 @@ export function createAppControlAgentActions<TClient extends AppControlAgentCdpC
   };
 
   const agentClick = async (input: AppControlAgentClickArgs): Promise<AppControlAgentActionResult> =>
-    runAgentAction("click", input, async (client, session, tracker) => {
+    runAgentAction("dragPath" in input ? "drag" : "click", input, async (client, session, tracker) => {
       const path = dragPath(input);
       if (path) {
         await captureActionBaseline(client, input, tracker);
+        await noteDemoAction(client, session, "drag", { point: path[0]!, to: path.at(-1)! });
         await deps.enablePageDomain(client);
         await checkDispatch(client, input);
         return drawPath(path, (event) => client.send("Input.dispatchMouseEvent", event));

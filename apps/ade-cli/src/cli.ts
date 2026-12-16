@@ -22937,6 +22937,7 @@ function buildBrowserPlanWithLiteralTail(args: string[], literalTail: string[]):
       steps: [
         actionStep("result", "built_in_browser", "createTab", {
           url,
+          ...(background ? { background: true } : {}),
           activate: background || (Boolean(claimArgs.laneId || claimArgs.chatSessionId) && !showPanel) ? false : undefined,
           openPanel: showPanel || (!noPanel && !claimArgs.laneId && !claimArgs.chatSessionId),
           ...isolation,

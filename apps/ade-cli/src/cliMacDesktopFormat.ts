@@ -286,14 +286,6 @@ function macDesktopDisplayPointsLine(display: JsonObject | null, windowCapture: 
   return `${range}; ${pixel}`;
 }
 
-/**
- * `true` when the observation covers one window rather than the whole display.
- *
- * `--window <id>` crops the capture to that window, so the WxH on the header
- * is the window's size and calling it "display" told the caller the screen had
- * changed resolution. The caller's own argv is the authority here — the
- * observation record carries no window id — so the plan picks the formatter.
- */
 function desktopGeometry(value: JsonObject): [string, unknown][] {
   const bounds = firstRecord(value, ["displayBounds"]);
   const size = firstRecord(value, ["screenshotSize"]);
@@ -306,6 +298,14 @@ function desktopGeometry(value: JsonObject): [string, unknown][] {
   ];
 }
 
+/**
+ * `true` when the observation covers one window rather than the whole display.
+ *
+ * `--window <id>` crops the capture to that window, so the WxH on the header
+ * is the window's size and calling it "display" told the caller the screen had
+ * changed resolution. The caller's own argv is the authority here — the
+ * observation record carries no window id — so the plan picks the formatter.
+ */
 function macDesktopObservationSections(
   observation: JsonObject,
   options: { windowCapture?: boolean } = {},

@@ -363,7 +363,7 @@ export function formatActionAnswerLines(
   const nextReason = asString(next?.reason);
   let effectLine: string;
   if (status === "observed") effectLine = `effect: observed — ${reason || "the screen changed"}`;
-  else if (effect?.changed === false) effectLine = "effect: unchanged — the screen image stayed the same";
+  else if (effect && "changed" in effect && effect.changed === false) effectLine = "effect: unchanged — the screen image stayed the same";
   else if (status === "unconfirmed") {
     // A `next:` line replaces the generic advice with the specific step.
     effectLine = `effect: unconfirmed — ${reason || "nothing on screen changed"}${nextReason ? "" : "; observe again before you continue"}`;
@@ -443,7 +443,7 @@ export function formatBrowserAction(value: unknown): string {
       ...(signin ? { noElement: "the page's login fields" } : {}),
     }),
     "",
-    formatBrowserObservation(value),
+    formatBrowserObservation(value, true),
   ].join("\n");
 }
 
@@ -480,15 +480,12 @@ export function formatAppControlObservation(value: unknown, action = false): str
   ]);
   const sections = [header];
   if (Array.isArray(observation?.warnings)) sections.push(...observation.warnings.map(String));
-  if (elements.length) sections.push("", domElementTable(elements));
+  if (elements.length) sections.push("", domElementTable(action ? elements.slice(0, 12) : elements));
+  if (action && elements.length > 12) sections.push("Showing 12 elements. Run observe for the full list.");
   return sections.join("\n");
 }
 
-/**
- * An Apple device acting command. An element action carries its match and its
- * own `effect`; a coordinate tap, drag or keystroke answers `{ ok: true }`, so
- * it gets the same not-compared sentence the element actions use.
- */
+/** Show the match and measured input effect when available. */
 export function formatAppleAction(value: unknown, action: string): string {
   const result = isRecord(value) ? value : {};
   const match = firstRecord(result, ["match"]);
@@ -518,7 +515,7 @@ export function formatAppleAction(value: unknown, action: string): string {
   ].join("\n");
 }
 
-export function formatBrowserObservation(value: unknown): string {
+export function formatBrowserObservation(value: unknown, action = false): string {
   const result = isRecord(value) ? value : {};
   const observation = firstRecord(result, ["observation"]) ?? result;
   const status = firstRecord(result, ["status"]);
@@ -577,7 +574,8 @@ export function formatBrowserObservation(value: unknown): string {
   if (narrowPageHint) sections.push("", `note: ${narrowPageHint}`);
   const screenshotWarning = asString(observation.screenshotWarning);
   if (screenshotWarning) sections.push("", `warning: ${screenshotWarning}`);
-  if (elements.length) sections.push("", domElementTable(elements));
+  if (elements.length) sections.push("", domElementTable(action ? elements.slice(0, 12) : elements));
+  if (action && elements.length > 12) sections.push("Showing 12 elements. Run observe for the full list.");
   if (consoleDiagnostics.length) {
     sections.push(
       "",

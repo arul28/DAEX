@@ -364,7 +364,7 @@ export function buildMacDesktopPlan(args: string[]): CliPlan {
   if (sub === "do") return desktopAction("screen do", "do",
     { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), ...readCuaGoal(args) }, undefined, { exitCodeFromResult: batchExitCode });
   if (sub === "batch") return desktopAction("screen batch", "batch",
-    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args) }, undefined, { exitCodeFromResult: batchExitCode });
+    { ...laneClaim(), ...(windowId() == null ? {} : { windowId: windowId() }), steps: readCuaSteps(args), ...(localPoints() ? { local: true } : {}) }, undefined, { exitCodeFromResult: batchExitCode });
   if (sub === "status")
     return desktopAction("screen status", "getStatus", { ...claimArgs }, "mac-desktop-status");
   if (sub === "show" || sub === "reveal") {
