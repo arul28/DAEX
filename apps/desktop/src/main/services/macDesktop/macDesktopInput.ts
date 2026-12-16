@@ -335,6 +335,17 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
       ...(deps.platform ? { platform: deps.platform } : {}),
       ...(display.seatMode ? { seatMode: display.seatMode } : {}),
     };
+    const { bounds, width, height } = observation.display;
+    const windowFrame = args.windowId != null ? windows.find((window) => window.id === args.windowId)?.frame : null;
+    const captureWidth = capture && args.windowId != null ? windowFrame?.width : bounds?.width;
+    Object.assign(observation, {
+      displayBounds: bounds,
+      screenshotSize: { width, height },
+      screenshotScale: captureWidth && captureWidth > 0 ? width / captureWidth : display.scale,
+      coordinateSpace: windowFrame && capture
+        ? `window-local image, add (${windowFrame.x},${windowFrame.y}) for global input`
+        : deps.platform === "darwin" ? "global points" : "desktop pixels",
+    });
     if (observation.screenshotPath) observations.writeObservationSidecar({
       imagePath: observation.screenshotPath,
       laneId,
@@ -356,6 +367,19 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     deps.emit({ type: "observation", laneId, observation });
     return observation;
   }
+
+  const globalPoint = (laneId: string, x: number, y: number, local = false) => {
+    const display = deps.requireDisplay(laneId);
+    const { x: left, y: top } = display.origin ?? { x: 0, y: 0 };
+    const global = local ? { x: left + x, y: top + y } : { x, y };
+    const inside = (dx: number, dy: number) => dx >= 0 && dy >= 0 && dx < display.width && dy < display.height;
+    if (!inside(global.x - left, global.y - top)) {
+      const hint = !local && inside(x, y) ? " Use --local for display-local input." : "";
+      throw deps.serviceError("MAC_DESKTOP_INVALID_ARGUMENT",
+        `Point (${x}, ${y}) is outside the lane display (global origin ${left},${top}, ${display.width}x${display.height}).${hint} Divide screenshot pixels by screenshotScale before using --local.`);
+    }
+    return global;
+  };
 
   /**
    * Turns a target into a driver payload.
@@ -392,11 +416,9 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
     if (typeof target.x === "number" && typeof target.y === "number") {
       // The driver takes global points. A display-local point (`--local`, read
       // off the screenshot) is moved by the display's origin here.
-      const origin = target.local === true ? deps.requireDisplay(laneId).origin ?? { x: 0, y: 0 } : { x: 0, y: 0 };
       return {
         payload: {
-          x: target.x + origin.x,
-          y: target.y + origin.y,
+          ...globalPoint(laneId, target.x, target.y, target.local === true),
           ...(target.windowId != null ? { windowId: target.windowId } : {}),
         },
         element: null,
@@ -1175,8 +1197,7 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
           "Pointer hover/move is not supported on the Windows shared desktop (it never moves the user's shared pointer). Use a private Windows seat (`daex screen start`) or click/type instead.",
         );
       }
-      const origin = args.local === true ? deps.requireDisplay(laneId).origin ?? { x: 0, y: 0 } : { x: 0, y: 0 };
-      const point = { x: args.x + origin.x, y: args.y + origin.y };
+      const point = globalPoint(laneId, args.x, args.y, args.local === true);
       return await runAction({
         laneId,
         action: "move",
@@ -1313,11 +1334,22 @@ export function createMacDesktopInput(deps: MacDesktopInputDeps) {
         path: filePath,
       });
       ownership.touchDisplay(laneId);
+      const width = asNumber(reply.width, display.width);
+      const height = asNumber(reply.height, display.height);
+      const windowWidth = asNumber(reply.windowWidth, 0);
+      const windowCapture = args.windowId != null || windowWidth > 0;
+      const geometry = {
+        displayBounds: { ...display.origin, width: display.width, height: display.height },
+        screenshotSize: { width, height },
+        screenshotScale: windowWidth > 0 ? width / windowWidth : windowCapture ? 1 : width / display.width,
+        coordinateSpace: windowCapture ? "window-local image, add window origin for global input"
+          : deps.platform === "darwin" ? "global points" : "desktop pixels",
+      };
       return {
+        ...geometry,
         laneId,
         filePath: asNullableString(reply.filePath) ?? filePath,
-        width: asNumber(reply.width, display.width),
-        height: asNumber(reply.height, display.height),
+        width, height,
         capturedAt: asNullableString(reply.capturedAt) ?? new Date(now()).toISOString(),
       };
     },

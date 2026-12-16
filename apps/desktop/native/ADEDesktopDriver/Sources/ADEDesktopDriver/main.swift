@@ -1161,8 +1161,10 @@ final class DriverRuntime: NSObject {
             throw error
         }
         touch(laneId)
+        let frame = windowId.flatMap { id in windows.listWindows(laneId: laneId).first { $0.id == id }?.frame }
         return [
             "laneId": .string(laneId),
+            "windowWidth": frame.map { .double(Double($0.width)) } ?? .null,
             "filePath": .string(path),
             "width": .int(size.width),
             "height": .int(size.height),

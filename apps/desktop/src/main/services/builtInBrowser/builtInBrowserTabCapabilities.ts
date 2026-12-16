@@ -19,6 +19,7 @@
  *
  * @module builtInBrowser/builtInBrowserTabCapabilities
  */
+import { dragPath, drawPath } from "./webInput";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -419,6 +420,7 @@ export type BuiltInBrowserTabCapabilityDeps = {
     listener: (method: string, params: Record<string, unknown>) => void,
   ) => () => void;
   /** A synthesized mouse event at a CSS viewport point, mapped to the page's drawn scale. */
+  checkDispatch: (tab: BrowserTabState, input: object) => Promise<void>;
   dispatchPageMouseEvent: (
     tab: BrowserTabState,
     params: { type: string; x: number; y: number } & Record<string, unknown>,
@@ -1123,6 +1125,7 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
       const wc = tab.webContents;
       const from = await resolveClickTarget(tab, input as BuiltInBrowserClickArgs);
       const to = await resolveDragDestination(tab, input);
+      const path = dragPath(input);
       // While the tab records, the drag runs at a pace a viewer can follow,
       // and the track gets its path so the drawn pointer carries the item.
       const demoSteps = Math.max(DEMO_DRAG_STEPS, Math.min(MAX_DRAG_STEPS, Math.floor(optionalFiniteNumber(input.steps) ?? 0)));
@@ -1139,6 +1142,8 @@ export function createBuiltInBrowserTabCapabilities(deps: BuiltInBrowserTabCapab
         );
       const pause = (ms: number) => (recording ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve());
       await withTemporaryDebugger(wc, async () => {
+        await deps.checkDispatch(tab, input);
+        if (path) return drawPath(path, (event) => dispatchPageMouseEvent(tab, event));
         await dispatchPageMouseEvent(tab, {
           type: "mouseMoved",
           x: from.x,

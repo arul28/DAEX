@@ -80,6 +80,17 @@ actor FrameCapture {
         return io
     }
 
+    /// Read the same surface without starting an encoder, stream or idle timer.
+    func stillHash(udid: String, screenID: UInt32?) -> Int? {
+        defer { stop() }
+        do {
+            try prepareStill(udid: udid, screenID: screenID)
+            return frameStamp()?.hash
+        } catch {
+            return nil
+        }
+    }
+
     /// Hash the actual pixels feeding the stream on demand. H.264 packets
     /// change even when the screen is still. Never retain a recycled surface.
     func frameStamp() -> FrameStamp? {
@@ -106,19 +117,21 @@ actor FrameCapture {
         return fingerprint
     }
 
+    private func prepareStill(udid: String, screenID: UInt32?) throws {
+        preferredScreenID = screenID
+        let io = try deviceIO(udid)
+        ioClient = io
+        io.perform(NSSelectorFromString("updateIOPorts"))
+        descriptors = try findFramebufferDescriptors(io: io)
+        if pickBestDescriptor() == nil { try wireUpFramebuffer() }
+    }
+
     /// Read the current IOSurface, even on a still device with no encoder or viewer.
     /// The copy belongs to us before CoreSimulator can recycle its surface.
     func snapshot(udid: String, screenID: UInt32?) throws -> CGImage {
         let headless = ioClient == nil
         defer { if headless { stop() } }
-        if headless {
-            preferredScreenID = screenID
-            let io = try deviceIO(udid)
-            ioClient = io
-            io.perform(NSSelectorFromString("updateIOPorts"))
-            descriptors = try findFramebufferDescriptors(io: io)
-            if pickBestDescriptor() == nil { try wireUpFramebuffer() }
-        }
+        if headless { try prepareStill(udid: udid, screenID: screenID) }
         guard let descriptor = pickBestDescriptor(),
               screenID == nil || Self.screenID(of: descriptor) == screenID,
               let raw = descriptor.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()

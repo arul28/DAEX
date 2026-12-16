@@ -36,7 +36,7 @@ import { readAndroidDeviceSetting } from "./androidDeviceSettings";
 
 /** What the registry passes in. Exactly the one field this domain reads. */
 export type AndroidActionRuntime = {
-  androidEmulatorService?: AndroidEmulatorServiceApi | null;
+  androidEmulatorService?: (AndroidEmulatorServiceApi & { inputFrameHash?(laneId: string): Promise<string | null> }) | null;
 };
 
 /**
@@ -184,9 +184,25 @@ function installArgs(args: unknown) {
 }
 
 export function buildAndroidDomainService(runtime: AndroidActionRuntime): OpaqueService | null {
-  const service: AndroidEmulatorServiceApi | null = runtime.androidEmulatorService ?? null;
+  const service = runtime.androidEmulatorService;
   // A chat-only brain, or a host that built no service: the domain is absent.
   if (!service) return null;
+  const checked = async <T extends { laneId: string; source?: string | null }>(input: T, dispatch: (args: T) => Promise<unknown>) => {
+    const probe = () => service.inputFrameHash?.(input.laneId).catch(() => null);
+    const before = input.source !== "user" ? await probe() : null;
+    const result = await dispatch(input);
+    if (!before) return result;
+    let after = await probe();
+    // ADB acknowledges injection before the new frame is necessarily visible.
+    if (after === before) {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+      after = await probe();
+    }
+    if (!after) return result;
+    const changed = before !== after;
+    return { ok: true, ...(result && typeof result === "object" ? result : {}), effect: { changed, status: changed ? "observed" : "unconfirmed",
+      reason: changed ? "the screen image changed" : "screen image unchanged" } };
+  };
   return {
     getStatus: (args?: unknown) => service.getStatus(optionalLaneId(args)),
     listDevices: (args?: unknown) => service.listDevices({
@@ -318,13 +334,13 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       ...inputRecordArgs(args),
       events: touchEvents(args),
     }),
-    tap: (args?: unknown) => service.tap({
+    tap: (args?: unknown) => checked({
       ...laneArgs(args, "tap"),
       ...inputRecordArgs(args),
       x: requiredNumber(args, "x", "tap"),
       y: requiredNumber(args, "y", "tap"),
-    }),
-    swipe: (args?: unknown) => service.swipe({
+    }, (input) => service.tap(input)),
+    swipe: (args?: unknown) => checked({
       ...laneArgs(args, "swipe"),
       ...inputRecordArgs(args),
       fromX: requiredNumber(args, "fromX", "swipe"),
@@ -332,12 +348,12 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       toX: requiredNumber(args, "toX", "swipe"),
       toY: requiredNumber(args, "toY", "swipe"),
       durationMs: optionalNumber(args, "durationMs"),
-    }),
-    sendKey: (args?: unknown) => service.sendKey({
+    }, (input) => service.swipe(input)),
+    sendKey: (args?: unknown) => checked({
       ...laneArgs(args, "sendKey"),
       ...inputRecordArgs(args),
       key: enumOf(optionalString(args, "key"), "key", ANDROID_HARDWARE_KEYS, "sendKey"),
-    }),
+    }, (input) => service.sendKey(input)),
     rotate: (args?: unknown) => service.rotate({
       ...laneArgs(args, "rotate"),
       orientation: enumOf(optionalString(args, "orientation"), "orientation", ANDROID_ORIENTATIONS, "rotate"),
@@ -376,12 +392,12 @@ export function buildAndroidDomainService(runtime: AndroidActionRuntime): Opaque
       if (raw != null && (!Array.isArray(raw) || raw.some((name) => typeof name !== "string"))) {
         throw new Error("androidEmulator.pressKey modifiers must be a list of names (shift, ctrl, alt, meta).");
       }
-      return service.pressKey({
+      return checked({
         ...laneArgs(args, "pressKey"),
         ...inputRecordArgs(args),
         key: requiredString(args, "key", "pressKey"),
         ...(raw ? { modifiers: raw as string[] } : {}),
-      });
+      }, (input) => service.pressKey(input));
     },
     relaunchApp: (args?: unknown) => service.relaunchApp({
       ...laneArgs(args, "relaunchApp"),

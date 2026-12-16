@@ -286,6 +286,18 @@ function macDesktopDisplayPointsLine(display: JsonObject | null, windowCapture: 
   return `${range}; ${pixel}`;
 }
 
+function desktopGeometry(value: JsonObject): [string, unknown][] {
+  const bounds = firstRecord(value, ["displayBounds"]);
+  const size = firstRecord(value, ["screenshotSize"]);
+  const scale = value.screenshotScale;
+  return [
+    ["displayBounds", bounds ? `(${bounds.x},${bounds.y}) ${bounds.width}x${bounds.height}` : null],
+    ["screenshotSize", size ? `${size.width}x${size.height} px` : null],
+    ["screenshotScale", typeof scale === "number" ? `${Number(scale.toFixed(3))}x` : null],
+    ["coordinateSpace", value.coordinateSpace],
+  ];
+}
+
 /**
  * `true` when the observation covers one window rather than the whole display.
  *
@@ -313,6 +325,7 @@ function macDesktopObservationSections(
       sizeLabel,
       display?.width && display?.height ? `${display.width}x${display.height}` : null,
     ],
+    ...desktopGeometry(observation),
     ["points", macDesktopDisplayPointsLine(display, options.windowCapture === true)],
     ["caption", observation.caption],
     ["elements", `${elements.length}/${observation.elementCount ?? elements.length}`],
@@ -320,7 +333,7 @@ function macDesktopObservationSections(
     // once how the two compose so a --text caller never has to guess the shape
     // `click` accepts.
     ["handles", observation.id ? `obs-${observation.id}:e:<#>` : null],
-  ], ["points"]);
+  ], ["points", "coordinateSpace"]);
   const sections = [header];
   if (elements.length) {
     sections.push("", ...elements.map((element) => macDesktopElementLine(element)));
@@ -450,6 +463,7 @@ export function formatMacDesktopStatus(value: unknown): string {
     ["accessibility", permissions?.accessibility],
     ...seatRows,
     ["mode", display?.mode ?? status.displayMode],
+    ["last close", status.lastCloseReason],
     ["display", display?.name],
     // `offscreen-region` is the fallback where no CoreGraphics display was
     // created at all: there is no id to report, and printing `0` read as a
@@ -606,12 +620,13 @@ export function formatMacDesktopOpen(value: unknown): string {
 export function formatMacDesktopScreenshot(value: unknown): string {
   const result = isRecord(value) ? value : {};
   return renderKeyValues(screenTitle(result, "screenshot"), [
+    ...desktopGeometry(result),
     [screenOwnerNoun(result.laneId), result.laneId],
     ["file", result.filePath],
     ["size", result.width && result.height ? `${result.width}x${result.height}` : null],
     ["captured", result.capturedAt],
     ["filed", result.proofArtifactId ? "yes" : "no — use `daex screen proof --caption \"<what>\"` to file proof"],
-  ], ["filed"]);
+  ], ["filed", "coordinateSpace", "file"]);
 }
 
 /** The lease outcome in words; null for an older brain that sends none. */

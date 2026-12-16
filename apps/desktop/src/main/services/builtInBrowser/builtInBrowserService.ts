@@ -1,3 +1,4 @@
+import { editableFocus, requireEditingFocus, viewportMetrics, webGeometry } from "./webInput";
 import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { existsSync, mkdirSync } from "node:fs";
@@ -327,7 +328,7 @@ const ELEMENT_SCREENSHOT_TIMEOUT_MS = 2_000;
 const DEBUGGER_TIMEOUT_MS = 3_000;
 const DEFAULT_OBSERVATION_KEEP_COUNT = 3;
 const MAX_OBSERVATION_KEEP_COUNT = 20;
-const DEFAULT_OBSERVATION_MAX_ELEMENTS = 80;
+const DEFAULT_OBSERVATION_MAX_ELEMENTS = 120;
 const MAX_OBSERVATION_MAX_ELEMENTS = 200;
 const MAX_ELEMENT_MAP_ELEMENTS = 80;
 const MAX_BROWSER_CONSOLE_DIAGNOSTICS = 40;
@@ -2987,6 +2988,15 @@ function createBuiltInBrowserWindowService(args: {
   const tabLimit = (): number => args.getTabLimit?.() ?? BUILT_IN_BROWSER_TAB_LIMIT_DEFAULT;
   let browserSessions: BrowserSessionState[] = [];
   let activeTabId: string | null = null;
+  let lastBrowserInput = -Infinity;
+  const followNewTab = (input: BuiltInBrowserCreateTabArgs) => {
+    if (!activeTabId) return true;
+    if ("background" in input && input.background === true) return false;
+    if (visible && (input.chatSessionId || input.laneId)) {
+      return !inspecting && Date.now() - lastBrowserInput > 5_000;
+    }
+    return input.openPanel === true || input.activate !== false;
+  };
   let bounds: BuiltInBrowserFrame = { x: 0, y: 0, width: 0, height: 0 };
   let visible = false;
   /**
@@ -4819,10 +4829,11 @@ function createBuiltInBrowserWindowService(args: {
     // agent action).
     const noteHumanInput = () => {
       const tab = tabForWebContents(wc);
-      if (!tab || tab.keptByPerson || tab.openedBy !== "chat") return;
+      if (!tab || tab.id !== activeTabId || !visible) return;
       if (tab.agentActionsInFlight > 0) return;
       if (tab.lastAgentInputAtMs != null && Date.now() - tab.lastAgentInputAtMs < AGENT_INPUT_QUIET_MS) return;
-      if (tab.id !== activeTabId || !visible || !win || win.isDestroyed() || !win.isFocused()) return;
+      lastBrowserInput = Date.now();
+      if (tab.keptByPerson || tab.openedBy !== "chat" || !win || win.isDestroyed() || !win.isFocused()) return;
       keepTabForPerson(tab, "input");
     };
     wc.on("before-input-event", (_event, input) => {
@@ -4847,7 +4858,7 @@ function createBuiltInBrowserWindowService(args: {
     });
     (wc as unknown as { on: (event: string, listener: (event: unknown, mouse: { type?: string }) => void) => void })
       .on("before-mouse-event", (_event, mouse) => {
-        if (mouse?.type === "mouseDown") noteHumanInput();
+        if (mouse?.type === "mouseDown" || mouse?.type === "mouseWheel") noteHumanInput();
       });
     wc.on("page-favicon-updated", (_event, favicons: string[]) => {
       const tab = tabForWebContents(wc);
@@ -7353,7 +7364,6 @@ function createBuiltInBrowserWindowService(args: {
     let createNewTab = explicitNewTab
       || (reuseOwnedTab && !reusableOwnedTab)
       || (Boolean(isolation) && !input.tabId && !reusableOwnedTab);
-    const shouldActivate = input.openPanel === true || input.activate !== false || !activeTabId;
     if (createNewTab && tabs.length >= tabLimit()) {
       throw tabLimitError(input);
     }
@@ -7396,6 +7406,7 @@ function createBuiltInBrowserWindowService(args: {
     // A sign-in whose last tab just closed is still being wiped; a tab made in
     // it now would lose whatever it signs in to when the wipe lands.
     if (createNewTab && isolation) await isolatedSessions.whenReady(isolation);
+    const shouldActivate = createNewTab ? followNewTab(input) : input.openPanel === true || input.activate !== false || !activeTabId;
     const targetTabBeforeNavigate = createNewTab ? null : existingTab ?? activeTab();
     const targetIsInspectTab = Boolean(inspecting && targetTabBeforeNavigate && targetTabBeforeNavigate.id === activeTabId);
     const nextActiveTabId = shouldActivate ? existingTab?.id ?? null : activeTabId;
@@ -7403,14 +7414,14 @@ function createBuiltInBrowserWindowService(args: {
     if (switchingTabs || targetIsInspectTab) {
       await stopInspectQuietly("built_in_browser.navigate_stop_inspect_failed");
     }
-    if (switchingTabs) {
+    if (switchingTabs && (!createNewTab || followNewTab(input))) {
       clearSelectionInternal();
     }
     let tab = createNewTab ? createTabState(isolation) : null;
     if (tab) {
       stampOpenedBy(tab, input);
       tabs = [...tabs, tab];
-      if (shouldActivate) activeTabId = tab.id;
+      if (shouldActivate && followNewTab(input)) activeTabId = tab.id;
     } else if (existingTab) {
       tab = existingTab;
       if (shouldActivate) activeTabId = tab.id;
@@ -7432,7 +7443,7 @@ function createBuiltInBrowserWindowService(args: {
     addSentryBreadcrumb("browser", "navigate: loading", { origin: urlForBrowserLog(targetUrl) });
     tab.pendingRestoreUrl = null;
     await loadUrlSafely(wc, targetUrl);
-    if (input.openPanel) {
+    if (input.openPanel && (!createNewTab || tab.id === activeTabId)) {
       requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
@@ -7455,7 +7466,7 @@ function createBuiltInBrowserWindowService(args: {
       "The agent requested a new tab at this browser origin.",
       { waitBudgetMs: BUILT_IN_BROWSER_APPROVAL_CALL_BUDGET_MS },
     );
-    const willActivate = input.activate !== false || !activeTabId;
+    const willActivate = followNewTab(input);
     if (willActivate) {
       await stopInspectQuietly("built_in_browser.create_tab_stop_inspect_failed");
       clearSelectionInternal();
@@ -7471,12 +7482,12 @@ function createBuiltInBrowserWindowService(args: {
     assignTabGroupLane(tab, input);
     armAgentNavigationGuard(tab, input);
     tabs = [...tabs, tab];
-    if (willActivate) activeTabId = tab.id;
+    if (willActivate && followNewTab(input)) activeTabId = tab.id;
     attachViewsToCurrentWindow();
     if (normalizedUrl) {
       await loadUrlSafely(tab.webContents, normalizedUrl);
     }
-    if (input.openPanel) {
+    if (input.openPanel && tab.id === activeTabId) {
       requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
     }
     emitStatus();
@@ -7519,6 +7530,7 @@ function createBuiltInBrowserWindowService(args: {
     const tab = tabs.find((entry) => entry.id === tabId);
     if (!tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
     await prepareAgentReadTabAsync(tab, input, "The agent requested access to switch to this browser tab.");
+    if (!input.chatSessionId && !input.laneId) lastBrowserInput = Date.now();
     const wasDifferentTab = tab.id !== activeTabId;
     if (wasDifferentTab) {
       await stopInspectQuietly("built_in_browser.switch_tab_stop_inspect_failed");
@@ -7820,7 +7832,11 @@ function createBuiltInBrowserWindowService(args: {
     // (pane closed, another tab active, Work home screen) is otherwise detached
     // or hidden, has no compositor surface, and both capture paths below time
     // out against it.
-    return withCaptureSurface(tab, () => captureTabScreenshot(tab));
+    return withCaptureSurface(tab, async () => {
+      const shot = await captureTabScreenshot(tab);
+      const metrics = await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
+      return { ...shot, ...webGeometry(metrics, shot.width) };
+    });
   }
 
   /**
@@ -8089,10 +8105,15 @@ function createBuiltInBrowserWindowService(args: {
     await withTemporaryDebugger(wc, () => {
       const type = (sessionId: string | undefined) =>
         typeDemoText(text, typing, async (piece) => {
+          if (options.followFocusIntoFrames) {
+            const focus = await sendDebuggerCommand<{ result?: { value?: unknown } }>(wc, "Runtime.evaluate",
+              { expression: editableFocus, returnByValue: true, silent: true }, sessionId);
+            requireEditingFocus(focus.result?.value);
+          }
           if (options.input) await checkDispatch(tab, options.input);
           return sendDebuggerCommand(wc, "Input.insertText", { text: piece }, sessionId);
         });
-      return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type) : type(undefined);
+      return options.followFocusIntoFrames ? focusedFrameInput.withInputSession(wc, type, true) : type(undefined);
     });
   }
 
@@ -9523,10 +9544,11 @@ function createBuiltInBrowserWindowService(args: {
     }
     const effectEntry = actionEffectTrackers.get(tab);
     const tracker = effectEntry?.tracker ?? createAgentActionEffectTracker();
+    const status = scopeStatusForInput(getStatus(), input);
     return {
       ok: true,
       observation,
-      status: scopeStatusForInput(getStatus(), input),
+      status: { ...status, tabs: status.tabs.filter((entry) => entry.id === tab.id) },
       trace: null,
       session: sessionEntry ? sessionSnapshot(sessionEntry) : null,
       resolved: tracker.resolved,
@@ -9591,7 +9613,13 @@ function createBuiltInBrowserWindowService(args: {
       };
     }
     const pageHint = narrowPageHint(tab, screenshot?.width ?? null);
+    const metrics = screenshot ?? await evaluateInTab(cdpEvaluateDeps, tab.webContents, viewportMetrics, "Viewport unavailable.").catch(() => null);
     const observation: BuiltInBrowserObservation = {
+      ...webGeometry({
+        devicePixelRatio: isRecord(metrics) ? metrics.devicePixelRatio : null,
+        width: dom?.viewport.width,
+      }, screenshot?.width),
+      ...(screenshot && "screenshotScale" in screenshot && screenshot.screenshotScale ? { screenshotScale: screenshot.screenshotScale } : {}),
       id,
       tabId: tab.id,
       sessionId,
@@ -9749,6 +9777,7 @@ function createBuiltInBrowserWindowService(args: {
     withTemporaryDebugger,
     onDebuggerMessage,
     dispatchPageMouseEvent,
+    checkDispatch,
     resolveClickTarget,
     focusElementTarget,
     noteDemoAction,

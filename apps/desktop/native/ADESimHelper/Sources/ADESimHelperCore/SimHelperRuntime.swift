@@ -276,9 +276,23 @@ public actor SimHelperRuntime {
                 emit(.ok(id: id, payload: state.payload))
                 if state.supported { await watchPostureIfStreaming(udid: udid) }
 
+            case let .inputFrame(_, udid, before):
+                let session = try session(for: udid)
+                let deadline = ContinuousClock.now + .milliseconds(260)
+                var payload: [String: Any] = [:]
+                while let hash = await session.inputFrameHash() {
+                    let stamp = String(hash)
+                    if before != stamp || ContinuousClock.now >= deadline {
+                        payload["hash"] = stamp
+                        break
+                    }
+                    try await Task.sleep(for: .milliseconds(16))
+                }
+                emit(.ok(id: id, payload: payload))
+
             case let .checkedTap(_, udid, point):
                 let session = try session(for: udid)
-                let before = await session.frameStamp()?.hash
+                let before = await session.inputFrameHash()
                 try await session.touch(phase: .begin, point: point)
                 try await session.touch(phase: .end, point: point)
                 // Never replay input when there is no stream. Observe the
@@ -286,12 +300,12 @@ public actor SimHelperRuntime {
                 var payload: [String: Any] = [:]
                 if let before {
                     let deadline = ContinuousClock.now + .milliseconds(180)
-                    while let after = await session.frameStamp()?.hash {
+                    while let after = await session.inputFrameHash() {
                         if before != after || ContinuousClock.now >= deadline {
                             payload["changed"] = before != after
                             break
                         }
-                        try await Task.sleep(for: .milliseconds(6))
+                        try await Task.sleep(for: .milliseconds(16))
                     }
                 }
                 emit(.ok(id: id, payload: payload))
