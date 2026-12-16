@@ -828,7 +828,7 @@ jobs:
   # The macOS (Swift) and Windows (C++) helpers the desktop app ships. Only the
   # release built them, so a source that compiles on a newer local toolchain
   # than the runner's could merge and stop every beta. A change to a helper, its
-  # build script or this workflow compiles that platform's helpers here, on the
+  # build scripts or this workflow compiles that platform's helpers here, on the
   # images release-core.yml uses; every other run pays one Ubuntu no-op (ci-pass
   # treats "skipped" as failure). macOS builds one architecture: the second one
   # compiles the same source and doubles the time on a scarce runner.
@@ -851,7 +851,11 @@ jobs:
           mac='{"platform":"mac","os":"macos-15"}'
           win='{"platform":"win","os":"windows-latest"}'
           entries=()
-          if ! changed="$(scripts/ci/changed-files.sh)"; then
+          # The manifest's `build:` scripts say what the builds below run. Only
+          # those lines count: dependency pins change the file every night.
+          if ! changed="$(scripts/ci/changed-files.sh)" \
+            || ! manifest="$(git diff HEAD^1 HEAD -- apps/desktop/package.json)" \
+            || grep -qE '^[+-] +"build:' <<< "$manifest"; then
             entries=("$mac" "$win")
           else
             # Here-strings, not pipes: see linux-desktop-driver.
