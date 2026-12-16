@@ -15991,10 +15991,6 @@ function AgentChatPaneContent({
   }, [companionStateKey, composerDraftStorageKeyValue, draftStore, snapshotWithDraftText]);
 
   useEffect(() => {
-    if (isWorkDraftComposer) noteFirstDraftComposer();
-  }, [isWorkDraftComposer]);
-
-  useEffect(() => {
     if (!parallelChatMode) return;
     if (parallelModelSlots.length > 0) return;
     setParallelModelSlots([
@@ -24586,6 +24582,10 @@ function AgentChatPaneContent({
 
   // Above the early return below: a hook must run on every render.
   const hasComposerSurface = Boolean(laneId || chatScope || (forceDraftMode && adeCloudTabDraft && adeCloud.available));
+  useEffect(() => {
+    if (isWorkDraftComposer && hasComposerSurface) noteFirstDraftComposer();
+  }, [hasComposerSurface, isWorkDraftComposer]);
+
   const homeHandoffPersonal = hasComposerSurface && chatScope?.kind === "personal" && selectedSessionId == null && !lockSessionId;
   const homeHandoffWork = isWorkDraftComposer && selectedSessionId == null && workDraftKind === "chat";
   const homeHandoffExecutionBinding = homeHandoffWork && !adeCloudMode
@@ -24867,7 +24867,7 @@ function AgentChatPaneContent({
   // A personal pane has no lane by design; everything below handles that.
   // A draft on an ADE Cloud tab needs none either: it starts or picks an ADE
   // Cloud lane (`adeCloudLaneId`).
-  if (!laneId && !chatScope && !(forceDraftMode && adeCloudTabDraft && adeCloud.available)) {
+  if (!hasComposerSurface) {
     return (
       <ChatSurfaceShell
         mode={surfaceMode}
