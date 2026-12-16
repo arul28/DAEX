@@ -74,14 +74,13 @@ final class DictationController: ObservableObject {
     @Published private(set) var isRecording = false
     @Published private(set) var isPreparing = false
 
-    /// True when a start takes long enough to need its own feedback. A normal
-    /// start is live before this, so no "Starting" state flashes by.
+    /// Delay only the status text, so a quick start doesn't flash "Starting".
     @Published private(set) var isStartupVisible = false
     private static let startupFeedbackDelay: Duration = .milliseconds(450)
 
-    /// True while a recording pill belongs on screen.
+    /// Show the dune and Cancel as soon as the tap claims a composer.
     var isPresentingRecording: Bool {
-        isStartupVisible || isPreparing || isRecording || isFinishing
+        activeTargetId != nil
     }
 
     var recordingPillIsStarting: Bool {
