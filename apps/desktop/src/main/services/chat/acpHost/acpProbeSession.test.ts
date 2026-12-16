@@ -90,6 +90,34 @@ describe("openAcpProbeSession", () => {
     expect(agent.saved).toHaveLength(2);
   });
 
+  it("keeps the replacement when a second probe crashes late on the old session", async () => {
+    const agent = keepingAgent();
+    await probe(agent);
+    const { AcpConnectionClosedError } = await import("./acpConnection");
+    let crashLate = () => {};
+    const slow = {
+      ...agent,
+      connection: {
+        request: () => new Promise<never>((_resolve, reject) => {
+          crashLate = () => reject(new AcpConnectionClosedError("antigravity exited (code 2, signal none)"));
+        }),
+        readStartupTrace: () => ({ exitCode: 2, exitSignal: null }),
+      },
+    };
+    const late = probe(slow);
+    const lateFailure = expect(late).rejects.toThrow("exited");
+    agent.state.crash = true;
+    await expect(probe(agent)).rejects.toThrow("exited");
+    agent.state.crash = false;
+    await probe(agent);
+    crashLate();
+    await lateFailure;
+    vi.resetModules();
+    await probe(agent);
+
+    expect(agent.saved).toHaveLength(2);
+  });
+
   it("opens one replacement when the saved id cannot be updated", async () => {
     const agent = keepingAgent();
     const file = path.join(home, "acp-probe-sessions.json");

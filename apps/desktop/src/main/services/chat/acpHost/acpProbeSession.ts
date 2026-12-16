@@ -74,15 +74,23 @@ async function readStored(): Promise<Record<string, string>> {
   }
 }
 
-/** Saves the provider's probe session, or forgets it (null). */
-async function storeSession(provider: string, sessionId: string | null): Promise<void> {
-  if (sessionId) remembered.set(provider, sessionId);
-  else remembered.delete(provider);
+/**
+ * Saves the provider's new probe session, or drops the one that crashed. A
+ * probe can crash on a session after another already replaced it, so a drop
+ * never touches a different id, one saved while it was writing included.
+ */
+async function updateStored(provider: string, change: { save: string } | { drop: string }): Promise<void> {
+  if ("save" in change) remembered.set(provider, change.save);
+  else if (remembered.get(provider) === change.drop) remembered.delete(provider);
+  const current = remembered.get(provider);
   try {
     const file = storeFile();
-    const { [provider]: _previous, ...others } = await readStored();
+    const { [provider]: stored, ...others } = await readStored();
+    if ("drop" in change && stored !== change.drop) return;
     await fs.promises.mkdir(path.dirname(file), { recursive: true });
-    await writeFileAtomicAsync(file, JSON.stringify(sessionId ? { ...others, [provider]: sessionId } : others));
+    await writeFileAtomicAsync(file, JSON.stringify(current ? { ...others, [provider]: current } : others), {
+      shouldCommit: () => remembered.get(provider) === current,
+    });
   } catch (error) {
     getMachineMainLogger().warn("ai.acp_probe_session.save_failed", { provider, error: getErrorMessage(error).slice(0, 300) });
   }
@@ -138,7 +146,7 @@ export async function openAcpProbeSession(args: {
           const { exitCode, exitSignal } = connection.readStartupTrace();
           if (exitCode !== null || exitSignal !== null) {
             crashed.add(sessionId);
-            await storeSession(provider, null);
+            await updateStored(provider, { drop: sessionId });
             getMachineMainLogger().warn("ai.acp_probe_session.crashed", { provider, exitCode, exitSignal });
           }
           throw error;
@@ -156,7 +164,7 @@ export async function openAcpProbeSession(args: {
         { timeoutMs: left() },
       );
       if (typeof created?.sessionId === "string" && created.sessionId) {
-        await storeSession(provider, created.sessionId);
+        await updateStored(provider, { save: created.sessionId });
         getMachineMainLogger().info("ai.acp_probe_session.opened", { provider, replaced: refused.size > 0 });
       }
       return created;
