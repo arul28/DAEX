@@ -23,6 +23,7 @@ struct HubScreen: View {
   @ObservedObject private var accountCloud = AccountCloudStore.shared
   // Every other machine's projects, lanes and chats folded into this one list
   // (one list of projects, chats from all machines inside).
+  @State private var rosterBuildPending = false
   @State private var buildGeneration = 0
   @State private var cardBuild: Task<HubCardResult?, Never>?
   @State var fleetMerge = HubFleetMerge()
@@ -572,6 +573,7 @@ struct HubScreen: View {
     .onChange(of: machineFleet.restingCloudMachines) { _, _ in requestRosterRebuild() }
     .onDisappear {
       rosterRebuildThrottle.cancel()
+      rosterBuildPending = false
       buildGeneration += 1
       cardBuild?.cancel()
       cardBuild = nil
@@ -1300,7 +1302,7 @@ struct HubScreen: View {
     ADEHaptics.light()
     withAnimation(.easeInOut(duration: 0.22)) {
       projectOrder = order
-      rebuildHubProjectPresentationsNow()
+      rebuildHubProjectPresentationsNow(animation: .easeInOut(duration: 0.22))
     }
     persistHubLayout()
   }
@@ -1553,7 +1555,7 @@ struct HubScreen: View {
         try? await Task.sleep(nanoseconds: UInt64(HubResumeSettle.window * 1_000_000_000))
         guard !Task.isCancelled else { return }
         resumeSettle.end()
-        withAnimation(.easeInOut(duration: 0.25)) { rebuildHubProjectPresentations() }
+        rebuildHubProjectPresentations(animation: .easeInOut(duration: 0.25))
       }
     default:
       break
@@ -1562,23 +1564,29 @@ struct HubScreen: View {
 
   /// A rebuild the person caused (a reorder, hiding a project, switching
   /// one): it shows at once, and ends any settle window.
-  private func rebuildHubProjectPresentationsNow() {
+  private func rebuildHubProjectPresentationsNow(animation: Animation? = nil) {
     if resumeSettle.deadline != nil {
       resumeSettle.end()
       resumeSettleTask?.cancel()
       resumeSettleTask = nil
     }
-    rebuildHubProjectPresentations()
+    rebuildHubProjectPresentations(animation: animation)
   }
 
   /// A rebuild that roster traffic asked for: a delta from any computer, or
   /// the fleet republishing its machines. The first runs at once; the rest
   /// within `HubRosterRebuildThrottle.interval` fold into one trailing rebuild.
   private func requestRosterRebuild() {
+    // A long merge must still make progress under continuous roster traffic.
+    guard cardBuild == nil else {
+      rosterBuildPending = true
+      return
+    }
     rosterRebuildThrottle.request { rebuildHubProjectPresentations() }
   }
 
-  private func rebuildHubProjectPresentations() {
+  private func rebuildHubProjectPresentations(animation: Animation? = nil) {
+    rosterBuildPending = false
     // Any rebuild covers what a pending trailing one would have done.
     rosterRebuildThrottle.didRebuild()
     let focusedProjects = hubProjects
@@ -1623,7 +1631,8 @@ struct HubScreen: View {
         rebuildHubProjectPresentations()
         return
       }
-      applyHubCards(result, input: input)
+      withAnimation(animation) { applyHubCards(result, input: input) }
+      if rosterBuildPending { requestRosterRebuild() }
     }
   }
 

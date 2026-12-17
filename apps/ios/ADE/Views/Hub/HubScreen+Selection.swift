@@ -177,33 +177,12 @@ extension HubScreen {
     return holders
   }
 
-  /// The key "Hide on this iPhone" stores for a local folder. It names the
-  /// computer by the phone's own key for it, which stays the same before and
-  /// after the account's computer list loads.
-  func hubFolderHideKey(_ computer: HubCardComputer) -> String {
-    hubHiddenFolderKey(computerKey: computer.phoneKey ?? computer.key, projectId: computer.project.id)
-  }
-
-  /// The hide keys of every folder behind a card: its own and the copies the
-  /// fleet merge folded into it, on any computer. `stableOnly` leaves out
-  /// the account-key form that earlier builds stored.
-  func hubFolderHideKeySet(_ cardId: String, merge: HubFleetMerge? = nil, stableOnly: Bool = false) -> Set<String> {
-    let merge = merge ?? fleetMerge
-    var computers = [cardComputer(cardId, merge: merge)]
-    for location in merge.projectLocations[cardId] ?? [] {
-      computers.append(hubCardComputer(phoneKey: location.machineKey, project: location.project))
+  func hubFolderHideKeySet(_ cardId: String) -> Set<String> {
+    var keys = Set<String>()
+    fleetMerge.visitFolders(cardId, focusedKey: syncService.focusedMachineKey) { phone, checkout in
+      keys.insert(hubHiddenFolderKey(computerKey: phone ?? "focused", projectId: checkout))
     }
-    return computers.reduce(into: Set<String>()) { keys, computer in
-      if stableOnly { keys.insert(hubFolderHideKey(computer)) } else { keys.formUnion(hubFolderHideKeys(computer)) }
-    }
-  }
-
-  /// Every key a hidden folder may be stored under: the stable one, and the
-  /// account computer key that earlier builds stored.
-  func hubFolderHideKeys(_ computer: HubCardComputer) -> [String] {
-    let stable = hubFolderHideKey(computer)
-    let account = hubHiddenFolderKey(computerKey: computer.key, projectId: computer.project.id)
-    return stable == account ? [stable] : [stable, account]
+    return keys
   }
 
   func hubCardComputer(phoneKey: String?, project: MobileProjectSummary) -> HubCardComputer {
@@ -274,7 +253,7 @@ extension HubScreen {
       ))
     }
     let hideKeys: Set<String> = accountId.map { [hubHiddenAccountKey($0)] }
-      ?? (accountOnly == nil ? hubFolderHideKeySet(cardId, stableOnly: true) : nil)
+      ?? (accountOnly == nil ? hubFolderHideKeySet(cardId) : nil)
       ?? ["card:\(cardId)"]
     return HubRemovalItem(
       id: cardId,
@@ -299,5 +278,18 @@ extension HubScreen {
   var hiddenListScope: String? {
     if let userId = accountProjects.activeUserId ?? account.identity?.userId { return "account|\(userId)" }
     return syncService.focusedMachineKey.map { "machine|\($0)" }
+  }
+}
+
+extension HubFleetMerge {
+  /// Extra cards have synthetic ids. Their owner is the first folded
+  /// location, and its original checkout id is the one stored on disk.
+  func visitFolders(_ cardId: String, focusedKey: String?, visit: (String?, String) -> Void) {
+    let owner = projectOwners[cardId]
+    visit(owner?.machineKey ?? focusedKey, owner?.project.id ?? cardId)
+    for copy in projectLocations[cardId] ?? [] {
+      if copy.machineKey == owner?.machineKey && copy.project.id == owner?.project.id { continue }
+      visit(copy.machineKey, copy.project.id)
+    }
   }
 }

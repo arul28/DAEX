@@ -428,8 +428,7 @@ struct HubCardBuild {
       // An asleep ADE Cloud computer lists its saved work too, also when this
       // phone never connected to it, when no other computer is connected, and
       // when it was paired for a project that is no longer open.
-      machines: machines
-        .map(hubMachineWithListedWork),
+      machines: machines.map(hubMachineWithListedWork),
       resolver: resolver,
       focusedMachineKey: focusedKey
     )
@@ -460,9 +459,10 @@ struct HubCardBuild {
     // Owner first, then folded copies. Extra cards have synthetic ids, so
     // use the owner's checkout id for both legacy and stable hide keys.
     func folderHiddenKeys(_ cardId: String) -> Set<String> {
+      guard governsHub || !hidden.isEmpty else { return [] }
       var matches = Set<String>()
       var seen = Set<String>()
-      func visit(_ phone: String?, _ checkout: String) {
+      merge.visitFolders(cardId, focusedKey: focusedKey) { phone, checkout in
         let computer = phone.flatMap { computers[$0] }
         let key = computer?.accountKey ?? phone ?? "focused"
         if let computer, computer.reachable, seen.insert(key).inserted {
@@ -476,9 +476,6 @@ struct HubCardBuild {
           if hidden.contains(legacy) { matches.insert(legacy) }
         }
       }
-      let owner = merge.projectOwners[cardId]
-      visit(owner?.machineKey ?? focusedKey, owner?.project.id ?? cardId)
-      for copy in merge.projectLocations[cardId] ?? [] { visit(copy.machineKey, copy.project.id) }
       return matches
     }
     let cards = hubAccountJoinCards(

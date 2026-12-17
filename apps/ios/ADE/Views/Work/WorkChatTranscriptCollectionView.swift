@@ -316,14 +316,17 @@ final class WorkChatTranscriptScroller {
   var currentGeometry: WorkChatTranscriptGeometry? { controller?.currentGeometry }
 
   func scrollToLatest(animated: Bool, reason: String) {
+    controller?.drainPendingRows(forScroll: true)
     controller?.jumpToLatest(animated: animated, reason: reason)
   }
 
   func scrollRowIntoView(id: String, reason: String) {
+    controller?.drainPendingRows(forScroll: true)
     controller?.scrollRowIntoView(id: id, reason: reason)
   }
 
   func scrollToRow(id: String, reason: String) {
+    controller?.drainPendingRows(forScroll: true)
     controller?.scrollToRow(id: id, reason: reason)
   }
 
@@ -463,7 +466,10 @@ final class WorkChatTranscriptController: UIViewController {
   var orderedRowIds: [String] = []
   var contentRevision = 0
   var interactionRevision = 0
-  var hasAppliedFirstNonEmptySnapshot = false
+  var hasAppliedFirstNonEmptySnapshot = false {
+    // A reset may happen between enqueue and the main queue drain.
+    didSet { if !hasAppliedFirstNonEmptySnapshot { pendingRows = nil } }
+  }
 
   /// Set whenever the content changed while following; consumed by the next
   /// layout pass. Not a retry ladder — it is armed by a content change and
@@ -803,24 +809,29 @@ final class WorkChatTranscriptController: UIViewController {
     let scheduled = pendingRows != nil
     pendingRows = (rows, contentRevision, interactionRevision)
     guard !scheduled else { return }
-    DispatchQueue.main.async { [weak self] in
-      guard let self, let pending = self.pendingRows else { return }
-      self.pendingRows = nil
-      self.apply(rows: pending.rows, contentRevision: pending.content, interactionRevision: pending.interaction)
-    }
+    DispatchQueue.main.async { [weak self] in self?.drainPendingRows() }
+  }
+
+  /// Explicit scroll commands must see the newest row ids and geometry.
+  fileprivate func drainPendingRows(forScroll: Bool = false) {
+    guard let pending = pendingRows else { return }
+    pendingRows = nil
+    apply(rows: pending.rows, contentRevision: pending.content, interactionRevision: pending.interaction, forScroll: forScroll)
   }
 
   func apply(
     rows incoming: [WorkChatTranscriptRow],
     contentRevision revision: Int,
-    interactionRevision nextInteractionRevision: Int = 0
+    interactionRevision nextInteractionRevision: Int = 0,
+    forScroll: Bool = false
   ) {
     guard isViewLoaded else { return }
     let revisionChanged = revision != contentRevision
     let interactionChanged = nextInteractionRevision != interactionRevision
     // Array equality short-circuits shared storage. Fresh arrays require
     // checking every row revision: even a middle row can change independently.
-    if !revisionChanged, !interactionChanged, unresolvedRowIds.isEmpty, incoming == lastRows { return }
+    if hasAppliedFirstNonEmptySnapshot, !revisionChanged, !interactionChanged,
+       unresolvedRowIds.isEmpty, incoming == lastRows { return }
     WorkChatTranscriptCollectionView.isApplyingRows = true
     defer { WorkChatTranscriptCollectionView.isApplyingRows = false }
     let diagnosticsStart = CACurrentMediaTime()
@@ -867,7 +878,7 @@ final class WorkChatTranscriptController: UIViewController {
     // Against the row order that is still on screen: the anchor is a row the
     // reader can see, and resolving it after the list is replaced would map
     // its index onto whatever the insert put there.
-    let anchor = captureAnchor()
+    let anchor = follow.following ? nil : captureAnchor()
     let previousContentHeight = collectionView.contentSize.height
 
     contentRevision = revision
@@ -926,7 +937,7 @@ final class WorkChatTranscriptController: UIViewController {
     }
     // A settled follower pins from handleLayoutPass after UIKit measures.
     // First paint, active gestures and reader anchors need geometry now.
-    let deferPin = hasAppliedFirstNonEmptySnapshot && follow.following
+    let deferPin = !forScroll && hasAppliedFirstNonEmptySnapshot && follow.following
       && !follow.inUserSession && !animatingToLatest
     if deferPin {
       followPinNeeded = true
