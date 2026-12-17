@@ -18,6 +18,9 @@ public enum ADEIntentCommandKind: String, Codable, Sendable {
     /// A lane share request's push: let the person in, or say no.
     case approveLaneShareRequest
     case denyLaneShareRequest
+    /// Out-of-chat DAEX Cloud approval (terminal CLI or DAEX MCP).
+    case approveCloudApproval
+    case declineCloudApproval
 }
 
 struct ADEPendingIntentCommand: Codable, Equatable, Identifiable, Sendable {

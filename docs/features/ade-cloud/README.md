@@ -41,8 +41,11 @@ Desktop main (`apps/desktop/src/main/services/adeCloud/`):
   `registerCloudLaneLifeIpc.ts`, `cloudLaneVerbs.ts` — delete, free, keep, size
   change, move, the CLI's lane views.
 - `cloudAgentActions.ts`, `cloudBrainMaker.ts`, `cloudDesktopActions.ts`,
-  `cloudTierRequestActions.ts`, `cloudActionArgs.ts` — CLI and agent verbs,
-  approval cards. A card goes to the project, scout, or personal chat that holds
+  `cloudExternalApprovalBroker.ts`, `cloudTierRequestActions.ts`,
+  `cloudActionArgs.ts` — CLI and agent verbs, approval cards (in-chat cards, plus
+  native out-of-chat approval cards via `CloudExternalApprovalHost.tsx` and
+  `ADE_CLOUD_APPROVAL` phone pushes for terminal CLI and DAEX MCP). A card goes
+  to the project, scout, or personal chat that holds
   the asking chat (`setCloudCardChatLocator` in `adeActions/registry.ts`, set by
   the brain from `crossScopeChats` before scouts start), so a `--project-root`
   or machine-scoped `cloud.call` (which stamps verified caller approval) still

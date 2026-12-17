@@ -399,6 +399,7 @@ import { claudePassVaultFromStore } from "../adeCloud/claudePassStore";
 import { MCP_SERVERS_SETTING_KEY } from "../../../shared/mcpRegistry";
 import { desktopMachineVaultService } from "../adeCloud/cloudVaultItems";
 import { buildCloudAgentActionsBundle, CloudDeclined, type CloudApproval, type CloudChatApprovals } from "../adeCloud/cloudAgentActions";
+import { cloudExternalApprovalBroker } from "../adeCloud/cloudExternalApprovalBroker";
 import { CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, isCloudPhoneDevice, type CloudPhoneDevice } from "../../../shared/cloudPhone";
 import { createCloudLaneAccount } from "../adeCloud/cloudLaneAccount";
 import { cloudDiskGrowHost } from "../adeCloud/cloudDiskGrowHost";
@@ -6212,6 +6213,7 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): { service: Opaqu
     get approvals() {
       return buildCloudChatApprovals(runtime);
     },
+    externalApprovals: cloudExternalApprovalBroker,
     // On an ADE Cloud computer: its own disk grower, registered by the brain.
     diskGrow: cloudDiskGrowHost,
     projectRoot: runtime.projectRoot ?? null,

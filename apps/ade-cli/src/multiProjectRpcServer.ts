@@ -2448,6 +2448,7 @@ export function createMultiProjectRpcRequestHandler(
   const foreignHandlerKey = (projectId: ProjectId, foreignSessionId: string): string =>
     `${projectId}\u0000${foreignSessionId}`;
   const eventSubscriptions = new Map<string, RuntimeEventSubscription>();
+  const connectionAbort = new AbortController();
   /**
    * Set by `handler.dispose`. Both subscribe paths await before registering, so
    * without this a subscription created during teardown would be registered
@@ -4629,6 +4630,7 @@ export function createMultiProjectRpcRequestHandler(
         identity: callerIdentity(),
         clientName: callerClientName(),
         peerDeviceId: options.peerDeviceId ?? null,
+        signal: connectionAbort.signal,
       }, options.machineAccountDomains);
     }
 
@@ -6551,6 +6553,7 @@ export function createMultiProjectRpcRequestHandler(
         noteUserClientClosed("remote", sources);
       }
     }
+    connectionAbort.abort();
     for (const subscription of eventSubscriptions.values()) {
       subscription.unsubscribe();
     }

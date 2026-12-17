@@ -161,6 +161,19 @@ import {
   machineUpdateRemoteCommandDescriptors,
   runMachineUpdateRemoteCommand,
 } from "./machineUpdateRemoteCommands";
+import { cloudExternalApprovalBroker } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
+
+const CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION = "cloud.respondExternalApproval" as const;
+const CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR: SyncRemoteCommandDescriptor = {
+  action: CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION,
+  scope: "runtime",
+  policy: {
+    viewerAllowed: false,
+    controllerAllowed: true,
+    queueable: false,
+    readOnly: false,
+  },
+};
 import {
   ACCOUNT_AUTH_TRANSIENT_IDENTITY_GRACE_MS,
   buildSyncHostHelloOkPayload,
@@ -1671,6 +1684,36 @@ export function createBrainProjectActionsSyncHandler(
           }
           break;
         }
+        if (action === CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION) {
+          const rejection = evaluateRemoteCommandPolicy({
+            action,
+            descriptor: CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR,
+            peer: { pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null },
+            requestedProjectId: null,
+            hostProjectId: null,
+          });
+          if (rejection) {
+            args.logger.warn("sync_brain.cloud_external_approval_refused", {
+              action,
+              code: rejection.code,
+              peerDeviceId: peer.metadata?.deviceId ?? null,
+              peerDeviceType: peer.pairingRecord?.peerDeviceType ?? null,
+            });
+            rejectCommand(rejection.code, rejection.message);
+            break;
+          }
+          await runAcceptedCommand(async () => {
+            const payloadArgs = (commandArgs ?? {}) as Record<string, unknown>;
+            const id = typeof payloadArgs.id === "string" ? payloadArgs.id.trim() : "";
+            const decision = payloadArgs.decision;
+            if (!id) throw new Error("cloud.respondExternalApproval requires id.");
+            if (decision !== "accept" && decision !== "decline" && decision !== "cancel") {
+              throw new Error("cloud.respondExternalApproval requires decision (accept, decline, or cancel).");
+            }
+            return cloudExternalApprovalBroker.respond(id, { decision, byPerson: true });
+          });
+          break;
+        }
         if (isBotsSyncAction(action) && args.bots) {
           // DAEX Scouts: runtime-scoped, the same gate and handler the project
           // host runs. Who is the person's own device is the pairing record's word.
@@ -2627,6 +2670,15 @@ export function createBrainProjectActionsSyncHandler(
           const machineDesktopEnabled = Boolean(getProcessMachineDesktopHost())
             && machineDesktopCallerRefusal({ pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null }) === null;
           const machineDesktopDescriptors = machineDesktopEnabled ? machineDesktopRemoteCommandDescriptors() : [];
+          const cloudApprovalDescriptors = !evaluateRemoteCommandPolicy({
+            action: CLOUD_RESPOND_EXTERNAL_APPROVAL_ACTION,
+            descriptor: CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR,
+            peer: { pairingRecord: peer.authKind === "paired" ? peer.pairingRecord : null },
+            requestedProjectId: null,
+            hostProjectId: null,
+          })
+            ? [CLOUD_RESPOND_EXTERNAL_APPROVAL_DESCRIPTOR]
+            : [];
           const negotiatedCompression = negotiateSyncApplicationCompression(hello.compression);
           const chunkedEnvelopes = hello.peer.capabilities?.includes(SYNC_CHUNKED_ENVELOPES_CAPABILITY) === true;
           const binaryEnvelopes = hello.peer.capabilities?.includes(SYNC_BINARY_ENVELOPES_CAPABILITY) === true;
@@ -2654,6 +2706,7 @@ export function createBrainProjectActionsSyncHandler(
               ...machineUpdateDescriptors.map((entry) => entry.action),
               ...machineStatsDescriptors.map((entry) => entry.action),
               ...machineDesktopDescriptors.map((entry) => entry.action),
+              ...cloudApprovalDescriptors.map((entry) => entry.action),
             ],
             remoteCommandDescriptors: [
               ...personalDescriptors,
@@ -2661,6 +2714,7 @@ export function createBrainProjectActionsSyncHandler(
               ...machineUpdateDescriptors,
               ...machineStatsDescriptors,
               ...machineDesktopDescriptors,
+              ...cloudApprovalDescriptors,
             ],
             machineDesktopEnabled,
             localCommandDescriptors: [],

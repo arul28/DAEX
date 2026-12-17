@@ -20,7 +20,8 @@ import {
 import { ACTION_NOT_CALLABLE_CODE, encodeCodedErrorMessage } from "../../../../desktop/src/shared/codedError";
 import { DESKTOP_CLIENT_NAMES, isDesktopClientName, isRemoteBrainCallerClientName } from "../../../../desktop/src/shared/runtimeClientNames";
 import { isSyntheticCallerId } from "../../../../desktop/src/shared/syntheticCallerId";
-import { isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./cloudApprovalStamp";
+import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./cloudApprovalStamp";
+import { runWithExternalApprovalSignal } from "../../../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { thisDesktopOnlyRefusal } from "../../../../desktop/src/shared/adeActionAccess";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -50,6 +51,8 @@ export type MachineAccountCaller = {
   clientName: string | null;
   /** The paired device a sync-channel peer authenticated as; null on this computer's own sockets. */
   peerDeviceId: string | null;
+  /** Aborted when the caller's RPC socket disconnects. */
+  signal?: AbortSignal;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -132,8 +135,18 @@ export async function runMachineAccountAction(
       remoteMcpConnectionId: caller.identity?.remoteMcpConnectionId,
     });
     const callerIsPerson = userClient && isDesktopClientName(caller.clientName);
-    argsList = [stampCloudApprovalArgs(rawArgs, { callerIsPerson, chatSessionId, viaAdeMcp })];
+    const viaCli = canStampViaCli({
+      callerIsPerson,
+      chatSessionId,
+      viaAdeMcp,
+      userClient,
+      remoteMcpConnectionId: caller.identity?.remoteMcpConnectionId,
+    });
+    argsList = [stampCloudApprovalArgs(rawArgs, { callerIsPerson, chatSessionId, viaAdeMcp, viaCli })];
   }
-  const result = await (callable as (...args: unknown[]) => unknown).apply(service, argsList);
+  const invoke = async () => await (callable as (...args: unknown[]) => unknown).apply(service, argsList);
+  const result = domain === "cloud"
+    ? await runWithExternalApprovalSignal(caller.signal, invoke)
+    : await invoke();
   return { domain, action, result, statusHints: {} };
 }

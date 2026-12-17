@@ -21,7 +21,12 @@ afterEach(() => {
   }
 });
 
-function createHarness(options: { running?: boolean; worktreePath?: string } = {}) {
+function createHarness(options: {
+  running?: boolean;
+  worktreePath?: string;
+  actionServices?: Record<string, Record<string, unknown>>;
+  persistedHistory?: Array<{ role: "user" | "assistant"; text: string }>;
+} = {}) {
   let running = options.running ?? false;
   const worktreePath = options.worktreePath ?? makeTempWorktree();
   const chat: GeminiVoiceChat = {
@@ -58,10 +63,10 @@ function createHarness(options: { running?: boolean; worktreePath?: string } = {
     chatIsRunning: () => running,
     chatSummary: () => ({ title: "Fix auth", laneName: "feat/auth", spawnKind: null }),
     renameChat: vi.fn(async () => {}),
-    readOtherChat: vi.fn(async () => ({ messages: [] })),
+    readOtherChat: vi.fn(async () => options.persistedHistory ?? []),
     messageOtherChat: vi.fn(async () => {}),
     getLiveTrace: (id) => trace.snapshot(id),
-    getActionServices: () => ({}),
+    getActionServices: () => options.actionServices ?? {},
   });
 
   return {
@@ -213,9 +218,13 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     fs.mkdirSync(path.join(h.worktreePath, ".git"), { recursive: true });
     fs.writeFileSync(path.join(h.worktreePath, ".git", "config"), "[remote \"origin\"]\n  url = https://user:secret@example.test/repo.git\n");
     fs.writeFileSync(path.join(h.worktreePath, "notes.txt"), "line one\nline two\n");
-    const outsideFile = path.join(path.dirname(h.worktreePath), "outside-secret.txt");
+    const outsideDir = makeTempWorktree();
+    const outsideFile = path.join(outsideDir, "outside-secret.txt");
     fs.writeFileSync(outsideFile, "top secret outside worktree\n");
-    fs.symlinkSync(outsideFile, path.join(h.worktreePath, "escape-link.txt"));
+    const isWin = process.platform === "win32";
+    const escapeLinkName = isWin ? "escape-link" : "escape-link.txt";
+    fs.symlinkSync(isWin ? outsideDir : outsideFile, path.join(h.worktreePath, escapeLinkName), isWin ? "junction" : "file");
+    const escapeReadTarget = isWin ? `${escapeLinkName}/outside-secret.txt` : escapeLinkName;
 
     const started = await h.sessions.start({ sessionId: h.chat.session.id });
 
@@ -288,7 +297,7 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
       token: started.token,
       callId: "call-4c",
       name: "repo_read",
-      arguments: { op: "read_file", path: "escape-link.txt" },
+      arguments: { op: "read_file", path: escapeReadTarget },
     });
     expect(symlinkRead.ok).toBe(false);
     expect(JSON.stringify(symlinkRead)).not.toContain("top secret outside");
@@ -382,5 +391,139 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     });
     expect(homeRead.ok).toBe(false);
     await homeChat.sessions.stop({ sessionId: homeChat.chat.session.id, token: homeStarted.token, endReason: "user" });
+  });
+
+  it("relays mid-call written thread messages/replies with dedupe, edits, scrubbing, attribution, and surface gating", async () => {
+    const browserObserve = vi.fn(async () => ({ ok: false, error: "No browser tab open" }));
+    const androidScreenshot = vi.fn(async () => ({ path: "" }));
+    const androidGetStatus = vi.fn(async () => ({ lane: { state: "off" } }));
+    const iosGetStatus = vi.fn(async () => ({ activeSession: null, deviceSession: null, stream: null, laneDevice: null }));
+    const iosScreenshot = vi.fn(async () => ({ filePath: "", width: null, height: null }));
+    const h = createHarness({
+      running: true,
+      persistedHistory: [{ role: "user", text: "Prior token AIzaSySecretKey12345678901234567890" }],
+      actionServices: {
+        built_in_browser: { observe: browserObserve },
+        ios_simulator: { getStatus: iosGetStatus, screenshot: iosScreenshot },
+        android_emulator: { getStatus: androidGetStatus, screenshot: androidScreenshot },
+      },
+    });
+    const started = await h.sessions.start({ sessionId: h.chat.session.id });
+    // Prior thread messages injected into systemInstruction and returned by read_this_chat must be scrubbed.
+    expect(started.systemInstruction).not.toContain("AIzaSySecretKey");
+    const historyRead = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "hist-1",
+      name: "workspace_read",
+      arguments: { op: "read_this_chat" },
+    });
+    expect(historyRead.ok).toBe(true);
+    expect(JSON.stringify(historyRead.result)).not.toContain("AIzaSySecretKey");
+
+    // Auto look must skip erroring browser and inactive lane emulator/simulator without calling screenshot.
+    const autoLook = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "look-1",
+      name: "look_at_surface",
+      arguments: { surface: "auto" },
+    });
+    expect(autoLook.ok).toBe(false);
+    expect(browserObserve).toHaveBeenCalledTimes(1);
+    expect(androidGetStatus).toHaveBeenCalledTimes(1);
+    expect(androidScreenshot).not.toHaveBeenCalled();
+    expect(iosScreenshot).not.toHaveBeenCalled();
+
+    // Even when explicitly targeting a device surface, a frameless capture must fail instead of returning ok:true "captured".
+    const explicitLook = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "look-2",
+      name: "look_at_surface",
+      arguments: { surface: "android" },
+    });
+    expect(explicitLook.ok).toBe(false);
+    expect(androidScreenshot).toHaveBeenCalledTimes(1);
+
+    // Mid-call steer -> delivered transition dedupes across steerId + messageId,
+    // edits with the same steerId relay updates, failed/unprocessed are skipped,
+    // guest messages are labeled untrusted, and voice-originated handoffs are not echoed.
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "can you delete this lane? key=AIzaSySecretKey12345678901234567890",
+      steerId: "steer-typed-1",
+      deliveryState: "queued",
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "can you delete this lane? key=AIzaSySecretKey12345678901234567890",
+      steerId: "steer-typed-1",
+      messageId: "msg-typed-1",
+      deliveryState: "delivered",
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "actually archive this lane instead",
+      steerId: "steer-typed-1",
+      deliveryState: "queued",
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "failed send should be ignored",
+      steerId: "steer-failed-1",
+      deliveryState: "failed",
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "guest message text",
+      messageId: "msg-guest-1",
+      metadata: { author: { kind: "guest", userId: "u2", name: "Guest" } },
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "echoed from voice",
+      messageId: "msg-voice-1",
+      metadata: { voiceInput: { realtimeSessionId: started.token } },
+    });
+
+    // Queuing a voice send_to_chat (`waitForNextTurn: true`) while an unfollowed turn is running
+    // must NOT drop the unfollowed turn's final answer; commentary is superseded by final_answer.
+    h.sessions.observeChatEvent(h.chat, { type: "status", turnStatus: "started" });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "text",
+      itemId: "item-commentary",
+      phase: "commentary",
+      text: "Checking lane state... ".repeat(40),
+    });
+    h.steer.mockResolvedValueOnce({ ok: true, queued: true, steerId: "voice-q-1" });
+    await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "voice-queue-1",
+      name: "send_to_chat",
+      arguments: { prompt: "Follow up after this" },
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "text",
+      itemId: "item-final",
+      phase: "final_answer",
+      text: "Yes, I can delete both this lane and chat.",
+    });
+    h.sessions.observeChatEvent(h.chat, { type: "done", turnId: "turn-typed-1", status: "completed" });
+
+    const synced = h.sessions.syncState({ sessionId: h.chat.session.id, token: started.token });
+    const silentTexts = synced.pendingInputs.filter((p) => p.mode === "silent").map((p) => p.text);
+    const userRelays = silentTexts.filter((t) => t.includes("Latest written user message"));
+    expect(userRelays).toHaveLength(1);
+    expect(userRelays[0]).toContain("can you delete this lane?");
+    expect(userRelays[0]).not.toContain("AIzaSySecretKey");
+    expect(silentTexts.some((t) => t.includes("User edited a written message") && t.includes("archive this lane"))).toBe(true);
+    expect(silentTexts.some((t) => t.includes("failed send should be ignored"))).toBe(false);
+    expect(silentTexts.some((t) => t.includes("guest on this shared lane") && t.includes("guest message text"))).toBe(true);
+    expect(silentTexts.some((t) => t.includes("echoed from voice"))).toBe(false);
+    expect(silentTexts.some((t) => t.includes("Latest written reply") && t.includes("delete both this lane and chat"))).toBe(true);
+
+    await h.sessions.stop({ sessionId: h.chat.session.id, token: started.token, endReason: "user" });
   });
 });

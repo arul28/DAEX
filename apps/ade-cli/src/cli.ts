@@ -6033,17 +6033,13 @@ ${ASC_HELP}`,
   Outside agents (${BRAND.NAME} MCP) may start ${BRAND.CLOUD_NAME} work on paid plans only.
 
   Asks first: create, resize, update, copy, move, delete,
-  raising the limits, a new lane (--machine cloud). The card shows in your chat and gives up
-  after 5 minutes. In a full-auto chat or an automation ${BRAND.NAME} answers it with
-  the person's limits (balanced: 3 new machines a day, up to 4x16), and says
-  no to deleting a machine that chat didn't make. create, copy and move are
-  the exception: an agent's always shows the card, also in a full-auto chat,
-  and with nobody to ask (an automation, ${BRAND.NAME} MCP) the answer is no. They work
-  from any of your signed-in machines; without a ${BRAND.NAME} window there, your chat
-  gets a link to approve the new machine joining your account.
-  From a terminal with no ${BRAND.NAME} chat, what asks first is refused: ${BRAND.NAME} can't
-  tell a person there from an agent. Start a lane in the ${BRAND.NAME} app (Run on:
-  ${BRAND.CLOUD_NAME}) or ask for it in a ${BRAND.NAME} chat.
+  raising the limits, a new lane (--machine cloud). In a ${BRAND.NAME} chat the card shows in
+  that chat and gives up after 5 minutes. From a terminal with no ${BRAND.NAME} chat or over
+  ${BRAND.NAME} MCP, ${BRAND.NAME} applies the account's agent limits (including allowMacStart
+  when unattendedSpend is on); whenever a person's yes is required (above limits, unattendedSpend
+  off, Mac without allowMacStart, resize, delete, create/copy/move), ${BRAND.NAME} opens a
+  native approval card in the ${BRAND.NAME} desktop app and sends an actionable push to your
+  signed-in phones, waiting up to 5 minutes for your answer.
   To move one chat and its lane to another computer: daex chat move.
 `,
   "mcp servers": `${ADE_BANNER}
@@ -38062,6 +38058,115 @@ async function runServe(
           headlessProjectLogger.warn("cloud.join_approval_push_failed", { error: error instanceof Error ? error.message : String(error) });
         });
       });
+      // Machine-level fallback hook for out-of-chat DAEX Cloud approval cards
+      // when no project scope is open yet (e.g. `daex cloud wake` while desktop
+      // is on Home/Settings). When a project scope is active, its hook runs
+      // first (registered later) and handles the attached bridge directly.
+      void Promise.all([
+        import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker"),
+        import("./services/builtInBrowser/cloudDesktopBridgeClient"),
+        import("./services/push/pushPublisherService"),
+        import("./services/push/pushRegistrationStore"),
+        import("./services/push/pushRelayClient"),
+        import("./services/sync/deviceRegistryService"),
+        import("./services/sync/machineIdFile"),
+        import("./services/runtime/brainIdleMemory"),
+        import("../../desktop/src/shared/cloudExternalApproval"),
+      ]).then(([
+        { cloudExternalApprovalBroker },
+        { createCloudDesktopBridgeClient },
+        { getSharedPushPublisherService, resolvePushRelayStateFile },
+        { createPushRegistrationStore },
+        { createPushRelayClient },
+        { resolveDeviceDisplayName },
+        { readMachineIdFile },
+        { readBrainClientPresence },
+        { CLOUD_APPROVAL_NOTIFICATION_CATEGORY },
+      ]) => {
+        const pushStateFile = resolvePushRelayStateFile(layout.secretsDir);
+        const syncDeviceIdPath = path.join(layout.secretsDir, "sync-device-id");
+        // Initialize the shared publisher at machine scope so phone approvals
+        // work after a brain restart even when no project or Desktop is open.
+        const machinePushPublisher = getSharedPushPublisherService(pushStateFile, () => {
+          const store = createPushRegistrationStore({ filePath: pushStateFile, logger: headlessProjectLogger });
+          return {
+            logger: headlessProjectLogger,
+            store,
+            relayClient: createPushRelayClient({
+              store,
+              logger: headlessProjectLogger,
+              getAccountAccessToken: brainAccountAccessToken,
+              getAccountUserId: () => {
+                const status = brainAccountAuthService.getStatus();
+                return status.signedIn ? status.userId?.trim() || null : null;
+              },
+            }),
+            machineName: () => resolveDeviceDisplayName(),
+            getAccountOwnerId: () => {
+              const status = brainAccountAuthService.getStatus();
+              return status.signedIn ? status.userId?.trim() || null : null;
+            },
+            getAccountMachineIdentity: () => {
+              const { machineKey } = machineCloudRelayStore.getMachineIdentity();
+              return { machineKey, deviceId: readMachineIdFile(syncDeviceIdPath) };
+            },
+            activityRosterProvider,
+          };
+        });
+        machinePushPublisher.setActivityRosterProvider(activityRosterProvider);
+        void machinePushPublisher.start().catch((error: unknown) => {
+          headlessProjectLogger.warn("push.machine_start_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        let cachedBridgeSocket: string | null = null;
+        let cachedBridgeClient: ReturnType<typeof createCloudDesktopBridgeClient> | null = null;
+        const getMachineDesktopCloudClient = () => {
+          if (readBrainClientPresence().desktopClients <= 0) return null;
+          const socket = desktopBridgeSocketPath();
+          if (!socket) return null;
+          if (cachedBridgeClient && cachedBridgeSocket === socket) return cachedBridgeClient;
+          cachedBridgeClient?.dispose();
+          cachedBridgeSocket = socket;
+          cachedBridgeClient = createCloudDesktopBridgeClient({ socketPath: socket });
+          return cachedBridgeClient;
+        };
+        cloudExternalApprovalBroker.registerHooks({
+          isAvailable: () => {
+            if (readBrainClientPresence().desktopClients > 0 && Boolean(desktopBridgeSocketPath())) return true;
+            return machinePushPublisher.canDeliverActionableAlerts();
+          },
+          onChange: (pending) => {
+            const client = getMachineDesktopCloudClient();
+            if (!client) return;
+            void client.notifyExternalApprovals?.(pending)?.catch((error: unknown) => {
+              headlessProjectLogger.warn("cloud.external_approval_machine_bridge_notify_failed", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
+          onPush: (request) => {
+            if (!machinePushPublisher.canDeliverActionableAlerts()) return;
+            const machineKey = machineCloudRelayStore.getMachineIdentity().machineKey?.trim() || "";
+            const baseLink = `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/integrations.ade-cloud`;
+            const deepLink = machineKey ? `${baseLink}?machine=${encodeURIComponent(machineKey)}` : baseLink;
+            machinePushPublisher.handleSessionNotice({
+              sessionId: null,
+              dedupeKey: `cloud-approval:${request.id}`,
+              title: request.question,
+              body: request.body.slice(0, 220),
+              deepLink,
+              itemId: request.id,
+              category: CLOUD_APPROVAL_NOTIFICATION_CATEGORY,
+              collapseId: `cloud-approval:${request.id}`,
+            });
+          },
+        });
+      }).catch((error: unknown) => {
+        headlessProjectLogger.warn("cloud.external_approval_machine_hook_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
       const resumeTimer = setTimeout(() => {
         void (async () => {
           const { resumeCloudLaneLaunches } = await import("../../desktop/src/main/services/adeActions/registry");
@@ -39268,6 +39373,8 @@ async function runServe(
     cloudKeepAwake?.dispose();
     const { disposeCloudPhoneService } = await import("../../desktop/src/main/services/adeActions/registry");
     disposeCloudPhoneService();
+    const { cloudExternalApprovalBroker } = await import("../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker");
+    cloudExternalApprovalBroker.cancelAll();
     cloudMemoryGuard?.dispose();
     releaseAccountPublisherAuthoritySubscription?.();
     releaseAccountPublisherAuthoritySubscription = null;
