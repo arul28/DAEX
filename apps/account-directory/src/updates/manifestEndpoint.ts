@@ -187,11 +187,11 @@ export function ringLayerOffer(
 ): LayerOffer | null {
   if (resolution.kind !== "ring") return null;
   const { row } = resolution;
-  if (resolution.resolvedRing !== row.ring_name) return null;
-  if (row.ring_name !== resolution.requestedRing && row.ring_name !== DEFAULT_RING_NAME) return null;
+  const answeredByOwnOrDefaultPin = row.ring_name === resolution.requestedRing || row.ring_name === DEFAULT_RING_NAME;
+  if (resolution.resolvedRing !== row.ring_name || !answeredByOwnOrDefaultPin) return null;
   if (!ringTakesLayerOffers(row.track, row.ring_name)) return null;
-  const offer = parseStoredLayerOffer(resolution.row.layer_offer_json, () => {
-    const payload = { ring: resolution.row.ring_name, track: resolution.row.track, platform: resolution.row.platform };
+  const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
+    const payload = { ring: row.ring_name, track: row.track, platform: row.platform };
     reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
   });
   if (!offer) return null;

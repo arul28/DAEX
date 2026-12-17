@@ -78,9 +78,9 @@ export type LayerOfferChange = {
  * one platform, or every platform of the ring when `platform` is omitted.
  * `onlyIfAuto` limits the change to pins marked `auto_layer_offer`; `auto`
  * sets or clears that mark. Refuses `default` on `stable` (beta's default
- * ring takes offers). A layer offer rides
- * on a pin, so a ring with no pin for the platform is an error (except for
- * `onlyIfAuto`, which then changes nothing).
+ * ring takes offers). A layer offer rides on a pin, so a ring with no pin for
+ * the platform is an error (except for `onlyIfAuto`, which then changes
+ * nothing).
  */
 export async function setRingLayerOffer(
   db: D1Database,

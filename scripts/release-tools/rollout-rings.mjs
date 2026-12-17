@@ -38,8 +38,11 @@ const DEFAULT_REPO = "arul28/DAEX";
 // Mirrors Traffic Cop's rule (apps/account-directory/src/updates/types.ts):
 // beta's default ring takes fast layers; stable's waits until Stable graduates.
 const STABLE_DEFAULT_LAYER_OFFER_REFUSAL =
-  "Fast layers are not enabled for the stable default ring yet; only beta's default ring and named rings take layer offers.";
-const ringTakesLayerOffers = (track, ringName) => ringName !== "default" || track === "beta";
+  "Fast layers (layer offers and automatic ring sync) are not enabled for the stable default ring yet; only beta's default ring and named rings take them.";
+const ringTakesLayerOffers = (track, ringName) => {
+  const ring = String(ringName).trim().toLowerCase();
+  return ring !== "default" || String(track).trim().toLowerCase() === "beta";
+};
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 const GITHUB_FEED_FILES = [
@@ -108,15 +111,13 @@ Commands:
 
   set-layer-offer <stable|beta> <ring> <version> [--platform darwin|win32] [--auto] [--only-if-auto] [--repo owner/name] [--app daex]
       Offer the signed JS layers of GitHub tag v<version> to a ring's pin (beta 'default' too; never
-      stable 'default'). Downloads
-      layer-release.json and checks its Ed25519 signature against the baked keys first. --auto marks
-      the pin so the release pipeline (sync-auto-ring) moves it to each new release; --only-if-auto
-      changes only pins already marked.
+      stable 'default'). Downloads layer-release.json and checks its Ed25519 signature against the
+      baked keys first. --auto marks the pin so the release pipeline (sync-auto-ring) moves it to each
+      new release; --only-if-auto changes only pins already marked.
 
   sync-auto-ring <stable|beta> <ring> <version> [--repo owner/name] [--app daex]
       What the release pipeline runs. If the ring (beta 'default' too; never stable 'default') has a
-      pin marked --auto, moves it to
-      GitHub tag v<version> in one step: its full-update pins (*, Linux, and darwin/win32 pins marked auto)
+      pin marked --auto, moves it to GitHub tag v<version> in one step: its full-update pins (*, Linux, and darwin/win32 pins marked auto)
       and its automatic layer offer. Never moves a pin to an older version. Against a server without this
       route it falls back to set-layer-offer --only-if-auto.
 

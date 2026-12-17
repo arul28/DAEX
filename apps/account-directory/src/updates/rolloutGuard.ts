@@ -11,8 +11,9 @@
  * revokes it on the failing platform only (`revoked_releases`) with a
  * deterministic reason. Its ledger (`update_auto_brakes`) is written in the
  * same batch, so a revocation the owner removed is not written again unless
- * a new account fails. Promotion goes through `promoteRing`, which never
- * carries a layer offer to the target ring.
+ * a new account fails. Promotion goes through `promoteRing`, which carries
+ * a layer offer only onto target pins marked `auto_layer_offer` (never onto
+ * stable `default`).
  */
 
 import { compareUpdateVersions } from "../../../desktop/src/shared/updateVersions";
@@ -513,7 +514,7 @@ async function evaluateStage(
     toRing,
     version: promoted.targetVersion,
     healthy: result.healthy,
-    // Pins that took the source's fast-layer offer (target pins marked auto); `default` is always 0.
+    // Pins that took the source's fast-layer offer (target pins marked auto); stable `default` is always 0.
     layerOffers: promoted.promoted.filter((pin) => pin.hasLayerOffer).length,
   }));
   args.hooks?.onControlEvent?.(

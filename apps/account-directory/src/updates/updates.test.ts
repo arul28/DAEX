@@ -1500,7 +1500,7 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
     expect(h.rows("select max(auto_layer_offer) as auto from update_rings where ring_name = 'default'")).toEqual([{ auto: 0 }]);
   });
 
-  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards and never with a layer offer", async () => {
+  it("promotes founder -> friends -> default only when enabled, soaked, healthy and failure-free, never backwards, and an unmarked default pin gets no layer offer", async () => {
     const h = makeHarness();
     const OLD = "1.2.170-beta.1";
     const NEW = "1.2.171-beta.1";
@@ -1564,7 +1564,7 @@ describe("Traffic Cop health check-ins, auto-brake and staged auto-promotion", (
       { target_version: NEW, layer_offer_json: null },
     ]);
 
-    // friends -> default once five friends machines are healthy and six hours have passed; default never gets a layer offer.
+    // friends -> default once five friends machines are healthy and six hours have passed; an unmarked default pin gets no layer offer.
     for (const key of ["fr1", "fr2", "fr3", "fr4", "fr5"]) await checkIn(h, FRIEND, key, { track: "beta", version: NEW, platform: "win32", outcome: "healthy" });
     const second = await runUpdateRolloutCron(h.DB, NOW + 10 * HOUR + 3 * 60_000);
     expect(second.evaluated).toBe(1);

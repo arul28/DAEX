@@ -296,7 +296,9 @@ export function validatePinEntries(targetVersion: string, platforms: readonly Pi
  * writes it only onto a pin already marked `auto_layer_offer` — checked in the
  * write itself, so an owner who clears the mark mid-promotion wins — and
  * clears it elsewhere. `markAuto` marks the pin; otherwise an existing pin
- * keeps its mark and a new one starts unmarked.
+ * keeps its mark and a new one starts unmarked. `ifTargetAt` (an automatic
+ * promotion) updates an existing pin only if it still holds that version
+ * (`null`: there was no pin), so a pin another job moved meanwhile keeps it.
  */
 function ringPinStatement(
   db: D1Database,
@@ -311,9 +313,11 @@ function ringPinStatement(
     offer: LayerOffer | null;
     carry: "always" | "if_marked";
     markAuto: boolean;
+    ifTargetAt?: string | null;
     now: number;
   },
 ): D1PreparedStatement {
+  const guarded = pin.ifTargetAt !== undefined;
   const offerJson = pin.offer ? JSON.stringify(pin.offer) : null;
   const always = pin.carry === "always" ? 1 : 0;
   const mark = pin.markAuto ? 1 : null;
@@ -326,11 +330,13 @@ function ringPinStatement(
       manifest_json = excluded.manifest_json,
       layer_offer_json = case when ? = 1 or update_rings.auto_layer_offer = 1 then ? else null end,
       auto_layer_offer = coalesce(?, update_rings.auto_layer_offer),
-      updated_at = excluded.updated_at
+      updated_at = excluded.updated_at${guarded ? "\n    where update_rings.target_version = ?" : ""}
   `).bind(
     pin.appId, pin.track, pin.ringName, pin.platform, pin.targetVersion, pin.manifestYml, pin.manifestJson,
     always, offerJson, mark, pin.now,
     always, offerJson, mark,
+    // A pin that did not exist at the read never matches (a concurrent insert wins).
+    ...(guarded ? [pin.ifTargetAt ?? null] : []),
   );
 }
 
@@ -489,9 +495,13 @@ export async function promoteRing(
       message: `(${appId}, ${track}, ${fromRing}) no longer pins ${args.expectedVersion}.`,
     };
   }
+  // An automatic promotion writes each target pin only if it still holds the
+  // version read here: a pin the release pipeline moved meanwhile never goes back.
+  let targetAtRead: Map<string, string> | null = null;
   if (args.expectedVersion !== undefined) {
     const expected = args.expectedVersion;
     const targetRows = await readAllRingRows(db, appId, track, toRing);
+    targetAtRead = new Map(targetRows.map((row) => [row.platform, row.target_version]));
     const promotedPlatforms = new Set(selected.map((row) => row.platform));
     if (targetRows.some((row) => promotedPlatforms.has(row.platform) && compareUpdateVersions(row.target_version, expected) >= 0)) {
       return { ok: false, code: "target_changed", message: `(${appId}, ${track}, ${toRing}) is already at ${expected} or newer.` };
@@ -525,14 +535,16 @@ export async function promoteRing(
   }
 
   await db.batch(selected.map((row) => {
-    const offer = !targetTakesOffers ? null : parseStoredLayerOffer(row.layer_offer_json, () => {
+    const offer = targetTakesOffers ? parseStoredLayerOffer(row.layer_offer_json, () => {
       console.warn("updates.promote_unreadable_layer_offer", JSON.stringify({ track, fromRing, toRing, platform: row.platform }));
-    });
+    }) : null;
     return ringPinStatement(db, {
       appId, track, ringName: toRing, platform: row.platform, targetVersion: row.target_version,
       manifestYml: row.manifest_yml, manifestJson: row.manifest_json,
       offer, carry: args.includeLayerOffers ? "always" : "if_marked",
-      markAuto: Boolean(args.autoLayerOffer) && offer !== null, now,
+      markAuto: Boolean(args.autoLayerOffer) && offer !== null,
+      ...(targetAtRead ? { ifTargetAt: targetAtRead.get(row.platform) ?? null } : {}),
+      now,
     });
   }));
   return {
