@@ -4832,7 +4832,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     // beats an already running iPad, so a phone app never opens on a tablet.
     const owned = new Set(laneDevices.list().map((device) => device.udid));
     const free = devices.filter((device) => !owned.has(device.udid) && !looksLikeAdeDeviceName(device.name));
-    const ranked = [...(free.length > 0 ? free : devices)].sort((a, b) => {
+    const ranked = [...free].sort((a, b) => {
       const aIphone = /iphone/i.test(a.name) ? 1 : 0;
       const bIphone = /iphone/i.test(b.name) ? 1 : 0;
       if (aIphone !== bIphone) return bIphone - aIphone;
@@ -4843,7 +4843,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       return a.name.localeCompare(b.name);
     });
     const fallback = ranked[0];
-    if (!fallback) throw new Error("No available iOS Simulator devices were found.");
+    if (!fallback) {
+      throw markExpected(new Error(devices.length > 0
+        ? `Every simulator on this Mac belongs to a lane. Run \`${BRAND.CLI} apple start\` in a lane to make one for this app.`
+        : "No available iOS Simulator devices were found."), "environment");
+    }
     return fallback;
   };
 
@@ -6067,7 +6071,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       let preflightDevice: IosSimulatorDevice | null = null;
       let preflightTarget: ResolvedLaunchTarget | null = null;
       if (needsForceTakeover) {
-        preflightDevice = await resolveDevice(launchArgs.deviceUdid);
+        preflightDevice = await resolveDevice(launchArgs.deviceUdid, runtime);
         try {
           preflightTarget = await resolveLaunchTarget(launchArgs, preflightDevice.udid, projectRoot);
         } catch (error) {
@@ -6109,7 +6113,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         runtime.activeLaunchId = launchId;
       }
       emitLaunchProgress(launchId, "resolve-device", "running", "Finding installed simulator device...");
-      const device = preflightDevice ?? await resolveDevice(launchArgs.deviceUdid);
+      const device = preflightDevice ?? await resolveDevice(launchArgs.deviceUdid, runtime);
       /*
        * Ownership belongs to the DEVICE, not to a lane's bucket.
        *
