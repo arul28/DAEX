@@ -95,7 +95,7 @@ export const GEMINI_VOICE_TOOL_DECLARATIONS: readonly GeminiVoiceToolDeclaration
     type: "function",
     name: "workspace_read",
     description:
-      "Read-only DAEX workspace overview: read older messages from this chat thread (`read_this_chat`), list lanes, list active or waiting-on-you chats, read another chat's recent messages (`read_chat`), or search across workspace chats/PRs/files.",
+      "Read-only DAEX workspace overview: read the latest or older written messages in this chat thread (`read_this_chat`, including messages typed during this call), list lanes, list active or waiting-on-you chats, read another chat's recent messages (`read_chat`), or search across workspace chats/PRs/files.",
     parameters: {
       type: "object",
       properties: {
@@ -126,7 +126,7 @@ export const GEMINI_VOICE_TOOL_DECLARATIONS: readonly GeminiVoiceToolDeclaration
     type: "function",
     name: "look_at_surface",
     description:
-      "On-demand read-only visual look at an open surface in this lane (DAEX Browser, App Control, Android Emulator, or iOS Simulator). Captures a single fresh frame and UI/DOM summary without clicking or typing.",
+      "On-demand read-only visual look at an open app/preview surface in this lane (DAEX Browser, App Control, Android Emulator, or iOS Simulator). Captures a single fresh frame and UI/DOM summary without clicking or typing. Does NOT see DAEX Settings, the chat window, or the user's desktop — only call when the user asks about a preview/browser/simulator/app surface.",
     parameters: {
       type: "object",
       properties: {
@@ -200,7 +200,7 @@ export const GEMINI_VOICE_TOOL_DECLARATIONS: readonly GeminiVoiceToolDeclaration
     type: "function",
     name: "send_to_chat",
     description:
-      "Hand off code edits, file changes, shell/test runs, git commits/pushes, deep debugging, or Scout orchestration to the backing chat agent. Always include a concise `context` summary of any lookups you just ran.",
+      "Hand off ANY task the chat agent can perform via its full tools, terminal, or `daex` CLI — including code edits, file changes, shell/test runs, git commits/pushes, PR operations, DAEX workspace actions (creating, archiving, or deleting lanes or chats, secrets, cloud, Linear/Jira), deep debugging, or Scout orchestration. Never tell the user you lack a tool for an action; delegate it here. Include a concise `context` summary of any lookups you just ran.",
     parameters: {
       type: "object",
       properties: {

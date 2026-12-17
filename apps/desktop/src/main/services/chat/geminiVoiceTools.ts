@@ -27,7 +27,7 @@ export { GEMINI_VOICE_TOOL_DECLARATIONS } from "./geminiVoiceToolSchemas";
 
 const TOOL_TIMEOUT_MS = 12_000;
 const MAX_VIDEO_FRAME_RAW_BYTES = 44 * 1024;
-const MAX_PASSTHROUGH_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_PASSTHROUGH_IMAGE_BYTES = 6 * 1024 * 1024;
 const MAX_REPO_FILE_BYTES = 512 * 1024;
 const MAX_FILE_READ_LINES = 140;
 const MAX_SEARCH_MATCHES = 20;
@@ -695,18 +695,37 @@ async function handleLookAtSurface(
           includeDataUrl: true,
           includeDom: true,
         }) as Record<string, unknown> | null;
+        if (!obs || obs.ok === false) {
+          if (requested !== "auto") {
+            return wrap(false, "Look at browser", "not open", {
+              error: typeof obs?.error === "string" && obs.error.trim()
+                ? obs.error.trim()
+                : "No active DAEX Browser tab is open right now.",
+            });
+          }
+          continue;
+        }
         const frame = prepareFrameForVoice(await extractRawImage(obs));
-        const title = asString(obs?.title, 120) || asString(obs?.url, 120) || "DAEX Browser";
+        const textSummary = summarizeDomOrText(obs);
+        const title = asString(obs.title, 120) || asString(obs.url, 120);
+        if (!frame && !textSummary && !title) {
+          if (requested !== "auto") {
+            return wrap(false, "Look at browser", "no content", {
+              error: "DAEX Browser did not return a frame or page summary.",
+            });
+          }
+          continue;
+        }
         return wrap(
           true,
           "Looking at DAEX Browser",
-          title.slice(0, 48),
+          (title || "DAEX Browser").slice(0, 48),
           {
             surface: "browser",
-            url: obs?.url ?? null,
-            title: obs?.title ?? null,
+            url: obs.url ?? null,
+            title: obs.title ?? null,
             frameAttached: Boolean(frame),
-            textSummary: summarizeDomOrText(obs),
+            textSummary,
           },
           frame ? { videoFrame: { ...frame, surfaceLabel: "DAEX Browser" } } : undefined,
         );
@@ -718,46 +737,104 @@ async function handleLookAtSurface(
           includeDataUrl: true,
           includeDom: true,
         }) as Record<string, unknown> | null;
+        if (!obs || obs.ok === false) {
+          if (requested !== "auto") {
+            return wrap(false, "Look at App Control", "not open", {
+              error: typeof obs?.error === "string" && obs.error.trim()
+                ? obs.error.trim()
+                : "No active App Control session is open right now.",
+            });
+          }
+          continue;
+        }
         const frame = prepareFrameForVoice(await extractRawImage(obs));
+        const summary = summarizeDomOrText(obs);
+        if (!frame && !summary && !asString(obs.title, 120)) {
+          if (requested !== "auto") {
+            return wrap(false, "Look at App Control", "no content", {
+              error: "App Control did not return a frame or UI summary.",
+            });
+          }
+          continue;
+        }
         return wrap(
           true,
           "Looking at App Control",
           frame ? "frame sent" : "summary",
           {
             surface: "app_control",
-            title: obs?.title ?? null,
+            title: obs.title ?? null,
             frameAttached: Boolean(frame),
-            summary: summarizeDomOrText(obs),
+            summary,
           },
           frame ? { videoFrame: { ...frame, surfaceLabel: "App Control" } } : undefined,
         );
       }
       if (surface === "ios" && services?.ios_simulator && ctx.laneId) {
+        // In auto mode, only capture an iOS Simulator if this lane actually has
+        // an active simulator session — avoid screenshotting an unrelated booted
+        // simulator on the Mac when the user didn't open iOS in this lane.
+        if (requested === "auto" && typeof services.ios_simulator.getStatus === "function") {
+          const status = await callDomain(services, "ios_simulator", "getStatus", {
+            laneId: ctx.laneId,
+          }).catch(() => null) as { activeSession?: unknown; deviceSession?: unknown } | null;
+          if (!status?.activeSession && !status?.deviceSession) {
+            continue;
+          }
+        }
         const shot = await callDomain(services, "ios_simulator", "screenshot", {
           laneId: ctx.laneId,
           proof: false,
         }) as Record<string, unknown> | null;
-        const frame = prepareFrameForVoice(await extractRawImage(shot));
+        const frame = shot && shot.ok !== false ? prepareFrameForVoice(await extractRawImage(shot)) : null;
+        if (!frame) {
+          if (requested !== "auto") {
+            return wrap(false, "Look at iOS Simulator", "no frame", {
+              error: typeof shot?.error === "string" && shot.error.trim()
+                ? shot.error.trim()
+                : "No active iOS Simulator frame could be captured right now.",
+            });
+          }
+          continue;
+        }
         return wrap(
           true,
           "Looking at iOS Simulator",
-          frame ? "frame sent" : "captured",
-          { surface: "ios", frameAttached: Boolean(frame) },
-          frame ? { videoFrame: { ...frame, surfaceLabel: "iOS Simulator" } } : undefined,
+          "frame sent",
+          { surface: "ios", frameAttached: true },
+          { videoFrame: { ...frame, surfaceLabel: "iOS Simulator" } },
         );
       }
       if (surface === "android" && services?.android_emulator && ctx.laneId) {
+        if (requested === "auto" && typeof services.android_emulator.getStatus === "function") {
+          const status = await callDomain(services, "android_emulator", "getStatus", {
+            laneId: ctx.laneId,
+          }).catch(() => null) as { lane?: { state?: unknown } | null } | null;
+          if (status?.lane?.state !== "booted") {
+            continue;
+          }
+        }
         const shot = await callDomain(services, "android_emulator", "screenshot", {
           laneId: ctx.laneId,
           proof: false,
         }) as Record<string, unknown> | null;
-        const frame = prepareFrameForVoice(await extractRawImage(shot));
+        const frame = shot && shot.ok !== false ? prepareFrameForVoice(await extractRawImage(shot)) : null;
+        if (!frame) {
+          if (requested !== "auto") {
+            return wrap(false, "Look at Android Emulator", "no frame", {
+              error: typeof shot?.error === "string" && shot.error.trim()
+                ? shot.error.trim()
+                : "No active Android Emulator frame could be captured right now.",
+            });
+          }
+          continue;
+        }
         return wrap(
           true,
           "Looking at Android Emulator",
-          frame ? "frame sent" : "captured",
-          { surface: "android", frameAttached: Boolean(frame) },
-          frame ? { videoFrame: { ...frame, surfaceLabel: "Android Emulator" } } : undefined,
+          "frame sent",
+          { surface: "android", frameAttached: true },
+          { videoFrame: { ...frame, surfaceLabel: "Android Emulator" } },
         );
       }
     } catch {

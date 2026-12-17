@@ -21,7 +21,11 @@ afterEach(() => {
   }
 });
 
-function createHarness(options: { running?: boolean; worktreePath?: string } = {}) {
+function createHarness(options: {
+  running?: boolean;
+  worktreePath?: string;
+  actionServices?: Record<string, Record<string, unknown>>;
+} = {}) {
   let running = options.running ?? false;
   const worktreePath = options.worktreePath ?? makeTempWorktree();
   const chat: GeminiVoiceChat = {
@@ -61,7 +65,7 @@ function createHarness(options: { running?: boolean; worktreePath?: string } = {
     readOtherChat: vi.fn(async () => ({ messages: [] })),
     messageOtherChat: vi.fn(async () => {}),
     getLiveTrace: (id) => trace.snapshot(id),
-    getActionServices: () => ({}),
+    getActionServices: () => options.actionServices ?? {},
   });
 
   return {
@@ -382,5 +386,79 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
     });
     expect(homeRead.ok).toBe(false);
     await homeChat.sessions.stop({ sessionId: homeChat.chat.session.id, token: homeStarted.token, endReason: "user" });
+  });
+
+  it("relays mid-call written thread messages/replies silently with dedupe and skips inactive or frameless surfaces on auto look", async () => {
+    const browserObserve = vi.fn(async () => ({ ok: false, error: "No browser tab open" }));
+    const androidScreenshot = vi.fn(async () => ({ filePath: "", width: null, height: null }));
+    const androidGetStatus = vi.fn(async () => ({ lane: { state: "off" } }));
+    const iosGetStatus = vi.fn(async () => ({ activeSession: null, deviceSession: null }));
+    const iosScreenshot = vi.fn(async () => ({ filePath: "", width: null, height: null }));
+    const h = createHarness({
+      actionServices: {
+        built_in_browser: { observe: browserObserve },
+        ios_simulator: { getStatus: iosGetStatus, screenshot: iosScreenshot },
+        android_emulator: { getStatus: androidGetStatus, screenshot: androidScreenshot },
+      },
+    });
+    const started = await h.sessions.start({ sessionId: h.chat.session.id });
+
+    // Auto look must skip erroring browser and inactive lane emulator/simulator without calling screenshot.
+    const autoLook = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "look-1",
+      name: "look_at_surface",
+      arguments: { surface: "auto" },
+    });
+    expect(autoLook.ok).toBe(false);
+    expect(browserObserve).toHaveBeenCalledTimes(1);
+    expect(androidGetStatus).toHaveBeenCalledTimes(1);
+    expect(androidScreenshot).not.toHaveBeenCalled();
+    expect(iosScreenshot).not.toHaveBeenCalled();
+
+    // Even when explicitly targeting a device surface, a frameless capture must fail instead of returning ok:true "captured".
+    const explicitLook = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "look-2",
+      name: "look_at_surface",
+      arguments: { surface: "android" },
+    });
+    expect(explicitLook.ok).toBe(false);
+    expect(androidScreenshot).toHaveBeenCalledTimes(1);
+
+    // Mid-call written user messages relay silently (scrubbing secrets and deduping steer/message transitions),
+    // while voice-originated handoffs are not echoed back.
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "can you delete this lane? key=AIzaSySecretKey12345678901234567890",
+      messageId: "msg-typed-1",
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "can you delete this lane? key=AIzaSySecretKey12345678901234567890",
+      messageId: "msg-typed-1",
+    });
+    h.sessions.observeChatEvent(h.chat, {
+      type: "user_message",
+      text: "echoed from voice",
+      messageId: "msg-voice-1",
+      metadata: { voiceInput: { realtimeSessionId: started.token } },
+    });
+    h.sessions.observeChatEvent(h.chat, { type: "status", turnStatus: "started" });
+    h.sessions.observeChatEvent(h.chat, { type: "text", text: "Yes, I can delete both this lane and chat." });
+    h.sessions.observeChatEvent(h.chat, { type: "done", turnId: "turn-typed-1", status: "completed" });
+
+    const synced = h.sessions.syncState({ sessionId: h.chat.session.id, token: started.token });
+    const silentTexts = synced.pendingInputs.filter((p) => p.mode === "silent").map((p) => p.text);
+    const userRelays = silentTexts.filter((t) => t.includes("Latest written user message"));
+    expect(userRelays).toHaveLength(1);
+    expect(userRelays[0]).toContain("can you delete this lane?");
+    expect(userRelays[0]).not.toContain("AIzaSySecretKey");
+    expect(silentTexts.some((t) => t.includes("echoed from voice"))).toBe(false);
+    expect(silentTexts.some((t) => t.includes("Latest written reply") && t.includes("delete both this lane and chat"))).toBe(true);
+
+    await h.sessions.stop({ sessionId: h.chat.session.id, token: started.token, endReason: "user" });
   });
 });

@@ -51,7 +51,7 @@ import {
   GEMINI_VOICE_TOOL_DECLARATIONS,
   type VoiceActionServicesMap,
 } from "./geminiVoiceTools";
-import type { VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
+import { scrubVoiceTraceText, type VoiceLiveTraceSnapshot } from "./voiceLiveTrace";
 
 const HISTORY_ENTRIES = 16;
 const HISTORY_ENTRY_CHARS = 900;
@@ -64,6 +64,9 @@ const ORPHAN_CHECK_MS = 5_000;
 const ENDED_RETENTION_MS = 60_000;
 const MAX_PENDING_INPUTS = 24;
 const MAX_LOOKUPS = 80;
+const MAX_SEEN_WRITTEN_KEYS = 128;
+const WRITTEN_TEXT_DEDUPE_MS = 2_000;
+const MAX_UNFOLLOWED_REPLY_CHARS = 1_200;
 
 /**
  * Scouts and personal chats sometimes use `os.homedir()` as their workspace
@@ -121,6 +124,12 @@ type GeminiVoiceSession = {
   transcript: Array<{ role: "user" | "assistant"; text: string }>;
   /** Transcript line sequence numbers already appended so retried sync/stop payloads are idempotent. */
   seenTranscriptSeqs: Set<number>;
+  /** Dedupe keys (`m:<messageId>` / `s:<steerId>`) for mid-call written thread messages already relayed silently. */
+  seenWrittenKeys: Set<string>;
+  /** Fallback dedupe when a mid-call `user_message` carries neither `messageId` nor `steerId`. */
+  lastWrittenUser: { text: string; at: number } | null;
+  /** Buffered assistant reply text for turns not started/followed by this voice call, relayed silently on `done`. */
+  unfollowedReplyText: string;
   lookups: AgentChatVoiceLookup[];
   handoffs: number;
   narration: VoiceNarrator;
@@ -385,6 +394,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       fallbackFrom: args.fallbackFrom ?? null,
       transcript: [],
       seenTranscriptSeqs: new Set<number>(),
+      seenWrittenKeys: new Set<string>(),
+      lastWrittenUser: null,
+      unfollowedReplyText: "",
       lookups: [],
       handoffs: 0,
       nextOutboundSeq: 1,
@@ -651,8 +663,58 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   const observeChatEvent = (chat: TChat, event: AgentChatEvent): void => {
     const session = sessions.get(chat.session.id);
     if (!session?.live || session.finished) return;
+    if (event.type === "user_message") {
+      // Skip our own voice-originated handoffs; relay messages typed directly
+      // into the thread mid-call silently so Voice always knows the latest written turn.
+      if (event.metadata?.voiceInput?.realtimeSessionId !== session.token) {
+        const written = (event.displayText ?? event.text ?? "").trim();
+        if (written) {
+          const dedupeKey = event.messageId
+            ? `m:${event.messageId}`
+            : event.steerId
+              ? `s:${event.steerId}`
+              : null;
+          let duplicate = false;
+          if (dedupeKey) {
+            if (session.seenWrittenKeys.has(dedupeKey)) {
+              duplicate = true;
+            } else {
+              session.seenWrittenKeys.add(dedupeKey);
+              if (session.seenWrittenKeys.size > MAX_SEEN_WRITTEN_KEYS) {
+                const oldest = session.seenWrittenKeys.values().next().value;
+                if (oldest !== undefined) session.seenWrittenKeys.delete(oldest);
+              }
+            }
+          } else {
+            const now = Date.now();
+            if (
+              session.lastWrittenUser
+              && session.lastWrittenUser.text === written
+              && now - session.lastWrittenUser.at < WRITTEN_TEXT_DEDUPE_MS
+            ) {
+              duplicate = true;
+            } else {
+              session.lastWrittenUser = { text: written, at: now };
+            }
+          }
+          if (!duplicate) {
+            const cleaned = scrubVoiceTraceText(written, 500);
+            if (cleaned) {
+              const isAutomated = Boolean(event.metadata?.scheduledWake || event.metadata?.hostContinuation);
+              pushOutbound(session, {
+                mode: "silent",
+                text: isAutomated
+                  ? `[THREAD] Latest automated message in this chat thread: ${cleaned}`
+                  : `[THREAD] Latest written user message in this chat thread: ${cleaned}`,
+              });
+            }
+          }
+        }
+      }
+    }
     if (event.type === "status" && event.turnStatus === "started") {
       session.waitingQueuedSteerId = null;
+      session.unfollowedReplyText = "";
     }
     if (event.type === "queue_reordered" && Array.isArray(event.steerIds)) {
       if (session.waitingQueuedSteerId) {
@@ -681,8 +743,26 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
         return;
       }
     }
+    const wasFollowing = session.narration.isFollowing();
+    if (wasFollowing) {
+      session.unfollowedReplyText = "";
+    } else if (event.type === "text" && typeof event.text === "string" && event.text) {
+      if (session.unfollowedReplyText.length < MAX_UNFOLLOWED_REPLY_CHARS) {
+        session.unfollowedReplyText += event.text.slice(0, MAX_UNFOLLOWED_REPLY_CHARS - session.unfollowedReplyText.length);
+      }
+    }
     session.narration.observeChatEvent(event);
     if (event.type === "done" || event.type === "error") {
+      if (!wasFollowing && event.type === "done" && session.unfollowedReplyText.trim()) {
+        const cleanedReply = scrubVoiceTraceText(session.unfollowedReplyText, 500);
+        if (cleanedReply) {
+          pushOutbound(session, {
+            mode: "silent",
+            text: `[THREAD] Latest written reply in this chat thread: ${cleanedReply}`,
+          });
+        }
+      }
+      session.unfollowedReplyText = "";
       if (!session.narration.isFollowing()) {
         advanceQueuedTurn(session);
       }
