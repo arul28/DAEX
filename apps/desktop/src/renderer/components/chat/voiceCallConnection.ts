@@ -80,6 +80,7 @@ export type VoiceUiPatch = {
 };
 
 export type VoiceConnection = {
+  callId: string;
   api: AgentChatApi;
   sessionId: string;
   machine: string;
@@ -181,6 +182,26 @@ export const retainedInWindowCalls = new Map<string, VoiceConnection>();
 export const retainedKey = (sessionId: string, machine: string) => `${sessionId}::${machine}`;
 
 const activeConnections = new Set<VoiceConnection>();
+/** Pending async startup attempts (mic acquired / minting / connecting) cancelled on sleep or pagehide. */
+const pendingStartupCancels = new Set<() => void>();
+
+export function registerPendingVoiceAttempt(cancel: () => void): () => void {
+  pendingStartupCancels.add(cancel);
+  return () => {
+    pendingStartupCancels.delete(cancel);
+  };
+}
+
+function cancelAllPendingAttempts(): void {
+  for (const cancel of [...pendingStartupCancels]) {
+    pendingStartupCancels.delete(cancel);
+    try {
+      cancel();
+    } catch {
+      // Best-effort cancellation during sleep/pagehide.
+    }
+  }
+}
 
 export function releaseMedia(media: VoiceMedia): void {
   if (media.kind === "daex") {
@@ -203,6 +224,34 @@ const ZERO_USAGE: GeminiVoiceUsageCounters = {
   outputTextTokens: 0,
 };
 
+function settleDaexUsageAndRevoke(
+  connection: VoiceConnection,
+  capturedMedia: GeminiMedia,
+  usage: GeminiVoiceUsageCounters,
+  durationSeconds: number,
+  endReason: AgentChatVoiceEndReason,
+): void {
+  void window.ade?.voice?.revokeToken({
+    interactionId: capturedMedia.interactionId,
+    authToken: capturedMedia.authToken,
+    source: capturedMedia.source,
+  }).catch(() => {});
+  void window.ade?.voice?.reportUsage({
+    source: capturedMedia.source,
+    engine: "daex",
+    callId: connection.callId,
+    interactionId: capturedMedia.interactionId,
+    fallbackFrom: connection.fallbackFrom,
+    endReason,
+    durationSeconds,
+    lookupCount: connection.lookupCount,
+    handoffCount: connection.handoffCount,
+    ...usage,
+    provider: connection.provider,
+    sessionId: connection.sessionId,
+  }).catch(() => {});
+}
+
 function settleAndStopCall(
   connection: VoiceConnection,
   capturedMedia: VoiceMedia | null,
@@ -210,6 +259,7 @@ function settleAndStopCall(
   notifyBrain: boolean,
   endReason: AgentChatVoiceEndReason = "user",
   error: string | null = null,
+  skipDaexUsage = false,
 ): void {
   const { api, pin, sessionId, token, engine } = connection;
   const durationSeconds = Math.max(0, Math.round((Date.now() - connection.startedAt) / 1000));
@@ -227,25 +277,8 @@ function settleAndStopCall(
         transcriptLines: trailing,
       }, chatPin)).catch((err: unknown) => logVoice("gemini stop failed", err));
     }
-    if (capturedMedia?.kind === "daex") {
-      void window.ade?.voice?.revokeToken({
-        interactionId: capturedMedia.interactionId,
-        authToken: capturedMedia.authToken,
-        source: capturedMedia.source,
-      }).catch(() => {});
-      void window.ade?.voice?.reportUsage({
-        source: capturedMedia.source,
-        engine: "daex",
-        interactionId: capturedMedia.interactionId,
-        fallbackFrom: connection.fallbackFrom,
-        endReason,
-        durationSeconds,
-        lookupCount: connection.lookupCount,
-        handoffCount: connection.handoffCount,
-        ...usage,
-        provider: connection.provider,
-        sessionId,
-      }).catch(() => {});
+    if (!skipDaexUsage && capturedMedia?.kind === "daex") {
+      settleDaexUsageAndRevoke(connection, capturedMedia, usage, durationSeconds, endReason);
     }
     return;
   }
@@ -257,6 +290,7 @@ function settleAndStopCall(
   void window.ade?.voice?.reportUsage({
     source: "byo",
     engine: "codex",
+    callId: connection.callId,
     fallbackFrom: connection.fallbackFrom,
     endReason,
     durationSeconds,
@@ -274,6 +308,7 @@ export function closeConnection(
   endReason: AgentChatVoiceEndReason = "user",
   error: string | null = null,
   playCue = false,
+  syncOnly = false,
 ): void {
   if (connection.closed) return;
   connection.closed = true;
@@ -289,11 +324,11 @@ export function closeConnection(
   connection.stopLoops?.();
   connection.stopLoops = undefined;
 
-  // Snapshot media, usage, and remote flag BEFORE releasing/clearing so
+  // Snapshot media, duration, and remote flag BEFORE releasing/clearing so
   // revokeToken and reportUsage always receive real DAEX session details
   // and transferred calls never double-stop.
   const capturedMedia = connection.media;
-  const capturedUsage = capturedMedia?.kind === "daex" ? capturedMedia.handle.getUsage() : null;
+  const durationSeconds = Math.max(0, Math.round((Date.now() - connection.startedAt) / 1000));
   const wasMuted = capturedMedia?.kind === "daex"
     ? capturedMedia.handle.isMuted()
     : capturedMedia
@@ -305,9 +340,25 @@ export function closeConnection(
     playVoiceCue("disconnect", { enabled: connection.soundCues, muted: wasMuted });
   }
 
+  const deferDaexSettlement = Boolean(!hadRemote && !syncOnly && capturedMedia?.kind === "daex");
   if (capturedMedia) {
-    releaseMedia(capturedMedia);
     connection.media = null;
+    if (deferDaexSettlement && capturedMedia.kind === "daex") {
+      // Wait briefly (~400ms max) for `connection.complete()` to deliver final
+      // `interaction.completed` token counters before settling `/voice/usage`
+      // and revoking the ephemeral token. Mic tracks stop synchronously inside `close()`.
+      void capturedMedia.handle.close().catch(() => {}).finally(() => {
+        settleDaexUsageAndRevoke(
+          connection,
+          capturedMedia,
+          capturedMedia.handle.getUsage(),
+          durationSeconds,
+          endReason,
+        );
+      });
+    } else {
+      releaseMedia(capturedMedia);
+    }
   }
   if (connection.remote) {
     connection.remote.postMessage("stop");
@@ -317,7 +368,8 @@ export function closeConnection(
   // Always settle usage & revoke ephemeral tokens on desktop main when this
   // window owns the call (`!hadRemote`); `notifyHost` gates only the brain stop RPC.
   if (!hadRemote) {
-    settleAndStopCall(connection, capturedMedia, capturedUsage, notifyHost, endReason, error);
+    const capturedUsage = capturedMedia?.kind === "daex" ? capturedMedia.handle.getUsage() : null;
+    settleAndStopCall(connection, capturedMedia, capturedUsage, notifyHost, endReason, error, deferDaexSettlement);
   }
   const notifyUi = connection.onUiUpdate;
   connection.onUiUpdate = undefined;
@@ -581,15 +633,17 @@ export function executeVoiceUiAction(
   }
 }
 
-// Single window-level lifecycle listeners: end active/parked calls on pagehide or OS sleep/lock.
+// Single window-level lifecycle listeners: end active, parked, and connecting calls on pagehide or OS sleep/lock.
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
+    cancelAllPendingAttempts();
     for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
-      closeConnection(conn, true, "user", null, false);
+      closeConnection(conn, true, "user", null, false, true);
     }
     retainedInWindowCalls.clear();
   });
   window.ade?.voice?.onSystemSuspend?.(() => {
+    cancelAllPendingAttempts();
     for (const conn of [...activeConnections, ...retainedInWindowCalls.values()]) {
       closeConnection(conn, true, "system_sleep", null, false);
     }

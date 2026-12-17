@@ -14,6 +14,7 @@ import type {
   VoiceSurfaceKind,
   VoiceUiAction,
 } from "../../../shared/types";
+import { ADE_DIR_NAME_PATTERN } from "../../../shared/adeDirNames";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { captureError } from "../../../shared/sentry/capture";
 import type { AdeActionDomain } from "../adeActions/domains";
@@ -31,9 +32,12 @@ const MAX_REPO_FILE_BYTES = 512 * 1024;
 const MAX_FILE_READ_LINES = 140;
 const MAX_SEARCH_MATCHES = 20;
 
-const SECRET_FILE_BASENAME = /^(?:\.env(?:\..+)?|credentials(?:\..+)?|id_(?:rsa|ed25519|ecdsa|dsa)|\.npmrc|\.netrc|\.pypirc|\.git-credentials|auth\.json)$/i;
+const SECRET_FILE_BASENAME = /^(?:\.env(?:\..+)?|credentials(?:\..+)?|local\.secret\.yaml|id_(?:rsa|ed25519|ecdsa|dsa)|\.npmrc|\.netrc|\.pypirc|\.git-credentials|auth\.json)$/i;
 const SECRET_FILE_EXT = /\.(?:pem|p8|p12|pfx|key|jks|keystore|kdbx)$/i;
-const SECRET_SUBPATH = /(?:^|\/)(?:\.git\/config|\.git-credentials|\.ade\/secrets(?:\/|$)|\.aws\/credentials|\.docker\/config\.json|\.ssh(?:\/|$)|\.kube\/config)/i;
+const SECRET_SUBPATH = new RegExp(
+  `(?:^|/)(?:\\.git/config|\\.git-credentials|${ADE_DIR_NAME_PATTERN}/(?:secrets(?:/|$)|local\\.secret\\.yaml$)|\\.aws/credentials|\\.docker/config\\.json|\\.ssh(?:/|$)|\\.kube/config)`,
+  "i",
+);
 
 function isSecretFilePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, "/");
@@ -391,7 +395,11 @@ async function handleRepoRead(
     }
     const entries = await fs.promises.readdir(resolved, { withFileTypes: true });
     const visible = entries
-      .filter((e) => !e.name.startsWith(".git") && !isSecretFilePath(e.name))
+      .filter((e) => {
+        if (e.name.startsWith(".git")) return false;
+        const childRel = relFromRoot ? `${relFromRoot.replace(/\\/g, "/")}/${e.name}` : e.name;
+        return !isSecretFilePath(e.name) && !isSecretFilePath(childRel);
+      })
       .slice(0, 60)
       .map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
     return wrap(true, `list ${rel}`, `${visible.length} entries`, { path: rel, entries: visible });
@@ -418,7 +426,16 @@ async function handleRepoRead(
   const safeHits = hits
     .filter((h) => {
       const p = String((h as Record<string, unknown>)?.path ?? (h as Record<string, unknown>)?.filePath ?? "");
-      return !isSecretFilePath(p);
+      if (!p || isSecretFilePath(p)) return false;
+      try {
+        const resolvedHit = resolvePathWithinRoot(root, p, { allowMissing: false });
+        const relHit = path.relative(resolvePathWithinRoot(root, ".", { allowMissing: false }), resolvedHit);
+        if (isSecretFilePath(relHit) || isSecretFilePath(resolvedHit)) return false;
+      } catch {
+        // Unresolved or external path: drop rather than leaking a secret target.
+        return false;
+      }
+      return true;
     })
     .slice(0, MAX_SEARCH_MATCHES)
     .map((h) => {
@@ -672,6 +689,8 @@ async function handleLookAtSurface(
     try {
       if (surface === "browser" && services?.built_in_browser) {
         const obs = await callDomain(services, "built_in_browser", "observe", {
+          chatSessionId: ctx.sessionId,
+          ...(ctx.laneId ? { laneId: ctx.laneId } : {}),
           includeScreenshot: true,
           includeDataUrl: true,
           includeDom: true,

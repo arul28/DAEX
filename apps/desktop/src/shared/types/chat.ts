@@ -8259,7 +8259,10 @@ export type DaexVoiceMintSessionResult =
 export type DaexVoiceUsageReportArgs = {
   source: "daex" | "byo";
   engine: "daex" | "codex";
+  callId?: string;
   interactionId?: string;
+  /** True when settling a pre-live aborted mint (releases spend reservation without emitting an ended-call analytics event). */
+  skipAnalytics?: boolean;
   fallbackFrom?: "daex" | "codex" | null;
   endReason?: AgentChatVoiceEndReason | null;
   durationSeconds: number;

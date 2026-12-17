@@ -281,6 +281,14 @@ export async function connectGeminiVoiceWebRTC(args: {
   let loopEnded = false;
   let resourcesCleaned = false;
   let notifiedClosed = false;
+  let resolveTerminal: (() => void) | null = null;
+  const terminalPromise = new Promise<void>((resolve) => {
+    resolveTerminal = resolve;
+  });
+  const markTerminal = () => {
+    resolveTerminal?.();
+    resolveTerminal = null;
+  };
   const captions: AgentChatCodexRealtimeCaption[] = [];
   const transcriptRoles = new Map<string, "user" | "assistant">();
   const transcriptBuffers = new Map<string, string>();
@@ -488,17 +496,26 @@ export async function connectGeminiVoiceWebRTC(args: {
         if (shouldReconnect && reconnectCount < 4) {
           reconnectCount += 1;
           const prevTransport = transport;
+          // Close the previous transport BEFORE connecting its replacement so
+          // closing the old peer cannot clear `audio.srcObject` after the new
+          // peer attaches its remote stream.
+          try { prevTransport.close(); } catch { /* ignore */ }
+          if (loopEnded || resourcesCleaned) break;
           const nextTransport = makeTransport();
           const nextConn = await ai.interactions.connect(args.interactionId, { transport: nextTransport });
-          try { prevTransport.close(); } catch { /* ignore */ }
           if (loopEnded || resourcesCleaned) {
-            nextTransport.close();
+            try { nextTransport.close(); } catch { /* ignore */ }
             break;
           }
           transport = nextTransport;
           connection = nextConn;
           transport.setAudioEnabled(!muted);
-          attachRemoteMeter(transport.remoteMediaStream as MediaStream | undefined);
+          const remoteStream = transport.remoteMediaStream as MediaStream | undefined;
+          if (remoteStream && audio.srcObject !== remoteStream) {
+            audio.srcObject = remoteStream;
+            void audio.play().catch(() => {});
+          }
+          attachRemoteMeter(remoteStream);
           continue;
         }
         break;
@@ -518,6 +535,7 @@ export async function connectGeminiVoiceWebRTC(args: {
         notifyClosedOnce(error instanceof Error ? error.message : "Lost connection to DAEX Voice.");
       }
     } finally {
+      markTerminal();
       cleanupResources();
     }
   })();
@@ -546,13 +564,25 @@ export async function connectGeminiVoiceWebRTC(args: {
     sendVideoFrame: sendCompressedFrame,
     getUsage: () => ({ ...usage }),
     close: async () => {
-      loopEnded = true;
       notifiedClosed = true;
-      try {
-        await connection.complete();
-      } catch {
-        // Ignore if already closed.
+      // Stop microphone & audio output immediately on hangup while keeping the
+      // data channel open briefly (~400ms max) to absorb `interaction.completed`
+      // final token counters from `connection.complete()`.
+      args.stream.getTracks().forEach((track) => track.stop());
+      audio.pause();
+      if (!loopEnded && !resourcesCleaned) {
+        try {
+          await connection.complete();
+        } catch {
+          // Ignore if already closed.
+        }
+        await Promise.race([
+          terminalPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 400)),
+        ]);
       }
+      loopEnded = true;
+      markTerminal();
       cleanupResources();
     },
   };

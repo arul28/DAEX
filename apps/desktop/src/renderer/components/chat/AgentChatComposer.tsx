@@ -4003,18 +4003,21 @@ function AgentChatComposerImpl({
     () => (resolveModelDescriptorWithRuntimeCatalog(modelId, modelCatalogScopeKey) ?? getModelById(modelId))?.family,
     [modelCatalogScopeKey, modelId],
   );
-  const codexVoiceOffered = Boolean(
+  const voiceHostEligible = Boolean(
     sessionId
     && voicePin
     && (projectChatPane || (chatPaneScope?.kind === "bot" && !chatPaneScope.resting))
     && !isWebClientMode()
-    && codexVoicePreferences.enabled
-    && (daexVoiceReady || codexAuth === "ok")
     && !parallelChatMode
     && layoutVariant !== "grid-tile",
   );
+  const codexVoiceOffered = Boolean(
+    voiceHostEligible
+    && codexVoicePreferences.enabled
+    && (daexVoiceReady || codexAuth === "ok"),
+  );
   const codexVoice = useCodexVoice({
-    sessionId: codexVoiceOffered ? sessionId ?? null : null,
+    sessionId: voiceHostEligible ? sessionId ?? null : null,
     laneId: sessionLaneId,
     provider: voiceChatProvider,
     runtimePin: chatRuntimePin,
@@ -9819,7 +9822,7 @@ function AgentChatComposerImpl({
       />
 
       {/* Codex voice: talk with this chat. */}
-      {codexVoiceOffered ? <CodexVoiceButton voice={codexVoice} /> : null}
+      {(codexVoiceOffered || codexVoice.phase !== "idle") ? <CodexVoiceButton voice={codexVoice} /> : null}
 
       {/* Voice dictation — paired just left of the send control. */}
       {voiceInputEnabled && !composerInputLocked && !parallelChatMode ? (

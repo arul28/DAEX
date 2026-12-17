@@ -169,7 +169,42 @@ describe("DAEX Gemini Live 1 voice sessions", () => {
 
     const started = await h.sessions.start({ sessionId: h.chat.session.id });
 
-    // Refuse .env, .pem, .git/config, and symlinks pointing outside the worktree.
+    // Refuse .env, .pem, .git/config, .daex/secrets, local.secret.yaml, and symlinks pointing outside the worktree.
+    fs.mkdirSync(path.join(h.worktreePath, ".daex", "secrets"), { recursive: true });
+    fs.writeFileSync(path.join(h.worktreePath, ".daex", "local.secret.yaml"), "webhook: top-secret-yaml\n");
+    fs.writeFileSync(path.join(h.worktreePath, ".daex", "secrets", "api.txt"), "top-secret-file\n");
+
+    const daexSecretYaml = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-3-yaml",
+      name: "repo_read",
+      arguments: { op: "read_file", path: ".daex/local.secret.yaml" },
+    });
+    expect(daexSecretYaml.ok).toBe(false);
+    expect(JSON.stringify(daexSecretYaml)).not.toContain("top-secret-yaml");
+
+    const daexSecretsDir = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-3-dir",
+      name: "repo_read",
+      arguments: { op: "read_file", path: ".daex/secrets/api.txt" },
+    });
+    expect(daexSecretsDir.ok).toBe(false);
+
+    const daexList = await h.sessions.executeTool({
+      sessionId: h.chat.session.id,
+      token: started.token,
+      callId: "call-3-list",
+      name: "repo_read",
+      arguments: { op: "list_files", path: ".daex" },
+    });
+    expect(daexList.ok).toBe(true);
+    const daexEntries = (daexList.result as { entries?: string[] }).entries ?? [];
+    expect(daexEntries).not.toContain("local.secret.yaml");
+    expect(daexEntries).not.toContain("secrets/");
+
     const envRead = await h.sessions.executeTool({
       sessionId: h.chat.session.id,
       token: started.token,

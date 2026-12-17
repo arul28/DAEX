@@ -33698,7 +33698,14 @@ export function createAgentChatService(args: {
     projectRoot: args.projectRoot,
     ensureChat: (sessionId) => ensureManagedSession(sessionId),
     emitChatEvent: (managed, event) => emitChatEvent(managed, event),
-    sendMessage: (sendArgs) => sendMessage(sendArgs, { routeActiveToSteer: true }),
+    sendMessage: async (sendArgs) => {
+      const managed = ensureManagedSession(sendArgs.sessionId);
+      const beforeAccepted = managed.acceptedSends ?? 0;
+      const res = await sendMessage(sendArgs, { routeActiveToSteer: true });
+      if (res && typeof res === "object") return res;
+      const accepted = (managed.acceptedSends ?? 0) > beforeAccepted;
+      return accepted ? { ok: true, dispatched: true } : { ok: false, dispatched: false, reason: "refused" };
+    },
     steer: (steerArgs) => steer(steerArgs),
     interrupt: (interruptArgs) => stopRequestedOrCliInterrupt({
       ...interruptArgs,

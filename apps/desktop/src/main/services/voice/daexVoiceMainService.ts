@@ -10,6 +10,7 @@
 // interaction-scoped `auth_tokens/...` token for direct WebRTC to Google.
 // ---------------------------------------------------------------------------
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseTrustedAccountDirectoryBaseUrl } from "../../../shared/accountDirectory";
@@ -50,6 +51,10 @@ const BYO_PROVIDER = "google";
 const BYO_CREDENTIAL_ID = "daex-voice";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com";
 const HTTP_TIMEOUT_MS = 15_000;
+// Managed `/voice/session` makes two sequential 15s upstream calls to Google
+// plus D1 admission/ownership writes, so give it headroom above 2x15s.
+const MANAGED_MINT_TIMEOUT_MS = 35_000;
+const USAGE_REPORT_RETRY_DELAYS_MS = [500, 1_500] as const;
 const STATUS_CACHE_TTL_MS = 30_000;
 
 export type DaexVoiceMainDeps = {
@@ -470,7 +475,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
           voice: args.voice,
           language: args.language,
         }),
-        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        signal: AbortSignal.timeout(MANAGED_MINT_TIMEOUT_MS),
       });
       const body = await response.json().catch(() => null) as Record<string, unknown> | null;
       if (!response.ok) {
@@ -635,53 +640,73 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
   };
 
   const reportUsage = async (args: DaexVoiceUsageReportArgs): Promise<void> => {
-    captureFeatureUsedAnalytics({
-      analytics: deps.analytics,
-      surface: "desktop",
-      feature: "chat",
-      action: "voice_conversation_ended",
-      outcome: args.endReason === "error" ? "failed" : "completed",
-      provider: args.provider,
-      sessionId: args.sessionId,
-      extraProperties: {
-        mode: args.engine === "daex" ? (args.source === "byo" ? "daex_voice_byo" : "daex_voice") : "codex_voice",
-        ...(args.endReason ? { reason: args.endReason } : {}),
-        ...(args.fallbackFrom ? { cause: `fallback_from_${args.fallbackFrom}` } : {}),
-        duration_ms: Math.max(0, Math.round(args.durationSeconds * 1000)),
-        call_count: Math.max(0, Math.floor(args.lookupCount)),
-        interaction_count: Math.max(0, Math.floor(args.handoffCount)),
-        input_token_count: Math.max(0, Math.floor(args.inputAudioTokens + args.inputVideoTokens + args.inputTextTokens + args.cachedInputTokens)),
-        output_token_count: Math.max(0, Math.floor(args.outputAudioTokens + args.outputTextTokens)),
-      },
-    });
+    if (!args.skipAnalytics) {
+      const callDedupeId = args.interactionId?.trim() || args.callId?.trim() || randomUUID();
+      captureFeatureUsedAnalytics({
+        analytics: deps.analytics,
+        surface: "desktop",
+        feature: "chat",
+        action: "voice_conversation_ended",
+        outcome: args.endReason === "error" ? "failed" : "completed",
+        provider: args.provider,
+        sessionId: args.sessionId,
+        dedupeSuffix: callDedupeId,
+        extraProperties: {
+          mode: args.engine === "daex" ? (args.source === "byo" ? "daex_voice_byo" : "daex_voice") : "codex_voice",
+          ...(args.endReason ? { reason: args.endReason } : {}),
+          ...(args.fallbackFrom ? { cause: `fallback_from_${args.fallbackFrom}` } : {}),
+          duration_ms: Math.max(0, Math.round(args.durationSeconds * 1000)),
+          call_count: Math.max(0, Math.floor(args.lookupCount)),
+          interaction_count: Math.max(0, Math.floor(args.handoffCount)),
+          input_token_count: Math.max(0, Math.floor(args.inputAudioTokens + args.inputVideoTokens + args.inputTextTokens + args.cachedInputTokens)),
+          output_token_count: Math.max(0, Math.floor(args.outputAudioTokens + args.outputTextTokens)),
+        },
+      });
+    }
 
     if (args.source !== "daex" || !args.interactionId || !SAFE_VOICE_INTERACTION_ID.test(args.interactionId)) return;
     const base = directoryBase();
     const headers = await authHeaders();
     if (!base || !headers) return;
-    try {
-      const response = await fetchFn(`${base}/voice/usage`, {
-        method: "POST",
-        headers: { ...headers, "content-type": "application/json" },
-        body: JSON.stringify({
-          interactionId: args.interactionId,
-          durationSeconds: args.durationSeconds,
-          inputAudioTokens: args.inputAudioTokens,
-          inputVideoTokens: args.inputVideoTokens,
-          inputTextTokens: args.inputTextTokens,
-          cachedInputTokens: args.cachedInputTokens,
-          outputAudioTokens: args.outputAudioTokens,
-          outputTextTokens: args.outputTextTokens,
-        }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) {
-        deps.logger.warn("daex_voice.usage_report_http_failed", { status: response.status });
+    const payload = JSON.stringify({
+      interactionId: args.interactionId,
+      durationSeconds: args.durationSeconds,
+      inputAudioTokens: args.inputAudioTokens,
+      inputVideoTokens: args.inputVideoTokens,
+      inputTextTokens: args.inputTextTokens,
+      cachedInputTokens: args.cachedInputTokens,
+      outputAudioTokens: args.outputAudioTokens,
+      outputTextTokens: args.outputTextTokens,
+    });
+    const maxAttempts = USAGE_REPORT_RETRY_DELAYS_MS.length + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let retryable = false;
+      try {
+        const response = await fetchFn(`${base}/voice/usage`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: payload,
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (response.ok) return;
+        retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+        if (!retryable || attempt === maxAttempts - 1) {
+          deps.logger.warn("daex_voice.usage_report_http_failed", { status: response.status, attempt: attempt + 1 });
+          return;
+        }
+      } catch (error) {
+        retryable = true;
+        if (attempt === maxAttempts - 1) {
+          deps.logger.warn("daex_voice.usage_report_failed", {
+            error: error instanceof Error ? error.message : String(error),
+            attempt: attempt + 1,
+          });
+          return;
+        }
       }
-    } catch (error) {
-      deps.logger.warn("daex_voice.usage_report_failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      if (retryable && attempt < USAGE_REPORT_RETRY_DELAYS_MS.length) {
+        await new Promise((resolve) => setTimeout(resolve, USAGE_REPORT_RETRY_DELAYS_MS[attempt]));
+      }
     }
   };
 

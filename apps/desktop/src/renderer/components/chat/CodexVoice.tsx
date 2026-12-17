@@ -24,6 +24,7 @@ import {
   closeConnection,
   executeVoiceUiAction,
   logVoice,
+  registerPendingVoiceAttempt,
   releaseMedia,
   retainMediaAcrossWindows,
   retainedInWindowCalls,
@@ -126,6 +127,8 @@ export function useCodexVoice({
   const [browserSurfaceOpen, setBrowserSurfaceOpen] = useState(false);
 
   const connectionRef = useRef<VoiceConnection | null>(null);
+  const pendingStreamRef = useRef<MediaStream | null>(null);
+  const unregisterPendingRef = useRef<(() => void) | null>(null);
   const attemptRef = useRef(0);
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
@@ -162,6 +165,14 @@ export function useCodexVoice({
     setBrowserSurfaceOpen(false);
   }, []);
 
+  const stopPendingStream = useCallback(() => {
+    const stream = pendingStreamRef.current;
+    pendingStreamRef.current = null;
+    stream?.getTracks().forEach((track) => track.stop());
+    unregisterPendingRef.current?.();
+    unregisterPendingRef.current = null;
+  }, []);
+
   const teardown = useCallback((
     notifyHost: boolean,
     endReason: AgentChatVoiceEndReason = "user",
@@ -169,6 +180,7 @@ export function useCodexVoice({
     playCue = true,
   ) => {
     attemptRef.current += 1;
+    stopPendingStream();
     const connection = connectionRef.current;
     connectionRef.current = null;
     if (sessionId) retainedInWindowCalls.delete(retainedKey(sessionId, machine));
@@ -177,7 +189,7 @@ export function useCodexVoice({
       closeConnection(connection, notifyHost, endReason, error, playCue && phaseRef.current === "live");
     }
     resetUiState();
-  }, [machine, resetUiState, sessionId]);
+  }, [machine, resetUiState, sessionId, stopPendingStream]);
 
   const attachConnectionUi = useCallback((conn: VoiceConnection) => {
     conn.onUiAction = (action) => executeVoiceUiAction(action, {
@@ -244,6 +256,7 @@ export function useCodexVoice({
       const conn = connectionRef.current;
       if (!conn) {
         attemptRef.current += 1;
+        stopPendingStream();
         return;
       }
       if (!conn.closed && conn.token && (conn.media || conn.remote)) {
@@ -256,7 +269,7 @@ export function useCodexVoice({
         teardownRef.current(true, "user", null, false);
       }
     };
-  }, [machine, resetUiState, sessionId]);
+  }, [machine, resetUiState, sessionId, stopPendingStream]);
 
   const detach = useCallback((): ExistingVoiceCall | null => {
     const connection = connectionRef.current;
@@ -294,13 +307,14 @@ export function useCodexVoice({
 
   const adopted = useRef<string | null>(null);
   useEffect(() => {
-    if (!canStart || !sessionId || !existingCall || adopted.current === existingCall.transferId || existingCall.sessionId !== sessionId || existingCall.machine !== machine) return;
+    if (!sessionId || !existingCall || adopted.current === existingCall.transferId || existingCall.sessionId !== sessionId || existingCall.machine !== machine) return;
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled || connectionRef.current) return;
       adopted.current = existingCall.transferId;
       const remote = new BroadcastChannel(existingCall.channel);
       const conn: VoiceConnection = {
+        callId: existingCall.transferId,
         api,
         sessionId,
         machine,
@@ -351,7 +365,7 @@ export function useCodexVoice({
       setPhase("live");
     });
     return () => { cancelled = true; };
-  }, [api, attachConnectionUi, canStart, existingCall, machine, sessionId]);
+  }, [api, attachConnectionUi, existingCall, machine, sessionId]);
 
   const startCodexEngine = useCallback(async (
     activeSessionId: string,
@@ -383,6 +397,7 @@ export function useCodexVoice({
     const media: CodexMedia = { kind: "codex", pc, stream, audio, audioContext, micAnalyser, speakerAnalyser: null };
     const now = Date.now();
     const connection: VoiceConnection = {
+      callId: crypto.randomUUID(),
       api,
       sessionId: activeSessionId,
       machine,
@@ -460,6 +475,10 @@ export function useCodexVoice({
       throw error;
     }
 
+    // Transfer microphone stream ownership from startup attempt to the live connection.
+    if (pendingStreamRef.current === stream) pendingStreamRef.current = null;
+    unregisterPendingRef.current?.();
+    unregisterPendingRef.current = null;
     const liveAt = Date.now();
     connection.startedAt = liveAt;
     connection.lastActivityAt = liveAt;
@@ -523,12 +542,35 @@ export function useCodexVoice({
       };
     }
 
-    const revokeMinted = () => {
+    const revokeMinted = (endReason: AgentChatVoiceEndReason = "user") => {
       void voiceBridge.revokeToken({
         interactionId: minted.interactionId,
         authToken: minted.authToken,
         source: minted.source,
       }).catch(() => {});
+      // Settle zero usage on pre-live aborts so the Worker releases its admission
+      // spend reservation without emitting a false ended-call analytics event.
+      if (minted.source === "daex") {
+        void voiceBridge.reportUsage({
+          source: "daex",
+          engine: "daex",
+          interactionId: minted.interactionId,
+          skipAnalytics: true,
+          fallbackFrom: fallbackSource,
+          endReason,
+          durationSeconds: 0,
+          lookupCount: 0,
+          handoffCount: 0,
+          inputAudioTokens: 0,
+          inputVideoTokens: 0,
+          inputTextTokens: 0,
+          cachedInputTokens: 0,
+          outputAudioTokens: 0,
+          outputTextTokens: 0,
+          provider: providerRef.current,
+          sessionId: activeSessionId,
+        }).catch(() => {});
+      }
     };
 
     if (attemptRef.current !== attempt) {
@@ -539,6 +581,7 @@ export function useCodexVoice({
 
     const now = Date.now();
     const connection: VoiceConnection = {
+      callId: crypto.randomUUID(),
       api,
       sessionId: activeSessionId,
       machine,
@@ -668,7 +711,7 @@ export function useCodexVoice({
       });
     } catch (error) {
       logVoice("DAEX Voice WebRTC connect failed", error);
-      revokeMinted();
+      revokeMinted("error");
       stopBrainSession();
       if (connectionRef.current === connection) connectionRef.current = null;
       return { ok: false, reason: cleanError(error), allowFallback: true };
@@ -688,6 +731,10 @@ export function useCodexVoice({
       authToken: minted.authToken,
       source: minted.source,
     };
+    // Transfer microphone stream ownership from startup attempt to the live connection.
+    if (pendingStreamRef.current === stream) pendingStreamRef.current = null;
+    unregisterPendingRef.current?.();
+    unregisterPendingRef.current = null;
     const liveAt = Date.now();
     connection.startedAt = liveAt;
     connection.lastActivityAt = liveAt;
@@ -717,12 +764,20 @@ export function useCodexVoice({
     setStartedAt(null);
     setFallbackFrom(null);
 
+    unregisterPendingRef.current?.();
+    unregisterPendingRef.current = registerPendingVoiceAttempt(() => {
+      if (attemptRef.current === attempt) {
+        teardownRef.current(true, "system_sleep", null, false);
+      }
+    });
+
     const ensureAccess = window.ade?.transcription?.requestMicAccess;
     if (ensureAccess) {
       const access = await ensureAccess().catch(() => null);
       if (attemptRef.current !== attempt) return;
       if (access && access.status !== "granted") {
-        setPhase("idle");
+        stopPendingStream();
+        resetUiState();
         onErrorRef.current?.(microphonePermissionGuidance());
         return;
       }
@@ -736,7 +791,8 @@ export function useCodexVoice({
     } catch (error) {
       logVoice("microphone unavailable", error);
       if (attemptRef.current === attempt) {
-        setPhase("idle");
+        stopPendingStream();
+        resetUiState();
         onErrorRef.current?.(microphonePermissionGuidance());
       }
       return;
@@ -746,6 +802,7 @@ export function useCodexVoice({
       stream.getTracks().forEach((track) => track.stop());
       return;
     }
+    pendingStreamRef.current = stream;
 
     const preferred = preferencesRef.current.engine;
     try {
@@ -756,6 +813,7 @@ export function useCodexVoice({
           if (!result.allowFallback || !codexReady || attemptRef.current !== attempt) {
             stream.getTracks().forEach((track) => track.stop());
             if (attemptRef.current === attempt) {
+              stopPendingStream();
               resetUiState();
               onErrorRef.current?.(`Voice could not start: ${result.reason}`);
             }
@@ -794,7 +852,7 @@ export function useCodexVoice({
       teardown(true, "error", cleanError(error), false);
       onErrorRef.current?.(`Voice could not start: ${cleanError(error)}`);
     }
-  }, [canStart, codexReady, daexReady, resetUiState, sessionId, startCodexEngine, startDaexEngine, teardown]);
+  }, [canStart, codexReady, daexReady, resetUiState, sessionId, startCodexEngine, startDaexEngine, stopPendingStream, teardown]);
 
   const stop = useCallback(() => teardown(true, "user", null), [teardown]);
   const startVoice = useCallback(() => void start(), [start]);

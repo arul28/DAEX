@@ -24,10 +24,13 @@ create table if not exists voice_usage_days (
 create index if not exists idx_voice_usage_days_day on voice_usage_days (day);
 
 -- Minted Live Interactions owned by an account so `POST /voice/usage` only
--- settles real sessions once and bounds client-reported duration & spend.
+-- settles real sessions once, reconciles admission spend reservations on the
+-- originating UTC day, and bounds client-reported duration & spend.
 create table if not exists voice_sessions (
   interaction_id text primary key,
   user_id text not null,
+  day text not null,
+  reserved_cost_micros integer not null default 0,
   created_at integer not null,
   settled_at integer
 );

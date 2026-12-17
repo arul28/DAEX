@@ -131,6 +131,13 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   const { logger } = deps;
   const sessions = new Map<string, GeminiVoiceSession>();
   const ended = new Map<string, { error: string | null; at: number }>();
+  const startGenerations = new Map<string, number>();
+
+  const bumpStartGeneration = (chatId: string): number => {
+    const next = (startGenerations.get(chatId) ?? 0) + 1;
+    startGenerations.set(chatId, next);
+    return next;
+  };
 
   const pushOutbound = (session: GeminiVoiceSession, item: AgentChatGeminiVoiceOutboundInput): void => {
     if (session.finished) return;
@@ -227,7 +234,9 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   const start = async (args: AgentChatGeminiVoiceStartArgs): Promise<AgentChatGeminiVoiceStartResult> => {
     const preferences = normalizeCodexVoicePreferences(args.preferences);
     const chat = deps.ensureChat(args.sessionId.trim());
-    const previous = sessions.get(chat.session.id);
+    const chatId = chat.session.id;
+    const startGen = bumpStartGeneration(chatId);
+    const previous = sessions.get(chatId);
     if (previous) finish(chat, previous, "user", null);
 
     const summary = deps.chatSummary(chat.session.id);
@@ -336,6 +345,12 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
       recentWorkSummary,
       hasEarlierMessages,
     });
+
+    if (startGenerations.get(chatId) !== startGen) {
+      throw new Error("Voice session start was superseded or closed.");
+    }
+    const existingAfterAwait = sessions.get(chatId);
+    if (existingAfterAwait) finish(chat, existingAfterAwait, "user", null);
 
     const sessionRef: { current: GeminiVoiceSession | null } = { current: null };
     const session: GeminiVoiceSession = {
@@ -451,11 +466,17 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
             const response = inline
               ? await deps.steer({ ...sendArgs, dispatchMode: "inline", sentByUser: true })
               : await deps.sendMessage(sendArgs);
-            const r = response as { queued?: boolean; reason?: string } | undefined;
-            if (running && r?.reason === "queue_full") throw new Error("The queue is full.");
-            if (running) {
+            const r = response as { ok?: boolean; dispatched?: boolean; queued?: boolean; reason?: string } | undefined;
+            if (r?.dispatched === false || r?.ok === false) {
+              session.narration.endTurn();
+              session.followingCallTurn = false;
+              const detail = r.reason ? ` (${r.reason})` : "";
+              return { ok: false, status: "refused", error: `Chat refused the request${detail}.` };
+            }
+            if (r?.reason === "queue_full") throw new Error("The queue is full.");
+            if (running || typeof r?.queued === "boolean") {
               const queued = r?.queued ?? !inline;
-              if (queued === inline) session.narration.beginTurn(queued);
+              if (queued === inline || (!running && queued)) session.narration.beginTurn(queued);
               session.handoffs += 1;
               return { ok: true, status: queued ? "queued for next turn" : "passed to running agent" };
             }
@@ -546,11 +567,15 @@ export function createGeminiVoiceSessions<TChat extends GeminiVoiceChat>(
   };
 
   const endForChat = (chat: TChat, reason: string): void => {
+    bumpStartGeneration(chat.session.id);
     const session = sessions.get(chat.session.id);
     if (session) finish(chat, session, "error", reason);
   };
 
   const endAll = (lookupChat: (sessionId: string) => TChat | undefined): void => {
+    for (const chatId of [...startGenerations.keys()]) {
+      bumpStartGeneration(chatId);
+    }
     for (const [sessionId, session] of [...sessions]) {
       const chat = lookupChat(sessionId);
       if (chat) finish(chat, session, "error", `${BRAND.NAME} is shutting down.`);
