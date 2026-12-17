@@ -123,10 +123,12 @@ jobs:
             exit 1
           fi
 
-      # On main, and on a pull request whose lockfile changed again.
+      # Save only on main: saving per-PR copies (including Dependabot lockfile
+      # PRs) duplicated 542 MB per open PR and pushed the repo over GitHub's
+      # 10 GB cache cap, evicting main's iOS DerivedData and SwiftPM caches.
       - name: Delete the node_modules entry this save replaces
         id: prune_core
-        if: steps.cache_core.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           KEY: ${{ steps.cache_core.outputs.key }}
@@ -136,7 +138,7 @@ jobs:
           scripts/ci/prune-cache-entries.sh "nm-core-v2-${RUNNER_OS}-" "nm-core-v2-${RUNNER_OS}-none" || true
 
       - name: Save core node_modules cache
-        if: steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache_core.outputs.cache-hit != 'true' && steps.prune_core.outputs.save != 'false'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.cache_core.outputs.paths }}
@@ -767,18 +769,18 @@ jobs:
           node-version: 24
           check-latest: ${{ matrix.target == 'darwin-x64' }}
 
-      # npm's download cache, restored on every run but saved only from main.
-      # setup-node's `cache: npm` saved a separate copy for every PR (a PR's
-      # cache is visible to that PR alone), which pushed the repo past its
-      # 10 GB cache limit and got main's own entries evicted.
-      # Ask npm where its cache is: hosted Windows runners move it to
-      # C:\npm\cache, so a hard-coded path silently caches nothing.
+      # npm's download cache for macOS/Windows only, restored on every run and
+      # saved only from main. Skip Linux: Linux npm ci takes ~15s cold while
+      # Linux X64 + ARM64 npm-dl caches consumed 2.24 GB of GitHub's 10 GB
+      # repo cache limit and helped evict main's iOS build caches.
       - name: Locate npm download cache
         id: npm_cache_dir
+        if: runner.os != 'Linux'
         shell: bash
         run: echo "dir=$(npm config get cache)" >> "$GITHUB_OUTPUT"
       - name: Restore npm download cache
         id: npm_cache
+        if: runner.os != 'Linux'
         uses: actions/cache/restore@v4
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
@@ -797,9 +799,16 @@ jobs:
       - name: Install ADE CLI dependencies
         run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
 
+      - name: Delete retired Linux npm download caches on main
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-none" || true
+
       - name: Delete main's npm download entry this save replaces
         id: prune_npm
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -807,7 +816,7 @@ jobs:
         run: scripts/ci/prune-cache-entries.sh "npm-dl-v1-${{ runner.os }}-${{ runner.arch }}-" "$KEY"
 
       - name: Save npm download cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
+        if: runner.os != 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm_cache.outputs.cache-hit != 'true' && steps.prune_npm.outputs.save != 'false'
         uses: actions/cache/save@v4
         with:
           path: ${{ steps.npm_cache_dir.outputs.dir }}
