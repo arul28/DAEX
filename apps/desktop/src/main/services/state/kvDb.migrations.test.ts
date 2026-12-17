@@ -781,6 +781,9 @@ describe("kvDb migrations - schema fast-path fingerprint", () => {
       raw.close();
     }
 
+    let stampedUserVersion = 0;
+    let stampedSchemaVersion = -1;
+    let postUpgradeDbVersion = 0;
     const upgraded = await openKvDb(dbPath, createLogger());
     try {
       expectTables(upgraded, ["session_spawn_lineage"]);
@@ -795,8 +798,8 @@ describe("kvDb migrations - schema fast-path fingerprint", () => {
       );
       expect(clockTable).toBeNull();
 
-      const stampedUserVersion = Number(upgraded.get<{ user_version: number }>("pragma user_version")?.user_version ?? 0);
-      const stampedSchemaVersion = Number(upgraded.get<{ schema_version: number }>("pragma schema_version")?.schema_version ?? -1);
+      stampedUserVersion = Number(upgraded.get<{ user_version: number }>("pragma user_version")?.user_version ?? 0);
+      stampedSchemaVersion = Number(upgraded.get<{ schema_version: number }>("pragma schema_version")?.schema_version ?? -1);
       expect(stampedUserVersion).toBeLessThan(0);
       expect(stampedUserVersion).toBe(packSchemaFastPathUserVersion(stampedSchemaVersion, Boolean(upgraded.sync.isAvailable?.())));
 
@@ -816,17 +819,23 @@ describe("kvDb migrations - schema fast-path fingerprint", () => {
       );
       const sessionService = createSessionService({ db: upgraded, logger: createLogger() });
       expect(sessionService.get("sess-1")?.id).toBe("sess-1");
+      postUpgradeDbVersion = upgraded.sync.getDbVersion();
     } finally {
       upgraded.close();
     }
 
-    // Reopening without DDL changes preserves the stamp (fast path) and does
-    // not mutate schema_version.
+    // Reopening without DDL changes takes the fast path: user_version,
+    // schema_version, and crsql_db_version stay unchanged and no writes occur.
     const warm = await openKvDb(dbPath, createLogger());
     let warmUserVersion: number;
     try {
       warmUserVersion = Number(warm.get<{ user_version: number }>("pragma user_version")?.user_version ?? 0);
-      expect(warmUserVersion).toBeLessThan(0);
+      const warmSchemaVersion = Number(warm.get<{ schema_version: number }>("pragma schema_version")?.schema_version ?? -1);
+      const warmTotalChanges = Number(warm.get<{ changes: number }>("select total_changes() as changes")?.changes ?? -1);
+      expect(warmUserVersion).toBe(stampedUserVersion);
+      expect(warmSchemaVersion).toBe(stampedSchemaVersion);
+      expect(warm.sync.getDbVersion()).toBe(postUpgradeDbVersion);
+      expect(warmTotalChanges).toBe(0);
     } finally {
       warm.close();
     }
