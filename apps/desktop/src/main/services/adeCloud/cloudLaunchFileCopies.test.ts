@@ -117,6 +117,7 @@ describe("ADE Cloud launch files from another machine", () => {
 
     const heldPath = "ade-held:abc123/pasted-prompt.txt";
     const emptyHeldPath = "ade-held:abc123/empty.txt";
+    const longCjkHeldPath = `ade-held:abc123/${"漢".repeat(90)}.txt`;
     const winPastedPath = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\pasted.txt";
     const winDroppedPath = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\spec.md";
     const winRemoteImage = "C:\\Users\\arul2\\Documents\\Programming\\ADE\\.ade\\attachments\\shot.png";
@@ -125,6 +126,7 @@ describe("ADE Cloud launch files from another machine", () => {
       attachments: [
         { type: "file", path: heldPath, intent: "user_prompt" },
         { type: "file", path: emptyHeldPath },
+        { type: "file", path: longCjkHeldPath },
         { type: "file", path: winPastedPath, intent: "user_prompt" },
         { type: "file", path: winDroppedPath },
         { type: "image", path: winRemoteImage },
@@ -133,6 +135,7 @@ describe("ADE Cloud launch files from another machine", () => {
       attachmentSources: {
         [heldPath]: { kind: "bytes", data: Buffer.from("long pasted prompt").toString("base64"), filename: "pasted-prompt.txt", mimeType: "text/plain" },
         [emptyHeldPath]: { kind: "bytes", data: "", filename: "empty.txt", mimeType: "text/plain" },
+        [longCjkHeldPath]: { kind: "bytes", data: Buffer.from("cjk").toString("base64"), filename: `${"漢".repeat(90)}.txt`, mimeType: "text/plain" },
         [winPastedPath]: { kind: "bytes", data: Buffer.from("pasted while on windows").toString("base64"), filename: "pasted.txt" },
         [winDroppedPath]: { kind: "local", sourcePath: localOriginal, filename: "spec.md" },
         [winRemoteImage]: { kind: "remote", targetId: "win-1", projectId: "proj-1", rootPath: "C:\\Users\\arul2\\Documents\\Programming\\ADE" },
@@ -149,6 +152,8 @@ describe("ADE Cloud launch files from another machine", () => {
     expect(fs.readFileSync(copies[heldPath]!, "utf8")).toBe("long pasted prompt");
     expect(launchFileName(heldPath, copies[heldPath]!)).toBe("pasted-prompt.txt");
     expect(fs.readFileSync(copies[emptyHeldPath]!, "utf8")).toBe("");
+    expect(fs.readFileSync(copies[longCjkHeldPath]!, "utf8")).toBe("cjk");
+    expect(Buffer.byteLength(path.basename(copies[longCjkHeldPath]!), "utf8")).toBeLessThanOrEqual(200);
     expect(fs.readFileSync(copies[winPastedPath]!, "utf8")).toBe("pasted while on windows");
     expect(launchFileName(winPastedPath, copies[winPastedPath]!)).toBe("pasted.txt");
     // Deleting the original local file after Send must not break the snapshot copy.
@@ -189,7 +194,7 @@ describe("ADE Cloud launch files from another machine", () => {
       },
     })).rejects.toThrow(/remote host offline/);
 
-    // Invalid base64 & relative local paths are refused before decoding/reading.
+    // Invalid base64 (including malformed padding like "a=") & relative local paths are refused before decoding/reading.
     await expect(copyLaunchFilesFromSource({
       attachments: [{ type: "file", path: "ade-held:bad/broken.txt" }],
       dir,
@@ -198,6 +203,32 @@ describe("ADE Cloud launch files from another machine", () => {
       },
       readSourceImage: null,
     })).rejects.toThrow(/couldn't read broken\.txt/);
+
+    await expect(copyLaunchFilesFromSource({
+      attachments: [{ type: "file", path: "ade-held:bad/padded.txt" }],
+      dir,
+      attachmentSources: {
+        "ade-held:bad/padded.txt": { kind: "bytes", data: "a=", filename: "padded.txt" },
+      },
+      readSourceImage: null,
+    })).rejects.toThrow(/couldn't read padded\.txt/);
+
+    // Partial failure rolls back only files created by the failed attempt, leaving earlier copies in `dir` intact.
+    fs.mkdirSync(dir, { recursive: true });
+    const existingCopy = path.join(dir, "earlier-accepted.txt");
+    fs.writeFileSync(existingCopy, "keep-me");
+    await expect(copyLaunchFilesFromSource({
+      attachments: [
+        { type: "file", path: "ade-held:ok/first.txt" },
+        { type: "file", path: "ade-held:gone/second.txt" },
+      ],
+      dir,
+      attachmentSources: {
+        "ade-held:ok/first.txt": { kind: "bytes", data: Buffer.from("temp").toString("base64"), filename: "first.txt" },
+      },
+      readSourceImage: null,
+    })).rejects.toThrow(/second\.txt/);
+    expect(fs.readdirSync(dir)).toEqual(["earlier-accepted.txt"]);
 
     await expect(copyLaunchFilesFromSource({
       attachments: [{ type: "file", path: "relative/path.txt" }],

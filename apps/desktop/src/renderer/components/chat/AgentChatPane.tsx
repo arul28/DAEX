@@ -13307,10 +13307,6 @@ function AgentChatPaneContent({
   // Files kept on this device that this pane's sends copied to the chat's
   // machine: their bytes go once the bubble and the box stop showing them.
   const sentHeldAttachmentPathsRef = useRef(new Set<string>());
-  // Held files a draft launch saved on its machine, before that launch is
-  // committed: they join `sentHeldAttachmentPathsRef` (whose bytes may then go)
-  // only when the launch clears the box, so a launch that stops early keeps them.
-  const launchHeldAttachmentPathsRef = useRef(new Set<string>());
   useEffect(() => {
     releaseSentHeldAttachments(sentHeldAttachmentPathsRef.current, optimisticOutgoingMessage, attachments);
   }, [attachments, optimisticOutgoingMessage]);
@@ -16731,9 +16727,8 @@ function AgentChatPaneContent({
     setIosElementContextItems((current) => removeSubmittedDraftItems(current, snapshot.iosContextItems, sameStoredDraftItem));
     setAppControlContextItems((current) => removeSubmittedDraftItems(current, snapshot.appControlContextItems, sameStoredDraftItem));
     setBuiltInBrowserContextItems((current) => removeSubmittedDraftItems(current, snapshot.builtInBrowserContextItems, sameStoredDraftItem));
-    // The launch is committed: the held files it saved may give up their bytes.
-    for (const path of launchHeldAttachmentPathsRef.current) sentHeldAttachmentPathsRef.current.add(path);
-    launchHeldAttachmentPathsRef.current.clear();
+    // The launch is committed: the held files this launch staged may give up their bytes.
+    for (const path of snapshot.stagedHeldAttachmentPaths ?? []) sentHeldAttachmentPathsRef.current.add(path);
   }, [companionStateKey, composerDraftStorageKeyValues, initialNativeControls, setAttachmentsRenumbered, updateSubmittedDraftTextEdit]);
 
   // A CLI launch has no thread until the session exists. The prompt stays in
@@ -17918,8 +17913,10 @@ function AgentChatPaneContent({
       return;
     }
     // Taken at Send, before any await: a new draft asked for after this
-    // keeps the screen (`launchMayOpenItsSession`).
+    // keeps the screen (`launchMayOpenItsSession`), and attachment staging uses
+    // the owner captured with `snapshot` even if the user switches drafts mid-wake.
     const newDraftMarkAtSend = markNewDraftRequests(workDraftProjectStateKey);
+    const attachmentOwnerAtSend = draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current;
     // Files Home handed over are saved now where this draft saves its own, so
     // every launch below carries them as it carries those: files kept on this
     // device (Home holds them for a project this window could not write to
@@ -17950,8 +17947,14 @@ function AgentChatPaneContent({
           copySavedElsewhere: true,
           fallbackAttachmentOwner,
         });
-        for (const path of deviceHeld.stagedHeldPaths) launchHeldAttachmentPathsRef.current.add(path);
-        return { ...currentSnapshot, attachments: deviceHeld.attachments };
+        const stagedHeldAttachmentPaths = deviceHeld.stagedHeldPaths.length > 0
+          ? [...(currentSnapshot.stagedHeldAttachmentPaths ?? []), ...deviceHeld.stagedHeldPaths]
+          : currentSnapshot.stagedHeldAttachmentPaths;
+        return {
+          ...currentSnapshot,
+          attachments: deviceHeld.attachments,
+          ...(stagedHeldAttachmentPaths ? { stagedHeldAttachmentPaths } : {}),
+        };
       } catch (heldError) {
         setError({ message: heldError instanceof Error ? heldError.message : String(heldError), kind: "failure" });
         return null;
@@ -18102,7 +18105,7 @@ function AgentChatPaneContent({
         snapshot,
         laneBinding,
         cloudLane.laneName,
-        draftAttachmentOwnerBindingRef.current ?? draftExecutionBindingRef.current,
+        attachmentOwnerAtSend,
       );
       if (!stagedForCloudLane || !paneMountedRef.current) {
         draftLaunchInFlightKeysRef.current.delete(cloudRequestKey);

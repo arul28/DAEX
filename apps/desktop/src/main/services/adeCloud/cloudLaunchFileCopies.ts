@@ -14,7 +14,10 @@ import { BRAND } from "../../../shared/brand";
 
 const MAX_FILE_MB = Math.round(CLOUD_LAUNCH_MAX_FILE_BYTES / (1024 * 1024));
 const MAX_BASE64_CHARS = maxBase64EncodedLength(CLOUD_LAUNCH_MAX_FILE_BYTES);
-const MAX_COPY_STEM_CHARS = 120;
+/** Keep the full copied basename (UUID prefix + stem + ext) well under the 255-byte POSIX/APFS/NTFS limit. */
+const MAX_COPY_BASENAME_BYTES = 200;
+const COPY_PREFIX_BYTES = 9; // `${randomUUID().slice(0, 8)}-`
+const MAX_COPY_EXT_BYTES = 24;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]*={0,2}$/;
 
 /**
@@ -44,100 +47,110 @@ export async function copyLaunchFilesFromSource(input: {
   readRemoteImage?: ((remote: { targetId: string; projectId: string; rootPath: string }, filePath: string) => Promise<string>) | null;
 }): Promise<Record<string, string>> {
   const copies = Object.create(null) as Record<string, string>;
+  const createdFiles: string[] = [];
   const sources = input.attachmentSources;
   const readRemote = input.readRemoteImage ?? null;
-  for (const file of input.attachments ?? []) {
-    if (file.type === "image-url" || Object.hasOwn(copies, file.path)) continue;
-    const name = fileNameOf(file.path);
-    const hint = sources && Object.hasOwn(sources, file.path) ? sources[file.path] ?? null : null;
+  try {
+    for (const file of input.attachments ?? []) {
+      if (file.type === "image-url" || Object.hasOwn(copies, file.path)) continue;
+      const name = fileNameOf(file.path);
+      const hint = sources && Object.hasOwn(sources, file.path) ? sources[file.path] ?? null : null;
 
-    if (hint?.kind === "bytes") {
-      const bytes = decodeBase64(hint.data, name);
-      assertWithinFileLimit(name, bytes.byteLength);
-      const preferredName = fileNameOf(hint.filename || name);
-      const copy = await prepareCopyPath(input.dir, preferredName, extForBytes(preferredName, hint.mimeType));
-      await fs.writeFile(copy, bytes);
-      copies[file.path] = copy;
-      continue;
-    }
-
-    if (hint?.kind === "local") {
-      const stat = await statLocalFile(hint.sourcePath);
-      if (stat) {
-        assertWithinFileLimit(name, stat.size);
-        const preferredName = fileNameOf(hint.filename || hint.sourcePath || name);
-        const copy = await prepareCopyPath(input.dir, preferredName, null);
-        await fs.copyFile(hint.sourcePath, copy);
+      if (hint?.kind === "bytes") {
+        const bytes = decodeBase64(hint.data, name);
+        assertWithinFileLimit(name, bytes.byteLength);
+        const preferredName = fileNameOf(hint.filename || name);
+        const copy = await prepareCopyPath(input.dir, preferredName, extForBytes(preferredName, hint.mimeType));
+        createdFiles.push(copy);
+        await fs.writeFile(copy, bytes);
         copies[file.path] = copy;
         continue;
       }
-      // Fall through to remote/local checks only if the original local path moved since staging.
-    }
 
-    if (file.path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
-      throw new AdeExpectedError(heldAttachmentGoneMessage(file.path), "user");
-    }
+      if (hint?.kind === "local") {
+        const stat = await statLocalFile(hint.sourcePath);
+        if (stat) {
+          assertWithinFileLimit(name, stat.size);
+          const preferredName = fileNameOf(hint.filename || hint.sourcePath || name);
+          const copy = await prepareCopyPath(input.dir, preferredName, null);
+          createdFiles.push(copy);
+          await fs.copyFile(hint.sourcePath, copy);
+          copies[file.path] = copy;
+          continue;
+        }
+        // Fall through to remote/local checks only if the original local path moved since staging.
+      }
 
-    const explicitlyRemote = hint?.kind === "remote";
-    const remoteReader = explicitlyRemote && readRemote
-      ? (filePath: string) => readRemote(hint, filePath)
-      : input.readSourceImage;
+      if (file.path.startsWith(HELD_ATTACHMENT_PATH_PREFIX)) {
+        throw new AdeExpectedError(heldAttachmentGoneMessage(file.path), "user");
+      }
 
-    if (!remoteReader) {
-      if (explicitlyRemote) {
+      const explicitlyRemote = hint?.kind === "remote";
+      const remoteReader = explicitlyRemote && readRemote
+        ? (filePath: string) => readRemote(hint, filePath)
+        : input.readSourceImage;
+
+      if (!remoteReader) {
+        if (explicitlyRemote) {
+          throw new AdeExpectedError(
+            `${name} is on another computer that isn't reachable right now. Remove it, or attach it again from this computer.`,
+            "user",
+          );
+        }
+        const stat = await statLocalFile(file.path);
+        if (!stat) {
+          throw new AdeExpectedError(
+            `${name} isn't on this computer, so ${BRAND.CLOUD_NAME} can't send it. Remove it and attach it again from this computer.`,
+            "user",
+          );
+        }
+        assertWithinFileLimit(name, stat.size);
+        continue;
+      }
+
+      if (file.type !== "image") {
+        // Only fall back to this disk when no per-attachment remote owner was declared.
+        if (!explicitlyRemote) {
+          const stat = await statLocalFile(file.path);
+          if (stat) {
+            assertWithinFileLimit(name, stat.size);
+            continue;
+          }
+        }
         throw new AdeExpectedError(
-          `${name} is on another computer that isn't reachable right now. Remove it, or attach it again from this computer.`,
+          `${name} is on the machine this project is open on, and ${BRAND.CLOUD_NAME} starts from this computer. Remove it, or attach it again from this computer.`,
           "user",
         );
       }
-      const stat = await statLocalFile(file.path);
-      if (!stat) {
-        throw new AdeExpectedError(
-          `${name} isn't on this computer, so ${BRAND.CLOUD_NAME} can't send it. Remove it and attach it again from this computer.`,
-          "user",
-        );
-      }
-      assertWithinFileLimit(name, stat.size);
-      continue;
-    }
-
-    if (file.type !== "image") {
-      // Only fall back to this disk when no per-attachment remote owner was declared.
-      if (!explicitlyRemote) {
-        const stat = await statLocalFile(file.path);
-        if (stat) {
-          assertWithinFileLimit(name, stat.size);
-          continue;
+      // The source machine first: a file at the same path here can be a different one.
+      let image: { bytes: Buffer; ext: string | null };
+      try {
+        image = decodeDataUrl(await remoteReader(file.path), name);
+      } catch (error) {
+        // Only treat a missing remote image as local when no per-attachment remote owner was declared;
+        // an explicitly remote attachment must never silently upload an unrelated local file at the same path.
+        if (!explicitlyRemote) {
+          const stat = await statLocalFile(file.path);
+          if (stat) {
+            assertWithinFileLimit(name, stat.size);
+            continue;
+          }
         }
+        const why = error instanceof Error ? error.message : String(error);
+        throw new AdeExpectedError(`${BRAND.NAME} couldn't get ${name} from the machine it was attached on: ${why.replace(/\.$/, "")}. Send again.`, "user");
       }
-      throw new AdeExpectedError(
-        `${name} is on the machine this project is open on, and ${BRAND.CLOUD_NAME} starts from this computer. Remove it, or attach it again from this computer.`,
-        "user",
-      );
+      assertWithinFileLimit(name, image.bytes.byteLength);
+      const copy = await prepareCopyPath(input.dir, name, image.ext);
+      createdFiles.push(copy);
+      await fs.writeFile(copy, image.bytes);
+      copies[file.path] = copy;
     }
-    // The source machine first: a file at the same path here can be a different one.
-    let image: { bytes: Buffer; ext: string | null };
-    try {
-      image = decodeDataUrl(await remoteReader(file.path), name);
-    } catch (error) {
-      // Only treat a missing remote image as local when no per-attachment remote owner was declared;
-      // an explicitly remote attachment must never silently upload an unrelated local file at the same path.
-      if (!explicitlyRemote) {
-        const stat = await statLocalFile(file.path);
-        if (stat) {
-          assertWithinFileLimit(name, stat.size);
-          continue;
-        }
-      }
-      const why = error instanceof Error ? error.message : String(error);
-      throw new AdeExpectedError(`${BRAND.NAME} couldn't get ${name} from the machine it was attached on: ${why.replace(/\.$/, "")}. Send again.`, "user");
-    }
-    assertWithinFileLimit(name, image.bytes.byteLength);
-    const copy = await prepareCopyPath(input.dir, name, image.ext);
-    await fs.writeFile(copy, image.bytes);
-    copies[file.path] = copy;
+    return copies;
+  } catch (error) {
+    // Roll back only files created by this attempt; `dir` can hold copies for earlier accepted messages.
+    await Promise.all(createdFiles.map((filePath) => fs.unlink(filePath).catch(() => undefined)));
+    throw error;
   }
-  return copies;
 }
 
 /**
@@ -152,7 +165,7 @@ export function launchFileName(filePath: string, readPath: string): string {
 /** Ensures `dir` exists and returns a unique Windows-safe destination path inside it. */
 async function prepareCopyPath(dir: string, filename: string, ext: string | null): Promise<string> {
   await fs.mkdir(dir, { recursive: true });
-  return path.join(dir, `${randomUUID().slice(0, 8)}-${safeFileName(withExt(filename, ext))}`);
+  return path.join(dir, `${randomUUID().slice(0, 8)}-${safeFileName(withExt(filename, ext), MAX_COPY_BASENAME_BYTES - COPY_PREFIX_BYTES)}`);
 }
 
 /** Split on both separators: the path can come from a machine with the other OS. */
@@ -160,17 +173,35 @@ function fileNameOf(filePath: string): string {
   return filePath.split(/[\\/]/).pop() || "attachment";
 }
 
-/** Characters Windows doesn't allow in a name (`:` would write an NTFS stream), plus trailing dots/spaces and path-length cap. */
-function safeFileName(name: string): string {
+/** Truncates `value` to at most `maxBytes` UTF-8 bytes without splitting Unicode code points. */
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let out = "";
+  let used = 0;
+  for (const ch of value) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out;
+}
+
+/** Characters Windows doesn't allow in a name (`:` would write an NTFS stream), plus trailing dots/spaces and UTF-8 byte cap. */
+function safeFileName(name: string, maxBytes = MAX_COPY_BASENAME_BYTES - COPY_PREFIX_BYTES): string {
   const cleaned = name
     .replace(/[<>:"|?*\u0000-\u001f]/g, "_")
     .replace(/[. ]+$/, "")
     .trim();
   const base = cleaned || "attachment";
   const ext = path.extname(base);
-  const stem = ext ? base.slice(0, base.length - ext.length) : base;
-  const clampedStem = (stem || "attachment").slice(0, MAX_COPY_STEM_CHARS);
-  return `${clampedStem}${ext.slice(0, 24)}`;
+  const rawStem = ext ? base.slice(0, base.length - ext.length) : base;
+  const clampedExt = truncateUtf8(ext, MAX_COPY_EXT_BYTES).replace(/[. ]+$/, "");
+  const safeExt = clampedExt.startsWith(".") && clampedExt.length > 1 ? clampedExt : "";
+  const stemBudget = Math.max(1, maxBytes - Buffer.byteLength(safeExt, "utf8"));
+  const clampedStem = truncateUtf8(rawStem || "attachment", stemBudget).replace(/[. ]+$/, "") || "attachment";
+  return `${clampedStem}${safeExt}`;
 }
 
 function withExt(name: string, ext: string | null): string {
@@ -200,7 +231,9 @@ function decodeBase64(data: string, name: string): Buffer {
   if (cleaned.length > MAX_BASE64_CHARS) {
     throw new AdeExpectedError(`${name} is too large for ${BRAND.CLOUD_NAME} (each file can be at most ${MAX_FILE_MB} MB).`, "user");
   }
-  if (cleaned.length % 4 === 1 || !BASE64_PATTERN.test(cleaned)) {
+  const hasPadding = cleaned.includes("=");
+  const invalidLength = hasPadding ? cleaned.length < 4 || cleaned.length % 4 !== 0 : cleaned.length % 4 === 1;
+  if (invalidLength || !BASE64_PATTERN.test(cleaned)) {
     throw new AdeExpectedError(`${BRAND.NAME} couldn't read ${name}. Remove it and attach it again.`, "user");
   }
   return Buffer.from(cleaned, "base64");
