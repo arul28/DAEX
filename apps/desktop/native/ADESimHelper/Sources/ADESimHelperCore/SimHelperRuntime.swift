@@ -28,7 +28,8 @@ public actor SimHelperRuntime {
         let captured: ContinuousClock.Instant
     }
     private var displayContexts: [String: CachedDisplayContext] = [:]
-    private static let displayContextTTL: Duration = .milliseconds(500)
+    private static let displayContextWatchedTTL: Duration = .milliseconds(500)
+    private static let displayContextHeadlessTTL: Duration = .milliseconds(150)
     private static let treeCacheTTL: Duration = .milliseconds(1500)
     private let postureWatchers = DevicePostureWatchers()
     private let emit: @Sendable (SimHelperEvent) -> Void
@@ -269,8 +270,7 @@ public actor SimHelperRuntime {
                         session: session,
                         before: before,
                         budgetMs: InputEffectPoller.defaultBudgetMs,
-                        settleMs: InputEffectPoller.defaultSwipeSettleMs,
-                        adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs
+                        settleMs: InputEffectPoller.defaultSwipeSettleMs
                     )
                     payload["changed"] = effect.changed
                     payload["elapsedMs"] = effect.elapsedMs
@@ -292,8 +292,7 @@ public actor SimHelperRuntime {
                         session: session,
                         before: before,
                         budgetMs: InputEffectPoller.defaultBudgetMs,
-                        settleMs: InputEffectPoller.defaultSwipeSettleMs,
-                        adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs
+                        settleMs: InputEffectPoller.defaultSwipeSettleMs
                     )
                     payload["changed"] = effect.changed
                     payload["elapsedMs"] = effect.elapsedMs
@@ -329,8 +328,7 @@ public actor SimHelperRuntime {
                         session: session,
                         before: before,
                         budgetMs: InputEffectPoller.defaultBudgetMs,
-                        settleMs: InputEffectPoller.defaultSwipeSettleMs,
-                        adaptiveSettleMs: InputEffectPoller.defaultAdaptiveSwipeMinSettleMs
+                        settleMs: InputEffectPoller.defaultSwipeSettleMs
                     )
                     payload["changed"] = effect.changed
                     payload["elapsedMs"] = effect.elapsedMs
@@ -375,78 +373,33 @@ public actor SimHelperRuntime {
 
             case let .inputFrame(_, udid, before, timeoutMs, settleMs):
                 let session = try session(for: udid)
+                let ctx = await displayContext(udid: udid)
+                let activeScreenID = ctx.isFoldable ? ctx.displays.first(where: \.active)?.screenID : nil
                 var payload: [String: Any] = [:]
                 if let before, let beforeInt = Int(before) {
                     let effect = await pollEffect(
                         session: session,
                         before: beforeInt,
                         budgetMs: timeoutMs ?? InputEffectPoller.defaultBudgetMs,
-                        settleMs: settleMs ?? 0
+                        settleMs: settleMs ?? 0,
+                        preferredScreenID: activeScreenID
                     )
                     if let finalHash = effect.finalHash {
                         payload["hash"] = String(finalHash)
                         payload["changed"] = effect.changed
                         payload["elapsedMs"] = effect.elapsedMs
                     }
-                } else if let stamp = await session.currentFrameStamp() {
+                } else if let stamp = await session.currentFrameStamp(preferredScreenID: activeScreenID) {
                     payload["hash"] = String(stamp.hash)
                     payload["frameSeq"] = stamp.frameSeq
                 }
                 emit(.ok(id: id, payload: payload))
 
             case let .tap(_, udid, point, checkEffect):
-                trees[udid] = nil
-                let session = try session(for: udid)
-                let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
-                try await session.touch(phase: .begin, point: point)
-                try await session.touch(phase: .end, point: point)
-                var payload: [String: Any] = ["tapped": true]
-                if let before = beforeStamp?.hash {
-                    let effect = await pollEffect(
-                        session: session,
-                        before: before,
-                        budgetMs: InputEffectPoller.defaultBudgetMs,
-                        settleMs: 0,
-                        adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
-                        allowActiveTransitionExit: true
-                    )
-                    payload["changed"] = effect.changed
-                    payload["elapsedMs"] = effect.elapsedMs
-                    if let finalHash = effect.finalHash { payload["hash"] = String(finalHash) }
-                }
-                if let stamp = await session.currentFrameStamp() {
-                    payload["frameSeq"] = stamp.frameSeq
-                }
-                emit(.ok(id: id, payload: payload))
+                try await performTap(id: id, udid: udid, point: point, checkEffect: checkEffect)
 
             case let .checkedTap(_, udid, point):
-                trees[udid] = nil
-                let session = try session(for: udid)
-                let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: true)
-                try await session.touch(phase: .begin, point: point)
-                try await session.touch(phase: .end, point: point)
-                // Adaptive early-exit settle: exits as soon as 2 consecutive
-                // post-change frames stabilize (~50–100 ms for snappy taps) or
-                // 3 distinct post-change frames confirm an active push animation,
-                // while still allowing up to 400 ms for delayed transitions.
-                var payload: [String: Any] = ["tapped": true]
-                if let before = beforeStamp?.hash {
-                    let effect = await pollEffect(
-                        session: session,
-                        before: before,
-                        budgetMs: InputEffectPoller.defaultBudgetMs,
-                        settleMs: 0,
-                        adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
-                        allowActiveTransitionExit: true
-                    )
-                    payload["changed"] = effect.changed
-                    payload["elapsedMs"] = effect.elapsedMs
-                    if let finalHash = effect.finalHash { payload["hash"] = String(finalHash) }
-                }
-                if let stamp = await session.currentFrameStamp() {
-                    payload["frameSeq"] = stamp.frameSeq
-                }
-                emit(.ok(id: id, payload: payload))
+                try await performTap(id: id, udid: udid, point: point, checkEffect: true)
 
             case let .settle(_, udid, quietMs, timeoutMs, waitForChange):
                 let session = try session(for: udid)
@@ -667,17 +620,12 @@ public actor SimHelperRuntime {
                     ?? ctx.displays.first(where: { $0.screenID == 1 })
                     ?? ctx.displays.first
                 let preferredScreenID = ctx.isFoldable ? liveDisplay?.screenID : nil
-                let stampBefore = await session.currentFrameStamp(preferredScreenID: preferredScreenID)
-                let sessionMetrics = await session.metrics
-                let rawWidth = stampBefore?.width ?? sessionMetrics.pixelWidth
-                let rawHeight = stampBefore?.height ?? sessionMetrics.pixelHeight
-                let turns = Self.rotationTurns(orientation: liveDisplay?.orientation, width: rawWidth, height: rawHeight)
                 let capture = try await session.screenshot(
                     path: path,
                     ifUnchangedHash: ifUnchangedHash,
                     ifUnchangedSeq: ifUnchangedSeq,
                     preferredScreenID: preferredScreenID,
-                    rotationTurns: turns
+                    orientation: liveDisplay?.orientation
                 )
                 emit(.ok(id: id, payload: [
                     "screenAligned": true,
@@ -755,17 +703,28 @@ public actor SimHelperRuntime {
     /// list), for the accessibility reads, which hit-test in the framebuffer's
     /// points and get SpringBoard's frames in them. Nil for a foldable (its
     /// panels keep their own path) or when the size is unknown.
-    /// Cached CoreDevice display & hinge lookup (500 ms TTL, invalidated on
-    /// orientation/posture/reset) so `ax-describe`, `ax-find`, `ax-hit`, and
-    /// `screenshot` share ONE CoreDevice XPC read instead of two per command.
+    /// Cached CoreDevice display & hinge lookup so `ax-describe`, `ax-find`,
+    /// `ax-hit`, and `screenshot` share ONE CoreDevice XPC read instead of two.
+    /// Never caches empty display lists (CoreDevice still booting) or
+    /// contradictory foldable state; uses a shorter TTL when no posture watcher
+    /// is actively pushing updates.
     private func displayContext(udid: String) async -> CachedDisplayContext {
-        if let cached = displayContexts[udid], ContinuousClock.now - cached.captured < Self.displayContextTTL {
+        let isWatched = await postureWatchers.isWatching(udid: udid)
+        let ttl = isWatched ? Self.displayContextWatchedTTL : Self.displayContextHeadlessTTL
+        if let cached = displayContexts[udid], ContinuousClock.now - cached.captured < ttl {
             return cached
         }
         let isFoldable = await CoreDeviceBridge.shared.supportsHingeAngle(udid: udid)
         let displays = await DevicePosture.displays(udid: udid)
         let fresh = CachedDisplayContext(isFoldable: isFoldable, displays: displays, captured: .now)
-        displayContexts[udid] = fresh
+        // Only cache settled CoreDevice state: an empty display list or a
+        // multi-display foldable that transiently reported no hinge during boot
+        // must re-probe on the next command.
+        if !displays.isEmpty && (isFoldable || displays.count <= 1) {
+            displayContexts[udid] = fresh
+        } else {
+            displayContexts[udid] = nil
+        }
         return fresh
     }
 
@@ -783,14 +742,7 @@ public actor SimHelperRuntime {
     }
 
     private static func rotationTurns(orientation: String?, width: Int, height: Int) -> Int {
-        // A framebuffer that already arrives wide has been turned for us.
-        if width > height { return 0 }
-        switch orientation?.replacingOccurrences(of: "-", with: "_") {
-        case "landscape_left": return 1
-        case "landscape_right": return 3
-        case "portrait_upside_down": return 2
-        default: return 0
-        }
+        DeviceSession.rotationTurns(orientation: orientation, width: width, height: height)
     }
 
     /// Each device's screen in points, from its device type (which never
@@ -850,6 +802,36 @@ public actor SimHelperRuntime {
         return needStamp ? stamp : nil
     }
 
+    private func performTap(id: String, udid: String, point: DevicePoint, checkEffect: Bool) async throws {
+        trees[udid] = nil
+        let session = try session(for: udid)
+        let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
+        try await session.touch(phase: .begin, point: point)
+        try await session.touch(phase: .end, point: point)
+        // Adaptive early-exit settle: exits as soon as 2 consecutive
+        // post-change frames stabilize (~50–100 ms for snappy taps) or
+        // 3 distinct post-change frames confirm an active push animation,
+        // while still allowing up to 400 ms for delayed transitions.
+        var payload: [String: Any] = ["tapped": true]
+        if let before = beforeStamp?.hash {
+            let effect = await pollEffect(
+                session: session,
+                before: before,
+                budgetMs: InputEffectPoller.defaultBudgetMs,
+                settleMs: 0,
+                adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
+                allowActiveTransitionExit: true
+            )
+            payload["changed"] = effect.changed
+            payload["elapsedMs"] = effect.elapsedMs
+            if let finalHash = effect.finalHash { payload["hash"] = String(finalHash) }
+        }
+        if let stamp = await session.currentFrameStamp() {
+            payload["frameSeq"] = stamp.frameSeq
+        }
+        emit(.ok(id: id, payload: payload))
+    }
+
     private func pollEffect(
         session: DeviceSession,
         before: Int,
@@ -857,7 +839,8 @@ public actor SimHelperRuntime {
         settleMs: Int,
         adaptiveSettleMs: Int? = nil,
         minStableFrames: Int = InputEffectPoller.defaultMinStableFrames,
-        allowActiveTransitionExit: Bool = false
+        allowActiveTransitionExit: Bool = false,
+        preferredScreenID: UInt32? = nil
     ) async -> InputEffectCheck {
         let clock = ContinuousClock()
         let origin = clock.now
@@ -877,7 +860,7 @@ public actor SimHelperRuntime {
                 try await Task.sleep(for: .milliseconds(ms))
             },
             readHash: {
-                await session.inputFrameHash()
+                await session.inputFrameHash(preferredScreenID: preferredScreenID)
             }
         )
     }

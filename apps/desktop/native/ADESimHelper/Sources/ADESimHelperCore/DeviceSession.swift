@@ -236,6 +236,9 @@ public actor DeviceSession {
     public func closeStillCapture() async {
         await stillCapture?.stop()
         stillCapture = nil
+        lastScreenshotTurns = nil
+        lastScreenshotScreenID = nil
+        lastScreenshotOrientation = nil
     }
 
     public func stopCapture() async {
@@ -771,13 +774,17 @@ public actor DeviceSession {
         return await ensureStillCapture().stillStampPersistent(udid: udid, screenID: targetScreen)
     }
 
-    func inputFrameHash() async -> Int? {
-        await currentFrameStamp()?.hash
+    func inputFrameHash(preferredScreenID: UInt32? = nil) async -> Int? {
+        await currentFrameStamp(preferredScreenID: preferredScreenID)?.hash
     }
 
-    func frameStamp() async -> FrameCapture.FrameStamp? {
-        await currentFrameStamp()
+    func frameStamp(preferredScreenID: UInt32? = nil) async -> FrameCapture.FrameStamp? {
+        await currentFrameStamp(preferredScreenID: preferredScreenID)
     }
+
+    private var lastScreenshotTurns: Int?
+    private var lastScreenshotScreenID: UInt32?
+    private var lastScreenshotOrientation: String?
 
     /// Direct IOSurface screenshot with optional unchanged-frame short-circuit
     /// and in-memory CoreGraphics rotation so the output PNG is always interface-oriented.
@@ -786,7 +793,8 @@ public actor DeviceSession {
         ifUnchangedHash: Int? = nil,
         ifUnchangedSeq: UInt64? = nil,
         preferredScreenID: UInt32? = nil,
-        rotationTurns: Int = 0
+        orientation: String? = nil,
+        rotationTurns: Int? = nil
     ) async throws -> ScreenshotCapture {
         if let preferredScreenID {
             activeScreenID = preferredScreenID
@@ -794,45 +802,75 @@ public actor DeviceSession {
             await followLivePanel()
         }
         let capture = engine?.frameCapture ?? ensureStillCapture()
-        let turns = ((rotationTurns % 4) + 4) % 4
-        let result = try await capture.snapshotPersistent(
+        let normalizedOrientation = orientation?.replacingOccurrences(of: "-", with: "_") ?? ""
+        let canReuseUnchanged = lastScreenshotScreenID == activeScreenID
+            && lastScreenshotOrientation == normalizedOrientation
+            && (rotationTurns == nil || lastScreenshotTurns == (((rotationTurns ?? 0) % 4) + 4) % 4)
+        var result = try await capture.snapshotPersistent(
             udid: udid,
             screenID: activeScreenID,
-            ifUnchangedHash: ifUnchangedHash,
-            ifUnchangedSeq: ifUnchangedSeq
+            ifUnchangedHash: canReuseUnchanged ? ifUnchangedHash : nil,
+            ifUnchangedSeq: canReuseUnchanged ? ifUnchangedSeq : nil
         )
-        switch result {
-        case let .unchanged(stamp):
-            let outW = turns % 2 == 1 ? stamp.height : stamp.width
-            let outH = turns % 2 == 1 ? stamp.width : stamp.height
-            return ScreenshotCapture(
-                width: outW,
-                height: outH,
-                unchanged: true,
-                frameSeq: stamp.frameSeq,
-                hash: stamp.hash
-            )
-        case let .image(rawImage, stamp):
-            let image = Self.rotateImage(rawImage, turns: turns) ?? rawImage
-            let url = URL(fileURLWithPath: path)
-            try FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            guard let destination = CGImageDestinationCreateWithURL(
-                url as CFURL, UTType.png.identifier as CFString, 1, nil
-            ) else { throw SessionError.screenshotFailed("The screenshot path could not be opened for writing.") }
-            CGImageDestinationAddImage(destination, image, nil)
-            guard CGImageDestinationFinalize(destination) else {
-                throw SessionError.screenshotFailed("The screenshot could not be written.")
+        if case let .unchanged(stamp) = result {
+            let computedTurns = rotationTurns.map { (($0 % 4) + 4) % 4 }
+                ?? Self.rotationTurns(orientation: orientation, width: stamp.width, height: stamp.height)
+            if lastScreenshotTurns == computedTurns {
+                let outW = computedTurns % 2 == 1 ? stamp.height : stamp.width
+                let outH = computedTurns % 2 == 1 ? stamp.width : stamp.height
+                return ScreenshotCapture(
+                    width: outW,
+                    height: outH,
+                    unchanged: true,
+                    frameSeq: stamp.frameSeq,
+                    hash: stamp.hash
+                )
             }
-            return ScreenshotCapture(
-                width: image.width,
-                height: image.height,
-                unchanged: false,
-                frameSeq: stamp.frameSeq,
-                hash: stamp.hash
+            result = try await capture.snapshotPersistent(
+                udid: udid,
+                screenID: activeScreenID,
+                ifUnchangedHash: nil,
+                ifUnchangedSeq: nil
             )
+        }
+        guard case let .image(rawImage, stamp) = result else {
+            throw SessionError.screenshotFailed("Unexpected unchanged snapshot without baseline.")
+        }
+        let turns = rotationTurns.map { (($0 % 4) + 4) % 4 }
+            ?? Self.rotationTurns(orientation: orientation, width: rawImage.width, height: rawImage.height)
+        let image = Self.rotateImage(rawImage, turns: turns) ?? rawImage
+        let url = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL, UTType.png.identifier as CFString, 1, nil
+        ) else { throw SessionError.screenshotFailed("The screenshot path could not be opened for writing.") }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw SessionError.screenshotFailed("The screenshot could not be written.")
+        }
+        lastScreenshotTurns = turns
+        lastScreenshotScreenID = activeScreenID
+        lastScreenshotOrientation = normalizedOrientation
+        return ScreenshotCapture(
+            width: image.width,
+            height: image.height,
+            unchanged: false,
+            frameSeq: stamp.frameSeq,
+            hash: stamp.hash
+        )
+    }
+
+    static func rotationTurns(orientation: String?, width: Int, height: Int) -> Int {
+        // A framebuffer that already arrives wide has been turned for us.
+        if width > height { return 0 }
+        switch orientation?.replacingOccurrences(of: "-", with: "_") {
+        case "landscape_left": return 1
+        case "landscape_right": return 3
+        case "portrait_upside_down": return 2
+        default: return 0
         }
     }
 
@@ -843,17 +881,26 @@ public actor DeviceSession {
         guard normalized != 0 else { return image }
         let outWidth = normalized % 2 == 1 ? image.height : image.width
         let outHeight = normalized % 2 == 1 ? image.width : image.height
-        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let ctx = CGContext(
+        let preferredSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
             data: nil,
             width: outWidth,
             height: outHeight,
             bitsPerComponent: 8,
             bytesPerRow: 0,
-            space: colorSpace,
+            space: preferredSpace,
             bitmapInfo: bitmapInfo
-        ) else { return nil }
+        ) ?? CGContext(
+            data: nil,
+            width: outWidth,
+            height: outHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        )
+        guard let ctx else { return nil }
         ctx.translateBy(x: CGFloat(outWidth) / 2, y: CGFloat(outHeight) / 2)
         ctx.rotate(by: -Double(normalized) * .pi / 2)
         ctx.draw(image, in: CGRect(

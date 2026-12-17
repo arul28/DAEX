@@ -6284,6 +6284,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
   type CachedScreenshotEntry = {
     filePath: string;
     root: string;
+    fromCacheDir: boolean;
     width: number;
     height: number;
     frameSeq: number;
@@ -6408,9 +6409,14 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       if (helperReply && helperReply.screenAligned === true) {
         helperFrameSeq = typeof helperReply.frameSeq === "number" ? helperReply.frameSeq : undefined;
         helperFrameHash = typeof helperReply.hash === "string" ? helperReply.hash : undefined;
-        if (helperReply.unchanged === true && cacheReadable && cachedShot) {
+        const dimsMatch = (typeof helperReply.width !== "number" || helperReply.width === cachedShot?.width)
+          && (typeof helperReply.height !== "number" || helperReply.height === cachedShot?.height);
+        if (helperReply.unchanged === true && cacheReadable && cachedShot && dimsMatch) {
           try {
-            if (!requestedOutPath && cachedShot.root === root && isPathInside(cachedShot.filePath, root)) {
+            if (fs.existsSync(cachedShot.root)) {
+              resolvePathWithinRoot(cachedShot.root, cachedShot.filePath);
+            }
+            if (!requestedOutPath && cachedShot.fromCacheDir && cachedShot.root === root && isPathInside(cachedShot.filePath, root)) {
               const dataUrl = arg.includeDataUrl
                 ? `data:image/png;base64,${(await fs.promises.readFile(cachedShot.filePath)).toString("base64")}`
                 : undefined;
@@ -6430,13 +6436,23 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
             }
             buffer = await fs.promises.readFile(cachedShot.filePath);
             helperUnchanged = true;
-          } catch {
-            // Cached file disappeared between checks; drop cache and capture fresh below.
+          } catch (error) {
+            // Cached file disappeared or escaped root between checks; drop cache and capture fresh below.
+            args.logger.debug("apple.screenshot_cache_read_failed", {
+              udid: device.udid,
+              error: getErrorMessage(error),
+            });
             lastScreenshotByUdid.delete(device.udid);
             buffer = null;
           }
         } else {
-          buffer = await fs.promises.readFile(capturePath).catch(() => null);
+          buffer = await fs.promises.readFile(capturePath).catch((error: unknown) => {
+            args.logger.debug("apple.helper_screenshot_read_failed", {
+              udid: device.udid,
+              error: getErrorMessage(error),
+            });
+            return null;
+          });
         }
       }
 
@@ -6473,10 +6489,13 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     }
     const dimensions = pngDimensions(buffer) ?? { width: null, height: null };
     const capturedAt = nowIso();
-    if (helperFrameHash && helperFrameSeq != null && dimensions.width && dimensions.height) {
+    // Only cache immutable private cache-directory captures (never caller-owned
+    // `--out` paths, which another device or caller could overwrite).
+    if (!requestedOutPath && helperFrameHash && helperFrameSeq != null && dimensions.width && dimensions.height) {
       lastScreenshotByUdid.set(device.udid, {
         filePath,
         root,
+        fromCacheDir: true,
         width: dimensions.width,
         height: dimensions.height,
         frameSeq: helperFrameSeq,
@@ -7754,9 +7773,11 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const sinceHash = typeof watchArgs.sinceHash === "string" && watchArgs.sinceHash.trim()
       ? watchArgs.sinceHash.trim()
       : undefined;
-    const sinceSeq = watchArgs.sinceSeq != null && Number.isFinite(Number(watchArgs.sinceSeq))
-      ? Math.max(0, Math.round(Number(watchArgs.sinceSeq)))
-      : undefined;
+    const sinceSeqRaw = watchArgs.sinceSeq != null ? Number(watchArgs.sinceSeq) : null;
+    if (sinceSeqRaw != null && (!Number.isFinite(sinceSeqRaw) || sinceSeqRaw < 0 || sinceSeqRaw > Number.MAX_SAFE_INTEGER)) {
+      throw new Error("sinceSeq must be a safe non-negative integer.");
+    }
+    const sinceSeq = sinceSeqRaw != null ? Math.round(sinceSeqRaw) : undefined;
     const reply = await helper().send({
       type: "watch-frame",
       udid: deviceUdid,
@@ -8161,6 +8182,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     const value = HELPER_ORIENTATION_VALUE[rawOrientation];
     const wantedAxis = appleOrientationFamily(rawOrientation);
     return enqueueControl("rotate", async () => {
+      lastScreenshotByUdid.delete(deviceUdid);
       const postureBefore = await duo.foldablePosture(deviceUdid, "apple.rotate_posture_unreadable");
       if (postureBefore) return duo.rotate(deviceUdid, rawOrientation, value, postureBefore, APPLE_ROTATE_SETTLE_TIMEOUT_MS);
       const frameBefore = await readSimulatorFramebufferGeometry(deviceUdid);
@@ -8276,27 +8298,26 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
       const measure = scrollArgs.source !== "user";
       const space = inputPointSpace(scrollArgs.source);
       const effect = await helperGesture(async (send) => {
-        if (measure) {
-          const reply = await send({
-            type: "scroll",
-            udid: deviceUdid,
-            deltaX,
-            deltaY,
-            ...(anchor ?? {}),
-            space,
-            checkEffect: true,
-          });
-          if (reply.scrolled === true || typeof reply.changed === "boolean") {
-            if (typeof reply.changed !== "boolean") return undefined;
-            return reply.changed
-              ? { status: "observed" as const, changed: true, reason: "the screen image changed" }
-              : { status: "unconfirmed" as const, changed: false, reason: "screen image unchanged" };
-          }
-          // Older helper or test mock without native `checkEffect` reply: fall back to measureInput.
-        }
-        return measureInput(send, deviceUdid, measure, async () => {
+        if (!measure) {
           await send({ type: "scroll", udid: deviceUdid, deltaX, deltaY, ...(anchor ?? {}), space });
-        }, { settleMs: SWIPE_EFFECT_SETTLE_MS });
+          return undefined;
+        }
+        // Single-IPC native `scroll` with `checkEffect: true`. Never re-send
+        // `scroll` on an empty `{}` reply (an older helper already executed the
+        // first scroll even if it ignored `checkEffect`).
+        const reply = await send({
+          type: "scroll",
+          udid: deviceUdid,
+          deltaX,
+          deltaY,
+          ...(anchor ?? {}),
+          space,
+          checkEffect: true,
+        });
+        if (typeof reply.changed !== "boolean") return undefined;
+        return reply.changed
+          ? { status: "observed" as const, changed: true, reason: "the screen image changed" }
+          : { status: "unconfirmed" as const, changed: false, reason: "screen image unchanged" };
       });
       runtime.streamStatus = { ...runtime.streamStatus, inputBackend: "helper" };
       // A scroll IS injected input under the auto-record contract: it changes
@@ -10026,7 +10047,12 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     pressButton,
     rotate,
     /* Foldables (the iPhone Duo): fold to a pose or angle, read the pose. */
-    setPosture: duo.setPosture,
+    setPosture: async (postureArgs: Parameters<typeof duo.setPosture>[0]) => {
+      const targetUdid = postureArgs?.deviceUdid?.trim();
+      if (targetUdid) lastScreenshotByUdid.delete(targetUdid);
+      else lastScreenshotByUdid.clear();
+      return duo.setPosture(postureArgs);
+    },
     getPosture: duo.getPosture,
     onPostureChanged: (listener: (laneId: string | null, posture: AppleDevicePosture) => void) => {
       postureListeners.add(listener);

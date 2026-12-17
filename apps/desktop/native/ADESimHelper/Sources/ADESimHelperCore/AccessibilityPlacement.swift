@@ -524,11 +524,13 @@ final class AccessibilitySearch {
     }
 
     /// True when the query explicitly requested an `identifier` and this node
-    /// matches it (and any accompanying type/label/text criteria).
+    /// is an enabled, actionable control matching the identifier (and every
+    /// other criterion in the query).
     func matchesExactIdentifier(_ node: [String: Any]) -> Bool {
         guard let wantedId = query["identifier"], !wantedId.isEmpty else { return false }
+        guard node["enabled"] as? Bool != false else { return false }
         guard read(node, "AXUniqueId") == wantedId else { return false }
-        return matchesAnyRole(node)
+        return matches(node)
     }
 
     private func read(_ node: [String: Any], _ key: String) -> String {

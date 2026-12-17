@@ -220,14 +220,10 @@ final class AccessibilityBridge: NSObject {
         //    technique as idb's processRemoteContent path.
         // Hidden siblings can outrank the first walked match. Preserve
         // discovery for partial collections, hollow bars and sparse trees.
-        // An exact accessibilityIdentifier match found in the walked tree
-        // uniquely identifies its control and never needs grid hit-testing.
-        // For other `ax-find` matches in a populated tree, only probe hollow
-        // bars (tab/nav bars) rather than uncovered scroll/group margins.
+        // Only an enabled, actionable, in-bounds exact accessibilityIdentifier
+        // match skips grid hit-testing.
         let exactIdHit = gridSkipSearch?.foundExactIdentifier == true
-        let foundInPopulated = gridSkipSearch?.found == true && coverage.hasVisibleLeaves(in: screenFrame)
-        let onlyHollowBars = foundInPopulated && !exactIdHit
-        let needsGrid = !exactIdHit && (onlyHollowBars ? coverage.hasHollowBars() : (gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame)))
+        let needsGrid = !exactIdHit && (gridSkipSearch?.found != true || coverage.mayHideControls(in: screenFrame))
         if needsGrid, screenFrame.width > 1, screenFrame.height > 1 {
             var children = (root["children"] as? [[String: Any]]) ?? []
             // A rigid device samples the screen and turns each point onto its
@@ -244,8 +240,7 @@ final class AccessibilityBridge: NSObject {
                 visited: &visited,
                 remainingElements: &remainingElements,
                 truncatedBy: &truncatedBy,
-                placement: placement,
-                onlyHollowBars: onlyHollowBars
+                placement: placement
             )
             children.append(contentsOf: discovered)
             root["children"] = children
@@ -407,8 +402,7 @@ final class AccessibilityBridge: NSObject {
         visited: inout Set<ObjectIdentifier>,
         remainingElements: inout Int,
         truncatedBy: inout Set<String>,
-        placement: WindowPlacement? = nil,
-        onlyHollowBars: Bool = false
+        placement: WindowPlacement? = nil
     ) -> [[String: Any]] {
         guard let translator = translator else { return [] }
 
@@ -442,11 +436,7 @@ final class AccessibilityBridge: NSObject {
             // inside the same text frame avoids an XPC round-trip.
             let target = toFrame(point)
             if coverage.contains(target) { return false }
-            if onlyHollowBars {
-                if !coverage.isInHollowBar(at: target) { return false }
-            } else if populated && !coverage.needsDiscovery(at: target) {
-                return false
-            }
+            if populated && !coverage.needsDiscovery(at: target) { return false }
             pointBudget -= 1
 
             guard let translation = objectAtPoint(translator, pointSel, toProbe(point), displayId, token as NSString) as? NSObject else {
@@ -702,7 +692,10 @@ final class AccessibilityBridge: NSObject {
 
         if let search {
             if frame.width > 0, frame.height > 0 {
-                if !search.foundExactIdentifier, search.matchesExactIdentifier(dict) {
+                let inVisibleBounds = !scanOnly
+                    && frame.maxX > 0 && frame.maxY > 0
+                    && (currentTurn == nil || frame.intersects(CGRect(origin: .zero, size: currentTurn!.screen)))
+                if inVisibleBounds, !search.foundExactIdentifier, search.matchesExactIdentifier(dict) {
                     search.foundExactIdentifier = true
                     search.found = true
                 } else if !search.found, search.matches(dict) {

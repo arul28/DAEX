@@ -220,6 +220,16 @@ public enum SimHelperCommand: Equatable, Sendable {
         case let .deviceReset(_, udid): return udid
         }
     }
+
+    /// True for read-only frame observation commands (`settle`, `watch-frame`)
+    /// that wait for UI quiescence or changes and must not block subsequent
+    /// mutating input or device-reset commands on the same device.
+    public var isNonBlockingObserver: Bool {
+        switch self {
+        case .settle, .watchFrame: return true
+        default: return false
+        }
+    }
 }
 
 /// Why a line could not be turned into a command.
@@ -286,6 +296,19 @@ public enum SimHelperCommandParser {
         }
 
         do {
+            func clampedInt(_ key: String, default fallback: Int, min lower: Int, max upper: Int) -> Int {
+                guard let raw = number(key), raw.isFinite else { return fallback }
+                let bounded = Swift.max(Double(lower), Swift.min(Double(upper), raw))
+                return Int(bounded.rounded())
+            }
+            func safeUInt64(_ key: String, min lower: UInt64 = 0) throws -> UInt64? {
+                guard let value = dictionary[key], !(value is NSNull) else { return nil }
+                guard let raw = number(key), raw.isFinite, raw >= Double(lower), raw <= 9_007_199_254_740_991 else {
+                    throw Invalid.message("`\(key)` must be a safe non-negative integer.")
+                }
+                return UInt64(raw.rounded())
+            }
+
             switch type {
             case "list-devices":
                 return .success(.listDevices(id: id))
@@ -493,30 +516,30 @@ public enum SimHelperCommandParser {
 
             case "settle":
                 let udid = try requireUdid()
-                let quietMs = Int((number("quietMs") ?? Double(FrameSettler.defaultQuietMs)).rounded())
-                let timeoutMs = Int((number("timeoutMs") ?? Double(FrameSettler.defaultTimeoutMs)).rounded())
+                let quietMs = clampedInt("quietMs", default: FrameSettler.defaultQuietMs, min: FrameSettler.minQuietMs, max: FrameSettler.maxQuietMs)
+                let timeoutMs = clampedInt("timeoutMs", default: FrameSettler.defaultTimeoutMs, min: FrameSettler.minTimeoutMs, max: FrameSettler.maxTimeoutMs)
                 let waitForChange = (dictionary["waitForChange"] as? NSNumber)?.boolValue ?? false
                 return .success(.settle(
                     id: id,
                     udid: udid,
-                    quietMs: max(FrameSettler.minQuietMs, min(FrameSettler.maxQuietMs, quietMs)),
-                    timeoutMs: max(FrameSettler.minTimeoutMs, min(FrameSettler.maxTimeoutMs, timeoutMs)),
+                    quietMs: quietMs,
+                    timeoutMs: timeoutMs,
                     waitForChange: waitForChange
                 ))
 
             case "watch-frame":
                 let udid = try requireUdid()
                 let sinceHash = (dictionary["sinceHash"] as? String).flatMap { Int($0) }
-                let sinceSeq = number("sinceSeq").flatMap { $0.isFinite && $0 >= 0 ? UInt64($0.rounded()) : nil }
-                let timeoutMs = Int((number("timeoutMs") ?? Double(FrameSettler.defaultTimeoutMs)).rounded())
-                let settleMs = Int((number("settleMs") ?? 0).rounded())
+                let sinceSeq = try safeUInt64("sinceSeq", min: 0)
+                let timeoutMs = clampedInt("timeoutMs", default: FrameSettler.defaultTimeoutMs, min: FrameSettler.minTimeoutMs, max: FrameSettler.maxTimeoutMs)
+                let settleMs = clampedInt("settleMs", default: 0, min: 0, max: FrameSettler.maxQuietMs)
                 return .success(.watchFrame(
                     id: id,
                     udid: udid,
                     sinceHash: sinceHash,
                     sinceSeq: sinceSeq,
-                    timeoutMs: max(FrameSettler.minTimeoutMs, min(FrameSettler.maxTimeoutMs, timeoutMs)),
-                    settleMs: max(0, min(FrameSettler.maxQuietMs, settleMs))
+                    timeoutMs: timeoutMs,
+                    settleMs: settleMs
                 ))
 
             case "ax-find":
@@ -546,7 +569,7 @@ public enum SimHelperCommandParser {
                     throw Invalid.message("`path` is required for screenshot.")
                 }
                 let ifUnchangedHash = (dictionary["ifUnchangedHash"] as? String).flatMap { Int($0) }
-                let ifUnchangedSeq = number("ifUnchangedSeq").flatMap { $0.isFinite && $0 > 0 ? UInt64($0.rounded()) : nil }
+                let ifUnchangedSeq = try safeUInt64("ifUnchangedSeq", min: 1)
                 return .success(.screenshot(
                     id: id,
                     udid: udid,
