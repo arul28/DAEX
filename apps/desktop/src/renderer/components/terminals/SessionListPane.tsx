@@ -1307,6 +1307,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   handoffJobs = [],
   crossMachineSyncActive = true,
   firstLoadRetrying = false,
+  firstLoadFailure = null,
+  onRetryFirstLoad,
   hasMoreSettled = false,
   loadingMoreSettled = false,
   onLoadMoreSettled,
@@ -1464,6 +1466,8 @@ export const SessionListPane = React.memo(function SessionListPane({
   loadingMoreSettled?: boolean;
   onLoadMoreSettled?: () => void;
   firstLoadRetrying?: boolean;
+  firstLoadFailure?: { kind: "waiting" | "error"; detail: string } | null;
+  onRetryFirstLoad?: () => void;
   /**
    * The machine a chat runs on: the tab's copy for its own lanes, `null` when
    * no machine is known. Asks which machine owns a chat whose lane is missing,
@@ -6572,6 +6576,8 @@ export const SessionListPane = React.memo(function SessionListPane({
                 ? tabFix.title
                 : !tabCopyPin
                 ? "No computer connected"
+                : firstLoadFailure?.kind === "error"
+                ? "Couldn't load chats"
                 : firstLoadRetrying ? "Waiting for this machine to answer"
                 // The first read has not answered yet (a tab on another machine
                 // over a slow link): "No chats yet" is only for an answer.
@@ -6586,10 +6592,20 @@ export const SessionListPane = React.memo(function SessionListPane({
                 ? tabFix.detail
                 : !tabCopyPin
                 ? "Connect a computer to see this project's chats"
+                : firstLoadFailure?.kind === "error"
+                ? firstLoadFailure.detail
                 : firstLoadRetrying ? "Your chats will show up as soon as it does"
                 : loading ? "Reading this project's chats from its machine" : "Start one from the prompt box"}
             </div>
-            {!tabCopyPin && !reconnectingMachineName ? (
+            {firstLoadFailure?.kind === "error" && onRetryFirstLoad ? (
+              <button
+                type="button"
+                className="mt-2.5 rounded-md px-2 py-1 text-[10px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg"
+                onClick={onRetryFirstLoad}
+              >
+                Try again
+              </button>
+            ) : !tabCopyPin && !reconnectingMachineName ? (
               <button
                 type="button"
                 className="mt-2.5 rounded-md px-2 py-1 text-[10px] font-medium text-muted-fg/70 transition-colors hover:bg-fg/[0.06] hover:text-fg"

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -64,6 +65,11 @@ CREATE TABLE IF NOT EXISTS sources (
   updated_at TEXT
 );
 `;
+
+const SEARCH_INDEX_DDL_HASH = createHash("sha256")
+  .update(DDL.replace(/\r\n/g, "\n"))
+  .digest("hex")
+  .slice(0, 16);
 
 const STATEMENT_CACHE_MAX = 128;
 
@@ -137,6 +143,22 @@ function readSchemaVersion(db: DatabaseSyncType): number | null {
   }
 }
 
+function readSchemaDdlHash(db: DatabaseSyncType): string | null {
+  try {
+    const row = db.prepare("SELECT value FROM meta WHERE key = 'ddlHash'").get() as
+      | { value?: string }
+      | undefined;
+    return typeof row?.value === "string" && row.value.length > 0 ? row.value : null;
+  } catch {
+    return null;
+  }
+}
+
+function matchesCurrentSearchSchema(db: DatabaseSyncType): boolean {
+  return readSchemaVersion(db) === SEARCH_INDEX_SCHEMA_VERSION
+    && readSchemaDdlHash(db) === SEARCH_INDEX_DDL_HASH;
+}
+
 /**
  * This SQLite build cannot make an FTS5 table, so there can be no index.
  *
@@ -204,9 +226,9 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     // (`compactSearchIndex`) instead of leaving the file at its peak size.
     db.exec("PRAGMA auto_vacuum = INCREMENTAL");
     db.exec(DDL);
-    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schemaVersion', ?)").run(
-      String(SEARCH_INDEX_SCHEMA_VERSION)
-    );
+    const setMeta = db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+    setMeta.run("schemaVersion", String(SEARCH_INDEX_SCHEMA_VERSION));
+    setMeta.run("ddlHash", SEARCH_INDEX_DDL_HASH);
     return db;
   };
 
@@ -215,8 +237,7 @@ export function openSearchIndexDb(cacheDir: string): SearchIndexDb {
     // Before anything that needs the module, so the caller gets the named
     // error instead of a file deletion it cannot benefit from.
     db = openWithFts5();
-    const version = readSchemaVersion(db);
-    if (version !== SEARCH_INDEX_SCHEMA_VERSION) {
+    if (!matchesCurrentSearchSchema(db)) {
       db.close();
       tryRemoveDbFiles(dbPath);
       db = create();
@@ -268,7 +289,7 @@ export function openSearchIndexDbReadOnly(cacheDir: string): SearchIndexReadOpen
     // A WAL reader does not wait on the owner's writes; this only bounds the
     // rare checkpoint or recovery lock, on a thread that must not stall.
     opened.exec("PRAGMA busy_timeout = 250");
-    if (readSchemaVersion(opened) === SEARCH_INDEX_SCHEMA_VERSION) {
+    if (matchesCurrentSearchSchema(opened)) {
       return { status: "open", index: wrapped };
     }
   } catch {
@@ -283,7 +304,7 @@ export function clearSearchIndex(db: DatabaseSyncType): void {
   db.exec("DELETE FROM docs_fts");
   db.exec("DELETE FROM docs");
   db.exec("DELETE FROM sources");
-  db.exec("DELETE FROM meta WHERE key <> 'schemaVersion'");
+  db.exec("DELETE FROM meta WHERE key NOT IN ('schemaVersion', 'ddlHash')");
 }
 
 /** Free pages above this share of the file, and at least this many bytes, are worth a rebuild. */

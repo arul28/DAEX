@@ -15,6 +15,7 @@ import {
 } from "../../../state/chatLaunchStore";
 import { cancelChatLaunch, isChatLaunchUnsupportedError, queueChatLaunchMessage, startChatLaunch } from "./chatLaunchActions";
 import {
+  consumeChatLaunchDraftRestore,
   resetChatLaunchDraftRestoreForTests,
   subscribeChatLaunchClosed,
   useChatLaunchDraftRestore,
@@ -238,7 +239,9 @@ describe("cancelChatLaunch", () => {
     applyChatLaunchSnapshot(BINDING, snapshot);
     const notices: ChatLaunchClosedNotice[] = [];
     const unsubscribe = subscribeChatLaunchClosed((notice) => notices.push(notice));
-    const restore = renderHook(() => useChatLaunchDraftRestore("cli"));
+    const restore = renderHook(() => useChatLaunchDraftRestore("cli", { bindingKey: BINDING.key, projectRoot: BINDING.rootPath }));
+    const otherProjectRestore = renderHook(() => useChatLaunchDraftRestore("cli", { bindingKey: "local:/other", projectRoot: "/other" }));
+    const unhydratedRestore = renderHook(() => useChatLaunchDraftRestore("cli", { bindingKey: null, projectRoot: null }));
     try {
       let pending!: Promise<void>;
       act(() => {
@@ -246,17 +249,44 @@ describe("cancelChatLaunch", () => {
       });
       expect(restore.result.current?.launchId).toBe("launch-cancel");
       expect(restore.result.current?.prompt.text).toBe("Please schedule a wakeup");
+      expect(otherProjectRestore.result.current).toBeNull();
+      expect(unhydratedRestore.result.current).toBeNull();
       expect(notices).toEqual([]);
       expect(cancel).toHaveBeenCalledWith({ launchId: "launch-cancel" }, BINDING);
       releaseCancel({ ...snapshot, phase: "cancelled", sequence: snapshot.sequence + 1 });
       await pending;
       expect(notices).toEqual([
-        { launchId: "launch-cancel", sessionId: null, kind: "cli", restoresPrompt: false },
-        { launchId: "launch-cancel", sessionId: null, kind: "cli", restoresPrompt: true },
+        {
+          launchId: "launch-cancel",
+          sessionId: null,
+          kind: "cli",
+          bindingKey: BINDING.key,
+          projectRoot: BINDING.rootPath,
+          restoresPrompt: false,
+        },
+        {
+          launchId: "launch-cancel",
+          sessionId: null,
+          kind: "cli",
+          bindingKey: BINDING.key,
+          projectRoot: BINDING.rootPath,
+          restoresPrompt: true,
+        },
       ]);
+      // Atomic claim: only the first consumer wins even if two panes see the same render.
+      let firstClaim = false;
+      let secondClaim = true;
+      act(() => {
+        firstClaim = consumeChatLaunchDraftRestore("launch-cancel");
+        secondClaim = consumeChatLaunchDraftRestore("launch-cancel");
+      });
+      expect(firstClaim).toBe(true);
+      expect(secondClaim).toBe(false);
     } finally {
       unsubscribe();
       restore.unmount();
+      otherProjectRestore.unmount();
+      unhydratedRestore.unmount();
     }
   });
 

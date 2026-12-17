@@ -111,6 +111,8 @@ describe("LaneSetupCard", () => {
         launchId: "launch-1",
         sessionId: "launch-1",
         kind: "chat",
+        bindingKey: BINDING.key,
+        projectRoot: BINDING.rootPath,
         restoresPrompt: true,
       }));
       expect(getChatLaunchEntry("launch-1")?.snapshot.phase).toBe("cancelled");

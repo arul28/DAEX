@@ -16,9 +16,18 @@ import type { DraftLaunchSnapshot } from "../../../lib/draftLaunchJobs";
  * a prompt, and so does the launch store when a host snapshot reports a launch
  * cancelled (from any device) — the one path that closes its tab everywhere.
  */
+export type ChatLaunchProjectScope = {
+  bindingKey?: string | null;
+  projectRoot?: string | null;
+};
+
 export type ChatLaunchDraftRestoreRequest = {
   launchId: string;
   kind: ChatLaunchKind;
+  /** Project binding key that started/owns this launch; prevents cross-project restore fan-out. */
+  bindingKey?: string | null;
+  /** Fallback project root when a consumer has not hydrated a binding key yet. */
+  projectRoot?: string | null;
   /** Full composer snapshot when this window started the launch. */
   draftSnapshot: DraftLaunchSnapshot | null;
   /** Fallback for launches started elsewhere: the prompt as the host knows it. */
@@ -30,9 +39,33 @@ export type ChatLaunchClosedNotice = {
   launchId: string;
   sessionId: string | null;
   kind: ChatLaunchKind;
+  /** Project binding key that owns this launch; prevents closing/switching tabs in other projects. */
+  bindingKey?: string | null;
+  projectRoot?: string | null;
   /** Set on delivery: this notice hands the prompt back to a draft composer. */
   restoresPrompt?: boolean;
 };
+
+/**
+ * Matches a launch restore/close event to a project surface or composer.
+ * Events with a `bindingKey` only match consumers with the same `bindingKey`
+ * (or the same `projectRoot` when the consumer has no `bindingKey` yet).
+ */
+export function matchesChatLaunchProjectScope(
+  target: ChatLaunchProjectScope,
+  consumer: ChatLaunchProjectScope,
+): boolean {
+  const targetBindingKey = target.bindingKey?.trim() || null;
+  const targetProjectRoot = target.projectRoot?.trim() || null;
+  if (!targetBindingKey && !targetProjectRoot) return true;
+  const consumerBindingKey = consumer.bindingKey?.trim() || null;
+  const consumerProjectRoot = consumer.projectRoot?.trim() || null;
+  if (targetBindingKey) {
+    if (consumerBindingKey) return consumerBindingKey === targetBindingKey;
+    return Boolean(targetProjectRoot && consumerProjectRoot && consumerProjectRoot === targetProjectRoot);
+  }
+  return Boolean(consumerProjectRoot && consumerProjectRoot === targetProjectRoot);
+}
 
 type RestoreState = {
   requests: ChatLaunchDraftRestoreRequest[];
@@ -69,18 +102,36 @@ export function subscribeChatLaunchClosed(listener: (notice: ChatLaunchClosedNot
   });
 }
 
-export function consumeChatLaunchDraftRestore(launchId: string): void {
+/**
+ * Atomically claims and removes a pending draft restore by `launchId`.
+ * Returns `true` only to the single caller that actually claimed it, so two
+ * mounted composers in the same commit phase can never double-apply one restore.
+ */
+export function consumeChatLaunchDraftRestore(launchId: string): boolean {
+  let claimed = false;
   restoreStore.setState((state) => {
     if (!state.requests.some((entry) => entry.launchId === launchId)) return state;
+    claimed = true;
     return { requests: state.requests.filter((entry) => entry.launchId !== launchId) };
   });
+  return claimed;
 }
 
-/** Oldest pending restore for a draft of this kind, or null. */
-export function useChatLaunchDraftRestore(kind: ChatLaunchKind | null): ChatLaunchDraftRestoreRequest | null {
-  return useStore(restoreStore, (state) => (
-    kind ? state.requests.find((entry) => entry.kind === kind) ?? null : null
-  ));
+/** Oldest pending restore for a draft of this kind matching the project scope, or null. */
+export function useChatLaunchDraftRestore(
+  kind: ChatLaunchKind | null,
+  scope?: ChatLaunchProjectScope,
+): ChatLaunchDraftRestoreRequest | null {
+  const bindingKey = scope?.bindingKey ?? null;
+  const projectRoot = scope?.projectRoot ?? null;
+  const hasScope = scope !== undefined;
+  return useStore(restoreStore, (state) => {
+    if (!kind) return null;
+    return state.requests.find((entry) => (
+      entry.kind === kind
+      && (!hasScope || matchesChatLaunchProjectScope(entry, { bindingKey, projectRoot }))
+    )) ?? null;
+  });
 }
 
 export function resetChatLaunchDraftRestoreForTests(): void {

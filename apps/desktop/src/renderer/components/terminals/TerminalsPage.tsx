@@ -934,8 +934,11 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
   }, [applySessionFocus, dropPendingGridReveal, hasLoadedSession, machineRouter, projectBinding?.key, queueGridReveal, refreshLanes, resolveSessionRuntimePin, revealInFocusGrid, work]);
 
   // A pane that cannot mount the menu itself (the chat actions pane's shell
-  // rows) asks for it here, so there is still exactly one menu host.
+  // rows) asks for it here, so there is still exactly one menu host. Only the
+  // active Work surface listens so parked warm surfaces never stack portaled
+  // context menus on top of the active project.
   useEffect(() => {
+    if (!workContentActive) return;
     const handler = (event: Event) => {
       const detail = (event as CustomEvent<{
         session?: TerminalSessionSummary;
@@ -950,7 +953,7 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
     };
     window.addEventListener("ade:work:open-session-menu", handler as EventListener);
     return () => window.removeEventListener("ade:work:open-session-menu", handler as EventListener);
-  }, [openSessionContextMenuAt]);
+  }, [openSessionContextMenuAt, workContentActive]);
 
   const handleGoToLane = useCallback(
     (
@@ -2585,6 +2588,8 @@ export function TerminalsPage({ active = true, scoutOpen = false, scout }: {
             // Held in the sidebar under History too, so other machines' rows stay live there.
             crossMachineSyncActive={work.listShown}
             firstLoadRetrying={work.firstLoadRetrying}
+            firstLoadFailure={work.firstLoadFailure}
+            onRetryFirstLoad={work.retryFirstLoad}
           />
       </div>
     ),

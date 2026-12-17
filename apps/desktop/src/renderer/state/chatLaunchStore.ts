@@ -311,8 +311,14 @@ export function noteChatLaunchCancelHere(launchId: string, done = false): void {
  * notice is harmless. A DAEX Cloud launch cancelled on another device (the
  * web, the phone, the CLI) says so here, with what its sign-in wait cost.
  */
-function announceCancelled(snapshots: readonly ChatLaunchSnapshot[]): void {
-  for (const snapshot of snapshots) {
+type CancelledLaunchNotice = {
+  snapshot: ChatLaunchSnapshot;
+  bindingKey: string | null;
+  projectRoot: string | null;
+};
+
+function announceCancelled(items: readonly CancelledLaunchNotice[]): void {
+  for (const { snapshot, bindingKey, projectRoot } of items) {
     if (snapshot.cloud && !cancellingHere.has(snapshot.launchId)) {
       const endNote = snapshot.cloud.endNote?.trim();
       showToast({
@@ -322,7 +328,13 @@ function announceCancelled(snapshots: readonly ChatLaunchSnapshot[]): void {
       });
     }
     cancellingHere.delete(snapshot.launchId);
-    announceChatLaunchClosed({ launchId: snapshot.launchId, sessionId: snapshot.sessionId, kind: snapshot.kind });
+    announceChatLaunchClosed({
+      launchId: snapshot.launchId,
+      sessionId: snapshot.sessionId,
+      kind: snapshot.kind,
+      bindingKey,
+      projectRoot,
+    });
   }
 }
 
@@ -532,7 +544,7 @@ function collectTerminalLaunchHeldPaths(
 
 /** Host-authored snapshot (start/retry results, events, list hydration). */
 export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snapshot: ChatLaunchSnapshot): void {
-  const cancelled: ChatLaunchSnapshot[] = [];
+  const cancelled: CancelledLaunchNotice[] = [];
   const left: LeftChange[] = [];
   const releasePaths: string[] = [];
   setEntries((entries) => {
@@ -542,15 +554,23 @@ export function applyChatLaunchSnapshot(binding: OpenProjectBinding | null, snap
       collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
       return null;
     }
-    if (becameCancelled(current, merged)) cancelled.push(merged);
+    const resolvedBinding = current?.binding ?? binding;
+    const resolvedBindingKey = current?.bindingKey ?? chatLaunchBindingKey(binding);
+    if (becameCancelled(current, merged)) {
+      cancelled.push({
+        snapshot: merged,
+        bindingKey: resolvedBindingKey || null,
+        projectRoot: resolvedBinding?.rootPath ?? null,
+      });
+    }
     collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
-    left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
+    left.push({ binding: resolvedBinding, previous: current?.snapshot, next: merged });
     return {
       ...entries,
       [snapshot.launchId]: {
         launchId: snapshot.launchId,
-        bindingKey: current?.bindingKey ?? chatLaunchBindingKey(binding),
-        binding: current?.binding ?? binding,
+        bindingKey: resolvedBindingKey,
+        binding: resolvedBinding,
         snapshot: merged,
         hostSeen: true,
         hostSeenOrder: current?.hostSeenOrder ?? ++hostSeenCount,
@@ -593,7 +613,7 @@ export function hydrateChatLaunches(
   sentAtAckMark?: number,
 ): void {
   const bindingKey = chatLaunchBindingKey(binding);
-  const cancelled: ChatLaunchSnapshot[] = [];
+  const cancelled: CancelledLaunchNotice[] = [];
   const left: LeftChange[] = [];
   const releasePaths: string[] = [];
   const listMayPredate = (entry: ChatLaunchEntry) => sentAtAckMark != null
@@ -606,13 +626,21 @@ export function hydrateChatLaunches(
     for (const snapshot of snapshots) {
       const current = entries[snapshot.launchId];
       const merged = mergeEntrySnapshot(current, snapshot);
-      if (becameCancelled(current, merged)) cancelled.push(merged);
+      const resolvedBinding = current?.binding ?? binding;
+      const resolvedBindingKey = current?.bindingKey ?? bindingKey;
+      if (becameCancelled(current, merged)) {
+        cancelled.push({
+          snapshot: merged,
+          bindingKey: resolvedBindingKey || null,
+          projectRoot: resolvedBinding?.rootPath ?? null,
+        });
+      }
       collectTerminalLaunchHeldPaths(snapshot.launchId, merged, releasePaths);
-      left.push({ binding: current?.binding ?? binding, previous: current?.snapshot, next: merged });
+      left.push({ binding: resolvedBinding, previous: current?.snapshot, next: merged });
       next[snapshot.launchId] = {
         launchId: snapshot.launchId,
-        bindingKey: current?.bindingKey ?? bindingKey,
-        binding: current?.binding ?? binding,
+        bindingKey: resolvedBindingKey,
+        binding: resolvedBinding,
         snapshot: merged,
         hostSeen: true,
         hostSeenOrder: current?.hostSeenOrder ?? ++hostSeenCount,
